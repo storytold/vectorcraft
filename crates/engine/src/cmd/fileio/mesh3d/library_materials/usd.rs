@@ -8,7 +8,7 @@ use craft_mesh::{AlphaMode, TextureRef, Wrap};
 use image::RgbaImage;
 
 use super::super::texture_name;
-use super::pictures::{Pictures, Use, cut, decode, encode, scale_normals};
+use super::pictures::{Pictures, Use, cut, decode, encode, png_pixels, scale_normals};
 use super::{Source, opacity};
 
 enum Input {
@@ -53,7 +53,8 @@ pub(super) fn preview(source: &Source, pictures: &mut Pictures) -> Result<Previe
     type Edit<'a> = (&'a [f32], &'a dyn Fn(&mut RgbaImage));
     let mut picture = |name, map: TextureRef, edit: Option<Edit>| -> Result<usize, String> {
         let png = source.png(map)?;
-        let drawn = pictures.draw(Use::new(source.first, name, [false; 2], edit.map_or(&[], |(factors, _)| factors)), || {
+        let drawn = pictures.draw(Use::new(source.first, name, [false; 2], edit.map_or(&[], |(factors, _)| factors)), |drawn| {
+            drawn.reserve(png_pixels(png))?;
             let Some((_, edit)) = edit else { return Ok(vec![png.to_vec()]) };
             let mut image = decode(png)?;
             edit(&mut image);

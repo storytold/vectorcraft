@@ -1022,6 +1022,95 @@ fn a_3d_assets_warnings_stay_when_the_pictures_are_not_written() {
     }
 }
 
+/// Cancelled after the mesh's files and before the picture, a joint export writes no picture and
+/// lists the mesh's warnings after the cancellation. A line set after the Cancel stays, with its
+/// notes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_joint_export_cancelled_between_its_halves_leaves_a_newer_status_line() {
+    use std::sync::{Arc, Mutex, mpsc};
+    /// How long either thread waits for the other before the test fails.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+    for newer in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("joint-cancelled-between");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let (mut app, _, objects) = app(false);
+        crate::tests::background::threaded(&mut app);
+        app.session.prefs.background_export = true;
+        app.services.write_shared = Some(Arc::new(|p, _| Err(format!("{p}: not a new file"))));
+        // The worker stops after the mesh's last file until the export is cancelled.
+        let (wrote, mesh_written) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel::<()>();
+        let resumed = Mutex::new(resumed);
+        let new_file = crate::testing::new_file_writer();
+        app.services.write_new = Some(Arc::new(move |p, b| {
+            let made = new_file(p, b)?;
+            if p.ends_with("Box.mtl") {
+                wrote.send(()).map_err(|e| e.to_string())?;
+                resumed.lock().unwrap().recv_timeout(WAIT).map_err(|e| e.to_string())?;
+            }
+            Ok(made)
+        }));
+        let ids = a_mesh_with_a_warning_and_a_picture(&mut app, objects);
+        let doc = &mut app.session.active_mut().unwrap().doc;
+        Arc::make_mut(doc).export_settings.insert("folder".into(), json!(folder));
+        super::asset_export::export(&mut app, ids);
+        mesh_written.recv_timeout(WAIT).expect("the mesh is written first");
+        assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1);
+        let later = vec!["one".to_string(), "two".to_string()];
+        if newer {
+            crate::io::show_with_notes(&mut app, "Newer".into(), later.clone());
+        }
+        resume.send(()).unwrap();
+        crate::background::wait_all(&mut app);
+        assert!(dir.join("Box.obj").exists() && dir.join("Box.mtl").exists(), "newer {newer}");
+        assert!(!dir.join("Flat.png").exists() && !dir.join("1x/Flat.png").exists(), "newer {newer}");
+        let (noted, notes) = app.ui.status_notes.clone().unwrap_or_default();
+        assert_eq!(noted, app.ui.status, "newer {newer}");
+        if newer {
+            assert_eq!((noted.as_str(), notes), ("Newer", later));
+        } else {
+            assert_eq!(noted, crate::io::EXPORT_CANCELLED);
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert!(notes[1].contains("ambient occlusion"), "{notes:?}");
+        }
+    }
+}
+
+/// An export of one file drops the notes that a stopped export of 3D assets left: its own message
+/// can have the same text.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_export_of_one_file_drops_the_notes_of_a_stopped_export() {
+    use std::sync::Arc;
+    let dir = vectorcraft_testkit::TempDir::new("one-file-after-stopped");
+    // Its folder does not exist, so writing there fails.
+    let at = |ext: &str| dir.join("missing").join(format!("a.{ext}")).to_string_lossy().replace('\\', "/");
+    for command in ["file.exportAs", "file.export.pdf", "document.export"] {
+        let (mut app, ..) = app(false);
+        crate::tests::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
+        app.session.prefs.background_export = true;
+        app.services.write_shared = Some(Arc::new(|_, _| Err("disk full".into())));
+        crate::io::export::stop_after_meshes(&mut app, crate::io::EXPORT_CANCELLED.into(), vec!["a map left out".into()]);
+        assert!(app.ui.status_notes.is_some());
+        match command {
+            "file.exportAs" => {
+                crate::io::export(&mut app, Some("svg"), Some(at("svg")), &json!({})).unwrap();
+                assert_eq!(app.ui.status_notes, None, "{command}");
+                assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1);
+                crate::background::wait_all(&mut app);
+                assert_eq!(app.ui.status, crate::io::EXPORT_CANCELLED);
+            }
+            "file.export.pdf" => assert!(crate::io::export_pdf(&mut app, json!({"path": at("pdf")})).is_err()),
+            _ => {
+                let params = json!({"format": "svg", "path": at("svg")});
+                assert!(crate::io::save_command_output(&mut app, command, "svg", params, |_, _| Ok(json!({}))).is_err());
+            }
+        }
+        assert_eq!(app.ui.status_notes, None, "{command}");
+    }
+}
+
 /// Exported with picture assets, 3D assets keep their warnings: the web's status bar names them
 /// after both downloads, and a joint export into a folder lists them before the pictures' own.
 #[cfg(not(target_arch = "wasm32"))]

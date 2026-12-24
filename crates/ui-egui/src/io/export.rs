@@ -49,6 +49,7 @@ pub fn cancel_exports(app: &mut VectorcraftApp) -> Value {
     let n = app.background.cancel_exports();
     if n > 0 {
         app.status(EXPORT_CANCELLED);
+        app.background.export_cancel_line = Some(app.ui.status_sets);
     }
     json!({ "cancelled": n })
 }
@@ -304,6 +305,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     // before the edits that follow it, from the document it wrote.
     let enabled = app.session.prefs.background_export && app.ui.recording.is_none();
     let failed = target.clone();
+    forget_stopped_notes(app);
+    // The status bar's count before the export's own "Exporting…" line.
+    let sets = app.ui.status_sets;
     // The step an action records once the files are written: the engine command with the options
     // the export ran with, the format it wrote (an SVG given a .svgz name is compressed) and its
     // file. A download on the web writes no file that a played step could write again.
@@ -328,7 +332,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         let replaces = r.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
         // An export whose files were all written before the Cancel arrived is reported as written.
         if (r.is_err() || !replaces.is_empty()) && asked.cancelled() {
-            app.status(EXPORT_CANCELLED);
+            show_cancelled(app, sets, &started, vec![]);
             return Ok(json!({ "cancelled": true }));
         }
         let r = r.inspect_err(|e| report_write_error(app, true, &failed, e))?;
@@ -619,6 +623,7 @@ pub(crate) fn write_output(
     let written_format = format.unwrap_or(ext).to_string();
     let bytes = take_output(&mut v)?;
     let write = move |app: &mut VectorcraftApp, path: String| {
+        forget_stopped_notes(app);
         let step = written_step(app, recorded.as_ref(), &path)?;
         let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || write_reporting(app, &path, &bytes))?;
         if let Some(written) = written {
@@ -678,6 +683,7 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     let bytes = take_output(&mut v)?;
     let export_as_scope = app.export_as_scope;
     let finish = move |app: &mut VectorcraftApp, path: String| {
+        forget_stopped_notes(app);
         let step = written_step(app, recorded.as_ref(), &path)?;
         let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || write_reporting(app, &path, &bytes))?;
         if let Some(written) = written {
@@ -1076,6 +1082,8 @@ fn write_prepared(
             None => e,
         })
     };
+    // The status bar's count before the export's own "Exporting…" line.
+    let sets = app.ui.status_sets;
     background::run_with_progress(app, enabled, label, None, Some(progress), work, move |app, r| {
         let replaces = r.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
         // Files written before the Cancel arrived stay in the folder. An export whose files belong
@@ -1085,7 +1093,7 @@ fn write_prepared(
             work.whole && work.written > 0
         };
         if (r.is_err() || !replaces.is_empty()) && asked.cancelled() && !goes_on {
-            app.status(EXPORT_CANCELLED);
+            show_cancelled(app, sets, &started, vec![]);
             return Ok(json!({ "cancelled": true }));
         }
         if !replaces.is_empty() {
@@ -1207,6 +1215,15 @@ pub(crate) fn stop_after_meshes(app: &mut VectorcraftApp, status: String, mut no
     }
     notes.insert(0, status.clone());
     show_with_notes(app, status, notes);
+}
+
+/// Shows that an export was cancelled, as [`stop_after_meshes`] does with `notes`, while the bar has
+/// the Cancel's own line, the line of another export it reached, or this export's `started` line, set
+/// after the count was `sets`. A line set since by something else stays, with its notes.
+fn show_cancelled(app: &mut VectorcraftApp, sets: u64, started: &str, notes: Vec<String>) {
+    if app.background.export_cancel_line == Some(app.ui.status_sets) || background::status_unchanged(app, sets, started) {
+        stop_after_meshes(app, EXPORT_CANCELLED.into(), notes);
+    }
 }
 
 /// Drops the hover notes that [`stop_after_meshes`] kept for an earlier export: the status bar would
@@ -1369,7 +1386,7 @@ impl JointAssets {
                 let batch = state.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or("nothing to export")?;
                 let replaces = result.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
                 if (result.is_err() || !replaces.is_empty()) && asked.cancelled() && !batch.between_meshes() {
-                    stop_after_meshes(app, EXPORT_CANCELLED.into(), batch.written_mesh_notes());
+                    show_cancelled(app, sets, &format!("{failing}…"), batch.written_mesh_notes());
                     return Ok(json!({"cancelled": true}));
                 }
                 // A line set since by something else stays.
