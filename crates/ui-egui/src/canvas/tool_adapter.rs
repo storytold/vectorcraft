@@ -359,8 +359,12 @@ pub(crate) fn busy_tool(app: &VectorcraftApp) -> bool {
 /// Background work that changes the document or activates another waits for its end, and so does the progress window,
 /// which would block the input that ends it.
 pub(crate) fn edit_in_progress(app: &VectorcraftApp) -> bool {
-    let session = &app.session;
-    session.in_interaction() || (session.tool_busy() && session.pointer_held())
+    app.session.in_interaction() || press_in_progress(app)
+}
+
+/// Whether a tool drags with the pointer button down, with or without an interaction open.
+pub(crate) fn press_in_progress(app: &VectorcraftApp) -> bool {
+    app.session.tool_busy() && app.session.pointer_held()
 }
 
 /// The engine's key for the letter or digit key `key`, from its physical name (`KeyA`, `Digit5`).
