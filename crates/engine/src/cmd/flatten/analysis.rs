@@ -677,6 +677,12 @@ impl Scratch {
                     None
                 } else {
                     match try_outline_strokes_with_retry(&mut self.doc, &self.brushes, n) {
+                        // A brush can paint a single piece that stands for the path itself: a symbol
+                        // instance, type or live object, which needs converting like any other art.
+                        Ok((Some(art), _)) if brushed => {
+                            let knockout = if art.is_container() { Knockout::Off } else { art.knockout };
+                            return self.plain_in(&Node { knockout, ..art }, output);
+                        }
                         Ok((outlined, filtered)) => outlined.or(filtered),
                         Err(error) => {
                             self.report(n, output, error);

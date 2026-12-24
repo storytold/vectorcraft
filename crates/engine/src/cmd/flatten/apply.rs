@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use vectorcraft_brush::{Brush, BrushLookup};
+use vectorcraft_brush::{Brush, BrushKind, BrushLookup};
 use vectorcraft_doc::coverage;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
@@ -2554,14 +2554,72 @@ pub(crate) fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
     if !doc.has_placed() {
         return false;
     }
-    let shown = doc.with_placed_art().into_owned();
-    let mut sc = Scratch::new(shown.clone(), o.clone());
-    let plain: Vec<Node> = shown.layers.iter().map(|l| sc.inspected_art(l)).collect();
+    inspected_art_shows_transparency(doc.with_placed_art().into_owned(), o)
+}
+
+/// Whether strokes of `doc` show transparency that `o` flattens because of the brushes they are
+/// painted with. The art of the document is inspected only when a stroke in it names a brush that
+/// can paint see-through art. `false` for a document that holds placed documents:
+/// [`placed_art_shows_transparency`] inspects its own strokes with them.
+pub(crate) fn brush_art_shows_transparency(doc: &Document, o: &FlattenOptions) -> bool {
+    let doc = crate::cmd::links::with_brush_art(doc);
+    !doc.has_placed() && names_see_through_brush(&doc, o) && inspected_art_shows_transparency(doc.into_owned(), o)
+}
+
+/// Whether the art of the layers of `doc`, as it is painted, has transparency that `o` flattens.
+fn inspected_art_shows_transparency(doc: Document, o: &FlattenOptions) -> bool {
+    let layers = doc.layers.clone();
+    let mut sc = Scratch::new(doc, o.clone());
+    let plain: Vec<Node> = layers.iter().map(|l| sc.inspected_art(l)).collect();
     sc.inspect_patterns();
     sc.refresh_image_alpha();
     plain
         .iter()
         .any(|plain| sc.o.shows_transparency(&sc.doc, plain) || sc.o.draws_see_through_image(plain) || shows_transparent_tiles(&sc.doc, plain, &sc.o))
+}
+
+/// Whether a stroke stored in `doc`, one in symbols, pattern tiles and opacity masks included,
+/// names a brush that can paint see-through art ([`can_paint_see_through`]). A stroke with no paint
+/// of its own counts: an instance of a dynamic symbol can give it one.
+fn names_see_through_brush(doc: &Document, o: &FlattenOptions) -> bool {
+    let (lookup, mut seen, mut found) = (BrushLookup::default(), HashSet::new(), false);
+    doc.visit_stored(|n, _| {
+        let type_path = match &n.kind {
+            NodeKind::Text(t) => t.type_path_paint.as_deref(),
+            _ => None,
+        };
+        for item in n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
+            if !found
+                && let AppearanceItem::Stroke(s) = item
+                && let Some(name) = &s.brush
+                && seen.insert((&s.brush_placement, name))
+            {
+                found = lookup.stroke(doc, s).is_some_and(|b| can_paint_see_through(doc, o, &b));
+            }
+        }
+    });
+    found
+}
+
+/// Whether `brush` of `doc` can paint art with transparency that `o` flattens. Symbols, patterns and
+/// brushes that its art names count without a look at what they draw. The paint of the stroke is
+/// not considered.
+fn can_paint_see_through(doc: &Document, o: &FlattenOptions, brush: &Brush) -> bool {
+    match &brush.kind {
+        BrushKind::Calligraphic(_) => false,
+        // The strands have opacities of their own, even at 100%.
+        BrushKind::Bristle(_) => true,
+        BrushKind::Scatter(_) | BrushKind::Art(_) | BrushKind::Pattern(_) => brush.art().into_iter().any(|art| {
+            let mut named = false;
+            art.walk(&mut |n| {
+                named |= matches!(n.kind, NodeKind::SymbolInstance { .. })
+                    || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+                    || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
+                    || vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }));
+            });
+            named || o.shows_transparency(doc, art) || o.draws_see_through_image(art)
+        }),
+    }
 }
 
 /// Whether visible symbols or pattern tiles in `doc` draw art with transparency that `o`
@@ -2933,7 +2991,8 @@ fn flatten_expanded_with(
             (o.no_transparency.is_some() && has_layer_container_transparency(l)) || o.shows_transparency(doc, l) || o.draws_see_through_image(l)
         })
         || placed_art_shows_transparency(doc, o)
-        || symbol_art_shows_transparency(doc, o);
+        || symbol_art_shows_transparency(doc, o)
+        || brush_art_shows_transparency(doc, o);
     if !needs_flatten {
         return Ok(None);
     }
