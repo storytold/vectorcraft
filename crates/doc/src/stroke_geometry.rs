@@ -12,12 +12,14 @@
 //! - [`for_writer`] and [`outline_region`]: strokes for the SVG/PDF writers and Outline Stroke.
 //!   An Outline Stroke body that exceeds the union limit retries with its lobes, with a
 //!   fallback report for commands that bake the outline;
+//! - [`outside_clip`]: the clip of an outside stroke, for file formats without masks;
 //! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke.
 
 mod dash;
 mod expand;
 mod gradient;
 mod outline;
+mod outside;
 mod width;
 
 use std::borrow::Cow;
@@ -42,6 +44,7 @@ pub use outline::{
     OUTLINE_TOL, TooComplex, Written, WrittenShape, contour_region, for_writer, is_plain, is_plain_along, outline_region, outline_region_untrimmed,
     trimmed_stroke_hit, trimmed_stroke_hit_segment, try_outline_region, written_region,
 };
+pub use outside::{OUTSIDE_CLIP_INEXACT, even_odd_shape, outside_clip};
 pub use width::round_cap_support;
 
 /// Export warning when a simpler filled outline keeps a stroke's inner lobes.
@@ -678,6 +681,8 @@ mod tests_arrows;
 mod tests_fit;
 #[cfg(test)]
 mod tests_gradient;
+#[cfg(test)]
+mod tests_outside;
 #[cfg(test)]
 mod tests_reach;
 #[cfg(test)]

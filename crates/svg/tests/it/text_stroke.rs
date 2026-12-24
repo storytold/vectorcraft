@@ -4,7 +4,7 @@
 use craft_geom::{Affine, Point};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Dash, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, TextObject, TextRun};
-use vectorcraft_svg::{ExportOptions, export, import};
+use vectorcraft_svg::{ExportOptions, Profile, export, import};
 
 fn text_doc(t: TextObject, items: Vec<AppearanceItem>) -> Document {
     let mut d = Document::new(300.0, 200.0);
@@ -113,6 +113,80 @@ fn art_sized_svg_contains_stroked_type() {
             assert!(art.top() >= -0.05 && art.bottom() <= size.height() + 0.05, "{stroke_align:?} at {x}x: {art:?}, {size:?}");
         }
     }
+}
+
+/// The box of the only underline or strikethrough bar of `t`, in the document.
+#[track_caller]
+fn bar(t: &TextObject) -> craft_geom::Rect {
+    use kurbo::Shape;
+    let db = vectorcraft_text::FontDb::global();
+    let bars = vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t);
+    let [(_, bar)] = &bars[..] else { panic!("{} bars", bars.len()) };
+    t.xf.transform_rect_bbox(bar.bounding_box())
+}
+
+/// Check the colors of points of `d` on the canvas and in its SVG and SVG Tiny exports, with type
+/// as outlines.
+#[track_caller]
+fn assert_drawn_and_written(d: &Document, points: &[(Point, [u8; 4])]) {
+    use craft_svg::tree::draw::resvg;
+    use vectorcraft_testkit::raster::{Image, channel_diff, render_region};
+    let written = |profile| {
+        let opts = ExportOptions { profile, outline_text: true, artboard: Some(0), ..Default::default() };
+        let tree = resvg::usvg::Tree::from_str(&export(d, &opts), &resvg::usvg::Options::default()).unwrap();
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(1200, 800).unwrap();
+        resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(4.0, 4.0), &mut pixmap.as_mut());
+        Image { width: 1200, height: 800, rgba: pixmap.data().to_vec() }
+    };
+    let canvas = render_region(d, craft_geom::Rect::new(0.0, 0.0, 300.0, 200.0), 4.0);
+    for (name, img) in [("canvas", canvas), ("SVG", written(Profile::Svg11)), ("SVG Tiny", written(Profile::Tiny12))] {
+        for (p, want) in points {
+            let got = img.pixel((p.x * 4.0) as u32, (p.y * 4.0) as u32);
+            assert!(channel_diff(got, *want) < 24, "{name} at {p:?}: {got:?}, want {want:?}");
+        }
+    }
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+/// Where a strikethrough crosses a letter, a stroke outside the type leaves the fill clear, as on
+/// the canvas: a stroke of the characters and one of the type object itself.
+#[test]
+fn an_outside_stroke_stays_off_where_a_strikethrough_crosses_a_letter() {
+    let blue = Paint::solid(Color::rgb8(0, 0, 255));
+    let fill = CharStyle { size: 120.0, fill: Paint::solid(Color::rgb8(255, 0, 0)), strikethrough: true, ..Default::default() };
+    let characters = CharStyle { stroke: blue.clone(), stroke_width: 6.0, stroke_align: StrokeAlign::Outside, ..fill.clone() };
+    let object = StrokeLayer { align: StrokeAlign::Outside, ..StrokeLayer::new(blue, 6.0) };
+    for (style, items) in [(characters, vec![]), (fill, vec![AppearanceItem::Stroke(object)])] {
+        let t = TextObject::point(Point::new(60.0, 150.0), "I", style);
+        // The middle of the bar is in the stem of the letter, and the stroke runs around its end.
+        let bar = bar(&t);
+        let (crossing, beside) = (bar.center(), Point::new(bar.x0 - 3.0, bar.center().y));
+        assert_drawn_and_written(&text_doc(t, items), &[(crossing, RED), (beside, BLUE)]);
+    }
+}
+
+/// An underline reaches under trailing spaces, past the type's bounds: a stroke outside the type is
+/// drawn around it there, and leaves its fill clear.
+#[test]
+fn an_outside_stroke_reaches_an_underline_under_trailing_spaces() {
+    let style = CharStyle {
+        size: 60.0,
+        fill: Paint::solid(Color::rgb8(255, 0, 0)),
+        stroke: Paint::solid(Color::rgb8(0, 0, 255)),
+        stroke_width: 6.0,
+        stroke_align: StrokeAlign::Outside,
+        stroke_join: LineJoin::Round,
+        underline: true,
+        ..Default::default()
+    };
+    let t = TextObject::point(Point::new(20.0, 100.0), "I        ", style);
+    let bar = bar(&t);
+    let type_box = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    assert!(type_box.x1 + 20.0 < bar.x1, "the underline passes the type's bounds: {bar:?}, {type_box:?}");
+    let (inside, below) = (Point::new(bar.x1 - 10.0, bar.center().y), Point::new(bar.x1 - 10.0, bar.y1 + 3.0));
+    assert_drawn_and_written(&text_doc(t, vec![]), &[(inside, RED), (below, BLUE)]);
 }
 
 #[test]

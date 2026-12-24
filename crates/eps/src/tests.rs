@@ -3228,45 +3228,6 @@ fn an_outside_stroke_reaches_an_underline_under_trailing_spaces() {
     }
 }
 
-/// The clip outside a shape leaves out all the shape covers, where its parts cross too, however
-/// small it is: the bars here are thinner than what uniting them at their own size would keep.
-#[test]
-fn the_clip_outside_crossing_bars_leaves_out_the_crossing() {
-    use kurbo::Shape;
-    for size in [0.1, 1.0, 100.0] {
-        let bar = |x0: f64, y0: f64, x1: f64, y1: f64| Rect::new(x0 * size, y0 * size, x1 * size, y1 * size);
-        let mut cross = bar(0.0, 0.48, 1.0, 0.52).to_path(0.1);
-        cross.extend(bar(0.48, 0.0, 0.52, 1.0).to_path(0.1));
-        let (clip, exact) = crate::scene::outside_clip(&cross, craft_geom::FillRule::NonZero, bar(-1.0, -1.0, 2.0, 2.0));
-        assert!(exact, "size {size}: the bars are united");
-        // By the even-odd rule.
-        let open = |x: f64, y: f64| clip.winding(Point::new(x * size, y * size)) % 2 != 0;
-        assert!(!open(0.5, 0.5), "size {size}: the crossing");
-        assert!(!open(0.2, 0.5) && !open(0.5, 0.2), "size {size}: the bars");
-        assert!(open(0.2, 0.2) && open(-0.5, 0.5), "size {size}: beside them");
-    }
-}
-
-/// Only contours that run in the same direction and cover the same place overlap, and a shape with
-/// more pairs to compare than allowed is taken to overlap.
-#[test]
-fn overlapping_contours_are_found_within_a_number_of_pairs() {
-    use crate::scene::contours_overlap;
-    let of = |rects: &[(Rect, bool)]| {
-        rects.iter().fold(kurbo::BezPath::new(), |mut all, (r, reversed)| {
-            let p = kurbo::Shape::to_path(r, 0.1);
-            all.extend(if *reversed { p.reverse_subpaths() } else { p });
-            all
-        })
-    };
-    let strip = |y: f64| Rect::new(0.0, y, 100.0, y + 5.0);
-    let apart = of(&[(strip(0.0), false), (strip(10.0), false), (strip(20.0), false)]);
-    assert!(!contours_overlap(&apart, 3), "three pairs, none overlapping");
-    assert!(contours_overlap(&apart, 2), "more pairs than allowed");
-    assert!(contours_overlap(&of(&[(strip(0.0), false), (strip(3.0), false)]), 3));
-    assert!(!contours_overlap(&of(&[(strip(0.0), false), (Rect::new(10.0, 1.0, 20.0, 4.0), true)]), 3), "a hole");
-}
-
 /// Type in 60 runs reads as many of its glyphs and ruby as the same type in one run, in an EPS and
 /// as outlines in a legacy `.ai` file.
 #[test]

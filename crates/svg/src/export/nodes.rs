@@ -828,8 +828,14 @@ impl Writer<'_> {
                     let image = matches!(w.shape, WrittenShape::Stroke { .. }) && pixel_gradient(&s.paint, false).is_some();
                     let region = image.then(|| self.image_stroke_region(s, placed.as_ref(), plan_xf, &mut bp, paths, rule)).flatten();
                     let sided = w.side.filter(|_| region.is_none());
-                    let d = sided.map_or("", |_| path_data(self));
-                    let side = self.side_attr(sided, d, rule, w.reach(s, bounds.unwrap_or_default()));
+                    let side = sided.map_or_else(String::new, |side| {
+                        let shape = &*bp.get_or_insert_with(|| doc_path(paths));
+                        // Type's bounds leave out an underline under trailing spaces.
+                        let shape_box = craft_geom::kurbo::Shape::bounding_box(shape);
+                        let reach = w.reach(s, bounds.map_or(shape_box, |b| b.union(shape_box)));
+                        let d = path_data(self);
+                        self.side_attr(side, (shape, d), rule, reach)
+                    });
                     let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
                     let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     let (paint_stroke, paint_from_local, paint_box) = self.written_stroke_paint(s, placed.as_ref(), bounds, plan_xf);

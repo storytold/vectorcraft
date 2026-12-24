@@ -581,11 +581,12 @@ impl Writer<'_> {
     }
 
     /// The `clip-path` (inside) or `mask` (outside) attribute that keeps an aligned stroke on its
-    /// side of the shape `d`; `reach` (document space) is what the stroke covers.
-    pub(super) fn side_attr(&mut self, side: Option<StrokeAlign>, d: &str, rule: FillRule, reach: Rect) -> String {
+    /// side of `shape` (document space), whose path data is `d`; `reach` (document space) is what
+    /// the stroke covers.
+    pub(super) fn side_attr(&mut self, side: StrokeAlign, (shape, d): (&BezPath, &str), rule: FillRule, reach: Rect) -> String {
         match side {
-            None | Some(StrokeAlign::Center) => String::new(),
-            Some(StrokeAlign::Inside) => {
+            StrokeAlign::Center => String::new(),
+            StrokeAlign::Inside => {
                 let cid = self.fresh_id("clip-path");
                 let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
@@ -593,8 +594,16 @@ impl Writer<'_> {
                 self.def(1, "</clipPath>");
                 format!(" clip-path=\"url(#{cid})\"")
             }
-            Some(StrokeAlign::Outside) if self.tiny() => {
+            StrokeAlign::Outside if self.tiny() => {
                 // No masks: clipped by everything around the shape instead.
+                let (shape, exact) = stroke::even_odd_shape(shape, rule);
+                if !exact {
+                    self.warn(stroke::OUTSIDE_CLIP_INEXACT);
+                }
+                let d = match shape {
+                    Cow::Borrowed(_) => Cow::Borrowed(d),
+                    Cow::Owned(united) => Cow::Owned(self.path_d(&PathData::from_bezpath(&united), self.xf)),
+                };
                 let cid = self.fresh_id("clip-path");
                 let b = self.xf.transform_rect_bbox(reach).inflate(1.0, 1.0);
                 let (x0, y0, x1, y1) = (self.num(b.x0), self.num(b.y0), self.num(b.x1), self.num(b.y1));
@@ -603,7 +612,7 @@ impl Writer<'_> {
                 self.def(1, "</clipPath>");
                 format!(" clip-path=\"url(#{cid})\"")
             }
-            Some(StrokeAlign::Outside) => {
+            StrokeAlign::Outside => {
                 let mid = self.fresh_id("mask");
                 let b = self.xf.transform_rect_bbox(reach).inflate(1.0, 1.0);
                 let (x, y, w, h) = (self.num(b.x0), self.num(b.y0), self.num(b.width()), self.num(b.height()));

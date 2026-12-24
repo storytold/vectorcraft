@@ -1417,10 +1417,14 @@ impl Exporter<'_> {
                 pushes += 1;
             }
             Some(StrokeAlign::Outside) => {
-                // Clip to everything outside the path: a frame around all the stroke reaches
-                // (miter spikes included) plus the path, even-odd.
-                let mut outside = w.reach(st, bounds).inflate(1.0, 1.0).to_path(0.1);
-                outside.extend(bp.iter());
+                // Clip to everything outside the path, in a frame around all the stroke reaches
+                // (miter spikes included). Type's bounds leave out an underline under trailing
+                // spaces.
+                let reach = w.reach(st, bounds.union(bp.bounding_box()));
+                let (outside, exact) = stroke::outside_clip(bp, r, reach.inflate(1.0, 1.0));
+                if !exact {
+                    self.warn(stroke::OUTSIDE_CLIP_INEXACT);
+                }
                 if let Some(p) = to_path(s, &outside) {
                     self.push_clip(s, (&outside, &p), krilla::paint::FillRule::EvenOdd, page);
                     pushes += 1;

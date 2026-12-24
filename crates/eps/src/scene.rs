@@ -29,10 +29,6 @@ const MAX_STEPS: usize = 1024;
 const MIN_BAND: f64 = 0.25;
 /// Largest image written (pixels).
 const MAX_IMAGE_PIXELS: u64 = 1 << 26;
-/// Most pairs of contours compared to tell whether a shape's contours overlap.
-const MAX_CONTOUR_PAIRS: usize = 1 << 22;
-/// Smallest longer side a shape is united at (points).
-const UNITED_SIZE: f64 = 1000.0;
 
 const TRANSPARENCY: &str =
     "transparency (opacity, blending modes, opacity masks, see-through gradients) is written opaque: EPS has none, flatten it first";
@@ -260,61 +256,6 @@ fn invertible(a: Affine) -> bool {
 
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
-}
-
-/// The path that clips, by the even-odd rule, to what of `frame` lies outside `shape` filled by
-/// `rule`: the frame plus the shape. Where contours of a nonzero shape overlap (a strikethrough
-/// over a letter), even-odd would count the overlap as outside, so such a shape is united first.
-/// The flag is false when the union could not be made or verified; the clip then takes the
-/// unverified union, or without one the shape as it is.
-pub(crate) fn outside_clip(shape: &BezPath, rule: FillRule, frame: Rect) -> (BezPath, bool) {
-    let mut outside = frame.to_path(0.1);
-    if rule != FillRule::NonZero || !contours_overlap(shape, MAX_CONTOUR_PAIRS) {
-        outside.extend(shape.iter());
-        return (outside, true);
-    }
-    let united = united(shape);
-    outside.extend(united.as_ref().map_or(shape, |(path, _)| path).iter());
-    (outside, united.is_some_and(|(_, verified)| verified))
-}
-
-/// The outline of `shape` filled by the nonzero rule, and whether it was verified. Uniting drops
-/// contours thinner than a fixed width, so a small shape (type of a small size in a scaled text
-/// object) is united enlarged.
-fn united(shape: &BezPath) -> Option<(BezPath, bool)> {
-    let b = shape.bounding_box();
-    let scale = (UNITED_SIZE / b.width().max(b.height())).max(1.0);
-    if !scale.is_finite() {
-        return None;
-    }
-    let large = PathData::from_bezpath(&(Affine::scale(scale) * shape));
-    let (rule, precision) = (FillRule::NonZero, craft_pathops::DEFAULT_PRECISION);
-    let checked = craft_pathops::try_boolean_checked(&large, rule, &PathData::default(), rule, craft_pathops::BoolOp::Union, precision).ok();
-    let verified = checked.is_some();
-    let mut out = checked.or_else(|| craft_pathops::try_normalize(&large, rule).ok())?.to_bezpath();
-    out.apply_affine(Affine::scale(1.0 / scale));
-    (!out.elements().is_empty()).then_some((out, verified))
-}
-
-/// Do the boxes of two contours of `shape` that run in the same direction overlap? (A counter
-/// runs against the contour it is in.) Past `max_pairs` compared pairs they are taken to overlap.
-pub(crate) fn contours_overlap(shape: &BezPath, max_pairs: usize) -> bool {
-    let mut contours: Vec<(f64, Rect)> = PathData::from_bezpath(shape)
-        .subpaths
-        .into_iter()
-        .map(|sp| {
-            let contour = PathData::new(vec![sp]).to_bezpath();
-            (contour.area(), contour.bounding_box())
-        })
-        .collect();
-    contours.sort_unstable_by(|(_, a), (_, b)| a.x0.total_cmp(&b.x0));
-    let mut pairs = 0;
-    contours.iter().enumerate().any(|(i, (area, a))| {
-        contours.iter().skip(i + 1).take_while(|(_, b)| b.x0 < a.x1).any(|(other, b)| {
-            pairs += 1;
-            pairs > max_pairs || (area * other > 0.0 && a.intersect(*b).area() > 0.0)
-        })
-    })
 }
 
 pub(crate) struct Scene<'a> {
@@ -1067,9 +1008,9 @@ impl<'a> Scene<'a> {
             }
             Some(StrokeAlign::Outside) => {
                 // Everything outside the path, in a frame around all the stroke reaches.
-                let (outside, exact) = outside_clip(bp, rule, reach.inflate(1.0, 1.0));
+                let (outside, exact) = stroke::outside_clip(bp, rule, reach.inflate(1.0, 1.0));
                 if !exact {
-                    self.warn("an outside stroke may cover its fill, or stop short, where parts of a complex path overlap");
+                    self.warn(stroke::OUTSIDE_CLIP_INEXACT);
                 }
                 self.line("q");
                 push_path(&mut self.body, &outside);

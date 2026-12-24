@@ -56,6 +56,80 @@ fn an_aligned_character_stroke_is_clipped_to_its_side_of_the_glyphs() {
     }
 }
 
+/// The boxes of the underline and strikethrough bars of `t`, in the document.
+fn bars(t: &TextObject) -> Vec<craft_geom::Rect> {
+    use craft_geom::kurbo::Shape;
+    let db = vectorcraft_text::FontDb::global();
+    vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t)
+        .iter()
+        .map(|(_, bar)| t.xf.transform_rect_bbox(bar.bounding_box()))
+        .collect()
+}
+
+/// Check the colors of points of `d` on the canvas and in its exported PDF.
+#[track_caller]
+fn assert_drawn_and_written(d: &Document, points: &[(Point, [u8; 4])]) {
+    let back = import(&export(d, &PdfOptions::default()).unwrap()).unwrap();
+    for (name, d) in [("canvas", d), ("PDF", &back)] {
+        let img = vectorcraft_testkit::raster::render_region(d, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 4.0);
+        for (p, want) in points {
+            let got = img.pixel((p.x * 4.0) as u32, (p.y * 4.0) as u32);
+            assert!(vectorcraft_testkit::raster::channel_diff(got, *want) < 24, "{name} at {p:?}: {got:?}, want {want:?}");
+        }
+    }
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+/// Where a strikethrough crosses a letter, a stroke outside the type leaves the fill clear, as on
+/// the canvas: a stroke of the characters and one of the type object itself.
+#[test]
+fn an_outside_stroke_stays_off_where_a_strikethrough_crosses_a_letter() {
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let fill = CharStyle { size: 120.0, fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), strikethrough: true, ..CharStyle::default() };
+    let characters = CharStyle { stroke: blue.clone(), stroke_width: 6.0, stroke_align: StrokeAlign::Outside, ..fill.clone() };
+    let object = StrokeLayer { align: StrokeAlign::Outside, ..StrokeLayer::new(blue, 6.0) };
+    for (style, items) in [(characters, vec![]), (fill, vec![AppearanceItem::Stroke(object)])] {
+        let t = TextObject::point(Point::new(60.0, 150.0), "I", style);
+        let bars = bars(&t);
+        assert_eq!(bars.len(), 1, "a strikethrough");
+        // The middle of the bar is in the stem of the letter, and the stroke runs around its end.
+        let (crossing, beside) = (bars[0].center(), Point::new(bars[0].x0 - 3.0, bars[0].center().y));
+        let mut d = Document::new(200.0, 200.0);
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        n.appearance.items = items;
+        d.insert(d.default_layer(), 0, n).unwrap();
+        assert_drawn_and_written(&d, &[(crossing, RED), (beside, BLUE)]);
+    }
+}
+
+/// An underline reaches under trailing spaces, past the type's bounds: a stroke outside the type is
+/// drawn around it there, and leaves its fill clear.
+#[test]
+fn an_outside_stroke_reaches_an_underline_under_trailing_spaces() {
+    let style = CharStyle {
+        size: 60.0,
+        fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)),
+        stroke: Paint::solid(Color::rgb(0.0, 0.0, 1.0)),
+        stroke_width: 6.0,
+        stroke_align: StrokeAlign::Outside,
+        stroke_join: LineJoin::Round,
+        underline: true,
+        ..CharStyle::default()
+    };
+    let t = TextObject::point(Point::new(20.0, 100.0), "I        ", style);
+    let bars = bars(&t);
+    assert_eq!(bars.len(), 1, "an underline");
+    let type_box = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    assert!(type_box.x1 + 20.0 < bars[0].x1, "the underline passes the type's bounds: {:?}, {type_box:?}", bars[0]);
+    let (inside, below) = (Point::new(bars[0].x1 - 10.0, bars[0].center().y), Point::new(bars[0].x1 - 10.0, bars[0].y1 + 3.0));
+    let mut d = Document::new(200.0, 200.0);
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.insert(d.default_layer(), 0, n).unwrap();
+    assert_drawn_and_written(&d, &[(inside, RED), (below, BLUE)]);
+}
+
 /// Type whose own brushed stroke has no paint is written without its brush art, for each kind of
 /// brush that draws art of its own.
 #[test]
