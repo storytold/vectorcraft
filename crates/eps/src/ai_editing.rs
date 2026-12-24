@@ -386,6 +386,9 @@ pub struct AiEditingOptions {
     pub created: Option<i64>,
     /// The form of the data (an EPS always has the newest).
     pub version: AiVersion,
+    /// Carry the ICC profile assigned to the document for its color mode. Colors aren't converted,
+    /// and a document without an assigned profile gets none.
+    pub embed_profiles: bool,
 }
 
 /// The editing data and what it couldn't hold.
@@ -561,7 +564,17 @@ fn export_held_inner(
     if v14 && doc.artboards.iter().enumerate().any(|(i, ab)| ab.name != format!("Artboard {}", i + 1)) {
         w.warnings.push(ARTBOARD_NAMES_14.into());
     }
-    document_data(&mut s, doc, to_art, origin, &library, o.version);
+    let profile = if o.embed_profiles { assigned_profile(doc, &mut w.warnings) } else { None };
+    if profile.is_some()
+        && w.other_rgb
+        && doc.color_mode == vectorcraft_doc::ColorMode::Rgb
+        && let Some(name) = doc.color_profiles.rgb.as_deref()
+    {
+        w.warnings.push(format!(
+            "RGB images whose pixels aren't in the assigned color profile “{name}” keep their own numbers in the editing data for other apps, which may show their colors differently"
+        ));
+    }
+    document_data(&mut s, doc, to_art, origin, &library, o.version, profile.as_deref());
     if !w.texts.is_empty() {
         s.push_str(&w.texts.section(doc));
     }
@@ -1160,8 +1173,9 @@ fn ruler_units(u: Unit) -> u8 {
 /// The `/Document` dictionary: the artboards ([`artboards`], or in version 14 data [`crop_areas`]),
 /// then the index of the active artboard (`CropAreaActive`: the one [`Document::opened_artboard`]
 /// names, else the first), the canvas's size and the `library` of variables. They are written in
-/// the `/Recorded` part of the dictionary, followed by an empty `/NotRecorded` part.
-fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64), library: &str, version: AiVersion) {
+/// the `/Recorded` part of the dictionary, followed by the `/NotRecorded` part, which holds the
+/// document's ICC `profile`, if any ([`assigned_profile`]).
+fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64), library: &str, version: AiVersion, profile: Option<&[u8]>) {
     let active = doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0);
     s.push_str("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Array :\n");
     match version {
@@ -1172,7 +1186,18 @@ fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f
     let _ = writeln!(s, "%_{CANVAS_SIZE} /Int (AIDocumentCanvasSize) ,");
     // The variable library, after the canvas size.
     s.push_str(library);
-    s.push_str("%_; /Recorded ,\n%_/Dictionary : /NotRecorded ,\n%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n");
+    if profile.is_some() {
+        let which = if doc.color_mode == vectorcraft_doc::ColorMode::Cmyk { 2 } else { 1 };
+        let _ = writeln!(s, "%_1 /Int (kAIParametersEmbedProfileKey) ,\n%_{which} /Int (kAIParametersWhichProfileKey) ,");
+    }
+    s.push_str("%_; /Recorded ,\n%_/Dictionary : /NotRecorded ,\n");
+    // The profile's bytes as a `/Binary` entry in comment lines, then their count.
+    if let Some(bytes) = profile {
+        s.push_str("%_/Binary : /ASCII85Decode ,\n");
+        ps::push_ascii85_comments(s, bytes);
+        let _ = writeln!(s, "%_; (AI12 Document Profile Data) ,\n%_{} /Int (AI12 Document Profile Size) ,", bytes.len());
+    }
+    s.push_str("%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n");
 }
 
 /// The pixel aspect ratio of `ab`'s video ruler.
@@ -1192,6 +1217,25 @@ fn crop_areas(s: &mut String, doc: &Document, to_art: Affine) {
         let _ = writeln!(s, "%_(0 {safe} {cross} {center} 0 {par:.6} {:.6} {:.6} {:.6} {:.6}) /String ,", r.x0, r.y1, r.x1, r.y0);
     }
     s.push_str("%_; (CropAreaArray) ,\n");
+}
+
+/// The bytes of the ICC profile assigned to `doc` for its color mode, as the profile's file holds
+/// them; `None` when it has none (a working space isn't one), or with a warning when the profile
+/// isn't available or holds colors of another mode.
+fn assigned_profile(doc: &Document, warnings: &mut Vec<String>) -> Option<Arc<[u8]>> {
+    let (name, space) = match doc.color_mode {
+        vectorcraft_doc::ColorMode::Cmyk => (&doc.color_profiles.cmyk, *b"CMYK"),
+        vectorcraft_doc::ColorMode::Rgb => (&doc.color_profiles.rgb, *b"RGB "),
+    };
+    let name = name.as_deref()?;
+    let why = match vectorcraft_color::cms::icc_bytes(name) {
+        // A loaded profile can be replaced under the same name by one of another color space.
+        Ok(bytes) if vectorcraft_doc::cmyk::icc_color_space(&bytes) == Some(space) => return Some(bytes),
+        Ok(_) => "its color space isn't the document's".to_string(),
+        Err(e) => e.to_string(),
+    };
+    warnings.push(format!("the assigned color profile “{name}” is left out of the editing data for other apps: {why}"));
+    None
 }
 
 /// The artboards as the `ArtboardArray` of the `/Document` dictionary: each one's top-left and

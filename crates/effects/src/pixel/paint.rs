@@ -3,21 +3,20 @@
 //! <https://helpx.adobe.com/photoshop-elements/using/artistic-filters.html> (Smudge Stick smudges the
 //! dark areas with short diagonal strokes and brightens the light ones, Sponge paints highly
 //! textured areas of contrasting colour, Watercolor simplifies detail with a medium brush loaded
-//! with water and saturates the colour where tones change at edges). Visual approximations, not
+//! with water and deepens the colour where tones change at edges). Visual approximations, not
 //! reproductions of a proprietary algorithm; the ranges and defaults are chosen for VectorCraft.
 //!
 //! All three keep the object's coverage, so they paint nothing outside it. Their patterns lie in
 //! document space around the object's centre, as the Brush Strokes' and Texture filters' do.
 
-use super::blur;
-use super::brushstrokes::{MARGIN, RIGHT, Smear, TONE_SOFTNESS, edges, mix, ramp, streak, stroke_reach, unpremultiply};
+use super::PixelSpace;
+use super::brushstrokes::{MARGIN, RIGHT, Smear, TONE_SOFTNESS, mix, ramp, streak, stroke_reach, unpremultiply};
+use super::patches::{Canvas, JUDGE};
 use super::pixelate::Place;
-use super::texture::{Tones, luma, premultiply, smooth_noise, straight};
-use super::{PixelSpace, Px16, gaussian, to16};
+use super::texture::{Tones, premultiply, smooth_noise, straight};
 
 const SALT_SMUDGE: u64 = 320;
 const SALT_SPONGE: u64 = 328;
-const SALT_WATER: u64 = 336;
 
 /// The length (points) of Smudge Stick's short strokes for Stroke Length `stroke` (0..10); the
 /// light areas are smudged with strokes twice as long.
@@ -31,35 +30,28 @@ pub(super) fn smudge_reach(stroke: f64) -> f64 {
     stroke_reach(2.0 * smudge_length(stroke)).max(3.0 * TONE_SOFTNESS + MARGIN)
 }
 
-/// The σ (points) Sponge softens the object by, for Brush Size `brush` (0..10) and Smoothness
-/// `smoothness` (1..15).
+/// The width (points) of the window whose median Sponge takes, for Brush Size `brush` (0..10) and
+/// Smoothness `smoothness` (1..15).
 fn sponge_softness(brush: f64, smoothness: f64) -> f64 {
-    (0.15 + 0.04 * smoothness.clamp(1.0, 15.0)) * sponge_pore(brush)
+    3.0 + 0.5 * brush.clamp(0.0, 10.0) + 0.4 * smoothness.clamp(1.0, 15.0)
 }
 
-/// The size (points) of Sponge's pores for Brush Size `brush` (0..10).
-fn sponge_pore(brush: f64) -> f64 {
-    2.0 + 1.5 * brush.clamp(0.0, 10.0)
+/// The width (points) of the dabs that give Sponge's blobs crisp borders, for Brush Size `brush`
+/// (0..10).
+fn sponge_dab(brush: f64) -> f64 {
+    2.5 + 0.3 * brush.clamp(0.0, 10.0)
 }
 
-/// How far (document units) Sponge reaches: the softened colours around a pixel.
+/// How far (document units) Sponge reaches: the median of the colours, and the dabs over it.
 pub(super) fn sponge_reach(brush: f64, smoothness: f64) -> f64 {
-    3.0 * sponge_softness(brush, smoothness) + MARGIN
+    0.5 * sponge_softness(brush, smoothness) + 0.5 * sponge_dab(brush) + 2.0 * MARGIN
 }
 
-/// The radius (points) of the brush that simplifies detail for Brush Detail `detail` (1..14): the
-/// less detail, the wider the brush.
-fn water_brush(detail: f64) -> f64 {
-    0.5 * (15.0 - detail.clamp(1.0, 14.0))
-}
+/// The size (points) of Sponge's blobs at Brush Size 0; they grow little with the brush.
+const SPONGE_BLOB: f64 = 5.0;
 
-/// The σ (points) of the softening that finds Watercolor's edges.
-const WATER_EDGE: f64 = 0.6;
-
-/// How far (document units) Watercolor reaches for Brush Detail `detail`.
-pub(super) fn watercolor_reach(detail: f64) -> f64 {
-    water_brush(detail) + 3.0 * WATER_EDGE + MARGIN
-}
+/// How far (points) from an edge Watercolor's tide lines run.
+const TIDE: f64 = 4.0;
 
 /// Smudge Stick: the dark areas smudged along short diagonal strokes `stroke` (0..10) long, the
 /// light areas smudged with longer strokes and lightened towards white as strongly as `intensity`
@@ -96,89 +88,78 @@ pub(super) fn smudge_stick(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
     });
 }
 
-/// Sponge: the object as if dabbed with a sponge, soft blobs of lighter and darker colour about
-/// `brush` (0..10) large; `definition` (0..25) sets how strongly they contrast and `smoothness`
-/// (1..15) how soft their edges are.
+/// Sponge: the object as if dabbed with a sponge, in flat blobs a little lighter and darker than
+/// its colours, with crisp borders. `definition` (0..25) sets how far apart the two are, and
+/// `brush` (0..10) and `smoothness` (1..15) how much detail the dabs leave.
 pub(super) fn sponge(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, brush: f64, definition: f64, smoothness: f64) {
     if ![brush, definition, smoothness].iter().all(|v| v.is_finite()) {
         return;
     }
-    let Some(place) = Place::new(space, w, h) else { return };
-    let sigma = sponge_softness(brush, smoothness) / place.px;
-    // Below gaussian's no-op threshold, each output only needs its own original pixel.
-    let soft: Option<Vec<Px16>> = if sigma < 0.2 && w > 0 {
-        None
-    } else {
-        let mut soft = to16(px);
-        gaussian(&mut soft, w, sigma);
-        Some(soft)
-    };
-    let pore = sponge_pore(brush);
-    let edge = 0.12 + 0.03 * smoothness.clamp(1.0, 15.0);
-    let amount = (definition / 25.0).clamp(0.0, 1.0);
-    let gain = 1.0 + 1.2 * amount;
-    place.each(px, |x, y, p| {
-        if p[3] == 0 {
-            return;
-        }
-        let alpha = f32::from(p[3]) / 255.0;
-        let own = straight(*p);
-        let sampled = match &soft {
-            Some(soft) => soft.get(y * w + x).map_or([0.0; 4], |s| s.map(|v| f32::from(v) / 65535.0)),
-            None => p.map(|v| f32::from(u16::from(v) * 257) / 65535.0),
-        };
-        let (c, a) = unpremultiply(sampled);
-        let c = if a > 0.0 { c } else { own };
-        let q = place.at(x, y);
-        let n = 0.65 * smooth_noise(SALT_SPONGE, q, pore) + 0.35 * smooth_noise(SALT_SPONGE + 1, q, 0.45 * pore);
-        // -1 inside a dark pore, 1 on a light bridge between pores.
-        let blob = 2.0 * ramp(0.5 + n / (2.0 * edge)) - 1.0;
-        let l = f64::from(luma(c));
-        let target = (0.5 + (l + 0.55 * amount * blob - 0.5) * gain).clamp(0.0, 1.0);
-        // Darker towards black, lighter towards white: the hue stays.
-        let out = if target <= l {
-            let k = if l > 1e-3 { (target / l) as f32 } else { 0.0 };
-            c.map(|v| v * k)
-        } else {
-            let k = ((target - l) / (1.0 - l).max(1e-3)).clamp(0.0, 1.0) as f32;
-            c.map(|v| v + (1.0 - v) * k)
-        };
-        *p = premultiply(out, alpha);
-    });
+    let (Some(place), Some(mut art)) = (Place::new(space, w, h), Canvas::new(px, w, h, space)) else { return };
+    let definition = definition.clamp(0.0, 25.0);
+    if definition > 0.0 {
+        let blob = SPONGE_BLOB + 0.12 * brush.clamp(0.0, 10.0);
+        let (tone, black_ink) = (art.tone(), art.black_ink());
+        art.set_tone(|k| {
+            let q = place.at(k % w, k / w);
+            let n = 0.75 * smooth_noise(SALT_SPONGE, q, blob) + 0.25 * smooth_noise(SALT_SPONGE + 1, q, 0.5 * blob);
+            // The blobs are more often darker than lighter, as wet pigment is.
+            let change = (definition * ((4.0 * n).clamp(-1.0, 1.0) - 0.2)) as f32;
+            f32::from(tone[k]) + if black_ink { change.max(0.0) } else { change }
+        });
+    }
+    let window = sponge_softness(brush, smoothness);
+    art.colour = art.ranked((window, window), 0.5);
+    // The colours are medians already, so each decides for itself.
+    art.dab(0.0, sponge_dab(brush), 0.0);
+    art.paint(px);
 }
 
-/// Watercolor: the object's detail simplified by a brush whose size `detail` (1..14) sets (the
-/// larger, the more detail stays), the colour saturated and its pigment pooled where tones change
-/// at edges, the shadows deepened as strongly as `shadow` (0..10) says, and `texture` (1..3)
-/// grains of paper showing through.
+/// Watercolor: the object in flat, round washes of colour with dark borders, its tones spread
+/// from black to white. A smaller `detail` (1..14) paints larger washes, a larger `shadow` (0..10)
+/// turns more of the dark tones black, and `texture` (1..3) above 1 draws dried tide lines beside
+/// the edges and brightens the paper between.
 pub(super) fn watercolor(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, detail: f64, shadow: f64, texture: u32) {
     if ![detail, shadow].iter().all(|v| v.is_finite()) {
         return;
     }
-    let Some(place) = Place::new(space, w, h) else { return };
-    let coverage: Vec<u8> = px.iter().map(|p| p[3]).collect();
-    // Simplify: average within areas of similar colour, keeping the bolder edges; a coarser brush
-    // (less detail) also merges colours further apart.
-    blur::smart(px, w, h, water_brush(detail) / place.px, 20.0 + 6.0 * (14.0 - detail.clamp(1.0, 14.0)), 7);
-    let found = edges(px, w, h, &place, WATER_EDGE);
-    let shadow = shadow.clamp(0.0, 10.0);
-    let paper = 0.02 * f64::from(texture.clamp(1, 3));
-    let grain = 1.0 + 0.5 * f64::from(texture.clamp(1, 3));
-    place.each(px, |x, y, p| {
-        let alpha = coverage.get(y * w + x).copied().unwrap_or(0);
-        if alpha == 0 {
-            *p = [0; 4];
-            return;
-        }
-        let c = straight(*p);
-        let e = (2.0 * f64::from(found.get(y * w + x).copied().unwrap_or(0.0))).clamp(0.0, 1.0) as f32;
-        let l = luma(c);
-        // Saturated colour and darker pigment where the tones change.
-        let c = c.map(|v| (l + (v - l) * (1.0 + 0.9 * e)) * (1.0 - 0.12 * e));
-        let deep = ((1.0 - l / 0.5).clamp(0.0, 1.0) * 0.07 * shadow as f32).min(0.8);
-        let q = place.at(x, y);
-        let n = 0.6 * smooth_noise(SALT_WATER, q, grain) + 0.4 * smooth_noise(SALT_WATER + 1, q, 0.5 * grain);
-        let n = (paper * n) as f32;
-        *p = premultiply(c.map(|v| v * (1.0 - deep) + n), f32::from(alpha) / 255.0);
+    let Some(mut art) = Canvas::new(px, w, h, space) else { return };
+    let tone = art.tone();
+    let spread = art.stretch(&tone, (0.04 * shadow.clamp(0.0, 10.0) - 0.03).max(0.0), 0.01);
+    art.set_tone(|k| spread[usize::from(tone[k])]);
+    let first = art.tone();
+    let detail = detail.clamp(1.0, 14.0);
+    let side = 6.05 - 0.15 * detail;
+    art.dab(0.0, side, side + JUDGE);
+    // A round brush can't fill the light corners narrower than itself.
+    let brush = art.disc(2.84 - 0.06 * detail);
+    art.colour = [0, 1, 2].map(|c| art.lightest(&art.darkest(&art.colour[c], &brush), &brush));
+
+    let tone = art.tone();
+    let beside = art.lightest(&tone, &art.neighbours(1.5));
+    let tide = 0.5 * f32::from(texture.clamp(1, 3) as u8 - 1);
+    // The tones around each pixel, how near it lies to an edge between them, and where that begins.
+    let near = (tide > 0.0).then(|| {
+        let around = art.neighbours(TIDE);
+        let (light, dark) = (art.lightest(&first, &around), art.darkest(&first, &around));
+        let step: Vec<u8> = light.iter().zip(&dark).map(|(l, d)| l.saturating_sub(*d).saturating_mul(4)).collect();
+        let line = art.neighbours(1.0);
+        let (high, low) = (art.lightest(&step, &line), art.darkest(&step, &line));
+        (light, dark, step, high, low)
     });
+    art.set_tone(|k| {
+        let own = f32::from(tone[k]);
+        let pooled = 0.3 * (1.0 + tide) * (f32::from(beside[k]) - own);
+        let Some((light, dark, step, high, low)) = &near else { return own - pooled };
+        let (light, dark) = (f32::from(light[k]), f32::from(dark[k]));
+        // How far above halfway across the edge the pixel's tone lies: only its light side changes.
+        let above = own - 0.5 * (light + dark);
+        if above < 0.0 {
+            return own - pooled;
+        }
+        let paper = 0.8 * tide * f32::from(step[k]) / 255.0 * (above / (light - dark).max(1.0)).min(1.0);
+        let line = (1.4 * (f32::from(high[k]) - f32::from(low[k])) / 255.0 - 0.2).clamp(0.0, 1.0);
+        (own + paper * (255.0 - own) - pooled) * (1.0 - tide * line)
+    });
+    art.paint(px);
 }
