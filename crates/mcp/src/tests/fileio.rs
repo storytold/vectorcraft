@@ -85,6 +85,21 @@ fn headless_open_of_an_open_file_brings_it_to_the_front_with_its_edits() {
     assert_eq!((r["activated"].as_bool(), h.session.active_index()), (Some(true), Some(2)), "{r}");
 }
 
+/// A document opened from a file Save does not write back to has no file of its own, so the file
+/// opens as a new document each time.
+#[test]
+fn headless_open_of_a_file_save_does_not_write_back_to_reads_it_each_time() {
+    let dir = TempFolder::new("fileio-reopen-dxf");
+    let mut h = two_boards();
+    let path = tmp(&dir, "a.dxf");
+    text(&call_tool(&mut h, "export", &json!({"path": path, "format": "dxf"})));
+    for opened in 1..=2 {
+        let r = text(&call_tool(&mut h, "open_file", &json!({"path": path})));
+        assert!(r.get("activated").is_none(), "read again: {r}");
+        assert_eq!((h.session.documents().len(), h.session.active_index()), (1 + opened, Some(opened)), "{r}");
+    }
+}
+
 /// A session confined to some folders gets no document whose file lies outside them, one that is
 /// already open included, whichever way it asks.
 #[test]
