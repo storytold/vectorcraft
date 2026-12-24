@@ -372,8 +372,20 @@ pub(crate) fn transforms_objects(p: &Value) -> bool {
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`], [`transforms_objects`] and [`is_drawn`] read. The transform commands in
 /// this file check them with [`check_switches`] before they change anything.
-pub(super) const TRANSFORM_SWITCHES: [&str; 11] =
-    ["copy", "strokes", "symbolArtStrokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines", "repeaterExtent", "drawn"];
+pub(super) const TRANSFORM_SWITCHES: [&str; 12] = [
+    "copy",
+    "strokes",
+    "symbolArtStrokes",
+    "corners",
+    "patterns",
+    "objects",
+    "typeAreas",
+    "guideBox",
+    "guideLines",
+    "repeaterExtent",
+    "drawn",
+    "keepBoxAngle",
+];
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
@@ -596,7 +608,8 @@ fn apply_transform_moving_guides(
     let objects = transforms_objects(p);
     let drawn = is_drawn(p);
     let (turn_box, guide_lines) = guide_options(s, p);
-    let angled = angled_guides(turn_box, guide_lines);
+    let keep_box_angle = bool_or(p, "keepBoxAngle", false);
+    let angled = angled_guides(turn_box && !keep_box_angle, guide_lines);
     let mut sc = if Scaling::factor(xf).is_some() { scaling(s, p) } else { Scaling::default() };
     // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
@@ -604,6 +617,8 @@ fn apply_transform_moving_guides(
     let c = xf.as_coeffs();
     let is_translation = is_translation(xf);
     sc.repeater_extent = can_resize_repeater_extent(xf) && repeater_extent(s, p);
+    // Shear operations keep the boxes' angles (a shear slants the axes instead of turning them).
+    sc.keep_box_angle = keep_box_angle;
     if sc.repeater_extent {
         s.note_journal("repeaterExtent", json!(true));
     }
@@ -791,6 +806,10 @@ fn apply_transform_moving_guides(
         // Transform Again reads a missing repeaterExtent as false.
         if sc.repeater_extent {
             options["repeaterExtent"] = json!(true);
+        }
+        // A shear's repeat keeps the boxes' angles too.
+        if sc.keep_box_angle {
+            options["keepBoxAngle"] = json!(true);
         }
         // Only non-translations need the guide options for Transform Again.
         if !is_translation {
@@ -1186,6 +1205,9 @@ pub fn shear_tangent(angle: f64) -> std::result::Result<f64, String> {
 }
 
 pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
+    if !p.is_object() {
+        return Err(bad("object.shear", "params must be an object"));
+    }
     check_numbers(p, &["angle"], "object.shear")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.shear")?;
     check_origin(p, "object.shear")?;
@@ -1209,7 +1231,15 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("object.shear", format!("axis must be \"horizontal\", \"vertical\" or an angle in degrees {range}, not `{given}`")));
         }
     };
-    apply_transform(s, "Shear", ids, about(o, m), p, true)
+    // A shear slants the axes instead of turning them: the boxes keep their angles. The flag is
+    // recorded in the journal, and a saved step without it (recorded before shears kept the
+    // angles) replays with the old tracking, so a later absolute rotation turns as far as when
+    // it was recorded.
+    let keep = p.get("keepBoxAngle").and_then(Value::as_bool).unwrap_or(!s.replaying());
+    s.note_journal("keepBoxAngle", json!(keep));
+    let mut p = p.clone();
+    p["keepBoxAngle"] = json!(keep);
+    apply_transform(s, "Shear", ids, about(o, m), &p, true)
 }
 
 /// The largest angle, either way from horizontal, of the axis `object.shear` takes in degrees.

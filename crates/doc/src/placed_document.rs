@@ -788,6 +788,7 @@ fn prepared_entry<'a>(reads: &'a PreparedReads, key: &str, depth: usize) -> Opti
 
 type PlacementFiles = BTreeMap<String, Option<Arc<ReadDocument>>>;
 type MountedBrushArt = BTreeMap<String, BTreeMap<String, (String, Vec<Node>)>>;
+type MountedSwatchLinks = BTreeMap<String, Arc<PlacedSwatchLinks>>;
 /// Placement dependencies of resources owned by a higher layer, such as stored brushes.
 pub type PlacementDependencies = fn(&Document, &[&Node]) -> Vec<PlacedDocument>;
 
@@ -804,6 +805,9 @@ pub(crate) struct PlacedReads {
     own_swatches: Option<Arc<BTreeMap<String, Swatch>>>,
     /// The files' definitions keyed by their private names, with their original names in the swatches.
     private_swatches: Arc<BTreeMap<String, Swatch>>,
+    /// How the art of each mounted file links to swatches, by placement, when
+    /// [`Document::separate_placed_swatches`] tells them apart.
+    swatch_links: Arc<MountedSwatchLinks>,
 }
 
 /// How the colors of a placed file's art link to swatches in the document that shows it: a link
@@ -898,7 +902,7 @@ impl PlacedReads {
 }
 
 #[derive(Clone)]
-pub struct PlacedBrushIdentity(Arc<PlacementFiles>, Arc<MountedBrushArt>);
+pub struct PlacedBrushIdentity(Arc<PlacementFiles>, Arc<MountedBrushArt>, Arc<MountedSwatchLinks>);
 
 impl PlacedBrushIdentity {
     fn reads(&self) -> impl Iterator<Item = (&str, Option<*const ReadDocument>)> {
@@ -909,6 +913,7 @@ impl PlacedBrushIdentity {
 impl PartialEq for PlacedBrushIdentity {
     fn eq(&self, other: &Self) -> bool {
         (Arc::ptr_eq(&self.1, &other.1) || (self.1.is_empty() && other.1.is_empty()))
+            && (Arc::ptr_eq(&self.2, &other.2) || (self.2.is_empty() && other.2.is_empty()))
             && (Arc::ptr_eq(&self.0, &other.0) || (self.0.len() == other.0.len() && self.reads().eq(other.reads())))
     }
 }
@@ -918,6 +923,7 @@ impl Eq for PlacedBrushIdentity {}
 impl std::hash::Hash for PlacedBrushIdentity {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         (!self.1.is_empty()).then_some(Arc::as_ptr(&self.1)).hash(state);
+        (!self.2.is_empty()).then_some(Arc::as_ptr(&self.2)).hash(state);
         self.0.len().hash(state);
         for read in self.reads() {
             read.hash(state);
@@ -1469,6 +1475,7 @@ impl Document {
                 self.swatches.retain(|w| !private.contains_key(&w.name));
                 self.swatches.extend(private.iter().map(|(name, w)| Swatch { name: name.clone(), ..w.clone() }));
                 Arc::make_mut(&mut self.placed_reads.private_swatches).extend(private);
+                Arc::make_mut(&mut self.placed_reads.swatch_links).insert(p.key.clone(), Arc::new(links));
             }
             if limited && e.preview {
                 self.placed_preview_read_limit.insert(format!("{namespace}preview"));
@@ -1533,6 +1540,14 @@ impl Document {
         Some(&self.placed_reads.files.get(key)?.as_ref()?.doc)
     }
 
+    /// Link the colors of `art`, the art of a brush of the file placed under `key`, as the other art
+    /// of that file links here ([`Self::separate_placed_swatches`]).
+    pub fn relink_mounted_brush_art(&self, key: &str, art: &mut Node) {
+        if let Some(links) = self.placed_reads.swatch_links.get(key) {
+            crate::swatches::map_node_solid_paints(art, &mut |_, link, _| links.relink(link));
+        }
+    }
+
     /// Replace the scoped art of one mounted brush for this prepared document.
     pub fn set_mounted_brush_art(&mut self, key: &str, name: String, source: String, art: Vec<Node>) {
         Arc::make_mut(&mut self.placed_reads.brush_art).entry(key.to_owned()).or_default().insert(name, (source, art));
@@ -1557,7 +1572,8 @@ impl Document {
     /// Identity of the mounted brush library, shared by clones with the same reads.
     pub fn mounted_brush_identity(&self) -> Option<PlacedBrushIdentity> {
         self.placed_reads.brush_dependencies?;
-        Some(PlacedBrushIdentity(self.placed_reads.files.clone(), self.placed_reads.brush_art.clone()))
+        let reads = &self.placed_reads;
+        Some(PlacedBrushIdentity(reads.files.clone(), reads.brush_art.clone(), reads.swatch_links.clone()))
     }
 
     /// Drop the resources [`Self::with_placed_art`] added under its names (what a save leaves out).
@@ -2444,6 +2460,30 @@ mod tests {
         let NodeKind::PlacedDocument(p) = &n.kind else { panic!("not a placed document") };
         let art = p.art(n);
         assert_eq!(art.first().and_then(Node::geometric_bounds), Some(Rect::new(10.0, 10.0, 90.0, 50.0)));
+    }
+
+    /// A placed document that clips does so by its frame; in a blend that clips, by its art, also
+    /// where it is the hidden clipping path of a nested clip group.
+    #[test]
+    fn a_placed_document_in_a_live_clipping_path_clips_by_its_art() {
+        let square = craft_geom::shapes::rectangle(Rect::new(10.0, 5.0, 20.0, 10.0));
+        let art = Node::group(NodeId(50), vec![Arc::new(Node::path(NodeId(51), square, crate::Appearance::default_art()))]);
+        let p = placed("live-clip-art");
+        prime(&p, Arc::new(b"live-clip-art".to_vec()), (Document::new(40.0, 20.0), art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let node = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(p)));
+        let hidden = Node { visible: false, ..node.clone() };
+        let nested = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(hidden)], clip: true });
+        let bounds = |n: &Node| {
+            let shapes = n.clip_shapes(None);
+            assert_eq!(shapes.len(), 1);
+            craft_geom::Shape::bounding_box(&shapes[0].0)
+        };
+
+        assert_eq!(bounds(&node), Rect::new(10.0, 10.0, 90.0, 50.0), "the frame");
+        for key in [node, nested] {
+            let clip = Node::new(NodeId(1), NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() });
+            assert_eq!(bounds(&clip), Rect::new(30.0, 20.0, 50.0, 30.0), "the square in the file, placed at twice its size");
+        }
     }
 
     /// Letting go of a cached read changes [`reads_revision`] as keeping one does: the art the

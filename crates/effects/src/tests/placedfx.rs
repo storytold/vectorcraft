@@ -8,8 +8,8 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Effect, Node, NodeId};
 
 use crate::distort::transform_affine;
-use crate::placed::{Later, follow_effects};
-use crate::{RasterFx, raster_effects};
+use crate::placed::{Later, follow_effects, follow_placement};
+use crate::{RasterFx, raster_effects_of};
 
 fn fx(id: &str, params: Value) -> Effect {
     Effect { id: id.into(), params, visible: true }
@@ -18,7 +18,7 @@ fn fx(id: &str, params: Value) -> Effect {
 /// The parameters of Transform effect `params` in art placed by `a`.
 fn placed(params: Value, a: Affine) -> Value {
     let mut effects = [fx("distort.transform", params)];
-    follow_effects(&mut effects, a, Later::NONE);
+    follow_effects(&mut effects, a, Later::NONE, 1);
     let [e] = effects;
     e.params
 }
@@ -93,7 +93,7 @@ fn with_reference(params: &Value, reference: usize) -> Value {
 }
 
 fn follow(effects: &mut [Effect], a: Affine) {
-    follow_effects(effects, a.with_translation(Vec2::ZERO), Later::NONE);
+    follow_effects(effects, a.with_translation(Vec2::ZERO), Later::NONE, 1);
 }
 
 fn assert_same_paths(got: &[PathData], want: &[PathData], what: &str) {
@@ -245,7 +245,8 @@ fn a_reference_point_stays_for_solids_and_images() {
         let want: Vec<PathData> = reshaped(std::slice::from_ref(&effect), Affine::IDENTITY).iter().map(|p| p.transformed(a)).collect();
         assert_same_paths(&reshaped(&followed, a), &want, &format!("members, {a:?}"));
 
-        let maps = |e: &Effect, a: Affine| crate::stage_maps(&[fx(crate::RASTERIZE, json!({})), e.clone()], &[1], &file[1].transformed(a)).unwrap();
+        let maps =
+            |e: &Effect, a: Affine| crate::stage_maps(&[fx(crate::RASTERIZE, json!({})), e.clone()], &[1], &file[1].transformed(a), 1).unwrap();
         assert_same(maps(&followed[0], a)[0], a * maps(&effect, Affine::IDENTITY)[0] * a.inverse(), &format!("image, {a:?}"));
     }
 }
@@ -348,10 +349,7 @@ fn a_move_map_from_a_file_is_limited() {
 /// effects follow the placement exactly (a quarter turn) or need a skew they do not have (45°).
 #[test]
 fn a_shadow_before_transform_effects_follows_a_stretch() {
-    let offset = |effects: &[Effect]| match raster_effects(effects).first() {
-        Some(RasterFx::DropShadow { dx, dy, .. }) => Point::new(*dx, *dy),
-        other => panic!("expected a drop shadow, got {other:?}"),
-    };
+    let offset = |effects: &[Effect]| shadow_offset(effects, 1);
     let a = Affine::scale_non_uniform(4.0, 1.0);
     for rotate in [90, 45] {
         let mut effects = [
@@ -360,9 +358,45 @@ fn a_shadow_before_transform_effects_follows_a_stretch() {
             fx("distort.transform", json!({"rotate": rotate, "scaleH": 150})),
         ];
         let want = a * offset(&effects);
-        follow_effects(&mut effects, a, Later::NONE);
+        follow_effects(&mut effects, a, Later::NONE, 1);
         let got = offset(&effects);
         assert!((got - want).hypot() < 1e-6, "{rotate}: {got:?}, expected {want:?}");
+    }
+}
+
+/// A drop shadow before a Transform effect with Random on draws where the placement takes it, by the
+/// shares its own object takes: in the object's effects, and on a fill under the object's Transform
+/// effect.
+#[test]
+fn a_shadow_before_a_random_transform_effect_follows_the_placement() {
+    let shadow = || fx("stylize.dropShadow", json!({"x": 5, "y": 3, "blur": 4}));
+    let random = || transform(json!({"rotate": 120, "scaleH": 300, "scaleV": 150, "moveH": 40, "random": true}));
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    for a in [Affine::scale_non_uniform(4.0, 1.0), Affine::new([0.0, 1.6, -1.6, 0.0, 0.0, 0.0]), turn * Affine::scale(1.6)] {
+        for id in [3, 4] {
+            let mut own = Node::path(NodeId(id), triangle(10.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let mut filled = own.clone();
+            own.appearance.effects = vec![shadow(), random()];
+            filled.appearance.effects = vec![random()];
+            *filled.appearance.items[0].effects_mut() = vec![shadow()];
+            let on_object = |n: &Node| shadow_offset(&n.appearance.effects, id);
+            let on_fill = |n: &Node| shadow_offset(&crate::item_effects_in(&n.appearance.effects, n.appearance.items[0].effects(), id), id);
+
+            let want = [a * on_object(&own), a * on_fill(&filled)];
+            follow_placement(&mut own, a, Later::NONE);
+            follow_placement(&mut filled, a, Later::NONE);
+            for (what, got, want) in [("object", on_object(&own), want[0]), ("fill", on_fill(&filled), want[1])] {
+                assert!((got - want).hypot() < 1e-6, "{what} {id}, {a:?}: {got:?}, expected {want:?}");
+            }
+        }
+    }
+}
+
+/// The offset of the first drop shadow that `effects`, those of object `seed`, draw.
+fn shadow_offset(effects: &[Effect], seed: u64) -> Point {
+    match raster_effects_of(effects, seed).first() {
+        Some(RasterFx::DropShadow { dx, dy, .. }) => Point::new(*dx, *dy),
+        other => panic!("expected a drop shadow, got {other:?}"),
     }
 }
 
@@ -371,7 +405,7 @@ fn a_shadow_before_transform_effects_follows_a_stretch() {
 fn a_twist_follows_a_reflection() {
     for (a, angle) in [(Affine::scale_non_uniform(-1.0, 1.0), -40.0), (Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), 40.0)] {
         let mut effects = [fx("distort.twist", json!({"angle": 40}))];
-        follow_effects(&mut effects, a, Later::NONE);
+        follow_effects(&mut effects, a, Later::NONE, 1);
         assert_eq!(effects[0].params["angle"].as_f64(), Some(angle), "{a:?}");
     }
 }
