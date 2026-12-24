@@ -426,10 +426,12 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
-    let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l))
-        || placed_art_shows_transparency(source, &set.flatten)
-        || symbol_art_shows_transparency(source, &set.flatten)
-        || brush_art_shows_transparency(source, &set.flatten);
+    // Template layers are not written, so transparency in them does not count.
+    let written = source.without_template_layers();
+    let transparent = written.layers.iter().any(|l| set.flatten.shows_transparency(&written, l))
+        || placed_art_shows_transparency(&written, &set.flatten)
+        || symbol_art_shows_transparency(&written, &set.flatten)
+        || brush_art_shows_transparency(&written, &set.flatten);
     let trim_regions = if pages.iter().any(|(b, _, _)| b.is_some()) { regions.as_slice() } else { &[] };
     // The EPS pages write the objects within 1 pt of their area when the art is not cropped.
     let shown: Vec<_> = if trim_regions.is_empty() || !vectorcraft_render::effects::stroke::trims_inner_lobes() {
@@ -522,7 +524,8 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     // The dots are made for the whole document. The editing copy holds all of it; the pages only
     // the art over them.
     if !set.editable {
-        enc.warnings.extend(super::export::uncut_strokes_warning_over(source, &regions, false, uncut_before).map(str::to_owned));
+        let hidden = super::export::HiddenArtwork::Omitted;
+        enc.warnings.extend(super::export::uncut_strokes_warning_over(source, &regions, hidden, uncut_before).map(str::to_owned));
     }
     enc.areas = Some(regions);
     Ok(enc)
