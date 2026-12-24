@@ -1220,8 +1220,16 @@ mod tests {
         let p = prm(LiquifyKind::Pucker);
         let mut a = square();
         apply_stroke(&mut a, &[c], &p, 1);
-        let near = |pd: &PathData| pd.anchors().filter(|(_, _, an)| an.p.distance(c) < 50.0).map(|(_, _, an)| an.p.x).fold(f64::MIN, f64::max);
-        assert!(near(&a) <= 200.0 + 1e-9);
+        // On the right edge the brush pulls along the edge only.
+        let bb = a.bounds().unwrap();
+        assert!(bb.x1 <= 200.0 + 1e-9, "{bb:?}");
+        // Just inside the right edge it pulls the edge in.
+        let c = Point::new(180.0, 100.0);
+        let mut a = square();
+        apply_stroke(&mut a, &[c; 3], &p, 1);
+        let near: Vec<Point> = a.anchors().map(|(_, _, an)| an.p).filter(|p| p.distance(c) < 50.0).collect();
+        assert!(!near.is_empty(), "no anchors under the brush: {a:?}");
+        assert!(near.iter().all(|p| p.x <= 200.0 + 1e-9) && near.iter().any(|p| p.x < 195.0), "{near:?}");
         let mut b = square();
         // A brush just inside the right edge bulges it outward; the far edges stay put.
         apply_stroke(&mut b, &[Point::new(180.0, 100.0); 3], &prm(LiquifyKind::Bloat), 1);

@@ -31,10 +31,11 @@ const KEPT: usize = 8;
 /// A halftone art kept: the object it was made for, what that read from the document, whether its
 /// 3D effects were sampled at Low quality ([`RenderOptions::three_d_draft`]), and the art (`None`:
 /// the object draws as it is), with the trimming key, whether sampling reported a stroke lobe fallback
-/// or left white strokes in the dots, and the local and mounted brush libraries.
+/// or left white strokes in the dots, and the local and mounted brush libraries, with whether open
+/// paths draw without their fills in the local one and in the object.
 /// Art sampled around the gray of a pattern nested too deep also has the number of pattern tiles it
 /// was sampled inside ([`crate::pattern::serves_depth`]).
-type Kept = (Node, Found, bool, Option<Node>, u64, bool, bool, Option<Value>, Option<PlacedBrushIdentity>, Option<u32>);
+type Kept = (Node, Found, bool, Option<Node>, u64, bool, bool, (Option<Value>, bool, bool), Option<PlacedBrushIdentity>, Option<u32>);
 
 static CACHE: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
@@ -115,6 +116,13 @@ impl Read {
 /// ([`sample`]), and with Clip to Art, the paper taken out of the pixels on its outline
 /// ([`Samples::within`]). `draft` samples 3D effects at Low quality.
 pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale: f64, draft: bool) -> Option<Read> {
+    // Taking the white strokes out of a live object replaces the placed documents in it with the
+    // art of their files, which draws with the files' images, patterns and symbols.
+    let placed = {
+        let symbols = doc.symbol_boxes();
+        nodes.iter().find_map(|n| crate::placed_document::shown_resources(&symbols, n))
+    };
+    let doc = placed.as_deref().unwrap_or(doc);
     // Inverted dots that are not clipped fill the paper too, so no stroke can go below them.
     let brushes = BrushLookup::default();
     let rules = Rules {
@@ -231,16 +239,18 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let trim = trim_key();
-    let brushes = doc.unknown.get(vectorcraft_brush::DOC_KEY);
+    // The library, whether its open paths draw without their fills, and whether those of the object
+    // do: an object of a document made ready to draw has the marks for them already.
+    let brushes = (doc.unknown.get(vectorcraft_brush::DOC_KEY), doc.hides_open_fills(), doc.setup.dont_fill_open_paths);
     let mounted = doc.mounted_brush_identity();
     let depth = tile_depth();
-    let same = |(node, was, drafted, _, key, _, _, stored, mounts, nested_at): &Kept| {
+    let same = |(node, was, drafted, _, key, _, _, (stored, hidden, unfilled), mounts, nested_at): &Kept| {
         was.0 == found.0
             && *drafted == draft
             && *key == trim
             && serves_depth(*nested_at, depth)
             && node == n
-            && stored.as_ref() == brushes
+            && (stored.as_ref(), *hidden, *unfilled) == brushes
             && *mounts == mounted
     };
     if let Some(at) = cache.iter().position(same) {
@@ -271,7 +281,7 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     }
     let nested_at = (nesting_grays() != grays).then_some(depth);
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, uncut, brushes.cloned(), mounted, nested_at));
+    cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, uncut, (brushes.0.cloned(), brushes.1, brushes.2), mounted, nested_at));
     cache.truncate(KEPT);
     art
 }

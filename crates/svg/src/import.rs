@@ -42,7 +42,7 @@ mod prepass;
 
 pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
-use convert::{aff, made_up, mask_flags, midpoint_stops, only_clips};
+use convert::{aff, clip_path_ids, made_up, mask_flags, midpoint_stops, only_clips};
 pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
@@ -60,8 +60,10 @@ mod files;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
+mod server_transform;
 mod symbol_units;
 mod text;
+mod uneven_stroke;
 mod unused_symbols;
 mod variables;
 mod vector_effect;
@@ -263,6 +265,8 @@ pub(crate) fn import_finding(
         files,
         image_keys: HashMap::new(),
         non_scaling: found.non_scaling,
+        non_scaling_lost: found.non_scaling_lost,
+        uneven: uneven_stroke::Uneven::default(),
         data: found.data,
         events: found.events,
         foreign: found.foreign,
@@ -271,6 +275,9 @@ pub(crate) fn import_finding(
         guide_layers: HashSet::new(),
         filter_clips: HashSet::new(),
         ellipses: found.ellipses,
+        mixing: found.mixing,
+        clip_paths: clip_path_ids(&xml),
+        blending: HashMap::new(),
         screen: k,
         converted_nodes: 1,
         max_nodes,
@@ -375,7 +382,7 @@ pub(crate) fn import_finding(
             let name = im.name_of(g.id()).to_string();
             let mut art = im.children(g, ts);
             // A clip path with no shape shows nothing of the layer: it stays, empty.
-            let clip = match g.clip_path() {
+            let clip = match im.clip(g) {
                 Some(cp) => {
                     art = im.clipped(cp, ts, art, &format!("layer '{name}'")).unwrap_or_default();
                     !art.is_empty()
@@ -388,6 +395,7 @@ pub(crate) fn import_finding(
             let preset = (im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8;
             let mut l = Node::layer(id, &name, LayerColor::Preset(preset));
             l.set_clips(clip);
+            l.isolate = g.isolate() || im.limits_blending(g);
             if let Some(ch) = l.children_mut() {
                 *ch = art;
             }
@@ -424,6 +432,8 @@ pub(crate) fn import_finding(
     if let Some(err) = im.error {
         return Err(err);
     }
+    let size = im.doc.artboards.first().map_or(f64::INFINITY, |board| board.rect.width().max(board.rect.height()));
+    im.warnings.extend(im.uneven.warning(size));
     if !im.sublayer_groups.is_empty() {
         for l in &mut im.doc.layers {
             promote_sublayers(Arc::make_mut(l), &im.sublayer_groups);
@@ -492,6 +502,11 @@ struct Importer {
     image_keys: HashMap<usize, (Arc<Vec<u8>>, String)>,
     /// Ids of the shapes whose strokes don't scale ([`vector_effect`]).
     non_scaling: HashSet<String>,
+    /// Ids of the shapes that ask for a non-scaling stroke and can't always keep it, with an empty
+    /// one for their copies, which nothing tells from other copies ([`vector_effect::find`]).
+    non_scaling_lost: HashSet<String>,
+    /// The strokes that came in with the mean width of an uneven scale.
+    uneven: uneven_stroke::Uneven,
     /// The `data-*` attributes of elements, by id ([`user_data`]).
     data: HashMap<String, Extras>,
     /// The event attributes of elements, by id ([`user_events`]).
@@ -508,6 +523,13 @@ struct Importer {
     filter_clips: HashSet<usize>,
     /// Ids of the `<circle>` and `<ellipse>` elements ([`prepass`]).
     ellipses: HashSet<String>,
+    /// Ids of the clip paths of the groups our export marked as not isolated ([`prepass`]).
+    mixing: HashSet<String>,
+    /// The ids of the file's own clip paths ([`Importer::isolates`]).
+    clip_paths: HashSet<String>,
+    /// Whether something in a group blends with the art below the group, unless it is isolated, by
+    /// address in the usvg tree ([`Importer::blends`]).
+    blending: HashMap<usize, bool>,
     /// Points per screen pixel (the root's user unit before its `viewBox`): what a non-scaling
     /// stroke's width is measured in.
     screen: f64,
