@@ -2339,14 +2339,47 @@ fn an_envelope_places_9_sliced_art_as_the_writer_draws_it() {
 }
 
 /// An envelope and a Repeat of art with only a color adjustment stay live around the adjusted art.
+/// Around an instance whose symbol's art has one, they become their art in an export that places
+/// that art, since they measure the instance as the symbol's square and not as the placed art.
 #[test]
 fn live_objects_with_only_color_adjustments_in_them_stay_live() {
     for (id, make) in [(870, (|n| envelope(n, false)) as fn(Node) -> Node), (800, grid)] {
         let mut n = widened_square(900);
         n.appearance.effects = vec![fx("adjust.brightnessContrast", json!({"brightness": 40}))];
-        let d = doc_with(make(n));
+        let d = doc_with(make(n.clone()));
         assert!(needs_bake(&d.layers[0]), "{id}: the adjustment is baked");
         assert!(is_live(&bake_document(&d).unwrap(), id), "{id}");
+
+        let mut d = doc_with(make(shows("Lighter")));
+        d.symbols.push(symbol("Lighter", n));
+        let out = bake_document_placing_symbols(&d, true, WrittenLayers::default()).unwrap();
+        assert!(!is_live(&out, id), "{id}: an instance in it");
+    }
+}
+
+/// [`keeping_spot_blends`] leaves a blend live when a key has a spot color that the next one does
+/// not have. A blend of process colors becomes its art, however many paints each key has.
+#[test]
+fn only_blends_of_spot_colors_are_kept_live() {
+    let black = || Paint::solid(Color::BLACK);
+    let blend = |fill: Paint, stroke: Paint| {
+        let mut key = widened_square(901);
+        key.appearance = Appearance::basic(black(), stroke, 2.0).into();
+        let mut first = widened_square(900);
+        first.appearance.set_fill(fill);
+        first.appearance.set_stroke(Paint::None);
+        let children = vec![Arc::new(first), Arc::new(key)];
+        doc_with(Node::new(NodeId(810), NodeKind::Blend { children, spec: Default::default() }))
+    };
+    let registration = Paint::Solid { color: Color::BLACK, swatch: Some(vectorcraft_doc::color::swatch::REGISTRATION.into()), tint: 1.0 };
+    for (what, fill, stroke, kept) in [
+        ("one paint each", black(), Paint::None, false),
+        ("one paint and two", black(), black(), false),
+        ("a spot color and a process color", registration.clone(), Paint::None, true),
+        ("a spot color and two process colors", registration, black(), true),
+    ] {
+        let out = keeping_spot_blends(|| bake_document(&blend(fill, stroke))).unwrap();
+        assert_eq!(is_live(&out, 810), kept, "{what}");
     }
 }
 

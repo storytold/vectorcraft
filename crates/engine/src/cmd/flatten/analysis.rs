@@ -430,6 +430,17 @@ impl Scratch {
         if brushed && clip.clip_paint().stroke.is_some() { effects::expand_clipping(n) } else { None }
     }
 
+    /// Clip group or clipping layer `n` with the glyph clip separate from the frame and run artwork,
+    /// before they are outlined, or with the brushed strokes its clipping path paints separate from
+    /// that path ([`Self::separate_brushed_clip`]) unless strokes are kept. `None` for any other, and
+    /// in a clipping path, where a clip group gives only its region.
+    fn separate_painted_clip(&self, n: &Node) -> Option<Node> {
+        if self.clipping {
+            return None;
+        }
+        effects::separate_type_clip(n).or_else(|| if self.preserve_strokes { None } else { self.separate_brushed_clip(n) })
+    }
+
     /// Live object `placed` evaluated into a group as the canvas draws it: an envelope bends the art of
     /// the symbol instances in it, and with its options the strokes, effects and pattern tiles.
     /// Return the fresh ids of paths, compounds, groups and layers that could not be baked before
@@ -647,6 +658,18 @@ impl Scratch {
         bounds
     }
 
+    /// Report the art in the opacity mask of `n` that could not be baked ([`Self::failed_mask_bounds`]).
+    /// Masks do not change a clipping region.
+    fn report_failed_mask(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) {
+        if self.clipping {
+            return;
+        }
+        let failed = self.failed_mask_bounds(n);
+        if !failed.is_empty() {
+            self.report_in(n, Some(failed), output, EngineError::Other(crate::cmd::pathops::OUTLINE_TOO_COMPLEX.into()));
+        }
+    }
+
     /// Where `n` shows art that could not be baked, inside its clip groups. Art at 0% opacity shows
     /// only in a knockout group (`parent_knockout`), where it removes the art below it.
     fn failed_bake_bounds(&self, n: &Node, parent_knockout: bool) -> Vec<Rect> {
@@ -670,17 +693,7 @@ impl Scratch {
     }
 
     fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
-        // Keep the glyph clip separate from the frame and run artwork before outlining them. A clip
-        // group in a clipping path gives only its region.
-        if !self.clipping
-            && let Some(group) = effects::separate_type_clip(n)
-        {
-            return self.plain_in(&group, output);
-        }
-        if !self.clipping
-            && !self.preserve_strokes
-            && let Some(group) = self.separate_brushed_clip(n)
-        {
+        if let Some(group) = self.separate_painted_clip(n) {
             return self.plain_in(&group, output);
         }
         if self.clipping {
@@ -693,12 +706,7 @@ impl Scratch {
                 }
             }
         }
-        if !self.clipping {
-            let failed = self.failed_mask_bounds(n);
-            if !failed.is_empty() {
-                self.report_in(n, Some(failed), output, EngineError::Other(crate::cmd::pathops::OUTLINE_TOO_COMPLEX.into()));
-            }
-        }
+        self.report_failed_mask(n, output);
         let mut failed_bakes = None;
         let made = match &n.kind {
             NodeKind::Text(_) if self.clipping => outlined_clipping_text(n),

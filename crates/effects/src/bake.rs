@@ -588,7 +588,9 @@ fn bake_expanded(d: &mut Document, n: &Node) -> Node {
 /// export leaves out ([`UNWRITTEN`]), in a clipping path ([`CLIPPING`]), for blends that a caller
 /// keeps live ([`keeping_spot_blends`]) and when the art does not fit in the allowance; the contents
 /// of `n` are then baked and `n` stays live. Color adjustments alone are baked in the contents of an
-/// envelope or Repeat, which has the same shape with them, and it stays live.
+/// envelope or Repeat, which has the same shape with them, and it stays live. With an instance of a
+/// symbol that the export places, it becomes its art whatever the symbol's art has baked: it
+/// measures the instance as the symbol's square ([`Node::geometric_bounds`]), not as the placed art.
 fn bake_live_contents(d: &mut Document, n: &Node) -> Option<Node> {
     let adjustments = match n.kind {
         NodeKind::Envelope { .. } | NodeKind::Repeat(_) => false,
@@ -666,7 +668,12 @@ fn blends_spots(d: &Document, n: &Node) -> bool {
     for n in art {
         vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
             if let NodeKind::Blend { children, .. } = &c.kind {
-                found = found || children.windows(2).any(|keys| links(&keys[0]) != links(&keys[1]));
+                found = found
+                    || children.windows(2).any(|keys| {
+                        let (from, to) = (links(&keys[0]), links(&keys[1]));
+                        // Keys with different numbers of paints and no spot color blend no spot color.
+                        from != to && from.iter().chain(&to).any(Option::is_some)
+                    });
             }
         });
     }
@@ -1779,9 +1786,8 @@ pub fn bake_container_appearance(doc: Option<&Document>, n: &Node, visible_only:
     if !reshaped && !has_pathfinder(n) && !has_own_paint(n) {
         return None;
     }
-    // `evaluate_container` evaluates live members without the Distort Appearance and Distort
-    // Pattern Fills of the envelopes among them, and, for the geometry effects of `n`, without the
-    // members' own effects. Such members become groups of the art they draw that carry those effects.
+    // The envelopes among the members, and for the geometry effects of `n` the other live objects
+    // with effects of their own, first become groups of the art they draw that carry those effects.
     // Without geometry effects of `n`, gradient meshes and distorted images stay as they are and
     // the envelope bends them itself.
     let mut expands = false;
@@ -1844,7 +1850,7 @@ fn expand_linked_masks(doc: Option<&Document>, n: &mut Node, visible_only: bool)
         }
     }
     // The raster effects in the members' masks also follow the Transform effects of `n`.
-    let _later = crate::raster::LaterGroups::enter(&n.appearance.effects);
+    let _later = crate::raster::LaterGroups::enter(n);
     for c in n.children_mut().into_iter().flatten() {
         if moves_live_masks(c, visible_only) {
             expand_linked_masks(doc, Arc::make_mut(c), visible_only);
