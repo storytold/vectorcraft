@@ -1396,7 +1396,7 @@ fn black_output_rich_covers_ink_plane_documents_and_leaves_cmyk_exports_alone() 
     s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 30, "y": 0, "width": 10, "height": 20})).unwrap();
-    s.execute("transparency.set", &json!({"blendMode": "multiply"})).unwrap();
+    s.execute("transparency.set", &json!({"blend": "multiply"})).unwrap();
     let png =
         |s: &mut Session| rgba(&b64(&s.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap())).get_pixel(10, 10).0;
     let cmyk = |s: &mut Session, format: &str| b64(&s.execute("document.export", &json!({"format": format, "colorModel": "cmyk"})).unwrap());
