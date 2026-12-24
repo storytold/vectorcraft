@@ -392,8 +392,11 @@ struct Filter {
     gradient_of: Option<(Option<String>, f64)>,
     /// Inside a gradient instance on the stroke (`1 Bb` … `BB`).
     on_stroke: bool,
-    /// The swatch and angle of a named gradient on the stroke, when it is the stroke's last paint.
-    stroke_gradient: Option<(String, f64)>,
+    /// The swatch (`None` when its name isn't read) and angle of a gradient on the stroke, when it is
+    /// the stroke's last paint.
+    stroke_gradient: Option<(Option<String>, f64)>,
+    /// Whether it has a gradient that isn't on the stroke.
+    fill_gradient: bool,
     /// `(name) … [matrix] p`, and the numbers between the name and the matrix.
     pattern: Option<StylePattern>,
     /// The same for the stroke, `(name) … [matrix] P`, when it is the stroke's last paint.
@@ -438,6 +441,7 @@ impl Default for Filter {
             gradient_of: None,
             on_stroke: false,
             stroke_gradient: None,
+            fill_gradient: false,
             pattern: None,
             stroke_pattern: None,
             fill_last: LastPaint::None,
@@ -789,12 +793,17 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) {
     match op {
         "Xa" | "k" | "g" | "x" | "Xx" | "Xk" | "Xs" | "Xz" | "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" | "xa" | "xx" | "xk" | "xs"
         | "xz" => {
+            let of_fill = op.ends_with(|c: char| c.is_ascii_lowercase());
+            // A color replaces the stroke's paint before it, even one that isn't read.
+            if !of_fill {
+                (f.stroke, f.stroke_pattern, f.stroke_gradient) = (None, None, None);
+            }
             let Some((p, named)) = paint::color_op_in(op, vals, names) else { return };
             f.named.extend(named);
-            if op.ends_with(|c: char| c.is_ascii_lowercase()) {
+            if of_fill {
                 (f.fill, f.fill_last) = (Some(p), LastPaint::Color);
             } else {
-                (f.stroke, f.stroke_pattern, f.stroke_gradient) = (Some(p), None, None);
+                f.stroke = Some(p);
             }
         }
         "w" => f.width = last.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(f.width),
@@ -855,7 +864,9 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) {
             let n: Vec<f64> = at.map_or(&[][..], |i| vals.get(i + 1..).unwrap_or_default()).iter().filter_map(V::num).collect();
             let angle = n.get(2).copied().filter(|a| a.is_finite()).unwrap_or(0.0);
             if f.on_stroke {
-                (f.stroke_gradient, f.stroke_pattern) = (name.clone().map(|name| (name, angle)), None);
+                (f.stroke_gradient, f.stroke_pattern) = (Some((name.clone(), angle)), None);
+            } else {
+                f.fill_gradient = true;
             }
             f.gradient_of = Some((name, angle));
         }
@@ -1646,14 +1657,15 @@ fn stroke_item(f: &Filter, align: StrokeAlign) -> Result<Option<StyleItem>, ()> 
     // draws them fitted between solid ends, which the reader checks the stroke against before it
     // takes it.
     let aligned = f.params.get("BSDashAdj").is_some_and(|v| *v != 0.0);
-    // A gradient or pattern stroke names its swatch: `read::ops` places it.
+    // A gradient or pattern stroke names its swatch: `read::ops` places it. A color or pattern after a
+    // gradient on the stroke replaces it.
     let paint = match (&f.stroke_gradient, &f.stroke_pattern) {
-        (Some((name, angle)), _) => Some(named_gradient_paint(name, *angle)),
+        (Some((name, angle)), _) => name.as_deref().map(|name| named_gradient_paint(name, *angle)),
         (None, Some((name, ..))) => Some(Paint::Pattern { pattern: name.clone(), xf: kurbo::Affine::IDENTITY }),
         (None, None) => f.stroke.clone(),
     };
     match paint {
-        Some(paint) if (f.stroke_gradient.is_some() || !f.gradient) && f.pattern.is_none() => Ok(Some(StyleItem::Stroke {
+        Some(paint) if (f.stroke_gradient.is_some() || !f.fill_gradient) && f.pattern.is_none() => Ok(Some(StyleItem::Stroke {
             paint,
             width: f.width,
             cap: f.cap,
