@@ -3,15 +3,16 @@
 //!
 //! A walk keeps its own copy of the properties it visits, so changes to the metadata do not affect
 //! it. It turns one property at a time into a [`Tree`], when it comes to that property. A property too
-//! large for a tree is reported, and going into it is [`XmpError::TooLarge`].
+//! large for a tree is reported, and going into it is [`XmpError::TooLarge`]. The paths have the
+//! prefixes that are registered when a step is made.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::alias::Aliases;
-use super::path::{leaf_start, steps_bytes};
+use super::path::{leaf_start, push_step, steps_bytes};
 use super::tree::{Cost, Slot, Tree};
-use super::{Meta, Prop, Registry, Step, XmpError};
+use super::{MAX_PREFIX_BYTES, Meta, Prop, Registry, Step, XmpError};
 
 /// Only the children of the property given, or only the top-level properties without one.
 pub(crate) const JUST_CHILDREN: u32 = 0x100;
@@ -34,9 +35,23 @@ pub(crate) struct Root {
     pub(crate) prop: usize,
     /// The steps from the property to the root.
     pub(crate) steps: Vec<Step>,
+    /// How many of `steps`, the first ones, an alias stands for. The path does not have them.
+    pub(crate) aliased: usize,
 }
 
 impl Root {
+    /// The path with the prefixes `registry` has now.
+    fn current_path(&self, registry: &Registry) -> Result<String, XmpError> {
+        let prefix = registry.prefix_of(&self.ns).ok_or(XmpError::NoPrefix)?;
+        let head = self.path.split(['/', '[']).next().unwrap_or(&self.path);
+        let name = head.split_once(':').map_or(head, |(_, name)| name);
+        let mut path = format!("{prefix}:{name}");
+        for step in self.steps.iter().skip(self.aliased) {
+            push_step(&mut path, step, registry)?;
+        }
+        Ok(path)
+    }
+
     /// The estimated bytes the root holds, its steps included.
     pub(crate) fn heap_bytes(&self) -> usize {
         std::mem::size_of::<Root>() + self.ns.len() + self.path.len() + steps_bytes(&self.steps)
@@ -66,6 +81,10 @@ struct Frame {
 /// The root the walk is inside. `stack` leads from it to the node visited last.
 #[derive(Clone, Debug)]
 struct Open {
+    /// The position of the root in [`Walk::roots`].
+    root: usize,
+    /// [`Registry::removals`] when `path` was written.
+    removals: u64,
     ns: Rc<str>,
     tree: Tree,
     /// `tree` is [`Tree::whole`] for a value too large to be reached by part.
@@ -85,6 +104,8 @@ pub(crate) struct Walk {
     named: bool,
     props: Vec<Prop>,
     roots: Vec<Root>,
+    /// [`Registry::removals`] when the paths of `roots` were written.
+    removals: u64,
     next: usize,
     open: Option<Open>,
     skip: Skip,
@@ -111,6 +132,42 @@ pub(crate) enum Walked {
     End,
 }
 
+/// The most bytes of `path`, which has `parts` parts, after it is written again with other prefixes. A
+/// quote in a selector can be doubled.
+fn renamed_bytes(path: &str, parts: usize) -> usize {
+    path.len().saturating_mul(2).saturating_add(parts.saturating_mul(MAX_PREFIX_BYTES + 4))
+}
+
+/// Adds the part of the path that leads from `node` to its child in `slot`.
+fn push_part(path: &mut String, node: &Tree, slot: Slot, registry: &Registry) -> Result<(), XmpError> {
+    match (node.field(slot), slot) {
+        (Some(field), Slot::Qual(_)) => path.push_str(&format!("/?{}", field.qualified(registry)?)),
+        (Some(field), Slot::Child(_)) => path.push_str(&format!("/{}", field.qualified(registry)?)),
+        (None, Slot::Child(n) | Slot::Qual(n)) => path.push_str(&format!("[{}]", n + 1)),
+    }
+    Ok(())
+}
+
+/// The path to the node of `tree` at the end of `stack`, with the prefixes `registry` has now. `tree` is
+/// the value of `root`.
+fn current_path(root: &Root, tree: &Tree, stack: &mut [Frame], registry: &Registry) -> Result<String, XmpError> {
+    let mut path = root.current_path(registry)?;
+    let mut node = tree;
+    let last = stack.len().saturating_sub(1);
+    for (at, frame) in stack.iter_mut().enumerate() {
+        frame.path = path.len();
+        // The path ends at the last node and does not go into its child.
+        if at == last {
+            break;
+        }
+        if let Some((slot, child)) = frame.last.and_then(|slot| Some((slot, node.child(slot)?))) {
+            push_part(&mut path, node, slot, registry)?;
+            node = child;
+        }
+    }
+    Ok(path)
+}
+
 /// The roots of a walk over the properties of `meta`, or over those in `ns`, grouped by namespace in
 /// the order the namespaces are first met, with the aliases to them when `aliases` are given.
 pub(crate) fn roots(meta: &Meta, ns: Option<&str>, aliases: Option<&Aliases>, registry: &Registry) -> Result<Vec<Root>, XmpError> {
@@ -121,7 +178,7 @@ pub(crate) fn roots(meta: &Meta, ns: Option<&str>, aliases: Option<&Aliases>, re
         let prefix = registry.prefix_of(&ns).ok_or(XmpError::NoPrefix)?;
         let next = order.len();
         let group = *order.entry(Rc::clone(&ns)).or_insert(next);
-        found.push((group, Root { path: format!("{prefix}:{name}"), ns, prop, steps }));
+        found.push((group, Root { path: format!("{prefix}:{name}"), ns, prop, aliased: steps.len(), steps }));
         Ok(())
     };
     for (at, p) in meta.props.iter().enumerate().filter(|(_, p)| within(&p.ns)) {
@@ -144,8 +201,8 @@ pub(crate) fn roots(meta: &Meta, ns: Option<&str>, aliases: Option<&Aliases>, re
 
 impl Walk {
     /// A walk over `roots`, whose [`Root::prop`] are positions in `meta`. `named` tells a walk over one
-    /// property a script named.
-    pub(crate) fn new(meta: &Meta, mut roots: Vec<Root>, options: u32, named: bool) -> Walk {
+    /// property a script named, and `removals` is [`Registry::removals`] when `roots` was made.
+    pub(crate) fn new(meta: &Meta, mut roots: Vec<Root>, removals: u64, options: u32, named: bool) -> Walk {
         let mut kept: HashMap<usize, usize> = HashMap::new();
         let mut props = Vec::new();
         for root in &mut roots {
@@ -155,7 +212,7 @@ impl Walk {
             });
         }
         let fixed = props.iter().map(Prop::heap_bytes).sum::<usize>() + roots.iter().map(Root::heap_bytes).sum::<usize>();
-        Walk { options, named, props, roots, next: 0, open: None, skip: Skip::Nothing, fixed, held: 0 }
+        Walk { options, named, props, roots, removals, next: 0, open: None, skip: Skip::Nothing, fixed, held: 0 }
     }
 
     /// The estimated bytes the walk holds.
@@ -167,11 +224,17 @@ impl Walk {
         self.skip = skip;
     }
 
-    /// The bytes of metadata the next step reads.
-    pub(crate) fn work(&self) -> usize {
+    /// The bytes of metadata the next step reads, and of the path it writes again when `removals`, the
+    /// [`Registry::removals`] now, is not the one the path was written at.
+    pub(crate) fn work(&self, removals: u64) -> usize {
+        let steps = |root: usize| self.roots.get(root).map_or(0, |root| root.steps.len());
         match (&self.open, self.roots.get(self.next)) {
-            (Some(open), _) => open.path.len(),
-            (None, Some(root)) => self.props.get(root.prop).map_or(0, Prop::heap_bytes),
+            (Some(open), _) if open.removals == removals => open.path.len(),
+            (Some(open), _) => renamed_bytes(&open.path, 1 + steps(open.root) + open.stack.len()),
+            (None, Some(root)) => {
+                let renamed = if self.removals == removals { 0 } else { renamed_bytes(&root.path, 1 + root.steps.len()) };
+                self.props.get(root.prop).map_or(0, Prop::heap_bytes).saturating_add(renamed)
+            }
             (None, None) => 0,
         }
     }
@@ -188,7 +251,7 @@ impl Walk {
     /// Moves the walk on by one node. The walk goes on with the next property after an error.
     pub(crate) fn step(&mut self, registry: &Registry) -> Result<Walked, XmpError> {
         self.held = 0;
-        let Some(mut open) = self.open.take() else { return self.open_next() };
+        let Some(mut open) = self.open.take() else { return self.open_next(registry) };
         match std::mem::take(&mut self.skip) {
             Skip::Nothing => {}
             Skip::Subtree => {
@@ -236,21 +299,26 @@ impl Walk {
             return Ok(Walked::Moved);
         };
         frame.last = Some(slot);
-        open.path.truncate(frame.path);
-        match (node.field(slot), slot) {
-            (Some(field), Slot::Qual(_)) => open.path.push_str(&format!("/?{}", field.qualified(registry)?)),
-            (Some(field), Slot::Child(_)) => open.path.push_str(&format!("/{}", field.qualified(registry)?)),
-            (None, Slot::Child(n) | Slot::Qual(n)) => open.path.push_str(&format!("[{}]", n + 1)),
+        if open.removals == registry.removals() {
+            open.path.truncate(frame.path);
+        } else {
+            let Some(root) = self.roots.get(open.root) else { return Ok(Walked::Moved) };
+            open.path = current_path(root, &open.tree, &mut open.stack, registry)?;
+            open.removals = registry.removals();
         }
+        push_part(&mut open.path, node, slot, registry)?;
         let walked = self.report((child, child.is_leaf()), &open.ns, &open.path, matches!(slot, Slot::Qual(_)));
         open.stack.push(Frame { last: None, path: open.path.len() });
         Ok(walked)
     }
 
-    fn open_next(&mut self) -> Result<Walked, XmpError> {
+    fn open_next(&mut self, registry: &Registry) -> Result<Walked, XmpError> {
         self.skip = Skip::Nothing;
-        let Some(root) = self.roots.get(self.next) else { return Ok(Walked::End) };
+        let at = self.next;
+        let Some(root) = self.roots.get(at) else { return Ok(Walked::End) };
         self.next += 1;
+        let removals = registry.removals();
+        let path = if self.removals == removals { root.path.clone() } else { root.current_path(registry)? };
         let Some(prop) = self.props.get(root.prop) else { return Ok(Walked::Moved) };
         let (tree, refused) = match Tree::part(&prop.value, &root.steps) {
             Ok(Some(tree)) => (tree, false),
@@ -264,11 +332,11 @@ impl Walk {
         let walked = if self.named && self.options & JUST_CHILDREN != 0 {
             Walked::Moved
         } else {
-            self.report((&tree, leaf), &root.ns, &root.path, matches!(root.steps.last(), Some(Step::Qual { .. })))
+            self.report((&tree, leaf), &root.ns, &path, matches!(root.steps.last(), Some(Step::Qual { .. })))
         };
-        let stack = vec![Frame { last: None, path: root.path.len() }];
+        let stack = vec![Frame { last: None, path: path.len() }];
         let bytes = tree.heap_bytes() + tree.namespace_bytes();
-        let open = Open { ns: Rc::clone(&root.ns), path: root.path.clone(), stack, bytes, longest: tree.longest_text(), tree, refused };
+        let open = Open { root: at, removals, ns: Rc::clone(&root.ns), path, stack, bytes, longest: tree.longest_text(), tree, refused };
         self.hold(open);
         Ok(walked)
     }
