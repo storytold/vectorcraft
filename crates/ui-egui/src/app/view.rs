@@ -282,7 +282,7 @@ impl VectorcraftApp {
             v.shown_ppi.get_or_insert(now);
             return;
         };
-        let fitted = v.fit_zoom == Some(v.zoom);
+        let fitted = v.fit_zoom.is_some_and(|zoom| v.has_zoom(zoom));
         let before = match v.shown_ppi {
             _ if fitted && v.fit_unread => None,
             Some(crate::ScreenPpi::Read(before)) => Some(before),

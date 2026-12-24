@@ -203,6 +203,12 @@ impl View {
     pub fn zoom_of_canvas(view: &CanvasView, ui_scaling: f32) -> f64 {
         view.zoom * f64::from(ui_scaling)
     }
+
+    /// Whether the view still has `zoom`, which it had before the canvas showed it. A pass through [`Self::canvas`] and
+    /// [`Self::set_canvas`] at some UI Scalings rounds the zoom's last digits.
+    pub(crate) fn has_zoom(&self, zoom: f64) -> bool {
+        (self.zoom - zoom).abs() <= 1e-12 * self.zoom.abs().max(zoom.abs())
+    }
 }
 
 /// The status bar's angle menu and View › Rotate View list these preset view angles, each as

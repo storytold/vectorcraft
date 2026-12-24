@@ -216,6 +216,11 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let command = doc_windows::view(app, win)
         .filter(|_| !measuring)
         .and_then(|v| v.request.map(|(r, _)| r.command()).or_else(|| refits(v).then_some(ViewCommands::FitArtboard)));
+    // A zoom or turn asked for before the fit is made starts from the fitted view, a fit like any other.
+    let fit_first = command.is_some_and(|c| crate::app::view::fits_window(c) != Some(true)) && doc_windows::view(app, win).is_some_and(refits);
+    if fit_first {
+        app.before_view_command(win, ViewCommands::FitArtboard);
+    }
     if let Some(command) = command {
         app.before_view_command(win, command);
     }
@@ -250,6 +255,12 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // A view the app asks for this pass (a fit, a zoom command) keeps its exact center.
     let requested = !queued.is_empty();
     let mut cv = view.canvas(scaling, area);
+    if fit_first {
+        // The canvas draws the view inside its rulers.
+        cv.rect = if app.ui.view.rulers && !presenting { rulers::inside(ui, area) } else { area };
+        ViewCommands::FitArtboard.apply(&mut cv, &target, None, ppp, &scheme);
+        cv.rect = area;
+    }
     let given = cv;
     // A zoom percentage (Actual Size) counts from the density of the display that shows this
     // window: it runs here with that display's zoom stops, which the canvas's own may not be.
@@ -414,6 +425,9 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
         view.fitted |= refit;
         // An edit of the compass or a scroll bar reaches the next pass, which stops a running ease.
         view.moved = jumped.then_some(ViewMove::Jump);
+    }
+    if fit_first {
+        app.after_view_command(win, ViewCommands::FitArtboard);
     }
     if let Some(command) = command {
         app.after_view_command(win, command);
