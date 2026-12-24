@@ -1739,12 +1739,15 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             return Ok(true);
         }
         match &u.clip {
-            Some(Clip::Shape(_)) => {
+            Some(Clip::Shape(shape)) => {
                 if (20 * c.px.len() as u64).saturating_add(layer_bytes) > room {
                     return Ok(false);
                 }
-                self.same_colors(c, &mut layer, opacity);
-                clip_onto(c, &layer, blend, opacity, i);
+                // A layer that shows nowhere in the shape leaves the colors of the base as they are.
+                if shows_in(c, shape, &layer) {
+                    self.same_colors(c, &mut layer, opacity);
+                    clip_onto(c, &layer, blend, opacity, i);
+                }
             }
             _ => {
                 let mut acc = (!c.px.is_empty()).then(|| std::mem::take(c));
@@ -2531,8 +2534,13 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 self.laid_nothing(*g, acc, painted);
             }
             if let Some(after) = acc.as_mut() {
-                if let Some(below) = below.as_mut() {
-                    self.same_colors(after, below, 1.0);
+                if let Some(under) = below.as_mut() {
+                    // A group that shows nowhere leaves what is below it as it was, its colors too.
+                    if !fade_shows(after, under, u.opacity, mask.as_ref()) {
+                        *acc = below;
+                        return Ok(true);
+                    }
+                    self.same_colors(after, under, 1.0);
                 }
                 fade(after, below.as_ref(), u.opacity, mask.as_ref());
             }
@@ -2876,18 +2884,42 @@ fn clip_onto(base: &mut Canvas, layer: &Canvas, blend: Blend, opacity: f32, reco
     }
 }
 
+/// Does `layer` have a painted pixel where `shape`, the transparency of each pixel of `base`, shows
+/// `base`?
+fn shows_in(base: &Canvas, shape: &[f32], layer: &Canvas) -> bool {
+    let width = base.width.max(1);
+    shape.iter().enumerate().any(|(k, &a)| {
+        let (x, y) = (base.left + (k % width) as i64, base.top + (k / width) as i64);
+        a > 0.0 && layer.get(x, y).is_some_and(|p| p[3] > 0.0)
+    })
+}
+
+/// The value of `mask` (its place, its gray values and the value outside it) at `x`, `y` of the
+/// canvas; 255 without one.
+fn mask_at(mask: Option<&(i64, i64, image::GrayImage, u8)>, x: i64, y: i64) -> u8 {
+    mask.map_or(255, |(left, top, m, default)| {
+        let inside = (*left..*left + i64::from(m.width())).contains(&x) && (*top..*top + i64::from(m.height())).contains(&y);
+        if inside { m.get_pixel((x - left) as u32, (y - top) as u32).0[0] } else { *default }
+    })
+}
+
+/// Does [`fade`] with the same arguments leave any of `after` where it or `before` has paint?
+fn fade_shows(after: &Canvas, before: &Canvas, opacity: f32, mask: Option<&(i64, i64, image::GrayImage, u8)>) -> bool {
+    let width = after.width.max(1);
+    opacity > 0.0
+        && after.px.iter().enumerate().any(|(k, p)| {
+            let (x, y) = (after.left + (k % width) as i64, after.top + (k / width) as i64);
+            (p[3] > 0.0 || before.get(x, y).is_some_and(|b| b[3] > 0.0)) && mask_at(mask, x, y) > 0
+        })
+}
+
 /// `after` faded back toward `before` (transparent where it has no pixels) by `opacity` times the
-/// value of `mask` (its place, its gray values and the value outside it) at each pixel, in
-/// premultiplied color.
+/// value of `mask` ([`mask_at`]) at each pixel, in premultiplied color.
 fn fade(after: &mut Canvas, before: Option<&Canvas>, opacity: f32, mask: Option<&(i64, i64, image::GrayImage, u8)>) {
     let width = after.width.max(1);
     for (k, p) in after.px.iter_mut().enumerate() {
         let (x, y) = (after.left + (k % width) as i64, after.top + (k / width) as i64);
-        let m = mask.map_or(255, |(left, top, m, default)| {
-            let inside = (*left..*left + i64::from(m.width())).contains(&x) && (*top..*top + i64::from(m.height())).contains(&y);
-            if inside { m.get_pixel((x - left) as u32, (y - top) as u32).0[0] } else { *default }
-        });
-        let t = opacity * f32::from(m) / 255.0;
+        let t = opacity * f32::from(mask_at(mask, x, y)) / 255.0;
         let b = before.and_then(|c| c.get(x, y)).unwrap_or([0.0; 4]);
         let alpha = (1.0 - t) * b[3] + t * p[3];
         if alpha <= 0.0 {
@@ -2900,8 +2932,8 @@ fn fade(after: &mut Canvas, before: Option<&Canvas>, opacity: f32, mask: Option<
 }
 
 /// `c` changed by adjustment `a` (of record `record`): at each pixel, the adjusted color is
-/// composited over the color as it was in `blend`, at `opacity` times the value of `mask` (as
-/// [`fade`] takes it) there. The transparency of each pixel stays as it was.
+/// composited over the color as it was in `blend`, at `opacity` times the value of `mask`
+/// ([`mask_at`]) there. The transparency of each pixel stays as it was.
 fn adjust_onto(c: &mut Canvas, a: Adjust, blend: Blend, opacity: f32, mask: Option<&(i64, i64, image::GrayImage, u8)>, record: usize) {
     let width = c.width.max(1);
     let opacity = opacity.clamp(0.0, 1.0);
@@ -2910,11 +2942,7 @@ fn adjust_onto(c: &mut Canvas, a: Adjust, blend: Blend, opacity: f32, mask: Opti
             continue;
         }
         let (x, y) = (c.left + (k % width) as i64, c.top + (k / width) as i64);
-        let m = mask.map_or(255, |(left, top, m, default)| {
-            let inside = (*left..*left + i64::from(m.width())).contains(&x) && (*top..*top + i64::from(m.height())).contains(&y);
-            if inside { m.get_pixel((x - left) as u32, (y - top) as u32).0[0] } else { *default }
-        });
-        let t = coverage(blend, opacity * f32::from(m) / 255.0, x, y, record);
+        let t = coverage(blend, opacity * f32::from(mask_at(mask, x, y)) / 255.0, x, y, record);
         if t <= 0.0 {
             continue;
         }

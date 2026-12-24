@@ -2305,8 +2305,10 @@ fn a_fill_that_cannot_convert_into_the_profile_stays_srgb() {
 
 /// A merge with a fill that can't be converted into the file's profile is made in sRGB and carries
 /// no profile, whichever layer the fill is and whether it is clipped, blended, adjusted, a knockout
-/// or in a faded group. A merge without such a fill, or with one at 0 opacity, keeps the file's
-/// numbers and its profile. The profile shows (128, 40, 90) as lightness 50.2, sRGB gray 119.
+/// or in a faded group. A merge without such a fill, or with one that is hidden (at 0 opacity, in a
+/// pass-through group at 0 opacity or hidden by its mask, or clipped to a layer it doesn't overlap),
+/// keeps the file's numbers and its profile. The profile shows (128, 40, 90) as lightness 50.2, sRGB
+/// gray 119.
 #[test]
 fn merges_with_a_fill_that_cannot_convert_into_the_profile_are_srgb() {
     use super::tests_psdread::{icc_resource, near, one_way_rgb_profile, tagged_png};
@@ -2321,7 +2323,11 @@ fn merges_with_a_fill_that_cannot_convert_into_the_profile_are_srgb() {
     let gray = || fill(&[(b"Gry ", 50.0)]);
     let red = || fill(&[(b"Rd  ", 200.0), (b"Grn ", 40.0), (b"Bl  ", 90.0)]);
     let invert = || adjustment("Invert", b"nvrt", &[]);
-    let (kept, shown) = ([128, 40, 90, 255], [119, 119, 119, 255]);
+    let (kept, shown, inverted) = ([128, 40, 90, 255], [119, 119, 119, 255], [127, 215, 165, 255]);
+    let in_group = |head: L| vec![pixels(), group_end(), gray(), head, invert()];
+    // The right pixel alone, where the fill doesn't show.
+    let right = L { alpha: Some(vec![0, 255]), ..pixels() };
+    let dodge = L { blend: b"lddg", ..layer("Dodge", [0, 0, 1, 2], [10, 0, 0, 255]) };
     let cases = [
         ("clipped", vec![pixels(), L { clipped: true, ..gray() }], false, [[128, 128, 128, 255], shown]),
         ("Linear Dodge", vec![pixels(), L { blend: b"lddg", ..gray() }], false, [[247, 247, 247, 255], shown]),
@@ -2337,6 +2343,20 @@ fn merges_with_a_fill_that_cannot_convert_into_the_profile_are_srgb() {
         ("an RGB fill", vec![pixels(), L { clipped: true, ..red() }], true, [[200, 40, 90, 255], kept]),
         ("hidden by its opacity", vec![pixels(), L { clipped: true, opacity: 0, ..gray() }], true, [kept, kept]),
         ("beside the merge", vec![pixels(), L { clipped: true, ..red() }, gray()], true, [[200, 40, 90, 255], kept]),
+        ("clipped beside its base", vec![right, L { clipped: true, ..gray() }, dodge], true, [[10, 0, 0, 255], [138, 40, 90, 255]]),
+        ("in a group at 0 opacity", in_group(L { opacity: 0, ..group("Group", b"pass") }), true, [inverted, inverted]),
+        (
+            "in a group its mask hides",
+            in_group(L { mask: Some(([0, 0, 1, 2], 0, 0, vec![0, 0])), ..group("Group", b"pass") }),
+            true,
+            [inverted, inverted],
+        ),
+        (
+            "in a group its mask shows",
+            in_group(L { mask: Some(([0, 0, 1, 2], 0, 0, vec![255, 0])), ..group("Group", b"pass") }),
+            false,
+            [[127, 127, 127, 255], [136, 136, 136, 255]],
+        ),
     ];
     for (what, layers, tagged, want) in cases {
         let (s, r) = open(&file_in(2, 1, &layers, 8, (false, false), 3, &icc_resource(&icc)), json!({}));
