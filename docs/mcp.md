@@ -20527,7 +20527,10 @@ clip group or a clipped layer; released, it is wrapped by the union of its membe
 that their boxes share when they are too complex to intersect: when they have more than 4,096 anchors together, when the
 overlap itself would have more, or when the overlaps of the wrap objects above them in the layer already take up the
 layer's work limit. Each overlap takes 64 units plus the anchors of its members plus a 64th of the square of that
-number, and a layer has 300,000 units. These limits are VectorCraft's own. That box can be larger than the overlap,
+number, and a layer has 300,000 units. A blend, envelope, Repeat or Intertwine group in a clipping path that also holds
+symbol instances, guides or hidden members is evaluated for the box of what clips in it. The objects and anchors it
+holds and makes are taken from the same units, and it counts by the box of all of it when they have no room for that.
+These limits are VectorCraft's own. The box that the members share can be larger than the overlap,
 so it can leave less room for text around it and more room for text inside it with Invert Wrap.
 For other unusually complex groups, the layout can leave less room for text to stay within its geometry work limit.
 
