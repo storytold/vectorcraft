@@ -21345,10 +21345,12 @@ bracket's, a comma's and a full stop's is after it; a middle dot (・) has a qua
   bracket starting a line is set flush, a middle dot ending a line keeps the quarter em after it, and no space is added
   between Japanese and Latin text.
 - **TsumeGumi** sets punctuation half width without the space around it, as YakumonoHankaku does, with an eighth of an
-  em after a full stop inside a line and no added space between Japanese and Latin text.
+  em after a full stop inside a line, unless a middle dot or another closing mark follows it, and no added space between
+  Japanese and Latin text.
 - **BetaGumi** is GyomatsuYakumonoZenkakuOrHankaku with an eighth of an em between Japanese and Latin letters, and none
-  next to digits. A gap after a full stop closes to no less than an eighth of an em, and the gaps close and open in
-  another order, which the table below gives.
+  next to digits. A gap after a full stop closes to no less than an eighth of an em, unless a middle dot follows, where
+  it can close to nothing (`。・`), or another closing mark, where there is none to start with (`。」`). The gaps close and
+  open in another order, which the table below gives.
 - **Line-end Punctuation Half Width** (new type made with the Type tools and `text.create`) lets consecutive
   punctuation share one half-em space, sets an opening bracket starting a line flush with its start and a closing
   bracket, comma or full stop ending a line half width, and puts a quarter em between Japanese and Latin letters or

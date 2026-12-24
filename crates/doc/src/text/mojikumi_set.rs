@@ -275,6 +275,11 @@ mod tests {
             }
         }
         assert_eq!(Mojikumi::YakumonoHankaku.pair_spacing(Comma, Ideographic), None);
+        // The least space after a full stop gives way to the middle dot's space and to marks in a row.
+        let after_full_stop =
+            |preset: Mojikumi| [Ideographic, MiddleDot, ClosingBracket].map(|after| preset.pair_spacing(FullStop, after).unwrap().ems());
+        assert_eq!(after_full_stop(Mojikumi::BetaGumi), [[0.125, 0.5, 0.5], [0.0, 0.25, 0.25], [0.0; 3]]);
+        assert_eq!(after_full_stop(Mojikumi::TsumeGumi), [[0.0, 0.125, 0.5], [0.0, 0.0, 0.25], [0.0; 3]]);
     }
 
     #[test]

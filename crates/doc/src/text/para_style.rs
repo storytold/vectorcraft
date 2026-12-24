@@ -735,11 +735,12 @@ pub enum Mojikumi {
     /// as with the two sets below.
     GyomatsuYakumonoZenkakuOrHankaku,
     /// TsumeGumi: punctuation is set half width without the space around it, except an eighth of an
-    /// em after a full stop inside a line, and no space is added between Japanese and Latin text.
+    /// em after a full stop inside a line that no middle dot or closing mark follows, and no space is
+    /// added between Japanese and Latin text.
     TsumeGumi,
     /// BetaGumi: as GyomatsuYakumonoZenkakuOrHankaku, with an eighth of an em between Japanese and
-    /// Latin letters, a full stop that keeps an eighth of an em after it, and brackets that close up
-    /// before commas do.
+    /// Latin letters, a full stop that keeps an eighth of an em after it unless a middle dot or a
+    /// closing mark follows, and brackets that close up before commas do.
     BetaGumi,
 }
 
