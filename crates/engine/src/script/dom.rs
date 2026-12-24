@@ -2300,7 +2300,8 @@ fn doc_set_selection(h: &Host, a: &[Data]) -> Answer {
 
 /// Makes `ids` the selection of `doc`, with no command when it already is: the same objects, each
 /// selected as a whole (no dynamic symbol instance's object or Objects on Path group's object
-/// chosen in it), and no ruler guide, slice, key or Layers panel target.
+/// chosen in it, and no type by its type path alone), and no ruler guide, slice, key or Layers
+/// panel target.
 fn set_selection(h: &Host, doc: Doc, ids: Vec<NodeId>) -> Answer {
     let same = with_doc(h, doc, |_, st| {
         let sel = &st.selection;
@@ -2315,6 +2316,7 @@ fn set_selection(h: &Host, doc: Doc, ids: Vec<NodeId>) -> Answer {
             && sel.key.is_none()
             && sel.key_guide.is_none()
             && sel.key_anchor.is_none()
+            && sel.type_paths.is_empty()
     });
     if same {
         return Ok(Data::Undefined);

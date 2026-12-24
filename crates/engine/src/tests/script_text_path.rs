@@ -608,6 +608,10 @@ fn a_selected_type_path_stays_one_when_the_selection_is_put_back() {
     one_step(&mut s, &format!("{PATH} p.pathPoints[0].selected = {ANCHOR}; app.activeDocument.pathItems.rectangle(300, 200, 20, 30);"));
     assert_eq!(selection(&s).objects, [id]);
     assert!(selection(&s).is_type_paths());
+    // The document's `selection` selects the type itself, whose characters then take the paint.
+    run(&mut s, &format!("{PATH} app.activeDocument.selection = [t];")).unwrap();
+    assert_eq!(selection(&s).objects, [id]);
+    assert!(!selection(&s).is_type_paths());
 }
 
 /// `selectedPathPoints` counts each point it gives toward the data a run may read.
