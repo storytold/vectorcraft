@@ -1482,12 +1482,16 @@ pub(super) fn substitution_warning(d: &Document, layers: &[Arc<Node>], areas: Op
     substitution_warning_of(walk.fonts)
 }
 
-/// [`substitution_warning`] for a PSD of `areas` written with `opts`: the type of its merged image
-/// and of the layer records it holds, those of hidden layers and objects included.
-pub(super) fn psd_substitution_warning(d: &Document, areas: &[Rect], opts: &vectorcraft_render::encode::psd::PsdOptions) -> Option<String> {
-    let mut art = d.layers.clone();
-    art.extend(vectorcraft_render::encode::psd::layer_art(d, opts));
-    substitution_warning(d, &art, Some(areas), HiddenArtwork::Omitted)
+/// The fonts that [`substitution_warning`] counts for a PSD of `area`: the type of its merged image
+/// and of `art`, what its layer records draw ([`vectorcraft_render::encode::psd::LayerReport::art`]),
+/// those of hidden layers and objects included.
+pub(super) fn psd_fonts(d: &Document, area: Rect, art: &[Arc<Node>]) -> BTreeSet<UsedFont> {
+    let mut walk = Printed::new(d);
+    let area = [area];
+    let areas = PrintAreas::Sheet(&area);
+    walk.children(&d.layers, Some(&areas));
+    walk.children(art, Some(&areas));
+    walk.fonts
 }
 
 /// The families and styles of the runs of `t` drawn in a font its file carried
@@ -1664,7 +1668,7 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     // numeral system, All Caps and Small Caps) by the font that draws them: the font itself, or a
     // composite font's parts.
     let font_of = |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone());
-    type Drawn = BTreeMap<UsedFont, BTreeSet<char>>;
+    type Drawn = BTreeMap<(UsedFont, Option<u32>), BTreeSet<char>>;
     let mut found: BTreeMap<UsedFont, (usize, usize, Vec<&str>, Drawn)> = BTreeMap::new();
     for t in texts {
         let mut seen = BTreeSet::new();
@@ -1680,11 +1684,14 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
         // Layout splits composite type by part, then shapes the runs.
         let split = db.composite_split(t);
         let (split_runs, from) = split.as_ref().map_or((&t.runs, None), |(split, from)| (&split.runs, Some(from)));
+        let file_faces = db.file_faces(t);
         let clusters = vectorcraft_text::drawn_clusters(split_runs);
         let mut capitals = clusters.into_iter().flat_map(|(len, capitals)| std::iter::repeat_n(capitals, len));
         for (i, r) in split_runs.iter().enumerate() {
-            let Some(named) = t.runs.get(from.map_or(i, |from| from.get(i).copied().unwrap_or(i))) else { continue };
-            let drawn = found.entry(font_of(&named.style)).or_default().3.entry(font_of(&r.style)).or_default();
+            let source = from.map_or(i, |from| from.get(i).copied().unwrap_or(i));
+            let Some(named) = t.runs.get(source) else { continue };
+            let file = file_faces.get(source).and_then(Option::as_ref).map(|face| face.id());
+            let drawn = found.entry(font_of(&named.style)).or_default().3.entry((font_of(&r.style), file)).or_default();
             for (c, capital) in r.text.chars().zip(capitals.by_ref()) {
                 // An inline graphic is drawn without a glyph.
                 if r.inline.is_some() || c.is_whitespace() {
@@ -1709,9 +1716,9 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
         .map(|(font, (runs, objects, texts, drawn))| {
             let lacking: BTreeSet<char> = drawn
                 .into_iter()
-                .flat_map(|(font, chars)| {
-                    let face = face_of(&font);
-                    chars.into_iter().filter(move |c| !face.as_ref().is_some_and(|(f, _)| f.covers(*c)))
+                .flat_map(|((font, file), chars)| {
+                    let face = file.and_then(|id| db.face_by_id(id)).or_else(|| face_of(&font).map(|(face, _)| face));
+                    chars.into_iter().filter(move |c| !face.as_ref().is_some_and(|f| f.covers(*c)))
                 })
                 .collect();
             let mut resolved = face_of(&font);
@@ -2122,8 +2129,20 @@ pub(crate) fn generation() -> u64 {
 
 /// The fonts every document may draw in changed: every open document's type is measured again
 /// ([`Session::poll_fonts`]).
-fn fonts_changed() {
+pub(crate) fn fonts_changed() {
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Lay the type of every open document out again after [`fonts_changed`], keeping the selected text
+/// `before` ([`super::font_reflow_selection`], read before the fonts changed) → whether that
+/// selection was lost.
+pub(crate) fn measure_again(s: &mut Session, before: Option<(NodeId, usize, usize)>) -> bool {
+    // The Type tool takes the text that flowed as it is now, as no edit of its own or a command's.
+    if !s.measure_type_in_fonts_now(false).0 {
+        return false;
+    }
+    s.notify_text_tool("text.relayout");
+    super::restore_font_reflow_selection(s, before)
 }
 
 pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
@@ -2138,13 +2157,9 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
     // a step of `command.batch` after this one reading it so, and that of every state that comes
     // back later (Undo, Redo, a canceled preview) once it is current.
     fonts_changed();
-    // The Type tool takes the text that flowed as it is now, as no edit of its own or a command's.
-    let selection_lost = if s.measure_type_in_fonts_now(false).0 {
-        s.notify_text_tool("text.relayout");
-        super::restore_font_reflow_selection(s, before)
-    } else {
-        false
-    };
+    let selection_lost = measure_again(s, before);
+    // Lent once the type is measured: each document is measured in its own composite fonts, whose
+    // parts can be fonts next to the document, and the families counted are the active document's.
     let _fonts = super::compositefonts::lend_active(s, db);
     let mut report = json!({ "families": db.menu_family_list().len(), "faces": faces });
     if selection_lost {

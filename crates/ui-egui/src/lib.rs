@@ -291,6 +291,8 @@ pub struct VectorcraftApp {
     pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
     pub retype_runs: retype_runs::RetypeRuns,
+    /// The fonts next to documents being read off the UI thread ([`dialogs::missing_fonts`]).
+    pub(crate) document_fonts: Vec<dialogs::missing_fonts::Reading>,
     /// The Retype panel's scan mode on the canvas ([`panels::retype::scan`]).
     pub(crate) retype_scan: panels::retype::scan::Scan,
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
@@ -308,6 +310,8 @@ pub struct VectorcraftApp {
     pub recovery: recovery::Timer,
     /// The Close, Close All or Quit in progress, which asks about each unsaved document in turn.
     pub(crate) closing: Option<unsaved::Closing>,
+    /// The closes put off until files being written in the background are done.
+    pub(crate) close_waits: unsaved::Waiting,
     /// The Preferences window, while it is open.
     pub(crate) prefs: Option<Box<prefs_dialog::PrefsWindow>>,
     /// The preferences the interface last applied, to apply only what changed.
