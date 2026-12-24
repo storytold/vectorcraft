@@ -3450,6 +3450,7 @@ fn planes_of_a_cmyk_image_are_left_out_without_the_memory_for_its_inks() {
     });
     let k = plane(Ink::K).unwrap();
     // 40% black ink leaves 60% of the paper: 153 of 255.
+    assert_eq!(k.data().len(), 64);
     assert!(k.data().iter().all(|p| p.r.abs_diff(153) <= 1 && p.a == 255), "{:?}", k.data()[0]);
     assert!(plane(darker).is_some() && plate().is_some());
 }
