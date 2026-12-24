@@ -57,7 +57,7 @@ impl Tool for PerspectiveGridTool {
                 }
                 pre
             }
-            PointerKind::Drag if self.plane.is_some() => self.plane.and_then(|d| d.preview(&g, p, ev.mods)).into_iter().collect(),
+            PointerKind::Drag if self.plane.is_some() => self.plane.as_mut().and_then(|d| d.preview(cx, &g, p, ev.mods)).into_iter().collect(),
             PointerKind::Drag => match &self.drag {
                 Some(press) => vec![Action::Preview("perspective.grid.set".into(), drag_handle(press, p, ev.mods).definition_json())],
                 None => vec![],
@@ -131,7 +131,8 @@ enum SelDrag {
     #[default]
     Idle,
     /// Pressed on an object: moves `ids` once the pointer leaves the drag threshold. `perp`: along
-    /// the plane's normal (5 pressed while dragging); `copy` and `shift`: modifiers at the last event.
+    /// the plane's normal (5 pressed while dragging); `shift`: Shift at the last event; `copy`: whether
+    /// the move copies ([`ToolContext::drag_copies`]).
     Move { ids: Vec<NodeId>, from: Point, last: Point, plane: Plane, began: bool, perp: bool, copy: bool, shift: bool },
     /// Dragging `handle` of the perspective bounding box `rect` (plane space, on `plane` at `depth`).
     Scale { ids: Vec<NodeId>, plane: Plane, depth: f64, rect: Rect, handle: BoxHandle },
@@ -256,16 +257,17 @@ impl Tool for PerspectiveSelectionTool {
                 self.drag = SelDrag::Move { ids, from: p, last: p, plane, began: false, perp: false, copy: m.alt, shift: m.shift };
                 acts
             }
-            (PointerKind::Drag, SelDrag::Move { ids, from, plane, began, perp, .. }) => {
+            (PointerKind::Drag, SelDrag::Move { ids, from, plane, began, perp, copy: copied, .. }) => {
                 if !began && p.distance(from) < cx.tol(3.0) {
                     self.drag = SelDrag::Move { ids, from, last: p, plane, began, perp, copy: m.alt, shift: m.shift };
                     return vec![];
                 }
                 let mut out = vec![];
+                let copy = cx.drag_copies(m.alt, began && copied);
                 if !began {
-                    out.push(Action::Begin(if m.alt { "Copy in Perspective" } else { "Move in Perspective" }.into()));
+                    out.push(Action::Begin(if copy { "Copy in Perspective" } else { "Move in Perspective" }.into()));
                 }
-                self.drag = SelDrag::Move { ids, from, last: p, plane, began: true, perp, copy: m.alt, shift: m.shift };
+                self.drag = SelDrag::Move { ids, from, last: p, plane, began: true, perp, copy, shift: m.shift };
                 out.extend(self.move_preview(cx));
                 out
             }
@@ -282,9 +284,10 @@ impl Tool for PerspectiveSelectionTool {
                 self.measure = None;
                 if began { vec![Action::Commit] } else { vec![] }
             }
-            (PointerKind::Drag, SelDrag::Plane(d)) => {
+            (PointerKind::Drag, SelDrag::Plane(mut d)) => {
+                let out = d.preview(cx, &g, p, m).into_iter().collect();
                 self.drag = SelDrag::Plane(d);
-                d.preview(&g, p, m).into_iter().collect()
+                out
             }
             (PointerKind::Up, SelDrag::Scale { .. } | SelDrag::Plane(_)) => {
                 self.measure = None;

@@ -15866,6 +15866,15 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Cmd/Ctrl go returns to an ordinary handle drag, and Alt still moves one handle alone. With several handles picked,
   Cmd/Ctrl held before the press on one of them scales or mirrors that handle's pair; pressed later, during a drag that
   moves the picked handles, it changes nothing.
+- `altDragKeepsCopy` (Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First, named for Option
+  on macOS, off by default): what happens to an Alt-drag on the canvas when Alt is let go before the mouse button. Off,
+  Alt at the release decides between a copy and a move. On, a drag that has shown a copy stays a copy until the mouse
+  button comes up, whether Alt was down from the press or only partway through, and Escape still cancels it. While Alt has
+  made no copy (a perspective move past the plane's horizon, for one), letting go of it moves the art. It covers
+  the drags that copy while Alt is down: moving or turning objects with the selection, shape, Rotate, Reflect, Scale and
+  Shear tools and with the Perspective Selection tool, a perspective plane's objects, an artboard, a guide and a width
+  point. Art dragged into another view of its document keeps a copy shown there or on its own canvas too. On or off, an
+  Alt-drag that starts on one of several selected width points, or on one half of a discontinuous one, stays a copy.
 - `deleteKeepsPathsJoined` (General › Delete Removes Anchor Points and Keeps Paths Joined, off by default): the
   default of the `keepJoined` param of `edit.clear` (Delete, Backspace, Edit › Clear, and the Layers panel's Delete
   button while no row is highlighted). On, Delete removes the direct-selected anchors of a path as `path.removeAnchors` does, refitting the curve

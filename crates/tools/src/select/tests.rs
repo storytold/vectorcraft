@@ -2982,6 +2982,12 @@ fn a_move_shows_the_filled_arrow_hollow_on_a_snap_and_alt_the_copy_cursor() {
     let alt = Mods { alt: true, ..none };
     t.pointer(&c, &ev(PointerKind::Drag, 377.0, 371.0).with_mods(alt));
     assert_eq!(t.cursor(&c, Point::new(377.0, 371.0), alt), Cursor::SelectionCopy);
+    // Let go, Alt leaves the copy's cursor only with the preference that keeps the copy.
+    let keeps = ToolContext { alt_drag_keeps_copy: true, ..cx(&d, &s, &p) };
+    for (c, want) in [(&keeps, Cursor::SelectionCopy), (&c, Cursor::Arrow)] {
+        t.pointer(c, &ev(PointerKind::Drag, 377.0, 371.0));
+        assert_eq!(t.cursor(c, Point::new(377.0, 371.0), none), want);
+    }
 }
 
 /// #740, #1816: with Snap to Grid on, a moved object lands on the grid (every 9 pt by default)

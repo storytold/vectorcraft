@@ -274,9 +274,12 @@ pub struct SelectionTool {
     last_move: Option<Value>,
     /// How far the move's last preview carried the selection ([`Tool::readout`]).
     moved: Option<Vec2>,
+    /// The move's last preview showed a copy ([`ToolContext::drag_copies`]).
+    move_copies: bool,
     /// Pattern mode used for the most recent bounding-box preview.
     last_pattern_mode: PatternMode,
-    /// Whether Alt was held for the most recent rotation or shear preview.
+    /// Whether the most recent rotation preview showed a copy ([`ToolContext::drag_copies`]), or
+    /// Alt was held for the most recent shear preview.
     last_box_alt: bool,
     /// Pointer position used for the most recent bounding-box preview. For shear, this stays
     /// `None` until the pointer crosses the drag threshold, so small movements remain clicks.
@@ -2622,7 +2625,8 @@ impl Tool for SelectionTool {
             (PointerKind::Drag, State::Rotating { center, start, .. }) => {
                 self.last_pattern_mode = PatternMode::of(ev);
                 self.last_box_pos = Some(p);
-                self.last_box_alt = m.alt;
+                let copy = cx.drag_copies(m.alt, self.last_box_alt);
+                self.last_box_alt = copy;
                 let suspended = self.cmd.suspends_snapping(m);
                 let ticks = if suspended { TickSnap::NONE } else { TickSnap::rotation(cx) };
                 // A backquote drag turns only pattern tiles, which have no anchors to level.
@@ -2631,11 +2635,11 @@ impl Tool for SelectionTool {
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
                 self.guides = rotation_ticks(cx, center, start, p);
                 self.guides.extend(level.map(|l| l.overlays(cx, center, deg)).unwrap_or_default());
-                let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, m.alt));
+                let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, copy));
                 self.guides.extend(edges.into_iter().flatten());
                 // Alt rotates a copy, which follows Draw Behind as an Alt-drag move's copy does.
-                let mut params = json!({ "matrix": matrix_json(a), "copy": m.alt });
-                if m.alt {
+                let mut params = json!({ "matrix": matrix_json(a), "copy": copy });
+                if copy {
                     params["drawBehind"] = json!(true);
                 }
                 self.last_pattern_mode.apply(&mut params);
@@ -2830,7 +2834,7 @@ impl Tool for SelectionTool {
             State::Shearing { handle, bx, .. } => return shear_cursor(handle, bx.angle - cx.view_angle()),
             // Alt-dragging leaves a copy behind; otherwise the filled arrow, hollow while the move
             // snaps to a point or a guide.
-            State::Moving { began: true, .. } if m.alt => return Cursor::SelectionCopy,
+            State::Moving { began: true, .. } if cx.drag_copies(m.alt, self.move_copies) => return Cursor::SelectionCopy,
             State::Moving { began: true, .. } => return if self.snapped { Cursor::ArrowHollow } else { Cursor::Arrow },
             State::Corner(_) => return Cursor::CornerRadius,
             State::Pie(_) | State::Sides(_) | State::BlendWidget(_) => return Cursor::ArrowHollow,
@@ -3033,7 +3037,11 @@ impl SelectionTool {
         }
         // Direct callers can release without a final drag. Shear uses the release position
         // and modifiers; the other box transforms retain their existing modifier replay.
-        let alt_changed = matches!(self.state, State::Rotating { .. } | State::Shearing { .. }) && ev.mods.alt != self.last_box_alt;
+        let alt_changed = match self.state {
+            State::Rotating { .. } => cx.drag_copies(ev.mods.alt, self.last_box_alt) != self.last_box_alt,
+            State::Shearing { .. } => ev.mods.alt != self.last_box_alt,
+            _ => false,
+        };
         let replay_pos = if matches!(self.state, State::Shearing { .. }) && self.last_box_pos != Some(ev.pos) {
             Some(ev.pos)
         } else if PatternMode::of(ev) != PatternMode::Preference || self.last_pattern_mode != PatternMode::Preference || alt_changed {
@@ -3551,6 +3559,7 @@ impl SelectionTool {
         exclude: Option<(NodeId, NodeId)>,
     ) -> Vec<Action> {
         let mut out = vec![];
+        let copy = cx.drag_copies(m.alt, began && self.move_copies);
         if !began {
             if p.distance(press) < Self::drag_threshold(cx) {
                 return out;
@@ -3571,23 +3580,24 @@ impl SelectionTool {
                 }
                 None => gather(cx),
             });
-            out.push(Action::Begin(if m.alt { "Copy".into() } else { "Move".into() }));
+            out.push(Action::Begin(if copy { "Copy".into() } else { "Move".into() }));
         }
+        self.move_copies = copy;
         let mut d = move_delta(start, p, m.shift, cx.constrain_angle);
         let unsnapped = d;
         // A Cmd/Ctrl pressed during the move suspends snapping until it is let go.
         if self.cmd.suspends_snapping(m) {
             self.guides.clear();
         } else if let Some(snap) = &mut self.moving {
-            (d, self.guides) = if m.shift { snap.snap_along(cx, hold, d, m.alt) } else { snap.snap(cx, hold, d, m.alt) };
+            (d, self.guides) = if m.shift { snap.snap_along(cx, hold, d, copy) } else { snap.snap(cx, hold, d, copy) };
         }
         // Shift has already constrained `d`: any change is a snap.
         self.snapped = (d - unsnapped).hypot() > 1e-9;
         self.state = State::Moving { start, press, hold, grip, began: true, deselect: None, key: None, exclude: None };
         self.measure = cx.measurement_labels.then(|| (p, cx.offset_label(d.x, d.y)));
-        let mut params = json!({ "matrix": matrix_json(Affine::translate(d)), "copy": m.alt });
+        let mut params = json!({ "matrix": matrix_json(Affine::translate(d)), "copy": copy });
         // An Alt-drag copy follows Draw Behind.
-        if m.alt {
+        if copy {
             params["drawBehind"] = json!(true);
         }
         pattern_mode.apply(&mut params);

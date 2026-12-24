@@ -237,6 +237,7 @@ impl Session {
             pointer_held: false,
             holds_previews: false,
             sampled_preview: None,
+            feeds_samples: false,
             tool_drag: None,
             ended_gesture: false,
             press_drag: None,

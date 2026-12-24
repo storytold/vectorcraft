@@ -3482,6 +3482,49 @@ fn a_drag_from_a_fill_with_anchors_selected_moves_the_anchors() {
     }
 }
 
+/// With [`ToolContext::alt_drag_keeps_copy`] on, Direct Selection and Group Selection go on copying
+/// once Alt is let go: the cursor stays the one shown with Alt down (the copy cursor, and Group
+/// Selection's own), the pressed anchor still snaps onto the original left behind, and a drag with
+/// direct-selected anchors copies on instead of moving them. The next drag without Alt moves.
+#[test]
+fn a_kept_copy_snaps_and_shows_its_cursor_as_with_alt_down() {
+    let (d, a, b) = two_squares();
+    let p = paint();
+    let (none, alt) = (Mods::default(), Mods { alt: true, ..Default::default() });
+    let at = |kind, x: f64, y: f64, m: Mods| PointerEvent::new(kind, x, y).with_mods(m);
+    let mut whole = Selection::default();
+    whole.set([b]);
+    let mut mixed = anchors_of(b, &[(0, 0)]);
+    mixed.objects.insert(0, a);
+    for group in [false, true] {
+        let mut t = DirectSelectionTool::new(group);
+        let c = ToolContext { alt_drag_keeps_copy: true, ..cx(&d, &whole, &p) };
+        t.pointer(&c, &at(PointerKind::Down, 300.0, 300.0, alt));
+        t.pointer(&c, &at(PointerKind::Drag, 350.0, 320.0, alt));
+        // B's top-left corner onto the original's top-right one, which only a copy leaves there.
+        let out = t.pointer(&c, &at(PointerKind::Drag, 402.0, 301.0, none));
+        let matrix = matrix_json(craft_geom::Affine::translate(craft_geom::Vec2::new(100.0, 0.0)));
+        let copy = Action::Preview("object.transform".into(), json!({"matrix": matrix, "copy": true, "drawBehind": true}));
+        assert_eq!(out, vec![copy], "group: {group}");
+        let cursor = if group { Cursor::GroupSelection } else { Cursor::SelectionCopy };
+        assert_eq!([alt, none].map(|m| t.cursor(&c, Point::new(402.0, 301.0), m)), [cursor, cursor], "group: {group}");
+        t.pointer(&c, &at(PointerKind::Up, 402.0, 301.0, none));
+        t.pointer(&c, &at(PointerKind::Down, 300.0, 300.0, none));
+        let out = t.pointer(&c, &at(PointerKind::Drag, 350.0, 320.0, none));
+        assert!(matches!(out.last(), Some(Action::Preview(_, v)) if v["copy"] == false), "group: {group}: the next drag {out:?}");
+        t.pointer(&c, &at(PointerKind::Up, 350.0, 320.0, none));
+
+        let c = ToolContext { alt_drag_keeps_copy: true, ..cx(&d, &mixed, &p) };
+        t.pointer(&c, &at(PointerKind::Down, 150.0, 150.0, none));
+        let moved = t.pointer(&c, &at(PointerKind::Drag, 171.0, 153.0, none));
+        assert!(matches!(moved.last(), Some(Action::Preview(c, _)) if c == "path.moveAnchors"), "group: {group} {moved:?}");
+        t.pointer(&c, &at(PointerKind::Drag, 172.0, 153.0, alt));
+        let out = t.pointer(&c, &at(PointerKind::Drag, 173.0, 153.0, none));
+        assert!(matches!(out.as_slice(), [Action::Preview(c, v)] if c == "object.transform" && v["copy"] == true), "group: {group} {out:?}");
+        t.pointer(&c, &at(PointerKind::Up, 173.0, 153.0, none));
+    }
+}
+
 /// A drag from the fill of A, selected whole, while B's top-left anchor is selected snaps the
 /// point it holds as a dragged anchor does: near an anchor of B that stays put, it lands on it.
 /// With Snap to Grid on, the box around A and B's selected anchor, (100, 100)–(300, 300), lands an
