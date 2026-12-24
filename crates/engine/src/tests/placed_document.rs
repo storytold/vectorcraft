@@ -3734,6 +3734,55 @@ fn expanding_an_envelope_brings_in_the_image_of_a_document_placed_in_the_placed_
     }
 }
 
+/// Convert to Symbol Set on a Repeater of an envelope around a Repeat and a placed document brings
+/// in the symbol that the document's art shows. The new symbol takes another name than that one.
+#[test]
+fn a_symbol_set_of_an_envelope_brings_in_the_resources_of_a_placed_document() {
+    use vectorcraft_doc::{OpacityMask, Symbol};
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-envelope-symbol-set");
+    let src = dir.file("masked.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Star".into(), art: Arc::new(rect(900, 0.0, 100.0, look([255; 3]))) });
+    let star = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut mask = OpacityMask::new(star, true);
+    mask.linked = false;
+    let mut masked = rect(902, 0.0, 100.0, look(BLUE));
+    masked.extras_mut().mask = Some(Box::new(mask));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, masked).unwrap();
+    d.raise_next_id(1000);
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let placed = place(&mut s, &src);
+    let tile = id(s.execute("shape.rectangle", &json!({"x": 160, "y": 135, "width": 5, "height": 5})).unwrap());
+    let grid = json!({"ids": [tile], "rows": 1, "cols": 3, "hSpacing": 2, "vSpacing": 2});
+    let repeat = id(s.execute("object.repeat.grid", &grid).unwrap());
+    s.execute("select.set", &json!({"ids": [placed.0, repeat]})).unwrap();
+    let envelope = id(s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap());
+    // The mask stays as it is on the bent art.
+    s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(NodeId(envelope)).unwrap().name = Some("Star".into());
+    let around = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap());
+    let options = json!({"ids": [envelope, around], "boundary": around, "clipped": false});
+    s.execute("object.repeater.make", &options).unwrap();
+    s.execute("object.repeater.toSymbolSet", &json!({})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Star", "Star 2"]);
+    let (mut files, mut masks) = (0, vec![]);
+    vectorcraft_doc::swatches::walk_with_masks(&doc.symbols[1].art, &mut |n| match &n.kind {
+        NodeKind::PlacedDocument(_) => files += 1,
+        NodeKind::SymbolInstance { symbol, .. } => masks.push(symbol.clone()),
+        _ => {}
+    });
+    assert_eq!(files, 0, "the new symbol holds the art of the file");
+    assert_eq!(masks, ["Star"], "the mask shows the symbol of the file");
+}
+
 /// Placing a file without Link, Break Link and Expand Envelope bring in the design that a graph of
 /// the file draws its columns with, under a free name where the document has another of that name,
 /// as one undo step. New data draws the columns with it again. A save for a version before placed
