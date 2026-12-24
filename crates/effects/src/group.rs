@@ -1045,8 +1045,8 @@ fn keep_closed_parts(doc: Option<&Document>, n: &mut Node) {
     });
     let clips = n.clips();
     let Some(members) = n.children_mut() else { return };
-    // A group that is a clipping path, or a clipping path that its own effect closes, is one area.
-    let area = |c: &Node| is_container(c) || c.appearance.effects.iter().any(can_close);
+    // A plug-in's effect can close a clipping path too.
+    let area = |c: &Node| open_fills::clips_to_area(c) || c.appearance.effects.iter().any(|e| can_close(e) && !open_fills::keeps_open(&e.id));
     for (i, c) in members.iter_mut().enumerate() {
         if !open_fills::joins_members(c) && !(clips && i == 0 && area(c)) {
             keep_closed_parts(doc, Arc::make_mut(c));

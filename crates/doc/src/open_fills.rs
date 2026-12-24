@@ -504,6 +504,21 @@ pub fn fills_open_path(n: &Node) -> bool {
     open > 0 && closed == 0 && n.appearance.items.iter().any(paints_fill)
 }
 
+/// Is the region of the clipping path `c` one closed area, whatever its subpaths are? It is for a
+/// group, for a path that an effect closes, and for a compound path with such a path in it. The
+/// pieces that several fills and strokes make when one of them has an effect are united, which closes
+/// them too.
+pub fn clips_to_area(c: &Node) -> bool {
+    let reshapes = |e: &Effect| e.visible && crate::overprint::reshapes_only(&e.id);
+    let closes = |e: &Effect| reshapes(e) && !keeps_open(&e.id);
+    let items = &c.appearance.items;
+    let member_closes = matches!(&c.kind, NodeKind::Compound { children, .. } if children.iter().any(|m| m.appearance.effects.iter().any(closes)));
+    matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        || member_closes
+        || c.appearance.effects.iter().any(closes)
+        || items.iter().flat_map(|i| i.effects()).any(|e| closes(e) || (items.len() > 1 && reshapes(e)))
+}
+
 /// Has `n` a closed subpath, or art that does not follow the rule of this module, for a fill with
 /// [`CLOSED_PARTS`] to paint?
 pub fn has_closed_part(n: &Node) -> bool {
@@ -511,13 +526,8 @@ pub fn has_closed_part(n: &Node) -> bool {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => count_parts(n).1 > 0,
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             if n.clips() {
-                // The fill paints the region that a clip group clips to: one area for a group, and what
-                // its own effects make of a path.
-                let reshapes = |e: &Effect| e.visible && crate::overprint::reshapes_only(&e.id) && !keeps_ends(&e.id);
-                return children.first().is_some_and(|c| {
-                    let rows = c.appearance.items.iter().flat_map(|i| i.effects());
-                    c.children().is_some() || has_closed_part(c) || c.appearance.effects.iter().chain(rows).any(reshapes)
-                });
+                // The fill paints the region that a clip group clips to.
+                return children.first().is_some_and(|c| clips_to_area(c) || has_closed_part(c));
             }
             joins_members(n) || children.iter().any(|c| c.visible && has_closed_part(c))
         }
@@ -1252,10 +1262,44 @@ mod tests {
 
     #[test]
     fn the_fill_of_a_clip_group_goes_by_its_clipping_path() {
-        let offset = Effect { id: "path.offsetPath".into(), params: serde_json::Value::Null, visible: true };
-        for (closed, effect, nothing) in [(false, None, true), (true, None, false), (false, Some(offset), false)] {
-            let mut clip = path(11, &[closed], Appearance::default());
-            clip.appearance.effects.extend(effect);
+        let effect = |id: &str| Effect { id: id.into(), params: serde_json::Value::Null, visible: true };
+        // A compound path of `subpaths` goes by them, as a path does.
+        let compound = |subpaths: &[bool]| {
+            let children = subpaths.iter().enumerate().map(|(i, c)| Arc::new(path(20 + i as u64, &[*c], Appearance::default()))).collect();
+            Node::new(NodeId(11), NodeKind::Compound { children, rule: FillRule::EvenOdd })
+        };
+        let one = |closed: bool, own: Option<&str>| {
+            let mut n = path(11, &[closed], Appearance::default());
+            n.appearance.effects.extend(own.map(effect));
+            n
+        };
+        // `id` on the stroke, which is the only item without `both`.
+        let on_stroke = |id: &str, both: bool| {
+            let mut look = stroked();
+            look.items.retain(|i| both || !i.is_fill());
+            look.items.iter_mut().filter(|i| !i.is_fill()).for_each(|i| i.effects_mut().push(effect(id)));
+            path(11, &[false], look)
+        };
+        let mut offset_member = compound(&[false, false]);
+        if let Some(first) = offset_member.children_mut().and_then(|members| members.first_mut()) {
+            Arc::make_mut(first).appearance.effects.push(effect("path.offsetPath"));
+        }
+        let cases = [
+            ("an open path", one(false, None), true),
+            ("a closed path", one(true, None), false),
+            ("an open path that an effect closes", one(false, Some("path.offsetPath")), false),
+            ("an open path cut into dashes", one(false, Some("addon.path.dashes")), true),
+            ("an open path split at its anchors", one(false, Some("addon.path.split")), true),
+            ("a closed path cut into dashes", one(true, Some("addon.path.dashes")), false),
+            ("a stroke cut into dashes", on_stroke("addon.path.dashes", false), true),
+            ("a stroke that an effect closes", on_stroke("path.offsetPath", false), false),
+            ("the united pieces of a fill and a dashed stroke", on_stroke("addon.path.dashes", true), false),
+            ("the united pieces of a fill and a roughened stroke", on_stroke("distort.roughen", true), false),
+            ("open paths in a compound path", compound(&[false, false]), true),
+            ("open and closed paths in a compound path", compound(&[false, true]), false),
+            ("an open path that an effect closes in a compound path", offset_member, false),
+        ];
+        for (what, clip, nothing) in cases {
             let mut g = Node::group(NodeId(10), vec![Arc::new(clip), Arc::new(path(12, &[true], filled()))]);
             if let NodeKind::Group { clip, .. } = &mut g.kind {
                 *clip = true;
@@ -1263,7 +1307,8 @@ mod tests {
             let mut ap = filled();
             close_parts(&mut ap);
             assert!(ap.items.iter().any(fills_only_closed));
-            assert_eq!(ap.items.iter().filter(|i| fills_only_closed(i)).all(|i| fills_nothing(&g, i)), nothing);
+            let paints_nothing = ap.items.iter().filter(|i| fills_only_closed(i)).all(|i| fills_nothing(&g, i));
+            assert_eq!(paints_nothing, nothing, "{what}");
         }
     }
 

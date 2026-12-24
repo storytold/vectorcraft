@@ -3628,15 +3628,24 @@ fn a_groups_fill_leaves_out_the_open_paths_its_own_effects_close() {
 }
 
 /// The region of an open clipping path stays out of the fill around it beside a member that its own
-/// effect reshapes, as it does without one.
+/// effect reshapes, as it does without one: also when the clipping path has an effect that leaves it
+/// open.
 #[test]
 fn a_groups_fill_leaves_out_an_open_clipping_path_beside_a_member_with_an_effect() {
+    for own in [None, Some("addon.path.split"), Some("addon.path.dashes")] {
+        fill_leaves_out_an_open_clipping_path(own);
+    }
+}
+
+fn fill_leaves_out_an_open_clipping_path(own: Option<&str>) {
     let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0));
     let line = craft_geom::SubPath::polyline(&[Point::new(60.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 20.0)], false);
     let mut clip = Node::path(NodeId(2), PathData::single(line), Appearance::default());
     if let NodeKind::Path { clipping, .. } = &mut clip.kind {
         *clipping = true;
     }
+    // One long dash: the first anchors, which enclose an area.
+    clip.appearance.effects.extend(own.map(|id| effect(id, serde_json::json!({"dash1": 35.0, "gap1": 100.0}))));
     let mut mask = Node::group(NodeId(3), vec![Arc::new(clip), Arc::new(Node::path(NodeId(4), square(60.0), Appearance::default()))]);
     if let NodeKind::Group { clip, .. } = &mut mask.kind {
         *clip = true;
@@ -3657,8 +3666,8 @@ fn a_groups_fill_leaves_out_an_open_clipping_path_beside_a_member_with_an_effect
             rights.push(b.x1);
         }
     });
-    assert!(!rights.is_empty(), "the square is filled");
-    assert!(rights.iter().all(|x| *x < 50.0), "the fill reaches {rights:?}");
+    assert!(!rights.is_empty(), "{own:?}: the square is filled");
+    assert!(rights.iter().all(|x| *x < 50.0), "{own:?}: the fill reaches {rights:?}");
 }
 
 /// The fill of a group leaves out the open steps of a blend in it whose own effect closes them, in
