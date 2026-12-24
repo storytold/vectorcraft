@@ -115,11 +115,13 @@ fn cmyk_tiffs_are_written_as_png() {
 /// Internal CSS also writes the fill and stroke as presentation attributes, which the style rules
 /// override: a reader that skips `<style>` leaves an unfilled shape and a hole unpainted, draws
 /// strokes, and paints a filled shape in its color and opacity, not in the initial opaque black
-/// fill. A reader of the style sheet draws what presentation attributes draw (#10564).
+/// fill. The opacity of a stroke written as a group (a line with its arrowhead, brush art) and of
+/// an object stays too, and kept hidden art stays hidden. A reader of the style sheet draws what
+/// presentation attributes draw (#10564).
 #[test]
 fn internal_css_paint_reads_without_the_style_sheet() {
     use craft_svg::tree::draw::resvg;
-    use vectorcraft_doc::{FillLayer, StrokeLayer};
+    use vectorcraft_doc::{Arrowhead, FillLayer, StrokeLayer};
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let stroke = StrokeLayer { opacity: 0.5, ..StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 255)), 6.0) };
@@ -143,6 +145,23 @@ fn internal_css_paint_reads_without_the_style_sheet() {
     let mut frame = Node::new(d.alloc_id(), NodeKind::Compound { children: children.to_vec(), rule: FillRule::EvenOdd });
     frame.appearance = filled(Color::rgb8(0, 255, 0), 1.0).into();
     d.insert(Some(l), usize::MAX, frame).unwrap();
+    // Faded strokes written as groups: a line with its arrowhead, and brush art.
+    let faded_line = |width: f64| StrokeLayer { opacity: 0.5, ..StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 255)), width) };
+    let arrow = StrokeLayer { end_arrow: Some(Arrowhead::Triangle), ..faded_line(4.0) };
+    let brush = StrokeLayer { brush: Some("Tapered Stroke".into()), ..faded_line(4.0) };
+    for (stroke, from, to) in [(arrow, (68.0, 50.0), (92.0, 50.0)), (brush, (5.0, 3.0), (95.0, 3.0))] {
+        let line = shapes::line(Point::new(from.0, from.1), Point::new(to.0, to.1));
+        let n = Node::path(d.alloc_id(), line, Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() });
+        d.insert(Some(l), usize::MAX, n).unwrap();
+    }
+    // A black object at half opacity, and a hidden one inside the unfilled shape.
+    let black = |id, r| Node::path(id, shapes::rectangle(r), filled(Color::rgb8(0, 0, 0), 1.0));
+    let mut half = black(d.alloc_id(), Rect::new(45.0, 70.0, 60.0, 95.0));
+    half.opacity = 0.5;
+    d.insert(Some(l), usize::MAX, half).unwrap();
+    let mut hidden = black(d.alloc_id(), Rect::new(18.0, 18.0, 28.0, 28.0));
+    hidden.visible = false;
+    d.insert(Some(l), usize::MAX, hidden).unwrap();
     let render = |svg: &str| {
         let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).expect("parse");
         let mut pm = resvg::tiny_skia::Pixmap::new(100, 100).unwrap();
@@ -151,7 +170,7 @@ fn internal_css_paint_reads_without_the_style_sheet() {
         pm
     };
     let at = |pm: &resvg::tiny_skia::Pixmap, x: u32, y: u32| pm.pixel(x, y).map(|p| [p.red(), p.green(), p.blue()]).unwrap();
-    let css = export(&d, &ExportOptions { styling: Styling::InternalCss, ..Default::default() });
+    let css = export(&d, &ExportOptions { styling: Styling::InternalCss, hidden_layers: true, ..Default::default() });
     let (start, end) = (css.find("<style").expect("a style sheet"), css.find("</style>").expect("its end") + "</style>".len());
     let bare = render(&format!("{}{}", &css[..start], &css[end..]));
     let [r, g, b] = at(&bare, 35, 35);
@@ -166,7 +185,13 @@ fn internal_css_paint_reads_without_the_style_sheet() {
     assert!(r > 240 && g > 240 && b > 240, "the frame's hole stays unpainted: {:?}", [r, g, b]);
     let [r, g, b] = at(&bare, 10, 35);
     assert!(b > 240 && r > 90 && r < 165 && g > 90 && g < 165, "the faded stroke is drawn: {:?}", [r, g, b]);
-    let plain = render(&export(&d, &ExportOptions::default()));
+    let [r, g, b] = at(&bare, 73, 50);
+    assert!(b > 240 && r > 90 && r < 165 && g > 90 && g < 165, "the line with an arrowhead keeps its opacity: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 52, 82);
+    assert!(r > 90 && r < 165 && g == r && b == r, "the object keeps its opacity: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 23, 23);
+    assert!(r > 240 && g > 240 && b > 240, "the hidden object stays hidden: {:?}", [r, g, b]);
+    let plain = render(&export(&d, &ExportOptions { hidden_layers: true, ..Default::default() }));
     assert!(bare.data() == plain.data(), "without the style sheet, the picture presentation attributes give");
     assert!(render(&css).data() == plain.data(), "with the style sheet, the picture presentation attributes give");
 }

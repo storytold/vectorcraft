@@ -138,8 +138,8 @@ pub enum Styling {
     /// `style="&st1;"`, each distinct declaration block an XML entity declared in the DOCTYPE.
     #[serde(rename = "entities")]
     StyleEntities,
-    /// `class="cls-1"` with a `<style>` element in `<defs>`. The fill and stroke are written
-    /// as attributes too, for readers that skip `<style>`.
+    /// `class="cls-1"` with a `<style>` element in `<defs>`. The fill, stroke, opacity and
+    /// `display` are written as attributes too, for readers that skip `<style>`.
     #[serde(rename = "css")]
     InternalCss,
 }

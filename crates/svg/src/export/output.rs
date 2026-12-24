@@ -421,9 +421,11 @@ impl Writer<'_> {
                 // (https://www.w3.org/TR/SVG11/styling.html#UsingPresentationAttributes). A reader
                 // that skips `<style>` otherwise takes their initial values: an opaque black fill
                 // under the nonzero rule, also in unfilled shapes and holes, and no stroke (#10564).
+                // So are the opacity, which a fill or stroke drawn as a group (outlines, brush art,
+                // an image) has on that group, and `display`, which hides kept hidden art.
                 let paint: String = props
                     .iter()
-                    .filter(|(k, _)| k.starts_with("fill") || k.starts_with("stroke") || *k == "paint-order")
+                    .filter(|(k, _)| k.starts_with("fill") || k.starts_with("stroke") || matches!(*k, "paint-order" | "opacity" | "display"))
                     .map(|(k, v)| format!(" {k}=\"{}\"", xml_escape(v)))
                     .collect();
                 let i = self.class(css::declarations(props));
