@@ -55,14 +55,14 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         return vec![];
     }
     let search = Search { file, all: callables(m) };
-    // The first lookup of each document.
-    let mut found: BTreeMap<usize, Hit> = BTreeMap::new();
+    // The first lookup of each document in each test.
+    let mut found: BTreeMap<(usize, Option<usize>), Hit> = BTreeMap::new();
     for (at, name, method) in calls_at(m, 0, m.len()) {
         if !method || !LOOKUPS.contains(&name.as_str()) || !in_regions(&file.regions, at) {
             continue;
         }
-        let Some((id_at, _)) = arguments(m, at).first().and_then(|&id| whole_call(m, id)).filter(|(_, name)| name == "NodeId") else { continue };
-        let Some(&id) = arguments(m, id_at).first() else { continue };
+        let Some(&id) = arguments(m, at).first() else { continue };
+        let id = search.inner(id).unwrap_or(id);
         let (helper, places) = search.places(at, receiver(m, at), id);
         for (place, doc, id) in places {
             let Some((document, note, through)) = search.numbers(id).into_iter().find_map(|id| search.reused(doc, id)) else { continue };
@@ -71,7 +71,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             for (from, to) in through.into_iter().chain(helper).chain(around) {
                 hit.gates.extend(file.lines.of(from)..=file.lines.of(to));
             }
-            let first = found.entry(document).or_insert_with(|| hit.clone());
+            let first = found.entry((document, around.map(|(from, _)| from))).or_insert_with(|| hit.clone());
             if hit.line < first.line {
                 *first = hit;
             }
@@ -105,27 +105,55 @@ impl Search<'_> {
     fn reused(&self, doc: Span, id: u64) -> Option<(usize, String, Vec<Span>)> {
         let bake = self.bake(doc, 0);
         if id == LAYER {
-            let new = bake.map_or(doc, |(_, new)| new);
-            let mut through = self.kept(new, id, 0)?.through;
-            through.extend(self.inserted(new, 0)?.into_iter().find_map(|node| self.makes_one(node, 0))?);
+            let (new, mut through) = bake.map_or((doc, vec![]), |(_, new, through)| (new, through));
+            through.extend(self.kept(new, id, 0)?.through);
+            through.extend(self.inserted(new, 0)?.into_iter().find_map(|node| self.makes_one(node, None, 0))?);
             let note = "inserts an object as `NodeId(1)`, which is the id of the layer of a new document, and looks 1 up".to_owned();
             return Some((new.0, note, through));
         }
-        let (at, new) = bake?;
+        let (at, new, mut through) = bake?;
         let kept = self.kept(new, id, 0).filter(|kept| id > LAYER && !kept.raised && !kept.fixed)?;
-        Some((at, format!("looks up the object {id} after a bake that can give other art that id"), kept.through))
+        through.extend(kept.through);
+        Some((at, format!("looks up the object {id} after a bake that can give other art that id"), through))
     }
 
-    /// The bake that gives the document of the expression: where it is, and the document that it reads.
-    fn bake(&self, span: Span, steps: usize) -> Option<(usize, Span)> {
+    /// What the call at `at` gives the parameter of `callee` that the expression is, or the expression.
+    fn given(&self, callee: usize, at: usize, span: Span) -> Option<Span> {
+        let m = &self.file.m;
+        match self.name(span).and_then(|(from, name)| source(m, &self.all, &name, from)) {
+            Some(Source::Param(owner, index)) if owner == callee => arguments(m, at).get(index).copied(),
+            _ => Some(span),
+        }
+    }
+
+    /// The bake that gives the document of the expression: where it is, the document that it reads, and
+    /// the functions between.
+    fn bake(&self, span: Span, steps: usize) -> Option<(usize, Span, Vec<Span>)> {
         let m = &self.file.m;
         if let Some((from, name)) = self.name(span) {
             let Source::Let(value) = source(m, &self.all, &name, from).filter(|_| steps < STEPS)? else { return None };
             return self.bake(value, steps + 1);
         }
         let (from, to) = unborrowed(m, span);
-        let (at, ..) = calls_at(m, from, to).into_iter().find(|(_, name, method)| !method && BAKES.contains(&name.as_str()))?;
-        Some((at, *arguments(m, at).first()?))
+        if let Some((at, ..)) = calls_at(m, from, to).into_iter().find(|(_, name, method)| !method && BAKES.contains(&name.as_str())) {
+            return Some((at, *arguments(m, at).first()?, vec![]));
+        }
+        let (at, name) = whole_call(m, span).filter(|_| steps < STEPS)?;
+        let [callee] = called(self.file, &self.all, &name, at)[..] else { return None };
+        let (bake, new, mut through) = self.bake(self.result(callee)?, steps + 1)?;
+        through.push(self.all[callee].span);
+        let given = self.given(callee, at, new)?;
+        // The function can change the document that it gets before the bake.
+        if let Some((from, name)) = self.name(new).filter(|_| given != new) {
+            let changes = |at: usize| {
+                let rest = norm(&m[at + name.len()..from]);
+                !rest.starts_with('.') || [".alloc_id(", ".fix_next_id(", ".raise_next_id("].iter().any(|call| rest.starts_with(call))
+            };
+            if words(m, name.as_bytes(), self.all[callee].body.0, from).into_iter().any(changes) {
+                return None;
+            }
+        }
+        Some((bake, given, through))
     }
 
     /// Whether the document of the expression keeps `id` for the object that has it. `None` when the
@@ -143,7 +171,7 @@ impl Search<'_> {
             if words(m, name.as_bytes(), value.1, from).into_iter().any(lent) {
                 return None;
             }
-            for (at, call) in self.methods(&name, (value.1, from)) {
+            for (at, call) in self.methods(&name, value, from) {
                 match call.as_str() {
                     "alloc_id" => return None,
                     "fix_next_id" => kept.fixed = true,
@@ -151,7 +179,7 @@ impl Search<'_> {
                         let next = arguments(m, at).first().and_then(|&(from, to)| number(&m[from..to]));
                         kept.raised |= next.is_none_or(|next| next > id);
                     }
-                    "insert" => kept.fixed &= !arguments(m, at).iter().any(|&arg| self.writes(arg, id, 0)),
+                    "insert" => kept.fixed &= !arguments(m, at).get(2).is_some_and(|&node| self.writes(node, id, 0)),
                     _ => {}
                 }
             }
@@ -167,13 +195,13 @@ impl Search<'_> {
         Some(kept)
     }
 
-    /// The methods called on the local `name` in the span.
-    fn methods(&self, name: &str, (from, to): Span) -> impl Iterator<Item = (usize, String)> {
+    /// The methods called before `to` on the local `name` that has this value.
+    fn methods(&self, name: &str, value: Span, to: usize) -> impl Iterator<Item = (usize, String)> {
         let m = &self.file.m;
-        let own = calls_at(m, from, to).into_iter().filter(move |&(at, _, method)| {
+        let own = calls_at(m, value.1, to).into_iter().filter(move |&(at, _, method)| {
             method && {
                 let (from, to) = receiver(m, at);
-                &m[from..to] == name.as_bytes()
+                &m[from..to] == name.as_bytes() && source(m, &self.all, name, from) == Some(Source::Let(value))
             }
         });
         own.map(|(at, call, _)| (at, call))
@@ -207,32 +235,39 @@ impl Search<'_> {
         Some((start, close))
     }
 
-    /// Whether the expression has the number `id`, also in the `let` of a local, in what a call gives a
-    /// parameter, or as the id that a function of the file writes.
+    /// Whether the expression makes an object with the id `id`: `NodeId(id)`, or a function that gets
+    /// the number first (`group(id)`), also in the `let` of a local, in what a call gives a parameter,
+    /// or in a function of the file.
     fn writes(&self, span: Span, id: u64, steps: usize) -> bool {
         let m = &self.file.m;
-        let here = m[span.0..span.1].split(|&c| !is_ident(c)).any(|word| number(word) == Some(id));
+        let first = |at: usize| arguments(m, at).first().is_some_and(|&arg| self.numbers(arg).contains(&id));
+        let here = calls_at(m, span.0, span.1).into_iter().any(|(at, _, method)| !method && first(at));
         let local = |(at, name): (usize, String)| match source(m, &self.all, &name, at) {
             Some(Source::Let(value)) => self.writes(value, id, steps + 1),
             Some(Source::Param(callee, index)) => calls_of(self.file, &self.all, callee)
                 .into_iter()
-                .any(|(_, args)| args.get(index).is_some_and(|&arg| self.writes(arg, id, steps + 1))),
+                .any(|(_, args)| args.get(index).is_some_and(|&arg| self.numbers(arg).contains(&id) || self.writes(arg, id, steps + 1))),
             None => false,
         };
-        let in_function =
-            |body: Span| calls_at(m, body.0, body.1).into_iter().any(|(at, name, _)| name == "NodeId" && self.numbers_in(at).contains(&id));
-        here || steps < STEPS && (locals(m, span).into_iter().any(local) || self.functions(span).into_iter().any(|i| in_function(self.all[i].body)))
+        let function = |(call, callee): (usize, usize)| {
+            let body = self.all[callee].body;
+            let made = calls_at(m, body.0, body.1).into_iter().filter(|(_, name, _)| name == "NodeId");
+            let mut ids = made.filter_map(|(at, ..)| self.given(callee, call, *arguments(m, at).first()?));
+            ids.any(|given| self.numbers(given).contains(&id))
+        };
+        here || steps < STEPS && (locals(m, span).into_iter().any(local) || self.functions(span).into_iter().any(function))
     }
 
-    /// The functions and closures of the file that the expression calls, without the one around it.
-    fn functions(&self, span: Span) -> Vec<usize> {
+    /// The calls of the expression that run functions and closures of the file, without the one around
+    /// it, and what they run.
+    fn functions(&self, span: Span) -> Vec<(usize, usize)> {
         let calls = calls_at(&self.file.m, span.0, span.1).into_iter().filter(|(_, _, method)| !method);
         let first = calls.filter_map(|(at, name, _)| Some((at, *called(self.file, &self.all, &name, at).first()?)));
-        first.filter(|&(at, callee)| !contained(self.all[callee].span, at)).map(|(_, callee)| callee).collect()
+        first.filter(|&(at, callee)| !contained(self.all[callee].span, at)).collect()
     }
 
-    /// The objects that the new document of the expression gets in its layer. `None` when the document
-    /// does not keep the layer it starts with.
+    /// The objects that the new document of the expression gets. They all come after the layer it starts
+    /// with, or the result is `None`.
     fn inserted(&self, span: Span, steps: usize) -> Option<Vec<Span>> {
         let m = &self.file.m;
         if steps > STEPS {
@@ -241,13 +276,8 @@ impl Search<'_> {
         let Some((from, name)) = self.name(span) else {
             let (at, name) = whole_call(m, span)?;
             let [callee] = called(self.file, &self.all, &name, at)[..] else { return Some(vec![]) };
-            let args = arguments(m, at);
-            // This call alone gives the parameter of the function.
-            let given = |node: Span| match self.name(node).and_then(|(from, name)| source(m, &self.all, &name, from)) {
-                Some(Source::Param(owner, index)) if owner == callee => args.get(index).copied(),
-                _ => Some(node),
-            };
-            return Some(self.inserted(self.result(callee)?, steps + 1)?.into_iter().filter_map(given).collect());
+            let nodes = self.inserted(self.result(callee)?, steps + 1)?.into_iter();
+            return Some(nodes.filter_map(|node| self.given(callee, at, node)).collect());
         };
         let Source::Let(value) = source(m, &self.all, &name, from)? else { return None };
         let replaced = |at: usize| {
@@ -262,20 +292,21 @@ impl Search<'_> {
             return None;
         }
         let mut nodes = self.inserted(value, steps + 1)?;
-        for (at, _) in self.methods(&name, (value.1, from)).filter(|(_, call)| call == "insert") {
-            // Without a parent, the object can come before the layer.
-            if let [parent, _, node] = arguments(m, at)[..]
-                && m[parent.0..parent.1] != *b"None"
-            {
-                nodes.push(node);
+        for (at, _) in self.methods(&name, value, from).filter(|(_, call)| call == "insert") {
+            let [parent, index, node] = arguments(m, at)[..] else { continue };
+            // An object without a parent is a layer, which can come before the first one.
+            if norm(&m[parent.0..parent.1]) == "None" && number(&m[index.0..index.1]).is_none_or(|index| index == 0) {
+                return None;
             }
+            nodes.push(node);
         }
         Some(nodes)
     }
 
     /// The functions between, when the expression makes an object with the id `NodeId(1)`, also in a
-    /// local or a function of the file.
-    fn makes_one(&self, span: Span, steps: usize) -> Option<Vec<Span>> {
+    /// local or a function of the file. `call` is the call that runs the function around the expression,
+    /// and that function.
+    fn makes_one(&self, span: Span, call: Option<(usize, usize)>, steps: usize) -> Option<Vec<Span>> {
         let m = &self.file.m;
         let written = calls_at(m, span.0, span.1).into_iter().any(|(at, name, _)| {
             // `Node::path(NodeId(1), …)`, not `d.node(NodeId(1))`.
@@ -285,37 +316,44 @@ impl Search<'_> {
                 let start = call.len() - call.iter().rev().take_while(|&&c| is_ident(c)).count();
                 Some(m[..start].ends_with(b"Node::") && &call[start..] != b"layer")
             };
-            name == "NodeId" && self.numbers_in(at) == [LAYER] && made() == Some(true)
+            let id = || {
+                let id = *arguments(m, at).first()?;
+                call.map_or(Some(id), |(call, callee)| self.given(callee, call, id))
+            };
+            name == "NodeId" && made() == Some(true) && id().is_some_and(|id| self.numbers(id) == [LAYER])
         });
         if written || steps == STEPS {
             return written.then(Vec::new);
         }
         let local = |(at, name): (usize, String)| match source(m, &self.all, &name, at) {
-            Some(Source::Let(value)) => self.makes_one(value, steps + 1),
+            Some(Source::Let(value)) => self.makes_one(value, call, steps + 1),
             _ => None,
         };
-        let function = |callee: usize| {
-            let mut through = self.makes_one(self.all[callee].body, steps + 1)?;
+        let function = |(at, callee): (usize, usize)| {
+            let mut through = self.makes_one(self.all[callee].body, Some((at, callee)), steps + 1)?;
             through.push(self.all[callee].span);
             Some(through)
         };
         locals(m, span).into_iter().find_map(local).or_else(|| self.functions(span).into_iter().find_map(function))
     }
 
-    fn numbers_in(&self, id: usize) -> Vec<u64> {
-        arguments(&self.file.m, id).first().map_or(vec![], |&span| self.numbers(span))
+    /// The number of the id that the expression makes: `id` of `NodeId(id)`.
+    fn inner(&self, span: Span) -> Option<Span> {
+        let (at, _) = whole_call(&self.file.m, span).filter(|(_, name)| name == "NodeId")?;
+        arguments(&self.file.m, at).first().copied()
     }
 
-    /// The numbers that the expression can be: one written out, that of a local, or each of a list that
-    /// a `for` or a closure goes through (`for id in [1, 2]`, `[1, 2].map(|id| …)`).
+    /// The numbers that the expression can be, also in a `NodeId`: one written out, that of a local, or
+    /// each of a list that a `for` or a closure goes through (`for id in [1, 2]`, `[1, 2].map(|id| …)`).
     fn numbers(&self, span: Span) -> Vec<u64> {
         let m = &self.file.m;
+        let span = self.inner(span).unwrap_or(span);
         if let Some(one) = number(&m[span.0..span.1]) {
             return vec![one];
         }
         let Some((from, name)) = self.name(span) else { return vec![] };
         let list = match binding(m, &self.all, &name, from) {
-            Some((_, Some(Source::Let((from, to))))) => return number(&m[from..to]).into_iter().collect(),
+            Some((_, Some(Source::Let(value)))) => return if value.1 <= from { self.numbers(value) } else { vec![] },
             Some((at, None)) if m[at..].starts_with(b"for") => words(m, b"in", at, from).first().map(|&word| skip_ws(m, word + "in".len())),
             Some((at, None)) if m[at] == b'|' => {
                 let call = m[..at].trim_ascii_end().strip_suffix(b"(").map(<[u8]>::trim_ascii_end);
@@ -325,7 +363,8 @@ impl Search<'_> {
         };
         let Some(open) = list.filter(|&at| m[at] == b'[') else { return vec![] };
         let each = matching(m, open).map_or(vec![], |close| split_args(m, open + 1, close));
-        each.into_iter().map(|(from, to)| number(&m[from..to])).collect::<Option<_>>().unwrap_or_default()
+        let each = each.into_iter().map(|one| self.inner(one).unwrap_or(one));
+        each.map(|(from, to)| number(&m[from..to])).collect::<Option<_>>().unwrap_or_default()
     }
 
     /// The local that the whole expression names, without its `&` and a `.clone()`, and where it is.
@@ -384,6 +423,9 @@ mod tests {
             "assert!(out.node(NodeId(900)).is_some());",
             "assert_eq!(out.index_path(vectorcraft_doc::NodeId(900)), None);",
             "let id = 900;\nassert!(out.node(NodeId(id)).is_some());",
+            "let id = NodeId(900);\nassert!(out.node(id).is_some());",
+            "for id in [NodeId(900), NodeId(910)] {\nassert!(out.node(id).is_some());\n}",
+            "let live = |id: NodeId| out.node(id).is_some();\nassert!(live(NodeId(900)));",
             "for id in [900, 910] {\nassert!(out.node(NodeId(id)).is_some());\n}",
             "let [a, b] = [900, 910].map(|id| out.node(NodeId(id)).unwrap());",
             "let live = |id: u64| out.node(NodeId(id)).is_some();\nassert!(live(900));",
@@ -397,6 +439,8 @@ mod tests {
             "let d = doc_with(group(900));\nlet out = crate::bake_document(&d).unwrap();",
             "let d = doc_with(group(900));\nlet out = with_allowance(0, || bake(&d, None)).unwrap();",
             "let make = |n: Node| {\nlet mut d = Document::new(9.0, 9.0);\nd.insert(None, 0, n).unwrap();\nd\n};\nlet out = bake(&make(group(900)), None).unwrap();",
+            "let baked = |n: Node| bake_document(&doc_with(n)).unwrap();\nlet out = baked(group(900));",
+            "let baked = |d: &Document| {\nlet out = bake_document(d).unwrap();\nout\n};\nlet out = baked(&doc_with(group(900)));",
             "let d = Document::new(9.0, 9.0);\nlet d = bake_document_placing_symbols(&d, true, ALL).unwrap();\nlet out = d.clone();",
         ] {
             assert_eq!(notes(&format!("{made}\nassert!(out.node(NodeId(900)).is_some());")), after_a_bake(900), "{made}");
@@ -424,6 +468,9 @@ mod tests {
             ("add(&mut d, group(910));\n", 0),
             ("d.fix_next_id();\nd.insert(Some(l), 0, nine()).unwrap();\n", 1),
             ("d.fix_next_id();\nd.insert(Some(l), 0, square()).unwrap();\n", 0),
+            ("let path = |x: f64, id: u64| Node::path(NodeId(id), at(x));\nd.fix_next_id();\nd.insert(Some(l), 0, path(5.0, 900)).unwrap();\n", 1),
+            ("d.fix_next_id();\nd.insert(Some(l), 900, rect(11, 900.0)).unwrap();\n", 0),
+            ("let baked = |d: &Document| {\nlet mut d = d.clone();\nd.fix_next_id();\nbake_document(&d).unwrap()\n};\n", 1),
         ] {
             let nine = "fn nine() -> Node {\nNode::group(NodeId(900), vec![])\n}\n";
             assert_eq!(notes(&format!("{nine}{NEW}{between}{BAKED}{looked_up}")).len(), found, "{between}");
@@ -436,6 +483,11 @@ mod tests {
             assert_ne!(fixed, HELPERS);
             let made = "let out = bake_document(&doc_with(group(900))).unwrap();";
             assert_eq!(hits(&format!("{fixed}#[test]\nfn t() {{\n{made}\n{looked_up}\n}}\n")).len(), found, "{fixed}");
+        }
+        // In the function that bakes the document it gets.
+        for (first, found) in [("", 1), ("d.walk(|_| ());", 1), ("d.raise_next_id(10_000);", 0), ("fix(&mut d);", 0)] {
+            let baked = format!("let baked = |mut d: Document| {{\n{first}\nbake_document(&d).unwrap()\n}};\nlet out = baked(doc_with(group(900)));");
+            assert_eq!(notes(&format!("{baked}\n{looked_up}")).len(), found, "{first}");
         }
         for body in [
             format!("{NEW}assert!(d.node(NodeId(900)).is_some());"),
@@ -461,6 +513,12 @@ mod tests {
             "d.insert(Some(l), 0, Node::group(NodeId(1), vec![])).unwrap();",
             "d.insert(Some(l), 0, Node::group(NodeId(10), vec![Arc::new(square())])).unwrap();",
             "let n = square();\nd.insert(Some(l), 0, n).unwrap();\nd.fix_next_id();",
+            "d.insert(Some(d.layers[0].id), 0, square()).unwrap();",
+            "d.insert(\n    Some(NodeId(1)),\n    0,\n    square(),\n).unwrap();",
+            "let layer = d.default_layer();\nd.insert(layer, 0, square()).unwrap();",
+            "d.insert(None, 1, layer(5)).unwrap();\nd.insert(Some(l), 0, square()).unwrap();",
+            "d.insert(Some(l), 0, group(10)).unwrap();\nd.insert(Some(NodeId(10)), 0, square()).unwrap();",
+            "let one = |id: u64| Node::group(NodeId(id), vec![]);\nd.insert(Some(l), 0, one(1)).unwrap();",
         ] {
             assert_eq!(notes(&format!("{d}{insert}\n{looked_up}")), one, "{insert}");
         }
@@ -471,6 +529,9 @@ mod tests {
             "let n = square();",
             "d.insert(Some(NodeId(1)), 0, Node::group(NodeId(10), vec![])).unwrap();",
             "d.insert(None, 0, square()).unwrap();",
+            "let top = d.insert(None, 0, layer(5)).unwrap();\nd.insert(Some(top), 0, square()).unwrap();",
+            "d.insert(\n    None,\n    0,\n    layer(5),\n).unwrap();\nd.insert(Some(NodeId(5)), 0, square()).unwrap();",
+            "let one = |id: u64| Node::group(NodeId(id), vec![]);\nd.insert(Some(l), 0, one(7)).unwrap();",
             "d.layers.truncate(0);\nd.insert(Some(l), 0, square()).unwrap();",
             "d.layers = vec![own()];\nd.insert(Some(l), 0, square()).unwrap();",
             "d.layers[0] = own();\nd.insert(Some(l), 0, square()).unwrap();",
@@ -499,6 +560,10 @@ mod tests {
         for (line, changed) in [(4, true), (15, true), (16, true), (8, true), (11, false)] {
             assert_eq!(touches(&found[0], Some(&BTreeSet::from([line]))), changed, "line {line}");
         }
+        // Two tests through one function with the bake: the second counts on its own.
+        let check = "fn check(id: u64) {\nlet out = bake_document(&doc_with(group(id))).unwrap();\nassert!(out.node(NodeId(id)).is_some());\n}\n";
+        let two = hits(&format!("{HELPERS}{check}#[test]\nfn a() {{\ncheck(900);\n}}\n#[test]\nfn b() {{\ncheck(910);\n}}\n"));
+        assert_eq!(two.iter().map(|h| h.test.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         // The function that makes the object with the id of the layer.
         let one = hits(&format!("{HELPERS}#[test]\nfn t() {{\nlet d = doc_with(square());\nassert!(d.node(NodeId(1)).is_some());\n}}\n"));
         for (line, changed) in [(11, true), (8, false)] {
