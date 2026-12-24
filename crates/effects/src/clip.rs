@@ -259,8 +259,13 @@ fn members_cut(n: &Node) -> Option<Node> {
         ch.remove(0);
     }
     clear_paint_beside_glyphs(&mut m);
-    clear_group_paint(&mut m);
-    let shapes = crate::pathfinder_children(None, &m, Some(&glyph_runs))?;
+    let compound = m.is_compound_shape();
+    clear_reshaped_group_paint(&mut m, compound);
+    let mut shapes = {
+        let _on_shapes = crate::group::OnShapesOnly::enter();
+        crate::pathfinder_children(None, &m, Some(&glyph_runs))?
+    };
+    crate::group::clear_region_marks(&mut shapes);
     // An operation past its budget gives the members themselves back.
     let members = m.children_mut()?;
     if shapes.len() == members.len() && shapes.iter().zip(members.iter()).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)) {
@@ -322,12 +327,15 @@ fn clear_paint_beside_glyphs(n: &mut Node) {
     }
 }
 
-/// Clear the own fills and strokes of the groups and layers in `n`, at every depth: an operation gives
-/// them shapes beside what the members draw, which are no part of the region it clips to. Those of
-/// `n` itself and of compound shapes stay. A Divide effect of a group that had a visible fill keeps the
-/// pieces that this fill paints, with Remove Unpainted Artwork too. Members without such a group stay
-/// shared.
-fn clear_group_paint(n: &mut Node) {
+/// Clear the own fills and strokes of the groups and layers in `n`, at every depth, that a geometry
+/// effect of the group or around it reshapes, or that are in a compound shape or a live object: the
+/// evaluation gives them shapes beside what the members draw, which are no part of the region an
+/// operation clips to. Those of `n` itself and of compound shapes stay, and so do those of the other
+/// groups, which add no shapes there ([`crate::group::OnShapesOnly`]). A Divide effect of a group that
+/// had a visible fill keeps the pieces that this fill paints, with Remove Unpainted Artwork too.
+/// Members without such a group stay shared. `reshaped` says that an object around the members of `n`
+/// is one of those.
+fn clear_reshaped_group_paint(n: &mut Node, reshaped: bool) {
     fn painted(n: &Node) -> bool {
         !n.is_compound_shape() && crate::group::has_own_paint(n)
     }
@@ -338,7 +346,8 @@ fn clear_group_paint(n: &mut Node) {
     let Some(ch) = n.children_mut().filter(|ch| ch.iter().any(|c| has_painted(c))) else { return };
     for c in ch.iter_mut().filter(|c| has_painted(c)) {
         let c = std::sync::Arc::make_mut(c);
-        if painted(c) {
+        let reshaped = reshaped || c.is_compound_shape() || vectorcraft_doc::live::is_live(c) || crate::has_geometry(&c.appearance.effects);
+        if reshaped && painted(c) {
             // With a fill of the group, Divide keeps every piece: the same as without the option.
             if crate::group::has_visible_fill(c) {
                 for e in c.appearance.effects.iter_mut().filter(|e| e.id == "pathfinder.divide") {
@@ -350,7 +359,7 @@ fn clear_group_paint(n: &mut Node) {
             c.appearance.items.clear();
             c.appearance.contents_index = None;
         }
-        clear_group_paint(c);
+        clear_reshaped_group_paint(c, reshaped);
     }
 }
 

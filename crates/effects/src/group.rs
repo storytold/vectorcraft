@@ -406,6 +406,7 @@ fn shape_key(p: &PathData) -> u64 {
 /// Each shape comes with its place in the order of the objects ([`OwnPaint::order`]). `segments`
 /// counts the segments of the leaves that the effects of their own fills and strokes reshape here, up
 /// to [`PATHFINDER_MAX_SEGMENTS`], and `nodes` the objects of the compound shapes that they paint.
+/// For the region of a clipping path ([`OnShapesOnly`]), the leaves with a fill of `n` are only marked.
 fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, nodes: &SymbolNodes, segments: &Cell<usize>) -> Vec<(usize, Node)> {
     /// A shape and its place in the stack: whether it has a fill, and where its top fill comes from,
     /// or its top stroke without one. `None` when nothing paints it.
@@ -421,9 +422,22 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
     if let Some(b) = crate::reshape::clip_bounds(n) {
         own.pin_gradients(b);
     }
-    let painting = |items: &[AppearanceItem]| -> Vec<AppearanceItem> { items.iter().filter(|i| paints(i)).cloned().collect() };
+    let on_shapes_only = ON_SHAPES_ONLY.get();
+    let painting = |items: &[AppearanceItem]| -> Vec<AppearanceItem> {
+        let mut items: Vec<AppearanceItem> = items.iter().filter(|i| paints(i)).cloned().collect();
+        if on_shapes_only {
+            items.retain(AppearanceItem::is_fill);
+            if reshapes(&items) {
+                items.clear();
+            }
+        }
+        items
+    };
     let (below, above) = own.split_contents();
     let (below, above) = (painting(below), painting(above));
+    if on_shapes_only && below.is_empty() && above.is_empty() {
+        return members;
+    }
 
     let mut shapes: Vec<OwnShape> = vec![];
     let mut by_key: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -511,11 +525,16 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
             let place = |items: &[AppearanceItem], side: u8| (!items.is_empty()).then(|| (items.iter().any(AppearanceItem::is_fill), side));
             let l = &mut stack[l];
             l.place = l.place.max(place(&below, BELOW)).max(place(&above, ABOVE));
-            if !below.is_empty() || !above.is_empty() {
+            if on_shapes_only {
+                // The leaf's own fills and strokes give its part of the region, so they stay as they are.
+                if let Some(fill) = above.last().or(below.last()) {
+                    l.shape.appearance.items.push(region_mark(fill));
+                }
+            } else if !below.is_empty() || !above.is_empty() {
                 add_group_paint(&mut l.shape, &below, &above);
             }
         }
-        for side in [BELOW, ABOVE].into_iter().filter(|&side| fills_of(side).next().is_some()) {
+        for side in [BELOW, ABOVE].into_iter().filter(|&side| !on_shapes_only && fills_of(side).next().is_some()) {
             // The fills on paths of their own, with the strokes that no leaf has. A stroke without the
             // effects that the fills share would hold them back.
             for at in if on_leaves(side) { s.times.min(s.leaves.len()) } else { 0 }..s.times {
@@ -1338,6 +1357,49 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
 thread_local! {
     /// Is the art evaluated now for a Hard Mix or Soft Mix ([`Mixing`])?
     static MIXING: Cell<bool> = const { Cell::new(false) };
+    /// Is the operation evaluated now for the region of a clipping path ([`OnShapesOnly`])?
+    static ON_SHAPES_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The id of the hidden effect on a fill from [`region_mark`]. No document holds it.
+const REGION_MARK: &str = "pathfinder.regionMark";
+
+/// `fill`, a fill of a group, as it is on a member's shape for the region of a clipping path: the shape
+/// counts as painted, and [`clear_region_marks`] takes the fill off the shapes the operation leaves.
+fn region_mark(fill: &AppearanceItem) -> AppearanceItem {
+    let mut fill = fill.clone();
+    if let AppearanceItem::Fill(f) = &mut fill {
+        f.effects = vec![Effect { id: REGION_MARK.into(), params: Value::Null, visible: false }];
+    }
+    fill
+}
+
+fn is_region_mark(item: &AppearanceItem) -> bool {
+    item.effects().iter().any(|e| e.id == REGION_MARK)
+}
+
+/// Take the fills of [`region_mark`] off `shapes`, the paths an operation leaves.
+pub(crate) fn clear_region_marks(shapes: &mut [Arc<Node>]) {
+    for s in shapes.iter_mut().filter(|s| s.appearance.items.iter().any(is_region_mark)) {
+        Arc::make_mut(s).appearance.items.retain(|i| !is_region_mark(i));
+    }
+}
+
+/// While it lives, the own fills of a group in an operation add no shapes to it: they only mark the
+/// members' shapes that they paint ([`region_mark`]), for Remove Unpainted Artwork, and its strokes
+/// take no part. A clipping path clips to the shapes the operation leaves of the members alone.
+pub(crate) struct OnShapesOnly(bool);
+
+impl OnShapesOnly {
+    pub(crate) fn enter() -> Self {
+        OnShapesOnly(ON_SHAPES_ONLY.replace(true))
+    }
+}
+
+impl Drop for OnShapesOnly {
+    fn drop(&mut self) {
+        ON_SHAPES_ONLY.set(self.0);
+    }
 }
 
 /// While it lives, the art evaluated is for a Hard Mix or Soft Mix when `enter` was given `true` or
@@ -1463,6 +1525,15 @@ fn pathfinder_pieces(
         if several && members.is_none() {
             members = Some(all.iter().flatten().cloned().collect());
         }
+        // In the region of a clipping path, only Remove Unpainted Artwork of Divide goes by the shapes'
+        // paint. The other operations take them in the order of the objects, whose effects they keep.
+        if ON_SHAPES_ONLY.get() && !(op == PathfinderOp::Divide && options.remove_unpainted) {
+            for (lv, order) in all.iter_mut().zip(&mut orders) {
+                let mut stacked: Vec<(usize, Node)> = std::mem::take(order).into_iter().zip(std::mem::take(lv)).collect();
+                stacked.sort_by_key(|(at, _)| *at);
+                (*order, *lv) = stacked.into_iter().unzip();
+            }
+        }
         // Crop cuts to the frontmost object, whatever paints it, and to nothing when its effects leave
         // nothing of that object. The paths that [`add_own_paint`] adds are no objects.
         if op == PathfinderOp::Crop {
@@ -1497,7 +1568,11 @@ fn pathfinder_pieces(
                 let parts: Vec<(PathData, FillRule)> = lv.iter().filter_map(geometry).collect();
                 let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
                 let key = sources.len() as u64;
-                if let Some(top) = lv.pop() {
+                let mark = lv.iter().flat_map(|l| l.appearance.items.iter()).find(|i| is_region_mark(i)).cloned();
+                if let Some(mut top) = lv.pop() {
+                    if let Some(mark) = mark.filter(|_| !has_visible_fill(&top)) {
+                        top.appearance.items.push(mark);
+                    }
                     let united = po::unite_all_with(&refs, options.precision);
                     if united.is_empty() && !parts.is_empty() {
                         collapsed.push(key);
@@ -1744,13 +1819,21 @@ fn shapes_in(doc: Option<&Document>, n: &Node, paint: Option<&SymbolNodes>) -> V
         }
         // A clip group shows its members only inside its clipping path: its outline is that
         // region, not the clipped members' own shapes, which may reach far outside it (#7289).
+        let clip = n.children().and_then(|ch| ch.first());
         if n.clips() {
-            let clip = n.children().and_then(|ch| ch.first());
+            // The clipping path takes part in an operation as its own shapes, and the region it clips
+            // to can have them in another form.
+            if ON_SHAPES_ONLY.get() {
+                clip.into_iter().for_each(|c| push(doc, c, paint, out));
+                return;
+            }
             out.extend(clip.and_then(|c| crate::clip::clip_outline(c)).map(|(bp, rule)| (PathData::from_bezpath(&bp), rule)));
             return;
         }
         let stored = n.clip_paint_bounds();
-        for c in n.children().into_iter().flatten().filter(|c| stored.is_none_or(|bounds| !bounds.excludes_node(c))) {
+        // The original shapes of a Shaper group are not drawn, so they are no part of a region.
+        let sources = usize::from(ON_SHAPES_ONLY.get() && n.extras().shaper.is_some());
+        for c in n.children().into_iter().flatten().skip(sources).filter(|c| stored.is_none_or(|bounds| !bounds.excludes_node(c))) {
             push(doc, c, paint, out);
         }
     }

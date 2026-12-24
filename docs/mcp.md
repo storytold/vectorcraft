@@ -12033,8 +12033,11 @@ fills and strokes, with two exceptions: where an envelope holds the nested group
 instance is a member of a compound shape in the nested group, whose whole area takes them. An
 unplaced gradient spans the whole nested group. The area of a compound shape takes only the paths of a member group
 without a Pathfinder effect, not where such a fill paints. The region that a clipping path with a Pathfinder effect clips
-to takes only the members' shapes too, so with `removeUnpainted` it leaves out the pieces that only a nested group's fill
-paints. A Divide effect of the nested group itself keeps them there, as elsewhere.
+to takes only the members' shapes too, not the ones that such a fill adds where an effect gives a member another shape.
+With `removeUnpainted`, a Divide effect of the clipping path or of a group in it keeps the piece of a path, compound
+path, compound shape or type that takes part as the path such a fill paints. A nested group with a geometry effect, or inside
+one with such an effect, a blend, an envelope, a repeat or another live object, does not pass its fill on there: its
+members go by their own fills. A Divide effect of that group itself still keeps the pieces its fill paints.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}

@@ -1407,6 +1407,117 @@ fn a_nested_divide_keeps_the_pieces_its_groups_own_fill_paints_in_a_clip_region(
     }
 }
 
+/// Divide with Remove Unpainted Artwork in such a clipping path keeps the pieces of the members that
+/// the own fill of a plain group in it paints, and still leaves out the pieces beside them that nothing
+/// paints. A member that an effect gives another shape is not what the fill paints.
+#[test]
+fn a_divide_around_a_filled_group_keeps_the_pieces_its_fill_paints_in_a_clip_region() {
+    let NodeKind::Group { children, .. } = overlapping_squares().kind else { panic!("a group") };
+    let [back, front] = children.as_slice() else { panic!("two squares") };
+    let mut unfilled = (**front).clone();
+    unfilled.appearance.items.clear();
+    let group = |id: u64, members: Vec<Node>| Node::group(NodeId(id), members.into_iter().map(Arc::new).collect());
+    let with = |mut n: Node, e: Effect| {
+        n.appearance.effects.push(e);
+        n
+    };
+    let filled = |mut n: Node| {
+        n.appearance = Appearance::basic(green(), Paint::None, 0.0).into();
+        n
+    };
+    let divide = || fx("pathfinder.divide", json!({"removeUnpainted": true}));
+    let outline = || fx("pathfinder.outline", json!({"removeUnpainted": true}));
+    let bare_at = |id: u64, x: f64| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 50.0, x + 100.0, 150.0)), Appearance::default());
+    let bare = |id: u64| bare_at(id, 300.0);
+    // `n` beside a square that nothing paints in a group with Divide, behind it the black square.
+    let around = |n: Node| with(group(2, vec![(**back).clone(), with(group(20, vec![n, bare(21)]), divide())]), fx("pathfinder.add", json!({})));
+
+    let mut compound = Node::new(NodeId(6), NodeKind::Compound { children: vec![Arc::new(unfilled.clone())], rule: craft_geom::FillRule::NonZero });
+    compound.appearance = Appearance::default().into();
+    let mut compound_shape = group(6, vec![unfilled.clone()]);
+    compound_shape.extras_mut().compound_shape = true;
+    // The clipped square covers part of the clipping path.
+    let clips = Node::new(NodeId(6), NodeKind::Group { children: vec![Arc::new(unfilled.clone()), Arc::new(bare_at(7, 150.0))], clip: true });
+    let moved_over = with(bare_at(7, 300.0), fx("distort.transform", json!({"moveH": -150})));
+    let mut shaper = group(6, vec![bare_at(7, 200.0), unfilled.clone()]);
+    shaper.extras_mut().shaper = Some(Box::default());
+    let mut moved_fill = filled(group(5, vec![unfilled.clone()]));
+    for i in &mut moved_fill.appearance.items {
+        if let vectorcraft_doc::AppearanceItem::Fill(f) = i {
+            f.effects.push(fx("distort.transform", json!({"moveV": 100})));
+        }
+    }
+    let member = |n: Node| filled(group(5, vec![n]));
+    for (what, n, kept) in [
+        ("a path", member(unfilled.clone()), true),
+        ("a path in a group without a fill", group(5, vec![unfilled.clone()]), false),
+        ("a path one group deeper", member(group(6, vec![unfilled.clone()])), true),
+        ("a compound path", member(compound), true),
+        ("a compound shape", member(compound_shape), true),
+        ("a clip group, whose clipping path the fill paints", member(clips.clone()), true),
+        ("a clip group with an effect that does not run on it", member(with(clips, divide())), true),
+        ("a path under a moved one without a fill", filled(group(5, vec![unfilled.clone(), moved_over])), true),
+        ("a Shaper group, without its original shapes", member(shaper), true),
+        ("a moved path", member(with(unfilled.clone(), fx("distort.transform", json!({"moveV": 100})))), false),
+        ("a group that leaves unpainted pieces out", member(with(group(6, vec![unfilled.clone()]), divide())), false),
+        ("a group that leaves unpainted outlines out", member(with(group(6, vec![unfilled.clone()]), outline())), false),
+        ("the filled group leaves unpainted outlines out", with(member(unfilled.clone()), outline()), false),
+        ("a fill with an effect", moved_fill, false),
+    ] {
+        let clip = around(n);
+        let right = if kept { 200.0 } else { 150.0 };
+        let want = (Rect::new(50.0, 50.0, right, 150.0), (right - 50.0) * 100.0);
+        assert_extent(extent(&clip), want, &format!("on the canvas, {what}"));
+        assert_extent(extent(&exported_clip(&clip).1), want, &format!("exported, {what}"));
+    }
+
+    // With Add alone, the group's fill leaves the region as it is without the fill: that of the members'
+    // own fills, which effects move off their paths.
+    let with_moved_fills = |visible: bool| {
+        let mut n = (**front).clone();
+        let own = n.appearance.items.clone();
+        n.appearance.items.extend(own);
+        for (i, moved) in n.appearance.items.iter_mut().zip([100, 200]) {
+            if let vectorcraft_doc::AppearanceItem::Fill(f) = i {
+                f.visible = visible;
+                f.effects.push(fx("distort.transform", json!({"moveV": moved})));
+            }
+        }
+        n
+    };
+    for (what, members) in [
+        ("two moved fills", vec![with_moved_fills(true)]),
+        ("two hidden moved fills", vec![with_moved_fills(false)]),
+        ("two moved fills over a path without a fill", vec![bare_at(7, 120.0), with_moved_fills(true)]),
+    ] {
+        let clip = |inner: Node| with(group(2, vec![(**back).clone(), inner]), fx("pathfinder.add", json!({})));
+        let want = extent(&clip(group(5, members.clone())));
+        let clip = clip(filled(group(5, members)));
+        assert_extent(extent(&clip), want, &format!("on the canvas, {what}"));
+        assert_extent(extent(&exported_clip(&clip).1), want, &format!("exported, {what}"));
+    }
+
+    // Type, against the same clipping path without Divide.
+    let plain = with(group(2, vec![(**back).clone(), painted_type(6, true, false)]), fx("pathfinder.add", json!({})));
+    let want = extent(&plain);
+    assert!(want.0.x0 < 50.0, "the type reaches past the square: {:?}", want.0);
+    for own_stroke in [false, true] {
+        let mut bare_type = painted_type(6, false, false);
+        if own_stroke {
+            bare_type.appearance = Appearance::basic(Paint::None, blue(), 1.0).into();
+        }
+        let clip = around(member(bare_type));
+        assert_extent(extent(&clip), want, &format!("on the canvas, type, own stroke {own_stroke}"));
+        assert_extent(extent(&exported_clip(&clip).1), want, &format!("exported, type, own stroke {own_stroke}"));
+    }
+
+    // The clipping path's own Divide.
+    let clip = with(group(2, vec![(**back).clone(), member(unfilled), bare(21)]), divide());
+    let want = (Rect::new(50.0, 50.0, 200.0, 150.0), 15_000.0);
+    assert_extent(extent(&clip), want, "on the canvas, the clipping path's Divide");
+    assert_extent(extent(&exported_clip(&clip).1), want, "exported, the clipping path's Divide");
+}
+
 /// A Pathfinder operation that leaves nothing leaves nothing to clip by.
 #[test]
 fn an_empty_pathfinder_result_clips_everything_away() {
