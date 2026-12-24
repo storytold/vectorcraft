@@ -238,6 +238,8 @@ fn encode_flattening(
     // The artboards' background colors, behind the art (the editing data keeps them as colors).
     let filled = super::export::with_artboard_fills(&full, p, boards.iter().flatten().copied())?;
     let art = filled.without_template_sublayers();
+    // The art draws no fill in an open path when Document Setup says so; the editing data keeps it.
+    let art = art.with_open_fills_hidden();
     let doc = &*art;
     // A chosen artboard's file holds the art over it; otherwise the file holds all of it.
     let regions: Option<Vec<craft_geom::Rect>> =
