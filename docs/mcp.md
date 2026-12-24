@@ -17424,7 +17424,16 @@ character when the font isn't installed or doesn't have the character (`text.mis
 available). The number of a list paragraph whose line starts with a character at U+F000 to U+F0FF, or with any text in
 Symbol, Wingdings, Wingdings 2, Wingdings 3 or Webdings, is text. A symbol without a font, or whose code isn't one to
 four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so; it
-also says when the font table was needed and can't be read. These rules are VectorCraft's own.
+also says when the font table was needed and can't be read. These rules are VectorCraft's own. An extended symbol
+(`w16se:symEx`), which emoji are mostly held as, places in the same way, and its code can have eight digits.
+
+Of content that a Word document holds in several forms (`mc:AlternateContent`), among its paragraphs, table rows and
+cells, runs, run properties or what a run holds, one form is read, in the formatting around it: the first `mc:Choice`
+whose `Requires` names only namespaces that are read, else the `mc:Fallback`. Those are the namespaces of the document's
+text and drawings, of its shapes, groups and drawing canvases, and of extended symbols. When there is no such form, or
+it is empty, nothing is placed. In a run, a form that holds only drawings or symbols that can't be read leaves its place
+to the next form, and a Choice of other namespaces that holds only drawings is taken when one of them can be read;
+these two rules are VectorCraft's own.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another

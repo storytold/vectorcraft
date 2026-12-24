@@ -9,9 +9,10 @@
 //! - A drawing can hold any number of pictures and text boxes in groups and drawing canvases. A
 //!   picture in a group has the size, turn and flip that the groups around it give it (`a:xfrm`,
 //!   §20.1.7.5, or `coordsize`); where it is in its group is not read. Shapes are not placed.
-//! - `mc:AlternateContent` holds one drawing in several forms (ECMA-376 Part 3): the first form with
-//!   a text box or a picture that can be read is the one placed, and a form with something hidden is
-//!   not replaced by another.
+//! - `mc:AlternateContent` in a drawing holds a part of it in several forms (ECMA-376 Part 3): the
+//!   first form with a text box or a picture that can be read is the one placed, and a form with
+//!   something hidden is not replaced by another. [`super::alternate`] reads the forms of whole
+//!   drawings.
 //! - An embedded object (`w:object`, Part 1 §17.3.3.19) holds a picture of what it looks like, as
 //!   VML shapes or drawings. Its shapes together are read as one form of that picture, then each
 //!   drawing as another, then those in alternate content, and the object itself never is.
@@ -80,7 +81,7 @@ impl LeftOut {
 }
 
 /// How many pictures are left out for each reason, in the order of [`LeftOut::ALL`].
-type LeftOutCounts = [usize; LeftOut::ALL.len()];
+pub(super) type LeftOutCounts = [usize; LeftOut::ALL.len()];
 
 /// What a drawing holds, in the file's order.
 #[derive(Default)]
@@ -97,7 +98,7 @@ pub(super) struct Found<'e> {
 impl Found<'_> {
     /// Does it have nothing that is placed or not shown? A shape without a text box or a picture,
     /// or pictures that can't be read, can be in another form.
-    fn unread(&self) -> bool {
+    pub(super) fn unread(&self) -> bool {
         self.pictures.is_empty() && self.boxes.is_empty() && !self.unseen
     }
 
@@ -182,7 +183,7 @@ pub(super) struct Drawings<'a> {
     no_metafiles: bool,
     /// No more gzip data is unpacked: what some of it unpacked to was past the limit.
     no_gzip: bool,
-    left_out: LeftOutCounts,
+    pub(super) left_out: LeftOutCounts,
     notes: Vec<String>,
     pub(super) found: Pictures,
 }
@@ -199,14 +200,12 @@ impl<'a> Drawings<'a> {
         self.targets = self.package.and_then(|zip| targets(zip, source, cmd).ok()).unwrap_or_default();
     }
 
-    /// What the drawing `n` (`w:drawing`, `w:pict`, `w:object` or `mc:AlternateContent`) holds. The
-    /// pictures that are left out are counted.
+    /// What the drawing `n` (`w:drawing`, `w:pict` or `w:object`), or a form (`mc:Choice`) that holds
+    /// only drawings, holds. The pictures that are left out are counted.
     pub(super) fn read<'e>(&mut self, n: &'e El) -> Found<'e> {
         let mut found = Found::default();
-        if matches!(n.name.as_str(), "w:drawing" | "w:pict" | "w:object" | "mc:AlternateContent") {
-            self.shape(n, Space::DRAWING, &mut found);
-            add(&mut self.left_out, found.left_out);
-        }
+        self.shape(n, Space::DRAWING, &mut found);
+        add(&mut self.left_out, found.left_out);
         found
     }
 

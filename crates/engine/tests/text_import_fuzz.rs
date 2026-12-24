@@ -519,10 +519,28 @@ fn arb_docx_para() -> impl Strategy<Value = String> {
         2 => arb_docx_note_mark(),
         2 => arb_docx_symbol(),
     ];
-    (leaves(), prop::collection::vec((leaves(), inside), 0..6)).prop_map(|(ppr, runs)| {
-        let runs: String = runs.iter().map(|(rpr, inside)| format!("<w:r><w:rPr>{}</w:rPr>{inside}</w:r>", rpr.concat())).collect();
-        format!("<w:p><w:pPr>{}</w:pPr>{runs}</w:p>", ppr.concat())
-    })
+    let inside = inside.prop_recursive(3, 8, 3, arb_docx_forms);
+    let run = prop_oneof![
+        6 => (leaves(), inside).prop_map(|(rpr, inside)| format!("<w:r><w:rPr>{}</w:rPr>{inside}</w:r>", rpr.concat())),
+        1 => arb_docx_forms(arb_docx_leaf().prop_map(|t| format!("<w:r><w:t>{t}</w:t></w:r>"))),
+    ];
+    (leaves(), prop::collection::vec(run, 0..6)).prop_map(|(ppr, runs)| format!("<w:p><w:pPr>{}</w:pPr>{}</w:p>", ppr.concat(), runs.concat()))
+}
+
+/// Alternate content of up to three forms of up to two pieces of `inside`, whose namespaces are read,
+/// aren't read or aren't declared.
+fn arb_docx_forms(inside: impl Strategy<Value = String>) -> impl Strategy<Value = String> {
+    let tag = prop::sample::select(vec![
+        ("Choice", " Requires=\"w16se\""),
+        ("Choice", " Requires=\"wps w16se\""),
+        ("Choice", " Requires=\"none\""),
+        ("Choice", " xmlns:new=\"urn:new\" Requires=\"new\""),
+        ("Choice", ""),
+        ("Fallback", ""),
+    ]);
+    let form =
+        (tag, prop::collection::vec(inside, 0..3)).prop_map(|((tag, attrs), inside)| format!("<mc:{tag}{attrs}>{}</mc:{tag}>", inside.concat()));
+    prop::collection::vec(form, 0..4).prop_map(|forms| format!("<mc:AlternateContent>{}</mc:AlternateContent>", forms.concat()))
 }
 
 /// A reference to a footnote or an endnote that there may be, with or without a mark of its own, or
@@ -537,11 +555,17 @@ fn arb_docx_note_mark() -> impl Strategy<Value = String> {
 }
 
 /// A symbol of a font that is known, in the font table, in neither or without a name, with any code
-/// or one that can't be read.
+/// or one that can't be read, or an extended symbol.
 fn arb_docx_symbol() -> impl Strategy<Value = String> {
     let font = prop::sample::select(vec!["Wingdings", "Marks", "Arial", ""]);
-    let code = prop_oneof![6 => any::<u16>().prop_map(|c| format!("{c:04X}")), 2 => (0x20u8..).prop_map(|c| format!("{c:X}")), 1 => "[0-9G+]{0,6}"];
-    (font, code).prop_map(|(font, code)| format!("<w:sym w:font=\"{font}\" w:char=\"{code}\"/>"))
+    let code = prop_oneof![
+        6 => any::<u16>().prop_map(|c| format!("{c:04X}")),
+        2 => (0x20u8..).prop_map(|c| format!("{c:X}")),
+        1 => "[0-9G+]{0,6}",
+        2 => (0x10000u32..0x120000).prop_map(|c| format!("{c:X}")),
+    ];
+    let name = prop::sample::select(vec![("w", "sym"), ("w16se", "symEx")]);
+    (font, code, name).prop_map(|(font, code, (ns, name))| format!("<{ns}:{name} {ns}:font=\"{font}\" {ns}:char=\"{code}\"/>"))
 }
 
 /// The id of a note, in or out of range.
@@ -561,8 +585,9 @@ fn arb_docx_notes(kind: &'static str) -> impl Strategy<Value = String> {
     ]
 }
 
-/// The namespaces of the drawings [`arb_docx_picture`] and [`arb_docx_group`] make.
-const DOCX_PICTURE_NS: &str = r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape""#;
+/// The namespaces of the drawings [`arb_docx_picture`] and [`arb_docx_group`] make, and of extended
+/// symbols.
+const DOCX_PICTURE_NS: &str = r#"xmlns:w16se="http://schemas.microsoft.com/office/word/2015/wordml/symex" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape""#;
 
 /// The relationships those pictures name: an image, a metafile, a file outside the package and a
 /// compressed metafile.

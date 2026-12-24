@@ -58,6 +58,7 @@ mod distort;
 mod docsetup;
 mod document_close;
 mod document_move;
+mod docx_alternate;
 mod docx_notes;
 mod docx_pictures;
 mod docx_symbols;

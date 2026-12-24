@@ -1,0 +1,209 @@
+//! Content that a Word document holds in several forms: `mc:AlternateContent` (ECMA-376 Part 3), with
+//! an `mc:Choice` for each form and an `mc:Fallback` for readers that know none of them.
+//!
+//! - `Requires` of a Choice names namespaces by their prefixes. The form taken is the first Choice
+//!   whose namespaces are all read here, else the Fallback, and it stands in the place of the whole
+//!   element: nothing of the other forms is read. A form taken can be empty.
+//! - The namespaces read are those of [`NAMESPACES`] and [`SHAPES`]. A Choice that names no
+//!   namespace, or more than [`MAX_REQUIRED`] prefixes, isn't taken.
+//!
+//! The rest is VectorCraft's own, for the forms of what is inside a run:
+//!
+//! - A form that holds only drawings or symbols none of which can be read isn't taken, so that the
+//!   next one can be. When none is taken, what is left out is that of the first such form.
+//! - A Choice of other namespaces that holds only drawings is taken when one of them can be read.
+//! - Elements that place nothing, such as a page break or empty text, don't count in either.
+
+use craft_xml::Scope;
+
+use super::pictures::LeftOutCounts;
+use super::{Chars, El, NAMESPACES, Reader, attr};
+
+/// The namespaces, besides [`NAMESPACES`], of the shapes, groups and canvases whose text boxes and
+/// pictures are read.
+const SHAPES: [&str; 3] = [
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+    "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
+];
+/// The most prefixes read of one `Requires`.
+const MAX_REQUIRED: usize = 16;
+/// What [`requires`] makes of a `Requires` whose namespaces are all read.
+const READ: &str = "read";
+
+/// The value that a `Requires` is parsed to, while its prefixes are known: [`READ`], or nothing when a
+/// namespace isn't read. None: another attribute, which keeps its value.
+pub(super) fn requires(element: &str, name: &str, value: &str, scope: &Scope) -> Option<String> {
+    if (element, name) != ("mc:Choice", "Requires") {
+        return None;
+    }
+    let is_read = |prefix: &str| scope.uri(prefix).is_some_and(|uri| NAMESPACES.iter().any(|(_, u)| *u == uri) || SHAPES.contains(&uri));
+    let prefixes: Vec<&str> = value.split_whitespace().take(MAX_REQUIRED + 1).collect();
+    let read = (1..=MAX_REQUIRED).contains(&prefixes.len()) && prefixes.into_iter().all(is_read);
+    Some(if read { READ.to_string() } else { String::new() })
+}
+
+fn is_alternate(n: &El) -> bool {
+    n.name == "mc:AlternateContent"
+}
+
+/// The forms of the alternate content `n`, in the file's order.
+fn forms(n: &El) -> impl Iterator<Item = &El> {
+    n.elements().filter(|c| matches!(c.name.as_str(), "mc:Choice" | "mc:Fallback"))
+}
+
+/// Is `form` the Fallback, or a Choice whose namespaces are all read?
+fn is_read(form: &El) -> bool {
+    form.name == "mc:Fallback" || form.attr("Requires") == Some(READ)
+}
+
+/// The child elements of `n`, with those of the form taken in the place of alternate content.
+pub(super) fn contents(n: &El) -> impl Iterator<Item = &El> {
+    let mut open = vec![n.elements()];
+    std::iter::from_fn(move || {
+        while let Some(children) = open.last_mut() {
+            match children.next() {
+                Some(c) if is_alternate(c) => open.extend(forms(c).find(|form| is_read(form)).map(El::elements)),
+                Some(c) => return Some(c),
+                None => {
+                    open.pop();
+                }
+            }
+        }
+        None
+    })
+}
+
+/// What reading an element of a run, or a form of one, has come to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Held {
+    /// It has nothing to place.
+    Nothing,
+    /// It is a drawing or a symbol that can't be read. Nothing is placed.
+    Unread,
+    /// Something in it is placed, is hidden or belongs to a field.
+    Read,
+}
+
+impl<'a> Reader<'a> {
+    /// The alternate content `n` of a run in formatting `chars`. Each element in it is read once at
+    /// most.
+    pub(super) fn alternate(&mut self, n: &'a El, chars: Chars) -> Held {
+        let before = self.left_out();
+        let (mut held, mut first) = (Held::Nothing, None);
+        for form in forms(n) {
+            let read = if is_read(form) {
+                self.run_content(form, chars)
+            } else if !self.skipped(&chars) && drawings(form).is_some_and(|n| n > 0) {
+                self.drawing(form, chars)
+            } else {
+                continue;
+            };
+            // An empty form after one that can't be read doesn't stand for it.
+            if read == Held::Read || held.max(read) == Held::Nothing {
+                return read;
+            }
+            held = Held::Unread;
+            let left_out = self.left_out();
+            self.set_left_out(before);
+            if left_out != before {
+                first.get_or_insert(left_out);
+            }
+        }
+        if let Some(left_out) = first {
+            self.set_left_out(left_out);
+        }
+        held
+    }
+
+    /// What has been left out so far: how many pictures, and whether a symbol has been.
+    fn left_out(&self) -> (LeftOutCounts, bool) {
+        (self.pictures.left_out, self.symbols.left_out)
+    }
+
+    fn set_left_out(&mut self, left_out: (LeftOutCounts, bool)) {
+        (self.pictures.left_out, self.symbols.left_out) = left_out;
+    }
+}
+
+/// How many drawings `form` holds, those in the forms of alternate content in it included; None when
+/// it holds anything else but elements that place nothing.
+fn drawings(form: &El) -> Option<usize> {
+    form.elements().try_fold(0, |n, c| match c.name.as_str() {
+        "w:drawing" | "w:pict" | "w:object" => Some(n + 1),
+        "mc:AlternateContent" => forms(c).try_fold(n, |n, form| Some(n + drawings(form)?)),
+        "w:rPr" | "w:lastRenderedPageBreak" => Some(n),
+        "w:t" => c.text().is_empty().then_some(n),
+        "w:br" => matches!(attr(c, "type"), Some("page" | "column")).then_some(n),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{MAX_NESTING, W, parse};
+    use super::*;
+
+    /// A run holding `inside`, with the prefixes `w`, `mc`, `v`, `sx` (extended symbols), `wps` and
+    /// `new` (a namespace that isn't read).
+    fn run(inside: &str) -> El {
+        let xml = format!(
+            r#"<w:r xmlns:w="{}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:sx="{}" xmlns:wps="{}" xmlns:new="urn:new">{inside}</w:r>"#,
+            W[0], NAMESPACES[12].1, SHAPES[0]
+        );
+        parse(&xml, "part", "test").unwrap()
+    }
+
+    /// Whether a Choice with the attributes `attrs` is read.
+    fn choice(attrs: &str) -> bool {
+        let r = run(&format!("<mc:AlternateContent><mc:Choice {attrs}/></mc:AlternateContent>"));
+        r.elements().flat_map(forms).any(is_read)
+    }
+
+    /// The namespaces count, whatever their prefixes are and wherever those are declared.
+    #[test]
+    fn a_choice_is_read_when_all_its_namespaces_are() {
+        let many = |n: usize| format!(r#"Requires="{}""#, "sx ".repeat(n));
+        assert_eq!(NAMESPACES[12].0, "w16se");
+        assert!(choice(r#"Requires="sx""#));
+        assert!(choice("Requires=\" wps\n sx \""));
+        assert!(choice(&format!(r#"xmlns:new="{}" Requires="new""#, SHAPES[2])));
+        assert!(choice(&many(MAX_REQUIRED)));
+        assert!(!choice(&many(MAX_REQUIRED + 1)));
+        assert!(!choice(r#"Requires="sx new""#));
+        assert!(!choice(r#"xmlns:sx="urn:new" Requires="sx""#));
+        assert!(!choice(r#"Requires="undeclared""#));
+        for attrs in ["", r#"Requires="""#, r#"Requires=" ""#] {
+            assert!(!choice(attrs), "{attrs:?}");
+        }
+        // A value that is no list of prefixes doesn't pass for one that is read.
+        assert!(!choice(&format!(r#"Requires="{READ}""#)));
+    }
+
+    /// Alternate content nested as deep as a part may nest elements is read once at each level: its
+    /// text, and the text boxes of a form of drawings.
+    #[test]
+    fn nested_alternate_content_is_read_once() {
+        let nested = |levels: usize, choice: &str, inside: &str| {
+            let open = format!(r#"<mc:AlternateContent><mc:Choice Requires="sx">{choice}"#);
+            let close = format!("</mc:Choice><mc:Fallback>{choice}</mc:Fallback></mc:AlternateContent>");
+            run(&[open.repeat(levels), inside.to_string(), close.repeat(levels)].concat())
+        };
+        // The run and the element inside the deepest form are the other two levels.
+        let levels = (MAX_NESTING - 2) / 2;
+        let text = nested(levels, "<w:t>a</w:t>", "<w:t>b</w:t>");
+        let mut r = Reader::default();
+        assert_eq!(r.run_content(&text, Chars::default()), Held::Read);
+        assert_eq!((r.len, r.spans.len()), (levels + 1, 1));
+        let boxed = "<w:pict><v:shape><v:textbox><w:txbxContent/></v:textbox></v:shape></w:pict>";
+        let boxes = nested((MAX_NESTING - 5) / 2, "", boxed);
+        let mut r = Reader::default();
+        assert_eq!(r.run_content(&boxes, Chars::default()), Held::Read);
+        assert_eq!((r.box_count, r.boxes.len()), (1, 1));
+        // One that can't be read is left out once, though every level looks for another form.
+        let damaged = nested((MAX_NESTING - 4) / 2, "", r#"<w:pict><v:shape><v:imagedata/></v:shape></w:pict>"#);
+        let mut r = Reader::default();
+        assert_eq!(r.run_content(&damaged, Chars::default()), Held::Unread);
+        assert_eq!(r.pictures.left_out.iter().sum::<usize>(), 1);
+    }
+}

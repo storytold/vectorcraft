@@ -40,7 +40,10 @@
 //!   comes right after it. This order is VectorCraft's own.
 //! - Footnotes and endnotes ([`notes`]): their text is placed after the main text and its text
 //!   boxes, and their automatic marks are text, at the reference and in the note.
-//! - Symbol characters (`w:sym`, [`symbols`]): each one is its character in the font it names.
+//! - Symbol characters (`w:sym` and `w16se:symEx`, [`symbols`]): each one is its character in the
+//!   font it names.
+//! - Content in several forms (`mc:AlternateContent`, [`alternate`]), among paragraphs, table rows and
+//!   cells, runs, run properties and what a run holds: one form is read.
 //!
 //! Hidden text (`w:vanish`), deleted text, table rows and cells, and field instructions, with the
 //! pictures and text boxes anchored in them and the notes referred to only in them, hidden shapes,
@@ -67,7 +70,9 @@ use vectorcraft_doc::{CharPosition, CharStyle, InlineArt, Justify, ParaDirection
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 use crate::cmd::fileio::zip::{self, Archive, ReadError};
+use alternate::{Held, contents};
 
+mod alternate;
 mod lists;
 mod notes;
 mod pictures;
@@ -117,9 +122,11 @@ const MAX_BOXES: usize = 10_000;
 
 /// WordprocessingML's namespaces: Transitional, then Strict.
 const W: [&str; 2] = ["http://schemas.openxmlformats.org/wordprocessingml/2006/main", "http://purl.oclc.org/ooxml/wordprocessingml/main"];
+/// The names of what is read: a `Requires` is parsed to whether its namespaces are read.
+const DOCX_NS: Canonical<'static> = Canonical { attr_value: Some(&alternate::requires), ..Canonical::new(&NAMESPACES) };
 /// The namespaces read: WordprocessingML's, and those of the drawings in it, each Transitional,
-/// then Strict.
-const DOCX_NS: Canonical<'static> = Canonical::new(&[
+/// then Strict, and that of its extended symbols.
+const NAMESPACES: [(&str, &str); 13] = [
     ("w", W[0]),
     ("w", W[1]),
     ("wp", "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"),
@@ -132,7 +139,8 @@ const DOCX_NS: Canonical<'static> = Canonical::new(&[
     ("r", "http://purl.oclc.org/ooxml/officeDocument/relationships"),
     ("mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"),
     ("v", "urn:schemas-microsoft-com:vml"),
-]);
+    ("w16se", "http://schemas.microsoft.com/office/word/2015/wordml/symex"),
+];
 
 /// Is the file `name` with `bytes` a Word document: a ZIP archive named `.docx`, or one that holds
 /// `word/document.xml`?
@@ -679,9 +687,9 @@ impl<'a> Reader<'a> {
     /// The run properties of a `w:rPr` element.
     fn run_props(&mut self, rpr: &El) -> RunProps {
         let mut p = RunProps::default();
-        for n in rpr.elements() {
+        for n in contents(rpr) {
             match local(n) {
-                Some("rFonts") => p.font = self.font(n),
+                Some("rFonts") => p.font = self.font(n).or(p.font),
                 Some("b") => p.bold = Some(on(n)),
                 Some("i") => p.italic = Some(on(n)),
                 Some("caps") => p.caps = Some(on(n)),
@@ -731,7 +739,7 @@ impl<'a> Reader<'a> {
         if depth > MAX_DEPTH {
             return;
         }
-        for c in n.elements() {
+        for c in contents(n) {
             if self.full {
                 return;
             }
@@ -847,7 +855,7 @@ impl<'a> Reader<'a> {
             mark.apply(&props, false);
             // A paragraph whose mark was deleted or moved away with Track Changes goes on in the
             // next one, as one whose mark is hidden does.
-            mark.hidden |= ["del", "moveFrom"].into_iter().any(|name| child(rpr, name).is_some());
+            mark.hidden |= contents(rpr).any(|c| matches!(local(c), Some("del" | "moveFrom")));
         }
         // Text that goes on after a hidden paragraph mark keeps the marker its line starts with, or
         // none after a line break, and the indents that go with it.
@@ -976,7 +984,7 @@ impl<'a> Reader<'a> {
         if depth > MAX_DEPTH {
             return;
         }
-        for c in n.elements() {
+        for c in contents(n) {
             match local(c) {
                 Some("r") => self.run(c),
                 Some("hyperlink" | "ins" | "moveTo" | "smartTag" | "customXml" | "fldSimple" | "dir" | "bdo") => self.inline(c, depth + 1),
@@ -995,7 +1003,7 @@ impl<'a> Reader<'a> {
         let rpr = child(r, "rPr");
         let mut chars = self.base;
         let style = rpr
-            .and_then(|n| child(n, "rStyle"))
+            .and_then(|n| contents(n).find(|c| local(c) == Some("rStyle")))
             .and_then(|n| attr(n, "val"))
             .filter(|v| v.len() <= MAX_STYLE_ID)
             .or(self.default_char_style.as_deref());
@@ -1006,9 +1014,16 @@ impl<'a> Reader<'a> {
             let props = self.run_props(n);
             chars.apply(&props, false);
         }
+        self.run_content(r, chars);
+    }
+
+    /// What `r`, a run in formatting `chars` or a form of what is in one, holds.
+    fn run_content(&mut self, r: &'a El, chars: Chars) -> Held {
+        let mut held = Held::Nothing;
         for c in r.elements() {
+            let mut read = Held::Read;
             match local(c) {
-                Some("t") => {
+                Some("t") if !c.text().is_empty() => {
                     // A line end in the XML is a space: only `w:br` and `w:cr` break the line.
                     for ch in c.text().chars() {
                         self.put(if matches!(ch, '\n' | '\r') { ' ' } else { ch }, chars);
@@ -1017,7 +1032,9 @@ impl<'a> Reader<'a> {
                 Some("tab" | "ptab") => self.put('\t', chars),
                 Some("noBreakHyphen") => self.put('\u{2011}', chars),
                 Some("softHyphen") => self.put('\u{AD}', chars),
-                Some("sym") => self.symbol(c, chars),
+                Some("sym") => read = self.symbol(c, chars),
+                None if c.name == "w16se:symEx" => read = self.symbol(c, chars),
+                None if c.name == "mc:AlternateContent" => read = self.alternate(c, chars),
                 Some("br") if matches!(attr(c, "type"), None | Some("textWrapping")) => self.line_break(chars),
                 Some("cr") => self.line_break(chars),
                 Some("fldChar") => match attr(c, "fldCharType") {
@@ -1040,18 +1057,27 @@ impl<'a> Reader<'a> {
                     }
                 }
                 // A hidden picture's file isn't read.
-                Some("drawing" | "pict" | "object") | None if !self.skipped(&chars) => {
-                    let found = self.pictures.read(c);
-                    for picture in found.pictures {
-                        self.put(INLINE_CHAR, Chars { picture: Some(picture), ..chars });
-                    }
-                    self.box_count += found.boxes.len();
-                    self.full |= self.box_count > MAX_BOXES;
-                    self.boxes.extend(found.boxes);
-                }
-                _ => {}
+                Some("drawing" | "pict" | "object") if !self.skipped(&chars) => read = self.drawing(c, chars),
+                _ if self.skipped(&chars) => {}
+                _ => read = Held::Nothing,
             }
+            held = held.max(read);
         }
+        held
+    }
+
+    /// The pictures and text boxes of the drawing `n`, or of a form that holds only drawings, in a run
+    /// in formatting `chars`.
+    fn drawing(&mut self, n: &'a El, chars: Chars) -> Held {
+        let found = self.pictures.read(n);
+        let held = if found.unread() { Held::Unread } else { Held::Read };
+        for picture in found.pictures {
+            self.put(INLINE_CHAR, Chars { picture: Some(picture), ..chars });
+        }
+        self.box_count += found.boxes.len();
+        self.full |= self.box_count > MAX_BOXES;
+        self.boxes.extend(found.boxes);
+        held
     }
 
     /// Ends the main text or a note and reads the text boxes anchored in it, each followed by the
@@ -1429,7 +1455,7 @@ fn items<'a>(n: &'a El, name: &str, depth: usize) -> Vec<&'a El> {
     if depth > MAX_DEPTH {
         return out;
     }
-    for c in n.elements() {
+    for c in contents(n) {
         match local(c) {
             Some(l) if l == name => out.push(c),
             Some("sdt") => {

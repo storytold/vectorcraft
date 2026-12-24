@@ -4,10 +4,10 @@ use vectorcraft_doc::TextObject;
 
 use super::docx_pictures::{BOXES, STRICT, TRANSITIONAL, boxed, main_part, package, paragraph, place, run, session, words};
 
-const LEFT_OUT: &str = "the Word document's symbols whose font or character can't be read were left out";
+pub(super) const LEFT_OUT: &str = "the Word document's symbols whose font or character can't be read were left out";
 
 /// The symbol `char` of `font`.
-fn sym(font: &str, char: &str) -> String {
+pub(super) fn sym(font: &str, char: &str) -> String {
     format!(r#"<w:sym w:font="{font}" w:char="{char}"/>"#)
 }
 
@@ -22,7 +22,7 @@ fn font_table(fonts: &str) -> String {
 }
 
 /// The text and the font of each run of `t`.
-fn runs(t: &TextObject) -> Vec<(&str, &str)> {
+pub(super) fn runs(t: &TextObject) -> Vec<(&str, &str)> {
     t.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str())).collect()
 }
 
@@ -160,7 +160,7 @@ fn symbols_place_in_tables_text_boxes_and_notes() {
 
 /// The type placed from a document of `body` with a numbered list, 1, and a bulleted one, 2, and the
 /// warnings.
-fn listed(body: &str) -> (TextObject, Vec<String>) {
+pub(super) fn listed(body: &str) -> (TextObject, Vec<String>) {
     let level = |id: u32, format: &str, text: &str| {
         format!(
             r#"<w:abstractNum w:abstractNumId="{id}"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{format}"/><w:lvlText w:val="{text}"/></w:lvl></w:abstractNum>"#
@@ -173,7 +173,7 @@ fn listed(body: &str) -> (TextObject, Vec<String>) {
 }
 
 /// A paragraph of list `num` holding `runs`, whose mark is in Georgia.
-fn item(num: u32, runs: &str) -> String {
+pub(super) fn item(num: u32, runs: &str) -> String {
     format!(
         r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="{num}"/></w:numPr><w:rPr><w:rFonts w:ascii="Georgia"/></w:rPr></w:pPr>{runs}</w:p>"#
     )
@@ -181,7 +181,7 @@ fn item(num: u32, runs: &str) -> String {
 
 /// Whether each paragraph of `t` is in a list with numbers, and the number it is given; None for one
 /// in no list.
-fn lists(t: &TextObject) -> Vec<Option<(bool, Option<u32>)>> {
+pub(super) fn lists(t: &TextObject) -> Vec<Option<(bool, Option<u32>)>> {
     t.paragraph_styles().iter().map(|p| p.list.map(|l| (l.number.is_some(), l.start))).collect()
 }
 
