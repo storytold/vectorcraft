@@ -312,14 +312,24 @@ pub(in crate::ai_editing) struct Styles {
     next_anon: u64,
     /// How many objects were written with the graphic style they are linked to.
     pub(super) links_written: usize,
-    /// The styles that only hold type's paints, its colors' swatch links and its patterns
-    /// ([`Writer::type_paint_style`]): written only when the text document names them.
-    type_paints: HashSet<String>,
+    /// The object styles that no object is written with: those that only hold type's paints, its
+    /// colors' swatch links and its patterns ([`Writer::type_paint_style`]), and those of objects left
+    /// out. They are written only when the text document names them.
+    unwritten: HashSet<String>,
     /// The style each frame of a thread written as type has, until the frame is written
     /// ([`Writer::plan_thread`]).
-    frames: HashMap<NodeId, String>,
+    frames: HashMap<NodeId, FrameStyle>,
     /// The style texts checked so far, as the reader parses them.
     pub(super) parsed: Parsed,
+}
+
+/// The style of a frame of a thread, found before the frame is written.
+struct FrameStyle {
+    name: String,
+    /// The gradient definitions it uses first ([`Writer::hold_gradients`]).
+    gradients: Vec<usize>,
+    /// The warnings about what it holds.
+    warnings: Vec<String>,
 }
 
 /// The most style texts [`Parsed`] keeps parsed in one save.
@@ -374,8 +384,9 @@ impl Parsed {
 }
 
 impl Styles {
-    /// The name of an object style of `text`: a style with the same text already written, else a
-    /// new one named `Anon` and a number no other style has.
+    /// The name of an object style of `text`: a style with the same text already there, else a
+    /// new one named `Anon` and a number no other style has, unwritten until an object is written
+    /// with it.
     fn object_style(&mut self, text: String) -> String {
         if let Some(name) = self.by_text.get(&text) {
             return name.clone();
@@ -388,6 +399,7 @@ impl Styles {
             }
         };
         self.names.insert(name.clone());
+        self.unwritten.insert(name.clone());
         self.by_text.insert(text.clone(), name.clone());
         self.known.push((name.clone(), text));
         name
@@ -403,6 +415,7 @@ impl Styles {
     pub(super) fn forget(&mut self, (known, next_anon): (usize, u64)) {
         for (name, text) in self.known.drain(known.min(self.known.len())..) {
             self.names.remove(&name);
+            self.unwritten.remove(&name);
             self.by_text.remove(&text);
         }
         self.next_anon = next_anon;
@@ -540,9 +553,7 @@ impl Writer<'_> {
             }
             _ => false,
         };
-        let name = same.then(|| self.styles.object_style(text))?;
-        self.styles.type_paints.insert(name.clone());
-        Some(name)
+        same.then(|| self.styles.object_style(text))
     }
 
     /// A fill style holding a color, as an effect's entry `key` or a fill's own.
@@ -1253,8 +1264,14 @@ impl Writer<'_> {
             if self.in_graph && self.hidden == 0 {
                 return false;
             }
+            let (mark, warned) = (self.gradient_mark(), self.warnings.len());
             let Some(name) = self.object_style(n, orig) else { return false };
-            self.styled_object(n, orig, &name, None);
+            let told = self.warnings.len();
+            if !self.styled_object(n, orig, &name, None) {
+                // Left out: its style's gradient definitions and warnings go too.
+                self.gradient_rollback(mark);
+                self.warnings.drain(warned.min(told)..told);
+            }
             return true;
         };
         let on_layers = self.hidden == 0 && self.nest == 0 && !self.in_symbol && !self.in_graph;
@@ -1328,8 +1345,12 @@ impl Writer<'_> {
         if lost {
             self.warn(texts::TYPE_ATTRIBUTES);
         }
-        let Some(name) = self.styles.frames.remove(&orig.id) else { return false };
-        self.styled_object(n, orig, &name, Some(&StyledType { text: Cow::Borrowed(t), fitted: t.dynamic_text, story, frame }))
+        let Some(style) = self.styles.frames.remove(&orig.id) else { return false };
+        self.use_gradients(&style.gradients);
+        for warning in &style.warnings {
+            self.warn(warning);
+        }
+        self.styled_object(n, orig, &style.name, Some(&StyledType { text: Cow::Borrowed(t), fitted: t.dynamic_text, story, frame }))
     }
 
     /// The story and frame that `id`, a frame of `thread`, is written as, and whether the thread has
@@ -1348,7 +1369,8 @@ impl Writer<'_> {
 
     /// Write the story of `thread` for all its frames ([`texts::TextDoc::thread`]), when every
     /// frame with fills, strokes or effects of its own has an art style that the reader reads as its
-    /// appearance ([`Self::object_style`], kept in [`Styles::frames`]). As for type outside a thread
+    /// appearance ([`Self::object_style`], kept in [`Styles::frames`] with its gradient definitions
+    /// and warnings, which count only when the frame is written). As for type outside a thread
     /// ([`Self::styled_type`]), such a frame's text has no attributes that the text document leaves
     /// out. A frame in a graph gets no style: the graph may be written as a graph. False, with no
     /// story, style or definition of a gradient or pattern of a frame's own left behind, when the
@@ -1370,10 +1392,12 @@ impl Writer<'_> {
         for orig in thread.iter().filter_map(|id| own.get(id)) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
+            let before = self.definitions_mark();
             if type_of(orig).is_some_and(|t| !self.texts.loses(t))
                 && let Some(name) = self.object_style(doc.node(orig.id).unwrap_or(orig), orig)
             {
-                styled.insert(orig.id, name);
+                let (gradients, warnings) = self.hold_gradients(&before);
+                styled.insert(orig.id, FrameStyle { name, gradients, warnings });
             }
         }
         // A frame without a style is written as baking left it.
@@ -1438,6 +1462,7 @@ impl Writer<'_> {
         if !self.take_objects(1 + own) {
             return false;
         }
+        self.styles.unwritten.remove(name);
         // Type's dictionary finds its own variables, text variables among them ([`Self::bound_type`]).
         let bound = typed.is_none().then(|| self.bound_variables(n, false, false));
         let linked = orig
@@ -1559,12 +1584,13 @@ impl Writer<'_> {
 
     /// The art styles written, in a non-printing block: `%AI9_BeginArtStyles`, each style,
     /// `%AI9_EndArtStyles`.
-    /// A style that only holds a paint of type is written when the text document names it: type
-    /// whose story isn't written (written as its outlines instead) leaves none behind.
+    /// A style that no object is written with is written when the text document names it for a paint
+    /// of type: type whose story isn't written (written as its outlines instead) leaves none behind,
+    /// and neither does an object left out.
     pub(in crate::ai_editing) fn art_styles(&self, s: &mut String) {
         let named = self.texts.named_styles();
         let written: Vec<&(String, String)> =
-            self.styles.known.iter().filter(|(name, _)| !self.styles.type_paints.contains(name) || named.contains(name.as_str())).collect();
+            self.styles.known.iter().filter(|(name, _)| !self.styles.unwritten.contains(name) || named.contains(name.as_str())).collect();
         if written.is_empty() {
             return;
         }
