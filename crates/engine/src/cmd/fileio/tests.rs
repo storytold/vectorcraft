@@ -1372,8 +1372,11 @@ fn a_legacy_file_leaves_out_template_art_hidden_by_an_empty_clip() {
 /// container of the template.
 #[test]
 fn a_legacy_file_keeps_template_sublayers_under_the_art_above_them() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
     use vectorcraft_doc::{Effect, LayerColor, Node};
 
+    let clear = [0.0, 1.0].map(|at| GradientStop { opacity: 0.0, ..GradientStop::new(at, Color::BLACK) });
+    let clear = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, clear.to_vec()))));
     for above in [false, true] {
         let (mut doc, layer, blue) = dressed_layer("fill", Sublayer::Template);
         let mut inner = Node::layer(doc.alloc_id(), "Inner", LayerColor::Preset(2));
@@ -1385,20 +1388,22 @@ fn a_legacy_file_keeps_template_sublayers_under_the_art_above_them() {
         *inner.children_mut().unwrap() = vec![children.pop().unwrap()];
         children.insert(if above { 0 } else { children.len() }, std::sync::Arc::new(inner));
         if !above {
-            // A group that holds only a template, hidden art and a path without paint are no art
-            // above the first one.
+            // A group that holds only a template, hidden art, a path without paint and one with a
+            // gradient of clear stops are no art above the first one.
             let bare = Node::path(
                 doc.alloc_id(),
                 craft_geom::shapes::rectangle(craft_geom::Rect::new(60.0, 40.0, 70.0, 50.0)),
                 vectorcraft_doc::Appearance::default(),
             );
+            let mut faded = doc.reid(&bare);
+            faded.appearance.set_fill(clear.clone());
             let template = doc.node(doc.parent_of(blue).unwrap()).unwrap().clone();
             let more = doc.reid(&template);
             let group = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(more)]);
             let green = doc.node(layer).unwrap().children().unwrap()[0].clone();
             let mut hidden = doc.reid(&green);
             hidden.visible = false;
-            let more = [group, hidden, bare].map(std::sync::Arc::new);
+            let more = [group, hidden, bare, faded].map(std::sync::Arc::new);
             doc.node_mut(layer).unwrap().children_mut().unwrap().extend(more);
         }
         super::legacy_ai::expand_appearances(&mut doc, Default::default());
@@ -1414,16 +1419,26 @@ fn a_legacy_file_keeps_template_sublayers_under_the_art_above_them() {
 #[test]
 fn a_legacy_file_keeps_template_sublayers_under_the_paint_of_the_layer_around_them() {
     use craft_geom::{Rect, shapes};
-    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
     use vectorcraft_doc::{Appearance, Effect, Node};
 
-    for (fill, stroke) in [(false, false), (true, false), (false, true)] {
+    let clear = [0.0, 1.0].map(|at| GradientStop { opacity: 0.0, ..GradientStop::new(at, Color::BLACK) });
+    let clear = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, clear.to_vec()))));
+    // A gradient with only clear stops paints nothing (`faded`).
+    for (fill, stroke, faded) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
         let (mut doc, layer, blue) = dressed_layer("fill", Sublayer::Template);
-        let paint = if stroke { Paint::solid(Color::rgb(0.0, 0.0, 0.0)) } else { Paint::None };
+        let paint = match (stroke, faded) {
+            (true, _) => Paint::solid(Color::rgb(0.0, 0.0, 0.0)),
+            (false, true) => clear.clone(),
+            (false, false) => Paint::None,
+        };
         let clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 70.0, 80.0)), Appearance::basic(Paint::None, paint, 2.0));
         let art = doc.node_mut(layer).unwrap();
         if !fill {
             art.appearance = Default::default();
+        }
+        if faded {
+            art.appearance.set_fill(clear.clone());
         }
         art.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
         art.children_mut().unwrap().insert(0, std::sync::Arc::new(clip));
@@ -1439,7 +1454,7 @@ fn a_legacy_file_keeps_template_sublayers_under_the_paint_of_the_layer_around_th
         });
         let [image] = images.as_slice() else { panic!("one image: {images:?}") };
         let at = order.iter().position(|id| *id == blue).unwrap();
-        assert_eq!(at < *image, fill || stroke, "fill {fill}, stroke {stroke}");
+        assert_eq!(at < *image, fill || stroke, "fill {fill}, stroke {stroke}, faded {faded}");
     }
 }
 
@@ -1447,11 +1462,21 @@ fn a_legacy_file_keeps_template_sublayers_under_the_paint_of_the_layer_around_th
 /// above it and the file shows hidden art (`hiddenObjects`), and above them otherwise.
 #[test]
 fn a_legacy_file_keeps_template_sublayers_under_hidden_art_in_copies() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, Node};
     use vectorcraft_eps::HiddenObjects;
 
-    for (above, shown) in [(false, HiddenObjects::Visible), (true, HiddenObjects::Visible), (true, HiddenObjects::Layer)] {
+    let shown = [(false, HiddenObjects::Visible), (true, HiddenObjects::Visible), (true, HiddenObjects::Layer)];
+    for (above, shown, image) in shown.into_iter().flat_map(|(above, shown)| [false, true].map(|image| (above, shown, image))) {
         let (mut doc, layer, blue) = dressed_layer("distort.transform", Sublayer::Template);
-        let mut hidden = doc.reid(&doc.node(layer).unwrap().children().unwrap()[0].clone());
+        let mut hidden = if image {
+            let png = vectorcraft_render::Rendered { width: 2, height: 2, pixels: [90, 90, 90, 255].repeat(4) }.to_png().unwrap();
+            doc.images.insert("gray".into(), ImageBlob::new("image/png", png));
+            let xf = craft_geom::Affine::scale_non_uniform(10.0, 10.0);
+            let image = ImageObject { key: "gray".into(), width: 2, height: 2, xf, link: None, placement: Default::default(), pixels: None };
+            Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)))
+        } else {
+            doc.reid(&doc.node(layer).unwrap().children().unwrap()[0].clone())
+        };
         hidden.visible = false;
         let art = doc.node_mut(layer).unwrap();
         art.appearance.effects[0].params = json!({"moveH": 5, "copies": 1});
@@ -1463,7 +1488,7 @@ fn a_legacy_file_keeps_template_sublayers_under_hidden_art_in_copies() {
         let notes = doc.ancestry(blue).unwrap()[1];
         let at = members.iter().position(|c| c.id == notes).unwrap();
         let below = above && shown == HiddenObjects::Visible;
-        assert_eq!(at, if below { 0 } else { members.len() - 1 }, "hidden art above: {above}, {shown:?}");
+        assert_eq!(at, if below { 0 } else { members.len() - 1 }, "hidden art above: {above}, {shown:?}, image: {image}");
         let mut kept = 0;
         doc.walk(|n| kept += usize::from(!n.visible && !n.is_template()));
         assert!(kept > 0, "the copies hold the hidden art");
@@ -1635,6 +1660,54 @@ fn a_legacy_file_expands_and_flattens_symbol_art_without_its_template_sublayers(
     assert_eq!(empty.len(), 1);
     assert_eq!(flattened(Sublayer::Template), empty);
     assert_ne!(flattened(Sublayer::Art), empty);
+}
+
+/// The art that an instance's effect is expanded into leaves out the template sublayers of a symbol
+/// that a repeat also shows, whose art keeps them.
+#[test]
+fn a_legacy_file_expands_an_instance_without_templates_when_a_repeat_shows_its_symbol() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Effect, Node, RepeatSpec};
+
+    let (mut doc, id, _) = dressed_instance("fill", Sublayer::Template);
+    std::sync::Arc::make_mut(&mut doc.symbols[0].art).appearance = Default::default();
+    let source = doc.reid(&doc.node(id).unwrap().clone());
+    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![std::sync::Arc::new(source)], 5.0, 5.0)));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, repeat).unwrap();
+    let effect = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+    doc.node_mut(id).unwrap().appearance.effects.push(effect);
+    assert!(matches!(doc.with_read_symbols_apart(), std::borrow::Cow::Owned(_)), "the instance and the repeat show the symbol apart");
+    super::legacy_ai::expand_appearances(&mut doc, Default::default());
+
+    let filled = |c: Color| {
+        let mut found = 0;
+        // The repeat is above the instance.
+        doc.layers[0].children().unwrap()[0].walk(&mut |n| {
+            found += usize::from(matches!(n.appearance.fill_paint(), Paint::Solid { color, .. } if color == c));
+        });
+        found
+    };
+    assert_eq!((filled(Color::rgb(0.0, 1.0, 0.0)), filled(Color::rgb(0.0, 0.0, 1.0))), (1, 0), "the green square and no template");
+}
+
+/// The guide path that takes the room of a template sublayer in the art of a symbol with 9-slice
+/// guides is not in the art that an instance's effect is expanded into.
+#[test]
+fn a_legacy_file_expands_an_instance_with_nine_slice_guides_without_guide_paths() {
+    use vectorcraft_doc::{Effect, SymbolNineSlice};
+
+    let (mut doc, id, _) = dressed_instance("fill", Sublayer::Template);
+    doc.set_symbol_nine_slice("S", Some(SymbolNineSlice::default()));
+    let effect = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+    doc.node_mut(id).unwrap().appearance.effects.push(effect);
+    let mut read = 0;
+    doc.without_template_sublayers().symbols[0].art.walk(&mut |n| read += usize::from(n.is_guide()));
+    assert_eq!(read, 1, "the art that the effect reads has the guide path");
+    super::legacy_ai::expand_appearances(&mut doc, Default::default());
+    let mut expanded = 0;
+    doc.walk(|n| expanded += usize::from(n.is_guide()));
+    assert_eq!(expanded, 0, "guide paths in the expanded art");
 }
 
 /// Whether the art of the first symbol of `doc` holds the object `id`.

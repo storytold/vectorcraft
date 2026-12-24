@@ -42,7 +42,8 @@ use std::sync::Arc;
 
 use craft_geom::{Anchor, FillRule, PathData, Point, Rect, SubPath};
 use serde_json::Value;
-use vectorcraft_color::BlendMode;
+use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_eps::HiddenObjects;
 
@@ -248,6 +249,15 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
 /// `hidden`: what the file does with hidden objects. The budget counts objects left as they are.
 pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> super::super::effectcmd::RasterBudget {
     let brushes = vectorcraft_brush::library(d);
+    // The layers are expanded as they are held, so the instances that an appearance reads show their
+    // copies of the symbols first.
+    let apart = match d.with_read_symbols_apart() {
+        Cow::Owned(apart) => Some(apart),
+        Cow::Borrowed(_) => None,
+    };
+    if let Some(apart) = apart {
+        *d = apart;
+    }
     let emptied = match d.without_template_sublayers() {
         Cow::Owned(emptied) => Some(emptied),
         Cow::Borrowed(_) => None,
@@ -260,6 +270,17 @@ pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> sup
     let mut raster = super::super::effectcmd::RasterBudget::new();
     expand_around_templates(d, &layers, hidden, &brushes, &mut raster);
     if let Some(held) = held {
+        let mut templates = HashSet::new();
+        for layer in &held.layers {
+            layer.walk(&mut |n| {
+                if n.is_template() {
+                    templates.insert(n.id);
+                }
+            });
+        }
+        for layer in &mut d.layers {
+            empty_guide_templates(layer, &templates);
+        }
         // The document keeps this art as it holds it, and the writer draws that of symbols and
         // pattern tiles so.
         for (symbol, was) in d.symbols.iter_mut().zip(held.symbols) {
@@ -276,6 +297,29 @@ pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> sup
         }
     }
     raster
+}
+
+/// Hide and empty the template layers in `n` that hold only guides, but for those in `held`. An
+/// expanded instance of a symbol with 9-slice guides has them: the guide path in each takes the room
+/// of the art that [`Document::without_template_sublayers`] took out of it.
+fn empty_guide_templates(n: &mut Arc<Node>, held: &HashSet<NodeId>) {
+    let only_guides =
+        |n: &Node| n.is_template() && !held.contains(&n.id) && n.children().is_some_and(|ch| !ch.is_empty() && ch.iter().all(|c| c.is_guide()));
+    let mut found = false;
+    n.walk(&mut |c| found |= only_guides(c));
+    if !found {
+        return;
+    }
+    let emptied = only_guides(n);
+    let n = Arc::make_mut(n);
+    n.visible &= !emptied;
+    let Some(children) = n.children_mut() else { return };
+    if emptied {
+        children.clear();
+    }
+    for c in children {
+        empty_guide_templates(c, held);
+    }
 }
 
 /// Expand Appearance of the layers `ids` of `d`, listed in paint order. A layer's or group's own
@@ -402,9 +446,9 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId], h
             groups.next().filter(|_| was_clipping && groups.next().is_none()).map(|(i, _)| i)
         };
         let clipped = if rest.is_none() { clipped() } else { None };
-        // An image holds no hidden art, but copies do.
+        // The image made of a container holds no hidden art, but copies do.
         let mut expanded = children.iter().enumerate().filter(|(i, c)| rest.is_none_or(|r| r == *i) && !put.contains(&c.id));
-        let shows_hidden = hidden == HiddenObjects::Visible && expanded.any(|(_, c)| holds_hidden(c));
+        let shows_hidden = hidden == HiddenObjects::Visible && expanded.any(|(_, c)| holds_hidden(c, &up));
         // In each container whose members became one with the art around the template.
         let on_top = around.iter().zip(up.iter().skip(1)).enumerate().skip(at + usize::from(rest.is_some())).all(|(i, (container, inside))| {
             let Some(n) = held.node(*container) else { return true };
@@ -465,10 +509,11 @@ fn adds_nothing(n: &Node, painted: bool, shows_hidden: bool) -> bool {
     }
 }
 
-/// Whether the fill or stroke `item` can draw: one with paint that has a width and opacity, or a
-/// visible effect.
+/// Whether the fill or stroke `item` can draw: one with paint that has a width and opacity and is not
+/// a gradient with only clear stops, or a visible effect.
 fn draws(item: &AppearanceItem) -> bool {
-    let shows = item.opacity() > 0.0 && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
+    let clear = matches!(item.paint(), Paint::Gradient(g) if !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g));
+    let shows = item.opacity() > 0.0 && !clear && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
     item.visible() && !item.paint().is_none() && (shows || item.effects().iter().any(|e| e.visible))
 }
 
@@ -483,11 +528,12 @@ fn holds_shape(n: &Node) -> bool {
     n.clips() || n.children().into_iter().flatten().any(|c| c.visible && !c.is_template() && !c.is_guide() && shape(c))
 }
 
-/// Whether `n` is a hidden object or holds one, leaving out template layers, images (which hold no
-/// hidden art of their own) and clipping paths.
-fn holds_hidden(n: &Node) -> bool {
+/// Whether `n` is a hidden object or holds one, leaving out template layers and clipping paths.
+/// The objects `around` the template, and the images made of them, may be hidden themselves: only what
+/// they hold counts.
+fn holds_hidden(n: &Node, around: &[NodeId]) -> bool {
     let mut members = n.children().into_iter().flatten().skip(usize::from(n.clips()));
-    !n.is_template() && ((!n.visible && !matches!(n.kind, NodeKind::Image(_))) || members.any(|c| holds_hidden(c)))
+    !n.is_template() && ((!n.visible && !around.contains(&n.id)) || members.any(|c| holds_hidden(c, around)))
 }
 
 /// A clipping group that expanding a clipping path with a stroke or a background makes in the
