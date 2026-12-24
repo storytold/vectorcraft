@@ -13,8 +13,8 @@
 //!   Letters and roman numerals past 3,999 are digits ([`NumberStyle::format`]).
 //! - These rules are VectorCraft's own, the first three with a warning: numbers in a format
 //!   VectorCraft doesn't have are written 1, 2, 3 or i, ii, iii; numbers that restart on each page
-//!   restart at each section; settings that can't be read are the default ones; and a starting
-//!   number of 0 is 1.
+//!   restart at each section; settings that can't be read are the default ones, and restarts of the
+//!   Dop that need sections that can't be read are left out; and a starting number of 0 is 1.
 
 use vectorcraft_doc::text::NumberStyle;
 
