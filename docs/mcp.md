@@ -21270,8 +21270,13 @@ As in the reference app, selected area type and type on a path show an in port a
 frame's left side just below the top-left corner and on its right side just above the bottom-right corner (so the
 corner handles stay free), type on a path's just before its start bracket and just past its end bracket. A port is
 empty while the frame isn't threaded on that side, shows an arrow when it is, and the out port shows a red "+" when
-the text doesn't fit (with more than 1,000 such objects selected no ports are drawn). A click with the Selection tool
-on the out port loads the pointer with the text. The next click
+the text doesn't fit (with more than 1,000 such objects selected no ports are drawn). A click on the out
+port with the Selection tool or a Type tool loads the pointer with the text ([create text
+threads](https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/create-text-threads-between-objects.html)).
+With a Type tool the click also ends the text editing and keeps the typed text. A click on a character within the
+port's reach edits the text instead; in the port's own text it does so only more than 1.5 screen pixels inside the
+frame's side, or from the path on the characters' side. Click the port's center, where no character of other type
+lies, to load the text. The next click
 threads it into the closed path, area type or type on a path under the pointer, which becomes the next frame; a click
 on empty canvas makes a new frame of the first one's kind, shape and size with its top-left corner at the click, and a
 drag draws a rectangle for the new frame. A click on the in port works the same way, but the frame placed comes

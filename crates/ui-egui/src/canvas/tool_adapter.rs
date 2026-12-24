@@ -565,10 +565,11 @@ impl CanvasTool for SessionTool<'_> {
         let before = self.app().session.tool_id();
         dispatch(&mut self.app(), &PointerEvent { kind: follow, ..up }, self.view);
         // A double click on type switched a selection tool to the Type tool: the caret goes where the type was
-        // clicked, so typing edits it at once.
+        // clicked, so typing edits it at once, on a port of the type too.
         let switched = follow == PointerKind::DoubleClick && before != "type" && self.app().session.tool_id() == "type";
         if switched {
             self.app().session.set_tool_option("prevTool", &json!(before));
+            self.app().session.set_tool_option("editAtPress", &json!(true));
             for kind in [PointerKind::Down, PointerKind::Up] {
                 // Without Cmd, so the Type tool takes the click instead of lending a selection tool.
                 let mut ev = pointer_event(kind, pointer, cx);

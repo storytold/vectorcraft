@@ -4014,6 +4014,38 @@ fn clicking_the_in_port_then_the_canvas_threads_a_new_frame_before_it() {
     assert_eq!(strokes, 6, "both frames selected: the first one's out port and the second one's in port show arrows");
 }
 
+/// With the Type tool, a click on the out port of the frame being typed in keeps the typing as its
+/// own undo step, and a click on empty canvas then threads the story into a new frame there; the
+/// tool stays the Type tool, with no text being edited.
+#[test]
+fn clicking_the_out_port_with_the_type_tool_threads_the_typed_text() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let long = "Words that fill more than the frame holds. ".repeat(20);
+    let r = s.execute("text.create", &json!({"x": 50, "y": 50, "text": long, "size": 20, "area": {"width": 100, "height": 40}})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.select_tool("type", v).unwrap();
+    let steps = undo_labels(&s).len();
+    click(&mut s, 100.0, 60.0);
+    s.tool_text("Q", v).unwrap();
+    let typed = obj(&s, id).plain_text();
+    assert_eq!(typed.len(), long.len() + 1);
+    click(&mut s, 150.0, 90.0 - vectorcraft_tools::text::PORT_RISE_PX);
+    assert!(!s.tool_wants_text(), "the editing ended");
+    assert_eq!(s.cursor(Point::new(400.0, 400.0), Mods::default(), v), vectorcraft_tools::Cursor::LoadedText);
+    assert_eq!(&undo_labels(&s)[steps..], ["Typing"]);
+    click(&mut s, 400.0, 400.0);
+    let doc = &s.doc().unwrap().doc;
+    let [thread] = &doc.text_threads[..] else { panic!("one thread: {:?}", doc.text_threads) };
+    assert_eq!(thread[0], id);
+    assert_eq!(format!("{}{}", obj(&s, id).plain_text(), obj(&s, thread[1]).plain_text()), typed);
+    assert_eq!(s.doc().unwrap().selection.objects, thread[..], "both frames are selected");
+    assert_eq!(&undo_labels(&s)[steps..], ["Typing", "Thread Text"]);
+    assert_eq!(s.tool_id(), "type");
+    assert!(!s.tool_wants_text() && !s.tool_busy());
+}
+
 /// Given a family without a style, text.create, text.createInPath and text.setStyle keep the style
 /// when the family has it, else take the family's closest one, as text.setRangeStyle does: a family
 /// whose styles are numbered has no Regular to store (#4128). A style given is kept as given.
