@@ -5776,10 +5776,13 @@ through `$`:
   paragraph break added. `duplicate` without a relative object puts the copy directly after the range. Both return the
   range of the text in its new place, which is a range of the frame's story when the text flows out of the frame it was
   put into. The range that is duplicated keeps its text, and the range that is moved is empty afterward, where its text
-  was; a range that starts or ends at the place, such as the relative object, does not take in the text put there. The
+  was, unless it is moved to its own start or end; a range that starts or ends at the place, such as the relative object, does not take in the text put there. The
   paragraph after the place, and the one after the text a move takes away, keep their own attributes. When an edit
   makes text flow into or out of a threaded frame, the ranges made of that frame before throw `Stale text range`.
-  Moving a range to its own start or end changes nothing, and moving it to a place inside itself throws. Each call is one step for `app.undo()`, and one that throws changes nothing. Members
+  Moving a range to its own start or end leaves the range and its text as they are, and moving it to a place inside
+  itself throws. Such a move, a copy or move of an empty range and a case change that changes no character add no step
+  for `app.undo()`, which then takes back the edit before them. Every other call is one step, and one that throws
+  changes nothing. Members
   the help pages list that are not here, such as `TextFrame.lines`,
   `TextFrame.textPath` and `TextRange.select`, throw an error that says they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
@@ -5833,7 +5836,7 @@ through `$`:
   deleted. The text of a story of one frame is that frame's text, with its ranges. The text of a longer story is its
   frames' text in thread order, counted in UTF-16 units: its `textRange` reads and writes across the frames, and
   writing it edits the frames from the last one it reaches back to the first, as one step for `app.undo()` inside the
-  run's one undo step, and the
+  run's one undo step (writing the text it already holds edits nothing and adds no step), and the
   story then flows through its frames again. Such a range has `contents`, `start`, `end`, `characterOffset`,
   `length`, `parent` and `story` (its story), `characters`, `words`, `paragraphs`, `getParagraphLength()`,
   `remove()`, `changeCaseTo`, `duplicate` and `move`, which edit every frame they reach, a hidden or locked one too; its
