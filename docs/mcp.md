@@ -17468,8 +17468,12 @@ makes a 40% black pixel clear there, as Object › Rasterize does. Each drawing 
 symbol art and image stacks, as does each pattern tile. Each drawing, or each of its ink planes in a CMYK document, has
 an allowance of 256 million image pixels for bands. Its pattern tiles count toward it, and a tile kept for several objects
 counts once. Both ink passes of a transparent Bitmap count too. Each starts with the same pixels left, and has to fit a tile
-that an earlier object painted in only one of the two inks. The last such Bitmap can go past the allowance. On the canvas,
-past a limit, or when a band meets an incomplete opacity mask or is denied work, a larger image uses the drawing's resolution and the allowances it had before its bands.
+that an earlier object painted in only one of the two inks. The last such Bitmap can go past the allowance.
+Flatten Transparency draws the colors and the coverage of its art separately, each with its own allowance. The coverage
+drawing can draw a transparent Bitmap twice, once live and once for its coverage: both of these draws count too and use the
+same images, also with another transparent Bitmap inside. When an image in the coverage uses the drawing's resolution, the
+colors are drawn with the same extra draws, so a later image is drawn in bands for both or for neither. On the canvas, past a limit, or when a band meets an incomplete
+opacity mask or is denied work, a larger image uses the drawing's resolution and the allowances it had before its bands.
 A completed banded image charges the drawing for one draw, using the highest charge of each kind across its bands.
 Repeated and discarded band work, including the extra ink pass for a transparent Bitmap within a band, can spend
 one extra allowance of each kind per drawing or tile. Once either is spent, later large images use that drawing's resolution.
