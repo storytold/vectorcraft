@@ -824,7 +824,7 @@ fn members_close(n: &Node, closes: fn(&Effect) -> bool) -> bool {
 }
 
 /// Give the objects in `drawn`, which is `n` as it is drawn, the opacity masks they have in `n`.
-fn keep_masks(drawn: &mut Node, n: &Node) {
+pub fn keep_masks(drawn: &mut Node, n: &Node) {
     let mask = &n.extras().mask;
     if mask.is_some() && drawn.extras().mask != *mask {
         drawn.extras_mut().mask = mask.clone();

@@ -1420,6 +1420,27 @@ fn expand_appearance_of_a_group_keeps_an_instance_that_draws_nothing() {
     assert!(!ids.is_empty() && ids.iter().all(|id| doc(&s).node(NodeId(id.as_u64().unwrap())).is_some()), "{r}");
 }
 
+/// An opacity mask in the art of a symbol stays live when an effect that closes paths is expanded with
+/// an instance, so its open path keeps the fill.
+#[test]
+fn expand_appearance_of_an_instance_keeps_the_fills_in_an_opacity_mask() {
+    let mut s = session();
+    let ids = [BENT, "M10 60 L30 60 L30 80 L10 80 Z"].map(|d| filled(&mut s, d));
+    s.edit("t", |d, _| {
+        let art = Node { id: d.alloc_id(), ..d.node(ids[0]).unwrap().clone() };
+        d.node_mut(ids[1]).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
+        Ok(())
+    })
+    .unwrap();
+    let instance = NodeId(run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [ids[0].0, ids[1].0]}))["id"].as_u64().unwrap());
+    own_effect(&mut s, instance, offset(2.0));
+    set(&mut s, true);
+    on(&mut s, "effect.expandAppearance", &[instance], json!({}));
+    let mut masks = vec![];
+    doc(&s).walk(|n| masks.extend(n.extras().mask.as_ref().map(|m| paints(&m.art, true))));
+    assert!(!masks.is_empty() && masks.iter().all(|fill| *fill), "{masks:?}");
+}
+
 /// The Crop Marks around a path without its fill become art, and a blur of the path makes no image.
 #[test]
 fn expand_appearance_makes_the_crop_marks_of_a_blurred_path_and_keeps_its_fill() {

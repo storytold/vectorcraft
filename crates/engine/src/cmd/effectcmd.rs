@@ -1517,7 +1517,9 @@ impl DrawnSymbols {
         let baked = if closes { None } else { super::live::with_baked_blends(d, &own.art, true, &bakes, &HashSet::new()) };
         let baked = baked.map_or_else(|| own.art.clone(), Arc::new);
         let mut art = if closes {
-            d.with_open_fills_hidden().symbol(name).map_or_else(|| (*own.art).clone(), |s| (*s.art).clone())
+            let mut art = d.with_open_fills_hidden().symbol(name).map_or_else(|| (*own.art).clone(), |s| (*s.art).clone());
+            open_fills::keep_masks(&mut art, &own.art);
+            art
         } else {
             let form = (!at.overridden).then(|| open_fills::expandable_symbol_art(&baked, at.parts, &BAKES)).flatten();
             form.unwrap_or_else(|| (*baked).clone())
