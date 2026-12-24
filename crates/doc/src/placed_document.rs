@@ -957,7 +957,11 @@ impl PlacedSwatchLinks {
 
     /// Let the links to the swatches of `file` stay that differ from those of `host` only in the
     /// links that this drops: a tint or a gradient whose base swatch `host` defines differently.
+    /// Links that name a swatch of `host` that `file` lacks are dropped too.
     fn share_relinked(&mut self, file: &Document, host: &Document) {
+        for w in host.swatches_iter().filter(|w| w.name != REGISTRATION) {
+            self.links.entry(w.name.clone()).or_insert(None);
+        }
         // A link names the first swatch of its name.
         let mut seen = BTreeSet::new();
         let mut waiting: Vec<(&Swatch, &Swatch)> = file

@@ -450,6 +450,8 @@ mod tests {
             linked("Shade"),
             gradient(Some("Fade"), Some("Ink")),
             gradient(Some("Blend"), Some("Same")),
+            // The file has no such swatch, and the document has one.
+            linked("Lost"),
         ];
         let colors = Node::group(NodeId(0), paints.into_iter().map(filled).collect());
         file.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(colors.clone()) });
@@ -463,6 +465,7 @@ mod tests {
             swatch("Same", black.clone()),
             swatch("Shade", black.clone()),
             swatch("Fade", white.clone()),
+            swatch("Lost", white.clone()),
         ]);
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, Node { id: NodeId(30), ..(*filled(linked("Ink"))).clone() }).unwrap();
@@ -471,7 +474,7 @@ mod tests {
         }
         let d = older(d, vec![placed_node(10, "older-inks"), placed_node(11, "older-inks-again")]);
 
-        let want = ["-", "Same", "New", "Tint", "Shade", "-", "-", "Blend", "Same"];
+        let want = ["-", "Same", "New", "Tint", "Shade", "-", "-", "Blend", "Same", "-"];
         assert_eq!(links(&d.layers[0]), [&want[..], &want[..], &["Ink"]].concat());
         for key in ["older-inks", "older-inks-again"] {
             let badge = d.symbols.iter().find(|s| s.name == format!("placed:{key}/Badge")).unwrap();
