@@ -2334,6 +2334,145 @@ fn a_refused_dialog_request_does_not_confine_the_persons_next_answer() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A `ui.dialog.set` whose `action` is neither confirm nor cancel is refused before it sets a field, so it leaves nothing
+/// for a pump. One whose `action` answers may have set its fields before its answer is refused, so it does.
+#[test]
+fn a_dialog_set_with_an_unknown_action_does_not_confine_the_next_pump() {
+    let (mut app, tx, base) = confined("unknown-action");
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    crate::dialogs::confirm::ask(&mut app, "Draw?", "", "shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5}));
+    for (action, confined) in [(json!("apply"), false), (json!(1), false), (json!(null), false), (json!("confirm"), true), (json!("cancel"), true)] {
+        let params = json!({"field": "missing", "value": 1, "action": action});
+        let (req, reply) = ControlRequest::new("ui.dialog.set", params.clone());
+        tx.send(req).unwrap();
+        app.run_control(&ctx);
+        let r = reply.try_recv().expect("the request is answered at once");
+        assert_eq!(r["ok"], false, "{params}: {r}");
+        app.with_dialog_origin(|_| assert_eq!(vectorcraft_engine::file_access::current().is_some(), confined, "the pump after {params}"));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A pump that stops with a panic has not taken everything a request left, so the next pump is confined too, until one
+/// finishes.
+#[test]
+fn a_pump_that_panics_leaves_the_next_one_confined() {
+    let (mut app, tx, base) = confined("panicked-pump");
+    let ctx = app.ui_ctx.clone().unwrap();
+    // Any dialog request that is not refused, or stops with a panic, leaves work for the next pump.
+    let (req, _reply) = ControlRequest::new("ui.dialog.testPanic", json!({}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    let stopped = vectorcraft_engine::guard::catch_panic(|| app.with_dialog_origin(|_| panic!("a pump that fails")));
+    assert!(stopped.is_err_and(|e| e.contains("a pump that fails")), "the test build passes the panic on");
+    for (pump, confined) in [("next", true), ("one after", false)] {
+        app.with_dialog_origin(|_| assert_eq!(vectorcraft_engine::file_access::current().is_some(), confined, "the {pump} pump"));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// What goes on from a request's answer runs as automation's only until it ends, also when it ends with a panic that the
+/// tick's guard catches: what the person does next is the person's.
+#[test]
+fn a_panic_after_a_requests_answer_leaves_no_automation_flag_behind() {
+    let (mut app, _tx, base) = confined("panic-after-reply");
+    let r = vectorcraft_engine::guard::catch_panic(|| {
+        app.after_reply(true, |app| {
+            assert!(app.automation_asked() && app.dialog_work.after_reply(), "it goes on as automation's");
+            panic!("a continuation that fails")
+        })
+    });
+    assert_eq!(r, Err::<(), _>("a continuation that fails".to_owned()));
+    assert!(!app.automation_asked(), "the person's next action is not taken for automation's");
+    assert!(!app.dialog_work.after_reply(), "nothing goes on from a reply");
+
+    let r = vectorcraft_engine::guard::catch_panic(|| {
+        crate::file_asks::as_automated(&mut app, true, |app| {
+            assert!(app.automation_asked(), "it goes on as automation's");
+            panic!("a file dialog's continuation that fails")
+        })
+    });
+    assert_eq!(r, Err::<(), _>("a file dialog's continuation that fails".to_owned()));
+    assert!(!app.automation_asked(), "nor after a file dialog's continuation");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The person's save of a file that changed on disk goes on when Replace is answered, in the background, and finds that
+/// its location takes no writes. Answered by a request, it opens no save panel once the request is over and says why in a
+/// message, also when the write waits in the queue behind a copy of the document. Answered by the person, it asks where to
+/// save instead.
+#[test]
+fn a_save_a_request_let_go_on_opens_no_save_panel_later() {
+    for (by_person, behind_copy) in [(false, false), (false, true), (true, false)] {
+        let shared: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+        let (mut app, tx, base) = confined_with("read-only-answered", Some(shared));
+        crate::io::save::use_inline_watch(&mut app);
+        let picker = super::picks::scripted(&mut app);
+        let path = base.join("out/doc.vectorcraft");
+        changed_document(&mut app, &path);
+        std::fs::write(&path, "changed by another app").unwrap();
+        app.services.save_write = Some(std::sync::Arc::new(|p, b| {
+            if p.ends_with("doc.vectorcraft") {
+                return Err(vectorcraft_engine::EngineError::ReadOnlyLocation("injected refusal".into()));
+            }
+            vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| vectorcraft_engine::EngineError::Other(e.to_string()))
+        }));
+        app.run("file.save", json!({})).unwrap();
+        later_frames(&mut app);
+        assert_eq!(open_dialogs(&app).len(), 1, "the save asks first");
+        if behind_copy {
+            let copy = app.run("file.saveCopy", json!({"path": s(base.join("out/copy.vectorcraft"))})).unwrap();
+            assert_eq!(copy["background"], true, "the copy is still written: {copy}");
+        }
+
+        if by_person {
+            person_confirms(&mut app, &[("choice", json!("proceed"))]);
+        } else {
+            let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "choice", "value": "proceed", "action": "confirm"}));
+            assert_eq!(r["ok"], true, "{r}");
+            let uid = app.session.active().unwrap().uid;
+            assert!(app.background.writes_for(uid), "the write ends after the request");
+            assert_eq!(app.background.queued_for(uid), behind_copy, "the write waits only behind the copy");
+            later_frames(&mut app);
+        }
+        assert_eq!(picker.requests().len(), usize::from(by_person), "only the person's answer opens a save panel");
+        let told: Vec<&str> = app.told.0.iter().map(|(_, detail)| detail.as_str()).collect();
+        assert_eq!(told, if by_person { vec![] } else { vec!["injected refusal"] }, "the message gives the reason alone");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+/// A dialog request that has nothing to do with the person's save does not make the save the request's: when the pump
+/// after the request starts the write and the location refuses it, the person is still asked where to save instead.
+#[test]
+fn a_request_about_something_else_leaves_the_persons_save_its_save_panel() {
+    let shared: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+    let (mut app, tx, base) = confined_with("read-only-unrelated", Some(shared));
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::io::save::use_inline_watch(&mut app);
+    let picker = super::picks::scripted(&mut app);
+    changed_document(&mut app, &base.join("out/doc.vectorcraft"));
+    app.services.save_write = Some(std::sync::Arc::new(|_, _| Err(vectorcraft_engine::EngineError::ReadOnlyLocation("injected refusal".into()))));
+    app.saves.hold_answers = true;
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile", "the save waits for its comparison");
+
+    // A request that stops with a panic leaves the next pump confined, with no dialog open.
+    let (req, _reply) = ControlRequest::new("ui.dialog.testPanic", json!({}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    app.with_dialog_origin(|app| {
+        assert!(app.automation_asked(), "the pump after a request runs as automation's");
+        crate::io::save::wait_for_checks(app);
+    });
+    let uid = app.session.active().unwrap().uid;
+    assert!(app.background.writes_for(uid), "the write ends after the pump");
+    later_frames(&mut app);
+    assert_eq!(picker.requests().len(), 1, "the person's save asks where to save instead");
+    assert!(app.told.0.is_empty(), "and tells no failure");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A dialog request that stops with a panic may have answered a dialog already, so the next pump is confined.
 #[test]
 fn a_dialog_request_that_panics_confines_the_next_pump() {

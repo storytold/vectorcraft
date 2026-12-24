@@ -121,9 +121,10 @@ pub(crate) fn closed() -> &'static str {
 /// Run `f` as the continuation of a dialog automation opened (`automated`), or as a person's.
 pub(crate) fn as_automated<R>(app: &mut VectorcraftApp, automated: bool, f: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
     let before = std::mem::replace(&mut app.file_asks.automated, automated);
-    let r = f(app);
+    // A panic caught further up still turns the flag back.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app)));
     app.file_asks.automated = before;
-    r
+    r.unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
 /// Run `f`, which waited for an answer, under the `scope` and `automated` it was asked with and in the scope of the caller

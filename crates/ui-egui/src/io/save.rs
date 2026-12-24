@@ -17,6 +17,7 @@ use craft::ui::dialog::DialogId;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::dialog::{DialogResult, PromptChoice, StandardPrompt};
 use sha2::{Digest as _, Sha256};
+use vectorcraft_engine::READ_ONLY_LOCATION;
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::export::file_url;
@@ -902,7 +903,11 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         let done = app.saves.done.get_mut(&uid).ok_or(file_asks::closed())?;
         // `None` without a picked type: the typed or suggested extension decides (Windows reports no type).
         let picked_ext = file_type.and_then(|i| done.filters.get(i)).and_then(|f| f.extensions.first().cloned());
-        (done.mode, done.params.clone(), done.ask_options, done.suggested.clone(), done.retrying, done.retry.take(), picked_ext)
+        // A save that a request asked for or let go on opens no picker when its location refuses it: a background write
+        // ends after the request.
+        let by_control = done.asked.1 || done.answered_by_control;
+        let retry = done.retry.take().filter(|_| !by_control);
+        (done.mode, done.params.clone(), done.ask_options, done.suggested.clone(), done.retrying, retry, picked_ext)
     };
     let own = target == SaveTarget::InPlace && app.session.active().is_some_and(|st| st.path.as_deref() == Some(path));
     if own {
@@ -1138,6 +1143,8 @@ fn report_write_error_over(app: &mut VectorcraftApp, over: Option<DialogId>, exp
     if app.reply_tells() {
         return;
     }
+    // The code is for a client that reads the error; the message gives the reason alone.
+    let e = e.strip_prefix(READ_ONLY_LOCATION).and_then(|e| e.strip_prefix(": ")).unwrap_or(e);
     let name = fileio::file_name(path);
     let message = if export { tl!("Can't export “{name}”.") } else { tl!("Can't save “{name}”.") };
     let (message, detail) = (crate::i18n::fmt(message, &[("name", &name)]), crate::i18n::message(crate::i18n::current(), e));

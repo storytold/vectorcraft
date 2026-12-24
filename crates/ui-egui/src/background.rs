@@ -275,6 +275,9 @@ struct Queued {
     scope: ScopeHandle,
     /// A control client asked for it.
     automated: bool,
+    /// It goes on from a control request's answer, with no reply that tells what fails
+    /// ([`crate::app::DialogWork::after_reply`]).
+    after_reply: bool,
     /// The files a replace question allowed the request to replace.
     allowance: crate::io::save::Allowance,
     start: Start,
@@ -696,6 +699,7 @@ pub(crate) fn queue_for(
     let allowance = crate::io::save::take_allowance(app);
     let scope = ScopeHandle::capture();
     let automated = app.automation_asked();
+    let after_reply = automated && !app.file_asks.automated() && app.dialog_work.after_reply();
     let queued = Queued {
         waits,
         kind,
@@ -708,6 +712,7 @@ pub(crate) fn queue_for(
         flow: false,
         scope,
         automated,
+        after_reply,
         allowance,
         start: Box::new(start),
     };
@@ -757,7 +762,7 @@ fn ready(app: &VectorcraftApp, i: usize) -> bool {
 /// in front comes back unless the work asks a question first. The work was asked for before the request
 /// being answered and the action that records now, so neither takes it for its own.
 fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
-    let Queued { doc, scope, automated, allowance, start, view, .. } = queued;
+    let Queued { doc, scope, automated, after_reply, allowance, start, view, .. } = queued;
     let position = |app: &VectorcraftApp, uid: u64| app.session.documents().iter().position(|d| d.uid == uid);
     let Some(index) = position(app, doc) else {
         app.status(crate::file_asks::closed());
@@ -776,14 +781,15 @@ fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
     // A panic caught further up still leaves this state as it was.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         scope.run(|| {
-            crate::file_asks::as_automated(app, automated, |app| {
+            let start = |app: &mut VectorcraftApp| {
                 crate::io::save::give_allowance(app, allowance);
                 let r = start(app)?;
                 if view {
                     crate::io::save::view_written(app, &r);
                 }
                 Ok::<_, String>(r)
-            })
+            };
+            app.after_reply(after_reply, |app| crate::file_asks::as_automated(app, automated && !after_reply, start))
         })
     }));
     app.ui.recording = recording;

@@ -29,13 +29,14 @@ fn write_automation_file(
 }
 
 /// Whether the `ui.dialog.*` request `req`, answered with `answer`, may have left something for the next dialog pump. A
-/// refused one changed no dialog, except a `ui.dialog.set` with an `action`: its fields may be set before its answer is
-/// refused. One that stopped with a panic may have changed any.
+/// refused one changed no dialog, except a `ui.dialog.set` whose `action` is `confirm` or `cancel`: its fields may be set
+/// before its answer is refused. Any other `action` is refused before a field is set. A request that stopped with a panic
+/// may have changed any dialog.
 fn leaves_dialog_work(req: &craft::automation::ControlRequest, answer: &Result<craft::automation::Reply, String>) -> bool {
     match answer {
         Ok(craft::automation::Reply::Done(reply)) if reply["ok"] == false => {
             reply["error"].as_str().is_some_and(|error| error.starts_with(control::INTERNAL_ERROR))
-                || (req.method == "ui.dialog.set" && req.params.get("action").is_some_and(|action| !action.is_null()))
+                || (req.method == "ui.dialog.set" && matches!(req.params["action"].as_str(), Some("confirm" | "cancel")))
         }
         _ => true,
     }
@@ -223,19 +224,21 @@ impl VectorcraftApp {
         // The OKs of the requests are filed already: one first seen here came from the pass.
         let automated = self.automation_is_acting();
         self.note_held_oks(automated);
-        if !self.dialog_work.is_automated() {
+        let pumped = if !self.dialog_work.is_automated() {
             pump(self);
+            Ok(())
         } else {
-            let pumped = self.with_control_origin(|app| {
+            self.with_control_origin(|app| {
                 app.dialog_work.pumping = true;
                 pump(app);
-            });
-            if let Err(message) = pumped {
-                self.caught_panic(&message);
-            }
-        }
-        self.dialog_work.due = false;
+            })
+        };
+        // The rest of a pump that stopped with a panic did not run: the next one still finds what the request left.
+        self.dialog_work.due &= pumped.is_err();
         self.note_held_oks(automated);
+        if let Err(message) = pumped {
+            self.caught_panic(&message);
+        }
     }
 
     /// Files the held OKs of the dialogs that were given since the last call under automation or the person.
@@ -268,9 +271,10 @@ impl VectorcraftApp {
         }
         let before = (self.ui.answering_control, self.dialog_work.pumping);
         (self.ui.answering_control, self.dialog_work.pumping) = (true, true);
-        let r = f(self);
+        // A panic caught further up (the tick's guard) still turns the flags back.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         (self.ui.answering_control, self.dialog_work.pumping) = before;
-        r
+        r.unwrap_or_else(|e| std::panic::resume_unwind(e))
     }
 
     /// Whether a control request runs whose reply says why its work failed. What a dialog pump runs for a request that
