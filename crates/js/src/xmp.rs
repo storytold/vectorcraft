@@ -319,6 +319,8 @@ pub(crate) struct Registry {
     work: u64,
     /// The bytes of work after which a packet is no longer read ([`Registry::limit_work`]).
     most_work: u64,
+    /// How many namespaces were taken out.
+    removals: u64,
 }
 
 /// The bytes counted for the namespace `uri` with the prefix `prefix`: both strings are kept twice.
@@ -338,6 +340,7 @@ impl Default for Registry {
             bytes: STANDARD.iter().map(|(p, u)| entry_bytes(u, p)).sum(),
             work: 0,
             most_work: u64::MAX,
+            removals: 0,
         }
     }
 }
@@ -441,7 +444,14 @@ impl Registry {
         self.uris.remove(&prefix);
         let freed = entry_bytes(uri, &prefix);
         self.bytes -= freed;
+        self.removals += 1;
         freed
+    }
+
+    /// How many namespaces [`Registry::remove`] took out. A namespace keeps its prefix while this stays
+    /// the same.
+    pub(crate) fn removals(&self) -> u64 {
+        self.removals
     }
 
     /// Is `uri` one of the namespaces every realm knows? The packets written use some of them.

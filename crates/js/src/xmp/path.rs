@@ -62,6 +62,21 @@ pub(crate) fn parse_path(path: &str, ns: &str, registry: &Registry) -> Result<(S
     Ok((name, steps))
 }
 
+/// Adds `step` to `path` as [`parse_path`] reads it, with the prefix `registry` has for its namespace.
+pub(crate) fn push_step(path: &mut String, step: &Step, registry: &Registry) -> Result<(), XmpError> {
+    let prefix = |ns: &str| registry.prefix_of(ns).ok_or(XmpError::NoPrefix);
+    let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
+    path.push_str(&match step {
+        Step::Item(-1) => "[last()]".to_string(),
+        Step::Item(index) => format!("[{index}]"),
+        Step::Lang(lang) => format!("[?xml:lang={}]", quoted(lang)),
+        Step::Where { ns, name, text } => format!("[{}:{name}={}]", prefix(ns)?, quoted(text)),
+        Step::Field { ns, name } => format!("/{}:{name}", prefix(ns)?),
+        Step::Qual { ns, name } => format!("/?{}:{name}", prefix(ns)?),
+    });
+    Ok(())
+}
+
 /// Where the last part of `path` starts: a name after its `/`, or a selector with its `[`.
 pub(crate) fn leaf_start(path: &str) -> usize {
     let mut start = 0;

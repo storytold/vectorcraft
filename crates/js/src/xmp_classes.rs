@@ -248,8 +248,11 @@ fn unregistered(i: &mut Interp, what: &str, uri: &str) -> Abrupt {
 
 // ---- small helpers ----
 
+/// An argument's value as text. Takes the fuel for copying it and reading it through first.
 fn text(i: &mut Interp, v: &Value) -> JsResult<String> {
-    Ok(i.to_str(v)?.to_rust_string())
+    let s = i.to_str(v)?;
+    spend(i, s.len())?;
+    Ok(s.to_rust_string())
 }
 
 /// A string argument's value as plain text, refused when it holds a character XML does not allow.
@@ -361,6 +364,13 @@ fn string(i: &mut Interp, s: &str) -> JsResult<Value> {
     i.reserve_heap(bytes)?;
     i.heap.bytes = i.heap.bytes.saturating_add(bytes);
     Ok(Value::str(s))
+}
+
+/// [`string`] of a text made for it, which counts toward the heap limit until the string is made.
+fn string_of(i: &mut Interp, s: String) -> JsResult<Value> {
+    let mut held = HeldBytes::new(i);
+    held.add(i, s.capacity())?;
+    string(i, &s)
 }
 
 /// A new ordinary object with the prototype `proto` and the read-only data properties `fields`.
@@ -619,9 +629,11 @@ fn item_index(i: &mut Interp, v: &Value, what: &str) -> JsResult<i64> {
     Ok(n as i64)
 }
 
-/// An `XMPProperty` for `path` in `ns`.
+/// An `XMPProperty` for `path` in `ns`. The texts, which the caller copied, count beside the strings.
 fn property(i: &mut Interp, ns: &str, path: &str, value: Option<&str>, options: u32, locale: &str) -> JsResult<Value> {
     let proto = ids(i)?.property_proto;
+    let mut held = HeldBytes::new(i);
+    held.add(i, ns.len() + path.len() + value.map_or(0, str::len) + locale.len())?;
     let ns = string(i, ns)?;
     let path = i.rooted(std::slice::from_ref(&ns), |i| string(i, path))?;
     let value = match value {
@@ -1286,12 +1298,15 @@ fn packet_of(i: &mut Interp, this: &Value, args: &[Value], what: &str) -> JsResu
 
 fn serialize(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let s = packet_of(i, &this, args, "XMPMeta.serialize")?;
-    string(i, &s)
+    string_of(i, s)
 }
 
 /// `XMPMeta.serializeToArray`: the packet's bytes in UTF-8, one number each.
 fn serialize_to_array(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let s = packet_of(i, &this, args, "XMPMeta.serializeToArray")?;
+    // The packet is held while the array is made.
+    let mut held = HeldBytes::new(i);
+    held.add(i, s.capacity())?;
     i.reserve_heap(OBJECT_BYTES.saturating_add(s.len().saturating_mul(PROP_BYTES)))?;
     i.rooted(&[], |i| {
         let array = crate::string_builtins::new_array(i);
@@ -1307,7 +1322,7 @@ fn dump_object(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Va
     let what = "XMPMeta.dumpObject";
     let o = this_meta(i, &this, what)?;
     let s = serialized(i, o, &Layout { wrapper: false, ..Layout::default() }, what)?;
-    string(i, &s)
+    string_of(i, s)
 }
 
 fn register_namespace(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
@@ -1553,7 +1568,7 @@ fn put_xmp(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Val
     if !can_update(i, o)? {
         return Err(i.throw(ErrorType::Error, &format!("{what}: the file cannot be updated")));
     }
-    let v = string(i, &packet)?;
+    let v = string_of(i, packet)?;
     i.rooted(std::slice::from_ref(&v), |i| set_slot_with_charge(i, o, PENDING, v.clone(), true))?;
     Ok(Value::Undefined)
 }

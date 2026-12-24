@@ -548,10 +548,13 @@ impl Tree {
     // ---- sorting ----
 
     /// Sorts the structure fields by their qualified names, the unordered arrays of simple items by
-    /// value and the language alternatives by language, `x-default` first, at every depth. Says
-    /// whether anything moved.
+    /// value and the language alternatives by language, `x-default` first, at every depth, inside
+    /// qualifiers too. The qualifiers themselves keep their order. Says whether anything moved.
     pub(crate) fn sort(&mut self, registry: &Registry) -> Result<bool, XmpError> {
         let mut moved = false;
+        for q in &mut self.quals {
+            moved |= q.tree.sort(registry)?;
+        }
         match &mut self.data {
             Data::Struct(fields) => {
                 let mut names = Vec::with_capacity(fields.len());
@@ -611,17 +614,22 @@ impl Tree {
         }
     }
 
+    /// The item `step` names by position or language when `value` is an array of simple items.
+    pub(crate) fn simple_item<'v>(value: &'v Value, step: &Step) -> Option<&'v Item> {
+        let Value::Array { items, .. } = value else { return None };
+        match step {
+            Step::Item(index) => position(*index, items.len()).and_then(|at| items.get(at)),
+            Step::Lang(lang) => items.iter().find(|i| i.lang.as_ref().is_some_and(|l| l.eq_ignore_ascii_case(lang))),
+            Step::Where { .. } | Step::Field { .. } | Step::Qual { .. } => None,
+        }
+    }
+
     /// The node at `steps` in `value`, `None` when they lead to none. An item of an array of simple
     /// items is read alone, however long the array is.
     pub(crate) fn part(value: &Value, steps: &[Step]) -> Result<Option<Tree>, XmpError> {
         let (mut tree, rest) = match (value, steps.split_first()) {
-            (Value::Array { items, .. }, Some((step, rest))) => {
-                let item = match step {
-                    Step::Item(index) => position(*index, items.len()).and_then(|at| items.get(at)),
-                    Step::Lang(lang) => items.iter().find(|i| i.lang.as_ref().is_some_and(|l| l.eq_ignore_ascii_case(lang))),
-                    Step::Where { .. } | Step::Field { .. } | Step::Qual { .. } => None,
-                };
-                let Some(item) = item else { return Ok(None) };
+            (Value::Array { .. }, Some((step, rest))) => {
+                let Some(item) = Tree::simple_item(value, step) else { return Ok(None) };
                 (Tree::from_item(item.clone(), &XML.into()), rest)
             }
             _ => (Tree::from_value(value)?, steps),

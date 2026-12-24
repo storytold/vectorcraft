@@ -1,7 +1,7 @@
 //! The static members of `XMPMeta` that list and delete namespaces, and those of the realm's
 //! aliases ([`crate::xmp::alias`]).
 
-use super::{Classes, arg, flags, ids, namespace, not_handled, record, registry, shown, spend, string, text, unregistered, xmp_error};
+use super::{Classes, arg, flags, ids, namespace, not_handled, record, registry, shown, spend, string, string_of, text, unregistered, xmp_error};
 use crate::interp::{Abrupt, ErrorType, HeldBytes, Interp, JsResult};
 use crate::value::Value;
 use crate::xmp::alias::{Alias, AliasForm, Aliases, Refused};
@@ -102,7 +102,7 @@ pub(super) fn dump_namespaces(i: &mut Interp, _: Value, _: &[Value], _: bool) ->
     spend(i, held.saturating_mul(4))?;
     i.reserve_heap(held)?;
     let dump = registry(i)?.dump();
-    string(i, &dump)
+    string_of(i, dump)
 }
 
 pub(super) fn dump_aliases(i: &mut Interp, _: Value, _: &[Value], _: bool) -> JsResult<Value> {
@@ -114,7 +114,7 @@ pub(super) fn dump_aliases(i: &mut Interp, _: Value, _: &[Value], _: bool) -> Js
     i.reserve_heap(held)?;
     let c = classes(i)?;
     match Aliases::dump(&c.aliases, &c.registry) {
-        Ok(dump) => string(i, &dump),
+        Ok(dump) => string_of(i, dump),
         Err(e) => Err(xmp_error(i, what, e, "")),
     }
 }

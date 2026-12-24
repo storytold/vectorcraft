@@ -86,19 +86,43 @@ pub(super) fn tree_at(i: &mut Interp, o: ObjId, at: usize, what: &str) -> JsResu
 /// A copy of the node `t` names, `None` when there is no such node.
 pub(super) fn copy(i: &mut Interp, o: ObjId, t: &Target, what: &str) -> JsResult<Option<Tree>> {
     let Some(at) = meta_of(i, o)?.find(&t.ns, &t.name) else { return Ok(None) };
-    let mut tree = tree_at(i, o, at, what)?;
-    let found = tree.find_mut(&t.steps).and_then(|node| match node {
+    let Some((mut tree, steps)) = reach(i, o, at, t, what)? else { return Ok(None) };
+    let found = tree.find_mut(steps).and_then(|node| match node {
         Some(Tree { data: Data::Kept { .. }, .. }) => Err(Fault::Kept),
         node => Ok(node.map(|node| std::mem::replace(node, Tree::leaf(String::new(), false)))),
     });
     found.map_err(|fault| faulted(i, what, &t.path, fault))
 }
 
+/// The tree that has the node `t` names and the steps to the node in it. The tree is the property at
+/// `at` of `o`, or one item of an array of simple items, which is read without the others however long
+/// the array is. `None` when there is no such item.
+fn reach<'t>(i: &mut Interp, o: ObjId, at: usize, t: &'t Target, what: &str) -> JsResult<Option<(Tree, &'t [Step])>> {
+    let (xmp::Value::Array { items, .. }, Some((step @ (Step::Item(_) | Step::Lang(_)), rest))) = (&prop_at(i, o, at)?.value, t.steps.split_first())
+    else {
+        return Ok(Some((tree_at(i, o, at, what)?, &t.steps)));
+    };
+    // Counting the languages visits each item, and a search compares them.
+    let languages = match step {
+        Step::Lang(_) => items.iter().map(|item| item.lang.as_ref().map_or(0, String::len)).fold(0, usize::saturating_add),
+        _ => 0,
+    };
+    let scanned = items.len().saturating_mul(std::mem::size_of::<Item>()).saturating_add(languages);
+    spend(i, scanned)?;
+    let Some(item) = Tree::simple_item(&prop_at(i, o, at)?.value, step) else { return Ok(None) };
+    let copied = item.text.len() + item.lang.as_ref().map_or(0, String::len);
+    spend(i, copied)?;
+    // The caller copies the text again beside the tree.
+    i.reserve_heap(copied.saturating_mul(2).saturating_add(2 * std::mem::size_of::<Tree>()))?;
+    let item = Tree::part(&prop_at(i, o, at)?.value, std::slice::from_ref(step)).map_err(|e| xmp_error(i, what, e, ""))?;
+    Ok(item.map(|tree| (tree, rest)))
+}
+
 /// What `f` gives for the node `t` names, `None` when there is no such node.
 pub(super) fn read<T>(i: &mut Interp, o: ObjId, t: &Target, what: &str, f: impl FnOnce(&Tree) -> Result<T, Fault>) -> JsResult<Option<T>> {
     let Some(at) = meta_of(i, o)?.find(&t.ns, &t.name) else { return Ok(None) };
-    let tree = tree_at(i, o, at, what)?;
-    match tree.find(&t.steps).and_then(|node| node.map(f).transpose()) {
+    let Some((tree, steps)) = reach(i, o, at, t, what)? else { return Ok(None) };
+    match tree.find(steps).and_then(|node| node.map(f).transpose()) {
         Ok(found) => Ok(found),
         Err(fault) => Err(faulted(i, what, &t.path, fault)),
     }
@@ -110,8 +134,8 @@ pub(super) fn exists(i: &mut Interp, o: ObjId, t: &Target, what: &str) -> JsResu
     if t.steps.is_empty() {
         return Ok(Value::Bool(true));
     }
-    let tree = tree_at(i, o, at, what)?;
-    match tree.find(&t.steps) {
+    let Some((tree, steps)) = reach(i, o, at, t, what)? else { return Ok(Value::Bool(false)) };
+    match tree.find(steps) {
         Ok(found) => Ok(Value::Bool(found.is_some())),
         Err(Fault::Kept) => Err(not_handled(i, what, &t.path)),
         Err(_) => Ok(Value::Bool(false)),
