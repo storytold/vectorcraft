@@ -8,6 +8,7 @@ use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_engine::Session;
 
+use super::panel_harness::Panel;
 use super::picks::{self, answer_dialog, answer_replace, cancel_dialog, open_dialogs, scripted};
 use crate::dialogs::confirm;
 use crate::{Services, VectorcraftApp, io, menus};
@@ -111,7 +112,7 @@ fn revert_asks_then_reloads_in_the_same_tab_keeping_every_zoom() {
     assert!(menus::enabled(&app, "file.revert"));
     let r = app.run("file.revert", json!({})).unwrap();
     assert_eq!(r["pending"], confirm::KIND);
-    assert!(confirm::open_question(&app).is_some());
+    assert!(confirm::revert_question_open(&app));
     assert_eq!(objects(&app), 3, "nothing happens before OK");
     answer_top(&mut app, true);
     assert!(!app.any_dialog_open());
@@ -597,13 +598,110 @@ fn revert_confirmation_never_discards_another_drawings_changes() {
     }
     app.run("document.activate", json!({"index": 0})).unwrap();
     app.run("file.revert", json!({})).unwrap();
-    assert!(confirm::open_question(&app).unwrap().0.contains("first"));
+    assert!(confirm::revert_question_open(&app));
     app.run("document.activate", json!({"index": 1})).unwrap();
     let count = objects(&app);
     answer_top(&mut app, true);
     let result = (objects(&app), app.session.active().unwrap().is_dirty());
     let _ = std::fs::remove_dir_all(d);
     assert_eq!(result, (count, true), "the second drawing must retain its unsaved edits");
+}
+
+/// An app with one document, saved with nothing in it and changed since, in the folder `tag` names.
+fn changed_since_saved(tag: &str) -> (std::path::PathBuf, VectorcraftApp) {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let d = dir(tag);
+    let path = d.join("poster.vectorcraft").to_string_lossy().to_string();
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    rect(&mut app);
+    (d, app)
+}
+
+/// File › Revert's question opens on Cancel, and no key but Revert's own takes the changes: Enter leaves the question
+/// open, Escape and Space (on the focused Cancel) close it, and the Revert button reverts.
+#[test]
+fn only_the_revert_button_of_the_revert_question_discards_the_changes() {
+    use egui::{Key, Modifiers};
+    let (d, app) = changed_since_saved("revert-keys");
+    let changed = objects(&app);
+    let mut panel = Panel::new(app, picks::dialogs);
+    panel.room(egui::vec2(800.0, 600.0));
+    let ask = |panel: &mut Panel| {
+        panel.app().run("file.revert", json!({})).unwrap();
+        for _ in 0..3 {
+            panel.frame();
+        }
+        assert!(panel.shows("Revert") && !panel.shows("OK"), "the button says what it does");
+        assert!(panel.focused("Cancel"), "Cancel has the focus first");
+    };
+    let state = |panel: &Panel| {
+        let app = panel.app();
+        (confirm::revert_question_open(&app), objects(&app), app.session.active().unwrap().is_dirty())
+    };
+    ask(&mut panel);
+    assert!(panel.texts().iter().any(|(text, _)| text.contains("poster.vectorcraft")), "the question names the document");
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(state(&panel), (true, changed, true), "Enter answers nothing");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(state(&panel), (false, changed, true), "Escape keeps the changes");
+    ask(&mut panel);
+    panel.key(Key::Space, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(state(&panel), (false, changed, true), "Space answers Cancel, which has the focus");
+    ask(&mut panel);
+    panel.click("Revert");
+    panel.frame();
+    let reverted = state(&panel);
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(reverted, (false, changed - 1, false), "Revert reloads the saved file");
+}
+
+/// Automation answers File › Revert's question: `choice` `cancel` keeps the changes, a value the question has no button
+/// for is refused, and `ui.dialog.confirm`, on its own or with `choice` `proceed`, reverts.
+#[test]
+fn automation_answers_the_revert_question() {
+    use crate::testing::control_reply;
+    let (d, mut app) = changed_since_saved("revert-control");
+    let changed = objects(&app);
+    app.run("file.revert", json!({})).unwrap();
+    let refused = control_reply(&mut app, "ui.dialog.set", json!({"field": "choice", "value": "save"}));
+    assert_eq!(refused["ok"], false, "there is no Save answer: {refused}");
+    let canceled = control_reply(&mut app, "ui.dialog.set", json!({"fields": [{"field": "choice", "value": "cancel"}], "action": "confirm"}));
+    assert_eq!(canceled["ok"], true, "{canceled}");
+    assert!(!confirm::revert_question_open(&app));
+    assert_eq!(objects(&app), changed, "Cancel keeps the changes");
+    for (method, params) in
+        [("ui.dialog.confirm", json!({})), ("ui.dialog.set", json!({"fields": [{"field": "choice", "value": "proceed"}], "action": "confirm"}))]
+    {
+        app.run("file.revert", json!({})).unwrap();
+        let fields = open_dialogs(&app).pop().and_then(|dialog| dialog.fields);
+        assert_eq!(fields, Some(json!({"choice": "proceed"})), "the fields of every confirm dialog");
+        let confirmed = control_reply(&mut app, method, params);
+        assert_eq!(confirmed["ok"], true, "{method}: {confirmed}");
+        assert!(!confirm::revert_question_open(&app), "{method}");
+        assert_eq!(objects(&app), changed - 1, "{method} answers Revert");
+        rect(&mut app);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Another confirmation asked while File › Revert's is open takes its place, and its answer runs its own command.
+#[test]
+fn a_confirmation_replaces_the_revert_question() {
+    let (d, mut app) = changed_since_saved("revert-replaced");
+    let changed = objects(&app);
+    app.run("file.revert", json!({})).unwrap();
+    confirm::ask(&mut app, "Add a rectangle?", "", "shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5}));
+    assert_eq!(open_dialogs(&app).len(), 1);
+    assert!(confirm::open_question(&app).is_some() && !confirm::revert_question_open(&app));
+    answer_top(&mut app, true);
+    let result = (open_dialogs(&app).len(), objects(&app));
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(result, (0, changed + 1), "only the rectangle's command ran");
 }
 
 #[test]

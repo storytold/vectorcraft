@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
 use crate::*;
 
@@ -186,6 +187,319 @@ fn placed_file_refuses_bad_values_without_changing_the_document() {
         assert!(images(&s).is_empty(), "{value}");
         assert_eq!(undo_steps(&s), 0, "{value}");
     }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An SVG of two filled rectangles whose art spans 40 × 20 pt.
+const TWO_RECTS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="10" height="20" fill="#0000ff"/><rect x="30" width="10" height="20" fill="#ff0000"/></svg>"##;
+
+/// The id a command's result gives under `id`.
+fn made(s: &mut Session, id: &str, params: Value) -> NodeId {
+    NodeId(s.execute(id, &params).unwrap()["id"].as_u64().unwrap())
+}
+
+fn rect(s: &mut Session, x: f64) -> NodeId {
+    made(s, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}))
+}
+
+/// The children of `id`, bottom first, each with its name.
+fn children(s: &Session, id: NodeId) -> Vec<(NodeId, Option<String>)> {
+    let doc = &s.active().unwrap().doc;
+    doc.node(id).unwrap().children().unwrap().iter().map(|n| (n.id, n.name.clone())).collect()
+}
+
+/// `createFromFile` on the document's, a layer's and a group's `groupItems` puts a group of the file's
+/// art on top of the current layer, of that layer and of that group, in one undo step for the run,
+/// with the selection and the current layer kept.
+#[test]
+fn create_from_file_places_a_vector_file_on_top_of_the_collections_container() {
+    let base = folder("group-from-file");
+    let svg = base.join("main/art.svg");
+    std::fs::write(&svg, TWO_RECTS).unwrap();
+    let mut s = session();
+    let back = s.active().unwrap().doc.layers[0].id;
+    let inner = rect(&mut s, 10.0);
+    s.execute("select.set", &json!({"ids": [inner.0]})).unwrap();
+    let holder = made(&mut s, "object.group", json!({}));
+    let above_holder = rect(&mut s, 40.0);
+    let front = made(&mut s, "layer.new", json!({}));
+    let chosen = rect(&mut s, 70.0);
+    s.execute("select.set", &json!({"ids": [chosen.0]})).unwrap();
+    assert_eq!(s.active().unwrap().active_layer, Some(front));
+    let before = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var d = app.activeDocument, f = new File('{}'), l = d.layers[1], g = l.groupItems[0];\
+             var made = [d.groupItems.createFromFile(f), l.groupItems.createFromFile(f), g.groupItems.createFromFile(f)];\
+             for (var i = 0; i < made.length; i++) vc.log([made[i].typename, made[i].name, made[i].pathItems.length, made[i].parent.typename]);\
+             vc.log(l.groupItems.length);",
+            js_path(&svg)
+        ),
+    );
+    let row = |parent: &str| json!(["GroupItem", "art.svg", 2, parent]);
+    assert_eq!(out, vec![row("Layer"), row("Layer"), row("GroupItem"), json!(2)]);
+    let art = Some("art.svg".to_string());
+    for (container, first) in [(front, vec![chosen]), (back, vec![holder, above_holder]), (holder, vec![inner])] {
+        let kids = children(&s, container);
+        assert_eq!(kids[..kids.len() - 1].iter().map(|(id, _)| *id).collect::<Vec<_>>(), first, "{container:?}");
+        let (top, name) = kids.last().unwrap();
+        assert_eq!(*name, art, "{container:?}");
+        // Centered on the 400 × 300 pt artboard at the file's own size.
+        let b = s.active().unwrap().doc.node(*top).unwrap().geometric_bounds().unwrap();
+        assert!((b.x0 - 180.0).abs() < 1e-6 && (b.y0 - 140.0).abs() < 1e-6, "{b:?}");
+        assert!((b.width() - 40.0).abs() < 1e-6 && (b.height() - 20.0).abs() < 1e-6, "{b:?}");
+    }
+    let st = s.active().unwrap();
+    assert_eq!(st.selection.objects, vec![chosen]);
+    assert_eq!(st.active_layer, Some(front));
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(children(&s, front).len(), 1);
+    assert_eq!(children(&s, back).len(), 2);
+    assert_eq!(children(&s, holder).len(), 1);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Writes the active document of `s` to `file` as a VectorCraft document.
+fn write_native(s: &mut Session, file: &Path) {
+    let native = s.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap();
+    std::fs::write(file, vectorcraft_format::base64_decode(native["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+}
+
+/// A native document's first artboard comes in clipped to it, with the swatch and the symbol its art
+/// uses, as File › Place embeds one.
+#[test]
+fn create_from_file_takes_the_first_artboard_with_its_swatches_and_symbols() {
+    let base = folder("group-from-native");
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 100, "height": 50, "artboards": 2})).unwrap();
+    src.execute("swatch.new", &json!({"name": "Brand", "color": "#ff0000", "global": true})).unwrap();
+    rect(&mut src, 10.0);
+    src.execute("paint.setFill", &json!({"swatch": "Brand"})).unwrap();
+    rect(&mut src, 40.0);
+    src.execute("symbol.new", &json!({"name": "Star"})).unwrap();
+    let second = src.active().unwrap().doc.artboards[1].rect;
+    rect(&mut src, second.x0 + 5.0);
+    let file = base.join("main/two.vectorcraft");
+    write_native(&mut src, &file);
+    let mut s = session();
+    let out = log(
+        &mut s,
+        &base,
+        &format!("var g = app.activeDocument.groupItems.createFromFile(new File('{}')); vc.log([g.typename, g.clipped]);", js_path(&file)),
+    );
+    assert_eq!(out, vec![json!(["GroupItem", true])]);
+    let st = s.active().unwrap();
+    let group = st.doc.layers[0].children().unwrap().last().unwrap();
+    // The clipping path, then the first artboard's two objects.
+    assert_eq!(group.children().unwrap().len(), 3);
+    let frame = group.children().unwrap()[0].geometric_bounds().unwrap();
+    assert!((frame.width() - 100.0).abs() < 1e-6 && (frame.height() - 50.0).abs() < 1e-6, "{frame:?}");
+    assert!(st.doc.swatch("Brand").is_some());
+    assert!(st.doc.symbols.iter().any(|x| x.name == "Star"));
+    assert_eq!(undo_steps(&s), 1);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An HP-GL plot comes in with the art of each page in its own place and no clipping path, as
+/// `file.place` places one, also when nothing is drawn before its first page advance.
+#[test]
+fn create_from_file_brings_in_every_page_of_a_plot() {
+    let base = folder("group-from-plot");
+    let plot = base.join("main/pages.plt");
+    for start in ["IN;SP1;", "IN;SP1;PG;"] {
+        std::fs::write(&plot, format!("{start}PA0,0;PD1016,0;PU;PG;PA0,0;PD0,1016;PU;")).unwrap();
+        let mut s = session();
+        let out = log(
+            &mut s,
+            &base,
+            &format!(
+                "var g = app.activeDocument.groupItems.createFromFile(new File('{}')); vc.log([g.typename, g.clipped, g.pathItems.length]);",
+                js_path(&plot)
+            ),
+        );
+        assert_eq!(out, vec![json!(["GroupItem", false, 2])], "{start}");
+        let st = s.active().unwrap();
+        let group = st.doc.layers[0].children().unwrap().last().unwrap();
+        let pages: Vec<_> = group.children().unwrap().iter().map(|n| n.geometric_bounds().unwrap()).collect();
+        // An inch across on the first page, an inch down on the second, which lies to its right.
+        assert!((pages[0].width() - 72.0).abs() < 1e-6 && (pages[1].height() - 72.0).abs() < 1e-6, "{start}: {pages:?}");
+        assert!(pages[1].x0 > pages[0].x1, "{start}: {pages:?}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An image, a text file and a file whose first artboard shows no art are refused, as are a value that
+/// is no `File`, a missing file and one the script may not read. The document stays as it was, the id
+/// it gives next included.
+#[test]
+fn create_from_file_refuses_a_file_without_vector_art_and_leaves_the_document_unchanged() {
+    let base = folder("group-refused");
+    let main = base.join("main");
+    std::fs::write(main.join("a.png"), gray_png(4, 4)).unwrap();
+    std::fs::write(main.join("notes.txt"), "hello").unwrap();
+    std::fs::write(main.join("empty.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"/>"#).unwrap();
+    std::fs::write(base.join("outside/b.svg"), TWO_RECTS).unwrap();
+    // Art on the second artboard only, then hidden art on the first one as well.
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 100, "height": 50, "artboards": 2})).unwrap();
+    let second = src.active().unwrap().doc.artboards[1].rect;
+    rect(&mut src, second.x0 + 5.0);
+    write_native(&mut src, &main.join("blank.vectorcraft"));
+    let hidden = rect(&mut src, 10.0);
+    src.execute("object.hide", &json!({"ids": [hidden.0]})).unwrap();
+    write_native(&mut src, &main.join("hidden.vectorcraft"));
+    // A page whose only art is an image of more pixels than the reader takes, which it leaves out.
+    let resources = format!("/XObject << /Im0 {} 0 R >>", first_extra(1));
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, "q 100 0 0 50 0 0 cm /Im0 Do Q") };
+    let image = "<< /Type /XObject /Subtype /Image /Width 32768 /Height 32769 /ColorSpace /DeviceGray /BitsPerComponent 8 \
+                 /Filter /ASCIIHexDecode /Length 3 >>\nstream\n00>\nendstream";
+    std::fs::write(main.join("skipped.pdf"), pdf_with(&[page], &[image], None)).unwrap();
+    let mut s = session();
+    let keep = rect(&mut s, 10.0);
+    s.execute("select.set", &json!({"ids": [keep.0]})).unwrap();
+    let (doc, steps) = (s.active().unwrap().doc.clone(), undo_steps(&s));
+    let file = |p: PathBuf| format!("new File('{}')", js_path(&p));
+    let cases = [
+        ("'a.svg'".to_string(), "imageFile must be a File"),
+        (String::new(), "imageFile must be a File"),
+        (file(main.join("none.svg")), "does not exist"),
+        (file(base.join("outside/b.svg")), "Script file access denied"),
+        (file(main.join("a.png")), "The file is not vector art"),
+        (file(main.join("notes.txt")), "The file is not vector art"),
+        (file(main.join("empty.svg")), "has no art to place"),
+        (file(main.join("blank.vectorcraft")), "the first page or artboard of `blank.vectorcraft` has no art to place"),
+        (file(main.join("hidden.vectorcraft")), "the first page or artboard of `hidden.vectorcraft` has no art to place"),
+        (file(main.join("skipped.pdf")), "an image could not be decoded and was skipped"),
+    ];
+    for (value, message) in cases {
+        let text = format!("try {{ app.activeDocument.groupItems.createFromFile({value}); vc.log('made'); }} catch (e) {{ vc.log(e.message); }}");
+        let out = log(&mut s, &base, &text);
+        assert_eq!(out.len(), 1, "{value}: {out:?}");
+        assert!(out[0].as_str().unwrap().contains(message), "{value}: {out:?}");
+        let st = s.active().unwrap();
+        assert!(st.doc == doc, "{value}: the document changed");
+        assert_eq!(st.selection.objects, vec![keep], "{value}");
+        assert_eq!(undo_steps(&s), steps, "{value}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A group on a locked artboard takes no group, as with `groupItems.add()`.
+#[test]
+fn create_from_file_refuses_a_group_on_a_locked_artboard() {
+    let base = folder("group-locked-artboard");
+    let svg = base.join("main/art.svg");
+    std::fs::write(&svg, TWO_RECTS).unwrap();
+    let mut s = session();
+    let inner = rect(&mut s, 10.0);
+    s.execute("select.set", &json!({"ids": [inner.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let doc = s.active().unwrap().doc.clone();
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var g = app.activeDocument.groupItems[0].groupItems;\
+             try {{ g.createFromFile(new File('{}')); vc.log('made'); }} catch (e) {{ vc.log(e.message); }}",
+            js_path(&svg)
+        ),
+    );
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(out[0].as_str().unwrap().contains("the layer or group is hidden or locked"), "{out:?}");
+    assert!(s.active().unwrap().doc == doc, "the document changed");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A locked layer and a Live Paint group take no group, and the document stays as it was.
+#[test]
+fn create_from_file_refuses_a_container_that_takes_no_groups() {
+    let base = folder("group-container");
+    let svg = base.join("main/art.svg");
+    std::fs::write(&svg, TWO_RECTS).unwrap();
+    let mut s = session();
+    let back = s.active().unwrap().doc.layers[0].id;
+    let line = made(&mut s, "shape.line", json!({"x1": 0, "y1": 0, "x2": 100, "y2": 0}));
+    s.execute("livePaint.make", &json!({"ids": [line.0]})).unwrap();
+    let locked = made(&mut s, "layer.new", json!({}));
+    s.execute("layer.setProps", &json!({"id": locked.0, "locked": true})).unwrap();
+    s.execute("layer.setCurrent", &json!({"id": back.0})).unwrap();
+    let (doc, steps) = (s.active().unwrap().doc.clone(), undo_steps(&s));
+    for (collection, message) in [
+        ("d.layers[0].groupItems", "the layer or group is hidden or locked"),
+        ("d.layers[1].groupItems[0].groupItems", "a Live Paint group, which takes paths only"),
+    ] {
+        let out = log(
+            &mut s,
+            &base,
+            &format!(
+                "var d = app.activeDocument; try {{ {collection}.createFromFile(new File('{}')); vc.log('made'); }} catch (e) {{ vc.log(e.message); }}",
+                js_path(&svg)
+            ),
+        );
+        assert_eq!(out.len(), 1, "{collection}: {out:?}");
+        assert!(out[0].as_str().unwrap().contains(message), "{collection}: {out:?}");
+        assert!(s.active().unwrap().doc == doc, "{collection}: the document changed");
+        assert_eq!(undo_steps(&s), steps, "{collection}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// While an Objects on Path group is isolated, the art a script places on a layer does not join the
+/// group's path, the group stays isolated, and the run's commands give the same document again, also
+/// when the script caught the errors of files that are refused.
+#[test]
+fn create_from_file_places_on_the_layer_while_a_group_is_isolated() {
+    let base = folder("group-isolated");
+    let (svg, png, blank) = (base.join("main/art.svg"), base.join("main/a.png"), base.join("main/blank.vectorcraft"));
+    std::fs::write(&svg, TWO_RECTS).unwrap();
+    std::fs::write(&png, gray_png(4, 4)).unwrap();
+    write_native(&mut session(), &blank);
+    let setup = || {
+        let mut s = session();
+        let path = made(&mut s, "shape.ellipse", json!({"x": 10, "y": 10, "width": 100, "height": 60}));
+        let (a, b) = (rect(&mut s, 20.0), rect(&mut s, 50.0));
+        let on_path = made(&mut s, "object.objectsOnPath.attach", json!({"path": path.0, "ids": [a.0, b.0]}));
+        s.execute("object.isolate", &json!({"id": on_path.0})).unwrap();
+        (s, on_path)
+    };
+    let (mut s, on_path) = setup();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    let members = s.active().unwrap().doc.node(on_path).unwrap().clone();
+    let start = s.journal.len();
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var g = app.activeDocument.groupItems, files = ['{}', '{}', '{}'];\
+             for (var i = 0; i < files.length; i++) try {{ g.createFromFile(new File(files[i])); vc.log('made'); }} catch (e) {{ vc.log(e.message); }}",
+            js_path(&png),
+            js_path(&blank),
+            js_path(&svg)
+        ),
+    );
+    assert_eq!(out.len(), 3, "{out:?}");
+    assert_eq!(out[0], json!("The file is not vector art"));
+    assert!(out[1].as_str().unwrap().contains("has no art to place"), "{out:?}");
+    assert_eq!(out[2], json!("made"));
+    let st = s.active().unwrap();
+    assert_eq!(st.isolation, Some(on_path));
+    assert!(*st.doc.node(on_path).unwrap() == members, "the isolated group changed");
+    let (group, name) = children(&s, layer).pop().unwrap();
+    assert_eq!(name.as_deref(), Some("art.svg"));
+    let b = st.doc.node(group).unwrap().geometric_bounds().unwrap();
+    assert!((b.x0 - 180.0).abs() < 1e-6 && (b.y0 - 140.0).abs() < 1e-6, "{b:?}");
+    assert!((b.width() - 40.0).abs() < 1e-6 && (b.height() - 20.0).abs() < 1e-6, "{b:?}");
+    let (mut replay, _) = setup();
+    for (id, params) in s.journal.since(start) {
+        replay.replay(id, params).unwrap();
+    }
+    assert_eq!(format!("{:?}", replay.active().unwrap().doc.layers), format!("{:?}", st.doc.layers));
+    assert_eq!(replay.active().unwrap().isolation, st.isolation);
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -740,8 +1054,287 @@ fn stale_and_foreign_placed_items_are_refused() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A document in color mode `mode` with an embedded 2 × 1 image of `blob`.
+fn with_image(mode: &str, blob: vectorcraft_doc::ImageBlob) -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": mode})).unwrap();
+    let id = s
+        .edit("Place", |d, _| {
+            d.images.insert("pixels".into(), blob);
+            let id = d.alloc_id();
+            let im = vectorcraft_doc::ImageObject {
+                key: "pixels".into(),
+                width: 2,
+                height: 1,
+                xf: Default::default(),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            d.insert(d.default_layer(), 0, vectorcraft_doc::Node::new(id, NodeKind::Image(Box::new(im))))?;
+            Ok(id)
+        })
+        .unwrap();
+    (s, id)
+}
+
+/// A 2 × 1 PNG with `layout`'s channels, each sample mid gray.
+fn png_of(layout: craft_image_codecs::ChannelLayout, channels: usize) -> vectorcraft_doc::ImageBlob {
+    let img = craft_image_codecs::Image::from_raw(2, 1, layout, craft_image_codecs::SampleType::U8, vec![128; 2 * channels]).unwrap();
+    vectorcraft_doc::ImageBlob::png(
+        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap(),
+    )
+}
+
+fn gray_blob() -> vectorcraft_doc::ImageBlob {
+    vectorcraft_doc::ImageBlob::png(gray_png(2, 1))
+}
+
+/// The color image `id` is drawn in.
+fn colorize_of(s: &Session, id: NodeId) -> Option<vectorcraft_color::Paint> {
+    s.active().unwrap().doc.node(id).unwrap().extras().colorize.as_deref().cloned()
+}
+
+/// How many `paint.setFill` commands the journal holds.
+fn fills_run(s: &Session) -> usize {
+    s.journal.iter().filter(|(id, _)| id == "paint.setFill").count()
+}
+
+/// The writes of one run share its undo step.
 #[test]
-fn members_not_available_yet_check_the_image_first() {
+fn colorize_and_overprint_in_one_run_make_one_undo_step() {
+    let base = folder("color-one-run");
+    let (mut s, id) = with_image("rgb", gray_blob());
+    let before = undo_steps(&s);
+    log(&mut s, &base, "var r = app.activeDocument.rasterItems[0], c = new RGBColor(); c.red = 255; r.colorize(c); r.overprint = true;");
+    assert!(colorize_of(&s, id).is_some());
+    assert!(s.active().unwrap().doc.node(id).unwrap().colorize_overprints());
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(colorize_of(&s, id), None);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn colorize_draws_a_gray_image_in_the_color_in_one_undo_step() {
+    use vectorcraft_color::{Color, Paint};
+    let base = folder("colorize");
+    let (mut s, id) = with_image("rgb", gray_blob());
+    let (before, new_art, recent) = (undo_steps(&s), s.paint.fill.clone(), s.recent_colors.clone());
+    let red = "var r = app.activeDocument.rasterItems[0], c = new RGBColor(); c.red = 255;";
+    let out = log(&mut s, &base, &format!("{red} vc.log(r.colorizedGrayscale); vc.log(r.colorize(c) === undefined); vc.log(r.colorizedGrayscale);"));
+    assert_eq!(out, [json!(false), json!(true), json!(true)]);
+    assert_eq!(colorize_of(&s, id), Some(Paint::solid(Color::Rgb { r: 1.0, g: 0.0, b: 0.0 })));
+    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!((s.paint.fill.clone(), s.recent_colors.clone()), (new_art, recent), "the paint for new art stays");
+
+    // The color the image has records nothing and runs no command.
+    assert_eq!(fills_run(&s), 1);
+    log(&mut s, &base, &format!("{red} r.colorize(c);"));
+    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(fills_run(&s), 1);
+
+    log(&mut s, &base, "var c = new CMYKColor(); c.magenta = 100; app.activeDocument.rasterItems[0].colorize(c);");
+    assert_eq!(colorize_of(&s, id), Some(Paint::solid(Color::Cmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 })));
+    assert_eq!(undo_steps(&s), before + 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(colorize_of(&s, id), Some(Paint::solid(Color::Rgb { r: 1.0, g: 0.0, b: 0.0 })));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An RGB color is stored as CMYK in a CMYK document, and giving it again records nothing.
+#[test]
+fn colorize_with_an_rgb_color_in_a_cmyk_document_repeats_without_a_step() {
+    use vectorcraft_color::{Color, Paint};
+    let base = folder("colorize-cmyk");
+    let (mut s, id) = with_image("cmyk", gray_blob());
+    let before = undo_steps(&s);
+    let text = "var c = new RGBColor(); c.red = 200; c.green = 30; c.blue = 60; app.activeDocument.rasterItems[0].colorize(c);";
+    log(&mut s, &base, text);
+    let first = colorize_of(&s, id);
+    assert!(matches!(first, Some(Paint::Solid { color: Color::Cmyk { .. }, .. })), "{first:?}");
+    assert_eq!(undo_steps(&s), before + 1);
+    log(&mut s, &base, text);
+    assert_eq!(colorize_of(&s, id), first);
+    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(fills_run(&s), 1, "the second run runs no command");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn colorize_refuses_other_colors_and_images_without_changing_them() {
+    use craft_image_codecs::ChannelLayout;
+    let base = folder("colorize-refused");
+    let (mut s, id) = with_image("rgb", gray_blob());
+    let before = undo_steps(&s);
+    for color in ["new GrayColor()", "new LabColor()", "new NoColor()", "new SpotColor()", "new GradientColor()"] {
+        let e = failure(&mut s, &base, &format!("app.activeDocument.rasterItems[0].colorize({color});"));
+        assert!(e.contains("must be an RGBColor or a CMYKColor"), "{color}: {e}");
+    }
+    for (value, message) in [("5", "must be a color object"), ("", "must be a color object"), ("{typename: 'RGBColor', red: 300}", "from 0 to 255")] {
+        let e = failure(&mut s, &base, &format!("app.activeDocument.rasterItems[0].colorize({value});"));
+        assert!(e.contains(message), "{value}: {e}");
+    }
+    assert_eq!(colorize_of(&s, id), None);
+    assert_eq!(undo_steps(&s), before);
+
+    let red = "var c = new RGBColor(); c.red = 255; app.activeDocument.rasterItems[0].colorize(c);";
+    for (blob, message) in [
+        (png_of(ChannelLayout::Rgb, 3), "only a grayscale or 1-bit image can be colorized"),
+        (png_of(ChannelLayout::GrayA, 2), "a process color can't colorize a grayscale image with transparency"),
+    ] {
+        let (mut s, id) = with_image("rgb", blob);
+        let before = undo_steps(&s);
+        let e = failure(&mut s, &base, red);
+        assert!(e.contains(message), "{e}");
+        assert_eq!(colorize_of(&s, id), None, "{message}");
+        assert!(s.active().unwrap().doc.node(id).unwrap().appearance.items.is_empty(), "{message}: no fill was added");
+        assert_eq!(undo_steps(&s), before, "{message}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An image with an alpha channel takes black, which in a CMYK document is the black ink alone.
+#[test]
+fn colorize_takes_black_on_an_image_with_an_alpha_channel() {
+    use vectorcraft_color::{Color, Paint};
+    let base = folder("colorize-alpha");
+    let rgb = ("rgb", "var c = new RGBColor();", Color::Rgb { r: 0.0, g: 0.0, b: 0.0 });
+    let cmyk = ("cmyk", "var c = new CMYKColor(); c.black = 100;", Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 });
+    for (mode, color, stored) in [rgb, cmyk] {
+        let (mut s, id) = with_image(mode, png_of(craft_image_codecs::ChannelLayout::GrayA, 2));
+        log(&mut s, &base, &format!("{color} app.activeDocument.rasterItems[0].colorize(c);"));
+        assert_eq!(colorize_of(&s, id), Some(Paint::solid(stored)), "{mode}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn raster_overprint_follows_the_color_of_a_colorized_image() {
+    let base = folder("overprint");
+    let (mut s, id) = with_image("rgb", gray_blob());
+    let before = undo_steps(&s);
+    let overprints = |s: &Session| s.active().unwrap().doc.node(id).unwrap().colorize_overprints();
+    let set = |on: bool| format!("var r = app.activeDocument.rasterItems[0]; r.overprint = {on}; vc.log(r.overprint);");
+    let e = failure(&mut s, &base, &set(true));
+    assert!(e.contains("only a colorized grayscale image can overprint"), "{e}");
+    assert_eq!(log(&mut s, &base, &set(false)), [json!(false)]);
+    assert_eq!(undo_steps(&s), before);
+
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#ff0000"})).unwrap();
+    let before = undo_steps(&s);
+    for (on, steps) in [(false, 0), (true, 1), (true, 1), (false, 2)] {
+        assert_eq!(log(&mut s, &base, &set(on)), [json!(on)]);
+        assert_eq!(overprints(&s), on);
+        assert_eq!(undo_steps(&s), before + steps, "overprint = {on}");
+    }
+    let e = failure(&mut s, &base, "app.activeDocument.rasterItems[0].overprint = 1;");
+    assert!(e.contains("overprint must be true or false"), "{e}");
+
+    // A fill added to the image follows the property, and one that differs from the color reads false.
+    let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+    let mut fill = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(black));
+    *fill.overprint_mut() = true;
+    s.edit("Fill", |d, _| {
+        d.node_mut(id).unwrap().appearance.items.push(fill);
+        Ok(())
+    })
+    .unwrap();
+    let fills = |s: &Session| s.active().unwrap().doc.node(id).unwrap().appearance.items.iter().map(|i| i.overprint()).collect::<Vec<_>>();
+    let before = undo_steps(&s);
+    assert_eq!(log(&mut s, &base, "vc.log(app.activeDocument.rasterItems[0].overprint);"), [json!(false)]);
+    for (on, steps) in [(false, 1), (true, 2), (true, 2)] {
+        assert_eq!(log(&mut s, &base, &set(on)), [json!(on)]);
+        assert_eq!((overprints(&s), fills(&s)), (on, vec![on]), "overprint = {on}");
+        assert_eq!(undo_steps(&s), before + steps, "overprint = {on}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn colorize_and_overprint_refuse_a_locked_or_hidden_image() {
+    let base = folder("color-locked");
+    let (mut s, id) = with_image("rgb", gray_blob());
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#ff0000"})).unwrap();
+    let color = colorize_of(&s, id);
+    let refused = |s: &mut Session, message: &str| {
+        let before = undo_steps(s);
+        for text in ["r.colorize(new CMYKColor());", "r.overprint = true;"] {
+            let e = failure(s, &base, &format!("var r = app.activeDocument.rasterItems[0]; {text}"));
+            assert!(e.contains(&format!("Cannot edit RasterItem {}", id.0)) && e.contains(message), "{text}: {e}");
+        }
+        // The color and the overprint the image has are not a change.
+        log(s, &base, "var r = app.activeDocument.rasterItems[0], c = new RGBColor(); c.red = 255; r.colorize(c); r.overprint = false;");
+        assert_eq!(colorize_of(s, id), color, "{message}");
+        assert!(!s.active().unwrap().doc.node(id).unwrap().colorize_overprints(), "{message}");
+        assert_eq!(undo_steps(s), before, "{message}");
+    };
+    for (field, set_to) in [("locked", true), ("visible", false)] {
+        s.execute("object.setProps", &json!({"ids": [id.0], field: set_to})).unwrap();
+        refused(&mut s, "is hidden or locked");
+        s.execute("object.setProps", &json!({"ids": [id.0], field: !set_to})).unwrap();
+    }
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    refused(&mut s, "on a locked artboard");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn colorants_name_the_inks_of_the_image() {
+    use vectorcraft_doc::ImageBlob;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let base = folder("colorants");
+    let plate = |name: &str, cmyk| InkPlate { name: name.into(), cmyk, data: vec![255, 0] };
+    let plates = vec![plate("Harbor Blue", [1.0, 0.4, 0.0, 0.0]), plate("Black", [0.0, 0.0, 0.0, 1.0])];
+    let separated = ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap();
+    let cmyk = ImageBlob::cmyk_tiff(&vectorcraft_doc::cmyk::Inks { width: 2, height: 1, data: vec![0; 8] }).unwrap();
+    let read = "vc.log(app.activeDocument.rasterItems[0].colorants);";
+    for (blob, names) in [
+        (separated, json!(["Harbor Blue", "Black"])),
+        (cmyk, json!(["Cyan", "Magenta", "Yellow", "Black"])),
+        (png_of(craft_image_codecs::ChannelLayout::Rgb, 3), json!([])),
+        (gray_blob(), json!([])),
+        // Its header is not read, so `channels` throws, but it has no inks to name.
+        (ImageBlob::new("image/webp", b"RIFF\x0c\0\0\0WEBPVP8L\0\0\0\0".to_vec()), json!([])),
+    ] {
+        let (mut s, _) = with_image("cmyk", blob);
+        assert_eq!(log(&mut s, &base, read), [names]);
+    }
+
+    // A colorized image names the spot swatch its color is linked to, and no ink for a process color.
+    let (mut s, id) = with_image("cmyk", gray_blob());
+    let ink = json!({"name": "Harbor Blue", "color": {"c": 100, "m": 40, "y": 0, "k": 0}, "spot": true});
+    s.execute("swatch.new", &ink).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id.0], "swatch": "Harbor Blue"})).unwrap();
+    assert_eq!(log(&mut s, &base, read), [json!(["Harbor Blue"])]);
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"c": 100, "m": 40, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(log(&mut s, &base, read), [json!([])]);
+    // A global process swatch is linked to the color as a spot swatch is, and is not an ink.
+    let global = json!({"name": "Dock Red", "color": {"c": 0, "m": 90, "y": 80, "k": 0}, "global": true});
+    s.execute("swatch.new", &global).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id.0], "swatch": "Dock Red"})).unwrap();
+    let paint = colorize_of(&s, id);
+    assert!(matches!(&paint, Some(vectorcraft_color::Paint::Solid { swatch: Some(name), .. }) if name == "Dock Red"), "{paint:?}");
+    assert_eq!(log(&mut s, &base, read), [json!([])]);
+
+    // Colorizing in the components of the linked swatch takes the link off once, and then changes nothing.
+    s.execute("paint.setFill", &json!({"ids": [id.0], "swatch": "Harbor Blue"})).unwrap();
+    let before = undo_steps(&s);
+    let same = "var c = new CMYKColor(); c.cyan = 100; c.magenta = 40; app.activeDocument.rasterItems[0].colorize(c);";
+    for _ in 0..2 {
+        assert_eq!(log(&mut s, &base, &format!("{same} {read}")), [json!([])]);
+        assert_eq!(colorize_of(&s, id), Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::Cmyk { c: 1.0, m: 0.4, y: 0.0, k: 0.0 })));
+        assert_eq!(undo_steps(&s), before + 1);
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn image_members_check_the_image_first() {
     let base = folder("later");
     let a = base.join("main/a.png");
     std::fs::write(&a, gray_png(4, 4)).unwrap();
@@ -753,11 +1346,14 @@ fn members_not_available_yet_check_the_image_first() {
         "var d = app.activeDocument, p = d.placedItems[0], n = d.placedItems.add(), m = [];\
          try { n.contentVariable; } catch (e) { m.push(e.message); }\
          p.embed(); try { p.contentVariable; } catch (e) { m.push(e.message); }\
-         var r = d.rasterItems[0]; try { r.colorize; } catch (e) { m.push(e.message); }\
-         r.remove(); try { r.overprint; } catch (e) { m.push(e.message); }\
+         var r = d.rasterItems[0]; r.remove();\
+         try { r.colorize(5); } catch (e) { m.push(e.message); }\
+         try { r.overprint = 5; } catch (e) { m.push(e.message); }\
+         try { r.colorants; } catch (e) { m.push(e.message); }\
          vc.log(m);",
     );
-    assert_eq!(out, vec![json!(["PlacedItem.file is required", "Stale page item", "RasterItem.colorize is not available yet", "Stale page item"])]);
+    let stale = "Stale page item";
+    assert_eq!(out, vec![json!(["PlacedItem.file is required", stale, stale, stale, stale])]);
     let _ = std::fs::remove_dir_all(base);
 }
 

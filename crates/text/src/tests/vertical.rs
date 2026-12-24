@@ -2417,3 +2417,26 @@ fn vertical_optical_to_auto_keeps_the_fonts_pair() {
     assert_ne!(expected, positions(&unkerned), "the font's A-V pair changes vertical positions");
     assert_eq!(positions(&mixed), expected, "vertical Optical keeps the A-V font pair across the style boundary");
 }
+
+/// #14335: Scale Text Attributes keeps the look of vertical type. An uneven stretch, which changes the
+/// height of the letters on their side and the width of the upright marks, stays on the object: it
+/// used to go into the Horizontal Scale, which stretched the letters the other way.
+#[test]
+fn scale_text_attributes_keeps_a_stretch_on_vertical_type() {
+    let on_page = |t: &TextObject| {
+        let l = layout(FontDb::global(), t);
+        assert!(l.glyphs.iter().any(|g| g.upright) && l.glyphs.iter().any(|g| !g.upright), "letters on their side and upright marks");
+        l.glyphs.iter().map(|g| (t.xf * g.outline.clone()).bounding_box()).collect::<Vec<_>>()
+    };
+    for (sx, sy, left) in [(3.0, 2.0, 1.5), (2.0, 3.0, 2.0 / 3.0), (-1.5, 1.5, 1.0)] {
+        let mut t = vertical("Wave\n§§ To");
+        t.xf = Affine::translate((40.0, 60.0)) * Affine::rotate(0.4) * Affine::scale_non_uniform(sx, sy);
+        let before = on_page(&t);
+        assert_eq!(t.try_scale_text_attributes(), Ok(true));
+        for (b, a) in before.iter().zip(on_page(&t)) {
+            assert!([b.x0 - a.x0, b.y0 - a.y0, b.x1 - a.x1, b.y1 - a.y1].iter().all(|d| d.abs() < 1e-6), "{sx} x {sy}: {b:?} became {a:?}");
+        }
+        assert!((t.runs[0].style.size - 20.0 * sy).abs() < 1e-9, "the even part goes into the size");
+        assert!((t.style_scale().unwrap().horizontal - left).abs() < 1e-9);
+    }
+}
