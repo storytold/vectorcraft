@@ -121,7 +121,9 @@ impl Document {
             guide_cache: _,
             inline_cycles: _,
             mounted_art: _,
+            link_given: _,
             prepared_placed: _,
+            editable_read: _,
             placed_preview_keys: _,
             placed_preview_read_limit: _,
             image_preview_read_limit: _,
@@ -373,7 +375,9 @@ impl Document {
             guide_cache: Default::default(),
             inline_cycles: Default::default(),
             mounted_art: vec![],
+            link_given: Default::default(),
             prepared_placed: Default::default(),
+            editable_read: None,
             placed_preview_keys: Default::default(),
             placed_preview_read_limit: Default::default(),
             image_preview_read_limit: Default::default(),
@@ -392,6 +396,20 @@ impl Document {
         // [`MAX_NEXT_ID`]); saturating so that no counter can overflow.
         self.next_id = self.next_id.saturating_add(1);
         id
+    }
+
+    /// Gives `n`, a copy of an object, a fresh id, not those inside it. A copy that links to a file has
+    /// a new link ([`Self::link_given`]).
+    pub fn set_fresh_id(&mut self, n: &mut Node) {
+        n.id = self.alloc_id();
+        let linked = match &n.kind {
+            NodeKind::Image(im) => im.link.is_some(),
+            NodeKind::PlacedDocument(_) => true,
+            _ => false,
+        };
+        if linked {
+            self.link_given.set(n.id, crate::links::LinkGiven::new());
+        }
     }
 
     pub fn peek_next_id(&self) -> u64 {
@@ -733,27 +751,32 @@ impl Document {
     /// below the layer's ruler guides and a ruler guide among them ([`Node::insert_index`]). A
     /// node that is or holds a dimension (a pasted one) sets [`Document::dimensions`].
     pub fn insert(&mut self, parent: Option<NodeId>, index: usize, node: Node) -> Result<NodeId, DocError> {
+        let id = node.id;
+        self.check_ruler_guide_place(&node, parent)?;
+        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
+            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
+        } else {
+            index
+        };
+        let node = Arc::new(node);
+        let ch = self.children_mut(parent)?;
+        let i = Node::insert_index(ch, index, &node);
+        ch.insert(i, node.clone());
+        self.note_links(&node);
+        Ok(id)
+    }
+
+    /// Sets [`Document::dimensions`] and [`Document::connectors`] when `node`, which goes into the
+    /// document, is or holds one, so edits keep it up to date.
+    pub fn note_links(&mut self, node: &Node) {
         fn holds_dimension(n: &Node) -> bool {
             n.extras().dimension.is_some() || n.children().into_iter().flatten().any(|c| holds_dimension(c))
         }
         fn holds_connector(n: &Node) -> bool {
             n.extras().connector.is_some() || n.children().into_iter().flatten().any(|c| holds_connector(c))
         }
-        let id = node.id;
-        self.check_ruler_guide_place(&node, parent)?;
-        let dimension = !self.dimensions && holds_dimension(&node);
-        let connector = !self.connectors && holds_connector(&node);
-        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
-            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
-        } else {
-            index
-        };
-        let ch = self.children_mut(parent)?;
-        let i = Node::insert_index(ch, index, &node);
-        ch.insert(i, Arc::new(node));
-        self.dimensions |= dimension;
-        self.connectors |= connector;
-        Ok(id)
+        self.dimensions = self.dimensions || holds_dimension(node);
+        self.connectors = self.connectors || holds_connector(node);
     }
 
     /// Remove a node and return it.

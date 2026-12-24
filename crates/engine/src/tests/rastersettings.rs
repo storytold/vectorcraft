@@ -432,21 +432,28 @@ fn expand_rasterize_then_copying_transform_places_the_image_on_each_copy() {
     let (w, h, xf, png, _) = rasterized(od, od.node(made).unwrap());
     let about = |m: craft_geom::Affine| craft_geom::Affine::translate((70.5, 65.25)) * m * craft_geom::Affine::translate((-70.5, -65.25));
     let turn = |deg: f64| about(craft_geom::Affine::rotate(-deg.to_radians()));
+    let moved = |x: f64, y: f64| craft_geom::Affine::translate((x, y));
+    // The Transform effects, and the maps of the copies, the lowest first.
     let cases = [
-        (json!({"moveH": 50, "copies": 2}), [craft_geom::Affine::translate((100.0, 0.0)), craft_geom::Affine::translate((50.0, 0.0))]),
-        (json!({"rotate": 30, "copies": 2}), [turn(60.0), turn(30.0)]),
+        (json!([{"moveH": 50, "copies": 2}]), vec![moved(100.0, 0.0), moved(50.0, 0.0)]),
+        (json!([{"rotate": 30, "copies": 2}]), vec![turn(60.0), turn(30.0)]),
+        // The second effect copies the first one's copies.
+        (json!([{"moveH": 50, "copies": 1}, {"moveV": 60, "copies": 1}]), vec![moved(50.0, 60.0), moved(0.0, 60.0), moved(50.0, 0.0)]),
     ];
-    for (params, [lowest, middle]) in cases {
+    for (params, mut maps) in cases {
+        maps.push(craft_geom::Affine::IDENTITY);
         let mut s = session();
         let r = red_rectangle(&mut s);
         let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
         s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [r.0]})).unwrap();
-        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": params.clone(), "ids": [r.0]})).unwrap();
+        for p in params.as_array().unwrap() {
+            s.execute("effect.apply", &json!({"effect": "distort.transform", "params": p, "ids": [r.0]})).unwrap();
+        }
         let check = |d: &Document, n: &vectorcraft_doc::Node, what: &str| {
             let NodeKind::Group { children, clip: false } = &n.kind else { panic!("{what} {params}: a group, {:?}", n.kind_label()) };
-            assert_eq!(children.len(), 3, "{what} {params}");
+            assert_eq!(children.len(), maps.len(), "{what} {params}");
             let mut keys = std::collections::HashSet::new();
-            for (c, map) in children.iter().zip([lowest, middle, craft_geom::Affine::IDENTITY]) {
+            for (c, map) in children.iter().zip(maps.iter().copied()) {
                 let (w2, h2, xf2, png2, _) = rasterized(d, c);
                 assert_eq!((w2, h2), (w, h), "{what} {params}");
                 assert!(png2 == png, "{what} {params}: the same pixels");
@@ -458,7 +465,7 @@ fn expand_rasterize_then_copying_transform_places_the_image_on_each_copy() {
                     keys.insert(im.key.clone());
                 }
             }
-            assert_eq!(keys.len(), 1, "{what} {params}: one image for the three placements");
+            assert_eq!(keys.len(), 1, "{what} {params}: one image for all the placements");
             let mut ids = std::collections::HashSet::new();
             n.walk(&mut |c| assert!(ids.insert(c.id), "{what} {params}: id {:?} twice", c.id));
         };
@@ -739,6 +746,85 @@ fn preserve_spot_colors_keeps_a_blurred_objects_ink() {
             let images = images_at(d, d.node(r).unwrap(), CENTER);
             assert!(images.len() == 1 && images[0].0.is_none(), "{mode} {effect}: {images:?}");
         }
+    }
+}
+
+/// An uncompressed 1-bit TIFF, BlackIsZero, of `w` × `h` pixels, black where `black` says.
+fn bilevel_tiff(w: u32, h: u32, black: impl Fn(u32, u32) -> bool) -> Vec<u8> {
+    let row = w.div_ceil(8);
+    let entries: [(u16, u16, u32); 9] =
+        [(256, 4, w), (257, 4, h), (258, 3, 1), (259, 3, 1), (262, 3, 1), (273, 4, 122), (277, 3, 1), (278, 4, h), (279, 4, row * h)];
+    let mut out = b"II*\0".to_vec();
+    out.extend(8u32.to_le_bytes());
+    out.extend((entries.len() as u16).to_le_bytes());
+    for (tag, kind, value) in entries {
+        out.extend(tag.to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend(value.to_le_bytes());
+    }
+    out.extend(0u32.to_le_bytes());
+    for y in 0..h {
+        for b in 0..row {
+            // BlackIsZero: a set bit is white.
+            out.push((0..8).fold(0u8, |acc, i| acc | (u8::from(b * 8 + i >= w || !black(b * 8 + i, y)) << (7 - i))));
+        }
+    }
+    out
+}
+
+/// A 1-bit image in one spot ink, uneven, off the pixel grid and finer than a quarter of an effect
+/// pixel, in a CMYK document, still makes one image in that ink: the ink's plate and the process
+/// colors are drawn at the same supersampling, so the plate holds all the art covers.
+#[test]
+fn preserve_spot_colors_keeps_a_fine_1_bit_images_ink() {
+    use vectorcraft_doc::color::BlendMode;
+    for (effect, params) in [("stylize.feather", json!({"radius": 2})), ("rasterize", json!({}))] {
+        let (mut s, r) = inked("cmyk", 100);
+        let mut d = (*s.doc().unwrap().doc).clone();
+        d.remove(r).unwrap();
+        let black = |x: u32, y: u32| (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663)) % 7 < 3;
+        d.images.insert("fine".into(), vectorcraft_doc::ImageBlob::new("image/tiff", bilevel_tiff(400, 400, black)));
+        // 0.12 pt pixels (600 ppi): an effect pixel at 72 ppi holds more than 8 × 8 of them.
+        let im = vectorcraft_doc::ImageObject {
+            key: "fine".into(),
+            width: 400,
+            height: 400,
+            xf: craft_geom::Affine::translate((50.3, 50.45)) * craft_geom::Affine::scale(0.12),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let node = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        let layer = Some(d.layers[0].id);
+        let img = d.insert(layer, usize::MAX, node).unwrap();
+        s.doc_mut().unwrap().doc = std::sync::Arc::new(d);
+        s.execute("paint.setFill", &json!({"swatch": "Ink", "ids": [img.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [img.0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [img.0]})).unwrap();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let images = images_at(d, d.node(img).unwrap(), craft_geom::Point::new(70.0, 70.0));
+        assert_eq!(images.iter().map(|i| (i.0.clone(), i.1)).collect::<Vec<_>>(), [(Some("Ink".into()), BlendMode::Normal)], "{effect}: {images:?}");
+        // Inside the art, away from the feathered edge, the ink covers as much as the art does.
+        let inside = |p: craft_geom::Point| (56.0..92.0).contains(&p.x) && (56.0..92.0).contains(&p.y);
+        let mut covered = (0.0, 0);
+        d.node(img).unwrap().walk(&mut |n| {
+            let NodeKind::Image(im) = &n.kind else { return };
+            let (w, h, rgba) = d.images[&im.key].rgba().unwrap();
+            for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+                let at = im.xf * craft_geom::Point::new((i as u32 % w) as f64 + 0.5, (i as u32 / w) as f64 + 0.5);
+                if (i as u32) < w * h && inside(at) {
+                    covered.0 += px[3] as f64 / 255.0 * (1.0 - px[0] as f64 / 255.0);
+                    covered.1 += 1;
+                }
+            }
+        });
+        let art =
+            (0..400 * 400).filter(|i| inside(craft_geom::Point::new(50.3 + 0.12 * (i % 400) as f64 + 0.06, 50.45 + 0.12 * (i / 400) as f64 + 0.06)));
+        let (black, all) = art.fold((0, 0), |(b, a), i| (b + black(i % 400, i / 400) as u32, a + 1));
+        let (got, want) = (covered.0 / covered.1 as f64, black as f64 / all as f64);
+        assert!((got - want).abs() < 0.02, "{effect}: the ink covers {got:.3} of the art's inside, the art {want:.3}");
     }
 }
 

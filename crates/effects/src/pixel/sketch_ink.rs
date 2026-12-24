@@ -1,20 +1,19 @@
-//! Effect › Sketch › Bas Relief, Charcoal, Photocopy and Stamp. Original filters built from public
+//! Effect › Sketch › Charcoal, Photocopy and Stamp. Original filters built from public
 //! behaviour documentation: <https://helpx.adobe.com/illustrator/using/summary-effects.html> and
 //! <https://helpx.adobe.com/photoshop-elements/using/sketch-filters.html> (the Sketch effects
-//! redraw the object in the foreground and background colours, black on white here; Bas Relief
-//! carves low relief lit from a direction, Charcoal draws bold edges and sketches the midtones in
-//! diagonal strokes, Photocopy copies only the edges of large dark areas and takes the midtones to
-//! black or white, Stamp simplifies the image to solid black and white as a rubber stamp would).
-//! Visual approximations, not reproductions of a proprietary algorithm; the ranges and defaults
+//! redraw the object in the foreground and background colours, black on white here; Charcoal draws
+//! bold edges and sketches the midtones in diagonal strokes, Photocopy copies only the edges of
+//! large dark areas and takes the midtones to black or white, Stamp simplifies the image to solid
+//! black and white as a rubber stamp would). Visual approximations, not reproductions of a proprietary algorithm; the ranges and defaults
 //! are chosen for VectorCraft.
 //!
-//! All four keep the object's coverage, so they paint nothing outside it. Their sizes are in
+//! All three keep the object's coverage, so they paint nothing outside it. Their sizes are in
 //! document points, whatever the raster's resolution.
 
 use std::f64::consts::FRAC_1_SQRT_2;
 
 use super::pixelate::{Place, cell, value_noise};
-use super::texture::{Light, Tones, premultiply};
+use super::texture::{Tones, premultiply};
 use super::{PixelSpace, blur_plane};
 
 const SALT_STROKES: u64 = 440;
@@ -39,39 +38,6 @@ fn gradient(tones: &Tones, x: usize, y: usize) -> (f64, f64, f64) {
     let gx = 0.5 * (tones.get(x + 1, y) - tones.get(x.saturating_sub(1), y));
     let gy = 0.5 * (tones.get(x, y + 1) - tones.get(x, y.saturating_sub(1)));
     (tones.get(x, y), gx, gy)
-}
-
-/// The σ (points) Bas Relief softens the object by, for Detail `detail` (1..15) and Smoothness
-/// `smoothness` (1..15).
-fn relief_softness(detail: f64, smoothness: f64) -> f64 {
-    0.2 + 0.15 * smoothness.clamp(1.0, 15.0) + 0.1 * (15.0 - detail.clamp(1.0, 15.0))
-}
-
-/// How far (document units) Bas Relief reaches: the softened tones and their neighbours.
-pub(super) fn relief_reach(detail: f64, smoothness: f64) -> f64 {
-    3.0 * relief_softness(detail, smoothness) + MARGIN
-}
-
-/// Bas Relief: the object carved in low relief and lit from `light`. Surfaces facing the light turn
-/// white, those turned away black, flat areas grey with a hint of the object's own tones; `detail`
-/// (1..15) keeps finer features and `smoothness` (1..15) rounds the carving.
-pub(super) fn bas_relief(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, detail: f64, smoothness: f64, light: Light) {
-    if !(detail.is_finite() && smoothness.is_finite()) {
-        return;
-    }
-    let Some(place) = Place::new(space, w, h) else { return };
-    let sigma = relief_softness(detail, smoothness);
-    let tones = Tones::new(px, w, h, sigma / place.px);
-    let toward = light.toward();
-    place.each(px, |x, y, p| {
-        if p[3] == 0 {
-            return;
-        }
-        let (tone, slope) = tones.slope(x, y, &place);
-        // A step from black to white, softened by σ, rises 0.4 per σ at its steepest.
-        let lit = -slope.dot(toward) * sigma;
-        paint(p, 1.0 - (0.5 + 0.2 * (tone - 0.5) + 2.5 * lit));
-    });
 }
 
 /// The σ (points) Charcoal softens the object by to find its edges, for Detail `detail` (0..5).

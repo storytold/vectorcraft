@@ -2620,6 +2620,60 @@ fn psd_exports_open_with_their_layers() {
     }
 }
 
+/// Objects with blend modes inside a layer look the same when the export is opened from its layers;
+/// one whose blend mode is lost is named once in the reply, whatever the number of artboards.
+#[test]
+fn a_psd_export_keeps_the_blend_modes_inside_a_layer_or_names_what_it_loses() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 60, "height": 40})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let square = |s: &mut Session, color: &str, x: f64, y: f64, side: f64| {
+        let r = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": side, "height": side})).unwrap();
+        s.execute("paint.setFill", &json!({"color": color, "ids": [r["id"]]})).unwrap();
+        r["id"].as_u64().unwrap()
+    };
+    square(&mut s, "#ff8000", 0.0, 0.0, 40.0);
+    s.execute("layer.new", &json!({"name": "Shading"})).unwrap();
+    square(&mut s, "#00a0ff", 30.0, 20.0, 15.0);
+    square(&mut s, "#c0c0c0", 20.0, 5.0, 30.0);
+    s.execute("transparency.set", &json!({"blend": "Multiply"})).unwrap();
+    let (a, b) = (square(&mut s, "#406080", 2.0, 2.0, 12.0), square(&mut s, "#ffffff", 20.0, 2.0, 6.0));
+    s.execute("transparency.set", &json!({"ids": [a], "blend": "Screen"})).unwrap();
+    s.execute("object.group", &json!({"ids": [a, b]})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 60})).unwrap();
+
+    let page = craft_geom::Rect::new(0.0, 0.0, 60.0, 40.0);
+    let look = |s: &Session| vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, page, 1.0, true).to_straight();
+    let r = s.execute("document.export", &json!({"format": "psd"})).unwrap();
+    assert_eq!(r["warnings"], json!([]));
+    let (back, r) = open(&vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap(), json!({}));
+    let (want, got) = (look(&s), look(&back));
+    assert_eq!(want.len(), got.len());
+    let off = want.iter().zip(&got).filter(|(a, b)| a.abs_diff(**b) > 3).count();
+    assert_eq!(off, 0, "the layers draw what the document shows: {r}");
+
+    // Over a background color, which the art doesn't blend with: the squares reach past the orange.
+    let r = s.execute("document.export", &json!({"format": "psd", "background": "#3366cc"})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    let (layered, flat) = (look(&open(&bytes, json!({})).0), look(&open(&bytes, json!({"layers": false})).0));
+    let off = layered.iter().zip(&flat).filter(|(a, b)| a.abs_diff(**b) > 3).count();
+    assert_eq!((layered.len(), off), (flat.len(), 0), "the layers draw what the merged image shows");
+
+    // A knockout layer stays one pixel layer: named once for two artboards over it, on one line.
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let shading = std::sync::Arc::make_mut(&mut doc.layers[1]);
+    shading.knockout = vectorcraft_doc::Knockout::On;
+    shading.name = Some(format!("Shading\n\u{2028}{}", "x".repeat(40)));
+    let board = doc.artboards[0].clone();
+    doc.artboards.push(board);
+    let r = s.execute("document.export", &json!({"format": "psd", "useArtboards": true})).unwrap();
+    assert_eq!(r["files"].as_array().unwrap().len(), 2);
+    let name = format!("Shading  {}…", "x".repeat(31));
+    assert_eq!(r["warnings"], json!([format!("blend modes were lost in the PSD layers: art in “{name}” no longer blends with the layers below it")]));
+    let r = s.execute("document.export", &json!({"format": "psd", "layers": false})).unwrap();
+    assert_eq!(r["warnings"], json!([]), "one flat image keeps the look");
+}
+
 #[test]
 fn files_without_layers_or_with_damaged_layers_open_as_their_merged_image() {
     // No layer records: the merged image, without a warning.

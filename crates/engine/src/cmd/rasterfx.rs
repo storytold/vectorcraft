@@ -28,6 +28,7 @@ use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer,
 };
+use vectorcraft_render::addons::halftone::{UNCUT_STROKES_WARNING, uncut_strokes};
 use vectorcraft_render::effects::{self, RasterFx};
 use vectorcraft_render::{AntiAlias, RenderOptions};
 
@@ -162,7 +163,15 @@ pub(crate) fn clip_group(d: &mut Document, path: PathData, rule: FillRule, art: 
 /// Render `nodes` alone over transparency: (premultiplied pixels, width, height). With
 /// `shadows_only`, only the shadows and outer glows below their art
 /// ([`RenderOptions::shadows_only`]).
-fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_alias: AntiAlias, shadows_only: bool) -> vectorcraft_render::Rendered {
+fn render(
+    doc: &mut Document,
+    nodes: Vec<Node>,
+    region: Rect,
+    scale: f64,
+    anti_alias: AntiAlias,
+    shadows_only: bool,
+    fine_images: bool,
+) -> vectorcraft_render::Rendered {
     struct RestoreLayers<'a> {
         doc: &'a mut Document,
         original: Vec<Arc<Node>>,
@@ -185,7 +194,8 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_a
     let mut r = vectorcraft_render::Renderer::new();
     r.threads = 0;
     // Art Optimized is supersampled, as in exports: shapes meeting edge to edge leave no seam.
-    let opts = RenderOptions { skip_templates: true, anti_alias, supersample: true, shadows_only, rasterize_bands: true, ..Default::default() };
+    let opts =
+        RenderOptions { skip_templates: true, anti_alias, supersample: true, fine_images, shadows_only, rasterize_bands: true, ..Default::default() };
     r.render_region_with(scoped.doc, region, scale, &opts)
 }
 
@@ -196,6 +206,11 @@ pub const UNDECODED: &str = "an image couldn't be decoded and is missing from th
 /// an image among them couldn't be decoded and so drew nothing; `None` otherwise.
 pub(crate) fn undecoded_warning(failed: u64) -> Option<&'static str> {
     (vectorcraft_render::decode_failures() > failed).then_some(UNDECODED)
+}
+
+/// Reports white strokes left in halftone dots since the count was `before`.
+pub(crate) fn uncut_strokes_warning(before: u64) -> Option<&'static str> {
+    (uncut_strokes() != before).then_some(UNCUT_STROKES_WARNING)
 }
 
 /// The note for an eligible Rasterize image drawn at the surrounding drawing's resolution.
@@ -210,12 +225,14 @@ pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
 
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
-/// Rasterize image made at the resolution of the drawing around it ([`rasterize_band_warning`]).
+/// Rasterize image made at the surrounding drawing's resolution, then white strokes left in halftone dots.
 pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = uncut_strokes();
     let drawn = draw();
-    (drawn, undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).collect())
+    let warnings = undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).chain(uncut_strokes_warning(uncut_before));
+    (drawn, warnings.collect())
 }
 
 /// What a PNG export of `s`'s document on `background` renders with when it is given no other
@@ -259,7 +276,7 @@ pub fn with_png_export_warnings<R>(doc: &Document, artboard: usize, draw: impl F
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     warnings.extend(notes.into_iter().map(str::to_owned));
-    warnings.extend(super::fonts::substitution_warning(&full));
+    warnings.extend(super::fonts::substitution_warning(shown, &shown.layers, Some(&regions), super::fileio::HiddenArtwork::Omitted));
     warnings.extend(linked);
     (drawn, warnings)
 }
@@ -278,7 +295,7 @@ fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> 
     // effects reach beyond that.
     let b = effects::stroke::without_lobe_fallback(|| vectorcraft_render::painted_bounds(d, whole))?;
     let rows = whole.appearance.items.iter().filter(|i| effects::draws_effects(whole, i));
-    let reach = rows.map(|i| effects::outset(i.effects(), b)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
+    let reach = rows.map(|i| effects::outset(i.effects(), b, whole.id.0)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
     let b = b.inflate(reach, reach);
     // An area too large for f64 gives a zero scale and an image transform that is not finite.
     let area = b.width() * b.height();
@@ -351,9 +368,9 @@ fn effect_image_with_cache(
     if matches!(holds, Holds::Shadows) {
         SHADOW_RENDER_PASSES.with(|count| count.set(count.get() + 1));
     }
-    let mut img = render(out, vec![whole.clone()], region, scale, anti_alias, matches!(holds, Holds::Shadows));
+    let mut img = render(out, vec![whole.clone()], region, scale, anti_alias, matches!(holds, Holds::Shadows), false);
     if let Holds::Around(bare) = holds {
-        let obj = render(out, vec![bare.clone()], region, scale, anti_alias, false);
+        let obj = render(out, vec![bare.clone()], region, scale, anti_alias, false, false);
         for (px, o) in img.pixels.as_chunks_mut::<4>().0.iter_mut().zip(obj.pixels.as_chunks::<4>().0) {
             let keep = 1.0 - o[3] as f32 / 255.0;
             for c in px.iter_mut() {
@@ -378,7 +395,10 @@ fn effect_image_with_cache(
 /// with; `None` when it keeps none, or an image can't be made.
 fn effect_images_in_spots(out: &mut Document, whole: &Node, region: Rect, scale: f64, anti_alias: AntiAlias) -> Option<Node> {
     let found = spots::Spots::of(out, whole)?;
-    let raster = |(mut doc, art): (Document, Node)| render(&mut doc, vec![art], region, scale, anti_alias, false);
+    // The plates are drawn in RGB: in a CMYK document they are drawn as finely as the process
+    // colors are, so each plate and the process image sample the same art.
+    let fine = out.color_mode == ColorMode::Cmyk;
+    let raster = |(mut doc, art): (Document, Node)| render(&mut doc, vec![art], region, scale, anti_alias, false, fine);
     let mut plates = vec![];
     for ink in found.inks() {
         // A cancelled export drops the result.
@@ -421,7 +441,7 @@ pub(crate) fn raster_fx_below(n: &Node, row: usize) -> Vec<RasterFx> {
         return vec![];
     }
     let rows = n.appearance.items.iter().take(row).filter(|i| effects::draws_effects(n, i)).map(AppearanceItem::effects);
-    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects(e)).collect()
+    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects_of(e, n.id.0)).collect()
 }
 
 /// Remove the raster effects that [`raster_fx_below`] lists.
@@ -682,7 +702,7 @@ fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut Flatte
     // image's transparency would need one too; upgrade when CMYK images carry alpha.
     let mut image = match rasterize_in_spots(d, &whole, &p) {
         Some(image) => image,
-        None => super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", false).ok()?.into_node(d),
+        None => super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", false, false).ok()?.into_node(d),
     };
     let image = match maps.as_deref() {
         None => image,
@@ -716,7 +736,9 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value) -> Option<Node>
         return None;
     }
     let found = spots::Spots::of(d, whole)?;
-    let raster = |(doc, art): (Document, Node), p: &Value| super::menucmds::rasterize_art(&doc, vec![art], p, "object.rasterize", false).ok();
+    // As in `effect_images_in_spots`: the plates sample the art as the process image does.
+    let fine = d.color_mode == ColorMode::Cmyk;
+    let raster = |(doc, art): (Document, Node), p: &Value| super::menucmds::rasterize_art(&doc, vec![art], p, "object.rasterize", false, fine).ok();
     // The paper white of a white background goes in the process image.
     let mut clear = p.clone();
     clear["background"] = json!("transparent");
@@ -820,7 +842,7 @@ pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
         NodeKind::Layer { children, clip, .. } => children.insert(usize::from(*clip).min(children.len()), Arc::new(image)),
         _ => {
             let mut inner = m.clone();
-            inner.id = d.alloc_id();
+            d.set_fresh_id(&mut inner);
             (inner.name, inner.opacity, inner.blend, inner.isolate) = (None, 1.0, Default::default(), false);
             (inner.visible, inner.locked) = (true, false);
             inner.extras_mut().mask = None;
@@ -987,6 +1009,53 @@ fn needs_shown(n: &Node, which: Which) -> bool {
             || n.type_path_shape().is_some_and(|shape| needs(&shape, which))
             || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && needs(&m.art, which))
             || (is_container(n) && n.children().is_some_and(|ch| ch.iter().any(|c| needs(c, which)))))
+}
+
+/// Whether [`flatten_pixel_effects_for`] without filters (SVG Tiny 1.2) draws visible object `n` of
+/// `doc`, all but its own opacity mask, into an image. With `baked` ([`bakes_whole`] of `n` or of an
+/// object around it) a live object counts when any of its members has effects for an image, because
+/// it is a group by then. Other live objects are written without looking at those effects.
+pub(crate) fn tiny_svg_image(doc: &Document, n: &Node, baked: bool) -> bool {
+    fn holds(n: &Node, which: Which) -> bool {
+        imaged(n, which) || n.children().is_some_and(|ch| ch.iter().any(|c| holds(c, which)))
+    }
+    let which = tiny_svg_effects(doc);
+    if !is_container(n) {
+        return imaged(n, which) || baked && holds(n, which);
+    }
+    // Baking takes a container's own fills and strokes apart from its members.
+    let mut unpainted = n.clone();
+    unpainted.appearance.items.clear();
+    imaged(&unpainted, which)
+}
+
+/// The part of visible object `n` that gets an image without the rest of `n` in it, as
+/// [`tiny_svg_image`] finds images: the frame or path of type, or a group's or layer's own fills and
+/// strokes, here on a group without members.
+pub(crate) fn tiny_svg_paint_image(doc: &Document, n: &Node) -> Option<Node> {
+    let paint = if is_container(n) {
+        let mut paint = Node::group(n.id, vec![]);
+        paint.appearance.items = n.appearance.items.clone();
+        paint
+    } else {
+        n.type_path_shape()?
+    };
+    imaged(&paint, tiny_svg_effects(doc)).then_some(paint)
+}
+
+/// Whether `n`'s own effects, not those of its members or of its fills and strokes, make baking
+/// evaluate all of `n`.
+pub(crate) fn bakes_whole(n: &Node) -> bool {
+    let mut own = n.clone();
+    own.appearance.items.clear();
+    if let Some(members) = own.children_mut() {
+        members.clear();
+    }
+    effects::needs_bake(&own)
+}
+
+fn tiny_svg_effects(doc: &Document) -> Which {
+    Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters: false }
 }
 
 pub(crate) fn has_raster_symbols(doc: &Document) -> bool {
@@ -1230,7 +1299,7 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
 /// Does `n`, its drawable type path, or anything inside it or its enabled opacity mask, list a Rasterize effect whose
 /// image the Transform effects after it move ([`effects::rasterize_stage`])?
 fn holds_stage(n: &Node) -> bool {
-    effects::rasterize_stage(&n.appearance.effects).is_some()
+    effects::rasterize_stage(&n.appearance.effects, n.id.0).is_some()
         || n.type_path_shape().is_some_and(|shape| holds_stage(&shape))
         || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))
         || n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))

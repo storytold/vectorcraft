@@ -1268,7 +1268,7 @@ fn the_empty_panel_accepts_artwork_below_the_notice() {
 }
 
 /// With no assets, a panel too short for the empty state and the settings under it draws the whole hint, above the
-/// settings, and scrolls; at the floating panel's first-open size and in a narrow panel alike.
+/// settings, and scrolls; in a small floating panel and in a narrow one alike.
 #[test]
 fn the_empty_state_hint_is_whole_in_a_short_panel() {
     const HINT: &str = "Drag art here, or select it and click +. Hold Alt for one asset of several objects.";
@@ -1688,6 +1688,53 @@ fn joint_exports_encode_pictures_on_the_background_lane() {
             }
         }
     }
+}
+
+/// Mesh and picture assets exported while a save is written follow it, and the interface does not wait.
+#[test]
+fn joint_exports_follow_a_save_being_written() {
+    use crate::tests::background::{Gate, threaded};
+    let dir = vectorcraft_testkit::TempDir::new("joint-behind-save");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let (mut app, _, [a, b]) = app(false);
+    let gate = Gate::default();
+    let writer = gate.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |path, bytes| {
+        if path.ends_with(".vectorcraft") {
+            writer.wait();
+            return Ok(());
+        }
+        std::fs::write(path, bytes).map_err(|error| error.to_string())
+    }));
+    threaded(&mut app);
+    app.session.prefs.background_export = false;
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+    app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+    let list = assets(&mut app);
+    let [mesh, picture] = ["Box", "Flat"].map(|name| list.iter().find(|a| a["name"] == name).unwrap()["id"].clone());
+    assert_eq!(app.run("file.save", json!({"path": "/docs/joint.vectorcraft"})).unwrap()["background"], true);
+    let waited = gate.open_on_wait();
+    app.services.exists = Some(std::sync::Arc::new(|path| std::path::Path::new(path).exists()));
+    let meshes = json!({"folder": folder, "assets": [mesh]});
+    let pictures = json!({"folder": folder, "assets": [picture]});
+    super::asset_export::write_assets(&mut app, Some(meshes), Some(pictures)).unwrap();
+    assert!(!waited.get(), "the interface waited for the save");
+    let written = || ["Box.usda", "Flat.png"].map(|name| dir.join(name).is_file());
+    assert_eq!((written(), app.background.queued_labels().count()), ([false; 2], 1));
+    // The files hold what the assets were at the request, also when one is removed since.
+    app.run("assets.remove", json!({"assets": [picture]})).unwrap();
+    let older = b"older".to_vec();
+    std::fs::write(dir.join("Flat.png"), &older).unwrap();
+    gate.open();
+    crate::background::wait_all(&mut app);
+    assert!(crate::dialogs::confirm::open_replace_files(&app).is_some(), "{}", app.ui.status);
+    crate::tests::picks::answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert_eq!(written(), [true; 2], "{}", app.ui.status);
+    assert_ne!(std::fs::read(dir.join("Flat.png")).unwrap(), older);
 }
 
 /// A CMYK Gray asset, kept unchanged while its rendering inputs vary.

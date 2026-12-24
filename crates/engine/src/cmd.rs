@@ -11,6 +11,7 @@ pub use assets::{collects_art, export_file_names as asset_export_file_names};
 mod attributes;
 pub mod bevels;
 pub mod bookmarks;
+pub mod bristle_strokes;
 pub mod brushlib;
 mod brushsym;
 mod buildcmds;
@@ -33,6 +34,7 @@ pub(crate) mod distortcmds;
 mod docinfo;
 mod docmenu;
 pub(crate) mod docsetup;
+pub mod documentfonts;
 mod draw2;
 mod edit;
 pub(crate) mod effectcmd;
@@ -69,6 +71,7 @@ pub(crate) mod menucmds;
 pub mod mojikumi_sets;
 pub(crate) mod newart;
 pub mod newdoc;
+pub(crate) mod newtype;
 mod object;
 pub(crate) mod objects_on_path;
 pub(crate) mod oncanvas;
@@ -82,6 +85,7 @@ mod paint;
 mod panelcmds;
 pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection, story_frames_in};
 pub mod params;
+pub mod patch;
 mod path;
 pub use path::can_join_selection;
 pub(crate) use path::forget_lost_points;
@@ -93,6 +97,7 @@ pub mod perspgrid;
 pub mod place;
 pub mod plugin;
 pub(crate) mod plugin_call;
+pub mod plugin_files;
 pub mod plugin_generated;
 mod plugin_tooledit;
 mod preflight;
@@ -115,7 +120,7 @@ mod stroke;
 mod style;
 pub use style::styled_node;
 pub mod stylelib;
-mod svg_source;
+pub(crate) mod svg_source;
 mod svgfilter;
 pub use svgfilter::MAX_IMPORT_BYTES as MAX_SVG_FILTER_IMPORT_BYTES;
 pub mod materials;
@@ -372,12 +377,19 @@ macro_rules! cmd {
 }
 pub(crate) use cmd;
 
+/// Whether command `id` changes the fonts available and lays the type of the open documents out
+/// again as it runs, so that a selected range of text can be lost.
+pub(crate) fn changes_fonts(id: &str) -> bool {
+    matches!(id, "text.rescanFonts" | "text.addFontFiles" | "text.useDocumentFonts")
+}
+
 pub fn command_specs() -> &'static [CommandSpec] {
     static SPECS: std::sync::OnceLock<Vec<CommandSpec>> = std::sync::OnceLock::new();
     SPECS.get_or_init(|| {
         let mut v = Vec::new();
         v.extend(edit::specs());
         v.extend(bookmarks::specs());
+        v.extend(patch::specs());
         v.extend(clipboard::specs());
         v.extend(recolor::specs());
         v.extend(fileio::specs());
@@ -420,6 +432,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(connector::specs());
         v.extend(typemenu::specs());
         v.extend(textedit::specs());
+        v.extend(newtype::specs());
         v.extend(inline::specs());
         v.extend(textstyles::specs());
         v.extend(fonts::specs());
@@ -428,6 +441,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(kinsokusets::specs());
         v.extend(mojikumi_sets::specs());
         v.extend(fontfiles::specs());
+        v.extend(documentfonts::specs());
         v.extend(help::specs());
         v.extend(toast::specs());
         v.extend(threads::specs());
@@ -1047,7 +1061,7 @@ pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
-pub(crate) use paint::painting_tool_of;
+pub(crate) use paint::{colorized_images, painting_tool_of};
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
 pub(crate) use vectorcraft_doc::range::parse_range;

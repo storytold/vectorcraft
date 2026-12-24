@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{Document, ImageBlob, ImageObject, Node, NodeKind};
+use crate::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
 
 /// The longest side of a linked image's preview (pixels). Smaller images keep no preview: their
 /// full pixels are saved instead.
@@ -44,6 +44,76 @@ pub struct LinkInfo {
     /// Mapped spot plates that were absent when the linked file was last read.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub absent_plates: BTreeSet<String>,
+}
+
+/// The link an object was given, which stays the same while its file is read again
+/// ([`Document::link_given`]).
+#[derive(Clone, Debug)]
+pub enum LinkGiven {
+    /// The one with this number, which no other link has ([`Self::new`]).
+    New(u64),
+    /// The link to this file, which the object had when its document was read or taken in.
+    File(ShownFile),
+}
+
+/// The links given to a document's objects ([`Document::link_given`]). Any two are equal, so that they
+/// never make two documents differ.
+#[derive(Clone, Debug, Default)]
+pub struct LinksGiven(Arc<BTreeMap<NodeId, LinkGiven>>);
+
+impl PartialEq for LinksGiven {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl LinksGiven {
+    /// The one noted for object `id`.
+    pub fn get(&self, id: NodeId) -> Option<&LinkGiven> {
+        self.0.get(&id)
+    }
+
+    /// Object `id` was given `link`.
+    pub fn set(&mut self, id: NodeId, link: LinkGiven) {
+        Arc::make_mut(&mut self.0).insert(id, link);
+    }
+
+    /// The new links that these have and `before` does not, with their objects.
+    pub fn new_since(&self, before: &Self) -> Vec<(NodeId, LinkGiven)> {
+        if Arc::ptr_eq(&self.0, &before.0) {
+            return vec![];
+        }
+        let new = |(id, link): (&NodeId, &LinkGiven)| {
+            let LinkGiven::New(number) = link else { return None };
+            let had = matches!(before.get(*id), Some(LinkGiven::New(old)) if old == number);
+            (!had).then(|| (*id, link.clone()))
+        };
+        self.0.iter().filter_map(new).collect()
+    }
+}
+
+/// A linked file as an object shows it.
+#[derive(Clone, Debug)]
+pub struct ShownFile {
+    pub path: String,
+    /// The hash of the content last read from it, which links kept no hash of once.
+    pub hash: Option<String>,
+    /// The key of the content the object shows.
+    pub key: String,
+}
+
+impl LinkGiven {
+    /// One that no link has yet.
+    pub fn new() -> Self {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self::New(LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Default for LinkGiven {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LinkInfo {
@@ -525,7 +595,6 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NodeId;
     use craft_geom::Affine;
 
     fn png(w: u32, h: u32) -> Vec<u8> {

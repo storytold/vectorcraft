@@ -22,6 +22,7 @@ mod framebuffer;
 mod freeform;
 mod fxzoom;
 mod guardband;
+mod inksupersample;
 mod isolation;
 mod keptpath;
 mod knockout;
@@ -53,6 +54,27 @@ mod widelayer;
 mod widthzoom;
 mod words;
 
+/// Runs the test `name` (its path in the crate) alone in a child test process, for a test that loads or removes a color
+/// profile. The loaded profiles are the whole process's, and a change to them makes the active color settings again
+/// ([`vectorcraft_color::cms::profiles_generation`]), which effect rasters are kept for: a profile loaded in this
+/// process while another test draws makes that test's renderer draw its rasters again. In the child it returns `true`,
+/// and the test goes on. Here it waits for the child, fails when the child's test fails, and returns `false`.
+fn in_own_process(name: &str) -> bool {
+    const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
+    if std::env::var_os(CHILD).is_some_and(|v| v == name) {
+        return true;
+    }
+    let output =
+        std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD, name).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{name} failed in its own process:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    false
+}
+
 fn rect_node(d: &mut Document, r: Rect, fill: Paint, stroke: Paint, w: f64) -> Node {
     let id = d.alloc_id();
     Node::path(id, shapes::rectangle(r), Appearance::basic(fill, stroke, w))
@@ -83,10 +105,34 @@ fn raster_size_limits() {
     assert_eq!(raster_size(r, 0.001), Ok((1, 1)));
     assert_eq!(raster_size(Rect::new(0.0, 0.0, MAX_RASTER_SIDE as f64, 1.0), 1.0), Ok((MAX_RASTER_SIDE, 1)));
     assert!(raster_size(Rect::new(0.0, 0.0, MAX_RASTER_SIDE as f64 + 1.0, 1.0), 1.0).is_err());
-    assert!(raster_size(Rect::new(0.0, 0.0, 20_000.0, 20_000.0), 1.0).is_err(), "400 megapixels");
+    let side = f64::from(MAX_RASTER_SIDE);
+    assert!(raster_size(Rect::new(0.0, 0.0, side, side), 1.0).is_err(), "each side fits, the total does not");
     assert!(raster_size(r, f64::NAN).is_err());
     assert!(raster_size(r, f64::INFINITY).is_err());
     assert!(raster_size(r, 0.0).is_err());
+}
+
+/// The memory is given, so the outcome doesn't depend on the computer that runs the test.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn a_raster_that_does_not_fit_the_memory_is_refused() {
+    use crate::options::{EXPORT_PEAK_BYTES, PSD_PEAK_BYTES, check_raster_memory};
+    let check = |(w, h), gib: Option<u64>, peak| check_raster_memory(w, h, peak, gib.map(|g| g << 30));
+    // A 60 inch print at 300 ppi, 452 megapixels.
+    let print = (25_106, 18_000);
+    assert!(check(print, Some(8), EXPORT_PEAK_BYTES).unwrap_err().contains("megapixels"));
+    assert!(check(print, None, EXPORT_PEAK_BYTES).is_err(), "unknown memory");
+    assert_eq!(check(print, Some(16), EXPORT_PEAK_BYTES), Ok(()));
+    assert!(check(print, Some(16), PSD_PEAK_BYTES).is_err(), "a PSD needs more");
+    assert_eq!(check(print, Some(32), PSD_PEAK_BYTES), Ok(()));
+    // No memory lifts the ceiling, and what every computer could export before still passes.
+    assert!(check((MAX_RASTER_SIDE, MAX_RASTER_SIDE), Some(1024), EXPORT_PEAK_BYTES).is_err());
+    assert_eq!(check((16_384, 16_384), Some(2), PSD_PEAK_BYTES), Ok(()));
+    // A side too long is refused with the computer's limit, as a total too large is.
+    let limit = |size, gib| check(size, gib, EXPORT_PEAK_BYTES).unwrap_err().rsplit_once(" and ").map(|(_, limit)| limit.to_owned());
+    let long = (MAX_RASTER_SIDE + 1, 1);
+    assert_eq!(limit(long, Some(1024)), limit((MAX_RASTER_SIDE, MAX_RASTER_SIDE), Some(1024)));
+    assert_ne!(limit(long, Some(1024)), limit(long, None));
 }
 
 #[test]
@@ -2442,6 +2488,33 @@ fn supersampled_art_leaves_no_seam_between_shapes_that_meet() {
     assert_eq!(supersample_factor(3000, 3000), Some(2));
     assert_eq!(supersample_factor(5000, 5000), None);
     assert_eq!(supersample_factor(40_000, 10), None);
+}
+
+/// A frame drawn by ink planes is drawn finer to resolve fine images (#10546), never coarser than
+/// other exports, no finer than the cap however fine the images, and within the same pixel budget
+/// at any size.
+#[test]
+fn ink_plane_supersampling_follows_fine_images_within_its_limits() {
+    use crate::options::{MAX_INK_SUPERSAMPLE, MAX_SUPERSAMPLED_PIXELS, ink_supersample_factor};
+    for (w, h) in [(16, 16), (100, 100), (2000, 2000), (3000, 3000), (40_000, 10)] {
+        let base = supersample_factor(w, h);
+        assert_eq!(ink_supersample_factor(w, h, None), base, "{w}×{h}: no image, the usual factor");
+        let mut last = base;
+        for finest in [1.0, 0.5, 0.25, 0.1, 1e-3, 1e-9] {
+            let k = ink_supersample_factor(w, h, Some(finest));
+            assert!(k >= last, "{w}×{h}: finer images, no coarser frame ({finest}: {k:?} after {last:?})");
+            if let Some(k) = k {
+                assert!(k <= MAX_INK_SUPERSAMPLE, "{w}×{h}: capped, got {k}");
+                assert!(u64::from(w * k) * u64::from(h * k) <= MAX_SUPERSAMPLED_PIXELS, "{w}×{h} at {k}: over the pixel budget");
+            }
+            last = k;
+        }
+    }
+    // Within the limits, just fine enough that each image pixel covers a pixel of the frame.
+    for finest in [0.3, 0.2, 0.1, 0.07] {
+        let k = ink_supersample_factor(16, 16, Some(finest)).map_or(0.0, f64::from);
+        assert!(k * finest >= 1.0 && (k - 1.0) * finest < 1.0, "{finest}: got {k}");
+    }
 }
 
 /// A supersampled render draws Outline view's lines one output pixel wide, as an unsupersampled

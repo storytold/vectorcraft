@@ -2005,7 +2005,7 @@ fn placed_across(bounds: impl Iterator<Item = craft_geom::Rect>, paint: Paint, p
 /// white, and other colors are an error. A colorized image that shows a preview that isn't
 /// grayscale, such as a missing link's placeholder, takes a solid color as its new colorize paint;
 /// while its paint is one an alpha channel allows, a process color is an error there too.
-fn colorized_images(d: &Document, ids: &[NodeId], paint: &Paint) -> std::result::Result<Vec<NodeId>, String> {
+pub(crate) fn colorized_images(d: &Document, ids: &[NodeId], paint: &Paint) -> std::result::Result<Vec<NodeId>, String> {
     let mut out = vec![];
     for id in ids {
         let Some(n) = d.node(*id) else { continue };
@@ -2360,7 +2360,7 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
     // As with paint.swap, the new fill decides whether only the defaults change.
     let for_tool = tool_color_params(s, p, "paint.default", false)?;
     let p = for_tool.as_ref().unwrap_or(p);
-    let defaults = super::newart::default_paints(s.doc()?.doc.color_mode);
+    let defaults = vectorcraft_tools::PaintDefaults::for_mode(s.doc()?.doc.color_mode);
     let black = defaults.stroke.clone();
     let basic = Appearance::basic(defaults.fill, black.clone(), defaults.stroke_width);
     // Selected type paths take the default fill and stroke of other art (a redefined Default
@@ -2530,6 +2530,9 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         let def = if stroke { &mut s.paint.stroke } else { &mut s.paint.fill };
         let changed = super::colorcmds::map_paint(def, f);
         let shown = def.clone();
+        if changed {
+            s.paint.choose(!stroke, shown.clone());
+        }
         s.remember_paint(&shown);
         return Ok(json!({ "changed": changed as usize }));
     }

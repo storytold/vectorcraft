@@ -939,35 +939,9 @@ impl CharStyle {
 }
 
 impl crate::Document {
-    /// Keeps the superscript, subscript and small caps proportions to the ranges `document.setup`
-    /// takes ([`CharStyle::keep_scripts_in_range`]) in the type of the layers, symbols, graph
-    /// designs, pattern swatches and the pattern definition that pattern editing's Cancel puts
-    /// back (opacity-mask art included), in graphs' label styles and in the character styles. It
-    /// recurses through the art: call it on a document no deeper than [`crate::depth::MAX_DEPTH`].
-    pub fn keep_scripts_in_range(&mut self) {
-        let mut fix = |n: &mut crate::Node| {
-            if let crate::NodeKind::Text(t) = &mut n.kind {
-                for r in &mut t.runs {
-                    r.style.keep_scripts_in_range();
-                }
-            }
-            if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
-                let l = &mut g.label_styles;
-                for st in [&mut l.values, &mut l.categories, &mut l.legend].into_iter().flatten() {
-                    st.keep_scripts_in_range();
-                }
-            }
-        };
-        let roots = self
-            .layers
-            .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
-            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
-            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
-        for root in roots {
-            crate::placed_document::each_mut(std::sync::Arc::make_mut(root), &mut fix);
-        }
+    /// The superscript, subscript and small caps proportions of the character styles, kept to the
+    /// ranges `document.setup` takes, as [`CharStyle::keep_scripts_in_range`] keeps the type's.
+    pub(crate) fn keep_style_scripts_in_range(&mut self) {
         // Character styles store the attributes they set by their serialized names.
         for def in self.char_styles.iter_mut() {
             if let Some(v) = def.attrs.get_mut("position")

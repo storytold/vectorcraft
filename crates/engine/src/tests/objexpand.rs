@@ -1534,6 +1534,92 @@ fn a_random_transform_in_the_tile_art_draws_every_tile_alike() {
     }
 }
 
+/// Expanding a gradient or pattern fill leaves the fill below it, with a shadow and a random
+/// Transform effect of its own, where the canvas drew it: the effect takes its shares from the
+/// object's id, so the fill's new object keeps the outline and the shadow they made, with or
+/// without a Transform effect on the object.
+#[test]
+fn a_fill_with_a_random_transform_stays_put_beside_an_expanded_fill() {
+    use vectorcraft_render::effects::new_effect;
+    for (pattern, turned) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = session();
+        let r = Rect::new(80.0, 80.0, 120.0, 120.0);
+        let id = if pattern { pattern_rect(&mut s, r, false) } else { gradient_rect(&mut s, r, white_black(), false) };
+        s.edit("Effects", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            let mut below = vectorcraft_doc::appearance::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+            below.effects = vec![
+                new_effect("stylize.dropShadow", &json!({"x": 12, "y": 4, "blur": 0, "opacity": 100})).unwrap(),
+                new_effect("distort.transform", &json!({"scaleH": 300, "scaleV": 200, "rotate": 60, "random": true})).unwrap(),
+            ];
+            n.appearance.items.insert(0, AppearanceItem::Fill(below));
+            // The canvas ignores Knockout Group on a path.
+            n.knockout = vectorcraft_doc::Knockout::On;
+            if turned {
+                n.appearance.effects = vec![new_effect("distort.transform", &json!({"scaleV": 150, "rotate": 30})).unwrap()];
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let what = format!("pattern {pattern}, turned {turned}");
+        selected(&s).walk(&mut |n| {
+            let lists = std::iter::once(&n.appearance.effects).chain(n.appearance.items.iter().map(|i| i.effects()));
+            assert!(lists.flatten().all(|e| e.id != "distort.transform"), "{what}: no copy keeps the random effect under another id");
+            assert!(!n.knocks_out(false), "{what}: the path's pieces do not knock each other out");
+        });
+        let diff = mean_diff(&before, &render(&s));
+        assert!(diff < 1.0, "{what}: mean difference {diff}");
+    }
+}
+
+/// A stroke of no weight over an expanded gradient or pattern fill keeps its white Rasterize
+/// background when its Transform effect has Random on, alone or between two fills.
+#[test]
+fn a_weightless_stroke_with_a_random_transform_keeps_its_background_beside_an_expanded_fill() {
+    use vectorcraft_render::effects::new_effect;
+    for (pattern, between) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = session();
+        let r = Rect::new(80.0, 80.0, 120.0, 120.0);
+        let id = if pattern { pattern_rect(&mut s, r, false) } else { gradient_rect(&mut s, r, white_black(), false) };
+        s.edit("Effects", |d, _| {
+            let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+            stroke.effects = vec![
+                new_effect("rasterize", &json!({"background": "white", "addAround": 10})).unwrap(),
+                new_effect("distort.transform", &json!({"scaleH": 50, "scaleV": 50, "moveH": 8, "random": true})).unwrap(),
+            ];
+            let n = d.node_mut(id).unwrap();
+            n.knockout = vectorcraft_doc::Knockout::On;
+            let items = &mut n.appearance.items;
+            let fill = || AppearanceItem::Fill(vectorcraft_doc::appearance::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+            if between {
+                items.push(fill());
+            }
+            items.push(AppearanceItem::Stroke(stroke));
+            if between {
+                let mut above = fill();
+                *above.effects_mut() = vec![new_effect("distort.transform", &json!({"scaleH": 10, "scaleV": 10})).unwrap()];
+                items.push(above);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let what = format!("pattern {pattern}, between fills {between}");
+        let mut kept = vec![];
+        selected(&s).walk(&mut |n| {
+            let strokes = n.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Stroke(st) if st.width == 0.0));
+            kept.extend(strokes.map(|i| i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
+            assert!(!n.knocks_out(false), "{what}: the path's pieces do not knock each other out");
+        });
+        assert_eq!(kept, [["rasterize"]], "{what}: the stroke stays with its Rasterize effect, its Transform effect applied");
+        let diff = mean_diff(&before, &render(&s));
+        assert!(diff < 1.0, "{what}: mean difference {diff}");
+    }
+}
+
 #[test]
 fn a_random_brush_in_the_tile_art_draws_every_tile_alike() {
     // Confetti scatters its art at random from the path's points; the canvas draws the pattern's
@@ -2076,6 +2162,52 @@ fn native_gradient_midpoints_expand_as_the_canvas_draws_them() {
     }
 }
 
+/// A midpoint outside 0.01..=0.99, as a file can hold it, expands to a mesh column where the canvas
+/// draws the two stops mixed half and half.
+#[test]
+fn a_midpoint_out_of_range_expands_to_a_mesh_column_where_it_is_drawn() {
+    for (midpoint, x) in [(0.0, 41.2), (1.0, 158.8)] {
+        let mut s = session();
+        let stops = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}]});
+        let id = gradient_rect(&mut s, Rect::new(40.0, 70.0, 160.0, 130.0), stops, false);
+        let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let Paint::Gradient(mut g) = n.appearance.fill_paint().clone() else { panic!("a gradient fill") };
+        g.gradient.stops[0].midpoint = midpoint;
+        n.appearance.set_fill(Paint::Gradient(g));
+        run(&mut s, "object.expand", json!({"gradient": "mesh"}));
+        let g = selected(&s);
+        let (_, content) = clip_parts(&g);
+        let NodeKind::Mesh(m) = &content[0].kind else { panic!("a mesh: {:?}", content[0].kind) };
+        let column: Vec<_> = m.points.iter().filter(|p| (p.p.x - x).abs() < 1e-3).collect();
+        assert_eq!(column.len(), 2, "midpoint {midpoint}: a column at {x}: {:?}", m.points);
+        assert!(column.iter().all(|p| (p.color.to_rgb()[0] - 0.5).abs() < 0.01), "midpoint {midpoint}: {column:?}");
+    }
+}
+
+/// A Perceptual or hue gradient's stops and midpoints are on its curve already: the mesh has one
+/// column at each, not two in one place.
+#[test]
+fn a_curved_gradient_expands_to_a_mesh_with_one_column_at_each_place() {
+    for method in ["perceptual", "hue-clockwise"] {
+        for midpoint in [0.0, 0.3, 1.0] {
+            let mut s = session();
+            let stops = json!([{"offset": 0, "color": "#2050f0"}, {"offset": 0.5, "color": "#f5d020"}, {"offset": 1, "color": "#c02040"}]);
+            let id = gradient_rect(&mut s, Rect::new(40.0, 70.0, 160.0, 130.0), json!({"kind": "linear", "method": method, "stops": stops}), false);
+            let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+            let Paint::Gradient(mut g) = n.appearance.fill_paint().clone() else { panic!("a gradient fill") };
+            g.gradient.stops[0].midpoint = midpoint;
+            n.appearance.set_fill(Paint::Gradient(g));
+            run(&mut s, "object.expand", json!({"gradient": "mesh"}));
+            let g = selected(&s);
+            let (_, content) = clip_parts(&g);
+            let NodeKind::Mesh(m) = &content[0].kind else { panic!("a mesh: {:?}", content[0].kind) };
+            let xs: Vec<f64> = (0..=m.cols as usize).map(|c| m.points[m.idx(0, c)].p.x).collect();
+            assert!(xs.len() > 4, "{method}, midpoint {midpoint}: columns along the curve, {xs:?}");
+            assert!(xs.is_sorted_by(|a, b| b - a > 1e-6), "{method}, midpoint {midpoint}: {xs:?}");
+        }
+    }
+}
+
 #[test]
 fn a_gradient_with_rgb_stops_expands_as_its_inks_draw_in_a_cmyk_document() {
     let (mut s, _) = cmyk_gradient(cyan_to_rgb_red());
@@ -2576,7 +2708,7 @@ fn object_expand_reaches_meshes_in_repeats_and_envelopes() {
 fn object_expand_without_object_leaves_a_mesh() {
     let mut s = session();
     let path = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 120, "width": 30, "height": 30}))["id"].as_u64().unwrap();
-    run(&mut s, "paint.setStroke", json!({"color": "#ff0000", "width": 4}));
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
     let mesh = mesh_square(&mut s, Rect::new(60.0, 100.0, 140.0, 180.0), 1, 1);
     run(&mut s, "select.set", json!({"ids": [path, mesh.0]}));
     let undo = s.doc().unwrap().history.undo.len();
