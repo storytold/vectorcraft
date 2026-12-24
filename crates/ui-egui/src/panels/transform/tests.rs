@@ -318,6 +318,14 @@ fn the_corner_tool_takes_over_a_radius_another_edit_settles() {
     app.session.active_mut().unwrap().history_restores += 1;
     send(&mut app, EditEvent::cancel(GestureId::new(3), CancelReason::HostChanged, None));
     assert_eq!(radius(&app), 13.0, "an older state came back under the edit");
+
+    // One more value typed in a field that a second field has settled leaves the second one's value.
+    typing(&mut app, 4, 15.0);
+    typing(&mut app, 5, 30.0);
+    send(&mut app, EditEvent::update(GestureId::new(4), Some(151.0)));
+    assert_eq!(radius(&app), 15.0, "the first field, settled");
+    crate::edits::settle_other_preview(&mut app, None);
+    assert_eq!(radius(&app), 30.0, "the second field, settled");
 }
 
 /// A press on the canvas comes before the end of the field it takes the focus from, so it settles
@@ -379,6 +387,15 @@ fn a_canvas_press_settles_the_radius_still_being_typed() {
         send(&mut app, end);
         assert_eq!((radius(&app), corner(&app), steps(&app)), (own, 0.0, base), "{case}");
     }
+
+    // A whole click on a sharp corner before the cleared field ends cuts that corner alone.
+    let mut app = typing(&[Some(24.0), None]);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        crate::canvas::dispatch(&mut app, &PointerEvent::new(kind, 170.0, 50.0), Default::default());
+    }
+    send(&mut app, commit(None));
+    let clicked = vectorcraft_doc::LiveCorners::of(&first_selected(&app).unwrap()).unwrap().drawn_radius(1);
+    assert_eq!((clicked, corner(&app), steps(&app)), (own, 0.0, base + 1), "a click while blank");
 
     // Another edit that settles a cleared field keeps the radius on the corner, so the tool takes it.
     let mut app = typing(&[Some(24.0), None]);

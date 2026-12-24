@@ -335,6 +335,11 @@ fn apply_corner_radius(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>,
     };
     let event = blank.as_ref().unwrap_or(event);
     apply_corner_edit(app, event, "radius", |app, v| v.map(|r| r.max(0.0)).filter(|r| set(app, *r)).map(|r| json!(r)));
+    if let EditEvent::Update { id, value, .. } = event
+        && let Some(edit) = app.corner_edit.as_mut().filter(|edit| edit.id == *id)
+    {
+        edit.blank = value.is_none();
+    }
 }
 
 /// Applies one event of a corner field in an undo scope: `set` sets a value on the field's corners
@@ -349,12 +354,12 @@ fn apply_corner_edit<V: Clone>(
     let mut applied = None;
     apply_event(app, event, &EditPath::Scope, &mut |app, v: &V, _| applied = set(app, v));
     match event {
+        // An update that set nothing leaves the last value, also that of another gesture that settled
+        // this one.
         EditEvent::Update { id, .. } => {
-            let last = take_corner_edit(app, *id);
-            app.corner_edit = match (applied, app.session.active()) {
-                (Some(value), Some(st)) => Some(CornerEdit { id: *id, key, value, document: restores(st), blank: false }),
-                _ => last.map(|edit| CornerEdit { blank: true, ..edit }),
-            };
+            if let (Some(value), Some(st)) = (applied, app.session.active()) {
+                app.corner_edit = Some(CornerEdit { id: *id, key, value, document: restores(st), blank: false });
+            }
         }
         EditEvent::Set { .. } => {
             if let Some(value) = applied {
@@ -382,7 +387,7 @@ pub(crate) struct CornerEdit {
     value: Value,
     /// The document and its restore counts ([`restores`]) when the value was set.
     document: (u64, u64, u64, u64),
-    /// Whether the field is blank now, so a commit can still cancel the edit.
+    /// Whether the field is blank now, so its end puts back what the edit began with.
     blank: bool,
 }
 
@@ -410,15 +415,17 @@ pub(crate) fn keep_settled_corner_edit(app: &mut VectorcraftApp, id: GestureId) 
 /// Before a press on the canvas that the Corner Tool takes, settles the corner field's gesture in
 /// progress ([`settle_other_preview`]): a typed field commits only after the press, which already
 /// cuts with the tool's values and can load a cut corner's. A field blank at the press puts its
-/// corners' radii back when it ends, so it leaves the tool nothing.
+/// corners' radii back first, before the press can edit the document, and leaves the tool nothing.
 pub(crate) fn settle_corner_edit_before_press(app: &mut VectorcraftApp) {
     if !corner_tool_takes_over(app) {
         return;
     }
-    match &app.corner_edit {
-        Some(edit) if edit.blank => app.corner_edit = None,
-        Some(_) => settle_other_preview(app, None),
-        None => {}
+    if let Some(edit) = app.corner_edit.take_if(|edit| edit.blank) {
+        let cancel = EditEvent::cancel(edit.id, CancelReason::Dismissed, None);
+        apply_event(app, &cancel, &EditPath::Scope, &mut |_, _: &Option<f64>, _| {});
+        app.settled_previews.insert(edit.id);
+    } else if app.corner_edit.is_some() {
+        settle_other_preview(app, None);
     }
 }
 
