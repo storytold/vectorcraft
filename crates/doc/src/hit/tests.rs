@@ -6320,7 +6320,9 @@ fn a_curve_is_cut_where_it_leaves_the_mask() {
     assert!((left.start().x + 20.0).abs() < 1e-4 && left.end().y.abs() < 1e-4, "{left:?}");
     assert!(right.start().y.abs() < 1e-4 && (right.end().x - 120.0).abs() < 1e-4, "{right:?}");
     assert!(left.end().x < right.start().x, "in order along the curve");
-    assert!(legs.iter().flat_map(|leg| [0.0, 0.3, 0.8, 1.0].map(|t| leg.eval(t))).all(on_arch));
+    for p in [left, right].into_iter().flat_map(|leg| [0.0, 0.3, 0.8, 1.0].map(|t| leg.eval(t))) {
+        assert!(on_arch(p), "{p:?}");
+    }
 
     let (center, radius) = (Point::new(50.0, 0.0), 40.0);
     let round = masked_by(shapes::ellipse(Rect::from_center_size(center, (2.0 * radius, 2.0 * radius))));
@@ -6366,10 +6368,30 @@ fn a_mask_with_many_segments_holds_what_its_outline_does() {
     for line in [Line::new((-150.0, 20.3), (150.0, 20.3)), Line::new((20.3, -150.0), (20.3, 150.0))] {
         let pieces = clips.clip_segment(PathSeg::Line(line));
         assert!(pieces.len() > 1, "the spikes cut {line:?}");
-        assert!(pieces.iter().all(|piece| clips.contains(piece.eval(0.5))));
-        let mut ends = pieces.iter().flat_map(|piece| [piece.start(), piece.end()]);
-        assert!(ends.all(|p| edge.segments().any(|s| s.nearest(p, 1e-9).distance_sq < 1e-9)));
+        for piece in &pieces {
+            assert!(clips.contains(piece.eval(0.5)), "{piece:?}");
+            for p in [piece.start(), piece.end()] {
+                assert!(edge.segments().any(|s| s.nearest(p, 1e-9).distance_sq < 1e-9), "{p:?}");
+            }
+        }
     }
+}
+
+/// A slanted line across a round mask is cut at the two crossings, and only the pieces of the circle beside
+/// them are halved: the box round the line meets all of them.
+#[test]
+fn a_slanted_line_is_cut_by_a_round_mask_without_halving_all_of_it() {
+    let radius = 200.0;
+    let round = masked_by(shapes::ellipse(Rect::new(-radius, -radius, radius, radius)));
+    let before = CROSSING_WORK.with(|c| c.get());
+    let pieces = round.clip_segment(PathSeg::Line(Line::new((-250.0, -230.0), (250.0, 270.0))));
+    let [piece] = &pieces[..] else { panic!("{pieces:?}") };
+    for p in [piece.start(), piece.end()] {
+        assert!((p.to_vec2().hypot() - radius).abs() < 0.1, "{p:?}");
+    }
+    // Halving everything the box round the line meets takes tens of thousands.
+    let looked = CROSSING_WORK.with(|c| c.get()) - before;
+    assert!((1..1_000).contains(&looked), "{looked}");
 }
 
 /// A piece along the edge of a mask shows, straight or curved, whichever way it runs. A segment that

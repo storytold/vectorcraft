@@ -2463,10 +2463,12 @@ fn boundary_meetings(seg: &PathSeg, edge: &PathSeg, at: &mut Vec<f64>) {
 const CROSSING_SPLITS: u32 = 48;
 
 /// Add to `at` where along `a` it crosses `b`, `a` being the stretch from `t0` to `t1` of the curve the
-/// parameters are for. The curves are halved while the boxes round their control points meet, at most
-/// `splits` times, down to pieces that run straight within `straight`.
+/// parameters are for. The curves are halved while they may meet ([`lie_apart`]), at most `splits` times,
+/// down to pieces that run straight within `straight`.
 fn curve_crossings(a: &CubicBez, b: &CubicBez, (t0, t1): (f64, f64), (splits, straight): (u32, f64), at: &mut Vec<f64>) {
-    if !boxes_meet(cubic_control_box(a), cubic_control_box(b)) {
+    #[cfg(test)]
+    CROSSING_WORK.with(|c| c.set(c.get() + 1));
+    if !boxes_meet(cubic_control_box(a), cubic_control_box(b)) || lie_apart(a, b) || lie_apart(b, a) {
         return;
     }
     // How far the control points are from where those of an evenly drawn line would be.
@@ -2493,6 +2495,18 @@ fn curve_crossings(a: &CubicBez, b: &CubicBez, (t0, t1): (f64, f64), (splits, st
     }
 }
 
+/// Do all control points of `a` lie on one side of those of `b`, seen across the line from the start of
+/// `b` to its end? The two then share no point, also where the boxes round them meet, as those round a
+/// slanted line and a curve beside it do. False when `b` ends where it starts.
+fn lie_apart(a: &CubicBez, b: &CubicBez) -> bool {
+    let across = |c: &CubicBez| {
+        let sides = [c.p0, c.p1, c.p2, c.p3].map(|p| (b.p3 - b.p0).cross(p - b.p0));
+        sides.into_iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), side| (lo.min(side), hi.max(side)))
+    };
+    let (of_a, of_b) = (across(a), across(b));
+    of_a.0 > of_b.1 || of_a.1 < of_b.0
+}
+
 /// Where the ranges `a` and `b`, each ascending and apart from each other, overlap by more than a point.
 fn overlaps(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let pairs = a.iter().flat_map(|x| b.iter().map(move |y| (x.0.max(y.0), x.1.min(y.1))));
@@ -2502,6 +2516,8 @@ fn overlaps(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
 #[cfg(test)]
 thread_local! {
     pub(crate) static CLIP_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// How many pairs of pieces [`curve_crossings`] looked at.
+    static CROSSING_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether this object's internal geometry is displayed in outline, including layer Preview
