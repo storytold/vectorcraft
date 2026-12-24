@@ -128,9 +128,10 @@ fn gradient_paths(n: &Node) -> Vec<PathData> {
     }
     if let Some(bounds) = n.visual_bounds() {
         let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
-        let outset = rows.map(|i| effects::outset(i.effects(), bounds)).fold(effects::outset(&n.appearance.effects, bounds), f64::max);
-        if outset > 0.0 {
-            paths = paths.into_iter().filter_map(|p| p.bounds().map(|b| shapes::rectangle(b.inflate(outset, outset)))).collect();
+        let carried = |fx: &[super::Effect]| effects::raster_effects_of(fx, n.id.0).iter().map(|fx| fx.carries(bounds)).fold(0.0, f64::max);
+        let far = rows.map(|i| carried(i.effects())).fold(carried(&n.appearance.effects), f64::max);
+        if far > 0.0 {
+            paths = paths.into_iter().filter_map(|p| p.bounds().map(|b| shapes::rectangle(b.inflate(far, far)))).collect();
         }
     }
     paths

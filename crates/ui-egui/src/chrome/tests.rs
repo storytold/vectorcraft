@@ -710,6 +710,27 @@ fn the_artcraft_mark_sits_left_of_home_in_every_window_frame() {
     }
 }
 
+/// macOS: the app bar's first control starts right after the room the host gives for the window buttons it centered on
+/// the bar. They stand farther in the taller the bar is on the screen, so at UI scale 2 they reach past the room the
+/// title bar keeps by itself.
+#[test]
+fn the_app_bar_clears_the_window_buttons_centered_on_it() {
+    use craft::host::target::WindowChrome;
+    let mut bar = app_bar_in(WindowChrome::Inset);
+    // The room in screen points for three buttons of 14 points, 23 apart, in the middle of the 32 point bar.
+    for (scale, room) in [(1.0_f32, 78.0_f32), (2.0, 110.0)] {
+        bar.app().session.prefs.ui_scaling = f64::from(scale);
+        bar.app().titlebar_inset = room / scale;
+        bar.fixture.ctx().set_zoom_factor(scale);
+        bar.fixture.window(egui::vec2(1600.0, 1000.0) / scale);
+        bar.settle();
+        let first = bar.app_bar_control("VectorCraft").unwrap_or_else(|| panic!("the app icon shows in {:?}", bar.names())).rect;
+        let start = first.left() * scale;
+        assert!(start >= room - 0.5, "scale {scale}: the app icon starts at {start}, over the buttons' room of {room}");
+        assert!(start <= room + 16.0 * scale, "scale {scale}: the app icon starts at {start}, away from the buttons' room of {room}");
+    }
+}
+
 /// A click on the ArtCraft mark opens the About dialog, and so do Enter and Space once Tab has reached the mark.
 #[test]
 fn the_artcraft_mark_opens_about_from_the_pointer_and_the_keyboard() {
