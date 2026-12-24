@@ -1276,9 +1276,17 @@ mod tests {
     /// the id a gradient has ends the links to it, so `y` keeps its link and the spread of `z`.
     #[test]
     fn links_in_svg_images_end_at_any_later_element_with_the_id() {
-        for last in [r#"<text id="x"/>"#, r#"<text><tspan id="x">t</tspan></text>"#, r#"<use id="x"/>"#, r#"<circle xml:id="x"/>"#] {
+        // Of the copy a `<use>` makes, usvg keeps the ids inside the text.
+        let shown = r#"<defs><text id="t"><tspan id="x">t</tspan></text></defs>"#;
+        for (first, last) in [
+            ("", r#"<text id="x"/>"#),
+            ("", r#"<text><tspan id="x">t</tspan></text>"#),
+            ("", r#"<use id="x"/>"#),
+            ("", r#"<circle xml:id="x"/>"#),
+            (shown, r##"<use href="#t"/>"##),
+        ] {
             let svg = format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><linearGradient id="a" href="#y"/><linearGradient id="x" href="#y"/><linearGradient id="y" href="#z"><stop stop-color="#f00"/><stop offset="1"/></linearGradient><linearGradient id="z" href="#x" spreadMethod="reflect"/>{last}<rect width="4" height="4" fill="url(#y)"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">{first}<linearGradient id="a" href="#y"/><linearGradient id="x" href="#y"/><linearGradient id="y" href="#z"><stop stop-color="#f00"/><stop offset="1"/></linearGradient><linearGradient id="z" href="#x" spreadMethod="reflect"/>{last}<rect width="4" height="4" fill="url(#y)"/></svg>"##
             );
             let files = Files::default();
             let resolver = files.resolver(1);

@@ -55,12 +55,18 @@ struct Links<'a, 'i> {
 }
 
 impl<'a, 'i> Links<'a, 'i> {
-    fn read(xml: &'a roxmltree::Document<'i>) -> Self {
+    /// `shows` gives the elements usvg keeps with their ids of what a `<use>` shows.
+    fn read(xml: &'a roxmltree::Document<'i>, mut shows: impl FnMut(XNode<'a, 'i>) -> Vec<XNode<'a, 'i>>) -> Self {
+        let root = xml.root_element();
         // An id refers to the last element usvg keeps with it
         // (`usvg-0.48.1/src/parser/svgtree/parse.rs:116`), so the links of the others aren't followed.
-        let named: HashMap<_, _> = elements(xml).filter_map(|n| Some((id(n)?, n))).collect();
+        let mut named = HashMap::new();
+        for n in elements(root) {
+            let shown = if budget::svg_name(n) == Some("use") { shows(n) } else { vec![] };
+            named.extend(std::iter::once(n).chain(shown).filter_map(|n| Some((id(n)?, n))));
+        }
         let mut links = Links::default();
-        for n in elements(xml) {
+        for n in elements(root) {
             let (Some(kind), Some(id), Some((at, target))) = (kind(n), id(n), budget::link(n)) else { continue };
             // usvg stops at a link of an element to itself.
             if id == target || named.get(id) != Some(&n) {
@@ -127,14 +133,12 @@ impl<'a, 'i> Links<'a, 'i> {
     }
 }
 
-/// The elements of `xml` that usvg keeps with their ids, in document order. It skips an element it
-/// doesn't read, and a `<style>`, with all they hold. Of what a `<text>` holds it keeps only text
-/// elements ([`is_text_part`]), and of a `<use>` only what it shows, without the ids. (It does keep the
-/// ids inside a `<text>` that a `<use>` shows. Those aren't found here: a link that could stay is left
-/// out then.)
-fn elements<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
+/// `root` and the elements in it that usvg keeps with their ids, in document order. It skips an element
+/// it doesn't read, and a `<style>`, with all they hold. Of what a `<text>` holds it keeps only text
+/// elements ([`is_text_part`]), and of a `<use>` only what it shows ([`shown_text_parts`]).
+fn elements<'a, 'i>(root: XNode<'a, 'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
     // Each with whether it is a `<text>` or inside one.
-    let mut todo: Vec<_> = Some(xml.root_element()).filter(budget::is_part).map(|n| (n, is_text(n))).into_iter().collect();
+    let mut todo: Vec<_> = Some(root).filter(budget::is_part).map(|n| (n, is_text(n))).into_iter().collect();
     std::iter::from_fn(move || {
         let (n, in_text) = todo.pop()?;
         let holds_none = if in_text { "tref" } else { "use" };
@@ -161,6 +165,27 @@ fn is_text_part(n: XNode) -> bool {
     }
 }
 
+/// The elements usvg keeps with their ids of what `<use>` `u` shows, through other `<use>`s too: those
+/// inside a `<text>`. The others are copied without (`ignore_ids` in
+/// `usvg-0.48.1/src/parser/svgtree/parse.rs`). `shows` gives the element that a `<use>` shows.
+fn shown_text_parts<'a, 'i>(u: XNode<'a, 'i>, shows: &mut impl FnMut(XNode<'a, 'i>) -> Option<XNode<'a, 'i>>) -> Vec<XNode<'a, 'i>> {
+    let mut parts = vec![];
+    // Two copies of one element are the same for its id.
+    let mut seen = HashSet::new();
+    let mut todo = vec![u];
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n.id()) {
+            continue;
+        }
+        match budget::svg_name(n) {
+            Some("text") => parts.extend(elements(n).skip(1)),
+            Some("use") => todo.extend(shows(n)),
+            _ => todo.extend(n.children().filter(budget::is_part)),
+        }
+    }
+    parts
+}
+
 /// The id of element `n`: usvg takes an `xml:id` for one too, and the first of several.
 fn id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
@@ -172,8 +197,22 @@ fn id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
 
 /// Leaves out a link of each circle in `xml` that usvg would follow without end. `xml` has the ids that
 /// usvg reads: of an element that gets another id later, the one it has now would count.
-pub(super) fn open_circles(xml: &roxmltree::Document, edits: &mut Edits) {
-    for link in Links::read(xml).closing() {
+pub(super) fn open_circles<'a, 'i>(xml: &'a roxmltree::Document<'i>, edits: &mut Edits) {
+    let mut closing = Links::read(xml, |_| vec![]).closing();
+    // The ids in what `<use>`s show can only end links, so they are looked up when there is a circle.
+    if !closing.is_empty() {
+        let uses = budget::Measure::new(xml);
+        // Each `<use>` once: `shows` looks through all the `<use>`s of it.
+        let mut shown = HashMap::new();
+        let mut shows = |u: XNode<'a, 'i>| {
+            *shown.entry(u.id()).or_insert_with(|| match uses.shows(u) {
+                budget::Shows::All(n) => Some(n).filter(budget::is_part),
+                _ => None,
+            })
+        };
+        closing = Links::read(xml, |u| shown_text_parts(u, &mut shows)).closing();
+    }
+    for link in closing {
         // An empty `href` still wins over an `xlink:href` beside it, which usvg doesn't read then.
         edits.set_value(link, "");
     }
@@ -324,11 +363,46 @@ mod tests {
         }
     }
 
+    /// The copy a `<use>` makes comes after the filters, so an id it keeps ends the links to it. usvg
+    /// keeps those inside a `<text>`.
+    #[test]
+    fn an_id_in_a_text_that_a_use_shows_ends_the_links() {
+        let body = |shown: &str, x: &str, id: &str| {
+            format!("<defs>{shown}</defs><filter id='a' href='#y'/><filter id='x' href='{x}'/><filter id='y' href='#x'/><use href='#{id}'/>")
+        };
+        let text = "<text id='t'><tspan id='x'/></text>";
+        for (shown, id) in [
+            (text.to_string(), "t"),
+            (format!("<g id='g'><g>{text}</g></g>"), "g"),
+            // Through another `<use>`.
+            (format!("<symbol id='s'><use href='#t'/></symbol>{text}"), "s"),
+        ] {
+            assert_eq!(opened(&body(&shown, "#y", id)), svg(&body(&shown, "#y", id)), "{shown}");
+        }
+        for (shown, id) in [
+            ("<g id='t'><rect id='x'/></g>", "t"),
+            ("<g id='t'><text id='x'/></g>", "t"),
+            ("<text id='t'><rect id='x'/></text>", "t"),
+            // usvg shows nothing with a `<use>` of an element that holds one of itself.
+            ("<g id='t'><text><tspan id='x'/></text><use href='#t'/></g>", "t"),
+            (text, "none"),
+        ] {
+            assert_eq!(opened(&body(shown, "#y", id)), svg(&body(shown, "", id)), "{shown}");
+        }
+    }
+
     #[test]
     fn many_links_into_one_long_circle_open_it_once() {
         let n = 20_000;
         let circle: String = (0..n).map(|i| format!("<filter id='c{i}' href='#c{}'/>", (i + 1) % n)).collect();
         let into: String = (0..n).map(|i| format!("<filter id='i{i}' href='#c{i}'/>")).collect();
         assert_eq!(opened(&(circle + &into)).matches("href=''").count(), 1);
+        // Beside as many `<use>`s of one `<use>`, whose text has no id of the circle.
+        let uses = "<use href='#u'/>".repeat(n);
+        let body = |c: &str| {
+            let circle = format!("<filter id='a' href='#b'/><filter id='b' href='#c'/><filter id='c' href='{c}'/>");
+            format!("{circle}<text id='t'><tspan id='s'/></text><use id='u' href='#t'/>{uses}")
+        };
+        assert_eq!(opened(&body("#b")), svg(&body("")));
     }
 }
