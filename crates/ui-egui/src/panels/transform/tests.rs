@@ -1103,6 +1103,67 @@ fn an_anchor_selection_shows_and_moves_its_own_box() {
     assert_eq!(xs, [20.0, 150.0, 120.0, 20.0]);
 }
 
+/// The positions of the anchors of path `id` in the active document.
+fn anchor_places(app: &VectorcraftApp, id: vectorcraft_doc::NodeId) -> Vec<Point> {
+    app.session.active().unwrap().doc.node(id).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect()
+}
+
+/// #14536: in the Transform panel, the Properties panel and the Control bar, W scales a level segment and H an upright
+/// one about the reference point, in one undo step. The segment is a whole line, or a directly selected segment of a longer
+/// path or its two anchors, and the path's other anchors stay. The field of the side the segment lacks changes nothing.
+#[test]
+fn the_size_fields_scale_a_straight_segment_along_the_side_it_has() {
+    let properties: Draw = crate::panels::properties::transform_section;
+    let places = size_drawers().into_iter().chain([("Properties", properties)]);
+    let picks = ["line", "anchors", "segment"];
+    let cases = places.flat_map(|place| picks.into_iter().flat_map(move |pick| [false, true].map(move |upright| (place, pick, upright))));
+    for ((name, draw), pick, upright) in cases {
+        for (refi, linked) in [(0, false), (4, true), (8, false)] {
+            let case = format!("{name}, {pick}, upright {upright}, reference {refi}, linked {linked}");
+            let mut app = new_app();
+            set_pref(&mut app, "constrainProportions", linked);
+            let (from, to) =
+                if upright { (Point::new(150.0, 100.0), Point::new(150.0, 200.0)) } else { (Point::new(50.0, 100.0), Point::new(150.0, 100.0)) };
+            let id = if pick == "line" {
+                app.run("shape.line", json!({"x1": from.x, "y1": from.y, "x2": to.x, "y2": to.y})).unwrap()["id"].as_u64().unwrap()
+            } else {
+                let corners = [[50, 100], [150, 100], [150, 200], [30, 250]].map(|[x, y]| json!({"x": x, "y": y}));
+                let id = app.run("path.create", json!({"anchors": corners, "closed": false})).unwrap()["id"].as_u64().unwrap();
+                let first = usize::from(upright);
+                if pick == "segment" {
+                    app.run("select.segments", json!({"id": id, "segments": [[0, first]]})).unwrap();
+                } else {
+                    app.run("select.anchors", json!({"id": id, "anchors": [[0, first], [0, first + 1]]})).unwrap();
+                }
+                id
+            };
+            let id = vectorcraft_doc::NodeId(id);
+            app.ui.transform_panel.reference_point = refi;
+            let mut p = Panel::new(app, draw);
+            // The Control bar spans the window.
+            p.room(egui::vec2(1600.0, 600.0));
+            let before = anchor_places(&p.app(), id);
+            let depth = undo_depth(&p.app());
+            let (field, lacking) = if upright { ("Height", "Width") } else { ("Width", "Height") };
+            assert_eq!((p.value(field), p.value(lacking)), (Some(pt(100.0)), Some(pt(0.0))), "{case}");
+            p.type_into(lacking, "40");
+            assert_eq!(anchor_places(&p.app(), id), before, "{case}: {lacking} has nothing to scale");
+            assert_eq!(undo_depth(&p.app()), depth, "{case}: {lacking} adds no undo step");
+            p.type_into(field, "150");
+            // The reference point's place along the segment.
+            let at = [0.0, 0.5, 1.0][refi % 3];
+            let kept = from.lerp(to, at);
+            let want: Vec<Point> = before.iter().map(|p| if *p == from || *p == to { kept + (*p - kept) * 1.5 } else { *p }).collect();
+            let got = anchor_places(&p.app(), id);
+            assert!(got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| a.distance(*b) < 1e-6), "{case}: {got:?}, not {want:?}");
+            assert_eq!(p.value(field), Some(pt(150.0)), "{case}");
+            assert_eq!(undo_depth(&p.app()), depth + 1, "{case}: one undo step");
+            p.app().run("edit.undo", json!({})).unwrap();
+            assert_eq!(anchor_places(&p.app(), id), before, "{case}: undo");
+        }
+    }
+}
+
 /// #2398: the panel menu's Flip Horizontal and Flip Vertical mirror the selection across the
 /// reference point, not across its centre.
 #[test]

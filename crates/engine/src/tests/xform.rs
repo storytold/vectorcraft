@@ -369,6 +369,47 @@ fn undo_len(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
 }
 
+/// The positions of the anchors of path `id`.
+fn anchor_places(s: &Session, id: NodeId) -> Vec<Point> {
+    s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect()
+}
+
+/// `object.setBounds` scales a straight line along the side it has, whole or by its two anchors, in either basis. The
+/// other side has nothing to scale: a size for it changes nothing and adds no undo step, also when rounding leaves the
+/// line a hair off level and the sides are linked.
+#[test]
+fn set_bounds_scales_a_straight_line_along_the_side_it_has() {
+    let near = |got: &[Point], want: &[Point]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| a.distance(*b) < 1e-9);
+    // Exactly straight, and off by what rounding can leave.
+    for off in [0.0, 1e-12] {
+        for (key, other, ends) in [
+            ("width", "height", [Point::new(50.0, 1.0), Point::new(150.0, 1.0 + off)]),
+            ("height", "width", [Point::new(1.0, 50.0), Point::new(1.0 + off, 150.0)]),
+        ] {
+            for (anchors, basis, proportional) in
+                [false, true].into_iter().flat_map(|a| ["box", "page"].into_iter().flat_map(move |b| [false, true].map(|l| (a, b, l))))
+            {
+                let case = format!("{key}, off by {off}, anchors {anchors}, {basis}, linked {proportional}");
+                let mut s = session();
+                let points = ends.map(|p| json!({"x": p.x, "y": p.y}));
+                let id = NodeId(s.execute("path.create", &json!({"anchors": points, "closed": false})).unwrap()["id"].as_u64().unwrap());
+                if anchors {
+                    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
+                }
+                let depth = undo_len(&s);
+                s.execute("object.setBounds", &json!({other: 40, "basis": basis, "reference": 0, "proportional": proportional})).unwrap();
+                assert_eq!(anchor_places(&s, id), ends, "{case}: {other} has nothing to scale");
+                assert_eq!(undo_len(&s), depth, "{case}: no undo step");
+                s.execute("object.setBounds", &json!({key: 160, "basis": basis, "reference": 0, "proportional": proportional})).unwrap();
+                let long = [ends[0], ends[0] + (ends[1] - ends[0]) * 1.6];
+                let got = anchor_places(&s, id);
+                assert!(near(&got, &long), "{case}: {got:?}");
+                assert_eq!(undo_len(&s), depth + 1, "{case}: one undo step");
+            }
+        }
+    }
+}
+
 #[test]
 fn rotate_tool_drag_rotates_about_center_one_undo() {
     let mut s = session();
