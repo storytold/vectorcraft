@@ -332,7 +332,9 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             let outlined = outlined || (!operates(n) && crate::has_geometry(&n.appearance.effects));
-            children.iter().any(|c| has_visible_geometry(doc, c, hook, nodes, outlined))
+            // The original shapes of a Shaper group are not drawn.
+            let sources = usize::from(n.extras().shaper.is_some() && !n.clips());
+            children.iter().skip(sources).any(|c| has_visible_geometry(doc, c, hook, nodes, outlined))
         }
         NodeKind::Blend { children, .. } | NodeKind::Envelope { content: children, .. } => {
             children.iter().any(|c| has_visible_geometry(doc, c, hook, nodes, true))
@@ -356,7 +358,9 @@ fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, 
     }
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
-            n.children().is_some_and(|ch| ch.iter().any(|c| holds_operation(doc, c, hook, nodes)))
+            // The original shapes of a Shaper group are not drawn.
+            let sources = usize::from(n.extras().shaper.is_some() && !n.clips());
+            n.children().is_some_and(|ch| ch.iter().skip(sources).any(|c| holds_operation(doc, c, hook, nodes)))
         }
         NodeKind::SymbolInstance { symbol, .. } => hook.is_some_and(|h| {
             // The evaluation has counted this art in `nodes`: the count here only bounds the look at it.
@@ -387,6 +391,15 @@ fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: 
         return None;
     }
     let mut m = n.clone();
+    // The original shapes of a Shaper group are not drawn, so they take no part.
+    if m.extras().shaper.is_some() {
+        m.extras_mut().shaper = None;
+        if !m.clips()
+            && let Some(members) = m.children_mut().filter(|members| !members.is_empty())
+        {
+            members.remove(0);
+        }
+    }
     m.appearance.effects.retain(|e| e.id != crate::trap::TRAP);
     let pieces = pathfinder_pieces(doc, &m, hook, Some(nodes)).unwrap_or_else(|shapes| shapes.into_iter().map(Arc::new).collect());
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
