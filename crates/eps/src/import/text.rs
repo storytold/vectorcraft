@@ -712,9 +712,12 @@ impl Interp<'_> {
         d.insert(Key::name("FontBBox"), Obj::array(vec![Obj::Int(0), Obj::Int(-250), Obj::Int(1000), Obj::Int(1000)]));
         d.insert(Key::name("Encoding"), Obj::array(vec![Obj::name(".notdef"); 256]));
         let font = DictRef::new(d);
-        if let Some(encoding) = super::symbol::encoding(&text) {
-            // Up to 220 names, each with text of its own.
+        if super::symbol::has_encoding(&text) {
+            // Looking the font up, and about 200 names, each with text of its own.
+            self.spend(300)?;
             self.alloc(256 * 64)?;
+        }
+        if let Some(encoding) = super::symbol::encoding(&text) {
             font.borrow_mut().insert(Key::name("Encoding"), encoding);
         }
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
@@ -781,12 +784,12 @@ impl Interp<'_> {
 
     /// The character each code of `s` stands for in the current font (one found by name, whose
     /// program isn't in the file): the one its glyph name says (the standard encodings by their
-    /// codes' names, Symbol's and ITC Zapf Dingbats' as [`super::symbol`] lists them), else the code read as Latin-1.
+    /// codes' names; Symbol's and ITC Zapf Dingbats' names as [`super::symbol`] lists them), else the
+    /// code read as Latin-1.
     fn named_chars(&self, s: &[u8]) -> Vec<char> {
         let Some(font) = self.g.font.clone() else { return s.iter().map(|b| char::from(*b)).collect() };
         let f = font.borrow();
         let standard = f.get(&Key::name("Encoding")).and_then(|e| self.standard_encoding(e));
-        let own = f.get(&Key::name("FontName")).and_then(Obj::text).and_then(|font| super::symbol::chars(&font));
         s.iter()
             .map(|&code| {
                 let mut name = glyph_name(&f, code);
@@ -797,7 +800,7 @@ impl Interp<'_> {
                 }
                 match &*name {
                     ".notdef" => char::from(code),
-                    n => named_char(code, n).or_else(|| own?.get(n).copied()).unwrap_or(char::from(code)),
+                    n => named_char(code, n).or_else(|| super::symbol::char_named(n)).unwrap_or(char::from(code)),
                 }
             })
             .collect()

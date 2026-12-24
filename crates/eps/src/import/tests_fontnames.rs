@@ -78,13 +78,15 @@ fn codes_of_symbol_and_dingbats_read_by_their_own_encodings() {
     // Fonts whose names only start or end alike are Latin.
     assert_eq!(shown(&format!("/Symbolia {set} (ab) show /MySymbol {set} (ab) show")), ["ab", "ab"]);
 
-    let copy = |encoding: &str| {
+    let copy = |change: &str| {
         format!(
             "/Symbol findfont dup length dict begin {{ 1 index /FID ne {{ def }} {{ pop pop }} ifelse }} forall \
-             /Encoding Encoding 256 array copy {encoding} def currentdict end /Copy exch definefont pop /Copy {set}"
+             {change} currentdict end /Copy exch definefont pop /Copy {set}"
         )
     };
-    assert_eq!(shown(&format!("{} (ab\\001) show", copy("dup 1 /gamma put dup 98 /b put"))), ["αbγ"]);
+    assert_eq!(shown(&format!("{} (ab\\001) show", copy("/Encoding Encoding 256 array copy dup 1 /gamma put dup 98 /b put def"))), ["αbγ"]);
+
+    assert_eq!(shown(&format!("{} (abgpS) show", copy("/FontName /Renamed def"))), ["αβγπΣ"]);
 
     // As a descendant of a composite font.
     assert_eq!(
@@ -95,7 +97,7 @@ fn codes_of_symbol_and_dingbats_read_by_their_own_encodings() {
         ["α"]
     );
 
-    assert_eq!(shown(&format!("/ZapfDingbatsNowhere {set} (a4\\300) show")), ["❁✔①"]);
+    assert_eq!(shown(&format!("/ZapfDingbatsNowhere {set} (a4\\254) show")), ["❁✔①"]);
     // An installed dingbats font that has its ornaments at the codes of letters keeps the codes.
     let by_code = vectorcraft_text::test_fonts::limited_font("Zapf Dingbats Coded", "ZapfDingbatsCoded", "a4").unwrap();
     assert_eq!(FontDb::global().add_font(by_code), 1);

@@ -1,5 +1,6 @@
-//! The built-in encodings of the two standard fonts that aren't Latin, Symbol and ITC Zapf Dingbats
-//! (PLRM 3rd ed., Appendix E), and the characters their glyph names stand for.
+//! The built-in encodings of the two standard fonts that aren't Latin, Symbol (PLRM 3rd ed., Appendix
+//! E) and ITC Zapf Dingbats (PDF Reference 1.7, Appendix D), and the characters their glyph names
+//! stand for.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -10,12 +11,13 @@ use super::obj::Obj;
 use super::text::{bare_name, document_font_kept, split_name};
 
 /// Symbol's codes from 32 on, each a glyph name and its character, or `-` for a code without a glyph.
-/// The characters are those of the Adobe Glyph List, as in PDF import. It has private characters for
-/// the pieces of tall brackets and the serif and sans marks: here they are the ones Unicode has.
+/// The characters are those of the Adobe Glyph List, but for Omega, the Greek letter as
+/// [`super::text::named_char`] has it, and the pieces of tall brackets and the serif and sans marks:
+/// the list gives them private characters, and here they are the ones Unicode has.
 const SYMBOL: &str = "space= exclam=! universal=∀ numbersign=# existential=∃ percent=% ampersand=& suchthat=∋ parenleft=( parenright=) asteriskmath=∗ \
     plus=+ comma=, minus=− period=. slash=/ zero=0 one=1 two=2 three=3 four=4 five=5 six=6 seven=7 eight=8 nine=9 colon=: semicolon=; \
     less=< equal== greater=> question=? congruent=≅ Alpha=Α Beta=Β Chi=Χ Delta=∆ Epsilon=Ε Phi=Φ Gamma=Γ Eta=Η Iota=Ι theta1=ϑ Kappa=Κ \
-    Lambda=Λ Mu=Μ Nu=Ν Omicron=Ο Pi=Π Theta=Θ Rho=Ρ Sigma=Σ Tau=Τ Upsilon=Υ sigma1=ς Omega=Ω Xi=Ξ Psi=Ψ Zeta=Ζ bracketleft=[ \
+    Lambda=Λ Mu=Μ Nu=Ν Omicron=Ο Pi=Π Theta=Θ Rho=Ρ Sigma=Σ Tau=Τ Upsilon=Υ sigma1=ς Omega=Ω Xi=Ξ Psi=Ψ Zeta=Ζ bracketleft=[ \
     therefore=∴ bracketright=] perpendicular=⊥ underscore=_ radicalex=‾ alpha=α beta=β chi=χ delta=δ epsilon=ε phi=φ gamma=γ eta=η \
     iota=ι phi1=ϕ kappa=κ lambda=λ mu=µ nu=ν omicron=ο pi=π theta=θ rho=ρ sigma=σ tau=τ upsilon=υ omega1=ϖ omega=ω xi=ξ psi=ψ zeta=ζ \
     braceleft={ bar=| braceright=} similar=∼ - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - Euro=€ Upsilon1=ϒ \
@@ -56,7 +58,12 @@ fn table(font: &str) -> Option<&'static str> {
     if bare_name(font).to_ascii_lowercase().contains("zapfdingbats") {
         return Some(ZAPF_DINGBATS);
     }
-    (split_name(bare_name(font)).0.split(',').next() == Some("Symbol")).then_some(SYMBOL)
+    split_name(bare_name(font)).0.split(',').next().is_some_and(|family| family.eq_ignore_ascii_case("Symbol")).then_some(SYMBOL)
+}
+
+/// Has the font of PostScript name `font` an encoding here?
+pub(super) fn has_encoding(font: &str) -> bool {
+    table(font).is_some()
 }
 
 /// The built-in `Encoding` of the font of PostScript name `font`, when it is Symbol or ITC Zapf
@@ -82,11 +89,8 @@ pub(super) fn encoding(font: &str) -> Option<Obj> {
     Some(Obj::array(names))
 }
 
-/// The characters that the glyph names of the font of PostScript name `font` stand for, when it is
-/// Symbol or ITC Zapf Dingbats.
-pub(super) fn chars(font: &str) -> Option<&'static HashMap<&'static str, char>> {
-    static CHARS: [LazyLock<HashMap<&str, char>>; 2] =
-        [LazyLock::new(|| codes(SYMBOL).flatten().collect()), LazyLock::new(|| codes(ZAPF_DINGBATS).flatten().collect())];
-    let [symbol, dingbats] = &CHARS;
-    table(font).map(|t| &**if t == SYMBOL { symbol } else { dingbats })
+/// The character that glyph name `name` of [`SYMBOL`] or [`ZAPF_DINGBATS`] stands for.
+pub(super) fn char_named(name: &str) -> Option<char> {
+    static CHARS: LazyLock<HashMap<&str, char>> = LazyLock::new(|| codes(SYMBOL).chain(codes(ZAPF_DINGBATS)).flatten().collect());
+    CHARS.get(name).copied()
 }
