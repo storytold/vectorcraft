@@ -103,7 +103,7 @@ fn groups_inside_a_knockout_mask_keep_the_rgb_of_the_mask() {
             .split("endobj\n")
             .filter_map(|o| {
                 let (head, body) = o.split_once(" 0 obj\n")?;
-                Some((head.lines().last()?.parse().ok()?, body))
+                Some((head.lines().last().unwrap().parse().unwrap(), body))
             })
             .collect();
         let number = |text: &str| objects.iter().find(|(_, body)| body.contains(text)).unwrap_or_else(|| panic!("{profiles:?}: no {text}")).0;

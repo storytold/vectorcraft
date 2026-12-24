@@ -1134,7 +1134,7 @@ fn a_four_color_image_over_a_tall_tiles_upper_half_keeps_its_place_and_rows() {
     let (about_canvas, in_tile) = ("[ 10 0 0 -10 -7941 7901 ]", "[ 10 0 0 10 0 40 ]");
     // The samples, rows from the top: `zAA` `AzA` / `AAz` `zzA`.
     let (red, green, blue, yellow) = ([122, 65, 65, 255], [65, 122, 65, 255], [65, 65, 122, 255], [122, 122, 65, 255]);
-    let opts = crate::ai_editing::AiEditingOptions { title: "Tall".into(), created: Some(0) };
+    let opts = crate::ai_editing::AiEditingOptions { title: "Tall".into(), created: Some(0), ..Default::default() };
     for (creator, marker, m) in [("Adobe Illustrator(R) 24.0", "", about_canvas), (own, marker.as_str(), about_canvas), (own, "", in_tile)] {
         let who = format!("{creator} {marker:?}");
         let pattern = format!(
@@ -1276,7 +1276,7 @@ fn a_definitions_art_past_its_tile_is_not_drawn_over_the_next_tile() {
     let black = "%_0 0 0 1 k\n%_40 0 m\n%_80 0 L\n%_80 40 L\n%_40 40 L\n%_f\n";
     let black_7 = "(0 O 0 R 0 0 0 1 k 0 0 0 1 K) @\n(\r20 0 m\r40 0 L\r40 20 L\r20 20 L\rf\r) &\n";
     let forms = [("operators", operators(""), operators(black), (60, 80)), ("version 7", version_7(""), version_7(black_7), (30, 90))];
-    let opts = crate::ai_editing::AiEditingOptions { title: "Dots".into(), created: Some(0) };
+    let opts = crate::ai_editing::AiEditingOptions { title: "Dots".into(), created: Some(0), ..Default::default() };
     for (form, plain, past, (x, y)) in forms {
         let plain_art = &plain.pattern("Dots").unwrap().art;
         assert!(plain_art.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })), "{form}: {plain_art:#?}");
@@ -2440,16 +2440,17 @@ fn a_layer_keeps_its_own_transparency() {
     assert_eq!(art(&doc)[0].opacity, 0.5, "the group's own state");
     // A layer whose last object is a gradient mesh: an `Xy` right after the mesh's end is the
     // layer's when `LB` follows (directly or after the layer's `Xd` and `7 () XW`), and the mesh's
-    // when its own `6 () XW` follows.
+    // when its own `6 () XW` follows. So it is for a mesh that comes in as a group of its patches.
     let corner =
         |x: i32, y: i32, next: (i32, i32), prev: (i32, i32)| format!("%_[1 1 1 1 {x} {y} {} {} 1 {} {} 1] /N X#\n", next.0, next.1, prev.0, prev.1);
-    let mesh = format!(
-        "0 0.8 0 0 0 Xy\n/Mesh X!\n%_(DeviceRGB) /CS X#\n%_[0 0] /P X#\n{}{}{}{}%_0 /E X#\n/End X!\n",
+    let patch = format!(
+        "%_[0 0] /P X#\n{}{}{}{}%_0 /E X#\n",
         corner(0, 0, (0, 10), (10, 0)),
         corner(0, 40, (10, 40), (0, 30)),
         corner(40, 40, (40, 30), (30, 40)),
         corner(40, 0, (30, 0), (40, 10)),
     );
+    let mesh = |patches: usize| format!("0 0.8 0 0 0 Xy\n/Mesh X!\n%_(DeviceRGB) /CS X#\n{}/End X!\n", patch.repeat(patches));
     for (after, layer_state, mesh_state) in [
         ("1 0.35 0 0 0 Xy\n", (0.35, BlendMode::Multiply), (0.8, BlendMode::Normal)),
         ("1 0.35 0 0 0 Xy\n0 0 Xd\n7 () XW\n", (0.35, BlendMode::Multiply), (0.8, BlendMode::Normal)),
@@ -2457,11 +2458,13 @@ fn a_layer_keeps_its_own_transparency() {
         // The stroke style in the layer's state block.
         ("1 0.35 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 0 Xd\n7 () XW\n", (0.35, BlendMode::Multiply), (0.8, BlendMode::Normal)),
     ] {
-        let doc = read_ok(&layer(&format!("{mesh}{after}"))).doc;
-        let l = &doc.layers[0];
-        assert!(matches!(art(&doc)[0].kind, NodeKind::Mesh(_)), "{after:?}");
-        assert_eq!((l.opacity, l.blend), layer_state, "the layer's state after {after:?}");
-        assert_eq!((art(&doc)[0].opacity, art(&doc)[0].blend), mesh_state, "the mesh's state after {after:?}");
+        for patches in [1, 2] {
+            let doc = read_ok(&layer(&format!("{}{after}", mesh(patches)))).doc;
+            let l = &doc.layers[0];
+            assert_eq!(matches!(art(&doc)[0].kind, NodeKind::Mesh(_)), patches == 1, "{:?}", art(&doc)[0].kind);
+            assert_eq!((l.opacity, l.blend), layer_state, "the layer's state after {patches} patches and {after:?}");
+            assert_eq!((art(&doc)[0].opacity, art(&doc)[0].blend), mesh_state, "the state of {patches} patches after {after:?}");
+        }
     }
 }
 
@@ -3101,6 +3104,29 @@ fn the_active_artboard_is_the_one_crop_area_active_names() {
     {
         assert_eq!(opened(entry), None, "{entry}");
     }
+}
+
+/// Editing data kept apart from its program takes the version that makes its crop areas artboards
+/// from the program's header, unless it has a creator line of its own.
+#[test]
+fn crop_areas_beside_a_program_go_by_its_version() {
+    let crops = "%_/Document :\n%_/Dictionary :\n%_/Array :\n%_(0 0 0 0 0 1 0 100 100 0) /String ,\n\
+                 %_(0 0 0 0 0 1 150 80 200 0) /String ,\n%_; (CropAreaArray) ,\n%_1 /Int (CropAreaActive) ,\n%_; /Recorded ,\n%_;\n";
+    let data = stream(&format!("{crops}{}", layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)))));
+    let boards = |own: &str, program: &str| {
+        let ps = format!("%!PS-Adobe-3.0\n{program}%%EndComments\n");
+        let data = data.replacen("%%Creator: test\n", own, 1);
+        let doc = super::read_beside(data.as_bytes(), true, ps.as_bytes(), false, NameEncoding::default()).unwrap().doc;
+        (doc.artboards.len(), doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)))
+    };
+    let (v13, v14) = ("%%Creator: Some App 13.0\n", "%%Creator: Some App 14.0\n");
+    assert_eq!(boards("", v14), (2, Some(1)));
+    assert_eq!(boards("", v13), (1, None));
+    assert_eq!(boards("", ""), (1, None));
+    // The editing data's own creator line comes first, one that names no version too.
+    assert_eq!(boards(v14, v13), (2, Some(1)));
+    assert_eq!(boards(v13, v14), (1, None));
+    assert_eq!(boards("%%Creator: test\n", v14), (1, None));
 }
 
 /// The document data of artboards side by side, 100 points wide, each with the entries `extra`.
@@ -4114,6 +4140,62 @@ fn a_separation_image_with_hex_comment_lines_keeps_its_ink() {
     );
     let img = pixels(&r.doc).0;
     assert_eq!((0..3).map(|x| img.get_pixel(x, 0).0[0]).collect::<Vec<_>>(), [255, 127, 0]);
+}
+
+/// An image in an opacity mask's art, whose markers are on `%_` lines with the rest of it, keeps
+/// what the operators between them say: the ink of `XC`, by which its samples are tints, and the
+/// color space of `XN`, whatever the type number after it says.
+#[test]
+fn an_image_on_hidden_lines_keeps_its_ink_and_color_space() {
+    // GUARDS: `%_%AI5_BeginRaster` started no image, so the ink and the color space were dropped.
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let masked = |raster: &str| {
+        let mask = on_hidden_lines(&format!("/ArtDictionary :\n/Mask :\n0 /Bool (Disabled) ,\nX=\n{raster}N\nX+\n (Art) ,\n; (AI9_Mask) ,\n;\n"));
+        let r = read_ok(&layer(&format!("{square}{mask}")));
+        let a = art(&r.doc);
+        let mut images = vec![];
+        a[0].extras().mask.as_ref().expect("the opacity mask").art.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                images.push((r.doc.images[&im.key].clone(), n.extras().colorize.as_deref().cloned()));
+            }
+        });
+        let [image] = images.as_slice() else { panic!("{images:?}: {:?}", r.warnings) };
+        image.clone()
+    };
+    let m = "[ 1 0 0 1 0 100 ]";
+    let ink = "() 1 XG\n1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation] XC\n";
+    let (image, colorize) = masked(&raster7(ink, m, (3, 1), "XI", "%0080FF\n").replace(" 8 3 0 0 0 0 XI", " 8 1 0 0 0 3 XI"));
+    assert!(matches!(&colorize, Some(Paint::Solid { swatch: Some(s), .. }) if s == "Black Ink"), "{colorize:?}");
+    let levels: Vec<u8> = image.rgba().unwrap().2.chunks(4).map(|p| p[0]).collect();
+    assert_eq!(levels, [255, 127, 0], "no ink, half, 100 % ink");
+    let cmyk = raster7("() 1 XG\n/DeviceCMYK XN\n", m, (1, 1), "XI", "%FF008000\n");
+    let (image, colorize) = masked(&cmyk);
+    assert_eq!((image.cmyk().map(|i| i.data), colorize), (Some(vec![255, 0, 128, 0]), None));
+    // So does one on plain lines.
+    let r = read_ok(&layer(&format!("{cmyk}N\n")));
+    let NodeKind::Image(im) = &art(&r.doc)[0].kind else { panic!("{:?}", r.warnings) };
+    assert_eq!(r.doc.images[&im.key].cmyk().map(|i| i.data), Some(vec![255, 0, 128, 0]));
+}
+
+/// An image with hex samples on `%_` lines is the copy of a styled object, as one with binary
+/// samples there is: with a style the file doesn't define, the object's drawn look stands for it
+/// alone.
+#[test]
+fn an_image_with_hex_samples_on_hidden_lines_does_not_come_in_beside_its_look() {
+    // GUARDS: the image came in as a second, visible object.
+    let look = format!("0 Ae\nu\n{RED}{}f\nU\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let copy = raster7("() 1 XG\n/DeviceRGB XN\n", "[ 1 0 0 1 20 20 ]", (1, 1), "XI", "%FF0000\n");
+    let r = read_ok(&layer(&format!("{look}{}1 (Gone style) XW\n", on_hidden_lines(&format!("{copy}N\n")))));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(matches!(a[0].kind, NodeKind::Group { .. }), "the drawn look: {:?}", a[0].kind);
+    let mut fills = vec![];
+    a[0].walk(&mut |n| {
+        if let NodeKind::Path { .. } = &n.kind {
+            fills.push(fill(n).color());
+        }
+    });
+    assert_eq!(fills, [Some(Color::rgb(1.0, 0.0, 0.0))], "the look's red square: {a:#?}");
 }
 
 /// A Separation image reduced to fit the limits keeps its ink, and its alpha channel becomes its
@@ -5291,6 +5373,164 @@ fn type_that_ends_a_clipping_group_without_a_clipping_path_clips_it() {
     }
 }
 
+/// Type in a group of its own (`q … u /AI11Text … U Q`), or in groups nested in one, clips the clipping
+/// group around it as type directly in it does: it takes the group's place (#13836).
+#[test]
+fn type_alone_in_a_group_clips_its_clipping_group() {
+    let text = "H\n/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n4 /StoryIndex ,\n;\n";
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let clipper = format!("{RED}{}h W n\n", rect_path(2.0, 2.0, 8.0, 8.0));
+    let commented = |s: String| -> String { s.lines().map(|l| format!("%_{l}\n")).collect() };
+    for body in [
+        format!("q\n{square}u\n{text}U\nQ\n"),
+        format!("q\n{square}u\nu\n{text}U\nU\nQ\n"),
+        // On `%_` lines, as an envelope's contents are.
+        commented(format!("q\n{square}u\n{text}U\nQ\n")),
+    ] {
+        let r = read_ok(&layer(&body));
+        let a = art(&r.doc);
+        let [group] = a.as_slice() else { panic!("{body}: {a:#?}") };
+        let [path, slot] = group.children().unwrap().as_slice() else { panic!("{body}: {group:#?}") };
+        assert!(matches!(path.kind, NodeKind::Path { .. }), "{body}: {path:?}");
+        assert_eq!(slot_of(slot.name.as_deref()), Some(Some(4)), "{body}");
+        assert_eq!(r.type_clips.get(&group.id), Some(&slot.id), "{body}");
+        assert_eq!(r.warped_type.type_clips, r.type_clips, "{body}");
+    }
+    // A clipping path before or after the group clips the art, not the type, and the group stays. So does one with
+    // other art in it, one that isn't last, wraparound text, and one whose type is what a look draws.
+    let look = "u\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\nU\n";
+    for body in [
+        format!("q\n{clipper}{square}u\n{text}U\nQ\n"),
+        format!("q\n{square}u\n{text}U\n{clipper}Q\n"),
+        format!("q\nu\n{square}{text}U\nQ\n"),
+        format!("q\nu\n{text}U\n{square}Q\n"),
+        format!("q\n{square}*w\n{text}*W\nQ\n"),
+        format!("q\n{square}{look}Q\n"),
+    ] {
+        let r = read_ok(&layer(&body));
+        assert!(r.type_clips.is_empty(), "{body}: {:?}", r.type_clips);
+        let grouped = |n: &Arc<Node>| n.children().is_some_and(|c| c.iter().any(|k| slot_of(k.name.as_deref()).is_some()));
+        assert!(art(&r.doc)[0].children().unwrap().iter().any(grouped), "{body}: {:#?}", art(&r.doc));
+    }
+    // A clipping group inside the clipping group keeps its own type.
+    let r = read_ok(&layer(&format!("q\n{square}q\n{text}Q\nQ\n")));
+    let a = art(&r.doc);
+    let inner = a[0].children().and_then(|c| c.last()).unwrap();
+    assert_eq!(r.type_clips.keys().copied().collect::<Vec<_>>(), [inner.id]);
+}
+
+/// Type that takes the place of its group keeps what the file gives that group: its name, XML id, asset, tags,
+/// visibility, lock, transparency, text wrap and opacity mask, each with the type's own.
+#[test]
+fn clipping_type_keeps_what_its_group_had() {
+    use vectorcraft_testkit::ai::named;
+    let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n4 /StoryIndex ,\n;\n";
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let clipped = |r: &Structure| -> Arc<Node> {
+        let a = art(&r.doc);
+        let slot = a[0].children().and_then(|c| c.last()).cloned().unwrap();
+        assert_eq!(r.type_clips.get(&a[0].id), Some(&slot.id), "{a:#?}");
+        slot
+    };
+    let record = asset_record(&[("1", "Headline", &[7])]);
+    let after = format!("{}{}/Kind (title) XT\n1 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n", named("group"), art_id(7));
+    let r = read_ok(&format!("{record}{}", layer(&format!("q\n{square}1 A\nu\n0 A\n0 0.5 0 0 0 Xy\n{text}U\n{after}Q\n"))));
+    let slot = clipped(&r);
+    assert_eq!((slot.visible, slot.locked, slot.opacity, slot.blend), (true, true, 0.25, BlendMode::Multiply));
+    assert_eq!(r.slot_names.get(&slot.id).map(String::as_str), Some("group"));
+    assert_eq!(r.xml_ids.get("group"), Some(&Some(slot.id)));
+    assert_eq!(r.doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), [vec![slot.id]]);
+    assert_eq!(slot.extras().attrs.as_ref().map(|a| a.data.clone()), Some(vec![("Kind".to_string(), "title".to_string())]));
+    // A hidden group hides its type, and the type's own name stays.
+    let r = read_ok(&layer(&format!("q\n{square}1 Xw\nu\n0 Xw\n{text}{}U\n{}Q\n", named("type"), named("group"))));
+    let slot = clipped(&r);
+    assert!(!slot.visible);
+    assert_eq!(r.slot_names.get(&slot.id).map(String::as_str), Some("type"));
+    assert_eq!((r.xml_ids.get("type"), r.xml_ids.get("group")), (Some(&Some(slot.id)), Some(&Some(slot.id))));
+    // A group that is isolated, or that blends, sets the type's blending mode; another leaves it.
+    // Its isolation, and whether its opacity defines a knockout shape, are the type's too.
+    // A note says when the type's own blending mode is lost: not in an isolated group, where it blends with nothing.
+    for (state, blend, isolate, shape, noted) in [
+        ("0 1 0 0 0", BlendMode::Multiply, false, false, false),
+        ("0 1 1 0 0", BlendMode::Normal, true, false, false),
+        ("2 1 1 0 0", BlendMode::Screen, true, false, false),
+        ("2 1 0 0 1", BlendMode::Screen, false, true, true),
+    ] {
+        let r = read_ok(&layer(&format!("q\n{square}u\n1 1 0 0 0 Xy\n{text}U\n{state} Xy\n0 0 Xd\n6 () XW\nQ\n")));
+        let slot = clipped(&r);
+        assert_eq!((slot.blend, slot.isolate, slot.knockout_shape), (blend, isolate, shape), "{state}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("the type keeps the group's only")), noted, "{state}: {:?}", r.warnings);
+    }
+    // With tags on both, the type has them all, its own first, and its own URL.
+    let url = |u: &str| format!("/AdobeURL (https://example.com/{u}) XT\n");
+    let both = "/Kind (group) XT\n/Role (group) XT\n";
+    let r = read_ok(&layer(&format!("q\n{square}u\n{text}/Role (type) XT\n{}U\n{both}{}Q\n", url("type"), url("group"))));
+    let slot = clipped(&r);
+    let want = vec![tag("Role", "type"), tag("Kind", "group"), tag("Role", "group")];
+    assert_eq!(tags(&slot), ("https://example.com/type".to_string(), want));
+    // One object has at most 64: the type's all stay, and the group's last ones go, with a note.
+    let noted = |r: &Structure| r.warnings.iter().any(|w| w.contains("more object tags than it can take on"));
+    assert!(!noted(&r), "{:?}", r.warnings);
+    let many: String = (0..64).map(|i| format!("/t{i} ({i}) XT\n")).collect();
+    let r = read_ok(&layer(&format!("q\n{square}u\n{text}/Role (type) XT\nU\n{many}Q\n")));
+    assert!(noted(&r), "{:?}", r.warnings);
+    let (_, data) = tags(&clipped(&r));
+    assert_eq!((data.len(), data.first(), data.last()), (64, Some(&tag("Role", "type")), Some(&tag("t62", "62"))));
+    let wrap = "%_/ArtDictionary :\n%_6 /Real (AI11TextWrapOffset) ,\n%_;\n";
+    let r = read_ok(&layer(&format!("q\n{square}u\n{text}U\n{wrap}Q\n")));
+    assert_eq!(clipped(&r).extras().wrap.map(|w| w.offset), Some(6.0));
+    // The group's opacity mask is the type's. With one on each, or a style on the group, the type can't stand for
+    // both, and the group stays as read.
+    let mask = |side: f64| -> String {
+        let art: String = format!("1 g\n{}f\n", rect_path(0.0, 0.0, side, side)).lines().map(|l| format!("%_{l}\n")).collect();
+        format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n")
+    };
+    let r = read_ok(&layer(&format!("q\n{square}u\n{text}U\n{}Q\n", mask(5.0))));
+    let slot = clipped(&r);
+    let width = slot.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()).map(|b| b.width());
+    assert_eq!(width, Some(5.0));
+    let styled = format!("0 Ae\nu\n{square}U\n%_0 Ae\n%_u\n{}%_U\n1 (Shadow) XW\n", text.lines().map(|l| format!("%_{l}\n")).collect::<String>());
+    for body in [format!("q\n{square}u\n{text}{}U\n{}Q\n", mask(5.0), mask(6.0)), format!("q\n{square}{styled}Q\n")] {
+        let r = read_ok(&format!("{}{}", styles_and_list(&[shadow_style("Shadow")], &["Shadow"]), layer(&body)));
+        assert!(r.type_clips.is_empty(), "{body}: {:?}", r.type_clips);
+        let a = art(&r.doc);
+        let group = a[0].children().and_then(|c| c.last()).unwrap();
+        assert!(group.children().is_some_and(|c| c.len() == 1 && slot_of(c[0].name.as_deref()) == Some(Some(4))), "{body}: {a:#?}");
+        assert!(group.extras().mask.is_some() || !group.appearance.effects.is_empty(), "{body}: {group:#?}");
+        assert!(r.warnings.iter().any(|w| w.contains("doesn't clip the art")), "{body}: {:?}", r.warnings);
+    }
+}
+
+/// The painted frame of type that takes the place of its groups keeps its own transparency under theirs, as the
+/// file draws it: a group's opacity is over the frame and the type both.
+#[test]
+fn the_frame_of_clipping_type_keeps_its_transparency_under_its_groups() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let after = |state: &str| format!("{state} Xy\n0 0 Xd\n6 () XW\n");
+    let read = |frame: &str, own: &str, groups: &[&str]| {
+        let text = framed_text(0, 0.0, &format!("{frame} Xy\n{RED}"), "f");
+        let (open, close) = ("u\n".repeat(groups.len()), groups.iter().map(|g| format!("U\n{}", after(g))).collect::<String>());
+        let r = read_ok(&layer(&format!("q\n{square}{open}{text}{}{close}Q\n", after(own))));
+        let a = art(&r.doc);
+        let slot = a[0].children().and_then(|c| c.last()).cloned().unwrap();
+        assert_eq!(r.type_clips.get(&a[0].id), Some(&slot.id), "{a:#?}");
+        let paint = slot.type_path_shape().expect("the frame's paint");
+        let [fill] = paint.appearance.items.as_slice() else { panic!("{:?}", paint.appearance) };
+        ((slot.opacity, slot.blend, slot.isolate), (fill.opacity(), fill.blend()), r.warnings.iter().any(|w| w.contains("transparency of its own")))
+    };
+    let (normal, multiply) = (BlendMode::Normal, BlendMode::Multiply);
+    let (plain, half) = ("0 1 0 0 0", "0 0.5 0 0 0");
+    // The frame is as opaque as the groups are together, which is not what the type has in them.
+    assert_eq!(read(half, plain, &[half]), ((0.5, normal, false), (0.5, normal), false));
+    assert_eq!(read("0 0.25 0 0 0", plain, &[half, half]), ((0.25, normal, false), (0.25, normal), false));
+    assert_eq!(read("1 0.25 0 0 0", plain, &[half]), ((0.5, normal, false), (0.25, multiply), false));
+    assert_eq!(read(half, plain, &["0 1 1 0 0"]), ((1.0, normal, true), (0.5, normal), false), "an isolated group");
+    // The frame has the type's own transparency, whatever its groups have.
+    assert_eq!(read(half, half, &[half]), ((0.25, normal, false), (1.0, normal), false));
+    // Type that is see-through itself has no place for another transparency of its frame's.
+    assert_eq!(read("0 0.25 0 0 0", half, &[half]), ((0.25, normal, false), (1.0, normal), true));
+}
+
 #[test]
 fn text_objects_are_slots_named_after_their_story() {
     let words = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n3 /StoryIndex ,\n;\n%_/ArtDictionary :\n%_/XMLUID : (Title) ; (AI10_ArtUID) ,\n%_;\n";
@@ -6019,6 +6259,61 @@ fn legacy_type_in_a_cjk_font_decodes_by_its_cmap() {
     assert_eq!(texts[0].paragraph_count(), 2);
     assert_ne!(texts[cases.len()].runs[0].style.font_style, test.1, "an Identity CMap is not read");
     assert_ne!(texts[cases.len() + 1].runs[0].style.font_style, test.1, "`UniFoo` is not a character collection");
+}
+
+/// Strings in a plain Chinese system font whose `TZ` gives no encoding pairs and has `useDefault` 0
+/// are in the font's own encoding (#9375): GBK for SimSun and its kin, Big5 for MingLiU and its kin,
+/// with `TE`'s encoding left out and `\r` still ending a paragraph. Re-encoded by its `TZ`'s pairs, the font
+/// decodes byte by byte, as does a font that isn't Chinese.
+#[test]
+fn legacy_type_in_a_plain_chinese_font_decodes_by_the_font_s_own_encoding() {
+    let plain = |f: &str| format!("%AI3_BeginEncoding: _{f} {f}\n[/_{f}/{f} 0 0 0 TZ\n%AI3_EndEncoding TrueType\n");
+    let setup = ["[128/Adieresis\nTE\n".to_string(), plain("SimSun"), plain("MicrosoftYaHei"), plain("DFKaiShu-SB-Estd-BF"), plain("PMingLiU")]
+        .concat()
+        + "%AI3_BeginEncoding: _SimHei SimHei\n[ 214/Udieresis\n/_SimHei/SimHei 0 0 1 TZ\n%AI3_EndEncoding TrueType\n";
+    // 中文 is D6D0 CEC4 in GBK, A4A4 A4E5 in Big5.
+    assert_eq!(legacy_chars(&setup, &["_SimSun", "_MicrosoftYaHei"], "\\326\\320\\316\\304PET"), ["中文PET", "中文PET"]);
+    assert_eq!(legacy_chars(&setup, &["_DFKaiShu-SB-Estd-BF", "_PMingLiU"], "\\244\\244\\244\\345"), ["中文", "中文"]);
+    // Re-encoded by its pairs (0xD6 is Ü), or not Chinese: byte by byte, `TE`'s 128 included.
+    assert_eq!(legacy_chars(&setup, &["_SimHei", "_Helvetica"], "\\326'\\200"), ["Ü'Ä", "Ö'Ä"]);
+    let art = point_type("", "\\326\\320\\r\\316\\304").replace("/_Helvetica", "/_SimSun");
+    let data = type_stream7(&art).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{}%%EndSetup", plain("SimSun")));
+    let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
+    assert_eq!(texts.iter().map(|t| (t.plain_text(), t.paragraph_count())).collect::<Vec<_>>(), [("中\n文".to_string(), 2)]);
+}
+
+/// The Traditional face of a family with a Simplified one is in Big5, and a font whose name only
+/// starts like a Chinese one decodes byte by byte. In a plain Chinese font, a string with bytes that
+/// aren't valid in its encoding keeps its two-byte characters, and decodes byte by byte when it has
+/// none. The euro sign that GBK has at the single byte 0x80 is not one of them.
+#[test]
+fn legacy_type_in_a_plain_chinese_font_keeps_strings_its_encoding_does_not_cover() {
+    let plain = |f: &str| format!("%AI3_BeginEncoding: _{f} {f}\n[/_{f}/{f} 0 0 0 TZ\n%AI3_EndEncoding TrueType\n");
+    let setup = ["STSongti-SC-Regular", "STSongti-TC-Regular", "DFKaiSho-W5", "SimSun"].map(plain).concat();
+    assert_eq!(legacy_chars(&setup, &["_STSongti-SC-Regular"], "\\326\\320\\316\\304"), ["中文"]);
+    assert_eq!(legacy_chars(&setup, &["_STSongti-TC-Regular", "_DFKaiSho-W5"], "\\244\\244\\244\\345"), ["中文", "¤¤¤å"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "caf\\351 1"), ["café 1"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\351 1"), ["中\u{FFFD} 1"]);
+    // € is 80 or A2E3 in GBK, and only A3E1 in Big5, where 80 isn't valid.
+    assert_eq!(legacy_chars(&setup, &["_STSongti-TC-Regular"], "\\243\\341 \\200"), ["€ \u{FFFD}"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "caf\\351 \\200"), ["café €"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320 \\200"), ["中 €"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\351 \\200"), ["中\u{FFFD} €"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\242\\343\\351 \\200"), ["€\u{FFFD} €"]);
+}
+
+/// Strings in a font with a Chinese name decode byte by byte unless its `TZ` leaves them in the
+/// font's own encoding: with `useDefault` 1, or with no `TZ`, they are in `TE`'s, and a face for
+/// characters outside GBK and Big5, or a name that ends in a CMap that isn't read, has another
+/// encoding. A plain Chinese font set after one of these still decodes by its own.
+#[test]
+fn legacy_type_in_a_chinese_font_without_its_own_encoding_decodes_byte_by_byte() {
+    let declared = |f: &str, te: u8| format!("%AI3_BeginEncoding: _{f} {f}\n[/_{f}/{f} 0 0 {te} TZ\n%AI3_EndEncoding AdobeType\n");
+    let own = ["SimSun-ExtB", "SimSun-ExtG,Bold", "SimSun-Identity-H", "SimSun-Identity-V", "SimSun"];
+    let setup = declared("SimHei", 1) + &own.map(|f| declared(f, 0)).concat();
+    let fonts = ["_SimHei", "_KaiTi", "_SimSun-ExtB", "_SimSun-ExtG,Bold", "_SimSun-Identity-H", "_SimSun-Identity-V", "_SimSun"];
+    let got = legacy_chars(&setup, &fonts, "\\326\\320\\316\\304");
+    assert_eq!(got, ["ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "ÖÐÎÄ", "中文"]);
 }
 
 /// A font whose `TZ` gives encoding pairs is not a composite font, even when its name ends in a
@@ -8509,6 +8804,75 @@ fn editing_data_past_the_limit_is_refused() {
 }
 
 #[test]
+fn large_private_streams_keep_area_type_only_with_room_and_enough_input() {
+    // Exercise the same growth boundaries as a multi-GiB file with a small synthetic frame.
+    let body = type_stream7(
+        "1 To\n1 0 0 1 10 110 0 Tp\n10 10 m\n110 10 L\n110 110 L\n10 110 L\ns\nTP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(First\\rSecond) Tx\nTO\n",
+    );
+    let packed = zstd(body.as_bytes());
+    let size = body.len() as u64;
+    let ordinary = size / 2;
+    assert!(Codec::Zstd.decode(packed.as_slice(), ordinary).is_err());
+    let raw = [&b"%AI24_ZStandard_Data"[..], &packed].concat();
+    let data = private_from(Trickle(&raw, 7), ordinary, size).unwrap();
+    assert_eq!(data, body.as_bytes());
+    let texts = art_texts(&read(&data).unwrap().doc);
+    assert_eq!(texts.len(), 1);
+    assert!(matches!(texts[0].kind, vectorcraft_doc::TextKind::Area { .. }));
+    assert_eq!(texts[0].plain_text(), "First\nSecond");
+    assert!(private_from(raw.as_slice(), ordinary, size - 1).is_err());
+
+    // A short run-length block followed by padding can't earn room from read-ahead.
+    let mut repeated = vec![0x28, 0xb5, 0x2f, 0xfd, 0x60, 0, 3, 3, 32, 0, b'A'];
+    repeated.resize(2048, 0);
+    assert_eq!(Codec::Zstd.decode(repeated.as_slice(), 1024).unwrap(), vec![b'A'; 1024]);
+    assert!(Codec::Zstd.decode_with_room(repeated.as_slice(), Vec::new(), 512, 1024).is_err());
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn large_streams_stay_within_the_machine_budget() {
+    let gib = 1 << 30;
+    for memory in [None, Some(8 * gib), Some(16 * gib)] {
+        assert_eq!(large_stream_limit(memory), data_limit(memory));
+    }
+    let workstation = Some(32 * gib);
+    assert!(large_stream_limit(workstation) >= 5_754_545_836);
+    assert!(large_stream_limit(workstation) <= 32 * gib / 5);
+    assert_eq!(large_stream_limit(Some(256 * gib)), large_stream_limit(workstation));
+}
+
+/// Reusing a private stream is valid within the ordinary budget, but its bytes
+/// cannot count twice toward the larger allowance. Equal bytes in distinct objects can.
+#[test]
+fn repeated_private_streams_keep_the_ordinary_limit() {
+    let frame = zstd(b"first");
+    let middle = zstd(b"second");
+    let distinct = vectorcraft_testkit::ai::ai_with_parts(&[b"%AI24_ZStandard_Data", &frame, &middle, &frame], "", "", "");
+    let mut shared = distinct.clone();
+    // Point part four back to part two, keeping all object offsets unchanged.
+    let key = b"/AIPrivateData4 8 0 R";
+    let at = shared.windows(key.len()).position(|w| w == key).unwrap();
+    shared[at..at + key.len()].copy_from_slice(b"/AIPrivateData4 6 0 R");
+    let read = |file: &[u8]| crate::AiLayers::read_data(&vectorcraft_pdf::open_pdf(file, None).unwrap()).unwrap();
+    let expected = b"firstsecondfirst";
+    assert_eq!(read(&shared).unwrap(), expected);
+    crate::with_ai_decode_limits(10, expected.len() as u64, || {
+        assert_eq!(read(&distinct).unwrap(), expected);
+        assert_eq!(read(&shared), Err(too_large_at(10)));
+    });
+}
+
+/// One 128-byte run in a ten-byte Zstandard frame. At the first boundary the
+/// decoded prefix fits the 16:1 rule, although the next allocation would not.
+#[test]
+fn growth_checks_decoded_bytes_instead_of_the_next_allocation() {
+    let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 128, 3, 4, 0, b'A'];
+    let raw = [&b"%AI24_ZStandard_Data"[..], &frame.repeat(3)].concat();
+    assert_eq!(private_from(raw.as_slice(), 120, 384).unwrap(), vec![b'A'; 384]);
+}
+
+#[test]
 fn many_zstandard_frames_are_read_in_one_pass_and_capped() {
     let frame = zstd(b" ");
     let frames = |n: usize| -> Vec<u8> { [&b"%AI24_ZStandard_Data"[..], &frame.repeat(n), &[0; 64]].concat() };
@@ -8566,14 +8930,14 @@ fn editing_data_decoded_as_it_is_read_is_the_data_decoded_whole() {
     ] {
         let whole = decode_private(&raw).unwrap();
         for step in [1, 3, 7, 19, 64 << 10] {
-            assert_eq!(decode_private_from(Trickle(&raw, step)).unwrap(), whole, "{step} bytes at a time");
+            assert_eq!(decode_private_from(Trickle(&raw, step), true).unwrap(), whole, "{step} bytes at a time");
         }
     }
     let zeros_between = [&b"%AI24_ZStandard_Data"[..], &frame, &[0; 4], &frame].concat();
     for damaged in [&b"%AI12_CompressedDataxx"[..], &zeros_between] {
         assert!(decode_private(damaged).is_err());
         for step in 1..=damaged.len() {
-            assert!(decode_private_from(Trickle(damaged, step)).is_err(), "{step} bytes at a time");
+            assert!(decode_private_from(Trickle(damaged, step), true).is_err(), "{step} bytes at a time");
         }
     }
 }
@@ -8597,8 +8961,8 @@ fn no_more_of_the_private_data_streams_is_read_than_the_limit() {
     let frame = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 3, 0x19, 0, 0, b'a', b'b', 0];
     let raw = [&b"%AI24_ZStandard_Data"[..], &frame, &[0; 100]].concat();
     let most = raw.len() as u64;
-    assert_eq!(decode_private_within(raw.as_slice(), most).unwrap(), b"ab\0");
-    assert_eq!(decode_private_within(raw.as_slice(), most - 1), Err(too_large()));
+    assert_eq!(decode_private_within(raw.as_slice(), most, true).unwrap(), b"ab\0");
+    assert_eq!(decode_private_within(raw.as_slice(), most - 1, true), Err(too_large()));
     assert_eq!(max_encoded(), max_data() + max_data() / 16);
 }
 
@@ -10866,6 +11230,18 @@ pub(super) fn straight_mesh(cols: usize, rows: usize, step: (f64, f64)) -> Strin
         (x + (u - x) / 3.0, y + (v - y) / 3.0)
     };
     mesh_text(cols, rows, &at, &third, None)
+}
+
+/// A mesh too wide to be one grid comes in as a group of its patches; one of over 16,384 patches is
+/// left unread.
+#[test]
+fn a_mesh_of_too_many_separate_patches_is_unread() {
+    let grouped = |cols, rows| read_ok(&layer(&format!("u\n{}{}U\n", envelope_content(), straight_mesh(cols, rows, (0.5, 0.5)))));
+    let result = grouped(257, 1);
+    assert!(result.unread.is_empty(), "{:?}", result.unread);
+    let group = &art(&result.doc)[0];
+    assert!(group.children().unwrap().iter().any(|n| n.children().is_some_and(|c| c.len() == 257)));
+    assert_unread(&grouped(257, 64), "gradient meshes it can't read");
 }
 
 /// The red rectangle 40 20 160 80 in art space, which is the same box in the document's.

@@ -1180,6 +1180,7 @@ impl Shelf<'_> {
                 .pad(Pad::Control)
                 .checks(true)
                 .rename(true)
+                .label_double_click_rename(true)
                 .enabled(enabled)
                 .min_rows(GRID_ITEMS)
                 .max_rows(GRID_ITEMS)
