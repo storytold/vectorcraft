@@ -655,7 +655,8 @@ fn an_aligned_line_leaves_out_its_last_tracking_as_glyph_scaling_sets_it() {
 }
 
 /// The factor tracking and manual kerning take from the Horizontal Scale: the scale in horizontal
-/// type, 1 in vertical type and for a scale that isn't a positive number.
+/// type, 1 in vertical type and for a scale that isn't a positive number. A character standing
+/// upright in vertical type takes the Vertical Scale instead.
 #[test]
 fn spacing_scale_is_the_horizontal_scale_of_horizontal_type() {
     let at = |h_scale: f64, vertical: bool| spacing_scale(&CharStyle { h_scale, ..style(20.0) }, vertical);
@@ -664,7 +665,9 @@ fn spacing_scale_is_the_horizontal_scale_of_horizontal_type() {
     assert_eq!(at(50.0, true), 1.0, "vertical type keeps the em");
     for junk in [0.0, -50.0, f64::NAN, f64::INFINITY] {
         assert_eq!(at(junk, false), 1.0, "{junk}");
+        assert_eq!(upright_spacing_scale(&CharStyle { v_scale: junk, ..style(20.0) }), 1.0, "{junk}");
     }
+    assert_eq!(upright_spacing_scale(&CharStyle { h_scale: 50.0, v_scale: 250.0, ..style(20.0) }), 2.5);
 }
 
 #[test]

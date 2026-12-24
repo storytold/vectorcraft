@@ -509,7 +509,7 @@ impl Renderer {
         // Pixels kept from an earlier frame, for the type of the node itself (not a copy of its
         // text): drawn on output pixels of the same size, rotation and phase, holding those needed.
         let own = matches!(&n.kind, NodeKind::Text(o) if std::ptr::eq(&**o, t));
-        let key = (std::ptr::from_ref(n) as usize, f.ink, f.raster_neutral_marks(n), f.opts.coverage_opacity);
+        let key = (std::ptr::from_ref(n) as usize, f.ink, f.raster_neutral_marks(n), f.opts.plans_coverage());
         let linear = fx::linear_key(output);
         let shift = output.translation();
         let settings = (t.anti_alias, threshold, f.opts.anti_alias, f.opts.precise, self.alpha.to_bits());

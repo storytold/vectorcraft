@@ -1400,7 +1400,7 @@ impl<'a> Scene<'a> {
                 && (s.midpoint - 0.5).abs() > 1e-3
             {
                 let half: Vec<f32> = inks[i].iter().zip(next).map(|(a, b)| (a + b) / 2.0).collect();
-                out.push((s.offset + (n.offset - s.offset) * s.midpoint, pick(&half)));
+                out.push((s.half_mix_offset(n), pick(&half)));
             }
         }
         Some((space, out))
@@ -1883,8 +1883,9 @@ impl<'a> Scene<'a> {
             return Some(());
         }
         let scale = self.doc.raster_effects_ppi / 72.0;
+        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
         let Some(mut raster) =
-            vectorcraft_effects::contour::ContourRaster::new(g, path, rule == FillRule::EvenOdd, scale, true, &Color::to_rgb).ok()?
+            vectorcraft_effects::contour::ContourRaster::new(&shown, path, rule == FillRule::EvenOdd, scale, true, &Color::to_rgb).ok()?
         else {
             return Some(());
         };

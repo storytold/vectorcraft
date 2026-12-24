@@ -100,6 +100,8 @@ proptest! {
         compressed in any::<bool>(),
         chpx in arb_grpprl(),
         papx in arb_grpprl(),
+        // The piece's properties: any Prm, or one that names a list of the Clx or the one past them.
+        (prm, prcs) in (prop_oneof![any::<u16>(), (0u16..4).prop_map(|i| i * 2 + 1)], prop::collection::vec(arb_grpprl(), 0..4)),
         istd in 0u16..4,
         stsh in prop_oneof![1 => prop::collection::vec(any::<u8>(), 0..120), 3 => arb_stsh()],
         ffn in prop::collection::vec(any::<u8>(), 0..80),
@@ -111,7 +113,7 @@ proptest! {
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
         let text: String = text.into_iter().collect();
-        let (mut wd, mut table) = word97(&text, compressed, &chpx, istd, &papx, &stsh, &ffn);
+        let (mut wd, mut table) = word97((&text, compressed, prm), &prcs, &chpx, istd, &papx, &stsh, &ffn);
         // A changed byte anywhere in either stream: in the FIB, the text, a property page or a
         // table.
         for (in_table, at, byte) in changes {
@@ -142,7 +144,7 @@ proptest! {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
         // A letter first, so that the undamaged document has text to place.
         let text: String = std::iter::once('a').chain(text).collect();
-        let (mut wd, table) = word97(&text, compressed, &[], 0, &[], &[], &[]);
+        let (mut wd, table) = word97((&text, compressed, 0), &[], &[], 0, &[], &[], &[]);
         // Past the mini stream cutoff (4,096 bytes) the WordDocument stream is kept in sectors the
         // FAT chains; below it, both streams are kept in the mini stream the mini FAT chains.
         if large {
@@ -355,6 +357,13 @@ fn arb_grpprl() -> impl Strategy<Value = Vec<u8>> {
             &[0x55, 0x08, 0x01],
             &[0x30, 0x4A, 0x0A, 0x00],
             &[0x30, 0x4A, 0xFF, 0xFF],
+            &[0x33, 0x2A, 0x00],
+            &[0x00, 0x46, 0x02, 0x00],
+            &[0x00, 0x46, 0xFF, 0xFF],
+            &[0x02, 0x26, 0x80],
+            &[0x01, 0xC6, 0x09, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00],
+            &[0x31, 0xCA, 0x07, 0x00, 0x0A, 0x00, 0x0A, 0x00, 0x02, 0x00],
+            &[0x47, 0xCA, 0x03, 0x35, 0x08, 0x01],
             &[0x43, 0x4A, 0xFF, 0xFF],
             &[0x4F, 0x4A, 0x07, 0x00],
             &[0x42, 0x2A, 0x63],
@@ -400,10 +409,19 @@ fn arb_stsh() -> impl Strategy<Value = Vec<u8>> {
     })
 }
 
-/// The WordDocument and table streams of a Word 97-2003 document whose main text is `text` in one
-/// piece, with one page of character properties `chpx` and one of paragraph properties `papx` of
-/// style `istd` covering it, and the style sheet `stsh` and font table `ffn`.
-fn word97(text: &str, compressed: bool, chpx: &[u8], istd: u16, papx: &[u8], stsh: &[u8], ffn: &[u8]) -> (Vec<u8>, Vec<u8>) {
+/// The WordDocument and table streams of a Word 97-2003 document last saved with fast save whose
+/// main text is one piece (its text, whether it is compressed, and its Prm), with the lists of
+/// piece properties `prcs`, one page of character properties `chpx` and one of paragraph properties
+/// `papx` of style `istd` covering it, and the style sheet `stsh` and font table `ffn`.
+fn word97(
+    (text, compressed, prm): (&str, bool, u16),
+    prcs: &[Vec<u8>],
+    chpx: &[u8],
+    istd: u16,
+    papx: &[u8],
+    stsh: &[u8],
+    ffn: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
     let mut wd = vec![0u8; 1024];
     let at = wd.len() as u32;
     if compressed {
@@ -433,8 +451,9 @@ fn word97(text: &str, compressed: bool, chpx: &[u8], istd: u16, papx: &[u8], sts
     wd.extend(page(papx_props.into_iter().take(400).collect(), true));
     let bte = |pn: u32| [at, end, pn].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
     let fc = if compressed { (at * 2) | 0x4000_0000 } else { at };
-    let plc = [&0u32.to_le_bytes()[..], &ccp.to_le_bytes(), &[0, 0], &fc.to_le_bytes(), &[0, 0]].concat();
-    let clx = [&[0x02][..], &(plc.len() as u32).to_le_bytes(), &plc].concat();
+    let plc = [&0u32.to_le_bytes()[..], &ccp.to_le_bytes(), &[0, 0], &fc.to_le_bytes(), &prm.to_le_bytes()].concat();
+    let prcs: Vec<u8> = prcs.iter().flat_map(|p| [&[0x01][..], &(p.len() as u16).to_le_bytes(), p].concat()).collect();
+    let clx = [&prcs[..], &[0x02], &(plc.len() as u32).to_le_bytes(), &plc].concat();
     let mut table = vec![];
     let mut pairs = vec![(0u32, 0u32); 0x5D];
     for (index, part) in [(1, stsh.to_vec()), (12, bte(chpx_page)), (13, bte(chpx_page + 1)), (15, ffn.to_vec()), (33, clx)] {
@@ -444,7 +463,8 @@ fn word97(text: &str, compressed: bool, chpx: &[u8], istd: u16, papx: &[u8], sts
     let words = |v: &[u16]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
     let mut put = |at: usize, bytes: &[u8]| wd[at..at + bytes.len()].copy_from_slice(bytes);
     put(0, &words(&[0xA5EC, 0x00C1]));
-    put(10, &words(&[0x0200, 0x00BF]));
+    // fWhichTblStm, fComplex and one fast save (cQuickSaves).
+    put(10, &words(&[0x0214, 0x00BF]));
     put(32, &words(&[14]));
     put(62, &words(&[22]));
     put(76, &ccp.to_le_bytes());

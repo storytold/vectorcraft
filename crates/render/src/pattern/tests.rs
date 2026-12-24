@@ -384,6 +384,29 @@ fn bitmap_live_and_coverage_draws_make_the_same_choice_for_a_tile_painted_earlie
     }
 }
 
+/// A region's art and coverage make the same choice for a tile after a pattern that is painted both
+/// directly and in a transparent Bitmap on its own grid, which the coverage draws as two tiles.
+#[test]
+fn region_art_and_coverage_make_the_same_choice_for_a_tile_after_a_bitmap() {
+    let bitmap = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let mut d = doc_with_two_rasterized_patterns(&[
+        ("Checks", Rect::new(0.0, 0.0, 100.0, 200.0)),
+        ("Checks", bitmap),
+        ("Other", Rect::new(100.0, 0.0, 200.0, 100.0)),
+    ]);
+    put_in_transparent_bitmap(&mut d, 1, bitmap, 72, vec![]);
+
+    // Each tile takes about 112,000 pixels.
+    for (budget, expected) in [(250_000, 1), (350_000, 0)] {
+        let (drawn, fallbacks) =
+            with_band_budgets(budget, |opts| Renderer::new().render_region_and_coverage(&d, &d, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, opts, true));
+        assert_eq!(drawn.coverage_bands, expected > 0, "with {budget} pixels");
+        assert_eq!(fallbacks, 2 * expected, "with {budget} pixels, the last tile falls back in both draws or in neither");
+        assert_eq!(drawn.art.pixel(5, 5), [0; 4], "with {budget} pixels, the first tile applies the Bitmap cutoff on its own grid");
+        assert_eq!(drawn.art.pixel(105, 5)[3] > 0, expected > 0, "with {budget} pixels, the last tile's resolution");
+    }
+}
+
 /// A transparent Bitmap reuses the tiles that an earlier one charged in both ink planes, so two
 /// Bitmaps of the same pattern look the same when the allowance holds one tile of each plane.
 #[test]

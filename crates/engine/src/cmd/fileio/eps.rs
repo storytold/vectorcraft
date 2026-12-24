@@ -466,7 +466,11 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let mut renderer = vectorcraft_render::Renderer::new();
     for (board, region, origin) in pages {
         let editable = if set.editable {
-            let options = vectorcraft_eps::AiEditingOptions { title: doc.info_title().to_owned(), created: doc.metadata.created.or(created) };
+            let options = vectorcraft_eps::AiEditingOptions {
+                title: doc.info_title().to_owned(),
+                created: doc.metadata.created.or(created),
+                ..Default::default()
+            };
             let (editing, warnings) = vectorcraft_eps::eps_editing_data(&filled.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
             for w in warnings {
                 if !enc.warnings.contains(&w) {
@@ -519,6 +523,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     if !set.editable {
         enc.warnings.extend(super::export::uncut_strokes_warning_over(source, &regions, false, uncut_before).map(str::to_owned));
     }
+    enc.areas = Some(regions);
     Ok(enc)
 }
 

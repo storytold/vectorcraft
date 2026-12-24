@@ -41,15 +41,16 @@ const MAX_TILE_PX: f64 = 2048.0;
 /// A tile key includes the pattern's name, the bits of its raster scale ([`raster_scale`]), ink
 /// plane, document color mode, the undecoded-image mark, image smoothing, hard image mask
 /// ([`RenderOptions::hard_image_masks`]), Low-quality 3D ([`RenderOptions::three_d_draft`]) and
-/// Rasterize banding, coverage opacity, overprint preview settings, original mask source, document raster effects PPI, plate tables,
-/// neutral mark reference and visibility probe. A tile whose Rasterize images depended on the frame's band work also has
-/// the number of transparent Bitmap passes that hold it, so it never replaces a tile with all its bands.
+/// Rasterize banding, coverage opacity and coverage bands, overprint preview settings, original mask source, document raster
+/// effects PPI, plate tables, neutral mark reference and visibility probe. A tile whose Rasterize images depended on the
+/// frame's band work also has the number of transparent Bitmap passes that hold it, so it never replaces a tile with all
+/// its bands.
 type TileKey = (
     String,
     u64,
     Ink,
     std::mem::Discriminant<ColorMode>,
-    (bool, bool, bool, bool, bool, bool, Option<bool>, bool, u64),
+    (bool, bool, bool, bool, bool, (bool, bool), Option<bool>, bool, u64),
     Option<u64>,
     (bool, u8),
     Option<(u8, bool)>,
@@ -381,6 +382,7 @@ fn rasterize(
         editor_marks: f.plates.and_then(crate::proof::PlateLut::separation_proof).map(|_| &marks),
         band_pixels,
         coverage_opacity: f.opts.coverage_opacity,
+        coverage_bands: f.opts.coverage_bands,
     };
     #[cfg(test)]
     let before = crate::rasterize_band_fallbacks();
@@ -412,6 +414,8 @@ struct TileDraw<'a> {
     band_pixels: Option<BandPixels>,
     /// Draw positive art opacity at full strength.
     coverage_opacity: bool,
+    /// Plan Rasterize bands as a coverage draw does ([`RenderOptions::coverage_bands`]).
+    coverage_bands: bool,
 }
 
 /// [`rasterize`] of `region` into `size` pixels, with the pixels taken from the context by
@@ -439,6 +443,7 @@ fn rasterize_as<T>(
         three_d_draft,
         rasterize_bands: tile.band_pixels.is_some(),
         coverage_opacity: tile.coverage_opacity,
+        coverage_bands: tile.coverage_bands,
         overprint_preview: tile.overprint_preview,
         proof: proof.cloned(),
         skip_templates: proof.is_some(),
@@ -611,7 +616,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 f.opts.hard_image_masks,
                 draft,
                 rasterize_bands,
-                f.opts.coverage_opacity,
+                (f.opts.coverage_opacity, f.opts.coverage_bands),
                 crate::proof::overprints(f.opts).then_some(doc.setup.discard_white_overprint),
                 f.mask_source.is_some(),
                 doc.raster_effects_ppi.to_bits(),

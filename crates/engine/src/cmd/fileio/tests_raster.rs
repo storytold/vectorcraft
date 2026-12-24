@@ -1396,7 +1396,7 @@ fn black_output_rich_covers_ink_plane_documents_and_leaves_cmyk_exports_alone() 
     s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 30, "y": 0, "width": 10, "height": 20})).unwrap();
-    s.execute("transparency.set", &json!({"blendMode": "multiply"})).unwrap();
+    s.execute("transparency.set", &json!({"blend": "multiply"})).unwrap();
     let png =
         |s: &mut Session| rgba(&b64(&s.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap())).get_pixel(10, 10).0;
     let cmyk = |s: &mut Session, format: &str| b64(&s.execute("document.export", &json!({"format": format, "colorModel": "cmyk"})).unwrap());
@@ -1637,6 +1637,31 @@ fn raster_pixel_size_clamping_reports_the_requested_and_written_size() {
             let note = format!("{axis} {requested} px needs {limit} pixels per point: artboard 1 was written {written} px {direction}");
             assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(note.as_str())), "{p}: {r}");
         }
+    }
+}
+
+#[test]
+fn a_ppi_or_scale_over_the_limit_reports_the_written_size() {
+    let mut s = session(8.0, 4.0, 1);
+    s.paint.stroke = vectorcraft_color::Paint::None;
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 8, "height": 4})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    for command in ["document.export", "document.serialize", "document.exportSelection"] {
+        for (extra, key, requested) in
+            [(json!({"ppi": 10000}), "ppi", 10000), (json!({"scale": 100}), "scale", 100), (json!({"ppi": 10000, "scale": 1}), "ppi", 10000)]
+        {
+            let mut p = json!({"format": "png"});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let r = s.execute(command, &p).unwrap();
+            assert_eq!(rgba(&b64(&r)).dimensions(), (512, 256), "{command} {p}");
+            let note = format!("{key} {requested} needs more than 64 pixels per point: artboard 1 was written 512 × 256 px");
+            assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(note.as_str())), "{command} {p}: {r}");
+        }
+    }
+    // At the limit, or when `width` wins over them, nothing is said about `ppi` or `scale`.
+    for p in [json!({"format": "png", "scale": 64}), json!({"format": "png", "ppi": 4608}), json!({"format": "png", "width": 16, "ppi": 10000})] {
+        let r = s.execute("document.export", &p).unwrap();
+        assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("pixels per point"))), "{p}: {r}");
     }
 }
 

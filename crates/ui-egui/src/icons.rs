@@ -392,6 +392,20 @@ mod tests {
         assert!(appearance.contains("<circle") && !pathfinder.contains("<circle"), "appearance should read as a list, not overlapping squares");
     }
 
+    /// The Symbols panel showed a spray can, the picture of the Symbol Sprayer tool, and the Glyphs panel showed a text
+    /// cursor (storytold/vectorcraft#13988).
+    #[test]
+    fn symbols_and_glyphs_panel_icons_are_not_a_spray_can_or_a_text_cursor() {
+        let panel = |id: &str| crate::state::rail_panel(id).unwrap_or_else(|| panic!("{id} is a panel")).2;
+        let symbols = panel("symbols");
+        assert!(resolves(symbols), "{symbols} is not an icon");
+        assert!(!symbols.contains("spray"), "{symbols} pictures a spray can, as the Symbol Sprayer tool does");
+        assert_ne!(app_svg(symbols), app_svg(tool_icon("tool-symbol")), "the panel and the Symbol Sprayer tool share a drawing");
+        let glyphs = panel("glyphs");
+        assert!(resolves(glyphs), "{glyphs} is not an icon");
+        assert_ne!(glyphs, "text-cursor-input", "the Glyphs panel shows a text cursor");
+    }
+
     // Regression test for storytold/vectorcraft#9229: the Stroke panel's three cap icons looked
     // almost the same. The end-of-path line sat at a different x in Round, and the stroke bar was
     // as opaque as the line, so the line vanished where it crossed the bar.

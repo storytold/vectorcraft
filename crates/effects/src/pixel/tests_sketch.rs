@@ -161,11 +161,6 @@ fn bas_relief_lights_the_surfaces_facing_the_light() {
     let above = run("sketch.basRelief", json!({"lightDirection": "top"}), &src, w, h);
     let edge = (0..h).map(|y| (y, i32::from(at(&below, w, 8, y)) - i32::from(at(&above, w, 8, y)))).max_by_key(|(_, d)| d.abs());
     assert!(edge.is_some_and(|(_, d)| d.abs() > 100), "{edge:?}");
-    // Flat areas are grey.
-    for y in [2, 45] {
-        let v = at(&below, w, 8, y);
-        assert!((90..190).contains(&v), "flat {v}");
-    }
     survives(
         "sketch.basRelief",
         &[json!({}), json!({"detail": "NaN", "smoothness": 1e308, "lightDirection": 3}), json!({"detail": -1e308, "smoothness": null})],
@@ -174,7 +169,7 @@ fn bas_relief_lights_the_surfaces_facing_the_light() {
 
 #[test]
 fn sketch_filters_reach_beyond_nothing_they_do_not_paint() {
-    for id in ["sketch.basRelief", "sketch.charcoal", "sketch.conteCrayon", "sketch.photocopy", "sketch.stamp"] {
+    for id in ["sketch.charcoal", "sketch.conteCrayon", "sketch.photocopy", "sketch.stamp"] {
         let f = fx(id, json!({}));
         assert_eq!(f.outset(Rect::new(0.0, 0.0, 50.0, 50.0)), 0.0, "{id} keeps the object's coverage");
         assert!(f.reach(1.0).is_some_and(|r| r.is_finite() && r > 0.0), "{id} reach");

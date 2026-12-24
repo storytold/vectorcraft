@@ -1213,6 +1213,172 @@ fn weights_spacing_and_decoration() {
     assert_eq!(style('a').kerning, None);
 }
 
+/// Where each glyph is drawn in the document: its pen position moved by its baseline shift.
+fn drawn_at(t: &TextObject) -> Vec<Point> {
+    layout(FontDb::global(), t).glyphs.iter().map(|g| t.xf * (g.xf * Point::ZERO)).collect()
+}
+
+/// The baseline of each character of the only text of `body`, from its first line's y of 100 down.
+fn baselines(body: &str) -> Vec<f64> {
+    drawn_at(only_text(&open(body))).iter().map(|o| o.y - 100.0).collect()
+}
+
+/// `dominant-baseline` and `alignment-baseline` say which baseline of the type is at its `y`
+/// (SVG 1.1 §10.9.2, https://www.w3.org/TR/SVG11/text.html#BaselineAlignmentProperties). Type with
+/// one baseline moves as a whole and keeps a baseline shift of 0.
+#[test]
+fn type_is_placed_by_the_baseline_it_asks_for() {
+    let text = |attrs: &str| only_text(&open(&format!(r#"<text x="10" y="100" font-size="40" {attrs}>xpH</text>"#))).clone();
+    let down = |attrs: &str| {
+        let t = text(attrs);
+        assert!(t.runs.iter().all(|r| r.style.baseline_shift == 0.0), "{attrs}: {:?}", t.runs);
+        drawn_at(&t)[0].y - 100.0
+    };
+    let dominant = |v: &str| down(&format!(r#"dominant-baseline="{v}""#));
+    let face = FontDb::global().style_face(&text("").runs[0].style).unwrap();
+    let em = 40.0 / face.units_per_em();
+    let x_height = face.x_height() * em;
+    let (top, bottom) = (dominant("text-before-edge"), dominant("text-after-edge"));
+    assert!(close(dominant("middle"), x_height / 2.0, 1e-6), "half the x-height: {} {x_height}", dominant("middle"));
+    assert!(top > face.cap_height() * em && bottom < 0.0, "all of the type is below y, or above it: {top} {bottom}");
+    assert!(close(dominant("central"), (top + bottom) / 2.0, 1e-6), "between the edges");
+    let (hanging, mathematical) = (dominant("hanging"), dominant("mathematical"));
+    assert!(top > hanging && hanging > mathematical && mathematical > 0.0, "{top} {hanging} {mathematical}");
+    for (a, b) in [("text-top", top), ("text-bottom", bottom), ("ideographic", bottom), ("MIDDLE", dominant("middle"))] {
+        assert!(close(dominant(a), b, 1e-6), "{a}");
+    }
+    for v in ["auto", "alphabetic", "nonsense", "before-edge"] {
+        assert_eq!(dominant(v), 0.0, "{v}");
+    }
+    for (v, same) in [("middle", "middle"), ("before-edge", "text-before-edge"), ("after-edge", "text-after-edge"), ("hanging", "hanging")] {
+        assert!(close(down(&format!(r#"alignment-baseline="{v}""#)), dominant(same), 1e-6), "{v}");
+    }
+}
+
+/// `dominant-baseline` is inherited and `alignment-baseline` is not, and characters placed by
+/// another baseline than their line's take the difference as baseline shift.
+#[test]
+fn a_baseline_that_changes_in_a_line_becomes_baseline_shift() {
+    let at = |v: &str| baselines(&format!(r#"<text y="100" font-size="40" dominant-baseline="{v}">H</text>"#))[0];
+    let (middle, hanging) = (at("middle"), at("hanging"));
+    assert!(hanging > middle && middle > 1.0, "{hanging} {middle}");
+    let line = |outer: &str, tspan: &str| format!(r#"<text y="100" font-size="40" {outer}>H<tspan {tspan}>x</tspan></text>"#);
+    let dominant = r#"dominant-baseline="hanging""#;
+    for (body, expected) in [
+        (line("", r#"dominant-baseline="middle""#), [0.0, middle]),
+        (line("", r#"alignment-baseline="middle""#), [0.0, middle]),
+        (line(dominant, ""), [hanging, hanging]),
+        (line(dominant, r#"dominant-baseline="auto""#), [hanging, hanging]),
+        (line(dominant, r#"dominant-baseline="inherit""#), [hanging, hanging]),
+        (line(dominant, r#"dominant-baseline="alphabetic""#), [hanging, 0.0]),
+        (line(dominant, r#"alignment-baseline="middle""#), [hanging, middle]),
+        (line(dominant, r#"alignment-baseline="baseline""#), [hanging, hanging]),
+        (line(r#"alignment-baseline="hanging""#, ""), [hanging, 0.0]),
+        (line(r#"alignment-baseline="hanging""#, r#"alignment-baseline="inherit""#), [hanging, hanging]),
+        // Each size by its own metrics, and a baseline shift on top.
+        (line(r#"dominant-baseline="middle""#, r#"font-size="20""#), [middle, middle / 2.0]),
+        (line(r#"dominant-baseline="middle""#, r#"baseline-shift="5""#), [middle, middle - 5.0]),
+        (format!("<g {dominant}>{}</g>", line("", "")), [hanging, hanging]),
+        (format!("<g {dominant}>{}</g>", line(r#"dominant-baseline="auto""#, "")), [0.0, 0.0]),
+        (format!(r#"<g {dominant}><g dominant-baseline="auto">{}</g></g>"#, line("", "")), [0.0, 0.0]),
+        (line(r#"xmlns:x="urn:x" x:dominant-baseline="hanging" x:alignment-baseline="hanging""#, ""), [0.0, 0.0]),
+        (format!(r#"<g alignment-baseline="hanging">{}</g>"#, line("", "")), [0.0, 0.0]),
+        (format!("<style>text{{dominant-baseline:hanging}}</style>{}", line("", "")), [hanging, hanging]),
+        // A `<use>` passes it on.
+        (format!(r##"<defs>{}</defs><use href="#t" {dominant}/>"##, line(r#"id="t""#, "")), [hanging, hanging]),
+    ] {
+        let got = baselines(&body);
+        assert!(got.len() == 2 && got.iter().zip(expected).all(|(a, b)| close(*a, b, 1e-6)), "{body}: {got:?}, not {expected:?}");
+    }
+}
+
+/// Lines are found by where their characters are placed: a character on the line with another
+/// baseline stays on it, and each line starts on the baseline of its own first character.
+#[test]
+fn lines_keep_to_their_own_baselines() {
+    let at = |v: &str, size: f64| baselines(&format!(r#"<text y="100" font-size="{size}" dominant-baseline="{v}">H</text>"#))[0];
+    let one = r#"<text x="10" y="100" font-size="40">H<tspan x="60" y="100" dominant-baseline="text-before-edge">x</tspan></text>"#;
+    assert_eq!(only_text(&open(one)).plain_text(), "Hx");
+    assert!(close(baselines(one)[1], at("text-before-edge", 40.0), 1e-6), "{:?}", baselines(one));
+    let two =
+        r#"<text dominant-baseline="hanging" font-size="40"><tspan x="10" y="100">H</tspan><tspan x="10" y="150" font-size="20">x</tspan></text>"#;
+    let d = open(two);
+    let t = only_text(&d);
+    assert_eq!(t.plain_text(), "H\nx");
+    assert!(t.runs.iter().all(|r| r.style.baseline_shift == 0.0), "{:?}", t.runs);
+    let got = drawn_at(t);
+    assert!(close(got[0].y, 100.0 + at("hanging", 40.0), 1e-6) && close(got[1].y, 150.0 + at("hanging", 20.0), 1e-6), "{got:?}");
+    // The space between two lines that name their baseline themselves isn't raised off the first.
+    let spaced = r#"<text font-size="40"><tspan x="10" y="100" alignment-baseline="middle">One</tspan> <tspan x="10" y="150" alignment-baseline="middle">Two</tspan></text>"#;
+    let d = open(spaced);
+    let t = only_text(&d);
+    assert_eq!(t.plain_text(), "One \nTwo");
+    assert!(t.runs.iter().all(|r| r.style.baseline_shift == 0.0), "{:?}", t.runs);
+    // Smaller type beside larger type hanging from the same y: the next small line is still a line,
+    // though its baseline is only a little below the large type's.
+    let beside = r#"<text dominant-baseline="hanging"><tspan x="0" y="100" font-size="40">72</tspan><tspan x="60" y="100" font-size="12">beats</tspan><tspan x="60" y="126" font-size="12">per minute</tspan></text>"#;
+    let d = open(beside);
+    assert_eq!(only_text(&d).plain_text(), "72beats\nper minute");
+    let (got, small) = (drawn_at(only_text(&d)), 100.0 + at("hanging", 12.0));
+    assert!(close(got[2].y, small, 1e-6) && close(got[7].y, small + 26.0, 1e-6) && close(got[7].x, 60.0, 0.05), "{got:?}");
+    // A text one object can't place is cut into several, each character still on its own baseline.
+    let cut = r#"<text x="100 160 220" y="100" direction="rtl" font-size="20" dominant-baseline="hanging">א<tspan dominant-baseline="middle">b</tspan>ג</text>"#;
+    let d = open(cut);
+    assert!(texts(&d).len() > 1);
+    for t in texts(&d) {
+        for (g, o) in layout(FontDb::global(), t).glyphs.iter().zip(drawn_at(t)) {
+            let expected = at(if t.plain_text()[g.byte..].starts_with('b') { "middle" } else { "hanging" }, 20.0);
+            assert!(close(o.y, 100.0 + expected, 1e-6), "{:?} at {o:?}, not {expected}", t.plain_text());
+        }
+    }
+}
+
+/// On a path the type moves off it by the same distance, and in vertical type the baseline asked
+/// for runs down the column, which is the central one otherwise.
+#[test]
+fn type_on_a_path_and_vertical_type_are_placed_by_the_baseline_they_ask_for() {
+    let on_path = |attrs: &str| baselines(&format!(r#"<text font-size="40" {attrs}><textPath path="M10 100H300">Hx</textPath></text>"#));
+    let point = |attrs: &str| baselines(&format!(r#"<text y="100" font-size="40" {attrs}>Hx</text>"#));
+    for v in ["middle", "text-before-edge", "text-after-edge"] {
+        let attrs = format!(r#"dominant-baseline="{v}""#);
+        let (got, expected) = (on_path(&attrs), point(&attrs));
+        assert!(expected[0].abs() > 1.0, "{v}: {expected:?}");
+        assert!(got.len() == 2 && got.iter().zip(&expected).all(|(a, b)| close(*a, *b, 1e-6)), "{v}: {got:?} {expected:?}");
+    }
+    // How far left of the column's x the baseline runs: the glyphs' tops point right.
+    let column = |attrs: &str, body: &str| -> Vec<f64> {
+        let body = format!(r#"<text x="200" y="20" writing-mode="tb" font-size="40" {attrs}>{body}</text>"#);
+        drawn_at(only_text(&open(&body))).iter().map(|o| 200.0 - o.x).collect()
+    };
+    let all = |v: &str| column(&format!(r#"dominant-baseline="{v}""#), "Hx");
+    let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| close(*a, *b, 1e-6));
+    assert!(same(&all("central"), &column("", "Hx")), "{:?}", all("central"));
+    assert!(same(&all("alphabetic"), &[0.0, 0.0]), "{:?}", all("alphabetic"));
+    let middle = point(r#"dominant-baseline="middle""#);
+    assert!(same(&all("middle"), &middle), "{:?} {middle:?}", all("middle"));
+    let mixed = column("", r#"H<tspan dominant-baseline="middle">x</tspan>"#);
+    assert!(same(&mixed, &[column("", "Hx")[0], middle[1]]), "{mixed:?}");
+}
+
+/// Type placed by another baseline opens in the same place from a file saved with it, and saving that
+/// one again writes the same file.
+#[test]
+fn type_placed_by_another_baseline_saves_and_opens_in_place() {
+    for body in [
+        r#"<text x="10" y="100" font-size="40" dominant-baseline="middle">One<tspan font-size="20">two</tspan></text>"#,
+        r#"<text x="10" y="100" font-size="40">One<tspan alignment-baseline="middle">two</tspan></text>"#,
+    ] {
+        let d = open(body);
+        let save = |d: &Document| vectorcraft_svg::export(d, &vectorcraft_svg::ExportOptions::default());
+        let saved = save(&d);
+        let back = import(&saved).unwrap();
+        let (was, is) = (drawn_at(only_text(&d)), drawn_at(only_text(&back)));
+        assert!(was.iter().any(|o| o.y > 101.0), "{body}: {was:?} is off its baseline");
+        assert!(was.len() == is.len() && was.iter().zip(&is).all(|(a, b)| a.distance(*b) < 0.05), "{body}: {was:?} {is:?}\n{saved}");
+        assert_eq!(save(&back), saved, "{body}");
+    }
+}
+
 /// Font-size keywords scale `medium` (12), `larger` and `smaller` scale the parent's size by 1.2,
 /// and `bolder` and `lighter` step from the parent's weight as CSS's relative-weight table says.
 #[test]

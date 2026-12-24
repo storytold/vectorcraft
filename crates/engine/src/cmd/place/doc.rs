@@ -6,11 +6,12 @@
 //!
 //! - The `WordDocument` stream starts with the file information block (FIB, §2.5.1), which locates
 //!   the structures read from the `0Table` or `1Table` stream (`fWhichTblStm`). Documents saved by
-//!   Word 97 and later (`nFib` 0x00C1 and above) are read; older ones, encrypted or obfuscated ones
-//!   and ones last saved with fast save (`fComplex`) are refused.
+//!   Word 97 and later (`nFib` 0x00C1 and above) are read, ones last saved with fast save
+//!   (`fComplex`) included; older ones and encrypted or obfuscated ones are refused.
 //! - Text: the main document's `ccpText` characters, from the pieces the Clx's PlcPcd lists
 //!   (§2.9.38, §2.8.35) in their order, each in 16-bit Unicode or in compressed 8-bit text with the
-//!   mapping §2.9.73 gives; 16-bit text with half of a surrogate pair is refused. A paragraph mark
+//!   mapping §2.9.73 gives; 16-bit text with half of a surrogate pair is refused. Text no
+//!   piece lists, which a fast save can leave in the stream, is not read. A paragraph mark
 //!   (U+000D) ends a paragraph, and so does a page or section break (U+000C) at the end of a
 //!   paragraph's properties (PapxFkp); a line break
 //!   (U+000B) starts a new paragraph in the same formatting. A table's cells (cell marks, U+0007)
@@ -30,7 +31,13 @@
 //!   default font and 10 pt, then the paragraph style (STSH, §2.9.271) and the styles it is based
 //!   on, then the run's character style (`sprmCIstd`) and the styles it is based on, then the
 //!   direct formatting of the run (Chpx) and of the paragraph (Papx). A toggle operand of 0x80 or
-//!   0x81 takes or reverses the value the styles give.
+//!   0x81 takes or reverses the value the styles give. A character style or `sprmCPlain` drops the
+//!   direct formatting listed before it.
+//! - A piece's properties (`Pcd.prm`: one property, a Prm0, or a list of the Clx, a Prm1) follow
+//!   the direct formatting of its text, and of the paragraphs whose marks it holds (§2.4.6.1,
+//!   §2.4.6.2). They may also change the paragraph's style (`sprmPIstd`, `sprmPIstdPermute`,
+//!   `sprmPIncLvl`) or the text's (`sprmCIstdPermute`), and give text back the formatting of its
+//!   paragraph's style (`sprmCMajority`). A Prm1 that names no list of the Clx changes nothing.
 //!
 //! Hidden text, deleted revisions, field instructions, pictures and embedded objects, note and
 //! comment references and the other stories (footnotes, endnotes, headers, footers, comments and
@@ -39,11 +46,14 @@
 //! other stories, tracked changes and tables. A stream larger than [`MAX_STREAM`] bytes, a main
 //! text longer than [`text::MAX_TEXT`] characters, more than [`MAX_PIECES`] pieces or
 //! [`MAX_PAGES`] property pages, more than [`MAX_RUNS`] runs of character or of paragraph
-//! properties, more than [`MAX_PRL_BYTES`] bytes of properties in the styles and property runs,
+//! properties, more than [`MAX_PRL_BYTES`] bytes of properties in the styles, the property runs and
+//! the pieces' lists (some of which count each time they are applied),
 //! more than [`MAX_PARAGRAPHS`] paragraphs (hidden and deleted ones and those in field
 //! instructions included), and placed type of more than [`MAX_RUNS`] runs are refused, and so are
 //! a structure that lies outside its stream, property pages whose runs are listed twice or
 //! overlap, and styles based on each other in a loop.
+
+use std::borrow::Cow;
 
 use craft_cfb::CompoundFile;
 use vectorcraft_doc::text::Kashida;
@@ -81,13 +91,18 @@ const MAX_PARAGRAPHS: usize = 100_000;
 /// The most runs of one character formatting placed type takes from one Word document, and the
 /// most runs of character or of paragraph properties read from its property pages.
 const MAX_RUNS: usize = 100_000;
-/// The most bytes of properties (Prls) read from the style sheet's styles and the property runs;
-/// each style's and each run's properties are applied once.
+/// The most bytes of properties (Prls) read from the style sheet's styles, the property runs and
+/// the piece table's lists; each is read once, and a list's paragraph properties, and a list whose
+/// character properties depend on the text's formatting, count again each time they are applied.
 const MAX_PRL_BYTES: usize = 16 << 20;
+/// The lists of properties a piece can name (`Prm1.igrpprl` has 15 bits); later ones are not read.
+const MAX_PRCS: usize = 0x8000;
 /// The deepest nesting of fields read; deeper ones are left out with their results.
 const MAX_FIELDS: usize = 64;
 /// `istdBase` of a style that is based on none.
 const NO_STYLE: u16 = 0x0FFF;
+/// The istd of the default character style, which text naming no character style has.
+const DEFAULT_CHARACTER_STYLE: u16 = 10;
 
 /// The FibRgFcLcb97 pairs read (§2.5.6), by their index.
 const STSHF: usize = 1;
@@ -114,8 +129,9 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let table_name = if fib.table_one { "1Table" } else { "0Table" };
     let table = stream(&file, table_name, cmd)?.ok_or_else(|| damaged(cmd, format!("it has no {table_name} stream")))?;
     let clx = fib.part(&table, CLX, cmd)?.ok_or_else(|| damaged(cmd, "it has no piece table"))?;
-    let text = main_text(&wd, &pieces(clx, cmd)?, fib.ccp_text, cmd)?;
     let mut prl_left = MAX_PRL_BYTES;
+    let (pieces, modifiers) = pieces(clx, &mut prl_left, cmd)?;
+    let text = main_text(&wd, &pieces, fib.ccp_text, cmd)?;
     let chpx = match fib.part(&table, PLCF_BTE_CHPX, cmd)? {
         Some(plc) => runs(&wd, plc, Fkp::Chpx, &mut prl_left, cmd)?,
         None => vec![],
@@ -132,8 +148,8 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
         Some(sttb) => fonts(sttb, cmd)?,
         None => vec![],
     };
-    let mut r = Reader::new(&sheet, &fonts);
-    r.read(&text, &chpx, &papx);
+    let mut r = Reader::new(&sheet, &fonts, &modifiers);
+    r.read(&text, &chpx, &papx, &mut prl_left, cmd)?;
     let warnings = r.warnings(&fib);
     Ok((r.finish(cmd)?, warnings))
 }
@@ -211,13 +227,6 @@ impl Fib {
         if flags & 0x0100 != 0 {
             return Err(bad(cmd, "the Word document is encrypted or protected with a password; save it without one to place it"));
         }
-        // fComplex: the last save was an incremental (fast) save.
-        if flags & 0x0004 != 0 {
-            return Err(bad(
-                cmd,
-                "the Word document was last saved with fast save, which VectorCraft doesn't read; save it again with fast save turned off",
-            ));
-        }
         // csw (14 16-bit values) and cslw (22 32-bit values) are fixed.
         if field(32)? != 0x000E || field(62)? != 0x0016 {
             return Err(damaged(cmd, "its file information block is damaged"));
@@ -249,16 +258,25 @@ struct Piece {
     fc: u32,
     /// Compressed 8-bit text (else 16-bit Unicode).
     compressed: bool,
+    /// Its properties (Prm, §2.9.214): 0 is none.
+    prm: u16,
 }
 
-/// The pieces the Clx `clx` lists (§2.9.38), in character order.
-fn pieces(clx: &[u8], cmd: &str) -> Result<Vec<Piece>> {
+/// The pieces the Clx `clx` lists (§2.9.38), in character order, and the lists of properties
+/// (Prc) their Prm1s name, whose bytes are taken from `prl_left`.
+fn pieces(clx: &[u8], prl_left: &mut usize, cmd: &str) -> Result<(Vec<Piece>, Vec<Modifier>)> {
     let broken = || damaged(cmd, "its piece table is damaged");
     let mut at = 0usize;
     // Prc records (property modifiers for pieces) come first.
+    let mut modifiers = vec![];
     while clx.get(at) == Some(&0x01) {
-        let size = u16_at(clx, at + 1).map(|v| v as i16).filter(|v| *v >= 0).ok_or_else(broken)?;
-        at += 3 + size as usize;
+        let size = u16_at(clx, at + 1).map(|v| v as i16).and_then(|v| usize::try_from(v).ok()).ok_or_else(broken)?;
+        let grpprl = bytes_at(clx, at + 3, size).ok_or_else(broken)?;
+        if modifiers.len() < MAX_PRCS {
+            spend(prl_left, size, cmd)?;
+            modifiers.push(Modifier::of(grpprl));
+        }
+        at += 3 + size;
     }
     if clx.get(at) != Some(&0x02) {
         return Err(broken());
@@ -275,20 +293,103 @@ fn pieces(clx: &[u8], cmd: &str) -> Result<Vec<Piece>> {
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let (cp, end) = (u32_at(plc, 4 * i).ok_or_else(broken)?, u32_at(plc, 4 * i + 4).ok_or_else(broken)?);
-        // A Pcd: 2 bytes of flags, then FcCompressed (fc in bits 0 to 29, fCompressed in bit 30).
-        let raw = u32_at(plc, 4 * (n + 1) + 8 * i + 2).ok_or_else(broken)?;
+        // A Pcd: 2 bytes of flags, FcCompressed (fc in bits 0 to 29, fCompressed in bit 30), then
+        // the Prm.
+        let pcd = 4 * (n + 1) + 8 * i;
+        let raw = u32_at(plc, pcd + 2).ok_or_else(broken)?;
+        let prm = u16_at(plc, pcd + 6).ok_or_else(broken)?;
         if end <= cp || out.last().is_some_and(|p: &Piece| p.end != cp) || (i == 0 && cp != 0) {
             return Err(broken());
         }
         let compressed = raw & 0x4000_0000 != 0;
         let fc = raw & 0x3FFF_FFFF;
-        out.push(Piece { cp, end, fc: if compressed { fc / 2 } else { fc }, compressed });
+        out.push(Piece { cp, end, fc: if compressed { fc / 2 } else { fc }, compressed, prm });
     }
-    Ok(out)
+    Ok((out, modifiers))
 }
 
-/// A character of the main text: the character, the file position of its bytes, and their number.
-type Char = (char, u32, u8);
+/// The sprms the reader knows that a Prm0 can name, by their `isprm` (§2.9.215); each has a
+/// one-byte operand.
+const PRM0: [(u16, u16); 17] = [
+    (0x04, 0x2602),
+    (0x05, 0x2461),
+    (0x19, 0x2417),
+    (0x41, 0x0800),
+    (0x42, 0x0801),
+    (0x53, 0x2A33),
+    (0x55, 0x0835),
+    (0x56, 0x0836),
+    (0x57, 0x0837),
+    (0x5A, 0x083A),
+    (0x5B, 0x083B),
+    (0x5C, 0x083C),
+    (0x5E, 0x2A3E),
+    (0x62, 0x2A42),
+    (0x68, 0x2A48),
+    (0x73, 0x2A53),
+    (0x75, 0x0855),
+];
+
+/// A piece's properties.
+#[derive(Clone, Debug, Default)]
+struct Modifier {
+    /// The Prls of paragraph properties whose operands have a fixed size, and `sprmPIstdPermute`;
+    /// the reader knows no others.
+    para: Vec<u8>,
+    /// The character properties, when they are the same for any text.
+    chars: Direct,
+    /// The whole list, when what it does to text depends on the text's formatting
+    /// (`sprmCIstdPermute`, `sprmCMajority`); else empty.
+    listed: Vec<u8>,
+}
+
+impl Modifier {
+    /// The properties `grpprl` lists.
+    fn of(grpprl: &[u8]) -> Self {
+        let mut para = vec![];
+        let mut listed = false;
+        each_prl(grpprl, |sprm, op| {
+            listed |= matches!(sprm, 0xCA31 | 0xCA47);
+            // sgc 1: a paragraph property.
+            if (sprm >> 10) & 7 == 1 && (sprm >> 13 != 6 || sprm == 0xC601) {
+                para.extend(sprm.to_le_bytes());
+                if sprm == 0xC601 {
+                    // The operand's size, at most 255.
+                    para.push(op.len() as u8);
+                }
+                para.extend(op);
+            }
+        });
+        if listed {
+            Self { para, chars: Direct::default(), listed: grpprl.to_vec() }
+        } else {
+            Self { para, chars: Direct::of(grpprl), listed: vec![] }
+        }
+    }
+
+    /// The one property the Prm0 `prm` gives (`fComplex` in bit 0, `isprm` in bits 1 to 7 and `val`
+    /// in bits 8 to 15); none when the reader doesn't know it.
+    fn single(prm: u16) -> Self {
+        let [isprm, val] = prm.to_le_bytes();
+        let sprm = PRM0.iter().find(|(k, _)| *k == u16::from(isprm >> 1)).map(|(_, sprm)| sprm.to_le_bytes());
+        sprm.map_or_else(Self::default, |[a, b]| Self::of(&[a, b, val]))
+    }
+}
+
+/// The style an SPPOperand (§2.9.257) without its size, `op`, gives in place of style `istd`; None
+/// when it leaves that style as it is.
+fn permuted(op: &[u8], istd: u16) -> Option<u16> {
+    // fLong, istdFirst, istdLast, then the new style of each style from the first to the last.
+    let (first, last) = (u16_at(op, 1)?, u16_at(op, 3)?);
+    if !(first..=last).contains(&istd) {
+        return None;
+    }
+    u16_at(op, 5 + 2 * usize::from(istd - first))
+}
+
+/// A character of the main text: the character, the file position of its bytes, their number, and
+/// its piece's properties (Prm).
+type Char = (char, u32, u8, u16);
 
 /// The first `ccp` characters of the pieces, read from the WordDocument stream `wd`.
 fn main_text(wd: &[u8], pieces: &[Piece], ccp: u32, cmd: &str) -> Result<Vec<Char>> {
@@ -299,30 +400,30 @@ fn main_text(wd: &[u8], pieces: &[Piece], ccp: u32, cmd: &str) -> Result<Vec<Cha
         return Err(damaged(cmd, "its piece table doesn't cover its text"));
     }
     let outside = || damaged(cmd, "a piece of its text lies outside its WordDocument stream");
-    // Each character position's UTF-16 code unit, file position and byte count, in character
+    // Each character position's UTF-16 code unit, file position, byte count and Prm, in character
     // order; a surrogate pair may be split between two pieces.
-    let mut units: Vec<(u16, u32, u8)> = Vec::with_capacity(ccp as usize);
+    let mut units: Vec<(u16, u32, u8, u16)> = Vec::with_capacity(ccp as usize);
     for p in pieces.iter().take_while(|p| p.cp < ccp) {
         let n = (p.end.min(ccp) - p.cp) as usize;
         if p.compressed {
             let b = bytes_at(wd, p.fc as usize, n).ok_or_else(outside)?;
             // Every character compressed text maps to is in the Basic Multilingual Plane.
-            units.extend(b.iter().zip(p.fc..).map(|(&c, fc)| (u16::try_from(u32::from(compressed(c))).unwrap_or(0xFFFD), fc, 1)));
+            units.extend(b.iter().zip(p.fc..).map(|(&c, fc)| (u16::try_from(u32::from(compressed(c))).unwrap_or(0xFFFD), fc, 1, p.prm)));
             continue;
         }
         let b = bytes_at(wd, p.fc as usize, n.checked_mul(2).ok_or_else(outside)?).ok_or_else(outside)?;
-        units.extend(b.as_chunks::<2>().0.iter().zip((p.fc..).step_by(2)).map(|(&u, fc)| (u16::from_le_bytes(u), fc, 2)));
+        units.extend(b.as_chunks::<2>().0.iter().zip((p.fc..).step_by(2)).map(|(&u, fc)| (u16::from_le_bytes(u), fc, 2, p.prm)));
     }
     let mut out = Vec::with_capacity(units.len());
     let mut i = 0;
-    while let Some(&(u, fc, width)) = units.get(i) {
-        let low = units.get(i + 1).map(|&(low, _, w)| (low, w)).filter(|(low, _)| (0xD800..0xDC00).contains(&u) && (0xDC00..0xE000).contains(low));
+    while let Some(&(u, fc, width, prm)) = units.get(i) {
+        let low = units.get(i + 1).map(|&(low, _, w, _)| (low, w)).filter(|(low, _)| (0xD800..0xDC00).contains(&u) && (0xDC00..0xE000).contains(low));
         let c = match low {
             Some((low, _)) => char::decode_utf16([u, low]).next().and_then(|c| c.ok()),
             None => char::from_u32(u32::from(u)),
         };
         let c = c.ok_or_else(|| damaged(cmd, "its text holds half of a UTF-16 surrogate pair"))?;
-        out.push((c, fc, low.map_or(width, |(_, w)| width + w)));
+        out.push((c, fc, low.map_or(width, |(_, w)| width + w), prm));
         i += if low.is_some() { 2 } else { 1 };
     }
     Ok(out)
@@ -687,7 +788,8 @@ struct Chars {
     strike: bool,
     dstrike: bool,
     hidden: bool,
-    underline: bool,
+    /// The kind of underline (Kul); 0 is none.
+    underline: u8,
     script: Script,
     /// Raised (positive) or lowered text in half points.
     shift: i16,
@@ -712,7 +814,7 @@ impl Default for Chars {
             strike: false,
             dstrike: false,
             hidden: false,
-            underline: false,
+            underline: 0,
             script: Script::Normal,
             shift: 0,
             color: None,
@@ -773,6 +875,9 @@ impl Chars {
 enum Toggle {
     #[default]
     Keep,
+    /// The value the styles give, whatever the direct formatting listed before said (toggle
+    /// operand 0x80).
+    Style,
     /// The reverse of the value the properties are applied over (toggle operand 0x81).
     Reverse,
     Set(bool),
@@ -782,21 +887,26 @@ impl Toggle {
     /// The value this gives a property that was `value`.
     fn on(self, value: bool) -> bool {
         match self {
-            Toggle::Keep => value,
+            Toggle::Keep | Toggle::Style => value,
             Toggle::Reverse => !value,
             Toggle::Set(v) => v,
         }
     }
 
-    /// This, then `later`.
+    /// This of a style, then `later` of what is applied over the style.
     fn then(self, later: Toggle) -> Toggle {
         match (self, later) {
-            (t, Toggle::Keep) => t,
+            (t, Toggle::Keep | Toggle::Style) => t,
             (_, Toggle::Set(v)) => Toggle::Set(v),
-            (Toggle::Keep, Toggle::Reverse) => Toggle::Reverse,
+            (Toggle::Keep | Toggle::Style, Toggle::Reverse) => Toggle::Reverse,
             (Toggle::Reverse, Toggle::Reverse) => Toggle::Keep,
             (Toggle::Set(v), Toggle::Reverse) => Toggle::Set(!v),
         }
+    }
+
+    /// This, then `later` in the same list of properties: the last one listed holds.
+    fn followed_by(self, later: Toggle) -> Toggle {
+        if later == Toggle::Keep { self } else { later }
     }
 }
 
@@ -813,7 +923,7 @@ struct CharsChange {
     strike: Toggle,
     dstrike: Toggle,
     hidden: Toggle,
-    underline: Option<bool>,
+    underline: Option<u8>,
     script: Option<Script>,
     shift: Option<i16>,
     color: Option<Option<[u8; 3]>>,
@@ -827,71 +937,155 @@ impl CharsChange {
     /// reverses the value of the formatting they are applied over.
     fn of(grpprl: &[u8]) -> Self {
         let mut c = Self::default();
-        each_prl(grpprl, |sprm, op| {
-            let byte = op.first().copied();
-            let word = u16_at(op, 0);
-            let toggle = |state: &mut Toggle| match byte {
-                Some(0) => *state = Toggle::Set(false),
-                Some(1) => *state = Toggle::Set(true),
-                Some(0x80) => *state = Toggle::Keep,
-                Some(0x81) => *state = Toggle::Reverse,
-                _ => {}
-            };
-            match sprm {
-                0x0800 => toggle(&mut c.deleted),
-                0x0801 => toggle(&mut c.inserted),
-                0x0835 => toggle(&mut c.bold),
-                0x0836 => toggle(&mut c.italic),
-                0x0837 => toggle(&mut c.strike),
-                0x083A => toggle(&mut c.small_caps),
-                0x083B => toggle(&mut c.caps),
-                0x083C => toggle(&mut c.hidden),
-                0x0855 => toggle(&mut c.special),
-                0x2A53 => toggle(&mut c.dstrike),
-                0x2A3E => c.underline = Some(byte.is_some_and(|k| k != 0)),
-                0x2A42 => c.color = Some(byte.and_then(|i| usize::from(i).checked_sub(1)).and_then(|i| ICO.get(i)).copied()),
-                0x4A43 => c.half_points = word.filter(|v| (2..=3276).contains(v)).or(c.half_points),
-                0x4845 => c.shift = word.map(|v| v as i16).or(c.shift),
-                0x2A48 => {
-                    c.script = Some(match byte {
-                        Some(1) => Script::Super,
-                        Some(2) => Script::Sub,
-                        _ => Script::Normal,
-                    })
-                }
-                0x4A4F => c.font = word.or(c.font),
-                // COLORREF: red, green, blue, then 0xFF for the automatic color.
-                0x6870 => {
-                    if let [r, g, b, auto] = *op {
-                        c.color = Some((auto != 0xFF).then_some([r, g, b]));
-                    }
-                }
-                _ => {}
-            }
-        });
+        each_prl(grpprl, |sprm, op| c.set(sprm, op));
         c
     }
 
-    /// This, then `later`.
+    /// Adds the property `sprm` with operand `op`, listed after the ones this holds.
+    fn set(&mut self, sprm: u16, op: &[u8]) {
+        let byte = op.first().copied();
+        let word = u16_at(op, 0);
+        let toggle = |state: &mut Toggle| match byte {
+            Some(0) => *state = Toggle::Set(false),
+            Some(1) => *state = Toggle::Set(true),
+            Some(0x80) => *state = Toggle::Style,
+            Some(0x81) => *state = Toggle::Reverse,
+            _ => {}
+        };
+        match sprm {
+            0x0800 => toggle(&mut self.deleted),
+            0x0801 => toggle(&mut self.inserted),
+            0x0835 => toggle(&mut self.bold),
+            0x0836 => toggle(&mut self.italic),
+            0x0837 => toggle(&mut self.strike),
+            0x083A => toggle(&mut self.small_caps),
+            0x083B => toggle(&mut self.caps),
+            0x083C => toggle(&mut self.hidden),
+            0x0855 => toggle(&mut self.special),
+            0x2A53 => toggle(&mut self.dstrike),
+            0x2A3E => self.underline = byte.or(self.underline),
+            0x2A42 => self.color = Some(byte.and_then(|i| usize::from(i).checked_sub(1)).and_then(|i| ICO.get(i)).copied()),
+            0x4A43 => self.half_points = word.filter(|v| (2..=3276).contains(v)).or(self.half_points),
+            0x4845 => self.shift = word.map(|v| v as i16).or(self.shift),
+            0x2A48 => {
+                self.script = Some(match byte {
+                    Some(1) => Script::Super,
+                    Some(2) => Script::Sub,
+                    _ => Script::Normal,
+                })
+            }
+            0x4A4F => self.font = word.or(self.font),
+            // COLORREF: red, green, blue, then 0xFF for the automatic color.
+            0x6870 => {
+                if let [r, g, b, auto] = *op {
+                    self.color = Some((auto != 0xFF).then_some([r, g, b]));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// This of a style, then `later` of what is applied over the style.
     fn then(&self, later: &CharsChange) -> CharsChange {
+        self.merge(later, Toggle::then)
+    }
+
+    /// This, then `later` in the same list of properties.
+    fn followed_by(&self, later: &CharsChange) -> CharsChange {
+        self.merge(later, Toggle::followed_by)
+    }
+
+    /// Drops each property whose value in `now`, the text's formatting, is the one in `like`; the
+    /// ones `sprmCMajority` does not list stay.
+    fn reset(&mut self, now: &Chars, like: &Chars) {
+        fn clear<T: PartialEq, U: Default>(slot: &mut U, now: T, like: T) {
+            if now == like {
+                *slot = U::default();
+            }
+        }
+        clear(&mut self.font, now.font, like.font);
+        clear(&mut self.half_points, now.half_points, like.half_points);
+        clear(&mut self.bold, now.bold, like.bold);
+        clear(&mut self.italic, now.italic, like.italic);
+        clear(&mut self.caps, now.caps, like.caps);
+        clear(&mut self.small_caps, now.small_caps, like.small_caps);
+        clear(&mut self.strike, now.strike, like.strike);
+        clear(&mut self.dstrike, now.dstrike, like.dstrike);
+        clear(&mut self.hidden, now.hidden, like.hidden);
+        clear(&mut self.underline, now.underline, like.underline);
+        clear(&mut self.script, now.script, like.script);
+        clear(&mut self.shift, now.shift, like.shift);
+        clear(&mut self.color, now.color, like.color);
+    }
+
+    /// This, then `later`, with `toggle` giving each property that is on or off.
+    fn merge(&self, later: &CharsChange, toggle: impl Fn(Toggle, Toggle) -> Toggle) -> CharsChange {
         CharsChange {
             font: later.font.or(self.font),
             half_points: later.half_points.or(self.half_points),
-            bold: self.bold.then(later.bold),
-            italic: self.italic.then(later.italic),
-            caps: self.caps.then(later.caps),
-            small_caps: self.small_caps.then(later.small_caps),
-            strike: self.strike.then(later.strike),
-            dstrike: self.dstrike.then(later.dstrike),
-            hidden: self.hidden.then(later.hidden),
+            bold: toggle(self.bold, later.bold),
+            italic: toggle(self.italic, later.italic),
+            caps: toggle(self.caps, later.caps),
+            small_caps: toggle(self.small_caps, later.small_caps),
+            strike: toggle(self.strike, later.strike),
+            dstrike: toggle(self.dstrike, later.dstrike),
+            hidden: toggle(self.hidden, later.hidden),
             underline: later.underline.or(self.underline),
             script: later.script.or(self.script),
             shift: later.shift.or(self.shift),
             color: later.color.or(self.color),
-            deleted: self.deleted.then(later.deleted),
-            inserted: self.inserted.then(later.inserted),
-            special: self.special.then(later.special),
+            deleted: toggle(self.deleted, later.deleted),
+            inserted: toggle(self.inserted, later.inserted),
+            special: toggle(self.special, later.special),
         }
+    }
+}
+
+/// The direct formatting of text: its character style and what is applied over it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Direct {
+    /// The character style (`sprmCIstd`), or Some(None) for none (`sprmCPlain`); None when the
+    /// properties name neither.
+    style: Option<Option<u16>>,
+    change: CharsChange,
+}
+
+impl Direct {
+    /// The direct formatting `grpprl` lists.
+    fn of(grpprl: &[u8]) -> Self {
+        let mut d = Self::default();
+        each_prl(grpprl, |sprm, op| d.set(sprm, op));
+        d
+    }
+
+    /// Adds the property `sprm` with operand `op`, listed after the ones this holds.
+    fn set(&mut self, sprm: u16, op: &[u8]) {
+        match sprm {
+            0x4A30 => self.restyle(u16_at(op, 0)),
+            0x2A33 => self.restyle(None),
+            _ => self.change.set(sprm, op),
+        }
+    }
+
+    /// The character style's istd.
+    fn istd(&self) -> u16 {
+        self.style.flatten().unwrap_or(DEFAULT_CHARACTER_STYLE)
+    }
+
+    /// Takes character style `istd`, or none, dropping the formatting listed before it apart from
+    /// whether the text is deleted, inserted or a special character.
+    fn restyle(&mut self, istd: Option<u16>) {
+        let CharsChange { deleted, inserted, special, .. } = self.change;
+        *self = Self { style: Some(istd), change: CharsChange { deleted, inserted, special, ..CharsChange::default() } };
+    }
+
+    /// This, then `later` in the same list of properties.
+    fn followed_by(mut self, later: &Direct) -> Self {
+        if let Some(istd) = later.style {
+            self.restyle(istd);
+        }
+        self.change = self.change.followed_by(&later.change);
+        self
     }
 }
 
@@ -937,54 +1131,57 @@ struct Para {
 impl Para {
     /// The paragraph properties of `grpprl` applied over this formatting.
     fn apply(&mut self, grpprl: &[u8]) {
-        each_prl(grpprl, |sprm, op| {
-            let byte = op.first().copied();
-            let word = u16_at(op, 0);
-            match sprm {
-                0x2403 => {
-                    self.align = match byte {
-                        Some(1) => Align::Center,
-                        Some(2) => Align::Right,
-                        Some(3..=5) => Align::Both(Kashida::None),
-                        Some(_) => Align::Left,
-                        None => self.align,
-                    }
+        each_prl(grpprl, |sprm, op| self.set(sprm, op));
+    }
+
+    /// The paragraph property `sprm` with operand `op` applied over this formatting.
+    fn set(&mut self, sprm: u16, op: &[u8]) {
+        let byte = op.first().copied();
+        let word = u16_at(op, 0);
+        match sprm {
+            0x2403 => {
+                self.align = match byte {
+                    Some(1) => Align::Center,
+                    Some(2) => Align::Right,
+                    Some(3..=5) => Align::Both(Kashida::None),
+                    Some(_) => Align::Left,
+                    None => self.align,
                 }
-                0x2461 => {
-                    self.align = match byte {
-                        Some(0) => Align::Start,
-                        Some(1) => Align::Center,
-                        Some(2) => Align::End,
-                        Some(3) => Align::Both(Kashida::None),
-                        Some(5) => Align::Both(Kashida::Medium),
-                        Some(7) => Align::Both(Kashida::Long),
-                        Some(8) => Align::Both(Kashida::Short),
-                        Some(4 | 9) => Align::Distribute,
-                        _ => self.align,
-                    }
-                }
-                0x840F | 0x840E | 0x845E | 0x845D => {
-                    let (field, slot) = match sprm {
-                        0x840F => (&mut self.left, 0),
-                        0x840E => (&mut self.right, 1),
-                        0x845E => (&mut self.start, 2),
-                        _ => (&mut self.end, 3),
-                    };
-                    *field = word.map(|v| v as i16);
-                    self.applied = self.applied.saturating_add(1);
-                    if let Some(at) = self.set_at.get_mut(slot) {
-                        *at = self.applied;
-                    }
-                }
-                0x8411 | 0x8460 => self.first = word.map_or(self.first, |v| v as i16),
-                0xA413 => self.before = word.unwrap_or(self.before),
-                0xA414 => self.after = word.unwrap_or(self.after),
-                0x2441 => self.rtl = byte.map(|v| v != 0),
-                0x2417 | 0x244C => self.row_end = byte.is_some_and(|v| v != 0),
-                0x244B => self.cell_end = byte.is_some_and(|v| v != 0),
-                _ => {}
             }
-        });
+            0x2461 => {
+                self.align = match byte {
+                    Some(0) => Align::Start,
+                    Some(1) => Align::Center,
+                    Some(2) => Align::End,
+                    Some(3) => Align::Both(Kashida::None),
+                    Some(5) => Align::Both(Kashida::Medium),
+                    Some(7) => Align::Both(Kashida::Long),
+                    Some(8) => Align::Both(Kashida::Short),
+                    Some(4 | 9) => Align::Distribute,
+                    _ => self.align,
+                }
+            }
+            0x840F | 0x840E | 0x845E | 0x845D => {
+                let (field, slot) = match sprm {
+                    0x840F => (&mut self.left, 0),
+                    0x840E => (&mut self.right, 1),
+                    0x845E => (&mut self.start, 2),
+                    _ => (&mut self.end, 3),
+                };
+                *field = word.map(|v| v as i16);
+                self.applied = self.applied.saturating_add(1);
+                if let Some(at) = self.set_at.get_mut(slot) {
+                    *at = self.applied;
+                }
+            }
+            0x8411 | 0x8460 => self.first = word.map_or(self.first, |v| v as i16),
+            0xA413 => self.before = word.unwrap_or(self.before),
+            0xA414 => self.after = word.unwrap_or(self.after),
+            0x2441 => self.rtl = byte.map(|v| v != 0),
+            0x2417 | 0x244C => self.row_end = byte.is_some_and(|v| v != 0),
+            0x244B => self.cell_end = byte.is_some_and(|v| v != 0),
+            _ => {}
+        }
     }
 
     /// The paragraph attributes of this formatting.
@@ -1039,6 +1236,8 @@ struct Seen {
 struct Reader<'a> {
     sheet: &'a Sheet,
     fonts: &'a [String],
+    /// The lists of properties the pieces' Prm1s name.
+    modifiers: &'a [Modifier],
     /// The paragraph being read.
     para: Para,
     /// A paragraph that has ended (its formatting and its mark's): its break goes before the
@@ -1066,11 +1265,13 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    /// A reader of text formatted with the styles of `sheet` and the fonts of `fonts`.
-    fn new(sheet: &'a Sheet, fonts: &'a [String]) -> Self {
+    /// A reader of text formatted with the styles of `sheet`, the fonts of `fonts` and the piece
+    /// properties of `modifiers`.
+    fn new(sheet: &'a Sheet, fonts: &'a [String], modifiers: &'a [Modifier]) -> Self {
         Self {
             sheet,
             fonts,
+            modifiers,
             para: Para::default(),
             pending: None,
             cell_end: None,
@@ -1087,50 +1288,122 @@ impl<'a> Reader<'a> {
     }
 
     /// The text `text`, with the character properties of `chpx` and the paragraph properties of
-    /// `papx`.
-    fn read(&mut self, text: &[Char], chpx: &[Run], papx: &[Run]) {
+    /// `papx`; the properties of its pieces that are applied one by one are taken from `prl_left`
+    /// each time.
+    fn read(&mut self, text: &[Char], chpx: &[Run], papx: &[Run], prl_left: &mut usize, cmd: &str) -> Result<()> {
         // Each property run's formatting, worked out the first time the text reaches it.
         let mut paragraphs: Vec<Option<(Para, Chars)>> = vec![None; papx.len()];
-        let mut changes: Vec<Option<CharsChange>> = vec![None; chpx.len()];
+        let mut directs: Vec<Option<Direct>> = vec![None; chpx.len()];
         // The paragraphs read, shown or not: each paragraph's segment and each line break.
         let mut paragraphs_read = 0usize;
         let mut start = 0;
         while start < text.len() && !self.full {
             // A paragraph runs to its mark: a paragraph or cell mark, or a page or section break at
             // the end of its paragraph properties.
-            let ends = |&(c, fc, width): &Char| {
+            let ends = |&(c, fc, width, _): &Char| {
                 matches!(c, '\r' | '\u{7}')
                     || (c == '\u{C}' && run_at(papx, fc).and_then(|i| papx.get(i)).is_some_and(|r| r.end == fc + u32::from(width)))
             };
             let end = text.get(start..).and_then(|rest| rest.iter().position(ends)).map_or(text.len(), |at| start + at + 1);
             let segment = text.get(start..end).unwrap_or_default();
-            paragraphs_read += 1 + segment.iter().filter(|&&(c, _, _)| c == '\u{B}').count();
+            paragraphs_read += 1 + segment.iter().filter(|&&(c, ..)| c == '\u{B}').count();
             if paragraphs_read > MAX_PARAGRAPHS {
                 self.full = true;
-                return;
+                return Ok(());
             }
-            let mark_fc = segment.last().map(|&(_, fc, _)| fc).unwrap_or_default();
+            let (mark_fc, mark_prm) = segment.last().map(|&(_, fc, _, prm)| (fc, prm)).unwrap_or_default();
             let run = run_at(papx, mark_fc).and_then(|i| Some((papx.get(i)?, paragraphs.get_mut(i)?)));
-            let (para, base) = match run {
+            let own = run.as_ref().map(|&(r, _)| r);
+            let (mut para, mut base) = match run {
                 Some((r, slot)) => *slot.get_or_insert_with(|| self.paragraph(Some(r))),
                 None => self.paragraph(None),
             };
+            if let Some(m) = self.modifier(mark_prm).filter(|m| !m.para.is_empty()) {
+                spend(prl_left, m.para.len(), cmd)?;
+                (para, base) = self.modified(own, para, base, &m.para);
+            }
             self.para = para;
-            let mut cached: Option<(Option<usize>, Chars)> = None;
+            let mut cached: Option<((Option<usize>, u16), Chars)> = None;
             for (k, ch) in segment.iter().enumerate() {
-                let run = run_at(chpx, ch.1);
+                let key = (run_at(chpx, ch.1), ch.3);
                 let chars = match cached {
-                    Some((r, chars)) if r == run => chars,
-                    _ => match run.and_then(|i| Some((chpx.get(i)?, changes.get_mut(i)?))) {
-                        Some((r, slot)) => base.with(slot.get_or_insert_with(|| self.change(r.grpprl))),
-                        None => base,
-                    },
+                    Some((last, chars)) if last == key => chars,
+                    _ => {
+                        let own = match key.0.and_then(|i| Some((chpx.get(i)?, directs.get_mut(i)?))) {
+                            Some((r, slot)) => *slot.get_or_insert_with(|| Direct::of(r.grpprl)),
+                            None => Direct::default(),
+                        };
+                        let direct = match self.modifier(key.1) {
+                            Some(m) if m.listed.is_empty() => own.followed_by(&m.chars),
+                            Some(m) => {
+                                spend(prl_left, m.listed.len(), cmd)?;
+                                self.listed(own, &base, &m.listed)
+                            }
+                            None => own,
+                        };
+                        base.with(&self.change(&direct))
+                    }
                 };
-                cached = Some((run, chars));
+                cached = Some((key, chars));
                 self.character(ch.0, chars, k + 1 == segment.len() && ends(ch));
             }
             start = end;
         }
+        Ok(())
+    }
+
+    /// The properties the Prm `prm` gives its piece; None when it gives none.
+    fn modifier(&self, prm: u16) -> Option<Cow<'a, Modifier>> {
+        match prm {
+            0 => None,
+            // A Prm1: igrpprl in bits 1 to 15.
+            _ if prm & 1 != 0 => self.modifiers.get(usize::from(prm >> 1)).map(Cow::Borrowed),
+            _ => Some(Cow::Owned(Modifier::single(prm))),
+        }
+    }
+
+    /// The paragraph formatting `para` and its text's `base`, of a paragraph with the properties
+    /// `run`, with its piece's paragraph properties `grpprl` applied. A style the piece gives
+    /// (`sprmPIstd`, `sprmPIstdPermute`) replaces the formatting listed before it, apart from the
+    /// table marks; a heading level (`sprmPIncLvl`) changes the style under that formatting.
+    fn modified(&self, run: Option<&Run>, mut para: Para, base: Chars, grpprl: &[u8]) -> (Para, Chars) {
+        let old = run.map_or(0, |r| r.istd);
+        let mut istd = old;
+        // The Prls read, and how many of them the last style given replaces.
+        let (mut n, mut replaced) = (0usize, None);
+        each_prl(grpprl, |sprm, op| {
+            n += 1;
+            let style = match sprm {
+                0x4600 => u16_at(op, 0),
+                0xC601 => permuted(op, istd),
+                _ => None,
+            };
+            if let Some(to) = style {
+                istd = to;
+                replaced = Some(n);
+            } else if sprm == 0x2602 && (1..=9).contains(&istd) {
+                let by = op.first().map_or(0, |&by| i16::from(by as i8));
+                istd = istd.saturating_add_signed(by).clamp(1, 9);
+            } else {
+                para.set(sprm, op);
+            }
+        });
+        if istd == old && replaced.is_none() {
+            return (para, base);
+        }
+        let (mut restyled, base) = self.sheet.paragraph_style(istd);
+        if let (None, Some(r)) = (replaced, run) {
+            restyled.apply(r.grpprl);
+        }
+        let mut n = 0;
+        each_prl(grpprl, |sprm, op| {
+            n += 1;
+            if replaced.is_none_or(|k| n > k) {
+                restyled.set(sprm, op);
+            }
+        });
+        (restyled.row_end, restyled.cell_end) = (para.row_end, para.cell_end);
+        (restyled, base)
     }
 
     /// A paragraph's formatting and its text's formatting before character styles and direct
@@ -1143,18 +1416,35 @@ impl<'a> Reader<'a> {
         (para, chars)
     }
 
-    /// What the character properties `grpprl` do to the formatting their paragraph gives: their
-    /// character style (`sprmCIstd`), then their direct formatting.
-    fn change(&self, grpprl: &[u8]) -> CharsChange {
-        let mut style = CharsChange::default();
-        each_prl(grpprl, |sprm, op| {
-            if sprm == 0x4A30
-                && let Some(istd) = u16_at(op, 0)
-            {
-                style = self.sheet.character_style(istd);
+    /// The direct formatting `direct` of text in a paragraph whose text is formatted as `base`, with
+    /// its piece's properties `grpprl` applied one after another.
+    fn listed(&self, mut direct: Direct, base: &Chars, grpprl: &[u8]) -> Direct {
+        each_prl(grpprl, |sprm, op| match sprm {
+            // sprmCIstdPermute gives another character style and keeps the formatting over it.
+            0xCA31 => {
+                if let Some(to) = permuted(op, direct.istd()) {
+                    direct.style = Some(Some(to));
+                }
             }
+            // sprmCMajority gives text with no character style the paragraph's formatting where its
+            // own is the same as the formatting listed (or the default).
+            0xCA47 => {
+                if direct.istd() == DEFAULT_CHARACTER_STYLE {
+                    let like = Chars { font: self.sheet.font, ..Chars::default() }.with(&CharsChange::of(op));
+                    let now = base.with(&self.change(&direct));
+                    direct.change.reset(&now, &like);
+                }
+            }
+            _ => direct.set(sprm, op),
         });
-        style.then(&CharsChange::of(grpprl))
+        direct
+    }
+
+    /// What the direct formatting `direct` does to the formatting its paragraph gives: its
+    /// character style, then the rest.
+    fn change(&self, direct: &Direct) -> CharsChange {
+        let style = direct.style.flatten().map(|istd| self.sheet.character_style(istd)).unwrap_or_default();
+        style.then(&direct.change)
     }
 
     /// Character `c` of the main text in formatting `chars`; `mark`: it ends its paragraph's
@@ -1334,7 +1624,7 @@ impl<'a> Reader<'a> {
         if let Some([r, g, b]) = c.color {
             s.fill = Paint::solid(vectorcraft_color::Color::rgb8(r, g, b));
         }
-        s.underline = c.underline;
+        s.underline = c.underline != 0;
         s.strikethrough = c.strike || c.dstrike;
         s.all_caps = c.caps;
         // Document Setup's proportions replace these when the type is placed.

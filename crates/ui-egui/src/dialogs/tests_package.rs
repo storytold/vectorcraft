@@ -881,3 +881,41 @@ fn package_confirmation_rechecks_source_aliases_without_recollecting() {
     assert_eq!(std::fs::read(&source).unwrap(), original);
     assert!(!root.join("card.vectorcraft").exists());
 }
+
+/// A file the question allowed that becomes a hard link to the open document while the package is
+/// written is not written over.
+#[test]
+fn package_checks_an_allowed_file_right_before_writing_over_it() {
+    let dir = Folder::new("allowed-late-link");
+    let mut app = saved(&dir);
+    app.session.prefs.background_export = true;
+    app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+    let source = dir.path("card.vectorcraft");
+    let original = std::fs::read(&source).unwrap();
+    let out = dir.path("out");
+    let root = std::path::Path::new(&out).join("card Folder");
+    let (document, image) = (root.join("card.vectorcraft"), root.join("Links/pic.png"));
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    std::fs::write(&document, b"other document").unwrap();
+    std::fs::write(&image, b"other image").unwrap();
+    let (from, to) = (source.clone(), image.clone());
+    app.services.write_shared = Some(Arc::new(move |path, bytes| {
+        std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+        if path.ends_with("card.vectorcraft") {
+            std::fs::remove_file(&to).map_err(|e| e.to_string())?;
+            std::fs::hard_link(&from, &to).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }));
+    package_dialog(&mut app, &out);
+    assert!(press_ok(&mut app));
+    background::wait_all(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::tests::picks::draw_dialogs(&mut app, &ctx);
+    assert_eq!(confirm::open_replace_files(&app).map(|files| files.len()), Some(2));
+    crate::tests::picks::answer_replace(&mut app, true);
+    background::wait_all(&mut app);
+    assert!(app.ui.status.contains("would be overwritten by the package"), "{}", app.ui.status);
+    assert_ne!(std::fs::read(&document).unwrap(), b"other document", "the first file is written");
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+}
