@@ -191,6 +191,7 @@ mod tests {
         assert_eq!(s.doc().unwrap().history.undo.len(), steps);
         // A frontend that replays through its own path sets the flag, and gets the same rule.
         let outer = s.set_replaying(true);
+        // test-lint: allow unlisted-param a saved step can still hold the retired `fitArt`
         s.execute("view.saved.new", &json!({"name": "C", "center": [1, 2], "zoom": 2, "fitArt": true})).unwrap();
         s.set_replaying(outer);
     }

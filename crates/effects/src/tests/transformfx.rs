@@ -300,6 +300,7 @@ fn a_strokes_own_transform_draws_bakes_expands_and_measures_alike() {
     // Export.
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, n.clone()).unwrap();
     let baked = bake_document(&d).unwrap();
     assert_eq!(widths(baked.node(NodeId(10)).unwrap()), widths(&drawn));
