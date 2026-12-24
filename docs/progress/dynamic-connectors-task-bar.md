@@ -7,3 +7,5 @@
 - A double-click on a connector with the Selection tool no longer isolates it as a path.
 - An elbow whose end has moved past one of its stored corners (its object moved) turns where it meets its next leg.
   The corner stays stored, so the route comes back when the object does.
+- The Smart Connector tool shows the same bar while only smart connectors are selected, as after it draws one. With
+  other art selected the tool has no bar.

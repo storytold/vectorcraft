@@ -80,6 +80,13 @@ fn selection_tool_with_selection(app: &VectorcraftApp) -> bool {
         && app.session.active().is_some_and(|st| !st.selection.is_empty())
 }
 
+/// The Smart Connector tool with only smart connectors selected, as it leaves the one it has just drawn: the bar has
+/// the connector's controls, as it has with the selection tools.
+fn connector_tool_on_connectors(app: &VectorcraftApp) -> bool {
+    app.session.tool_id() == vectorcraft_tools::connector::ID
+        && app.session.active().is_some_and(|st| vectorcraft_tools::connector_edit::only_connectors(&st.doc, &st.selection))
+}
+
 /// The basic shape tools whose Contextual Task Bar shows Edit Path, Fill, Stroke and the selected
 /// shape's properties. The Line Segment tool is not one of them.
 const SHAPE_TOOLS: [&str; 5] = ["rectangle", "roundedRectangle", "ellipse", "polygon", "star"];
@@ -260,7 +267,8 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     let smoothing = smooth_tool_on_paths(app, smooth_memo);
     // The Free Transform, Dimension and Objects on Path tools offer their options too, as the same help page describes.
     let options_tool = options_tool(app);
-    if !(on_artboards || typing || blank || shaping || smoothing || options_tool.is_some() || selection_tool_with_selection(app)) {
+    let shown = on_artboards || typing || blank || shaping || smoothing || options_tool.is_some();
+    if !(shown || selection_tool_with_selection(app) || connector_tool_on_connectors(app)) {
         return None;
     }
     // Selected type has the font controls too, as the help page describes

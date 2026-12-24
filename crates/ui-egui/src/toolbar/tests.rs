@@ -1223,6 +1223,13 @@ fn the_task_bar_of_a_selected_connector_has_its_controls_in_place_of_a_paths_act
     app.run("select.set", json!({"ids": [left, wire]})).unwrap();
     assert!(!labels(&mut app).contains(&"Smart Connector"));
     app.run("select.set", json!({"ids": [wire]})).unwrap();
+    // The Smart Connector tool has the same bar for the connector it leaves selected, and none for other art.
+    app.run("tool.select", json!({"tool": vectorcraft_tools::connector::ID})).unwrap();
+    assert_eq!(labels(&mut app), own);
+    app.run("select.set", json!({"ids": [left]})).unwrap();
+    assert!(offer(&mut app).is_none(), "the tool has no bar for a shape");
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    app.run("select.set", json!({"ids": [wire]})).unwrap();
 
     let mut panel = Panel::new(app, connector_bar);
     let info = |panel: &Panel| panel.app().run("connector.get", json!({"id": wire})).unwrap();
