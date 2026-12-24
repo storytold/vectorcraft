@@ -708,13 +708,12 @@ pub(super) fn has_painted_ancestor_stroke(doc: &Document, id: NodeId) -> bool {
 /// [`target_paths`] of the selection for the tools that cut fills, with each target's geometry and
 /// fill rule: the members of a compound path whose members are all closed paths give the compound
 /// path itself, once, so its fill (holes included) is cut as one shape under its own fill rule.
-/// With `open_fills`, an open compound with a visible fill and no painted visible stroke does too,
-/// unless Don't Fill Open Paths keeps that fill from drawing.
+/// With `open_fills`, an open compound with a visible fill and no painted visible stroke does too.
 /// An isolated member stays a separate target with its compound’s fill rule.
 pub(super) fn fill_targets(st: &DocState, area: Rect, open_fills: bool) -> Result<Vec<(NodeId, PathData, FillRule)>> {
     let doc = &st.doc;
     let area_compound = |n: &Node| {
-        let filled = open_fills && has_fill(n) && !has_painted_stroke(n) && !has_painted_ancestor_stroke(doc, n.id) && !doc.hides_open_fill_of(n.id);
+        let filled = open_fills && has_fill(n) && !has_painted_stroke(n) && !has_painted_ancestor_stroke(doc, n.id);
         matches!(&n.kind, NodeKind::Compound { children, .. }
             if children.iter().all(|c| matches!(&c.kind, NodeKind::Path { path, .. } if path.is_closed() || filled)))
     };

@@ -698,7 +698,7 @@ fn keep_masks(drawn: &mut Node, n: &Node) {
 
 /// Make `art`, which Expand Appearance made of `form` ([`Document::expandable_with_open_fills_hidden`]
 /// of `kept`), art for the document: no fill keeps an [`OpenFill`] or an effect of this module, and an
-/// object the command left as it was, or copied, has the appearance of `kept` again.
+/// object that keeps its subpaths and appearance, a copy of one too, has the appearance of `kept` again.
 pub fn settle_expanded(art: &mut Node, kept: &Node, form: &Node) {
     type Changed<'a> = HashMap<&'a str, (&'a Node, &'a Node)>;
     fn changed<'a>(kept: &'a Node, form: &'a Node, out: &mut Changed<'a>) {
@@ -714,7 +714,8 @@ pub fn settle_expanded(art: &mut Node, kept: &Node, form: &Node) {
     fn settle(art: &mut Node, changed: &Changed) {
         if let Some((kept, form)) = art.name.as_deref().and_then(|name| changed.get(name)) {
             art.name.clone_from(&kept.name);
-            if form.appearance == art.appearance {
+            // An effect of a group around a path can close it and leave its appearance.
+            if form.appearance == art.appearance && (!is_leaf(kept) || (is_leaf(art) && count_parts(art) == count_parts(kept))) {
                 art.appearance = kept.appearance.clone();
             }
         }

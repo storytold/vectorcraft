@@ -599,6 +599,20 @@ fn the_eraser_cuts_the_open_members_of_a_compound_path_as_lines() {
     assert_eq!(found.iter().map(|(p, ..)| p.subpaths.len()).sum::<usize>(), 3, "{found:?}");
 }
 
+/// The Eraser takes a ring and the hole in it as one shape when an open path is in the compound path too.
+#[test]
+fn the_eraser_leaves_nothing_of_a_ring_beside_an_open_path() {
+    let mut s = session();
+    let ids = ["M10 10 L50 10 L50 50 L10 50 Z", "M20 20 L20 40 L40 40 L40 20 Z", "M70 80 L90 80 L90 95"].map(|d| filled(&mut s, d));
+    on(&mut s, "object.compoundPath.make", &ids, json!({}));
+    set(&mut s, true);
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "path.eraseRegion", json!({"rect": [5, 5, 50, 50]}));
+    let found = paths(doc(&s));
+    assert_eq!(found.iter().map(|(p, ..)| p.subpaths.len()).sum::<usize>(), 1, "{found:?}");
+    assert!(found.iter().all(|(p, ..)| p.subpaths.iter().all(|sp| !sp.closed)), "{found:?}");
+}
+
 /// Live Paint colors its faces from closed paths, so an open path gives none with the setting on or off.
 #[test]
 fn live_paint_takes_no_color_from_an_open_path() {
@@ -625,7 +639,7 @@ fn pathfinder_unites_the_area_of_an_open_path() {
     set(&mut s, true);
     on(&mut s, "object.pathfinder.unite", &[bent, NodeId(rect)], json!({}));
     let found = paths(doc(&s));
-    assert!(found.iter().all(|(p, ..)| p.is_closed()), "{found:?}");
+    assert!(!found.is_empty() && found.iter().all(|(p, ..)| p.is_closed()), "{found:?}");
     let area: f64 = found.iter().map(|(p, ..)| craft_pathops::area(p, FillRule::NonZero)).sum();
     assert!(area > 1500.0, "the triangle and more: {area}");
 }
@@ -829,7 +843,8 @@ fn what_stays_open_shows_its_fills_again_when_the_setting_goes_off() {
         assert!(!shows(&picture(&s), at), "{what}: the setting is on");
         on(&mut s, "effect.expandAppearance", &[id], json!({}));
         assert!(!shows(&picture(&s), at), "{what}: expanded");
-        assert!(doc(&s).symbols.iter().all(|s| s.name == "Mark"), "{what}: the symbols are the document's own");
+        let added: Vec<_> = doc(&s).symbols.iter().map(|s| s.name.as_str()).filter(|name| *name != "Mark").collect();
+        assert_eq!(added, [""; 0], "{what}: the symbols are the document's own");
         set(&mut s, false);
         assert!(shows(&picture(&s), at), "{what}: the setting is off again");
     }
@@ -866,7 +881,8 @@ fn a_smooth_color_blend_of_open_paths_keeps_its_fills() {
     let fills: Vec<_> = keys.iter().map(|id| doc(&s).node(*id).unwrap().appearance.fill_paint()).collect();
     let hex = |p: &Paint| if let Paint::Solid { color, .. } = p { color.to_hex() } else { "none".into() };
     assert_eq!(fills.iter().map(hex).collect::<Vec<_>>(), ["#ff0000", "#0000ff"]);
-    assert!(paths(doc(&s)).iter().all(|(_, fill, _)| *fill));
+    let found = paths(doc(&s));
+    assert!(found.len() > 2 && found.iter().all(|(_, fill, _)| *fill), "{found:?}");
 }
 
 /// The strokes of the steps are those that are drawn, as wide as in a blend of paths with no fills.
@@ -978,6 +994,23 @@ fn expand_appearance_makes_no_fill_that_is_not_drawn() {
         assert!(!shows(&picture(&s), band), "{d}: expanded");
         assert!(paths(doc(&s)).iter().any(|(.., stroke)| *stroke), "{d}: the stroke is there");
     }
+}
+
+/// Nor does the effect of a group that closes the paths in it.
+#[test]
+fn expand_appearance_of_a_group_makes_no_fill_that_is_not_drawn() {
+    let mut s = session();
+    let id = filled(&mut s, BENT);
+    stroked(&mut s, id);
+    let group = NodeId(on(&mut s, "object.group", &[id], json!({}))["id"].as_u64().unwrap());
+    own_effect(&mut s, group, offset(5.0));
+    // Beside the right edge of the path, in the band that Offset Path makes of it.
+    let band = Point::new(78.0, 45.0);
+    assert!(shows(&picture(&s), band), "the setting is off");
+    set(&mut s, true);
+    assert!(!shows(&picture(&s), band), "as drawn");
+    on(&mut s, "effect.expandAppearance", &[group], json!({}));
+    assert!(!shows(&picture(&s), band), "expanded");
 }
 
 /// An open path that stays open under Expand Appearance keeps its fill.
