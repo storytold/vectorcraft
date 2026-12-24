@@ -6,15 +6,15 @@ use super::entry::{
 };
 use super::reshaped;
 use super::state::{
-    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, gray_png, grouped, mean_scale, paints, round3, same_stroke, stroke_layer,
-    touches, type_stroke,
+    Builder, Frame, FrameKind, GlyphRun, HeldStroke, Saved, bounds, gray_png, grouped, mean_scale, paints, same_stroke, stroke_layer, touches,
+    type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
-    FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId, NodeKind, OpacityMask, Paint,
+    FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Node, NodeId, NodeKind, OpacityMask, Paint,
     PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextLine, TextOverprint, TilingPattern,
-    Upright, Walked, clipped, contains, extend_clip, fold_stop_opacity, function_paint, gradient_shape, is_rectangle, luminance, mask_spec,
-    mesh_shading, shading_gradient,
+    Upright, Walked, clipped, contains, extend_clip, fold_opacity, function_paint, gradient_shape, is_rectangle, luminance, mask_spec, mesh_shading,
+    shading_gradient,
 };
 use crate::import_fonts::program_facts;
 use crate::import_text::in_reading_order;
@@ -418,7 +418,7 @@ impl<'p> Builder<'p> {
                 let m = self.fresh_mask(m.clone());
                 let node = match <[Arc<Node>; 1]>::try_from(art) {
                     Ok([one]) if one.extras().mask.is_none() => {
-                        fold_stop_opacity(&one, &m).unwrap_or_else(|| Arc::unwrap_or_clone(one).with_mask(Some(Box::new(m))))
+                        fold_opacity(&one, &m, &mut self.colors).unwrap_or_else(|| Arc::unwrap_or_clone(one).with_mask(Some(Box::new(m))))
                     }
                     Ok([one]) => {
                         let mut g = Node::group(self.id(), vec![one]);
@@ -528,7 +528,7 @@ impl<'p> Builder<'p> {
                     }
                     if let Some(m) = mask {
                         let m = self.fresh_mask(m);
-                        only = fold_stop_opacity(&only, &m).unwrap_or_else(|| only.with_mask(Some(Box::new(m))));
+                        only = fold_opacity(&only, &m, &mut self.colors).unwrap_or_else(|| only.with_mask(Some(Box::new(m))));
                     }
                     Some(only)
                 } else if let [only] = children.as_slice()
@@ -1126,9 +1126,8 @@ impl<'p> Builder<'p> {
         let inks = walked.and_then(|w| self.scan.ink(w, stroke, pattern));
         match p {
             craft::pdf::interpret::Paint::Color(c) => {
-                let [r, g, b, a] = c.to_rgba().components();
-                let paint = self.colors.solid(c, inks).map_or_else(|| Paint::solid(Color::rgb(round3(r), round3(g), round3(b))), Native::paint);
-                (paint, a)
+                let [.., a] = c.to_rgba().components();
+                (self.colors.solid(c, inks).paint(), a)
             }
             craft::pdf::interpret::Paint::Pattern(pat) => match pat.as_ref() {
                 Pattern::Shading(sp) => {
@@ -1564,7 +1563,7 @@ impl<'p> Builder<'p> {
     /// as one painted white comes in (`key`, `gray` and `xf` as for [`Self::add_image_masked`]), so
     /// the two show the same pixels and share the image. `gray` is black where the mask paints:
     /// one that paints all of its area needs no opacity mask, and one that paints nothing leaves
-    /// no object. In a nested reading it keeps the opacity mask: in a soft mask, [`fold_stop_opacity`] takes a
+    /// no object. In a nested reading it keeps the opacity mask: in a soft mask, [`fold_opacity`] takes a
     /// gradient without one to cover what it masks.
     pub(super) fn fill_stencil(
         &mut self,

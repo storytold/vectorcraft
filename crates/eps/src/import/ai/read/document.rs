@@ -3,6 +3,7 @@ use super::art::{element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
+use super::profile::IntoProfile;
 use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
@@ -1755,12 +1756,26 @@ impl<'a> Reader<'a> {
                 }
             }
         }
+        let mut untagged = self.profile.tag(&mut doc);
+        // Without the entry that says they are in the profile, the samples of the images in data
+        // VectorCraft wrote may be sRGB numbers: those images stay untagged.
+        let images = if self.symbols_own_size && !self.profile.images { Default::default() } else { std::mem::take(&mut self.rgb_rasters) };
+        if let Some(mut into) = IntoProfile::new(&mut doc, &images, &self.foreign_groups) {
+            doc.art_roots_mut().for_each(|n| into.node(Arc::make_mut(n)));
+            brushes.iter_mut().flat_map(|(lib, _)| lib.iter_mut().flat_map(|b| b.art_mut())).for_each(|n| into.node(n));
+            self.warped_type.iter_mut().for_each(|w| into.node(&mut w.look));
+            self.dashed_type.iter_mut().for_each(|d| into.node(Arc::make_mut(&mut d.styled)));
+            self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner)).for_each(|n| into.node(n));
+            self.envelopes_drawn.iter_mut().for_each(|(_, n)| into.node(n));
+            untagged = untagged.or(into.note.map(str::to_string));
+            into.finish(&mut doc);
+        }
         let mut warnings = self.warnings;
         if let Some((lib, notes)) = brushes {
             vectorcraft_brush::store(&mut doc, &lib);
             warnings.extend(notes);
         }
-        warnings.extend(self.profile.tag(&mut doc));
+        warnings.extend(untagged);
         self.drawn_looks += self.pattern_looks.values().sum::<usize>();
         if self.drawn_looks > 0 {
             warnings.push(format!(

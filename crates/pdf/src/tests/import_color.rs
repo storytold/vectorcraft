@@ -1010,7 +1010,9 @@ fn colour_spaces_are_read_from_the_interpreters_debug_form() {
         ("ColorSpace(DeviceRgb)", 3, Space::Rgb),
         ("ColorSpace(ICCBased(ICCColor {..}))", 4, Space::Cmyk),
         ("ColorSpace(ICCBased(ICCColor {..}))", 1, Space::Gray),
-        ("ColorSpace(ICCBased(ICCColor {..}))", 3, Space::Other),
+        ("ColorSpace(ICCBased(ICCColor {..}))", 3, Space::Profiled),
+        ("ColorSpace(Indexed(Indexed { base: ColorSpace(DeviceRgb), present: 2 }))", 1, Space::Rgb),
+        ("ColorSpace(Indexed(Indexed { base: ColorSpace(DeviceCmyk), present: 2 }))", 1, Space::Other),
         ("ColorSpace(Lab(Lab { range: [] }))", 3, Space::Other),
         ("ColorSpace(Separation(Separation { tint_transform: Function(Type2(..)) }))", 1, Space::Other),
         ("ColorSpace(DeviceCmyk)", 3, Space::Other),
@@ -1089,6 +1091,82 @@ fn rgb_numbers_stand_in_editor_documents_only() {
     };
     assert!(near(color(true), Color::rgb(0.2, 0.6, 0.4)), "{:?}", color(true));
     assert!(!near(color(false), Color::rgb(0.2, 0.6, 0.4)), "{:?}", color(false));
+}
+
+/// The report tells when colors came in as sRGB numbers, as those in a calibrated RGB space and in
+/// Lab do: not for DeviceRGB, for a profile marked as sRGB, or when an editor's document keeps its
+/// numbers, which in CalRGB it doesn't.
+#[test]
+fn colors_read_as_srgb_are_reported() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB};
+    let f = first_extra(1);
+    let calibrated = "/CS0 [/CalRGB << /WhitePoint [0.9505 1 1.089] /Gamma [1.8 1.8 1.8] >>]";
+    let icc = format!("/CS0 [/ICCBased {f} 0 R]");
+    let p3 = cms::icc_bytes(DISPLAY_P3).unwrap().to_vec();
+    // The device model field of the profile's header marks it.
+    let mut srgb = cms::icc_bytes(SRGB).unwrap().to_vec();
+    srgb[52..56].copy_from_slice(b"sRGB");
+    for (what, spaces, profile, uncalibrated_rgb, want) in [
+        ("an ICC profile", icc.as_str(), &p3, false, true),
+        ("CalRGB", calibrated, &p3, false, true),
+        ("CalRGB, numbers kept", calibrated, &p3, true, true),
+        ("Lab", "/CS0 [/Lab << /WhitePoint [0.9505 1 1.089] >>]", &p3, false, true),
+        ("numbers kept", icc.as_str(), &p3, true, false),
+        ("the sRGB profile", icc.as_str(), &srgb, false, false),
+        ("DeviceRGB", "/CS0 /DeviceRGB", &p3, false, false),
+    ] {
+        let object = vectorcraft_testkit::pdf::rgb_profile_object(profile);
+        let mut page = page_with(spaces, &[("CS0", "0.8 0.3 0.3")]);
+        page.entries = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into();
+        let bytes = pdf_with(&[page], &[&object], None);
+        let read = import_with_report(&bytes, &ImportOptions { uncalibrated_rgb, ..Default::default() }).unwrap();
+        assert_eq!(read.srgb_but.is_some(), want, "{what}: {:?}", fills(&read.document));
+    }
+}
+
+/// Beside colors that came in as sRGB numbers, those of DeviceRGB, through a palette too, of an ink
+/// and of several inks over DeviceRGB are told apart, with the ones a gradient's opacity adds between
+/// its own. A color in an ICC profile has its own numbers for a document of that profile only, when
+/// the profile was looked for.
+#[test]
+fn the_files_own_rgb_numbers_are_told_from_srgb_ones() {
+    use crate::IccDigest;
+    use vectorcraft_color::cms::{self, DISPLAY_P3};
+    let f = first_extra(1);
+    let p3 = cms::icc_bytes(DISPLAY_P3).unwrap().to_vec();
+    let leafy = "<< /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [0.2 0.7 0.1] /N 1 >>";
+    let both = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1] /Length 10 >>\nstream\n{ 0.25 }  \nendstream";
+    let spaces = format!(
+        "/CS0 [/ICCBased {f} 0 R] /CS1 /DeviceRGB /CS2 [/Separation /Leafy [/ICCBased {f} 0 R] {leafy}] \
+         /CS3 [/DeviceN [/Rust /Moss] /DeviceRGB {} 0 R] /CS4 [/Indexed /DeviceRGB 1 <000000336699>]",
+        f + 1
+    );
+    let page = page_with(&spaces, &[("CS0", "0.1 0.9 0.2"), ("CS1", "0.4 0.5 0.6"), ("CS2", "1"), ("CS3", "0.5 0.75"), ("CS4", "1")]);
+    let bytes = pdf_with(&[page], &[&vectorcraft_testkit::pdf::rgb_profile_object(&p3), both], None);
+    let of = IccDigest::of(&p3);
+    let other = IccDigest::of(&p3[1..]);
+    for (placed, profile, first) in
+        [(true, Some(of), Some(Color::rgb(0.1, 0.9, 0.2))), (true, Some(other), None), (true, None, None), (false, Some(of), None)]
+    {
+        let read = import_with_report(&bytes, &ImportOptions { placed, ..Default::default() }).unwrap();
+        let numbers = read.srgb_but.unwrap();
+        let colors: Vec<Color> = fills(&read.document).iter().map(|p| solid(p).0).collect();
+        let kept: Vec<Option<Color>> = colors.iter().map(|c| numbers.of(c, profile)).collect();
+        let mut want: Vec<Option<Color>> = colors.iter().copied().map(Some).collect();
+        want[0] = first;
+        assert_eq!((kept.len(), &kept), (5, &want), "{placed} {profile:?}");
+    }
+
+    let pdf = craft::pdf::syntax::Pdf::new(bytes).unwrap();
+    let mut c = Colors::new(&pdf, vec![]);
+    let stop = |c: &mut Colors<'_>, space, offset, rgb| GradientStop::new(offset, c.interpreted(space, &[], rgb));
+    let device = [stop(&mut c, Space::Rgb, 0.0, [0.2, 0.0, 0.0]), stop(&mut c, Space::Rgb, 1.0, [0.6, 0.0, 0.0])];
+    let calibrated = [stop(&mut c, Space::Other, 0.0, [0.0, 0.2, 0.0]), stop(&mut c, Space::Other, 1.0, [0.0, 0.6, 0.0])];
+    let mixed = [GradientStop::new(0.5, Color::rgb(0.4, 0.0, 0.0)), GradientStop::new(0.5, Color::rgb(0.0, 0.4, 0.0))];
+    c.note_mixed(&device, &mixed[..1]);
+    c.note_mixed(&calibrated, &mixed[1..]);
+    let numbers = c.srgb_but(|| None).unwrap();
+    assert_eq!(mixed.map(|s| numbers.of(&s.color, None).is_some()), [true, false]);
 }
 
 /// The space the scan of a page holding colour spaces `spaces` finds for a Gold Separation (tint

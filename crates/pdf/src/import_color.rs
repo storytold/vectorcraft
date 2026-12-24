@@ -19,8 +19,10 @@ use craft::pdf::syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIden
 use craft::pdf::syntax::reader::{Reader, ReaderExt};
 use smallvec::SmallVec;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{Color, Paint, Swatch};
+use vectorcraft_color::{Color, GradientStop, Paint, Swatch};
 use vectorcraft_doc::separated::{InkPlate, MAX_NAME};
+
+use crate::import_profile::IccDigest;
 
 /// The longest `Debug` text read: a colour whose space is longer (a big sampled tint transform)
 /// imports as RGB.
@@ -195,6 +197,54 @@ enum Colorant {
     Unknown,
 }
 
+/// The numbers a file gives its RGB colors, by those the import gives them. Two of its colors that
+/// come in with the same numbers aren't told apart: ones the file has as they are come first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RgbNumbers {
+    /// Those that came in as the file gives them: in DeviceRGB, of the inks, and in `ICCBased` RGB
+    /// under [`Colors::uncalibrated_rgb`].
+    own: HashSet<[u32; 3]>,
+    /// Those of the colors that went through an ICC profile into sRGB, by the numbers that gave (the
+    /// first of several: colors outside sRGB can come in the same).
+    profiled: HashMap<[u32; 3], [f32; 3]>,
+    /// The one profile of the file's `ICCBased` RGB spaces, when it was looked for.
+    profile: Option<IccDigest>,
+}
+
+impl RgbNumbers {
+    /// The numbers the file gives the RGB color `color` of its art, in a document of the profile
+    /// `profile`: those `color` has already or, for a color in that same profile, its own. `None`:
+    /// `color` is in sRGB numbers.
+    pub fn of(&self, color: &Color, profile: Option<IccDigest>) -> Option<Color> {
+        if self.is_own(color) {
+            return Some(*color);
+        }
+        profile.filter(|_| profile == self.profile)?;
+        let [r, g, b] = *self.profiled.get(&Self::bits(color)?)?;
+        Some(Color::rgb(r, g, b))
+    }
+
+    fn own(&mut self, color: &Color) {
+        self.own.extend(Self::bits(color));
+    }
+
+    fn is_own(&self, color: &Color) -> bool {
+        Self::bits(color).is_some_and(|bits| self.own.contains(&bits))
+    }
+
+    /// `color` came from the components `comps` through an ICC profile.
+    fn profiled(&mut self, color: &Color, comps: &[f32]) {
+        if let (Some(bits), &[r, g, b]) = (Self::bits(color), comps) {
+            self.profiled.entry(bits).or_insert([r, g, b].map(|v| round3(v.clamp(0.0, 1.0))));
+        }
+    }
+
+    fn bits(color: &Color) -> Option<[u32; 3]> {
+        let Color::Rgb { r, g, b } = *color else { return None };
+        Some([r, g, b].map(f32::to_bits))
+    }
+}
+
 /// The tints of a Separation or DeviceN color, one per colorant ([`Colors::ink_tints`]).
 pub(crate) type Tints = SmallVec<[f32; 4]>;
 
@@ -205,6 +255,8 @@ struct InkSpace {
     device_n: bool,
     names: Vec<String>,
     colorants: Vec<Colorant>,
+    /// Its alternate space is DeviceRGB.
+    device_rgb: bool,
 }
 
 struct Ink {
@@ -227,6 +279,8 @@ pub(crate) enum Space {
     Cmyk,
     /// A Separation or DeviceN space (index into `Colors::spaces`).
     Inks(usize),
+    /// An `ICCBased` RGB space whose colors go through its profile into sRGB.
+    Profiled,
     /// Anything else: RGB through the interpreter.
     Other,
 }
@@ -266,6 +320,10 @@ pub(crate) struct Colors<'p> {
     /// on for an editor's own document (`.ai`), so its art keeps the RGB numbers the file has; off
     /// for PDFs, whose profiles stand.
     pub uncalibrated_rgb: bool,
+    /// Some color went through its space into sRGB ([`Colors::interpreted`]).
+    srgb: bool,
+    /// The numbers the file gives the RGB colors of the art.
+    rgb_numbers: RgbNumbers,
     /// Some colour was painted in an `ICCBased` CMYK space (the document may take its profile,
     /// [`crate::import_profile`]).
     pub icc_cmyk: bool,
@@ -331,6 +389,8 @@ impl<'p> Colors<'p> {
             mixed: false,
             lost_tints: false,
             uncalibrated_rgb: false,
+            srgb: false,
+            rgb_numbers: RgbNumbers::default(),
             icc_cmyk: false,
         }
     }
@@ -345,9 +405,9 @@ impl<'p> Colors<'p> {
         name
     }
 
-    /// A solid color in its own model; `None`: use its RGB. `inks`: the colorant names of the
-    /// space the page's walk found it painted in ([`Colors::space_of`]).
-    pub fn solid(&mut self, c: &craft::pdf::interpret::color::Color, inks: Option<&[String]>) -> Option<Native> {
+    /// A solid color in its own model, else its RGB. `inks`: the colorant names of the space the
+    /// page's walk found it painted in ([`Colors::space_of`]).
+    pub fn solid(&mut self, c: &craft::pdf::interpret::color::Color, inks: Option<&[String]>) -> Native {
         let mapped = debug_text(c).and_then(|t| {
             let (space, comps) = split_color(&t)?;
             let space = self.space_of(space, comps.len(), inks);
@@ -355,7 +415,53 @@ impl<'p> Colors<'p> {
         });
         let (space, comps) = mapped.unwrap_or((Space::Other, vec![]));
         self.count(space);
-        self.native(space, &comps)
+        self.native(space, &comps).unwrap_or_else(|| {
+            let [r, g, b, _] = c.to_rgba().components();
+            Native::plain(self.interpreted(space, &comps, [r, g, b]))
+        })
+    }
+
+    /// The color of the RGB numbers `rgb` that the interpreter gives for a color of `space`, noted as
+    /// the space's own numbers or as sRGB ones. `comps`: its components, none when they aren't known.
+    pub fn interpreted(&mut self, space: Space, comps: &[f32], rgb: [f32; 3]) -> Color {
+        let [r, g, b] = rgb.map(round3);
+        let color = Color::rgb(r, g, b);
+        let own = match space {
+            Space::Rgb => true,
+            Space::Inks(i) => self.spaces.get(i).is_some_and(|s| s.device_rgb),
+            Space::Profiled => {
+                self.rgb_numbers.profiled(&color, comps);
+                false
+            }
+            Space::Gray | Space::IccRgb | Space::Cmyk | Space::Other => false,
+        };
+        if own {
+            self.rgb_numbers.own(&color);
+        } else {
+            self.srgb = true;
+        }
+        color
+    }
+
+    /// The colors of `mixed`, mixed from those of `of`, are the file's own numbers when all of `of`'s
+    /// are.
+    pub fn note_mixed(&mut self, of: &[GradientStop], mixed: &[GradientStop]) {
+        if of.iter().all(|s| self.rgb_numbers.is_own(&s.color)) {
+            mixed.iter().for_each(|s| self.rgb_numbers.own(&s.color));
+        }
+    }
+
+    /// When some of the art's colors came in as sRGB numbers, those the file gives its RGB colors
+    /// ([`crate::ImportReport::srgb_but`]). `profile` finds the one of its `ICCBased` RGB spaces.
+    pub fn srgb_but(&mut self, profile: impl FnOnce() -> Option<IccDigest>) -> Option<RgbNumbers> {
+        if !self.srgb {
+            return None;
+        }
+        let mut numbers = std::mem::take(&mut self.rgb_numbers);
+        if !numbers.profiled.is_empty() {
+            numbers.profile = profile();
+        }
+        Some(numbers)
     }
 
     /// The space shading colors are in, for [`Colors::native`]; `n`: its component count. `inks`
@@ -375,7 +481,7 @@ impl<'p> Colors<'p> {
     pub fn count(&mut self, space: Space) {
         match space {
             Space::Cmyk => self.cmyk += 1,
-            Space::Rgb | Space::IccRgb | Space::Other => self.rgb += 1,
+            Space::Rgb | Space::IccRgb | Space::Profiled | Space::Other => self.rgb += 1,
             Space::Gray | Space::Inks(_) => {}
         }
     }
@@ -398,7 +504,15 @@ impl<'p> Colors<'p> {
         match (kind, n) {
             ("DeviceGray" | "ICCBased", 1) => Space::Gray,
             ("DeviceRgb", 3) => Space::Rgb,
-            ("ICCBased", 3) if self.uncalibrated_rgb => Space::IccRgb,
+            ("ICCBased", 3) => {
+                if self.uncalibrated_rgb {
+                    Space::IccRgb
+                } else {
+                    Space::Profiled
+                }
+            }
+            // Its palette's colors are DeviceRGB ones.
+            ("Indexed", 1) if inner.contains("base: ColorSpace(DeviceRgb)") => Space::Rgb,
             ("ICCBased", 4) => {
                 self.icc_cmyk = true;
                 Space::Cmyk
@@ -417,6 +531,8 @@ impl<'p> Colors<'p> {
                     // same here: without names from the walk, which inks this color uses can't be
                     // told.
                     Some((i, first)) if found.all(|(_, s)| s.names == first.names) => Space::Inks(i),
+                    // Its RGB is the tint transform's, in the alternate space.
+                    _ if inner.contains("alternate_space: ColorSpace(DeviceRgb)") => Space::Rgb,
                     _ => Space::Other,
                 }
             }
@@ -628,9 +744,18 @@ impl<'p> Colors<'p> {
         match space {
             Space::Gray => Some(Native::plain(Color::gray(round3(1.0 - c(0))))),
             Space::Cmyk => Some(Native::plain(Color::cmyk(c(0), c(1), c(2), c(3)))),
-            Space::IccRgb => Some(Native::plain(Color::rgb(c(0), c(1), c(2)))),
-            Space::Rgb | Space::Other => None,
-            Space::Inks(i) => self.inks_color(i, comps),
+            Space::IccRgb => {
+                let color = Color::rgb(c(0), c(1), c(2));
+                self.rgb_numbers.own(&color);
+                Some(Native::plain(color))
+            }
+            Space::Rgb | Space::Profiled | Space::Other => None,
+            Space::Inks(i) => {
+                let native = self.inks_color(i, comps)?;
+                // An ink's color has the numbers of its alternate space, in art that loses its link too.
+                self.rgb_numbers.own(&native.color);
+                Some(native)
+            }
         }
     }
 
@@ -806,7 +931,9 @@ impl<'p> Colors<'p> {
     fn ink_space(&mut self, a: &Array<'_>) -> Option<()> {
         let mut it = a.flex_iter();
         let (device_n, names) = ink_names(&mut it)?;
-        let alt = alt_model(&it.next::<Object<'_>>()?);
+        let alternate = it.next::<Object<'_>>()?;
+        let alt = alt_model(&alternate);
+        let device_rgb = matches!((&alternate, alt), (Object::Name(_), Some(Alt::Rgb)));
         let tint = Function::new(&it.next::<Object<'_>>()?)?;
         let key = debug_text(&tint)?;
         // (PDF's limit is 32 colorants; each gets a vector of that length below.)
@@ -832,7 +959,7 @@ impl<'p> Colors<'p> {
                 },
             })
             .collect();
-        self.spaces.push(InkSpace { key, device_n, names, colorants });
+        self.spaces.push(InkSpace { key, device_n, names, colorants, device_rgb });
         Some(())
     }
 

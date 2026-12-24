@@ -65,10 +65,7 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
     for s in pieces.iter().flatten() {
         colors.mark_inks(space, &s.tints);
     }
-    let mut stop_at = |s: &Sample, offset: f32| -> GradientStop {
-        let [r, g, b] = s.rgb;
-        shading_stop(colors, space, s.stop_components(at).as_deref(), offset, Color::rgb(r, g, b))
-    };
+    let mut stop_at = |s: &Sample, offset: f32| -> GradientStop { shading_stop(colors, space, s.stop_components(at).as_deref(), offset, s.rgb) };
     let p = |x: f32, y: f32| Point::new(x as f64, y as f64);
     let (kind, geom, stops) = if *axial {
         // Its lines of one color are square to its axis in its own space, not after an uneven scale.
@@ -95,15 +92,15 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
 /// A shading's stop at `offset` of components `comps` of `space` in their own model, linked to
 /// its spot swatch at its tint (with the process plates it prints with, looking like `rgb`, the
 /// colour the file gives it); `rgb` when the components can't be read or kept.
-fn shading_stop(colors: &mut Colors<'_>, space: Space, comps: Option<&[f32]>, offset: f32, rgb: Color) -> GradientStop {
-    let Some(v) = comps else { return GradientStop::new(offset, rgb) };
+fn shading_stop(colors: &mut Colors<'_>, space: Space, comps: Option<&[f32]>, offset: f32, rgb: [f32; 3]) -> GradientStop {
+    let Some(v) = comps else { return GradientStop::new(offset, colors.interpreted(space, &[], rgb)) };
     if let Some((name, tint, plates)) = colors.ink_with_plates(space, v) {
-        return GradientStop { swatch: Some(name), tint, plates: Some(plates), ..GradientStop::new(offset, rgb) };
+        return GradientStop { swatch: Some(name), tint, plates: Some(plates), ..GradientStop::new(offset, colors.interpreted(space, v, rgb)) };
     }
     match colors.native(space, v) {
         Some(Native { color, link: Some((name, tint)) }) => GradientStop { swatch: Some(name), tint, ..GradientStop::new(offset, color) },
         Some(Native { color, link: None }) => GradientStop::new(offset, color),
-        None => GradientStop::new(offset, rgb),
+        None => GradientStop::new(offset, colors.interpreted(space, v, rgb)),
     }
 }
 
@@ -483,7 +480,14 @@ pub(crate) fn function_paint(
         .or_else(|| function_diamond(sp, colors, inks, budget));
     Some(match gradient {
         Some(g) => FunctionPaint::Gradient(Box::new(g)),
-        None => function_average(sp, budget).map_or(FunctionPaint::Unread, FunctionPaint::Average),
+        None => match function_average(sp, budget) {
+            Some(rgb) => {
+                let cs = &sp.shading.color_space;
+                let space = colors.find_space(cs, cs.components(), inks);
+                FunctionPaint::Average(colors.interpreted(space, &[], rgb))
+            }
+            None => FunctionPaint::Unread,
+        },
     })
 }
 
@@ -903,10 +907,7 @@ fn function_stops(
         return None;
     }
     colors.count(space);
-    let stop = |s: &Sample| {
-        let [r, g, b] = s.rgb.map(round3);
-        shading_stop(colors, space, s.stop_components(value).as_deref(), s.offset, Color::rgb(r, g, b))
-    };
+    let stop = |s: &Sample| shading_stop(colors, space, s.stop_components(value).as_deref(), s.offset, s.rgb);
     Some((kept.iter().map(stop).collect(), lost_tints))
 }
 
@@ -1023,7 +1024,7 @@ fn a_tight_budget_prioritizes_the_visible_edge_of_a_mixed_span() {
 
 /// The colour a function-based shading averages to over its domain, for one that has no gradient
 /// ([`function_gradient`]); `None` for other shadings, or when `budget` runs out.
-fn function_average(sp: &ShadingPattern, budget: &FunctionBudget) -> Option<Color> {
+fn function_average(sp: &ShadingPattern, budget: &FunctionBudget) -> Option<[f32; 3]> {
     let (function, [x0, x1, y0, y1]) = function_domain(sp)?;
     let mut sum = [0.0f32; 3];
     for j in 0..=FUNCTION_GRID {
@@ -1033,7 +1034,7 @@ fn function_average(sp: &ShadingPattern, budget: &FunctionBudget) -> Option<Colo
         }
     }
     let n = ((FUNCTION_GRID + 1) * (FUNCTION_GRID + 1)) as f32;
-    Some(Color::rgb(round3(sum[0] / n), round3(sum[1] / n), round3(sum[2] / n)))
+    Some(sum.map(|v| v / n))
 }
 
 /// Where an axial or radial shading that doesn't extend at both ends paints, as a clip path in
@@ -1113,7 +1114,7 @@ fn mesh_color(v: &[f32], function: Option<&ShadingFunction>, sp: &ShadingPattern
     let space = colors.shading_space(&sp.shading.color_space, comps.len(), inks);
     colors.native(space, &comps).map(|n| n.color).unwrap_or_else(|| {
         let [r, g, b, _] = sp.shading.color_space.to_rgba(&comps, 1.0, false).components();
-        Color::rgb(round3(r), round3(g), round3(b))
+        colors.interpreted(space, &comps, [r, g, b])
     })
 }
 
@@ -1252,6 +1253,16 @@ pub(crate) fn fold_stop_opacity(content: &Node, mask: &OpacityMask) -> Option<No
         *item.paint_mut() = Paint::Gradient(Box::new(paint));
     }
     Some(out)
+}
+
+/// [`fold_stop_opacity`], the colors of the stops it adds noted in `colors` as those they are mixed
+/// from.
+pub(crate) fn fold_opacity(content: &Node, mask: &OpacityMask, colors: &mut Colors<'_>) -> Option<Node> {
+    let folded = fold_stop_opacity(content, mask)?;
+    if let (Some(from), Some(to)) = (only_gradient(content), only_gradient(&folded)) {
+        colors.note_mixed(&from.gradient.stops, &to.gradient.stops);
+    }
+    Some(folded)
 }
 
 /// `node` (filling `bounds`) clipped to `clip`: a clip group.

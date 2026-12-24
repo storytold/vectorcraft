@@ -356,6 +356,11 @@ pub(crate) const PATTERN_RASTER_CANVAS: &str = "%VectorCraftPatternRasterSpace: 
 /// layers that don't print.
 pub(crate) const TEMPLATE_LAYERS_FLAGGED: &str = "%VectorCraftTemplateLayers: Flagged";
 
+/// Private integer key, 1, beside the ICC profile of the `/Document` dictionary: the samples of all
+/// the RGB images are numbers in that profile. VectorCraft's data with a profile and without this
+/// key can have images in sRGB.
+pub(crate) const IMAGES_IN_PROFILE: &str = "VectorCraftImagesInProfile";
+
 /// The first line of a PostScript file (the DSC version comment).
 const PS_HEADER: &str = "%!PS-Adobe-3.0"; // brand-ok: the PostScript header comment
 
@@ -576,7 +581,7 @@ fn export_held_inner(
             "RGB images whose pixels aren't in the assigned color profile “{name}” keep their own numbers in the editing data for other apps, which may show their colors differently"
         ));
     }
-    document_data(&mut s, doc, to_art, origin, &library, o.version, profile.as_deref());
+    document_data(&mut s, doc, to_art, origin, &library, o.version, profile.as_deref().map(|icc| (icc, !w.other_rgb)));
     if !w.texts.is_empty() {
         s.push_str(&w.texts.section(doc));
     }
@@ -1176,8 +1181,17 @@ fn ruler_units(u: Unit) -> u8 {
 /// then the index of the active artboard (`CropAreaActive`: the one [`Document::opened_artboard`]
 /// names, else the first), the canvas's size and the `library` of variables. They are written in
 /// the `/Recorded` part of the dictionary, followed by the `/NotRecorded` part, which holds the
-/// document's ICC `profile`, if any ([`assigned_profile`]).
-fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64), library: &str, version: AiVersion, profile: Option<&[u8]>) {
+/// document's ICC `profile`, if any ([`assigned_profile`]), with whether the samples of all its RGB
+/// images are numbers in it ([`IMAGES_IN_PROFILE`]).
+fn document_data(
+    s: &mut String,
+    doc: &Document,
+    to_art: Affine,
+    origin: (f64, f64),
+    library: &str,
+    version: AiVersion,
+    profile: Option<(&[u8], bool)>,
+) {
     let active = doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0);
     s.push_str("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Array :\n");
     match version {
@@ -1194,10 +1208,13 @@ fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f
     }
     s.push_str("%_; /Recorded ,\n%_/Dictionary : /NotRecorded ,\n");
     // The profile's bytes as a `/Binary` entry in comment lines, then their count.
-    if let Some(bytes) = profile {
+    if let Some((bytes, images)) = profile {
         s.push_str("%_/Binary : /ASCII85Decode ,\n");
         ps::push_ascii85_comments(s, bytes);
         let _ = writeln!(s, "%_; (AI12 Document Profile Data) ,\n%_{} /Int (AI12 Document Profile Size) ,", bytes.len());
+        if images && doc.color_mode == vectorcraft_doc::ColorMode::Rgb {
+            let _ = writeln!(s, "%_1 /Int ({IMAGES_IN_PROFILE}) ,");
+        }
     }
     s.push_str("%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n");
 }

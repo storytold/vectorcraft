@@ -247,6 +247,11 @@ pub(crate) fn cmyk_profile(s: &Stream<'_>) -> Option<Vec<u8>> {
     profile_of(s, 4, *b"CMYK")
 }
 
+/// The three-component RGB profile stream `s` holds, when an image can be tagged with it.
+pub(crate) fn rgb_profile(s: &Stream<'_>) -> Option<Vec<u8>> {
+    profile_of(s, 3, *b"RGB ")
+}
+
 /// The profile of `n` components and color space `space` that stream `s` holds, when an image
 /// can be tagged with it ([`valid_icc`], at most [`MAX_ICC`] bytes).
 fn profile_of(s: &Stream<'_>, n: u8, space: [u8; 4]) -> Option<Vec<u8>> {

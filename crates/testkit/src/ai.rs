@@ -386,6 +386,13 @@ pub fn ai_with_color_spaces(private: &[u8], page: &str, color_spaces: &str, extr
     with_parts_and(&[first, second], page, "AIPrivateData", "", "", "", (color_spaces, extra))
 }
 
+/// [`pdf`] whose page has the color spaces `color_spaces`, with `extra` objects, as
+/// [`ai_with_color_spaces`].
+pub fn pdf_with_color_spaces(private: &[u8], page: &str, color_spaces: &str, extra: &[&str]) -> Vec<u8> {
+    let (first, second) = private.split_at(private.len() / 2);
+    with_parts_and(&[first, second], page, "AIPDFPrivateData", "", "", "", (color_spaces, extra))
+}
+
 /// The file of [`ai`] and [`pdf`], with `private` in the streams `{key}1` and `{key}2`, `entries`
 /// more in the page dictionary and `content` more in its content stream's dictionary.
 fn with_private(private: &[u8], page: &str, key: &str, entries: &str, content: &str) -> Vec<u8> {

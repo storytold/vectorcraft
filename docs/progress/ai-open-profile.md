@@ -2,4 +2,4 @@ A `.ai` file opened from its editing data keeps the color profile that data hold
 
 A profile that is damaged, larger than 16 MB, shorter or longer than the size the file gives, or made for the other color mode is left out with a warning, and the art opens as before. When the editing data holds a CMYK profile, the document takes it instead of the PDF part's. Any file of the sRGB profile gives the document the built-in sRGB profile.
 
-RGB images in the editing data still open without a profile, so their pixels are read as sRGB.
+When the document takes an RGB profile other than sRGB, the RGB images in the editing data carry it too, so their pixels show through it as the colors beside them do. When the copies of the profile would take more than 256 MB, the images open as sRGB with a warning instead. The colors that a placed PDF, or the page of a PDF with editing data, has in a calibrated RGB space are converted to that profile. A file that VectorCraft saved says whether its images are in the profile. Files it saved before do not say so, and their images keep opening as sRGB.

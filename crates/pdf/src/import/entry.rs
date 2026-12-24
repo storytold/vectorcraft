@@ -455,7 +455,8 @@ fn read_opened(
     b.unsure = route && ocgs.list.iter().any(|g| (all_on && !g.on) || !g.print);
     b.warnings = notes;
     b.intent_cmyk = crate::import_image::output_intent_cmyk(pdf);
-    b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && picked.iter().filter_map(|&n| pages.get(n)).any(crate::pages::has_private_data);
+    let edited = picked.iter().filter_map(|&n| pages.get(n)).any(crate::pages::has_private_data);
+    b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && edited;
     let cache = InterpreterCache::new();
     let mut x = 0.0;
     // Where the next page's art may begin (a `.ai` page's art reaches past its artboard).
@@ -664,6 +665,7 @@ fn read_opened(
         (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
     }
     // CMYK colours painted in `ICCBased` spaces of one profile: the document takes that profile.
+    let srgb_but = b.colors.srgb_but(|| if opts.placed || edited { crate::import_profile::rgb_profile(original) } else { None });
     let icc_cmyk = b.colors.icc_cmyk;
     if icc_cmyk {
         crate::import_profile::adopt_cmyk(original, || true, &mut doc, &mut b.warnings);
@@ -714,6 +716,7 @@ fn read_opened(
         bounding_source,
         graphic_style_trim_transform,
         user_unit,
+        srgb_but,
     })
 }
 

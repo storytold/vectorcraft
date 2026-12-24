@@ -52,12 +52,13 @@ mod forms;
 mod images;
 mod import;
 mod import_color;
+pub use import_color::RgbNumbers;
 mod import_fonts;
 mod import_image;
 mod import_lines;
 mod import_mask;
 mod import_profile;
-pub use import_profile::{is_cmyk_profile_note, tag_icc};
+pub use import_profile::{IccDigest, is_cmyk_profile_note, tag_icc};
 mod import_scan;
 mod import_shading;
 mod import_syllables;
@@ -175,6 +176,9 @@ pub struct ImportOptions {
     /// The file is an editor's own document (`.ai`): RGB in its `ICCBased` spaces keeps its numbers
     /// (see `Colors::uncalibrated_rgb`). Off for PDFs, whose profiles stand.
     pub uncalibrated_rgb: bool,
+    /// The art goes into a document that may have an RGB profile: [`ImportReport::srgb_but`] looks for
+    /// the one of the file's `ICCBased` RGB spaces. It does for a page with editing data too.
+    pub placed: bool,
     /// Type in a font the file embeds and this machine lacks is drawn in glyphs built from the
     /// file's own, kept with the document (default); off, it is set in the fallback font, with the
     /// missing-font warning, as before.
@@ -192,6 +196,7 @@ impl Default for ImportOptions {
             text_as: TextAs::default(),
             layers: true,
             uncalibrated_rgb: false,
+            placed: false,
             embedded_fonts: true,
         }
     }
@@ -242,6 +247,11 @@ pub struct ImportReport {
     /// reader applies to that page (1 for a page without one). The page came in at its size in
     /// points, its numbers times this.
     pub user_unit: f64,
+    /// Some of the art's RGB colors came in converted to sRGB numbers, as those in a calibrated RGB
+    /// space do: all but the ones these numbers have as they are ([`RgbNumbers::of`]). An ICC profile
+    /// marked as sRGB reads as DeviceRGB, whose numbers are the file's. `None`: none came in
+    /// converted.
+    pub srgb_but: Option<RgbNumbers>,
 }
 
 /// Result of an export with non-fatal warnings (features approximated or dropped).

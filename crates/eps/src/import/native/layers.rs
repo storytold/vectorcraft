@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use vectorcraft_doc::cancel;
 
 use crate::PageFonts;
+use crate::import::rgb_profile::RgbProfile;
 
 use super::build::{
     PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, clear_compact_masks, reid_page_art,
@@ -244,7 +245,7 @@ pub fn layered_ai_with_mismatch(
         all.push(format!("{LAYERS_UNREAD} from its editing data ({why}): they come from its PDF part"));
         all
     };
-    let AiLayers { data, structure, alone, mut text, page_widths, page_frame, pdf_trim } = layers;
+    let AiLayers { data, structure, alone, mut text, page_widths, page_frame, pdf_trim, srgb_but } = layers;
     let (page, bounding_source) = match page_frame {
         AiPageFrame::Artboard => (Page::Artboard, None),
         AiPageFrame::BoundingBox(source) => (Page::Artboard, Some(source)),
@@ -323,6 +324,15 @@ pub fn layered_ai_with_mismatch(
     let (mut free, mut count) = (None, 0);
     let structure = structure.unwrap_or_else(&read);
     let layers_read = structure.is_ok();
+    // The layers' colors are numbers in the document's profile: the page's sRGB ones are converted
+    // to it, to be compared with them and to come in among them. The page as it was read stays for
+    // when the layers aren't used.
+    let in_profile = srgb_but.zip(structure.as_ref().ok().and_then(|s| RgbProfile::of(&s.doc))).map(|(own, profile)| {
+        let mut converted = visible.clone();
+        profile.convert_page(&mut converted, &own);
+        converted
+    });
+    let page_art = in_profile.as_ref().unwrap_or(&visible);
     // Bounding Box changes the output frame. When the original PDF page matches the only
     // declared artboard, use it for checking the editing copy against the page's artwork.
     // Keep the cropped PDF document for the normal fallback.
@@ -336,14 +346,14 @@ pub fn layered_ai_with_mismatch(
         if !matches_source(declared) || !matches_source(board.rect) {
             return None;
         }
-        let mut uncropped = visible.clone();
+        let mut uncropped = page_art.clone();
         uncropped.artboards[0].rect = source;
         Some((uncropped, page.rect + (board.rect.origin() - source.origin())))
     });
     let (mut page_inks, mut visual_mismatch) = (false, false);
     let built = structure.and_then(|structure| {
         count = structure.warped_type.envelope_count();
-        let visible_page = comparison.as_ref().map_or(&visible, |(uncropped, _)| uncropped);
+        let visible_page = comparison.as_ref().map_or(page_art, |(uncropped, _)| uncropped);
         build_weighing(
             structure,
             &data,
@@ -542,6 +552,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
                 page_widths,
                 page_frame: AiPageFrame::Artboard,
                 pdf_trim: None,
+                srgb_but: None,
             });
         }
     };
@@ -554,6 +565,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
+            srgb_but: None,
         });
     }
     // An image past the hard limits is read as an unread box, which the PDF part's art replaces.
@@ -568,6 +580,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
                 page_widths,
                 page_frame: AiPageFrame::Artboard,
                 pdf_trim: None,
+                srgb_but: None,
             });
         }
     };
@@ -586,11 +599,21 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
+            srgb_but: None,
         });
     }
     match build_without_page(structure, &data, pages, unit, &mut text, fonts) {
         Ok(Ok((doc, notes))) => Ok((doc, notes)),
-        Ok(_) => Err(AiLayers { data: Ok(data), structure: None, alone: None, text, page_widths, page_frame: AiPageFrame::Artboard, pdf_trim: None }),
+        Ok(_) => Err(AiLayers {
+            data: Ok(data),
+            structure: None,
+            alone: None,
+            text,
+            page_widths,
+            page_frame: AiPageFrame::Artboard,
+            pdf_trim: None,
+            srgb_but: None,
+        }),
         Err(structure) => Err(AiLayers {
             data: Ok(data),
             structure: Some(Ok(structure)),
@@ -599,6 +622,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
+            srgb_but: None,
         }),
     }
 }
@@ -626,6 +650,8 @@ pub struct AiLayers {
     text: Box<ReadText>,
     /// The widths the PDF part gives the characters of its fonts ([`Self::with_page_widths`]).
     page_widths: vectorcraft_pdf::PageWidths,
+    /// How the PDF part's RGB colors came in ([`Self::with_srgb_but`]).
+    srgb_but: Option<Box<vectorcraft_pdf::RgbNumbers>>,
 }
 
 struct AlonePageFrames {
@@ -665,7 +691,15 @@ impl AiLayers {
             page_widths: Default::default(),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
+            srgb_but: None,
         }
+    }
+
+    /// How the PDF part's RGB colors came in ([`vectorcraft_pdf::ImportReport::srgb_but`]): those in
+    /// sRGB numbers are converted to the RGB profile the editing copy tags the document with.
+    pub fn with_srgb_but(mut self, srgb_but: Option<vectorcraft_pdf::RgbNumbers>) -> Self {
+        self.srgb_but = srgb_but.map(Box::new);
+        self
     }
 
     /// Keep the original PDF frame available when the output is cropped to painted bounds.

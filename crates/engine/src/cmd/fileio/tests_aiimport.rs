@@ -126,6 +126,12 @@ fn an_ai_file_read_from_its_layers_alone_keeps_the_cmyk_profile_of_its_pdf_part(
 /// The sample's editing data in `mode`, its document data holding the profile `icc` as a save writes
 /// it.
 fn tagged_sample(mode: vectorcraft_doc::ColorMode, icc: &[u8]) -> Vec<u8> {
+    tagged_data(ai::sample_data(), mode, icc)
+}
+
+/// The editing data `data` in `mode`, its document data holding the profile `icc` as a save writes
+/// it.
+fn tagged_data(mut data: Vec<u8>, mode: vectorcraft_doc::ColorMode, icc: &[u8]) -> Vec<u8> {
     let mut doc = Document::new(200.0, 100.0);
     doc.color_mode = mode;
     vectorcraft_pdf::tag_icc(&mut doc, icc, mode).unwrap();
@@ -137,7 +143,6 @@ fn tagged_sample(mode: vectorcraft_doc::ColorMode, icc: &[u8]) -> Vec<u8> {
     let record =
         format!("%%EndSetup\n%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n{profile}%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n");
     let model = if mode == vectorcraft_doc::ColorMode::Cmyk { 2 } else { 1 };
-    let mut data = ai::sample_data();
     for (line, with) in [("%%EndComments\n", format!("%AI9_ColorModel: {model}\n%%EndComments\n")), ("%%EndSetup\n", record)] {
         let at = data.windows(line.len()).position(|w| w == line.as_bytes()).unwrap();
         data.splice(at..at + line.len(), with.into_bytes());
@@ -500,6 +505,35 @@ fn an_ai_unread_group_keeps_its_layers_and_live_neighbor() {
         "{result}"
     );
     assert!(result["warnings"].to_string().contains("`ZZ` (1)"), "{result}");
+}
+
+/// The page art that stands for an object the editing data of a PDF can't give comes in as numbers
+/// in the document's RGB profile, as the art read from the editing data is: the page's colors in
+/// that profile keep their numbers.
+#[test]
+fn a_pdfs_page_art_comes_in_the_rgb_profile_of_its_editing_data() {
+    use vectorcraft_color::{Color, Paint, cms};
+    let live = format!("0 1 1 0 0.8 0.3 0.3 Xa\n{}f", ai::rect(10.0, 10.0, 14.0, 14.0));
+    let unread = format!("u\n0 0 1 0 k\n{}f\nZZ\nU\n{}", ai::rect(50.0, 10.0, 54.0, 14.0), ai::named("Unread"));
+    let data = ai::editing_data(200.0, 100.0, &(ai::layer("Live", &live) + &ai::layer("Mixed", &unread)));
+    let icc = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let data = tagged_data(data.into_bytes(), vectorcraft_doc::ColorMode::Rgb, &icc);
+    let page = "/CS0 cs 0.8 0.3 0.3 scn 10 10 4 4 re f 50 10 4 4 re f";
+    let profile = vectorcraft_testkit::pdf::rgb_profile_object(&icc);
+    let file = ai::pdf_with_color_spaces(&compressed(&data), page, "/CS0 [/ICCBased 7 0 R]", &[&profile]);
+    let mut session = Session::new();
+    let result = open(&mut session, "tagged.pdf", &file, json!({})).unwrap();
+    let doc = &session.doc().unwrap().doc;
+    assert_eq!(names(&doc.layers), ["Live", "Mixed"], "{result}");
+    assert_eq!(doc.color_profiles.rgb.as_deref(), Some(cms::DISPLAY_P3), "{result}");
+    let stand_in = &doc.layers[1].children().unwrap()[0].children().unwrap()[0];
+    for (what, node) in [("read", &doc.layers[0].children().unwrap()[0]), ("from the page", stand_in)] {
+        let Some(Paint::Solid { color: Color::Rgb { r, g, b }, .. }) = node.appearance.fill().map(|f| &f.paint) else {
+            panic!("{what}: {:?}, {result}", node.appearance)
+        };
+        let near = [(*r, 0.8), (*g, 0.3), (*b, 0.3)].iter().all(|(got, want): &(f32, f32)| (got - want).abs() < 0.015);
+        assert!(near, "{what}: {r} {g} {b}, {result}");
+    }
 }
 
 #[test]

@@ -237,7 +237,7 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         let target = self.space().transform_rect_bbox(art_box);
-        let opts = vectorcraft_pdf::ImportOptions { layers: false, ..Default::default() };
+        let opts = vectorcraft_pdf::ImportOptions { layers: false, placed: true, ..Default::default() };
         let read = match cancel::quiet(|| vectorcraft_pdf::import_with_report(&pdf, &opts)) {
             Ok(r) => r,
             Err(e @ vectorcraft_pdf::PdfError::Cancelled) => return Err(e.to_string()),
@@ -272,6 +272,7 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let mut group = self.new_node(NodeKind::Group { children: art.into_iter().map(Arc::new).collect(), clip: false }, &gs);
         group.name = Some(NON_NATIVE_ART.into());
+        self.foreign_groups.insert(group.id, read.srgb_but.map(Arc::new));
         self.add(group, self.obj_hidden)
     }
 
@@ -750,7 +751,7 @@ impl<'a> Reader<'a> {
             && *bits == 8.0
             && let Some(blob) = Inks::new(w as u32, h as u32, samples.to_vec()).and_then(|i| ImageBlob::cmyk_tiff(&i))
         {
-            return self.add_raster(blob, opacity, &m, (w as u32, h as u32), None);
+            return self.add_raster(blob, false, opacity, &m, (w as u32, h as u32), None);
         }
         if mask {
             let paint = self.mask_paint();
@@ -801,7 +802,7 @@ impl<'a> Reader<'a> {
             self.image_left_out("an image VectorCraft can't read was left out");
             return Ok(());
         };
-        self.add_raster(ImageBlob::new("image/png", png), None, &m, (w as u32, h as u32), None)
+        self.add_raster(ImageBlob::new("image/png", png), channels == 3, None, &m, (w as u32, h as u32), None)
     }
 
     /// A one-channel image (`samples` of `bits` bits, `row` bytes a row) as a grayscale image
@@ -832,7 +833,7 @@ impl<'a> Reader<'a> {
             self.image_left_out("an image VectorCraft can't read was left out");
             return Ok(());
         };
-        self.add_raster(ImageBlob::new("image/png", png), alpha, m, (w, h), Some(paint))
+        self.add_raster(ImageBlob::new("image/png", png), false, alpha, m, (w, h), Some(paint))
     }
 
     /// The color that colorizes an image mask: the fill color, or black when the fill isn't a
@@ -929,7 +930,7 @@ impl<'a> Reader<'a> {
             let Some(png) = raster::gray1_png(samples, ow, oh, s.row().unwrap_or(0) as usize) else {
                 return self.too_large_image(m, s.w, s.h);
             };
-            return self.add_raster(ImageBlob::new("image/png", png), None, m, (ow, oh), colorize);
+            return self.add_raster(ImageBlob::new("image/png", png), false, None, m, (ow, oh), colorize);
         }
         let cmyk = s.channels == 4;
         // A colorized image's alpha channel becomes its opacity mask, as at its full size: a
@@ -963,7 +964,7 @@ impl<'a> Reader<'a> {
         if k > 1 {
             self.warn(&format!("an embedded image of {} × {} pixels was reduced to {ow} × {oh} pixels to keep the layers", s.w, s.h));
         }
-        self.add_raster(blob, mask.as_deref(), &m, (ow, oh), colorize)
+        self.add_raster(blob, s.channels == 3, mask.as_deref(), &m, (ow, oh), colorize)
     }
 
     /// An image of `w` × `h` pixels past the hard limits, which matrix `m` maps into art space: a
@@ -986,8 +987,16 @@ impl<'a> Reader<'a> {
     /// Add the image `blob` (`w` × `h` pixels), which the matrix `m` maps into art space, with
     /// `alpha` (its alpha channel, one byte a pixel) as its opacity mask when it hides part of the
     /// image, and `colorize` as the color that colorizes it. It is on `%_` lines when its samples
-    /// are ([`Self::image`]).
-    fn add_raster(&mut self, blob: ImageBlob, alpha: Option<&[u8]>, m: &[f64], (w, h): (u32, u32), colorize: Option<Paint>) -> Result<(), String> {
+    /// are ([`Self::image`]). `rgb`: its samples are RGB.
+    fn add_raster(
+        &mut self,
+        blob: ImageBlob,
+        rgb: bool,
+        alpha: Option<&[u8]>,
+        m: &[f64],
+        (w, h): (u32, u32),
+        colorize: Option<Paint>,
+    ) -> Result<(), String> {
         // The matrix is an art-space matrix (y up) applied to the pixels with their rows running
         // downwards, (u, -v): pixels → (u, -v) → art space. Flipping the matrix's result instead
         // gives the same place only when the image isn't rotated (b = c = 0).
@@ -1006,6 +1015,9 @@ impl<'a> Reader<'a> {
         }
         let mask = alpha.and_then(|a| self.alpha_mask(a, w, h, xf));
         let key = blob.content_key();
+        if rgb {
+            self.rgb_rasters.insert(key.clone());
+        }
         self.doc.images.entry(key.clone()).or_insert(blob);
         let im = ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
         // An image on `%_` lines is the copy of a styled object, as the other objects there are.

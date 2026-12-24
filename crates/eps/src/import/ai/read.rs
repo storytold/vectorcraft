@@ -586,6 +586,10 @@ struct Reader<'a> {
     assets: assets::Assets,
     /// The ICC profile of the `/Document` dictionary.
     profile: profile::ProfileRead<'a>,
+    /// The keys of the images whose samples are RGB, which have no profile of their own.
+    rgb_rasters: HashSet<String>,
+    /// The groups of non-native art ([`Reader::foreign_art`]), by their ids.
+    foreign_groups: HashMap<NodeId, profile::ForeignColors>,
     gradients: HashMap<String, Gradient>,
     /// The names the gradients and patterns get in the document, by their names in the file.
     global_names: ShownNames,
@@ -992,6 +996,8 @@ impl<'a> Reader<'a> {
             on_path: on_path::OnPath::default(),
             assets: assets::Assets::default(),
             profile: profile::ProfileRead::default(),
+            rgb_rasters: HashSet::new(),
+            foreign_groups: HashMap::new(),
             gradients: HashMap::new(),
             global_names: ShownNames::default(),
             gradient_def: None,

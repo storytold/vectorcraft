@@ -51,9 +51,28 @@ pub fn is_cmyk_profile_note(w: &str) -> bool {
     w == MIXED_CMYK_PROFILES || w.starts_with(UNUSABLE)
 }
 
-/// What the file's `ICCBased` CMYK spaces hold.
+/// The profile of the file's `ICCBased` RGB spaces, those of images too, when they all hold the same
+/// one.
+pub(crate) fn rgb_profile(pdf: &Pdf) -> Option<IccDigest> {
+    match profiles(pdf, 3, crate::import_image::rgb_profile) {
+        Profiles::One(bytes) => Some(IccDigest::of(&bytes)),
+        Profiles::None | Profiles::Mixed => None,
+    }
+}
+
+/// A digest of the bytes of an ICC profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IccDigest([u8; 32]);
+
+impl IccDigest {
+    pub fn of(icc: &[u8]) -> Self {
+        Self(Sha256::digest(icc).into())
+    }
+}
+
+/// What the file's `ICCBased` spaces of one color model hold.
 #[derive(Debug, PartialEq)]
-enum CmykProfiles {
+enum Profiles {
     /// None.
     None,
     /// One profile (the bytes of every such space are the same).
@@ -62,12 +81,13 @@ enum CmykProfiles {
     Mixed,
 }
 
-/// The profiles of every `[/ICCBased stream]` space of four components in `pdf`.
-fn cmyk_profiles(pdf: &Pdf) -> CmykProfiles {
-    let mut walk = Walk { seen: HashSet::new(), found: CmykProfiles::None };
+/// The profiles of every `[/ICCBased stream]` space of `components` components in `pdf`, each as
+/// `read` gives it.
+fn profiles(pdf: &Pdf, components: u8, read: fn(&Stream<'_>) -> Option<Vec<u8>>) -> Profiles {
+    let mut walk = Walk { components, read, seen: HashSet::new(), found: Profiles::None };
     for o in pdf.objects() {
         walk.visit(o, 0);
-        if walk.found == CmykProfiles::Mixed {
+        if walk.found == Profiles::Mixed {
             break;
         }
     }
@@ -75,16 +95,18 @@ fn cmyk_profiles(pdf: &Pdf) -> CmykProfiles {
 }
 
 struct Walk {
+    components: u8,
+    read: fn(&Stream<'_>) -> Option<Vec<u8>>,
     seen: HashSet<ObjectIdentifier>,
-    found: CmykProfiles,
+    found: Profiles,
 }
 
 impl Walk {
     fn visit(&mut self, o: Object<'_>, depth: u32) {
         if depth > MAX_DEPTH {
-            self.found = CmykProfiles::Mixed;
+            self.found = Profiles::Mixed;
         }
-        if self.found == CmykProfiles::Mixed {
+        if self.found == Profiles::Mixed {
             return;
         }
         match o {
@@ -104,14 +126,14 @@ impl Walk {
         }
     }
 
-    /// Note the profile of `a` when it is an `[/ICCBased stream]` space of four components.
+    /// Note the profile of `a` when it is an `[/ICCBased stream]` space of `components` components.
     fn icc_space(&mut self, a: &Array<'_>) {
         let mut it = a.flex_iter();
         if it.next::<Name<'_>>().is_none_or(|n| n.as_ref() != b"ICCBased") {
             return;
         }
         let Some(stream) = it.next::<Stream<'_>>() else { return };
-        if stream.dict().get::<u8>(b"N") != Some(4) {
+        if stream.dict().get::<u8>(b"N") != Some(self.components) {
             return;
         }
         if let Some(id) = stream.dict().obj_id()
@@ -120,13 +142,13 @@ impl Walk {
             return;
         }
         if self.seen.len() > MAX_STREAMS {
-            self.found = CmykProfiles::Mixed;
+            self.found = Profiles::Mixed;
             return;
         }
-        self.found = match (crate::import_image::cmyk_profile(&stream), std::mem::replace(&mut self.found, CmykProfiles::None)) {
-            (Some(bytes), CmykProfiles::None) => CmykProfiles::One(bytes),
-            (Some(bytes), CmykProfiles::One(first)) if bytes == first => CmykProfiles::One(first),
-            _ => CmykProfiles::Mixed,
+        self.found = match ((self.read)(&stream), std::mem::replace(&mut self.found, Profiles::None)) {
+            (Some(bytes), Profiles::None) => Profiles::One(bytes),
+            (Some(bytes), Profiles::One(first)) if bytes == first => Profiles::One(first),
+            _ => Profiles::Mixed,
         };
     }
 }
@@ -327,14 +349,14 @@ impl<'a> Device<'a> for Probe {
 /// such spaces), tag `doc` with the profile those spaces in `pdf` hold, if they all hold the same
 /// one; a warning in `warnings` when they don't or it can't be used.
 pub(crate) fn adopt_cmyk(pdf: &Pdf, painted: impl FnOnce() -> bool, doc: &mut Document, warnings: &mut Vec<String>) {
-    let profiles = cmyk_profiles(pdf);
-    if profiles == CmykProfiles::None || !painted() {
+    let profiles = profiles(pdf, 4, crate::import_image::cmyk_profile);
+    if profiles == Profiles::None || !painted() {
         return;
     }
     let warning = match profiles {
-        CmykProfiles::One(bytes) => tag_icc(doc, &bytes, ColorMode::Cmyk).err().map(|e| unusable(&e)),
-        CmykProfiles::Mixed => Some(MIXED_CMYK_PROFILES.to_string()),
-        CmykProfiles::None => None,
+        Profiles::One(bytes) => tag_icc(doc, &bytes, ColorMode::Cmyk).err().map(|e| unusable(&e)),
+        Profiles::Mixed => Some(MIXED_CMYK_PROFILES.to_string()),
+        Profiles::None => None,
     };
     if let Some(w) = warning.filter(|w| !warnings.contains(w)) {
         warnings.push(w);
