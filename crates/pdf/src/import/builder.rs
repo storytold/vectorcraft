@@ -1465,9 +1465,9 @@ impl<'p> Builder<'p> {
     /// Mesh shadings filling `region` (document space): gradient meshes, clipped to the region
     /// when they reach past it, or always (`clip`: a stroke's outline, which a mesh can lie
     /// within the box of without filling it).
-    pub(super) fn draw_meshes(&mut self, meshes: Vec<vectorcraft_doc::live::GradientMesh>, region: &BezPath, opacity: f32, clip: bool) {
+    pub(super) fn mesh_art(&mut self, meshes: Vec<vectorcraft_doc::live::GradientMesh>, region: &BezPath, opacity: f32, clip: bool) -> Option<Node> {
         let nodes: Vec<Arc<Node>> = meshes.into_iter().map(|m| Arc::new(Node::new(self.id(), NodeKind::Mesh(m)))).collect();
-        let Some(art) = bounds(&nodes) else { return };
+        let art = bounds(&nodes)?;
         let mut content = match <[Arc<Node>; 1]>::try_from(nodes) {
             Ok([one]) => Arc::unwrap_or_clone(one),
             Err(all) => Node::group(self.id(), all),
@@ -1477,7 +1477,37 @@ impl<'p> Builder<'p> {
             let clip = self.clip_node(region, FillRule::NonZero);
             content = clipped(clip, content, self.id());
         }
-        self.push_node(content);
+        Some(content)
+    }
+
+    /// Add `art`, painted with a shading: clipped to `band` (even-odd) where the shading stops at
+    /// its ends, over `under`, the same shape in the shading's background, and both clipped to
+    /// `boxed`, the shading's box. The background and the art are one paint: the opacity given
+    /// with `under` (left out of both) applies to them together.
+    pub(super) fn push_shaded(&mut self, art: Option<Node>, band: Option<&BezPath>, boxed: Option<&BezPath>, under: Option<(Node, f32)>) {
+        let wrap = |b: &mut Self, path: Option<&BezPath>, rule: FillRule, n: Node| match path {
+            Some(path) => {
+                let clip = b.clip_node(path, rule);
+                clipped(clip, n, b.id())
+            }
+            None => n,
+        };
+        let art = art.map(|art| wrap(self, band, FillRule::EvenOdd, art));
+        let node = match (under, art) {
+            (Some((under, opacity)), art) => {
+                let mut both = Node::group(self.id(), std::iter::once(under).chain(art).map(Arc::new).collect());
+                both.opacity = opacity;
+                both
+            }
+            (None, Some(art)) => art,
+            (None, None) => return,
+        };
+        let mut node = wrap(self, boxed, FillRule::NonZero, node);
+        // `push_node` leaves the blend mode of containers alone; this one is a single paint.
+        if node.is_container() {
+            node.blend = self.blend;
+        }
+        self.push_node(node);
     }
 
     /// The family and style of font `key` (drawing glyph `o`): the installed face of its PostScript

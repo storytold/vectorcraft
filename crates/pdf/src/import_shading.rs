@@ -1,6 +1,7 @@
 //! Shadings: axial and radial ones become gradients (their stops sampled from the shading
 //! function in its own color model, sharp steps between colors kept where they are; an end that
-//! doesn't extend clips the painted area), a
+//! doesn't extend clips the painted area, over the shading's background in a pattern, and a
+//! shading's box clips both), a
 //! function-based one whose color changes along one axis a linear gradient, one whose color
 //! turns around the origin of its space a conic gradient, and one whose color is the same along
 //! each square about that origin a diamond gradient (else its average color; all of them
@@ -1100,6 +1101,30 @@ pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect) -> Option<BezPath> 
         out.extend(m * start.to_path(0.1));
     }
     Some(out)
+}
+
+/// The box of a shading (`BBox`) as a clip path in document space, for art painting `bounds`;
+/// `None` when it has none or all of `bounds` is inside it.
+pub(crate) fn box_clip(sp: &ShadingPattern, bounds: Rect) -> Option<BezPath> {
+    // The interpreter placed it with the pattern's matrix.
+    let clip = sp.shading.clip_path.as_ref()?;
+    (!craft_geom::hit::polygon_covers_rect(clip, bounds, 0.01)).then(|| clip.clone())
+}
+
+/// The paint of a shading's background (`Background`), under the shading in all it paints;
+/// `None` when it has none, as in the `sh` operator, which ignores it. `inks` as for
+/// [`shading_gradient`].
+pub(crate) fn background_paint(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[String]>) -> Option<Paint> {
+    let comps = sp.shading.background.as_deref()?;
+    let cs = &sp.shading.color_space;
+    let space = colors.find_space(cs, comps.len(), inks);
+    Some(colors.native(space, comps).map_or_else(
+        || {
+            let [r, g, b, _] = cs.to_rgba(comps, 1.0, false).components();
+            Paint::solid(Color::rgb(round3(r), round3(g), round3(b)))
+        },
+        Native::paint,
+    ))
 }
 
 /// The colour of shading components `v` (the input of the shading's function, when it has one).
