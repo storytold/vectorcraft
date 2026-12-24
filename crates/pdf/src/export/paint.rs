@@ -201,7 +201,7 @@ impl Exporter<'_> {
             if let Some(n) = g.stops.get(i + 1)
                 && (s.midpoint - 0.5).abs() > 1e-3
             {
-                let at = s.offset + (n.offset - s.offset) * s.midpoint;
+                let at = s.half_mix_offset(n);
                 out.push((at, tint((tints[i] + tints[i + 1]) / 2.0), (s.opacity + n.opacity) / 2.0));
             }
         }
@@ -299,7 +299,7 @@ impl Exporter<'_> {
             if let Some(n) = g.stops.get(i + 1)
                 && (s.midpoint - 0.5).abs() > 1e-3
             {
-                let at = s.offset + (n.offset - s.offset) * s.midpoint;
+                let at = s.half_mix_offset(n);
                 let half = coverage(i).into_iter().zip(coverage(i + 1)).map(|(a, b)| (a + b) / 2.0).collect();
                 out.push((at, color(half)?, (s.opacity + n.opacity) / 2.0));
             }
@@ -722,6 +722,7 @@ impl Exporter<'_> {
     /// Draw a contour in its path's space, using the first stop when the image cannot be written.
     /// In an opacity mask, a failed image makes the mask art incomplete.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn contour_image(
         &mut self,
         s: &mut Surface,
@@ -730,6 +731,7 @@ impl Exporter<'_> {
         rule: krilla::paint::FillRule,
         fill: bool,
         style: (f32, BlendMode, PaintOverprint),
+        page: Rect,
     ) {
         let Paint::Gradient(g) = paint else { return };
         let stops = &g.gradient.stops;
@@ -738,7 +740,8 @@ impl Exporter<'_> {
         }
         let [a, b, c, d, _, _] = ctm(s).as_coeffs();
         let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
-        let raster = ContourRaster::new(g, geometry, rule == krilla::paint::FillRule::EvenOdd, scale, fill, &Color::to_rgb);
+        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+        let raster = ContourRaster::new(&shown, geometry, rule == krilla::paint::FillRule::EvenOdd, scale, fill, &Color::to_rgb);
         if matches!(raster, Ok(None)) {
             return;
         }
@@ -762,9 +765,7 @@ impl Exporter<'_> {
             let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
             self.draw_contour(s, &paint, style, |ex, s| {
                 let paint = ex.solid(&stop.color, stop.swatch.as_deref(), stop.tint).into();
-                s.set_stroke(None);
-                s.set_fill(Some(krilla::paint::Fill { paint, opacity: norm(stop.opacity), rule }));
-                s.draw_path(path);
+                ex.fill_path(s, (geometry, path), krilla::paint::Fill { paint, opacity: norm(stop.opacity), rule }, true, page);
                 s.set_fill(None);
             });
         } else {
@@ -855,7 +856,8 @@ impl Exporter<'_> {
     /// [`MAX_FIELD_PX`] a side), or a linear, radial, conic or diamond gradient (at most [`MAX_GRADIENT_PX`] a side),
     /// with dither's noise when it paints a fill (`fill`). A linear or radial gradient whose stops
     /// are all CMYK and none of which prints a spot swatch ([`Self::prints_spot`]) is a CMYK image,
-    /// unless its Perceptual curve has too many stops; any other is an RGB image.
+    /// unless its Perceptual curve has too many stops; any other is an RGB image, with two spot inks
+    /// side by side printed over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]).
     pub(super) fn field_image(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool) {
         use vectorcraft_color::cms::Model;
         use vectorcraft_color::freeform::{painted_box, spread_scale};
@@ -909,7 +911,10 @@ impl Exporter<'_> {
             _ => {
                 let rgba: Vec<u8> = match &field {
                     Some(field) => field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect(),
-                    None => g.pixels(b, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect(),
+                    None => {
+                        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+                        shown.pixels(b, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect()
+                    }
                 };
                 let pixels = if self.convert { self.out.pixels() } else { None };
                 crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels)

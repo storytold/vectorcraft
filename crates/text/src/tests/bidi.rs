@@ -159,6 +159,7 @@ fn lines_of_clusters(lines: &[&[(usize, usize, f64)]], rtl: bool) -> TextLayout 
                 gid: 0,
                 xf: Affine::IDENTITY,
                 rtl,
+                upright: false,
                 scale: 1.0,
                 image: None,
                 colour: None,
@@ -262,6 +263,7 @@ fn hebrew_marks_stay_with_base_clusters() {
     let starts: std::collections::BTreeSet<usize> = l.glyphs.iter().map(|g| g.byte).collect();
     assert_eq!(starts, [0, 6, 8, 12].into(), "{:?}", l.glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>());
     assert_source_coverage(s, &l);
+    // test-lint: allow all-unguarded the glyphs start at the 4 letters asserted above
     assert!(l.glyphs.iter().all(|g| g.rtl));
 }
 

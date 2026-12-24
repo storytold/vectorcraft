@@ -2823,9 +2823,7 @@ fn a_ready_placed_bitmap() {
     };
     let (_, delta) = frame_output(&mut app, &ctx);
     assert!(canvas(&app, delta).is_some_and(|(pos, _)| pos.is_none()), "the first frame renders all of it");
-    while vectorcraft_render::placed_document::busy() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the placed document's bitmaps", || !vectorcraft_render::placed_document::busy());
     let (_, delta) = frame_output(&mut app, &ctx);
     let (pos, size) = canvas(&app, delta).expect("the bitmap shows");
     let [px, py] = pos.expect("a part of the canvas");
@@ -4579,9 +4577,7 @@ fn a_bitmap_for_another_documents_file() {
     // bitmap stops being pending.
     let generation = vectorcraft_render::placed_document::generation();
     shapes(&mut other, &crate::testing::ui_context());
-    while vectorcraft_render::placed_document::busy() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the placed document's bitmap", || !vectorcraft_render::placed_document::busy());
     assert_ne!(vectorcraft_render::placed_document::generation(), generation, "a bitmap was made");
     app.canvas.last_ms = 50.0;
     app.view_mut().unwrap().center.x += 10.0;
@@ -4922,6 +4918,7 @@ fn appearance_of_black_on_screen_shows_pure_black_as_rgb_black() {
     fill(&mut app, [0, 0, 0, 100]);
     let accurate = middle(&mut app).expect("the first frame renders the art");
     assert!(near(accurate, shown([0.0, 0.0, 0.0, 1.0])), "accurate: through the CMYK profile, {accurate:?}");
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(accurate[..3].iter().all(|v| *v > 10), "accurate: a dark grey, {accurate:?}");
     app.run("prefs.set", json!({"key": "blackOnScreen", "value": "rich"})).unwrap();
     assert_eq!(middle(&mut app).expect("the preference change re-renders"), [0, 0, 0, 255], "rich: RGB black");
@@ -6535,6 +6532,8 @@ fn a_delete_that_changes_the_glyph_forms_of_edited_text_rebuilds_the_menus() {
     use craft::keymap::CommandRef;
     use craft::ui::runtime::commands::CommandState;
     use egui::Event;
+    // The end of the installed-font scan would build the menus again without the Delete.
+    vectorcraft_text::FontDb::global().family_list();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.prefs.placeholder_text = false;
     app.session.prefs.show_east_asian_options = true;
@@ -6569,6 +6568,8 @@ fn a_delete_that_changes_the_styles_of_edited_text_rebuilds_the_menus() {
     use craft::keymap::CommandRef;
     use craft::ui::runtime::commands::CommandState;
     use egui::Event;
+    // The end of the installed-font scan would build the menus again without the Delete.
+    vectorcraft_text::FontDb::global().family_list();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.prefs.placeholder_text = false;
     let ctx = crate::testing::ui_context();
@@ -9481,9 +9482,7 @@ fn a_font_change_with_a_placed_document() {
     // frame draws nothing.
     let settle = |app: &mut VectorcraftApp, picture: &mut Option<egui::ColorImage>| {
         for _ in 0..20 {
-            while vectorcraft_render::placed_document::busy() {
-                std::thread::yield_now();
-            }
+            vectorcraft_testkit::wait_until("the placed document's bitmap", || !vectorcraft_render::placed_document::busy());
             let (_, delta) = frame_output(app, &ctx);
             if !apply(app, delta, picture).0 {
                 return;

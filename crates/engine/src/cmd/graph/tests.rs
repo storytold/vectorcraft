@@ -390,6 +390,7 @@ fn a_stroke_opacity_an_axis_line_already_shows_replaces_the_kept_opacity() {
     assert_eq!(kept(&s), None);
     s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
     let opacities: Vec<f32> = line_nodes(&s, id).iter().map(|n| n.appearance.stroke().map_or(1.0, |st| st.opacity)).collect();
+    assert_eq!(opacities.len(), 7, "five tick marks, the value axis and the zero line");
     assert!(opacities.iter().all(|o| *o == 1.0), "{opacities:?}");
 }
 
@@ -3563,6 +3564,7 @@ fn redefining_a_graphic_style_from_a_selected_series_group_reads_its_topmost_mar
     s.execute("graphicStyle.redefine", &json!({})).unwrap();
     let d = &s.doc().unwrap().doc;
     assert_eq!(d.graphic_style("Blue").unwrap().appearance.fill_paint(), green);
+    assert_eq!(marks.len(), 4, "three columns and the legend swatch");
     assert!(marks.iter().all(|m| d.node(*m).unwrap().appearance.fill_paint() == green), "the marks still linked follow");
 }
 
@@ -4081,6 +4083,7 @@ fn a_paint_set_on_a_hidden_top_row_leaves_the_stored_paint() {
         assert_ne!(*s.doc().unwrap().doc.node(mark).unwrap(), before, "the command wrote the hidden row");
         assert_eq!(spec(&s, id).series_paints, was);
         s.execute("graph.setData", &json!({"rows": [[1, 2], [3, 4]]})).unwrap();
+        assert_eq!(marks_of(&s, id, 0).len(), 3, "two columns and the legend swatch");
         assert!(marks_of(&s, id, 0).iter().all(|m| *m == (red.clone(), red.clone(), 2.0)), "{:?}", marks_of(&s, id, 0));
     });
 }
@@ -4587,6 +4590,7 @@ fn a_gradient_kept_in_document_coordinates_is_drawn_as_kept() {
     })
     .unwrap();
     s.execute("graph.setData", &json!({"id": id.0, "rows": [[1, 2], [3, 4]]})).unwrap();
+    assert_eq!(marks_of(&s, id, 0).len(), 3, "two columns and the legend swatch");
     assert!(marks_of(&s, id, 0).iter().all(|m| m.0 == placed), "{:?}", marks_of(&s, id, 0));
     // The same gradient kept for the fill relative to the unit box leaves the stroke kept in document coordinates as it is.
     s.edit("Kept fill and stroke", |d, _| {
@@ -4599,6 +4603,7 @@ fn a_gradient_kept_in_document_coordinates_is_drawn_as_kept() {
     .unwrap();
     s.execute("graph.setData", &json!({"id": id.0, "rows": [[2, 2], [3, 4]]})).unwrap();
     let drawn = marks_of(&s, id, 0);
+    assert_eq!(drawn.len(), 3, "{drawn:?}");
     assert!(drawn.iter().all(|m| m.1 == placed), "{drawn:?}");
     series_0_gradients_at(&s, id, false, &gradient_place(&placed, vectorcraft_doc::GraphicStyle::UNIT_BOX));
 }
@@ -4947,14 +4952,15 @@ fn series_colours_survive_native_save_open_and_export() {
     assert_eq!(swatch.appearance.fill_paint().color().unwrap().to_hex(), "#008080");
     let third = group(n, "Series 3").children().unwrap().first().unwrap();
     assert_eq!(third.appearance.fill_paint().color().unwrap().to_hex(), "#cccccc");
+    let [red, teal] = ["2024", "2025"].map(|series| group(n, series).children().unwrap()[0].geometric_bounds().unwrap().center());
     let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
     let svg = svg["text"].as_str().unwrap();
     assert!(svg.contains("#ff0000") && svg.contains("#008080"));
     let png = dir.join("palette.png");
     s.execute("document.export", &json!({"format": "png", "path": png})).unwrap();
     let pixels = image::open(&png).unwrap().to_rgba8();
-    assert!(pixels.pixels().any(|p| p.0 == [255, 0, 0, 255]));
-    assert!(pixels.pixels().any(|p| p.0 == [0, 128, 128, 255]));
+    let bars = [red, teal].map(|at| pixels.get_pixel(at.x as u32, at.y as u32).0);
+    assert_eq!(bars, [[255, 0, 0, 255], [0, 128, 128, 255]]);
     let old: GraphSpec = serde_json::from_value(json!({"rows": [[1.0]]})).unwrap();
     assert!(old.series_paints.is_empty(), "older files keep the greyscale default");
 }
@@ -5394,6 +5400,7 @@ fn the_value_axis_goes_on_the_left_the_right_or_both_sides() {
     assert_eq!(left, ["0", "200", "400", "600", "800", "1000"]);
     s.execute("graph.setType", &json!({"valueAxis": "right"})).unwrap();
     let right = value_labels(&s, id);
+    assert_eq!(right.len(), 6, "{right:?}");
     assert!(right.iter().all(|(_, b)| b.x0 > 400.0), "{right:?}");
     assert_eq!(right.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), left);
     // Both sides, one scale: the same labels on each side, and the legend moves past the right ones.
@@ -6342,6 +6349,35 @@ fn a_symbol_a_loaded_look_or_text_style_brings_draws_its_graph_with_the_document
         }
         assert_eq!(columns(d), [2, 2, 2, 2], "styles {styles}: drawn with the document's design");
     }
+}
+
+/// A pattern whose tile holds a graph drawn with another design of the same name is another
+/// library item, also when the item the library has holds no thumbnail to tell them apart.
+#[test]
+fn a_pattern_with_a_graph_of_another_design_is_another_library_item() {
+    let charts = |save: &dyn Fn(&mut Session)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        save(&mut s);
+        let id = graph(&mut s, "column");
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let instance = s.execute("symbol.new", &json!({"name": "Chart"})).unwrap()["id"].clone();
+        s.execute("object.pattern.make", &json!({"name": "Charts", "edit": false, "ids": [instance]})).unwrap();
+        s
+    };
+    let mut coin = charts(&save_coin_design);
+    let add = json!({"kind": "fillPattern", "swatch": "Charts"});
+    assert_eq!(coin.execute("library.add", &add).unwrap()["existing"], false);
+    let mut lib = coin.libraries.all()[0].1.clone();
+    lib.patterns[0].thumbnail.clear();
+    let lib = json!({"data": serde_json::to_string(&lib).unwrap()});
+    coin.execute("library.import", &lib).unwrap();
+    assert_eq!(coin.execute("library.add", &add).unwrap()["existing"], true, "the same design");
+    let mut other = charts(&|s| save_design(s, "Coin"));
+    other.execute("library.import", &lib).unwrap();
+    assert_eq!(other.execute("library.add", &add).unwrap()["existing"], false, "another design");
 }
 
 #[test]
@@ -8098,6 +8134,7 @@ fn pie_wedges_sort_largest_first_in_each_pie_or_in_the_first_pies_order() {
     s.execute("graph.setType", &json!({"pieSort": "first"})).unwrap();
     // P1's order (b, c, a) in both: b first in P2 too.
     let b = wedge_starts(&s, id, 1);
+    assert_eq!(b.len(), 2, "{b:?}");
     assert!(b.iter().all(|d| d.abs() < 1e-6), "{b:?}");
     assert_eq!(s.execute("graph.setType", &json!({})).unwrap()["pieSort"], "first");
     assert!(s.execute("graph.setType", &json!({"pieSort": "random"})).is_err());
@@ -8405,9 +8442,11 @@ fn widths_past_100_overlap_and_the_first_row_or_column_goes_in_front() {
     // First Row in Front: each series' first category drawn last.
     let xs = |s: &Session| marks(s, id, 0).iter().map(|b| b.x0).collect::<Vec<_>>();
     let before = xs(&s);
+    assert_eq!(before.len(), 3, "{before:?}");
     assert!(before.windows(2).all(|w| w[0] < w[1]));
     s.execute("graph.setType", &json!({"firstRowInFront": true})).unwrap();
     let after = xs(&s);
+    assert_eq!(after.len(), 3, "{after:?}");
     assert!(after.windows(2).all(|w| w[0] > w[1]), "{after:?}");
     let v = s.execute("graph.setType", &json!({})).unwrap();
     assert_eq!((v["firstRowInFront"].clone(), v["firstColumnInFront"].clone()), (json!(true), json!(true)));
@@ -8983,6 +9022,82 @@ fn unlinked_masks_of_graph_designs_follow_their_copies() {
         check(&detached, &format!("{kind}, drawn again outside the layers"));
         s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
         check(s.doc().unwrap().doc.node(id).unwrap(), &format!("{kind}, drawn again"));
+    }
+}
+
+/// Rotate and Reset Bounding Box on a graph turn and square the boxes of its design copies' unlinked
+/// masks, and of the masks inside their art, with the copies, and a redraw keeps them there. A copy
+/// selected on its own, and copies outside a graph, leave them.
+#[test]
+fn the_boxes_of_unlinked_masks_of_graph_designs_turn_with_their_copies() {
+    // The box angle of each masked object with that of its mask, and of every object in the graph.
+    let angles = |n: &vectorcraft_doc::Node| {
+        let (mut masked, mut all) = (vec![], vec![]);
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            all.push(n.bbox_angle);
+            masked.extend(n.extras().mask.as_ref().map(|m| (n.bbox_angle, m.art.bbox_angle)));
+        });
+        assert!(!masked.is_empty(), "the copies keep their masks");
+        (masked, all)
+    };
+    let stand_at = |n: &vectorcraft_doc::Node, angle: f64, when: &str| {
+        let (masked, all) = angles(n);
+        assert!(masked.iter().all(|(o, m)| (o - angle).abs() < 1e-6 && (m - angle).abs() < 1e-6), "{when}: {masked:?}, not {angle}");
+        all
+    };
+    let turned = |all: &[f64]| all.iter().filter(|a| **a != 0.0).count();
+    let node = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().clone();
+    for kind in ["column", "line"] {
+        let (mut s, id) = masked_design_graph(kind);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        stand_at(&node(&s, id), 30.0, &format!("{kind}, rotated"));
+
+        let out = s.execute("object.rotateBoundingBox", &json!({"angle": 20})).unwrap();
+        let all = stand_at(&node(&s, id), 50.0, &format!("{kind}, box turned"));
+        assert_eq!(out["changed"], json!(all.len()), "{kind}: every object's box turned");
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let mut detached = node(&s, id);
+        super::edit::regenerate_detached(&mut d, &mut detached);
+        stand_at(&detached, 50.0, &format!("{kind}, box turned and drawn again"));
+
+        let out = s.execute("object.resetBoundingBox", &json!({})).unwrap();
+        stand_at(&node(&s, id), 0.0, &format!("{kind}, reset"));
+        assert_eq!(out["changed"], json!(turned(&all)), "{kind}: every turned box is squared");
+        let mut detached = node(&s, id);
+        super::edit::regenerate_detached(&mut d, &mut detached);
+        stand_at(&detached, 0.0, &format!("{kind}, reset and drawn again"));
+
+        // A masked path of a copy, selected on its own.
+        let mut copy = None;
+        vectorcraft_doc::swatches::walk_with_masks(&node(&s, id), &mut |n| {
+            if copy.is_none() && n.extras().mask.is_some() {
+                copy = Some(n.id);
+            }
+        });
+        let copy = copy.unwrap();
+        s.execute("select.set", &json!({"ids": [copy.0]})).unwrap();
+        assert_eq!(s.execute("object.rotateBoundingBox", &json!({"angle": 10})).unwrap()["changed"], 1);
+        assert_eq!(angles(&node(&s, copy)).0[0], (10.0, 0.0), "{kind}: a copy on its own");
+        assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 1);
+
+        s.edit("Plain group", |d, _| {
+            d.node_mut(id).unwrap().extras_mut().graph = None;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.rotateBoundingBox", &json!({"angle": 15})).unwrap();
+        let (masked, _) = angles(&node(&s, id));
+        assert!(masked.iter().all(|(_, m)| *m == 0.0), "{kind}: masks outside a graph stay, {masked:?}");
+
+        // Reset Bounding Box also squares the boxes that Free Distort of the graph turned.
+        let (mut s, id) = masked_design_graph(kind);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.distort", &json!({"corners": [[100, 100], [380, 140], [400, 300], [90, 310]]})).unwrap();
+        assert!(angles(&node(&s, id)).0.iter().any(|(_, m)| *m != 0.0), "{kind}: the warp turns the masks' boxes");
+        s.execute("object.resetBoundingBox", &json!({})).unwrap();
+        stand_at(&node(&s, id), 0.0, &format!("{kind}, distorted and reset"));
     }
 }
 
@@ -10062,6 +10177,7 @@ fn paint_set_on_one_axis_line_is_kept_for_every_line() {
         s.execute(cmd, &p).unwrap();
         let looks = redrawn_line_looks(&mut s, id);
         let want = (hex.to_string(), *width, *opacity);
+        assert_eq!(looks.len(), lines.len(), "{cmd}: {looks:?}");
         assert!(looks.iter().all(|l| (&l.0, (l.1 - want.1).abs() < 1e-9, (l.2 - want.2).abs() < 1e-6) == (&want.0, true, true)), "{cmd}: {looks:?}");
         // Undo takes back the redraw, then the edit and what the graph keeps.
         for _ in 0..2 {
@@ -10079,12 +10195,16 @@ fn recoloring_a_graph_keeps_its_axis_lines_paint() {
     s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
     let id = graph(&mut s, "column");
     s.execute("edit.colors.invert", &json!({"ids": [id.0]})).unwrap();
-    assert!(redrawn_line_looks(&mut s, id).iter().all(|l| l.0 == "#ffffff"), "inverted black lines are white");
+    let looks = redrawn_line_looks(&mut s, id);
+    assert_eq!(looks.len(), 7, "{looks:?}");
+    assert!(looks.iter().all(|l| l.0 == "#ffffff"), "inverted black lines are white");
     let ids: Vec<u64> = line_nodes(&s, id).iter().map(|n| n.id.0).collect();
     s.execute("paint.swap", &json!({"ids": ids})).unwrap();
     let kept = spec(&s, id).label_styles.axis_rows.unwrap();
     assert_eq!((kept.paint.fill.and_then(|p| p.color()).map(|c| c.to_hex()), kept.paint.stroke), (Some("#ffffff".into()), Some(Paint::None)));
-    assert!(redrawn_line_looks(&mut s, id).iter().all(|l| l.0.is_empty()), "the lines have no stroke after the swap");
+    let looks = redrawn_line_looks(&mut s, id);
+    assert_eq!(looks.len(), 7, "{looks:?}");
+    assert!(looks.iter().all(|l| l.0.is_empty()), "the lines have no stroke after the swap");
     // The value labels keep their inverted fill, not the lines' swapped paint.
     let n = s.doc().unwrap().doc.node(id).unwrap().clone();
     let label_paint: Vec<(String, bool)> = group(&n, "Axes")
@@ -10130,7 +10250,9 @@ fn a_stroke_given_the_whole_graph_or_its_axes_group_is_kept_for_its_axis_lines()
         let id = graph(&mut s, "column");
         let target = if axes { group(s.doc().unwrap().doc.node(id).unwrap(), "Axes").id } else { id };
         s.execute("paint.setStroke", &json!({"ids": [target.0], "color": "#ff0000"})).unwrap();
-        assert!(redrawn_line_looks(&mut s, id).iter().all(|l| l.0 == "#ff0000"), "axes: {axes}");
+        let looks = redrawn_line_looks(&mut s, id);
+        assert_eq!(looks.len(), 7, "axes: {axes}: {looks:?}");
+        assert!(looks.iter().all(|l| l.0 == "#ff0000"), "axes: {axes}");
     }
 }
 
@@ -10178,7 +10300,9 @@ fn an_appearance_moved_to_an_axis_line_behind_is_kept() {
     s.execute("appearance.transfer", &json!({"source": front.0, "target": back.0})).unwrap();
     let kept = spec(&s, id).label_styles.axis_rows.unwrap().paint.stroke.and_then(|p| p.color()).map(|c| c.to_hex());
     assert_eq!(kept.as_deref(), Some("#ff0000"), "the moved red, not the cleared source");
-    assert!(redrawn_line_looks(&mut s, id).iter().all(|l| l.0 == "#ff0000"));
+    let looks = redrawn_line_looks(&mut s, id);
+    assert_eq!(looks.len(), lines.len(), "{looks:?}");
+    assert!(looks.iter().all(|l| l.0 == "#ff0000"));
 }
 
 /// A radar graph's spoke brought in front of its rings is still a spoke: what is set on it is kept for the spokes.
@@ -10286,6 +10410,7 @@ fn a_stroke_painted_after_an_axis_line_lost_its_stroke_keeps_a_weight() {
             _ => s.execute(cmd, &json!({"ids": [b], "index": top_row(&s, lines[1].id, false), "color": "#ff0000"})).unwrap(),
         };
         let looks = redrawn_line_looks(&mut s, id);
+        assert_eq!(looks.len(), lines.len(), "{cmd}: {looks:?}");
         assert!(looks.iter().all(|l| l.0 == "#ff0000" && (l.1 - weight).abs() < 1e-9), "{cmd}: {looks:?}");
     });
 }
@@ -10309,6 +10434,7 @@ fn a_zero_weight_set_with_a_stroke_color_on_an_axis_line_is_kept() {
             "#ff0000"
         };
         let looks = redrawn_line_looks(&mut s, id);
+        assert_eq!(looks.len(), lines.len(), "repaint {repaint}: {looks:?}");
         assert!(looks.iter().all(|l| l.0 == color && l.1 == 0.0), "repaint {repaint}: {looks:?}");
     });
 }
@@ -10409,6 +10535,7 @@ fn a_graphic_style_added_to_a_label_or_axis_line_keeps_the_opacity_its_kind_keep
             }
         } else {
             let looks = redrawn_line_looks(&mut s, id);
+            assert_eq!(looks.len(), 7, "{looks:?}");
             assert!(looks.iter().all(|l| l.0 == "#ff0000" && (l.2 - 0.4).abs() < 1e-6), "{looks:?}");
         }
     }
@@ -10452,6 +10579,7 @@ fn a_fill_added_to_a_label_or_axis_line_keeps_the_stroke_its_kind_keeps() {
             }
         } else {
             let looks = redrawn_line_looks(&mut s, id);
+            assert_eq!(looks.len(), 7, "{looks:?}");
             assert!(looks.iter().all(|l| l.0 == "#ff0000"), "{looks:?}");
         }
     });
@@ -10772,6 +10900,7 @@ fn an_eyedropper_pick_of_only_the_opacity_keeps_the_stroke_its_kind_keeps() {
         s.execute("paint.setStroke", &json!({"ids": [lines[0].id.0], "color": "#ff0000"})).unwrap();
         s.execute("appearance.copyFrom", &json!({"source": rect.0, "ids": [lines[1].id.0], "pickUp": pick})).unwrap();
         let looks = redrawn_line_looks(&mut s, id);
+        assert_eq!(looks.len(), lines.len(), "{pick}: {looks:?}");
         assert!(looks.iter().all(|l| l.0 == "#ff0000" && (l.2 - *opacity).abs() < 1e-6), "{pick}: {looks:?}");
     });
 }
@@ -10794,7 +10923,9 @@ fn default_fill_and_stroke_on_a_label_or_line_that_shows_it_is_kept_for_its_kind
     s.execute("paint.default", &json!({"ids": [lines[0].id.0]})).unwrap();
     s.execute("paint.setStroke", &json!({"ids": [lines[1].id.0], "color": "#ff0000"})).unwrap();
     s.execute("paint.default", &json!({"ids": [lines[0].id.0]})).unwrap();
-    assert!(redrawn_line_looks(&mut s, id).iter().all(|l| *l == ("#000000".into(), 1.0, 1.0)), "the 1 pt black default stroke");
+    let looks = redrawn_line_looks(&mut s, id);
+    assert_eq!(looks.len(), lines.len(), "{looks:?}");
+    assert!(looks.iter().all(|l| *l == ("#000000".into(), 1.0, 1.0)), "the 1 pt black default stroke");
 }
 
 /// Default Fill and Stroke on a label of a kind that keeps no style, which already shows the default paint, is no edit.
@@ -10860,6 +10991,7 @@ fn a_style_given_a_radar_graphs_axes_group_is_kept_for_spokes_and_rings() {
     assert_eq!(fill(kept.axis_rows), Some(blue.clone()), "spokes");
     assert_eq!(fill(kept.ring_rows), Some(blue.clone()), "rings");
     let looks = redrawn_line_looks(&mut s, id);
+    assert_eq!(looks.len(), 6, "three spokes and three rings: {looks:?}");
     assert!(looks.iter().all(|l| l.0.is_empty()), "the style has no stroke: {looks:?}");
 }
 
@@ -10876,6 +11008,7 @@ fn default_fill_and_stroke_on_an_axis_line_that_shows_it_is_kept() {
     s.execute("object.setProps", &json!({"ids": [lines[1].id.0], "opacity": 50})).unwrap();
     s.execute("paint.default", &json!({"ids": [lines[0].id.0]})).unwrap();
     let looks = redrawn_line_looks(&mut s, id);
+    assert_eq!(looks.len(), lines.len(), "{looks:?}");
     assert!(looks.iter().all(|l| (l.0.as_str(), l.1) == ("#000000", 1.0)), "the 1 pt black default stroke: {looks:?}");
     assert!(looks.iter().all(|l| (l.2 - 0.5).abs() < 1e-6), "the kind keeps its 50% opacity: {looks:?}");
 }
@@ -10980,8 +11113,10 @@ fn a_row_attribute_set_on_an_axis_line_that_shows_it_is_kept() {
             s.execute(cmd, &p).unwrap();
         }
         let looks = redrawn_line_looks(&mut s, id);
+        assert_eq!(looks.len(), lines.len(), "{cmd} {shown}: {looks:?}");
         assert!(looks.iter().all(|l| *l == ("#000000".into(), 0.5, 1.0)), "{cmd} {shown}: {looks:?}");
         let opacities: Vec<f32> = line_nodes(&s, id).iter().map(|n| n.appearance.items[stroke_row(n)].opacity()).collect();
+        assert_eq!(opacities.len(), lines.len(), "{cmd} {shown}: {opacities:?}");
         assert!(opacities.iter().all(|o| *o == 1.0), "{cmd} {shown}: {opacities:?}");
     });
 }
@@ -11194,6 +11329,7 @@ fn past_the_wedge_limit_a_legend_label_takes_the_contrast_most_of_its_wedges_sho
     super::WEDGE_BUDGET.with(|b| b.set(1 << 20));
     let on_dark = |map: &std::collections::HashMap<NodeId, bool>, ids: &[NodeId]| -> Vec<bool> { ids.iter().map(|i| map[i]).collect() };
     assert!(on_dark(&measured, &label_a).contains(&false), "measured: a label of a sits on its light wedge: {measured:?}");
+    assert_eq!((on_dark(&past, &label_a).len(), on_dark(&past, &label_b).len()), (3, 3), "a label of each series in each of the 3 pies");
     assert!(on_dark(&past, &label_a).iter().all(|d| *d), "past the limit: 2 of 3 dark gives dark: {past:?}");
     assert!(on_dark(&past, &label_b).iter().all(|d| !*d), "past the limit: 1 of 3 dark gives light: {past:?}");
 }
@@ -11264,6 +11400,7 @@ fn character_formats_are_kept_and_bigger_labels_space_out() {
     let n = s.doc().unwrap().doc.node(id).unwrap().clone();
     let mut rows: Vec<_> = group(&n, "Legend").children().unwrap().iter().filter_map(|c| c.geometric_bounds()).collect();
     rows.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+    assert_eq!(rows.len(), 3, "{rows:?}");
     assert!(rows.windows(2).all(|w| w[1].y0 >= w[0].y1 - 1e-6), "{rows:?}");
     // A file's absurd style is kept within the Character limits.
     let mut g = spec(&s, id);
@@ -11348,6 +11485,7 @@ fn paragraph_formats_are_kept_when_the_graph_is_drawn_again() {
     s.execute("select.set", &json!({"ids": [q.0]})).unwrap();
     s.execute("text.setFormat", &json!({"kashida": "short", "start": 0, "end": 1})).unwrap();
     s.execute("graph.setData", &json!({"id": col.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    assert_eq!(label_paras(&s, col).len(), 10, "five value labels, three categories and two series");
     assert!(label_paras(&s, col).iter().all(|(_, p)| p.kashida == Kashida::default()));
     // Spacing that would be out of order in the kept attributes is refused, even when it is in order on the label.
     let v = text_id(&s, col, "Axes", "4");

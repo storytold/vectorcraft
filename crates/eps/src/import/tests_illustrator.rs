@@ -536,6 +536,47 @@ fn a_legacy_file_with_a_linked_image_comes_in_through_its_layers() {
     assert!(r.warnings.iter().any(|w| w.contains("show a placeholder")), "{:?}", r.warnings);
 }
 
+/// #13741: some version 9 files count only `XI` and its line end in the `%%BeginData` of a 1-bit
+/// image, and none of its samples. Such a `.ai`, with no page to fall back to, opens from its layers
+/// with the whole image, the same as the file whose count is right.
+#[test]
+fn a_version_9_ai_whose_image_count_leaves_out_its_samples_opens_from_its_layers() {
+    // 64 × 16 pixels at 1 bit, 8 bytes a row; the last row differs from the others.
+    let mut samples = [0xF0_u8, 0x0F, 0xFF, 0x00, 0xAA, 0x55, 0xCC, 0x33].repeat(15);
+    samples.extend([0x0F; 8]);
+    let file = |count: usize| {
+        let mut out = format!(
+            "%!PS-Adobe-3.0\n%%Creator: a script\n%%AI8_CreatorVersion: 9.0\n%%BoundingBox: 0 0 200 100\n%AI5_FileFormat 5.0\n\
+             %AI5_ArtSize: 200 100\n%AI5_NumLayers: 1\n%AI9_ColorModel: 2\n%%EndComments\n%%BeginProlog\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n\
+             %AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n(Scan) Ln\n0 A\n0 O\n0 g\n%AI5_File:\n%AI5_BeginRaster\n(scan.tif) 0 XG\n\
+             [ 2 0 0 2 20 80 ] 64 16 1 Xh\n[ 2 0 0 2 20 80 ] 0 0 64 16 64 16 1 1 0 0 1 1\n%%BeginData: {count}\nXI\n"
+        )
+        .into_bytes();
+        out.extend_from_slice(&samples);
+        out.extend_from_slice(b"%%EndData\nXH\n%AI5_EndRaster\nF\nLB\n%AI5_EndLayer--\n%%PageTrailer\n%%Trailer\n%%EOF\n");
+        out
+    };
+    let short = open_ai(&file("XI\n".len()));
+    let right = open_ai(&file("XI\n".len() + samples.len()));
+    assert!(!short.preview);
+    assert_eq!(short.warnings, right.warnings);
+    let names: Vec<_> = short.document.layers.iter().map(|l| l.name.clone().unwrap_or_default()).collect();
+    assert_eq!(names, ["Scan"], "{:?}", short.warnings);
+    let image = |r: &crate::Imported| {
+        let [node] = r.document.layers[0].children().unwrap().as_slice() else { panic!("{:?}", r.document.layers[0]) };
+        let NodeKind::Image(im) = &node.kind else { panic!("{:?}", node.kind) };
+        (im.xf, r.document.images[&im.key].coverage().unwrap())
+    };
+    let (xf, (w, h, cover)) = image(&short);
+    assert_eq!((w, h), (64, 16));
+    // A clear bit shows the fill color and a set one is transparent: the first two bytes of the
+    // first row (F0 0F), and of the last one (0F 0F).
+    let (on, off) = ([255_u8; 4], [0_u8; 4]);
+    assert_eq!(cover[..16], [off, on, on, off].concat());
+    assert_eq!(cover[15 * 64..][..16], [on, off, on, off].concat());
+    assert_eq!((xf, (w, h, cover)), image(&right));
+}
+
 /// A file in the legacy format without layers (Illustrator 3) whose prolog is included: its prolog,
 /// a setup, and `art`.
 fn layerless(art: &str) -> Vec<u8> {

@@ -453,10 +453,10 @@ fn headless_end_to_end() {
     let svg = std::fs::read_to_string(&svg_path).unwrap();
     assert!(svg.contains("<svg") && (svg.contains("<rect") || svg.contains("<path")), "{svg}");
 
-    // Save native, open it back.
+    // Save native, read it back (`open_file` would bring the open document to the front).
     let dc = dir.file("out.vectorcraft");
     assert_eq!(call(&mut s, 7, "save_file", json!({"path": dc.to_str().unwrap()}))["isError"], false);
-    let r = call(&mut s, 8, "open_file", json!({"path": dc.to_str().unwrap()}));
+    let r = call(&mut s, 8, "run_command", json!({"command": "document.open", "params": {"path": dc.to_str().unwrap()}}));
     assert_eq!(r["isError"], false, "{r}");
     let r = call(&mut s, 9, "open_file", json!({"path": svg_path.to_str().unwrap()}));
     assert_eq!(r["isError"], false, "{r}");
@@ -579,6 +579,7 @@ fn scaled_down_pictures_keep_the_color_beside_clear_pixels() {
         let decoded = craft_image_codecs::decode(&vectorcraft_format::base64_decode(data).unwrap()).unwrap();
         let img = image::RgbaImage::from_raw(decoded.width(), decoded.height(), decoded.to_rgba8()).unwrap();
         assert_eq!(img.dimensions(), (16, 1), "{tool}");
+        // test-lint: allow all-unguarded the image has the 16 by 1 pixels asserted above
         assert!(img.pixels().all(|p| p.0 == [200, 30, 30, 128]), "{tool}: {:?}", img.get_pixel(0, 0));
     }
 }
@@ -1248,7 +1249,10 @@ fn headless_file_tools_take_relative_paths() {
     let dir = TempFolder::new("relative-paths");
     let mut s = server();
     let file = dir.file("relative.vectorcraft");
-    let Some(rel) = relative_to_cwd(&file) else { return };
+    let Some(rel) = relative_to_cwd(&file) else {
+        eprintln!("skipped: the temporary folder and the working directory are on different drives");
+        return;
+    };
     let rel = rel.to_str().unwrap();
     assert!(std::path::Path::new(rel).is_relative());
     let r = call(&mut s, 1, "save_file", json!({"path": rel}));

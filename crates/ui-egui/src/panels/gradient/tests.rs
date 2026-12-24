@@ -4641,6 +4641,7 @@ fn the_gradient_rows_stay_on_one_line_in_a_wide_panel() {
     let panel = shown("en", Place::Floating(400.0), select_a_stop, &names);
     for row in rows {
         let middles = panel.middles(row);
+        assert!(middles.len() >= 2, "{row:?}: {middles:?}");
         assert!(middles.windows(2).all(|m| (m[0] - m[1]).abs() < 1.0), "{row:?} is not on one line: {middles:?}");
     }
     let (thumb, linear) = (panel.rects("Gradient Fill")[0], panel.rects("Linear Gradient")[0]);

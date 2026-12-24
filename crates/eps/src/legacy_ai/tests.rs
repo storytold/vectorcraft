@@ -647,6 +647,7 @@ fn a_rotated_image_keeps_its_place() {
         }
     });
     let back = found.unwrap();
+    // test-lint: allow all-unguarded an affine transform has 6 coefficients
     assert!(back.as_coeffs().iter().zip(xf.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6), "{back:?}");
 }
 
@@ -704,14 +705,25 @@ fn picture(doc: &mut Document, r: Rect) -> Node {
 fn a_distorted_image_nested_as_deep_as_the_limit_is_written_as_its_nearest_placement() {
     let mut doc = Document::new(200.0, 100.0);
     let mut art = picture(&mut doc, Rect::new(10.0, 10.0, 90.0, 90.0));
+    let mut placed = art.clone();
     art.set_image_corners([(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| craft_geom::Point::new(x, y))).unwrap();
-    for i in 0..8 {
-        let name = format!("S{i}");
-        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
-        art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
-    }
-    doc.insert(doc.default_layer(), usize::MAX, art).unwrap();
-    let out = write(&doc);
+    let near = vectorcraft_doc::image_quad::nearest_affine(&art).unwrap();
+    let NodeKind::Image(im) = &mut placed.kind else { panic!("an image") };
+    im.xf = near;
+    let nested = |mut art: Node| {
+        let mut doc = doc.clone();
+        for i in 0..8 {
+            let name = format!("S{i}");
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
+            art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
+        }
+        doc.insert(doc.default_layer(), usize::MAX, art).unwrap();
+        doc
+    };
+    let o = LegacyAiOptions { title: "Sample".into(), created: Some(0), ..Default::default() };
+    let out = export_legacy_ai(&nested(art), &o).unwrap();
+    // The file draws the undistorted image at that placement, not the distorted one.
+    prints_as(&out.bytes, &nested(placed), &o);
     assert!(out.warnings.iter().any(|w| w == DEEP_DISTORTED), "{:?}", out.warnings);
     let text = String::from_utf8(out.bytes).unwrap();
     assert_eq!(text.lines().filter(|l| l.ends_with(" XI")).count(), 1, "the one image");
@@ -1337,6 +1349,7 @@ fn a_lab_fill_reads_back_as_the_same_color_in_a_wide_gamut_working_space() {
     };
     for (got, w, what) in [(got, lab.to_rgb(), "Lab fill"), (avg, average, "freeform gradient's average")] {
         let g = got.to_rgb();
+        // test-lint: allow all-unguarded g and w are [f32; 3]
         assert!(g.iter().zip(w).all(|(a, b)| (a - b).abs() < 2e-3), "{what} {got:?} shows as {g:?}, not {w:?}");
     }
 }
@@ -2214,6 +2227,34 @@ fn type_is_written_as_text_objects() {
     // The area's frame in art space, painted with nothing.
     assert!(text.contains("20 120 m\n"), "{text}");
     assert!(!out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
+}
+
+/// Type whose font isn't available is written under that font's name, not the name of the fallback
+/// font that draws it. A family name without ASCII letters takes the fallback font's name.
+#[test]
+fn type_in_an_unavailable_font_names_that_font() {
+    let drawn = vectorcraft_text::FontDb::global().face("Nonexistent Sans Probe", "Bold").expect("a fallback font").postscript_name();
+    for (family, name) in [("Nonexistent Sans Probe", "NonexistentSansProbe-Bold"), ("不在書体", drawn.as_str())] {
+        let mut doc = typed();
+        let id = texts(&doc)[0].0.id;
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("type") };
+        (t.runs[0].style.font_family, t.runs[0].style.font_style) = (family.into(), "Bold".into());
+        let text = String::from_utf8(write(&doc).bytes).unwrap();
+        assert!(text.contains(&format!("\n/_{name} 18 ")), "{family}: {text}");
+        // The bundled fallback font is TrueType; the font that isn't available takes the file's encoding.
+        assert_eq!(text.contains(&format!("\n[/_{name}/{name} 0 0 1 TZ\n")), name != drawn, "{family}: {text}");
+    }
+}
+
+/// Accented Latin type in a font with a Chinese font's name that isn't installed is written in the
+/// file's encoding (`useDefault` 1), and reopens as the same characters, not as GBK.
+#[test]
+fn latin_type_in_an_unavailable_chinese_font_reopens_unchanged() {
+    let text = String::from_utf8(write(&typed_in("SimSun Unavailable Probe", "ÖÐÎÄ", |_| ())).bytes).unwrap();
+    assert!(text.contains("/_SimSunUnavailableProbe") && text.contains(" 0 0 1 TZ\n"), "{text}");
+    assert!(text.contains("(\\326\\320\\316\\304) Tx\n"), "{text}");
+    let back = crate::import(text.as_bytes()).unwrap().document;
+    assert_eq!(texts(&back).iter().map(|(_, t)| t.plain_text()).collect::<Vec<_>>(), ["ÖÐÎÄ"]);
 }
 
 /// A legacy `.ai` text object names a font, not a setting of its variation axes: type with

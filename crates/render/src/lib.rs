@@ -21,7 +21,7 @@ mod images;
 pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory};
 mod ink;
 pub use ink::display_inks;
-pub use renderer::RegionSample;
+pub use renderer::{RegionCoverage, RegionSample};
 mod live;
 mod lru;
 mod paint;
@@ -274,7 +274,8 @@ pub struct Renderer {
     /// Set while the CMY and K passes are drawn again: kept rasters draw only at the current
     /// sampling phase, as in an exact frame, and the rasters made are stored as the frame's own.
     ink_retry: bool,
-    /// Set while a transparent Bitmap effect paints its paired ink passes.
+    /// Set while an effect that reads whole colors, such as a transparent Bitmap, paints its paired
+    /// ink passes.
     bitmap_ink_pass: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
@@ -325,6 +326,10 @@ pub struct Renderer {
     /// entries kept at the last sweep, 1024). Until swept, an entry's weak pointer keeps the art's
     /// allocation (not its contents) alive.
     three_d_bounds: PtrMap<usize, ThreeDArt>,
+    /// By the art's address, the art made with one of its object's Transform effects left out past
+    /// the effect budget, held weakly, and the object's raster effects as they are drawn around it
+    /// ([`effects::drawn_outer_effects`]). Entries whose art is gone go when another is added.
+    drawn_effects: PtrMap<usize, (std::sync::Weak<Node>, Vec<vectorcraft_doc::Effect>)>,
     /// How many entries `three_d_bounds` kept when it last let go of the art no longer held: it
     /// does so again when it holds twice as many.
     three_d_kept: usize,
@@ -447,6 +452,11 @@ pub struct Renderer {
     proof_plates: Option<Arc<proof::PlateLut>>,
     /// Plate-prepared art and its last use, kept for the placed documents the frame shows.
     placed_proof_art: HashMap<String, placed_document::PlacedProof>,
+    /// [`Self::proof_art`] for the symbols and patterns of placed files that effects and live
+    /// objects draw with ([`Self::with_placed_resources`]).
+    mounted_proof_art: Option<proof::Prepared>,
+    /// [`Self::proof_source_art`] for the same symbols and patterns.
+    mounted_proof_source_art: Option<proof::Prepared>,
     /// Width of [`Self::hairline`] in the pixels being drawn: 1, or the supersampling factor while
     /// a supersampled render draws its larger frame, so outlines stay one output pixel wide. Type
     /// outlines and dotted guides scale by it too.

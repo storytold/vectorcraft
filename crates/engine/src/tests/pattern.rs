@@ -1268,6 +1268,90 @@ fn transforms_without_transform_objects_move_only_the_pattern() {
     }
 }
 
+/// With Transform Objects off, a transform that has no pattern tiles to move leaves the document,
+/// its undo and redo steps, its saved state and what Transform Again repeats as they are, also as a
+/// preview. A copy, and tiles in one of the objects, still record one step.
+#[test]
+fn transforms_without_transform_objects_record_no_step_when_no_tiles_move() {
+    let commands = [
+        ("object.move", json!({"dx": 5, "dy": 0})),
+        ("object.nudge", json!({"dx": 1, "dy": 0})),
+        ("object.rotate", json!({"angle": 30})),
+        ("object.scale", json!({"sx": 200})),
+        ("object.reflect", json!({"axis": "vertical"})),
+        ("object.shear", json!({"angle": 20})),
+        ("object.transform", json!({"matrix": [2, 0, 0, 2, 5, 7]})),
+        ("object.setBounds", json!({"width": 90})),
+        ("object.transformEach", json!({"moveH": 10, "rotate": 30})),
+    ];
+    let with = |p: &Value, patterns: bool, copy: bool| {
+        let mut p = p.clone();
+        (p["objects"], p["patterns"]) = (json!(false), json!(patterns));
+        if copy {
+            p["copy"] = json!(true);
+        }
+        p
+    };
+    let mut s = session();
+    make_dots(&mut s);
+    let tiled = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [tiled.0], "swatch": "Dots"})).unwrap();
+    let plain = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [plain.0], "color": "#336699"})).unwrap();
+    // A step to redo, and a document that counts as saved.
+    rect(&mut s, 300.0, 300.0, 10.0, 10.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.doc_mut().unwrap().mark_saved();
+    let start = crate::tests::history(&s);
+    assert_eq!((start.1, start.2), (1, false));
+    let before = s.doc().unwrap().doc.clone();
+    for (ids, patterns) in [(vec![plain], true), (vec![plain], false), (vec![tiled, plain], false)] {
+        sel(&mut s, &ids);
+        for (cmd, p) in &commands {
+            let p = with(p, patterns, false);
+            s.execute(cmd, &p).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before), "{cmd} {p}: the document");
+            assert_eq!(crate::tests::history(&s), start, "{cmd} {p}");
+        }
+        for cmd in ["object.transform", "object.transformEach"] {
+            let (_, p) = commands.iter().find(|(c, _)| *c == cmd).unwrap();
+            s.begin_interaction("Preview").unwrap();
+            s.preview(cmd, &with(p, patterns, false)).unwrap();
+            s.commit_interaction().unwrap();
+            assert_eq!(crate::tests::history(&s), start, "a preview of {cmd}");
+        }
+    }
+
+    // Transform Again has nothing to repeat, and then keeps the transform before one that changed
+    // nothing.
+    let e = s.execute("object.transformAgain", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("no previous transform"), "{e}");
+    sel(&mut s, &[tiled]);
+    s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+    let left = |s: &Session| node(s, tiled).geometric_bounds().unwrap().x0;
+    for (cmd, p) in &commands {
+        sel(&mut s, &[plain]);
+        s.execute(cmd, &with(p, true, false)).unwrap();
+        sel(&mut s, &[tiled]);
+        let x = left(&s);
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        assert!((left(&s) - x - 3.0).abs() < 1e-9, "{cmd}: the move of the art repeats");
+    }
+
+    for (cmd, p) in &commands {
+        sel(&mut s, &[tiled, plain]);
+        let (was, steps) = (node(&s, tiled), crate::tests::history(&s).0);
+        s.execute(cmd, &with(p, true, false)).unwrap();
+        assert_ne!(node(&s, tiled).appearance.fill_paint(), was.appearance.fill_paint(), "{cmd}: the tiles");
+        assert_eq!(crate::tests::history(&s).0, steps + 1, "{cmd}: tiles in one object");
+        if *cmd != "object.setBounds" {
+            sel(&mut s, &[plain]);
+            s.execute(cmd, &with(p, false, true)).unwrap();
+            assert_eq!(crate::tests::history(&s).0, steps + 2, "{cmd}: a copy");
+        }
+    }
+}
+
 /// Point type at an angle and stretched, its characters filled and stroked with "Dots", each with a
 /// placement of its own.
 fn patterned_type(s: &mut Session) -> NodeId {
@@ -1555,6 +1639,49 @@ fn a_pattern_transform_that_moves_no_tiles_records_no_undo_step() {
     let r = s.execute("pattern.transform", &json!({"ids": [text.0], "matrix": moved})).unwrap();
     assert_eq!(r["count"], 1);
     assert_eq!(history(&s), before, "flattened type");
+}
+
+/// With Transform Objects off, a transform of type flattened to a line, whose tiles have no place to
+/// move to, records no undo step, and neither does Transform Each to the size that the only object
+/// with tiles already has, whatever the size of the others is.
+#[test]
+fn transforms_of_patterns_alone_that_leave_every_tile_record_no_undo_step() {
+    use crate::tests::history;
+    let mut s = session();
+    make_dots(&mut s);
+    let text = patterned_type(&mut s);
+    let tiled = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [tiled.0], "swatch": "Dots"})).unwrap();
+    let plain = rect(&mut s, 200.0, 100.0, 100.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [plain.0], "color": "#336699"})).unwrap();
+    edit_node(&mut s, text, |n| {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("not type") };
+        t.xf = Affine::new([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    });
+    let resize = |width: f64| json!({"relative": false, "scaleH": width, "objects": false, "patterns": true});
+    let (before, start) = (s.doc().unwrap().doc.clone(), history(&s));
+    for (ids, cmd, p) in [
+        (vec![text], "object.move", json!({"dx": 5, "dy": 0, "objects": false, "patterns": true})),
+        (vec![text], "object.nudge", json!({"dx": 1, "dy": 0, "objects": false, "patterns": true})),
+        (vec![text], "object.transformEach", json!({"moveH": 10, "objects": false, "patterns": true})),
+        (vec![tiled, plain], "object.transformEach", resize(50.0)),
+    ] {
+        sel(&mut s, &ids);
+        s.execute(cmd, &p).unwrap();
+        assert!(s.doc().unwrap().doc == before, "{cmd} {p}: the document stays");
+        assert_eq!(history(&s), start, "{cmd} {p}");
+    }
+    s.execute("object.transformEach", &resize(100.0)).unwrap();
+    assert_ne!(fill_tiles(&node(&s, tiled)), fill_tiles(before.node(tiled).unwrap()), "the tiles of the other size");
+    assert_eq!(history(&s).0, start.0 + 1, "one undo step");
+    // The journal still holds the preference that a move of the flattened type followed.
+    sel(&mut s, &[text]);
+    for on in [true, false] {
+        s.execute("prefs.set", &json!({"key": "transformPatternTiles", "value": on})).unwrap();
+        s.execute("object.move", &json!({"dx": 5, "dy": 0, "objects": false})).unwrap();
+        let (cmd, p) = s.journal.last().unwrap();
+        assert_eq!((cmd.as_str(), &p["patterns"]), ("object.move", &json!(on)));
+    }
 }
 
 /// A transform that would give a pattern placement a number too large to store is refused, whether

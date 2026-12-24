@@ -945,7 +945,8 @@ fn saved_titlebar_layout_survives_focus_and_follows_desktop_without_an_override(
         assert_eq!(decision.overridden, None);
         let family = captions.family;
         let ctx = egui::Context::default();
-        let spec = main_window_spec(desktop_shell_info(backend, false), Arc::new(craft::window::system::NoWindows), |_| Ok(())).frame(decision);
+        let windows = Arc::new(craft::window::system::NoWindows);
+        let spec = main_window_spec(desktop_shell_info(backend, false), windows, SystemReader::unwatched(), |_| Ok(())).frame(decision);
         craft::ui::install(&ctx, spec).unwrap();
         window_frame::install_caption_layout(&ctx, read_env);
         let host = WindowHost::of(&ctx);
@@ -1005,7 +1006,8 @@ fn saved_titlebar_layout_survives_focus_and_follows_desktop_without_an_override(
 fn help_links_open_through_the_main_windows_link_opener() {
     let opened = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = Arc::clone(&opened);
-    let spec = main_window_spec(desktop_shell_info(Backend::X11, false), Arc::new(craft::window::system::NoWindows), move |url: &str| {
+    let windows = Arc::new(craft::window::system::NoWindows);
+    let spec = main_window_spec(desktop_shell_info(Backend::X11, false), windows, SystemReader::unwatched(), move |url: &str| {
         seen.lock().unwrap().push(url.to_owned());
         Ok(())
     });
@@ -1018,6 +1020,37 @@ fn help_links_open_through_the_main_windows_link_opener() {
     frames.idle(2, |ui| app.tick(ui.ctx()));
     assert_eq!(*opened.lock().unwrap(), ["https://discord.gg/artcraft"], "the opener gets the link once");
     assert!(frames.opened().is_empty(), "the integration is not asked to open it too");
+}
+
+/// The main window's interface takes reduced motion from the system reader it is installed with. An X11 window whose
+/// scale carries the desktop's text size follows no reader, so its interface keeps its size.
+#[test]
+fn the_main_window_follows_the_systems_reduced_motion() {
+    use craft::behavior::MotionMode;
+
+    // Whether the system asks for reduced motion, the window's backend, and whether an X11 window's scale carries the
+    // text size.
+    let motion = |reduced: bool, backend: Backend, carried: bool| {
+        let system = SystemReader::unwatched();
+        system.report_reduced_motion(reduced);
+        system.report_text_in_window(carried);
+        let windows = Arc::new(craft::window::system::NoWindows);
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, main_window_spec(desktop_shell_info(backend, false), windows, system, |_| Ok(()))).unwrap();
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        let mut motion = None;
+        embed::before_input(&ctx, |out| {
+            let input = app.frame_input(out);
+            motion = Some(input.root.resolved(&ctx).motion);
+            input
+        });
+        motion.expect("the frame got its root values")
+    };
+    assert_eq!(motion(true, Backend::Wayland, false), MotionMode::Reduced);
+    assert_eq!(motion(false, Backend::Wayland, false), MotionMode::Full);
+    assert_eq!(motion(true, Backend::X11, false), MotionMode::Reduced);
+    assert_eq!(motion(true, Backend::Wayland, true), MotionMode::Reduced, "only an X11 window's scale carries the text size");
+    assert_eq!(motion(true, Backend::X11, true), MotionMode::Full, "the reader is left out");
 }
 
 /// winit converts the position a window moves to at the scale of the display the window opened on. A main window saved

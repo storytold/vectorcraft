@@ -1110,8 +1110,14 @@ impl ImageBlob {
     /// [`ImageBlob::cmyk_tiff`], carrying `icc` as tag 34675 (ICCProfile) when it is a profile of
     /// CMYK colors; any other profile is left out. The caller checks the rest of the profile.
     pub fn cmyk_tiff_with_icc(inks: &Inks, icc: Option<&[u8]>) -> Option<Self> {
+        Self::cmyk_tiff_with_icc_at(inks, icc, None)
+    }
+
+    /// [`ImageBlob::cmyk_tiff_with_icc`], declaring the resolution `ppi` as
+    /// [`ImageBlob::cmyk_tiff_at`] does.
+    pub fn cmyk_tiff_with_icc_at(inks: &Inks, icc: Option<&[u8]>, ppi: Option<(f64, f64)>) -> Option<Self> {
         let icc = icc.filter(|icc| icc_color_space(icc) == Some(*b"CMYK"));
-        let tiff = write_cmyk_tiff(inks.width, inks.height, SampleSlice::Eight(&inks.data), None, icc)?;
+        let tiff = write_cmyk_tiff(inks.width, inks.height, SampleSlice::Eight(&inks.data), ppi, icc)?;
         Some(Self::new("image/tiff", tiff))
     }
 
@@ -1141,6 +1147,26 @@ impl ImageBlob {
     pub fn cmyk(&self) -> Option<Inks> {
         let bytes = self.bytes.as_slice();
         if bytes.starts_with(&[0xFF, 0xD8]) { jpeg_inks(bytes) } else { tiff_inks(bytes) }
+    }
+
+    /// Whether a pixel of a CMYK image that isn't fully transparent has black ink, read at up to 16
+    /// bits: a sample too small for the 8-bit inks counts, also in a file of 32-bit samples. `None`
+    /// for other images and ones whose inks can't be read.
+    pub fn has_black(&self) -> Option<bool> {
+        let bytes = self.bytes.as_slice();
+        if has_cmyk_alpha(bytes) {
+            let image = read_extra_samples(bytes, 0, true)?;
+            let n = usize::try_from(pixels(image.width, image.height)?).ok()?;
+            return Some((0..n).any(|i| {
+                let (first, alpha) = image.pixel(i);
+                alpha > 0.0 && image.level(first, 3, alpha) > 0.0
+            }));
+        }
+        let source = if bytes.starts_with(&[0xFF, 0xD8]) { jpeg_source(bytes) } else { tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes)) }?;
+        Some(match source.samples {
+            Samples::Eight(v) => v.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+            Samples::Sixteen(v) => v.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+        })
     }
 
     /// The CMYK ICC profile a CMYK image carries: a four-component JPEG's `ICC_PROFILE` APP2
@@ -2058,6 +2084,7 @@ mod tests {
         assert!(u64::from(width * rows) * u64::from(samples) > 256 << 20);
         let px = extra_samples_tiff_rgba(&tall_gray_tiff(width, rows, samples), |_| [0.0; 3]).expect("reads");
         assert_eq!((px.width(), px.height()), (width, rows));
+        // test-lint: allow all-unguarded the image has the width and height asserted above
         assert!(px.pixels().all(|p| p.0 == [255, 255, 255, 128]), "white at an alpha of 128");
     }
 
@@ -2949,6 +2976,7 @@ mod tests {
         assert!(b.is_cmyk());
         let back = b.cmyk().unwrap();
         assert_eq!((back.width, back.height), (16, 16));
+        assert_eq!(back.data.len(), 16 * 16 * 4);
         for p in back.data.as_chunks::<4>().0 {
             assert!(p.iter().zip(flat).all(|(a, b)| a.abs_diff(b) <= 2), "{p:?}");
         }

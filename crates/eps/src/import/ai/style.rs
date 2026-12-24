@@ -154,6 +154,12 @@ const PATHFINDER_COMMANDS: [&str; 12] = [
     "pathfinder.softMix",
 ];
 
+/// The `Command` number of Effect › Pathfinder effect `id` ([`PATHFINDER_COMMANDS`]).
+pub(crate) fn pathfinder_command(id: &str) -> Option<i64> {
+    let at = PATHFINDER_COMMANDS.iter().position(|known| *known == id)?;
+    i64::try_from(at).ok()
+}
+
 /// The keys of an Effect › Pathfinder filter's dictionary besides `Command` and `DisplayString`,
 /// each with the kind and the one value read: its Pathfinder Options, Soft Mix's mix and the Trap
 /// settings. Every operation needs each of them at this value, even where the operation doesn't use

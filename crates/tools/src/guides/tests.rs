@@ -2753,6 +2753,14 @@ fn a_path_with_the_last_anchors_leaves_the_turned_objects_behind_it_as_targets()
             assert!(t.xs.iter().all(|(x, _, k)| *k != Kind::Edge || *x >= 2000.0), "{name}, {what}: the bounds stay capped");
         }
     }
+    // The corners of one that is not turned stay too, for moved art alone, and its bounds do not.
+    for (name, mut d) in boxed_objects(Affine::translate((300.0, 300.0))) {
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        d.insert(Some(l), usize::MAX, Node::path(id, far.clone(), vectorcraft_doc::Appearance::default_art())).unwrap();
+        let t = Targets::for_move_by_anchor(&cx(&d, &s, &p), &[]);
+        assert_eq!(t.upright_corners.len(), 4, "{name}");
+        assert!(!t.xs.iter().any(|(x, ..)| (300.0..=400.0).contains(x)), "{name}: the bounds stay capped");
+    }
 }
 
 /// A curve that runs along a straight line and doubles back on it has its middle halfway along the

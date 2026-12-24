@@ -709,6 +709,63 @@ fn constrain_angle_turns_a_click_made_spiral() {
     assert!(close(bbox_angle(&s, id), 30.0), "{}", bbox_angle(&s, id));
 }
 
+/// The anchors of the rays of the flare `id`.
+fn flare_rays(s: &Session, id: NodeId) -> Vec<Point> {
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    let rays = n.children().unwrap().iter().find(|c| c.name.as_deref() == Some("Rays")).unwrap().id;
+    path_points(s, rays)
+}
+
+/// A flare drawn with the Flare tool has its rays turned by the Constrain Angle about its center,
+/// and its bounding box and its parts' turned with them; the rings still end at the second click.
+/// `shape.editFlare` keeps the turned boxes. A whole turn draws it as 0° does, and a flare whose
+/// rays the drag turned on from the Constrain Angle has an upright box.
+#[test]
+fn constrain_angle_turns_a_new_flare() {
+    let draw = |deg: f64, to: Point| {
+        let mut s = new_doc();
+        set_angle(&mut s, deg);
+        s.select_tool("flare", ViewInfo::default()).unwrap();
+        gesture(&mut s, Mods::default(), &[(Down, 200.0, 200.0), (Drag, to.x, to.y), (Up, to.x, to.y), (Down, 300.0, 250.0), (Up, 300.0, 250.0)]);
+        let id = last_id(&s);
+        (s, id)
+    };
+    let level = Point::new(240.0, 200.0);
+    let part_angles =
+        |s: &Session, id: NodeId| -> Vec<f64> { s.doc().unwrap().doc.node(id).unwrap().children().unwrap().iter().map(|c| c.bbox_angle).collect() };
+    let (flat, flat_id) = draw(0.0, level);
+    let upright = flare_rays(&flat, flat_id);
+    assert!(!upright.is_empty());
+    assert_eq!(bbox_angle(&flat, flat_id).to_bits(), 0.0f64.to_bits());
+    let (whole, whole_id) = draw(360.0, level);
+    assert_eq!(flare_rays(&whole, whole_id), upright);
+    assert_eq!(bbox_angle(&whole, whole_id).to_bits(), 0.0f64.to_bits());
+
+    let (mut s, id) = draw(30.0, level);
+    let c = Point::new(200.0, 200.0).to_vec2();
+    let turn = craft_geom::Affine::translate(c) * craft_geom::rotate_deg(-30.0) * craft_geom::Affine::translate(-c);
+    let rays = flare_rays(&s, id);
+    assert_eq!(rays.len(), upright.len());
+    for (p, q) in rays.iter().zip(&upright) {
+        let want = turn * *q;
+        assert!(near(*p, want.x, want.y), "{p:?} is not {want:?}");
+    }
+    let spec = flare_settings(&s.doc().unwrap().doc, id).unwrap();
+    assert_eq!((spec.center(), spec.end()), (Some(Point::new(200.0, 200.0)), Some(Point::new(300.0, 250.0))));
+    for rings in [10, 13] {
+        s.execute("shape.editFlare", &json!({"ids": [id.0], "rings": rings})).unwrap();
+        let angles = part_angles(&s, id);
+        // The halo, the rays, the center and the rings.
+        assert_eq!(angles.len(), 3 + rings);
+        for a in angles.into_iter().chain([bbox_angle(&s, id)]) {
+            assert!(close(a, 30.0), "{rings} rings: {a}");
+        }
+    }
+    // Dragged 10 points down, the rays are 10° on from the Constrain Angle.
+    let (s, id) = draw(30.0, Point::new(240.0, 210.0));
+    assert_eq!(bbox_angle(&s, id).to_bits(), 0.0f64.to_bits());
+}
+
 /// `shape.spiral` turns by an explicit `rotation` (clockwise) about its center; 0 and a whole
 /// turn draw it exactly as without one; a `rotation` that is not a number is refused and adds
 /// nothing.

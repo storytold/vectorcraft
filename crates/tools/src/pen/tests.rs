@@ -185,6 +185,522 @@ fn raw_other_endpoint_wins_before_snapped_active_first_endpoint() {
     assert!(pen.pointer(&cx, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)).is_empty());
 }
 
+/// The end of a compound path's other member is found while one member is drawn on, whether that
+/// member or the whole compound path is selected.
+#[test]
+fn an_end_of_another_member_of_the_compound_path_is_found() {
+    let (mut d, _) = doc_with_rect();
+    let (drawn, other, whole) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let end = Point::new(300.0, 400.0);
+    let member = |id: NodeId, a: Point, b: Point| {
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+        std::sync::Arc::new(vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art()))
+    };
+    let children = vec![member(drawn, Point::new(10.0, 300.0), Point::new(60.0, 340.0)), member(other, end, Point::new(380.0, 340.0))];
+    let compound = vectorcraft_doc::Node::new(whole, NodeKind::Compound { children, rule: Default::default() });
+    d.insert(Some(d.layers[0].id), 1, compound).unwrap();
+    let p = paint();
+    for selected in [drawn, whole] {
+        let mut s = Selection::default();
+        s.set([selected]);
+        let c = cx(&d, &s, &p);
+        assert_eq!(open_end_at(&c, end, c.point_tol(), Some((drawn, 0))), Some((other, 0, true)), "{selected:?}");
+    }
+    let mut s = Selection::default();
+    s.set([drawn]);
+    let alone = ToolContext { isolation: Some(drawn), ..cx(&d, &s, &p) };
+    assert_eq!(open_end_at(&alone, end, alone.point_tol(), Some((drawn, 0))), None, "the other member is outside the isolated one");
+
+    // An end of a path outside the compound path that is nearer comes first.
+    let near = end + Vec2::new(0.0, 2.0);
+    let outside = d.alloc_id();
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[near, near + Vec2::new(0.0, 80.0)], false));
+    d.insert(Some(d.layers[0].id), 2, vectorcraft_doc::Node::path(outside, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let c = cx(&d, &s, &p);
+    assert_eq!(open_end_at(&c, near, c.point_tol(), Some((drawn, 0))), Some((outside, 0, true)));
+    assert_eq!(open_end_at(&c, end, c.point_tol(), Some((drawn, 0))), Some((other, 0, true)));
+}
+
+/// Where the ends of two unselected paths are within reach, a join takes the nearer one, whichever
+/// path is on top and with a line crossing above them. An end that a fill above it covers is not
+/// joined, also where the press is on the edge of that fill. With no path being drawn, the Pen goes
+/// on from the path on top.
+#[test]
+fn a_join_takes_the_nearest_end_of_the_objects_under_the_press() {
+    let (at, p) = (Point::new(300.0, 400.0), Point::new(300.0, 402.0));
+    let line = |points: &[Point]| craft_geom::PathData::single(craft_geom::SubPath::polyline(points, false));
+    let rect = |x0, y0, x1, y1| craft_geom::shapes::rectangle(craft_geom::Rect::new(x0, y0, x1, y1));
+    // The first end of `far` is 2 pt from the press, the one of `near` 1 pt.
+    let far = line(&[at, Point::new(380.0, 400.0)]);
+    let near = line(&[Point::new(300.0, 403.0), Point::new(300.0, 480.0)]);
+    let crossing = line(&[Point::new(250.0, 352.0), Point::new(350.0, 452.0)]);
+    // An open path from the end of `far` whose fill covers the end of `near`.
+    let filled = line(&[at, Point::new(250.0, 480.0), Point::new(350.0, 480.0)]);
+
+    // Its last end is where `far` starts, and its first end where `near` does.
+    let hook = line(&[Point::new(300.0, 403.0), Point::new(300.0, 480.0), Point::new(250.0, 480.0), Point::new(250.0, 400.0), at]);
+
+    // Which path of `stack` (bottom to top) has the end found at `p`: its index, subpath and end.
+    let look = |stack: &[&craft_geom::PathData], joining: bool, path_only: bool| {
+        let (mut d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+        let mut ids = vec![];
+        for path in stack {
+            let (node, index) = (d.alloc_id(), d.layers[0].children().unwrap().len());
+            let art = vectorcraft_doc::Appearance::default_art();
+            d.insert(Some(d.layers[0].id), index, vectorcraft_doc::Node::path(node, (*path).clone(), art)).unwrap();
+            ids.push(node);
+        }
+        let paint = paint();
+        let c = ToolContext { path_only, ..cx(&d, &s, &paint) };
+        let (end, si, first) = open_end_at(&c, p, c.point_tol(), joining.then_some((id, 0)))?;
+        Some((ids.iter().position(|i| *i == end).unwrap(), si, first))
+    };
+    let found = |stack: &[&craft_geom::PathData], joining: bool| look(stack, joining, false);
+    assert_eq!(found(&[&near, &far], true), Some((0, 0, true)), "the nearer end is below");
+    assert_eq!(found(&[&far, &near], true), Some((1, 0, true)), "the nearer end is on top");
+    assert_eq!(found(&[&near, &far, &crossing], true), Some((0, 0, true)), "a line crosses above");
+    assert_eq!(found(&[&near, &far, &rect(250.0, 350.0, 350.0, 450.0)], true), None, "a fill covers both");
+    assert_eq!(found(&[&near, &far, &rect(298.0, 350.0, 390.0, 450.0)], true), None, "a fill whose edge is near the press covers both");
+    assert_eq!(found(&[&near, &far, &rect(250.0, 350.0, 350.0, 402.5)], true), Some((0, 0, true)), "a fill covers the farther end only");
+    assert_eq!(found(&[&near, &filled], true), Some((1, 0, true)), "the fill of the path on top covers the nearer end");
+    assert_eq!(found(&[&filled, &near], true), Some((1, 0, true)), "the nearer end is above that fill");
+    let below_first_end = rect(200.0, 402.4, 400.0, 450.0);
+    assert_eq!(found(&[&hook, &below_first_end], true), Some((0, 0, false)), "a fill covers the nearer end of one path");
+    let sheet = rect(200.0, 300.0, 400.0, 500.0);
+    assert_eq!(look(&[&near, &sheet, &far], true, true), Some((2, 0, true)), "a fill covers with Object Selection by Path Only on too");
+    assert_eq!(found(&[&near, &far], false), Some((1, 0, true)), "going on takes the path on top");
+}
+
+/// Of two ends at one point in an Intertwine group, a join takes the one drawn on top there: the last
+/// member, or an earlier one where a tier raises it at that point. A tier under the pointer alone does
+/// not count.
+#[test]
+fn a_join_takes_the_end_an_intertwine_tier_raises() {
+    let (end, p) = (Point::new(300.0, 400.0), Point::new(302.0, 400.0));
+    let line = |a: Point, b: Point| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+    // The first member's tier covers `x`: nothing, only the end, or only the pointer.
+    for (x, raised) in [(None, false), (Some((290.0, 301.0)), true), (Some((301.0, 310.0)), false)] {
+        let (mut d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+        let (first, last, group) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let node = |id, to| vectorcraft_doc::Node::path(id, line(end, to), vectorcraft_doc::Appearance::default_art());
+        let mut lower = node(first, Point::new(380.0, 400.0));
+        if let Some((x0, x1)) = x {
+            let area = craft_geom::shapes::rectangle(craft_geom::Rect::new(x0, 390.0, x1, 410.0));
+            lower.extras_mut().intertwine = Some(Box::new(area));
+        }
+        let members = vec![std::sync::Arc::new(lower), std::sync::Arc::new(node(last, Point::new(300.0, 480.0)))];
+        d.insert(Some(d.layers[0].id), 2, Node::new(group, NodeKind::Intertwine { children: members })).unwrap();
+        let paint = paint();
+        let c = cx(&d, &s, &paint);
+        let want = if raised { first } else { last };
+        assert_eq!(open_end_at(&c, p, c.point_tol(), Some((id, 0))), Some((want, 0, true)), "a tier over {x:?}");
+    }
+}
+
+/// The tier of an Intertwine group that is a key of a blend turns with the key: of two selected
+/// members that end at one point, a join takes the one the tier raises where the canvas draws them.
+#[test]
+fn a_join_takes_the_end_a_turned_intertwine_tier_raises() {
+    let (mut d, id, mut s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+    let (first, last, group) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let end = Point::new(130.0, 100.0);
+    let node = |id, points: &[Point]| {
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(points, false));
+        vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())
+    };
+    let mut lower = node(first, &[end, Point::new(70.0, 100.0)]);
+    lower.extras_mut().intertwine = Some(Box::new(craft_geom::shapes::rectangle(craft_geom::Rect::new(120.0, 90.0, 140.0, 110.0))));
+    let upper = node(last, &[end, Point::new(100.0, 80.0), Point::new(70.0, 100.0), Point::new(100.0, 120.0)]);
+    let members = vec![std::sync::Arc::new(lower), std::sync::Arc::new(upper)];
+    let m = add_turned_blend_key(&mut d, Node::new(group, NodeKind::Intertwine { children: members }));
+    s.set([id, first, last]);
+    let paint = paint();
+    let c = cx(&d, &s, &paint);
+    assert_eq!(open_end_at(&c, m * end, c.point_tol(), Some((id, 0))), Some((first, 0, true)));
+}
+
+/// In an Intertwine group that is a turned key of a blend, an opaque member on top covers the end of
+/// one below, unless a tier raises that one there. The tier is where the group is stored.
+#[test]
+fn a_turned_intertwine_tier_uncovers_an_end() {
+    for raised in [false, true] {
+        let (mut d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+        let (line, cover, group) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let end = Point::new(120.0, 100.0);
+        let node = |id, path| vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art());
+        let mut lower = node(line, craft_geom::PathData::single(craft_geom::SubPath::polyline(&[end, Point::new(80.0, 100.0)], false)));
+        if raised {
+            lower.extras_mut().intertwine = Some(Box::new(craft_geom::shapes::rectangle(craft_geom::Rect::new(110.0, 90.0, 130.0, 110.0))));
+        }
+        let upper = node(cover, craft_geom::shapes::rectangle(craft_geom::Rect::new(70.0, 80.0, 130.0, 120.0)));
+        let members = vec![std::sync::Arc::new(lower), std::sync::Arc::new(upper)];
+        let m = add_turned_blend_key(&mut d, Node::new(group, NodeKind::Intertwine { children: members }));
+        let paint = paint();
+        let c = cx(&d, &s, &paint);
+        assert_eq!(open_end_at(&c, m * end, c.point_tol(), Some((id, 0))), raised.then_some((line, 0, true)), "raised: {raised}");
+    }
+}
+
+/// The clipping path of a group is not joined, selected or not: the join would remove it.
+#[test]
+fn a_join_leaves_a_clipping_path() {
+    let end = Point::new(300.0, 400.0);
+    for clipping in [false, true] {
+        let (mut d, id, mut s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+        let (path, group) = (d.alloc_id(), d.alloc_id());
+        let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[end, Point::new(380.0, 400.0)], false));
+        let mut line = vectorcraft_doc::Node::path(path, line, vectorcraft_doc::Appearance::default_art());
+        line.set_clipping_path(clipping);
+        let children = vec![std::sync::Arc::new(line)];
+        d.insert(Some(d.layers[0].id), 2, Node::new(group, NodeKind::Group { children, clip: clipping })).unwrap();
+        s.set([id, path]);
+        let paint = paint();
+        let c = cx(&d, &s, &paint);
+        assert_eq!(open_end_at(&c, end, c.point_tol(), Some((id, 0))), (!clipping).then_some((path, 0, true)), "clipping: {clipping}");
+    }
+}
+
+/// Ends that differ by a rounding error in their distance are equally near, so the selected path's
+/// comes first.
+#[test]
+fn a_join_ignores_a_rounding_error_between_two_ends() {
+    let (mut d, id, mut s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+    let layer = d.layers[0].id;
+    let mut add = |x: f64, y: f64| {
+        let id = d.alloc_id();
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(x, 400.0), Point::new(300.0, y)], false));
+        d.insert(Some(layer), usize::MAX, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        id
+    };
+    let selected = add(300.0, 320.0);
+    add(300.0 + 1e-10, 480.0);
+    s.set([id, selected]);
+    let paint = paint();
+    let c = cx(&d, &s, &paint);
+    assert_eq!(open_end_at(&c, Point::new(302.0, 400.0), c.point_tol(), Some((id, 0))), Some((selected, 0, true)));
+}
+
+/// A join leaves an end that other art hides: a placed page, which a click hits by its box, the fill
+/// of a shape under its own wide stroke, or a clipping mask that cuts the end off. Outline view
+/// shows the end through the page.
+#[test]
+fn a_join_leaves_a_hidden_end() {
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::SubPath::polyline(&[a, b], false);
+    let node = |id, sp| vectorcraft_doc::Node::path(id, craft_geom::PathData::single(sp), vectorcraft_doc::Appearance::default_art());
+    let (blank, id, s) = drawing(line(Point::new(10.0, 300.0), Point::new(60.0, 340.0)));
+    let layer = blank.layers[0].id;
+    let mut plain = blank.clone();
+    let other = plain.alloc_id();
+    plain.insert(Some(layer), 2, node(other, line(end, Point::new(380.0, 400.0)))).unwrap();
+    let paint = paint();
+    let found = |d: &vectorcraft_doc::Document, outline: bool| {
+        let c = ToolContext { outline, ..cx(d, &s, &paint) };
+        open_end_at(&c, end + Vec2::new(2.0, 0.0), c.point_tol(), Some((id, 0)))
+    };
+    let shown = Some((other, 0, true));
+    assert_eq!(found(&plain, false), shown, "nothing hides the end");
+
+    let mut page = plain.clone();
+    add_linked_page(&mut page, craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0), "page.pdf");
+    assert_eq!(found(&page, false), None, "a page covers the end");
+    assert_eq!(found(&page, true), shown, "outline view");
+
+    let mut stroked = plain.clone();
+    let shape = stroked.alloc_id();
+    let mut art = vectorcraft_doc::Appearance::default_art();
+    art.stroke_mut().unwrap().width = 20.0;
+    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(295.0, 350.0, 395.0, 450.0));
+    stroked.insert(Some(layer), 3, vectorcraft_doc::Node::path(shape, rect, art)).unwrap();
+    assert_eq!(found(&stroked, false), None, "a fill under its own stroke covers the end");
+
+    for (left, want) in [(290.0, shown), (301.0, None)] {
+        let mut masked = blank.clone();
+        assert_eq!(masked.alloc_id(), other);
+        add_masked_layer(&mut masked, craft_geom::Rect::new(left, 350.0, 395.0, 450.0), node(other, line(end, Point::new(380.0, 400.0))));
+        assert_eq!(found(&masked, false), want, "a mask from x = {left}");
+    }
+}
+
+/// Art above an end covers it when it is locked too, itself or by its layer, and a line crossing above
+/// that art does not uncover the end. Hidden art and art of no opacity cover nothing.
+#[test]
+fn a_join_leaves_an_end_under_locked_art() {
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+    let node = |id, path| vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art());
+    let (mut d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+    let (other, sheet, crossing) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    d.insert(Some(d.layers[0].id), 2, node(other, line(end, Point::new(380.0, 400.0)))).unwrap();
+    let above = d.add_layer(Some("Above"));
+    d.insert(Some(above), 0, node(sheet, craft_geom::shapes::rectangle(craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0)))).unwrap();
+    d.insert(Some(above), 1, node(crossing, line(Point::new(250.0, 351.0), Point::new(350.0, 451.0)))).unwrap();
+    let paint = paint();
+    let found = |d: &vectorcraft_doc::Document| {
+        let c = cx(d, &s, &paint);
+        open_end_at(&c, end, c.point_tol(), Some((id, 0)))
+    };
+    assert_eq!(found(&d), None, "the sheet covers the end");
+    for locked in [sheet, above] {
+        let mut d = d.clone();
+        d.node_mut(locked).unwrap().locked = true;
+        assert_eq!(found(&d), None, "locked: {locked:?}");
+    }
+    let mut hidden = d.clone();
+    hidden.node_mut(sheet).unwrap().visible = false;
+    assert_eq!(found(&hidden), Some((other, 0, true)), "hidden art");
+    let mut clear = d.clone();
+    clear.node_mut(sheet).unwrap().opacity = 0.0;
+    assert_eq!(found(&clear), Some((other, 0, true)), "art of no opacity");
+}
+
+/// Whether a join finds the end of an open path that art on a layer above lies over: `cover` puts that
+/// art, on the square (250, 350)–(350, 450), into the document on the empty layer it is given.
+fn joins_an_end_under(cover: impl FnOnce(&mut vectorcraft_doc::Document, NodeId, craft_geom::Rect)) -> bool {
+    joins_an_end_in_view(false, cover)
+}
+
+/// [`joins_an_end_under`] with template layers hidden by the view or not.
+fn joins_an_end_in_view(hide_templates: bool, cover: impl FnOnce(&mut vectorcraft_doc::Document, NodeId, craft_geom::Rect)) -> bool {
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::SubPath::polyline(&[a, b], false);
+    let (mut d, id, s) = drawing(line(Point::new(10.0, 300.0), Point::new(60.0, 340.0)));
+    let other = d.alloc_id();
+    let path = craft_geom::PathData::single(line(end, Point::new(380.0, 400.0)));
+    d.insert(Some(d.layers[0].id), 2, vectorcraft_doc::Node::path(other, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let above = d.add_layer(Some("Above"));
+    cover(&mut d, above, craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0));
+    let paint = paint();
+    let c = ToolContext { hide_templates, ..cx(&d, &s, &paint) };
+    let found = open_end_at(&c, end, c.point_tol(), Some((id, 0)));
+    assert!(found.is_none() || found == Some((other, 0, true)), "{found:?}");
+    found.is_some()
+}
+
+/// A square of `r` with a fill.
+fn sheet(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect) -> vectorcraft_doc::Node {
+    vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art())
+}
+
+/// An image over `r`.
+fn photo(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect) -> vectorcraft_doc::Node {
+    let xf = craft_geom::Affine::translate((r.x0, r.y0));
+    let im = vectorcraft_doc::ImageObject { key: "k".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
+    vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))
+}
+
+/// The end of a path under a locked photo is joined where the photo is half-transparent. An opaque photo
+/// covers the end, also when its layer dims its images, which draws white over them.
+#[test]
+fn a_join_takes_an_end_under_a_faded_locked_image() {
+    let joins = |opacity, dim| {
+        joins_an_end_under(|d, layer, r| {
+            let image = vectorcraft_doc::Node { locked: true, opacity, ..photo(d, r) };
+            d.insert(Some(layer), 0, image).unwrap();
+            if let NodeKind::Layer { dim_images, .. } = &mut d.node_mut(layer).unwrap().kind {
+                *dim_images = dim;
+            }
+        })
+    };
+    assert!(!joins(1.0, None), "an opaque image");
+    assert!(joins(0.5, None), "a half-transparent image");
+    assert!(!joins(1.0, Some(50)), "a dimmed image");
+}
+
+/// The art of a template layer covers an end while the view shows template layers. With them hidden, the
+/// end of a path under it is joined.
+#[test]
+fn a_join_leaves_an_end_under_a_shown_template_layer() {
+    let joins = |on, hide_templates| {
+        joins_an_end_in_view(hide_templates, |d, layer, r| {
+            let art = photo(d, r);
+            d.insert(Some(layer), 0, art).unwrap();
+            let n = d.node_mut(layer).unwrap();
+            n.locked = true;
+            if let NodeKind::Layer { template, .. } = &mut n.kind {
+                *template = on;
+            }
+        })
+    };
+    assert!(!joins(true, false), "a template layer");
+    assert!(joins(true, true), "a hidden template layer");
+    assert!(!joins(false, true), "a locked layer that is not a template");
+}
+
+/// In a knockout group, a half-transparent shape erases what is below it in that group, so it covers an
+/// end there. The end of a path below the group shows through it and is joined.
+#[test]
+fn a_join_leaves_an_end_that_a_knockout_group_erases() {
+    use vectorcraft_doc::Knockout;
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::SubPath::polyline(&[a, b], false);
+    let node = |id, sp| vectorcraft_doc::Node::path(id, craft_geom::PathData::single(sp), vectorcraft_doc::Appearance::default_art());
+    let (mut d, id, s) = drawing(line(Point::new(10.0, 300.0), Point::new(60.0, 340.0)));
+    let layer = d.layers[0].id;
+    let (low, held, group) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let art = vectorcraft_doc::Node { opacity: 0.5, ..sheet(&mut d, craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0)) };
+    let children = vec![std::sync::Arc::new(node(held, line(end, Point::new(300.0, 480.0)))), std::sync::Arc::new(art)];
+    d.insert(Some(layer), 2, vectorcraft_doc::Node::group(group, children)).unwrap();
+    let paint = paint();
+    let found = |d: &vectorcraft_doc::Document| {
+        let c = cx(d, &s, &paint);
+        open_end_at(&c, end, c.point_tol(), Some((id, 0)))
+    };
+    assert_eq!(found(&d), Some((held, 0, true)), "a group that does not knock out");
+    d.node_mut(group).unwrap().knockout = Knockout::On;
+    assert_eq!(found(&d), None, "the shape erases the end in its knockout group");
+    d.insert(Some(layer), 2, node(low, line(end, Point::new(380.0, 400.0)))).unwrap();
+    assert_eq!(found(&d), Some((low, 0, true)), "the end below the group shows through it");
+}
+
+/// The end of a path shows through a filled shape in a half-transparent group, on a half-transparent
+/// layer, or blended with what is below it, and is joined.
+#[test]
+fn a_join_takes_an_end_seen_through_a_holder() {
+    let joins = |group_opacity, layer_opacity, blend| {
+        joins_an_end_under(|d, layer, r| {
+            let art = sheet(d, r);
+            let group = vectorcraft_doc::Node::group(d.alloc_id(), vec![std::sync::Arc::new(art)]);
+            d.insert(Some(layer), 0, vectorcraft_doc::Node { opacity: group_opacity, blend, ..group }).unwrap();
+            d.node_mut(layer).unwrap().opacity = layer_opacity;
+        })
+    };
+    use vectorcraft_color::BlendMode::{Multiply, Normal};
+    assert!(!joins(1.0, 1.0, Normal), "an opaque group");
+    assert!(joins(0.5, 1.0, Normal), "a half-transparent group");
+    assert!(joins(1.0, 0.5, Normal), "a half-transparent layer");
+    assert!(joins(1.0, 1.0, Multiply), "a group that multiplies");
+}
+
+/// An opaque fill covers an end when it is locked too. A half-transparent fill row shows the end.
+#[test]
+fn a_join_leaves_an_end_under_an_opaque_locked_fill() {
+    let joins = |opacity| {
+        joins_an_end_under(|d, layer, r| {
+            let mut art = sheet(d, r);
+            art.locked = true;
+            art.appearance.fill_mut().unwrap().opacity = opacity;
+            d.insert(Some(layer), 0, art).unwrap();
+        })
+    };
+    assert!(!joins(1.0));
+    assert!(joins(0.5), "a half-transparent fill");
+}
+
+/// Two ends at one point, one inside a half-transparent group under a fill of that group and one below
+/// the group: the fill hides the first, which fades with it, and the second shows through both.
+#[test]
+fn a_join_takes_an_end_below_a_faded_group_not_one_in_it() {
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::SubPath::polyline(&[a, b], false);
+    let node = |id, sp| vectorcraft_doc::Node::path(id, craft_geom::PathData::single(sp), vectorcraft_doc::Appearance::default_art());
+    let (mut d, id, s) = drawing(line(Point::new(10.0, 300.0), Point::new(60.0, 340.0)));
+    let layer = d.layers[0].id;
+    let (low, held, group) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let art = sheet(&mut d, craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0));
+    let children = vec![std::sync::Arc::new(node(held, line(end, Point::new(300.0, 480.0)))), std::sync::Arc::new(art)];
+    d.insert(Some(layer), 2, vectorcraft_doc::Node { opacity: 0.5, ..vectorcraft_doc::Node::group(group, children) }).unwrap();
+    let paint = paint();
+    let found = |d: &vectorcraft_doc::Document| {
+        let c = cx(d, &s, &paint);
+        open_end_at(&c, end, c.point_tol(), Some((id, 0)))
+    };
+    assert_eq!(found(&d), None, "the fill in the group hides the end in it");
+    d.insert(Some(layer), 2, node(low, line(end, Point::new(380.0, 400.0)))).unwrap();
+    assert_eq!(found(&d), Some((low, 0, true)), "the end below the group shows through it");
+}
+
+/// However many objects lie over an end, a join finds it under lines that cross it, and leaves it
+/// where the art just above it covers it.
+#[test]
+fn a_join_looks_through_every_object_above_an_end() {
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+    let node = |id, path| vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art());
+    for covered in [false, true] {
+        let (mut d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+        let layer = d.layers[0].id;
+        let other = d.alloc_id();
+        d.insert(Some(layer), 2, node(other, line(end, Point::new(380.0, 400.0)))).unwrap();
+        if covered {
+            let sheet = d.alloc_id();
+            d.insert(Some(layer), 3, node(sheet, craft_geom::shapes::rectangle(craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0)))).unwrap();
+        }
+        for _ in 0..300 {
+            let crossing = d.alloc_id();
+            d.insert(Some(layer), usize::MAX, node(crossing, line(Point::new(250.0, 351.0), Point::new(350.0, 451.0)))).unwrap();
+        }
+        let paint = paint();
+        let c = cx(&d, &s, &paint);
+        let want = if covered { None } else { Some((other, 0, true)) };
+        assert_eq!(open_end_at(&c, end, c.point_tol(), Some((id, 0))), want, "covered: {covered}");
+    }
+}
+
+/// While one member of a compound path is drawn on, an end of another member that other art covers is
+/// passed over, for a visible end a little farther away.
+#[test]
+fn a_join_leaves_a_covered_end_of_the_compound_path() {
+    let (mut d, _) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+    let node = |id, path| vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art());
+    let (drawn, member, whole, sheet, outside) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let children = vec![
+        std::sync::Arc::new(node(drawn, line(Point::new(10.0, 300.0), Point::new(60.0, 340.0)))),
+        std::sync::Arc::new(node(member, line(end, Point::new(380.0, 340.0)))),
+    ];
+    d.insert(Some(layer), 1, vectorcraft_doc::Node::new(whole, NodeKind::Compound { children, rule: Default::default() })).unwrap();
+    let mut s = Selection::default();
+    s.set([drawn]);
+    let paint = paint();
+    let found = |d: &vectorcraft_doc::Document| {
+        let c = cx(d, &s, &paint);
+        open_end_at(&c, end, c.point_tol(), Some((drawn, 0)))
+    };
+    assert_eq!(found(&d), Some((member, 0, true)), "nothing covers the member's end");
+    d.insert(Some(layer), 2, node(sheet, craft_geom::shapes::rectangle(craft_geom::Rect::new(250.0, 350.0, 301.0, 450.0)))).unwrap();
+    assert_eq!(found(&d), None, "the sheet covers it");
+    d.insert(Some(layer), 3, node(outside, line(end + Vec2::new(2.0, 0.0), Point::new(302.0, 480.0)))).unwrap();
+    assert_eq!(found(&d), Some((outside, 0, true)), "a visible end is taken instead");
+}
+
+/// In isolation mode the art outside the isolated group, which clicks pass through, covers no end, and
+/// its own ends are not joined. An end on the edge of a clipping mask still shows, and is joined.
+#[test]
+fn a_join_heeds_isolation_and_the_edge_of_a_mask() {
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+    let node = |id, path| vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art());
+    let (mut d, _) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let (drawn, other, group, sheet) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let children = vec![
+        std::sync::Arc::new(node(drawn, line(Point::new(10.0, 300.0), Point::new(60.0, 340.0)))),
+        std::sync::Arc::new(node(other, line(end, Point::new(380.0, 340.0)))),
+    ];
+    d.insert(Some(layer), 1, vectorcraft_doc::Node::group(group, children)).unwrap();
+    d.insert(Some(layer), 2, node(sheet, craft_geom::shapes::rectangle(craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0)))).unwrap();
+    let mut s = Selection::default();
+    s.set([drawn]);
+    let paint = paint();
+    let found = |isolation| {
+        let c = ToolContext { isolation, ..cx(&d, &s, &paint) };
+        open_end_at(&c, end, c.point_tol(), Some((drawn, 0)))
+    };
+    assert_eq!(found(None), None, "the sheet covers the end");
+    assert_eq!(found(Some(group)), Some((other, 0, true)), "the sheet is outside the isolated group");
+    assert_eq!(found(Some(drawn)), None, "the other path is outside the isolated one");
+
+    let (mut d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+    let other = d.alloc_id();
+    add_masked_layer(&mut d, craft_geom::Rect::new(300.0, 350.0, 395.0, 450.0), node(other, line(end, Point::new(380.0, 400.0))));
+    let c = cx(&d, &s, &paint);
+    let inside = end + Vec2::new(1.0, 0.0);
+    assert_eq!(open_end_at(&c, inside, c.point_tol(), Some((id, 0))), Some((other, 0, true)), "the end is on the mask's edge");
+}
+
 /// A press too far from an open path to pick it, but within the snapping tolerance of its end, lands
 /// on the end: with nothing drawn yet the Pen goes on from it, and a path being drawn joins the
 /// other there. With Smart Guides and Snap to Point off, the press places an anchor where it is.

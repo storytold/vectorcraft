@@ -87,7 +87,8 @@ impl<'a> Reader<'a> {
             }
             if let Some(v) = bytes.strip_prefix(b"%Creator:") {
                 let creator = v.trim_ascii();
-                self.symbols_own_size = creator == crate::ai_editing::CREATOR_TEXT.as_bytes();
+                self.symbols_own_size = crate::ai_editing::own_creator(creator);
+                self.crops_are_artboards = super::document::crops_are_artboards(creator);
                 // `Adobe Illustrator(R) 24.0` and the like.
                 const ILLUSTRATOR: &[u8] = b"Adobe Illustrator"; // brand-ok: the creator line the files have
                 self.illustrator_creator = creator.strip_prefix(ILLUSTRATOR).is_some_and(|rest| matches!(rest, [] | [b' ' | b'(', ..]));
@@ -95,6 +96,10 @@ impl<'a> Reader<'a> {
             }
             if bytes == crate::ai_editing::PATTERN_RASTER_CANVAS.as_bytes() {
                 self.pattern_raster_canvas = true;
+                return Ok(());
+            }
+            if bytes == crate::ai_editing::TEMPLATE_LAYERS_FLAGGED.as_bytes() {
+                self.template_layers_flagged = true;
                 return Ok(());
             }
             if bytes == b"%EndComments" {
@@ -204,11 +209,13 @@ impl<'a> Reader<'a> {
             self.image_link = None;
             let raster = self.raster.take();
             self.images_incomplete |= raster.as_ref().is_some_and(|r| r.operands.is_none() && !r.header_read);
-            if let Some(Raster { operands: Some(vals), mut samples, half, max, ink, .. }) = raster {
+            if let Some(Raster { operands: Some(vals), mut samples, half, max, space, ink, .. }) = raster {
                 end_hex(&mut samples, half, max);
-                // The image's ink (`XC`) stays for `image_from` to read.
-                self.raster = Some(Raster { ink, ..Raster::default() });
+                // The image's color space (`XN`) and ink (`XC`) stay for `image_from` to read.
+                self.raster = Some(Raster { space, ink, ..Raster::default() });
+                self.image_hidden = hidden;
                 let read = self.image_from(vals, &samples, true);
+                self.image_hidden = false;
                 self.raster = None;
                 return read;
             }
@@ -1361,6 +1368,45 @@ mod tests {
         assert_eq!(brush::kept_brushes(&repeated, &reader.brush_art, 2 * nodes), [true, false, true]);
         let (kept, left_out) = brush::finish_brushes_within(repeated, &reader.brush_art, None, 2 * nodes);
         assert_eq!((kept.len(), left_out), (2, 1));
+    }
+
+    /// A Pattern brush holds a copy of its art for each tile, the corner tile's twice, and all of them
+    /// count. One that doesn't fit is left out without using the budget.
+    #[test]
+    fn a_pattern_brush_counts_every_tiles_copy_against_the_budget() {
+        let mut reader = Reader::new(b"");
+        reader.define_brush_art(b"(A)\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n");
+        let nodes = reader.brush_art.get("A").map(brush::art_weight).unwrap_or_default();
+        assert!(nodes > 0);
+        let draft = |name: &str, slots: [bool; 5]| brush::BrushDraft {
+            name: name.to_string(),
+            kind: brush::DraftKind::Pattern {
+                tiles: slots.map(|named| named.then(|| "A".to_string())),
+                scale: 100.0,
+                colorization: vectorcraft_brush::Colorization::None,
+                all_read: true,
+            },
+        };
+        for (slots, copies) in [
+            ([true, false, false, false, false], 1),
+            ([true, true, true, false, false], 3),
+            ([true, false, false, true, false], 2),
+            ([true, false, false, false, true], 2),
+            ([true; 5], 5),
+        ] {
+            let drafts = [draft("Rail", slots)];
+            assert_eq!(brush::kept_brushes(&drafts, &reader.brush_art, copies * nodes), [true], "{slots:?}");
+            assert_eq!(brush::kept_brushes(&drafts, &reader.brush_art, copies * nodes - 1), [false], "{slots:?}");
+        }
+        let drafts = [draft("Rail", [true; 5]), draft("Plain", [true, false, false, false, false])];
+        assert_eq!(brush::kept_brushes(&drafts, &reader.brush_art, 4 * nodes), [false, true]);
+        // An Art brush after a Pattern brush takes its name and its share of the budget first.
+        let ribbon = |name: &str| brush::BrushDraft {
+            name: name.to_string(),
+            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: "A".to_string(), settings: None },
+        };
+        assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Ribbon")], &reader.brush_art, 5 * nodes), [false, true]);
+        assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Rail")], &reader.brush_art, 6 * nodes), [false, true]);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use super::ops::{draws_as_shown, moves_alike, outlines_only, show_members, stand_for, strokes};
 use super::types::MAX_DEPTH;
 use super::{Appearance, AppearanceItem, Arc, BlendMode, HashMap, HashSet, Node, NodeId, NodeKind, Paint};
-use crate::import::ai::envelope::VariedStroke;
+use crate::import::ai::envelope::WeighedStroke;
 
 /// The most work one reading of a file's editing data does to put looks back in groups, all its
 /// groups together: one for each object, subpath and point that is looked at, and [`CHECK_WORK`] for
@@ -57,7 +57,7 @@ impl PutBack {
     /// look that the effect draws unlike the file. The looks are at half their opacity here, so that
     /// ones too faint for their edges to be compared don't show. `None` when all of the looks are
     /// hidden. `hidden`: is the group hidden, so that it is compared with everything in it shown?
-    pub(super) fn weighed(&self, appearance: &Appearance, hidden: bool) -> Option<VariedStroke> {
+    pub(super) fn weighed(&self, appearance: &Appearance, hidden: bool) -> Option<WeighedStroke> {
         let shown = |n: &Node| {
             let mut n = n.clone();
             n.appearance = appearance.clone().into();
@@ -71,7 +71,7 @@ impl PutBack {
         self.bare.as_ref().map(|bare| {
             let mut with = shown(&self.group);
             fade(&mut with, &self.put);
-            VariedStroke { with, without: shown(bare), width: f64::INFINITY }
+            WeighedStroke { with, without: shown(bare), least: f64::INFINITY }
         })
     }
 }

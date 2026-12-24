@@ -825,7 +825,8 @@ mod tests {
         assert_eq!(make_day(-271_821.0, 3.0, 20.0), -1e8);
         assert_eq!((year_from_time(8.64e15), month_from_time(8.64e15), date_from_time(8.64e15)), (275_760.0, 8.0, 13.0));
         assert_eq!((year_from_time(-8.64e15), month_from_time(-8.64e15), date_from_time(-8.64e15)), (-271_821.0, 3.0, 20.0));
-        assert_eq!(make_day(1600.0, 1.0, 29.0) + 1.0, make_day(1600.0, 2.0, 1.0));
+        // 1600 is a leap year and 1900 is not: February 29 is a day of its own, or March 1.
+        assert_eq!((make_day(1600.0, 1.0, 29.0), make_day(1600.0, 2.0, 1.0)), (-135_081.0, -135_080.0));
         assert_eq!(make_day(1900.0, 1.0, 29.0), make_day(1900.0, 2.0, 1.0));
     }
 
