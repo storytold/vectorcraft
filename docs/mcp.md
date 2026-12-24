@@ -15250,8 +15250,9 @@ Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets
 Fit to Artwork Bounds and the crop of Export Selection and exported assets measure the full swept stroke, including
 inner lobes, so a crop can have empty space where a lobe was left out. The crop of an export also holds the brush art
 of a brushed stroke, except in HP-GL, DXF and DWG. One measurement evaluates the brush art of up to 4,096 symbol
-instances, inline graphics, placed files, blends, envelopes and repeats. It estimates the brush art of the rest from
-their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds measures a
+instances, inline graphics, placed files, blends, envelopes and repeats, which the layers of a document share, from the
+bottom layer up. It estimates the brush art of the rest from their sources, so the crop can have empty space there, and a
+brush with random variation can paint past it. Fit to Artwork Bounds measures a
 brushed stroke by its width.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
@@ -18554,7 +18555,8 @@ Batch exports (#1935):
   and groups that hold it, so their clipping paths, opacity masks, effects, opacity and blend modes apply to it as on
   the canvas, and the file is cropped to the bounds the renderer measures for that art. An object in a clip group or
   clipping layer counts by the part of its bounds that the outline of the clip shows, and not at all when the outline
-  shows none of it. The whole clip counts when the clipping path has a fill or stroke or is one of the objects, or when
+  shows none of it. A part that the outline shows by less than 0.01 pt along the edge of the object's bounds does not
+  count. The whole clip counts when the clipping path has a fill or stroke or is one of the objects, or when
   the group or layer has effects, fills or strokes of its own. `selection: "each"` writes no file for an object that
   its clips hide, and any other export whose objects are all hidden that way fails; a text export still writes the type.
   Export Selection to DXF and DWG, which write clipped objects whole, measures them whole.
@@ -19798,7 +19800,9 @@ says when CSS can't describe the art exactly (`unsupported`: other shapes, image
 written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. For rasterized art the rule's
 position and size are those of the picture, effects and brush art included; `left` and `top` start at the artboard that
 holds the center of the object's art, measured without brush art.
-Art that paints nothing, or that its clips hide, is written as its box without a picture, and `warnings` says so.
+With `rasterize: true`, art that CSS can't describe exactly and that paints nothing, or that its clips hide, is written as
+its box without a picture, and `warnings` says so. Art that CSS can describe keeps its own properties, without that
+warning, also when its clips hide it.
 `units` is `px` (1 px per point, as in SVG export), `pt`, `mm`, `cm` or `in`; `unnamed: false` leaves out unnamed objects (counted in
 `skipped`). `css.generate` does the same for the whole document, and `css.export {path?, scope?: selection|all}`
 writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). A left-out

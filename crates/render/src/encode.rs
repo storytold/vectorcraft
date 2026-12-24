@@ -286,11 +286,13 @@ pub fn output_bounds(doc: &Document) -> Option<Rect> {
 }
 
 /// [`output_bounds`] of `doc` with the art of its template sublayers, as [`art_bounds_as_held`]
-/// measures it.
+/// measures it. The layers count as one measurement ([`fx::brush_art_bounds_each`]).
 pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
     let drawn = doc.with_open_fills_hidden();
     let symbols = drawn.symbol_boxes();
-    drawn.layers.iter().fold(art_bounds_as_held(&drawn), |acc, l| craft_geom::union_opt(acc, fx::brush_art_bounds(&symbols, l)))
+    fx::brush_art_bounds_each(&symbols, |brush_art| {
+        drawn.layers.iter().fold(art_bounds_as_held(&drawn), |acc, l| craft_geom::union_opt(acc, brush_art(l)))
+    })
 }
 
 /// The first artboard (else the art, [`output_bounds`]) rendered with a transparent background, its

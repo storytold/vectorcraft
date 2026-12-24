@@ -814,6 +814,33 @@ fn nib_instance() -> (Document, Node) {
     (d, n)
 }
 
+/// The layers of a document share the 4,096 placements: an instance past them is estimated in a second
+/// layer as it is in the layer of the others, with more room than its brush art takes by itself.
+#[test]
+fn output_bounds_share_the_placement_budget_between_layers() {
+    let (mut d, n) = nib_instance();
+    let xf = craft_geom::Affine::translate((1000.0, 0.0));
+    let far = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf }));
+    let alone = output_bounds(&holding(d.clone(), far.as_ref().clone())).unwrap();
+
+    let near = Arc::new(n);
+    let mut members = vec![near; 4096];
+    let first = Node::group(d.alloc_id(), members.clone());
+    members.push(far.clone());
+    let all = Node::group(d.alloc_id(), members);
+    let together = output_bounds(&holding(d.clone(), all)).unwrap();
+
+    let mut apart = holding(d, first);
+    let mut second = Node::layer(apart.alloc_id(), "Second", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { children, .. } = &mut second.kind {
+        children.push(far);
+    }
+    apart.layers.push(Arc::new(second));
+    // An estimate adds the nib's 50 pt reach to the art.
+    assert!(together.x1 >= alone.x1 + 40.0, "{together:?} is estimated, {alone:?} is not");
+    assert_eq!(output_bounds(&apart).unwrap(), together);
+}
+
 /// Past the first 4,096 placements, a symbol instance and a repeat whose Transform effect scales their
 /// strokes, once or in copies or on the instance's stroke, have the room their brush art takes when it
 /// is measured by itself.
