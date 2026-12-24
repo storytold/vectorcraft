@@ -739,6 +739,16 @@ fn copied(mut n: Node) -> Node {
     n
 }
 
+/// A Repeater of `art` within `boundary`, whose Transform effect moves the copies.
+fn distorted_repeater(doc: &mut Document, art: Node, boundary: Node) -> Node {
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(art)], Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.distorted, grid.clipped) = (true, false);
+    let effects = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    Node::new(doc.alloc_id(), NodeKind::Repeat(spec))
+}
+
 /// Art that holds a path of `anchors` anchors, or two, and copies of them, by `kind`.
 fn copying(doc: &mut Document, kind: &str, anchors: usize) -> Node {
     let mut art = polygon(doc, anchors);
@@ -758,12 +768,7 @@ fn copying(doc: &mut Document, kind: &str, anchors: usize) -> Node {
         "repeat" => repeat(doc, art),
         "repeater" => {
             let boundary = square(doc, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
-            let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(art)], Arc::new(boundary));
-            let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
-            (grid.distorted, grid.clipped) = (true, false);
-            let effects = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
-            grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
-            Node::new(doc.alloc_id(), NodeKind::Repeat(spec))
+            distorted_repeater(doc, art, boundary)
         }
         "blend" => {
             let mut last = polygon(doc, anchors);
@@ -821,6 +826,69 @@ fn copies_made_by_effects_repeats_and_blends_stay_within_the_anchor_limit() {
             assert!(left_out && less < whole, "{case}: {less} of {whole} anchors");
         }
     }
+}
+
+/// A repeat, or a Repeater with distorted copies, of point type in an envelope or of a gradient mesh,
+/// which hold no anchors before they are drawn, by `kind`.
+fn repeat_of_live_art(doc: &mut Document, kind: &str) -> Node {
+    let art = if kind.contains("mesh") {
+        let colors = |r: usize, c: usize| Color::rgb(0.5 * c as f32, 0.2, 0.5 * r as f32);
+        mesh_node(doc, grid_mesh(Rect::new(0.0, 0.0, 40.0, 30.0), 1, 1, colors))
+    } else {
+        let type_on = text_node(doc, vectorcraft_doc::TextObject::point(Point::new(5.0, 30.0), "Hill", style(24.0, Color::BLACK)));
+        let bent = live_envelope_kinds().into_iter().find(|(name, _)| *name == "arc").map(|(_, kind)| kind).unwrap();
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(type_on)],
+            kind: Box::new(bent),
+            fidelity: 50.0,
+            editing: false,
+            options: vectorcraft_doc::live::EnvelopeOptions::NEW,
+            frame: Box::default(),
+        };
+        Node::new(doc.alloc_id(), envelope)
+    };
+    if kind.starts_with("repeater") {
+        let boundary = square(doc, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+        distorted_repeater(doc, art, boundary)
+    } else {
+        Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(art)], 8.0, 12.0)))
+    }
+}
+
+/// Copies of art that is made of paths only once it is drawn count by those paths: when they don't
+/// fit, the object is written without them, with the warning.
+#[test]
+fn copies_of_warped_type_and_meshes_stay_within_the_anchor_limit() {
+    // GUARDS: this art measured before it was drawn, when it holds no anchors, so its copies were
+    // written as the document's own art however many anchors they held.
+    for kind in ["repeat of type", "repeat of a mesh", "repeater of type"] {
+        let mut doc = Document::new(400.0, 300.0);
+        let repeat = repeat_of_live_art(&mut doc, kind);
+        put(&mut doc, repeat);
+        let (whole, left_out) = drawn_within(&doc, writer::MAX_COPIED_ANCHORS);
+        assert!(!left_out, "{kind}");
+        let (plain, left_out) = drawn_within(&doc, 0);
+        assert!(left_out && plain > 0 && whole > 2 * plain, "{kind}: {whole} anchors, {plain} without copies");
+        assert_eq!(drawn_within(&doc, 2 * whole), (whole, false), "{kind}");
+        assert_eq!(drawn_within(&doc, (whole - plain) / 2), (plain, true), "{kind}");
+    }
+}
+
+/// The copies of type that stays type take no room: a repeat of it is written whole without any.
+#[test]
+fn copies_of_type_that_stays_type_need_no_room() {
+    let mut doc = Document::new(400.0, 300.0);
+    let label = text_node(&mut doc, vectorcraft_doc::TextObject::point(Point::new(5.0, 30.0), "Hill", style(24.0, Color::BLACK)));
+    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(label)], 8.0, 12.0)));
+    put(&mut doc, repeat);
+    let written = |limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let mut labels = 0;
+        crate::ai_alone(&out.program).unwrap().0.walk(|n| labels += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        (labels, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    };
+    assert_eq!(written(writer::MAX_COPIED_ANCHORS), (9, false));
+    assert_eq!(written(0), (9, false));
 }
 
 /// Copies that don't fit leave the room to those of the objects after them.

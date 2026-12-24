@@ -13,10 +13,10 @@
 use std::collections::HashSet;
 
 use craft_geom::{PathData, PathEl, Point, Rect, Shape, SubPath};
-use vectorcraft_doc::live::{EnvelopeKind, drawn_anchors, with_copy_room};
+use vectorcraft_doc::live::{EnvelopeKind, with_copy_room, without_copies};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PatternDef, TextKind};
-use vectorcraft_effects::BakedCopies;
+use vectorcraft_effects::{BakedCopies, written_anchors};
 
 use super::{Charges, OBJECT_LIMIT, Writer};
 
@@ -416,14 +416,16 @@ impl Writer<'_> {
         if !made.copied && !made.cut {
             return (whole, Ok(0));
         }
-        // Without room, there are no copies in it.
-        if room == 0 {
-            return (whole, Err(0));
-        }
-        let (plain, _) = with_copy_room(0, &expand);
-        let copies = drawn_anchors(art(&whole), &self.instances).saturating_sub(drawn_anchors(art(&plain), &self.instances));
+        let plain = without_copies(&expand);
         // One object counts as no more than the limit, as one path does ([`Self::take_art`]).
-        if made.cut || copies > room { (plain, Err(room.min(self.max_copied_anchors))) } else { (whole, Ok(copies)) }
+        let refused = Err(room.min(self.max_copied_anchors));
+        if made.cut {
+            return (plain, refused);
+        }
+        let own = written_anchors(self.doc, art(&plain), &self.instances, usize::MAX);
+        // One anchor past the room tells that they don't fit.
+        let copies = written_anchors(self.doc, art(&whole), &self.instances, own.saturating_add(room)).saturating_sub(own);
+        if copies > room { (plain, refused) } else { (whole, Ok(copies)) }
     }
 
     /// The copies of a live object that is written as `made` tells ([`Self::expanded_in_room`]) are

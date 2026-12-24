@@ -2307,6 +2307,49 @@ fn fresh_ids_renumber_only_listed_mask_art() {
     assert!(!renamed.iter().any(|(old, _)| *old == NodeId(9020)), "{renamed:?}");
 }
 
+/// The copies that the effect of a symbol instance, or of a group it is in, makes of the symbol's art
+/// are baked while all of them together fit in the limit. Those of the instance's own effect aren't
+/// among the anchors given back, as a writer counts that art as it writes it.
+#[test]
+fn copies_of_symbol_instances_stay_within_the_anchor_limit() {
+    // GUARDS: each instance baked with as many copies as an effect makes, however many there were.
+    for grouped in [false, true] {
+        let doc_of = |instances: u64| {
+            let mut d = Document::new(400.0, 400.0);
+            d.raise_next_id(10_000);
+            let art = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            add_symbol(&mut d, "Mark", art);
+            let layer = d.layers[0].id;
+            for i in 0..instances {
+                let mut n = instance(100 + i, "Mark", craft_geom::Affine::IDENTITY);
+                if grouped {
+                    n.appearance.effects.push(fx("distort.transform", json!({"moveV": 5.0})));
+                    n = Node::group(NodeId(200 + i), vec![Arc::new(n)]);
+                }
+                n.appearance.effects.push(fx("distort.transform", json!({"moveH": 20.0, "copies": 3})));
+                d.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            d
+        };
+        let baked = |instances: u64, limit: usize| {
+            let (baked, copies) = with_copied_anchor_limit(limit, || bake_document(&doc_of(instances)).unwrap());
+            let none = HashSet::new();
+            let anchors: usize = baked.layers.iter().map(|l| vectorcraft_doc::live::drawn_anchors(l, &none)).sum();
+            if !grouped {
+                assert_eq!(copies.anchors, 0, "{instances} instances with room for {limit}");
+            }
+            (anchors, copies.left_out)
+        };
+        let (whole, left_out) = baked(1, usize::MAX);
+        assert!(!left_out, "in groups {grouped}");
+        let (plain, left_out) = baked(1, 0);
+        assert!(left_out && plain > 0 && whole > plain, "in groups {grouped}: {whole} anchors, {plain} without copies");
+        let room = whole - plain;
+        assert_eq!(baked(3, 3 * room), (3 * whole, false), "in groups {grouped}");
+        assert_eq!(baked(3, room), (whole + 2 * plain, true), "in groups {grouped}");
+    }
+}
+
 /// An effect copy keeps the geometry exclusion of separated paint inside a plain group under the holder.
 #[test]
 fn fresh_ids_keep_grouped_clipping_paint_excluded() {

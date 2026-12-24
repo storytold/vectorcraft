@@ -18,7 +18,7 @@
 //! the caller).
 
 mod copies;
-pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit};
+pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -1338,7 +1338,9 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     }
     // The members' raster effects then follow the Transform effects of `n` as well.
     let later = crate::raster::LaterGroups::enter(n);
+    let keeps_type = crate::reshape::KeepsType::enter();
     let mut m = crate::reshape::evaluated(Some(d), n);
+    drop(keeps_type);
     let mut kept = false;
     keep(d, &mut m, &moves, false, &mut kept);
     if !kept {

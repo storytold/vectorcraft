@@ -269,8 +269,10 @@ private editing data. VectorCraft:
   The paths written as copies of the art of a symbol, a brush or a pattern hold up to 4,000,000 anchors in all, which
   is 400 copies of a path of 10,000 anchors or 40 of one of 100,000. Copies past that are left out with a warning,
   together with any type and images in them. The copies that a Transform effect, a repeat, a Repeater or a blend makes
-  count too. An object whose copies don't fit is written without them: a blend as its key objects, and repeated art
-  once. The document's own paths and opacity masks don't count toward the limit.
+  count too, by the paths they are written as: warped type, placed documents and meshes in a repeat included. Copies of
+  type that is written as text take no room. An object whose copies don't fit is written without them: a blend as its
+  key objects, and repeated art once. Later objects keep the room that is left, until the copies left out would have
+  held twice the limit. The document's own paths and opacity masks don't count toward the limit.
   A mesh in art cut to a clipping object that isn't a path is written whole, in a clipping group of the region it is cut
   to. The group leaves out the parts of the region whose boxes don't meet the mesh's box grown by its own width and
   height on every side, and parts with more than 1,000 anchors in all are cut to that grown box. A mesh with no part of

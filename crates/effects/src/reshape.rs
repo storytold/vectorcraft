@@ -714,6 +714,31 @@ impl Drop for PathShapes {
     }
 }
 
+thread_local! {
+    /// Does the type in evaluated art stay type ([`KeepsType`])?
+    static KEEPS_TYPE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until it is dropped, the type that [`evaluated`] leaves in the art stays type, so copies of it
+/// hold no anchors. Otherwise it is outlined next, and a copy counts by its outlines.
+pub(crate) struct KeepsType(bool);
+
+impl KeepsType {
+    pub(crate) fn enter() -> Self {
+        Self(KEEPS_TYPE.replace(true))
+    }
+
+    fn on() -> bool {
+        KEEPS_TYPE.get()
+    }
+}
+
+impl Drop for KeepsType {
+    fn drop(&mut self) {
+        KEEPS_TYPE.set(self.0);
+    }
+}
+
 /// Does the art of the symbol named `from` in `doc` hold an instance of the symbol named `to`, at
 /// any depth of the symbols placed in it? `seen` holds the symbols already looked into.
 fn places_symbol(doc: &Document, from: &str, to: &str, seen: &mut HashSet<String>) -> bool {
@@ -2252,9 +2277,40 @@ fn resolved(
         note_instances(&art, &mut finished.borrow_mut());
         Some(art)
     };
+    // Counting what a copy holds takes none of the objects that the art of symbols and inline graphics
+    // may still have.
+    let copy_anchors = |m: &Node| {
+        let none = HashSet::new();
+        let outlines = !KeepsType::on();
+        let mut evaluates = false;
+        m.walk(&mut |c| {
+            evaluates |= match c.kind {
+                NodeKind::Text(_) => outlines,
+                NodeKind::SymbolInstance { .. } => true,
+                _ => vectorcraft_doc::live::is_drawn_live(c),
+            };
+        });
+        if !evaluates {
+            return vectorcraft_doc::live::drawn_anchors(m, &none);
+        }
+        let (spent, inlines, dropped) = (nodes.count(), INLINES.get(), INLINES_DROPPED.get());
+        let copy = Node::group(NodeId(0), vec![Arc::new(m.clone())]);
+        let art = crate::geometry::measuring_effects(|| {
+            let mut art = resolved(doc, paint_doc, &copy, outline, nodes, shown, None);
+            if outlines {
+                outline_nested_text(paint_doc, &mut art, false);
+            }
+            art
+        });
+        nodes.restore(spent);
+        INLINES.set(inlines);
+        INLINES_DROPPED.set(dropped);
+        vectorcraft_doc::live::drawn_anchors(&art, &none)
+    };
     let _shapes = PathShapes::for_members_of(n);
     let mut art = crate::live::with_distort_hooks(paint_doc, reserve, |h| {
         let hooks = Hooks {
+            copy_anchors: Some(&copy_anchors),
             outline_at_depth: Some(DepthOutliner::new(&inner)),
             separate_clip: Some(&separate),
             symbols: doc,

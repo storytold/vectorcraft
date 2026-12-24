@@ -3,13 +3,13 @@
 //!
 //! The copies are counted for each outermost object that is baked as a whole: a layer or group with
 //! nothing of its own to bake leaves the counting to its members. The object is baked a second time
-//! with no room for copies, and the anchors it then holds are its own art, which has no limit. An
-//! object whose copies don't fit keeps that form.
+//! without copies, and the anchors it then holds are its own art, which has no limit. An object whose
+//! copies don't fit keeps that form.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use vectorcraft_doc::live::{drawn_anchors, with_copy_room};
+use vectorcraft_doc::live::{is_drawn_live, own_anchors, replaces_instance, with_copy_room, without_copies};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
@@ -23,7 +23,8 @@ const REFUSED_LIMITS: usize = 2;
 /// What baking did with the copies of art ([`with_copied_anchor_limit`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BakedCopies {
-    /// The anchors that the copies hold.
+    /// The anchors that the copies hold, but for those in the art that takes the place of a symbol
+    /// instance. That art keeps the instance's id, so a writer can count it as it writes it.
     pub anchors: usize,
     /// Whether an object is baked without its copies.
     pub left_out: bool,
@@ -32,13 +33,22 @@ pub struct BakedCopies {
 /// An object baked with a limit on its copies: its id, and which of the objects with that id it is.
 type Baked = (NodeId, usize);
 
+/// The anchors of an object's copies.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    anchors: usize,
+    /// Those of `anchors` that are in the art of symbol instances ([`BakedCopies::anchors`]).
+    in_instances: usize,
+}
+
 struct Counting {
     limit: usize,
-    /// The anchors of each object's copies, or `None` when they are left out. An object that is baked
-    /// again counts once ([`bake_copies_again`]).
-    held: HashMap<Baked, Option<usize>>,
+    /// What each object's copies hold, or `None` when they are left out. An object that is baked again
+    /// counts once ([`bake_copies_again`]).
+    held: HashMap<Baked, Option<Held>>,
     /// The sum of `held`.
     anchors: usize,
+    in_instances: usize,
     refused: usize,
     /// How many objects of each id were counted since the document was last baked again.
     seen: HashMap<NodeId, usize>,
@@ -57,15 +67,17 @@ impl Counting {
     fn room(&self, baked: Baked) -> usize {
         match self.held.get(&baked) {
             Some(None) => 0,
-            Some(Some(before)) => self.limit.saturating_sub(self.anchors - before),
+            Some(Some(before)) => self.limit.saturating_sub(self.anchors - before.anchors),
             None if self.refused >= self.limit.saturating_mul(REFUSED_LIMITS) => 0,
             None => self.limit.saturating_sub(self.anchors),
         }
     }
 
-    fn keep(&mut self, baked: Baked, copies: Option<usize>) {
-        let before = self.held.insert(baked, copies).flatten().unwrap_or(0);
-        self.anchors = (self.anchors - before).saturating_add(copies.unwrap_or(0));
+    fn keep(&mut self, baked: Baked, copies: Option<Held>) {
+        let before = self.held.insert(baked, copies).flatten().unwrap_or_default();
+        let now = copies.unwrap_or_default();
+        self.anchors = (self.anchors - before.anchors).saturating_add(now.anchors);
+        self.in_instances = (self.in_instances - before.in_instances).saturating_add(now.in_instances);
     }
 }
 
@@ -92,8 +104,7 @@ impl Drop for Inside {
 
 /// `bake` run with the copies that Transform effects, repeats and blends make in what it bakes
 /// ([`super::bake_document`]) holding at most `limit` anchors together. An object whose copies don't
-/// fit is baked without them. The copies that a symbol instance's own effects make of the symbol's
-/// art, which keeps the instance's id, aren't counted.
+/// fit is baked without them.
 pub fn with_copied_anchor_limit<T>(limit: usize, bake: impl FnOnce() -> T) -> (T, BakedCopies) {
     struct Outer(Option<Counting>);
     impl Drop for Outer {
@@ -101,12 +112,15 @@ pub fn with_copied_anchor_limit<T>(limit: usize, bake: impl FnOnce() -> T) -> (T
             COUNTING.with(|c| *c.borrow_mut() = self.0.take());
         }
     }
-    let counting = Counting { limit, held: HashMap::new(), anchors: 0, refused: 0, seen: HashMap::new() };
+    let counting = Counting { limit, held: HashMap::new(), anchors: 0, in_instances: 0, refused: 0, seen: HashMap::new() };
     let _outer = Outer(COUNTING.with(|c| c.borrow_mut().replace(counting)));
     let out = bake();
     let copies = COUNTING.with(|c| {
         let counting = c.borrow();
-        counting.as_ref().map_or_else(BakedCopies::default, |c| BakedCopies { anchors: c.anchors, left_out: c.held.values().any(Option::is_none) })
+        counting.as_ref().map_or_else(BakedCopies::default, |c| BakedCopies {
+            anchors: c.anchors.saturating_sub(c.in_instances),
+            left_out: c.held.values().any(Option::is_none),
+        })
     });
     (out, copies)
 }
@@ -161,6 +175,35 @@ impl Spent {
     }
 }
 
+/// The anchors that `n`, art of `doc`, holds once a writer has evaluated the live objects left in it,
+/// such as those in its opacity masks: type in an envelope and a placed document hold none before. A
+/// gradient mesh stays one. The copies that those live objects make are left out, as the writer counts
+/// them when it evaluates the objects, and so is the art in place of the symbol instances with the ids
+/// `instances`. Art that holds more than `most` isn't counted further.
+pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize) -> usize {
+    fn add(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize, total: &mut usize) {
+        if *total > most {
+            return;
+        }
+        if let Some(m) = n.extras().mask.as_deref() {
+            add(doc, &m.art, instances, most, total);
+        }
+        if replaces_instance(n, instances) {
+            return;
+        }
+        let live = is_drawn_live(n) && !matches!(n.kind, NodeKind::Mesh(_));
+        let evaluated = live.then(|| without_copies(|| crate::live::expand_live_deep(Some(doc), n)));
+        let art = evaluated.as_ref().unwrap_or(n);
+        *total = total.saturating_add(own_anchors(art));
+        for c in art.children().into_iter().flatten() {
+            add(doc, c, instances, most, total);
+        }
+    }
+    let mut total = 0;
+    add(doc, n, instances, most, &mut total);
+    total
+}
+
 /// `n` baked by `bake` in `d`, with its copies counted, or without them when they don't fit
 /// ([`with_copied_anchor_limit`]).
 pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -> Option<Node>) -> Option<Node> {
@@ -168,7 +211,7 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
         return bake(d);
     }
     let _inside = Inside::enter();
-    if matches!(n.kind, NodeKind::SymbolInstance { .. }) || !needs_bake(n) || !copies_art(n) {
+    if !needs_bake(n) || !copies_art(n) {
         return bake(d);
     }
     let Some((object, room)) = counting(|c| {
@@ -177,33 +220,42 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     }) else {
         return bake(d);
     };
-    // With room for copies, the form without them is baked in a copy of the document.
-    let before = (room > 0).then(|| (d.clone(), Spent::now()));
+    // The form without copies is baked in a copy of the document.
+    let (mut other, spent) = (d.clone(), Spent::now());
     let (baked, made) = with_copy_room(room, || bake(d));
-    let Some((mut other, spent)) = before.filter(|_| made.copied || made.cut) else {
-        counting(|c| c.keep(object, (!made.cut).then_some(0)));
+    if !made.copied && !made.cut {
+        counting(|c| c.keep(object, Some(Held::default())));
         return baked;
-    };
+    }
     let whole = Spent::now();
     spent.put_back();
-    let (plain, _) = with_copy_room(0, || bake(&mut other));
-    let mut instances = HashSet::new();
-    walk_with_masks(n, &mut |n| {
-        if matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.id != NodeId(0) {
-            instances.insert(n.id);
-        }
-    });
-    let held = |baked: &Option<Node>| drawn_anchors(baked.as_ref().unwrap_or(n), &instances);
-    let copies = held(&baked).saturating_sub(held(&plain));
-    if made.cut || copies > room {
-        counting(|c| {
-            c.refused = c.refused.saturating_add(room);
-            c.keep(object, None);
+    let plain = without_copies(|| bake(&mut other));
+    let copied = |instances: &HashSet<NodeId>| {
+        let own = written_anchors(&other, plain.as_ref().unwrap_or(n), instances, usize::MAX);
+        // One anchor past the room tells that they don't fit.
+        let most = own.saturating_add(room);
+        written_anchors(d, baked.as_ref().unwrap_or(n), instances, most).saturating_sub(own)
+    };
+    let copies = (!made.cut).then(|| copied(&HashSet::new())).filter(|anchors| *anchors <= room).map(|anchors| {
+        let mut instances = HashSet::new();
+        walk_with_masks(n, &mut |n| {
+            if matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.id != NodeId(0) {
+                instances.insert(n.id);
+            }
         });
+        let in_instances = if instances.is_empty() { 0 } else { anchors.saturating_sub(copied(&instances)) };
+        Held { anchors, in_instances }
+    });
+    counting(|c| {
+        if copies.is_none() {
+            c.refused = c.refused.saturating_add(room);
+        }
+        c.keep(object, copies);
+    });
+    if copies.is_none() {
         *d = other;
         return plain;
     }
     whole.put_back();
-    counting(|c| c.keep(object, Some(copies)));
     baked
 }

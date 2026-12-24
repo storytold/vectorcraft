@@ -2517,7 +2517,24 @@ impl RepeatSpec {
     /// as [`Self::transforms`] keeps for `doc`. A clipped Repeater gives one clip group instead:
     /// its boundary, unpainted, clipping the copies.
     pub fn expand(&self, doc: Option<&Document>) -> Vec<Node> {
-        self.expand_placed(self.placed_instances(doc), false, |_| true).unwrap_or_default()
+        self.expand_measured(doc, &|n| crate::live::drawn_anchors(n, &HashSet::new()), None)
+    }
+
+    /// [`Self::expand`] with the copies there is room for ([`crate::live::with_copy_room`]), each of
+    /// the anchors that `held` counts in its source. With `reserve`, the cost of the output is
+    /// reserved before any source art is cloned, and a refusal gives no art.
+    pub(crate) fn expand_measured(
+        &self,
+        doc: Option<&Document>,
+        held: &dyn Fn(&Node) -> usize,
+        reserve: Option<&dyn Fn(usize) -> bool>,
+    ) -> Vec<Node> {
+        let instances = self.in_copy_room(self.placed_instances(doc), held);
+        match reserve {
+            Some(reserve) => self.expand_placed_bounded(instances, false, reserve),
+            None => self.expand_placed(instances, false, |_| true),
+        }
+        .unwrap_or_default()
     }
 
     /// The same expansion, reserving the cost of its output before cloning any source art.
@@ -2568,38 +2585,39 @@ impl RepeatSpec {
     }
 
     /// The `instances` whose copies there is room for ([`crate::live::with_copy_room`]): the first
-    /// that draws the source, or each source placed on its own, is no copy and always stays.
-    fn in_copy_room(&self, mut instances: Vec<RepeatInstance>) -> Vec<RepeatInstance> {
+    /// that draws the source, or each source placed on its own, is no copy and always stays. A copy of
+    /// a source takes the anchors that `held` counts in it.
+    fn in_copy_room(&self, mut instances: Vec<RepeatInstance>, held: &dyn Fn(&Node) -> usize) -> Vec<RepeatInstance> {
         if !crate::live::copy_room_limited() {
             return instances;
         }
-        let held: Vec<usize> = self.repeated().iter().map(|n| crate::live::drawn_anchors(n, &HashSet::new())).collect();
-        let every = held.iter().fold(0, |all, anchors| anchors.saturating_add(all));
+        // Counted for the first copy, once for all of them.
+        let sources = std::cell::OnceCell::new();
+        let anchors_of = |instance: &RepeatInstance| {
+            let sources: &Vec<usize> = sources.get_or_init(|| self.repeated().iter().map(|n| held(n)).collect());
+            let every = || sources.iter().fold(0, |all: usize, anchors| all.saturating_add(*anchors));
+            instance.source.map_or_else(every, |index| sources.get(index).copied().unwrap_or(0))
+        };
         // The first instance around a circle is drawn last with Reverse Overlap on.
         let reversed = matches!(&self.kind, RepeatKind::Radial { reverse_overlap: true, .. });
         if reversed {
             instances.reverse();
         }
         let mut drawn = HashSet::new();
-        instances.retain(|instance| {
-            let anchors = instance.source.map_or(every, |index| held.get(index).copied().unwrap_or(0));
-            drawn.insert(instance.source) || crate::live::take_copy(anchors)
-        });
+        instances.retain(|instance| drawn.insert(instance.source) || crate::live::take_copy(|| anchors_of(instance)));
         if reversed {
             instances.reverse();
         }
         instances
     }
 
-    /// The source copied to each of `instances` that has room ([`Self::in_copy_room`]); `None` when
-    /// they do not fit.
+    /// The source copied to each of `instances`; `None` when they do not fit.
     fn expand_placed(
         &self,
         instances: Vec<RepeatInstance>,
         keep_source_ids: bool,
         fits: impl FnOnce(&[RepeatInstance]) -> bool,
     ) -> Option<Vec<Node>> {
-        let instances = self.in_copy_room(instances);
         if !fits(&instances) {
             return None;
         }
