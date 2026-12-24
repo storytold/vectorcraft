@@ -14951,6 +14951,24 @@ fn clipping_type_that_was_never_updated_keeps_its_own_state_in_a_hidden_look() {
     }
 }
 
+/// The copy of a multi-layer mask's clipping path, in a hidden object's look, shows with the look
+/// unless the path is hidden for itself.
+#[test]
+fn a_multi_layer_masks_copy_keeps_its_own_state_in_a_hidden_look() {
+    // GUARDS: the copy has an id of its own, the state kept for the path was lost, and it showed.
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let (clip, own) = (format!("{square}h\nW\nn\n"), commented(&format!("{square}f\n")));
+    for (mask, shown) in [(clip.clone(), true), (never_updated(&clip), true), (never_updated(&format!("1 Xw\n{clip}")), false)] {
+        let r = read_ok(&layer(&format!("1 Xw\n0 Ae\nu\nMb\n{mask}Md\n{RED}{square}f\nMB\nU\n9 () XW\n{own}1 (Unlisted) XW\n0 Xw\n")));
+        let a = art(&r.doc);
+        let [look] = a.as_slice() else { panic!("{mask}: {a:#?}") };
+        let [masked] = look.children().unwrap().as_slice() else { panic!("{mask}: {look:#?}") };
+        let [clip, square] = masked.children().unwrap().as_slice() else { panic!("{mask}: {masked:#?}") };
+        assert!(matches!(clip.kind, NodeKind::Path { clipping: true, .. }), "{mask}: {clip:#?}");
+        assert_eq!((look.visible, masked.visible, clip.visible, square.visible), (false, true, shown, true), "{mask}: {look:#?}");
+    }
+}
+
 /// A hidden envelope, on its own or in the look a hidden object keeps, opens live where it draws as
 /// its drawn art and keeps that art where it doesn't, as a shown one does; either way showing it
 /// shows what it draws.

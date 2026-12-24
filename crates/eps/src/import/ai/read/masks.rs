@@ -165,7 +165,7 @@ impl Reader<'_> {
         if m.depth != self.frames.len() {
             return Err("a group crosses a multi-layer mask".into());
         }
-        let Some(mut mask) = m.mask.clone() else { return Err("a multi-layer mask's operators are out of order".into()) };
+        let Some(mask) = m.mask.clone() else { return Err("a multi-layer mask's operators are out of order".into()) };
         let (start, weight) = (m.start, m.weight);
         let Some(f) = self.frames.last_mut() else { return Ok(()) };
         if start >= f.children.len() {
@@ -184,7 +184,7 @@ impl Reader<'_> {
             if self.nodes > MAX_NODES {
                 return Err(format!("it has more than {MAX_NODES} objects"));
             }
-            self.reid(&mut mask);
+            let mask = self.mask_copy(mask);
             let children = std::iter::once(mask).chain(kids).map(Arc::new).collect();
             let group = self.joined(NodeKind::Group { children, clip: true });
             if let Some(f) = self.frames.last_mut() {
@@ -200,5 +200,24 @@ impl Reader<'_> {
         }
         self.after_object = false;
         Ok(())
+    }
+
+    /// `mask` with ids of its own, and the states its objects have of their own
+    /// ([`Reader::own_states`], [`Reader::joined_hidden`]) kept for those ids.
+    fn mask_copy(&mut self, mut mask: Node) -> Node {
+        let mut before = vec![];
+        mask.walk(&mut |n| before.push(n.id));
+        self.reid(&mut mask);
+        let mut before = before.into_iter();
+        mask.walk(&mut |n| {
+            let Some(id) = before.next() else { return };
+            if let Some(own) = self.own_states.get(&id).copied() {
+                self.own_states.insert(n.id, own);
+            }
+            if self.joined_hidden.contains(&id) {
+                self.joined_hidden.insert(n.id);
+            }
+        });
+        mask
     }
 }
