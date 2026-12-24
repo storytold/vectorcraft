@@ -31,6 +31,7 @@ use vectorcraft_doc::{
 
 use super::super::brushsym::{set_natural_size, stored_natural_size};
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
+use super::super::inline::symbols_sized;
 use super::super::typecmd::{refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in, same_once_fitted};
 
 use super::super::patterncmds::add_pattern;
@@ -1404,8 +1405,9 @@ impl Imported {
     /// no layouts, and until it has, an instance's box, a tile's art and an inline graphic are
     /// measured by an estimate. The art `d` had already is left as it is. In the art of symbols and
     /// patterns, type that shows symbols inline is laid out as the edit ends
-    /// ([`refresh_bounds_but_inline`]). In a graph design it is laid out here, after the symbols: the
-    /// same edit can draw a graph with the design, scaled by the box of its art.
+    /// ([`refresh_bounds_but_inline`]). In a graph design it is laid out here, around symbols of their
+    /// final sizes ([`symbols_sized`]): the same edit can draw a graph with the design, scaled by the
+    /// box of its art.
     pub(crate) fn lay_out_added(&self, d: &mut Document) {
         if self.added_symbols.is_empty() && self.added_patterns.is_empty() && self.added_designs.is_empty() {
             return;
@@ -1415,10 +1417,11 @@ impl Imported {
             d.symbols.iter_mut().filter(|s| self.added_symbols.contains(&s.name)).for_each(|s| lay(&mut s.art));
             d.patterns.iter_mut().filter(|p| self.added_patterns.contains(&p.name)).flat_map(|p| p.art.iter_mut()).for_each(lay);
         });
+        let sized = (!self.added_designs.is_empty() && !self.added_symbols.is_empty()).then(|| symbols_sized(d));
         for i in 0..d.graph_designs.len() {
             if self.added_designs.contains(&d.graph_designs[i].name) {
                 let mut art = Arc::clone(&d.graph_designs[i].art);
-                refresh_bounds_in(d, &mut art);
+                refresh_bounds_in(sized.as_ref().unwrap_or(d), &mut art);
                 d.graph_designs[i].art = art;
             }
         }

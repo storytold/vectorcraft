@@ -441,6 +441,32 @@ fn a_files_graph_design_showing_a_symbol_inline_is_laid_out_as_it_comes_in() {
     assert_eq!(t.cached_bounds, Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds));
 }
 
+/// The symbol a design shows inline can show another one inline: the design's type is laid out around
+/// a symbol of its final size, once, and the document's symbols wait for the end of the edit.
+#[test]
+fn a_files_graph_design_showing_a_symbol_that_shows_another_is_laid_out_after_both() {
+    let bytes = file(|d| {
+        let label = Symbol { name: "Label".into(), art: node(3002, showing(type_object("a"), "Bar")), dynamic: false };
+        d.symbols.extend([label, bar(3001)]);
+        d.graph_designs.push(GraphDesign { name: "Coin".into(), art: node(3000, showing(type_object("b"), "Label")) });
+    });
+    let src = vectorcraft_format::load(&bytes).unwrap();
+    let mut d = Document::new(200.0, 200.0);
+    MEASURED.with_borrow_mut(Vec::clear);
+    cmd::clipboard::resources::import_graph_designs(&src, &mut d, &["Coin".to_string()]).unwrap();
+    assert_eq!(MEASURED.take(), ["a\u{fffc}", "b\u{fffc}"]);
+    let label = text_of(&d.symbols.iter().find(|x| x.name == "Label").unwrap().art);
+    assert_eq!((label.cached_bounds, label.runs[1].inline.as_ref().unwrap().bounds), (None, None));
+    // The end of an edit does this.
+    d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds);
+    assert_eq!(MEASURED.take(), ["a\u{fffc}"]);
+    let coin = text_of(&d.graph_designs[0].art);
+    let size = d.inline_art_bounds("Label").unwrap();
+    assert!(size.width() > size.height() * 3.0, "{size:?} holds the bar");
+    assert_eq!(coin.runs[1].inline.as_ref().unwrap().bounds, Some(size));
+    assert_eq!(coin.cached_bounds, Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), coin).bounds));
+}
+
 #[test]
 fn type_in_an_opacity_mask_is_laid_out_with_the_object_it_masks() {
     let mut d = Document::new(200.0, 200.0);
@@ -480,6 +506,28 @@ fn a_patched_patterns_tile_holds_the_symbol_its_type_shows_inline() {
     let wide = 20.0 * size.width() / size.height();
     let tile = d.patterns[0].tile;
     assert!(wide > 80.0 && tile.width() > wide, "{tile:?} around a graphic {wide} wide");
+    let mut fitted = d.patterns[0].clone();
+    fitted.fit_tile_to_art();
+    assert_eq!(tile, fitted.tile);
+}
+
+/// The same with a symbol between the two that is sent before the one its own type shows: the tile
+/// is as large as the pattern's art is once the edit has ended.
+#[test]
+fn a_patched_patterns_tile_holds_a_symbol_sent_before_the_one_it_shows() {
+    let mut s = session();
+    let bar = serde_json::to_value(&*bar(5000).art).unwrap();
+    let label = serde_json::to_value(&*node(5001, showing(type_object("a"), "Bar"))).unwrap();
+    let row = serde_json::to_value(&*node(5002, showing(type_object("b"), "Label"))).unwrap();
+    let symbols = json!([{"name": "Label", "art": label}, {"name": "Bar", "art": bar}]);
+    patch(&mut s, json!({"symbols": symbols, "patterns": [{"name": "Rows", "art": [row]}]}));
+    let d = doc(&s);
+    let size = d.inline_art_bounds("Label").unwrap();
+    assert_eq!(text_of(&d.patterns[0].art[0]).runs[1].inline.as_ref().unwrap().bounds, Some(size));
+    // The graphic is as high as the type's size, 20 points.
+    let wide = 20.0 * size.width() / size.height();
+    let tile = d.patterns[0].tile;
+    assert!(wide > 60.0 && tile.width() > wide, "{tile:?} around a graphic {wide} wide");
     let mut fitted = d.patterns[0].clone();
     fitted.fit_tile_to_art();
     assert_eq!(tile, fitted.tile);

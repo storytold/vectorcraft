@@ -45,6 +45,15 @@ pub(crate) fn refresh(last: Option<&Resolved>, before: &Document, d: &mut Docume
     Some(pass.measured)
 }
 
+/// A copy of `d` to measure type with before an edit ends: the type in its symbols is laid out around
+/// the symbols it shows inline, each symbol after those. The symbols of `d` are left to the
+/// [`refresh`] at the end of the edit, which also finds the ones whose text wrap changed.
+pub(crate) fn symbols_sized(d: &Document) -> Document {
+    let mut sized = d.clone();
+    sized.resolve_symbols_inline_art_with(&mut refresh_bounds);
+    sized
+}
+
 /// A document a [`refresh`] left resolved, and what that refresh measured.
 pub(crate) type Resolved = (std::sync::Arc<Document>, InlineMeasured);
 
