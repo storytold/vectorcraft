@@ -9911,7 +9911,8 @@ leaves it overprinting. EPS export (`overprints: "preserve"`, the default) turns
 color as it does for fills and strokes, except a paper white color with `discardWhiteOverprint` on, which knocks out;
 EPS export applies `discardWhiteOverprint` to nothing else. PDF export writes an overprinting
 colorized image in a gray or CMYK color in only the process inks the color puts down, and EPS export does too (one
-DeviceN image at Level 3, one Separation image per ink at Level 2). The previews and printed separations show a
+DeviceN image at Level 3, one Separation image per ink at Level 2). In a PDF/A file such an image is written in every
+process ink, and one in a spot color in process colors, each with a warning. The previews and printed separations show a
 colorized image knocking out when it has a visible effect of its own other than a warp or a geometry effect (a drop
 shadow, a glow, a raster effect or a color adjustment). PDF and EPS export leave raster effects out and still
 overprint such an image.
