@@ -224,19 +224,25 @@ impl Writer<'_> {
     /// ` id="…"` for a named object, plus ` data-name="…"` with the name itself when the id had to
     /// differ from it (spaces, punctuation, duplicates, the unique prefix).
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
-    /// as `data-*` attributes. Sublayers also retain their import marker.
+    /// as `data-*` attributes. Sublayers also retain their import marker. An object written as
+    /// several elements, such as the pieces of a bent image, has its id on the first; another one
+    /// that has the name itself gets an id of its own from it, and the rest have none.
     pub(super) fn id_attr(&mut self, n: &Node) -> String {
         if self.anonymous || self.suppress_identity {
             return String::new();
         }
-        let mut out = self.names.get(&n.id).map_or_else(String::new, |id| format!(" id=\"{}\"", xml_escape(id)));
+        let mut element_id = self.names.get(&n.id).cloned();
+        if element_id.is_some() && !self.identified.insert(n.id) {
+            element_id = object_id_name(n, self.opts.editor_markers).map(sanitize_id).map(|base| self.unique_id(&base));
+        }
+        let mut out = element_id.as_deref().map_or_else(String::new, |id| format!(" id=\"{}\"", xml_escape(id)));
         if self.opts.editor_markers {
             let _ = write!(out, " data-vc-source-node=\"{}\"", n.id.0);
         }
-        if let Some(id) = self.names.get(&n.id).filter(|_| !self.bound.is_empty()).cloned() {
-            self.note_bound(n.id, &id);
+        if let Some(id) = element_id.as_deref().filter(|_| !self.bound.is_empty()) {
+            self.note_bound(n.id, id);
         }
-        if let (Some(id), Some(name)) = (self.names.get(&n.id), n.name.as_deref())
+        if let (Some(id), Some(name)) = (element_id.as_deref(), n.name.as_deref())
             && name != id
         {
             if valid_xml_value(name) {
@@ -247,7 +253,7 @@ impl Writer<'_> {
         }
         if !self.opts.editor_markers
             && self.opts.object_ids == ObjectIds::LayerNames
-            && self.names.contains_key(&n.id)
+            && element_id.is_some()
             && n.extras().attrs.as_deref().and_then(|attrs| attrs.svg_id.as_deref()).is_some_and(|id| !id.is_empty())
         {
             let _ = write!(out, " {}=\"true\"", crate::EXPLICIT_ID);

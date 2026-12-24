@@ -177,6 +177,7 @@ fn write(
         class_ids: HashMap::new(),
         user_class_prefixes: HashSet::new(),
         used_ids: HashSet::new(),
+        identified: HashSet::new(),
         next_suffix: HashMap::new(),
         next_fresh: HashMap::new(),
         linked_names: HashSet::new(),
@@ -412,6 +413,8 @@ struct Writer<'a> {
     class_ids: HashMap<String, usize>,
     user_class_prefixes: HashSet<String>,
     used_ids: HashSet<String>,
+    /// The objects whose id an element has already ([`Self::id_attr`]).
+    identified: HashSet<NodeId>,
     /// The next suffix to try for a base name, so a repeated name doesn't probe the ones taken again.
     next_suffix: HashMap<String, usize>,
     /// The next number [`Writer::fresh_id`] tries for a prefix (every lower one is taken).
