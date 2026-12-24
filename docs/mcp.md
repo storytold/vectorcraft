@@ -18460,8 +18460,9 @@ documents every field:
   in `SeparationColorNames`. A spot ink named `Default`, `HalftoneType` or `HalftoneName`, which are keys of that
   dictionary, is written as `Default Spot`, `HalftoneType Spot` or `HalftoneName Spot`, as one named `All` or `None` is
   written as `All Spot` or `None Spot`, with a number after it when a spot swatch has that name. Overprints are always
-  kept, so an overprinting process color is painted only in the inks it uses; white set to overprint puts no ink
-  down, or knocks out with Document Setup's Discard White Overprint. The rest is VectorCraft's own rule. The
+  kept, so an overprinting process color is painted only in the inks it uses; paper white set to overprint puts no
+  ink down, or knocks out with Document Setup's Discard White Overprint, while a tint above 0% of a spot swatch whose
+  color is white prints in its spot ink and still overprints. The rest is VectorCraft's own rule. The
   request's entries other than `Separations` are from LanguageLevel 3 and a Level 2 device can lack them, so at Level 2 a
   note says that the device might separate the inks set not to print too. PDF output has no such request: it prints the
   composite page, with a note, and converts brush art as it does the other art. A freeform or contour gradient set to
