@@ -255,7 +255,7 @@ pub enum Profile {
     /// or `<symbol>`s and no embedded fonts. Raster effects and opacity masks are left out,
     /// knockout groups written as plain groups, symbol instances as their own art and strokes
     /// aligned outside clipped by the area outside the shape. Clip paths, patterns and type on a
-    /// path are written as in SVG 1.1.
+    /// path, which SVG Tiny 1.2 does not define, are written as in SVG 1.1 with a warning each.
     #[serde(rename = "tiny12", alias = "tiny1.2")]
     Tiny12,
 }
