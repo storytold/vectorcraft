@@ -589,6 +589,23 @@ fn merge_joins_members_with_one_fill_whatever_their_strokes() {
     assert_eq!(pieces("pathfinder.trim", red, 1.0), [(red, 50.0, 1.0), (red, 100.0, 1.0), (red, 100.0, 1.0)]);
 }
 
+/// Merge joins a member whose fill has a mark of Don't Fill Open Paths, as the steps of a blend in a
+/// symbol's art do, with one of the same fill without it, and leaves apart one of another color.
+#[test]
+fn merge_joins_members_whose_fills_differ_only_in_the_open_path_mark() {
+    use vectorcraft_doc::open_fills::OpenFill;
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let areas = |second: Color| {
+        let mut members = vec![sq(1, 0.0, red), sq(2, 5.0, second)];
+        Arc::make_mut(&mut members[1]).appearance.fill_mut().unwrap().open = OpenFill::Key;
+        let mut g = Node::group(NodeId(10), members);
+        g.appearance.effects.push(Effect { id: "pathfinder.merge".into(), params: serde_json::json!({}), visible: true });
+        pathfinder_children(None, &g, None).unwrap().iter().map(|n| area(n).round()).collect::<Vec<_>>()
+    };
+    assert_eq!(areas(red), [150.0]);
+    assert_eq!(areas(blue), [50.0, 100.0]);
+}
+
 /// Outline strokes each edge with the top fill that paints, keeping that fill's opacity, blend
 /// mode and overprint. A hidden fill or a fill of no paint gives the edges nothing; with no fill
 /// that paints, the edges take the top stroke that paints, which skips hidden and 0 pt strokes.

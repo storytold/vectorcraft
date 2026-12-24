@@ -572,6 +572,20 @@ struct Joined {
     source: usize,
 }
 
+/// Do `a` and `b` paint the same? What Don't Fill Open Paths did with a fill
+/// ([`open_fills::OpenFill`]) does not change what the fill paints.
+fn same_items(a: &[AppearanceItem], b: &[AppearanceItem]) -> bool {
+    let same = |a: &AppearanceItem, b: &AppearanceItem| match (a, b) {
+        (AppearanceItem::Fill(a), AppearanceItem::Fill(b)) if a.open != b.open => {
+            let mut b = b.clone();
+            b.open = a.open;
+            *a == b
+        }
+        _ => a == b,
+    };
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+}
+
 /// Give the shapes whose sources look the same (fills, opacity and blend mode) one key, that of the
 /// backmost one, so that Merge joins them. `shapes[i].key` is the index of a shape's source. Returns
 /// the shapes that share a key, back to front, by that key.
@@ -584,7 +598,7 @@ fn join_alike(shapes: &mut [po::Shape], sources: &[Node]) -> HashMap<u64, Vec<Jo
         let Some(src) = sources.get(i) else { continue };
         // Adding 0 makes a negative zero positive.
         let same_color = looks.entry(fill_cmyk(src).map(|c| c.map(|v| (v + 0.0).to_bits()))).or_default();
-        let alike = |o: &Node| o.appearance.items == src.appearance.items && o.opacity == src.opacity && o.blend == src.blend;
+        let alike = |o: &Node| same_items(&o.appearance.items, &src.appearance.items) && o.opacity == src.opacity && o.blend == src.blend;
         match same_color.iter().copied().find(|&k| sources.get(k).is_some_and(alike)) {
             Some(k) => shape.key = k as u64,
             None => same_color.push(i),
