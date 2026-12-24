@@ -10,7 +10,9 @@ use craft_pathops::BoolOp;
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextWrap};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextWrap,
+};
 use vectorcraft_effects::stroke;
 
 use crate::ai_ops::{self, unit};
@@ -30,7 +32,7 @@ mod variables;
 
 #[cfg(test)]
 pub(super) use blends::{BLENDS, FILE_OBJECTS_LOOKED_AT};
-pub(super) use blends::{FileBlends, counted_at_full_size, symbols_with_blends, unbaked_blends};
+pub(super) use blends::{FileBlends, counted_at_full_size, symbols_at_full_size, unbaked_blends};
 #[cfg(test)]
 pub(super) use brushes::BRUSHES;
 #[cfg(test)]
@@ -185,8 +187,6 @@ pub(super) struct Writer<'a> {
     cms: Arc<Cms>,
     /// Reduction applied to the document canvas; definitions keep their coordinate spaces.
     pub(super) mask_canvas_scale: f64,
-    /// Ordinary expanded symbol artwork already has reduced stroke and effect lengths.
-    expanded_mask_art: bool,
     /// Expanded pattern tiles already reach layer units through to_art.
     pattern_mask_art: bool,
     pub(super) body: String,
@@ -252,9 +252,8 @@ pub(super) struct Writer<'a> {
     next_gradient: u64,
     /// The pattern definitions written, each after those its art uses.
     patterns: paints::PatternDefs,
-    /// Whether each pattern has a grid tile that holds its art, by document and pattern name.
-    /// Symbol definitions can temporarily use a different document ([`Self::define_symbol`]).
-    pattern_tiles_fit: RefCell<HashMap<*const Document, HashMap<String, bool>>>,
+    /// Whether each pattern has a grid tile that holds its art, by pattern name.
+    pattern_tiles_fit: RefCell<HashMap<String, bool>>,
     /// The patterns whose definitions are being written.
     defining: Vec<String>,
     /// Writing the palette: the definitions it adds are for its swatches only.
@@ -408,9 +407,11 @@ pub(super) struct Writer<'a> {
     pub(super) full_size: blends::FullSize,
     /// The value of [`Self::drawn`] at which [`Self::full_size`]'s objects are written.
     full_size_drawn: u32,
-    /// On a large canvas, the symbols whose art draws a blend ([`blends::symbols_with_blends`]).
-    pub(super) blend_symbols: HashSet<String>,
-    /// On a large canvas, whether the art of the placed files met so far can draw a blend.
+    /// On a large canvas, the symbols whose art is placed at the document's own size
+    /// ([`blends::symbols_at_full_size`]).
+    pub(super) full_size_symbols: HashSet<String>,
+    /// On a large canvas, whether the art of the placed files met so far is drawn at the document's
+    /// own size.
     pub(super) file_blends: blends::FileBlends,
     /// How many more objects the reader's blends may lay out ([`crate::import::BLEND_BUDGET`]).
     blend_budget: usize,
@@ -448,7 +449,6 @@ impl<'a> Writer<'a> {
             to_art,
             v14: false,
             mask_canvas_scale: 1.0,
-            expanded_mask_art: false,
             pattern_mask_art: false,
             grad_space: to_art,
             tile_grad_space: Affine::translate((-origin.0, origin.1)),
@@ -542,7 +542,7 @@ impl<'a> Writer<'a> {
             canvas_scale: 1.0,
             full_size: HashMap::new(),
             full_size_drawn: 0,
-            blend_symbols: HashSet::new(),
+            full_size_symbols: HashSet::new(),
             file_blends: blends::FileBlends::default(),
             blend_budget: crate::import::BLEND_BUDGET,
             typed_blends: (0, 0),
@@ -1081,9 +1081,10 @@ impl<'a> Writer<'a> {
     }
 
     /// The document that the art of `symbol`, placed by `xf` at the scale of the art being written, is
-    /// taken from and the transform that places it there. True with them for art with blends, placed
-    /// at the document's own size, where its blends make the steps that the canvas draws, and scaled
-    /// when it is written ([`Self::places_at_full_size`]).
+    /// taken from and the transform that places it there. True with them for art with blends, 9-slice
+    /// guides or unlinked opacity masks, placed at the document's own size, where its blends make the
+    /// steps and its corners have the size that the canvas draws, and scaled when it is written
+    /// ([`Self::places_at_full_size`]).
     fn symbol_placement(&self, symbol: &str, xf: Affine) -> (&'a Document, Affine, bool) {
         if self.places_at_full_size(symbol) { (self.symbol_doc, Affine::scale(self.canvas_scale) * xf, true) } else { (self.doc, xf, false) }
     }
@@ -1094,9 +1095,7 @@ impl<'a> Writer<'a> {
         if full {
             return self.node_on_canvas(Arc::new(art));
         }
-        let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
         self.node(&art);
-        self.expanded_mask_art = expanded_mask_art;
     }
 
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
@@ -1337,12 +1336,7 @@ impl<'a> Writer<'a> {
             let reduced = Arc::make_mut(&mut art);
             reduced.transform(
                 Affine::scale(k),
-                vectorcraft_doc::Scaling {
-                    strokes: !self.expanded_mask_art,
-                    effects: Some(vectorcraft_effects::scale_effect),
-                    patterns: true,
-                    ..Default::default()
-                },
+                vectorcraft_doc::Scaling { strokes: true, effects: Some(vectorcraft_effects::scale_effect), patterns: true, ..Default::default() },
             );
             crate::import::scale_blend_distances(reduced, k);
         }
@@ -1721,23 +1715,36 @@ impl<'a> Writer<'a> {
 
     /// A brushed stroke `st` of `path` as a group of its brush's art, of transparency `xy`. False
     /// when it has no brush the document knows (or brushes nest too deep). Without room for the
-    /// group ([`Self::take_objects`]), the stroke is left out.
+    /// group ([`Self::take_objects`]), the stroke is left out. On a large canvas the art is drawn along
+    /// the stroke at the document's own size, where the canvas draws it, and then scaled.
     fn brush_art(&mut self, path: &PathData, st: &StrokeLayer, xy: Xy) -> bool {
         if self.nest >= MAX_NEST {
             return false;
         }
-        let doc = self.doc;
+        let (doc, reduced) = (self.doc, self.writes_reduced_art());
         let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
         let Some(b) = st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) else { return false };
-        let art = vectorcraft_brush::stroke_pieces(doc, b, &path.to_bezpath(), st);
+        let art = if reduced {
+            let look = Appearance { items: vec![AppearanceItem::Stroke(st.clone())], ..Appearance::default() };
+            let mut own = Node::path(NodeId(0), path.clone(), look);
+            crate::import::scale_art(&mut own, self.canvas_scale);
+            let (Some(path), Some(st)) = (own.path_data(), own.appearance.stroke()) else { return false };
+            vectorcraft_brush::stroke_pieces(self.symbol_doc, b, &path.to_bezpath(), st)
+        } else {
+            vectorcraft_brush::stroke_pieces(doc, b, &path.to_bezpath(), st)
+        };
         let state = self.state;
         if !self.open_group("u") {
             return true;
         }
         self.nest += 1;
         self.drawn += 1;
-        for piece in &art {
-            self.node(piece);
+        for piece in art {
+            if reduced {
+                self.node_on_canvas(Arc::new(piece));
+            } else {
+                self.node(&piece);
+            }
         }
         self.drawn -= 1;
         if let Some((locked, hidden)) = state {
@@ -1762,7 +1769,9 @@ impl<'a> Writer<'a> {
             }
             Paint::Pattern { pattern, xf } => {
                 self.warn(PATTERNS);
-                let doc = self.doc;
+                // The tiles are written in the pattern's space, which a large canvas's scale doesn't
+                // change: `xf` holds it. So their art, and the symbols in it, are at their own size.
+                let doc = self.symbol_doc;
                 let Some(def) = doc.pattern(pattern).filter(|_| self.nest < MAX_NEST) else {
                     let flat = FillLayer { paint: Paint::solid(Color::gray(0.5)), ..f.clone() };
                     return self.path_object(path, rule, Some(&flat), None, xy);
@@ -1805,9 +1814,11 @@ impl<'a> Writer<'a> {
                 self.nest += 1;
                 self.drawn += 1;
                 let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
+                let page_doc = std::mem::replace(&mut self.doc, doc);
                 for t in &tiles {
                     self.node(t);
                 }
+                self.doc = page_doc;
                 self.pattern_mask_art = pattern_mask_art;
                 self.drawn -= 1;
                 if let Some((locked, hidden)) = state {
@@ -2065,8 +2076,13 @@ impl<'a> Writer<'a> {
                 }
                 self.warn(LIVE);
                 let mut art_node = (*sym.art).clone();
-                // Strokes scale with the art, as on the canvas.
-                art_node.transform(xf, true);
+                // Strokes scale with the art, as on the canvas. Those of a large canvas's reduced art
+                // are at its scale already, so they take the scale that `xf` has besides it.
+                let reduced = if !full && self.writes_reduced_art() { self.canvas_scale } else { 1.0 };
+                art_node.transform(Affine::scale(reduced) * xf, true);
+                if reduced != 1.0 {
+                    art_node.transform(Affine::scale(1.0 / reduced), false);
+                }
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;

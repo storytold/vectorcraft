@@ -223,17 +223,22 @@ impl Writer<'_> {
         self.mask_canvas_scale != 1.0 && !self.in_symbol && self.defining.is_empty()
     }
 
+    /// Is the art being written reduced to the scale of a large canvas ([`Self::on_reduced_canvas`])?
+    /// Not in a pattern fill's tiles, which are written in the pattern's space, at their own size.
+    pub(super) fn writes_reduced_art(&self) -> bool {
+        self.on_reduced_canvas() && !self.pattern_mask_art
+    }
+
     /// Is the art of `symbol` placed at the document's own size and then written by
-    /// [`Self::node_on_canvas`]: on a large canvas, art that draws a blend ([`symbols_with_blends`])?
-    /// Not in a pattern fill's tiles, which are written in the pattern's space.
+    /// [`Self::node_on_canvas`]: on a large canvas, one of [`symbols_at_full_size`]?
     pub(super) fn places_at_full_size(&self, symbol: &str) -> bool {
-        self.on_reduced_canvas() && !self.pattern_mask_art && self.blend_symbols.contains(symbol)
+        self.writes_reduced_art() && self.full_size_symbols.contains(symbol)
     }
 
     /// Write `art`, drawn at the document's own size for an object, at the canvas's scale, as the
     /// layers are. The blends left in it make the steps they make at their own size.
     pub(super) fn node_on_canvas(&mut self, mut art: Arc<Node>) {
-        let (doc, symbols, files, k) = (self.symbol_doc, &self.blend_symbols, &mut self.file_blends, 1.0 / self.canvas_scale);
+        let (doc, symbols, files, k) = (self.symbol_doc, &self.full_size_symbols, &mut self.file_blends, 1.0 / self.canvas_scale);
         let mut count = |art: &Arc<Node>| counted_at_full_size(doc, std::slice::from_ref(art), symbols, files, k);
         let mut counted = count(&art);
         if tell_apart(&mut art, &counted) {
@@ -242,11 +247,9 @@ impl Writer<'_> {
         let outer = (std::mem::replace(&mut self.full_size, counted), std::mem::replace(&mut self.full_size_drawn, self.drawn));
         // Its strokes and effects are scaled here, and those of its unlinked opacity masks where the
         // masks are written ([`Self::mask_art_in_layer`]).
-        let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, false);
         crate::ai_editing::unmark_design_copies(&mut art);
         crate::import::scale_art(Arc::make_mut(&mut art), 1.0 / self.canvas_scale);
         self.node(&art);
-        self.expanded_mask_art = expanded_mask_art;
         (self.full_size, self.full_size_drawn) = outer;
     }
 
@@ -454,8 +457,11 @@ pub(in crate::ai_editing) type FullSize = HashMap<NodeId, Option<Arc<Node>>>;
 /// drawn from there when `art` is written `k` times as large: the blends that make another number of
 /// steps at that size ([`same_steps_scaled`]), which are written as the steps they make at their own,
 /// and the blends, envelopes, repeats, intertwined groups and placed documents that hold a blend (in
-/// an opacity mask or in the art of one of `symbols` too, [`symbols_with_blends`]), whose art is
-/// drawn with those of the blends in them. `files`: the answers for the placed files.
+/// an opacity mask too), whose art is drawn with those of the blends in them, an instance or inline
+/// graphic of one of `symbols` ([`symbols_at_full_size`]), or an opacity mask that isn't linked to its
+/// object, whose art stays at its own size until the mask is written ([`Writer::mask_art_in_layer`])
+/// while a repeat or a placed document moves it with the art. (No blend with such a mask, repeat or
+/// symbol in it is written live: [`plain_key`].) `files`: the answers for the placed files.
 pub(in crate::ai_editing) fn counted_at_full_size(
     doc: &Document,
     art: &[Arc<Node>],
@@ -463,14 +469,14 @@ pub(in crate::ai_editing) fn counted_at_full_size(
     files: &mut FileBlends,
     k: f64,
 ) -> FullSize {
-    /// Does `n` hold a blend, or is it one?
+    /// Does `n` hold a blend or an unlinked mask, or is it a blend?
     fn walk(n: &Arc<Node>, doc: &Document, symbols: &HashSet<String>, files: &mut FileBlends, k: f64, out: &mut FullSize) -> bool {
         let mut holds = false;
         for c in n.children().into_iter().flatten() {
             holds |= walk(c, doc, symbols, files, k, out);
         }
         // `n`'s own mask is written with `n`, not drawn with its art.
-        let masked = n.extras().mask.as_ref().is_some_and(|mask| walk(&mask.art, doc, symbols, files, k, out));
+        let masked = n.extras().mask.as_ref().is_some_and(|mask| walk(&mask.art, doc, symbols, files, k, out) || !mask.linked);
         let full = match &n.kind {
             NodeKind::Blend { .. } => holds || !same_steps_scaled(&n.kind, k),
             NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => holds,
@@ -502,49 +508,54 @@ fn symbols_shown(n: &Node) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 thread_local! {
-    /// How many objects of placed files' art [`may_draw_blend`] has looked at on this thread.
+    /// How many objects of placed files' art [`needs_full_size`] has looked at on this thread.
     pub(in crate::ai_editing) static FILE_OBJECTS_LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether the art of each placed file that a save has met can draw a blend ([`may_draw_blend`]), by
-/// the address of that art (which each entry keeps). Every placement of the file shares the answer.
+/// Whether the art of each placed file that a save has met is drawn at the document's own size
+/// ([`needs_full_size`]), by the address of that art (which each entry keeps). Every placement of the
+/// file shares the answer.
 #[derive(Default)]
 pub(in crate::ai_editing) struct FileBlends(HashMap<usize, (Arc<Node>, bool)>);
 
 impl FileBlends {
-    /// Can the art that placed document `p` of `doc` shows draw a blend?
+    /// Is the art that placed document `p` of `doc` shows drawn at the document's own size?
     fn may_hold(&mut self, doc: &Document, p: &PlacedDocument) -> bool {
         let Some(read) = p.art_read(Some(doc)).0 else { return false };
-        self.0.entry(Arc::as_ptr(&read.art) as usize).or_insert_with(|| (read.art.clone(), may_draw_blend(&read.art))).1
+        self.0.entry(Arc::as_ptr(&read.art) as usize).or_insert_with(|| (read.art.clone(), needs_full_size(&read.art))).1
     }
 }
 
-/// Can `n`, of a placed file's art, draw a blend: does it hold one, in its opacity masks too, or a
-/// symbol's art ([`symbols_shown`]) or another placed document, which aren't looked into? Looks no
-/// further than the first of these.
-fn may_draw_blend(n: &Node) -> bool {
+/// Does `n`, of a placed file's art, hold an opacity mask that isn't linked to its object, which the
+/// file's placement moves with the art, or can it draw a blend: does it hold one, in its opacity
+/// masks too, or a symbol's art ([`symbols_shown`]) or another placed document, which aren't looked
+/// into? Looks no further than the first of these.
+fn needs_full_size(n: &Node) -> bool {
     #[cfg(test)]
     FILE_OBJECTS_LOOKED_AT.with(|c| c.set(c.get() + 1));
     matches!(n.kind, NodeKind::Blend { .. } | NodeKind::PlacedDocument(_))
         || symbols_shown(n).next().is_some()
-        || n.extras().mask.as_ref().is_some_and(|mask| may_draw_blend(&mask.art))
-        || n.children().into_iter().flatten().any(|c| may_draw_blend(c))
+        || n.extras().mask.as_ref().is_some_and(|mask| !mask.linked || needs_full_size(&mask.art))
+        || n.children().into_iter().flatten().any(|c| needs_full_size(c))
 }
 
-/// The names of the symbols of `doc` whose art draws a blend: in the art itself, its opacity masks'
-/// art, a file it places (`files`), or the art of a symbol that one of these shows, at any depth.
-pub(in crate::ai_editing) fn symbols_with_blends(doc: &Document, files: &mut FileBlends) -> HashSet<String> {
+/// The names of the symbols of `doc` with 9-slice guides, whose corners keep the size of the art, and
+/// of those whose art draws a blend or has an opacity mask that isn't linked to its object: in the art
+/// itself, its opacity masks' art, a file it places (`files`), or the art of a symbol that one of
+/// these shows, at any depth. A symbol whose art shows one with guides is among them too.
+pub(in crate::ai_editing) fn symbols_at_full_size(doc: &Document, files: &mut FileBlends) -> HashSet<String> {
     // The symbols whose art shows each symbol.
     let mut shown_by: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut todo: Vec<&str> = vec![];
     for s in &doc.symbols {
-        let mut holds = false;
+        let mut holds = doc.symbol_nine_slice(&s.name).is_some();
         walk_with_masks(&s.art, &mut |n| {
             holds |= match &n.kind {
                 NodeKind::Blend { .. } => true,
                 NodeKind::PlacedDocument(p) => files.may_hold(doc, p),
                 _ => false,
             };
+            holds |= n.extras().mask.as_ref().is_some_and(|mask| !mask.linked);
             for symbol in symbols_shown(n) {
                 shown_by.entry(symbol).or_default().push(&s.name);
             }
@@ -737,7 +748,7 @@ mod tests {
             for (room, fits) in [(4, true), (3, false)] {
                 let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
                 (w.symbols_live, w.canvas_scale, w.mask_canvas_scale) = (false, 10.0, 10.0);
-                w.blend_symbols = symbols_with_blends(&doc, &mut w.file_blends);
+                w.full_size_symbols = symbols_at_full_size(&doc, &mut w.file_blends);
                 w.symbol_nodes = MAX_SYMBOL_NODES - room;
                 w.node(n);
                 assert_eq!(MAX_SYMBOL_NODES - w.symbol_nodes, if fits { 0 } else { room }, "{what}, room for {room}");

@@ -16190,6 +16190,286 @@ fn large_canvas_fallback_pattern_masks_keep_their_relative_size() {
     assert!(widths.iter().all(|w| (*w - 6.0).abs() < 1e-4), "{widths:?}");
 }
 
+/// What a path draws, to compare with a tolerance: its bounds, its stroke's width, dash offset and
+/// dashes, and how large its pattern's tiles are.
+type Drawn = (&'static str, Vec<f64>);
+
+/// The paths of `art` in order, those of opacity masks' art too ([`Drawn`]).
+fn paths_drawn<'a>(art: impl IntoIterator<Item = &'a Arc<Node>>) -> Vec<Drawn> {
+    let mut all = vec![];
+    for n in art {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            if !matches!(n.kind, NodeKind::Path { .. }) {
+                return;
+            }
+            let b = n.geometric_bounds().unwrap_or(Rect::ZERO);
+            all.push(("bounds", vec![b.x0, b.y0, b.x1, b.y1]));
+            if let Some(s) = n.appearance.stroke().filter(|s| !s.paint.is_none()) {
+                all.push(("stroke", vec![s.width]));
+                if let Some(d) = &s.dash {
+                    all.push(("dashes", [&[d.offset], d.pattern.as_slice()].concat()));
+                }
+            }
+            if let Some(Paint::Pattern { xf, .. }) = n.appearance.fill().map(|f| &f.paint) {
+                all.push(("tiles", vec![xf.determinant().abs().sqrt()]));
+            }
+        });
+    }
+    all
+}
+
+/// `got` draws what `want` does, in as many paths.
+fn assert_drawn(got: &[Drawn], want: &[Drawn], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: {got:?} for {want:?}");
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert_eq!((g.0, g.1.len()), (w.0, w.1.len()), "{what}, {i}: {g:?} for {w:?}");
+        for (a, b) in g.1.iter().zip(&w.1) {
+            assert!((a - b).abs() < 0.02, "{what}, {i}: {g:?} for {w:?}");
+        }
+    }
+}
+
+/// `r` stroked `width` wide in dashes of twice the width.
+fn dashed(doc: &mut Document, r: Rect, width: f64) -> Node {
+    let mut n = Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::None, solid(Color::BLACK), width));
+    n.appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![2.0 * width, width], offset: 0.5 * width, align_corners: false });
+    n
+}
+
+/// A black square in (2, 2) to (18, 18) and a dashed line 2 pt wide in it, with an opacity mask
+/// (`linked` to it) whose art is a dashed line 3 pt wide.
+fn stroked_art(doc: &mut Document, linked: bool) -> Vec<Node> {
+    let mut line = dashed(doc, Rect::new(6.0, 6.0, 14.0, 14.0), 2.0);
+    let mask = dashed(doc, Rect::new(5.0, 5.0, 15.0, 15.0), 3.0);
+    line.extras_mut().mask = Some(Box::new(OpacityMask { art: Arc::new(mask), clip: true, invert: false, disabled: false, linked }));
+    vec![square(doc, Rect::new(2.0, 2.0, 18.0, 18.0), Color::BLACK), line]
+}
+
+/// How many strokes as wide as `width` are in `drawn`.
+fn strokes_of(drawn: &[Drawn], width: f64) -> usize {
+    drawn.iter().filter(|(what, v)| *what == "stroke" && (v[0] - width).abs() < 1e-3).count()
+}
+
+/// On a large canvas the art of an inline graphic comes back with the stroke widths and dashes it has
+/// on a plain canvas, those of an opacity mask of it too: scaled by the type and by the graphic.
+#[test]
+fn a_large_canvas_inline_graphic_keeps_its_stroke_widths_and_dashes() {
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+    for linked in [true, false] {
+        for scale in [1.0, 2.0] {
+            let what = format!("linked: {linked}, scale: {scale}");
+            let mut doc = Document::new(400.0, 100.0);
+            let art = stroked_art(&mut doc, linked);
+            let art = group(&mut doc, art, false);
+            doc.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(art), dynamic: false });
+            let style = CharStyle { size: 18.0, fill: solid(Color::BLACK), ..CharStyle::default() };
+            let mut t = TextObject::point(craft_geom::Point::new(10.0, 70.0), "A", style.clone());
+            t.xf *= Affine::scale(scale);
+            t.runs.push(TextRun::inline(InlineArt::new("Mark"), style));
+            let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+            put(&mut doc, text);
+            let plain = paths_drawn(&read_back(&doc).layers);
+            let widths: Vec<f64> = plain.iter().filter(|(what, _)| *what == "stroke").map(|(_, v)| v[0]).collect();
+            assert_eq!(widths.len(), 2, "{what}: the graphic's line and its mask's: {plain:?}");
+            assert!(widths[0] > 0.1, "{what}: {widths:?}");
+            assert_drawn(&paths_drawn(&read_back(&on_large_canvas(doc)).layers), &plain, &what);
+        }
+    }
+}
+
+/// A pattern's definition holds the tile's art at its own size on a large canvas: its strokes, dashes
+/// and opacity masks come back as they are on a plain canvas.
+#[test]
+fn a_large_canvas_pattern_definition_keeps_its_strokes() {
+    for linked in [true, false] {
+        let what = format!("linked: {linked}");
+        let mut doc = Document::new(200.0, 100.0);
+        let art = stroked_art(&mut doc, linked);
+        let mut def = vectorcraft_doc::PatternDef::new("Lines", art.into_iter().map(Arc::new).collect());
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let own = paths_drawn(&def.art);
+        assert_eq!((strokes_of(&own, 2.0), strokes_of(&own, 3.0)), (1, 1), "{what}: {own:?}");
+        doc.patterns.push(def);
+        let mut filled = square(&mut doc, Rect::new(20.0, 20.0, 80.0, 80.0), Color::BLACK);
+        filled.appearance = Appearance::basic(patterned("Lines", Affine::scale(1.5)), Paint::None, 0.0).into();
+        put(&mut doc, filled);
+        for (canvas, doc) in [("plain", doc.clone()), ("large", on_large_canvas(doc))] {
+            let back = read_back(&doc);
+            let what = format!("{what}, {canvas}");
+            assert_drawn(&paths_drawn(&back.pattern("Lines").expect("the pattern is defined").art), &own, &what);
+            let filled = paths_drawn(&back.layers);
+            assert_drawn(&filled, &[("bounds", vec![20.0, 20.0, 80.0, 80.0]), ("tiles", vec![1.5])], &what);
+        }
+    }
+}
+
+/// A pattern whose tiles make no grid is written as its tiles, with its strokes as filled outlines: on
+/// a large canvas they are as wide as on a plain one, those of a tile's opacity mask too.
+#[test]
+fn strokes_in_a_patterns_tiles_written_as_art_take_the_patterns_scale() {
+    for linked in [true, false] {
+        let what = format!("linked: {linked}");
+        let mut doc = Document::new(200.0, 100.0);
+        let art = stroked_art(&mut doc, linked);
+        let mut def = vectorcraft_doc::PatternDef::new("Brick", art.into_iter().map(Arc::new).collect());
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        def.tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+        doc.patterns.push(def);
+        let mut filled = square(&mut doc, Rect::new(0.0, 0.0, 80.0, 80.0), Color::BLACK);
+        filled.appearance = Appearance::basic(patterned("Brick", Affine::scale(1.5)), Paint::None, 0.0).into();
+        put(&mut doc, filled);
+        let plain = read_back(&doc);
+        let large = read_back(&on_large_canvas(doc));
+        for (canvas, back) in [("plain", &plain), ("large", &large)] {
+            let mut widths = vec![];
+            back.layers[0].walk(&mut |n| widths.extend(n.extras().mask.as_ref().map(|m| m.art.geometric_bounds().unwrap().width())));
+            assert!(!widths.is_empty(), "{what}, {canvas}: masks");
+            // A 10 pt square with a line 3 pt wide on its edge, at 1.5.
+            for w in widths {
+                assert!((w - 19.5).abs() < 0.02, "{what}, {canvas}: {w}");
+            }
+        }
+        assert_drawn(&paths_drawn(&large.layers), &paths_drawn(&plain.layers), &what);
+    }
+}
+
+/// On a large canvas, whose symbol instances are written as their art, pattern fills in that art keep
+/// the size of their tiles, and the path that type is on keeps the width of its stroke.
+#[test]
+fn a_large_canvas_instance_keeps_its_pattern_tiles_and_its_type_paths_stroke() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut doc = on_large_canvas(Document::new(200.0, 100.0));
+    let dot = square(&mut doc, Rect::new(2.0, 2.0, 8.0, 8.0), Color::BLACK);
+    let mut def = vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]);
+    def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    doc.patterns.push(def);
+    let mut filled = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 40.0), Color::BLACK);
+    filled.appearance = Appearance::basic(patterned("Dots", Affine::scale(0.5)), Paint::None, 0.0).into();
+    let mut area = TextObject::point(craft_geom::Point::ZERO, "A", CharStyle { size: 12.0, ..CharStyle::default() });
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(50.0, 0.0, 90.0, 40.0)) };
+    area.xf = Affine::IDENTITY;
+    area.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, solid(Color::BLACK), 3.0)));
+    let mut area = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(area)));
+    // Type with a fill of its own is written as its outlines, which the type path is one of.
+    area.appearance = Appearance::basic(solid(Color::BLACK), Paint::None, 0.0).into();
+    let art = group(&mut doc, vec![filled, area], false);
+    doc.symbols.push(Symbol { name: "Patch".into(), art: Arc::new(art), dynamic: false });
+    let n = instance(&mut doc, "Patch", Affine::translate((10.0, 10.0)));
+    put(&mut doc, n);
+    let drawn = paths_drawn(&read_back(&doc).layers);
+    let sizes = |of: &str| drawn.iter().filter(|(what, _)| *what == of).map(|(_, v)| v[0]).collect::<Vec<_>>();
+    let (tiles, strokes) = (sizes("tiles"), sizes("stroke"));
+    assert_eq!((tiles.len(), strokes.len()), (1, 1), "{drawn:?}");
+    assert!((tiles[0] - 0.5).abs() < 1e-4 && (strokes[0] - 3.0).abs() < 1e-3, "{drawn:?}");
+}
+
+/// On a large canvas, an instance of a symbol with 9-slice guides is written with the corners it has
+/// on a plain canvas: at its natural size, stretched, in a symbol's art and in a repeat.
+#[test]
+fn a_large_canvas_nine_slice_instance_keeps_the_size_of_its_corners() {
+    let moved = Affine::translate((30.0, 10.0));
+    let stretched = moved * Affine::scale_non_uniform(2.0, 1.5);
+    for holder in ["natural size", "stretched", "in a symbol", "in a repeat"] {
+        let mut doc = Document::new(400.0, 400.0);
+        let frame = dashed(&mut doc, Rect::new(0.0, 0.0, 100.0, 100.0), 2.0);
+        let corner = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        let art = group(&mut doc, vec![frame, corner], false);
+        doc.symbols.push(Symbol { name: "Framed".into(), art: Arc::new(art), dynamic: false });
+        doc.set_symbol_nine_slice("Framed", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let n = instance(&mut doc, "Framed", if holder == "natural size" { moved } else { stretched });
+        let n = if holder == "in a repeat" {
+            Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 8.0, 12.0)))
+        } else {
+            n
+        };
+        // A plain canvas writes an instance of a symbol without guides as one: what it draws, on the
+        // layer, is compared with it.
+        let mut large = on_large_canvas(doc.clone());
+        if holder == "in a symbol" {
+            large.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(n.clone()), dynamic: false });
+            let outer = instance(&mut large, "Outer", Affine::IDENTITY);
+            put(&mut large, outer);
+        } else {
+            put(&mut large, n.clone());
+        }
+        put(&mut doc, n);
+        let plain = paths_drawn(&read_back(&doc).layers);
+        let corners = plain.iter().filter(|(what, v)| *what == "bounds" && (v[2] - v[0] - 10.0).abs() < 0.02 && (v[3] - v[1] - 10.0).abs() < 0.02);
+        assert!(corners.count() > 0, "{holder}: {plain:?}");
+        assert_drawn(&paths_drawn(&read_back(&large).layers), &plain, holder);
+    }
+}
+
+/// On a large canvas, an opacity mask that isn't linked to its object, in a repeat's art or in a
+/// placed document's, comes back at the size and with the strokes it has on a plain canvas.
+#[test]
+fn a_large_canvas_repeat_and_placed_document_keep_their_unlinked_masks() {
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    let frame = Rect::new(0.0, 0.0, 50.0, 50.0);
+    for linked in [true, false] {
+        for holder in ["repeat", "placed document", "symbol with a repeat"] {
+            let what = format!("{holder}, linked: {linked}");
+            let mut doc = Document::new(400.0, 100.0);
+            let art = stroked_art(&mut doc, linked);
+            let art = group(&mut doc, art, false);
+            let n = if holder == "placed document" {
+                let placed = PlacedDocument {
+                    link: vectorcraft_doc::LinkInfo::new("masked.vectorcraft"),
+                    key: format!("ai-editing-large-canvas-mask-{linked}"),
+                    bounding: false,
+                    page_box: Default::default(),
+                    width: frame.width(),
+                    height: frame.height(),
+                    xf: Affine::translate((30.0, 10.0)) * Affine::scale(1.5),
+                    placement: Default::default(),
+                };
+                let blob = ImageBlob::new("application/json", what.as_bytes().to_vec());
+                prime(&placed, blob.bytes.clone(), (Document::new(50.0, 50.0), art, frame));
+                doc.images.insert(placed.key.clone(), blob);
+                Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
+            } else {
+                Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(art)], 8.0, 12.0)))
+            };
+            // A plain canvas writes an instance as one: the same art on its layer is what it draws.
+            let mut large = on_large_canvas(doc.clone());
+            if holder == "symbol with a repeat" {
+                large.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(n.clone()), dynamic: false });
+                let instance = instance(&mut large, "Masked", Affine::IDENTITY);
+                put(&mut large, instance);
+            } else {
+                put(&mut large, n.clone());
+            }
+            put(&mut doc, n);
+            let (doc, large) = (doc.with_placed_art(), large.with_placed_art());
+            let plain = paths_drawn(&read_back(&doc).layers);
+            let masks = strokes_of(&plain, if holder == "placed document" { 4.5 } else { 3.0 });
+            assert!(masks > 0, "{what}: the masks' lines: {plain:?}");
+            assert_drawn(&paths_drawn(&read_back(&large).layers), &plain, &what);
+        }
+    }
+}
+
+/// On a large canvas, the art a brush draws along a stroke is written as it is drawn at the
+/// document's own size: a blend in it with the steps it makes on a plain canvas, and its strokes as
+/// wide.
+#[test]
+fn brush_art_on_a_large_canvas_keeps_its_blend_steps_and_strokes() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    for (spacing, gap) in COUNTED {
+        let mut doc = Document::new(400.0, 100.0);
+        let blend = blend_across(&mut doc, gap, spacing);
+        let own = laid_out_by(&blend, Affine::IDENTITY);
+        let line = dashed(&mut doc, Rect::new(2.0, 2.0, 4.0 + gap, 4.0), 0.5);
+        let art = group(&mut doc, vec![blend, line], false);
+        vectorcraft_brush::store(&mut doc, &[Brush { name: "Sown".into(), kind: BrushKind::Scatter(Scatter { art, ..Scatter::default() }) }]);
+        brushed(&mut doc, "Sown", (20.0, 50.0), (20.0 + 5.0 * gap, 50.0), 1.0);
+        let plain = paths_drawn(&read_back(&doc).layers);
+        assert!(strokes_of(&plain, 0.5) >= 2, "{spacing:?}: copies of the art: {plain:?}");
+        assert!(plain.iter().filter(|(what, _)| *what == "bounds").count() > 2 * own, "{spacing:?}: {own} steps and keys in each copy");
+        assert_drawn(&paths_drawn(&read_back(&on_large_canvas(doc)).layers), &plain, &format!("{spacing:?}"));
+    }
+}
+
 /// On a large canvas, the unlinked opacity mask of a graph design's copy and the unlinked mask in
 /// that mask's art come back on the copy at their size, for a graph on a layer and one in the art
 /// of a linked opacity mask.
