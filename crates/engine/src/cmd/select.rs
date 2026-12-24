@@ -124,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Type Path",
             [],
             None,
-            "{ids: [id…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} select the type path of area type or type on a path, as Direct Selection does with a click on an area's frame or on an anchor of its frame or of a path type's path, and Group Selection with a click on an area's frame. While only type paths are selected, paint.setFill, paint.setStroke, paint.none, paint.swap, paint.default, paint.invert, paint.complement, paint.editGradient, paint.setGradientGeom, stroke.set, stroke.setAdvanced, stroke.widthProfile.set, stroke.weightUp, stroke.weightDown and appearance.setItem without ids or id paint the type paths (drawn behind the characters) instead of the characters, and paint.proxies shows their paint. add and toggle keep the type paths already selected; removing selected type paths keeps the remaining type paths in this mode, and selecting ordinary objects ends it. Attaching selected type to perspective ends type path mode and keeps the object selection. Point type, type in perspective, other objects and targets that are hidden, locked or outside the isolated object are errors that leave the selection unchanged → {count, ids} (resulting selection)",
+            "{ids: [id…], mode?: \"set\"|\"add\"|\"toggle\" (set by default)} select the type path of area type or type on a path, as Direct Selection does with a click on an area's frame or on an anchor of its frame or of a path type's path, and Group Selection with a click on an area's frame. While only type paths are selected, paint.setFill, paint.setStroke, paint.none, paint.swap, paint.default, paint.invert, paint.complement, paint.editGradient, paint.setGradientGeom, stroke.set, stroke.setAdvanced, stroke.widthProfile.set, stroke.weightUp, stroke.weightDown and appearance.setItem without ids or id paint the type paths (drawn behind the characters) instead of the characters, and paint.proxies shows their paint. add and toggle keep the type paths already selected, the selected ruler guides, the key guide, and the key object while it stays selected; with other objects selected they deselect those objects first; set starts a new selection. Removing selected type paths keeps the remaining type paths in this mode, and selecting ordinary objects ends it. Attaching selected type to perspective ends type path mode and keeps the object selection. Point type, type in perspective, other objects and targets that are hidden, locked or outside the isolated object are errors that leave the selection unchanged → {count, ids} (resulting selection)",
             has_doc,
             type_path
         ),
@@ -805,18 +805,10 @@ fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
         s.select_recorded_objects(ids, new_art, true, p[CLEAR_MISSING_SELECTION] == true)?;
         return selection_result(s);
     }
-    s.select(|_, sel| {
-        let mut picked: Vec<NodeId> = if mode == "set" || !sel.is_type_paths() { vec![] } else { sel.objects.clone() };
-        for id in ids {
-            match picked.iter().position(|x| *x == id) {
-                Some(i) if mode == "toggle" => {
-                    picked.remove(i);
-                }
-                Some(_) => {}
-                None => picked.push(id),
-            }
-        }
-        sel.set_type_paths(picked);
+    s.select(|_, sel| match mode {
+        "add" => sel.add_type_paths(ids),
+        "toggle" => sel.toggle_type_paths(ids),
+        _ => sel.set_type_paths(ids),
     })?;
     selection_result(s)
 }
