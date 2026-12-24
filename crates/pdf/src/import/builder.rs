@@ -19,6 +19,7 @@ use super::{
 };
 use crate::import_fonts::program_facts;
 use crate::import_text::in_reading_order;
+use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
 use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, shown_scale};
 use vectorcraft_text::FileFontInfo;
 
@@ -76,6 +77,7 @@ impl<'p> Builder<'p> {
             page_boxes: vec![],
             view: Rect::ZERO,
             clips: vec![],
+            clip_pair: Default::default(),
             shared_pages: false,
             fits_art: false,
             glyphs: None,
@@ -102,6 +104,7 @@ impl<'p> Builder<'p> {
             fonts: HashMap::new(),
             font_names: HashMap::new(),
             families: None,
+            installed_families: None,
             missing_fonts: vec![],
             file_glyphs: crate::import_fonts::FileFontGlyphs::default(),
             file_fonts: HashMap::new(),
@@ -113,6 +116,8 @@ impl<'p> Builder<'p> {
             mask: None,
             masked: vec![],
             masks: HashMap::new(),
+            mapped_images: Default::default(),
+            transfers_left: crate::import_transfer::MAX_READS,
             patterns: vec![],
             pattern_keys: HashMap::new(),
             function_paints: HashMap::new(),
@@ -445,6 +450,11 @@ impl<'p> Builder<'p> {
         clip
     }
 
+    /// How many objects the open frame holds.
+    pub(super) fn frame_len(&self) -> usize {
+        self.stack.last().map_or(0, |f| f.children.len())
+    }
+
     pub(super) fn pop_frame(&mut self) {
         if self.stack.len() <= 1 {
             return;
@@ -457,6 +467,14 @@ impl<'p> Builder<'p> {
             FrameKind::Root => None,
             FrameKind::Skip => {
                 grouped(f.children, f.child_groups, rest).for_each(|(c, g)| self.emit_in(c, g));
+                None
+            }
+            FrameKind::Repeated(clip) => {
+                if f.children.is_empty() {
+                    let around = self.frame_len();
+                    self.clip_pair.ends_empty(&clip.0, clip.1, around);
+                }
+                grouped(f.children, f.child_groups, group).for_each(|(c, g)| self.emit(c, g));
                 None
             }
             FrameKind::Covering(clip) => {
@@ -557,7 +575,7 @@ impl<'p> Builder<'p> {
     /// several layers, and each keeps its art.
     fn pop_covering(&mut self, path: &BezPath, rule: FillRule, mut children: Vec<Arc<Node>>, groups: Vec<Option<usize>>) {
         // The elements of a knockout group knock each other out, so each stays one element.
-        let frame = self.stack.iter().rev().find(|f| !matches!(f.kind, FrameKind::Covering(_) | FrameKind::Skip));
+        let frame = self.stack.iter().rev().find(|f| !matches!(f.kind, FrameKind::Covering(_) | FrameKind::Repeated(_) | FrameKind::Skip));
         let apart = frame.is_some_and(|f| matches!(f.kind, FrameKind::Group { knockout: true, .. }));
         let on_page = self.nested == 0 && frame.is_some_and(|f| matches!(f.kind, FrameKind::Root));
         if self.nested > 0 {
@@ -1169,6 +1187,7 @@ impl<'p> Builder<'p> {
             mask: self.mask.take(),
             page: std::mem::replace(&mut self.page, page),
             type3_run: outer_type3,
+            clip_pair: std::mem::take(&mut self.clip_pair),
         };
         let outer_scope = std::mem::replace(&mut self.image_scope, scope);
         self.nested += 1;
@@ -1176,8 +1195,8 @@ impl<'p> Builder<'p> {
         let art = self.close_frames();
         self.nested -= 1;
         self.image_scope = outer_scope;
-        (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run) =
-            (saved.stack, saved.root_groups, saved.blend, saved.mask, saved.page, saved.type3_run);
+        (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run, self.clip_pair) =
+            (saved.stack, saved.root_groups, saved.blend, saved.mask, saved.page, saved.type3_run, saved.clip_pair);
         Some(art)
     }
 
@@ -1196,14 +1215,16 @@ impl<'p> Builder<'p> {
         let scope = (m.mask_type() == MaskType::Luminosity).then(|| crate::import_scan::ImageScope::Mask(m.id()));
         let art = self.nested(page, BlendMode::Normal, scope, |b| m.interpret(b));
         self.white_images = saved;
+        let mut transfer = None;
         let spec = match art {
             Some(art) => {
                 let [r, g, b, _] = m.background_color().to_rgba().components();
                 let backdrop = luminance(&Color::rgb(r, g, b));
                 let inverted = m.transfer_function().is_some_and(|tf| {
-                    let mut ends = [0, 255];
-                    tf.apply_to(&mut ends);
-                    ends[0] > ends[1]
+                    let read = Transfer::read(&mut self.transfers_left, |values| tf.apply_to(values));
+                    let inverts = read.inverts();
+                    transfer = Some(read);
+                    inverts
                 });
                 let id = self.id();
                 mask_spec(art, m.mask_type() == MaskType::Alpha, backdrop, inverted, page, |all| Node::group(id, all))
@@ -1213,11 +1234,54 @@ impl<'p> Builder<'p> {
                 MaskSpec::Opacity(1.0)
             }
         };
-        let spec = Arc::new(spec);
+        let spec = Arc::new(match transfer {
+            Some(t) => self.transferred(t, spec),
+            None => spec,
+        });
         let size = self.sized.then_some(self.enlarged);
         self.sized |= sized_around;
         self.masks.insert(key, (spec.clone(), size));
         spec
+    }
+
+    /// What a soft mask that acts as `spec` does with its transfer function `t`: changes the colors
+    /// of the mask's art and what is outside the art. `spec` inverts the mask for one that inverts.
+    fn transferred(&mut self, mut t: Transfer, spec: MaskSpec) -> MaskSpec {
+        if t.is_rough() {
+            self.warn(TRANSFER_NOTE);
+        }
+        if let Some(opacity) = t.constant() {
+            return MaskSpec::Opacity(opacity);
+        }
+        let mut m = match spec {
+            MaskSpec::Opacity(a) => return MaskSpec::Opacity(t.at(a)),
+            MaskSpec::Mask(m) => m,
+        };
+        if t.inverts() || t.is_identity() {
+            return MaskSpec::Mask(m);
+        }
+        if blends(&m.art) {
+            self.warn(TRANSFER_NOTE);
+            m.invert ^= t.at(0.0) > t.at(1.0);
+            return MaskSpec::Mask(m);
+        }
+        if std::mem::take(&mut m.invert) {
+            t = t.of_inverted();
+        }
+        if !t.apply(&mut m, &mut self.images, &mut self.mapped_images) {
+            self.warn(TRANSFER_NOTE);
+        }
+        let outside = t.at(if m.clip { 0.0 } else { 1.0 });
+        m.clip = outside < 0.5;
+        // Clip is black or white, within an 8-bit level: a gray outside the art is a rectangle.
+        if (0.005..=0.995).contains(&outside) {
+            let fill =
+                Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::gray(1.0 - outside))))], ..Default::default() };
+            let area = PathData::from_bezpath(&self.view.union(self.page).to_path(0.1));
+            let children = vec![Arc::new(Node::path(self.id(), area, fill)), m.art];
+            m.art = Arc::new(Node::group(self.id(), children));
+        }
+        MaskSpec::Mask(m)
     }
 
     /// Function-based shading `sp` (painting with `inks`) as a paint, read the first time it is
@@ -1627,11 +1691,17 @@ impl<'p> Builder<'p> {
         let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.as_ref().and_then(|d| d.postscript_name.clone()));
         let (weight, italic) = data.as_ref().map_or((None, false), |d| (d.weight, d.is_italic));
         let ps = name.as_deref().map(|n| crate::import_scan::without_subset_tag(n).to_string());
-        let installed = ps.as_deref().and_then(|ps| vectorcraft_text::FontDb::global().find_postscript(ps));
+        let embedded = self.fonts.get(&key).map_or_else(|| data.as_ref().is_none_or(|d| d.embedded), |f| f.embedded);
+        let db = vectorcraft_text::FontDb::global();
+        let installed = ps.as_deref().and_then(|ps| db.find_postscript(ps)).filter(|face| !embedded || !db.is_document_face(face.id()));
         let n = match (installed, name) {
             (Some(face), _) => FontInfo { family: face.family.clone(), style: face.style.clone(), face: Some(face) },
             (None, Some(name)) => {
-                let families = self.families.get_or_insert_with(Families::available);
+                let families = if embedded {
+                    self.installed_families.get_or_insert_with(Families::installed)
+                } else {
+                    self.families.get_or_insert_with(Families::available)
+                };
                 let (family, style, found) = families.resolve(&name, weight, italic);
                 if !found && !family.is_empty() && !self.missing_fonts.contains(&family) {
                     self.missing_fonts.push(family.clone());
@@ -1673,16 +1743,17 @@ impl<'p> Builder<'p> {
             Some((tag, rest)) if tag.len() == 6 && tag.chars().all(|c| c.is_ascii_uppercase()) => rest.to_string(),
             _ => n.to_string(),
         });
-        let installed = ps.as_deref().and_then(|ps| vectorcraft_text::FontDb::global().find_postscript(ps));
+        let db = vectorcraft_text::FontDb::global();
+        let installed = ps.as_deref().and_then(|ps| db.find_postscript(ps)).filter(|face| !db.is_document_face(face.id()));
         let n = match (installed, name) {
             (Some(face), _) => FontInfo { family: face.family.clone(), style: face.style.clone(), face: Some(face) },
             (None, Some(name)) => {
-                let families = self.families.get_or_insert_with(Families::available);
+                let families = self.installed_families.get_or_insert_with(Families::installed);
                 let (family, style, found) = families.resolve(&name, None, false);
                 if !found && !family.is_empty() && !self.missing_fonts.contains(&family) {
                     self.missing_fonts.push(family.clone());
                 }
-                let face = vectorcraft_text::FontDb::global().face(&family, &style);
+                let face = db.face(&family, &style).filter(|face| !db.is_document_face(face.id()));
                 FontInfo { family, style, face }
             }
             (None, None) => {
@@ -1850,7 +1921,7 @@ impl<'p> Builder<'p> {
         let mut info = self.font_name(key, o);
         // A font the file doesn't carry is drawn with a stand-in: its glyphs can't tell which
         // style of the installed family it is, so the name decides.
-        let embedded = self.fonts.get(&key).is_none_or(|f| f.embedded);
+        let embedded = self.fonts.get(&key).map_or_else(|| o.font_data().is_none_or(|d| d.embedded), |f| f.embedded);
         if let Some(face) = &info.face
             && embedded
         {
@@ -1877,7 +1948,8 @@ impl<'p> Builder<'p> {
         // Kept per font once its face is decided (until then each glyph asks).
         let named = |f: &Option<Arc<vectorcraft_text::FontFace>>| {
             let f = f.as_ref()?;
-            let default = vectorcraft_text::FontDb::global().face(&f.family, &f.style)?;
+            let db = vectorcraft_text::FontDb::global();
+            let default = db.face(&f.family, &f.style).filter(|face| !embedded || !db.is_document_face(face.id()))?;
             (default.version != f.version).then(|| f.version.clone())
         };
         let version = match self.versions.get(&key) {
@@ -2001,10 +2073,12 @@ impl<'p> Builder<'p> {
         }
         // Not the interpreter's stand-in for a font the file doesn't carry.
         let carried = self.embedded_fonts && self.fonts.get(&key).is_some_and(|f| f.embedded) && o.font_data().is_none_or(|d| d.embedded);
-        let installed = self.font_names.get(&key).is_some_and(|i| i.face.is_some());
-        let available =
-            || vectorcraft_text::FontDb::global().resolve(&look.family, &look.style).is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact);
-        let font = (carried && !installed && !look.family.trim().is_empty() && !available()).then(|| {
+        let font = (carried && !look.family.trim().is_empty() && {
+            let db = vectorcraft_text::FontDb::global();
+            let installed = self.font_names.get(&key).is_some_and(|info| info.face.is_some());
+            !installed && !db.overrides_file_font(&look.family, &look.style)
+        })
+        .then(|| {
             let data = o.font_data();
             let (fs_type, metrics) = data.as_ref().map_or((None, None), |d| program_facts(d.data.as_ref().as_ref(), d.index));
             let name = self.fonts.get(&key).map(|f| f.name.clone()).or_else(|| data.and_then(|d| d.postscript_name)).unwrap_or_default();

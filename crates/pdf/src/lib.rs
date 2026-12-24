@@ -62,6 +62,7 @@ mod import_scan;
 mod import_shading;
 mod import_syllables;
 mod import_text;
+mod import_transfer;
 mod lab_spot;
 mod linearize;
 mod marks;
@@ -79,6 +80,7 @@ mod streams;
 mod surface;
 mod syntax;
 mod tags;
+mod unpainted;
 
 pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_with};
 pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, writes_hidden_layers};
