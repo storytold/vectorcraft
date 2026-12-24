@@ -81,8 +81,8 @@ impl Node {
 
     /// Separate drawable type-path artwork from the characters for export preparation.
     /// The enclosing group owns the source identity, transparency and effects, but for a visible
-    /// Pathfinder effect, which does nothing on type ([`crate::Effect::goes_on_art`]). Frame
-    /// effects enclose only the path.
+    /// Pathfinder effect with no 3D faces to combine, which does nothing on type
+    /// ([`Node::effects_as_group`]). Frame effects enclose only the path.
     pub fn separate_type_path(&self) -> Option<Node> {
         let frame = self.type_path_shape()?;
         let mut text = self.clone();
@@ -99,27 +99,31 @@ impl Node {
         group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(text)], clip: false };
         // The frame and characters still composite as one element inside a knockout group.
         group.knockout = Knockout::Off;
-        group.appearance = Appearance { effects: self.appearance.effects_on_art(), ..Default::default() }.into();
+        group.appearance = Appearance { effects: self.effects_as_group(), ..Default::default() }.into();
         Some(group)
     }
 
     /// The effects that a plain group carries when it takes the place of this object, which is no
-    /// group or layer: the ones that go on its art ([`Appearance::effects_on_art`]). A visible 3D
-    /// effect that builds faces from the object gives a Pathfinder effect something to combine, and
-    /// then the group carries all of them. That is one on a path, a compound path or type, or on a
-    /// visible fill or stroke of it, and one on a symbol instance or a blend itself. Other objects,
-    /// envelopes and repeats among them, have no faces.
+    /// group or layer: the ones that go on its art ([`Appearance::effects_on_art`]), or all of them
+    /// when it has 3D faces ([`Node::has_faces`]) for a Pathfinder effect to combine.
     pub fn effects_as_group(&self) -> Vec<crate::Effect> {
+        if self.has_faces() { self.appearance.effects.clone() } else { self.appearance.effects_on_art() }
+    }
+
+    /// Does a visible 3D effect build faces from this object, which is no group or layer? That is
+    /// one on a path, a compound path or type, or on a visible fill or stroke of it, and one on a
+    /// symbol instance or a blend itself. Other objects, envelopes and repeats among them, have no
+    /// faces.
+    pub fn has_faces(&self) -> bool {
         let three_d = |effects: &[crate::Effect]| effects.iter().any(|e| e.visible && e.id.starts_with("threeD."));
         let on_object = three_d(&self.appearance.effects);
-        let faces = match self.kind {
+        match self.kind {
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
                 on_object || self.appearance.items.iter().any(|i| i.visible() && three_d(i.effects()))
             }
             NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } => on_object,
             _ => false,
-        };
-        if faces { self.appearance.effects.clone() } else { self.appearance.effects_on_art() }
+        }
     }
 
     pub fn group(id: NodeId, children: Vec<Arc<Node>>) -> Self {

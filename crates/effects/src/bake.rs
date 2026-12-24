@@ -1266,7 +1266,7 @@ fn moved_type_group(n: &Node) -> Option<Node> {
     if n.extras().graph_design_art {
         g.extras_mut().graph_design_art = true;
     }
-    g.appearance.effects = crate::raster::on_art(&n.appearance.effects, n.id.0);
+    g.appearance.effects = crate::raster::on_art(&n.appearance.effects, n);
     Some(g)
 }
 
@@ -1390,7 +1390,7 @@ pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>
     carry.hide_skipped(&mut m.appearance.effects);
     // The raster effects of its fills and strokes follow its Transform effects, as on the canvas.
     crate::raster::follow_items(&mut m);
-    m.appearance.effects = crate::raster::on_art(&m.appearance.effects, n.id.0);
+    m.appearance.effects = crate::raster::on_art(&m.appearance.effects, n);
     Some((g, rule, ctx.after(&carry), m))
 }
 

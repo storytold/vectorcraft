@@ -3045,7 +3045,7 @@ fn as_art_carrying(
     if carry.skipped() {
         let mut ran = n.appearance.effects.clone();
         carry.hide_skipped(&mut ran);
-        art.appearance.effects = crate::raster::on_art(&ran, n.id.0);
+        art.appearance.effects = crate::raster::on_art(&ran, n);
     }
     Some((with_attributes(art, n), carry))
 }
@@ -3096,7 +3096,7 @@ pub(crate) fn dressed(mut art: Node, n: &Node) -> Node {
     if n.extras().graph_design_art {
         art.extras_mut().graph_design_art = true;
     }
-    art.appearance.effects = crate::raster::on_art(&n.appearance.effects, n.id.0);
+    art.appearance.effects = crate::raster::on_art(&n.appearance.effects, n);
     art
 }
 
@@ -3171,7 +3171,7 @@ fn copied_raster_art(
             if carry.skipped() {
                 carry.hide_skipped(&mut ran);
             }
-            art.appearance.effects = crate::raster::on_art(&ran, n.id.0);
+            art.appearance.effects = crate::raster::on_art(&ran, n);
             (art, carry)
         }
     };
@@ -3220,7 +3220,7 @@ fn copied_raster_art(
     let rows = has_copied_row_raster(n);
     let carry = reshape_leaves_checked(&mut art, &later, &ran, budget, (apart, rows, is_type), doc, check.map(|(_, c)| c));
     carry.hide_skipped(&mut ran);
-    art.appearance.effects = crate::raster::on_art(ran.get(t..).unwrap_or_default(), n.id.0);
+    art.appearance.effects = crate::raster::on_art(ran.get(t..).unwrap_or_default(), n);
     left.push(carry);
     Some((art, left))
 }
@@ -3247,7 +3247,7 @@ pub fn drawn_outer_effects<'a>(n: &'a Node, art: &Node) -> Cow<'a, [Effect]> {
     }
     // The art of one object carries none of its visible Pathfinder effects.
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    let followed = if container { crate::raster::without_geometry(own, n.id.0) } else { crate::raster::on_art(own, n.id.0) };
+    let followed = if container { crate::raster::without_geometry(own, n.id.0) } else { crate::raster::on_art(own, n) };
     let carried = &art.appearance.effects;
     let same = |(a, b): (&Effect, &Effect)| a.id == b.id && a.visible == b.visible;
     if followed.len() != carried.len() || followed == *carried || !followed.iter().zip(carried).all(same) {
@@ -3315,7 +3315,7 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
     if carry.skipped() {
         let mut ran = n.appearance.effects.clone();
         carry.hide_skipped(&mut ran);
-        art.appearance.effects = crate::raster::on_art(&ran, n.id.0);
+        art.appearance.effects = crate::raster::on_art(&ran, n);
     }
     Some(art)
 }

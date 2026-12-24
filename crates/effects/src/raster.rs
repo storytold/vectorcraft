@@ -615,12 +615,14 @@ pub fn without_geometry(effects: &[Effect], seed: u64) -> Vec<Effect> {
     followed(effects, Some(seed)).iter().filter(|e| !crate::is_geometry(&e.id)).cloned().collect()
 }
 
-/// [`without_geometry`] for the art of the object `seed` names, when it is no group or layer: without
-/// its visible Pathfinder effects either, which would combine the pieces of that art
-/// ([`Effect::goes_on_art`]).
-pub(crate) fn on_art(effects: &[Effect], seed: u64) -> Vec<Effect> {
-    let mut kept = without_geometry(effects, seed);
-    kept.retain(Effect::goes_on_art);
+/// [`without_geometry`] of `effects`, effects of `n`, for the art of `n`, which is no group or layer:
+/// without its visible Pathfinder effects either, which would combine the pieces of that art
+/// ([`Effect::goes_on_art`]), unless `n` has 3D faces for them to combine ([`Node::has_faces`]).
+pub(crate) fn on_art(effects: &[Effect], n: &Node) -> Vec<Effect> {
+    let mut kept = without_geometry(effects, n.id.0);
+    if !n.has_faces() {
+        kept.retain(Effect::goes_on_art);
+    }
     kept
 }
 

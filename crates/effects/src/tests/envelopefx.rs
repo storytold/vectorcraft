@@ -296,6 +296,38 @@ fn a_pathfinder_effect_on_a_path_with_a_bent_pattern_fill_combines_nothing() {
     assert_moved(&moved, &want, 0.0, "the tiles");
 }
 
+/// With a visible 3D effect before it, the Pathfinder effect of an object in an envelope stays on the
+/// group of its bent art, whose faces it combines: type, a symbol instance, and a path with a bent
+/// pattern fill. The art that a geometry effect makes of type keeps it too, and that of an object
+/// whose 3D effect is hidden does not.
+#[test]
+fn a_pathfinder_effect_after_a_3d_effect_stays_on_the_art_of_an_object() {
+    let (mut doc, instance) = with_instance();
+    let dot = shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0));
+    let dot = Node::path(NodeId(109), dot, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let mut dots = PatternDef::new("Dots", vec![Arc::new(dot)]);
+    dots.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    doc.patterns.push(dots);
+    let mut patterned = stroked();
+    patterned.appearance = Appearance::basic(pattern_paint("Dots"), Paint::None, 0.0).into();
+    let tiles = EnvelopeOptions { distort_pattern_fills: true, ..Default::default() };
+    for shown in [true, false] {
+        let effects = [Effect { visible: shown, ..fx("threeD.extrude", json!({})) }, fx("pathfinder.add", json!({}))];
+        for (what, object, options) in [
+            ("type", two_run_type(102), EnvelopeOptions::default()),
+            ("a symbol instance", instance.clone(), EnvelopeOptions::default()),
+            ("a path with a pattern fill", patterned.clone(), tiles),
+        ] {
+            let art = expand_live_deep(Some(&doc), &squeezed(with_effects(&object, &effects), options));
+            assert_eq!(combining(&art), usize::from(shown), "{what}, 3D effect shown: {shown}");
+        }
+
+        let object = with_effects(&two_run_type(102), &[fx("path.offsetPath", json!({ "offset": 1 }))]);
+        let art = reshape(Some(&doc), &with_effects(&object, &effects), None).unwrap();
+        assert_eq!(art.appearance.effects, effects[..if shown { 2 } else { 1 }], "type with Offset Path, 3D effect shown: {shown}");
+    }
+}
+
 /// A group in an envelope keeps its Pathfinder effect, which combines its members.
 #[test]
 fn a_pathfinder_effect_on_a_group_in_an_envelope_combines_its_members() {
