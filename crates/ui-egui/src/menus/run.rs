@@ -494,7 +494,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         id if id.starts_with("type.recentFont") => {
             let n: usize = id["type.recentFont".len()..].parse().unwrap_or(0);
             match n.checked_sub(1).and_then(|i| app.recent_fonts().get(i)).cloned() {
-                Some(font) => app.run("text.setStyle", json!({ "font": font })),
+                Some(font) => app.run(crate::panels::character::type_row_command(app), json!({ "font": font })),
                 None => Err("no such recent font".into()),
             }
         }
