@@ -162,11 +162,21 @@ impl EventError {
         Self::new(-1728, message)
     }
 
-    /// `errAEPrivilegeError`: automation may not use the window.
-    fn not_allowed() -> Self {
+    /// `errAEPrivilegeError`: automation may not use the window. The message names the switch that decides:
+    /// with the suite's `AI-MCP` flag, Preferences shows neither of its own, but a saved Allow Agent Control
+    /// that is off still refuses.
+    fn not_allowed(agents: Option<&crate::agents::Agents>) -> Self {
         Self::new(
             -10004,
-            "VectorCraft does not let other programs control it. Turn on “Let AI agents use this window” and Allow Agent Control in Preferences › AI Integrations.",
+            match agents.filter(|agents| agents.mcp_flag()) {
+                Some(agents) if agents.allowed() && !agents.settings().allow_agent_control => {
+                    "VectorCraft does not let other programs control it. Allow Agent Control is off in its saved agent settings."
+                }
+                Some(_) => "VectorCraft does not let other programs control it. Turn on the ArtCraft Launcher's Settings › AI agents switch.",
+                None => {
+                    "VectorCraft does not let other programs control it. Turn on “Let AI agents use this window” and Allow Agent Control in Preferences › AI Integrations."
+                }
+            },
         )
     }
 }
@@ -229,15 +239,17 @@ pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context) {
             let _ = request.reply.send(Err(e));
             continue;
         }
+        // Before the check whether the app is ready: a command whose minute has ended does not run, even
+        // when the app became ready for it in this pass.
+        if app.instant() >= until {
+            let _ = request.reply.send(Err(EventError::failed("VectorCraft was busy for a minute, so the command did not run.")));
+            continue;
+        }
         if app.channel.is_none()
             || app.session.plugins_loading()
             || (startup_scripts_run(app) && !request.event.only_reads())
             || (app.menus.behind() && !app.viewport_hidden(ctx))
         {
-            if app.instant() >= until {
-                let _ = request.reply.send(Err(EventError::failed("VectorCraft was busy for a minute, so the command did not run.")));
-                continue;
-            }
             app.apple_events.held.push_front((request, until));
             ctx.request_repaint();
             return;
@@ -279,14 +291,15 @@ fn access(app: &VectorcraftApp) -> Access {
     if app.channel.is_some() {
         return Access::Open;
     }
-    let Some(agents) = app.agents.as_ref().filter(|agents| agents.allowed() && agents.settings().allow_agent_control) else {
-        return Access::Refused(EventError::not_allowed());
+    let agents = app.agents.as_deref();
+    let Some(agents) = agents.filter(|agents| agents.allowed() && agents.settings().allow_agent_control) else {
+        return Access::Refused(EventError::not_allowed(agents));
     };
     let status = agents.status();
     match &status.problem {
         _ if status.starting => Access::Starting,
         Some(problem) => Access::Refused(EventError::failed(format!("Other programs cannot control VectorCraft now. {problem}"))),
-        None => Access::Refused(EventError::not_allowed()),
+        None => Access::Refused(EventError::not_allowed(Some(agents))),
     }
 }
 

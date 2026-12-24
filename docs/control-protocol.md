@@ -89,12 +89,14 @@ gives no document.
 
 These commands follow the rules of the control channel. They work only while **Let AI agents use this window** and
 **Allow Agent Control** are on in Preferences › AI Integrations, or while the app runs with `--control`, and otherwise
-fail with error -10004. They read and write only inside the automation folders ([Confining file access](#confining-file-access)).
+fail with error -10004. With the suite's `AI-MCP` flag, Preferences does not show those two switches, and the ArtCraft
+Launcher's *Settings › AI agents* switch lets the commands in instead ([Agents in the open window](#agents-in-the-open-window)).
+Allow Agent Control saved as off still refuses them then. The commands read and write only inside the automation folders ([Confining file access](#confining-file-access)).
 With `--control` and no automation folders they are not confined, as other control requests are not. A document's `file`
 is `missing value` when the document was never saved or its file is outside the read folders. A command that arrives
 while the app starts waits up to a minute for the control channel, the plug-ins and the startup scripts. `count`,
 `exists` and `get` do not wait for the startup scripts. Commands run in the order they arrive, so one behind a command
-that waits also waits.
+that waits also waits. A started `do script` does not hold back the commands behind it. A command that has not started a minute after VectorCraft received it fails and does not run.
 
 Except for the dialogs of a script, a command does not wait for an answer in a dialog:
 

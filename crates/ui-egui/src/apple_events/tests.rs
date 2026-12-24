@@ -221,6 +221,26 @@ fn nothing_runs_while_automation_may_not_use_the_window() {
     w.open("in/a.svg");
 }
 
+#[test]
+fn a_refused_event_names_the_switch_that_decides() {
+    let mut w = Window::new();
+    w.app.channel = None;
+    // The suite's flag, the launcher's switch and the saved Allow Agent Control.
+    for (flag, launcher, control, named) in [
+        (false, false, true, "Preferences › AI Integrations"),
+        (true, false, true, "ArtCraft Launcher's Settings › AI agents"),
+        (true, true, false, "Allow Agent Control is off"),
+    ] {
+        let switch = craft::automation::agents::AgentSwitch::fixed(flag, launcher);
+        let mut settings = craft::automation::agents::AgentSettings::default();
+        settings.allow_agent_control = control;
+        let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), switch, settings, Box::new(|_, _| Ok(())));
+        w.app.agents = Some(Box::new(agents.with_default_folder(None)));
+        let error = w.get(property(codes::NAME, Desc::Missing)).unwrap_err();
+        assert!(error.number == -10004 && error.message.contains(named), "{named}: {error:?}");
+    }
+}
+
 /// Agents whose link is allowed and keeps its files in `settings`.
 fn allowed_agents(settings: Option<PathBuf>) -> crate::agents::Agents {
     let switch = craft::automation::agents::AgentSwitch::fixed(true, true);
@@ -695,6 +715,22 @@ fn an_event_waits_for_the_menus_and_gives_up_after_a_minute() {
     w.app.now_override = Some(WAIT.as_secs_f64());
     poll(&mut w.app, &w.ctx);
     assert_eq!(number(second.try_recv().unwrap()), -10000);
+}
+
+#[test]
+fn an_event_whose_minute_ended_does_not_run_when_the_app_becomes_ready() {
+    let mut w = Window::new();
+    w.app.now_override = Some(0.0);
+    w.app.menus.set_behind(true);
+    let file = w.file("in/a.svg");
+    let answer = w.send(OPEN, vec![(codes::DIRECT, file)], Desc::Missing);
+    poll(&mut w.app, &w.ctx);
+    assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+    w.app.now_override = Some(WAIT.as_secs_f64());
+    w.app.menus.set_behind(false);
+    poll(&mut w.app, &w.ctx);
+    assert_eq!(number(answer.try_recv().unwrap()), -10000);
+    assert!(w.uids().is_empty(), "the late command opened its file");
 }
 
 #[test]
