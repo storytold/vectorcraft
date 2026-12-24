@@ -5029,9 +5029,9 @@ digits	Malayalam	მალაიალამური
 	Auto-Rotate (turn the paper to each artboard)	ავტომობრუნება (ქაღალდის მობრუნება თითო სამუშაო დაფაზე)
 	Automatic flatness	ავტომატური სიბრტყე
 	Can't print these settings: see the Summary	ამ პარამეტრებით ბეჭდვა შეუძლებელია: იხილეთ შეჯამება
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK ფერები იბეჭდება საკუთარი მნიშვნელობებით; გამორთვისას ისინიც ფერის პარამეტრებს გადიან.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK ფერები იბეჭდება საკუთარი მნიშვნელობებით; გამორთვისას ისინიც ფერის პარამეტრებს გადიან.
 	Collate	დაკომპლექტება
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	შედგენილი ფერები მასში გარდაიქმნება; სეპარაცია მისით ხდება, როცა ის CMYK პროფილია.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	შედგენილი ფერები მასში გარდაიქმნება; სეპარაცია მისით ხდება, როცა ის CMYK პროფილია.
 	Convert All Spot Colors to Process	ყველა სპოტ-ფერის პროცესულად გარდაქმნა
 	Convert {name} to process	პროცესულად გარდაქმნა: {name}
 	Keep {name} as spot	სპოტ-ფერად დატოვება: {name}
@@ -5046,7 +5046,7 @@ digits	Malayalam	მალაიალამური
 	Flatness:	სიბრტყე:
 	Frequencies and angles are the output device's to apply.	სიხშირეებსა და კუთხეებს გამოტანის მოწყობილობა იყენებს.
 	General › Placement › X	ზოგადი › განთავსება › X
-	How colours outside the press's gamut are separated.	როგორ სეპარირდება ფერები, რომლებიც საბეჭდი მანქანის გამის მიღმაა.
+	How colors outside the press's gamut are separated.	როგორ სეპარირდება ფერები, რომლებიც საბეჭდი მანქანის გამის მიღმაა.
 	Ignore Artboards (all the art as one page)	სამუშაო დაფების უგულებელყოფა (მთელი ნახატი ერთ გვერდად)
 	Image:	გამოსახულება:
 	Marks and Bleed	ნიშნები და ჭრისპირა არე

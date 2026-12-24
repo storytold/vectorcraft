@@ -557,7 +557,7 @@
 	CMYK Color	CMYK-farge
 	CMYK Equivalents	CMYK-ekvivalenter
 	CMYK Images	CMYK-bilder
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK-farger skrives ut med sine egne verdier. Når dette er av, går de også gjennom fargeinnstillingene.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK-farger skrives ut med sine egne verdier. Når dette er av, går de også gjennom fargeinnstillingene.
 	CMYK profile in effect	CMYK-profil i bruk
 	CSS Properties	CSS-egenskaper
 	Calligraphic	Kalligrafisk
@@ -801,7 +801,7 @@
 	Complete	Fullstendig
 	Complexity:	Kompleksitet:
 	Composite	Kompositt
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Komposittfarger konverteres til den; separasjoner separeres med den når det er en CMYK-profil.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Komposittfarger konverteres til den; separasjoner separeres med den når det er en CMYK-profil.
 	Compound	Sammensatt
 	Compound 2	Sammensatt 2
 	Compound Path	Sammensatt bane
@@ -1980,7 +1980,7 @@
 	Horizontal Scale	Horisontal skalering
 	Horizontal Scale %	Horisontal skalering %
 	Horizontal:	Horisontal:
-	How colours outside the press's gamut are separated.	Hvordan farger utenfor trykkpressens fargeomfang separeres.
+	How colors outside the press's gamut are separated.	Hvordan farger utenfor trykkpressens fargeomfang separeres.
 	Hue	Fargetone
 	Hue Shift	Fargetoneskifte
 	Hue/Saturation	Fargetone/metning

@@ -1182,7 +1182,7 @@ arrowhead	Feather	पंख
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK रंग
-	CMYK colours print with their own values; off, they go through the colour settings too.	ऑन होने पर CMYK रंग अपने मानों के साथ प्रिंट होते हैं; ऑफ़ होने पर उन पर भी कलर सेटिंग्स लागू होती हैं।
+	CMYK colors print with their own values; off, they go through the color settings too.	ऑन होने पर CMYK रंग अपने मानों के साथ प्रिंट होते हैं; ऑफ़ होने पर उन पर भी कलर सेटिंग्स लागू होती हैं।
 	CMYK Equivalents	CMYK समकक्ष
 	CMYK Images	CMYK इमेज
 	CMYK profile in effect	इफ़ेक्ट में CMYK प्रोफ़ाइल
@@ -1329,7 +1329,7 @@ arrowhead	Feather	पंख
 	Complete	पूरा करना
 	Complexity:	जटिलता:
 	Composite	समग्र
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	कंपोज़िट रंग इस प्रोफ़ाइल में कन्वर्ट होते हैं; CMYK प्रोफ़ाइल होने पर सेपरेशन्स भी इसी से बनते हैं।
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	कंपोज़िट रंग इस प्रोफ़ाइल में कन्वर्ट होते हैं; CMYK प्रोफ़ाइल होने पर सेपरेशन्स भी इसी से बनते हैं।
 	Compound	कम्पाउंड
 	Compound 2	कम्पाउंड 2
 	Compound Path	कंपाउंड पाथ
@@ -2805,7 +2805,7 @@ arrowhead	Feather	पंख
 	Horizontal Scale	क्षैतिज स्केल
 	Horizontal Scale %	क्षैतिज स्केल %
 	Horizontal:	क्षैतिज:
-	How colours outside the press's gamut are separated.	प्रेस के बाहर के रंग कैसे अलग हो जाते हैं।
+	How colors outside the press's gamut are separated.	प्रेस के बाहर के रंग कैसे अलग हो जाते हैं।
 	HTML and Images	एचटीएमएल और इमेज
 	Hue	ह्यू
 	Hue Shift	ह्यू शिफ़्ट

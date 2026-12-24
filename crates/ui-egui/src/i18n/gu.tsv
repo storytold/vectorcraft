@@ -490,7 +490,7 @@
 	CMYK	CMYK
 	CMYK Color	CMYK રંગ
 	CMYK Images	CMYK ઇમેજ
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK રંગો પોતાની કિંમતો સાથે છાપે છે; બંધ હોય ત્યારે તે રંગ સેટિંગમાંથી પણ પસાર થાય છે.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK રંગો પોતાની કિંમતો સાથે છાપે છે; બંધ હોય ત્યારે તે રંગ સેટિંગમાંથી પણ પસાર થાય છે.
 	CMYK:	CMYK:
 	RGB Policy:	RGB નીતિ:
 	CMYK Policy:	CMYK નીતિ:
@@ -752,7 +752,7 @@
 	Complexity:	જટિલતા:
 	Composite Fonts	કમ્પોઝિટ ફોન્ટ્સ
 	Composite Fonts…	કમ્પોઝિટ ફોન્ટ્સ…
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	કમ્પોઝિટ રંગો તેમાં રૂપાંતરિત થાય છે; CMYK પ્રોફાઇલ હોય ત્યારે સેપરેશન તેની સાથે અલગ પડે છે.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	કમ્પોઝિટ રંગો તેમાં રૂપાંતરિત થાય છે; CMYK પ્રોફાઇલ હોય ત્યારે સેપરેશન તેની સાથે અલગ પડે છે.
 	Compound Path	કમ્પાઉન્ડ પાથ
 	Compound Shapes	કમ્પાઉન્ડ આકારો
 	Compress (RLE)	કમ્પ્રેસ (RLE)
@@ -1873,7 +1873,7 @@
 	Horizontal Scale	આડું સ્કેલ
 	Horizontal Scale %	આડું સ્કેલ %
 	Horizontal:	આડું:
-	How colours outside the press's gamut are separated.	પ્રેસના ગેમટની બહારના રંગો કેવી રીતે અલગ કરવામાં આવે છે.
+	How colors outside the press's gamut are separated.	પ્રેસના ગેમટની બહારના રંગો કેવી રીતે અલગ કરવામાં આવે છે.
 	Hue	હ્યૂ
 	Hue Shift	હ્યૂ શિફ્ટ
 	Hue ring	હ્યૂ રિંગ

@@ -546,7 +546,7 @@ font-technology	Variable	Variabla
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK-färg
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK-färger skrivs ut med sina egna värden; om det är av går de också genom färginställningarna.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK-färger skrivs ut med sina egna värden; om det är av går de också genom färginställningarna.
 	Collapse Panels to Icons	Komprimera paneler till ikoner
 	Collapse to Icons	Komprimera till ikoner
 	Collate	Sortera kopior
@@ -628,7 +628,7 @@ font-technology	Variable	Variabla
 	Compatible Gradient and Gradient Mesh Printing	Kompatibel utskrift av gradienter och gradientnät
 	Complement	Komplement
 	Complexity:	Komplexitet:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Sammansatta färger konverteras till den; separationer separeras med den när den är en CMYK-profil.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Sammansatta färger konverteras till den; separationer separeras med den när den är en CMYK-profil.
 	Compound Path	Sammansatt bana
 	Compound Shape	Sammansatt form
 	Compress (RLE)	Komprimera (RLE)
@@ -1837,7 +1837,7 @@ font-technology	Variable	Variabla
 	Horizontal Plane	Horisontellt plan
 	Horizontal Scale %	Horisontell skala %
 	Horizontal:	Horisontellt:
-	How colours outside the press's gamut are separated.	Hur färger utanför tryckpressens färgomfång separeras.
+	How colors outside the press's gamut are separated.	Hur färger utanför tryckpressens färgomfång separeras.
 	Hue	Nyans
 	Hue/Saturation…	Nyans/mättnad…
 	Hyphenate	Avstava

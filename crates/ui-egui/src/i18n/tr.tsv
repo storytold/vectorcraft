@@ -540,7 +540,7 @@ font-technology	Variable	Değişken
 	Cmd	Komut
 	CMYK	CMYK
 	CMYK Color	CMYK Rengi
-	CMYK colours print with their own values; off, they go through the colour settings too.	CMYK renkleri kendi değerleriyle yazdırılır; kapalıysa, renk ayarlarından da geçerler.
+	CMYK colors print with their own values; off, they go through the color settings too.	CMYK renkleri kendi değerleriyle yazdırılır; kapalıysa, renk ayarlarından da geçerler.
 	Collapse Panels to Icons	Panelleri Simgelere Daralt
 	Collapse to Icons	Simgelere Daralt
 	Collate	Harmanla
@@ -627,7 +627,7 @@ font-technology	Variable	Değişken
 	Compatible Gradient and Gradient Mesh Printing	Uyumlu Degrade ve Degrade Mesh Baskı
 	Complement	Tamamlayıcı
 	Complexity:	Karmaşıklık:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Bileşik renkler buna dönüştürülür; CMYK profili olduğunda ayrımlar onunla ayrılır.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Bileşik renkler buna dönüştürülür; CMYK profili olduğunda ayrımlar onunla ayrılır.
 	Compound Path	Bileşik Yol
 	Compound Shape	Bileşik Şekil
 	Compress (RLE)	Sıkıştır (RLE)
@@ -1716,7 +1716,7 @@ font-technology	Variable	Değişken
 	Horizontal Plane	Yatay Düzlem
 	Horizontal Scale %	Yatay Ölçek %'si
 	Horizontal:	Yatay:
-	How colours outside the press's gamut are separated.	Baskı makinesinin gamının dışındaki renklerin nasıl ayrıldığı.
+	How colors outside the press's gamut are separated.	Baskı makinesinin gamının dışındaki renklerin nasıl ayrıldığı.
 	Hue	renk tonu
 	Hue/Saturation…	Ton/Doygunluk…
 	Hyphenate	Tireleme

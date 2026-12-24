@@ -731,7 +731,7 @@ arrowhead	Target	Céltábla
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK-szín
-	CMYK colours print with their own values; off, they go through the colour settings too.	A CMYK-színek a saját értékükkel nyomtatódnak; kikapcsolva ezek is átmennek a színbeállításokon.
+	CMYK colors print with their own values; off, they go through the color settings too.	A CMYK-színek a saját értékükkel nyomtatódnak; kikapcsolva ezek is átmennek a színbeállításokon.
 	CMYK Equivalents	CMYK-megfelelők
 	CMYK profile in effect	Érvényes CMYK-profil
 	CMYK:	CMYK:
@@ -859,7 +859,7 @@ arrowhead	Target	Céltábla
 	Complete	Teljes
 	Complexity:	Összetettség:
 	Composite	Kompozit
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	A kompozit színek erre alakulnak át; ha CMYK-profil, a színkivonatok is ezzel készülnek.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	A kompozit színek erre alakulnak át; ha CMYK-profil, a színkivonatok is ezzel készülnek.
 	Compound	Összetett
 	Compound 2	Összetett 2
 	Compound Path	Összetett útvonal
@@ -2320,7 +2320,7 @@ file-filter	Templates	Sablonok
 	Horizontal Plane	Vízszintes sík
 	Horizontal Scale %	Vízszintes méretezés %
 	Horizontal:	Vízszintes:
-	How colours outside the press's gamut are separated.	A nyomdagép színtartományán kívüli színek szétválasztásának módja.
+	How colors outside the press's gamut are separated.	A nyomdagép színtartományán kívüli színek szétválasztásának módja.
 	HTML and Images	HTML és képek
 	Hue	Színárnyalat
 	Hue Shift	Színárnyalat-eltolás

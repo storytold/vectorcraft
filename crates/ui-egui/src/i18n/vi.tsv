@@ -644,7 +644,7 @@ font-technology	Variable	Biến thiên
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	Màu CMYK
-	CMYK colours print with their own values; off, they go through the colour settings too.	Màu CMYK in theo giá trị riêng; khi tắt, chúng cũng đi qua cài đặt màu.
+	CMYK colors print with their own values; off, they go through the color settings too.	Màu CMYK in theo giá trị riêng; khi tắt, chúng cũng đi qua cài đặt màu.
 	CMYK Equivalents	Tương đương CMYK
 	CMYK profile in effect	Hồ sơ CMYK đang có hiệu lực
 	CMYK:	CMYK:
@@ -766,7 +766,7 @@ font-technology	Variable	Biến thiên
 	Compatible Gradient and Gradient Mesh Printing	In chuyển sắc và lưới chuyển sắc tương thích
 	Complement	Bù màu
 	Complexity:	Độ phức tạp:
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Màu tổng hợp được chuyển sang đây; tách màu sẽ tách với nó khi là hồ sơ CMYK.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Màu tổng hợp được chuyển sang đây; tách màu sẽ tách với nó khi là hồ sơ CMYK.
 	Compound Path	Đường dẫn phức
 	Compound Shape	Hình phức hợp
 	Compress (RLE)	Nén (RLE)
@@ -2175,7 +2175,7 @@ digits	Hindi	Hindi
 	Horizontal Plane	Mặt phẳng ngang
 	Horizontal Scale %	Tỷ lệ ngang %
 	Horizontal:	Ngang:
-	How colours outside the press's gamut are separated.	Cách tách màu ngoài dải màu của máy in.
+	How colors outside the press's gamut are separated.	Cách tách màu ngoài dải màu của máy in.
 	Hue	Sắc độ
 	Hue Shift	Dịch chuyển sắc độ
 	Hue/Saturation…	Sắc độ/Độ bão hòa…

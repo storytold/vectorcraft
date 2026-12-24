@@ -559,7 +559,7 @@ font-technology	Variable	Variables
 	Cmd	Cmd
 	CMYK	CMJN
 	CMYK Color	Couleur CMJN
-	CMYK colours print with their own values; off, they go through the colour settings too.	Les couleurs CMJN s’impriment avec leurs propres valeurs ; si l’option est désactivée, elles passent aussi par les paramètres de couleur.
+	CMYK colors print with their own values; off, they go through the color settings too.	Les couleurs CMJN s’impriment avec leurs propres valeurs ; si l’option est désactivée, elles passent aussi par les paramètres de couleur.
 	Collapse Panels to Icons	Réduire les panneaux en icônes
 	Collapse to Icons	Réduire en icônes
 	Collate	Assembler
@@ -647,7 +647,7 @@ font-technology	Variable	Variables
 	Compatible Gradient and Gradient Mesh Printing	Impression compatible des dégradés et des filets de dégradé
 	Complement	Complémentaire
 	Complexity:	Complexité :
-	Composite colours are converted to it; separations separate with it when it is a CMYK profile.	Les couleurs composites sont converties vers ce profil ; les séparations l’utilisent lorsqu’il s’agit d’un profil CMJN.
+	Composite colors are converted to it; separations separate with it when it is a CMYK profile.	Les couleurs composites sont converties vers ce profil ; les séparations l’utilisent lorsqu’il s’agit d’un profil CMJN.
 	Compound Path	Tracé transparent
 	Compound Shape	Forme composée
 	Compress (RLE)	Compresser (RLE)
@@ -1882,7 +1882,7 @@ font-technology	Variable	Variables
 	Horizontal Plane	Plan horizontal
 	Horizontal Scale %	% de mise à l’échelle horizontale
 	Horizontal:	Horizontal :
-	How colours outside the press's gamut are separated.	Comment séparer les couleurs hors de la gamme de la presse.
+	How colors outside the press's gamut are separated.	Comment séparer les couleurs hors de la gamme de la presse.
 	Hue	Teinte
 	Hue/Saturation…	Teinte/saturation…
 	Hyphenate	Césure
