@@ -93,8 +93,8 @@ impl Measure {
     }
     /// The bounds of `id`, which `d` holds where it is drawn. Align to Glyph Bounds takes precedence
     /// for point or area type with ink when enabled for its kind. It measures the original glyph
-    /// ink, including the characters' stroke outset in preview mode. Otherwise use preview or
-    /// geometric bounds.
+    /// ink, including the outset of the characters' strokes and of those in inline graphics in
+    /// preview mode. Otherwise use preview or geometric bounds.
     fn of_placed(self, d: &Document, id: NodeId) -> Option<Rect> {
         if let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind)
             && match t.kind {
@@ -105,7 +105,8 @@ impl Measure {
             && let Some(ink) = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).ink_bounds()
         {
             let r = t.xf.transform_rect_bbox(ink);
-            return Some(if self.preview { r.inflate(t.char_paint_outset(), t.char_paint_outset()) } else { r });
+            let o = if self.preview { t.char_paint_outset().max(d.symbol_boxes().inline_outset(t)) } else { 0.0 };
+            return Some(r.inflate(o, o));
         }
         effects::preview::bounds_of(d, &[id], self.preview)
     }

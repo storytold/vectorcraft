@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
@@ -250,7 +251,7 @@ pub(super) fn is_repeater(s: &Session, r: NodeId) -> bool {
         .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Repeater(_))))
 }
 
-fn has_repeat(s: &Session) -> std::result::Result<(), String> {
+pub(super) fn has_repeat(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     super::edit::no_symbol_part(s)?;
     if selected_repeats(s).is_empty() { Err("select a repeat".into()) } else { Ok(()) }
@@ -294,6 +295,84 @@ fn next_pattern_name(d: &Document) -> String {
 pub(crate) fn add_pattern(d: &mut Document, def: PatternDef) {
     d.swatches.push(vectorcraft_color::Swatch { name: def.name.clone(), paint: pattern_paint(&def.name), global: false, spot: false });
     d.patterns.push(def);
+}
+
+/// The options of a pattern that a caller gives with its art (`document.patch`), as the document
+/// has them: each one not given stays as it is.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PatternOptions {
+    tile_type: Option<TileType>,
+    overlap: Option<OverlapOptions>,
+    h_spacing: Option<f64>,
+    v_spacing: Option<f64>,
+    size_tile_to_art: Option<bool>,
+}
+
+/// The sides of an overlap a caller gives: each one not given stays as it is.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OverlapOptions {
+    right_in_front: Option<bool>,
+    bottom_in_front: Option<bool>,
+}
+
+/// Pattern `name` with `art`, `tile` and `options`, for callers that keep their own copy of the
+/// patterns (`document.patch`): a new one with its swatch, the tile the art's bounds unless given;
+/// an existing one with what's given replaced, its other options kept. A tile given is the
+/// caller's, so Size Tile to Art turns off; without one, a tile sized to the art refits.
+pub(crate) fn set_pattern(
+    d: &mut Document,
+    name: &str,
+    tile: Option<Rect>,
+    art: Option<&[Node]>,
+    options: &PatternOptions,
+) -> std::result::Result<(), String> {
+    if d.pattern_edit.as_ref().is_some_and(|e| e.pattern == name) {
+        return Err(format!("pattern `{name}` is being edited"));
+    }
+    if [options.h_spacing, options.v_spacing].into_iter().flatten().any(|v| !v.is_finite()) {
+        return Err("spacings must be finite".into());
+    }
+    let art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().map(|n| Arc::new(d.reid(n))).collect());
+    let set = |def: &mut PatternDef| {
+        def.tile_type = options.tile_type.unwrap_or(def.tile_type);
+        if let Some(overlap) = &options.overlap {
+            def.overlap.right_in_front = overlap.right_in_front.unwrap_or(def.overlap.right_in_front);
+            def.overlap.bottom_in_front = overlap.bottom_in_front.unwrap_or(def.overlap.bottom_in_front);
+        }
+        def.h_spacing = options.h_spacing.unwrap_or(def.h_spacing);
+        def.v_spacing = options.v_spacing.unwrap_or(def.v_spacing);
+        def.size_tile_to_art = options.size_tile_to_art.unwrap_or(def.size_tile_to_art);
+        match tile {
+            Some(tile) => {
+                def.tile = tile;
+                def.size_tile_to_art = false;
+            }
+            None if def.size_tile_to_art => def.fit_tile_to_art(),
+            None => {}
+        }
+    };
+    match d.pattern_mut(name) {
+        Some(def) => {
+            if let Some(art) = art {
+                def.art = art;
+            }
+            set(def);
+        }
+        None => {
+            if name.trim().is_empty() {
+                return Err("a pattern needs a name".into());
+            }
+            if d.swatch_name_taken(name) {
+                return Err(format!("a swatch is named `{name}` already"));
+            }
+            let mut def = PatternDef::new(name, art.ok_or_else(|| format!("new pattern `{name}` needs its art"))?);
+            set(&mut def);
+            add_pattern(d, def);
+        }
+    }
+    Ok(())
 }
 
 /// Fresh-id deep copies of `nodes`.
@@ -904,7 +983,7 @@ fn swatch_name_clash(d: &Document, old: &str, new: &str) -> bool {
 
 /// Rename a pattern in swatches, paints and the edit record. Of the swatches named `old`, only the
 /// pattern's own take the new name. The paints are renamed wherever [`forget_pattern`] clears them.
-fn rename_pattern_uses(d: &mut Document, old: &str, new: &str) {
+pub(crate) fn rename_pattern_uses(d: &mut Document, old: &str, new: &str) {
     for sw in d.swatches_iter_mut() {
         if sw.name == old && pattern_name(&sw.paint).is_some_and(|p| p == old) {
             sw.name = new.to_string();
@@ -1145,11 +1224,39 @@ fn mark_materialized_samples(art: &Node, placed: &mut HashSet<NodeId>) {
     walk_with_masks(art, &mut |node| mark_placed_sample(node, placed));
 }
 
+/// The error of command `label` for copies past the expansion limit.
+fn past_expansion_limit(label: &str) -> EngineError {
+    EngineError::Other(format!("{label}: generated artwork exceeds the expansion limit"))
+}
+
+/// Live object `n` as the group that `expanded` holds, with `n`'s own look. Each copy in it gets its
+/// own ids, and what the copy records by id (the objects on a path, a connector's ends) names them.
+fn nested_group(d: &mut Document, n: &Node, expanded: Option<(Node, usize)>, label: &str) -> Result<Node> {
+    let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
+    super::live::keep_own_look(n, &mut group);
+    for copy in group.children_mut().into_iter().flatten() {
+        *copy = Arc::new(d.reid_with_connectors(copy));
+    }
+    Ok(group)
+}
+
+/// Whether `n` is or holds a Repeat, the art of opacity masks included.
+fn holds_repeat(n: &Node) -> bool {
+    let mut found = false;
+    walk_with_masks(n, &mut |n| found |= pattern::is_repeat(n));
+    found
+}
+
 fn repeat_targets(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> {
-    let mut ids = super::ids_param(p, "ids", command)?.unwrap_or_else(|| selected_repeats(s));
+    let ids = super::ids_param(p, "ids", command)?.unwrap_or_else(|| selected_repeats(s));
     if ids.is_empty() {
         return Err(bad(command, "select a Repeat"));
     }
+    editable_repeats(s, ids, command)
+}
+
+/// `ids` without duplicates, or an error when one is not an editable Repeat or lies in another.
+pub(super) fn editable_repeats(s: &Session, mut ids: Vec<NodeId>, command: &str) -> Result<Vec<NodeId>> {
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(*id));
     let doc = &s.doc()?.doc;
@@ -1235,13 +1342,72 @@ impl<'a> RepeatExpansion<'a> {
     /// Repeat `n` as a group of its copies that draws as `n` did, with `n`'s object effects and
     /// attributes ([`super::live::keep_own_look`]).
     fn copies(&mut self, d: &mut Document, n: &Node, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<Node> {
-        let (mut group, _) = vectorcraft_doc::live::expanded_repeat_group_charged(n, d, &mut self.copies_left)
-            .ok_or_else(|| EngineError::Other("Expand Repeat: generated artwork exceeds the expansion limit".into()))?;
+        let expanded = vectorcraft_doc::live::expanded_repeat_group_charged(n, d, &mut self.copies_left);
+        self.placed_group(d, n, expanded, "Expand Repeat", tracked)
+    }
+
+    /// [`Self::copies`] with each copy drawing `drawn`, one node for each repeated source of `n`,
+    /// placed as the plain copies are. `label` starts the error of an expansion past the limit.
+    pub(super) fn copies_drawing(&mut self, d: &mut Document, n: &Node, drawn: Vec<Arc<Node>>, label: &str) -> Result<Node> {
+        let expanded = vectorcraft_doc::live::expanded_repeat_group_drawing(n, d, drawn, &mut self.copies_left);
+        self.placed_group(d, n, expanded, label, &mut HashMap::new())
+    }
+
+    fn placed_group(
+        &mut self,
+        d: &mut Document,
+        n: &Node,
+        expanded: Option<(Node, usize)>,
+        label: &str,
+        tracked: &mut HashMap<NodeId, Vec<NodeId>>,
+    ) -> Result<Node> {
+        let (mut group, _) = expanded.ok_or_else(|| past_expansion_limit(label))?;
         super::live::keep_own_look(n, &mut group);
         for child in group.children_mut().into_iter().flatten() {
             fix_ids(d, Arc::make_mut(child), self.placed, tracked);
         }
         Ok(group)
+    }
+
+    /// Replace every Repeat in `art`, and in the art of its opacity masks, with its copies. A blend
+    /// draws other steps between groups than between Repeats, and an envelope maps from the box of
+    /// its content, which for a turned Repeat is larger than the box of the copies. So a blend with
+    /// a Repeat in its keys becomes its steps first, and an envelope with one in its content becomes
+    /// the art it draws. `label` starts the error of an expansion past the limit.
+    pub(super) fn expand_nested(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
+        if !holds_repeat(art) {
+            return Ok(());
+        }
+        // The gradients of a group's own paint fit that larger box too.
+        if let Some(pinned) = vectorcraft_render::effects::pinned_container_appearance(d, art) {
+            art.appearance = pinned.into();
+        }
+        let holds = |members: &[Arc<Node>]| members.iter().any(|member| holds_repeat(member));
+        match &art.kind {
+            NodeKind::Repeat(_) => {
+                let placed = vectorcraft_doc::live::expanded_repeat_group_charged(art, d, &mut self.copies_left);
+                *art = nested_group(d, art, placed, label)?;
+            }
+            NodeKind::Blend { children, .. } if holds(children) => {
+                let placed = vectorcraft_doc::live::expanded_group_charged(art, Default::default(), &mut self.copies_left);
+                *art = nested_group(d, art, placed, label)?;
+            }
+            NodeKind::Envelope { content, .. } if holds(content) => {
+                let left = &mut self.copies_left;
+                *art = super::live::envelope_art(d, art, |d, n| {
+                    let expanded = vectorcraft_render::effects::expanded_live_group_charged(Some(d), n, left);
+                    expanded.map(|(group, _)| group).ok_or_else(|| past_expansion_limit(label))
+                })?;
+            }
+            _ => {}
+        }
+        if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+            self.expand_nested(d, Arc::make_mut(&mut mask.art), label)?;
+        }
+        for child in art.children_mut().into_iter().flatten() {
+            self.expand_nested(d, Arc::make_mut(child), label)?;
+        }
+        Ok(())
     }
 
     // Lay out live Repeats before touching their sources. Repeat Expand leaves a
@@ -1438,6 +1604,56 @@ mod expansion_tests {
         assert!(matches!(inst.kind, NodeKind::Path { .. }));
         assert_ne!(inst.id, original);
         assert_eq!(tracked[&original], inst.id);
+    }
+
+    /// Nested Repeats count toward the expansion limit, and art without one is left as it is.
+    #[test]
+    fn nested_repeats_expand_within_the_limit() {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(square.clone())], 2.0, 2.0)));
+        let group = Node::group(doc.alloc_id(), vec![Arc::new(repeat)]);
+        let mut placed = HashSet::new();
+        let mut work = RepeatExpansion::new(&mut placed);
+        let mut expanded = group.clone();
+        work.expand_nested(&mut doc, &mut expanded, "Test").unwrap();
+        assert!(!holds_repeat(&expanded));
+        assert!(expanded.count() > group.count(), "the copies are in the group");
+
+        work.copies_left = 3;
+        let error = work.expand_nested(&mut doc, &mut group.clone(), "Test").unwrap_err().to_string();
+        assert!(error.contains("Test: generated artwork exceeds the expansion limit"), "{error}");
+        let mut plain = square.clone();
+        work.expand_nested(&mut doc, &mut plain, "Test").unwrap();
+        assert_eq!(plain, square);
+    }
+
+    /// Each copy of an Objects on Path group in a nested Repeat names its own path and objects.
+    #[test]
+    fn copies_of_a_nested_repeat_name_their_own_objects() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let mut rect = |width: f64| s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": width, "height": 10})).unwrap()["id"].clone();
+        let (path, object) = (rect(40.0), rect(5.0));
+        let group = s.execute("object.objectsOnPath.attach", &json!({"path": path, "ids": [object]})).unwrap();
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        let on_path = doc.node(NodeId(group["id"].as_u64().unwrap())).unwrap().clone();
+        assert!(on_path.extras().objects_on_path.is_some());
+        let mut art = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(on_path)], 2.0, 2.0)));
+        RepeatExpansion::new(&mut HashSet::new()).expand_nested(&mut doc, &mut art, "Test").unwrap();
+        let mut paths = HashSet::new();
+        art.walk(&mut |n| {
+            let Some(record) = &n.extras().objects_on_path else { return };
+            let ids: Vec<NodeId> = n.children().unwrap().iter().map(|child| child.id).collect();
+            assert_eq!(record.members.len(), 1);
+            assert!(ids.contains(&record.path) && ids.contains(&record.members[0].id));
+            assert!(paths.insert(record.path), "no two copies share a path");
+        });
+        assert!(paths.len() > 1, "{} copies", paths.len());
     }
 
     #[test]

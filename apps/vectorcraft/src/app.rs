@@ -1,7 +1,7 @@
 #[cfg(all(target_os = "macos", feature = "accessibility", feature = "wgpu"))]
 use super::gpu;
 use super::nightly_session;
-use super::prefs::{flush, save_tick};
+use super::prefs::{save_at_exit, save_tick};
 #[cfg(not(target_os = "macos"))]
 use super::single_instance;
 use super::{App, VectorcraftApp, file_access};
@@ -94,7 +94,7 @@ impl eframe::App for App {
         {
             let bar = vectorcraft_ui_egui::chrome::APP_BAR_HEIGHT;
             let inset = mac_window::center_buttons(frame, ui.ctx().zoom_factor(), bar);
-            self.app.titlebar_inset = inset.unwrap_or(mac_window::DEFAULT_INSET);
+            self.app.titlebar_inset = inset.unwrap_or(0.0);
         }
         // macOS converts the frame from sRGB to the display's profile (#2249).
         #[cfg(all(target_os = "macos", feature = "wgpu"))]
@@ -155,7 +155,12 @@ impl App {
         // of a stall the interface came back from is removed.
         let log_dir = super::prefs::log_dir().filter(|_| super::prefs::prefs_enabled());
         super::hang_watch::closing(log_dir.as_deref(), &super::hang_watch::CLOSING, &BEACON);
-        file_access::unconfined(|| flush(&self.app, &self.settings, &mut self.unsaved));
+        // A graphics failure in the first frames ends the window here and starts the app again.
+        #[cfg(feature = "wgpu")]
+        let started_up = self.frames >= super::gpu::STARTUP_FRAMES;
+        #[cfg(not(feature = "wgpu"))]
+        let started_up = true;
+        file_access::unconfined(|| save_at_exit(&self.ctx, started_up, &self.app, &self.settings, &mut self.unsaved));
         // A ready update installs once the process has exited. The macOS exit below skips
         // dropping the app, so the helper is started here.
         self.app.start_pending_update();
@@ -216,9 +221,9 @@ impl App {
             });
         }
         if self.graphics_lost && ctx.input(|i| i.viewport().close_requested()) {
-            // The window can't show the Save Changes question: it closes, and the next launch
-            // offers the changes back.
-            vectorcraft_ui_egui::background::wait_all(&mut self.app);
+            // The window can't show the Save Changes question: it closes once the files being
+            // written are done, and the next launch offers the changes back.
+            self.app.close_without_questions();
             return;
         }
         // An app that stays in Safe Mode leaves later launches to start their own app with plug-ins.
@@ -265,7 +270,7 @@ impl App {
         // A hidden window runs the control channel's commands here, without a UI pass.
         #[cfg(windows)]
         self.explorer_icons_tick(ctx);
-        if self.app.ui.status == "quit" {
+        if self.app.quits() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }

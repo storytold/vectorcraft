@@ -31,20 +31,21 @@ fn class(glyph: &SGlyph) -> Option<MojikumiClass> {
     }
 }
 
-fn trailing_space(glyph: &SGlyph, lost: bool) -> f64 {
-    if lost { 0.0 } else { punct_half(glyph, Punct::Closing).or_else(|| dot_quarter(glyph)).unwrap_or(0.0) }
+fn trailing_space(glyph: &SGlyph, lost: bool, vertical: bool) -> f64 {
+    if lost { 0.0 } else { punct_half(glyph, Punct::Closing, vertical).or_else(|| dot_quarter(glyph, vertical)).unwrap_or(0.0) }
 }
 
-fn leading_space(glyph: &SGlyph) -> f64 {
-    let space = punct_half(glyph, Punct::Opening).or_else(|| dot_quarter(glyph)).unwrap_or(0.0);
+fn leading_space(glyph: &SGlyph, vertical: bool) -> f64 {
+    let space = punct_half(glyph, Punct::Opening, vertical).or_else(|| dot_quarter(glyph, vertical)).unwrap_or(0.0);
     (space - glyph.lead).max(0.0)
 }
 
 /// Removes the difference between the glyph's remaining leading space and the custom line-start gap.
-pub(super) fn start_credit(set: &MojikumiSet, glyph: &SGlyph) -> Option<f64> {
+/// `vertical`: the line is a column of vertical type ([`punct_half`]).
+pub(super) fn start_credit(set: &MojikumiSet, glyph: &SGlyph, vertical: bool) -> Option<f64> {
     let rule = set.spacing(MojikumiClass::LineStart, class(glyph)?)?;
     let desired = rule.ems()[1] * glyph.spacing_em;
-    let credit = leading_space(glyph) - desired;
+    let credit = leading_space(glyph, vertical) - desired;
     credit.is_finite().then(|| credit.min(glyph.adv.max(0.0)))
 }
 
@@ -71,8 +72,9 @@ pub(super) fn edge_spacing(set: &MojikumiSet, glyph: &SGlyph, start: bool, advan
 }
 
 /// Applies preferred spacing between two characters of one line. Returns each change in advance
-/// so it can be removed when those characters end up on different lines.
-pub(super) fn space_pairs(set: &MojikumiSet, sg: &mut [SGlyph], compressed: &[bool], wakan: &[f64]) -> Vec<Option<PairSpacing>> {
+/// so it can be removed when those characters end up on different lines. `vertical`: the type is
+/// vertical ([`punct_half`]).
+pub(super) fn space_pairs(set: &MojikumiSet, sg: &mut [SGlyph], compressed: &[bool], wakan: &[f64], vertical: bool) -> Vec<Option<PairSpacing>> {
     let mut pairs = vec![None; sg.len()];
     for (index, pair) in pairs.iter_mut().enumerate().take(sg.len().saturating_sub(1)) {
         let (left, right) = sg.split_at_mut(index + 1);
@@ -82,8 +84,9 @@ pub(super) fn space_pairs(set: &MojikumiSet, sg: &mut [SGlyph], compressed: &[bo
         }
         let Some(spacing) = class(left).zip(class(right)).and_then(|(left, right)| set.spacing(left, right)) else { continue };
         let em = if is_cjk(right.ch) && !is_cjk(left.ch) { right.spacing_em } else { left.spacing_em };
-        let existing =
-            trailing_space(left, compressed.get(index).copied().unwrap_or(false)) + leading_space(right) + wakan.get(index).copied().unwrap_or(0.0);
+        let existing = trailing_space(left, compressed.get(index).copied().unwrap_or(false), vertical)
+            + leading_space(right, vertical)
+            + wakan.get(index).copied().unwrap_or(0.0);
         let [minimum, desired, maximum] = spacing.ems().map(|value| value * em);
         let rtl = left.level.is_rtl();
         let available = if rtl { right.adv.min(left.adv) } else { left.adv }.max(0.0);
@@ -153,10 +156,11 @@ pub(super) fn fit_pairs(pairs: &[Option<PairSpacing>], room: f64) -> Vec<Option<
 }
 
 /// The adjustment removed from the final glyph to use this set's rule for the line boundary.
-/// If the set leaves that boundary alone, the built-in rule still applies.
-pub(super) fn end_credit(set: &MojikumiSet, glyph: &SGlyph, lost: bool, wakan: f64, existing_credit: f64, pair_change: f64) -> f64 {
+/// If the set leaves that boundary alone, the built-in rule still applies. `vertical`: the line is a
+/// column of vertical type ([`punct_half`]).
+pub(super) fn end_credit(set: &MojikumiSet, glyph: &SGlyph, lost: bool, wakan: f64, existing_credit: f64, pair_change: f64, vertical: bool) -> f64 {
     let desired = class(glyph).and_then(|class| set.spacing(class, MojikumiClass::LineEnd));
-    let edge_credit = desired.map_or(existing_credit, |spacing| trailing_space(glyph, lost) + wakan - spacing.ems()[1] * glyph.spacing_em);
+    let edge_credit = desired.map_or(existing_credit, |spacing| trailing_space(glyph, lost, vertical) + wakan - spacing.ems()[1] * glyph.spacing_em);
     (edge_credit + pair_change).min(glyph.adv.max(0.0))
 }
 

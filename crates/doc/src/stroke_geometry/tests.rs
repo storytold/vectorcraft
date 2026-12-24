@@ -70,6 +70,11 @@ fn trim_key_follows_the_scoped_setting() {
     let before = trim_key();
     with_trim_inner_lobes(!trims_inner_lobes(), || assert_ne!(trim_key(), before));
     assert_eq!(trim_key(), before);
+    {
+        let _single = crate::blend::SingleStrokes::set(true);
+        assert_ne!(trim_key(), before, "blends draw differently with single strokes");
+    }
+    assert_eq!(trim_key(), before);
 }
 
 /// The thin-stroke check rules out a gentle curve and keeps a tight arc for exact checking.
@@ -963,10 +968,12 @@ fn collinear_cubic_with_endpoint_handles_keeps_its_outline() {
 
 #[test]
 fn nearly_collinear_turns_keep_the_same_lobe_classification_at_each_fit() {
-    let st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
-    for (svg, has_lobe) in [("M0 0 C1 0 1 .005 0 .005", true), ("M0 0 C1 0 1 0 0 0", false)] {
+    // The third curve starts with a tight turn, next to handles on and near its start.
+    let curves = [("M0 0 C1 0 1 .005 0 .005", 20.0, true), ("M0 0 C1 0 1 0 0 0", 20.0, false), ("M0 0 C0 0 0 .015 20 0", 60.0, true)];
+    for (svg, width, has_lobe) in curves {
+        let st = StrokeLayer::new(Paint::solid(Color::BLACK), width);
         let path = BezPath::from_svg(svg).unwrap();
-        for tol in [0.001, OUTLINE_TOL] {
+        for tol in [0.001, 0.005, OUTLINE_TOL, 0.25] {
             assert_eq!(has_inner_lobe(&path, &st, st.width, tol), has_lobe, "{svg} at {tol}");
         }
         for trim in [true, false] {

@@ -241,6 +241,34 @@ pub(super) fn all(d: &Document) -> Vec<Arc<Node>> {
     out
 }
 
+/// A clip repeated at once with nothing drawn in it is an open path that nothing paints, which the
+/// writer holds that way. Two clips to one path in any other case clip.
+#[test]
+fn a_repeated_clip_is_an_unpainted_path_only_when_nothing_is_between() {
+    const PATH: &str = "newpath 10 10 moveto 50 10 lineto 50 50 lineto";
+    const DRAW: &str = "newpath 0 0 60 60 rectfill";
+    let clip_groups = |body: &str| {
+        let clips = |n: &&Arc<Node>| matches!(n.kind, NodeKind::Group { clip: true, .. });
+        all(&read(body).document).iter().filter(clips).count()
+    };
+    let unpainted = read(&format!("gsave {PATH} clip {PATH} clip grestore"));
+    let [path] = &objects(&unpainted.document)[..] else { panic!("one object") };
+    let NodeKind::Path { path: held, .. } = &path.kind else { panic!("a path") };
+    assert!(!held.subpaths[0].closed && held.subpaths[0].anchors.len() == 3 && path.appearance.items.is_empty());
+    // A state saved and restored inside the clips does not end them: they hold what is drawn next.
+    let nested = read(&format!("gsave {PATH} clip {PATH} clip newpath gsave 1 setlinewidth grestore {DRAW} grestore"));
+    let unpainted = |n: &Arc<Node>| matches!(n.kind, NodeKind::Path { clipping: false, .. }) && n.appearance.items.is_empty();
+    assert!(!all(&nested.document).iter().any(unpainted));
+    // The first clip is no longer in force.
+    for undone in ["save SET restore", "SET initclip", "clipsave SET cliprestore", "gsave gsave SET grestoreall"] {
+        let first = undone.replace("SET", &format!("{PATH} clip newpath"));
+        assert_eq!(clip_groups(&format!("{first} {PATH} clip {DRAW}")), 1, "{undone}");
+    }
+    // The even-odd clip can leave out areas the first one has.
+    assert_eq!(clip_groups(&format!("{PATH} clip {PATH} eoclip {DRAW}")), 2);
+    assert_eq!(clip_groups(&format!("{PATH} clip {PATH} clip {DRAW}")), 1, "both clip to one area");
+}
+
 pub(super) fn fill(n: &Node) -> Option<&Paint> {
     n.appearance.items.iter().find_map(|i| match i {
         AppearanceItem::Fill(f) => Some(&f.paint),
@@ -702,6 +730,57 @@ fn type_becomes_point_type_in_the_font_named() {
     assert!(t2.xf.translation().x > 15.0);
     assert_eq!(crate::family_style("ABCDEF+TimesNewRomanPS-BoldItalicMT"), ("Times New Roman".into(), "Bold Italic".into()));
     assert_eq!(crate::family_style("Times-Roman"), ("Times".into(), "Regular".into()));
+}
+
+/// Type painted with a gradient or a pattern shows it where a rectangle painted with the same one
+/// does: shown whole, tracked, moved ahead by its first code, and character by character.
+#[test]
+fn gradients_and_patterns_on_type_stay_where_the_file_puts_them() {
+    use craft_geom::Affine;
+    let shading = |kind: u8, coords: &str| {
+        format!(
+            "<< /PatternType 2 /Shading << /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> matrix makepattern"
+        )
+    };
+    let tiles = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 \
+                 /PaintProc { pop 1 0 0 setrgbcolor 0 0 5 5 rectfill } >> [1 0 0 1 3 4] makepattern";
+    for paint in [&shading(2, "0 20 30 90"), &shading(3, "40 50 5 50 60 45"), tiles] {
+        for show in [
+            "5 60 moveto (Hi) show",
+            "5 60 moveto 2 0 (Hi) ashow",
+            "5 60 moveto (\\001Hi) [9 12 9] xshow",
+            "5 60 moveto (Hi) [12 3 9 3] xyshow",
+            "30 20 translate 30 rotate 1.5 0.5 scale 0 0 moveto (Hi) show",
+        ] {
+            let r = read(&format!("{paint} setpattern 0 0 100 100 rectfill /Helvetica findfont 18 scalefont setfont {show}"));
+            let o = objects(&r.document);
+            let page = fill(&o[0]).expect("the rectangle");
+            let texts: Vec<_> = o.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t) } else { None }).collect();
+            assert!(!texts.is_empty(), "{show}: {o:?}");
+            for t in texts {
+                for run in &t.runs {
+                    match (page, &run.style.fill) {
+                        (Paint::Gradient(a), Paint::Gradient(b)) => {
+                            for p in [Point::new(0.0, 0.0), Point::new(90.0, 10.0), Point::new(30.0, 80.0)] {
+                                let level = |g: &vectorcraft_color::GradientPaint, p| g.geom.unwrap().param_at(a.gradient.kind, p);
+                                let (want, got) = (level(a, p), level(b, t.xf.inverse() * p));
+                                assert!((want - got).abs() < 1e-6, "{show}: {got} for {want} at {p:?}");
+                            }
+                        }
+                        (Paint::Pattern { pattern: a, xf: page }, Paint::Pattern { pattern: b, xf: own }) => {
+                            let own: Affine = t.xf * *own;
+                            assert_eq!(a, b);
+                            for (a, b) in page.as_coeffs().into_iter().zip(own.as_coeffs()) {
+                                assert!((a - b).abs() < 1e-6, "{show}: {own:?} for {page:?}");
+                            }
+                        }
+                        (page, own) => panic!("{show}: {page:?} and {own:?}"),
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1242,6 +1321,27 @@ fn subfile_counts_past_the_allocation_cap_are_read() {
 fn flushfile_skips_the_data_of_a_filter() {
     // Metadata that isn't PostScript, skipped up to its end marker.
     blue("currentfile 0 (%%EndPacket) /SubFileDecode filter flushfile\n<?xml version=\"1.0\"?><x a=\"(\"/>\n%%EndPacket\n0 0 1 setrgbcolor");
+}
+
+/// The end of ASCII85 data, `~>`, may have white space between its two characters, as when a writer
+/// breaks its line there: the program goes on right after it, not after the next `~>` in the file
+/// (#13948). Anything else between them is damage, not an end.
+#[test]
+fn ascii85_data_ends_at_an_end_split_by_white_space() {
+    for gap in ["", "\n", "\r", "\r\n", " \t\x0c\n\n "] {
+        // Read for its bytes, then the art after it, up to a second block with its end on one line.
+        check(&format!(
+            "/f currentfile /ASCII85Decode filter def f 9 string readstring\n!!*-'~{gap}>\n\
+             not exch <00010203> eq and /ok exch def\n\
+             currentfile /ASCII85Decode filter flushfile\n!!*-'~>\nok"
+        ));
+        // Skipped, in a file being run.
+        check(&format!(
+            "/ok false def currentfile 0 (endstream) /SubFileDecode filter cvx exec\n\
+             currentfile /ASCII85Decode filter flushfile\n!!*-'~{gap}>\n/ok true def\nendstream\nok"
+        ));
+    }
+    check("{ (!!*-'~\nx>) /ASCII85Decode filter 9 string readstring } stopped");
 }
 
 /// Executable files are untrusted programs too: running one inside itself stops at the nesting
@@ -1885,6 +1985,25 @@ fn linear_stops(n: &Node) -> (Vec<(f32, f32)>, Point, Point) {
     };
     let geom = g.geom.unwrap();
     (g.gradient.stops.iter().map(|s| (s.offset, level(&s.color))).collect(), geom.start, geom.end)
+}
+
+/// A diagonal gradient written in a unit square and stretched to its box, for `shfill` and as a
+/// pattern: each point has the color the file gives it.
+#[test]
+fn a_linear_gradient_in_an_uneven_space_keeps_its_lines_of_one_color() {
+    let axial = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>";
+    for body in [
+        format!("10 40 translate 80 20 scale 0 0 1 1 rectclip {axial} shfill"),
+        format!("<< /PatternType 2 /Shading {axial} >> [80 0 0 20 10 40] makepattern setpattern 10 40 80 20 rectfill"),
+    ] {
+        let o = objects(&read(&body).document);
+        let Some(Paint::Gradient(g)) = fill(&o[0]) else { panic!("{:?}", o[0]) };
+        let geom = g.geom.unwrap();
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.2, 0.7)] {
+            let at = geom.param_at(GradientKind::Linear, Point::new(10.0 + 80.0 * x, 60.0 - 20.0 * y));
+            assert!((at - (x + y) / 2.0).abs() < 1e-6, "{body}: {at} at {x}, {y} of the square");
+        }
+    }
 }
 
 #[test]

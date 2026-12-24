@@ -534,6 +534,7 @@ fn ruby_glyph(g: &PositionedGlyph, m: Affine, run: usize, byte: usize, line: usi
         gid: g.gid,
         xf: Affine::IDENTITY,
         rtl: false,
+        upright: false,
         scale: 1.0,
         // Ruby draws outlines only.
         image: None,

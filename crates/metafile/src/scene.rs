@@ -85,6 +85,11 @@ pub(crate) enum Op {
         path: BezPath,
         pen: Pen,
     },
+    /// An open path that Document Setup leaves unfilled and nothing else paints: its outline, for
+    /// the formats that hold an unpainted path.
+    Unpainted {
+        path: BezPath,
+    },
     /// An image: its pixel space (0..w, 0..h) maps into the document by `xf`; its alpha times
     /// `opacity`.
     Image {
@@ -271,8 +276,11 @@ impl<'a> Scene<'a> {
             return;
         }
         if !n.is_layer() && !self.whole_tiles {
+            // Off the region, an object is still written when its type can paint past its box onto the
+            // region.
+            let off = |b: Rect, reach: f64| !overlaps(b.inflate(reach, reach), self.region);
             match n.visual_bounds_with(&self.symbols) {
-                Some(b) if !overlaps(b, self.region) => {
+                Some(b) if off(b, 0.0) && off(b, vectorcraft_effects::type_reach_within(&self.symbols, n)) => {
                     if self.raster && !self.warned(RASTER_FX) && !self.is_clear(n.opacity) {
                         let (doc, mut left) = (self.doc, self.look_left);
                         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
@@ -454,16 +462,20 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// A path's fills and strokes, in paint order.
+    /// A path's fills and strokes, in paint order. One without a paint draws nothing, not even its
+    /// brush art, and gives no warning.
     fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule) {
         if bp.elements().is_empty() {
             return;
+        }
+        if n.appearance.keeps_outline() {
+            self.ops.push(Op::Unpainted { path: bp.clone() });
         }
         let bounds = bp.bounding_box();
         for item in &n.appearance.items {
             let painted = self.painted;
             let blend = match item {
-                i if self.is_clear(i.opacity()) => continue,
+                i if i.paint().is_none() || self.is_clear(i.opacity()) => continue,
                 AppearanceItem::Fill(f) if f.visible => {
                     self.fill(bp, rule, &f.paint, f.opacity, bounds);
                     f.blend
@@ -590,7 +602,8 @@ impl<'a> Scene<'a> {
     }
 
     /// A gradient fill: an image of its colours over the shape's box, clipped to the shape,
-    /// sampled at the document's raster effects resolution. `false` (nothing written) once the
+    /// sampled at the document's raster effects resolution, with two spot inks side by side printed
+    /// over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]). `false` (nothing written) once the
     /// gradients' images would pass [`MAX_GRADIENT_PIXELS`] in all; from then on every gradient is.
     fn gradient(&mut self, bp: &BezPath, rule: FillRule, g: &GradientPaint, opacity: f32, bounds: Rect) -> bool {
         let area = bp.bounding_box().intersect(self.region);
@@ -613,7 +626,8 @@ impl<'a> Scene<'a> {
             field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
         } else {
             let geom = g.resolve(bounds);
-            let (sample, spread) = (g.gradient.sampler(), g.gradient.spreader());
+            let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+            let (sample, spread) = (shown.gradient.sampler(), g.gradient.spreader());
             let (cw, ch) = (area.width() / f64::from(cols), area.height() / f64::from(rows));
             (0..usize::from(rows) * usize::from(cols))
                 .flat_map(|i| {
@@ -715,7 +729,7 @@ impl<'a> Scene<'a> {
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty());
         let img = blob
-            .and_then(|b| craft_image_codecs::decode(&b.bytes).ok())
+            .and_then(|b| vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok())
             .and_then(|i| image::RgbaImage::from_raw(i.width(), i.height(), i.to_rgba8()))
             .map(crate::dib::fitted)
             .filter(|i| i.width > 0 && i.height > 0)
