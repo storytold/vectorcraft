@@ -1202,7 +1202,7 @@ impl Tool for LivePaintSelectionTool {
                 self.recent = [None; 2];
                 self.toggled.clear();
                 let sample = PointerEvent { mods: Mods { alt: false, ..ev.mods }, ..*ev };
-                EyedropperTool::default().pointer(cx, &sample)
+                EyedropperTool::art_only().pointer(cx, &sample)
             }
             PointerKind::Down => {
                 self.sample = LpSample::Idle;
