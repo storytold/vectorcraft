@@ -399,6 +399,48 @@ fn moving_an_object_redraws_its_whole_miter() {
     }
 }
 
+/// Two curves that meet at (55, 50.5) and bend toward each other, each leaving that point `rise` up or
+/// down for every 20 points to the right, stroked `width` pt wide with a miter limit of 500.
+fn curved_corner(d: &mut Document, rise: f64, width: f64) -> Node {
+    let (corner, end) = (Point::new(55.0, 50.5), Vec2::new(40.0, 8.0 - 2.0 * rise));
+    let anchors = vec![
+        Anchor::corner(corner + end),
+        Anchor::with_handles(corner, corner + Vec2::new(20.0, -rise), corner + Vec2::new(20.0, rise)),
+        Anchor::corner(corner + Vec2::new(end.x, -end.y)),
+    ];
+    Node::path(d.alloc_id(), PathData::single(SubPath::new(anchors, false)), black_stroke(width, 500.0))
+}
+
+/// At a corner of curves a thin stroke draws no more than its measured box holds. The lines its
+/// curves are drawn with meet there at a sharper angle than the curves, and would have a miter 31
+/// pixels long where the curves touch and 20 where theirs is 12.5. A view that shows only the page
+/// left of the corner draws what the whole page has there, and moving the object leaves nothing
+/// behind. At 400% the 0.5 pt stroke is wider than a pixel.
+#[test]
+fn the_miter_at_a_corner_of_thin_curves_is_drawn_no_longer_than_its_box() {
+    let opts = on_white();
+    let at_corner = Affine::translate((55.0, 50.5));
+    let views = [Affine::IDENTITY, at_corner * Affine::scale(4.0) * at_corner.inverse()];
+    for (what, rise, miter) in [("curves that touch", 0.0, false), ("curves that cross", 0.4, true)] {
+        for width in [0.01, 0.5] {
+            let what = format!("{what}, {width} pt wide");
+            let old = page(|d| curved_corner(d, rise, width));
+            let whole = Renderer::new().render(&old, PAGE, PAGE, Affine::IDENTITY, &opts);
+            assert_eq!(whole.pixel(48, 50)[0] < 230, miter, "{what}: a miter reaches pixel (48, 50): {:?}", whole.pixel(48, 50));
+            assert_eq!(whole.pixel(38, 50), [255; 4], "{what}: past the miter");
+            assert!(whole.pixel(70, 50)[0] < 255 || whole.pixel(70, 51)[0] < 255, "{what}: the curves are drawn");
+            let mut kept = Renderer::new();
+            for view in views {
+                let whole = Renderer::new().render(&old, PAGE, PAGE, view, &opts);
+                assert_tiles_match(&mut kept, &old, view, &opts, &whole, &what);
+            }
+            let id = old.layers[0].children().unwrap()[0].id;
+            let new = moved_by(&old, &[id], (0.0, 12.0));
+            assert_covers_the_change(&old, &new, Affine::IDENTITY, &opts, &what);
+        }
+    }
+}
+
 /// Moving the anchor of a corner redraws its miter, on a path of three anchors and on one with
 /// enough of them to be measured only round the anchors that moved.
 #[test]

@@ -692,13 +692,13 @@ fn moving_an_anchor_changes_the_line_after_a_slight_turn() {
     }
 }
 
-/// A thin stroke's curves are drawn as lines, which can meet at a sharper corner than the curves do:
-/// a moved anchor beside such a corner changes all that the miter limit lets the corner reach, and
-/// beside a corner between lines no more than its miter.
+/// The corner of a thin stroke beside a moved anchor changes as far as its miter reaches and no
+/// farther, at a curve as between lines.
 #[test]
-fn moving_an_anchor_beside_a_thin_curves_corner_leaves_room_for_its_miter() {
+fn moving_an_anchor_beside_a_thin_curves_corner_changes_no_more_than_its_miter() {
     let start = [(20.0, 75.0), (20.0, 60.0), (60.0, 60.0), (20.0, 50.0)];
-    for curved in [true, false] {
+    // How far right the miter's tip at (60, 60) lies.
+    for (curved, tip) in [(true, 61.35), (false, 63.05)] {
         let (mut old, id) = path_with_a_run(&start, [(20.0, 48.0), (20.0, 10.0)], false, |st| {
             long_miters(st);
             st.width = 0.75;
@@ -708,16 +708,16 @@ fn moving_an_anchor_beside_a_thin_curves_corner_leaves_room_for_its_miter() {
         }
         let new = move_anchor(&old, id, 1, Vec2::new(0.0, 1.0));
         let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
-        // Half the weight times the limit is 37.5.
-        assert_eq!(a.x1 > 97.0, curved, "curved {curved}: {a:?}");
+        // The miter limit would let it reach 37.5.
+        assert!(a.x1 > tip - 0.1 && a.x1 < tip + 0.1, "curved {curved}: {a:?}");
         redraw(&old, &new);
     }
 }
 
-/// Two anchors on one point are a corner of a thin stroke's curves even where the curves meet
-/// smoothly, so the point gets all the room the miter limit allows. One smooth anchor gets none.
+/// Two anchors on one point where a thin stroke's curves meet smoothly are not a corner, as one
+/// smooth anchor is not: a moved anchor beside them changes no more than the curves paint.
 #[test]
-fn moving_an_anchor_beside_a_repeated_smooth_anchor_leaves_room_for_a_miter() {
+fn moving_an_anchor_beside_a_repeated_smooth_anchor_changes_no_miter() {
     for repeats in [1, 2] {
         let mut start = vec![(20.0, 75.0), (20.0, 60.0)];
         start.extend(std::iter::repeat_n((60.0, 60.0), repeats));
@@ -733,8 +733,8 @@ fn moving_an_anchor_beside_a_repeated_smooth_anchor_leaves_room_for_a_miter() {
         }
         let new = move_anchor(&old, id, 1, Vec2::new(0.0, 1.0));
         let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
-        // Half the weight times the limit is 25.
-        assert_eq!(a.x1 > 84.0, repeats == 2, "{repeats} anchors on the point: {a:?}");
+        // The handle ends at 60.1. The miter limit would let a miter reach 25.
+        assert!(a.x1 > 60.0 && a.x1 < 61.0, "{repeats} anchors on the point: {a:?}");
         redraw(&old, &new);
     }
 }

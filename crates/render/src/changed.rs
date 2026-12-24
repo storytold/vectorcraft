@@ -1396,15 +1396,14 @@ impl MovedAnchors {
         if self.strokes.is_empty() || segs == 0 {
             return Some(());
         }
-        let (mut beside, passed_before) = drawn_from(sp, segment_before(sp, i), segment_before)?;
-        let (after, passed_after) = drawn_from(sp, (i < segs).then_some(i), segment_after)?;
+        let mut beside = drawn_from(sp, segment_before(sp, i), segment_before)?;
         beside.reverse();
-        beside.extend(after);
+        beside.extend(drawn_from(sp, (i < segs).then_some(i), segment_after)?);
         for s in beside.iter().filter(|s| !matches!(s, PathSeg::Line(_))) {
             self.whole(s)?;
         }
         for (a, b) in beside.iter().zip(beside.iter().skip(1)) {
-            self.joint(a, b, passed_before || passed_after)?;
+            self.joint(a, b)?;
         }
         Some(())
     }
@@ -1416,11 +1415,10 @@ impl MovedAnchors {
     }
 
     /// Measure where segment `b` follows segment `a`, both with length: the miter spikes, and all of
-    /// `b` when it follows without a join. `repeated` says whether segments without length can lie
-    /// between the two.
-    fn joint(&mut self, a: &PathSeg, b: &PathSeg, repeated: bool) -> Option<()> {
+    /// `b` when it follows without a join. A stroke thinner than a pixel, whose curves are drawn as
+    /// lines, has the same miters as a wider one ([`crate::stroke::outline`]).
+    fn joint(&mut self, a: &PathSeg, b: &PathSeg) -> Option<()> {
         let at = a.end();
-        let curved = [a, b].iter().any(|s| !matches!(s, PathSeg::Line(_)));
         let (u, v) = (tangent(a, 1.0), tangent(b, 0.0));
         let (sine, ahead) = (u.cross(v).abs(), u.dot(v) > 0.0);
         let mut room: f64 = 0.0;
@@ -1433,12 +1431,7 @@ impl MovedAnchors {
             if st.join != LineJoin::Miter {
                 continue;
             }
-            // The curves of a stroke thinner than a pixel are drawn as lines ([`crate::stroke::outline`]),
-            // which can meet at a sharper angle than the curves do. An anchor beside a segment without
-            // length counts as a corner there, however the curves meet.
-            let corner = repeated || !ahead || sine > crate::stroke::SMOOTH;
-            let as_lines = curved && corner && (self.px <= 0.0 || st.width < self.px);
-            if as_lines || hardly_directed(a) || hardly_directed(b) {
+            if hardly_directed(a) || hardly_directed(b) {
                 room = room.max(st.reach());
             } else if let Some(tip) = st.miter_tip(false, a, b) {
                 self.spikes = craft_geom::union_opt(self.spikes, Some(Rect::from_points(at, at).union_pt(tip)));
@@ -1465,14 +1458,9 @@ fn segment_after(sp: &craft_geom::SubPath, k: usize) -> Option<usize> {
 }
 
 /// The segments with length of `sp` from segment `first` on, in the order `next` gives, up to the
-/// first one other than `first`, and whether it passed segments without length. None when that passes
-/// more than [`MOST_PASSED`] segments.
-fn drawn_from(
-    sp: &craft_geom::SubPath,
-    first: Option<usize>,
-    next: fn(&craft_geom::SubPath, usize) -> Option<usize>,
-) -> Option<(Vec<PathSeg>, bool)> {
-    let (mut found, mut at, mut still) = (Vec::new(), first, false);
+/// first one other than `first`. None when that passes more than [`MOST_PASSED`] segments.
+fn drawn_from(sp: &craft_geom::SubPath, first: Option<usize>, next: fn(&craft_geom::SubPath, usize) -> Option<usize>) -> Option<Vec<PathSeg>> {
+    let (mut found, mut at) = (Vec::new(), first);
     for passed in 0..sp.segment_count() {
         let Some(k) = at else { break };
         if passed > MOST_PASSED {
@@ -1485,12 +1473,10 @@ fn drawn_from(
             if at != first {
                 break;
             }
-        } else {
-            still = true;
         }
         at = next(sp, k);
     }
-    Some((found, still))
+    Some(found)
 }
 
 /// Does `s` have points so close together, without being the same, that a stroke may take its
