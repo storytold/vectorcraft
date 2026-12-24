@@ -1229,6 +1229,95 @@ fn a_radial_shading_reads_the_same_from_either_circle() {
     assert!(focal.distance(craft_geom::Point::new(60.0 + 10.0 / 3.0, 50.0)) < 1e-3, "{focal:?}");
 }
 
+/// Circles that don't hold each other lie on a cone (ISO 32000-1 8.7.4.5.4): the shading paints
+/// between the lines that touch both, on to their crossing where it extends past the smaller circle
+/// and away from it where it extends past the larger one, in either order of the circles.
+#[test]
+fn a_radial_shading_between_circles_apart_paints_its_cone() {
+    let shade = |coords: &str, extend: &str| {
+        let shading = format!(
+            "/Shading << /Sh0 << /ShadingType 3 /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [{extend}] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>"
+        );
+        let nodes = all(&open(&one_page("/Sh0 sh", &shading, &[])));
+        let gradient = nodes
+            .iter()
+            .find_map(|n| match n.appearance.fill().map(|f| &f.paint) {
+                Some(Paint::Gradient(g)) => Some((**g).clone()),
+                _ => None,
+            })
+            .expect("a gradient fill");
+        let clip = nodes
+            .iter()
+            .find_map(|n| match &n.kind {
+                NodeKind::Path { path, rule: FillRule::EvenOdd, .. } => Some(path.to_bezpath()),
+                _ => None,
+            })
+            .expect("a clip around the cone");
+        (gradient, clip)
+    };
+    // The larger circle, the smaller one, whether it extends past each, and points it paints and
+    // leaves bare. The first pair's lines cross at (90, 50), the second's circles overlap.
+    type Points = &'static [(f64, f64)];
+    let cases: [(&str, &str, [bool; 2], Points, Points); 5] = [
+        (
+            "30 50 20",
+            "60 50 10",
+            [false, true],
+            &[(80.0, 50.0), (87.0, 50.0), (55.0, 50.0), (30.0, 50.0)],
+            &[(80.0, 60.0), (95.0, 50.0), (5.0, 50.0)],
+        ),
+        ("30 50 20", "60 50 10", [false, false], &[(65.0, 50.0), (45.0, 64.0), (30.0, 50.0)], &[(80.0, 50.0), (5.0, 50.0), (60.0, 64.0)]),
+        ("30 50 20", "60 50 10", [true, false], &[(5.0, 50.0), (2.0, 70.0), (2.0, 30.0), (55.0, 50.0)], &[(2.0, 85.0), (80.0, 50.0)]),
+        ("30 50 20", "60 50 10", [true, true], &[(5.0, 50.0), (2.0, 70.0), (80.0, 50.0)], &[(2.0, 85.0), (80.0, 60.0), (95.0, 50.0)]),
+        ("40 50 20", "60 50 15", [false, false], &[(30.0, 50.0), (70.0, 50.0), (50.0, 67.5)], &[(52.0, 50.0), (80.0, 50.0), (10.0, 50.0)]),
+    ];
+    for (big, small, [past_big, past_small], painted, bare) in cases {
+        for (coords, extend) in [(format!("{big} {small}"), [past_big, past_small]), (format!("{small} {big}"), [past_small, past_big])] {
+            let (g, clip) = shade(&coords, &format!("{} {}", extend[0], extend[1]));
+            let inside = |&(x, y): &(f64, f64)| clip.winding(craft_geom::Point::new(x, y)) % 2 != 0;
+            for p in painted {
+                assert!(inside(p), "[{coords}] {extend:?} paints {p:?}: {clip:?}");
+            }
+            for p in bare {
+                assert!(!inside(p), "[{coords}] {extend:?} leaves {p:?} bare: {clip:?}");
+            }
+            // The tip past the smaller circle takes that circle's color, which a radial gradient
+            // can't give it. Not extended past its end circle, the larger one, the shading shows
+            // the circles' leading edges inside it, which a linear gradient can't.
+            let kind = if past_small && extend[1] { GradientKind::Linear } else { GradientKind::Radial };
+            assert_eq!(g.gradient.kind, kind, "[{coords}] {extend:?}");
+        }
+    }
+    // Along the line through the centers, from the start circle's trailing edge to the end one's.
+    let (g, _) = shade("30 50 20 60 50 10", "false true");
+    let geom = g.geom.expect("a placed gradient");
+    assert!(
+        geom.start.distance(craft_geom::Point::new(10.0, 50.0)) < 1e-3 && geom.end.distance(craft_geom::Point::new(50.0, 50.0)) < 1e-3,
+        "{geom:?}"
+    );
+    assert_eq!([0.0, 1.0].map(|t| g.gradient.sample(t).0.to_rgb()), [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+    // The smaller circle is inside the larger one but for its rim: the focal point shows it best.
+    let (g, _) = shade("30 50 20 49.1 50 1", "false true");
+    assert_eq!(g.gradient.kind, GradientKind::Radial);
+}
+
+/// A shape that a cone shading extended at both ends covers opens as one path, not in a clip
+/// group, and so does one whose shading pattern has a background around the cone.
+#[test]
+fn a_shape_inside_a_cone_shading_is_not_clipped() {
+    let clipped = |rect: &str, background: &str| {
+        let pattern = format!(
+            "/Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 3 /ColorSpace /DeviceRGB /Coords [30 50 20 60 50 10] /Extend [true true] {background} /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >>"
+        );
+        let nodes = all(&open(&one_page(&format!("/Pattern cs /P0 scn {rect} re f"), &pattern, &[])));
+        assert!(nodes.iter().any(|n| matches!(n.appearance.fill().map(|f| &f.paint), Some(Paint::Gradient(_)))), "{rect}: a gradient fill");
+        nodes.iter().any(|n| matches!(n.kind, NodeKind::Path { rule: FillRule::EvenOdd, .. }))
+    };
+    assert!(!clipped("55 45 10 10", ""), "inside the cone");
+    assert!(clipped("55 5 10 90", ""), "across its sides");
+    assert!(!clipped("55 5 10 90", "/Background [1 1 0]"), "with a background");
+}
+
 /// GUARDS: an exponential function with N off 1 (how a gradient midpoint is written) keeps its
 /// curve: sampled stops must follow it, not collapse to the two ends because neighbouring samples
 /// look straight.
