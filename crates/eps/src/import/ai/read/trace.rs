@@ -361,11 +361,13 @@ mod tests {
         let children = trace.children().unwrap();
         let [image, red, blue] = children.as_slice() else { panic!("the image and two paths: {children:#?}") };
         assert!(matches!(image.kind, NodeKind::Image(_)) && !image.visible, "{image:#?}");
-        assert!([red, blue].iter().all(|n| matches!(n.kind, NodeKind::Path { .. }) && n.visible));
+        for path in [red, blue] {
+            assert!(matches!(path.kind, NodeKind::Path { .. }) && path.visible, "{path:#?}");
+        }
         let (from, to) = (image.geometric_bounds().unwrap(), trace.geometric_bounds().unwrap());
         assert!((from.center() - to.center()).hypot() < 1e-6, "the image lies under its tracing: {from:?} {to:?}");
         let made = trace.trace_made().unwrap();
-        assert!(children.iter().all(|n| made.contains(n.id)) && !made.contains(trace.id));
+        assert_eq!([image.id, red.id, blue.id, trace.id].map(|id| made.contains(id)), [true, true, true, false]);
         let record = trace.extras().trace.clone().unwrap();
         assert_eq!(record["info"], serde_json::json!({"paths": 2, "anchors": 8, "colors": 3}));
         let params: TraceParams = serde_json::from_value(record["params"].clone()).unwrap();
