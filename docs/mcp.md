@@ -5870,7 +5870,8 @@ through `$`:
   text of that frame. Text added where one frame's text ends and the next one's starts goes into the first of the two,
   or into the second after a paragraph break, and takes the character attributes of the character before it. When
   the break ends the story's text and its frame is hidden or locked, text goes into the empty frame that follows if
-  the frame with the break has no room for it, and otherwise throws `Cannot edit`. An edit of a
+  that frame can be edited (it is not hidden or locked, in a hidden or locked layer or group, or on a locked artboard)
+  and the frame with the break has no room for the text, and otherwise throws `Cannot edit`. An edit of a
   longer story's text makes the ranges read from its frames themselves stale. A range of the story keeps its place
   through edits made through the story's ranges and throws `Stale text range` after any other change to the story's
   text and after `file.revert`.
