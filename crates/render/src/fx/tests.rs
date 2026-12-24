@@ -1190,6 +1190,60 @@ fn a_transform_after_a_drop_shadow_scales_the_shadow_with_the_art() {
     }
 }
 
+/// With Random on, a Transform effect listed after a Drop Shadow scales the shadow by the shares
+/// that the art takes: a path's own shadow, its fill's and a group's draw as a shadow after the
+/// Transform effect with its offset scaled as the art is, about the same reference point: the
+/// center of the box that the art and the shadow before the effect fill.
+#[test]
+fn a_random_transform_scales_the_shadow_before_it_with_the_art() {
+    let r = Rect::new(20.0, 20.0, 40.0, 40.0);
+    let shadow = |x: f64, y: f64| ("stylize.dropShadow", json!({"x": x, "y": y, "blur": 0, "opacity": 100, "mode": "normal"}));
+    let random = || ("distort.transform", json!({"scaleH": 300, "scaleV": 200, "random": true}));
+    // The same effect keeping the reference point it has with the 5 pt shadow before it.
+    let pinned = || {
+        let (id, mut p) = random();
+        p["_rasterEffects"] = json!([{"id": "stylize.dropShadow", "params": shadow(5.0, 5.0).1, "visible": true}]);
+        (id, p)
+    };
+    // The object that carries `effects`, under the same ids each time, in a document of its own.
+    let made = |what: &str, effects: Vec<(&str, serde_json::Value)>| {
+        if what == "path" {
+            return doc_with(r, Color::rgb(1.0, 0.0, 0.0), effects);
+        }
+        let mut d = doc_with(r, Color::rgb(1.0, 0.0, 0.0), vec![]);
+        let fx: Vec<Effect> = effects.into_iter().map(|(id, p)| Effect { id: id.into(), params: p, visible: true }).collect();
+        let l = d.layers[0].id;
+        let mut square = (*d.layers[0].children().unwrap()[0]).clone();
+        d.remove(square.id).unwrap();
+        let n = if what == "fill" {
+            *square.appearance.items[0].effects_mut() = fx;
+            square
+        } else {
+            let mut g = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+            g.appearance.effects = fx;
+            g
+        };
+        d.insert(Some(l), 0, n).unwrap();
+        d
+    };
+    let bounds = |d: &Document| super::cull_bounds(&d.symbol_boxes(), &d.layers[0].children().unwrap()[0]).unwrap();
+    for what in ["path", "fill", "group"] {
+        let art = bounds(&made(what, vec![random()]));
+        let (h, v) = (art.width() / 20.0, art.height() / 20.0);
+        assert!(h > 1.01 && v > 1.01, "{what}: the shares scale the art: {art:?}");
+        let follows = made(what, vec![shadow(5.0, 5.0), random()]);
+        let after = made(what, vec![pinned(), shadow(5.0 * h, 5.0 * v)]);
+        let (a, b) = (bounds(&follows), bounds(&after));
+        // The 20..40 square and its shadow fill 20..45, centered 2.5 pt past the square's center.
+        let moved = a.center() - art.center();
+        assert!((moved.x - 2.5 * (1.0 - h)).abs() < 1e-6 && (moved.y - 2.5 * (1.0 - v)).abs() < 1e-6, "{what}: {moved:?}");
+        assert!([a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6), "{what}: {a:?}, not {b:?}");
+        let (a, b) = (render(&follows), render(&after));
+        let off = a.pixels.iter().zip(&b.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        assert_eq!(off, 0, "{what}: the shadow follows the shares {h} and {v}");
+    }
+}
+
 /// A Transform effect listed after a Bas Relief turns its light with the art: a group of a black
 /// square centered on a white one, lit from the top and turned 90° counterclockwise about its
 /// center, draws as the group lit from the left.

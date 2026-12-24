@@ -68,7 +68,7 @@ impl<'a> GeomContext<'a> {
         let Some(appearance) = self.appearance.filter(|_| carry.skipped()) else { return self };
         let mut effects = appearance.effects.clone();
         carry.hide_skipped(&mut effects);
-        Self { ran: Some(crate::raster::contents_step(&effects).unwrap_or(craft_geom::Affine::IDENTITY)), ..self }
+        Self { ran: Some(crate::raster::contents_step(&effects, self.seed).unwrap_or(craft_geom::Affine::IDENTITY)), ..self }
     }
 
     /// The context of effect `e`, one of `list`: unless [`Self::stage`] is set, a live-effect
@@ -512,7 +512,7 @@ pub(crate) fn chain(
     let visible_fx: Vec<&Effect> = effects.iter().filter(|e| e.visible && is_geometry(&e.id)).collect();
     let fx = optimize_geometry_effects(&visible_fx, style_safe);
     // What the object's own Transform effects do to the raster effects of the fill or stroke.
-    let owner = ctx.item.and(ctx.appearance).and_then(|a| ctx.ran.or_else(|| crate::raster::contents_step(&a.effects)));
+    let owner = ctx.item.and(ctx.appearance).and_then(|a| ctx.ran.or_else(|| crate::raster::contents_step(&a.effects, ctx.seed)));
     let mut limit = None;
     let mut cur = path.clone();
     let mut b = bounds;
@@ -529,7 +529,7 @@ pub(crate) fn chain(
             break;
         }
         let index = effects.iter().position(|x| std::ptr::eq(x, e));
-        let p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner);
+        let p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
         let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
             (Some((out, _)), Some(plugin)) => {
