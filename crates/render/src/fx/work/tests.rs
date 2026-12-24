@@ -85,6 +85,11 @@ fn feather() -> (&'static str, Value) {
 fn scattered(effects: Vec<(&str, Value)>) -> Document {
     let mut d = doc();
     let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    scatter(d, art, shapes::line((20.0, 30.0).into(), (80.0, 30.0).into()), effects)
+}
+
+/// `d` with a stroke along `line` that scatters `art` and has `effects`.
+fn scatter(mut d: Document, art: Node, line: craft_geom::PathData, effects: Vec<(&str, Value)>) -> Document {
     let mut lib = vectorcraft_brush::library(&d);
     let scatter = vectorcraft_brush::Scatter { art, ..Default::default() };
     lib.push(vectorcraft_brush::Brush { name: "Squares".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) });
@@ -93,7 +98,7 @@ fn scattered(effects: Vec<(&str, Value)>) -> Document {
     let st = ap.stroke_mut().unwrap();
     st.brush = Some("Squares".into());
     st.effects = effects.into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
-    let n = Node::path(d.alloc_id(), shapes::line((20.0, 30.0).into(), (80.0, 30.0).into()), ap);
+    let n = Node::path(d.alloc_id(), line, ap);
     let layer = Some(d.layers[0].id);
     d.insert(layer, 0, n).unwrap();
     d
@@ -118,12 +123,50 @@ fn feather_on_scattered_symbols_charges_them_once() {
     assert_eq!(after_shadow(feather()), after_shadow(blur()), "after Rasterize and Drop Shadow");
 }
 
+fn inner_glow() -> (&'static str, Value) {
+    ("stylize.innerGlow", json!({"mode": "normal", "opacity": 100, "blur": 2, "color": "#ff0000", "source": "edge"}))
+}
+
+/// Inner Glow draws a stroke's scattered symbols for the source of the glow and again for its mask.
+/// It charges them once, and the mask shows them also when the source takes the last of the room.
+#[test]
+fn the_mask_of_an_inner_glow_holds_the_symbols_that_cast_it() {
+    let once = charged(&scattered(vec![blur()]));
+    assert!(once > 0, "the brush draws symbols");
+    let d = scattered(vec![inner_glow()]);
+    let whole = draw(&mut Renderer::new(), &d, 1000, &plain());
+    assert!(whole.pixels.chunks_exact(4).any(|p| p[0] > 40), "the glow paints red");
+    // One draw of the symbols for the stroke and one for its glow.
+    let full = draw(&mut Renderer::new(), &d, 2 * once, &plain());
+    assert!(full.pixels == whole.pixels, "the glow shows with room for its symbols once");
+    assert_eq!(charged(&d), 2 * once);
+}
+
+/// The source of a glow drawn offscreen also holds the symbols just outside the canvas. The mask
+/// takes the room for symbols in the same order, so it shows no symbol that the source left out.
+#[test]
+fn the_mask_of_an_inner_glow_leaves_out_the_symbols_its_source_does() {
+    let mut d = doc();
+    let mut square = |x: f64| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::translate((x, 0.0)) }));
+    let squares = vec![square(0.0), square(63.0)];
+    // One copy: the squares are at x -23 to -3 and 40 to 60, and y 20 to 40.
+    let art = Node::group(d.alloc_id(), squares);
+    let d = scatter(d, art, shapes::line((-33.0, 20.0).into(), (27.0, 20.0).into()), vec![inner_glow()]);
+    let glow = |room| {
+        let mut r = Renderer::new();
+        r.threads = 1;
+        let out = draw(&mut r, &d, room, &plain());
+        (out.pixel(50, 30), r.symbol_nodes - (MAX_SYMBOL_NODES - room))
+    };
+    assert_eq!(glow(1000), (BLACK, 3), "the stroke draws the square on the canvas, and its glow both");
+    assert_eq!(glow(2).0, BLACK, "the glow has room for the first square only and leaves the second as it is");
+}
+
 /// Inner Glow draws the full-opacity image that Feather made. When the feathered raster is reused,
 /// it makes that image again with the room Feather had.
 #[test]
 fn an_inner_glow_over_a_reused_feather_shows_the_same_symbols() {
-    let glow = ("stylize.innerGlow", json!({"mode": "normal", "opacity": 100, "blur": 2, "color": "#ff0000", "source": "edge"}));
-    let d = scattered(vec![rasterize(), shadow(), feather(), glow]);
+    let d = scattered(vec![rasterize(), shadow(), feather(), inner_glow()]);
     let room = charged(&d);
     let mut r = Renderer::new();
     let cold = draw(&mut r, &d, room, &plain());

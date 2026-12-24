@@ -1505,7 +1505,11 @@ impl Renderer {
             ctx.set_transform(f.view);
             ctx.set_fill_rule(fill_rule(rule));
             ctx.push_clip_layer(g);
+            let before = content.loose.then(|| self.draw_work());
+            // The area that the source of the glow is culled to, which can reach past the frame.
+            let mut visible = f.visible;
             self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, None, |r, c, fr, _| {
+                visible = visible.union(fr.visible);
                 c.set_transform(fr.view);
                 c.push_layer(None, None, None, None, Some(filter));
                 c.set_paint(peniko::Color::BLACK);
@@ -1539,7 +1543,16 @@ impl Renderer {
                 // alpha is painted again on the destination grid, even when the source was coarse.
                 ctx.set_transform(Affine::IDENTITY);
                 ctx.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestIn)), None, None, None);
-                self.inside_layer(|r| paint(r, ctx, &Frame { opts: solid.as_ref().unwrap_or(f.opts), ..*f }));
+                let opts = solid.as_ref().unwrap_or(f.opts);
+                match &before {
+                    // The mask has the room for symbols that the source of the glow had and is culled
+                    // to the same area, so it holds the same symbols.
+                    Some(before) => {
+                        let mask = Frame { opts, visible, ..*f };
+                        self.charge_with_last_draw(content, opts, before, |r| r.inside_layer(|r| paint(r, ctx, &mask)));
+                    }
+                    None => self.inside_layer(|r| paint(r, ctx, &Frame { opts, ..*f })),
+                }
                 ctx.pop_layer();
             }
             ctx.pop_layer();
