@@ -1166,11 +1166,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// [`Self::raster_extent`] of symbol instance `n`, which places `art` ([`Self::raster_art`]).
     /// The renderer grows the box of the art on every side by the farthest reach of the effects in
     /// it. The box of art stretched through 9-slice guides can be larger than the art. Without
-    /// geometry effects on the instance it finds that reach in the symbol's art, scaled and turned
-    /// whole without 9-slice guides or the instance's paint overrides, and it multiplies the reach
-    /// by the instance's art stroke scale when that is above 1. Art that takes the effects of the
-    /// instance's fill or stroke is grown from the box with those effects, and then by the raster
-    /// effects of that fill or stroke again.
+    /// geometry effects on the instance it finds that reach in the symbol's art with the instance's
+    /// paint overrides, scaled and turned whole without 9-slice guides, past the box of the art as the
+    /// symbol has it, and it multiplies the reach by the instance's art stroke scale when that is
+    /// above 1. Art that takes the effects of the instance's fill or stroke is grown from the box with
+    /// those effects, and then by the raster effects of that fill or stroke again.
     fn symbol_art_extent(&self, n: &Node, art: &Node) -> Option<Rect> {
         let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
         if self.projects(n) {
@@ -1179,8 +1179,15 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let rows = has_item_geometry(n) || has_instance_row_raster(n);
         if !rows && geometry_effects(n).is_empty() && n.projection().is_none() {
             let mut source = self.symbols.measure_art(symbol, |art| Node::clone(art))?;
+            let shown = vectorcraft_doc::symbol_overrides::repainted(&source, &n.extras().symbol_overrides);
             source.transform(*xf, false);
-            let reach = self.member_extent(&source).zip(source.visual_bounds_with(self.symbols)).map_or(0.0, |(e, b)| farthest_side(e, b));
+            let visual = source.visual_bounds_with(self.symbols);
+            let shown = shown.map_or(source, |mut art| {
+                art.transform(*xf, false);
+                art
+            });
+            let visual = visual.or_else(|| shown.visual_bounds_with(self.symbols));
+            let reach = self.member_extent(&shown).zip(visual).map_or(0.0, |(e, b)| farthest_side(e, b));
             let reach = reach * n.art_stroke_scale().max(1.0);
             return n.visual_bounds_with(self.symbols).map(|b| b.inflate(reach, reach));
         }

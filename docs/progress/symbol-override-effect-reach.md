@@ -1,0 +1,1 @@
+An effect on a fill or stroke that only a symbol instance paints is drawn whole. The drawing bounds of the instance measure the effects in the symbol's art with the fills and strokes that the instance overrides, so a drop shadow on an overridden fill is drawn also when the instance itself lies outside the view.

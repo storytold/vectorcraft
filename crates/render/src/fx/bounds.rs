@@ -4,7 +4,7 @@ use super::{
     Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, Shape, SymbolBoxes,
     effects,
 };
-use vectorcraft_doc::symbol_overrides::{changed_parts, dynamic_art};
+use vectorcraft_doc::symbol_overrides::{SymbolOverride, changed_parts, dynamic_art, repainted};
 
 /// Maximum external art placements expanded for one output measurement before conservative fallback.
 const OUTPUT_PLACEMENTS: usize = 256;
@@ -1505,8 +1505,8 @@ fn path_effects_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// for any other kind of object. In Outline view it is also how far the members of a clip group or
 /// clipping layer in the art draw past the clip. The reach is the same wherever the art is moved
 /// to, so the art is placed by the linear part of the instance's transform alone, and `symbols`
-/// keeps the reach for each symbol and linear part, up to a limit ([`SymbolBoxes::effects_reach`],
-/// [`SymbolBoxes::outline_reach`]).
+/// keeps the reach for each symbol, set of paints that the instance overrides and linear part, up to
+/// a limit ([`SymbolBoxes::effects_reach`], [`SymbolBoxes::outline_reach`]).
 fn art_effects_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
     art_effects_reach_in(symbols, n, false)
 }
@@ -1517,6 +1517,7 @@ fn art_effects_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, baked: bool) -> f64 {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return 0.0 };
     let [m0, m1, m2, m3, _, _] = xf.as_coeffs();
+    let overrides = &n.extras().symbol_overrides;
     // Outline view draws no effects in a symbol's art, so they reach nowhere there, except in a
     // template layer in the art or in the art of a symbol an instance in it shows, which stays in
     // Preview. Outline view also draws the members of a clip group or clipping layer in that art
@@ -1531,8 +1532,8 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, baked: bool) -> f64 {
         {
             return 0.0;
         }
-        let measure = |linear: [f64; 4]| symbols.measure_art(symbol, |art| art_reach_past(symbols, art, linear)).unwrap_or(0.0);
-        return symbols.outline_reach(symbol, [m0, m1, m2, m3], &measure) * n.art_stroke_scale().max(1.0);
+        let measure = |linear: [f64; 4]| art_reach_past(symbols, symbol, overrides, linear);
+        return symbols.outline_reach(symbol, overrides, [m0, m1, m2, m3], &measure) * n.art_stroke_scale().max(1.0);
     }
     if !symbols.has_effects(symbol) {
         return 0.0;
@@ -1540,20 +1541,29 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, baked: bool) -> f64 {
     let measure = |linear: [f64; 4]| {
         let _preview =
             crate::placed_document::LayerMode::now().filter(|m| m.outline).map(|m| crate::placed_document::LayerMode { outline: false, ..m }.enter());
-        symbols.measure_art(symbol, |art| art_reach_past(symbols, art, linear)).unwrap_or(0.0)
+        art_reach_past(symbols, symbol, overrides, linear)
     };
-    symbols.effects_reach(symbol, [m0, m1, m2, m3], &measure) * n.art_stroke_scale().max(1.0)
+    symbols.effects_reach(symbol, overrides, [m0, m1, m2, m3], &measure) * n.art_stroke_scale().max(1.0)
 }
 
-/// How far the effects in symbol art `art`, placed by the linear part `[m0, m1, m2, m3]`, paint past
-/// its visual bounds, on its farthest side, measured in the current layer mode.
-fn art_reach_past(symbols: &SymbolBoxes, art: &Arc<Node>, [m0, m1, m2, m3]: [f64; 4]) -> f64 {
-    let mut placed = (**art).clone();
-    placed.transform(Affine::new([m0, m1, m2, m3, 0.0, 0.0]), false);
-    match (cull_bounds(symbols, &placed), placed.visual_bounds_with(symbols)) {
-        (Some(c), Some(v)) => [v.x0 - c.x0, v.y0 - c.y0, c.x1 - v.x1, c.y1 - v.y1].into_iter().fold(0.0, f64::max),
-        _ => 0.0,
-    }
+/// How far the effects in the art of the symbol named `symbol`, with `overrides` on it and placed by
+/// the linear part `[m0, m1, m2, m3]`, paint past its visual bounds, on its farthest side, measured in
+/// the current layer mode. The visual bounds are those of the art as the symbol has it, which an
+/// instance is measured by, so a stroke that only an override paints counts too, which leaves more
+/// room than needed around an instance whose own box already holds that stroke. Art that draws only
+/// with an overridden paint is compared with its visual bounds with that paint.
+fn art_reach_past(symbols: &SymbolBoxes, symbol: &str, overrides: &[SymbolOverride], [m0, m1, m2, m3]: [f64; 4]) -> f64 {
+    let reach = |art: &Arc<Node>| {
+        let place = |mut art: Node| {
+            art.transform(Affine::new([m0, m1, m2, m3, 0.0, 0.0]), false);
+            art
+        };
+        let placed = place((**art).clone());
+        let visual = placed.visual_bounds_with(symbols);
+        let shown = repainted(art, overrides).map_or(placed, place);
+        past_box(cull_bounds(symbols, &shown), visual.or_else(|| shown.visual_bounds_with(symbols)))
+    };
+    symbols.measure_art(symbol, reach).unwrap_or(0.0)
 }
 
 /// Whether the art of the symbol named `name`, or the art of a symbol an instance in it shows, at

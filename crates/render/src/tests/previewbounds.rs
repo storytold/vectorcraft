@@ -450,10 +450,16 @@ fn an_instances_own_changes_to_its_art_change_what_the_effects_in_it_reach() {
 #[test]
 fn an_image_around_an_instance_has_the_room_the_renderer_gives_it() {
     // A symbol of two squares 100 pt apart, with a shadow on the left one only. The renderer gives
-    // the image the room of that shadow on every side of both.
-    let art = |d: &mut Document| {
-        let (shadowed, plain) = (square(d, 0.0, 0.0, 20.0), square(d, 100.0, 0.0, 20.0));
-        let shadowed = with(shadowed, &[shadow(0.0, 40.0)]);
+    // the image the room of that shadow on every side of both. The shadow is on the square, or on its
+    // fill, which has no paint until the instance gives it one.
+    let art = |d: &mut Document, on_fill: bool| {
+        let (mut shadowed, plain) = (square(d, 0.0, 0.0, 20.0), square(d, 100.0, 0.0, 20.0));
+        if on_fill {
+            shadowed.appearance.set_fill(Paint::None);
+            shadowed = with_fill(shadowed, &[shadow(0.0, 40.0)]);
+        } else {
+            shadowed = with(shadowed, &[shadow(0.0, 40.0)]);
+        }
         group(d, vec![shadowed, plain])
     };
     let at = Affine::translate((120.0, 120.0));
@@ -462,12 +468,13 @@ fn an_image_around_an_instance_has_the_room_the_renderer_gives_it() {
         vec![],
         vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(Paint::None), ..Default::default() }],
         vec![vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(0.5), ..Default::default() }],
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(black()), ..Default::default() }],
     ];
     for (i, parts) in overrides.into_iter().enumerate() {
         for grouped in [false, true] {
             for nested in [false, true] {
                 let mut d = doc();
-                let a = art(&mut d);
+                let a = art(&mut d, i == 3);
                 let mut n = instance(&mut d, a, if nested { Affine::IDENTITY } else { at });
                 n.extras_mut().symbol_overrides = parts.clone();
                 let n = if nested { instance(&mut d, n, at) } else { n };
@@ -481,7 +488,7 @@ fn an_image_around_an_instance_has_the_room_the_renderer_gives_it() {
     let moved = effect("distort.transform", json!({"moveH": 20.0, "moveV": 10.0, "copies": 0}));
     for (shadowed, rows) in [(true, false), (true, true), (false, true)] {
         let mut d = doc();
-        let a = if shadowed { art(&mut d) } else { square(&mut d, 0.0, 0.0, 20.0) };
+        let a = if shadowed { art(&mut d, false) } else { square(&mut d, 0.0, 0.0, 20.0) };
         let mut n = instance(&mut d, a, at);
         n.appearance = Appearance::basic(black(), Paint::None, 0.0).into();
         let n = if rows { with_fill(n, &[shadow(10.0, 0.0)]) } else { with(n, std::slice::from_ref(&moved)) };

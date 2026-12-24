@@ -354,6 +354,113 @@ fn an_instance_is_culled_by_the_effects_in_its_art() {
 }
 
 #[test]
+fn an_instance_is_culled_by_the_effects_on_the_paints_it_overrides() {
+    use vectorcraft_doc::{Effect, NodeId, RepeatKind, RepeatSpec, Symbol, SymbolOverride};
+    // The art, (-1, -1) to (1, 1), has a fill and a 4 pt stroke without paint, each with a drop
+    // shadow 8 pt to the right. An instance at (-5, 20) lies left of the view, and only the paint
+    // it gives one of them draws a shadow that reaches into it.
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": 0, "blur": 0}), visible: true };
+    let mut d = Document::new(100.0, 100.0);
+    let mut art = rect_node(&mut d, Rect::new(-1.0, -1.0, 1.0, 1.0), Paint::None, Paint::None, 4.0);
+    for item in &mut art.appearance.items {
+        item.effects_mut().push(shadow.clone());
+    }
+    // Symbol `Full` is the same art with paint in its fill.
+    let mut full = art.clone();
+    full.appearance.set_fill(Paint::solid(Color::BLACK));
+    for (name, art) in [("Dot", art), ("Full", full)] {
+        d.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+    }
+    let instance = |id: u64, symbol: &str, overrides: Vec<SymbolOverride>| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((-5.0, 20.0)) });
+        n.extras_mut().symbol_overrides = overrides;
+        n
+    };
+    let black = || Some(Paint::solid(Color::BLACK));
+    let fill = SymbolOverride { fill: black(), ..Default::default() };
+    let stroke = SymbolOverride { stroke: black(), ..Default::default() };
+    let clear = SymbolOverride { fill: Some(Paint::None), ..Default::default() };
+    // The shadow of the fill ends at x = 4, and the one of the stroke, 2 pt wider, at x = 6.
+    for (what, change, least) in [("fill", fill, 4.0), ("stroke", stroke, 6.0)] {
+        let changed = instance(9001, "Dot", vec![change]);
+        let mut nested = d.clone();
+        let group = Node::group(NodeId(9002), vec![Arc::new(changed.clone())]);
+        nested.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(group) });
+        let outer = Node::new(NodeId(9003), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+        let kind = RepeatKind::Grid {
+            h_spacing: 0.0,
+            v_spacing: 0.0,
+            rows: 1,
+            cols: 1,
+            grid_type: vectorcraft_doc::TileType::Grid,
+            flip_rows: false,
+            flip_cols: false,
+        };
+        let repeat = Node::new(NodeId(9004), NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(changed.clone())] }));
+        for (place, n) in [("alone", changed.clone()), ("in other symbol art", outer), ("in a repeat", repeat)] {
+            let mut page = nested.clone();
+            let layer = page.layers[0].id;
+            page.insert(Some(layer), 0, n).unwrap();
+            let img = Renderer::new().render(&page, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+            assert!(img.pixel(3, 20)[3] > 0, "{what} {place}: {:?}", img.pixel(3, 20));
+        }
+        // One set of boxes measures the instances without paint, whose shadows are not drawn, apart
+        // from the painted one.
+        let symbols = d.symbol_boxes();
+        let right = |n: &Node| crate::fx::cull_bounds(&symbols, n).unwrap().x1;
+        let (plain, cleared) = (instance(9005, "Dot", vec![]), instance(9006, "Full", vec![clear.clone()]));
+        assert!(right(&plain) < 0.0, "{what}, not painted: {}", right(&plain));
+        assert!(right(&cleared) < 0.0, "{what}, paint taken away: {}", right(&cleared));
+        assert!(right(&changed) >= least, "{what}, painted: {}", right(&changed));
+    }
+}
+
+#[test]
+fn an_overridden_paint_does_not_give_an_instance_room_for_hidden_art() {
+    use vectorcraft_doc::{Effect, NodeId, Symbol, SymbolOverride};
+    // The art is a square with a drop shadow 8 pt to the right and a hidden square 1,000 pt away.
+    let mut d = Document::new(100.0, 100.0);
+    let mut square = rect_node(&mut d, Rect::new(-1.0, -1.0, 1.0, 1.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": 0, "blur": 0}), visible: true };
+    square.appearance.effects.push(shadow);
+    let mut far = rect_node(&mut d, Rect::new(1000.0, -1.0, 1002.0, 1.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    far.visible = false;
+    let group = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(far)]);
+    d.symbols.push(Symbol { dynamic: true, name: "Pair".into(), art: Arc::new(group) });
+    let mut n = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+    n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill: Some(Paint::solid(Color::WHITE)), ..Default::default() }];
+    let right = crate::fx::cull_bounds(&d.symbol_boxes(), &n).unwrap().x1;
+    assert!(right < 100.0, "{right}");
+}
+
+#[test]
+fn outline_view_measures_the_effects_on_an_overridden_paint_in_a_template_layer_of_symbol_art() {
+    use vectorcraft_doc::{Effect, LayerColor, NodeId, Symbol, SymbolOverride};
+    // The art holds a template layer, which Outline view draws as Preview does, with a square from
+    // (-1, -1) to (1, 1) whose fill has no paint and a drop shadow 8 pt to the right.
+    let mut d = Document::new(100.0, 100.0);
+    let mut square = rect_node(&mut d, Rect::new(-1.0, -1.0, 1.0, 1.0), Paint::None, Paint::None, 0.0);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": 0, "blur": 0}), visible: true };
+    square.appearance.items[0].effects_mut().push(shadow);
+    let mut traced = Node::layer(d.alloc_id(), "Template", LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut traced.kind {
+        children.push(Arc::new(square));
+        *template = true;
+    }
+    let group = Node::group(d.alloc_id(), vec![Arc::new(traced)]);
+    d.symbols.push(Symbol { dynamic: true, name: "Traced".into(), art: Arc::new(group) });
+    let plain = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: "Traced".into(), xf: Affine::IDENTITY });
+    let mut changed = plain.clone();
+    let fill = SymbolOverride { path: vec![0, 0], fill: Some(Paint::solid(Color::BLACK)), ..Default::default() };
+    changed.extras_mut().symbol_overrides = vec![fill];
+    let symbols = d.symbol_boxes();
+    let _outline = crate::placed_document::LayerMode { options: false, outline: true, images: false }.enter();
+    let right = |n: &Node| crate::fx::cull_bounds(&symbols, n).unwrap().x1;
+    assert!(right(&plain) < 2.0, "no shadow without paint: {}", right(&plain));
+    assert!(right(&changed) >= 9.0, "the shadow ends at x = 9: {}", right(&changed));
+}
+
+#[test]
 fn a_repeat_of_an_instance_is_culled_by_the_effects_in_its_art() {
     // The instance of the test above as the one copy of a one-by-one grid repeat.
     let mut d = Document::new(100.0, 100.0);

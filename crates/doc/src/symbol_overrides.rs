@@ -144,6 +144,17 @@ pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
     apply_with_plate_strokes(art, overrides, &[]);
 }
 
+/// A copy of symbol art `art` with `overrides` on it ([`apply`]), or `None` when none of them
+/// changes a fill or a stroke: an opacity and a blend mode change no box.
+pub fn repainted(art: &Node, overrides: &[SymbolOverride]) -> Option<Node> {
+    if !overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some()) {
+        return None;
+    }
+    let mut shown = art.clone();
+    apply(&mut shown, overrides);
+    Some(shown)
+}
+
 /// A copy of each object of symbol art `art` that `overrides` changes, with that change.
 pub fn changed_parts<'a>(art: &'a Node, overrides: &'a [SymbolOverride]) -> impl Iterator<Item = Node> + 'a {
     overrides.iter().filter_map(|o| {
