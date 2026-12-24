@@ -1,27 +1,50 @@
-//! The text boxes of a Word 97-2003 document's main text, read as \[MS-DOC\] describes the textbox
-//! document (§2.3.6,
-//! <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/f87b3560-2c23-4d10-9751-ff141d307308>).
+//! The text boxes of a Word 97-2003 document's main text, and those of its headers and footers, read
+//! as \[MS-DOC\] describes the textbox document (§2.3.6,
+//! <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/f87b3560-2c23-4d10-9751-ff141d307308>)
+//! and the header textbox document (§2.3.7,
+//! <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/73923196-74e1-4e69-88b8-d2cc9ac8093b>).
 //!
-//! - The text boxes' text follows the endnotes' in the pieces, `ccpTxbx` characters long. The
-//!   PlcftxbxTxt (§2.8.32) gives each text box its characters and its FTXBXS (§2.9.106), which names
-//!   its shape. A reusable FTXBXS and the last one are no text boxes.
-//! - The text boxes are read in the order of their anchors in the main text, which the PlcfSpa
-//!   (§2.8.27) lists by shape; text boxes with no anchor there (in a group) follow in the order the
-//!   PlcftxbxTxt lists them, and so do those whose anchor can't be read.
+//! - The main text's text boxes follow the endnotes in the pieces, `ccpTxbx` characters long, and
+//!   the headers' and footers' follow those, `ccpHdrTxbx` long. The PlcftxbxTxt (§2.8.32) and the
+//!   PlcfHdrtxbxTxt (§2.8.23) give each text box its characters and its FTXBXS (§2.9.106), which
+//!   names its shape. A reusable FTXBXS and the last one are no text boxes.
+//! - The text boxes are read in the order of their anchors in the text to place, which a PlcfSpa
+//!   (§2.8.27) for each kind lists by shape; text boxes with no anchor there (in a group) follow in
+//!   the order they are listed, and so do those whose anchor can't be read.
 
 use std::ops::Range;
 
 use super::{Char, Fib, Piece, Result, main_text, text, too_long, u16_at, u32_at};
 
-/// The FibRgFcLcb97 pairs of the main text's shape anchors and of its text boxes.
-const PLC_SPA_MOM: usize = 40;
-const PLCF_TXBX_TXT: usize = 56;
+/// The FibRgFcLcb97 pairs of the shape anchors and of the text boxes of the main text, and of the
+/// headers and footers.
+const PLCS: [(usize, usize); 2] = [(40, 56), (41, 58)];
+/// The place of the main text's text boxes in [`Fib::stories`]; the headers' and footers' are next.
+const STORY: usize = 4;
 /// The sizes of a CP, an SPA and an FTXBXS.
 const CP: usize = 4;
 const SPA: usize = 26;
 const FTXBXS: usize = 22;
-/// The place of a text box whose anchor the main text does not have.
+/// The place of a text box whose anchor the text to place does not have.
 const NO_ANCHOR: usize = usize::MAX;
+
+/// Whose text boxes to read: the kinds, as they index the reader's lists.
+#[derive(Clone, Copy)]
+pub(super) enum Owner {
+    MainText = 0,
+    Headers = 1,
+}
+
+/// Where a shape is anchored, the first anchor first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Anchor {
+    /// At this place in the text to place.
+    At(usize),
+    /// In a header or footer that is not placed.
+    LeftOut,
+    /// Where no anchor is.
+    Unread,
+}
 
 /// A text box: its characters, and its shape's identifier (`FTXBXS.lid`).
 struct TextBox {
@@ -53,17 +76,41 @@ pub(super) fn show(boxes: &mut [Start], at: usize) -> bool {
     any
 }
 
-/// Adds the text of each text box to `text`, the main text of the WordDocument stream `wd`, whose
-/// tables are in the stream `table`; where each one is. None, and `text` as it was, when the text
-/// boxes are damaged. The main text and the text boxes together may hold [`text::MAX_TEXT`]
-/// characters.
-pub(super) fn append(text: &mut Vec<Char>, wd: &[u8], table: &[u8], pieces: &[Piece], fib: &Fib, cmd: &str) -> Result<Option<Vec<Start>>> {
-    let Some(boxes) = listed(table, pieces, fib, cmd) else { return Ok(None) };
-    let total = boxes.iter().fold(u64::from(fib.ccp_text), |n, b| n + u64::from(b.cps.end - b.cps.start));
+/// The shape anchors (U+0008) of `text`, one story of the document: each one's character position,
+/// and its place in `text`.
+pub(super) fn anchor_places(text: &[Char]) -> Vec<(u32, Option<usize>)> {
+    let mut cp = 0u32;
+    let mut places = vec![];
+    for (at, ch) in text.iter().enumerate() {
+        if ch.0 == '\u{8}' {
+            places.push((cp, Some(at)));
+        }
+        cp = cp.saturating_add(ch.0.len_utf16() as u32);
+    }
+    places
+}
+
+/// Adds the text of each text box of `owner` to `text`, which holds the owner's own text; where each
+/// one is. The WordDocument stream is `wd`, and the tables are in the stream `table`. `places` are
+/// the owner's anchors, by character position: their places in `text`, or None for one in a header
+/// or footer that is not placed, whose text box is not placed either. None, and `text` as it was,
+/// when the text boxes are damaged. The characters of `text` and the text boxes together may be
+/// [`text::MAX_TEXT`].
+pub(super) fn append(
+    text: &mut Vec<Char>,
+    (owner, places): (Owner, &[(u32, Option<usize>)]),
+    (wd, table): (&[u8], &[u8]),
+    pieces: &[Piece],
+    fib: &Fib,
+    cmd: &str,
+) -> Result<Option<Vec<Start>>> {
+    let Some(boxes) = listed(owner, table, pieces, fib, cmd) else { return Ok(None) };
+    let used: u64 = text.iter().map(|c| c.0.len_utf16() as u64).sum();
+    let total = boxes.iter().fold(used, |n, b| n + u64::from(b.cps.end - b.cps.start));
     if total > text::MAX_TEXT as u64 {
         return Err(too_long(cmd));
     }
-    let anchors = anchors(text, table, fib, cmd);
+    let anchors = anchors(owner, places, table, fib, cmd);
     let mut read = Vec::with_capacity(boxes.len());
     for b in &boxes {
         let Ok(chars) = main_text(wd, &clipped(pieces, &b.cps), b.cps.end - b.cps.start, cmd) else { return Ok(None) };
@@ -71,7 +118,9 @@ pub(super) fn append(text: &mut Vec<Char>, wd: &[u8], table: &[u8], pieces: &[Pi
         // be read, and so does every shape without a list.
         let (anchor, unread) = match &anchors {
             Some(anchors) => match anchors.binary_search_by_key(&b.shape, |a| a.0).ok().and_then(|i| anchors.get(i)) {
-                Some(&(_, anchor)) => (anchor, anchor == NO_ANCHOR),
+                Some((_, Anchor::At(at))) => (*at, false),
+                Some((_, Anchor::LeftOut)) => continue,
+                Some((_, Anchor::Unread)) => (NO_ANCHOR, true),
                 None => (NO_ANCHOR, false),
             },
             None => (NO_ANCHOR, true),
@@ -87,17 +136,18 @@ pub(super) fn append(text: &mut Vec<Char>, wd: &[u8], table: &[u8], pieces: &[Pi
     Ok(Some(out))
 }
 
-/// The text boxes the PlcftxbxTxt lists, in its order; None when it is missing or damaged, or
-/// when the pieces don't cover the text boxes' text.
-fn listed(table: &[u8], pieces: &[Piece], fib: &Fib, cmd: &str) -> Option<Vec<TextBox>> {
-    let [footnotes, headers, comments, endnotes, len, _] = fib.stories;
+/// The text boxes the PlcftxbxTxt or PlcfHdrtxbxTxt of `owner` lists, in its order; None when it is
+/// missing or damaged, or when the pieces don't cover the text boxes' text.
+fn listed(owner: Owner, table: &[u8], pieces: &[Piece], fib: &Fib, cmd: &str) -> Option<Vec<TextBox>> {
+    let story = STORY + owner as usize;
+    let len = *fib.stories.get(story)?;
     if len == 0 {
         return Some(vec![]);
     }
-    let start = [footnotes, headers, comments, endnotes].into_iter().try_fold(fib.ccp_text, u32::checked_add)?;
+    let start = fib.stories.iter().take(story).try_fold(fib.ccp_text, |n, len| n.checked_add(*len))?;
     let end = start.checked_add(len)?;
     pieces.last().filter(|p| p.end >= end)?;
-    let plc = fib.part(table, PLCF_TXBX_TXT, cmd).ok()??;
+    let plc = fib.part(table, PLCS.get(owner as usize)?.1, cmd).ok()??;
     let n = entries(plc, FTXBXS)?;
     // The list covers the text boxes' text, from its first character to its last or the one before.
     if n < 2 || u32_at(plc, 0)? != 0 || u32_at(plc, CP * n)?.saturating_add(1) < len {
@@ -119,21 +169,12 @@ fn listed(table: &[u8], pieces: &[Piece], fib: &Fib, cmd: &str) -> Option<Vec<Te
     Some(out)
 }
 
-/// The shape anchors (U+0008) of the main text `text`, as each shape's identifier (`Spa.lid`) and
-/// its anchor's place in `text`, ordered by shape. An entry whose character position holds no anchor
-/// gives its shape [`NO_ANCHOR`]. None when the PlcfSpa has a wrong size, or is missing or
-/// empty though the text has anchors.
-fn anchors(text: &[Char], table: &[u8], fib: &Fib, cmd: &str) -> Option<Vec<(u32, usize)>> {
-    // The places of the main text's anchors by character position.
-    let mut cp = 0u32;
-    let mut places = vec![];
-    for (at, ch) in text.iter().enumerate() {
-        if ch.0 == '\u{8}' {
-            places.push((cp, at));
-        }
-        cp = cp.saturating_add(ch.0.len_utf16() as u32);
-    }
-    let plc = match fib.part(table, PLC_SPA_MOM, cmd).ok()? {
+/// The shapes the PlcfSpa of `owner` lists, as each one's identifier (`Spa.lid`) and its anchor
+/// among `places`, ordered by shape. An entry whose character position holds no anchor gives its
+/// shape [`Anchor::Unread`]. None when the PlcfSpa has a wrong size, or is missing or empty though
+/// the text has anchors.
+fn anchors(owner: Owner, places: &[(u32, Option<usize>)], table: &[u8], fib: &Fib, cmd: &str) -> Option<Vec<(u32, Anchor)>> {
+    let plc = match fib.part(table, PLCS.get(owner as usize)?.0, cmd).ok()? {
         Some(plc) if plc.len() > CP => plc,
         // No list, or one with no entries.
         _ if places.is_empty() => return Some(vec![]),
@@ -143,9 +184,10 @@ fn anchors(text: &[Char], table: &[u8], fib: &Fib, cmd: &str) -> Option<Vec<(u32
     let anchor = |i: usize| {
         let cp = u32_at(plc, CP * i)?;
         let place = places.binary_search_by_key(&cp, |p| p.0).ok().and_then(|place| places.get(place));
-        Some((u32_at(plc, CP * (n + 1) + SPA * i)?, place.map_or(NO_ANCHOR, |p| p.1)))
+        let anchor = place.map_or(Anchor::Unread, |p| p.1.map_or(Anchor::LeftOut, Anchor::At));
+        Some((u32_at(plc, CP * (n + 1) + SPA * i)?, anchor))
     };
-    let mut out = (0..n).map(anchor).collect::<Option<Vec<(u32, usize)>>>()?;
+    let mut out = (0..n).map(anchor).collect::<Option<Vec<(u32, Anchor)>>>()?;
     out.sort_unstable();
     // A shape listed twice has its first anchor.
     out.dedup_by_key(|a| a.0);

@@ -17408,21 +17408,30 @@ text is read, then the text of its text boxes, each from a new paragraph after t
 anchors (text boxes in a group have none of their own and come last), then its footnotes and then its endnotes, each
 from a new paragraph in the order of their references. The reference of an automatically numbered note, and the place of
 the number in the note's text, are placed as numbers counted through the document: 1, 2, 3 for footnotes and i, ii, iii
-for endnotes, whatever number format, starting number or restarts the document sets. Table cells are separated by tabs
-and each row is a paragraph, and a field places as its result. Hidden and deleted text, field instructions, pictures and
-embedded objects, symbols that name their own font, headers, footers and comments are left out, and so are a text box
-anchored in text that is left out, a note referred to in such text, and text boxes and notes that can't be read. A text
-box whose anchor can't be read is placed after the other text boxes, in the order the document lists them, even when it
-is anchored in hidden or deleted text, and a warning says so. That holds for every text box when the list of anchors has
-a wrong size or is missing though the main text has anchors, and otherwise for the text boxes whose own entry gives a
-position that holds no anchor; anchors in placed text that no text box takes count as pictures.
+for endnotes, whatever number format, starting number or restarts the document sets. The headers and footers come last,
+each from a new paragraph and each one once, not once for each page: for each section its headers and then its footers,
+those of the first page, of odd pages (every page, when even pages have none of their own) and of even pages. One that a
+section takes from the section before it is not placed again, a header that several sections each hold a copy of places
+once for each copy, and one for first or even pages that no section uses is left out with a warning. The text of the
+text boxes in headers and footers follows them by the same rules as that of the main text's text boxes; a text box
+anchored in a header or footer that is not placed is left out with it, and one in a group, which has no anchor of its
+own, is always placed. The headers and footers of a section whose text is hidden or deleted are placed like those of
+any other section. Table cells are separated by tabs and each row is a paragraph, and a field, a page number included,
+places as its result. Hidden and deleted text, field instructions, pictures and embedded objects, symbols that name their own font and comments are left out, and so are a
+text box anchored in text that is left out, a note referred to in such text, and text boxes, notes, headers and footers
+that can't be read; the text boxes of headers and footers that can't be read are left out with them. A text box whose
+anchor can't be read is placed after the other text boxes, in the order the document lists them, even when it is
+anchored in hidden or deleted text or in a header that is not placed, and a warning says so. That holds for every text
+box when the list of anchors has a wrong size or is missing though the main text has anchors, and otherwise for the text
+boxes whose own entry gives a position that holds no anchor; the text boxes of headers and footers have a list of
+their own. Anchors in placed text that no text box takes count as pictures.
 `warnings` names each kind of content left out or changed once (pictures and objects, symbols, fields, tracked changes,
-tables, text boxes, footnotes, endnotes, and the other stories the document has); a field with no result is left out
+tables, text boxes, footnotes, endnotes, headers and footers, and comments); a field with no result is left out
 with its own warning. A document last saved with fast save places as it was last saved, with the formatting its piece
 table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
 are refused, and so are a stream larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
-property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties
+sections, property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties
 that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones and those in field instructions counted) or runs of
 placed type, one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each

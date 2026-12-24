@@ -28,8 +28,8 @@
 //! - A Word document (`.docx`) becomes area type with the character and paragraph formatting its
 //!   styles and direct formatting give ([`docx`]).
 //! - A Word 97-2003 document (`.doc`) becomes area type the same way, its main text and then its
-//!   text boxes', footnotes' and endnotes' text read from its compound file, with a warning for each
-//!   kind of content left out ([`doc`]).
+//!   text boxes', footnotes', endnotes', headers' and footers' text read from its compound file, with
+//!   a warning for each kind of content left out ([`doc`]).
 //! - A VectorCraft document placed from a file with Link (the default) becomes a placed document:
 //!   one locked object showing the artboard `page`, linked to the file and read again when it
 //!   changes ([`document`]); without Link, an editable copy of its art.
