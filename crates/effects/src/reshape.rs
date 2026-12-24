@@ -4702,7 +4702,7 @@ fn put_back_inlines(art: &mut Node, held: Vec<(usize, Node)>) {
 /// Largest factor a Transform effect's Scale Strokes & Effects scales one object's strokes by
 /// (its copies stop before one would take more), so stroke weights stay finite where the geometry
 /// doesn't grow with them (a horizontal line stretched vertically).
-const MAX_STROKE_SCALE: f64 = 1.0e6;
+pub(crate) const MAX_STROKE_SCALE: f64 = 1.0e6;
 
 /// How a Transform effect with `options` scales what it maps: strokes, effects and patterns as
 /// its options say.
