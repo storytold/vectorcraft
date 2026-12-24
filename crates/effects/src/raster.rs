@@ -734,6 +734,10 @@ const MAX_IMAGE_PLACES: usize = 1001;
 /// earlier Rasterize effects are drawn again for the raster effects after a later one.
 const MAX_IMAGE_DRAWS: usize = 4 * MAX_IMAGE_PLACES;
 
+/// Most images that Transform effects place inside one another, each made by a Rasterize effect of
+/// what the one before it places: each is measured and drawn within the next.
+const MAX_IMAGE_DEPTH: usize = 8;
+
 /// What a visible effect listed after a Rasterize effect does to its image ([`last_image_run`]).
 enum ImageStep {
     /// A Transform effect that moves or copies the image, and how many places it makes of one.
@@ -761,6 +765,8 @@ struct ImageDraws {
     paints: usize,
     /// Whether a Transform effect puts it anywhere.
     moved: bool,
+    /// How many earlier placed images are nested in it.
+    depth: usize,
     /// Draws of the images of earlier Rasterize effects each time this image is made, at most
     /// [`MAX_IMAGE_DRAWS`].
     earlier: usize,
@@ -768,7 +774,7 @@ struct ImageDraws {
 
 impl ImageDraws {
     fn new() -> Self {
-        ImageDraws { places: 1, draws: 1, made: 1, paints: 0, moved: false, earlier: 0 }
+        ImageDraws { places: 1, draws: 1, made: 1, paints: 0, moved: false, depth: 0, earlier: 0 }
     }
 
     /// The draws of the image, and those of the images of earlier Rasterize effects, for the raster
@@ -778,18 +784,19 @@ impl ImageDraws {
         (self.draws.saturating_mul(again), self.earlier.saturating_mul(self.made).saturating_mul(again))
     }
 
-    /// Whether these stay within [`MAX_IMAGE_PLACES`] and [`MAX_IMAGE_DRAWS`].
+    /// Whether these stay within [`MAX_IMAGE_DEPTH`], [`MAX_IMAGE_PLACES`] and [`MAX_IMAGE_DRAWS`].
     fn fit(&self) -> bool {
         let (draws, earlier) = self.drawn();
-        self.places <= MAX_IMAGE_PLACES && draws <= MAX_IMAGE_DRAWS && earlier <= MAX_IMAGE_DRAWS
+        self.depth <= MAX_IMAGE_DEPTH && self.places <= MAX_IMAGE_PLACES && draws <= MAX_IMAGE_DRAWS && earlier <= MAX_IMAGE_DRAWS
     }
 
     /// The draws of the image that a later Rasterize effect makes of all this one draws. Past the
     /// limits that image is made of the moved art instead.
     fn imaged(&self) -> Self {
         let (draws, earlier) = self.drawn();
-        let earlier = if self.fit() { draws.saturating_add(earlier).min(MAX_IMAGE_DRAWS) } else { 1 };
-        ImageDraws { earlier, ..Self::new() }
+        let (depth, earlier) =
+            if self.fit() { (self.depth + usize::from(self.moved), draws.saturating_add(earlier).min(MAX_IMAGE_DRAWS)) } else { (0, 1) };
+        ImageDraws { depth, earlier, ..Self::new() }
     }
 
     /// A Transform effect puts the image in `n` places for each of its own.

@@ -619,6 +619,9 @@ fn raster_effects_after_the_transform_split_the_list() {
         // 11 places drawn twice, in 91 places, drawn twice.
         (vec![rasterize(), copies(10), shadow(), copies(90), shadow()], Some(4)),
         (vec![rasterize(), copies(10), shadow(), copies(90), shadow(), shadow()], None),
+        // Eight placed images inside the last one, and nine.
+        (std::iter::repeat_with(|| [rasterize(), scale()]).take(9).flatten().chain([shadow()]).collect(), Some(18)),
+        (std::iter::repeat_with(|| [rasterize(), scale()]).take(10).flatten().chain([shadow()]).collect(), None),
         // The image of an earlier Rasterize effect is drawn in its 1001 places again for each of
         // the shadows around the later one.
         (vec![rasterize(), copies(1000), rasterize(), scale(), shadow(), shadow(), shadow()], Some(4)),

@@ -835,6 +835,20 @@ fn a_feather_after_the_transform_follows_the_placed_image_on_white() {
     }
 }
 
+/// An Inner Glow from the edge after a Transform effect whose copies overlap glows along the edge
+/// of all the placed images together, not where two of them overlap.
+#[test]
+fn an_inner_glow_after_overlapping_copies_follows_their_outer_edge() {
+    let glow = ("stylize.innerGlow", json!({"mode": "normal", "opacity": 100, "blur": 2, "color": "#0000ff", "source": "edge"}));
+    let fx = [("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"moveH": 10, "copies": 1})), glow];
+    // Images on white over 10..30 and 20..40 pt.
+    let r = draw(&doc(triangle(), &fx, 72.0), 10.0, 400);
+    let (edge, overlap) = (pixel(&r, 102, 200), pixel(&r, 250, 200));
+    assert!(edge[3] == 255 && edge[0] < 200, "the left edge glows: {edge:?}");
+    // White and the red triangle both have full red: only the glow would take it away.
+    assert!(overlap[3] == 255 && overlap[0] >= 250, "{overlap:?}");
+}
+
 /// A geometry effect listed after the Transform effect reshapes the art, so Rasterize makes its
 /// image of the reshaped art, and the raster effects after it paint around that image: the canvas
 /// draws the same as with Rasterize listed after the geometry effect.

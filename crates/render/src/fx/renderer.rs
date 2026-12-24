@@ -1409,6 +1409,11 @@ impl Renderer {
         let opts = shadows_only.map(|f| crate::RenderOptions { shadows_only: false, ..f.opts.clone() });
         let whole = opts.as_ref().map(|opts| Frame { opts, ..*f });
         let f = whole.as_ref().unwrap_or(f);
+        // As above, for a Bitmap drawn inside the darkened content of another object's shadow. Only
+        // effects that change the content are left after a Rasterize here.
+        let bitmap = matches!(rfx.first(), Some(RasterFx::Rasterize(r)) if transparent_bitmap(r));
+        let undarkened = bitmap.then(|| Frame { ink: f.ink.base(), ..*f });
+        let f = undarkened.as_ref().unwrap_or(f);
         let reach = content.reach;
         // The `Arc` drawn: the caller's, or the node `draw_arc` is drawing.
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
@@ -1532,10 +1537,21 @@ impl Renderer {
                 } else {
                     // Everything outside the shape, so the glow bleeds in from the edges.
                     let pad = blur * 2.0 + 4.0 * fr.px;
-                    let mut inv = g.bounding_box().inflate(pad, pad).to_path(0.1);
-                    inv.extend(g.iter());
-                    c.set_fill_rule(peniko::Fill::EvenOdd);
-                    c.fill_path(&inv);
+                    let around = g.bounding_box().inflate(pad, pad);
+                    let subpaths = g.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
+                    if rule == FillRule::NonZero && subpaths > 1 {
+                        // Subpaths that overlap, as the places of an image can, are cut out as one.
+                        c.fill_rect(&around);
+                        c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
+                        c.set_fill_rule(peniko::Fill::NonZero);
+                        c.fill_path(g);
+                        c.pop_layer();
+                    } else {
+                        let mut inv = around.to_path(0.1);
+                        inv.extend(g.iter());
+                        c.set_fill_rule(peniko::Fill::EvenOdd);
+                        c.fill_path(&inv);
+                    }
                 }
                 c.pop_layer();
             });
