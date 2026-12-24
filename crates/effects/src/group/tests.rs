@@ -2828,6 +2828,205 @@ fn one_cell(member: Node) -> Node {
     Node::new(NodeId(12), NodeKind::Repeat(grid))
 }
 
+/// `n` on a plane in perspective: a point at x is drawn at x / (1 + x / 1000), and its y shrinks alike.
+fn on_plane(mut n: Node) -> Node {
+    let projection = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0];
+    let at = vectorcraft_doc::PerspectiveAttachment { projection: Some(projection), ..Default::default() };
+    n.extras_mut().perspective = Some(Box::new(at));
+    n
+}
+
+/// A symbol instance in perspective takes part in a Pathfinder operation as the canvas draws it, its
+/// own effect first and then projected, also in a group with an effect, a blend and a repeat, each with
+/// and without an effect around it, and in the symbol of an instance there.
+#[test]
+fn an_instance_in_perspective_takes_part_projected_in_groups_with_effects_blends_and_repeats() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    let square = || Node::group(NodeId(20), vec![Arc::new(square_at_100())]);
+    let moved = |n: Node| with_effect(n, effect("distort.transform", serde_json::json!({"moveH": 50})));
+    let group = |n: Node| Node::group(NodeId(10), vec![Arc::new(n)]);
+    let plain = instance_of(7, "s");
+    let arc = effect("warp.arc", serde_json::json!({"bend": 40.0}));
+    for (what, flat) in [("plain", plain.clone()), ("offset", with_effect(plain.clone(), offset_10())), ("arc", with_effect(plain, arc))] {
+        let nested = on_plane(flat.clone());
+        let doc = doc_with_symbols(vec![("s", square()), ("outer", Node::group(NodeId(21), vec![Arc::new(nested.clone())]))]);
+        // What the canvas draws for the instance on its own.
+        let drawn = crate::reshape::reshape(Some(&doc), &nested, Some(&square())).unwrap();
+        let ([want], [without]) = (&leaf_boxes(&doc, &drawn)[..], &leaf_boxes(&doc, &flat)[..]) else { panic!("{what}: one shape each") };
+        assert!(want.x1 < without.x1 - 10.0, "{what}: {want:?} is projected, {without:?} is not");
+        for member in [nested.clone(), instance_of(6, "outer")] {
+            let kinds = ["Pathfinder", "compound shape"];
+            let results = united(&doc, &moved(group(member.clone()))).into_iter().zip(united(&doc, &moved(group(drawn.clone()))));
+            for (kind, (got, want)) in kinds.into_iter().zip(results) {
+                assert!((got.0 - want.0).abs() < 0.1 && near(got.1, want.1), "{what}, {kind}: {got:?}, not {want:?}");
+            }
+            // The keys are one above the other, so each step has the same left and right side.
+            let mut below = member.clone();
+            below.id = NodeId(8);
+            if let NodeKind::SymbolInstance { xf, .. } = &mut below.kind {
+                *xf = craft_geom::Affine::translate((0.0, 400.0));
+            }
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+            let blend = Node::new(NodeId(11), NodeKind::Blend { children: vec![Arc::new(member.clone()), Arc::new(below)], spec });
+            for (around, live, count) in [("blend", blend, 3), ("repeat", one_cell(member), 1)] {
+                for (dx, n) in [(0.0, live.clone()), (50.0, moved(live))] {
+                    let boxes = leaf_boxes(&doc, &n);
+                    assert_eq!(boxes.len(), count, "{what}, {around}, moved by {dx}");
+                    for b in boxes {
+                        let sides = [b.x0 - want.x0 - dx, b.x1 - want.x1 - dx];
+                        assert!(sides.iter().all(|d| d.abs() < 1e-3), "{what}, {around}, moved by {dx}: {b:?}, not {want:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An envelope bends the flat art of an instance in perspective, as the canvas does, also of one in the
+/// symbol of an instance in it.
+#[test]
+fn an_envelope_bends_the_flat_art_of_an_instance_in_perspective() {
+    let flat = with_effect(instance_of(7, "s"), offset_10());
+    let boxes = |nested: Node, member: Node| {
+        let doc = doc_with_symbols(vec![
+            ("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])),
+            ("outer", Node::group(NodeId(21), vec![Arc::new(nested)])),
+        ]);
+        leaf_boxes(&doc, &arc_envelope(41, member))
+    };
+    let outer = || instance_of(6, "outer");
+    for (what, member, flat_member) in [("direct", on_plane(flat.clone()), flat.clone()), ("nested", outer(), outer())] {
+        let (got, want) = (boxes(on_plane(flat.clone()), member), boxes(flat.clone(), flat_member));
+        assert_eq!((got.len(), want.len()), (2, 2), "{what}");
+        for (a, b) in got.into_iter().zip(want) {
+            assert!(near(a, b), "{what}: {a:?}, not {b:?}");
+        }
+    }
+}
+
+/// Outside a Pathfinder operation, evaluating a group leaves an instance in perspective an instance on
+/// its plane, with and without an effect of its own, for the canvas and the exports to draw.
+#[test]
+fn evaluating_a_group_leaves_an_instance_in_perspective_on_its_plane() {
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())]))]);
+    for (what, instance) in [("plain", instance_of(7, "s")), ("offset", with_effect(instance_of(7, "s"), offset_10()))] {
+        let n = on_plane(instance);
+        for around in [Node::group(NodeId(10), vec![Arc::new(n.clone())]), one_cell(n.clone())] {
+            let art = crate::reshape::outlined_members(Some(&doc), &around);
+            let mut left = vec![];
+            art.walk(&mut |c| {
+                if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
+                    left.push((c.projection().map(|h| h.to_array()), c.appearance.effects.len(), c.extras().inside_symbols.is_some()));
+                }
+            });
+            assert_eq!(left, [(n.projection().map(|h| h.to_array()), n.appearance.effects.len(), false)], "{what}");
+        }
+    }
+}
+
+/// The art of instances in perspective with effects in a blend counts toward the symbol art of the
+/// operation, which is refused with room for one object less.
+#[test]
+fn the_art_of_a_blends_instances_in_perspective_counts_toward_the_symbol_art() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())]))]);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let keys = [(6, 0.0), (7, 400.0)].map(|(id, y)| {
+        let xf = craft_geom::Affine::translate((0.0, y));
+        let key = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "s".into(), xf });
+        Arc::new(on_plane(with_effect(key, offset_10())))
+    });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(NodeId(11), NodeKind::Blend { children: keys.into(), spec });
+    let nodes = SymbolNodes::default();
+    shape_art_in(Some(&doc), &blend, Some(&hook), &nodes).unwrap();
+    let used = crate::SYMBOL_ART_MAX_NODES - nodes.left();
+    // The group of each of the three instances, that of the symbol and the square.
+    assert!(used >= 9, "{used}");
+    for (room, spent) in [(used, false), (used - 1, true)] {
+        nodes.restart_with(room);
+        let _ = shape_art_in(Some(&doc), &blend, Some(&hook), &nodes);
+        assert_eq!(nodes.spent(), spent, "room for {room} of {used}");
+    }
+}
+
+/// The copies that an instance's Transform effect makes in a repeat of an instance in perspective nested
+/// in its symbol count toward the symbol art with all the objects of that instance: 301 copies of more
+/// than twenty squares do not fit in 5,000 objects.
+#[test]
+fn the_copies_of_a_nested_instance_in_perspective_in_a_repeat_count_with_all_its_art() {
+    let squares = Node::group(NodeId(20), (30..50).map(|id| Arc::new(white_square(id))).collect());
+    let nested = on_plane(with_effect(instance_of(7, "squares"), offset_10()));
+    let doc = doc_with_symbols(vec![("squares", squares), ("held", Node::group(NodeId(21), vec![Arc::new(nested)]))]);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let copies = effect("distort.transform", serde_json::json!({"moveH": 0.01, "copies": 300}));
+    let repeat = one_cell(with_effect(instance_of(6, "held"), copies));
+    for (room, spent) in [(5000, true), (crate::SYMBOL_ART_MAX_NODES, false)] {
+        let nodes = SymbolNodes::default();
+        nodes.restart_with(room);
+        let _ = shape_art_in(Some(&doc), &repeat, Some(&hook), &nodes);
+        assert_eq!(nodes.spent(), spent, "room for {room}");
+    }
+}
+
+/// The effect of an instance in a repeat, itself in the symbol of an instance in perspective, runs
+/// before the projection of that instance in a group with an effect: the 100 pt square is offset by
+/// 10 pt to 90 and 210, and then projected.
+#[test]
+fn the_effects_in_the_live_objects_of_an_instance_in_perspective_run_before_its_projection() {
+    let shadow = effect("stylize.dropShadow", serde_json::json!({}));
+    let repeat = with_effect(one_cell(with_effect(instance_of(7, "s"), offset_10())), shadow);
+    let doc = doc_with_symbols(vec![
+        ("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])),
+        ("outer", Node::group(NodeId(21), vec![Arc::new(repeat)])),
+    ]);
+    let moved = effect("distort.transform", serde_json::json!({"moveH": 50}));
+    let group = with_effect(Node::group(NodeId(10), vec![Arc::new(on_plane(instance_of(6, "outer")))]), moved);
+    let boxes = leaf_boxes(&doc, &group);
+    let [b] = boxes[..] else { panic!("one shape, not {boxes:?}") };
+    let sides = [90.0, 210.0].map(|x| x / (1.0 + x / 1000.0) + 50.0);
+    assert!((b.x0 - sides[0]).abs() < 1e-3 && (b.x1 - sides[1]).abs() < 1e-3, "{b:?}, not {sides:?}");
+}
+
+/// An instance whose linked opacity mask holds an image keeps its own effect after that of the group
+/// around it also in the symbol of an instance in perspective, whose other art that effect reaches: the
+/// 100 pt square and the one beside it are halved, and the second is then offset by 10 pt.
+#[test]
+fn an_instance_with_a_mask_in_the_symbol_of_one_in_perspective_takes_part_with_its_effect_last() {
+    let masked = masked_by(with_effect(instance_of(7, "s"), offset_10()), image_node(4), true);
+    let widths = |outer: Node| -> Vec<f64> {
+        let doc = doc_with_symbols(vec![
+            ("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])),
+            ("outer", Node::group(NodeId(21), vec![Arc::new(square_at_100()), Arc::new(masked.clone())])),
+        ]);
+        let group = with_effect(Node::group(NodeId(10), vec![Arc::new(outer)]), scaled(50.0));
+        leaf_boxes(&doc, &group).iter().map(|b| b.width()).collect()
+    };
+    let flat = widths(instance_of(6, "outer"));
+    assert_eq!(flat.iter().map(|w| w.round()).collect::<Vec<_>>(), [50.0, 70.0]);
+    let got = widths(on_plane(instance_of(6, "outer")));
+    let [square, _] = got[..] else { panic!("two shapes, not {got:?}") };
+    let want = (200.0 / 1.2 - 100.0 / 1.1) / 2.0;
+    assert!((square - want).abs() < 1e-3, "{square}, not {want}");
+}
+
+/// An instance with an effect in the art of its own symbol adds nothing in a group with an effect and in
+/// a repeat with and without one, also in perspective: the 100 pt square takes part once.
+#[test]
+fn a_symbol_in_itself_takes_part_once_in_a_group_with_an_effect_and_in_a_repeat() {
+    let moved = |n: Node| with_effect(n, effect("distort.transform", serde_json::json!({"moveH": 50})));
+    let inner = with_effect(instance_of(7, "s"), offset_10());
+    for (what, inner) in [("flat", inner.clone()), ("in perspective", on_plane(inner))] {
+        let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100()), Arc::new(inner)]))]);
+        let member = || instance_of(6, "s");
+        let group = moved(Node::group(NodeId(10), vec![Arc::new(member())]));
+        for (around, n) in [("group", group), ("repeat", one_cell(member())), ("repeat with an effect", moved(one_cell(member())))] {
+            let widths: Vec<f64> = leaf_boxes(&doc, &n).iter().map(|b| b.width().round()).collect();
+            assert_eq!(widths, [100.0], "{what}, {around}");
+        }
+    }
+}
+
 /// In a group with an effect, the offset of an instance's fill reaches the art of a repeat that has an
 /// effect of its own as it does that of one without: the 100 pt square is 120 pt wide in both.
 #[test]

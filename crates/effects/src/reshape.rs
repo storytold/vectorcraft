@@ -2107,7 +2107,8 @@ enum InstanceEffects<'a> {
     /// The art that this gives replaces the instance, and an empty group does when it gives none.
     Draw(OutlineHook<'a>),
     /// The art carries the instance's own effects, for the caller to apply: before the effects of the
-    /// live object around the instance, and after the map of an envelope around it.
+    /// live object around the instance, and after the map of an envelope around it. That of an instance
+    /// in perspective outside an envelope has them applied ([`crate::group::instance_on_plane`]).
     Carry,
 }
 
@@ -2189,7 +2190,8 @@ impl SymbolNodes {
 /// they are. A visible instance with geometry effects of its own stays too, unless `nodes` says
 /// that `outline` applies them ([`SymbolNodes::with_drawn_instances`]). When `n` is a live object,
 /// and inside an envelope, its art carries them, for the caller to apply as those of the other
-/// objects in it. Type in the clipping path of a clip group that an envelope maps is outlined
+/// objects in it. Outside an envelope, the art of an instance in perspective is on its plane, its own
+/// effects applied first. Type in the clipping path of a clip group that an envelope maps is outlined
 /// without its frame and inline graphics, laid out with the room they take, so the group clips to
 /// its letters. What clipping type paints becomes art beside that region
 /// ([`separate_clipping_text_paint`]). The symbols of the art come from `doc`, and the swatches and
@@ -2430,10 +2432,12 @@ fn note_instances(n: &Node, out: &mut FinishedInstances) {
 /// ([`SymbolNodes::charge_with_masks`]). In an inline graphic, the depth limit records a dropped
 /// graphic ([`note_inline_instance_past_depth`]). When `outline` itself gives nested instances as
 /// their art ([`inline_member_art`]) and stops at that limit, the instances left in its art stay as
-/// they are. `effects` is for the instances inside the art. When the art carries the effects of `n`
-/// ([`InstanceEffects::Carry`]), the raster effects inside it follow the Transform effects of `n` as
-/// well ([`later_effects_of`]), and the copies that those ask for count toward `nodes` too, multiplied
-/// with those the art inside carries.
+/// they are. Any other `outline` gives the art without the geometry effects of the instance's active
+/// fill and stroke, which it then carries ([`add_instance_row_effects`]), except for an envelope
+/// ([`SymbolNodes::in_envelope`]). `effects` is for the instances inside the art. When the art
+/// carries the effects of `n` ([`InstanceEffects::Carry`]), the raster effects inside it follow the
+/// Transform effects of `n` as well ([`later_effects_of`]), and the copies that those ask for count
+/// toward `nodes` too, multiplied with those the art inside carries.
 fn art_of(
     doc: Option<&Document>,
     paint_doc: Option<&Document>,
@@ -2455,7 +2459,13 @@ fn art_of(
         return None;
     }
     let past_depth = INSTANCES_PAST_DEPTH.get();
-    let art = outline(n).filter(|art| nodes.charge_with_masks(art))?;
+    let mut art = outline(n)?;
+    if !nodes.drawn_instances && !nodes.in_envelope() {
+        add_instance_row_effects(paint_doc, n, &mut art);
+    }
+    if !nodes.charge_with_masks(&art) {
+        return None;
+    }
     let mut inside = shown.to_vec();
     inside.push(symbol.clone());
     if INSTANCES_PAST_DEPTH.get() != past_depth {
@@ -2498,8 +2508,11 @@ pub(crate) fn in_place_of(mut art: Node, n: &Node) -> Node {
 
 /// Replace every symbol instance under `n` for which [`art_of`] gives art by that art, with the
 /// instances' own geometry effects as `effects` says. Nothing draws those of an instance in a hidden
-/// object, so its art stands for it. `shown` names the symbols whose art `n` is in, outermost first.
-/// The instances in `finished` stay.
+/// object, so its art stands for it. Outside an envelope, which bends the flat art, the art of an
+/// instance in perspective is the one on its plane ([`crate::group::instance_on_plane`]), with its own
+/// geometry effects applied where that of others carries theirs. `shown` names the symbols whose art
+/// `n` is in, outermost first, and an instance that stays keeps those names
+/// ([`vectorcraft_doc::NodeExtras::inside_symbols`]). The instances in `finished` stay.
 fn instances_as_art(
     doc: Option<&Document>,
     paint_doc: Option<&Document>,
@@ -2517,9 +2530,12 @@ fn instances_as_art(
             if finished.contains_key(&Arc::as_ptr(c)) {
                 continue;
             }
+            let on_plane = matches!(effects, InstanceEffects::Stay | InstanceEffects::Carry) && c.projection().is_some() && !nodes.in_envelope();
             let art = match effects {
-                InstanceEffects::Stay if has_instance_geometry(c) => continue,
+                InstanceEffects::Stay if has_instance_geometry(c) => None,
                 InstanceEffects::Draw(draw) if has_instance_geometry(c) || c.projection().is_some() => draw(c),
+                // The projection runs after the instance's own effects, so its art cannot carry them.
+                _ if on_plane => crate::group::instance_on_plane(paint_doc, c, outline, nodes),
                 _ => art_of(doc, paint_doc, c, outline, (nodes, shown), effects),
             };
             let art = match effects {
@@ -2529,15 +2545,17 @@ fn instances_as_art(
             };
             if let Some(art) = art {
                 let mut art = in_place_of(art, c);
-                if matches!(effects, InstanceEffects::Draw(_)) {
+                if on_plane || matches!(effects, InstanceEffects::Draw(_)) {
                     // A Pathfinder effect around it takes the objects of a group without the
                     // group's transparency.
                     crate::group::transparency_onto_members(&mut art);
                 }
-                if matches!(effects, InstanceEffects::Carry) && !geometry_effects(c).is_empty() {
+                if matches!(effects, InstanceEffects::Carry) && !on_plane && !geometry_effects(c).is_empty() {
                     art.appearance.effects = crate::group::effects_for_art(c);
                 }
                 *c = Arc::new(art);
+            } else if !shown.is_empty() && !matches!(effects, InstanceEffects::InArt) {
+                Arc::make_mut(c).extras_mut().inside_symbols = Some(shown.into());
             }
         } else if c.children().is_some() {
             let _later = later_effects_of(c);

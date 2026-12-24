@@ -230,9 +230,9 @@ fn art_total(n: &Node) -> Option<PlacedTotal> {
 
 /// The art `hook` gives symbol instance `n`, with the live objects and the instances of other symbols
 /// inside it given as their art ([`crate::reshape::symbol_art_with`]). The art of each of those
-/// instances carries the geometry effects of its own active fill and stroke ([`art_with_rows`]), and
-/// one with geometry effects of its own or in perspective is drawn with them, as it is outside a
-/// symbol ([`instance_as_drawn`]). An instance that [`stays_with_effects`] stays in the art, for
+/// instances carries the geometry effects of its own active fill and stroke, and one with geometry
+/// effects of its own or in perspective is drawn with them, as it is outside a symbol
+/// ([`instance_as_drawn`]). An instance that [`stays_with_effects`] stays in the art, for
 /// [`draw_left_instances`], with the names of the symbols around it
 /// ([`vectorcraft_doc::NodeExtras::inside_symbols`]). `None` when `n` is inside the art of its own symbol
 /// or [`vectorcraft_doc::depth::MAX_DEPTH`] symbols deep ([`SHOWN`]), and when `nodes` has no room
@@ -263,18 +263,7 @@ fn instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &Sym
         left.extras_mut().inside_symbols = Some(names);
         Some(left)
     };
-    Some(crate::reshape::symbol_art_with(doc, &art, &|m: &Node| art_with_rows(doc, m, hook, nodes), &draw, nodes, &shown))
-}
-
-/// The art `hook` gives `m`. That of a symbol instance carries the geometry effects of the instance's
-/// active fill and stroke ([`crate::reshape::add_instance_row_effects`]), except for an envelope
-/// ([`SymbolNodes::in_envelope`]).
-fn art_with_rows(doc: Option<&Document>, m: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
-    let mut art = hook(m)?;
-    if !nodes.in_envelope() {
-        crate::reshape::add_instance_row_effects(doc, m, &mut art);
-    }
-    Some(art)
+    Some(crate::reshape::symbol_art_with(doc, &art, hook, &draw, nodes, &shown))
 }
 
 /// The art of symbol instance `n` before its own geometry effects ([`instance_art`]), with the type
@@ -286,12 +275,19 @@ fn plain_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes
     let _paths = crate::reshape::PathShapes::enter();
     // Held until the instances left in the art are drawn.
     let _total = art_total(n);
+    let mut art = placed_instance_art(doc, n, hook, nodes)?;
+    in_symbol_of(n, || draw_left_instances(doc, &mut art, hook, nodes));
+    transparency_into_members(&mut art);
+    Some(art)
+}
+
+/// [`plain_instance_art`] before the instances left in the art are drawn and the groups inside it pass
+/// on their transparency.
+fn placed_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
     let mut art = instance_art(doc, n, hook, nodes)?;
     crate::reshape::add_instance_row_effects(doc, n, &mut art);
     crate::reshape::outline_nested_text(doc, &mut art, false);
     crate::reshape::project_onto_plane(&mut art, n, doc);
-    in_symbol_of(n, || draw_left_instances(doc, &mut art, hook, nodes));
-    transparency_into_members(&mut art);
     Some(art)
 }
 
@@ -299,6 +295,28 @@ fn plain_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes
 /// applied ([`shape_art_in`]).
 fn instance_as_drawn(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
     if crate::reshape::geometry_effects(n).is_empty() { plain_instance_art(doc, n, hook, nodes) } else { shape_art_in(doc, n, Some(hook), nodes) }
+}
+
+/// The art of `n`, an instance in perspective, on its plane with its own geometry effects applied, as
+/// [`instance_as_drawn`] gives it, except that the nested instances left for a mask stay in it for
+/// [`draw_left_instances`]: their effects run after those of the objects around `n`. The copies that the
+/// Transform effects of `n` make count toward `nodes` too. `None` when that has no room for them, when
+/// the instance has no art, and when it [`stays_with_effects`] itself.
+pub(crate) fn instance_on_plane(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
+    if stays_with_effects(doc, n, &mut HashMap::new()) {
+        return None;
+    }
+    let _paths = crate::reshape::PathShapes::enter();
+    let _total = art_total(n);
+    let left = nodes.left();
+    let art = if crate::reshape::geometry_effects(n).is_empty() {
+        placed_instance_art(doc, n, hook, nodes)?
+    } else {
+        reshaped_art(doc, n, Some(hook), nodes)?
+    };
+    let counted = left.saturating_sub(nodes.left());
+    nodes.charge_count((art.count_with_masks() as u64).saturating_sub(counted));
+    (!nodes.spent()).then_some(art)
 }
 
 /// Replace the visible symbol instances with geometry effects of their own that evaluation left in the
@@ -451,7 +469,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             PlacedTotal::restore(placed);
             // The members' raster effects then follow the group's own Transform effects as well.
             let later = crate::raster::LaterGroups::enter(n);
-            let mut m = crate::reshape::outlined_members_with(None, doc, n, &|m: &Node| art_with_rows(doc, m, outline, nodes), nodes);
+            let mut m = crate::reshape::outlined_members_with(None, doc, n, outline, nodes);
             // The members' own effects run first, as on the canvas.
             counted_in(nodes, || members_as_drawn(doc, &mut m));
             drop(later);
@@ -502,7 +520,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
         }
         NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
         _ if crate::needs_outline(n) && (vectorcraft_doc::live::is_live(n) || !fx.is_empty()) => {
-            crate::reshape::as_art_with(None, doc, n, None, &|m: &Node| art_with_rows(doc, m, outline, nodes), nodes)
+            crate::reshape::as_art_with(None, doc, n, None, outline, nodes)
         }
         _ => None,
     }
@@ -1585,7 +1603,8 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
             continue;
         }
         if instance {
-            if let Some(art) = replaced(c, &|| drawn_instance(doc?, c, masks)) {
+            let around = c.extras().inside_symbols.clone().unwrap_or_default();
+            if let Some(art) = replaced(c, &|| in_symbols(&around, || drawn_instance(doc?, c, masks))) {
                 *c = Arc::new(art);
             }
             continue;
