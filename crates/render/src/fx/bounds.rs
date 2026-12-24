@@ -1124,8 +1124,7 @@ fn placed_fallback_bounds(
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
         // Native art keeps its own symbols and fonts. Only nested file lookups use the
         // resource prefix under which export preparation read those files.
-        let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, prepared.key);
-        let previous = work.placed_prefix.replace(prefix);
+        let previous = work.placed_prefix.replace(read.resource_prefix(&prepared.key));
         let b = cull_bounds_in(&read.doc.symbol_boxes(), &read.art, after_reshape, brush, false, work);
         work.placed_prefix.replace(previous);
         work.depth.set(depth);

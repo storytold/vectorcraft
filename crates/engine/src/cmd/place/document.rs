@@ -979,8 +979,10 @@ fn verified_placed_file(
 /// without Link gives (its resources joining `d`, renamed where `d` uses a name for something
 /// else), keeping the object's id, place, name and transparency: Break Link and Object › Expand.
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
-/// replaced where it is stored.
-pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
+/// replaced where it is stored. With `settle`, random effects are fixed at the results they have on
+/// the canvas ([`settle_random`](vectorcraft_render::effects::settle_random)); otherwise they
+/// follow the new ids of their objects.
+pub(crate) fn expand(d: &mut Document, id: NodeId, settle: bool, cmd: &str) -> Result<()> {
     let n = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
     let NodeKind::PlacedDocument(p) = &n.kind else { return Err(bad(cmd, format!("object {} is not a placed document", id.0))) };
     let blob = d.images.get(&p.key).ok_or_else(|| bad(cmd, format!("object {} has lost its file's contents: relink it", id.0)))?;
@@ -989,6 +991,10 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let mut a = document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     let m = p.art_xf(a.frame).ok_or_else(|| bad(cmd, format!("object {} has no size", id.0)))?;
     let mut nodes = a.nodes;
+    if settle {
+        super::live_art::settle_resources(&mut a.doc);
+        nodes.iter_mut().for_each(vectorcraft_render::effects::settle_random);
+    }
     super::symbols::fit(&mut a.doc, &mut nodes, m, cmd)?;
     super::adopt::adopt(d, &a.doc, &mut nodes, cmd)?;
     let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();

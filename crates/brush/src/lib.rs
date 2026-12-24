@@ -1119,7 +1119,7 @@ pub fn mounted_libraries(doc: &Document) -> impl Iterator<Item = (&str, std::col
     doc.placed_resource_documents().map(|(key, source)| {
         let mut brushes = std::collections::BTreeMap::new();
         for mut brush in stored_library(source) {
-            scope_brush(&mut brush, key);
+            scope_brush(doc, &mut brush, key);
             brushes.entry(brush.name.clone()).or_insert(brush);
         }
         for (name, original, art) in doc.mounted_brush_art_entries(key) {
@@ -1138,9 +1138,9 @@ fn replace_brush_art(brush: &mut Brush, art: &[Node]) {
     }
 }
 
-fn scope_brush(brush: &mut Brush, key: &str) {
+fn scope_brush(doc: &Document, brush: &mut Brush, key: &str) {
     for art in brush.art_mut() {
-        vectorcraft_doc::placed_document::rename_with_brushes(art, key);
+        vectorcraft_doc::placed_document::rename_with_brushes(art, doc, key);
     }
 }
 
@@ -1176,7 +1176,7 @@ impl BrushLookup {
                 if let Some((_, art)) = prepared {
                     replace_brush_art(&mut brush, art);
                 } else {
-                    scope_brush(&mut brush, key);
+                    scope_brush(doc, &mut brush, key);
                 }
                 Some(Arc::new(brush))
             })

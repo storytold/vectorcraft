@@ -1049,13 +1049,18 @@ fn a_move_that_draws_differently_elsewhere_is_not_rigid() {
 /// of the document drawn whole, within two levels where their anti-aliased edges are rounded once
 /// more. The document without them keeps every other object as it was. What the move covers is
 /// measured with each object drawn after the first one that moved and did not move itself: the
-/// members of the group at half opacity one by one, the clip group, the shadowed object and the
-/// last object, and nothing after the last object.
+/// members of the group at half opacity one by one, the clip group, the shadowed object, the purple
+/// object and the members of the last group, and nothing after the last group. The last group is
+/// marked as art that took the place of a symbol instance, which draws nothing.
 #[test]
 fn a_rigid_move_drawn_over_the_document_without_it_is_the_document() {
-    let (old, [loose, _, _, _, other]) = document();
+    let (mut old, [loose, _, _, _, other]) = document();
+    let pieces = [Rect::new(34.0, 45.0, 42.0, 60.0), Rect::new(46.0, 50.0, 56.0, 65.0)].map(|r| Arc::new(rect(&mut old, r, Color::BLACK)));
+    let mut marked = Node::group(old.alloc_id(), pieces.to_vec());
+    marked.extras_mut().instance_art = true;
+    let marked = old.insert(Some(old.layers[0].id), usize::MAX, marked).unwrap();
     let opts = RenderOptions::default();
-    for (ids, after) in [(vec![other], 0), (vec![loose], 5)] {
+    for (ids, after) in [(vec![other], 2), (vec![loose], 7), (vec![marked], 0)] {
         let new = moved_by(&old, &ids, (0.0, -3.0));
         let moved = moved_rigidly(&old, &new).expect("a rigid move");
         let DrawnAround { art, above, stacked } = Renderer::new().drawn_around(&new, &moved, &opts, 1.0 / 1.37);

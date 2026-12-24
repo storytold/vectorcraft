@@ -1373,7 +1373,8 @@ impl<'a> RepeatExpansion<'a> {
     /// draws other steps between groups than between Repeats, and an envelope maps from the box of
     /// its content, which for a turned Repeat is larger than the box of the copies. So a blend with
     /// a Repeat in its keys becomes its steps first, and an envelope with one in its content becomes
-    /// the art it draws. `label` starts the error of an expansion past the limit.
+    /// the art it draws, with the resources of its placed documents in `d`. `label` starts the error
+    /// of an expansion past the limit and that of a placed document's art.
     pub(super) fn expand_nested(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
         if !holds_repeat(art) {
             return Ok(());
@@ -1394,7 +1395,7 @@ impl<'a> RepeatExpansion<'a> {
             }
             NodeKind::Envelope { content, .. } if holds(content) => {
                 let left = &mut self.copies_left;
-                *art = super::live::envelope_art(d, art, |d, n| {
+                *art = super::live::envelope_art(d, art, label, |d, n| {
                     let expanded = vectorcraft_render::effects::expanded_live_group_charged(Some(d), n, left);
                     expanded.map(|(group, _)| group).ok_or_else(|| past_expansion_limit(label))
                 })?;

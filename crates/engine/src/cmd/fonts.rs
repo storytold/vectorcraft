@@ -1222,8 +1222,8 @@ impl<'a> Printed<'a> {
         inner.raster_depth = Some(depth + 1);
         inner.node(&read.art, None);
         if let (Some(out), Some(inside)) = (&mut self.fallbacks, inner.fallbacks) {
-            let prefix = vectorcraft_doc::placed_document::RESOURCE_PREFIX;
-            let qualified = |key: String| format!("{prefix}{}/{key}", p.key);
+            let prefix = self.d.placed_prefix(&p.key);
+            let qualified = |key: String| format!("{prefix}{key}");
             out.images.extend(inside.images.into_iter().map(qualified));
             out.image_read_limit.extend(inside.image_read_limit.into_iter().map(qualified));
             out.placed.extend(inside.placed.into_iter().map(qualified));

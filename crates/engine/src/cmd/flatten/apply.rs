@@ -1850,7 +1850,7 @@ fn reaches_transparent_bitmap<'a>(
     // A placed document draws from its own file: its art uses that file's resources.
     for placement in placements {
         let Some(source) = top.mounted_placement(&placement) else { continue };
-        let namespace = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, placement.key);
+        let namespace = top.placed_prefix(&placement.key);
         let mut inner = BitmapReach { placements: std::mem::take(&mut seen.placements), ..Default::default() };
         let found =
             reaches_transparent_bitmap(top, &source.doc, &namespace, std::iter::once(source.art.as_ref()), &mut inner, &BrushLookup::default());
