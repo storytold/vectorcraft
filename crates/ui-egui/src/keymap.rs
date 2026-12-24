@@ -5,10 +5,10 @@
 //! Entry keys are VectorCraft's everywhere outside this module: a command id, `tool:<id>`, or
 //! `panel:<id>` for the Window menu item showing a panel (`window.panel {panel}`), `effect:<id>`
 //! for an Effect menu item, or `plugin:<id>` for a filter plug-in's Object › Plug-ins item
-//! (`plugin.dialog {id}`). An opacity preset or a Type › Change Case item is its command with its
-//! params (`type.changeCase {"case":"upper"}`), as [`CommandRef::key`] writes it. Chord texts read
-//! by [`stored`] are VectorCraft's (`Cmd+Shift+]`, `Comma`, `Period`, `~` for the backtick key, `=`
-//! for Plus with modifiers). Inside an [`Overrides`] keys and texts are the crate's.
+//! (`plugin.dialog {id}`). An opacity preset or a menu item with params of its own, such as a
+//! Type › Change Case item, is its command with its params (`type.changeCase {"case":"upper"}`), as
+//! [`CommandRef::key`] writes it. Chord texts read by [`stored`] are VectorCraft's (`Cmd+Shift+]`,
+//! `Comma`, `Period`, `~` for the backtick key, `=` for Plus with modifiers). Inside an [`Overrides`] keys and texts are the crate's.
 
 use std::sync::RwLock;
 
@@ -75,10 +75,11 @@ fn command_in(key: &str, effects: &[EffectItem]) -> CommandRef {
     {
         return command;
     }
-    // Type › Change Case's items run one command with a different `case`, so each is its own entry (#14628).
-    if key.starts_with("type.changeCase ")
+    // The items of Type › Change Case run one command with a different `case`, so each is its own entry (#14628), and so
+    // is every other menu item with params of its own.
+    if key.contains(' ')
         && let Some(command) = CommandRef::parse_key(key)
-        && CHANGE_CASES.iter().any(|(_, case)| command == change_case(case))
+        && shortcut_editor::has_item_row(&command.id, &command.params)
     {
         return command;
     }
@@ -93,11 +94,6 @@ fn command_in(key: &str, effects: &[EffectItem]) -> CommandRef {
 /// The items of Type › Change Case: (label, the `case` its `type.changeCase` runs with).
 pub(crate) const CHANGE_CASES: [(&str, &str); 4] =
     [("UPPERCASE", "upper"), ("lowercase", "lower"), ("Title Case", "title"), ("Sentence case", "sentence")];
-
-/// What the Type › Change Case item of `case` runs; its key is the item's entry key.
-pub(crate) fn change_case(case: &str) -> CommandRef {
-    CommandRef::with_params("type.changeCase", json!({ "case": case }))
-}
 
 /// The entry keys of Tab's Panels toggle (`window.dock`) and Shift+Tab's (`window.panels`), with the framework's
 /// chrome command each runs.
@@ -248,7 +244,7 @@ pub(crate) fn catalog_defs(platform: Platform, snapshot: &Snapshot) -> Vec<Comma
         .into_iter()
         .map(|e| {
             let mut path: Vec<String> = e.group.split(" › ").filter(|s| !s.is_empty()).map(str::to_string).collect();
-            let label = shortcut_editor::opacity_preset_label(&e.key).unwrap_or_else(|| e.label.clone());
+            let label = shortcut_editor::composed_label(&e.key).unwrap_or_else(|| e.label.clone());
             path.push(label.clone());
             let mut def = CommandDef::new(command_in(&e.key, &snapshot.effects), label, Scope::app()).with_path(path);
             if let Some(tool) = e.key.strip_prefix("tool:") {

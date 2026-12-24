@@ -295,6 +295,16 @@ fn enter_in_a_field_is_ok() {
     assert_eq!(doc.swatch_groups.last().map(|g| g.name.as_str()), Some("Enter Group"));
 }
 
+/// A click on an Edit › Edit Colors › Recolor with Preset item, and a key given to the item, open Recolor with Preset,
+/// not a form of the command's params.
+#[test]
+fn a_click_and_a_key_on_a_preset_item_open_recolor_with_preset() {
+    let one = json!({"colors": 1, "preset": true});
+    let clicked = crate::menus::click_target("1 Color Job…", "ui.recolorDialog", &one);
+    assert_eq!(clicked, ("ui.recolorDialog".to_string(), one.clone()));
+    assert_eq!(crate::shortcut_editor::item_row_target("ui.recolorDialog", &one), Some(clicked));
+}
+
 #[test]
 fn presets_open_colour_jobs_and_libraries_and_both_tabs_draw() {
     let mut app = app();

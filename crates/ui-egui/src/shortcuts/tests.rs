@@ -1016,6 +1016,41 @@ fn a_shortcut_runs_what_its_menu_item_runs() {
     }
 }
 
+/// A shortcut given to a menu item with params of its own runs the item, and the menu shows it for that item alone: the
+/// Screen Mode items show no F, which steps through the modes.
+#[test]
+fn a_shortcut_of_an_item_with_params_runs_that_item() {
+    let mut app = new_app();
+    bind(&mut app, r#"view.rotate {"angle":15.0}"#, "Cmd+Alt+Shift+F9");
+    frame(&mut app, tap(Key::F9, cmd() | Modifiers::ALT | Modifiers::SHIFT));
+    let rotation = app.view_mut().unwrap().rotation;
+    assert_eq!(rotation, 15.0, "{}", app.ui.status);
+    assert_eq!(item_shortcut(&app, "view.rotate", json!({"angle": 15.0})).as_deref(), Some("Cmd+Alt+Shift+F9"));
+    assert_eq!(item_shortcut(&app, "view.rotate", json!({"angle": 30.0})), None);
+
+    let screen_mode = |label: &str| {
+        let entries = crate::menus::menu_entries(&app);
+        entries.iter().find(|e| e.path.last().is_some_and(|p| p == "Screen Mode") && e.label == label).map(|e| e.shortcut.clone())
+    };
+    assert_eq!(screen_mode("Full Screen Mode").as_deref(), Some(""));
+}
+
+/// A shortcut given to an item of Type › Size or of an Insert submenu acts at the Type tool's caret while it types.
+#[test]
+fn a_size_and_an_insert_key_run_while_the_type_tool_types() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    bind(&mut app, r#"text.setStyle {"size":36}"#, "Alt+K");
+    bind(&mut app, r#"type.insert {"char":"section"}"#, "Alt+J");
+    edit(&mut app, 4, 7);
+    let ctx = typing_ready(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::K, Modifiers::ALT));
+    assert_eq!(last_style(&mut app, id, "size"), json!(36.0), "{}", app.ui.status);
+    app.session.set_tool_option("select", &json!({"start": 7, "end": 7}));
+    key_frame(&mut app, &ctx, tap(Key::J, Modifiers::ALT));
+    assert_eq!(text_and_layers(&mut app, id).0, "One Two\u{a7}", "{}", app.ui.status);
+}
+
 /// A saved plain paint override is restored by the stored form of the user's shortcuts.
 #[test]
 fn saved_plain_paint_override_runs_its_new_command() {
