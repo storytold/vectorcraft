@@ -24,10 +24,13 @@
 //! other press draws as a mouse does. The touch can be read a little after the press
 //! ([`TOUCH_WAIT`]), so beside a resting pen a mouse's stroke starts with that pen's readings, its
 //! pressure of 0 included, for as long. The pen's last touches can be read after its release: until
-//! its lift, or for as long, they are not the next press's ([`Lift`]). A press that brings the app back opens the context itself: it
-//! starts at a pressure of 0 when the press before it was the pen's, and as a mouse's otherwise. As in [`crate::windows_wintab`], a finger wheel at 0 counts
-//! as none until the pen has reported another value since it came near or turned over. These rules
-//! are VectorCraft's own.
+//! its lift, or for as long, they are not the next press's ([`Lift`]). The framework gives all the
+//! presses and releases of one frame a single reading, so a press that comes in the same frame as the
+//! pen's release has the pen's last touch for that frame. A press that brings the app back opens the
+//! context itself: it starts at a pressure of 0 when the press before it was the pen's, and as a
+//! mouse's otherwise. As in [`crate::windows_wintab`], a finger wheel at 0 counts as none until the
+//! pen has reported another value since it came near or turned over. These rules are VectorCraft's
+//! own.
 #![cfg_attr(any(not(windows), target_vendor = "win7"), allow(dead_code))]
 
 use std::cell::RefCell;
@@ -241,7 +244,8 @@ impl Router {
                     continue;
                 }
                 if self.press.is_some_and(|press| press.after_lift) {
-                    // This frame draws the end of the press before as well.
+                    // This frame draws the end of the press before as well, with the same reading:
+                    // without the touch, that stroke would end at a pressure of 0.
                     pen.set(sample);
                     continue;
                 }
@@ -268,6 +272,11 @@ impl Router {
             if lift.touch.is_some() && self.press.is_some_and(|press| press.after_lift) {
                 contact = true;
                 pen.set(lift.touch);
+            } else if lift.touch.is_none() && pen.current().is_some_and(|sample| sample.pressure > 0.0) {
+                // Neither a touch nor the lift came: the pen is gone, and the next press would start
+                // at the pressure this one ended with. A pen that comes back reports above the
+                // tablet before it touches.
+                pen.set(None);
             }
             self.touching = lift.touch.is_some();
             self.lift = None;
@@ -664,6 +673,41 @@ mod tests {
         assert_eq!(rig.frame(&[0.0]), Some(0.0), "the pen's lift, read with the mouse's press");
         rig.wait();
         assert_eq!(rig.frame(&[]), None);
+    }
+
+    #[test]
+    fn a_mouse_press_after_a_stroke_whose_lift_never_came_draws_as_a_mouse_does() {
+        // A stroke of the pen, and no reading after its release.
+        let gone = || {
+            let mut rig = Rig::reading();
+            rig.down();
+            rig.frame(&[0.5]);
+            rig.up();
+            assert_eq!(rig.frame(&[]), Some(0.5), "this frame draws the release");
+            rig.wait();
+            assert_eq!(rig.frame(&[]), None, "the pen is gone");
+            rig
+        };
+        let mut rig = gone();
+        rig.down();
+        assert_eq!(rig.frame(&[]), None, "the press does not start at the stroke's pressure");
+
+        let mut rig = gone();
+        assert_eq!(rig.frame(&[0.0]), Some(0.0), "the pen comes back above the tablet");
+        rig.down();
+        assert_eq!(rig.frame(&[]), Some(0.0), "so its press starts light");
+        assert_eq!(rig.frame(&[0.4]), Some(0.4));
+    }
+
+    #[test]
+    fn a_hovering_pen_keeps_its_reading_after_a_mouses_click() {
+        let mut rig = Rig::reading();
+        rig.frame(&[0.0]);
+        rig.down();
+        rig.up();
+        rig.frame(&[]);
+        rig.wait();
+        assert_eq!(rig.frame(&[]), Some(0.0));
     }
 
     #[test]
