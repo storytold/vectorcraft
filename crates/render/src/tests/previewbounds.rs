@@ -585,6 +585,48 @@ fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
     let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
     let measured = assert_measured_as_painted(d, outer, 1e-6, "a hidden shadow");
     assert!(near(measured, Rect::new(120.0, 120.0, 200.0, 200.0), 1e-6), "{measured:?}");
+    // A visible square's shadow gives the image its room inside a larger hidden square.
+    let mut d = doc();
+    let shown = with(square(&mut d, 0.0, 0.0, 20.0), &[shadow(0.0, 30.0)]);
+    let mut hidden = square(&mut d, -100.0, -100.0, 300.0);
+    hidden.visible = false;
+    let art = group(&mut d, vec![shown, hidden]);
+    let n = instance(&mut d, art, Affine::translate((150.0, 150.0)));
+    let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+    let measured = assert_measured_as_painted(d, outer, 1e-6, "a shadow inside a hidden square");
+    assert!(near(measured, Rect::new(120.0, 120.0, 200.0, 200.0), 1e-6), "{measured:?}");
+    // An instance that scales its strokes and takes the only one away has a box without that stroke,
+    // so the shadow that lies inside the stroke of the symbol's art gets its room.
+    let mut d = doc();
+    let stroked = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(black(), black(), 40.0));
+    let mut n = instance(&mut d, with(stroked, &[shadow(10.0, 0.0)]), Affine::translate((150.0, 150.0)));
+    n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { stroke: Some(Paint::None), ..Default::default() }];
+    n.scale_art_strokes(2.0);
+    let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+    let measured = assert_measured_as_painted(d, outer, 1e-6, "a shadow inside a stroke taken away");
+    assert!(near(measured, Rect::new(130.0, 130.0, 190.0, 190.0), 1e-6), "{measured:?}");
+    // Instances 13 deep, each symbol's art with a hidden member and each instance with an override,
+    // count once each, so there are instances left for the last one, whose shadow reaches farthest.
+    let mut d = doc();
+    let faded = |mut n: Node| {
+        n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() }];
+        n
+    };
+    let mut n = with(square(&mut d, 0.0, 0.0, 20.0), &[shadow(0.0, 10.0)]);
+    for depth in 0..13 {
+        let mut hidden = square(&mut d, 0.0, 0.0, 20.0);
+        hidden.visible = false;
+        let art = group(&mut d, vec![n, hidden]);
+        let at = if depth == 12 { Affine::translate((150.0, 150.0)) } else { Affine::IDENTITY };
+        n = faded(instance(&mut d, art, at));
+    }
+    let art = with(square(&mut d, 0.0, 0.0, 20.0), &[shadow(0.0, 30.0)]);
+    let last = instance(&mut d, art, Affine::translate((150.0, 150.0)));
+    let outer = with(group(&mut d, vec![n, last]), &[rasterize(true, false, 0.0)]);
+    let id = insert(&mut d, outer);
+    let measure = effects::preview::Measure { preview: true, glyphs: false };
+    let measured = effects::preview::checked_bounds_of_with(&d, &[id], measure).ok().flatten();
+    assert!(measured.is_some_and(|r| near(r, Rect::new(120.0, 120.0, 200.0, 200.0), 1e-6)), "{measured:?}");
     // A 9-slice corner keeps its size, and the room of its blur follows the stretched art.
     let mut d = doc();
     let clear = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default());

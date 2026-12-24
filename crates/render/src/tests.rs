@@ -431,6 +431,112 @@ fn an_overridden_paint_does_not_give_an_instance_room_for_hidden_art() {
     n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill: Some(Paint::solid(Color::WHITE)), ..Default::default() }];
     let right = crate::fx::cull_bounds(&d.symbol_boxes(), &n).unwrap().x1;
     assert!(right < 100.0, "{right}");
+    assert!(right >= 9.0, "the shadow ends at x = 9: {right}");
+}
+
+#[test]
+fn a_hidden_object_around_the_art_does_not_take_in_the_room_of_its_shadow() {
+    use vectorcraft_doc::{Effect, NodeId, Symbol, SymbolOverride};
+    // The art is a square from (-1, -1) to (1, 1) with a drop shadow 8 pt to the right, inside a
+    // hidden square 1,000 pt larger on every side, which the instance's own box leaves out.
+    let mut d = Document::new(100.0, 100.0);
+    let mut square = rect_node(&mut d, Rect::new(-1.0, -1.0, 1.0, 1.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": 0, "blur": 0}), visible: true };
+    square.appearance.effects.push(shadow);
+    let mut around = rect_node(&mut d, Rect::new(-1001.0, -1001.0, 1001.0, 1001.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    around.visible = false;
+    let group = Node::group(d.alloc_id(), vec![Arc::new(around), Arc::new(square)]);
+    d.symbols.push(Symbol { dynamic: true, name: "Pair".into(), art: Arc::new(group) });
+    let plain = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+    // The override names the square by its place in the art, hidden members counted.
+    let mut changed = plain.clone();
+    changed.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![1], fill: Some(Paint::solid(Color::WHITE)), ..Default::default() }];
+    for (what, n) in [("plain", plain), ("overridden", changed)] {
+        let right = crate::fx::cull_bounds(&d.symbol_boxes(), &n).unwrap().x1;
+        assert!((9.0..100.0).contains(&right), "{what}, the shadow ends at x = 9: {right}");
+    }
+}
+
+#[test]
+fn a_clip_group_that_only_one_paint_draws_gives_an_instance_no_other_room() {
+    use vectorcraft_doc::{Effect, NodeId, Symbol, SymbolOverride};
+    // A clip group whose only member is hidden draws nothing but the fill of its clipping path.
+    let mut d = Document::new(100.0, 100.0);
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 8, "y": 0, "blur": 0}), visible: true };
+    let square = |d: &mut Document, x: f64, fill: Paint, visible: bool| {
+        let mut n = rect_node(d, Rect::new(x, 0.0, x + 10.0, 10.0), fill, Paint::None, 0.0);
+        n.visible = visible;
+        n
+    };
+    let black = Paint::solid(Color::BLACK);
+    let symbol = |d: &mut Document, name: &str, x: f64, fill: Paint, mut other: Node| {
+        let mut clip = square(d, x, fill, true);
+        let shadowed = if other.visible { &mut other } else { &mut clip };
+        shadowed.appearance.effects.push(shadow.clone());
+        let content = square(d, x, black.clone(), false);
+        let mut masked = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(content)]);
+        masked.set_clips(true);
+        let art = Node::group(d.alloc_id(), vec![Arc::new(other), Arc::new(masked)]);
+        d.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+    };
+    let changed = |name: &str, fill: Paint| {
+        let mut n = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![1, 0], fill: Some(fill), ..Default::default() }];
+        n
+    };
+    // The instance paints a clip group 1,000 pt from a visible square with a shadow.
+    let near = square(&mut d, 0.0, black.clone(), true);
+    symbol(&mut d, "Painted", 1000.0, Paint::None, near);
+    let r = crate::fx::cull_bounds(&d.symbol_boxes(), &changed("Painted", black.clone())).unwrap();
+    assert!(r.x0 > -100.0 && (1010.0..1100.0).contains(&r.x1), "the clip group ends at x = 1010: {r:?}");
+    // The instance takes the paint from the only thing drawn, 1,000 pt from a hidden square.
+    let far = square(&mut d, 1000.0, black.clone(), false);
+    symbol(&mut d, "Unpainted", 0.0, black.clone(), far);
+    let r = crate::fx::cull_bounds(&d.symbol_boxes(), &changed("Unpainted", Paint::None)).unwrap();
+    assert!(r.x0 > -100.0 && r.x1 < 100.0, "the hidden square is at x = 1000: {r:?}");
+    // The instance takes the paint from a clip group around the shadow of a visible square. With
+    // scaled strokes, its own box leaves the clip group out.
+    let near = square(&mut d, 0.0, black.clone(), true);
+    symbol(&mut d, "Covered", 8.0, black.clone(), near);
+    let mut n = changed("Covered", Paint::None);
+    n.scale_art_strokes(2.0);
+    let r = crate::fx::cull_bounds(&d.symbol_boxes(), &n).unwrap();
+    assert!((18.0..100.0).contains(&r.x1), "the shadow ends at x = 18: {r:?}");
+}
+
+#[test]
+fn an_instance_has_the_room_of_a_3d_shadow_that_only_opaque_art_casts() {
+    use vectorcraft_doc::{NodeId, Symbol, SymbolOverride};
+    // The art is a group with a 3D effect that casts a shadow far past the solid. A member at 0%
+    // opacity casts none. The square of symbol `Opaque` is opaque and the one of `Clear` is not drawn.
+    let mut d = Document::new(400.0, 400.0);
+    for (name, opacity) in [("Opaque", 1.0), ("Clear", 0.0)] {
+        let mut square = rect_node(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+        square.opacity = opacity;
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+        let lit = serde_json::json!({"depth": 10, "shadow": true, "shadowDistance": 100});
+        group.appearance.effects.push(vectorcraft_effects::new_effect(vectorcraft_effects::EXTRUDE, &lit).unwrap());
+        d.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(group) });
+    }
+    let instance = |symbol: &str, opacity: f32, fill: Option<Paint>| {
+        let mut n = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill, opacity: Some(opacity), ..Default::default() }];
+        n
+    };
+    for symbol in ["Opaque", "Clear"] {
+        for fill in [None, Some(Paint::solid(Color::WHITE))] {
+            let (clear, opaque) = (instance(symbol, 0.0, fill.clone()), instance(symbol, 1.0, fill.clone()));
+            let alone = |n: &Node| crate::fx::cull_bounds(&d.symbol_boxes(), n).unwrap().x1;
+            let (without, with) = (alone(&clear), alone(&opaque));
+            assert!(with > without + 10.0, "{symbol} {fill:?}: {without} and with the shadow {with}");
+            // One set of boxes gives each its own room, whichever is measured first.
+            for order in [[&clear, &opaque], [&opaque, &clear]] {
+                let symbols = d.symbol_boxes();
+                let found = order.map(|n| crate::fx::cull_bounds(&symbols, n).unwrap().x1);
+                assert_eq!(found, order.map(alone), "{symbol} {fill:?}");
+            }
+        }
+    }
 }
 
 #[test]

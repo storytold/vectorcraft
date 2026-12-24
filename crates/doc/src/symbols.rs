@@ -27,8 +27,8 @@ const MAX_DEPTH: usize = 32;
 const MAX_REACHES: usize = 4096;
 
 /// Whether an effect reach is Outline view's ([`SymbolBoxes::outline_reach`]), the name of the
-/// symbol it is measured for, and the paints in the art that the instance overrides.
-type ReachKey = (bool, String, crate::symbol_overrides::PaintKey);
+/// symbol it is measured for, and what the instance overrides in the art.
+type ReachKey = (bool, String, crate::symbol_overrides::ReachPaints);
 
 /// Most transformed symbol measurements retained within one query.
 const MAX_MEASURED_PLACEMENTS: usize = 4096;
@@ -1352,17 +1352,32 @@ impl<'a> SymbolBoxes<'a> {
     /// a fixed distance past the art, or a distance in proportion to its size.
     ///
     /// Two sets of overridden paints differ by what in a paint can change a box: a solid paint counts
-    /// whatever its color, and an opacity and a blend mode do not count.
-    pub fn effects_reach(&self, name: &str, overrides: &[crate::SymbolOverride], linear: [f64; 4], measure: &dyn Fn([f64; 4]) -> f64) -> f64 {
-        self.reach_in((false, name.to_string(), crate::symbol_overrides::paint_key(overrides)), linear, measure)
+    /// whatever its color, and an opacity and a blend mode do not count. With `by_value`, for art with
+    /// effects whose reach depends on the paint they are given, two sets differ by every value in them.
+    pub fn effects_reach(
+        &self,
+        name: &str,
+        overrides: &[crate::SymbolOverride],
+        by_value: bool,
+        linear: [f64; 4],
+        measure: &dyn Fn([f64; 4]) -> f64,
+    ) -> f64 {
+        self.reach_in((false, name.to_string(), crate::symbol_overrides::ReachPaints::of(overrides, by_value)), linear, measure)
     }
 
     /// [`Self::effects_reach`] for Outline view: how far the art of the symbol named `name` draws
     /// past its visual box there, as `measure` measures it. These reaches are kept apart from the
     /// ones [`Self::effects_reach`] keeps, and count toward the same [`MAX_REACHES`] limit, past
     /// which the same estimate stands in.
-    pub fn outline_reach(&self, name: &str, overrides: &[crate::SymbolOverride], linear: [f64; 4], measure: &dyn Fn([f64; 4]) -> f64) -> f64 {
-        self.reach_in((true, name.to_string(), crate::symbol_overrides::paint_key(overrides)), linear, measure)
+    pub fn outline_reach(
+        &self,
+        name: &str,
+        overrides: &[crate::SymbolOverride],
+        by_value: bool,
+        linear: [f64; 4],
+        measure: &dyn Fn([f64; 4]) -> f64,
+    ) -> f64 {
+        self.reach_in((true, name.to_string(), crate::symbol_overrides::ReachPaints::of(overrides, by_value)), linear, measure)
     }
 
     /// [`Self::effects_reach`] or [`Self::outline_reach`], as `key` says.
@@ -1979,8 +1994,15 @@ fn unclipped_reach(n: &Node, symbols: &SymbolBoxes) -> Option<(Option<Rect>, f64
 
 /// `n` without its hidden members ([`without_hidden_members`]): `None` when it has none to leave
 /// out, or when what is left has no geometric box.
-fn pruned_drawn_art(n: &Node) -> Option<Node> {
+pub(crate) fn pruned_drawn_art(n: &Node) -> Option<Node> {
     without_hidden_members(n, false).filter(|pruned| pruned.geometric_bounds().is_some())
+}
+
+/// Two copies of the same art with different paints, both without the members that neither of them
+/// draws ([`without_undrawn_members`]). `None` when there is no such member, or when what is left has
+/// no geometric box.
+pub(crate) fn pruned_alike(copies: [&Node; 2]) -> Option<[Node; 2]> {
+    without_undrawn_members(copies, false).filter(|pruned| pruned.iter().all(|n| n.geometric_bounds().is_some()))
 }
 
 /// `n` without the hidden members of its groups, layers and intertwines at every depth, which the
@@ -1992,32 +2014,56 @@ fn pruned_drawn_art(n: &Node) -> Option<Node> {
 /// The sources of a repeat stay whole, since its layout spaces the copies by them. `None` when
 /// nothing changes.
 pub(crate) fn without_hidden_members(n: &Node, painted: bool) -> Option<Node> {
+    without_undrawn_members([n], painted).map(|[n]| n)
+}
+
+/// [`without_hidden_members`] for `copies` of the same art that differ only in their paints: each
+/// loses the same members. A clip group or clip layer goes only when it draws nothing in every copy
+/// and no copy of an ancestor paints its members along their shapes.
+fn without_undrawn_members<const N: usize>(copies: [&Node; N], painted: bool) -> Option<[Node; N]> {
+    let n = *copies.first()?;
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. }) {
         return None;
     }
-    let children = n.children()?;
-    let painted = painted || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && n.appearance.paints_members());
+    let count = n.children()?.len();
+    let paints = |n: &&Node| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && n.appearance.paints_members();
+    let painted = painted || copies.iter().any(paints);
     let kept = usize::from(n.clips() || n.extras().shaper.is_some() || n.extras().trace.is_some());
     let mut changed = false;
-    let mut members = Vec::with_capacity(children.len());
-    for (i, c) in children.iter().enumerate() {
-        if i >= kept && !c.visible {
+    let mut members: [Vec<Arc<Node>>; N] = std::array::from_fn(|_| Vec::with_capacity(count));
+    for i in 0..count {
+        let mut here = [n; N];
+        for (c, copy) in here.iter_mut().zip(copies) {
+            *c = copy.children()?.get(i)?;
+        }
+        if i >= kept && here.iter().all(|c| !c.visible) {
             changed = true;
             continue;
         }
-        let pruned = without_hidden_members(c, painted || (i == 0 && n.clips()));
-        if i >= kept && !painted && pruned.as_ref().unwrap_or(c).is_clip_without_art() {
+        let pruned = without_undrawn_members(here, painted || (i == 0 && n.clips()));
+        let left = pruned.as_ref().map_or(here, |p| p.each_ref());
+        if i >= kept && !painted && left.iter().all(|c| c.is_clip_without_art()) {
             changed = true;
+            continue;
+        }
+        changed |= pruned.is_some();
+        if let Some(pruned) = pruned {
+            for (list, c) in members.iter_mut().zip(pruned) {
+                list.push(Arc::new(c));
+            }
         } else {
-            changed |= pruned.is_some();
-            members.push(pruned.map_or_else(|| Arc::clone(c), Arc::new));
+            for (list, copy) in members.iter_mut().zip(copies) {
+                list.push(Arc::clone(copy.children()?.get(i)?));
+            }
         }
     }
     if !changed {
         return None;
     }
-    let mut out = n.clone();
-    *out.children_mut()? = members;
+    let mut out = copies.map(Node::clone);
+    for (n, list) in out.iter_mut().zip(members) {
+        *n.children_mut()? = list;
+    }
     Some(out)
 }
 
@@ -3457,23 +3503,23 @@ mod tests {
             }
         };
         let unscaled = [1.0, 0.0, 0.0, 1.0];
-        assert_eq!(s.effects_reach("Holder", &[], unscaled, &measure(3.0)), 3.0);
-        assert_eq!(s.effects_reach("Holder", &[], unscaled, &measure(5.0)), 3.0, "measured once");
+        assert_eq!(s.effects_reach("Holder", &[], false, unscaled, &measure(3.0)), 3.0);
+        assert_eq!(s.effects_reach("Holder", &[], false, unscaled, &measure(5.0)), 3.0, "measured once");
         assert_eq!(runs.get(), 1);
         for i in 1..MAX_REACHES {
-            s.effects_reach("Holder", &[], [1.0, 0.0, 0.0, 1.0 + i as f64], &measure(1.0));
+            s.effects_reach("Holder", &[], false, [1.0, 0.0, 0.0, 1.0 + i as f64], &measure(1.0));
         }
         assert_eq!(runs.get(), MAX_REACHES);
         // Past the limit: the reach with no transform, times √2 and the larger of 1 and the
         // Frobenius norm (√8 for a scale of 2, √2 with no transform, √0.5 for a scale of 0.5). That
         // reach is measured once more for a symbol not measured before.
         let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        assert!(near(s.effects_reach("Holder", &[], [2.0, 0.0, 0.0, 2.0], &measure(9.0)), 12.0));
-        assert!(near(s.effects_reach("Other", &[], unscaled, &measure(9.0)), 18.0));
-        assert!(near(s.effects_reach("Other", &[], [0.5, 0.0, 0.0, 0.5], &measure(7.0)), 9.0 * std::f64::consts::SQRT_2));
+        assert!(near(s.effects_reach("Holder", &[], false, [2.0, 0.0, 0.0, 2.0], &measure(9.0)), 12.0));
+        assert!(near(s.effects_reach("Other", &[], false, unscaled, &measure(9.0)), 18.0));
+        assert!(near(s.effects_reach("Other", &[], false, [0.5, 0.0, 0.0, 0.5], &measure(7.0)), 9.0 * std::f64::consts::SQRT_2));
         assert_eq!(runs.get(), MAX_REACHES + 1);
         // A symbol whose art holds no instance is measured past the limit too.
-        assert_eq!(s.effects_reach("Leaf", &[], [2.0, 0.0, 0.0, 2.0], &measure(7.0)), 7.0);
+        assert_eq!(s.effects_reach("Leaf", &[], false, [2.0, 0.0, 0.0, 2.0], &measure(7.0)), 7.0);
         assert_eq!(runs.get(), MAX_REACHES + 2);
     }
 
@@ -3486,7 +3532,7 @@ mod tests {
         let s = d.symbol_boxes();
         let runs = &Cell::new(0);
         let reach = |overrides: &[crate::SymbolOverride], found: f64| {
-            s.effects_reach("Leaf", overrides, [1.0, 0.0, 0.0, 1.0], &|_| {
+            s.effects_reach("Leaf", overrides, false, [1.0, 0.0, 0.0, 1.0], &|_| {
                 runs.set(runs.get() + 1);
                 found
             })
@@ -3500,6 +3546,30 @@ mod tests {
         assert_eq!(reach(&fill(Paint::solid(Color::WHITE)), 9.0), 2.0);
         assert_eq!(reach(&[crate::SymbolOverride { path: vec![0], opacity: Some(0.5), ..Default::default() }], 9.0), 1.0);
         assert_eq!(runs.get(), 3);
+    }
+
+    #[test]
+    fn effect_reaches_kept_by_value_tell_colors_and_opacities_apart() {
+        use vectorcraft_color::{Color, Paint};
+        let mut d = Document::new(10.0, 10.0);
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 1.0, 1.0), 0.0);
+        symbol(&mut d, "Leaf", vec![square]);
+        let s = d.symbol_boxes();
+        let reach = |outline: bool, change: crate::SymbolOverride, found: f64| {
+            let change = [crate::SymbolOverride { path: vec![0], ..change }];
+            let measure = |_: [f64; 4]| found;
+            let linear = [1.0, 0.0, 0.0, 1.0];
+            if outline { s.outline_reach("Leaf", &change, true, linear, &measure) } else { s.effects_reach("Leaf", &change, true, linear, &measure) }
+        };
+        let fill = |color: Color, opacity: Option<f32>| crate::SymbolOverride { fill: Some(Paint::solid(color)), opacity, ..Default::default() };
+        for outline in [false, true] {
+            assert_eq!(reach(outline, fill(Color::BLACK, None), 1.0), 1.0);
+            assert_eq!(reach(outline, fill(Color::WHITE, None), 2.0), 2.0, "another color, outline {outline}");
+            assert_eq!(reach(outline, fill(Color::BLACK, Some(0.0)), 3.0), 3.0, "another opacity, outline {outline}");
+            let clear = crate::SymbolOverride { opacity: Some(0.0), ..Default::default() };
+            assert_eq!(reach(outline, clear, 4.0), 4.0, "an opacity alone, outline {outline}");
+            assert_eq!(reach(outline, fill(Color::BLACK, None), 9.0), 1.0, "the same values are measured once, outline {outline}");
+        }
     }
 
     #[test]
@@ -3519,18 +3589,18 @@ mod tests {
             }
         };
         let unscaled = [1.0, 0.0, 0.0, 1.0];
-        assert_eq!(s.effects_reach("Holder", &[], unscaled, &measure(3.0)), 3.0);
-        assert_eq!(s.outline_reach("Holder", &[], unscaled, &measure(0.0)), 0.0, "measured apart from the effect reach");
-        assert_eq!(s.outline_reach("Holder", &[], unscaled, &measure(5.0)), 0.0, "measured once");
+        assert_eq!(s.effects_reach("Holder", &[], false, unscaled, &measure(3.0)), 3.0);
+        assert_eq!(s.outline_reach("Holder", &[], false, unscaled, &measure(0.0)), 0.0, "measured apart from the effect reach");
+        assert_eq!(s.outline_reach("Holder", &[], false, unscaled, &measure(5.0)), 0.0, "measured once");
         assert_eq!(runs.get(), 2);
         for i in 2..MAX_REACHES {
-            s.outline_reach("Holder", &[], [1.0, 0.0, 0.0, 1.0 + i as f64], &measure(1.0));
+            s.outline_reach("Holder", &[], false, [1.0, 0.0, 0.0, 1.0 + i as f64], &measure(1.0));
         }
         assert_eq!(runs.get(), MAX_REACHES);
         // Past the limit the estimate stands in: the outline reach with no transform (0), times
         // √2 × √8, or the farthest outline reach measured (1) when that is farther. The effect
         // reach of 3 is not used.
-        assert_eq!(s.outline_reach("Holder", &[], [2.0, 0.0, 0.0, 2.0], &measure(9.0)), 1.0);
+        assert_eq!(s.outline_reach("Holder", &[], false, [2.0, 0.0, 0.0, 2.0], &measure(9.0)), 1.0);
         assert_eq!(runs.get(), MAX_REACHES, "no measure runs past the limit");
     }
 
