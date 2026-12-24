@@ -1485,6 +1485,7 @@ impl Tool for DirectSelectionTool {
         if let Some(press) = kept {
             self.handles = press.picked;
         }
+        let moving = matches!(self.state, State::MoveAnchors { began: true, .. } | State::MoveObject { began: true, .. });
         self.state = State::Idle;
         self.guides.clear();
         (self.anchor_snap, self.copy_snap, self.move_snap) = (None, None, None);
@@ -1493,7 +1494,8 @@ impl Tool for DirectSelectionTool {
         match (frame, handles) {
             (true, _) => vec![Action::Cancel, Action::Notify(FRAME_PICKED.into())],
             (_, true) => vec![Action::Cancel, Action::Notify(HANDLES_PICKED.into())],
-            _ => std::iter::once(Action::Cancel).chain(std::mem::take(&mut self.joined)).collect(),
+            _ if moving => std::iter::once(Action::Cancel).chain(std::mem::take(&mut self.joined)).collect(),
+            _ => vec![Action::Cancel],
         }
     }
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
@@ -1550,9 +1552,6 @@ impl Tool for DirectSelectionTool {
         // A press may move the highlighted point: the next hover marks it again.
         self.hover = self.hover.filter(|_| ev.kind == PointerKind::Move);
         self.spine_pin = self.spine_pin.take().filter(|_| ev.kind != PointerKind::Down);
-        if ev.kind == PointerKind::Down {
-            self.joined.clear();
-        }
         match (ev.kind, self.state.clone()) {
             (PointerKind::Down, _) if self.group => self.press_group(cx, ev, p, tol),
             (PointerKind::DoubleClick, _) if self.group => release_guide_at(cx, p, ev.mods).into_iter().collect(),
@@ -2831,15 +2830,15 @@ impl DirectSelectionTool {
         // The anchors that share a place with a moving one join the selection as the move begins.
         let along = if began { None } else { shared::take_along(cx) };
         let joined;
-        let cx = if let Some(shared::TakenAlong { select, selection, back }) = &along {
+        let cx = if let Some(shared::TakenAlong { select, selection, .. }) = &along {
             out.push(select.clone());
-            self.joined.clone_from(back);
             joined = ToolContext { selection, ..*cx };
             &joined
         } else {
             cx
         };
         if !began {
+            self.joined = along.as_ref().map(|along| along.back.clone()).unwrap_or_default();
             out.push(Action::Begin("Move".into()));
             self.state = State::MoveAnchors { start, grab, began: true, segment };
             self.anchor_snap = Some(PointSnap::moving(cx, || Targets::for_anchor_drag(cx.snap_art(), cx.selection)));
@@ -2898,15 +2897,15 @@ impl DirectSelectionTool {
         let mut out = vec![];
         let along = if began || ev.mods.alt { None } else { shared::take_along(cx) };
         let joined;
-        let cx = if let Some(shared::TakenAlong { select, selection, back }) = &along {
+        let cx = if let Some(shared::TakenAlong { select, selection, .. }) = &along {
             out.push(select.clone());
-            self.joined.clone_from(back);
             joined = ToolContext { selection, ..*cx };
             &joined
         } else {
             cx
         };
         if !began {
+            self.joined = along.as_ref().map(|along| along.back.clone()).unwrap_or_default();
             // With direct-selected anchors or segments in the selection, the drag moves
             // them and the objects selected whole (`path.moveAnchors`), as an anchor drag
             // does, while Alt is up; the other anchors of a partly selected path stay in
