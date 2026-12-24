@@ -1047,7 +1047,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                                         layers
                                             .with_bounding_source(r.bounding_source)
                                             .with_pdf_trim(r.graphic_style_trim_transform, sizes)
-                                            .with_srgb_but(r.srgb_but)
+                                            .with_srgb_but(r.srgb_but, r.apart)
                                     });
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)?
                             }

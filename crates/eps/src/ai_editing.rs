@@ -419,7 +419,8 @@ fn export_within(doc: &Document, o: &AiEditingOptions, max_objects: usize) -> Re
 /// [`export_within`]; with `keep_wraps`, wrapped area type the reader wraps the same is written as
 /// type ([`writer::wraps_held`]). When such type is written and art is left out at the object
 /// limit, the wrap objects above it may be among what is left out, and the document is written
-/// again with that type as its outlines.
+/// again with that type as its outlines. Colors are worked out in the document's own profiles,
+/// whichever ones are active.
 fn export_held(
     source: &Document,
     o: &AiEditingOptions,
@@ -427,9 +428,12 @@ fn export_held(
     keep_wraps: bool,
     eps_page: Option<Rect>,
 ) -> Result<AiEditingOutput, String> {
+    use vectorcraft_color::cms;
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, keep_wraps, eps_page));
+    let [rgb, cmyk] = [&source.color_profiles.rgb, &source.color_profiles.cmyk].map(|name| name.as_deref().map(cms::canonical_name));
+    let write = || export_held_inner(source, o, max_objects, keep_wraps, eps_page);
+    let (out, fallback) = with_lobe_fallback(|| cms::with_active(cms::for_document(rgb, cmyk), write));
     let mut out = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());

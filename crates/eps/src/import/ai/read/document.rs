@@ -1762,7 +1762,7 @@ impl<'a> Reader<'a> {
         let images = if self.symbols_own_size && !self.profile.images { Default::default() } else { std::mem::take(&mut self.rgb_rasters) };
         if let Some(mut into) = IntoProfile::new(&mut doc, &images, &self.foreign_groups) {
             doc.art_roots_mut().for_each(|n| into.node(Arc::make_mut(n)));
-            brushes.iter_mut().flat_map(|(lib, _)| lib.iter_mut().flat_map(|b| b.art_mut())).for_each(|n| into.node(n));
+            brushes.iter_mut().for_each(|(lib, _)| into.brushes(lib, &self.brush_art));
             self.warped_type.iter_mut().for_each(|w| into.node(&mut w.look));
             self.dashed_type.iter_mut().for_each(|d| into.node(Arc::make_mut(&mut d.styled)));
             self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner)).for_each(|n| into.node(n));

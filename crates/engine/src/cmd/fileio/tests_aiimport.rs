@@ -509,7 +509,7 @@ fn an_ai_unread_group_keeps_its_layers_and_live_neighbor() {
 
 /// The page art that stands for an object the editing data of a PDF can't give comes in as numbers
 /// in the document's RGB profile, as the art read from the editing data is: the page's colors in
-/// that profile keep their numbers.
+/// that profile keep their numbers, beside one in DeviceRGB that comes in as the same sRGB numbers too.
 #[test]
 fn a_pdfs_page_art_comes_in_the_rgb_profile_of_its_editing_data() {
     use vectorcraft_color::{Color, Paint, cms};
@@ -520,19 +520,27 @@ fn a_pdfs_page_art_comes_in_the_rgb_profile_of_its_editing_data() {
     let data = tagged_data(data.into_bytes(), vectorcraft_doc::ColorMode::Rgb, &icc);
     let page = "/CS0 cs 0.8 0.3 0.3 scn 10 10 4 4 re f 50 10 4 4 re f";
     let profile = vectorcraft_testkit::pdf::rgb_profile_object(&icc);
-    let file = ai::pdf_with_color_spaces(&compressed(&data), page, "/CS0 [/ICCBased 7 0 R]", &[&profile]);
-    let mut session = Session::new();
-    let result = open(&mut session, "tagged.pdf", &file, json!({})).unwrap();
-    let doc = &session.doc().unwrap().doc;
-    assert_eq!(names(&doc.layers), ["Live", "Mixed"], "{result}");
-    assert_eq!(doc.color_profiles.rgb.as_deref(), Some(cms::DISPLAY_P3), "{result}");
-    let stand_in = &doc.layers[1].children().unwrap()[0].children().unwrap()[0];
-    for (what, node) in [("read", &doc.layers[0].children().unwrap()[0]), ("from the page", stand_in)] {
-        let Some(Paint::Solid { color: Color::Rgb { r, g, b }, .. }) = node.appearance.fill().map(|f| &f.paint) else {
-            panic!("{what}: {:?}, {result}", node.appearance)
-        };
-        let near = [(*r, 0.8), (*g, 0.3), (*b, 0.3)].iter().all(|(got, want): &(f32, f32)| (got - want).abs() < 0.015);
-        assert!(near, "{what}: {r} {g} {b}, {result}");
+    let file = |page: &str| ai::pdf_with_color_spaces(&compressed(&data), page, "/CS0 [/ICCBased 7 0 R]", &[&profile]);
+    let read = vectorcraft_pdf::import_with_report(&file(page), &Default::default()).unwrap().document;
+    let mut same = vec![];
+    read.layers.iter().for_each(|l| l.walk(&mut |n| same.extend(n.appearance.fill().and_then(|f| f.paint.color()))));
+    // Under the first square, which hides it.
+    let [r, g, b] = same[0].to_rgb();
+    let beside = format!("{r} {g} {b} rg 10 10 4 4 re f {page}");
+    for page in [page, &beside] {
+        let mut session = Session::new();
+        let result = open(&mut session, "tagged.pdf", &file(page), json!({})).unwrap();
+        let doc = &session.doc().unwrap().doc;
+        assert_eq!(names(&doc.layers), ["Live", "Mixed"], "{result}");
+        assert_eq!(doc.color_profiles.rgb.as_deref(), Some(cms::DISPLAY_P3), "{result}");
+        let stand_in = &doc.layers[1].children().unwrap()[0].children().unwrap()[0];
+        for (what, node) in [("read", &doc.layers[0].children().unwrap()[0]), ("from the page", stand_in)] {
+            let Some(Paint::Solid { color: Color::Rgb { r, g, b }, .. }) = node.appearance.fill().map(|f| &f.paint) else {
+                panic!("{what}: {:?}, {result}", node.appearance)
+            };
+            let near = [(*r, 0.8), (*g, 0.3), (*b, 0.3)].iter().all(|(got, want): &(f32, f32)| (got - want).abs() < 0.015);
+            assert!(near, "{page}, {what}: {r} {g} {b}, {result}");
+        }
     }
 }
 

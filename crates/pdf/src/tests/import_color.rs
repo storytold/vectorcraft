@@ -1162,11 +1162,103 @@ fn the_files_own_rgb_numbers_are_told_from_srgb_ones() {
     let stop = |c: &mut Colors<'_>, space, offset, rgb| GradientStop::new(offset, c.interpreted(space, &[], rgb));
     let device = [stop(&mut c, Space::Rgb, 0.0, [0.2, 0.0, 0.0]), stop(&mut c, Space::Rgb, 1.0, [0.6, 0.0, 0.0])];
     let calibrated = [stop(&mut c, Space::Other, 0.0, [0.0, 0.2, 0.0]), stop(&mut c, Space::Other, 1.0, [0.0, 0.6, 0.0])];
-    let mixed = [GradientStop::new(0.5, Color::rgb(0.4, 0.0, 0.0)), GradientStop::new(0.5, Color::rgb(0.0, 0.4, 0.0))];
-    c.note_mixed(&device, &mixed[..1]);
-    c.note_mixed(&calibrated, &mixed[1..]);
+    let mut mixed = [GradientStop::new(0.5, Color::rgb(0.4, 0.0, 0.0)), GradientStop::new(0.5, Color::rgb(0.0, 0.4, 0.0))];
+    c.note_mixed(&Gradient::new(GradientKind::Linear, device.to_vec()), &mut mixed[..1]);
+    c.note_mixed(&Gradient::new(GradientKind::Linear, calibrated.to_vec()), &mut mixed[1..]);
     let numbers = c.srgb_but(|| None).unwrap();
     assert_eq!(mixed.map(|s| numbers.of(&s.color, None).is_some()), [true, false]);
+}
+
+/// Colors of the file that come in as the same sRGB numbers keep their own, in either order: one in
+/// DeviceRGB beside one in an ICC profile or of a Lab space, and two that a profile puts outside
+/// sRGB. The document has them equal, and the one they are told apart in differs by less than any
+/// output shows. A PDF that isn't placed has no such document.
+#[test]
+fn colors_that_come_in_the_same_keep_their_own_numbers() {
+    use crate::IccDigest;
+    use vectorcraft_color::cms::{self, DISPLAY_P3};
+    let p3 = cms::icc_bytes(DISPLAY_P3).unwrap().to_vec();
+    let of = Some(IccDigest::of(&p3));
+    let spaces =
+        format!("/CS0 [/ICCBased {} 0 R] /CS1 /DeviceRGB /CS2 [/Lab << /WhitePoint [0.9505 1 1.089] /Range [-128 127 -128 127] >>]", first_extra(1));
+    let read = |paints: &[(&str, &str)], placed: bool| {
+        let bytes = pdf_with(&[page_with(&spaces, paints)], &[&vectorcraft_testkit::pdf::rgb_profile_object(&p3)], None);
+        let read = import_with_report(&bytes, &ImportOptions { placed, ..Default::default() }).unwrap();
+        let colors = |doc: &Document| -> Vec<Color> { fills(doc).iter().map(|p| solid(p).0).collect() };
+        let plain = colors(&read.document);
+        assert!(plain.len() == paints.len() && plain.iter().all(|c| *c == plain[0]), "{paints:?}: {plain:?}");
+        assert_eq!(read.apart.is_some(), placed && paints.len() > 1, "{paints:?}");
+        (read.apart.map_or(plain, |doc| colors(&doc)), read.srgb_but.unwrap())
+    };
+    let calibrated = Color::rgb(0.5, 0.6, 0.4);
+    for (space, comps, own) in [("CS0", "0.5 0.6 0.4", Some(calibrated)), ("CS2", "60 20 -10", None)] {
+        let (alone, _) = read(&[(space, comps)], true);
+        let Color::Rgb { r, g, b } = alone[0] else { panic!("{alone:?}") };
+        let same = format!("{r} {g} {b}");
+        let (first, second) = ((space, comps), ("CS1", same.as_str()));
+        for paints in [[first, second], [second, first]] {
+            let at = usize::from(paints[0] != first);
+            let (colors, numbers) = read(&paints, true);
+            assert!(colors.len() == 2 && colors.iter().all(|c| near(*c, alone[0])), "{paints:?}: {colors:?}");
+            assert_eq!((numbers.of(&colors[at], of), numbers.of(&colors[at], None)), (own, None), "{paints:?}");
+            assert_eq!([of, None].map(|profile| numbers.of(&colors[1 - at], profile)), [Some(alone[0]); 2], "{paints:?}");
+            assert_eq!(read(&paints, false).0, [alone[0]; 2], "{paints:?}");
+        }
+    }
+    let (colors, numbers) = read(&[("CS0", "0 1 0"), ("CS0", "0.02 1 0"), ("CS0", "0 1 0")], true);
+    let kept: Vec<_> = colors.iter().map(|c| numbers.of(c, of)).collect();
+    assert_eq!(kept, [Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.02, 1.0, 0.0), Color::rgb(0.0, 1.0, 0.0)].map(Some));
+}
+
+/// Different colors with the same sRGB numbers come in apart, but with the same 8-bit values: 0.1, 0.3,
+/// 0.5, 0.7 and 0.9 lie halfway between two of them.
+#[test]
+fn colors_kept_apart_have_the_same_8_bit_values() {
+    let pdf = craft::pdf::syntax::Pdf::new(pdf(&[PdfPage::new(10.0, 10.0, "")], None)).unwrap();
+    let mut c = Colors::new(&pdf, vec![]);
+    c.rgb_apart = true;
+    let bytes = |c: Color| c.to_rgb().map(|v| (v * 255.0).round() as u8);
+    for rgb in [[0.1, 0.3, 0.5], [0.7, 0.9, 0.7], [0.0, 1.0, 1.0], [0.999, 1.0, 1.0]] {
+        let plain = c.interpreted(Space::Rgb, &[], rgb);
+        let mut seen = vec![plain];
+        for n in 0..20u8 {
+            let color = c.interpreted(Space::Profiled, &[f32::from(n) / 50.0, 0.5, 0.5], rgb);
+            assert_eq!(bytes(color), bytes(plain), "{rgb:?} {n}");
+            assert!(!seen.contains(&color), "{rgb:?} {n}: {color:?}");
+            seen.push(color);
+        }
+    }
+}
+
+/// The stop that a mask adds to a gradient in an ICC profile has the numbers in that profile halfway
+/// between those of its neighbors, and a color with the same sRGB numbers keeps its own.
+#[test]
+fn a_stop_that_opacity_adds_to_a_profiled_gradient_has_its_numbers_in_the_profile() {
+    use crate::IccDigest;
+    use crate::import_shading::fold_opacity;
+    let digest = IccDigest::of(b"a profile");
+    let pdf = craft::pdf::syntax::Pdf::new(pdf(&[PdfPage::new(10.0, 10.0, "")], None)).unwrap();
+    let mut c = Colors::new(&pdf, vec![]);
+    c.rgb_apart = true;
+    let device = c.interpreted(Space::Rgb, &[], [0.5, 0.0, 0.25]);
+    let painted = |stops: Vec<GradientStop>| {
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+        g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
+        let mut fill = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+        fill.items.retain(|i| matches!(i, AppearanceItem::Fill(_)));
+        Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), fill)
+    };
+    let ends = [(0.0, [0.75, 0.25, 0.5], [1.0, 0.0, 0.5]), (1.0, [0.25, 0.5, 0.0], [0.0, 0.0, 0.0])];
+    let ends = ends.map(|(offset, comps, rgb)| GradientStop::new(offset, c.interpreted(Space::Profiled, &comps, rgb)));
+    let mask = OpacityMask::new(painted([0.0, 0.5, 1.0].map(|t| GradientStop::new(t, Color::gray(t))).to_vec()), true);
+    let folded = fold_opacity(&painted(ends.to_vec()), &mask, &mut c).unwrap();
+    let Some(Paint::Gradient(g)) = folded.appearance.items.first().map(AppearanceItem::paint) else { panic!("{folded:?}") };
+    let stops: Vec<Color> = g.gradient.stops.iter().map(|s| s.color).collect();
+    let numbers = c.srgb_but(|| Some(digest)).unwrap();
+    let kept: Vec<_> = stops.iter().map(|c| numbers.of(c, Some(digest))).collect();
+    assert_eq!(kept, [Color::rgb(0.75, 0.25, 0.5), Color::rgb(0.5, 0.375, 0.25), Color::rgb(0.25, 0.5, 0.0)].map(Some));
+    assert!(near(stops[1], device), "{stops:?}");
+    assert_eq!(numbers.of(&device, Some(digest)), Some(device));
 }
 
 /// The space the scan of a page holding colour spaces `spaces` finds for a Gold Separation (tint

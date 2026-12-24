@@ -1255,12 +1255,14 @@ pub(crate) fn fold_stop_opacity(content: &Node, mask: &OpacityMask) -> Option<No
     Some(out)
 }
 
-/// [`fold_stop_opacity`], the colors of the stops it adds noted in `colors` as those they are mixed
-/// from.
+/// [`fold_stop_opacity`], the colors of the stops it adds noted in `colors` as mixed from the
+/// gradient's own ([`Colors::note_mixed`]).
 pub(crate) fn fold_opacity(content: &Node, mask: &OpacityMask, colors: &mut Colors<'_>) -> Option<Node> {
-    let folded = fold_stop_opacity(content, mask)?;
-    if let (Some(from), Some(to)) = (only_gradient(content), only_gradient(&folded)) {
-        colors.note_mixed(&from.gradient.stops, &to.gradient.stops);
+    let mut folded = fold_stop_opacity(content, mask)?;
+    if let Some(from) = only_gradient(content)
+        && let Some(Paint::Gradient(to)) = folded.appearance.items.first_mut().map(AppearanceItem::paint_mut)
+    {
+        colors.note_mixed(&from.gradient, &mut to.gradient.stops);
     }
     Some(folded)
 }

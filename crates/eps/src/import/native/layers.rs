@@ -327,9 +327,10 @@ pub fn layered_ai_with_mismatch(
     // The layers' colors are numbers in the document's profile: the page's sRGB ones are converted
     // to it, to be compared with them and to come in among them. The page as it was read stays for
     // when the layers aren't used.
-    let in_profile = srgb_but.zip(structure.as_ref().ok().and_then(|s| RgbProfile::of(&s.doc))).map(|(own, profile)| {
-        let mut converted = visible.clone();
-        profile.convert_page(&mut converted, &own);
+    let in_profile = srgb_but.zip(structure.as_ref().ok().and_then(|s| RgbProfile::of(&s.doc))).map(|(numbers, profile)| {
+        let (numbers, apart) = *numbers;
+        let mut converted = apart.map_or_else(|| visible.clone(), |page| *page);
+        profile.convert_page(&mut converted, &numbers);
         converted
     });
     let page_art = in_profile.as_ref().unwrap_or(&visible);
@@ -650,8 +651,8 @@ pub struct AiLayers {
     text: Box<ReadText>,
     /// The widths the PDF part gives the characters of its fonts ([`Self::with_page_widths`]).
     page_widths: vectorcraft_pdf::PageWidths,
-    /// How the PDF part's RGB colors came in ([`Self::with_srgb_but`]).
-    srgb_but: Option<Box<vectorcraft_pdf::RgbNumbers>>,
+    /// How the PDF part's RGB colors came in, and the page with them ([`Self::with_srgb_but`]).
+    srgb_but: Option<Box<(vectorcraft_pdf::RgbNumbers, Option<Box<Document>>)>>,
 }
 
 struct AlonePageFrames {
@@ -696,9 +697,11 @@ impl AiLayers {
     }
 
     /// How the PDF part's RGB colors came in ([`vectorcraft_pdf::ImportReport::srgb_but`]): those in
-    /// sRGB numbers are converted to the RGB profile the editing copy tags the document with.
-    pub fn with_srgb_but(mut self, srgb_but: Option<vectorcraft_pdf::RgbNumbers>) -> Self {
-        self.srgb_but = srgb_but.map(Box::new);
+    /// sRGB numbers are converted to the RGB profile the editing copy tags the document with. `apart`:
+    /// the page those numbers are for, when it isn't the document that came in
+    /// ([`vectorcraft_pdf::ImportReport::apart`]).
+    pub fn with_srgb_but(mut self, srgb_but: Option<vectorcraft_pdf::RgbNumbers>, apart: Option<Box<Document>>) -> Self {
+        self.srgb_but = srgb_but.map(|numbers| Box::new((numbers, apart)));
         self
     }
 

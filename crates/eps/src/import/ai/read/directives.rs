@@ -1004,8 +1004,9 @@ impl<'a> Reader<'a> {
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends
     /// and checking envelopes and aligned dashes ([`Reader::take_back_budgets`] takes back what is
-    /// left).
+    /// left). What it reads is finished with what this reader reads.
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
+        sub.finishes = self.finishes;
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);

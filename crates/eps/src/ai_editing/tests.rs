@@ -150,6 +150,25 @@ fn rgb_images_beside_another_rgb_profile_are_warned_about() {
     }
 }
 
+/// Whether the images are said to be in the document's profile goes by that profile, whichever ones
+/// are active: an sRGB image is in it for a document of sRGB, and not for one of another space.
+#[test]
+fn images_are_checked_against_the_documents_own_profile() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB};
+
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let im = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    for (own, said) in [(SRGB, true), (DISPLAY_P3, false)] {
+        doc.color_profiles.rgb = Some(own.into());
+        for active in [SRGB, DISPLAY_P3] {
+            let (program, ..) = cms::with_active(cms::for_document(Some(active), None), || with_profile(&doc));
+            assert_eq!(program.contains("VectorCraftImagesInProfile"), said, "{own}, with {active} active");
+        }
+    }
+}
+
 /// `doc` written, then read back from the private data alone.
 fn read_back(doc: &Document) -> Document {
     let (p, _) = private_data(doc, &opts()).unwrap();

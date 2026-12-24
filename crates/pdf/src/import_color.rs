@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug, Write as _};
+use std::sync::Arc;
 
 use craft::pdf::interpret::Function;
 use craft::pdf::interpret::color::ColorSpace;
@@ -19,7 +20,9 @@ use craft::pdf::syntax::object::{Array, Dict, MaybeRef, Name, Object, ObjectIden
 use craft::pdf::syntax::reader::{Reader, ReaderExt};
 use smallvec::SmallVec;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{Color, GradientStop, Paint, Swatch};
+use vectorcraft_color::{Color, Gradient, GradientStop, Paint, Swatch};
+use vectorcraft_doc::Node;
+use vectorcraft_doc::inks::map_node_colors;
 use vectorcraft_doc::separated::{InkPlate, MAX_NAME};
 
 use crate::import_profile::IccDigest;
@@ -197,51 +200,124 @@ enum Colorant {
     Unknown,
 }
 
-/// The numbers a file gives its RGB colors, by those the import gives them. Two of its colors that
-/// come in with the same numbers aren't told apart: ones the file has as they are come first.
+/// What the file has for an RGB color of its art.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FileRgb {
+    /// These numbers, which the color came in with: in DeviceRGB, of the inks, and in `ICCBased` RGB
+    /// under [`Colors::uncalibrated_rgb`].
+    Own([f32; 3]),
+    /// These numbers, which went through an ICC profile into sRGB.
+    Profiled([f32; 3]),
+    /// Numbers that went into sRGB another way.
+    Srgb,
+}
+
+/// The most numbers tried for a color that comes in with those of a different one
+/// ([`Colors::rgb_apart`]).
+const MAX_APART: u16 = 64;
+
+/// The RGB numbers `rgb`, of three decimals, with one of them raised, further for each `n`: at most by
+/// 22 [`f32::EPSILON`] for an `n` up to [`MAX_APART`]. It is never lowered: one like 0.7, halfway
+/// between two 8-bit values, would round to the lower one. A full one stays as it is.
+fn moved(rgb: [f32; 3], n: u16) -> [f32; 3] {
+    let mut moved = rgb;
+    if let Some(n) = n.checked_sub(1)
+        && let Some(v) = moved.get_mut(usize::from(n % 3)).filter(|v| **v < 1.0)
+    {
+        *v += f32::from(n / 3 + 1) * f32::EPSILON;
+    }
+    moved
+}
+
+/// The RGB numbers `a` and `b` mixed at `t` as they are, in the space they are in: [`Color::lerp`]
+/// takes them for ones in the active profile.
+fn mix_numbers(a: &Color, b: &Color, t: f32) -> Color {
+    let (Color::Rgb { r, g, b: blue }, Color::Rgb { r: r2, g: g2, b: blue2 }) = (*a, *b) else { return *a };
+    let mix = |x: f32, y: f32| x + (y - x) * t;
+    Color::rgb(mix(r, r2), mix(g, g2), mix(blue, blue2))
+}
+
+/// The numbers a file gives its RGB colors, by those the import gives them. Of two different colors
+/// that come in with the same numbers, one is moved by less than any output shows, when the numbers
+/// are used ([`Colors::rgb_apart`]). White and black aren't: they are the same in every RGB space.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RgbNumbers {
-    /// Those that came in as the file gives them: in DeviceRGB, of the inks, and in `ICCBased` RGB
-    /// under [`Colors::uncalibrated_rgb`].
-    own: HashSet<[u32; 3]>,
-    /// Those of the colors that went through an ICC profile into sRGB, by the numbers that gave (the
-    /// first of several: colors outside sRGB can come in the same).
-    profiled: HashMap<[u32; 3], [f32; 3]>,
+    file: HashMap<[u32; 3], FileRgb>,
+    /// The numbers the moved colors came in with, by those they are moved to.
+    moved: HashMap<[u32; 3], [f32; 3]>,
     /// The one profile of the file's `ICCBased` RGB spaces, when it was looked for.
     profile: Option<IccDigest>,
 }
 
 impl RgbNumbers {
     /// The numbers the file gives the RGB color `color` of its art, in a document of the profile
-    /// `profile`: those `color` has already or, for a color in that same profile, its own. `None`:
+    /// `profile`: those `color` came in with or, for a color in that same profile, its own. `None`:
     /// `color` is in sRGB numbers.
     pub fn of(&self, color: &Color, profile: Option<IccDigest>) -> Option<Color> {
-        if self.is_own(color) {
-            return Some(*color);
-        }
-        profile.filter(|_| profile == self.profile)?;
-        let [r, g, b] = *self.profiled.get(&Self::bits(color)?)?;
-        Some(Color::rgb(r, g, b))
-    }
-
-    fn own(&mut self, color: &Color) {
-        self.own.extend(Self::bits(color));
-    }
-
-    fn is_own(&self, color: &Color) -> bool {
-        Self::bits(color).is_some_and(|bits| self.own.contains(&bits))
-    }
-
-    /// `color` came from the components `comps` through an ICC profile.
-    fn profiled(&mut self, color: &Color, comps: &[f32]) {
-        if let (Some(bits), &[r, g, b]) = (Self::bits(color), comps) {
-            self.profiled.entry(bits).or_insert([r, g, b].map(|v| round3(v.clamp(0.0, 1.0))));
+        match self.get(color)? {
+            FileRgb::Own([r, g, b]) => Some(Color::rgb(r, g, b)),
+            FileRgb::Profiled([r, g, b]) if profile.is_some() && profile == self.profile => Some(Color::rgb(r, g, b)),
+            FileRgb::Profiled(_) | FileRgb::Srgb => None,
         }
     }
 
-    fn bits(color: &Color) -> Option<[u32; 3]> {
+    /// Whether some color was moved to tell it from another one.
+    pub fn any_moved(&self) -> bool {
+        !self.moved.is_empty()
+    }
+
+    /// `color` with the numbers it came in with, those of another color of the file too when it was
+    /// moved.
+    pub fn moved_back(&self, color: &Color) -> Color {
+        let Color::Rgb { r, g, b } = *color else { return *color };
+        self.moved.get(&[r, g, b].map(f32::to_bits)).map_or(*color, |&[r, g, b]| Color::rgb(r, g, b))
+    }
+
+    /// [`Self::moved_back`] for the colors of `node` and its subtree, the art of opacity masks
+    /// included: art that isn't put in a profile has equal colors where they came in equal.
+    pub fn move_back(&self, node: &mut Node) {
+        if self.any_moved() {
+            map_node_colors(node, &mut |color, _| self.moved_back(color));
+            self.move_masks_back(node);
+        }
+    }
+
+    /// [`Self::move_back`] for the art of the opacity masks of `node` and its subtree.
+    fn move_masks_back(&self, node: &mut Node) {
+        if let Some(mask) = node.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            self.move_back(Arc::make_mut(&mut mask.art));
+        }
+        for child in node.children_mut().into_iter().flatten() {
+            self.move_masks_back(Arc::make_mut(child));
+        }
+    }
+
+    fn get(&self, color: &Color) -> Option<FileRgb> {
         let Color::Rgb { r, g, b } = *color else { return None };
-        Some([r, g, b].map(f32::to_bits))
+        self.file.get(&[r, g, b].map(f32::to_bits)).copied()
+    }
+
+    /// Note that the file has `file` for `color` → the color it comes in as: when a different one
+    /// has its numbers and `apart` is set, ones near them ([`moved`]). A color left with the numbers
+    /// of a different one has the file's own numbers when either does.
+    fn note(&mut self, color: Color, file: FileRgb, apart: bool) -> Color {
+        let Color::Rgb { r, g, b } = color else { return color };
+        let rgb = [r, g, b];
+        let tries = if apart && rgb != [0.0; 3] && rgb != [1.0; 3] { MAX_APART } else { 0 };
+        for n in 0..=tries {
+            let [r, g, b] = moved(rgb, n);
+            let bits = [r, g, b].map(f32::to_bits);
+            if *self.file.entry(bits).or_insert(file) == file {
+                if [r, g, b] != rgb {
+                    self.moved.insert(bits, rgb);
+                }
+                return Color::rgb(r, g, b);
+            }
+        }
+        if matches!(file, FileRgb::Own(_)) {
+            self.file.insert(rgb.map(f32::to_bits), file);
+        }
+        color
     }
 }
 
@@ -320,6 +396,10 @@ pub(crate) struct Colors<'p> {
     /// on for an editor's own document (`.ai`), so its art keeps the RGB numbers the file has; off
     /// for PDFs, whose profiles stand.
     pub uncalibrated_rgb: bool,
+    /// Different RGB colors of the file come in with different numbers, so that each one's own are
+    /// known ([`RgbNumbers`]): on for art whose colors can be put in a document's profile. Type in
+    /// two such colors comes in as two runs.
+    pub rgb_apart: bool,
     /// Some color went through its space into sRGB ([`Colors::interpreted`]).
     srgb: bool,
     /// The numbers the file gives the RGB colors of the art.
@@ -409,6 +489,7 @@ impl<'p> Colors<'p> {
             mixed: false,
             lost_tints: false,
             uncalibrated_rgb: false,
+            rgb_apart: false,
             srgb: false,
             rgb_numbers: RgbNumbers::default(),
             icc_cmyk: false,
@@ -444,30 +525,52 @@ impl<'p> Colors<'p> {
     /// The color of the RGB numbers `rgb` that the interpreter gives for a color of `space`, noted as
     /// the space's own numbers or as sRGB ones. `comps`: its components, none when they aren't known.
     pub fn interpreted(&mut self, space: Space, comps: &[f32], rgb: [f32; 3]) -> Color {
-        let [r, g, b] = rgb.map(round3);
-        let color = Color::rgb(r, g, b);
+        let rgb = rgb.map(round3);
         let own = match space {
             Space::Rgb => true,
             Space::Inks(i) => self.spaces.get(i).is_some_and(|s| s.device_rgb),
-            Space::Profiled => {
-                self.rgb_numbers.profiled(&color, comps);
-                false
-            }
-            Space::Gray | Space::IccRgb | Space::Cmyk | Space::Other => false,
+            Space::Gray | Space::IccRgb | Space::Cmyk | Space::Profiled | Space::Other => false,
         };
-        if own {
-            self.rgb_numbers.own(&color);
-        } else {
-            self.srgb = true;
-        }
-        color
+        self.srgb |= !own;
+        let file = match (space, comps) {
+            _ if own => FileRgb::Own(rgb),
+            (Space::Profiled, &[r, g, b]) => FileRgb::Profiled([r, g, b].map(|v| round3(v.clamp(0.0, 1.0)))),
+            _ => FileRgb::Srgb,
+        };
+        let [r, g, b] = rgb;
+        self.rgb_numbers.note(Color::rgb(r, g, b), file, self.rgb_apart)
     }
 
-    /// The colors of `mixed`, mixed from those of `of`, are the file's own numbers when all of `of`'s
-    /// are.
-    pub fn note_mixed(&mut self, of: &[GradientStop], mixed: &[GradientStop]) {
-        if of.iter().all(|s| self.rgb_numbers.is_own(&s.color)) {
-            mixed.iter().for_each(|s| self.rgb_numbers.own(&s.color));
+    /// The RGB color `color` with the file's own numbers, as it comes in; another color as it is.
+    fn own_rgb(&mut self, color: Color) -> Color {
+        let Color::Rgb { r, g, b } = color else { return color };
+        self.rgb_numbers.note(color, FileRgb::Own([r, g, b]), self.rgb_apart)
+    }
+
+    /// Note the RGB colors of the stops in `stops` that the gradient `of` doesn't have, mixed from the
+    /// colors of its own: their numbers in the file are mixed from those of its stops.
+    pub fn note_mixed(&mut self, of: &Gradient, stops: &mut [GradientStop]) {
+        let mut file = of.clone();
+        let (mut known, mut profiled) = (true, false);
+        for stop in &mut file.stops {
+            let numbers = self.rgb_numbers.get(&stop.color);
+            profiled |= matches!(numbers, Some(FileRgb::Profiled(_)));
+            match numbers {
+                Some(FileRgb::Own([r, g, b]) | FileRgb::Profiled([r, g, b])) => stop.color = Color::rgb(r, g, b),
+                Some(FileRgb::Srgb) | None => known = false,
+            }
+        }
+        for stop in stops {
+            let own = of.stops.iter().any(|s| s.offset == stop.offset && s.color == stop.color);
+            if own || !matches!(stop.color, Color::Rgb { .. }) {
+                continue;
+            }
+            let mixed = match file.sample_with(stop.offset, mix_numbers).0 {
+                Color::Rgb { r, g, b } if known && profiled => FileRgb::Profiled([r, g, b]),
+                Color::Rgb { r, g, b } if known => FileRgb::Own([r, g, b]),
+                _ => FileRgb::Srgb,
+            };
+            stop.color = self.rgb_numbers.note(stop.color, mixed, self.rgb_apart);
         }
     }
 
@@ -478,7 +581,7 @@ impl<'p> Colors<'p> {
             return None;
         }
         let mut numbers = std::mem::take(&mut self.rgb_numbers);
-        if !numbers.profiled.is_empty() {
+        if numbers.file.values().any(|file| matches!(file, FileRgb::Profiled(_))) {
             numbers.profile = profile();
         }
         Some(numbers)
@@ -764,17 +867,12 @@ impl<'p> Colors<'p> {
         match space {
             Space::Gray => Some(Native::plain(Color::gray(round3(1.0 - c(0))))),
             Space::Cmyk => Some(Native::plain(Color::cmyk(c(0), c(1), c(2), c(3)))),
-            Space::IccRgb => {
-                let color = Color::rgb(c(0), c(1), c(2));
-                self.rgb_numbers.own(&color);
-                Some(Native::plain(color))
-            }
+            Space::IccRgb => Some(Native::plain(self.own_rgb(Color::rgb(c(0), c(1), c(2))))),
             Space::Rgb | Space::Profiled | Space::Other => None,
             Space::Inks(i) => {
                 let native = self.inks_color(i, comps)?;
                 // An ink's color has the numbers of its alternate space, in art that loses its link too.
-                self.rgb_numbers.own(&native.color);
-                Some(native)
+                Some(Native { color: self.own_rgb(native.color), ..native })
             }
         }
     }
