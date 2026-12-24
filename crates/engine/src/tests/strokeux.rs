@@ -490,10 +490,13 @@ fn undoing_a_weight_step_without_basic_appearance_keeps_the_weight_put_back() {
 }
 
 /// With New Art Has Basic Appearance off, a weight that Undo puts back lasts as long as one set with `defaultsOnly`:
-/// through an interaction canceled without a change, until the next command gives new art the selection's look again.
+/// through an interaction canceled without a preview, until the next command or preview gives new art the selection's
+/// look again. With nothing selected after that command, new art keeps the weight.
 #[test]
 fn a_weight_put_back_by_undo_lasts_as_long_as_one_set_for_new_art() {
-    for undone in [false, true] {
+    for (undone, next, weight) in
+        [(false, "select", 3.0), (true, "select", 3.0), (false, "preview", 3.0), (true, "preview", 3.0), (false, "none", 1.0), (true, "none", 1.0)]
+    {
         let (mut s, a) = three_point_stroke();
         run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
         run(&mut s, "stroke.set", json!({"weight": 1, "defaultsOnly": true}));
@@ -505,8 +508,53 @@ fn a_weight_put_back_by_undo_lasts_as_long_as_one_set_for_new_art() {
         s.begin_interaction("Weight").unwrap();
         s.cancel_interaction().unwrap();
         assert_eq!(s.paint.stroke_width, 1.0, "canceled, undone: {undone}");
-        select(&mut s, &[a]);
-        assert_eq!(s.paint.stroke_width, 3.0, "the next command, undone: {undone}");
+        match next {
+            "select" => select(&mut s, &[a]),
+            "none" => {
+                run(&mut s, "select.none", json!({}));
+            }
+            _ => {
+                s.begin_interaction("Move").unwrap();
+                s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+                s.cancel_interaction().unwrap();
+            }
+        }
+        assert_eq!(s.paint.stroke_width, weight, "{next}, undone: {undone}");
+    }
+}
+
+/// A weight step that changes no stroke records no undo step: Undo reverts the edit before it and leaves new art the
+/// stepped weight.
+#[test]
+fn a_weight_step_for_new_art_alone_is_not_an_undo_step() {
+    let (mut s, a) = three_point_stroke();
+    run(&mut s, "select.none", json!({}));
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "stroke.weightUp", json!({"orNewArt": true}));
+    assert_eq!((s.doc().unwrap().history.undo.len(), s.paint.stroke_width), (steps, 2.0), "stepped");
+    run(&mut s, "edit.undo", json!({}));
+    assert_ne!(s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width(), 3.0, "the edit before it is undone");
+    assert_eq!(s.paint.stroke_width, 2.0, "undone");
+}
+
+/// An undo group that changes the document color mode records all the paints of new art, so Undo puts back the weight
+/// from before the group and Redo the stepped one.
+#[test]
+fn undoing_a_group_with_a_color_mode_change_puts_back_the_weight_of_new_art() {
+    for basic in [true, false] {
+        let (mut s, _) = three_point_stroke();
+        run(&mut s, "appearance.setNewArtBasic", json!({"on": basic}));
+        run(&mut s, "stroke.set", json!({"weight": 1, "defaultsOnly": true}));
+        let mode = if s.doc().unwrap().doc.color_mode == vectorcraft_doc::ColorMode::Cmyk { "rgb" } else { "cmyk" };
+        run(&mut s, "edit.undoGroup.begin", json!({}));
+        run(&mut s, "file.documentColorMode", json!({ "mode": mode }));
+        run(&mut s, "stroke.weightUp", json!({}));
+        run(&mut s, "edit.undoGroup.end", json!({}));
+        assert_eq!(s.paint.stroke_width, 4.0, "stepped, basic: {basic}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.paint.stroke_width, 1.0, "undone, basic: {basic}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.paint.stroke_width, 4.0, "redone, basic: {basic}");
     }
 }
 
