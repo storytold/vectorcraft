@@ -6111,8 +6111,8 @@ mod tests {
         }
         panel.frame();
         // The comparison is at the end of the Style tab.
-        let wheel_at =
-            egui::pos2(panel.rect_role("Create Font", craft::ui::contract::Role::DIALOG).center().x, panel.rect("Family style").center().y);
+        let dialog = panel.rect_role("Create Font", craft::ui::contract::Role::DIALOG);
+        let wheel_at = egui::pos2(dialog.center().x, panel.rect_role("Family style", craft::ui::contract::Role::BUTTON).center().y);
         panel.scroll_at(wheel_at, -2000.);
         panel.advance(1.);
         panel.frame();

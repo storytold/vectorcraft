@@ -2013,7 +2013,8 @@ mod namespace_heap_tests {
         interp
             .rooted(&[value], |interp| {
                 interp.fuel = 10_000;
-                assert!(serialized(interp, object, &Layout::default(), "serialize").is_ok());
+                let packet = serialized(interp, object, &Layout::default(), "serialize").unwrap();
+                assert!(packet.contains("x:xmpmeta") && !packet.contains("urn:unused:"), "{packet}");
                 Ok(())
             })
             .unwrap();
