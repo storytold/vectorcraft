@@ -1110,6 +1110,12 @@ impl Tool for EyedropperTool {
     fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         self.text_selection.replace_text_reselection(before)
     }
+    fn edits_new_type(&self) -> bool {
+        self.text_selection.edits_new_type()
+    }
+    fn keep_new_type(&mut self) {
+        self.text_selection.keep_new_type();
+    }
 
     /// Accept a stop target, or the selection or the mesh points picked, transferred from the
     /// Type tool or a tool that picks mesh points.

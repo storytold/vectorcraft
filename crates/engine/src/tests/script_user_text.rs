@@ -131,18 +131,21 @@ const LONG: &str = "alpha beta gamma delta epsilon zeta eta theta";
 #[test]
 fn the_persons_whole_story_follows_the_scripts_edits() {
     let story = "var d = app.activeDocument, st = d.stories[0];";
-    // The whole story is in the first frame.
-    let (mut s, [a, b], [first, second]) = threaded("ab");
-    assert_eq!([first.as_str(), second.as_str()], ["ab", ""]);
-    select_text(&mut s, "type", a, 0, 0);
-    s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": a.0}));
-    let out = log(
-        &mut s,
-        &format!("{story} st.words[0].duplicate(st.textRange, ElementPlacement.PLACEATEND); vc.log([st.textRange.contents, d.selection.contents]);"),
-    );
-    assert_eq!(out, [json!(["abab", "ab"])]);
-    assert_eq!(in_tool(&s), [json!(a.0), json!(0), json!(2)]);
-    assert_eq!(s.tool_options()["story"], Value::Null);
+    // The whole story is in the first frame, which is edited after the run also when the person put
+    // the caret in the other one.
+    for second_frame in [false, true] {
+        let (mut s, [a, b], [first, second]) = threaded("ab");
+        assert_eq!([first.as_str(), second.as_str()], ["ab", ""]);
+        let caret_in = if second_frame { b } else { a };
+        select_text(&mut s, "type", caret_in, 0, 0);
+        s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": caret_in.0}));
+        let source = "st.words[0].duplicate(st.textRange, ElementPlacement.PLACEATEND); vc.log([st.textRange.contents, d.selection.contents]);";
+        assert_eq!(log(&mut s, &format!("{story} {source}")), [json!(["abab", "ab"])]);
+        assert_eq!(in_tool(&s), [json!(a.0), json!(0), json!(2)]);
+        assert_eq!(s.tool_options()["story"], Value::Null);
+        assert_eq!(s.tool_options()["prevTool"], "directSelection");
+        assert_eq!(selected(&s), [a], "{second_frame}");
+    }
 
     // A selection of the whole story whose caret is at the end of the first frame's text.
     let (mut s, [a, b], [first, _]) = threaded(LONG);
@@ -503,10 +506,12 @@ fn new_type_whose_other_text_a_script_selects_is_still_new() {
 }
 
 /// The edit of new type goes on after a cut or a paste. At its end the objects from before the type
-/// are selected, and type the cut left empty is discarded.
+/// are selected, and type the cut left empty is discarded, also from the Eyedropper Tool.
 #[test]
 fn a_cut_or_a_paste_in_new_type_goes_on_with_its_edit() {
-    for (source, caret, stays) in [("app.cut();", 0, false), ("app.cut(); app.paste();", 3, true)] {
+    for (source, caret, stays) in
+        [("app.cut();", 0, false), ("app.cut(); app.paste();", 3, true), ("app.cut(); app.selectTool('eyedropper');", 0, false)]
+    {
         let (mut s, id, rect) = new_type();
         s.tool_text("new", ViewInfo::default()).unwrap();
         s.set_tool_option("select", &json!({"start": 0, "end": 3}));

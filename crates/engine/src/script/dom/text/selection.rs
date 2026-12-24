@@ -407,19 +407,31 @@ pub(in crate::script::dom) fn assign(h: &Host, doc: Doc, d: &Data) -> Option<Ans
     }))
 }
 
-/// The selected text at the end of the run.
+/// The selected text of the active document at the end of the run. Text that is in another frame of
+/// the story by then selects that frame, which the tool edits. When that frame cannot be selected,
+/// no text is selected.
 pub(in crate::script) fn for_tool(h: &Host) -> std::result::Result<Option<ToolText>, HostError> {
-    let Some((uid, frame, users)) = h.dom.text.selected.borrow().as_ref().map(|held| (held.uid, held.frame, held.users.clone())) else {
-        return Ok(None);
-    };
+    let active = h.session.borrow().active().map(|st| st.uid);
+    let held = h.dom.text.selected.borrow().as_ref().map(|held| (held.uid, held.frame, held.users.clone()));
+    let Some((uid, frame, users)) = held.filter(|(uid, ..)| active == Some(*uid)) else { return Ok(None) };
     let Some(Picked { place, reach }) = current(h, uid)? else { return Ok(None) };
     let w = &place.whole;
     let story = || json!(w.frames.iter().map(|f| f.0).collect::<Vec<_>>());
-    let all = w.story && w.frames.len() > 1 && place.start == 0 && place.end == w.index.text.len();
+    let all = users.is_some() && w.story && w.frames.len() > 1 && w.frames.contains(&frame) && place.start == 0 && place.end == w.index.text.len();
+    if !all && reach.frame() != frame {
+        match hold(h, w, place.start, place.end, Others::Follow) {
+            Err(e) if ends_run(&e) => return Err(e),
+            Err(_) => {
+                end(h);
+                return Ok(None);
+            }
+            Ok(()) => {}
+        }
+    }
     let selection = match (&users, reach) {
         // The person's whole story: the caret stays in the frame the person put it in, at the end
         // of its text or past it, as after Select All.
-        (Some(option), _) if all && w.frames.contains(&frame) => {
+        (Some(option), _) if all => {
             let len = with_doc(h, w.item.doc, |_, st| text_of(st, frame).map_or(0, |t| runs_len(&t.runs)));
             let caret = option["caret"].as_u64().unwrap_or(0).max(len as u64);
             json!({"editing": frame.0, "anchor": 0, "caret": caret, "story": story()})
