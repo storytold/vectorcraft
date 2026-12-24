@@ -582,6 +582,21 @@ impl<'a, 'i> Measure<'a, 'i> {
             target.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).map(|t| t.len() as u64).fold(0, u64::saturating_add)
         })
     }
+
+    /// The rules usvg reads with a declaration `picked` picks.
+    pub(super) fn rules_setting(&self, picked: impl Fn(&simplecss::Declaration) -> bool) -> Vec<&simplecss::Rule<'a>> {
+        self.sheet.rules.iter().filter(|rule| rule.declarations.iter().any(&picked)).collect()
+    }
+
+    /// Have the tests [`Measure::applies`] made passed a limit? No rule applied from there on.
+    pub(super) fn tests_past(&self) -> bool {
+        self.tests.past()
+    }
+
+    /// Does usvg use `rule` for element `n`? [`Measure::tests_past`] says whether to rely on it.
+    pub(super) fn applies(&self, rule: &simplecss::Rule, n: XNode) -> bool {
+        rule.selector.matches(&Element { node: n, tests: &self.tests, subject: true })
+    }
 }
 
 /// What usvg would make of `xml`, with what the import's own style cascade keeps of it and the
