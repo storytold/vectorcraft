@@ -1,10 +1,12 @@
-//! Libraries panel (Window › Libraries, #745): the current library's colors, gradients, patterns,
-//! character and paragraph styles and graphics, from the engine's `library.*` commands. Art
-//! dragged off the canvas and swatches dragged in are added where they are dropped; Add Content
-//! adds the selection's graphic, colors, pattern, gradient or text styles. A click on a color,
-//! gradient or pattern paints the selection through the active Fill/Stroke proxy, a style click
-//! applies it to the selected type, and a graphic is dragged onto the canvas (or double-clicked)
-//! to place a copy. Libraries are kept on this machine.
+//! Libraries panel (Window › Libraries, #745): the current library's colors, color themes,
+//! gradients, patterns, character and paragraph styles and graphics, from the engine's `library.*`
+//! commands. Art dragged off the canvas and swatches dragged in are added where they are dropped;
+//! Add Content adds the selection's graphic, colors, pattern, gradient or text styles, and the
+//! Swatches panel adds a color group as a color theme. A click on a color, gradient or pattern
+//! paints the selection through the active Fill/Stroke proxy, a style click applies it to the
+//! selected type, a double click on a color theme adds it to the document's swatches, and a graphic
+//! is dragged onto the canvas (or double-clicked) to place a copy. Libraries are kept on this
+//! machine.
 //!
 //! The search field filters the items by name; items move into user-named groups, shown as
 //! sections after the ungrouped items that drag to reorder; and the panel menu exports the library
@@ -44,7 +46,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::resample::{Resample, fitted};
 use vectorcraft_doc::swatches::color_channels;
-use vectorcraft_engine::cmd::library::{ItemKind, LIBRARY_EXT, LIBRARY_EXTS, Libraries, Library, LibraryGroup};
+use vectorcraft_engine::cmd::library::{ItemKind, LIBRARY_EXT, LIBRARY_EXTS, Libraries, Library, LibraryColor, LibraryGroup};
 
 use crate::VectorcraftApp;
 use crate::file_asks::{Owner, open_params};
@@ -59,7 +61,8 @@ const IMPORT: &str = "ui.libraries.import";
 const EXPORT: &str = "ui.libraries.export";
 
 /// The kinds of item in the order their collections show, each under its heading.
-const KINDS: [ItemKind; 6] = [ItemKind::Color, ItemKind::Gradient, ItemKind::Pattern, ItemKind::CharStyle, ItemKind::ParaStyle, ItemKind::Graphic];
+const KINDS: [ItemKind; 7] =
+    [ItemKind::Color, ItemKind::ColorTheme, ItemKind::Gradient, ItemKind::Pattern, ItemKind::CharStyle, ItemKind::ParaStyle, ItemKind::Graphic];
 
 /// What Add Content's menu adds: its rows and their `library.add` kinds.
 const ADDS: [(&str, &str); 9] = [
@@ -268,6 +271,8 @@ struct ItemMenu(Option<(ItemKind, String)>);
 /// How an item paints in its chip, tile or row thumbnail.
 enum Look<'a> {
     Color(Color),
+    /// A color theme's colors, side by side in order, a tint of an ink as the tint.
+    Theme(&'a [LibraryColor]),
     Gradient(&'a GradientPaint),
     /// A PNG thumbnail (base64), stored as a texture under the library and the item's kind and key.
     Png {
@@ -290,12 +295,27 @@ pub(super) fn own_value(color: &Color) -> String {
     model_value(color).unwrap_or_else(|| color.to_hex())
 }
 
+/// The colors of a theme in words, in order: each by the first 256 characters of its swatch's name, or
+/// its values without one.
+fn theme_value(colors: &[LibraryColor]) -> String {
+    let word = |c: &LibraryColor| if c.name.trim().is_empty() { own_value(&c.color.tinted(c.tint)) } else { c.name.chars().take(256).collect() };
+    colors.iter().map(word).collect::<Vec<_>>().join(", ")
+}
+
 impl Look<'_> {
     fn paint(&self, cx: &ContentPainterCx<'_>, rect: Rect) {
         match self {
             Look::Color(color) => {
                 let [r, g, b, _] = color.to_rgba8(1.0);
                 cx.data_shapes([Shape::rect_filled(rect, 0.0, Color32::from_rgb(r, g, b))]);
+            }
+            Look::Theme(colors) => {
+                let width = rect.width() / colors.len().max(1) as f32;
+                cx.data_shapes(colors.iter().enumerate().map(|(i, c)| {
+                    let [r, g, b, _] = c.color.tinted(c.tint).to_rgba8(1.0);
+                    let stripe = rect.with_min_x(rect.left() + width * i as f32).with_max_x(rect.left() + width * (i + 1) as f32);
+                    Shape::rect_filled(stripe, 0.0, Color32::from_rgb(r, g, b))
+                }));
             }
             Look::Gradient(paint) => paint_gradient(cx, rect, paint),
             Look::Png { key, png } => paint_graphic(cx, rect, key, png),
@@ -523,8 +543,9 @@ impl<'a> View<'a> {
             DropPlace::Between,
             move |drag: &PanelDrag, _: &DropAt<String>| matches!(self.membership.grabbed(drag), Some(Grab::Item(k, _) | Grab::New(k, _)) if k == kind),
         );
-        // A graphic is placed by a double click; every other item is used by a click.
-        let activate = if kind == ItemKind::Graphic { ActivateOn::DoubleClick } else { ActivateOn::Click };
+        // A graphic is placed and a color theme added to the swatches by a double click; every other
+        // item is used by a click.
+        let activate = if matches!(kind, ItemKind::Graphic | ItemKind::ColorTheme) { ActivateOn::DoubleClick } else { ActivateOn::Click };
         let label = heading(kind);
         let salt = ("library-items", kind_param(kind), group);
         let name_at = |at: usize, key: &str| shown.get(at).map_or_else(|| key.to_string(), |item| item.name.to_string());
@@ -541,7 +562,11 @@ impl<'a> View<'a> {
             self.handle(cx, kind, &keys, group, out.events, acts);
             out.response
         } else {
-            let size = if kind == ItemKind::Graphic { ThumbSize::Large } else { ThumbSize::Small };
+            let size = match kind {
+                ItemKind::Graphic => ThumbSize::Large,
+                ItemKind::ColorTheme => ThumbSize::Medium,
+                _ => ThumbSize::Small,
+            };
             let out = TileGrid::<String>::new(label)
                 .id_salt(salt)
                 .select(SelectMode::None)
@@ -583,6 +608,7 @@ impl<'a> View<'a> {
                 CollectionEvent::Dropped { at: DropAt::Gap { insert, .. }, payload, .. } => {
                     payload.get::<PanelDrag>().and_then(|drag| self.dropped(drag, kind, beside(keys, insert), group))
                 }
+                CollectionEvent::Activate(key) if kind == ItemKind::ColorTheme => Some(Act::Run("library.addToSwatches", json!({ "item": key }))),
                 CollectionEvent::Activate(key) => Some(Act::Run("library.use", self.use_params(kind, &key))),
                 CollectionEvent::ContextMenu(request) => {
                     cx.memory::<ItemMenu>().0 = Some((kind, request.key));
@@ -667,6 +693,7 @@ impl<'a> View<'a> {
         let png = |prefix: &str, png: &'a str| Look::Png { key: (self.library.to_string(), format!("{prefix}:{key}")), png };
         match kind {
             ItemKind::Color => lib.colors.iter().find(|c| c.name == key).map(|c| Look::Color(c.color)),
+            ItemKind::ColorTheme => lib.color_themes.iter().find(|t| t.name == key).map(|t| Look::Theme(&t.colors)),
             ItemKind::Gradient => lib.gradients.iter().find(|g| g.name == key).map(|g| Look::Gradient(&g.gradient)),
             ItemKind::Pattern => lib.patterns.iter().find(|p| p.name == key).map(|p| png("pattern", &p.thumbnail)),
             ItemKind::Graphic => lib.graphics.iter().find(|g| g.id == key).map(|g| png("graphic", &g.thumbnail)),
@@ -675,7 +702,8 @@ impl<'a> View<'a> {
     }
 
     /// Item `key` of `kind`, named `name`, as a row: a style with its icon, a colour with its value
-    /// where that differs from its name, and other items with their thumbnail.
+    /// where that differs from its name, and other items with their thumbnail, a color theme's colors
+    /// in its tip.
     fn row(&self, kind: ItemKind, key: &str, name: &str) -> ListRow<'a> {
         let row = ListRow::new(name.to_string());
         match (kind, self.look(kind, key)) {
@@ -689,6 +717,9 @@ impl<'a> View<'a> {
                 let row = if value.eq_ignore_ascii_case(name) { row } else { row.trailing_named(value.clone(), value) };
                 row.thumb(ThumbSize::Small, move |cx, rect| Look::Color(color).paint(cx, rect))
             }
+            (_, Some(Look::Theme(colors))) => {
+                row.tooltip(theme_value(colors)).thumb(ThumbSize::Small, move |cx, rect| Look::Theme(colors).paint(cx, rect))
+            }
             (_, Some(look)) => {
                 let size = if kind == ItemKind::Graphic { ThumbSize::Medium } else { ThumbSize::Small };
                 row.thumb(size, move |cx, rect| look.paint(cx, rect))
@@ -698,11 +729,12 @@ impl<'a> View<'a> {
     }
 
     /// Item `key` of `kind`, named `name`, as a chip or tile. The tip includes a CMYK, gray or Lab
-    /// color's values.
+    /// color's values and a color theme's colors.
     fn tile(&self, kind: ItemKind, key: &str, name: &str) -> Tile<'a> {
         let look = self.look(kind, key);
         let value = match &look {
             Some(Look::Color(color)) => model_value(color),
+            Some(Look::Theme(colors)) => Some(theme_value(colors)),
             _ => None,
         };
         let tile = Tile::new(name.to_string());
@@ -720,8 +752,8 @@ impl<'a> View<'a> {
 
     /// The context menu of `item`, hanging from its collection: Place for a graphic; Apply
     /// Character Style (with type selected) and Add to Character Styles (the document's, not
-    /// applied) for a character style; Move to Group (No Group, the library's groups, New Group…);
-    /// Rename… for every kind but a color; and Delete.
+    /// applied) for a character style; Add to Swatches for a color theme; Move to Group (No Group,
+    /// the library's groups, New Group…); Rename… for every kind but a color; and Delete.
     fn item_menu(&self, ui: &mut Ui, opener: &Response, item: &Shown<'_>, acts: &RefCell<Vec<Act>>) {
         let (kind, key) = (item.kind, item.key);
         let this = json!({ "kind": kind_param(kind), "item": key });
@@ -736,6 +768,12 @@ impl<'a> View<'a> {
                 }
                 if MenuItem::new(tl!("Add to Character Styles")).enabled(self.has_doc).show(ui).ran {
                     act = Some(Act::Run("library.addToCharacterStyles", json!({ "item": key })));
+                }
+                Divider::horizontal().show(ui);
+            }
+            if kind == ItemKind::ColorTheme {
+                if MenuItem::new(tl!("Add to Swatches")).enabled(self.has_doc).show(ui).ran {
+                    act = Some(Act::Run("library.addToSwatches", json!({ "item": key })));
                 }
                 Divider::horizontal().show(ui);
             }
@@ -796,6 +834,7 @@ fn group_to(groups: &[LibraryGroup], shown: &[String], moving: &str, to: usize) 
 fn heading(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::Color => tl!("Colors"),
+        ItemKind::ColorTheme => tl!("Color Themes"),
         ItemKind::Gradient => tl!("Gradients"),
         ItemKind::Pattern => tl!("Patterns"),
         ItemKind::CharStyle => tl!("Character Styles"),
@@ -939,6 +978,7 @@ fn kind_param(kind: ItemKind) -> &'static str {
         ItemKind::Graphic => "graphic",
         ItemKind::CharStyle => "charStyle",
         ItemKind::ParaStyle => "paraStyle",
+        ItemKind::ColorTheme => "colorTheme",
         ItemKind::Gradient => "fillGradient",
         ItemKind::Pattern => "fillPattern",
         ItemKind::Color | ItemKind::Unknown => "fillColor",
