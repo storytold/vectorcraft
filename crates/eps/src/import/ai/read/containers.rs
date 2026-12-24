@@ -1,3 +1,4 @@
+use super::directives::pair_ids;
 use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::ops::{paints_apart, path_rule, take_attributes};
@@ -666,6 +667,12 @@ impl<'a> Reader<'a> {
         if let Some(mut mask) = n.extras().mask.clone() {
             let mut art = self.doc.reid(&mask.art);
             self.reid_masks(&mut art, 0);
+            if !self.foreign_groups.is_empty() {
+                let mut ids = HashMap::new();
+                pair_ids(&mask.art, &art, &mut ids, 0);
+                let copied: Vec<_> = ids.iter().filter_map(|(id, copy)| Some((*copy, self.foreign_groups.get(id)?.clone()))).collect();
+                self.foreign_groups.extend(copied);
+            }
             mask.art = Arc::new(art);
             fill.extras_mut().mask = Some(mask);
         }
@@ -894,7 +901,10 @@ impl<'a> Reader<'a> {
 
     /// Give `n` and its descendants ids of this document, and unlink their swatches.
     pub(super) fn reid(&mut self, n: &mut Node) {
-        n.id = self.doc.alloc_id();
+        let was = std::mem::replace(&mut n.id, self.doc.alloc_id());
+        if let Some(colors) = self.foreign_groups.get(&was).cloned() {
+            self.foreign_groups.insert(n.id, colors);
+        }
         for it in &mut n.appearance.items {
             let p = match it {
                 AppearanceItem::Fill(f) => &mut f.paint,

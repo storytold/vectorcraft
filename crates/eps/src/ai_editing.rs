@@ -92,7 +92,8 @@
 //!   w h w h 8 type alpha flags 1 0 4 4 0 0` (type 1 gray, 3 RGB, 4 CMYK; alpha 1 with an alpha
 //!   channel; flags 0 gray, 1 RGB, 2 CMYK, 16 more with an alpha channel), `%%BeginData:` counting
 //!   `XI`, its line end and the color samples, `XI`, the samples in binary (8 bits, rows from the
-//!   top, CMYK images with their ink amounts) followed by the alpha channel, `%%EndData`, `XH`,
+//!   top, CMYK images with their ink amounts, RGB images as numbers in the document's RGB profile
+//!   when the data holds one) followed by the alpha channel, `%%EndData`, `XH`,
 //!   `%AI5_EndRaster`, `N`. The matrix (to ten decimals) is an art-space matrix applied to the
 //!   pixels with their rows running downwards; in a pattern's tile, it is in the canvas's space
 //!   turned y up about art space's origin, as the reader takes it. In a part on `%_` lines, `XI`
@@ -356,6 +357,11 @@ pub(crate) const PATTERN_RASTER_CANVAS: &str = "%VectorCraftPatternRasterSpace: 
 /// layers that don't print.
 pub(crate) const TEMPLATE_LAYERS_FLAGGED: &str = "%VectorCraftTemplateLayers: Flagged";
 
+/// Private integer key, 1, beside the ICC profile of the `/Document` dictionary: the samples of all
+/// the RGB images are numbers in that profile. VectorCraft's data with a profile and without this
+/// key can have images in sRGB.
+pub(crate) const IMAGES_IN_PROFILE: &str = "VectorCraftImagesInProfile";
+
 /// The first line of a PostScript file (the DSC version comment).
 const PS_HEADER: &str = "%!PS-Adobe-3.0"; // brand-ok: the PostScript header comment
 
@@ -386,8 +392,9 @@ pub struct AiEditingOptions {
     pub created: Option<i64>,
     /// The form of the data (an EPS always has the newest).
     pub version: AiVersion,
-    /// Carry the ICC profile assigned to the document for its color mode. Colors aren't converted,
-    /// and a document without an assigned profile gets none.
+    /// Carry the ICC profile assigned to the document for its color mode. A document without an
+    /// assigned profile gets none. The pixels of RGB images are converted to an RGB profile, as
+    /// they show; other colors are written as they are without it.
     pub embed_profiles: bool,
 }
 
@@ -414,7 +421,8 @@ fn export_within(doc: &Document, o: &AiEditingOptions, max_objects: usize) -> Re
 /// [`export_within`]; with `keep_wraps`, wrapped area type the reader wraps the same is written as
 /// type ([`writer::wraps_held`]). When such type is written and art is left out at the object
 /// limit, the wrap objects above it may be among what is left out, and the document is written
-/// again with that type as its outlines.
+/// again with that type as its outlines. Colors are worked out in the document's own profiles,
+/// whichever ones are active.
 fn export_held(
     source: &Document,
     o: &AiEditingOptions,
@@ -422,9 +430,12 @@ fn export_held(
     keep_wraps: bool,
     eps_page: Option<Rect>,
 ) -> Result<AiEditingOutput, String> {
+    use vectorcraft_color::cms;
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, keep_wraps, eps_page));
+    let [rgb, cmyk] = [&source.color_profiles.rgb, &source.color_profiles.cmyk].map(|name| name.as_deref().map(cms::canonical_name));
+    let write = || export_held_inner(source, o, max_objects, keep_wraps, eps_page);
+    let (out, fallback) = with_lobe_fallback(|| cms::with_active(cms::for_document(rgb, cmyk), write));
     let mut out = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
@@ -496,7 +507,10 @@ fn export_held_inner(
     // top-left corner.
     let to_art = Affine::new([1.0, 0.0, 0.0, -1.0, -board.x0, board.y0]);
     let origin = ruler_origin(doc, to_art);
+    let mut profile_warnings = vec![];
+    let profile = if o.embed_profiles { assigned_profile(doc, &mut profile_warnings) } else { None };
     let mut w = Writer::new(doc, to_art, origin);
+    w.images_in_profile = profile.is_some() && doc.color_mode == vectorcraft_doc::ColorMode::Rgb;
     w.v14 = v14;
     w.template_settings = eps_page.is_some();
     // On a large canvas the layers' symbol instances are written as their art.
@@ -566,16 +580,7 @@ fn export_held_inner(
     if v14 && doc.artboards.iter().enumerate().any(|(i, ab)| ab.name != format!("Artboard {}", i + 1)) {
         w.warnings.push(ARTBOARD_NAMES_14.into());
     }
-    let profile = if o.embed_profiles { assigned_profile(doc, &mut w.warnings) } else { None };
-    if profile.is_some()
-        && w.other_rgb
-        && doc.color_mode == vectorcraft_doc::ColorMode::Rgb
-        && let Some(name) = doc.color_profiles.rgb.as_deref()
-    {
-        w.warnings.push(format!(
-            "RGB images whose pixels aren't in the assigned color profile “{name}” keep their own numbers in the editing data for other apps, which may show their colors differently"
-        ));
-    }
+    w.warnings.extend(profile_warnings);
     document_data(&mut s, doc, to_art, origin, &library, o.version, profile.as_deref());
     if !w.texts.is_empty() {
         s.push_str(&w.texts.section(doc));
@@ -1176,7 +1181,8 @@ fn ruler_units(u: Unit) -> u8 {
 /// then the index of the active artboard (`CropAreaActive`: the one [`Document::opened_artboard`]
 /// names, else the first), the canvas's size and the `library` of variables. They are written in
 /// the `/Recorded` part of the dictionary, followed by the `/NotRecorded` part, which holds the
-/// document's ICC `profile`, if any ([`assigned_profile`]).
+/// document's ICC `profile`, if any ([`assigned_profile`]). Beside an RGB one, an entry says that the
+/// samples of the RGB images are numbers in it ([`IMAGES_IN_PROFILE`], [`Writer::image`]).
 fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f64), library: &str, version: AiVersion, profile: Option<&[u8]>) {
     let active = doc.opened_artboard.and_then(|id| doc.artboards.iter().position(|a| a.id == id)).unwrap_or(0);
     s.push_str("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Array :\n");
@@ -1198,6 +1204,9 @@ fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f
         s.push_str("%_/Binary : /ASCII85Decode ,\n");
         ps::push_ascii85_comments(s, bytes);
         let _ = writeln!(s, "%_; (AI12 Document Profile Data) ,\n%_{} /Int (AI12 Document Profile Size) ,", bytes.len());
+        if doc.color_mode == vectorcraft_doc::ColorMode::Rgb {
+            let _ = writeln!(s, "%_1 /Int ({IMAGES_IN_PROFILE}) ,");
+        }
     }
     s.push_str("%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n");
 }

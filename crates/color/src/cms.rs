@@ -961,6 +961,20 @@ impl Cms {
         self.tagged_to_rgb(builtin_rgb_cache(SRGB)?.as_ref(), &srgb)
     }
 
+    /// RGB pixels `v` (0..1, three values each) in the profile `source`, or in sRGB without one,
+    /// converted to this context's RGB space in `dst`, with the relative colorimetric intent images
+    /// are shown with and not through sRGB. `None` when `source` isn't RGB, `v` doesn't hold whole
+    /// pixels, `dst` is of another length or no transform can be built.
+    pub fn rgb_pixels_to_rgb(&self, source: Option<&IccProfile>, v: &[f32], dst: &mut [f32]) -> Option<()> {
+        let srgb = builtin_rgb_cache(SRGB)?;
+        let source = source.unwrap_or(&srgb);
+        let dest = match &self.rgb {
+            RgbSpace::Srgb => &srgb,
+            RgbSpace::Icc(profile) => profile,
+        };
+        (source.kind == ProfileKind::Rgb).then(|| source.to_rgb_pixels_of(dest, v, dst, Intent::RelativeColorimetric))?
+    }
+
     /// Pin a named proof device once for a table or render operation, including a failed
     /// resolution. Source and working spaces keep this context's snapshot semantics.
     pub fn resolved_proof(&self, proof: &ProofSetup) -> Self {

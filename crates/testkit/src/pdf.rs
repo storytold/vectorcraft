@@ -83,6 +83,11 @@ pub fn cmyk_profile_object(icc: &[u8]) -> String {
     format!("<< /N 4 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{hex}>\nendstream", hex.len() + 1)
 }
 
+/// The ICC profile `icc` of an RGB space as an `extra` object of [`pdf_with`].
+pub fn rgb_profile_object(icc: &[u8]) -> String {
+    cmyk_profile_object(icc).replacen("/N 4", "/N 3", 1)
+}
+
 /// The object number of the first `extra` object of [`pdf_with`] for a file of `pages` pages.
 pub fn first_extra(pages: usize) -> usize {
     3 + 2 * pages

@@ -291,12 +291,18 @@ impl PdfCmyk {
         Self { profile: doc.color_profiles.cmyk.clone(), owners: doc.profile_owners.clone(), notes }
     }
 
-    /// Give `doc`, unless it has a CMYK profile of its own, the profile, and `warnings` the notes.
+    /// Give `doc` the profile and `warnings` the notes. A `doc` with a CMYK profile of its own, the
+    /// one its editing data holds, keeps it, and the notes, which say its colours have none, go.
     fn give(self, doc: &mut Document, warnings: &mut Vec<String>) {
         if doc.color_profiles.cmyk.is_some() {
+            warnings.retain(|w| !vectorcraft_pdf::is_cmyk_profile_note(w));
             return;
         }
-        (doc.color_profiles.cmyk, doc.profile_owners) = (self.profile, self.owners);
+        // Beside the owner of the RGB profile the editing data may hold, while `self.owners` still
+        // keeps the CMYK profile available.
+        doc.profile_owners.extend(super::super::colormgmt::carried_owners([self.profile.as_deref()]));
+        doc.color_profiles.cmyk = self.profile;
+        drop(self.owners);
         for note in self.notes {
             if !warnings.contains(&note) {
                 warnings.push(note);
@@ -1038,7 +1044,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                                     .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))
                                     .map(|layers| {
                                         let sizes = opened.as_ref().ok().map(vectorcraft_pdf::Opened::unrotated_trim_sizes);
-                                        layers.with_bounding_source(r.bounding_source).with_pdf_trim(r.graphic_style_trim_transform, sizes)
+                                        layers
+                                            .with_bounding_source(r.bounding_source)
+                                            .with_pdf_trim(r.graphic_style_trim_transform, sizes)
+                                            .with_srgb_but(r.srgb_but, r.apart)
                                     });
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)?
                             }

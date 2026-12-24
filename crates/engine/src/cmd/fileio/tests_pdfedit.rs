@@ -776,7 +776,15 @@ fn embed_profiles_reaches_the_editing_copy_for_other_apps() {
             s.execute("document.save", &p).unwrap();
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(editing_copy_profile(&bytes), want, "{mode} {options}");
-            assert_eq!(outline(&editing_copy(&bytes)), before, "{mode} {options}");
+            let copy = editing_copy(&bytes);
+            assert_eq!(outline(&copy), before, "{mode} {options}");
+            // The copy opens tagged with the profile it holds. One without a CMYK profile takes the
+            // PDF part's.
+            if mode == "rgb" {
+                assert_eq!(copy.color_profiles.rgb.as_deref(), want.map(|_| name), "{options}");
+            } else if want.is_some() {
+                assert_eq!(copy.color_profiles.cmyk.as_deref(), Some(name), "{options}");
+            }
         }
         let exported = s.execute("document.export", &json!({"format": "ai"})).unwrap();
         assert_eq!(editing_copy_profile(&b64(&exported)), size, "{mode}: on by default");

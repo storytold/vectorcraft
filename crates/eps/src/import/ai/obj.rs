@@ -301,6 +301,8 @@ pub(super) struct Obj {
     pub art: Option<std::sync::Arc<vectorcraft_doc::Node>>,
     /// What that art has that isn't read, reported once the mask is known to be enabled.
     pub unread: Vec<String>,
+    /// Where the ASCII85 data of a `/Binary` dictionary is in the editing data (the first).
+    pub data: Option<std::ops::Range<usize>>,
 }
 
 impl Obj {

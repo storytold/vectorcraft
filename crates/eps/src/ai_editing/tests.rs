@@ -57,6 +57,7 @@ fn assigned_icc_is_embedded_without_changing_art() {
         let (text, bytes, _) = with_profile(&doc);
         assert_eq!(bytes.as_deref(), Some(&*cms::icc_bytes(name).unwrap()), "{name}");
         assert!(text.contains(&format!("%_{which} /Int (kAIParametersWhichProfileKey) ,\n")), "{name}");
+        assert_eq!(text.contains("VectorCraftImagesInProfile"), mode == ColorMode::Rgb, "{name}");
         let without = program(&doc);
         assert!(!without.contains("AI12 Document Profile") && !without.contains("ProfileKey)"), "{name}");
         assert_eq!(text.split("%%EndSetup").nth(1), without.split("%%EndSetup").nth(1), "{name}");
@@ -109,42 +110,189 @@ fn assigned_icc_replaced_by_another_color_space_is_not_embedded() {
     assert!(warnings.iter().any(|w| w.contains(GRAY) && w.contains("color space")), "{warnings:?}");
 }
 
-/// An image's RGB samples are written as they are: in another space than the assigned profile's
-/// (sRGB without a profile of their own) they are warned about, and samples in its space, gray
-/// samples and data without a profile aren't.
-#[test]
-fn rgb_images_beside_another_rgb_profile_are_warned_about() {
-    use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB, WIDE_GAMUT_RGB};
+/// A 3 × 2 PNG of the RGB pixel `px`, with the profile `icc` when it is given.
+fn plain_png(px: [u8; 3], icc: Option<&str>) -> Vec<u8> {
+    let img = craft_image_codecs::Image::from_u8(3, 2, craft_image_codecs::ChannelLayout::Rgb, px.repeat(6)).unwrap();
+    let img = img.with_icc(icc.map(|name| vectorcraft_color::cms::icc_bytes(name).unwrap().to_vec()));
+    let options = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).unwrap()
+}
 
-    let tagged = |name: &str| {
-        let pixels = [200u8, 60, 40].repeat(6);
-        let img = craft_image_codecs::Image::from_u8(3, 2, craft_image_codecs::ChannelLayout::Rgb, pixels).unwrap();
-        let img = img.with_icc(Some(cms::icc_bytes(name).unwrap().to_vec()));
-        let options = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
-        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &options).unwrap()
-    };
-    let gray = png_of(image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(3, 2, image::Luma([90]))));
-    let warned = |warnings: &[String]| warnings.iter().any(|w| w.contains("keep their own numbers"));
-    for (png, profile, want) in [
-        (rgb_png(), DISPLAY_P3, true),
-        (rgb_png(), SRGB, false),
-        (tagged(DISPLAY_P3), DISPLAY_P3, false),
-        (tagged(SRGB), SRGB, false),
-        (tagged(WIDE_GAMUT_RGB), SRGB, true),
-        (tagged(WIDE_GAMUT_RGB), DISPLAY_P3, true),
-        (gray, DISPLAY_P3, false),
+/// `f` with `doc` tagged with the RGB profile `name` and the active color spaces its own, as in a
+/// save.
+fn tagged_rgb<T>(doc: &mut Document, name: &str, f: impl FnOnce(&Document) -> T) -> T {
+    use vectorcraft_color::cms;
+
+    doc.color_profiles.rgb = Some(name.into());
+    cms::with_active(cms::for_document(Some(name), None), || f(doc))
+}
+
+/// The `n` bytes of the samples of each image in the program `p`.
+fn samples_of(p: &[u8], n: usize) -> Vec<&[u8]> {
+    let at = p.windows(6).enumerate().filter(|(_, w)| w == b"\r\nXI\r\n").map(|(i, _)| i + 6);
+    at.map(|i| p.get(i..i + n).unwrap()).collect()
+}
+
+/// The RGB samples of an image are written as numbers in the document's RGB profile, from the space
+/// they are in: sRGB without a profile of their own, and a wide one straight, without a loss to
+/// sRGB. Samples in the document's space, gray samples and those of data without the profile are
+/// the image's own. The data with the profile always says that its images are in it.
+#[test]
+fn rgb_images_are_written_in_the_documents_rgb_profile() {
+    use vectorcraft_color::cms::{DISPLAY_P3, SRGB, WIDE_GAMUT_RGB};
+
+    // Worked out from each space's primaries and transfer curve.
+    const PIXEL: [u8; 3] = [200, 60, 40];
+    for (px, own, profile, want) in [
+        (PIXEL, None, DISPLAY_P3, [185, 71, 50]),
+        (PIXEL, Some(SRGB), DISPLAY_P3, [185, 71, 50]),
+        (PIXEL, Some(WIDE_GAMUT_RGB), DISPLAY_P3, [213, 73, 49]),
+        // Through sRGB, it would be the green that sRGB's own (117, 251, 76) is there.
+        ([0, 255, 0], Some(WIDE_GAMUT_RGB), DISPLAY_P3, [0, 250, 45]),
+        (PIXEL, Some(WIDE_GAMUT_RGB), SRGB, [231, 57, 34]),
+        (PIXEL, Some(DISPLAY_P3), DISPLAY_P3, PIXEL),
+        (PIXEL, None, SRGB, PIXEL),
+        (PIXEL, Some(SRGB), SRGB, PIXEL),
     ] {
         let mut doc = Document::new(200.0, 100.0);
         let layer = doc.layers[0].id;
-        let im = image_node(&mut doc, ImageBlob::png(png), (3, 2), Affine::scale(10.0), None);
+        let im = image_node(&mut doc, ImageBlob::png(plain_png(px, own)), (3, 2), Affine::scale(10.0), None);
         doc.insert(Some(layer), usize::MAX, im).unwrap();
-        doc.color_profiles.rgb = Some(profile.into());
-        cms::with_active(cms::for_document(Some(profile), None), || {
-            let (_, bytes, warnings) = with_profile(&doc);
-            assert!(bytes.is_some());
-            assert_eq!(warned(&warnings), want, "{profile}: {warnings:?}");
-            assert!(!warned(&export_ai_editing(&doc, &opts()).unwrap().warnings), "{profile}: no profile written");
+        tagged_rgb(&mut doc, profile, |doc| {
+            let out = export_ai_editing(doc, &AiEditingOptions { embed_profiles: true, ..opts() }).unwrap();
+            let samples = samples_of(&out.program, 18);
+            let near = |got: &[u8], want: [u8; 3]| got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= if want == px { 0 } else { 2 });
+            assert!(samples.len() == 1 && samples[0].chunks(3).all(|p| near(p, want)), "{own:?} in {profile}: {samples:?}, {want:?}");
+            assert!(out.warnings.is_empty(), "{own:?} in {profile}: {:?}", out.warnings);
+            assert!(with_profile(doc).0.contains("%_1 /Int (VectorCraftImagesInProfile) ,\n"), "{own:?} in {profile}");
+            let without = export_ai_editing(doc, &opts()).unwrap().program;
+            assert_eq!(samples_of(&without, 18), [px.repeat(6)], "{own:?} in {profile}: without the profile");
         });
+    }
+    let gray = png_of(image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(3, 2, image::Luma([90]))));
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let im = image_node(&mut doc, ImageBlob::png(gray), (3, 2), Affine::scale(10.0), None);
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    let out = tagged_rgb(&mut doc, DISPLAY_P3, |doc| export_ai_editing(doc, &AiEditingOptions { embed_profiles: true, ..opts() }).unwrap());
+    assert_eq!(samples_of(&out.program, 6), [[90; 6]]);
+}
+
+/// Images saved beside a wide RGB profile open from the editing data showing as they did: embedded
+/// ones as numbers in it, tagged with it, and a linked one's preview as the file's own pixels.
+#[test]
+fn rgb_images_beside_a_wide_profile_open_showing_the_same() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, IccProfile, Intent, WIDE_GAMUT_RGB};
+
+    const PIXEL: [u8; 3] = [200, 60, 40];
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let link = || Some(vectorcraft_doc::LinkInfo::new("/Users/someone/Job/pic.png"));
+    for (own, link) in [(None, None), (Some(WIDE_GAMUT_RGB), None), (None, link())] {
+        let im = image_node(&mut doc, ImageBlob::png(plain_png(PIXEL, own)), (3, 2), Affine::scale(10.0), link);
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+    }
+    let icc = cms::icc_bytes(DISPLAY_P3).unwrap();
+    let shows = |icc: &[u8], px: &[u8]| {
+        let rgb = [px[0], px[1], px[2]].map(|v| f32::from(v) / 255.0);
+        IccProfile::from_bytes(None, icc).unwrap().to_srgb(&rgb, Intent::RelativeColorimetric).unwrap().map(|v| (v * 255.0).round() as u8)
+    };
+    let back = tagged_rgb(&mut doc, DISPLAY_P3, |doc| {
+        let (p, _) = private_data(doc, &AiEditingOptions { embed_profiles: true, ..opts() }).unwrap();
+        crate::ai_alone(&p.data).unwrap().0
+    });
+    assert_eq!(back.color_profiles.rgb.as_deref(), Some(DISPLAY_P3));
+    let wide = shows(&cms::icc_bytes(WIDE_GAMUT_RGB).unwrap(), &PIXEL);
+    let art = back.layers[0].children().unwrap();
+    assert_eq!(art.len(), 3);
+    for (n, (want, linked)) in art.iter().zip([(PIXEL, false), (wide, false), (PIXEL, true)]) {
+        let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+        assert_eq!(im.link.is_some(), linked);
+        let blob = &back.images[&im.key];
+        let own = craft_image_codecs::decode(&blob.bytes).unwrap().icc;
+        assert!(own.as_deref() == (!linked).then_some(&*icc), "linked {linked}: {:?} bytes", own.map(|icc| icc.len()));
+        let px = &blob.rgba().unwrap().2[..3];
+        let got = if linked { [px[0], px[1], px[2]] } else { shows(&icc, px) };
+        assert_eq!([0, 1, 2].map(|i| got[i].abs_diff(want[i]) <= 2), [true; 3], "linked {linked}: {got:?} for {want:?}");
+    }
+}
+
+/// An envelope of a linked image of a color far from its numbers in the document's RGB profile
+/// opens live: its contents and what it draws hold the same numbers.
+#[test]
+fn an_envelope_of_a_linked_image_opens_live_beside_a_wide_profile() {
+    use vectorcraft_color::cms::DISPLAY_P3;
+    use vectorcraft_doc::live::EnvelopeOptions;
+
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let (_, arc) = live_envelope_kinds().remove(0);
+    let mut envelope = envelope_node(&mut doc, arc, 50.0, false, EnvelopeOptions::NEW);
+    let link = vectorcraft_doc::LinkInfo::new("/Users/someone/Job/green.png");
+    let at = Affine::translate((40.0, 20.0)) * Affine::scale_non_uniform(40.0, 30.0);
+    let photo = image_node(&mut doc, ImageBlob::png(plain_png([0, 255, 0], None)), (3, 2), at, Some(link));
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    *content = vec![Arc::new(photo)];
+    doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+    let (back, notes) = tagged_rgb(&mut doc, DISPLAY_P3, |doc| {
+        let (p, _) = private_data(doc, &AiEditingOptions { embed_profiles: true, ..opts() }).unwrap();
+        crate::ai_alone(&p.data).unwrap()
+    });
+    let art = back.layers[0].children().unwrap();
+    assert!(art.len() == 1 && matches!(art[0].kind, NodeKind::Envelope { .. }), "{art:#?} {notes:?}");
+}
+
+/// An RGB image colorized with a color beside the document's RGB profile is written in the color's
+/// numbers in it, how much each pixel shows coming from the image's own pixels. The same image as
+/// it is, before or after, is converted, and read once for both copies.
+#[test]
+fn a_colorized_rgb_image_takes_the_documents_numbers_and_its_own_darkness() {
+    use vectorcraft_color::cms::DISPLAY_P3;
+
+    let blob = ImageBlob::png(plain_png([200, 60, 40], None));
+    let cover = blob.coverage().unwrap().2;
+    let teal = [51u8, 128, 102];
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    for paint in [None, Some(Color::rgb(0.2, 0.502, 0.4)), None] {
+        let mut im = image_node(&mut doc, blob.clone(), (3, 2), Affine::scale(10.0), None);
+        im.extras_mut().colorize = paint.map(|c| Box::new(solid(c)));
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+    }
+    writer::SAMPLE_READS.with(|n| n.set(0));
+    let out = tagged_rgb(&mut doc, DISPLAY_P3, |doc| export_ai_editing(doc, &AiEditingOptions { embed_profiles: true, ..opts() }).unwrap());
+    assert_eq!(writer::SAMPLE_READS.with(std::cell::Cell::get), 2, "in the profile, and its own pixels");
+    let samples = samples_of(&out.program, 18);
+    assert_eq!(samples.len(), 3);
+    for plain in [samples[0], samples[2]] {
+        assert!(plain.iter().zip([185u8, 71, 50].repeat(6)).all(|(a, b)| a.abs_diff(b) <= 2), "{plain:?}");
+    }
+    assert_eq!(samples[1], teal.repeat(6));
+    let colorized = [samples[1], &cover, b"%%EndData"].concat();
+    assert!(out.program.windows(colorized.len()).any(|w| w == colorized), "its alpha channel is its own darkness, {cover:?}");
+}
+
+/// Images are converted to the document's own profile, the one written with them, whichever ones are
+/// active: an sRGB image keeps its numbers in a document of sRGB, and not in one of another space.
+#[test]
+fn images_are_converted_to_the_documents_own_profile() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB};
+
+    const PIXEL: [u8; 3] = [200, 60, 40];
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let im = image_node(&mut doc, ImageBlob::png(plain_png(PIXEL, None)), (3, 2), Affine::scale(10.0), None);
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    // As `rgb_images_are_written_in_the_documents_rgb_profile` has them.
+    for (own, want) in [(SRGB, PIXEL), (DISPLAY_P3, [185, 71, 50])] {
+        doc.color_profiles.rgb = Some(own.into());
+        for active in [SRGB, DISPLAY_P3] {
+            let write = || export_ai_editing(&doc, &AiEditingOptions { embed_profiles: true, ..opts() }).unwrap();
+            let out = cms::with_active(cms::for_document(Some(active), None), write);
+            let samples = samples_of(&out.program, 18);
+            let near = |(got, want): (&u8, u8)| got.abs_diff(want) <= 2;
+            assert!(samples.len() == 1 && samples[0].iter().zip(want.repeat(6)).all(near), "{own}, with {active} active: {samples:?}");
+        }
     }
 }
 

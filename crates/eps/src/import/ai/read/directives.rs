@@ -4,6 +4,7 @@ use super::super::brush;
 use super::art::{four, sane, two};
 use super::containers::{depth, drop_commented_copies};
 use super::ops::{Dictionaries, show_members};
+use super::profile::ForeignColors;
 use super::raster::{end_hex, push_hex};
 use super::types::{
     FLIP, GState, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
@@ -588,6 +589,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
+        self.keep_foreign_groups(frame.children.iter().zip(art.iter().map(|n| &**n)), &sub.foreign_groups);
         // Fills and the tables look the pattern up by its name in the file; the document has it by
         // the name it shows.
         let tile = FLIP.transform_rect_bbox(tile);
@@ -604,6 +606,7 @@ impl<'a> Reader<'a> {
         }
         self.pattern_looks.insert(def.name.clone(), sub.drawn_looks);
         self.doc.patterns.push(def);
+        self.rgb_rasters.extend(sub.rgb_rasters);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
         }
@@ -767,6 +770,7 @@ impl<'a> Reader<'a> {
             self.doc.set_symbol_registration(&named, reg);
         }
         self.symbol_names.entry(name).or_insert(named);
+        self.rgb_rasters.extend(sub.rgb_rasters);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
         }
@@ -818,6 +822,23 @@ impl<'a> Reader<'a> {
         self.slot_frames.extend(sub.slot_frames.drain().filter_map(|(id, path)| Some((*ids.get(&id)?, path))));
         let room = MAX_NODES.saturating_sub(self.style_links.len());
         self.style_links.extend(sub.style_links.drain(..).filter_map(|(id, style)| Some((*ids.get(&id)?, style))).take(room));
+    }
+
+    /// Keep the groups of non-native art `foreign` (by their ids) that `copies` hold, by their new
+    /// ids: each an object and its copy with ids of this document.
+    pub(super) fn keep_foreign_groups<'n>(
+        &mut self,
+        copies: impl IntoIterator<Item = (&'n Node, &'n Node)>,
+        foreign: &HashMap<NodeId, ForeignColors>,
+    ) {
+        if foreign.is_empty() {
+            return;
+        }
+        let mut ids = HashMap::new();
+        for (read, kept) in copies {
+            pair_ids(read, kept, &mut ids, 0);
+        }
+        self.foreign_groups.extend(foreign.iter().filter_map(|(id, colors)| Some((*ids.get(id)?, colors.clone()))));
     }
 
     /// `base`, or the first free "`base` N" (N from 2) when a symbol read has that name, as
@@ -967,6 +988,7 @@ impl<'a> Reader<'a> {
                 Arc::new(kept)
             })
             .collect();
+        self.keep_foreign_groups(frame.children.iter().zip(art.iter().map(|n| &**n)), &sub.foreign_groups);
         let node = match art.len() {
             1 => art.pop().map(Arc::unwrap_or_clone),
             _ => Some(Node::group(self.doc.alloc_id(), art)),
@@ -982,8 +1004,9 @@ impl<'a> Reader<'a> {
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends
     /// and checking envelopes and aligned dashes ([`Reader::take_back_budgets`] takes back what is
-    /// left).
+    /// left). What it reads is finished with what this reader reads.
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
+        sub.finishes = self.finishes;
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
@@ -1239,7 +1262,7 @@ fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
 
 /// Each id of `old` and its descendants → the id of the object in its place in `new`, a copy of
 /// `old` with new ids ([`vectorcraft_doc::Document::reid`]).
-fn pair_ids(old: &Node, new: &Node, ids: &mut HashMap<NodeId, NodeId>, depth: usize) {
+pub(super) fn pair_ids(old: &Node, new: &Node, ids: &mut HashMap<NodeId, NodeId>, depth: usize) {
     ids.insert(old.id, new.id);
     if depth > MAX_DEPTH {
         return;
