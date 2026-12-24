@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::gradient::MAX_REPEATS;
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::appearance::stroke_paint_bounds;
+use vectorcraft_doc::node::flattens;
 use vectorcraft_doc::{Document, Node, NodeKind, StrokeGradientMode};
 use vectorcraft_tools::params::color_json;
 
@@ -1777,9 +1778,10 @@ pub(crate) fn place_run_paint(paint: &Paint, p: &Value, xf: Affine, bounds: Rect
     out
 }
 
-/// The inverse of `a`, if it has one.
+/// The inverse of `a`, unless it flattens what it maps ([`flattens`]): also of a very small scale,
+/// such as that of type scaled down to a ten-millionth.
 fn invert(a: Affine) -> Option<Affine> {
-    (a.determinant().abs() > 1e-12).then(|| a.inverse())
+    (!flattens(a)).then(|| a.inverse()).filter(|inv| inv.is_finite())
 }
 
 /// What `paint.setGradientGeom` sets, in document coordinates (None: kept).

@@ -10,6 +10,7 @@ use vectorcraft_color::BlendMode;
 use vectorcraft_doc::symbol_overrides::{self, SymbolOverride};
 
 use super::{Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, check_numbers, ids_json, json, roots, selected_instances};
+use crate::cmd::gradient::place_run_paint;
 
 /// The `type` param, Symbol Options › Symbol Type: `Some(true)` for dynamic.
 pub(super) fn type_param(p: &Value, cmd: &str) -> Result<Option<bool>> {
@@ -214,25 +215,40 @@ pub(crate) fn fit_parts(overrides: &mut Vec<SymbolOverride>, art: &Node) {
 /// The command name [`fit_parts`] gives [`paint_refusal`], whose refusal it does not show.
 const FIT: &str = "symbol.update";
 
-/// `fill` or `stroke` of `p` for override `o`: absent leaves it, null clears it, a colour string or
-/// an object of `paint.setFill`'s paint params sets it.
-fn paint_change(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<Option<vectorcraft_color::Paint>>> {
+/// `paint`, given by the params `p` in the coordinates of a symbol, as the change of `part`, an object
+/// of the symbol's art, holds it for its fill or stroke: characters keep a placement in their type's own
+/// space ([`place_run_paint`]), and every other object keeps it as given.
+pub(crate) fn placed_on_part(part: Option<&Node>, paint: vectorcraft_color::Paint, p: &Value, fill: bool) -> vectorcraft_color::Paint {
+    let Some(NodeKind::Text(t)) = part.map(|n| &n.kind) else { return paint };
+    let mut bounds = t.local_bounds();
+    if !fill {
+        // A painted stroke on characters without a weight gets 1 pt.
+        let width = t.runs.first().map(|r| r.style.stroke_width).filter(|w| *w != 0.0).unwrap_or(1.0);
+        bounds = vectorcraft_doc::appearance::stroke_paint_bounds(bounds, width);
+    }
+    place_run_paint(&paint, p, t.xf, bounds)
+}
+
+/// `fill` or `stroke` of `p` for the change of the object `part`: absent leaves it, null clears it, a
+/// colour string or an object of `paint.setFill`'s paint params sets it ([`placed_on_part`]).
+fn paint_change(s: &Session, p: &Value, part: Option<&Node>, key: &str, cmd: &str) -> Result<Option<Option<vectorcraft_color::Paint>>> {
     let Some(v) = p.get(key) else { return Ok(None) };
     if v.is_null() {
         return Ok(Some(None));
     }
     let v = if v.is_string() { json!({ "color": v }) } else { v.clone() };
     let paint = crate::cmd::paint::paint_from(s, &v)?.ok_or_else(|| bad(cmd, "give color, none, swatch or gradient"))?;
-    Ok(Some(Some(paint)))
+    Ok(Some(Some(placed_on_part(part, paint, &v, key == "fill"))))
 }
 
-/// The change `p` asks of the override `old` (for the object at `path`).
-fn changed(s: &Session, p: &Value, old: SymbolOverride, cmd: &str) -> Result<SymbolOverride> {
+/// The change `p` asks of the override `old`, for the object it names in the symbol's art `art`.
+fn changed(s: &Session, p: &Value, art: &Node, old: SymbolOverride, cmd: &str) -> Result<SymbolOverride> {
+    let part = symbol_overrides::part(art, &old.path);
     let mut o = old;
-    if let Some(fill) = paint_change(s, p, "fill", cmd)? {
+    if let Some(fill) = paint_change(s, p, part, "fill", cmd)? {
         o.fill = fill;
     }
-    if let Some(stroke) = paint_change(s, p, "stroke", cmd)? {
+    if let Some(stroke) = paint_change(s, p, part, "stroke", cmd)? {
         o.stroke = stroke;
     }
     // A null `opacity` takes the override back.
@@ -261,7 +277,7 @@ pub(super) fn symbol_instance_set_appearance(s: &mut Session, p: &Value) -> Resu
     check_paint_kinds(p, &art, &path, C)?;
     let d = &s.doc()?.doc;
     let old = d.node(id).and_then(|n| n.extras().symbol_overrides.iter().find(|o| o.path == path).cloned());
-    let new = changed(s, p, old.unwrap_or_else(|| SymbolOverride { path: path.clone(), ..Default::default() }), C)?;
+    let new = changed(s, p, &art, old.unwrap_or_else(|| SymbolOverride { path: path.clone(), ..Default::default() }), C)?;
     solid_fill_check(p, &art, &path, new.fill.as_ref(), C)?;
     let count = edit_part(s, id, &path, "Symbol Instance Appearance", |o| *o = new)?;
     Ok(json!({ "id": id.0, "overrides": count }))

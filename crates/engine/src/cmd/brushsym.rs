@@ -44,7 +44,7 @@ use brushes::{
     brush_place_art, brush_remove, brush_replace_art, brush_selection_art, brush_set_current, brush_unused, expand_brush,
 };
 pub use brushes::{brush_targets, drawn_brush};
-pub(crate) use dynamic::{edit_part, fit_parts, part_only, selected_part};
+pub(crate) use dynamic::{edit_part, fit_parts, part_only, placed_on_part, selected_part};
 use dynamic::{symbol_instance_reset, symbol_instance_select_part, symbol_instance_set_appearance};
 use symbolism::symbol_set_density;
 use symbols::selected_instances;

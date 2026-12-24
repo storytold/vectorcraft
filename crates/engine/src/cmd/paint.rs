@@ -1448,11 +1448,13 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
         let Some(paint) = paint.filter(|_| opacity.is_none()) else {
             return Err(bad(cmd, "an object selected in a symbol instance has no fill or stroke opacity of its own"));
         };
+        let part = s.doc()?.selected_symbol_part();
+        let placed = super::brushsym::placed_on_part(part.as_ref(), paint.clone(), p, fill);
         super::brushsym::edit_part(s, id, &path, if fill { "Fill Color" } else { "Stroke Color" }, |o| {
             if fill {
-                o.fill = Some(paint.clone());
+                o.fill = Some(placed);
             } else {
-                o.stroke = Some(paint.clone());
+                o.stroke = Some(placed);
             }
         })?;
         paint_new_art(s, &paint, fill);

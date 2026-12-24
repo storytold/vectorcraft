@@ -814,6 +814,47 @@ fn a_rebased_dialog_preview_replays_with_the_recent_colors_and_layer_its_cancel_
     assert_eq!(replayed.doc().unwrap().active_layer, s.doc().unwrap().active_layer, "the first layer is current");
 }
 
+/// A batch of `standalonePaints` steps remembers every paint and a kept preview with a command run inside it only the
+/// last one. A replay of either leaves the same recent colors, last color and last gradient, so Apply Last Color and
+/// Apply Last Gradient after it paint the same.
+#[test]
+fn paints_of_a_batch_and_of_a_kept_preview_replay_as_the_last_ones_used() {
+    let gradient = json!({"gradient": {"stops": [{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]}});
+    for (fill, stroke) in [(gradient.clone(), json!({"color": "#ff0000"})), (json!({"color": "#00ff00"}), gradient)] {
+        for preview in [false, true] {
+            let at = format!("{fill}, preview {preview}");
+            let (mut s, target, other) = two_squares(true);
+            s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+            let before = (s.last_solid, s.last_gradient.clone());
+            if preview {
+                s.begin_interaction("Fill").unwrap();
+                s.preview("paint.setFill", &fill).unwrap();
+                s.execute("paint.setStroke", &stroke).unwrap();
+                s.commit_interaction().unwrap();
+            } else {
+                let steps = json!([
+                    {"command": "paint.setFill", "params": fill, "standalonePaints": true},
+                    {"command": "paint.setStroke", "params": stroke, "standalonePaints": true}
+                ]);
+                s.execute("command.batch", &json!({"commands": steps})).unwrap();
+                assert!(s.last_solid != before.0 && s.last_gradient != before.1, "{at}: both are remembered");
+            }
+            let entry = s.journal.last().unwrap();
+            assert_eq!(entry.0, "command.batch", "{at}");
+            assert_eq!(entry.1.get("keptPreview").is_some(), preview, "{at}");
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+            s.execute("paint.lastColor", &json!({"stroke": true})).unwrap();
+            s.execute("paint.lastGradient", &json!({"stroke": false})).unwrap();
+            let mut replayed = Session::new();
+            replay_from(&s, 0, &mut replayed);
+            assert_eq!(replayed.recent_colors, s.recent_colors, "{at}");
+            assert_eq!(replayed.last_solid, s.last_solid, "{at}");
+            assert_eq!(replayed.last_gradient, s.last_gradient, "{at}");
+            assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "{at}");
+        }
+    }
+}
+
 /// An undo group canceled from outside a dialog's preview that keeps part of a batch (here its layer step) and drops
 /// the square the batch drew leaves the copy made inside the preview of that square out of the journal too, and the
 /// journal still replays.

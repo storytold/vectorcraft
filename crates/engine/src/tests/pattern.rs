@@ -1117,6 +1117,111 @@ fn a_pattern_on_type_is_placed_in_the_document() {
     }
 }
 
+/// Type scaled down to a ten-millionth still has a space of its own that can be undone: a pattern and a
+/// gradient vector keep their place in the document there.
+#[test]
+fn paint_on_type_of_a_tiny_scale_is_placed_in_the_document() {
+    let mut s = session();
+    make_dots(&mut s);
+    let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 300, "text": "Hi"})).unwrap());
+    let tiny = Affine::new([1e-7, 0.0, 0.0, 1e-7, 20.0, 300.0]);
+    s.edit("Scale", |d, _| {
+        let Some(NodeKind::Text(text)) = d.node_mut(t).map(|n| &mut n.kind) else { panic!("type") };
+        text.xf = tiny;
+        Ok(())
+    })
+    .unwrap();
+    let fill = |s: &Session| {
+        let n = node(s, t);
+        let NodeKind::Text(text) = &n.kind else { panic!("type") };
+        assert_eq!(text.xf, tiny);
+        text.runs[0].style.fill.clone()
+    };
+    let m = [2.0, 0.0, 0.0, 2.0, 5.0, 7.0];
+    s.execute("paint.setFill", &json!({"ids": [t.0], "pattern": "Dots", "patternMatrix": m})).unwrap();
+    let Paint::Pattern { xf, .. } = fill(&s) else { panic!("a pattern") };
+    for p in [Point::ZERO, Point::new(10.0, 0.0), Point::new(0.0, 10.0)] {
+        assert!(close(tiny * (xf * p), Affine::new(m) * p), "{xf:?}");
+    }
+    s.execute("paint.setFill", &json!({"ids": [t.0], "gradient": {"start": [30, 290], "end": [60, 280]}})).unwrap();
+    let Paint::Gradient(g) = fill(&s) else { panic!("a gradient") };
+    let geom = g.geom.expect("a vector");
+    assert!(close(tiny * geom.start, Point::new(30.0, 290.0)) && close(tiny * geom.end, Point::new(60.0, 280.0)), "{geom:?}");
+}
+
+/// Type flattened to a line at an angle has no space of its own that can be undone, though rounding can
+/// leave its determinant a little off 0: the pattern keeps the matrix it was given.
+#[test]
+fn a_pattern_on_flattened_type_keeps_its_matrix() {
+    let mut s = session();
+    make_dots(&mut s);
+    let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 300, "text": "Hi"})).unwrap());
+    let flat = Affine::new([0.6, 0.8, 0.3, 0.4 + 1e-16, 20.0, 300.0]);
+    assert!(flat.determinant() != 0.0, "rounding leaves a little");
+    s.edit("Flatten", |d, _| {
+        let Some(NodeKind::Text(text)) = d.node_mut(t).map(|n| &mut n.kind) else { panic!("type") };
+        text.xf = flat;
+        Ok(())
+    })
+    .unwrap();
+    let m = [2.0, 0.0, 0.0, 2.0, 5.0, 7.0];
+    s.execute("paint.setFill", &json!({"ids": [t.0], "pattern": "Dots", "patternMatrix": m})).unwrap();
+    let n = node(&s, t);
+    let NodeKind::Text(text) = &n.kind else { panic!("type") };
+    let Paint::Pattern { xf, .. } = &text.runs[0].style.fill else { panic!("a pattern") };
+    assert_eq!(*xf, Affine::new(m));
+}
+
+/// A placement given for type in a symbol instance is in the symbol's coordinates, with
+/// `symbol.instance.setAppearance` and on the selected object alike: the characters store it in the
+/// type's own space, and a path keeps it as given.
+#[test]
+fn paint_on_type_in_a_symbol_instance_is_placed_in_the_symbol() {
+    let mut s = session();
+    make_dots(&mut s);
+    let r = rect(&mut s, 20.0, 200.0, 50.0, 50.0);
+    let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 300, "text": "Hi"})).unwrap());
+    let inst = id_of(&s.execute("symbol.new", &json!({"name": "Label", "ids": [r.0, t.0], "type": "dynamic"})).unwrap());
+    let art = doc(&s).symbols.iter().find(|d| d.name == "Label").unwrap().art.clone();
+    let NodeKind::Text(text) = &art.children().unwrap()[1].kind else { panic!("type") };
+    let xf = text.xf;
+    assert_ne!(xf, Affine::IDENTITY, "the type is away from the symbol's origin");
+    let m = Affine::new([2.0, 0.0, 0.0, 2.0, 5.0, 7.0]);
+    let (start, end) = (Point::new(30.0, 290.0), Point::new(60.0, 280.0));
+    let paints = [json!({"pattern": "Dots", "patternMatrix": m.as_coeffs()}), json!({"gradient": {"start": [30, 290], "end": [60, 280]}})];
+    // `own` maps the space of the object at `path` to the symbol's.
+    let mut check = |selected: bool, key: &str, cmd: &str, path: u32, own: Affine| {
+        for paint in &paints {
+            if selected {
+                s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [path]})).unwrap();
+                s.execute(cmd, paint).unwrap();
+            } else {
+                s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [path], key: paint})).unwrap();
+            }
+            let n = node(&s, inst);
+            let o = n.extras().symbol_overrides.iter().find(|o| o.path == [path]).cloned().unwrap();
+            match (if key == "fill" { o.fill } else { o.stroke }).unwrap() {
+                Paint::Pattern { xf, .. } => {
+                    for p in [Point::ZERO, Point::new(10.0, 0.0), Point::new(0.0, 10.0)] {
+                        assert!(close(own * (xf * p), m * p), "{key} of {path}, selected {selected}: {xf:?}");
+                    }
+                }
+                Paint::Gradient(g) => {
+                    let geom = g.geom.expect("a vector");
+                    assert!(close(own * geom.start, start) && close(own * geom.end, end), "{key} of {path}, selected {selected}: {geom:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    for selected in [false, true] {
+        for (key, cmd) in [("fill", "paint.setFill"), ("stroke", "paint.setStroke")] {
+            check(selected, key, cmd, 1, xf);
+            check(selected, key, cmd, 0, Affine::IDENTITY);
+        }
+    }
+}
+
 /// A graph keeps a pattern given to a label without its placement in the document, which would be read
 /// in the text space of the labels drawn again.
 #[test]
