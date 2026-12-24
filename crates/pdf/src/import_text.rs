@@ -1905,6 +1905,16 @@ impl Families {
         Self(vectorcraft_text::FontDb::global().families().into_iter().map(|f| (norm(&f), f)).collect())
     }
 
+    /// The available families, excluding only those provided solely by a document's own font files.
+    pub fn installed() -> Self {
+        let db = vectorcraft_text::FontDb::global();
+        if !db.has_document_faces() {
+            return Self::available();
+        }
+        let names = db.families().into_iter().filter(|f| db.has_installed_family(f) || db.composite_font(f).is_some());
+        Self(names.map(|f| (norm(&f), f)).collect())
+    }
+
     /// Just the families `names`, for tests that mustn't depend on the fonts installed.
     #[cfg(test)]
     pub fn of(names: &[&str]) -> Self {

@@ -932,7 +932,7 @@ impl Interp<'_> {
         {
             return self.show_type42_outlines(data, glyphs, s, spacing, at, f1);
         }
-        // Type in a font the file carries whose family isn't available is drawn in a font made of
+        // Type in a font the file carries whose family isn't installed is drawn in a font made of
         // the file's glyphs (see `file_fonts`), spaced by their own advances. A character whose
         // glyph differs from the one that font has for it keeps the string as outlines.
         let kept = match &plain {
@@ -952,7 +952,7 @@ impl Interp<'_> {
     }
 
     /// The glyphs of codes `glyphs` in font program `data` (the current font's) gathered for the
-    /// font kept from the file for their family and style, when that family isn't available and
+    /// font kept from the file for their family and style, when that family isn't installed and
     /// the type shows: `Some(true)` gathered, `Some(false)` a character's glyph differs from the
     /// one that font has for it, `None` not kept (the family is available, the type draws nothing
     /// or is drawn apart, or a glyph can't be read).
@@ -962,7 +962,8 @@ impl Interp<'_> {
         }
         let (name, _) = self.font()?;
         let (family, style) = family_style(&name);
-        if family.is_empty() || vectorcraft_text::FontDb::global().find_family(&family).is_some() {
+        let db = vectorcraft_text::FontDb::global();
+        if family.is_empty() || db.find_family(&family).is_some_and(|name| db.has_installed_family(&name) || db.composite_font(&name).is_some()) {
             return Ok(None);
         }
         let mut file = Vec::with_capacity(glyphs.len());
