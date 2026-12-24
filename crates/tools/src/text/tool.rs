@@ -508,8 +508,8 @@ impl Tool for TypeTool {
     fn edits_new_type(&self) -> bool {
         self.fresh.is_some() && self.fresh == self.editing
     }
-    fn keep_new_type(&mut self) {
-        self.fresh = self.editing;
+    fn set_new_type(&mut self, new_type: bool) {
+        self.fresh = self.editing.filter(|_| new_type);
     }
     /// `select {start, end}` / `selectAll` / `copy` (with `runs` of the selection) /
     /// `commitTyping` (the caller commits the engine interaction) / `missingFontEdit {token, ok}`
@@ -536,10 +536,14 @@ impl Tool for TypeTool {
                     v.get("caret").or_else(|| v.get("end")).and_then(Value::as_u64),
                 ) && let (Ok(a), Ok(b)) = (usize::try_from(a), usize::try_from(b))
                 {
-                    if self.editing != Some(NodeId(id)) {
+                    // Other characters of the same type object: it stays the type the tool made.
+                    let same = self.editing == Some(NodeId(id));
+                    if !same {
                         self.before_new = None;
                     }
+                    let new_type = same && self.edits_new_type();
                     self.start_editing(NodeId(id), b);
+                    self.set_new_type(new_type);
                     self.anchor = a;
                     // The frames of a threaded story whose whole text Select All selected.
                     let story: Vec<NodeId> =

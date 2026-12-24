@@ -4,8 +4,7 @@
 //! and the tool has it again when the run fails, or ends with the selection the person made.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeKind, TextKind};
-use vectorcraft_text::edit;
+use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::DrawingSelection;
 
 use super::dom::ToolText;
@@ -49,11 +48,13 @@ impl Session {
         let (frame, ..) = cmd::selection_scope(self)?;
         let st = self.active()?;
         let uid = st.uid;
-        let NodeKind::Text(t) = &st.doc.node(frame)?.kind else { return None };
+        if !matches!(st.doc.node(frame)?.kind, NodeKind::Text(_)) {
+            return None;
+        }
         // Ending the edit of new point type that is still empty takes the type away, and selects
         // the objects from before it then.
         let new_type = self.tool.edits_new_type();
-        let discarded = new_type && matches!(t.kind, TextKind::Point) && edit::runs_len(&t.runs) == 0;
+        let discarded = self.edits_empty_new_type();
         let options = self.tool_options();
         let mut selection = json!({"editing": frame.0, "anchor": options["anchor"], "caret": options["caret"]});
         if let Some(story) = options.get("story") {
@@ -101,7 +102,7 @@ impl Session {
         self.set_tool_option("textSelection", selection);
         self.tool.replace_text_reselection(text.before);
         if text.new_type {
-            self.tool.keep_new_type();
+            self.tool.set_new_type(true);
         }
     }
 

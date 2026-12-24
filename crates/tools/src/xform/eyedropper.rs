@@ -1113,8 +1113,8 @@ impl Tool for EyedropperTool {
     fn edits_new_type(&self) -> bool {
         self.text_selection.edits_new_type()
     }
-    fn keep_new_type(&mut self) {
-        self.text_selection.keep_new_type();
+    fn set_new_type(&mut self, new_type: bool) {
+        self.text_selection.set_new_type(new_type);
     }
 
     /// Accept a stop target, or the selection or the mesh points picked, transferred from the

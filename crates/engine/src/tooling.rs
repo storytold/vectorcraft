@@ -2,7 +2,7 @@
 
 use craft_geom::Point;
 use serde_json::{Map, Value};
-use vectorcraft_doc::{NodeId, Selection};
+use vectorcraft_doc::{NodeId, NodeKind, Selection, TextKind};
 use vectorcraft_render::effects::stroke::trim_key;
 use vectorcraft_tools::distort::perspective::widget::{WidgetOptions, WidgetPlace};
 use vectorcraft_tools::draw2::FEEDBACK;
@@ -265,7 +265,10 @@ impl Session {
         let is_type = |id: &str| matches!(id, "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath");
         let text_selection = ((id == "eyedropper" && is_type(self.tool.id())) || (self.tool.id() == "eyedropper" && is_type(id)))
             .then(|| self.tool.options())
-            .filter(|o| o.get("editing").is_some_and(|v| !v.is_null()) && o.get("start") != o.get("end"));
+            .filter(|o| o.get("editing").is_some_and(|v| !v.is_null()) && o.get("start") != o.get("end"))
+            // Select All in new type that holds no text selects nothing to sample into: leaving the Type tool
+            // discards it. Typing not yet in the document counts as text.
+            .filter(|o| id != "eyedropper" || o["typing"] == true || !self.edits_empty_new_type());
         // The gradient mesh points the Mesh tool, Direct Selection, the Lasso or the Polygonal Lasso
         // picked stay picked when another of these tools or the Eyedropper, which samples into
         // them (#8090), is chosen: a fill color then recolors just them. None stay picked when
@@ -275,6 +278,12 @@ impl Session {
         // Transfer the pending restoration with the range. Without a handoff, deactivation
         // can restore the prior selection.
         let before_text = text_selection.as_ref().and_then(|_| self.tool.replace_text_reselection(None));
+        // The edit of type the tool made goes on in the other tool, which discards the type when it is empty
+        // at the end of the edit.
+        let new_type = text_selection.is_some() && self.tool.edits_new_type();
+        if new_type {
+            self.tool.set_new_type(false);
+        }
         self.deactivate_tool(view)?;
         if let Some(points) = &mut mesh_points
             && points.is_empty()
@@ -292,6 +301,7 @@ impl Session {
         if let Some(selection) = text_selection {
             self.tool.set_option("textSelection", &selection);
             self.tool.replace_text_reselection(before_text);
+            self.tool.set_new_type(new_type);
         }
         if let Some(points) = mesh_points {
             self.tool.keep_mesh_points(points);
@@ -304,6 +314,14 @@ impl Session {
             self.select_whole_instance(id);
         }
         Ok(())
+    }
+
+    /// Whether the tool edits point type it made that holds no text, which ending the edit discards.
+    pub(crate) fn edits_empty_new_type(&self) -> bool {
+        self.tool.edits_new_type()
+            && self.tool.options()["editing"].as_u64().and_then(|id| self.active()?.doc.node(NodeId(id))).is_some_and(
+                |n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Point) && vectorcraft_text::edit::runs_len(&t.runs) == 0),
+            )
     }
 
     /// Does tool `id` pick gradient mesh points (its `meshPoints` option): the Mesh tool, Direct
@@ -2598,7 +2616,8 @@ impl Session {
 
     /// End the Type tool's text editing before a command saves the art of an editing layer (pattern
     /// editing's Done, Stop Editing Opacity Mask): point type its click placed that is still empty is
-    /// discarded first, so it is not saved into the pattern tile or the mask. A selection tool that a
+    /// discarded first, so it is not saved into the pattern tile or the mask, also when the Eyedropper
+    /// holds its edit (Undo with the Eyedropper can empty it). A selection tool that a
     /// Cmd press lent is given back first, so the Type tool behind it ends its edit too; a drag of the
     /// lent tool is kept as its own step, as its release would keep it.
     pub(crate) fn end_text_edit(&mut self) {
@@ -2613,7 +2632,7 @@ impl Session {
                 log::warn!("giving back the lent tool before ending the text edit: {e}");
             }
         }
-        if !self.tool.wants_text() {
+        if !self.tool.wants_text() && !self.edits_empty_new_type() {
             return;
         }
         let acts = self.with_tool_cx(self.last_view, |t, cx| t.deactivate(cx));
