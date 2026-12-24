@@ -129,7 +129,7 @@ impl Builder {
                 let mut nodes = Vec::new();
                 nodes.push(self.path_node(clip, true, false));
                 nodes.extend(children.iter().filter_map(|k| self.item(k)));
-                if self.images_lost > lost && nodes.iter().skip(1).all(|n| draws_nothing(n)) {
+                if self.images_lost > lost && nodes.iter().all(|n| draws_nothing(n)) {
                     // The shape shows its own paint in place of the image it lost.
                     return Some(self.path_node(clip, false, true));
                 }
@@ -192,8 +192,9 @@ impl Builder {
         let used = match (&read, known) {
             (_, Some(bytes)) => bytes,
             (Ok(r), None) => rgba(r.width, r.height),
-            // How much a damaged file made the decoder do is not known.
-            (Err(_), None) if is_raster_image(file) => vectorcraft_doc::MAX_RASTER_ALLOC,
+            // A file whose size cannot be read is refused before it is decoded, except in the
+            // formats read by other decoders, which do not say how far they got.
+            (Err(_), None) if is_raster_image(file) && craft_image_codecs::detect(file).is_none() => IMAGE_BYTES / 64,
             (Err(_), None) => 0,
         };
         self.image_bytes = self.image_bytes.saturating_sub(used);
@@ -290,10 +291,13 @@ impl Builder {
     }
 }
 
-/// Whether `n` is a group with no art in it. A clipping path alone is not art.
+/// Whether `n` is a path without paint, or a group with nothing to draw in it.
 fn draws_nothing(n: &Node) -> bool {
-    let NodeKind::Group { children, clip } = &n.kind else { return false };
-    children.iter().skip(usize::from(*clip)).all(|n| draws_nothing(n))
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => n.appearance.items.is_empty(),
+        NodeKind::Group { children, .. } => children.iter().all(|n| draws_nothing(n)),
+        _ => false,
+    }
 }
 
 /// From a unit square of the picture as [`raster_image`] turns it (a photo's orientation tag) to
@@ -314,10 +318,14 @@ fn stored_turn(file: &[u8]) -> Affine {
     })
 }
 
-/// Whether the picture is gray or has two colors, as a black-and-white bitmap does.
+/// Whether the picture's header says it is black-and-white or gray, or gives it a palette of grays.
 fn is_gray(file: &[u8]) -> bool {
-    let two_colors = || craft_image_codecs::inspect_raster(file).ok().flatten().and_then(|i| i.palette).is_some_and(|p| p.len() == 2);
-    craft_image_codecs::classify_tone(file).is_some() || two_colors()
+    use craft_image_codecs::RasterColorType as T;
+    let Some(info) = craft_image_codecs::inspect_raster(file).ok().flatten() else { return false };
+    match info.palette {
+        Some(palette) if !palette.is_empty() => palette.iter().all(|[r, g, b]| r == g && g == b),
+        _ => matches!(info.color_type, T::Bitmap | T::Gray | T::GrayAlpha),
+    }
 }
 
 fn style_of(run: &fh::TextRun) -> CharStyle {
@@ -426,7 +434,10 @@ mod tests {
     #[test]
     fn a_shape_keeps_its_fill_when_the_image_inside_it_is_left_out() {
         let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
-        let filled = |file: &[u8]| Item::ClipGroup { clip: square(red), children: vec![Item::Group(vec![Item::Image(placed(file))])] };
+        // The path beside the image has no paint, so it does not count as art.
+        let unpainted = FhPath { fill: Fill::None, ..square(red) };
+        let art = |file: &[u8]| Item::Group(vec![Item::Image(placed(file)), Item::Path(unpainted.clone())]);
+        let filled = |file: &[u8]| Item::ClipGroup { clip: square(red), children: vec![art(file)] };
         let mut builder = Builder::new(Document::new(100.0, 80.0));
 
         let node = builder.item(&filled(b"not an image file")).unwrap();
@@ -450,6 +461,10 @@ mod tests {
         assert!(builder.image(&placed(&whole[..whole.len() / 2])).is_none());
         assert_eq!(builder.warnings, ["a placed image that is damaged or in a format that could not be read was left out"]);
         assert!(builder.doc.images.is_empty());
+        // Files cut off before their size are not decoded, so they leave the allowance alone.
+        let left = builder.image_bytes;
+        assert!(builder.image(&placed(&[0xff, 0xd8, 0xff, 0xe0])).is_none());
+        assert_eq!(builder.image_bytes, left);
         assert!(builder.image(&placed(&whole)).is_some());
     }
 
@@ -469,9 +484,19 @@ mod tests {
     #[test]
     fn a_color_on_a_gray_picture_is_named_in_a_warning() {
         let gray = encoded(image::GrayImage::from_pixel(4, 2, image::Luma([90])).into(), image::ImageFormat::Png);
+        let palette = |palette: &[[u8; 3]]| craft_image_codecs::encode_bmp_indexed(4, 2, &[0, 1, 0, 1, 1, 0, 1, 0], palette).unwrap();
+        let gray_palette = palette(&[[40; 3], [90; 3], [200; 3]]);
+        let two_colors = palette(&[[200, 0, 0], [0, 0, 200]]);
         let red = Some(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
         let black = Some(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
-        for (file, color, warned) in [(&gray, red, true), (&gray, black, false), (&gray, None, false), (&png([200, 10, 10]), red, false)] {
+        for (file, color, warned) in [
+            (&gray, red, true),
+            (&gray, black, false),
+            (&gray, None, false),
+            (&gray_palette, red, true),
+            (&two_colors, red, false),
+            (&png([200, 10, 10]), red, false),
+        ] {
             let mut builder = Builder::new(Document::new(100.0, 80.0));
             assert!(builder.image(&fh::Image { color, ..placed(file) }).is_some());
             let warnings = if warned { vec!["the color of a black-and-white or gray image was left off"] } else { vec![] };
