@@ -36,21 +36,21 @@ thread_local! {
 }
 
 /// A value and its qualifiers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Tree {
     pub(crate) quals: Vec<Field>,
     pub(crate) data: Data,
 }
 
 /// A structure field or a qualifier.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Field {
     pub(crate) ns: Rc<str>,
     pub(crate) name: String,
     pub(crate) tree: Tree,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Data {
     Simple {
         text: String,

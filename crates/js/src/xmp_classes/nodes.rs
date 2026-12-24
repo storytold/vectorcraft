@@ -10,14 +10,14 @@ use crate::heap::ObjId;
 use crate::interp::{Abrupt, ErrorType, HeldBytes, Interp, JsResult};
 use crate::value::Value;
 use crate::xmp::path::{checked, local_name};
-use crate::xmp::tree::{Fault, New, Tree, position};
+use crate::xmp::tree::{Data, Fault, New, Tree, position};
 use crate::xmp::{self, Form, Item, Prop, Step, XmpError};
 
 /// The options a new value can have.
 pub(super) const NEW_VALUE: u32 = xmp::PROP_IS_ARRAY | xmp::ARRAY_IS_ORDERED | xmp::ARRAY_IS_ALTERNATIVE | xmp::PROP_IS_STRUCT;
 
 /// The exception for `fault`, which `what` met at the path `path`.
-fn faulted(i: &mut Interp, what: &str, path: &str, fault: Fault) -> Abrupt {
+pub(super) fn faulted(i: &mut Interp, what: &str, path: &str, fault: Fault) -> Abrupt {
     let wrong = match fault {
         Fault::NotArray => return not_array(i, what, path),
         Fault::NotSimple => return not_simple(i, what, path),
@@ -52,7 +52,7 @@ pub(super) fn new_value(i: &mut Interp, value: &Value, options: u32, what: &str)
 }
 
 /// The property at `at` of `o`.
-fn prop_at(i: &Interp, o: ObjId, at: usize) -> JsResult<&Prop> {
+pub(super) fn prop_at(i: &Interp, o: ObjId, at: usize) -> JsResult<&Prop> {
     meta_of(i, o)?.props.get(at).ok_or_else(|| Abrupt::Internal("an XMPMeta lost a property".into()))
 }
 
@@ -69,9 +69,29 @@ fn read_tree(i: &mut Interp, o: ObjId, at: usize) -> JsResult<Result<Tree, XmpEr
     Ok(Tree::from_value(&prop_at(i, o, at)?.value))
 }
 
+/// The property at `at` of `o` as a tree, `None` when it is too large to be read by part.
+pub(super) fn tree_within(i: &mut Interp, o: ObjId, at: usize, what: &str) -> JsResult<Option<Tree>> {
+    match read_tree(i, o, at)? {
+        Ok(tree) => Ok(Some(tree)),
+        Err(XmpError::TooLarge) => Ok(None),
+        Err(e) => Err(xmp_error(i, what, e, "")),
+    }
+}
+
 /// [`read_tree`], throwing when the value is not read.
-fn tree_at(i: &mut Interp, o: ObjId, at: usize, what: &str) -> JsResult<Tree> {
+pub(super) fn tree_at(i: &mut Interp, o: ObjId, at: usize, what: &str) -> JsResult<Tree> {
     read_tree(i, o, at)?.map_err(|e| xmp_error(i, what, e, ""))
+}
+
+/// A copy of the node `t` names, `None` when there is no such node.
+pub(super) fn copy(i: &mut Interp, o: ObjId, t: &Target, what: &str) -> JsResult<Option<Tree>> {
+    let Some(at) = meta_of(i, o)?.find(&t.ns, &t.name) else { return Ok(None) };
+    let mut tree = tree_at(i, o, at, what)?;
+    let found = tree.find_mut(&t.steps).and_then(|node| match node {
+        Some(Tree { data: Data::Kept { .. }, .. }) => Err(Fault::Kept),
+        node => Ok(node.map(|node| std::mem::replace(node, Tree::leaf(String::new(), false)))),
+    });
+    found.map_err(|fault| faulted(i, what, &t.path, fault))
 }
 
 /// What `f` gives for the node `t` names, `None` when there is no such node.
@@ -107,7 +127,7 @@ fn edit(i: &mut Interp, o: ObjId, t: &Target, what: &str, make: bool, f: impl Fn
 
 /// [`edit`] for a change that copies more than the one text it is given: `room` gives the bytes `f`
 /// takes for the tree as it is.
-fn edit_within(
+pub(super) fn edit_within(
     i: &mut Interp,
     o: ObjId,
     t: &Target,

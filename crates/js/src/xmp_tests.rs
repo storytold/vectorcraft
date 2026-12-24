@@ -5,6 +5,7 @@ use crate::{JsValue, LimitKind, Limits, Realm, RunErrorKind};
 
 mod layout;
 mod parts;
+mod utils;
 
 fn realm() -> Realm {
     let mut r = Realm::with_options(crate::Options::default(), Limits::default());

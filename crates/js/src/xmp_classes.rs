@@ -5,8 +5,8 @@
 //! as built-ins ([`crate::Realm::define_external_object`]). The metadata itself is
 //! [`crate::xmp`].
 //!
-//! `new ExternalObject("lib:AdobeXMPScript")` defines the globals `XMPMeta`, `XMPFile` and
-//! `XMPConst` and gives a handle whose `terminate()` releases it; the globals and the objects made
+//! `new ExternalObject("lib:AdobeXMPScript")` defines the globals `XMPMeta`, `XMPFile`, `XMPUtils`
+//! and `XMPConst` and gives a handle whose `terminate()` releases it; the globals and the objects made
 //! with them stay. Any other library name throws an `Error`, and no native code is loaded.
 //! `ExternalObject.search(name)` is true for that name alone.
 //!
@@ -16,7 +16,7 @@
 //! name, `prefix:name`, and either with steps after it ([`crate::xmp::path`]): `[n]` (from 1),
 //! `[last()]`, `[@xml:lang="…"]` or `[prefix:field="…"]` for an array item, `/prefix:name` for a
 //! structure field and `/?prefix:name` for a qualifier. [`nodes`] follows the steps, [`iterate`] has
-//! the iterators, and [`aliases`] the aliases and the other static members.
+//! the iterators, [`aliases`] the aliases and the other static members, and [`utils`] `XMPUtils`.
 //! `insertArrayItem` inserts before the last existing item when its index is `ARRAY_LAST_ITEM`.
 //! `insertArrayItem` and `setArrayItem` store `null` as an empty item value.
 //! Metadata edits charge fuel for size accounting.
@@ -57,6 +57,7 @@ use crate::xmp::{self, Form, Item, Meta, Registry, Step, XmpError, walk};
 mod aliases;
 mod iterate;
 mod nodes;
+pub(crate) mod utils;
 
 /// The one library `ExternalObject` loads.
 const LIBRARY: &str = "lib:AdobeXMPScript"; // brand-ok: the library name scripts load
@@ -159,6 +160,7 @@ struct Ids {
     property_proto: ObjId,
     iterator_proto: ObjId,
     alias_proto: ObjId,
+    utils: ObjId,
 }
 
 impl Classes {
@@ -167,10 +169,14 @@ impl Classes {
     }
 
     /// The objects a collection keeps.
-    pub(crate) fn objects(&self) -> [ObjId; 9] {
+    pub(crate) fn objects(&self) -> [ObjId; 10] {
         let i = self.ids;
-        [i.external_proto, i.meta, i.meta_proto, i.file, i.file_proto, i.constants, i.property_proto, i.iterator_proto, i.alias_proto]
+        [i.external_proto, i.meta, i.meta_proto, i.file, i.file_proto, i.constants, i.property_proto, i.iterator_proto, i.alias_proto, i.utils]
     }
+}
+
+fn classes_of(i: &Interp) -> JsResult<&Classes> {
+    i.xmp.as_ref().ok_or_else(|| Abrupt::Internal("ExternalObject is not installed".into()))
 }
 
 fn ids(i: &Interp) -> JsResult<Ids> {
@@ -386,7 +392,7 @@ fn external_ctor(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<
     i.rooted(&[Value::Object(o)], |i| {
         let library = string(i, LIBRARY)?;
         data(i, o, LIBRARY_SLOT, library, 0)?;
-        let members = [("XMPMeta", ids.meta), ("XMPFile", ids.file), ("XMPConst", ids.constants)];
+        let members = [("XMPMeta", ids.meta), ("XMPFile", ids.file), ("XMPUtils", ids.utils), ("XMPConst", ids.constants)];
         let mut added = 0;
         for (name, _) in members {
             if i.get_own_property(global, &key(name))?.is_none() {
@@ -754,7 +760,12 @@ fn delete_property(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsRe
     let what = "XMPMeta.deleteProperty";
     let o = this_meta(i, &this, what)?;
     let t = target(i, o, args, 0, what)?;
-    match direct(i, o, &t)? {
+    delete_node(i, o, &t, what)
+}
+
+/// Deletes the property or the part of a value `t` names; one that is not there is left.
+fn delete_node(i: &mut Interp, o: ObjId, t: &Target, what: &str) -> JsResult<Value> {
+    match direct(i, o, t)? {
         Some(Direct::Whole) => {
             let at = meta_of(i, o)?.find(&t.ns, &t.name);
             if let Some(at) = at {
@@ -763,7 +774,7 @@ fn delete_property(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsRe
             Ok(Value::Undefined)
         }
         Some(Direct::Item(index)) => delete_item(i, o, &t.ns, &t.name, index, what, true),
-        None => nodes::remove(i, o, &t, what),
+        None => nodes::remove(i, o, t, what),
     }
 }
 
@@ -1642,7 +1653,7 @@ fn constants(i: &mut Interp) -> JsResult<ObjId> {
             ("ITERATOR_OMIT_QUALIFIERS", walk::OMIT_QUALIFIERS),
         ];
         let aliases = AliasForm::ALL.map(|(name, _, n)| (name, n));
-        for (name, n) in iterators.into_iter().chain(aliases).chain(HANDLERS).chain(SERIALIZE_OPTIONS) {
+        for (name, n) in iterators.into_iter().chain(aliases).chain(HANDLERS).chain(SERIALIZE_OPTIONS).chain(utils::OPTIONS) {
             constant(i, o, name, Value::Number(f64::from(n)))?;
         }
         i.object_mut(o)?.extensible = false;
@@ -1704,7 +1715,7 @@ fn link(i: &mut Interp, ctor: ObjId, proto: ObjId) -> JsResult<()> {
     data(i, proto, "constructor", Value::Object(ctor), HIDDEN)
 }
 
-/// Adds the global `ExternalObject`, which defines `XMPMeta`, `XMPFile` and `XMPConst` when a
+/// Adds the global `ExternalObject`, which defines `XMPMeta`, `XMPFile`, `XMPUtils` and `XMPConst` when a
 /// script loads the XMP library ([`crate::Realm::define_external_object`]). A call after a
 /// successful installation is refused and preserves registered namespaces. A failed installation can be retried.
 pub(crate) fn install(i: &mut Interp) -> JsResult<()> {
@@ -1712,10 +1723,10 @@ pub(crate) fn install(i: &mut Interp) -> JsResult<()> {
         return Err(Abrupt::Internal("ExternalObject is already added".into()));
     }
     let object_proto = i.intrinsics.object_proto;
-    i.reserve_heap(6 * OBJECT_BYTES)?;
-    let protos: [ObjId; 6] = std::array::from_fn(|_| i.heap.alloc_object(Object::new(Class::Ordinary, Some(object_proto))));
-    let [external_proto, meta_proto, file_proto, property_proto, iterator_proto, alias_proto] = protos;
-    let keep = protos.map(Value::Object);
+    i.reserve_heap(7 * OBJECT_BYTES)?;
+    let objects: [ObjId; 7] = std::array::from_fn(|_| i.heap.alloc_object(Object::new(Class::Ordinary, Some(object_proto))));
+    let [external_proto, meta_proto, file_proto, property_proto, iterator_proto, alias_proto, utils] = objects;
+    let keep = objects.map(Value::Object);
     let installed = i.rooted(&keep, |i| {
         let meta = native(i, "XMPMeta", meta_ctor, 1, NativeKind::Plain, true)?;
         i.rooted(&[Value::Object(meta)], |i| {
@@ -1725,13 +1736,14 @@ pub(crate) fn install(i: &mut Interp) -> JsResult<()> {
                 let registry = Registry::default();
                 i.rooted(&[Value::Object(constants)], |i| i.reserve_heap(registry.bytes()))?;
                 i.heap.bytes = i.heap.bytes.saturating_add(registry.bytes());
-                let ids = Ids { external_proto, meta, meta_proto, file, file_proto, constants, property_proto, iterator_proto, alias_proto };
+                let ids = Ids { external_proto, meta, meta_proto, file, file_proto, constants, property_proto, iterator_proto, alias_proto, utils };
                 i.xmp = Some(Classes { ids, registry, aliases: Aliases::default() });
                 link(i, meta, meta_proto)?;
                 link(i, file, file_proto)?;
                 meta_members(i, meta, meta_proto)?;
                 file_members(i, file, file_proto)?;
                 iterate::members(i, iterator_proto)?;
+                utils::members(i, utils)?;
                 method(i, property_proto, "toString", property_to_string, 0)?;
                 let external = native(i, "ExternalObject", external_ctor, 1, NativeKind::Plain, true)?;
                 i.rooted(&[Value::Object(external)], |i| {
@@ -1977,7 +1989,7 @@ mod namespace_heap_tests {
             let result = external_ctor(&mut interp, Value::Undefined, &[Value::str(LIBRARY)], true);
             if result.is_err() {
                 failures += 1;
-                for name in ["XMPMeta", "XMPFile", "XMPConst"] {
+                for name in ["XMPMeta", "XMPFile", "XMPUtils", "XMPConst"] {
                     assert!(interp.get_own_property(interp.global, &key(name)).unwrap().is_none(), "partial global {name}, room={room}");
                 }
             } else if let Ok(value) = result {

@@ -4416,10 +4416,10 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
 
 - `needs` lists what the script needs from the app that runs it: `language` (the script language's own objects,
   syntax and directives, such as `$`, `alert`, `UnitValue`, `reflect`, the XML object and E4X, `#target` and
-  `#targetengine`, and `XMPMeta`, `XMPConst` and `new ExternalObject('lib:AdobeXMPScript')`, which loads them),
+  `#targetengine`, and `XMPMeta`, `XMPUtils`, `XMPConst` and `new ExternalObject('lib:AdobeXMPScript')`, which loads them),
   `dom` (the reference app's document model, `app.selectTool` included), `files` (`XMPFile` included),
   `menuCommands`, `dialogs` (dialogs and palettes), and `hostOnly` (features only the reference app has: BridgeTalk,
-  sockets, native code, `XMPUtils`, `XMPDateTime`, operator overloading and actions). Any other use of
+  sockets, native code, `XMPDateTime`, operator overloading and actions). Any other use of
   `ExternalObject` (another library, a name that isn't a string literal, the object itself passed on, or the members
   every function inherits (`call`, `apply`, `bind`, `prototype`, `valueOf`, `constructor` and the other
   `Object.prototype` members)) counts as native code; reading another of its members by name, such as
@@ -6809,7 +6809,7 @@ VectorCraft writes files by these rules of its own:
   `Script file dialogs need a person to answer them`, and takes no kept grant. In the app, a file dialog inside a
   built-in's callback, a getter, a conversion or a file `$.evalFile` runs throws an error.
 
-`new ExternalObject("lib:AdobeXMPScript")` defines the globals `XMPMeta`, `XMPFile` and `XMPConst`
+`new ExternalObject("lib:AdobeXMPScript")` defines the globals `XMPMeta`, `XMPFile`, `XMPUtils` and `XMPConst`
 ([the help page](https://extendscript.docsforadobe.dev/scripting-xmp/xmpscript-object-reference/)); any other library
 name throws `ExternalObject: the library … is not available`, and no native library is loaded. VectorCraft's own
 rules for these objects:
@@ -6893,6 +6893,43 @@ rules for these objects:
   `WRITE_ALIAS_COMMENTS` names each alias whose property has a value in an XML comment. `OMIT_PACKET_WRAPPER` with
   padding, `READ_ONLY_PACKET`, `INCLUDE_THUMBNAIL_PAD` or `EXACT_PACKET_LENGTH`, and `INCLUDE_THUMBNAIL_PAD` with
   `EXACT_PACKET_LENGTH`, throw. `USE_PLAIN_XMP` throws `… is not available yet`.
+- `XMPUtils` is an object with functions
+  ([the help page](https://extendscript.docsforadobe.dev/scripting-xmp/xmpscript-object-reference/#xmputils-object)). An
+  argument that is not of its type throws, `null` is an optional argument left out, and an option the function does not
+  take throws. The numbers of its `XMPConst` options are VectorCraft's own. A call that throws leaves the metadata as it was.
+- `XMPUtils.composeArrayItemPath(ns, array, index)`, `composeFieldSelector(ns, array, fieldNS, field, value)`,
+  `composeLanguageSelector(ns, array, locale)`, `composeStructFieldPath(ns, struct, fieldNS, field)` and
+  `composeQualifierPath(ns, property, qualNS, qualifier)` give a path with one more step, starting with the prefix of its
+  namespace. The path given can have steps itself, up to 64 with the new one. An index is a whole number from 1 to
+  999,999,999 or `ARRAY_LAST_ITEM`, and a locale is a language code such as `fr-FR`. A field value of any type is written as
+  text with each `"` doubled, and `null` or no value throws.
+- `XMPUtils.catenateArrayItems(meta, ns, array, separator?, quotes?, options?)` joins the simple items of an array, with
+  `'; '` between them unless `separator` is given. It puts an item in quotes (`"`, or `'` when `quotes` gives it) when the
+  item is empty, starts or ends with a space, starts with a quote or holds a separator, and doubles the quotes in it. Semicolons,
+  commas, tabs, carriage returns, line feeds and two or more spaces separate items, and `SEPARATE_ALLOW_COMMAS` leaves commas
+  in them. A `separator` of other characters throws. A missing array gives `''`.
+- `XMPUtils.separateArrayItems(meta, ns, array, options, text)` splits such a text and adds the items whose text the array lacks. A
+  missing array is made unordered. `APPEND_REPLACE_OLD_VALUES` makes the items those of the text, and
+  `APPEND_DELETE_EMPTY_VALUES` drops empty items and deletes the property when the text has no other. A run of separators
+  counts as one. A language alternative and an array with items that are not simple throw.
+- `XMPUtils.appendProperties(source, dest, options?)` copies the external properties of `source`, and the internal ones too with
+  `APPEND_ALL_PROPERTIES`. Internal properties are the ones an application sets, as chapter 4 of the
+  [XMP Specification Part 2](https://raw.githubusercontent.com/adobe/XMP-Toolkit-SDK/main/docs/XMPSpecificationPart2.pdf)
+  lists them, such as `dc:format` and `xmp:ModifyDate`, with every property of `http://cipa.jp/exif/1.0/`; any other property
+  is external. A value `dest` has is kept: a structure gains the fields it lacks, a language alternative the
+  languages it lacks, and another array the items it lacks.
+  `APPEND_REPLACE_OLD_VALUES` replaces the whole value. `APPEND_DELETE_EMPTY_VALUES` deletes the value in `dest`, at any
+  depth, for which `source` has an empty one, and adds no empty value. A value with parts that cannot be
+  reached, in an RDF form without parts or with more than 65,536 of them, is copied whole when `dest` has none or it is
+  replaced, and one `dest` has stays as it is.
+- `XMPUtils.duplicateSubtree(source, dest, sourceNS, sourceRoot, destNS, destRoot?, options?)` copies a property or a part of
+  a value to a path, with the same options. `source` and `dest` can be one object. Without `destRoot`, the path is `sourceRoot`
+  in `destNS`. A source that does not exist throws, and an internal property is copied only with `APPEND_ALL_PROPERTIES`. An
+  item of a language alternative that is replaced keeps its language.
+- `XMPUtils.removeProperties(meta, ns?, name?, options?)` deletes one property, those of a namespace or all of them. It leaves
+  internal properties unless `REMOVE_ALL_PROPERTIES` is given. With a namespace alone, `REMOVE_INCLUDE_ALIASES` also deletes what
+  the aliases in that namespace stand for, and leaves a property that does not have the item an alias stands for. A name
+  without a namespace throws.
 - `XMPFile.getFormatInfo(format)` gives the `XMPConst.HANDLER_…` flags for `FILE_XML` and `FILE_TEXT`, and 0 for any other
   format. `getFileInfo().handlerFlags` gives the same flags for the open file: those of `FILE_XML` for a `.xmp` file and
   those of `FILE_TEXT` for a file that is scanned.

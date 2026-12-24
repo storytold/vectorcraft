@@ -36,6 +36,8 @@ use std::rc::Rc;
 use craft_xml::{Doctype, El, Limits, Names, Node, Options, UnknownEntity, XML_NS};
 
 pub(crate) mod alias;
+pub(crate) mod list;
+pub(crate) mod merge;
 pub(crate) mod path;
 pub(crate) mod tree;
 pub(crate) mod walk;
@@ -140,7 +142,7 @@ pub(crate) enum XmpError {
 }
 
 /// The kind of an array.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Form {
     Bag,
     Seq,
