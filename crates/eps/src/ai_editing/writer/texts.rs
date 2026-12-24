@@ -669,6 +669,70 @@ fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>) -> ParaSty
     }
 }
 
+/// Character attributes `s` as the text document holds them, painted `fill` and `stroke` and in the
+/// character style `style_name`: every other attribute at its default. `scripts` are the proportions
+/// the text settings hold.
+fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<String>, scripts: Scripts) -> CharStyle {
+    drawn(CharStyle {
+        font_family: s.font_family.clone(),
+        font_style: s.font_style.clone(),
+        // The font record's version (`/5`) names the face; whether it comes back is `font_kept`'s.
+        font_version: s.font_version.clone(),
+        // A kept PostScript name is the font record's name, which the reader keeps again.
+        font_postscript: s.font_postscript.clone(),
+        style_name,
+        size: s.size,
+        leading: s.leading,
+        tracking: s.tracking.round(),
+        baseline_shift: s.baseline_shift,
+        rotation: held_turn(s.rotation),
+        // Manual kerning is left out, except 0, which key 11 holds as no automatic kerning, in
+        // place of the optical kerning.
+        kerning: s.kerning.filter(|k| *k == 0.0),
+        optical_kerning: s.optical_kerning && s.kerning.is_none(),
+        h_scale: s.h_scale,
+        v_scale: s.v_scale,
+        fill,
+        stroke,
+        stroke_width: s.stroke_width,
+        stroke_cap: s.stroke_cap,
+        stroke_join: s.stroke_join,
+        stroke_miter_limit: miter_limit(s.stroke_miter_limit),
+        overprint_stroke: s.overprint_stroke,
+        all_caps: s.all_caps,
+        // Small capitals and a position are read back at the text settings' proportions.
+        small_caps: s.small_caps.filter(|v| *v == scripts.small_caps),
+        position: match s.position {
+            p @ CharPosition::Superscript(m) if m == scripts.superscript => p,
+            p @ CharPosition::Subscript(m) if m == scripts.subscript => p,
+            _ => CharPosition::Normal,
+        },
+        tate_chu_yoko: s.tate_chu_yoko,
+        // Key 35 holds one of the two: a Tate-chu-yoko run is read back without the other.
+        standard_vertical_roman: s.standard_vertical_roman && !s.tate_chu_yoko,
+        aki_left: held_aki(s.aki_left),
+        aki_right: held_aki(s.aki_right),
+        ..CharStyle::default()
+    })
+}
+
+/// Character attributes `s` as type draws them: without a stroke, its weight, cap, join, miter limit
+/// and overprint draw nothing, and are at their defaults.
+fn drawn(s: CharStyle) -> CharStyle {
+    if !s.stroke.is_none() {
+        return s;
+    }
+    let unstroked = CharStyle::default();
+    CharStyle {
+        stroke_width: unstroked.stroke_width,
+        stroke_cap: unstroked.stroke_cap,
+        stroke_join: unstroked.stroke_join,
+        stroke_miter_limit: unstroked.stroke_miter_limit,
+        overprint_stroke: unstroked.overprint_stroke,
+        ..s
+    }
+}
+
 /// Has type `t` attributes the text document leaves out ([`TYPE_ATTRIBUTES`])? `fonts` holds the
 /// fonts already resolved; `scripts` are the proportions the text settings hold;
 /// `char_styles` and `para_styles` the styles written; `canvas_scale` is [`TextDoc::canvas_scale`].
@@ -682,76 +746,18 @@ fn loses(
 ) -> bool {
     // Is paint `p` held with its swatch link, by an art style ([`TextDoc::link`])?
     let linked = |p: &Paint| link_key(p).is_some_and(|k| matches!(links.get(&k), Some(Some(_))));
-    // A run's style as the text document holds it: every other attribute at its default. A color
-    // is held without its swatch link, unless an art style holds the link.
-    let held_char = |s: &CharStyle| {
-        let unlinked = |p: &Paint| match p {
-            Paint::Solid { color, .. } if !linked(p) => Paint::solid(*color),
-            other => other.clone(),
-        };
-        let stroked = !s.stroke.is_none();
-        CharStyle {
-            font_family: s.font_family.clone(),
-            font_style: s.font_style.clone(),
-            // The font record's version (`/5`) names the face; whether it comes back is `font_kept`'s.
-            font_version: s.font_version.clone(),
-            // A kept PostScript name is the font record's name, which the reader keeps again.
-            font_postscript: s.font_postscript.clone(),
-            style_name: s.style_name.clone().filter(|name| char_styles.holds(name)),
-            size: s.size,
-            leading: s.leading,
-            tracking: s.tracking.round(),
-            baseline_shift: s.baseline_shift,
-            rotation: held_turn(s.rotation),
-            // Manual kerning is left out, except 0, which key 11 holds as no automatic kerning, in
-            // place of the optical kerning.
-            kerning: s.kerning.filter(|k| *k == 0.0),
-            optical_kerning: s.optical_kerning && s.kerning.is_none(),
-            h_scale: s.h_scale,
-            v_scale: s.v_scale,
-            fill: unlinked(&s.fill),
-            stroke: unlinked(&s.stroke),
-            stroke_width: if stroked { s.stroke_width } else { CharStyle::default().stroke_width },
-            stroke_cap: if stroked { s.stroke_cap } else { CharStyle::default().stroke_cap },
-            stroke_join: if stroked { s.stroke_join } else { CharStyle::default().stroke_join },
-            stroke_miter_limit: if stroked { miter_limit(s.stroke_miter_limit) } else { CharStyle::default().stroke_miter_limit },
-            overprint_stroke: stroked && s.overprint_stroke,
-            all_caps: s.all_caps,
-            // Small capitals and a position are read back at the text settings' proportions.
-            small_caps: s.small_caps.filter(|v| *v == scripts.small_caps),
-            position: match s.position {
-                p @ CharPosition::Superscript(m) if m == scripts.superscript => p,
-                p @ CharPosition::Subscript(m) if m == scripts.subscript => p,
-                _ => CharPosition::Normal,
-            },
-            tate_chu_yoko: s.tate_chu_yoko,
-            // Key 35 holds one of the two: a Tate-chu-yoko run is read back without the other.
-            standard_vertical_roman: s.standard_vertical_roman && !s.tate_chu_yoko,
-            aki_left: held_aki(s.aki_left),
-            aki_right: held_aki(s.aki_right),
-            ..CharStyle::default()
-        }
+    // A color is held without its swatch link, unless an art style holds the link.
+    let unlinked = |p: &Paint| match p {
+        Paint::Solid { color, .. } if !linked(p) => Paint::solid(*color),
+        other => other.clone(),
     };
     let mut run_lost = |s: &CharStyle| {
-        let stroked = !s.stroke.is_none();
-        // Without a stroke, its weight, cap, join, miter limit and overprint draw nothing: nothing
-        // is lost.
-        let unstroked = CharStyle::default();
-        let s = if stroked {
-            s.clone()
-        } else {
-            CharStyle {
-                stroke_width: unstroked.stroke_width,
-                stroke_cap: unstroked.stroke_cap,
-                stroke_join: unstroked.stroke_join,
-                stroke_miter_limit: unstroked.stroke_miter_limit,
-                overprint_stroke: unstroked.overprint_stroke,
-                ..s.clone()
-            }
-        };
+        // What draws nothing isn't lost.
+        let s = drawn(s.clone());
+        let style_name = s.style_name.clone().filter(|name| char_styles.holds(name));
         // A Lab color is written as RGB, unless an art style holds it with its link.
         let lab = |p: &Paint| matches!(p, Paint::Solid { color: Color::Lab { .. }, .. }) && !linked(p);
-        s != held_char(&s) || lab(&s.fill) || lab(&s.stroke) || !fonts.kept(&s)
+        s != held_char(&s, [unlinked(&s.fill), unlinked(&s.stroke)], style_name, scripts) || lab(&s.fill) || lab(&s.stroke) || !fonts.kept(&s)
     };
     // A paragraph's style as the text document holds it, and its text: aligned to the start of
     // its direction (Auto) without a direction of its own, it comes back aligned left, which
@@ -1296,13 +1302,13 @@ impl TextDoc {
             (9, real(num(st.baseline_shift, 0.0) / scale)),
         ]);
         // Character Rotation in degrees, counter-clockwise, as the reader reads key 10. No key is
-        // upright: neither the stories' character attributes nor `[Normal Character Style]` set one.
+        // upright, except where the run's style sets one ([`char_sheets::unset`]).
         let turn = held_turn(st.rotation);
         if turn != 0.0 {
             d.push((10, real(turn)));
         }
         // The automatic kerning, as the reader reads key 11: 0 none, 2 optical. No key is the
-        // font's own: neither the stories' character attributes nor `[Normal Character Style]` set one.
+        // font's own, except where the run's style sets one ([`char_sheets::unset`]).
         match st.kerning {
             Some(0.0) => d.push((11, V::Int(0))),
             None if st.optical_kerning => d.push((11, V::Int(2))),
@@ -1325,7 +1331,7 @@ impl TextDoc {
         d.push((13, V::Int(position)));
         d.push((35, V::Int(baseline_direction(st))));
         // Insert Aki Left and Right in 1/1000 em, as the reader reads keys 49 and 50. No key is no
-        // space added: neither the stories' character attributes nor `[Normal Character Style]` set one.
+        // space added, except where the run's style sets one ([`char_sheets::unset`]).
         for (key, v) in [(49, st.aki_left), (50, st.aki_right)] {
             let v = held_aki(v);
             if v > 0.0 {
@@ -1345,7 +1351,8 @@ impl TextDoc {
         }
         d.extend([(56, V::Bool(fill.is_some())), (57, V::Bool(stroke.is_some()))]);
         if stroke.is_some() {
-            // Overprint Stroke, as the reader reads key 60.
+            // Overprint Stroke, as the reader reads key 60. No key is off, except where the run's
+            // style sets one ([`char_sheets::unset`]).
             if st.overprint_stroke {
                 d.push((60, V::Bool(true)));
             }
@@ -1448,7 +1455,7 @@ impl TextDoc {
             Some(last) => last.1 += 1,
             None => {
                 let features = self.char_features(&CharStyle::default(), scale);
-                char_runs.push(((features, 0), 1));
+                char_runs.push((self.char_sheets.run(None, features), 1));
             }
         }
         // Each run and paragraph names its style's sheet and keeps what differs from it

@@ -29,15 +29,15 @@ impl ParaSheets {
     pub(super) fn of(defs: &[TextStyleDef], scale: impl Fn(&str) -> f64) -> Self {
         let mut normals = defs.iter().filter(|d| d.name == NORMAL_PARA_STYLE);
         let at = scale(NORMAL_PARA_STYLE);
-        let (normal, held) = normals.next().map_or((ParaStyle::default(), true), |d| defined(&ParaStyle::default(), &d.attrs, at));
+        let (normal, _, held) = normals.next().map_or((ParaStyle::default(), Map::new(), true), |d| defined(&ParaStyle::default(), &d.attrs, at));
         let whole = attributes(&normal, at);
         // Left-to-right is the key left out.
         let own = whole.iter().filter(|(k, v)| *k != RIGHT_TO_LEFT || matches!(v, V::Int(1))).map(copy).collect();
         let mut sheets = Sheets::normal(NORMAL_PARA_STYLE, own, whole, !held || normals.next().is_some());
         sheets.add(defs.iter().filter(|d| d.name != NORMAL_PARA_STYLE), |d| {
             let at = scale(&d.name);
-            let (style, held) = defined(&normal, &d.attrs, at);
-            (attributes(&style, at).into_iter().filter(|(k, _)| sets(&d.attrs, *k)).collect(), held)
+            let (style, set, held) = defined(&normal, &d.attrs, at);
+            (attributes(&style, at).into_iter().filter(|(k, _)| sets(&set, *k)).collect(), held)
         });
         Self(sheets)
     }
@@ -99,11 +99,12 @@ fn sets(attrs: &Map<String, Value>, key: u32) -> bool {
 }
 
 /// The paragraph attributes of a style that sets `attrs` over `base`, as the text document holds
-/// them, and whether it holds all of them. An attribute whose value can't be read keeps `base`'s,
-/// and a length the reader doesn't read is 0. Auto alignment, which new type has, counts as held
-/// though it reads back as Left: only right-to-left type is set differently, and the save reports
-/// the paragraphs of such type themselves ([`super::loses`]).
-fn defined(base: &ParaStyle, attrs: &Map<String, Value>, scale: f64) -> (ParaStyle, bool) {
+/// them, those of `attrs` its sheet sets, and whether it holds all of them. An attribute whose value
+/// can't be read and a length the reader doesn't read aren't set: they are `base`'s. Auto
+/// alignment, which new type has, counts as held though it reads back as Left: only right-to-left
+/// type is set differently, and the save reports the paragraphs of such type themselves
+/// ([`super::loses`]).
+fn defined(base: &ParaStyle, attrs: &Map<String, Value>, scale: f64) -> (ParaStyle, Map<String, Value>, bool) {
     let all = base.style_attrs();
     let mut set: Map<String, Value> = attrs.iter().filter(|(k, _)| all.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     let known = set.len() == attrs.len();
@@ -111,16 +112,27 @@ fn defined(base: &ParaStyle, attrs: &Map<String, Value>, scale: f64) -> (ParaSty
     if !attrs.contains_key("kinsoku") && attrs.get("kinsoku_set").is_some_and(|s| !s.is_null()) {
         set.insert("kinsoku".into(), json!(Kinsoku::Hard));
     }
-    let (mut style, readable) = overlaid(base, &all, &set, |v| serde_json::from_value(v).ok());
+    let read = |set: &Map<String, Value>| overlaid(base, &all, set, |v| serde_json::from_value(v).ok());
+    let (mut style, readable) = read(&set);
+    if !readable {
+        set.retain(|k, v| read(&Map::from_iter([(k.clone(), v.clone())])).1);
+    }
     let mut held = known && readable;
-    for v in [&mut style.left_indent, &mut style.right_indent, &mut style.first_line_indent, &mut style.space_before, &mut style.space_after] {
+    for (key, v, or) in [
+        ("left_indent", &mut style.left_indent, base.left_indent),
+        ("right_indent", &mut style.right_indent, base.right_indent),
+        ("first_line_indent", &mut style.first_line_indent, base.first_line_indent),
+        ("space_before", &mut style.space_before, base.space_before),
+        ("space_after", &mut style.space_after, base.space_after),
+    ] {
         let written = *v / scale;
-        if !written.is_finite() || written.abs() >= MAX_LENGTH {
-            (*v, held) = (0.0, false);
+        if set.contains_key(key) && (!written.is_finite() || written.abs() >= MAX_LENGTH) {
+            (*v, held) = (or, false);
+            set.remove(key);
         }
     }
     // A style can be for type in any script, Hangul too.
     let kept = held_para(&style, true, None);
     let held = held && kept == style;
-    (kept, held)
+    (kept, set, held)
 }

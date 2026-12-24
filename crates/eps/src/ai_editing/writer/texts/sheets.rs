@@ -72,6 +72,11 @@ impl Sheets {
         self.places.get(name?).copied()
     }
 
+    /// Does the style of sheet `at`, or Normal under it, set attribute `key`?
+    pub(super) fn sets(&self, at: usize, key: u32) -> bool {
+        self.sheets.get(at).is_some_and(|s| s.whole.iter().any(|(k, _)| *k == key))
+    }
+
     /// Does type in the style of sheet `at` have the value `v` of attribute `key`, as they are
     /// written?
     pub(super) fn gives(&self, at: usize, key: u32, v: &V) -> bool {
