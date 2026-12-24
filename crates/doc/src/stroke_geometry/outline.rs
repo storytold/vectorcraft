@@ -327,8 +327,14 @@ pub(super) fn enlarged(path: &BezPath, st: &StrokeLayer, placed: Affine) -> Opti
     if !(k > 1.0 && k.is_finite()) {
         return None;
     }
-    let mut st = st.clone();
-    st.width *= k;
+    // A head at the least weight ([`StrokeLayer::arrow_weight`]) is that size before it is enlarged.
+    let head = |end: bool, scale: f64| {
+        let (weight, least) = (st.width * scale / 100.0, st.arrow_weight(end));
+        let raised = 100.0 * least / st.width;
+        if least > weight && raised.is_finite() { raised } else { scale }
+    };
+    let arrow_scale = (head(false, st.arrow_scale.0), head(true, st.arrow_scale.1));
+    let mut st = StrokeLayer { width: st.width * k, arrow_scale, ..st.clone() };
     if let Some(dash) = &mut st.dash {
         dash.scale(k);
     }

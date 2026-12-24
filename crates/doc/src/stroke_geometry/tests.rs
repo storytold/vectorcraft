@@ -66,6 +66,22 @@ fn the_outline_of_an_enlarged_stroke_is_as_close_as_any_on_the_page() {
     }
 }
 
+/// An arrowhead on a hairline has the least weight a head is drawn at, which a placement enlarges
+/// with the rest of the stroke.
+#[test]
+fn an_arrowhead_at_the_least_weight_is_enlarged_with_its_stroke() {
+    let st =
+        stroke(0.05, |st| (st.start_arrow, st.end_arrow, st.arrow_scale) = (Some(Arrowhead::Triangle), Some(Arrowhead::Triangle), (100.0, 1000.0)));
+    let bounds = |shape: WrittenShape| {
+        let WrittenShape::Fill(fills) = shape else { panic!("an outline") };
+        fills.iter().map(Shape::bounding_box).reduce(|a, b| a.union(b)).unwrap()
+    };
+    let plain = bounds(for_writer(&line(0.0, 60.0), FillRule::NonZero, &st).shape);
+    let placed = bounds(for_writer_placed(&line(0.0, 60.0), FillRule::NonZero, &st, kurbo::Affine::scale(100.0)).shape);
+    let off = [plain.x0 - placed.x0, plain.y0 - placed.y0, plain.x1 - placed.x1, plain.y1 - placed.y1];
+    assert!(plain.height() > 0.5 && off.iter().all(|d| d.abs() < 0.01), "{plain:?}, {placed:?}");
+}
+
 /// Nested scopes start with a clean report and pass their fallbacks to their parent.
 #[test]
 fn scoped_lobe_fallback_passes_on_nested_reports() {

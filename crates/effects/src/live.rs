@@ -150,19 +150,28 @@ pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
 /// pattern's tile that scales it): the distorted images in it are cut as finely on the page as
 /// ones placed directly.
 pub fn expand_live_deep_placed(doc: &Document, n: &Node, placed: Affine) -> Node {
-    with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { density: Some(page_density(placed)), ..h }))
+    for_page(placed, |density| with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { density, ..h })))
 }
 
 /// [`expand_live_deep_placed`], with the groups that hold the copies of distorted Repeaters marked
 /// ([`vectorcraft_doc::NodeExtras::repeater_copies`]).
 pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node, placed: Affine) -> Node {
-    let density = Some(page_density(placed));
-    with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, density, ..h }))
+    for_page(placed, |density| with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, density, ..h })))
 }
 
-/// How finely an image is cut in art that is drawn on the page under `placed`.
-fn page_density(placed: Affine) -> Density {
-    Density::page_at(max_stretch(placed))
+/// The art `expand` makes, with images cut as finely as art drawn on the page under `placed` needs.
+/// When that many pieces do not fit the budget of an evaluation, which then leaves art out, the
+/// images are cut as in art of its own size instead, where that leaves nothing out.
+fn for_page(placed: Affine, expand: impl Fn(Option<Density>) -> Node) -> Node {
+    let density = Density::page_at(max_stretch(placed));
+    let before = live::generation_refusals();
+    let art = expand(Some(density));
+    let refused = live::generation_refusals();
+    if refused == before || density.tolerance >= Density::PAGE.tolerance {
+        return art;
+    }
+    let coarse = expand(Some(Density::PAGE));
+    if live::generation_refusals() == refused { coarse } else { art }
 }
 
 /// Recursively evaluate live objects for drawing, checking only drawn appearance when outlines must be complete.
@@ -173,7 +182,7 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
 /// Evaluate live objects for a writer that draws mounted placements rebased to `origin`, under
 /// `placed` as [`expand_live_deep_placed`] does.
 pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2, placed: Affine) -> Node {
-    with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { density: Some(page_density(placed)), ..h }))
+    for_page(placed, |density| with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { density, ..h })))
 }
 
 #[cfg(test)]
@@ -216,6 +225,31 @@ mod tests {
             let (page, enlarged) = (past(n, Affine::IDENTITY), past(n, Affine::scale(10.0)));
             assert!(page > 0.3 && enlarged > 0.0 && enlarged < page / 5.0, "{page} pt, and {enlarged} pt in the art");
         }
+    }
+
+    /// Images whose pieces do not all fit an evaluation at the size on the page are cut as in art
+    /// of its own size, unless that leaves art out too.
+    #[test]
+    fn art_too_fine_for_one_evaluation_is_cut_coarser() {
+        // Art of one object for each cut whose evaluation leaves art out, and of two for the others.
+        let expanded = |scale: f64, refused: &dyn Fn(Density) -> bool| {
+            let art = for_page(Affine::scale(scale), |density| {
+                let density = density.unwrap();
+                let partial = refused(density);
+                if partial {
+                    live::with_generation_budget(0, || assert!(!live::charge_generated(1)));
+                }
+                let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, density.min_cell)), Appearance::default());
+                Node::group(NodeId(2), (0..if partial { 1 } else { 2 }).map(|_| Arc::new(square.clone())).collect())
+            });
+            let children = art.children().unwrap();
+            (children.len(), children[0].geometric_bounds().unwrap().height())
+        };
+        let fine = |d: Density| d.tolerance < Density::PAGE.tolerance;
+        assert_eq!(expanded(4.0, &|_| false), (2, 0.5), "cut for the page");
+        assert_eq!(expanded(4.0, &fine), (2, 2.0), "cut as in art of its own size");
+        assert_eq!(expanded(4.0, &|_| true), (1, 0.5), "no cut fits");
+        assert_eq!(expanded(1.0, &|_| true), (1, 2.0), "no finer cut to give up");
     }
 
     /// An envelope of an instance draws its symbol's art whatever the visibility of the art's

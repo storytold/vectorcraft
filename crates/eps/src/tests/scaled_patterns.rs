@@ -293,6 +293,48 @@ fn a_legacy_file_keeps_the_bands_of_a_gradient_in_a_stretched_tile() {
     }
 }
 
+/// Art in a tile of 0.01 pt, drawn 4,000 times as large, keeps its place and its size on the page:
+/// its lines, its stroke and the ends of its gradient.
+#[test]
+fn tiny_art_in_an_enlarged_tile_keeps_its_place_on_the_page() {
+    let mut d = tiled(stroked, Affine::scale(4000.0));
+    let shrink = Affine::scale(1e-3);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    g.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(0.001_23, 0.0), aspect: 1.0, focal: None });
+    let ramp = Node::path(
+        NodeId(0),
+        shapes::rectangle(Rect::new(0.0, 0.0, 0.001_23, 0.01)),
+        Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0),
+    );
+    let mut line = stroked(&mut Document::new(1.0, 1.0));
+    line.transform(shrink, true);
+    line.appearance.stroke_mut().unwrap().width = 0.002;
+    let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 0.01, 0.01), vec![Arc::new(ramp), Arc::new(line)]);
+    let page = page_of(&d, &opts(&d));
+    for text in ["[4000 0 0 4000 ", "0.005 0 m\n", "0.002 w ", "0.00123 0 l\n", "/Coords [0 0 1.23 0 ]", "[0.001 0 0 0.001 0 0] cm\n"] {
+        assert!(page.contains(text), "{text:?}: {page}");
+    }
+    let image = render_artboard(&eps(&d));
+    for x in [0, 40] {
+        let row = [13, 17, 22, 26].map(|at| is_red(&image, x + at, 25, "the EPS"));
+        assert_eq!(row, [false, true, true, false], "the tile at x = {x}");
+    }
+}
+
+/// A hidden object at the top of a tile's art is not drawn, as on the canvas.
+#[test]
+fn an_eps_leaves_out_a_hidden_object_of_a_tile() {
+    let mut d = tiled(stroked, Affine::scale(4.0));
+    let look = Appearance::basic(red(), Paint::None, 0.0);
+    let mut hidden = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+    hidden.visible = false;
+    d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap().art.push(Arc::new(hidden));
+    assert_wide_lines(&d, "the canvas");
+    assert_wide_lines(&eps(&d), "the EPS");
+}
+
 /// An object hidden in a tile goes to the file's hidden layer at the size and place the pattern
 /// draws the tile's art.
 #[test]

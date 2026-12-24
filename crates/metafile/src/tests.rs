@@ -373,10 +373,8 @@ fn a_distorted_image_is_its_mesh_with_clips_and_its_nearest_parallelogram_withou
     assert!(placed.unwrap().as_coeffs().iter().zip(near.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9), "{placed:?} against {near:?}");
 }
 
-/// Each piece of a distorted image's mesh in EMF stores the pixels inside its clips, not the
-/// whole image, placed where the uncropped piece puts them.
-#[test]
-fn the_pieces_of_a_distorted_image_store_only_the_pixels_they_show() {
+/// A 64 × 64 px image whose colors name the place of each pixel.
+fn numbered_pixels() -> Vec<u8> {
     let mut pixels = vec![];
     for y in 0..64u8 {
         for x in 0..64u8 {
@@ -385,9 +383,67 @@ fn the_pieces_of_a_distorted_image_store_only_the_pixels_they_show() {
     }
     let img =
         craft_image_codecs::Image::from_raw(64, 64, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, pixels).unwrap();
-    let bytes = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
+}
+
+/// A hidden object at the top of a tile's art is not drawn, as on the canvas, and does not keep the
+/// tiles from being merged.
+#[test]
+fn a_hidden_object_of_a_tile_is_not_written() {
+    let mut hidden = path(shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), blue(), Paint::None, 0.0);
+    hidden.visible = false;
+    let shown = path(shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), red(), Paint::None, 0.0);
+    for (art, drawn) in [(vec![hidden.clone(), shown.clone()], true), (vec![shown, hidden.clone()], true), (vec![hidden], false)] {
+        let mut d = doc_with(40.0, 40.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), pattern("dots"), Paint::None, 0.0)]);
+        let mut def = PatternDef::new("dots", art.into_iter().map(Arc::new).collect());
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(def);
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let colors: Vec<[u8; 3]> = fills(&ops).into_iter().map(|(_, rgb)| rgb).collect();
+        assert_eq!(colors, if drawn { vec![[255, 0, 0]] } else { vec![] }, "one shape for the merged tiles: {warnings:?}");
+    }
+}
+
+/// A distorted image drawn upright by a turned tile, whose own art is turned the other way, stores
+/// about as many pixels as the same image outside a pattern: each piece is cropped to the box its
+/// clips have on the page.
+#[test]
+fn the_pieces_of_a_distorted_image_in_a_turned_tile_store_the_pixels_they_show() {
+    let turn = Affine::rotate_about(std::f64::consts::FRAC_PI_4, Point::new(50.0, 50.0));
+    let distorted = |d: &mut Document, placed: Affine| {
+        let mut n = image_node(d, numbered_pixels(), 64, 64, Affine::scale(1.5));
+        n.set_image_corners([(30.0, 0.0), (66.0, 0.0), (96.0, 96.0), (0.0, 96.0)].map(|(x, y)| placed * Point::new(x, y))).unwrap();
+        n
+    };
+    let stored = |d: &Document| {
+        let (ops, _) = crate::scene::Scene::new(d, d.artboards[0].rect, true).run();
+        let sizes = ops.iter().filter_map(|o| match o {
+            crate::scene::Op::Image { image, .. } => Some(u64::from(image.width) * u64::from(image.height)),
+            _ => None,
+        });
+        sizes.fold((0, 0), |(n, sum), size| (n + 1, sum + size))
+    };
+    let mut plain = doc_with(100.0, 100.0, vec![]);
+    let n = distorted(&mut plain, Affine::IDENTITY);
+    add(&mut plain, n);
+    let paint = Paint::Pattern { pattern: "turned".into(), xf: turn };
+    let mut tiled = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), paint, Paint::None, 0.0)]);
+    let n = distorted(&mut tiled, turn.inverse());
+    let mut def = PatternDef::new("turned", vec![Arc::new(n)]);
+    // An instance is placed with its tile's corner on the pattern's origin.
+    def.tile = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+    tiled.patterns.push(def);
+    let ((pieces, want), (tiles_pieces, got)) = (stored(&plain), stored(&tiled));
+    assert!(pieces > 8 && tiles_pieces >= pieces / 2, "{pieces} pieces, {tiles_pieces} in the tile");
+    assert!(got * 4 < want * 5, "{got} pixels in the tile, {want} outside it");
+}
+
+/// Each piece of a distorted image's mesh in EMF stores the pixels inside its clips, not the
+/// whole image, placed where the uncropped piece puts them.
+#[test]
+fn the_pieces_of_a_distorted_image_store_only_the_pixels_they_show() {
     let mut d = doc_with(100.0, 100.0, vec![]);
-    let n = image_node(&mut d, bytes, 64, 64, Affine::scale(1.5));
+    let n = image_node(&mut d, numbered_pixels(), 64, 64, Affine::scale(1.5));
     add(&mut d, n);
     let id = d.layers[0].children().unwrap()[0].id;
     let q = [(30.0, 0.0), (66.0, 0.0), (96.0, 96.0), (0.0, 96.0)].map(|(x, y)| Point::new(x, y));
@@ -1067,7 +1123,7 @@ fn patterns_inside_pattern_tiles_share_one_tile_budget() {
     d.patterns.push(point_tiles("squares", square));
     let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
     assert!(ops.len() < 300_000, "{} operations", ops.len());
-    assert!(warnings.iter().any(|w| w.contains("one colour")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("past 250,000 tiles in all")), "{warnings:?}");
     // The tiles that were written are reported too (#3850).
     assert!(warnings.iter().any(|w| w.contains("written as their tiles")), "{warnings:?}");
 
@@ -1148,8 +1204,12 @@ fn a_fill_of_too_many_tiles_is_written_as_one_color() {
     let whole: Vec<_> = filled.iter().filter(|(_, rgb)| *rgb == [255, 0, 0]).collect();
     assert_eq!(whole.len(), 1, "the dense fill is one shape");
     assert_eq!(kurbo::Shape::bounding_box(whole[0].0), kurbo::Shape::bounding_box(&dense.to_bezpath()));
-    assert!(filled.iter().any(|(_, rgb)| *rgb == [0, 0, 255]), "the later fill keeps its tiles");
-    assert!(warnings.iter().any(|w| w.contains("as one color")), "{warnings:?}");
+    assert!(filled.iter().any(|(_, rgb)| *rgb == [0, 0, 255]), "the later fill is drawn");
+    // As its tiles, not as one color.
+    let warned = |text: &str| warnings.iter().any(|w| w.contains(text));
+    let got =
+        [warned("more tiles than a fill places"), warned("one shape for each part of the tile"), warned("pattern fills are written as one colour")];
+    assert_eq!(got, [true, true, false], "{warnings:?}");
 
     // Tiles that paint nothing leave the shape blank.
     d.patterns[0] = point_tiles("dots", path(shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Paint::None, Paint::None, 0.0));

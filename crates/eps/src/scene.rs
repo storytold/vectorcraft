@@ -17,7 +17,7 @@ use vectorcraft_doc::{
 use vectorcraft_effects::stroke::{self, WrittenShape};
 
 use crate::print::fonts::{FontJob, UsedGlyphs, font_name};
-use crate::ps::{self, clip_op, fill_op, push_nums, push_path};
+use crate::ps::{self, clip_op, fill_op, push_nums};
 use crate::{EpsOptions, Level, Overprint};
 
 /// How deep symbols and brush art may nest in one another (deeper art is left out).
@@ -599,6 +599,31 @@ impl<'a> Scene<'a> {
         self.body.push('\n');
     }
 
+    /// Decimals the art drawn here is written with: more in a tile that its placement enlarges.
+    fn places(&self) -> u32 {
+        ps::places_at(max_stretch(self.placed))
+    }
+
+    /// Append path `bp` ([`Self::places`]).
+    fn push_path(&mut self, bp: &BezPath) {
+        let places = self.places();
+        ps::push_path(&mut self.body, bp, places);
+    }
+
+    /// Append coordinates or lengths `vs`, each with a space after it ([`Self::places`]).
+    fn push_nums(&mut self, vs: &[f64]) {
+        let places = self.places();
+        ps::push_nums_places(&mut self.body, vs, places);
+    }
+
+    /// Append the operator that draws what follows through `a` ([`Self::places`]).
+    fn push_matrix(&mut self, a: Affine) {
+        self.body.push('[');
+        self.push_nums(&a.as_coeffs());
+        self.body.pop();
+        self.line("] cm");
+    }
+
     // ---------- colour ----------
 
     /// A process colour in the space it is written in.
@@ -917,7 +942,7 @@ impl<'a> Scene<'a> {
         // Nothing to clip by hides the clipped art.
         let Some((outline, rule)) = vectorcraft_effects::clip_outline(clip) else { return };
         self.line("q");
-        push_path(&mut self.body, &outline);
+        self.push_path(&outline);
         self.body.push_str(clip_op(rule));
         if let Some(fill) = &paint.fill {
             self.node(fill, false);
@@ -998,12 +1023,12 @@ impl<'a> Scene<'a> {
             Paint::Solid { color, swatch, tint } => {
                 let ink = self.solid(color, swatch.as_deref(), *tint);
                 self.set_ink(ink);
-                push_path(&mut self.body, bp);
+                self.push_path(bp);
                 self.body.push_str(fill_op(rule));
             }
             _ => {
                 self.line("q");
-                push_path(&mut self.body, bp);
+                self.push_path(bp);
                 self.body.push_str(clip_op(rule));
                 self.paint_overprinting(overprint, p, bounds, bp.bounding_box());
                 self.line("Q");
@@ -1029,7 +1054,7 @@ impl<'a> Scene<'a> {
         let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
         let on = self.overprint_on(self.overprints(overprint, &paint));
         self.set_ink(ink);
-        push_path(&mut self.body, bp);
+        self.push_path(bp);
         self.body.push_str(fill_op(rule));
         self.overprint_off(on);
         if self.size() > self.max_body {
@@ -1103,7 +1128,8 @@ impl<'a> Scene<'a> {
             self.region = m.inverse().transform_rect_bbox(region);
             self.placed = placed * m;
             let empty = self.size();
-            for n in &def.art {
+            // Hidden art stays hidden, as on the canvas.
+            for n in def.art.iter().filter(|n| n.visible) {
                 self.node(n, true);
             }
             if self.size() == empty {
@@ -1138,7 +1164,7 @@ impl<'a> Scene<'a> {
     /// Fill rectangle `r` (a little larger, so its edges fall outside any clip it fills).
     fn rect_fill(&mut self, r: Rect) {
         let r = r.abs().inflate(1.0, 1.0);
-        push_nums(&mut self.body, &[r.x0, r.y0, r.width(), r.height()]);
+        self.push_nums(&[r.x0, r.y0, r.width(), r.height()]);
         self.line("rectfill");
     }
 
@@ -1182,7 +1208,7 @@ impl<'a> Scene<'a> {
         let sided = match w.side {
             Some(StrokeAlign::Inside) => {
                 self.line("q");
-                push_path(&mut self.body, bp);
+                self.push_path(bp);
                 self.body.push_str(clip_op(rule));
                 true
             }
@@ -1193,7 +1219,7 @@ impl<'a> Scene<'a> {
                     self.warn("an outside stroke may cover its fill, or stop short, where parts of a complex path overlap");
                 }
                 self.line("q");
-                push_path(&mut self.body, &outside);
+                self.push_path(&outside);
                 self.body.push_str(clip_op(FillRule::EvenOdd));
                 true
             }
@@ -1207,13 +1233,13 @@ impl<'a> Scene<'a> {
                     Paint::Solid { color, swatch, tint } => {
                         let ink = self.solid(color, swatch.as_deref(), *tint);
                         self.set_ink(ink);
-                        push_path(&mut self.body, bp);
+                        self.push_path(bp);
                         self.line("S");
                     }
                     p => {
                         // A gradient within the stroke: the stroke's outline as a clip.
                         self.line("q");
-                        push_path(&mut self.body, bp);
+                        self.push_path(bp);
                         self.line("strokepath W");
                         self.paint_overprinting(overprint, p, paint_bounds, reach);
                         self.line("Q");
@@ -1225,7 +1251,7 @@ impl<'a> Scene<'a> {
                 // A gradient along or across the stroke: slices clipped to its outlines.
                 if let Some(ws) = stroke::written_slices_placed(bp, rule, st, outlines, self.placed) {
                     self.line("q");
-                    push_path(&mut self.body, &ws.clip);
+                    self.push_path(&ws.clip);
                     self.body.push_str(clip_op(FillRule::NonZero));
                     for (shape, paint) in &ws.slices {
                         self.fill(shape, FillRule::NonZero, paint, shape.bounding_box(), overprint);
@@ -1256,17 +1282,18 @@ impl<'a> Scene<'a> {
             LineJoin::Round => 1,
             LineJoin::Bevel => 2,
         };
+        let places = self.places();
         let s = &mut self.body;
-        ps::push_num(s, width);
+        ps::push_num_places(s, width, places);
         let _ = write!(s, " w {cap} J {join} j ");
         ps::push_num(s, if st.miter_limit.is_finite() { st.miter_limit.max(1.0) } else { 10.0 });
         s.push_str(" M [");
         let dash = st.dash.as_ref().filter(|d| d.is_dashed());
         if let Some(d) = dash {
-            push_nums(s, &d.pattern);
+            ps::push_nums_places(s, &d.pattern, places);
         }
         s.push_str("] ");
-        ps::push_num(s, dash.map_or(0.0, |d| d.offset));
+        ps::push_num_places(s, dash.map_or(0.0, |d| d.offset), places);
         s.push_str(" d\n");
     }
 
@@ -1328,7 +1355,7 @@ impl<'a> Scene<'a> {
             self.text_items(below, bp, tb);
         }
         self.line("q");
-        let _ = writeln!(self.body, "{} cm", ps::matrix(t.xf));
+        self.push_matrix(t.xf);
         // Color glyphs' art and the tiles of character patterns are placed in text space.
         let region = self.region;
         self.region = t.xf.inverse().transform_rect_bbox(region);
@@ -1442,14 +1469,12 @@ impl<'a> Scene<'a> {
             let key = (name, [a, b, c, d]);
             if current.as_ref() != Some(&key) {
                 let _ = write!(self.body, "/{} findfont [", key.0);
-                for v in [a, b, c, d] {
-                    ps::push_num_places(&mut self.body, v, 6);
-                    self.body.push(' ');
-                }
+                let places = self.places().max(6);
+                ps::push_nums_places(&mut self.body, &[a, b, c, d], places);
                 self.line("0 0] makefont setfont");
                 current = Some(key);
             }
-            push_nums(&mut self.body, &[e, f]);
+            self.push_nums(&[e, f]);
             let _ = writeln!(self.body, "moveto <{:02x}> show", g.gid & 0xff);
         }
         self.overprint_off(on);
@@ -1752,9 +1777,10 @@ impl<'a> Scene<'a> {
                 let (f, c) = (inv * geom.focal_point(), geom.start);
                 let local = inv.transform_rect_bbox(area);
                 self.line("q");
-                let _ = writeln!(self.body, "{} cm", ps::matrix(squash));
+                self.push_matrix(squash);
                 // Its levels are circles from the focal point, at 1 the circle of radius `r`.
-                let level = |t: f64| (t > 0.0).then(|| kurbo::Circle::new(f + (c - f) * t, r * t).to_path(0.01));
+                let tolerance = 0.01 / max_stretch(self.placed).max(1.0);
+                let level = |t: f64| (t > 0.0).then(|| kurbo::Circle::new(f + (c - f) * t, r * t).to_path(tolerance));
                 if spans.as_ref().is_none_or(|spans| self.clip_rings(spans, local.inflate(1.0, 1.0), level)) {
                     if smooth {
                         self.shading(3, space, &[f.x, f.y, 0.0, c.x, c.y, r], &stops);
@@ -1880,7 +1906,7 @@ impl<'a> Scene<'a> {
         if bp.elements().is_empty() {
             return false;
         }
-        push_path(&mut self.body, bp);
+        self.push_path(bp);
         self.body.push_str(clip_op(rule));
         true
     }
@@ -1924,7 +1950,7 @@ impl<'a> Scene<'a> {
         for (pts, t) in geom.conic_wedges(area, count, true) {
             self.set_comps(space, &at(spread(t)));
             for (i, p) in pts.iter().enumerate() {
-                push_nums(&mut self.body, &[p.x, p.y]);
+                self.push_nums(&[p.x, p.y]);
                 self.line(if i == 0 { "newpath moveto" } else { "lineto" });
             }
             self.line("closepath fill");
@@ -1959,7 +1985,7 @@ impl<'a> Scene<'a> {
         for (pts, q) in quadrants {
             self.line("q");
             for (i, p) in pts.iter().enumerate() {
-                push_nums(&mut self.body, &[p.x, p.y]);
+                self.push_nums(&[p.x, p.y]);
                 self.line(if i == 0 { "newpath moveto" } else { "lineto" });
             }
             self.line("closepath clip newpath");
@@ -1979,7 +2005,17 @@ impl<'a> Scene<'a> {
             GradientSpace::Process(s) => s.name(),
             GradientSpace::Inks(name, _) => name,
         };
-        ps::push_shading(&mut self.body, kind, name, coords, space.n(), stops);
+        let places = self.places();
+        if places == ps::PLACES {
+            return ps::push_shading(&mut self.body, kind, name, coords, space.n(), stops);
+        }
+        // Its coordinates have four decimals: they are written enlarged, in a space as much smaller.
+        let k = 10_f64.powi((places - ps::PLACES) as i32);
+        let coords: Vec<f64> = coords.iter().map(|v| v * k).collect();
+        self.line("q");
+        self.push_matrix(Affine::scale(k.recip()));
+        ps::push_shading(&mut self.body, kind, name, &coords, space.n(), stops);
+        self.line("Q");
     }
 
     /// The bands of each stretch between stops: how many, for colours `a` to `b` over `length`
@@ -2018,9 +2054,9 @@ impl<'a> Scene<'a> {
         let local = frame.inverse().transform_rect_bbox(area.inflate(1.0, 1.0));
         let (t0, t1) = (local.x0.min(0.0), local.x1.max(1.0));
         self.line("q");
-        let _ = writeln!(self.body, "{} cm", ps::matrix(frame));
+        self.push_matrix(frame);
         let band = |sc: &mut Self, from: f64| {
-            push_nums(&mut sc.body, &[from, local.y0, t1 - from, local.height()]);
+            sc.push_nums(&[from, local.y0, t1 - from, local.height()]);
             sc.line("rectfill");
         };
         if let Some((_, c)) = stops.first() {
@@ -2059,7 +2095,7 @@ impl<'a> Scene<'a> {
                 let t = oa + (ob - oa) * (k + 1) as f64 / n as f64;
                 self.set_comps(space, &mix(ca, cb, (k as f32 + 0.5) / n as f32));
                 let at = f + (c - f) * t;
-                push_nums(&mut self.body, &[at.x, at.y, r * t]);
+                self.push_nums(&[at.x, at.y, r * t]);
                 self.line("0 360 newpath arc fill");
             }
         }
@@ -2661,7 +2697,7 @@ impl<'a> Scene<'a> {
             return false;
         }
         self.line("q");
-        let _ = writeln!(self.body, "{} cm", ps::matrix(place));
+        self.push_matrix(place);
         self.placements.push((self.body.len(), i));
         self.pending = self.pending.saturating_add(cost);
         if let Some(code) = self.codes.get_mut(i) {

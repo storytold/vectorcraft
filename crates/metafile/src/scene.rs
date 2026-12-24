@@ -189,7 +189,8 @@ pub(crate) struct Scene<'a> {
     /// so each tile draws the same parts (the fill's clip still trims them).
     whole_tiles: bool,
     /// While the pieces of a distorted image are written: the box of the clips around the current
-    /// object (`Some(None)` before the first), to which each piece's image is cropped.
+    /// object (`Some(None)` before the first), to which each piece's image is cropped. It is in the
+    /// document's space, also inside a tile.
     crop: Option<Option<Rect>>,
     /// How many fills, strokes and images were written: art that adds none draws nothing.
     painted: usize,
@@ -428,7 +429,7 @@ impl<'a> Scene<'a> {
         let outer_crop = self.crop;
         if let Some((path, rule)) = outline {
             if let Some(c) = self.crop {
-                let b = path.bounding_box();
+                let b = (self.placed * &path).bounding_box();
                 self.crop = Some(Some(c.map_or(b, |c| c.intersect(b))));
             }
             self.ops.push(Op::Clip { path, rule });
@@ -527,7 +528,7 @@ impl<'a> Scene<'a> {
                 let area = bp.bounding_box().intersect(self.region);
                 let def = doc.pattern(pattern).filter(|_| xf.determinant().is_finite() && xf.determinant().abs() > 1e-12);
                 let offsets = def.map(|def| def.offsets_covering(xf.inverse().transform_rect_bbox(area))).unwrap_or_default();
-                let count = offsets.len().saturating_mul(def.map_or(0, |def| def.art.len()));
+                let count = offsets.len().saturating_mul(def.map_or(0, |def| shown_art(def).count()));
                 if count > self.tiles_left {
                     self.tiles_left = 0;
                     self.warn(TOO_MANY_TILES);
@@ -550,12 +551,12 @@ impl<'a> Scene<'a> {
                 if let Some(def) = def {
                     for o in offsets {
                         let m = *xf * def.instance_xf(o);
-                        tiles.extend(def.art.iter().map(|art| (m, &**art)));
+                        tiles.extend(shown_art(def).map(|art| (m, art)));
                     }
                 }
                 // Tiles that can't overlap one another (grid and brick tilings whose art stays in
                 // its tile) may be merged: see `merge_tiles`.
-                let per_tile = def.filter(|def| tiles_apart(def)).map(|def| def.art.len());
+                let per_tile = def.filter(|def| tiles_apart(def)).map(|def| shown_art(def).count());
                 let (outer, painted) = (self.opacity, self.painted);
                 self.opacity *= opacity.clamp(0.0, 1.0);
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
@@ -616,15 +617,13 @@ impl<'a> Scene<'a> {
     /// and what it wrote is then placed, as the canvas draws it: its strokes, dashes, brush art and
     /// symbols take the pattern's scale with it.
     fn tile(&mut self, (m, art): Tile<'_>) {
-        let (region, crop, placed) = (self.region, self.crop, self.placed);
-        let back = m.inverse();
-        self.region = back.transform_rect_bbox(region);
-        self.crop = crop.map(|c| c.map(|c| back.transform_rect_bbox(c)));
+        let (region, placed) = (self.region, self.placed);
+        self.region = m.inverse().transform_rect_bbox(region);
         self.placed = placed * m;
         let start = self.ops.len();
         self.node(art, true);
         self.ops.iter_mut().skip(start).for_each(|op| op.place(m));
-        (self.region, self.crop, self.placed) = (region, crop, placed);
+        (self.region, self.placed) = (region, placed);
     }
 
     /// Fill `bp` with one colour for `paint` at `opacity`.
@@ -764,7 +763,7 @@ impl<'a> Scene<'a> {
         let (dw, dh) = (f64::from(img.width), f64::from(img.height));
         let xf = im.xf * Affine::scale_non_uniform(f64::from(im.width.max(1)) / dw, f64::from(im.height.max(1)) / dh);
         let (img, xf) = match self.crop.flatten() {
-            Some(c) => match cropped(&img, xf, c) {
+            Some(c) => match cropped(&img, self.placed * xf, c) {
                 Some((part, x0, y0)) => (Arc::new(part), xf * Affine::translate((f64::from(x0), f64::from(y0)))),
                 None => return,
             },
@@ -837,8 +836,13 @@ fn cropped(img: &Image, xf: Affine, clip: Rect) -> Option<(Image, u32, u32)> {
 fn tiles_apart(def: &vectorcraft_doc::PatternDef) -> bool {
     use vectorcraft_doc::TileType;
     let tiling = matches!(def.tile_type, TileType::Grid | TileType::BrickByRow { .. } | TileType::BrickByColumn { .. });
-    let inside = def.art.iter().all(|a| painted_bounds(a).is_some_and(|b| def.tile.inflate(INSIDE_TOL, INSIDE_TOL).contains_rect(b)));
-    tiling && !def.art.is_empty() && inside
+    let inside = shown_art(def).all(|a| painted_bounds(a).is_some_and(|b| def.tile.inflate(INSIDE_TOL, INSIDE_TOL).contains_rect(b)));
+    tiling && shown_art(def).next().is_some() && inside
+}
+
+/// The objects of a tile of `def`, without hidden ones, as on the canvas.
+fn shown_art(def: &vectorcraft_doc::PatternDef) -> impl Iterator<Item = &Node> {
+    def.art.iter().map(|a| &**a).filter(|a| a.visible)
 }
 
 /// The extent `n` paints: a clipping group's clip path, else its visual bounds.
