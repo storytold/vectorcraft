@@ -75,6 +75,10 @@ pub struct NodeExtras {
     /// During AI import, this is the root art of an unlinked mask in the layer's reduced units.
     /// Documents do not save this flag.
     pub compact_unlinked_mask: bool,
+    /// During AI import, the id that the linked image of a placed file was read under. Copies keep it, also
+    /// those with ids of their own, so what the import knows of the placed file goes for them too.
+    /// Documents do not save it.
+    pub placed_image: Option<NodeId>,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace
     /// panel shows them; `view` is its [`crate::TraceView`] id, absent for the tracing result, and
     /// `split` the Split view's divider, [`crate::TraceView::split_of`]).
@@ -270,6 +274,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     expanded_mesh_session: None,
     mask: None,
     compact_unlinked_mask: false,
+    placed_image: None,
     trace: None,
     wrap: None,
     auto_layer_name: None,
