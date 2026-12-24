@@ -226,7 +226,7 @@ mod tests {
             (0xff_6600, [0.0, 0.728_752, 1.0, 0.0]),
         ] {
             let got = cms.srgb_to_cmyk(rgb(color), Intent::RelativeColorimetric);
-            let moved = got.iter().zip(inks).map(|(a, b): (&f32, f32)| (a - b).abs()).fold(0.0, f32::max);
+            let moved = [0, 1, 2, 3].map(|ink: usize| (got[ink] - inks[ink]).abs()).into_iter().fold(0.0, f32::max);
             assert!(moved < 1e-4, "#{color:06x}: {got:?}, not {inks:?}");
         }
     }
@@ -248,7 +248,9 @@ mod tests {
         let ramps = [[0x00_0000, 0x00_00ff], [0x00_00ff, 0xff_ffff], [0x00_50ff, 0xa0_d8ff], [0x33_66cc, 0x00_00ff]];
         for (press, cms) in presses() {
             for ends in ramps {
-                let step = ramp(&cms, ends, 2048).windows(2).map(|w| delta_e76(w[0], w[1])).fold(0.0, f32::max);
+                let shown = ramp(&cms, ends, 2048);
+                assert_eq!(shown.len(), 2049, "{press}: both ends and the colors between them");
+                let step = shown.windows(2).map(|w| delta_e76(w[0], w[1])).fold(0.0, f32::max);
                 assert!(step < 1.2, "{press}: ΔE {step:.2} on {ends:06x?}");
             }
         }
