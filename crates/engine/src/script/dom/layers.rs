@@ -44,9 +44,9 @@ use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, host_ref, host_ref_
 
 use super::{
     Answer, Described, Doc, Item, MAX_LISTED, MAX_TEXT_BYTES, NOT_FOUND, ON_LOCKED_ARTBOARD, Placement, STALE_DOCUMENT, STALE_ITEM, active_artboard,
-    arg, boolean, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, item_of, item_ref, later, method,
-    named, named_text, num, number, on_doc, on_doc_layer, page_items, placement_of, property, reported_opacity, returns, text, typed, typename,
-    whole, with_doc,
+    arg, boolean, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, is_sliced, item_of, item_ref,
+    later, method, named, named_text, num, number, on_doc, on_doc_layer, page_items, placement_of, property, reported_opacity, returns,
+    slice_command, text, typed, typename, whole, with_doc,
 };
 use crate::script::{Host, Link};
 use crate::{DocState, Document, NodeId, NodeKind};
@@ -253,10 +253,6 @@ fn layer_set_opacity(h: &Host, a: &[Data]) -> Answer {
     set_layer(h, a, "object.setProps", |n| reported_opacity(n.opacity) == v || n.opacity == (v / 100.0) as f32, json!({"opacity": v}))
 }
 
-fn is_sliced(n: &crate::doc::Node) -> bool {
-    n.extras().slice.is_some()
-}
-
 fn layer_sliced(h: &Host, a: &[Data]) -> Answer {
     read_layer(h, a, |_, n| Ok(Data::Bool(is_sliced(n))))
 }
@@ -273,7 +269,7 @@ fn layer_set_sliced(h: &Host, a: &[Data]) -> Answer {
     if !open {
         return Err(HostError::Error(format!("Cannot edit Layer {}: it or a layer it is in is hidden or locked", id.0)));
     }
-    let (command_id, params) = if on { ("object.slice.make", json!({"ids": [id.0]})) } else { ("object.slice.delete", json!({"slices": [id.0]})) };
+    let (command_id, params) = slice_command(id, on);
     on_doc(h, doc.uid, true, |h| command(h, command_id, &params))?;
     Ok(Data::Undefined)
 }
