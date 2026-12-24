@@ -1656,9 +1656,8 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(m) = mode
         && !selected
         && (for_tool.is_some() || p.get("ids").is_none())
-        && let Some(st) = s.new_art_stroke_mut()
     {
-        st.gradient_mode = m;
+        s.edit_new_art_stroke(|st| st.gradient_mode = m);
     }
     // The last gradient is the one the first object now shows (the defaults' without objects).
     let shown = match shown_at {

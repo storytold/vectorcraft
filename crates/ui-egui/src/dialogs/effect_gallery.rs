@@ -1893,7 +1893,8 @@ mod tests {
                 }
             }
             pick(&mut panel, picker, "#204060");
-            assert_eq!(panel.app().ui.status.contains(changed), refuses, "{}", panel.app().ui.status);
+            let refused = panel.app().ui.status.contains(changed);
+            assert_eq!(refused, refuses, "{}", panel.app().ui.status);
             (layer_colors(&panel), default)
         };
         let filter = |key: &str| ("filter", json!(key));
