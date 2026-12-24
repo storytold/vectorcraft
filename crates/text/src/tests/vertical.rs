@@ -115,7 +115,8 @@ fn a_click_where_columns_overlap_goes_to_the_mark_under_it() {
     let (on, beside) = (Point::new(mark.center().x, mark.y0 + 0.5), Point::new(mark.center().x, mark.y0 - 0.5));
     assert!(mark.x0 > short.x1 && on.y < short.baseline + short.descent, "setup: past the short column's end, in its band");
     assert!(beside.y > next.baseline - next.ascent, "setup: in the next column's band too");
-    assert_eq!(l.line_of(hit_byte(&l, l.physical_point(on))), 1, "on the mark");
+    let (last, byte) = (l.glyphs.last().unwrap(), hit_byte(&l, l.physical_point(on)));
+    assert!([last.byte, last.byte + last.len].contains(&byte), "on the mark: {byte}");
     assert_eq!(hit_byte(&l, l.physical_point(beside)), "§".len(), "beside the mark");
 }
 

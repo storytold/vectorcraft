@@ -921,12 +921,13 @@ fn a_tall_letter_takes_no_clicks_over_the_small_letters_of_its_line() {
     let l = layout(db(), &t);
     let ink = |byte| l.glyphs.iter().find(|g| g.byte == byte).unwrap().outline.bounding_box();
     let tall = ink(11);
-    for (byte, what) in [(8, "between small letters"), (10, "beside the tall letter")] {
+    // Each click is over the first letter above: in its first half, then in its second.
+    for (byte, caret, what) in [(8, 0, "between small letters"), (10, 1, "beside the tall letter")] {
         let small = ink(byte);
         let p = Point::new(small.center().x, l.lines[0].baseline + 3.0);
         assert!(p.y < band(&l.lines[0]).1, "setup: in the first line's band, below its letters");
         assert!(tall.y0 < p.y && p.y < small.y0, "setup: above the small letters, at the tall letter's height");
-        assert_eq!(l.line_of(hit_byte(&l, p)), 0, "{what}");
+        assert_eq!(hit_byte(&l, p), caret, "{what}");
     }
 }
 
@@ -940,7 +941,8 @@ fn a_click_on_a_letter_raised_over_other_lines_goes_to_it() {
     let raised = l.glyphs.last().unwrap();
     let on = raised.outline.bounding_box().center();
     assert!(raised.byte == 8 && on.x > l.lines[0].x1 && on.y < band(&l.lines[2]).0, "setup: above the band of its line");
-    assert_eq!(l.line_of(hit_byte(&l, on)), 2);
+    let byte = hit_byte(&l, on);
+    assert!([raised.byte, raised.byte + raised.len].contains(&byte), "beside the raised letter: {byte}");
 }
 
 /// A wide letter turned upright by Character Rotation, far taller than its line, takes the clicks
@@ -952,10 +954,12 @@ fn a_click_near_either_end_of_a_tall_turned_letter_goes_to_it() {
     let turned = CharStyle { h_scale: 1200.0, rotation: -90.0, ..st.clone() };
     t.runs = vec![TextRun::new("H\nH\nHH", st.clone()), TextRun::new("H", turned), TextRun::new("\nH", st)];
     let l = layout(db(), &t);
-    let ink = l.glyphs.iter().find(|g| g.byte == 6).unwrap().outline.bounding_box();
+    let letter = l.glyphs.iter().find(|g| g.byte == 6).unwrap();
+    let ink = letter.outline.bounding_box();
     assert!(ink.height() > 100.0 && ink.x0 > l.lines[0].x1, "setup: tall, past the ends of the other lines: {ink:?}");
     for y in [ink.y0 + 2.0, ink.y1 - 2.0] {
-        assert_eq!(l.line_of(hit_byte(&l, Point::new(ink.center().x, y))), 2, "at {y}");
+        let byte = hit_byte(&l, Point::new(ink.center().x, y));
+        assert!([letter.byte, letter.byte + letter.len].contains(&byte), "at {y}: {byte}");
     }
 }
 
