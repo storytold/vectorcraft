@@ -6846,8 +6846,8 @@ rules for these objects:
   value with qualifiers changes its text and keeps them. A change that throws leaves the metadata as it was. The
   parts of a value can be read and changed when it holds at most 65,536 values and qualifiers in at most 262,144 XML elements;
   a larger value throws `… the XMP data is too large` and can still be read, deleted and serialized whole. An array
-  whose items are only texts, each with or without an `xml:lang`, can hold more, and its items are still read one at a
-  time by position or language. The `options` of a value describe the value and not its items: an unordered array of
+  property whose items are only texts, each with or without an `xml:lang`, can hold more, and its items are still read one at a
+  time by position or language, unless the array itself has a qualifier such as `xml:lang`. The `options` of a value describe the value and not its items: an unordered array of
   structures gives 0x200. The bits 0x10 and 0x40 say that the value itself has qualifiers and an `xml:lang`. A value in an RDF form without
   parts, such as `rdf:parseType="Literal"`, throws `… is not available yet` when a path goes into it.
 - `new XMPDateTime()` is a zero date, `new XMPDateTime(date)` takes a script's `Date` in local time or
@@ -6915,8 +6915,10 @@ rules for these objects:
   the wrapper with `end="r"`. `USE_COMPACT_FORMAT` writes simple values that are not URIs as attributes of
   `rdf:Description`, up to 1,024 attributes with the declarations, so they come before the other properties when the
   packet is read. `INCLUDE_THUMBNAIL_PAD` adds 10,000 characters to the padding when there is no `xmp:Thumbnails` or
-  `xmp:Thumbnail` property. `EXACT_PACKET_LENGTH` makes `padding` the length of the whole packet in UTF-8 bytes, as
-  `getPacketInfo().length` gives it, and throws `… the packet takes N bytes without padding` when that is more.
+  `xmp:Thumbnail` property. `EXACT_PACKET_LENGTH` makes `padding` the length of the whole packet in UTF-8 bytes, and
+  throws `… the packet takes N bytes without padding` when that is more. `getPacketInfo().length` counts the bytes in the
+  file: all of a `.xmp` file, a byte order mark included, or the packet found in a scanned file. The two agree for a
+  `.xmp` file in UTF-8 that holds only the packet and no byte order mark, and differ for one in UTF-16.
   `WRITE_ALIAS_COMMENTS` names each alias whose property has a value in an XML comment. `OMIT_PACKET_WRAPPER` with
   padding, `READ_ONLY_PACKET`, `INCLUDE_THUMBNAIL_PAD` or `EXACT_PACKET_LENGTH`, and `INCLUDE_THUMBNAIL_PAD` with
   `EXACT_PACKET_LENGTH`, throw. `USE_PLAIN_XMP` throws `… is not available yet`.

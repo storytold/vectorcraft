@@ -501,7 +501,8 @@ fn a_replaced_sidecar_keeps_its_permissions() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// A sidecar in UTF-16 is read by its byte order mark, and one that is not text is refused.
+/// A sidecar in UTF-16 is read by its byte order mark, and one that is not text is refused. The length
+/// given is that of the file, not of its text in UTF-8.
 #[test]
 fn a_utf16_sidecar_reads_by_its_byte_order_mark() {
     let base = folder("utf16");
@@ -514,10 +515,10 @@ fn a_utf16_sidecar_reads_by_its_byte_order_mark() {
         &mut s,
         &base,
         "var x = new XMPFile(File('le.xmp').fsName, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_READ);\n\
-         var out = [x.getXMP().getProperty(XMPConst.NS_DC, 'format').value, x.getPacketInfo().charForm];\n\
+         var out = [x.getXMP().getProperty(XMPConst.NS_DC, 'format').value, x.getPacketInfo().charForm, x.getPacketInfo().length];\n\
          try { new XMPFile(File('bad.xmp').fsName, XMPConst.FILE_UNKNOWN, XMPConst.OPEN_FOR_READ); } catch (e) { out.push(e.message); } vc.log(out);",
     );
-    assert_eq!(log[0], json!(["image/svg+xml", 3, "Script file cannot be decoded"]));
+    assert_eq!(log[0], json!(["image/svg+xml", 3, le.len(), "Script file cannot be decoded"]));
     let _ = std::fs::remove_dir_all(base);
 }
 
