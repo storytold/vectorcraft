@@ -40,13 +40,97 @@ pub(super) struct Frame {
     /// The group each child was drawn in, where the frame's art goes when the frame dissolves
     /// into its parent (a layer's form drawing its sublayers' forms).
     pub(super) child_groups: Vec<Option<usize>>,
-    /// Whether the art of a transparency group of its own is among `children`, without that group.
-    pub(super) regrouped: bool,
+    /// Where the first `measured` of `children` paint ([`Builder::art_below`]).
+    pub(super) painted: Painted,
+    pub(super) measured: usize,
 }
 
 impl Frame {
     pub(super) fn new(kind: FrameKind) -> Self {
-        Self { kind, children: vec![], group: None, child_groups: vec![], regrouped: false }
+        Self { kind, children: vec![], group: None, child_groups: vec![], painted: Painted::default(), measured: 0 }
+    }
+}
+
+/// Boxes that hold all of some art.
+#[derive(Clone, Default)]
+pub(super) struct Painted(Vec<Rect>);
+
+impl Painted {
+    /// How many boxes there are at most. The last one then takes in the art after it.
+    const MAX: usize = 64;
+
+    pub(super) fn add(&mut self, r: Rect) {
+        match self.0.get_mut(Self::MAX - 1) {
+            Some(last) => *last = last.union(r),
+            None => self.0.push(r),
+        }
+    }
+
+    pub(super) fn extend(&mut self, other: &Self) {
+        other.0.iter().for_each(|r| self.add(*r));
+    }
+
+    /// May some of the art be in `r`?
+    pub(super) fn meets(&self, r: Rect) -> bool {
+        self.0.iter().any(|a| a.x0 < r.x1 && r.x0 < a.x1 && a.y0 < r.y1 && r.y0 < a.y1)
+    }
+}
+
+/// The transparency groups open now, as far as knockout goes.
+#[derive(Default)]
+pub(super) struct OpenGroups {
+    /// For each group, outermost first: whether it is a knockout group, and whether it is in one.
+    groups: Vec<(bool, bool)>,
+    /// The interpreter asked about a group in a knockout group ([`Self::ask`]) and has not begun it.
+    asked: bool,
+    /// The groups drawn without a layer that have a frame of their own: how many clips were open round
+    /// each.
+    pub(super) layerless: Vec<usize>,
+}
+
+impl OpenGroups {
+    /// The groups for a reading of its own whose art goes in the innermost group: one that is no
+    /// knockout group, in a knockout group if these are.
+    pub(super) fn inside(&self) -> Self {
+        Self { groups: vec![(false, self.in_knockout())], ..Self::default() }
+    }
+
+    pub(super) fn push(&mut self) {
+        self.asked = false;
+        let inside = self.in_knockout();
+        self.groups.push((false, inside));
+    }
+
+    pub(super) fn pop(&mut self) {
+        self.groups.pop();
+    }
+
+    /// The innermost group is a knockout group.
+    pub(super) fn set_knockout(&mut self) {
+        if let Some((knockout, _)) = self.groups.last_mut() {
+            *knockout = true;
+        }
+    }
+
+    /// Is the innermost group a knockout group, so that what is drawn now is an element of it?
+    pub(super) fn draws_elements(&self) -> bool {
+        self.groups.last().is_some_and(|(knockout, _)| *knockout)
+    }
+
+    /// Is one of the groups a knockout group?
+    pub(super) fn in_knockout(&self) -> bool {
+        self.groups.last().is_some_and(|(knockout, inside)| *knockout || *inside)
+    }
+
+    /// The interpreter is about to draw a transparency group (`Device::knockout_erase_wanted`).
+    pub(super) fn ask(&mut self) {
+        self.asked = self.draws_elements();
+    }
+
+    /// Is the clip that begins now the box of the group asked about ([`Self::ask`])? The interpreter
+    /// then draws it straight onto its parent: it tells a group with a layer before its box.
+    pub(super) fn begins_layerless(&mut self) -> bool {
+        std::mem::take(&mut self.asked)
     }
 }
 
@@ -330,6 +414,7 @@ pub(super) struct Saved {
     pub(super) page: Rect,
     pub(super) type3_run: Option<Type3Run>,
     pub(super) clip_pair: crate::unpainted::ClipPair,
+    pub(super) open_groups: OpenGroups,
 }
 
 pub(super) struct Builder<'p> {
@@ -452,8 +537,14 @@ pub(super) struct Builder<'p> {
     pub(super) objects_left: usize,
     /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`]).
     pub(super) clip_anchors_left: usize,
-    /// How many of the open groups are knockout groups.
-    pub(super) open_knockouts: usize,
+    pub(super) open_groups: OpenGroups,
+    /// The groups with nothing of their own that are among the art of the open knockout groups because
+    /// their objects may show through each other, and the optional content group of each object
+    /// ([`Builder::knockout_elements`]).
+    pub(super) plain_groups: HashMap<NodeId, Vec<Option<usize>>>,
+    /// The art of the opacity masks that belong to an image: its soft mask, stencil or color key, and
+    /// not a soft mask of the graphics state.
+    pub(super) image_masks: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
     pub(super) tag_at: usize,

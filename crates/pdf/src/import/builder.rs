@@ -6,8 +6,8 @@ use super::entry::{
 };
 use super::reshaped;
 use super::state::{
-    Builder, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, Saved, TextElement, bounds, gray_png, grouped, may_overlap, mean_scale,
-    paints, round3, stroke_layer, touches, type_stroke,
+    Builder, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, Painted, Saved, TextElement, bounds, gray_png, grouped, may_overlap,
+    mean_scale, paints, round3, stroke_layer, touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
@@ -133,7 +133,9 @@ impl<'p> Builder<'p> {
             function_budget: FunctionBudget::new(),
             objects_left: max_objects(),
             clip_anchors_left: MAX_CLIP_COPY_ANCHORS,
-            open_knockouts: 0,
+            open_groups: Default::default(),
+            plain_groups: HashMap::new(),
+            image_masks: HashSet::new(),
             scan: Scan::default(),
             tag_at: 0,
             paint_at: 0,
@@ -200,6 +202,8 @@ impl<'p> Builder<'p> {
     pub(super) fn begin_page(&mut self, scan: Scan<'p>) {
         self.stack = vec![Frame::new(FrameKind::Root)];
         self.root_groups.clear();
+        self.open_groups = Default::default();
+        self.plain_groups.clear();
         self.blend = BlendMode::Normal;
         self.fill_overprint = (false, 0);
         self.glyphs = KeptGlyphs::default();
@@ -457,14 +461,6 @@ impl<'p> Builder<'p> {
         clip
     }
 
-    /// Notes that the open frame gets the art of a transparency group without the group
-    /// ([`Frame::regrouped`](super::state::Frame)).
-    fn regroup(&mut self) {
-        if let Some(f) = self.stack.last_mut() {
-            f.regrouped = true;
-        }
-    }
-
     /// How many objects the open frame holds.
     pub(super) fn frame_len(&self) -> usize {
         self.stack.last().map_or(0, |f| f.children.len())
@@ -478,9 +474,6 @@ impl<'p> Builder<'p> {
         let group = f.group;
         // Where art that no group marks goes, on its own or as the frame.
         let rest = self.shown_group(group);
-        if f.regrouped && !matches!(f.kind, FrameKind::Group { .. }) {
-            self.regroup();
-        }
         let node = match f.kind {
             FrameKind::Root => None,
             FrameKind::Skip => {
@@ -519,11 +512,13 @@ impl<'p> Builder<'p> {
                 }
             }
             FrameKind::Group { opacity, blend, mask, isolate, knockout } => {
-                self.open_knockouts = self.open_knockouts.saturating_sub(usize::from(knockout));
+                self.open_groups.pop();
+                let (mut children, mut child_groups) = (f.children, f.child_groups);
+                // A group alone in a knockout group has nothing to knock out.
+                let knockout = knockout && !self.open_lone_group(&mut children, &mut child_groups);
                 // A clip round all of a knockout group's art (its form's box) goes round the group: the
-                // art in the clip is the group's elements. The art of a group in the clip is one element
-                // together, and stays in the clip.
-                let (clips, mut children) = if knockout && !f.regrouped { take_clips(f.children) } else { (vec![], f.children) };
+                // art in the clip is the group's elements.
+                let clips = if knockout { take_clips(&mut children) } else { vec![] };
                 // A constant alpha mask is opacity (of a group that isn't isolated).
                 let (opacity, mask) = match mask.as_deref() {
                     Some(MaskSpec::Opacity(a)) => (opacity * a, None),
@@ -535,16 +530,20 @@ impl<'p> Builder<'p> {
                 let isolate = isolate && (Node::children_blend(&children, &mut |c| c.blends_through()) || children_overprint(&children));
                 let knockout = knockout && children.len() > 1;
                 if knockout {
+                    self.keep_groups(&children);
                     children = self.knockout_elements(children, 0);
                 }
                 let plain = opacity >= 0.999 && blend == BlendMode::Normal && mask.is_none() && !isolate && !knockout;
                 let node = if children.is_empty() {
                     None
+                } else if plain && self.open_groups.draws_elements() && self.shows_through_itself(&children) {
+                    // One element of the knockout group round it.
+                    let mut g = Node::group(self.id(), children);
+                    g.knockout = Knockout::Off;
+                    self.plain_groups.insert(g.id, child_groups.into_iter().map(|g| g.or(rest)).collect());
+                    Some(g)
                 } else if plain {
-                    if children.len() > 1 || children.iter().any(|c| c.is_container()) || f.regrouped {
-                        self.regroup();
-                    }
-                    grouped(children, f.child_groups, rest).for_each(|(c, g)| self.emit_in(c, g));
+                    grouped(children, child_groups, rest).for_each(|(c, g)| self.emit_in(c, g));
                     None
                 } else if let [only] = children.as_slice()
                     && !only.is_container()
@@ -583,7 +582,7 @@ impl<'p> Builder<'p> {
                     (g.opacity, g.blend, g.isolate) = (opacity, blend, isolate);
                     if knockout {
                         g.knockout = Knockout::On;
-                    } else if self.open_knockouts > 0 {
+                    } else if self.open_groups.in_knockout() {
                         g.knockout = Knockout::Off;
                     }
                     g.extras_mut().mask = mask.map(|m| Box::new(self.fresh_mask(m)));
@@ -732,11 +731,19 @@ impl<'p> Builder<'p> {
     /// those of a clip group ([`Self::clip_elements`]). They replace each other either way, and an
     /// opacity within an element lessens what it knocks out ([`lift_opacity`]). `depth`: the clip
     /// groups of the knockout group that `children` are in.
+    ///
+    /// The objects of a group of [`Self::plain_groups`] take its place, so that they replace the art
+    /// below them, and each other too.
     fn knockout_elements(&mut self, children: Vec<Arc<Node>>, depth: usize) -> Vec<Arc<Node>> {
         let mut out = Vec::with_capacity(children.len());
         for mut n in children {
             if matches!(n.kind, NodeKind::Group { clip: true, .. }) {
                 self.clip_elements(n, depth, &mut out);
+                continue;
+            }
+            if self.plain_groups.remove(&n.id).is_some() {
+                let art = Arc::make_mut(&mut n).children_mut().map(std::mem::take).unwrap_or_default();
+                out.extend(self.knockout_elements(art, depth));
                 continue;
             }
             lift_opacity(Arc::make_mut(&mut n));
@@ -820,7 +827,130 @@ impl<'p> Builder<'p> {
                 copy.id = self.id();
                 (self.id(), Arc::new(copy))
             };
-            out.push(Arc::new(clip_element(id, path, art.by_ref().take(len).collect())));
+            out.push(Arc::new(clip_element(id, path, art.by_ref().take(len).collect(), &self.image_masks)));
+        }
+    }
+
+    /// Opens the group of [`Self::plain_groups`] that is all the art `children` of a knockout group, in
+    /// the clip groups round it: its objects take its place there, and in `child_groups` if no clip
+    /// group is round it. `false`: there is no such group.
+    fn open_lone_group(&mut self, children: &mut Vec<Arc<Node>>, child_groups: &mut Vec<Option<usize>>) -> bool {
+        let (depth, art) = clip_chain(children);
+        let [only] = art else { return false };
+        let Some(groups) = self.plain_groups.remove(&only.id) else { return false };
+        let mut at = children;
+        for _ in 0..depth {
+            let Some(inner) = at.last_mut().and_then(|c| Arc::make_mut(c).children_mut()) else { return false };
+            at = inner;
+        }
+        let art = at.pop().and_then(|mut g| Arc::make_mut(&mut g).children_mut().map(std::mem::take));
+        at.extend(art.unwrap_or_default());
+        if depth == 0 {
+            *child_groups = groups;
+        }
+        true
+    }
+
+    /// Gives `each` the objects of `art`, those in clip groups one by one, and how far each paints
+    /// within the clips and `within`, bottom first. A clip group in more of them than a document can
+    /// nest, or with transparency of its own, counts as one object. `depth`: the clip groups `art` is in.
+    fn painted_objects(&self, art: &[Arc<Node>], within: Option<Rect>, depth: usize, each: &mut dyn FnMut(&Arc<Node>, Rect)) {
+        let cut = |r: Rect| within.map_or(r, |w| w.intersect(r));
+        for n in art {
+            if let NodeKind::Group { children, clip: true } = &n.kind
+                && let Some((path, art)) = children.split_first()
+                && n.has_default_transparency()
+                && depth < vectorcraft_doc::MAX_DEPTH
+            {
+                self.painted_objects(art, path.geometric_bounds().map(cut).or(within), depth + 1, each);
+            } else if let Some(r) = self.reach(n).filter(|r| within.is_none_or(|w| w.overlaps(*r))) {
+                each(n, cut(r));
+            }
+        }
+    }
+
+    /// May an object of `art` show an earlier one of it?
+    fn shows_through_itself(&self, art: &[Arc<Node>]) -> bool {
+        let (mut below, mut shows) = (Painted::default(), false);
+        self.painted_objects(art, None, 0, &mut |n, r| {
+            shows |= below.meets(r) && !hides_all_below(n);
+            below.add(r);
+        });
+        shows
+    }
+
+    /// May art as far as `below` show through an object of `group` ([`Self::plain_groups`]), painting
+    /// within `within`? Not where an object on its own hides it, or one of up to 64 opaque polygons
+    /// under the object in the group.
+    fn shows_below(&self, group: &Node, within: Rect, below: &Painted) -> bool {
+        let mut cards: Vec<BezPath> = vec![];
+        for n in group.children().into_iter().flatten() {
+            let mut shows = false;
+            self.painted_objects(std::slice::from_ref(n), Some(within), 0, &mut |n, r| {
+                let covered = || cards.iter().any(|c| craft_geom::hit::polygon_covers_rect(c, r, 0.01));
+                shows |= below.meets(r) && !hides_all_below(n) && !covered();
+            });
+            if shows {
+                return true;
+            }
+            if let NodeKind::Path { path, .. } = &n.kind
+                && cards.len() < 64
+                && n.appearance.fill().is_some_and(|f| f.visible)
+                && hides_all_below(n)
+            {
+                cards.push(path.to_bezpath());
+            }
+        }
+        false
+    }
+
+    /// Where the art paints that the knockout groups open now hold so far as elements. The art of a
+    /// group among them that does not knock out is what art over it in that group shows.
+    fn art_below(&mut self) -> Painted {
+        let mut below = Painted::default();
+        if !self.open_groups.in_knockout() {
+            return below;
+        }
+        let knocks_out = |f: &Frame| matches!(f.kind, FrameKind::Group { knockout: true, .. });
+        let Some(first) = self.stack.iter().position(knocks_out) else {
+            // In a glyph's art, whose reading does not have the frames of the knockout group.
+            below.add(Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX));
+            return below;
+        };
+        let mut elements = true;
+        for i in first..self.stack.len() {
+            if let FrameKind::Group { knockout, .. } = self.stack[i].kind {
+                elements = knockout;
+            }
+            if !elements {
+                continue;
+            }
+            let mut painted = std::mem::take(&mut self.stack[i].painted);
+            let f = &self.stack[i];
+            self.painted_objects(f.children.get(f.measured..).unwrap_or_default(), None, 0, &mut |_, r| painted.add(r));
+            below.extend(&painted);
+            let f = &mut self.stack[i];
+            (f.painted, f.measured) = (painted, f.children.len());
+        }
+        below
+    }
+
+    /// Keeps the groups of [`Self::plain_groups`] among the art `children` of a knockout group that let
+    /// no art of it show, nor of the knockout groups round it ([`Self::shows_below`]): each is one
+    /// element, whose objects show through each other.
+    fn keep_groups(&mut self, children: &[Arc<Node>]) {
+        if self.plain_groups.is_empty() {
+            return;
+        }
+        let (mut below, mut kept) = (self.art_below(), vec![]);
+        self.painted_objects(children, None, 0, &mut |n, r| {
+            if self.plain_groups.contains_key(&n.id) && !(below.meets(r) && self.shows_below(n, r, &below)) {
+                kept.push(n.id);
+            }
+            below.add(r);
+        });
+        for id in kept {
+            self.plain_groups.remove(&id);
         }
     }
 
@@ -1419,6 +1549,9 @@ impl<'p> Builder<'p> {
         let outer_type3 = self.type3_run.take();
         let open_type = self.take_type();
         self.flush_masked();
+        // The art of a type 3 glyph goes in the open group. That of a mask or a cell does not.
+        let glyph = matches!(scope, Some(crate::import_scan::ImageScope::Type3(_)));
+        let open_groups = if glyph { self.open_groups.inside() } else { Default::default() };
         let saved = Saved {
             stack: std::mem::replace(&mut self.stack, vec![Frame::new(FrameKind::Root)]),
             root_groups: std::mem::take(&mut self.root_groups),
@@ -1427,6 +1560,7 @@ impl<'p> Builder<'p> {
             page: std::mem::replace(&mut self.page, page),
             type3_run: outer_type3,
             clip_pair: std::mem::take(&mut self.clip_pair),
+            open_groups: std::mem::replace(&mut self.open_groups, open_groups),
         };
         let outer_scope = std::mem::replace(&mut self.image_scope, scope);
         self.nested += 1;
@@ -1437,6 +1571,7 @@ impl<'p> Builder<'p> {
         self.image_scope = outer_scope;
         (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run, self.clip_pair) =
             (saved.stack, saved.root_groups, saved.blend, saved.mask, saved.page, saved.type3_run, saved.clip_pair);
+        self.open_groups = saved.open_groups;
         Some(art)
     }
 
@@ -1773,6 +1908,7 @@ impl<'p> Builder<'p> {
             self.id(),
             NodeKind::Image(Box::new(ImageObject { key: k, width: mw, height: mh, xf, link: None, placement: Default::default(), pixels: None })),
         );
+        self.image_masks.insert(art.id);
         Some(OpacityMask::new(art, true))
     }
 
@@ -1848,6 +1984,7 @@ impl<'p> Builder<'p> {
                 return;
             };
             art.extras_mut().colorize = Some(Box::new(Paint::solid(Color::WHITE)));
+            self.image_masks.insert(art.id);
             Some(OpacityMask::new(art, true))
         };
         let shading = match paint {
@@ -2430,14 +2567,14 @@ fn lift_opacity(n: &mut Node) {
 /// The clip group `id` of `path` round `art`, one element of a knockout group. It takes the opacity and
 /// the blend mode that all of `art` has, and the soft mask of an object alone in it. On the objects in
 /// it, an opacity and a mask lessen what the clip group knocks out, and a blend mode does not reach the
-/// art below the knockout group. An object keeps a mask that is an image: it can be a stencil or a
-/// color key, which leave parts of an image unpainted (ISO 32000-1, 8.9.6).
-fn clip_element(id: NodeId, path: Arc<Node>, mut art: Vec<Arc<Node>>) -> Node {
+/// art below the knockout group. An image keeps a mask of its own (`image_masks` has the art of those):
+/// it can be a stencil or a color key, which leave parts of an image unpainted (ISO 32000-1, 8.9.6).
+fn clip_element(id: NodeId, path: Arc<Node>, mut art: Vec<Arc<Node>>, image_masks: &HashSet<NodeId>) -> Node {
     let (opacity, blend) = art.first().map_or((1.0, BlendMode::Normal), |c| (c.opacity, c.blend));
     let mut mask = None;
     for c in art.iter_mut().map(Arc::make_mut) {
         (c.opacity, c.blend) = (1.0, BlendMode::Normal);
-        if c.extras().mask.as_ref().is_some_and(|m| !matches!(m.art.kind, NodeKind::Image(_))) {
+        if c.extras().mask.as_ref().is_some_and(|m| !image_masks.contains(&m.art.id)) {
             mask = c.extras_mut().mask.take();
         }
     }
@@ -2447,11 +2584,10 @@ fn clip_element(id: NodeId, path: Arc<Node>, mut art: Vec<Arc<Node>>) -> Node {
     n.with_mask(mask)
 }
 
-/// The clip groups that each hold all the art of the one before it, outermost first, when `children`
-/// is such a clip group alone, and the art in the innermost one: two objects or more. Without that
-/// many, no clip groups and `children`. Each clip group given has its clipping path alone.
-fn take_clips(mut children: Vec<Arc<Node>>) -> (Vec<Node>, Vec<Arc<Node>>) {
-    let (mut art, mut depth) = (children.as_slice(), 0usize);
+/// How many clip groups there are, each alone in the one before it, from the first, which is alone in
+/// `children`, and the art in the last one. Without such clip groups that is `children`.
+fn clip_chain(children: &[Arc<Node>]) -> (usize, &[Arc<Node>]) {
+    let (mut depth, mut art) = (0usize, children);
     while let [only] = art
         && let NodeKind::Group { children: inner, clip: true } = &only.kind
         && only.has_default_transparency()
@@ -2459,18 +2595,40 @@ fn take_clips(mut children: Vec<Arc<Node>>) -> (Vec<Node>, Vec<Arc<Node>>) {
     {
         (art, depth) = (rest, depth + 1);
     }
+    (depth, art)
+}
+
+/// Takes the clip groups round all of the art of `children` ([`clip_chain`]) off it, when they hold two
+/// objects or more, and leaves that art in `children`. Gives them outermost first, each with its
+/// clipping path alone.
+fn take_clips(children: &mut Vec<Arc<Node>>) -> Vec<Node> {
+    let (depth, art) = clip_chain(children);
     if art.len() < 2 {
-        return (vec![], children);
+        return vec![];
     }
     let mut clips = Vec::with_capacity(depth);
     for _ in 0..depth {
         let Some(mut clip) = children.pop().map(Arc::unwrap_or_clone) else { break };
         if let Some(inner) = clip.children_mut().filter(|c| !c.is_empty()) {
-            children = inner.split_off(1);
+            *children = inner.split_off(1);
         }
         clips.push(clip);
     }
-    (clips, children)
+    clips
+}
+
+/// Does `n` hide everything below it wherever it paints? `false` also when that is not told here: only
+/// a path in opaque colors and gradients is looked into.
+fn hides_all_below(n: &Arc<Node>) -> bool {
+    let opaque = |p: &Paint| match p {
+        Paint::Solid { .. } => true,
+        Paint::Gradient(g) => g.gradient.stops.iter().all(|s| s.opacity >= 0.999),
+        _ => false,
+    };
+    matches!(n.kind, NodeKind::Path { .. })
+        && n.has_default_transparency()
+        && !children_overprint(std::slice::from_ref(n))
+        && n.appearance.items.iter().all(|i| i.opacity() >= 0.999 && i.blend() == BlendMode::Normal && opaque(i.paint()))
 }
 
 /// Whether a visible fill or stroke among `children` overprints, characters' and colorized
@@ -2590,6 +2748,27 @@ mod tests {
         });
     }
 
+    /// The groups in a type 3 glyph drawn in a knockout group are in that group too. Those in the art of
+    /// a mask or a pattern cell are not.
+    #[test]
+    fn a_nested_reading_is_in_the_open_knockout_group_when_it_reads_a_glyph() {
+        use crate::import_scan::ImageScope;
+        with_builder(4, usize::MAX, |b| {
+            let inside = |b: &mut Builder<'_>, scope| {
+                let mut seen = None;
+                b.nested(Rect::ZERO, BlendMode::Normal, scope, |b| seen = Some((b.open_groups.in_knockout(), b.open_groups.draws_elements())));
+                seen
+            };
+            assert_eq!(inside(b, Some(ImageScope::Type3(1))), Some((false, false)));
+            b.open_groups.push();
+            b.open_groups.set_knockout();
+            assert_eq!(inside(b, Some(ImageScope::Type3(1))), Some((true, false)));
+            assert_eq!(inside(b, Some(ImageScope::Pattern(1))), Some((false, false)));
+            assert_eq!(inside(b, None), Some((false, false)));
+            assert!(b.open_groups.draws_elements(), "as before the readings");
+        });
+    }
+
     /// The fills and strokes of a masked group that become elements of the file's knockout group each
     /// take a copy of the mask, and the objects of the masks in its own art count with each copy.
     /// Without room for the copies, or with too many such objects, the group keeps its one mask.
@@ -2691,28 +2870,20 @@ mod tests {
         assert_eq!(clip_elements(0, 0, own), (vec![(0.25, NORMAL, 1)], 0, 0));
     }
 
-    /// The clip group of a masked object takes its mask. One that is an image stays on the object: the
-    /// clip group hides nothing where a stencil leaves out parts of the object.
+    /// The clip group of a masked object takes its mask, also one whose art is one image. The mask of an
+    /// image itself stays on it: the clip group hides nothing where a stencil leaves out parts.
     #[test]
-    fn an_object_in_a_clip_of_a_knockout_group_keeps_a_mask_that_is_an_image() {
-        let masks = |image: bool| {
+    fn an_image_in_a_clip_of_a_knockout_group_keeps_its_own_mask() {
+        let masks = |own: bool| {
             with_builder(0, usize::MAX, |b| {
                 let mut n = clip_group(b, &[(0.5, BlendMode::Normal)]);
-                let mut mask = Node::group(b.id(), vec![]);
-                if image {
-                    let im = ImageObject {
-                        key: String::new(),
-                        width: 1,
-                        height: 1,
-                        xf: Affine::IDENTITY,
-                        link: None,
-                        placement: Default::default(),
-                        pixels: None,
-                    };
-                    mask.kind = NodeKind::Image(Box::new(im));
-                }
+                b.image_keys.insert(1, ("mask".into(), 1, 1));
+                let mask = b.placed_alpha_mask(1, 1, 1, Affine::IDENTITY).unwrap();
+                assert!(matches!(mask.art.kind, NodeKind::Image(_)));
+                // A soft mask of the graphics state is copied for each object it masks.
+                let mask = if own { mask } else { b.fresh_mask(mask) };
                 let object = Arc::make_mut(n.children_mut().unwrap().last_mut().unwrap());
-                object.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+                object.extras_mut().mask = Some(Box::new(mask));
                 let elements = b.knockout_elements(vec![Arc::new(n)], 0);
                 let [element] = elements.as_slice() else { panic!("{elements:?}") };
                 assert_eq!(element.opacity, 0.5);
