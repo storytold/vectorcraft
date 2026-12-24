@@ -1,10 +1,10 @@
 use vectorcraft_doc::placed_document::PlacedSwatchLinks;
 
-use super::apply::expand_transparent_tile_images;
+use super::apply::{clear_transparency, expand_transparent_tile_images};
 use super::options::FlattenOptions;
 use super::{
     Affine, Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PlacedDocument, Rect, effects,
-    isolated_doc, try_outline_strokes_with_retry,
+    isolated_doc, stroke_brush, try_outline_strokes_with_retry,
 };
 
 /// Page checks for failed outlines. The prepared art has its own ancestors inside each root.
@@ -160,6 +160,9 @@ pub(super) struct Scratch {
     depth: usize,
     /// Preparation exposes decorated placements while preserving live painting until rendering.
     preparing: bool,
+    /// The prepared art is only inspected, never drawn: brush strokes under live parents become
+    /// their art too.
+    inspecting: bool,
     /// Prepared placed art has live effects under a placement that turns, reflects or unevenly scales
     /// them: scaling their distances by one factor doesn't draw them as the canvas does.
     pub(super) effects_follow_axes: bool,
@@ -235,6 +238,7 @@ impl Scratch {
             symbol_nodes_left: vectorcraft_doc::MAX_SYMBOL_NODES,
             depth: 0,
             preparing: false,
+            inspecting: false,
             effects_follow_axes: false,
             preserve_strokes: false,
             failed_bakes: BTreeSet::new(),
@@ -266,6 +270,15 @@ impl Scratch {
         art
     }
 
+    /// [`Self::prepared_art`] to look for transparency in: strokes under live parents show the art
+    /// of their brushes too, unevaluated by those parents, so the result is not what they draw.
+    pub(super) fn inspected_art(&mut self, n: &Node) -> Node {
+        let previous = std::mem::replace(&mut self.inspecting, true);
+        let art = self.prepared_art(n, false);
+        self.inspecting = previous;
+        art
+    }
+
     /// Expose resource art without expanding the repeated tiles over their painted areas.
     pub(super) fn prepare_patterns(&mut self) {
         let outline_error = self.outline_error.take();
@@ -282,11 +295,21 @@ impl Scratch {
         self.clip_refused = clip_refused;
     }
 
+    /// [`Self::prepare_patterns`] to look for transparency in, as [`Self::inspected_art`] prepares
+    /// art: the tiles are then not what the patterns draw.
+    pub(super) fn inspect_patterns(&mut self) {
+        let previous = std::mem::replace(&mut self.inspecting, true);
+        self.prepare_patterns();
+        self.inspecting = previous;
+    }
+
     /// `n` as plain filled shapes: type outlined, symbol instances and placed documents replaced by
     /// their art, live objects evaluated and strokes outlined (brush strokes as their art), each keeping the
     /// object's transparency. Decorated placements stay whole during planning.
     /// A path or compound clipping path stays intact: outlining its
-    /// strokes would change the clip region and lose which paint belongs inside or outside it.
+    /// strokes would change the clip region and lose which paint belongs inside or outside it. One with
+    /// a brush stroke becomes its region, with what it paints as art beside it
+    /// ([`Self::separate_brushed_clip`]).
     /// A path whose strokes cannot be outlined keeps them. If the outline is required, record the error in `outline_error`.
     pub(super) fn plain(&mut self, n: &Node) -> Node {
         self.plain_in(n, None)
@@ -295,14 +318,7 @@ impl Scratch {
     /// [`Self::plain_in`] for `root` of `source`, with the opacity and knockout of the groups and
     /// layers around it that isolation leaves out.
     pub(super) fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
-        let (mut ancestor_opacity, mut parent_knockout) = (1.0, false);
-        let ancestry = source.ancestry(root).unwrap_or_default();
-        for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| source.node(*id)) {
-            if !parent_knockout {
-                ancestor_opacity *= a.opacity;
-            }
-            parent_knockout = a.knocks_out(parent_knockout);
-        }
+        let (ancestor_opacity, parent_knockout) = enclosing_transparency(source, root);
         let previous = (self.ancestor_opacity, self.parent_knockout);
         (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
         let plain = self.plain_in(n, output);
@@ -334,6 +350,20 @@ impl Scratch {
             self.symbols.remove(symbol);
         }
         plain
+    }
+
+    /// Clip group or clipping layer `n` with its clipping path separated from what that path paints
+    /// ([`effects::expand_clipping`]) when one of the strokes it paints has a brush: brush art can
+    /// reach past the path's own bounds and have transparency of its own. `None` for any other.
+    fn separate_brushed_clip(&self, n: &Node) -> Option<Node> {
+        let clip = n.children().filter(|_| n.clips())?.first().filter(|c| c.visible)?;
+        let mut brushed = false;
+        clip.walk(&mut |c| {
+            brushed |= c.appearance.items.iter().any(|i| {
+                matches!(i, super::AppearanceItem::Stroke(s) if crate::cmd::pathops::outlinable(s) && stroke_brush(&self.doc, &self.brushes, s).is_some())
+            });
+        });
+        if brushed && clip.clip_paint().stroke.is_some() { effects::expand_clipping(n) } else { None }
     }
 
     /// Live object `placed` evaluated into a group as the canvas draws it: an envelope bends the art of
@@ -563,6 +593,12 @@ impl Scratch {
         {
             return self.plain_in(&group, output);
         }
+        if !self.clipping
+            && !self.preserve_strokes
+            && let Some(group) = self.separate_brushed_clip(n)
+        {
+            return self.plain_in(&group, output);
+        }
         if self.clipping
             && let Some(region) = live_clip_region(n)
         {
@@ -587,10 +623,11 @@ impl Scratch {
                 let effect_scale = effects::effect_reach(self.placed_xf);
                 let in_file = art_in_file(n, self.placed_xf, effect_scale);
                 let mut art = instance_group_as_drawn(&self.doc, in_file.as_ref().unwrap_or(n));
+                let mut count = art.as_ref().map_or(0, |art| art.count_with_masks() as u64);
                 if in_file.is_some()
                     && let Some(group) = &mut art
                 {
-                    // The count below takes the art of the masks from the budget with the rest.
+                    // Taken from the budget with the rest of the art below.
                     let mut left = self.symbol_nodes_left;
                     // The instance's own mask is drawn already.
                     let own_mask = group.extras_mut().mask.take();
@@ -602,9 +639,9 @@ impl Scratch {
                         self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_MASK_OBJECTS.into()));
                         return n.clone();
                     }
+                    count = count.saturating_add(self.symbol_nodes_left - left);
                 }
-                let mut made = art.filter(|art| {
-                    let count = art.count_with_masks() as u64;
+                let mut made = art.filter(|_| {
                     let fits = count <= self.symbol_nodes_left;
                     self.symbol_nodes_left = self.symbol_nodes_left.saturating_sub(count);
                     fits
@@ -655,6 +692,12 @@ impl Scratch {
                     None
                 } else {
                     match try_outline_strokes_with_retry(&mut self.doc, &self.brushes, n) {
+                        // A brush can paint a single piece that stands for the path itself: a symbol
+                        // instance, type or live object, which needs converting like any other art.
+                        Ok((Some(art), _)) if brushed => {
+                            let knockout = if art.is_container() { Knockout::Off } else { art.knockout };
+                            return self.plain_in(&Node { knockout, ..art }, output);
+                        }
                         Ok((outlined, filtered)) => outlined.or(filtered),
                         Err(error) => {
                             self.report(n, output, error);
@@ -681,7 +724,11 @@ impl Scratch {
             None => n.clone(),
         };
         let previous = self.preserve_strokes;
-        let preserve_strokes = previous || (self.preparing && vectorcraft_doc::live::is_drawn_live(&m));
+        let preserve_strokes = previous || (self.preparing && !self.inspecting && vectorcraft_doc::live::is_drawn_live(&m));
+        // A Repeater does not paint its boundary, its last source node.
+        let boundary = matches!(&m.kind, NodeKind::Repeat(r) if r.boundary().is_some());
+        // Its opacity, mask and effects draw nothing either, unless it clips or distorts the copies.
+        let undrawn_boundary = matches!(&m.kind, NodeKind::Repeat(r) if !r.expands_to_one_group());
         let clips = m.clips();
         let clipping = self.clipping;
         if !matches!(m.kind, NodeKind::Compound { .. })
@@ -697,11 +744,20 @@ impl Scratch {
                     if clipping && matches!(m.kind, NodeKind::Group { clip: true, .. }) && i > 0 {
                         return c.clone();
                     }
+                    if self.inspecting && boundary && i + 1 == ch.len() {
+                        let mut unpainted = (**c).clone();
+                        if undrawn_boundary {
+                            clear_transparency(&mut unpainted);
+                        } else {
+                            unpainted.appearance.items.clear();
+                        }
+                        return Arc::new(unpainted);
+                    }
                     if !parent_knockout {
                         self.ancestor_opacity *= m.opacity;
                     }
                     self.parent_knockout = m.knocks_out(parent_knockout);
-                    self.preserve_strokes = preserve_strokes || (clips && i == 0);
+                    self.preserve_strokes = preserve_strokes || (clips && i == 0) || (boundary && i + 1 == ch.len());
                     self.clipping = clipping || (clips && i == 0);
                     let parent = OutlineParent { node: &m, child: c.id, outer: output.and_then(|o| o.parent) };
                     let output_here = output.map(|o| OutlineOutput { parent: Some(&parent), ..o });
@@ -1347,6 +1403,14 @@ fn visible_fx(fx: &[Effect]) -> bool {
     fx.iter().any(|e| e.visible)
 }
 
+/// The opacity of the groups and layers around object `id` of `d`, multiplied, leaving out those that
+/// are members of a knockout group, and whether the innermost one is a knockout group.
+pub(super) fn enclosing_transparency(d: &Document, id: NodeId) -> (f32, bool) {
+    let ancestry = d.ancestry(id).unwrap_or_default();
+    let around = ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| d.node(*id));
+    around.fold((1.0, false), |(opacity, knockout), a| (if knockout { opacity } else { opacity * a.opacity }, a.knocks_out(knockout)))
+}
+
 /// Effects on the object or on one of its fills or strokes that draws them, not a hidden one
 /// (raster effects, once baked).
 pub(super) fn has_effects(n: &Node) -> bool {
@@ -1376,7 +1440,14 @@ pub(super) fn painted(n: &Node) -> Option<Rect> {
                 })
                 .reduce(|a, b| a.union(b))?
         }
-        _ => n.visual_bounds()?,
+        _ => {
+            let b = n.visual_bounds()?;
+            // The box of a clip group leaves out the effects of its clipping path, whose frame and
+            // strokes paint outside the clip with them.
+            let clip = n.children().filter(|_| n.clips()).and_then(|ch| ch.first()).filter(|clip| effects::clip_has_effects(clip));
+            let paint = clip.map(|clip| clip.clip_paint()).unwrap_or_default();
+            [paint.background, paint.stroke].iter().flatten().filter_map(painted).fold(b, |a, b| a.union(b))
+        }
     };
     let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
     let fx = rows.map(|i| effects::outset(i.effects(), b)).fold(effects::outset(&n.appearance.effects, b), f64::max);
@@ -1825,6 +1896,30 @@ mod tests {
 
     fn holds_instance(n: &Node) -> bool {
         matches!(n.kind, NodeKind::SymbolInstance { .. }) || n.children().into_iter().flatten().any(|c| holds_instance(c))
+    }
+
+    /// The opacities around an object multiply, but for those of the members of a knockout group. The
+    /// innermost group or layer decides whether the object is in a knockout group.
+    #[test]
+    fn enclosing_transparency_leaves_out_knockout_members() {
+        for (outer_knockout, inner_knockout, expected) in [
+            (Knockout::Off, Knockout::Off, (0.25, false)),
+            (Knockout::Off, Knockout::On, (0.25, true)),
+            (Knockout::On, Knockout::Off, (0.5, false)),
+            (Knockout::On, Knockout::Neutral, (0.5, true)),
+        ] {
+            let mut d = Document::new(40.0, 40.0);
+            let mut art = black_square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0));
+            // The object's own opacity is not around it.
+            art.opacity = 0.1;
+            let id = art.id;
+            let mut inner = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+            (inner.opacity, inner.knockout) = (0.5, inner_knockout);
+            let l = Arc::make_mut(&mut d.layers[0]);
+            (l.opacity, l.knockout) = (0.5, outer_knockout);
+            *l.children_mut().unwrap() = vec![Arc::new(inner)];
+            assert_eq!(enclosing_transparency(&d, id), expected, "{outer_knockout:?}, {inner_knockout:?}");
+        }
     }
 
     #[test]
@@ -2725,6 +2820,48 @@ mod tests {
             assert_eq!(sc.live_refused, counts, "case {case}, in a symbol: {symbol}");
             assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), counts.then_some(TOO_MANY_MASK_OBJECTS));
         }
+    }
+
+    /// The mask in the art of a placed file's symbol makes 60 copies that a Pathfinder effect unites.
+    /// The copies come out of the object limit with the 60 other objects of the art, though the mask
+    /// that is left has few objects.
+    #[test]
+    fn objects_a_mask_in_symbol_art_makes_and_loses_count() {
+        use crate::tests_links::{Folder, place, session, write};
+        use serde_json::json;
+        use vectorcraft_doc::{OpacityMask, Symbol};
+
+        let dir = Folder::new("flatten-placed-mask-work");
+        let mut source = Document::new(100.0, 50.0);
+        let mut copied = black_square(&mut source, Rect::new(0.0, 0.0, 6.0, 12.0));
+        copied.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 0.1, "copies": 60}), visible: true });
+        let mut united = Node::group(source.alloc_id(), vec![Arc::new(copied)]);
+        united.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+        let mut art = black_square(&mut source, Rect::new(0.0, 0.0, 12.0, 12.0));
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(united, true)));
+        let plain = (0..60).map(|_| Arc::new(black_square(&mut source, Rect::new(0.0, 0.0, 12.0, 12.0)))).collect::<Vec<_>>();
+        let art = Node::group(source.alloc_id(), plain.into_iter().chain([Arc::new(art)]).collect());
+        source.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(art), dynamic: false });
+        let art = instance(&mut source, "Masked");
+        source.insert(Some(source.layers[0].id), 0, art).unwrap();
+        let path = dir.file("source.vectorcraft");
+        write(&path, &vectorcraft_format::save_file(&source));
+
+        let mut s = session();
+        let id = place(&mut s, &path);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.scale", &json!({"sx": 160})).unwrap();
+        let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+        let n = d.node(id).unwrap().clone();
+        let mut sc = Scratch::new(d, Default::default());
+        let budget = sc.symbol_nodes_left;
+
+        let plain = sc.plain(&n);
+
+        assert!(!sc.live_refused && sc.outline_error.is_none());
+        assert!(plain.count_with_masks() < 90, "the copies are united: {} objects", plain.count_with_masks());
+        let used = budget - sc.symbol_nodes_left;
+        assert!(used >= 120, "{used} objects taken from the limit");
     }
 
     /// A placed file has a small opacity mask on the left page and one past the object limit on the

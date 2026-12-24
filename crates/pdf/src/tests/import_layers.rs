@@ -1176,19 +1176,20 @@ fn a_wide_gradient_rectangle_in_a_mask_of_an_ai_file_keeps_its_size() {
     );
     let resources = format!("/ExtGState << /M << /SMask << /S /Luminosity /G {} 0 R >> >> >>", first_extra(1));
     let page = PdfPage { resources, ..ai_page("/M gs 1 0 0 rg 20 20 60 60 re f") };
-    let mut widths = vec![];
+    let mut filled = vec![];
     open_trimmed(&[page], &[&mask], "").walk(|n| {
         if let Some(mask) = &n.extras().mask {
             mask.art.walk(&mut |m| {
                 if matches!(m.kind, NodeKind::Path { clipping: false, .. })
                     && m.appearance.fill().is_some_and(|f| matches!(f.paint, vectorcraft_color::Paint::Gradient(_)))
                 {
-                    widths.push(m.geometric_bounds().unwrap().width().round());
+                    let b = m.geometric_bounds().unwrap();
+                    filled.push([b.x0, b.y0, b.x1, b.y1].map(f64::round));
                 }
             });
         }
     });
-    assert_eq!(widths, [10100.0]);
+    assert_eq!(filled, [[-5000.0, 40.0, 5100.0, 60.0]]);
 }
 
 /// A line of type is cut by where the file draws its glyphs, which are wider here than its own
@@ -1227,9 +1228,16 @@ fn type_reaching_past_a_larger_clip_of_an_ai_file_is_clipped() {
 #[test]
 fn an_artboard_on_the_art_of_an_ai_file_is_no_larger_than_what_its_clip_shows() {
     let artboard = |content: &str| {
+        // The content as a group too.
+        let form = stream("/Type /XObject /Subtype /Form /BBox [-6000 -6000 6000 6000] /Group << /S /Transparency >>", content);
+        let resources = format!("/ExtGState << /H << /ca 0.5 >> >> /XObject << /X0 {} 0 R >>", first_extra(1));
         let options = ImportOptions { crop: CropTo::Bounding, ..Default::default() };
-        let d = import_with_report(&pdf_with_catalog(&[ai_page(content)], &[], "", None), &options).unwrap().document;
-        d.artboards[0].rect
+        let [drawn, grouped] = [content, "/H gs /X0 Do"].map(|content| {
+            let page = PdfPage { resources: resources.clone(), ..ai_page(content) };
+            import_with_report(&pdf_with_catalog(&[page], &[&form], "", None), &options).unwrap().document.artboards[0].rect
+        });
+        assert_eq!(drawn, grouped, "{content}");
+        drawn
     };
     let cut = artboard("q -5 -5 5000 5000 re W n 1 0 0 rg -40 -40 180 180 re f Q");
     assert_eq!((cut.width().round(), cut.height().round()), (145.0, 145.0));
