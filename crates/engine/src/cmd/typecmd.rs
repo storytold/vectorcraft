@@ -833,7 +833,13 @@ fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node
             let at = children.len() - usize::from(upper);
             children.splice(at..at, instances);
             let placed = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
-            take_instances(&mut letters, &placed);
+            if letters.geometric_bounds().is_none() && effects::outer_effects(n).len() != n.appearance.effects.len() {
+                // Without letters, only the graphics have copies, which carry raster effects of
+                // their own.
+                letters = placed;
+            } else {
+                take_instances(&mut letters, &placed);
+            }
         }
         letters
     } else {
