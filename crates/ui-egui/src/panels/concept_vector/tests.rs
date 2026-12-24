@@ -271,10 +271,10 @@ fn generate_after_cancel_waits_for_the_canceled_thread() {
     // The canceled run, then the new one, may go on.
     go.send(()).unwrap();
     go.send(()).unwrap();
-    while queued(&app) {
+    vectorcraft_testkit::wait_until("the canceled thread to end", || {
         poll(&mut app);
-        std::thread::yield_now();
-    }
+        !queued(&app)
+    });
     wait(&mut app);
     let job = app.concept_runs.job().expect("the new run's results are shown");
     assert!(app.session.concept_variations(job).is_some());

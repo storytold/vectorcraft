@@ -292,6 +292,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("placeholderText", "Type", "Options", "Fill New Type Objects With Placeholder Text", bool),
     p!("typedLists", "Type", "Options", "Start Lists From Typed Markers", bool),
     p!("fontsFolder", "Type", "Options", "Additional Fonts Folder", text),
+    p!("loadDocumentFonts", "Type", "Options", "Load Fonts From the Document's Fonts Folder", bool),
     // Units
     p!("unitsGeneral", "Units", "", "General", choice(UNITS)),
     p!("unitsStroke", "Units", "", "Stroke", choice(UNITS)),
@@ -351,6 +352,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("preferSnapTargetsOverGrid", "Smart Guides", "", "Prioritize Snap Targets Over Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),
     p!("snapTangent", "Smart Guides", "Geometric Guides", "Snap to Tangent", bool),
+    p!("snapMovedTangent", "Smart Guides", "Geometric Guides", "Snap Moved Objects Tangent to Paths", bool),
     p!("snapPerpendicular", "Smart Guides", "Geometric Guides", "Snap to Perpendicular", bool),
     p!("snapActiveArtboardOnly", "Smart Guides", "Snapping Scope", "Snap Only to the Active Artboard", bool),
     p!("snapIsolatedGroupOnly", "Smart Guides", "Snapping Scope", "Snap Only Inside the Isolated Group", bool),
