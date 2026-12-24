@@ -315,11 +315,11 @@ fn may_read(h: &Host, path: &str) -> bool {
     crate::file_access::with_script_gate(gate, || crate::file_access::check_read(path)).is_ok()
 }
 
-/// The real path of the `File` `d` gives as an image to place or relink: one the script may read
+/// The real path of the `File` `d` gives as an image or art to place, or to relink: one the script may read
 /// ([`super::super::files::Disk::open_target`], as `app.open` reads its file), a regular file of
 /// at most [`MAX_PLACED_BYTES`]. Its size is read before any of it is, and no error names the path.
 /// What the file holds is checked by the command that places or relinks it, which reads it once.
-fn image_path(h: &Host, d: &Data, what: &str) -> Result<String, HostError> {
+pub(super) fn image_path(h: &Host, d: &Data, what: &str) -> Result<String, HostError> {
     let path = file_ref_path(d).ok_or_else(|| HostError::Type(format!("{what} must be a File")))?;
     if path.len() > super::super::files::MAX_PATH_CHARS {
         return Err(HostError::Range(super::super::files::PATH_TOO_LONG.into()));

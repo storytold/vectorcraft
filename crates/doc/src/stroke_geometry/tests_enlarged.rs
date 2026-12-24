@@ -3,7 +3,8 @@
 use craft_geom::FillRule;
 use craft_geom::hit::fill_contains;
 use kurbo::{Affine, BezPath, Point, Rect, Shape};
-use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::gradient::Ramp;
+use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
 
 use super::{EnlargedStroke, enlarged_for_writer, with_trim_inner_lobes};
 use crate::{Dash, StrokeLayer};
@@ -105,6 +106,39 @@ fn a_writer_gets_the_contour_distance_enlarged() {
     let far = ContourGradient { distance: 5000.0, ..default };
     let largest = ContourGradient { distance: ContourGradient::MAX_DISTANCE, ..default };
     assert_eq!(enlarged(Some(far), 1000.0), (1000.0, largest), "a long distance does not make the outline coarser");
+}
+
+/// The colors of a contour gradient whose enlarged distance passes the largest one keep their
+/// places: they are cut off at the largest distance, not squeezed into it.
+#[test]
+fn a_cut_contour_distance_keeps_the_place_of_each_color() {
+    let line = BezPath::from_vec(vec![kurbo::PathEl::MoveTo(Point::ZERO), kurbo::PathEl::LineTo(Point::new(1.0, 0.0))]);
+    for method in GradientMethod::ALL {
+        let color = |offset, r, g, b| GradientStop::new(offset, Color::rgb(r, g, b));
+        // A sharp step at the outline, an early stop with an off-center midpoint, and a stop past
+        // the cut at 0.8 with a swatch of its own.
+        let ink = |name: &str, stop| GradientStop { swatch: Some(name.into()), ..stop };
+        let stops = vec![
+            color(0.0, 0.0, 1.0, 0.0),
+            color(0.0, 1.0, 0.0, 0.0),
+            ink("Blue", GradientStop { midpoint: 0.25, ..color(0.0002, 0.0, 0.0, 1.0) }),
+            ink("Yellow", color(1.0, 1.0, 1.0, 0.0)),
+        ];
+        let gradient = Gradient { method, ..Gradient::new(GradientKind::Contour, stops) };
+        let mut paint = GradientPaint::new(gradient.clone());
+        paint.contour = Some(ContourGradient { distance: 5000.0, direction: ContourDirection::Inward });
+        let stroke = StrokeLayer::new(Paint::Gradient(Box::new(paint)), 1000.0);
+        let Paint::Gradient(cut) = EnlargedStroke::new(&line, &stroke, 1000.0).stroke.paint else { panic!("a gradient stays one") };
+        assert_eq!(cut.contour().unwrap().distance, ContourGradient::MAX_DISTANCE);
+        let swatches = |g: &Gradient| g.stops.iter().map(|s| s.swatch.clone()).collect::<Vec<_>>();
+        assert_eq!(swatches(&cut.gradient), swatches(&gradient), "each stop keeps its ink");
+        let (own, cut) = (Ramp::new(&gradient, &Color::to_rgb), Ramp::new(&cut.gradient, &Color::to_rgb));
+        for distance in [0.0, 0.5, 1.0, 500.0, 1200.0, 2500.0, 4000.0] {
+            let (own, cut) = (own.at((distance / 5000.0) as f32), cut.at((distance / 4000.0) as f32));
+            let same = own.iter().zip(cut).all(|(a, b)| (a - b).abs() < 1.0 / 255.0);
+            assert!(same, "{method:?} at {distance}: {own:?} and {cut:?}");
+        }
+    }
 }
 
 /// The canvas decides at a stroke's own size which inner lobes to trim, where one of a tiny arc is
