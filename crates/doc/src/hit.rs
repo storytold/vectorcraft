@@ -162,6 +162,15 @@ impl HitOptions {
         matches!(item, AppearanceItem::Fill(f) if solid(f) && !paint_shows_below(&f.paint))
     }
 
+    /// Can an own fill of a group or layer with this appearance hide what lies below it, as
+    /// [`Self::hides_below`] says? A fill that paints and has a visible effect can also where its own
+    /// look shows what lies below: a live-effect plug-in can give the pieces it returns a paint, an
+    /// opacity and a blend mode of their own, so only its drawn shapes ([`image_paint`]) tell.
+    fn own_fill_may_hide(self, appearance: &crate::Appearance) -> bool {
+        let repaints = |f: &FillLayer| f.visible && !f.paint.is_none() && f.effects.iter().any(|e| e.visible);
+        appearance.items.iter().any(|i| self.hides_with(i) || matches!(i, AppearanceItem::Fill(f) if repaints(f)))
+    }
+
     /// Does an object or a fill with this opacity and blend mode hide what lies below it? In an
     /// element that erases by its coverage ([`Self::erases_below`]) the blend mode does not count.
     fn paints_over(self, opacity: f32, blend: BlendMode) -> bool {
@@ -3198,7 +3207,7 @@ fn hit_children(
 /// in a clip group or a clipping layer only inside its clipping path.
 fn own_fill_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape() && n.extras().shaper.is_none();
-    if !opt.hides_below || opt.outline || opt.path_only || !container || !opt.hits_fill(&n.appearance) || AroundHidden::holds(n.id) {
+    if !opt.hides_below || opt.outline || opt.path_only || !container || !opt.own_fill_may_hide(&n.appearance) || AroundHidden::holds(n.id) {
         return None;
     }
     let plain_hides = n.appearance.items.iter().any(|i| i.effects().is_empty() && opt.hides_with(i));
@@ -4249,7 +4258,7 @@ impl FindPart<'_> {
             }
             path.pop();
         }
-        if !opt.hides_below || outline || !opt.hits_fill(&n.appearance) {
+        if !opt.hides_below || outline || !opt.own_fill_may_hide(&n.appearance) {
             return None;
         }
         // Where its own geometry effects draw the fill, as in [`hit_any`].

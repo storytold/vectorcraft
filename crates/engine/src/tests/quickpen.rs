@@ -2639,6 +2639,94 @@ fn art_hides_what_is_below_it_as_the_canvas_draws_it() {
     check("a mask that does not", &shaped(false), true);
 }
 
+/// A live-effect plug-in on a group's own fill gives the piece it returns a paint of its own, so an
+/// opaque piece covers an end that the fill's own gradient, which fades, would show. The piece keeps
+/// the opacity of the fill, unless the plug-in gives it one.
+#[test]
+fn an_opaque_piece_of_a_faded_group_fill_hides_what_is_below_it() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
+    use vectorcraft_doc::hit::{HitOptions, hit_test_hiding_art, still_hides};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, Symbol};
+
+    const KEEPS: &str = "test.engine.quickpen.opaquepaint";
+    const GIVES: &str = "test.engine.quickpen.opaquelook";
+    // The hit tests ask the renderer for the shapes that the fills paint.
+    let _registers = Session::new();
+    let sheet = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+    let black = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    for (id, fill) in [(KEEPS, black.clone()), (GIVES, json!({"paint": black, "opacity": 1.0}))] {
+        let manifest = json!({
+            "id": id, "name": id, "version": "1", "kind": "effect", "api": 3, "paintOutput": true, "appearanceOutput": true, "params": {}
+        });
+        let output = json!({"objects": [{"path": sheet(), "fills": [fill]}]});
+        let wat = vectorcraft_plugins::wat::returning(&manifest.to_string(), &output.to_string());
+        vectorcraft_plugins::registry::install_bytes(&wat::parse_str(wat).unwrap()).unwrap();
+    }
+
+    let mut blank = Document::new(100.0, 100.0);
+    let bottom = blank.layers[0].id;
+    let layer = blank.add_layer(Some("Above"));
+    let [below, group, clip, member] = std::array::from_fn(|_| blank.alloc_id());
+    blank.insert(Some(bottom), 0, Node::path(below, sheet(), Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 1.0))).unwrap();
+    let above = |art: Node| {
+        let mut d = blank.clone();
+        d.insert(Some(layer), 0, art).unwrap();
+        d
+    };
+    let faded = || {
+        let mut gradient = GradientPaint::new(Gradient::default());
+        gradient.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.5);
+        Paint::Gradient(Box::new(gradient))
+    };
+    let filled = |plugin: &str, opacity: f32, clips: bool| {
+        let mut children = vec![Arc::new(Node::path(member, sheet(), Appearance::basic(Paint::None, Paint::None, 1.0)))];
+        if clips {
+            // An effect moves the stroke of the clipping path: the fill of the group is then tested
+            // without the drawn art of the group.
+            let mut path = Node::path(clip, sheet(), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+            path.set_clipping_path(true);
+            let shift = Effect { id: "distort.transform".into(), params: json!({"moveH": 2}), visible: true };
+            path.appearance.items.iter_mut().filter(|i| !i.is_fill()).for_each(|i| i.effects_mut().push(shift.clone()));
+            children.insert(0, Arc::new(path));
+        }
+        let mut n = Node::group(group, children);
+        if let NodeKind::Group { clip, .. } = &mut n.kind {
+            *clip = clips;
+        }
+        let mut fill = FillLayer::new(faded());
+        fill.opacity = opacity;
+        fill.effects.push(Effect { id: vectorcraft_plugins::effect::effect_id(plugin), params: json!({}), visible: true });
+        n.appearance.insert_item(0, AppearanceItem::Fill(fill));
+        n
+    };
+    let p = pt(30.0, 50.0);
+    for (plugin, opacity, hides) in [(KEEPS, 1.0, true), (KEEPS, 0.5, false), (GIVES, 0.5, true)] {
+        for clips in [false, true] {
+            let art = filled(plugin, opacity, clips);
+            let direct = above(art.clone());
+            let again = still_hides(&direct, group, below, p, HitOptions::default());
+            assert_eq!(again, hides, "{plugin}, asked again at {opacity}, clips: {clips}");
+            let mut placed = above(Node::new(group, NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: craft_geom::Affine::IDENTITY }));
+            let art = Arc::new(placed.reid(&art));
+            placed.symbols.push(Symbol { name: "Sheet".into(), art, dynamic: false });
+            for (name, d) in [("in a layer", &direct), ("in a symbol", &placed)] {
+                let shot = |d: &Document| {
+                    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+                    vectorcraft_render::Renderer::new().render(d, 100, 100, craft_geom::Affine::IDENTITY, &opts).pixel(30, 50)
+                };
+                let mut without = d.clone();
+                without.node_mut(below).unwrap().visible = false;
+                assert_eq!(shot(d) == shot(&without), hides, "{plugin}, {name} at {opacity}, clips: {clips}: the pixels");
+                let hit = hit_test_hiding_art(d, below, p, HitOptions::default(), &|id| id == below);
+                assert_eq!(hit.is_some(), hides, "{plugin}, {name} at {opacity}, clips: {clips}: the hit test");
+            }
+        }
+    }
+    vectorcraft_plugins::registry::remove(KEEPS);
+    vectorcraft_plugins::registry::remove(GIVES);
+}
+
 /// When another command bends the spine of the blend, the path being drawn, which the canvas then
 /// shows elsewhere, ends, and a press on one of its points no longer moves the point.
 #[test]
