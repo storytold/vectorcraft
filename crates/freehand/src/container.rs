@@ -33,12 +33,16 @@ pub struct Limits {
     pub max_dict: usize,
     /// List entries and property entries together. Each takes at least two bytes of the stream.
     pub max_entries: usize,
-    /// Path nodes. Also the object-visit budget while the drawing is built: each child-list
-    /// entry (including a zero id or one the cycle or depth check then skips) and each child of a
-    /// compound path.
+    /// Path nodes. Each takes 27 bytes of the stream. A file of less than 8 MB may have fewer:
+    /// one for each of its bytes, or 2,000,000 when that is more.
+    pub max_nodes: usize,
+    /// The object-visit budget while the drawing is built: each child-list entry (including a
+    /// zero id or one the cycle or depth check then skips) and each child of a compound path.
     pub max_items: usize,
     /// Cubic segments materialized for paths and shapes, across the whole drawing.
-    /// One segment is three points. Charged before those points are allocated.
+    /// One segment is three points. Charged before those points are allocated. A drawing that
+    /// shows each path once needs at most one for each of its nodes, so a small file may have
+    /// fewer in the same way.
     pub max_geometry: usize,
     pub max_depth: usize,
     pub max_string: usize,
@@ -47,20 +51,28 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            // A web page has at most 4 GiB of memory, and running out of it closes every document.
-            max_input: if cfg!(target_arch = "wasm32") { 64 << 20 } else { 512 << 20 },
+            max_input: if SMALL_MEMORY { 64 << 20 } else { 512 << 20 },
             max_decompressed: 256 << 20,
-            max_stream: if cfg!(target_arch = "wasm32") { 256 << 20 } else { 2 << 30 },
+            max_stream: if SMALL_MEMORY { 256 << 20 } else { 2 << 30 },
             max_records: 1_000_000,
             max_dict: 8_192,
             max_entries: 16_000_000,
+            max_nodes: if SMALL_MEMORY { ANY_FILE_NODES } else { 8_000_000 },
             max_items: 2_000_000,
-            max_geometry: 2_000_000,
+            max_geometry: if SMALL_MEMORY { ANY_FILE_NODES } else { 8_000_000 },
             max_depth: 64,
             max_string: 1_048_576,
         }
     }
 }
+
+/// A web page or a 32-bit app has at most 4 GiB of memory, and running out of it closes every
+/// document.
+const SMALL_MEMORY: bool = cfg!(target_pointer_width = "32");
+
+/// The path nodes, and the segments built from them, of any drawing, however small its file. A
+/// larger file may have up to one for each of its bytes.
+const ANY_FILE_NODES: usize = 2_000_000;
 
 /// How far a stream longer than [`Limits::max_decompressed`] may expand, as a multiple of its
 /// compressed size, so that a small file cannot ask for [`Limits::max_stream`].
@@ -70,6 +82,13 @@ impl Limits {
     /// The longest record stream read from `stored` bytes.
     fn stream_limit(&self, stored: usize) -> usize {
         self.max_stream.min(stored.saturating_mul(MAX_EXPANSION)).max(self.max_decompressed)
+    }
+
+    /// These limits for a file of `len` bytes, so that a small file cannot ask for all the nodes
+    /// and segments a large one may.
+    pub(crate) fn for_file(self, len: usize) -> Self {
+        let paths = len.max(ANY_FILE_NODES);
+        Self { max_nodes: self.max_nodes.min(paths), max_geometry: self.max_geometry.min(paths), ..self }
     }
 }
 
@@ -398,6 +417,21 @@ mod tests {
         assert_eq!(limits.stream_limit(100), 3_200);
         assert_eq!(limits.stream_limit(usize::MAX), 10_000);
         assert_eq!(Limits { max_stream: 0, ..limits }.stream_limit(usize::MAX), 1_000);
+    }
+
+    #[test]
+    fn only_a_large_file_may_have_all_the_nodes_and_segments() {
+        let limits = Limits { max_nodes: 8_000_000, max_geometry: 6_000_000, ..Limits::default() };
+        let of = |len| {
+            let file = limits.for_file(len);
+            (file.max_nodes, file.max_geometry)
+        };
+        assert_eq!(of(0), (2_000_000, 2_000_000));
+        assert_eq!(of(2_000_001), (2_000_001, 2_000_001));
+        assert_eq!(of(7_000_000), (7_000_000, 6_000_000));
+        assert_eq!(of(usize::MAX), (8_000_000, 6_000_000));
+        let tight = Limits { max_nodes: 5, max_geometry: 7, ..limits }.for_file(100);
+        assert_eq!((tight.max_nodes, tight.max_geometry), (5, 7), "a lower limit stays");
     }
 
     #[test]
