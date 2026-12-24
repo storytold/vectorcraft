@@ -76,6 +76,25 @@ impl RgbProfile {
         chunk.extend_from_slice(&crc.sum().to_be_bytes());
         Some(chunk)
     }
+
+    /// The image `blob`, 8-bit RGB pixels that are numbers in this profile, converted to sRGB, with
+    /// its alpha channel as it is; `None` for other pixels and when the profile's bytes aren't
+    /// available.
+    pub(super) fn image_in_srgb(&self, blob: &ImageBlob) -> Option<ImageBlob> {
+        use craft_image_codecs::{ChannelLayout, Image, SampleType};
+        use image::DynamicImage;
+
+        let icc = cms::icc_bytes(&self.name).ok()?;
+        let img = craft_image_codecs::decode(&blob.bytes).ok()?;
+        let ((w, h), layout) = (img.dimensions(), img.layout());
+        let pixels = match (layout, img.sample_type()) {
+            (ChannelLayout::Rgb, SampleType::U8) => image::RgbImage::from_raw(w, h, img.into_data()).map(DynamicImage::ImageRgb8),
+            (ChannelLayout::Rgba, SampleType::U8) => image::RgbaImage::from_raw(w, h, img.into_data()).map(DynamicImage::ImageRgba8),
+            _ => None,
+        }?;
+        let pixels = vectorcraft_doc::source_icc::in_srgb(pixels, Some(&icc)).into_bytes();
+        Some(ImageBlob::new("image/png", super::png(&Image::from_u8(w, h, layout, pixels).ok()?)?))
+    }
 }
 
 /// The PNG image `blob`, which has no profile, with `chunk` ([`RgbProfile::png_chunk`]) after its

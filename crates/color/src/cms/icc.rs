@@ -145,6 +145,22 @@ fn eval(xf: &Transform, v: &[f32], out: &mut [f32]) -> Option<()> {
     xf.eval_fast(input, out).ok()
 }
 
+/// `xf` of the pixels `v`, `n` values each, in `dst`, three values each. The values are limited to
+/// 0..1 before and after.
+fn eval_pixels(xf: &Transform, v: &[f32], n: usize, dst: &mut [f32]) -> Option<()> {
+    let within = |v: &f32| (0.0..=1.0).contains(v);
+    let limited: Vec<f32>;
+    let v = if v.iter().all(within) {
+        v
+    } else {
+        limited = v.iter().map(|v| unit(*v)).collect();
+        &limited
+    };
+    xf.convert_f32(v, n, dst, 3, false).ok()?;
+    dst.iter_mut().for_each(|x| *x = unit(*x));
+    Some(())
+}
+
 /// The SHA-256 of the RGB and gray files that versions up to 0.27 wrote for the built-in spaces,
 /// whose primaries they rounded otherwise.
 const EARLIER_FILES: [(&str, &str); 12] = [
@@ -467,17 +483,22 @@ impl IccProfile {
             return None;
         }
         let xf = self.to_xf(intent)?;
-        let within = |v: &f32| (0.0..=1.0).contains(v);
-        let limited: Vec<f32>;
-        let v = if v.iter().all(within) {
-            v
-        } else {
-            limited = v.iter().map(|v| unit(*v)).collect();
-            &limited
-        };
-        xf.convert_f32(v, n, dst, 3, false).ok()?;
-        dst.iter_mut().for_each(|x| *x = unit(*x));
-        Some(())
+        eval_pixels(&xf, v, n, dst)
+    }
+
+    /// Device pixels `v` (as [`Self::to_srgb_pixels`] takes them) → `dest`'s RGB in `dst` (three
+    /// values a pixel), each converted as [`Self::to_rgb_of`] converts it without black-point
+    /// compensation. `None` also when `dest` isn't RGB.
+    pub fn to_rgb_pixels_of(&self, dest: &IccProfile, v: &[f32], dst: &mut [f32], intent: Intent) -> Option<()> {
+        let n = self.channels();
+        if !v.len().is_multiple_of(n) || dst.len() != v.len() / n * 3 {
+            return None;
+        }
+        let t = self.direct_xf(dest, intent, false)?;
+        let Some(to_dest) = &t.to_dest else { return eval_pixels(&t.to_linear, v, n, dst) };
+        let mut linear = vec![0.0; dst.len()];
+        eval_pixels(&t.to_linear, v, n, &mut linear)?;
+        eval_pixels(to_dest, &linear, 3, dst)
     }
 
     /// sRGB → device values.

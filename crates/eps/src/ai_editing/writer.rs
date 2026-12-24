@@ -294,9 +294,12 @@ pub(super) struct Writer<'a> {
     outlined: usize,
     /// The image just written was written as a placed file.
     placed: bool,
-    /// RGB samples were written as numbers of another space than the working RGB space
-    /// ([`Self::raster`]).
-    pub(super) other_rgb: bool,
+    /// The editing copy holds the RGB profile assigned to the document, so the RGB samples of its
+    /// images are written as numbers in it ([`Self::image`]).
+    pub(super) images_in_profile: bool,
+    /// The art being written is what an envelope with its RGB images in that profile draws: its
+    /// linked images are embedded, as they are in the envelope's contents ([`Self::envelope`]).
+    links_embedded: bool,
     /// The image being written is the copy of a styled object on the layers, on `%_` lines: linked,
     /// it is written as a placed file there ([`Self::styled_object`]).
     styled_copy: bool,
@@ -465,7 +468,8 @@ impl<'a> Writer<'a> {
             contents_level: None,
             outlined: 0,
             placed: false,
-            other_rgb: false,
+            images_in_profile: false,
+            links_embedded: false,
             styled_copy: false,
             typed: false,
             bound_type: None,

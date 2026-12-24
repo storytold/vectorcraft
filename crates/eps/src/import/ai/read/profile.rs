@@ -83,7 +83,7 @@ pub(super) type ForeignColors = Option<Arc<RgbNumbers>>;
 /// The most bytes that the profile takes in the images of a document, each of which holds a copy.
 const MAX_TAGS: usize = 256 << 20;
 /// The images would take more than that.
-const TOO_MANY: &str = "the RGB images don't carry the document's color profile, which is too large for their number: they show as sRGB";
+const TOO_MANY: &str = "the RGB images don't carry the document's color profile, which is too large for their number: they were converted to sRGB";
 
 /// Puts the art read into the RGB profile the document is tagged with: its RGB images take the
 /// profile, and the sRGB colors of non-native art are converted to it. Each object holding the art
@@ -93,7 +93,8 @@ pub(super) struct IntoProfile<'a> {
     pub note: Option<&'static str>,
     profile: RgbProfile,
     foreign: &'a HashMap<NodeId, ForeignColors>,
-    /// The keys of the tagged images, by the keys of the images without the profile.
+    /// The keys of the images with the profile, or in sRGB in its place, by the keys of the images
+    /// as they were read.
     keys: HashMap<String, String>,
     /// The images non-native art shows, which stay as they are.
     kept: HashSet<String>,
@@ -102,13 +103,13 @@ pub(super) struct IntoProfile<'a> {
 impl<'a> IntoProfile<'a> {
     /// For `doc`, tagged, whose images of keys `images` have samples in its profile and whose
     /// groups `foreign` are non-native art: `None` when nothing in it needs the profile. The
-    /// images with the profile are added to `doc`'s.
+    /// images with the profile, or converted to sRGB ([`Self::within`]), are added to `doc`'s.
     pub(super) fn new(doc: &mut Document, images: &HashSet<String>, foreign: &'a HashMap<NodeId, ForeignColors>) -> Option<Self> {
         Self::within(doc, images, foreign, MAX_TAGS)
     }
 
     /// [`Self::new`], with at most `limit` bytes of the profile in the images: when they would take
-    /// more, none takes it.
+    /// more, none takes it and their pixels are converted to sRGB.
     fn within(doc: &mut Document, images: &HashSet<String>, foreign: &'a HashMap<NodeId, ForeignColors>, limit: usize) -> Option<Self> {
         if images.is_empty() && foreign.values().all(Option::is_none) {
             return None;
@@ -117,12 +118,16 @@ impl<'a> IntoProfile<'a> {
         let mut keys = HashMap::new();
         let chunk = if images.is_empty() { None } else { profile.png_chunk() };
         let fits = chunk.as_ref().is_none_or(|chunk| chunk.len().saturating_mul(images.len()) <= limit);
-        if let Some(chunk) = chunk.filter(|_| fits) {
+        if let Some(chunk) = chunk {
             for key in images {
-                let Some(blob) = doc.images.get(key).and_then(|blob| rgb_profile::tagged(blob, &chunk)) else { continue };
-                let tagged = blob.content_key();
-                doc.images.insert(tagged.clone(), blob);
-                keys.insert(key.clone(), tagged);
+                let shown = |blob| if fits { rgb_profile::tagged(blob, &chunk) } else { profile.image_in_srgb(blob) };
+                let Some(blob) = doc.images.get(key).and_then(shown) else { continue };
+                let shown = blob.content_key();
+                // Pixels sRGB has as the same numbers, such as white ones, stay the same image.
+                if shown != *key {
+                    doc.images.insert(shown.clone(), blob);
+                    keys.insert(key.clone(), shown);
+                }
             }
         }
         Some(Self { note: (!fits).then_some(TOO_MANY), profile, foreign, keys, kept: HashSet::new() })
@@ -160,9 +165,11 @@ impl<'a> IntoProfile<'a> {
         });
     }
 
-    /// Drop from `doc` the images that only objects now showing the tagged ones used.
+    /// Drop from `doc` the images that only objects now showing the ones put in their place used.
+    /// An image as it was read can be what another one is in sRGB, and stays then.
     pub(super) fn finish(self, doc: &mut Document) {
-        for key in self.keys.keys().filter(|key| !self.kept.contains(*key)) {
+        let shown: HashSet<_> = self.keys.values().collect();
+        for key in self.keys.keys().filter(|key| !self.kept.contains(*key) && !shown.contains(key)) {
             doc.images.remove(key);
         }
     }
@@ -340,19 +347,49 @@ mod tests {
         (doc, key)
     }
 
-    /// The images take the profile while its copies in them are within the limit; past it, none does
-    /// and a note says so.
+    /// The images take the profile while its copies in them are within the limit; past it, each is
+    /// converted to sRGB, which shows its pixels the same, and a note says so.
     #[test]
     fn images_take_the_profile_within_a_limit() {
-        let (doc, key) = with_image();
-        let images = HashSet::from([key]);
-        let chunk = RgbProfile::of(&doc).unwrap().png_chunk().unwrap().len();
-        for (limit, taken) in [(chunk, true), (chunk - 1, false)] {
+        let (mut doc, key) = with_image();
+        // White is the same in both spaces: past the limit, the image is the one that was read.
+        let white = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![255; 3]).unwrap();
+        let white = vectorcraft_doc::ImageBlob::new("image/png", crate::import::png(&white).unwrap());
+        let white_key = white.content_key();
+        doc.images.insert(white_key.clone(), white);
+        let images = HashSet::from([key.clone(), white_key.clone()]);
+        let copies = 2 * RgbProfile::of(&doc).unwrap().png_chunk().unwrap().len();
+        // Display P3's (200, 60, 40) in sRGB, worked out from the primaries of both.
+        for (limit, want, carries) in [(copies, [200u8, 60, 40], true), (copies - 1, [217, 42, 23], false)] {
             let (mut doc, foreign) = (doc.clone(), HashMap::new());
             let into = IntoProfile::within(&mut doc, &images, &foreign, limit).unwrap();
-            assert_eq!((into.keys.len(), into.note.is_none()), (usize::from(taken), taken), "{limit}");
-            assert_eq!(doc.images.len(), 1 + usize::from(taken), "{limit}");
+            assert_eq!(into.note.is_none(), carries, "{limit}");
+            let keys = [&key, &white_key].map(|key| into.keys.get(key).unwrap_or(key).clone());
+            into.finish(&mut doc);
+            assert_eq!(doc.images.len(), 2, "{limit}: the images as they were read go");
+            for (key, want) in keys.iter().zip([want, [255; 3]]) {
+                let img = craft_image_codecs::decode(&doc.images[key].bytes).unwrap();
+                assert!(img.data().iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2), "{limit}: {:?} for {want:?}", img.data());
+                assert_eq!(img.icc.is_some(), carries, "{limit}");
+            }
         }
+    }
+
+    /// Past the limit, an image read with the numbers that another one takes in sRGB stays for that
+    /// other one, though its own objects show it converted.
+    #[test]
+    fn an_image_that_another_one_becomes_in_srgb_stays() {
+        let (mut doc, key) = with_image();
+        let other = RgbProfile::of(&doc).unwrap().image_in_srgb(&doc.images[&key]).unwrap();
+        let other_key = other.content_key();
+        doc.images.insert(other_key.clone(), other);
+        let foreign = HashMap::new();
+        let into = IntoProfile::within(&mut doc, &HashSet::from([key.clone(), other_key.clone()]), &foreign, 0).unwrap();
+        let converted = into.keys[&other_key].clone();
+        assert_eq!(into.keys[&key], other_key);
+        into.finish(&mut doc);
+        let left: HashSet<_> = doc.images.keys().cloned().collect();
+        assert_eq!(left, HashSet::from([other_key, converted]));
     }
 
     /// An image that both the art read and non-native art show takes the profile in the art read

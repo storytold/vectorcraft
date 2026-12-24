@@ -941,6 +941,35 @@ fn an_rgb_destination_without_a_table_for_the_intent_has_no_transform() {
     assert_eq!([0, 1, 2].map(|i| (through[i] - table[i]).abs() < 1e-3), [true; 3], "{through:?} {table:?}");
 }
 
+/// Many pixels convert to another RGB space as each one does alone, sRGB pixels without a profile
+/// included. A color outside sRGB keeps its place in a space that holds it.
+#[test]
+fn many_pixels_convert_to_an_rgb_space_as_each_one_does() {
+    let wide = IccProfile::from_bytes(None, &icc_bytes(PROPHOTO_RGB).unwrap()).unwrap();
+    let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
+    let dest = IccProfile::from_bytes(None, &icc_bytes(DISPLAY_P3).unwrap()).unwrap();
+    let p3 = Cms::new(&ColorSettings { rgb: DISPLAY_P3.into(), ..Default::default() }).unwrap();
+    let px = [[0.4f32, 0.7, 0.3], [0.2, 0.6, 0.9], [0.5, 0.5, 0.5], [f32::NAN, 1.5, -1.0]];
+    for (given, source) in [(Some(&wide), &wide), (None, &srgb)] {
+        let mut dst = [0.0; 12];
+        p3.rgb_pixels_to_rgb(given, px.as_flattened(), &mut dst).unwrap();
+        for (got, v) in dst.as_chunks::<3>().0.iter().zip(px) {
+            let one = source.to_rgb_of(&dest, &v, Intent::RelativeColorimetric, false).unwrap();
+            assert_eq!([0, 1, 2].map(|i| (got[i] - one[i]).abs() < 1e-3), [true; 3], "{} {v:?}: {got:?}, {one:?}", source.name);
+        }
+    }
+    // Display P3's own green, which sRGB can't hold.
+    let green = dest.to_rgb_of(&wide, &[0.0, 1.0, 0.0], Intent::RelativeColorimetric, false).unwrap();
+    let mut back = [0.0; 3];
+    p3.rgb_pixels_to_rgb(Some(&wide), &green, &mut back).unwrap();
+    assert_eq!([0, 1, 2].map(|i| (back[i] - [0.0, 1.0, 0.0][i]).abs() < 0.03), [true; 3], "{back:?}");
+    // Lengths that aren't whole pixels, a destination of another size and a gray profile are refused.
+    assert!(p3.rgb_pixels_to_rgb(None, &[0.5; 4], &mut [0.0; 3]).is_none());
+    assert!(p3.rgb_pixels_to_rgb(None, &[0.5; 3], &mut [0.0; 6]).is_none());
+    let gray = IccProfile::from_bytes(None, &icc_bytes(GRAY).unwrap()).unwrap();
+    assert!(p3.rgb_pixels_to_rgb(Some(&gray), &[0.5; 3], &mut [0.0; 9]).is_none());
+}
+
 /// Values outside 0..1 convert as the nearest within, and one that is not a number as 0, whatever
 /// the other channels hold and however many pixels convert at once.
 #[test]

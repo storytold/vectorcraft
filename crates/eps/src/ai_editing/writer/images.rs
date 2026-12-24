@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Shape};
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{Color, Paint, cms};
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::source_icc::SampleProfile;
 use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
 
@@ -81,43 +81,55 @@ fn sample_limits() -> (usize, usize) {
 /// read), so that an image placed again is read once: up to [`KEPT_IMAGES`] images and
 /// [`KEPT_SAMPLE_BYTES`] of samples, and beside them the image read last that they have no room
 /// for. An image is known by the address of its data and its MIME type; each entry keeps the
-/// image, so no other data takes that address while the entry is kept.
+/// image, so no other data takes that address while the entry is kept. An image whose own pixels
+/// are written in one place and those in the document's RGB profile in another is read for each.
 #[derive(Default)]
 pub(super) struct SampleCache {
     /// By the address of the image's data, each image with that data and its pixels.
-    kept: HashMap<usize, Vec<(ImageBlob, Option<Read>)>>,
+    kept: HashMap<usize, Vec<Kept>>,
     /// How many images `kept` holds.
     images: usize,
     /// The bytes of samples `kept` holds.
     bytes: usize,
     /// The image read last that `kept` had no room for, and its pixels.
-    last: Option<(ImageBlob, Option<Read>)>,
+    last: Option<Kept>,
 }
 
-/// Whether `a` is the image `b`: the same data and MIME type.
-fn same_image(a: &ImageBlob, b: &ImageBlob) -> bool {
-    Arc::ptr_eq(&a.bytes, &b.bytes) && a.mime == b.mime
+/// An image a [`SampleCache`] keeps.
+struct Kept {
+    blob: ImageBlob,
+    /// Its pixels were read into the document's RGB profile.
+    in_profile: bool,
+    read: Option<Read>,
+}
+
+impl Kept {
+    /// Whether this is the image `blob`, the same data and MIME type, read `in_profile` or not.
+    fn is(&self, blob: &ImageBlob, in_profile: bool) -> bool {
+        Arc::ptr_eq(&self.blob.bytes, &blob.bytes) && self.blob.mime == blob.mime && self.in_profile == in_profile
+    }
 }
 
 impl SampleCache {
-    /// The pixels kept for `blob`, when it was read.
-    fn get(&self, blob: &ImageBlob) -> Option<Option<Read>> {
-        let kept = self.kept.get(&(Arc::as_ptr(&blob.bytes) as usize)).and_then(|v| v.iter().find(|(b, _)| same_image(b, blob)));
-        kept.or(self.last.as_ref().filter(|(b, _)| same_image(b, blob))).map(|(_, read)| read.clone())
+    /// The pixels kept for `blob`, when it was read, `in_profile` or not.
+    fn get(&self, blob: &ImageBlob, in_profile: bool) -> Option<Option<Read>> {
+        let kept = self.kept.get(&(Arc::as_ptr(&blob.bytes) as usize)).and_then(|v| v.iter().find(|k| k.is(blob, in_profile)));
+        kept.or(self.last.as_ref().filter(|k| k.is(blob, in_profile))).map(|k| k.read.clone())
     }
 
-    /// Keep `read`, the pixels of `blob`: with the others while both limits allow, else beside them
-    /// in place of the image read last.
-    fn keep(&mut self, blob: &ImageBlob, read: Option<Read>) {
+    /// Keep `read`, the pixels of `blob`, read `in_profile` or not: with the others while both limits
+    /// allow, else beside them in place of the image read last.
+    fn keep(&mut self, blob: &ImageBlob, in_profile: bool, read: Option<Read>) {
         let size = read.as_deref().map_or(0, |(s, _)| s.color.len().saturating_add(s.alpha.as_ref().map_or(0, Vec::len)));
         let (most_bytes, most_images) = sample_limits();
+        let new = Kept { blob: blob.clone(), in_profile, read };
         match self.bytes.checked_add(size).filter(|b| *b <= most_bytes) {
             Some(bytes) if self.images < most_images => {
                 self.bytes = bytes;
                 self.images += 1;
-                self.kept.entry(Arc::as_ptr(&blob.bytes) as usize).or_default().push((blob.clone(), read));
+                self.kept.entry(Arc::as_ptr(&blob.bytes) as usize).or_default().push(new);
             }
-            _ => self.last = Some((blob.clone(), read)),
+            _ => self.last = Some(new),
         }
         #[cfg(test)]
         SAMPLES_KEPT.with(|k| {
@@ -152,8 +164,6 @@ pub(super) struct Samples {
     /// The alpha channel, a byte a pixel, when a pixel isn't opaque.
     alpha: Option<Vec<u8>>,
     form: Form,
-    /// The samples are RGB numbers of another space than the working RGB space.
-    other_rgb: bool,
 }
 
 /// What an image's samples stand for in the data.
@@ -202,21 +212,27 @@ fn cmyk_rgb(memo: &mut HashMap<[u8; 4], [u8; 3]>, inks: [u8; 4]) -> [u8; 3] {
 }
 
 /// `color` as an image's samples: their color space, the image type of `XI` and one pixel. CMYK
-/// keeps its inks and Gray its level; another color is its display RGB, as an image's own pixels are.
-fn color_samples(color: Color) -> (&'static str, u8, Vec<u8>) {
+/// keeps its inks and Gray its level; another color is its display RGB, or with `in_profile` its
+/// numbers in the document's RGB profile ([`Samples::of`]).
+fn color_samples(color: Color, in_profile: bool) -> (&'static str, u8, Vec<u8>) {
     let byte = |v: f32| (ai_ops::unit(v) * 255.0).round() as u8;
     match color {
         Color::Gray { k } => ("/DeviceGray", 1, vec![255 - byte(k)]),
         Color::Cmyk { c, m, y, k } => ("/DeviceCMYK", 4, [c, m, y, k].map(byte).to_vec()),
-        other => ("/DeviceRGB", 3, other.to_rgb().map(byte).to_vec()),
+        other => {
+            let rgb = if in_profile { ai_ops::rgb_values(other) } else { other.to_rgb() };
+            ("/DeviceRGB", 3, rgb.map(byte).to_vec())
+        }
     }
 }
 
 impl Samples {
     /// The pixels of `blob`: a CMYK image's ink amounts, else gray samples when every pixel is gray
-    /// or RGB samples, with an alpha channel when they need one. `None` when they can't be decoded or are more than
+    /// or RGB samples, with an alpha channel when they need one. RGB samples are the image's own
+    /// numbers, or with `in_profile` numbers in the document's RGB profile, the active RGB space
+    /// ([`SampleProfile::convert_to_working_rgb`]). `None` when they can't be decoded or are more than
     /// [`MAX_PIXELS`]; the flag is set when the image had 16 bits a channel.
-    fn of(blob: &ImageBlob) -> Option<(Samples, bool)> {
+    fn of(blob: &ImageBlob, in_profile: bool) -> Option<(Samples, bool)> {
         #[cfg(test)]
         SAMPLE_READS.with(|n| n.set(n.get() + 1));
         // The header's size is checked before the inks are decoded.
@@ -225,16 +241,8 @@ impl Samples {
             && let Some(inks) = blob.cmyk()
             && u64::from(inks.width) * u64::from(inks.height) <= MAX_PIXELS
         {
-            let s = Samples {
-                space: "/DeviceCMYK",
-                kind: 4,
-                width: inks.width,
-                height: inks.height,
-                color: inks.data,
-                alpha: None,
-                form: Form::Plain,
-                other_rgb: false,
-            };
+            let s =
+                Samples { space: "/DeviceCMYK", kind: 4, width: inks.width, height: inks.height, color: inks.data, alpha: None, form: Form::Plain };
             return Some((s, blob.is_cmyk16()));
         }
         let img = super::decode_bounded(&blob.bytes, MAX_PIXELS)?;
@@ -257,14 +265,13 @@ impl Samples {
         }
         let opaque = rgba.pixels().all(|p| p.0[3] == 255);
         let alpha = (!opaque).then(|| rgba.pixels().map(|p| p.0[3]).collect());
-        let color = if gray { rgba.pixels().map(|p| p.0[0]).collect() } else { rgba.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).collect() };
+        let mut color: Vec<u8> =
+            if gray { rgba.pixels().map(|p| p.0[0]).collect() } else { rgba.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).collect() };
+        if in_profile && !gray {
+            SampleProfile::resolve(super::icc_profile(&blob.bytes).as_deref(), true).convert_to_working_rgb(color.as_chunks_mut::<3>().0);
+        }
         let (space, kind) = if gray { ("/DeviceGray", 1) } else { ("/DeviceRGB", 3) };
-        // Untagged pixels are sRGB.
-        let other_rgb = !gray && {
-            let own = SampleProfile::resolve(super::icc_profile(&blob.bytes).as_deref(), true);
-            !own.uses_working_rgb() && (own.needs_conversion() || !cms::active().rgb_is_srgb())
-        };
-        Some((Samples { space, kind, width, height, color, alpha, form: Form::Plain, other_rgb }, deep))
+        Some((Samples { space, kind, width, height, color, alpha, form: Form::Plain }, deep))
     }
 
     /// What `level` makes of each pixel's index and [`darkness`], rounded; a CMYK pixel's darkness
@@ -285,32 +292,31 @@ impl Samples {
         let (width, height) = (self.width, self.height);
         let tint = tint.clamp(0.0, 1.0);
         let color = self.dark(|_, dark| dark * tint);
-        Samples { space: "/DeviceGray", kind: 1, width, height, color, alpha: self.alpha.clone(), form: Form::Ink(ink), other_rgb: false }
+        Samples { space: "/DeviceGray", kind: 1, width, height, color, alpha: self.alpha.clone(), form: Form::Ink(ink) }
     }
 
     /// These pixels colorized with `color`. When each pixel shows all of the color or none of it, an
     /// image mask ([`Form::Mask`]); else plain samples of the color, with how much of it each pixel
     /// shows ([`ImageBlob::coverage`]) as the alpha channel. With `opaque`, plain samples of the color
-    /// at each pixel's darkness, over white, and the image's own alpha channel.
-    fn flat(&self, color: Color, opaque: bool) -> Samples {
+    /// at each pixel's darkness, over white, and the image's own alpha channel. `in_profile`: RGB
+    /// samples of the color are numbers in the document's RGB profile ([`color_samples`]).
+    fn flat(&self, color: Color, opaque: bool, in_profile: bool) -> Samples {
         let (width, height) = (self.width, self.height);
-        let (space, kind, pixel) = color_samples(color);
-        // Display RGB ([`color_samples`]).
-        let other_rgb = kind == 3 && !cms::active().rgb_is_srgb();
+        let (space, kind, pixel) = color_samples(color, in_profile);
         if opaque {
             let dark = self.dark(|_, dark| dark);
             // Each darkness's color, made once.
-            let levels: Vec<_> = (0..=255u8).map(|d| color_samples(color.tinted(f32::from(d) / 255.0)).2).collect();
+            let levels: Vec<_> = (0..=255u8).map(|d| color_samples(color.tinted(f32::from(d) / 255.0), in_profile).2).collect();
             let color = dark.iter().filter_map(|d| levels.get(usize::from(*d))).flatten().copied().collect();
-            return Samples { space, kind, width, height, color, alpha: self.alpha.clone(), form: Form::Plain, other_rgb };
+            return Samples { space, kind, width, height, color, alpha: self.alpha.clone(), form: Form::Plain };
         }
         let alpha = |i: usize| self.alpha.as_ref().and_then(|a| a.get(i)).copied().unwrap_or(255);
         let cover = self.dark(|i, dark| dark * f32::from(alpha(i)) / 255.0);
         if cover.iter().all(|c| matches!(c, 0 | 255)) {
             let color = cover.into_iter().map(|c| 255 - c).collect();
-            return Samples { space: "/DeviceGray", kind: 1, width, height, color, alpha: None, form: Form::Mask, other_rgb: false };
+            return Samples { space: "/DeviceGray", kind: 1, width, height, color, alpha: None, form: Form::Mask };
         }
-        Samples { space, kind, width, height, color: pixel.repeat(cover.len()), alpha: Some(cover), form: Form::Plain, other_rgb }
+        Samples { space, kind, width, height, color: pixel.repeat(cover.len()), alpha: Some(cover), form: Form::Plain }
     }
 
     /// The color samples as the data holds them: 8 bits each, or for an image mask 1 bit a pixel
@@ -334,7 +340,6 @@ impl Samples {
             color: ai_ops::window_samples(&self.color, self.width, usize::from(self.kind), window),
             alpha: self.alpha.as_ref().map(|a| ai_ops::window_samples(a, self.width, 1, window)),
             form: self.form.clone(),
-            other_rgb: self.other_rgb,
         }
     }
 
@@ -354,25 +359,31 @@ impl Writer<'_> {
     /// Whether [`Self::image`] can read `im`'s pixels, rather than write its gray outline.
     pub(super) fn image_readable(&mut self, im: &ImageObject) -> bool {
         let doc = self.doc;
-        doc.image_blob(im).and_then(|b| self.samples(b)).is_some()
+        // As it is most likely read when it is written, so that it is read once.
+        let in_profile = self.images_in_profile && im.link.is_none();
+        doc.image_blob(im).and_then(|b| self.samples(b, in_profile)).is_some()
     }
 
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
     /// placed file with a preview ([`Self::placed_file`]), except in version 14 data, in a part of the
     /// data written on `%_` lines (other than a styled object's copy on the layers,
-    /// [`Self::styled_object`]) and in a symbol's art. One whose pixels can't be read is its outline filled mid gray. Where the art is
+    /// [`Self::styled_object`]), in a symbol's art and in what an envelope beside the document's RGB
+    /// profile draws. One whose pixels can't be read is its outline filled mid gray. Where the art is
     /// cut to a clipping path, the image is in a clipping group of that path; a raster of pixels
     /// written whole already is then the part of them that the path shows ([`ai_ops::image_window`]).
     /// An embedded image colorized with a spot ink or Registration is written in that ink's
     /// Separation space, one colorized with another color as an image mask or in that color
     /// ([`Self::colorized`]); an ink image and a mask keep the overprint of the color. An opaque ink
-    /// image's dictionary says so ([`OPAQUE_INK_KEY`]).
+    /// image's dictionary says so ([`OPAQUE_INK_KEY`]). Beside the document's RGB profile
+    /// ([`Self::images_in_profile`]), the RGB samples of a raster are numbers in it; a preview's stay
+    /// the file's own, and so do the pixels a color covers by how dark they are.
     /// True when the image is written as an image.
     pub(super) fn image(&mut self, n: &Node, im: &ImageObject, xy: Xy) -> bool {
         let doc = self.doc;
         let blob = doc.image_blob(im);
-        let read = blob.and_then(|b| self.samples(b));
-        let placed = im.link.is_some() && !self.v14 && (self.hidden == 0 || self.styled_copy) && !self.in_symbol;
+        let placed = im.link.is_some() && !self.v14 && (self.hidden == 0 || self.styled_copy) && !self.in_symbol && !self.links_embedded;
+        let in_profile = self.images_in_profile && !placed && blob.is_some_and(|b| colorize(n, b).is_none());
+        let read = blob.and_then(|b| self.samples(b, in_profile));
         let colorized = match (&read, blob) {
             (Some(read), Some(blob)) => self.colorized(n, blob, read, placed),
             _ => None,
@@ -507,7 +518,6 @@ impl Writer<'_> {
         } else {
             self.to_art
         };
-        self.other_rgb |= s.other_rgb;
         let m = matrix(space * xf * Affine::FLIP_Y);
         let (w, h) = (s.width, s.height);
         let alpha = u8::from(s.alpha.is_some());
@@ -541,8 +551,7 @@ impl Writer<'_> {
     /// as a linked file, which keeps no color. The last one made is kept for the next copy of the same
     /// pixels in the same color.
     fn colorized(&mut self, n: &Node, blob: &ImageBlob, read: &Read, placed: bool) -> Option<Read> {
-        let paint = n.extras().colorize.as_deref().filter(|_| blob.takes_colorize())?;
-        let color = paint.color()?;
+        let (paint, color) = colorize(n, blob)?;
         if placed {
             self.warn(COLORIZED_LINKS);
             return None;
@@ -557,7 +566,7 @@ impl Writer<'_> {
             None => {
                 let samples = match &with {
                     Colorize::Ink(ink, tint) => read.0.tints(ink.clone(), *tint),
-                    Colorize::Color(color, opaque) => read.0.flat(*color, *opaque),
+                    Colorize::Color(color, opaque) => read.0.flat(*color, *opaque, self.images_in_profile),
                 };
                 let colorized = Arc::new((samples, read.1));
                 self.last_colorized = Some((read.clone(), with, colorized.clone()));
@@ -644,25 +653,22 @@ impl Writer<'_> {
     }
 
     /// The pixels of `blob` ([`Samples::of`]), read once in a save for each image the
-    /// [`SampleCache`] has room for.
-    fn samples(&mut self, blob: &ImageBlob) -> Option<Read> {
+    /// [`SampleCache`] has room for, `in_profile` or not.
+    fn samples(&mut self, blob: &ImageBlob, in_profile: bool) -> Option<Read> {
         #[cfg(test)]
         if LAST_SAMPLES_ONLY.with(Cell::get) {
-            if let Some((last, read)) = &self.read_samples.last
-                && Arc::ptr_eq(&last.bytes, &blob.bytes)
-                && last.mime == blob.mime
-            {
-                return read.clone();
+            if let Some(last) = self.read_samples.last.as_ref().filter(|last| last.is(blob, in_profile)) {
+                return last.read.clone();
             }
-            let read = Samples::of(blob).map(Arc::new);
-            self.read_samples.last = Some((blob.clone(), read.clone()));
+            let read = Samples::of(blob, in_profile).map(Arc::new);
+            self.read_samples.last = Some(Kept { blob: blob.clone(), in_profile, read: read.clone() });
             return read;
         }
-        if let Some(read) = self.read_samples.get(blob) {
+        if let Some(read) = self.read_samples.get(blob, in_profile) {
             return read;
         }
-        let read = Samples::of(blob).map(Arc::new);
-        self.read_samples.keep(blob, read.clone());
+        let read = Samples::of(blob, in_profile).map(Arc::new);
+        self.read_samples.keep(blob, in_profile, read.clone());
         read
     }
 
@@ -683,6 +689,13 @@ impl Writer<'_> {
         self.payloads.push(bytes);
         format!("{PAYLOAD}{}{PAYLOAD}", self.payloads.len() - 1)
     }
+}
+
+/// The paint that colorizes the image `blob` of node `n`, and its color; `None` when the image
+/// isn't colorized or doesn't take it ([`ImageBlob::takes_colorize`]).
+fn colorize<'n>(n: &'n Node, blob: &ImageBlob) -> Option<(&'n Paint, Color)> {
+    let paint = n.extras().colorize.as_deref().filter(|_| blob.takes_colorize())?;
+    Some((paint, paint.color()?))
 }
 
 /// `[a b c d tx ty]`, each number to ten decimals ([`ps::num`] writes four).

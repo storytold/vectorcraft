@@ -69,6 +69,32 @@ impl SampleProfile {
             let _ = rgba_in_srgb(rgba, source, source.kind == vectorcraft_color::cms::ProfileKind::Gray, scratch);
         }
     }
+
+    /// Convert RGB pixels in place to the active document's RGB space, from the profile they are in
+    /// and not through sRGB, so that colors outside sRGB keep their place. Pixels that are in that
+    /// space already stay as they are. Pixels without a usable profile, and those that can't be
+    /// converted from theirs, are taken as sRGB, as the renderer shows them.
+    pub fn convert_to_working_rgb(&self, rgb: &mut [[u8; 3]]) {
+        let cms = vectorcraft_color::cms::active();
+        if self.working || (self.source.is_none() && cms.rgb_is_srgb()) {
+            return;
+        }
+        let (mut src, mut dst) = (Vec::with_capacity(RUN * 3), vec![0.0; RUN * 3]);
+        let mut convert = |source: Option<&IccProfile>, rgb: &mut [[u8; 3]]| {
+            for run in rgb.chunks_mut(RUN) {
+                src.clear();
+                src.extend(run.as_flattened().iter().map(|v| f32::from(*v) / 255.0));
+                let dst = dst.get_mut(..src.len())?;
+                // A failed conversion fails on its first run, before any sample changed.
+                cms.rgb_pixels_to_rgb(source, &src, dst)?;
+                run.as_flattened_mut().iter_mut().zip(dst).for_each(|(v, x)| *v = (*x * 255.0).round() as u8);
+            }
+            Some(())
+        };
+        if self.source.as_ref().and_then(|source| convert(Some(source), rgb)).is_none() && !cms.rgb_is_srgb() {
+            let _ = convert(None, rgb);
+        }
+    }
 }
 
 /// The largest change, as a fraction of a sample's full scale, that converting with an sRGB
@@ -266,6 +292,45 @@ mod tests {
             assert_eq!(sampled(name), (true, [[200, 40, 90, 128]]), "{name}");
             let (working, px) = sampled(cms::SRGB);
             assert!(!working && px != [[200, 40, 90, 128]], "{name}: {px:?}");
+        }
+    }
+
+    /// Pixels converted to the document's RGB space show as they did: through that space's profile
+    /// they give the sRGB color of their own profile, or their own numbers without a usable one.
+    /// Those already in that space, sRGB included, keep their numbers.
+    #[test]
+    fn pixels_converted_to_the_working_space_show_the_same() {
+        let icc = |name: &str| Some(cms::icc_bytes(name).unwrap().to_vec());
+        let from = [[200u8, 60, 40], [90, 120, 100], [0, 0, 0], [255, 255, 255]];
+        for (own, working, kept) in [
+            (None, cms::DISPLAY_P3, false),
+            (Some(vec![7; 200]), cms::DISPLAY_P3, false),
+            (icc(cms::SRGB), cms::DISPLAY_P3, false),
+            (icc(cms::WIDE_GAMUT_RGB), cms::DISPLAY_P3, false),
+            (icc(cms::WIDE_GAMUT_RGB), cms::SRGB, false),
+            (icc(cms::DISPLAY_P3), cms::DISPLAY_P3, true),
+            (None, cms::SRGB, true),
+            (icc(cms::SRGB), cms::SRGB, true),
+        ] {
+            cms::with_active(cms::for_document(Some(working), None), || {
+                let profile = SampleProfile::resolve(own.as_deref(), true);
+                // More pixels than one run.
+                let mut px = from.repeat(RUN / 4 + 1);
+                profile.convert_to_working_rgb(&mut px);
+                assert_eq!(px[..4], px[RUN..], "{working}: the last run converts as the first");
+                assert_eq!(px[..4] == from, kept, "{working}: {:?}", &px[..4]);
+                let own = own.as_deref().and_then(|icc| IccProfile::from_bytes(None, icc).ok());
+                for (px, from) in px.iter().zip(from) {
+                    let unit = |px: [u8; 3]| px.map(|v| f32::from(v) / 255.0);
+                    let shown = cms::active().rgb_to_srgb(unit(*px));
+                    let want = own.as_ref().map_or(unit(from), |own| own.to_srgb(&unit(from), Intent::RelativeColorimetric).unwrap());
+                    assert_eq!(
+                        [0, 1, 2].map(|i| (shown[i] - want[i]).abs() < 0.02),
+                        [true; 3],
+                        "{working}: {from:?} as {px:?}, {shown:?} for {want:?}"
+                    );
+                }
+            });
         }
     }
 }
