@@ -1954,12 +1954,14 @@ h2 span {{ font-weight: 400; color: #6c7480; }}\n\
 .card img.one {{ width: 24px; height: 24px; }}\n\
 .card img.two {{ width: 24px; height: 24px; }}\n\
 .card .meta {{ font-size: 10px; text-align: center; opacity: 0.88; }}\n\
+#ghost {{ position: fixed; left: 0; top: 0; width: 24px; height: 24px; display: none; pointer-events: none; z-index: 1000; }}\n\
+.ghost-on, .ghost-on * {{ cursor: none !important; }}\n\
 </style>\n</head>\n<body>\n\
 <header>\n<h1>Cursor kit — test in action</h1>\n\
-<p>Hover any card to try that cursor directly. Click a card to apply it to the test surface. Both previews sit in a 24×24 CSS px box; the 48×48 raster supplies 2× density on HiDPI displays without changing the cursor size.</p>\n\
+<p>Hover any card to see that cursor; click a card to apply it to the test surface. A 24×24 CSS px cursor overlay follows the pointer in every browser, using the 1× or 2× raster at the same size on any display.</p>\n\
 <div class=\"controls\">\n\
 <label><input type=\"radio\" name=\"res\" value=\"1x\" checked> 1× raster (24×24)</label>\n\
-<label><input type=\"radio\" name=\"res\" value=\"2x\"> Retina 2× (48×48, same size on HiDPI)</label>\n\
+<label><input type=\"radio\" name=\"res\" value=\"2x\"> Retina 2× (48×48 raster at 24 CSS px)</label>\n\
 <span>Selected: <span id=\"selName\">{}</span></span>\n\
 <span id=\"device\"></span>\n\
 </div>\n\
@@ -1967,24 +1969,34 @@ h2 span {{ font-weight: 400; color: #6c7480; }}\n\
 <div class=\"band b1\">white</div><div class=\"band b2\">mid gray</div><div class=\"band b3\">dark</div>\n\
 <div class=\"band b4\">gradient</div><div class=\"band b5\">pattern</div>\n\
 </div>\n</header>\n<main id=\"main\"></main>\n\
+<img id=\"ghost\" alt=\"\" aria-hidden=\"true\">\n\
 <script>\n{}\n\
-const state = {{ res: '1x', sel: 0 }};\n\
-const stage = document.getElementById('stage');\n\
+const state = {{ res: '1x', sel: 0, hover: null }};\n\
 const selName = document.getElementById('selName');\n\
-const dataUrl = (b) => 'url(\"data:image/png;base64,' + b + '\")';\n\
-const probe = dataUrl('AAAA');\n\
-const supports = (fn) => typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('cursor', fn + '(' + probe + ' 1x) 0 0, auto');\n\
-const imageSet = supports('image-set') ? 'image-set' : supports('-webkit-image-set') ? '-webkit-image-set' : '';\n\
+const ghost = document.getElementById('ghost');\n\
 const device = document.getElementById('device');\n\
 const dpr = window.devicePixelRatio || 1;\n\
-device.textContent = dpr > 1.01 ? 'Display ' + dpr + '× (retina raster is sharper at the same size)' : 'Display 1× (retina raster needs a 2× display for extra sharpness)';\n\
-if (!imageSet) device.textContent += ' · this browser has no cursor image-set(), so the 1× raster keeps the size';\n\
-const cursorCss = (i) => {{\n\
+device.textContent = dpr > 1.01 ? 'Display ' + dpr + '×: 2× is sharper at the same 24 CSS px size' : 'Display 1×: both rasters draw at 24 CSS px';\n\
+const pointer = {{ x: 0, y: 0, inside: false }};\n\
+let ghostShown = '';\n\
+const updateGhost = () => {{\n\
+  if (!pointer.inside) {{\n\
+    ghost.style.display = 'none';\n\
+    document.body.classList.remove('ghost-on');\n\
+    return;\n\
+  }}\n\
+  const i = state.hover === null ? state.sel : state.hover;\n\
   const c = CURSORS[i];\n\
-  const h = c[4];\n\
-  const one = dataUrl(c[2]);\n\
-  if (state.res === '1x' || !imageSet) return one + ' ' + h[0] + ' ' + h[1] + ', crosshair';\n\
-  return imageSet + '(' + one + ' 1x, ' + dataUrl(c[3]) + ' 2x) ' + h[0] + ' ' + h[1] + ', crosshair';\n\
+  const key = state.res + ':' + i;\n\
+  if (ghostShown !== key) {{\n\
+    ghost.src = 'data:image/png;base64,' + (state.res === '1x' ? c[2] : c[3]);\n\
+    ghost.dataset.i = i; ghost.dataset.res = state.res;\n\
+    ghostShown = key;\n\
+  }}\n\
+  const h = state.res === '1x' ? c[4] : [c[5][0] / 2, c[5][1] / 2];\n\
+  ghost.style.transform = 'translate3d(' + (pointer.x - h[0]) + 'px,' + (pointer.y - h[1]) + 'px,0)';\n\
+  ghost.style.display = 'block';\n\
+  document.body.classList.add('ghost-on');\n\
 }};\n\
 const cards = [];\n\
 let curGroup = '';\n\
@@ -2022,22 +2034,36 @@ for (let i = 0; i < CURSORS.length; i++) {{\n\
     state.sel = i;\n\
     cards.forEach((el) => el.classList.remove('sel'));\n\
     card.classList.add('sel');\n\
-    selName.textContent = c[0];\n\
-    stage.style.cursor = cursorCss(i);\n\
+    refresh();\n\
   }});\n\
   cards.push(card);\n\
   grid.appendChild(card);\n\
 }}\n\
+window.addEventListener('pointermove', (e) => {{\n\
+  if (e.pointerType === 'touch') return;\n\
+  pointer.x = e.clientX; pointer.y = e.clientY; pointer.inside = true;\n\
+  const card = e.target && e.target.closest ? e.target.closest('.card') : null;\n\
+  state.hover = card ? Number(card.dataset.i) : null;\n\
+  updateGhost();\n\
+}});\n\
+document.documentElement.addEventListener('pointerleave', () => {{\n\
+  pointer.inside = false;\n\
+  updateGhost();\n\
+}});\n\
+window.addEventListener('blur', () => {{\n\
+  pointer.inside = false;\n\
+  updateGhost();\n\
+}});\n\
 const refresh = () => {{\n\
-  for (let i = 0; i < cards.length; i++) cards[i].style.cursor = cursorCss(i);\n\
-  stage.style.cursor = cursorCss(state.sel);\n\
   selName.textContent = CURSORS[state.sel][0];\n\
+  updateGhost();\n\
 }};\n\
 document.querySelectorAll('input[name=\"res\"]').forEach((r) => r.addEventListener('change', () => {{\n\
   if (r.checked) {{ state.res = r.value; refresh(); }}\n\
 }}));\n\
 cards[0].classList.add('sel');\n\
-refresh();\n</script>\n</body>\n</html>\n",
+refresh();\n\
+</script>\n</body>\n</html>\n",
         esc_attr(first),
         data
     )
@@ -2288,7 +2314,11 @@ mod tests {
         }
         assert!(html.contains("<style>") && html.contains("<script>"), "CSS and JS stay inline");
         assert!(html.contains("data:image/png;base64,"), "the PNGs use data URLs");
-        assert!(html.contains("image-set(") && html.contains("const h = c[4];"), "Retina uses density image-set at the 1× CSS size and hotspot");
+        assert!(html.contains("<img id=\"ghost\""), "the preview uses the inline 24px pointer overlay");
+        assert!(html.contains("#ghost { position: fixed; left: 0; top: 0; width: 24px; height: 24px;"), "the pointer overlay stays 24 CSS px");
+        assert!(html.contains("ghost.src = 'data:image/png;base64,' + (state.res === '1x' ? c[2] : c[3]);"), "the overlay picks the 1× or 2× raster");
+        assert!(html.contains("const h = state.res === '1x' ? c[4] : [c[5][0] / 2, c[5][1] / 2];"), "the hotspot scales with the chosen raster");
+        assert!(!html.contains("image-set("), "does not rely on browser cursor image-set scaling");
         assert!(html.contains(".card img.two { width: 24px; height: 24px; }"), "both raster previews sit in the same 24px box");
         assert!(html.contains("two.width = 24; two.height = 24;"), "the 2× preview is drawn at 24 CSS px");
         for bytes in [base64(&rasters[0].one), base64(&rasters[0].two)] {
