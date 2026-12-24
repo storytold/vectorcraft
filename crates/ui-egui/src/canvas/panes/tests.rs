@@ -272,6 +272,64 @@ fn n_up_shows_that_many_documents_and_keeps_the_rest_under_their_tabs() {
     assert_eq!(panes(&app).0, [0, 1, 4]);
 }
 
+/// A document that panics in its tiled pane, or in the drop catcher over it, stops in that pane alone, whether it is
+/// the current one or not: the pane shows the error, and the other document's pane goes on and follows its size.
+#[test]
+fn a_tiled_document_that_keeps_panicking_stops_alone() {
+    for (what, failing, whole) in [("canvas", 0, 1), ("canvas", 1, 0), ("drops", 0, 1)] {
+        let mut app = app_with(2);
+        let ctx = crate::testing::ui_context();
+        app.run("window.arrange.tile", json!({"layout": "vertical"})).unwrap();
+        app.caught.failing = Some((what, (failing, 1)));
+        let mut again = vec![];
+        let ((), caught) = crate::testing::expect_caught_panics(|| {
+            for _ in 0..4 {
+                let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))), ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| app.guarded_pass(ui, |app, ui| app.canvas_area(ui)));
+                note_uploads(&mut out.textures_delta);
+                again = crate::tests_labels::flat_painted_shapes(&out.shapes)
+                    .iter()
+                    .filter_map(|shape| match shape {
+                        Shape::Text(text) if text.galley.text() == "Try Again" => Some(text.pos),
+                        _ => None,
+                    })
+                    .collect();
+            }
+        });
+        assert_eq!(caught, ["the document failed", "the document failed"], "the {what} of document {failing} runs twice");
+        let stopped = |app: &VectorcraftApp, i| app.caught.stopped(&crate::doc_windows::window_part(app, (i, 1)));
+        assert!(stopped(&app, failing) && !stopped(&app, whole), "document {failing} stops and document {whole} goes on");
+        assert_eq!(again.len(), 1, "one pane shows the error");
+        let (docs, cells) = panes(&app);
+        assert_eq!(docs, [0, 1], "the panes stay tiled");
+        assert!(cells[failing].contains(again[0]), "the error is in the pane of document {failing}");
+        assert!(fit_of(&app, (whole, 1)).is_some(), "document {whole} keeps fitting its pane");
+    }
+}
+
+/// A document that stopped does not hide the Home screen, and stays stopped after it.
+#[test]
+fn a_stopped_document_leaves_the_home_screen() {
+    let mut app = app_with(1);
+    let ctx = crate::testing::ui_context();
+    app.caught.failing = Some(("canvas", (0, 1)));
+    // Whether the frame shows the error, and its caught panics.
+    let errs = |app: &mut VectorcraftApp| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))), ..Default::default() };
+        let (mut out, caught) = crate::testing::expect_caught_panics(|| ctx.run_ui(raw, |ui| app.guarded_pass(ui, |app, ui| app.canvas_area(ui))));
+        note_uploads(&mut out.textures_delta);
+        (crate::tests_labels::shapes_text(&out).contains("Try Again"), caught.len())
+    };
+    for _ in 0..3 {
+        errs(&mut app);
+    }
+    assert_eq!(errs(&mut app), (true, 0), "the document stopped");
+    app.run("app.home", json!({})).unwrap();
+    assert_eq!(errs(&mut app), (false, 0), "the Home screen shows");
+    app.ui.home = None;
+    assert_eq!(errs(&mut app), (true, 0), "the document is still stopped");
+}
+
 /// A document closed before the panes shifts the indices of the ones after it: the document that
 /// moves into another pane fits it.
 #[test]

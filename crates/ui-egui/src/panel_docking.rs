@@ -1862,6 +1862,10 @@ impl Panels<'_> {
             let holds_flyout = app.ui.open_panel.as_ref().is_some_and(|open| column.panels().any(|held| held == open));
             return Some(if holds_flyout { crate::dock::every_pass(&self.ctx) } else { 0 });
         }
+        // A panel that stopped after an error shows the error and its Try Again button.
+        if app.caught.stopped(panel) {
+            return Some(crate::dock::every_pass(&self.ctx));
+        }
         // A tool rail has a version of its own.
         let rail = match rail_owner(&app.ui, panel) {
             Some(owner) => Some(crate::toolbar::rail_version(app, &self.ctx, &owner)?),
@@ -1984,7 +1988,7 @@ impl DockPanels<String> for Panels<'_> {
         {
             self.app.dock_rt.drawing_layers.push(layer);
         }
-        crate::dock::panel_body(self.app, ui, panel);
+        crate::caught::dock_part(self.app, ui, panel, |app, ui| crate::dock::panel_body(app, ui, panel));
         // A floating panel's OS window runs a pass of its own, whose leftover keys the main window's pass never sees.
         if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
             crate::shortcuts::palette_window_keys(self.app, ui.ctx());
@@ -1996,7 +2000,7 @@ impl DockPanels<String> for Panels<'_> {
             return Some(match at {
                 GroupAt::Measure(_) => 0.0,
                 GroupAt::Show(rect) => {
-                    self.app.canvas_area(ui);
+                    crate::caught::dock_part(self.app, ui, CANVAS, VectorcraftApp::canvas_area);
                     rect.height()
                 }
             });
@@ -2011,7 +2015,7 @@ impl DockPanels<String> for Panels<'_> {
         if native {
             crate::shortcuts::leave_to_labels(self.app, ui.ctx());
         }
-        let height = crate::toolbar::rail_view(self.app, ui, owner, at, cx);
+        let height = crate::caught::rail_part(self.app, ui, &owner.panel(), at, |app, ui| crate::toolbar::rail_view(app, ui, owner, at, cx));
         if native {
             crate::shortcuts::escape(self.app, ui.ctx());
         }

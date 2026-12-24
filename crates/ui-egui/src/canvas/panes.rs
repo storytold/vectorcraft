@@ -363,7 +363,7 @@ pub(crate) fn tiled_area(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     app.canvas.panes.last_slots = now;
     let arranged = arrangement(layout, shown.len());
     let active_pane = active.and_then(|a| shown.iter().position(|w| *w == a)).unwrap_or(0);
-    let mut lines = std::mem::take(&mut app.canvas.panes.at);
+    let mut lines = app.canvas.panes.at.clone();
     let placed = lines.clone();
     let mut cells: Vec<(Win, egui::Rect)> = vec![];
     let mut layer = None;
@@ -375,14 +375,16 @@ pub(crate) fn tiled_area(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
         // The other panes first, so that what the canvas draws past its pane (the Contextual Task Bar)
         // stays over them; their drop catchers last, after the current window's tool may start a carry.
         app.canvas.panes.drops = Some(Vec::new());
-        for (w, cell) in cells.iter().copied().filter(|(w, _)| Some(*w) != active) {
-            pane(app, ui, w, cell);
+        // Each pane notes its fit as it is drawn, so a later pane that panics leaves it noted.
+        for (i, (w, cell)) in cells.iter().copied().enumerate().filter(|(_, (w, _))| Some(*w) != active) {
+            window_part(app, ui, w, cell, |app, ui| _ = pane(app, ui, w, cell));
+            note_fits(app, &areas[i..=i], &unfitted[i..=i]);
         }
-        if let Some((w, cell)) = cells.iter().copied().find(|(w, _)| Some(*w) == active) {
-            show_body(app, ui, w, cell, BodyKind::Live);
+        if let Some((i, (w, cell))) = cells.iter().copied().enumerate().find(|(_, (w, _))| Some(*w) == active) {
+            window_part(app, ui, w, cell, |app, ui| _ = show_body(app, ui, w, cell, BodyKind::Live));
+            note_fits(app, &areas[i..=i], &unfitted[i..=i]);
         }
         catch_waiting(app, ui);
-        note_fits(app, &areas, &unfitted);
     });
     let activated = split.output.activated;
     app.canvas.panes.at = lines;
@@ -394,12 +396,25 @@ pub(crate) fn tiled_area(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     true
 }
 
+/// The tiled pane of window `w` in `cell`: what `draw` shows, or the window's error while it is stopped
+/// ([`crate::caught::dock_part`]). A window that keeps panicking stops alone, and the other panes go on.
+fn window_part(app: &mut VectorcraftApp, ui: &mut Ui, w: Win, cell: egui::Rect, draw: impl FnOnce(&mut VectorcraftApp, &mut Ui)) {
+    let part = crate::doc_windows::window_part(app, w);
+    if app.caught.stopped(&part) {
+        let mut body = ui.new_child(egui::UiBuilder::new().id_salt(("stopped-pane", w)).max_rect(cell));
+        crate::caught::dock_part(app, &mut body, &part, draw);
+    } else {
+        crate::caught::dock_part(app, ui, &part, draw);
+    }
+}
+
 /// Shows the drop catchers of the panes that waited ([`super::drops::show`]) for the current window's body, whose tool
 /// may start the carry they catch.
 pub(crate) fn catch_waiting(app: &mut VectorcraftApp, ui: &mut Ui) {
     for (w, area, layer) in app.canvas.panes.drops.take().unwrap_or_default() {
         let mut catcher = ui.new_child(egui::UiBuilder::new().id_salt(("pane-drops", w)).layer_id(layer).max_rect(area));
-        super::drops::show(app, &mut catcher, w, BodyKind::Pane);
+        let part = crate::doc_windows::window_part(app, w);
+        crate::caught::over_part(app, &mut catcher, &part, |app, ui| super::drops::show(app, ui, w, BodyKind::Pane));
     }
 }
 
