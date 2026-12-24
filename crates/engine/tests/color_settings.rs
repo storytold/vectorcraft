@@ -2835,7 +2835,8 @@ fn a_previewed_image_updated_before_its_embed_is_converted_ahead_as_stored() {
 
 /// An image that shows its preview again, since Update Links was undone while an embed of it waited, has
 /// its file read ahead then: the file is gone when the image is embedded. A file that can't be read does
-/// not make the images wait for it, and is tried again when they are made again.
+/// not make the images wait for it, and is tried again when they are made again. The embed doesn't read
+/// it, even when it can be read by then.
 #[test]
 fn an_image_whose_preview_shows_again_before_its_embed_is_read_ahead() {
     let _g = settings();
@@ -2878,16 +2879,61 @@ fn an_image_whose_preview_shows_again_before_its_embed_is_read_ahead() {
         let ahead = readable || returns;
         if ahead {
             std::fs::remove_file(&path).unwrap();
+        } else {
+            std::fs::write(&path, &tiff).unwrap();
         }
         s.hand_in_embed(Some(read));
         let r = exec(&mut s, "links.embed", json!({"ids": [id]}));
         let (embedded, missing) = if ahead { (json!([id]), json!([])) } else { (json!([]), json!([id])) };
         assert_eq!((&r["embedded"], &r["missing"]), (&embedded, &missing), "readable: {readable}, returns: {returns}");
-        if ahead {
-            let (_, pixels, kept) = only_image(&s);
-            assert_eq!((pixels.width(), kept), (300, None), "the file's pixels, converted");
+        if !ahead {
+            assert!(only_image(&s).0.is_proxy(), "the preview still shows");
+            // Nothing is read ahead of an embed given now.
+            assert_eq!(exec(&mut s, "links.embed", json!({"ids": [id]}))["embedded"], json!([id]));
+            // The next document opens with its preview.
+            std::fs::remove_file(&path).unwrap();
         }
+        let (_, pixels, kept) = only_image(&s);
+        assert_eq!((pixels.width(), kept), (300, None), "the file's pixels, converted");
     }
+}
+
+/// A file that couldn't be read for an embed is looked for again ahead of it once the document is saved
+/// in another folder, where a file of its name is.
+#[test]
+fn a_file_beside_the_document_saved_elsewhere_is_read_ahead_of_its_embed() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-saved-elsewhere");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let (path, document) = (dir.join("green.tif"), dir.join("linked.vectorcraft"));
+    // Larger than a preview, so that the document saves one.
+    let tiff = green_tiff_of((300, 20), 99.5, &cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
+    std::fs::write(&path, &tiff).unwrap();
+    let mut s = session();
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+    std::fs::remove_file(&path).unwrap();
+
+    let mut s = session();
+    exec(&mut s, "document.open", json!({"path": document.to_str().unwrap()}));
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    assert!(only_image(&s).0.is_proxy(), "the file is missing");
+    let id = image_nodes(&s)[0].id.0;
+    let read = s.prepare_embed(&json!({"ids": [id]})).unwrap().read().unwrap();
+    assert!(read.covers(&read.shown_in(s.doc().unwrap())), "looked for once");
+
+    std::fs::write(other.join("green.tif"), &tiff).unwrap();
+    exec(&mut s, "file.saveAs", json!({"path": other.join("linked.vectorcraft").to_str().unwrap()}));
+    let shown = read.shown_in(s.doc().unwrap());
+    assert!(!read.covers(&shown), "looked for beside the document again");
+    let read = read.with_shown(vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc), shown).unwrap();
+    assert!(read.covers(&read.shown_in(s.doc().unwrap())), "read once");
+    std::fs::remove_file(other.join("green.tif")).unwrap();
+    s.hand_in_embed(Some(read));
+    let r = exec(&mut s, "links.embed", json!({"ids": [id]}));
+    assert_eq!((&r["embedded"], &r["missing"]), (&json!([id]), &json!([])));
 }
 
 /// An image waiting to be embedded is still linked to its file when the file moved to another folder,

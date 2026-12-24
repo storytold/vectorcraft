@@ -4217,6 +4217,8 @@ pub struct EmbedRead {
     links: Vec<(u64, LinkInfo)>,
     policies: fileio::ImagePolicies,
     files: FileReads,
+    /// The files the links were looked for from ([`EmbedShown::path`] and [`EmbedShown::links_from`]).
+    looked_from: (Option<String>, Option<String>),
     /// Each image, by its key, and as the policies take it into the document. An image read from its
     /// file and the same one stored in the document can differ in resolution or clipping path.
     made: MadeImages,
@@ -4226,8 +4228,8 @@ pub struct EmbedRead {
 type MadeImages = BTreeMap<String, Vec<(RasterImage, EmbeddedImage)>>;
 
 /// The files read for images that show their preview, by the path and the content key of their link;
-/// `None` for one that can't be read.
-type FileReads = BTreeMap<(String, String), Option<FileRead>>;
+/// for one that can't be read, the relative path of the link it was looked for by.
+type FileReads = BTreeMap<(String, String), std::result::Result<FileRead, Option<String>>>;
 
 /// An image as Color Settings' policies take it into a document, with what they warn of
 /// ([`fileio::ImagePolicies::embedded`]).
@@ -4273,12 +4275,12 @@ impl EmbedRead {
         for g in shown.files {
             crate::cancel::check()?;
             let of = (g.link.path.clone(), g.key.clone());
-            let read = earlier_files.remove(&of).flatten().or_else(|| match probe(&g, base) {
+            let read = earlier_files.remove(&of).and_then(|read| read.ok()).or_else(|| match probe(&g, base) {
                 (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut reads).ok(),
                 _ => None,
             });
             images.extend(read.iter().filter(|(_, img)| !img.blob.is_separated()).map(|(_, img)| img.clone()));
-            files.insert(of, read);
+            files.insert(of, read.ok_or(g.link.relative));
         }
         let mut made = MadeImages::new();
         for img in images {
@@ -4290,7 +4292,7 @@ impl EmbedRead {
                 made.entry(img.key.clone()).or_default().push((img, embedded));
             }
         }
-        Ok(Self { links, policies, files, made })
+        Ok(Self { links, policies, files, looked_from: (shown.path, shown.links_from), made })
     }
 
     /// What the objects show in the document of `st` as it is now: Update Links reads a changed file
@@ -4302,10 +4304,16 @@ impl EmbedRead {
         EmbedShown::of(st, &doc, groups(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none()).collect())
     }
 
-    /// Whether every image and file `shown` holds was read. A file that couldn't be read counts: the
-    /// command reports it.
+    /// Whether every image and file `shown` holds was read. A file that couldn't be read counts while
+    /// it would be looked for in the same places, not once the document is saved elsewhere: the command
+    /// reports it.
     pub fn covers(&self, shown: &EmbedShown) -> bool {
-        let read = |g: &Group| self.files.contains_key(&(g.link.path.clone(), g.key.clone()));
+        let same_base = self.looked_from.0 == shown.path && self.looked_from.1 == shown.links_from;
+        let read = |g: &Group| match self.files.get(&(g.link.path.clone(), g.key.clone())) {
+            Some(Ok(_)) => true,
+            Some(Err(relative)) => same_base && *relative == g.link.relative,
+            None => false,
+        };
         shown.images.iter().all(|img| self.made(img).is_some()) && shown.files.iter().all(read)
     }
 
@@ -4433,11 +4441,15 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
             done.extend(g.ids);
             continue;
         }
-        // What was read ahead of the command is not read again.
-        let read = files.remove(&(g.link.path.clone(), g.key.clone())).flatten().or_else(|| match probe(&g, LinkBase::of(st)) {
-            (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut image_reads).ok(),
-            _ => None,
-        });
+        // What was read ahead of the command is not read again, nor is a file that couldn't be read
+        // then: it is reported missing even when it can be read by now.
+        let read = match files.remove(&(g.link.path.clone(), g.key.clone())) {
+            Some(read) => read.ok(),
+            None => match probe(&g, LinkBase::of(st)) {
+                (Status::Ok | Status::Modified, Some(mut f)) => read_image(&mut f, &g.link, &mut image_reads).ok(),
+                _ => None,
+            },
+        };
         let Some((link, img)) = read else {
             missing.extend(g.ids);
             continue;
@@ -4918,8 +4930,9 @@ impl Session {
     }
 
     /// Give the next `links.embed` the images an [`EmbedJob`] read, which it then neither reads nor
-    /// converts again while the color settings are those they were made for. `None` drops what was
-    /// given and not used.
+    /// converts again while the color settings are those they were made for. It reports the files the
+    /// job couldn't read missing, without looking for them again. `None` drops what was given and not
+    /// used.
     pub fn hand_in_embed(&mut self, read: Option<EmbedRead>) {
         self.embed_hand_off = read;
     }
