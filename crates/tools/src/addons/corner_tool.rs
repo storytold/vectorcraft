@@ -168,13 +168,16 @@ pub struct CornerTool {
     hover: Option<Spot>,
     /// The path and corner of a finished drag whose radius the tool takes once the edit has run.
     dragged: Option<(NodeId, usize)>,
+    /// The tool's radius was set since the pointer last pressed or dragged: the radius of a drag that
+    /// ends then does not replace it.
+    radius_set: bool,
     /// The cut corners of the document as it was at a revision, for hovering and the markers.
     cache: Cell<Option<Marks>>,
 }
 
 impl Default for CornerTool {
     fn default() -> Self {
-        Self { radius: RADIUS, kind: CornerKind::Round, state: State::Idle, hover: None, dragged: None, cache: Cell::new(None) }
+        Self { radius: RADIUS, kind: CornerKind::Round, state: State::Idle, hover: None, dragged: None, radius_set: false, cache: Cell::new(None) }
     }
 }
 
@@ -278,6 +281,7 @@ impl Tool for CornerTool {
             }
             PointerKind::Down => {
                 self.hover = None;
+                self.radius_set = false;
                 let spot = if ev.mods.alt { None } else { self.spot_at(cx, p) };
                 self.state = match spot {
                     Some(spot) => {
@@ -293,6 +297,7 @@ impl Tool for CornerTool {
                 vec![]
             }
             PointerKind::Drag => {
+                self.radius_set = false;
                 if let State::Marquee { cur, .. } = &mut self.state {
                     *cur = p;
                     return vec![];
@@ -310,7 +315,8 @@ impl Tool for CornerTool {
                         if spot.drawn <= 0.0 && radius <= 0.0 {
                             return vec![Action::Cancel];
                         }
-                        self.dragged = cx.corner_tool_last_radius.then_some((spot.id, spot.corner.index));
+                        let leaves = cx.corner_tool_last_radius && !self.radius_set;
+                        self.dragged = leaves.then_some((spot.id, spot.corner.index));
                     }
                     out.push(Action::Commit);
                     if self.dragged.is_some() {
@@ -401,6 +407,7 @@ impl Tool for CornerTool {
             "radius" => {
                 if let Some(r) = v.as_f64().filter(|r| (0.0..=MAX_RADIUS).contains(r)) {
                     self.radius = r;
+                    self.radius_set = true;
                 }
             }
             "kind" => {

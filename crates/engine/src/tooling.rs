@@ -2789,14 +2789,16 @@ impl Session {
 
     /// Before the press or double-click `ev`, give the tool the release that never came of the drag
     /// it has open, when it is a selection tool, which then takes `ev` on the moved art, or when it
-    /// does not see `ev` because Cmd lends another tool for it. Any other tool takes `ev` with its
-    /// drag open.
+    /// does not see `ev` because Cmd lends another tool for it. The Corner Tool gets it too with
+    /// General › Corner Tool Uses Last Corner Radius on, so that `ev` cuts with the radius that drag
+    /// left. Any other tool takes `ev` with its drag open.
     fn end_lost_drag(&mut self, ev: &PointerEvent, view: ViewInfo) -> Result<Vec<UiRequest>> {
         let presses = matches!(ev.kind, PointerKind::Down | PointerKind::DoubleClick | PointerKind::TripleClick);
         if !presses || self.open_press_drag().is_none() {
             return Ok(vec![]);
         }
-        if vectorcraft_tools::catalog::is_selection_tool(self.tool.id()) || self.press_lends_tool(ev, view) {
+        let leaves_radius = self.prefs.corner_tool_uses_last_radius && self.tool.id() == vectorcraft_tools::addons::corner_tool::ID;
+        if leaves_radius || vectorcraft_tools::catalog::is_selection_tool(self.tool.id()) || self.press_lends_tool(ev, view) {
             return self.release_lost_press(view);
         }
         Ok(vec![])

@@ -15370,9 +15370,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   loads that corner's values instead. A radius of 0, a canceled edit, a radius field left blank, which puts its corners
   back as they were, and an edit the command refuses leave the tool's values alone, and so do the Corners and Set Corners
   dialogs and `object.setLiveShape` run as a command. When an edit in another field, or the field's own removal, ends a
-  radius field that was cleared but not yet entered, its corners keep the last radius typed, and so does the tool.
-  Setting the tool's values adds no undo step. Off, the tool's values change only through `tool.setOption`, the Anchor
-  Inspector panel's Corners section, or a press on a cut corner's marker.
+  radius field that was cleared but not yet entered, its corners keep the last radius typed, and so does the tool
+  unless that radius is 0. Setting the tool's values adds no undo step. Off, the tool's values change only through
+  `tool.setOption`, the Anchor Inspector panel's Corners section, or a press on a cut corner's marker.
 - `repeatOptionsOnMake` (General › Repeat › Open Repeat Options After Making a Repeat, off by default): on, Object ›
   Repeat › Radial, Grid and Mirror (including the Nest Repeat submenu), make the repeat and then open Repeat Options on
   it, and their menu labels end in "…". After a standalone make, OK applies changed values as a second undo step;
