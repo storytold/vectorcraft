@@ -751,6 +751,23 @@ fn texture_basis_params_round_trip_and_reject_invalid_edits() {
     assert!(check_effect_params("effect.apply", "blur.gaussian", &json!({"_textureBasis": [1, 0, 0, 1]})).is_err());
 }
 
+/// A Transform effect takes the raster effects stored for its reference point and the Transform
+/// effects between them. Any other value is refused, a list inside a list included, and no other
+/// effect takes one.
+#[test]
+fn stored_raster_effects_are_raster_and_transform_effects_on_a_transform() {
+    let check = |v: serde_json::Value| check_effect_params("effect.apply", "distort.transform", &json!({"_rasterEffects": v}));
+    let shadow = json!({"id": "stylize.dropShadow", "params": {"x": 10}, "visible": true});
+    let turn = json!({"id": "distort.transform", "params": {"rotate": 90}, "visible": true});
+    assert!(check(json!([shadow, turn])).is_ok());
+    let nested = json!([{"id": "distort.transform", "params": {"_rasterEffects": [shadow]}}]);
+    for bad in [json!(null), json!("shadow"), json!([10]), json!([{"params": {}}]), json!([{"id": "distort.twist", "params": {}}]), nested] {
+        let error = check(bad.clone()).unwrap_err().to_string();
+        assert!(error.contains("_rasterEffects"), "{bad}: {error}");
+    }
+    assert!(check_effect_params("effect.apply", "distort.twist", &json!({"_rasterEffects": [shadow]})).is_err());
+}
+
 /// Scaling an object with its effects stores the sizes of Mosaic Tiles that this takes past their
 /// ranges. The stored parameters can be applied again and edited, and others than sizes are refused.
 #[test]
@@ -792,12 +809,14 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
     use crate::cmd::params::undefaulted_type;
     use vectorcraft_render::effects::effect_catalog;
     // Read by checks of their own: a stored texture or a texture to load, a stored texture frame,
-    // stored scaled sizes, an SVG filter and its axes, a Warp's map, the style of Crop Marks and a custom bevel's name and points.
+    // stored scaled sizes, a Transform's stored raster effects, an SVG filter and its axes, a Warp's map, the style of Crop
+    // Marks and a custom bevel's name and points.
     let own_check = |effect: &str, key: &str| match key {
         "textureImage" | "name" | "xml" => true,
         "axes" => effect == "svg.filter",
         "_textureBasis" => matches!(effect, "brushStrokes.angledStrokes" | "texture.texturizer"),
         "_scaled" => matches!(effect, "texture.mosaicTiles" | "texture.patchwork"),
+        "_rasterEffects" => effect == "distort.transform",
         "version" => effect.starts_with("warp."),
         "style" => effect == "cropMarks",
         "bevelName" | "bevelProfile" => matches!(effect, "threeD.extrude" | "threeD.classicExtrude"),

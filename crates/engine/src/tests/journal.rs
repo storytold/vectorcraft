@@ -90,6 +90,7 @@ fn recorded_actions_leave_out_the_artboard_the_app_passes() {
     for (id, p) in &steps {
         s.execute(id, p).unwrap();
     }
+    assert_eq!(s.journal.since(start).len(), 8, "{:?}", s.journal.since(start));
     assert!(s.journal.since(start).iter().all(|(_, p)| p["artboard"] == json!(1)), "the journal keeps it: {:?}", s.journal.since(start));
     let action = s.journal_for_action(start);
     assert_eq!(action.len(), steps.len());
