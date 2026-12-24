@@ -1,7 +1,7 @@
 use super::bounds::{apply_carrying, item_effects, item_raster};
 use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, Made, Reads, feather_outline, raster_bytes};
 use super::raster::{
-    BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, ViewCrop,
+    BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
     filter_region, filter_region_within, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback, pan_margin,
     rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_pixels,
@@ -309,6 +309,8 @@ impl Renderer {
         // ink plane alone does not show: the content and effects draw in screen colors, and the
         // result is separated into the plane.
         let ink = f.ink;
+        // The colors that tell apart the images kept for one object ([`TileId::image`]).
+        let colors = (ink, f.plates.is_some(), self.bitmap_ink_pass);
         let separated = separated_plane(ink, &chain);
         // Separations Preview prepares vector paints in the visible plates. These effects must draw
         // their original source instead, and show the finished image through the same tables as Rasterize.
@@ -517,8 +519,10 @@ impl Renderer {
         let size = content.object.size().to_vec2();
         let space = effects::PixelSpace { to_doc, px: frame.own_px(), center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
+        // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id.
+        let image = TileId::image(content.node.id.0, colors, f.opts.plans_coverage());
         let ((mut pm, grid), lobe_fallback) =
-            with_lobe_fallback(|| self.charge_image_once(content.kept, f.opts.plans_coverage(), |r| r.pixel_source(&draw, content, &chain, paint)));
+            with_lobe_fallback(|| self.charge_image_once(content.kept, image, |r| r.pixel_source(&draw, content, &chain, paint)));
         let charge = self.end_raster_work(content, work);
         let failed = crate::paint::DecodeFailures::since(decoded).in_raster(raster_room);
         let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
@@ -773,7 +777,7 @@ impl Renderer {
         let ((), k_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
             r.with_ink_stack_allowance(banded, budgets.4, |r| paint(r, ctx, &Frame { ink: k_ink, ..*frame }));
         });
-        self.charge_bitmap_passes(band_pixels, BitmapPasses::Inks, [cmy_charge, k_charge]);
+        self.charge_bitmap_passes(&band_pixels, BitmapPasses::Inks, [cmy_charge, k_charge]);
         ctx.flush();
         ctx.render(&mut k, &mut self.resources);
         ctx.reset();
@@ -1348,7 +1352,8 @@ impl Renderer {
     /// the coverage, or the live pixels again with [`crate::RenderOptions::coverage_bands`].
     /// A pattern tile charged earlier is free in a pass only when an earlier Bitmap charged it in both
     /// passes. The enclosing draw is charged for the band pixels of both passes and the larger charge
-    /// of each other kind.
+    /// of each other kind. Inside the coverage pass of another Bitmap, only the coverage pass counts
+    /// against the pixels left, as the outer live pass draws this Bitmap once.
     fn bitmap_passes<T>(&mut self, opts: &crate::RenderOptions, mut draw: impl FnMut(&mut Self, &crate::RenderOptions) -> T) -> T {
         use crate::RasterizeBand::{Rejected, WorkDenied};
 
@@ -1361,8 +1366,14 @@ impl Renderer {
         let live_band = self.rasterize_band;
         self.set_bitmap_work(before);
         self.rasterize_band = band;
-        let (coverage, coverage_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Coverage, |r| draw(r, opts));
-        self.charge_bitmap_passes(band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);
+        let (coverage, coverage_charge) = self.bitmap_coverage_pass(&band_pixels, |r| {
+            r.band_pixels.coverage_bands = opts.coverage_bands;
+            if !band_pixels.in_coverage_pass() {
+                r.band_pixels.set_live_draws(&live_charge);
+            }
+            draw(r, opts)
+        });
+        self.charge_bitmap_passes(&band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);
         let (symbols, stacks, band_symbols, band_stacks, twice_drawn) = self.bitmap_work();
         self.set_bitmap_work((
             symbols.max(live_work.0),
@@ -1919,7 +1930,7 @@ impl Renderer {
             });
             let item = ran.as_ref().unwrap_or(item);
             let ib = if effects::has_geometry(item_effects(item)) && !ig.elements().is_empty() { ig.bounding_box() } else { bounds };
-            let rfx = effects::raster_effects(&item_raster(n, item));
+            let rfx = item_raster(n, item);
             // Shadows alone: those of the lowest fill or stroke that paints.
             let last = f.opts.shadows_only && effects::paints(item);
             if rfx.is_empty() {
