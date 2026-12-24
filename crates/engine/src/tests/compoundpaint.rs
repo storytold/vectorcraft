@@ -1041,10 +1041,11 @@ fn expanding_a_compound_whose_copies_carry_a_shadow_keeps_where_random_put_its_f
     assert_eq!(far, 0, "the expanded copies draw as the shape did");
 }
 
-/// Expand Brush Strokes on such a shape with a hidden fill is refused, and leaves it as it was, when
-/// the copies stop at the effects budget.
+/// Expand Brush Strokes on such a shape is refused, and leaves it as it was, when the copies stop at
+/// the effects budget: the groups that replace the shape would hold fewer copies than it asks for.
+/// A hidden fill makes no difference to that.
 #[test]
-fn hidden_paint_on_copies_past_the_budget_refuses_expanding() {
+fn copies_past_the_budget_refuse_expanding_a_compound_that_carries_a_shadow() {
     let (mut s, shape, [a, _], _) = compound_with_unused_paint("object.compoundShape.make");
     run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
     for (effect, params) in [("stylize.dropShadow", json!({"x": 5, "y": 40, "blur": 0})), ("distort.transform", json!({"moveH": 1, "copies": 1000}))]
@@ -1061,16 +1062,21 @@ fn hidden_paint_on_copies_past_the_budget_refuses_expanding() {
         .collect();
     let NodeKind::Path { path, .. } = &mut d.node_mut(a).unwrap().kind else { panic!("a rectangle") };
     *path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
-    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
-    fill.visible = false;
-    d.node_mut(shape).unwrap().appearance.items.insert(0, vectorcraft_doc::AppearanceItem::Fill(fill));
-    let drawn = vectorcraft_render::effects::evaluate_container(Some(d), d.node(shape).unwrap()).unwrap();
-    assert!(drawn.children().unwrap().len() < 1001, "the budget stops the copies");
-    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
-    let e = s.execute("object.expandBrush", &json!({"ids": [shape.0]})).unwrap_err().to_string();
-    assert!(e.contains("hidden fills and strokes"), "{e}");
-    assert_eq!(s.doc().unwrap().doc, before);
-    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    for hidden in [false, true] {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        if hidden {
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+            fill.visible = false;
+            d.node_mut(shape).unwrap().appearance.items.insert(0, vectorcraft_doc::AppearanceItem::Fill(fill));
+        }
+        let drawn = vectorcraft_render::effects::evaluate_container(Some(d), d.node(shape).unwrap()).unwrap();
+        assert!(drawn.children().unwrap().len() < 1001, "the budget stops the copies");
+        let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let e = s.execute("object.expandBrush", &json!({"ids": [shape.0]})).unwrap_err().to_string();
+        assert!(e.contains("make fewer copies"), "hidden fill {hidden}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    }
 }
 
 /// Expand Brush Strokes on such a shape whose brushed stroke draws nothing, for want of a paint, a

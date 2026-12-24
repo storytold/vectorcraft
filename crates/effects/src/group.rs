@@ -1366,6 +1366,28 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
     Node::group(source.id, members.iter().filter(|c| c.id != source.id).cloned().collect()).geometric_bounds()
 }
 
+/// Take the open subpaths out of the art that the own fills of the container `id` paint in `art`, its
+/// evaluated art, where those fills paint only closed ones ([`open_fills::fills_only_closed`]).
+fn settle_closed_parts(id: NodeId, art: &mut Node) {
+    let Some(members) = art.children_mut() else { return };
+    members.retain_mut(|c| {
+        if is_container(c) {
+            settle_closed_parts(id, Arc::make_mut(c));
+            return true;
+        }
+        if c.id != id || !c.appearance.items.iter().any(open_fills::fills_only_closed) {
+            return true;
+        }
+        let c = Arc::make_mut(c);
+        for i in &mut c.appearance.items {
+            i.effects_mut().retain(|e| e.id != open_fills::CLOSED_PARTS);
+        }
+        let NodeKind::Path { path, .. } = &mut c.kind else { return true };
+        path.subpaths.retain(|sp| sp.closed);
+        !path.subpaths.is_empty()
+    });
+}
+
 /// `n`, a group or layer whose own effects split at `t` ([`crate::reshape::copied_container_raster_at`]),
 /// as plain art: its Pathfinder effects evaluated, the effects before the Transform effect at `t`
 /// evaluated on what they make as one piece ([`evaluate_container`]), with the raster effects
@@ -1395,6 +1417,10 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     // members out of them, and a group does not. A Shaper group's are those of the shapes it draws,
     // without the art of its own fills and strokes, which paint its original shapes too.
     let bounds = if source.extras().shaper.is_some() { faces_bounds(&source, &piece) } else { piece.geometric_bounds() };
+    // An effect after the copies runs on the art of the own fills, and can close an open subpath.
+    if n.appearance.effects.iter().skip(t + 1).any(|e| e.visible && crate::is_geometry(&e.id) && !open_fills::keeps_ends(&e.id)) {
+        settle_closed_parts(n.id, &mut piece);
+    }
     // A layer's copies are groups in it.
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
