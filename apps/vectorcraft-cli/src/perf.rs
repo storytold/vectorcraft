@@ -168,7 +168,7 @@ fn busy_cores(cores: usize) -> Option<f64> {
 fn busy_share([idle0, kernel0, user0]: [u64; 3], [idle1, kernel1, user1]: [u64; 3]) -> Option<f64> {
     let total = kernel1.checked_sub(kernel0)?.checked_add(user1.checked_sub(user0)?)?;
     let busy = total.checked_sub(idle1.checked_sub(idle0)?)?;
-    (total > 0).then(|| busy as f64 / total as f64)
+    (total > 0).then_some(busy as f64 / total as f64)
 }
 
 /// Milliseconds per pointer move of a Direct Selection drag of a handle, then of a segment, of a
