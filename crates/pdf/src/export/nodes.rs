@@ -8,6 +8,7 @@ use vectorcraft_doc::{MaskId, OpacityMask};
 use crate::tags::Tagging;
 
 use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
+use super::parts::Whole;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, WrittenShape, krilla, stroke,
@@ -712,16 +713,25 @@ impl Exporter<'_> {
         // Whether this container's children knock each other out (a knockout group is written as a group).
         let knockout = n.knocks_out(self.knockout);
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
-        let (mut pushes, isolated_children) = transparency(s, n, page, container, knockout);
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
         let masked = match (&n.kind, mask) {
             // The mask's image shares the pixel grid only when it has the same corners (or none).
             (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => Some(self.image_with_mask(n, im, m)),
             _ => None,
         };
-        if let Some(m) = mask
-            && masked.as_ref().is_none_or(|i| i.image.is_none())
+        // A mask written into its image makes no group of it.
+        let in_mask = mask.is_some() && masked.as_ref().is_none_or(|i| i.image.is_none());
+        let mut whole = if container { Whole::Isolated } else { self.drawn_whole(n, in_mask) };
+        // An instance that draws nothing opens no group.
+        let mut placed = None;
+        if whole != Whole::No
+            && let NodeKind::SymbolInstance { symbol, xf } = &n.kind
         {
+            placed = self.symbol_art(n, symbol, *xf);
+            whole = if placed.is_some() { whole } else { Whole::Empty };
+        }
+        let (mut pushes, isolated_children) = transparency(s, n, page, whole, knockout);
+        if let Some(m) = mask.filter(|_| in_mask) {
             if !self.push_soft_mask(s, m, page) {
                 self.knockout = enclosing;
                 for _ in 0..pushes {
@@ -739,7 +749,10 @@ impl Exporter<'_> {
                 self.clip_children(s, children, page);
             }
             NodeKind::SymbolInstance { symbol, xf } => {
-                if let Some(art) = self.symbol_art(n, symbol, *xf) {
+                if placed.is_none() && whole != Whole::Empty {
+                    placed = self.symbol_art(n, symbol, *xf);
+                }
+                if let Some(art) = placed {
                     self.node(s, &art, page, true);
                 }
             }
@@ -1487,10 +1500,15 @@ impl Exporter<'_> {
                 }
             }
             WrittenShape::Fill(outlines) => {
-                // The line and its arrowheads overlap: they take the opacity once, as a group.
-                let grouped = outlines.len() > 1 && st.opacity < 1.0;
+                // The line and arrowheads that couldn't be made one outline overlap: they take the
+                // opacity and the blend mode once, as a group.
+                let grouped = outlines.len() > 1 && (st.opacity < 1.0 || s.compositing().blends);
                 if grouped {
-                    s.push_opacity(norm(st.opacity));
+                    if st.opacity < 1.0 {
+                        s.push_opacity(norm(st.opacity));
+                    } else {
+                        s.push_group(krilla::blend::GroupOptions { isolated: !st.overprint, knockout: false });
+                    }
                     pushes += 1;
                 }
                 let opacity = if grouped { NormalizedF32::ONE } else { norm(st.opacity) };
@@ -1582,23 +1600,24 @@ impl Exporter<'_> {
     }
 }
 
-/// Opens the blend mode and the transparency group `n` is drawn with (`container` when it is a
-/// group or layer whose children `knockout` each other). Returns how many were opened, and
-/// whether the children are to be drawn in an isolated group of their own: the knockout group of
-/// an unclipped group's elements is its isolated group too. An opaque knockout group in Normal
-/// mode that does not isolate opens no group: its elements are drawn on the art below it, in a
-/// knockout group without `/I` when there are several.
+/// Opens the blend mode and the transparency group `n` is drawn with. `whole` is
+/// [`Whole::Isolated`] for a group or layer, whose children may `knockout` each other, and what
+/// [`Exporter::drawn_whole`] says for other objects. Returns how many were opened, and whether the
+/// children are to be drawn in an isolated group of their own: the knockout group of an unclipped
+/// group's elements is its isolated group too. An opaque knockout group in Normal mode that does not
+/// isolate opens no group: its elements are drawn on the art below it, in a knockout group without
+/// `/I` when there are several.
 #[inline(never)]
-fn transparency(s: &mut Surface, n: &Node, page: Rect, container: bool, knockout: bool) -> (usize, bool) {
+fn transparency(s: &mut Surface, n: &Node, page: Rect, whole: Whole, knockout: bool) -> (usize, bool) {
     let mut pushes = 0;
     if n.blend != BlendMode::Normal {
         s.push_blend_mode(blend(n.blend));
         pushes += 1;
     }
     let mut isolated_children = false;
-    if n.opacity < 1.0 || (container && (n.isolate || n.blend != BlendMode::Normal || knockout)) {
-        if !n.isolate && n.blends_through() {
-            // Not isolated: blending inside reaches the art below the group.
+    if n.opacity < 1.0 || (!matches!(whole, Whole::No | Whole::Empty) && (n.isolate || n.blend != BlendMode::Normal || knockout)) {
+        if !n.isolate && (n.blends_through() || whole == Whole::Overprints) {
+            // Not isolated: blending or overprinting inside reaches the art below the group.
             let alpha = constant_mask(s, page, n.opacity);
             s.push_mask(alpha);
             pushes += 1;

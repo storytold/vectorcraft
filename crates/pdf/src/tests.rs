@@ -38,6 +38,7 @@ mod long_clip;
 mod marks;
 mod measuring;
 mod mesh_export;
+mod object_blend;
 mod output;
 mod pdf13;
 mod pdfx;
