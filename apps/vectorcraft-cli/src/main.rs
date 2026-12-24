@@ -38,6 +38,14 @@ macro_rules! out {
         }
     }};
 }
+/// `eprintln!` that drops the message when stderr can't be written (its reader has gone, its disk is
+/// full) instead of panicking, so the exit status stays the command's own.
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
 
 /// The desktop app's agent settings (Preferences › AI Integrations), shared: plain `mcp` reads the
 /// closed-app choice and the agent folders the app saved.
@@ -72,7 +80,7 @@ fn stdout_failed(e: std::io::Error) -> ! {
     if e.kind() == std::io::ErrorKind::BrokenPipe {
         std::process::exit(0);
     }
-    eprintln!("vectorcraft-cli: can't write to stdout: {e}");
+    errln!("vectorcraft-cli: can't write to stdout: {e}");
     std::process::exit(1);
 }
 
@@ -259,7 +267,7 @@ fn main() -> ExitCode {
     let mut args = match text_args(std::env::args_os().skip(1)) {
         Ok(args) => args,
         Err(e) => {
-            let _ = writeln!(std::io::stderr(), "vectorcraft-cli: {e}");
+            errln!("vectorcraft-cli: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -291,13 +299,13 @@ fn main() -> ExitCode {
     };
     if subcommand != Some("mcp") {
         for warning in vectorcraft_text::font_folder_warnings() {
-            let _ = writeln!(std::io::stderr(), "vectorcraft-cli: warning: {warning}");
+            errln!("vectorcraft-cli: warning: {warning}");
         }
     }
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("vectorcraft-cli: {e}");
+            errln!("vectorcraft-cli: {e}");
             ExitCode::FAILURE
         }
     }
@@ -418,12 +426,12 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
     let backend: Box<dyn Backend> = if let Some(roots) = roots {
         // Every thread of this process, not only the server's: nothing reaches past the roots.
         file_access::confine_process(roots.clone());
-        eprintln!("vectorcraft-cli: files confined: {}", roots.describe());
+        errln!("vectorcraft-cli: files confined: {}", roots.describe());
         Box::new(accepting_grants(Headless::with_document().with_automation_roots(Some(roots)), allow_grants))
     } else if headless || safe_mode || allow_grants {
         Box::new(accepting_grants(with_stores(Headless::with_document()), allow_grants))
     } else if let Some(addr) = connect {
-        eprintln!("{CONNECT_DEPRECATED}");
+        errln!("{CONNECT_DEPRECATED}");
         // Explicit address: fail loudly if the app isn't there.
         let token = vectorcraft_mcp::control_token()?;
         Box::new(Remote::connect(&addr, &token).map_err(|e| format!("cannot connect to {addr}: {e}"))?)
@@ -438,7 +446,7 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
             None => Box::new(with_stores(Headless::with_document())),
         }
     };
-    eprintln!("vectorcraft-cli: MCP server on stdio ({})", backend.describe());
+    errln!("vectorcraft-cli: MCP server on stdio ({})", backend.describe());
     // The binary owns the logger, not the library: installing one here keeps an embedder that
     // uses `vectorcraft_mcp` free to bring its own. Silent until a client sends logging/setLevel.
     vectorcraft_mcp::logging::install();
@@ -715,7 +723,7 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
     // The process ends when the time is up, wherever the work is: OUT is written whole or not at all.
     std::thread::spawn(|| {
         std::thread::sleep(THUMBNAIL_TIME);
-        eprintln!("vectorcraft-cli: thumbnail: took longer than {} seconds", THUMBNAIL_TIME.as_secs());
+        errln!("vectorcraft-cli: thumbnail: took longer than {} seconds", THUMBNAIL_TIME.as_secs());
         std::process::exit(1);
     });
     let len = std::fs::metadata(input).map_err(|e| format!("{input}: {e}"))?.len();
@@ -723,7 +731,8 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
         return Err(format!("{input}: larger than {} MiB", THUMBNAIL_MAX_FILE >> 20));
     }
     if let Some(png) = embedded_thumbnail(input, size) {
-        return write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out)).map_err(|e| format!("{output}: {e}"));
+        return write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out), &mut std::io::stderr())
+            .map_err(|e| format!("{output}: {e}"));
     }
     // Opened as the app opens it: the fonts it carries, its type measured, its linked files read.
     let mut h = Headless::new();
@@ -734,7 +743,7 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
         .filter(|img| img.pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0))
         .ok_or_else(|| format!("{input}: the document shows nothing"))?;
     let png = img.to_png().map_err(|e| format!("{input}: {e}"))?;
-    write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out)).map_err(|e| format!("{output}: {e}"))
+    write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out), &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
 }
 
 /// The PNG `thumbnail` writes for a native document or template at `input` from the preview it
@@ -756,8 +765,9 @@ fn embedded_thumbnail(input: &str, size: u32) -> Option<Vec<u8>> {
 
 /// Writes `bytes` to a temporary file beside `out` and moves it over `out` with `rename`. When the
 /// temporary file can't be written or `rename` fails, this returns the error, removes the temporary
-/// file and leaves `out` unchanged; it never copies into `out`.
-fn write_whole(out: &Path, bytes: &[u8], rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
+/// file and leaves `out` unchanged; it never copies into `out`. When the temporary file can't be
+/// removed, a message on `log` (stderr) names it, and the error returned is still the first one.
+fn write_whole(out: &Path, bytes: &[u8], rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>, log: &mut impl Write) -> std::io::Result<()> {
     let name = out.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file name"))?;
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(name);
@@ -770,7 +780,9 @@ fn write_whole(out: &Path, bytes: &[u8], rename: impl FnOnce(&Path, &Path) -> st
     let written = written.and_then(|()| rename(&tmp, out));
     if written.is_err() {
         // Best effort: the temporary file is all there is to clean up.
-        let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = std::fs::remove_file(&tmp) {
+            let _ = writeln!(log, "vectorcraft-cli: can't remove {}: {e}", tmp.display());
+        }
     }
     written
 }
@@ -1106,11 +1118,39 @@ mod write_whole_tests {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let out = dir.path().join("out.png");
         std::fs::write(&out, b"old").unwrap_or_else(|e| panic!("{e}"));
-        let refused = write_whole(&out, b"new picture", |_, _| Err(std::io::Error::other("refused")));
+        let mut log = vec![];
+        let refused = write_whole(&out, b"new picture", |_, _| Err(std::io::Error::other("refused")), &mut log);
         assert!(refused.is_err());
+        assert!(log.is_empty(), "{}", String::from_utf8_lossy(&log));
         assert_eq!(std::fs::read(&out).unwrap_or_else(|e| panic!("{e}")), b"old");
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap_or_else(|e| panic!("{e}")).flatten().map(|e| e.file_name()).collect();
         assert_eq!(names, ["out.png"]);
+    }
+
+    /// A temporary file that can't be removed is named in a message. The error returned stays the
+    /// rename's, also when the message can't be written.
+    #[test]
+    fn a_temporary_file_that_cannot_be_removed_is_reported() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let out = dir.path().join("out.png");
+        // Removing a folder as a file fails on every system.
+        let replace_with_a_folder = |tmp: &std::path::Path, _: &std::path::Path| {
+            std::fs::remove_file(tmp)?;
+            std::fs::create_dir(tmp)?;
+            Err(std::io::Error::other("refused"))
+        };
+        let mut log = vec![];
+        let refused = write_whole(&out, b"new picture", replace_with_a_folder, &mut log);
+        assert_eq!(refused.map_err(|e| e.to_string()), Err("refused".to_string()));
+        let tmp = dir.path().join(format!(".out.png.{}.tmp", std::process::id()));
+        let log = String::from_utf8_lossy(&log);
+        assert!(log.starts_with(&format!("vectorcraft-cli: can't remove {}: ", tmp.display())), "{log}");
+
+        std::fs::remove_dir(&tmp).unwrap_or_else(|e| panic!("{e}"));
+        // An empty slice takes no bytes: every write to it fails.
+        let mut full: &mut [u8] = &mut [];
+        let refused = write_whole(&out, b"new picture", replace_with_a_folder, &mut full);
+        assert_eq!(refused.map_err(|e| e.to_string()), Err("refused".to_string()));
     }
 
     #[test]
@@ -1119,7 +1159,10 @@ mod write_whole_tests {
         let out = dir.path().join("out.png");
         let tmp = dir.path().join(format!(".out.png.{}.tmp", std::process::id()));
         std::fs::write(&tmp, b"someone else's").unwrap_or_else(|e| panic!("{e}"));
-        assert!(write_whole(&out, b"new picture", |tmp, out| std::fs::rename(tmp, out)).is_err());
+        let mut log = vec![];
+        assert!(write_whole(&out, b"new picture", |tmp, out| std::fs::rename(tmp, out), &mut log).is_err());
+        // Nothing of this run's is there to remove, so there is no message.
+        assert!(log.is_empty(), "{}", String::from_utf8_lossy(&log));
         assert_eq!(std::fs::read(&tmp).unwrap_or_else(|e| panic!("{e}")), b"someone else's");
         assert!(!out.exists());
     }
@@ -1129,7 +1172,7 @@ mod write_whole_tests {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let out = dir.path().join("out.png");
         std::fs::write(&out, b"old").unwrap_or_else(|e| panic!("{e}"));
-        write_whole(&out, b"new picture", |tmp, out| std::fs::rename(tmp, out)).unwrap_or_else(|e| panic!("{e}"));
+        write_whole(&out, b"new picture", |tmp, out| std::fs::rename(tmp, out), &mut std::io::sink()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(std::fs::read(&out).unwrap_or_else(|e| panic!("{e}")), b"new picture");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap_or_else(|e| panic!("{e}")).count(), 1);
     }
