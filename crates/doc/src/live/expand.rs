@@ -40,6 +40,10 @@ pub type EnterMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Box<dyn std::any::Any
 pub struct Hooks<'a> {
     /// Type as its glyph outlines, a symbol instance as its art (see [`Outliner`]).
     pub outline: Outliner<'a>,
+    /// Type in a clipping path as its glyph outlines alone, without shapes for its painted frame or
+    /// path or for its strokes, which are no part of the region (without this hook, `outline`
+    /// gives them).
+    pub outline_clip: Outliner<'a>,
     /// Outline the node at its drawing depth when evaluating print artwork.
     pub outline_at_depth: Option<DepthOutliner<'a>>,
     /// The art being evaluated supplies clipping geometry, where symbol instances add nothing.
@@ -57,6 +61,9 @@ pub struct Hooks<'a> {
     pub clip_appearance: Outliner<'a>,
     /// Expand artwork and bake appearance only for visible envelope output.
     pub visible_appearance_only: bool,
+    /// Leave the opacity mask of the live object itself and the masks of the art an envelope bends
+    /// out of the evaluation: only the region the art clips to is needed, which they do not change.
+    pub without_masks: bool,
     /// The art being evaluated is in a hidden object that [`Self::visible_appearance_only`] still
     /// evaluates for its geometry, such as a hidden clipping path: nothing in it paints.
     #[doc(hidden)]
@@ -73,8 +80,13 @@ pub struct Hooks<'a> {
     /// Charge generated nodes, or check cancellation with zero. After refusal, keep returning false.
     pub reserve: Option<&'a dyn Fn(usize) -> bool>,
     /// A clip group whose clipping path is type, as its glyph clip with the type's paint as
-    /// separate art, before an envelope maps it (`None` when it has no such clip).
+    /// separate art, before an envelope maps it (`None` to map the group as it is). Not called in
+    /// a clipping path, where the group gives only its region.
     pub separate_clip: Outliner<'a>,
+    /// Distort Appearance and Distort Pattern Fills: a clip group with its clipping path as the
+    /// region it clips to and what that path paints as separate art, which then bends as other art
+    /// does.
+    pub separate_clip_paint: Outliner<'a>,
     /// Mark the groups that hold the copies of distorted Repeaters
     /// ([`crate::NodeExtras::repeater_copies`]).
     pub mark_repeater_copies: bool,
@@ -126,15 +138,19 @@ impl Hooks<'_> {
         if let Some((appearance, pattern)) = hooks.painted_hooks { Self { appearance, pattern, painted_hooks: None, ..hooks } } else { hooks }
     }
 
-    /// Is `n` left unevaluated because it does not draw ([`Self::visible_appearance_only`])?
+    /// Is `n` left unevaluated because it does not draw ([`Self::visible_appearance_only`])? The art
+    /// of a template layer in a clipping path does not draw, but it adds to the region.
     pub(super) fn skips(&self, n: &Node) -> bool {
-        self.visible_appearance_only && (!n.visible || n.is_template())
+        self.visible_appearance_only && (!n.visible || (n.is_template() && !self.clipping))
     }
 
     fn outline_node(self, n: &Node) -> Option<Node> {
         match self.outline_at_depth {
             Some(o) => (o.outline)(n, o.level, o.clipping),
-            None => self.outline.and_then(|h| h(n)),
+            None => {
+                let clip = self.outline_clip.filter(|_| self.clipping && matches!(n.kind, NodeKind::Text(_)));
+                clip.or(self.outline).and_then(|h| h(n))
+            }
         }
     }
 }
@@ -192,6 +208,29 @@ impl Warper<'_> {
         (self.depth < MAX_HOOK_DEPTH).then_some(Self { depth: self.depth + 1, ..*self })
     }
 
+    /// Does the clipping path of clip group `n` draw a stroke or pattern fill that bends with the
+    /// art? In a clipping path, `n` gives only its region and paints nothing.
+    fn clip_paint_bends(&self, n: &Node) -> bool {
+        let strokes = self.options.distort_appearance && self.hooks.appearance.is_some();
+        let patterns = self.options.patterns() && self.hooks.pattern.is_some();
+        if !(strokes || patterns) || self.hooks.clipping || !n.clips() {
+            return false;
+        }
+        let bends = |i: &AppearanceItem| match i {
+            AppearanceItem::Fill(f) => patterns && f.visible && matches!(f.paint, Paint::Pattern { .. }),
+            AppearanceItem::Stroke(s) => strokes && s.visible && !s.paint.is_none() && s.width > 0.0 && s.brush.is_none(),
+        };
+        n.children().and_then(|c| c.first()).filter(|clip| clip.visible).is_some_and(|clip| match &clip.kind {
+            NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => clip.appearance.items.iter().any(bends),
+            NodeKind::Group { clip: false, .. } if clip.extras().clip_pieces => {
+                let mut any = false;
+                clip.walk(&mut |piece| any |= piece.appearance.items.iter().any(bends));
+                any
+            }
+            _ => false,
+        })
+    }
+
     fn map_generated(&self, node: &Node, before: usize) -> Option<Node> {
         // Remapping nodes already charged by their producer should use those reservations.
         // Keep that credit local to this output so a later sibling pays for its own work.
@@ -210,6 +249,15 @@ impl Warper<'_> {
         };
         let prepaid = Cell::new(prepaid);
         map_node(node, &Warper { prepaid: Some(&prepaid), ..*self })
+    }
+
+    /// Map `separated`, clip group `n` with what its clipping path paints as separate art. That art
+    /// has copies of the clipping path's opacity mask, and the mask can hold clip groups like `n`, so
+    /// the copies count against [`MAX_GENERATED`] before they are mapped. The placement budget pays
+    /// for each copy when it is mapped.
+    fn map_separated(&self, n: &Node, separated: &Node) -> Option<Node> {
+        let copies = separated.count_with_masks().saturating_sub(n.count_with_masks());
+        if Generating::charge_unplaced(copies) { map_node(separated, self) } else { None }
     }
 
     fn reserve_node(&self) -> bool {
@@ -253,6 +301,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         return map_plain_node(n, w);
     }
     // A hidden contour retains its effects, and a hidden clipping path still bakes its geometry effects.
+    // The art in a hidden clipping path that cannot clip stays unevaluated, as in a visible one.
     let hidden;
     let w = if w.hooks.skips(n) {
         hidden = Warper {
@@ -260,7 +309,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 appearance: w.hooks.appearance.filter(|_| w.hooks.clipping),
                 type_appearance: None,
                 painted_hooks: None,
-                visible_appearance_only: false,
+                visible_appearance_only: w.hooks.clipping,
                 geometry_only: true,
                 ..w.hooks
             },
@@ -271,12 +320,20 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         w
     };
     // The clip outline would replace clipping type with its unpainted glyphs, so its fills,
-    // strokes, frame and inline art are kept apart from the region first.
-    if n.clips()
+    // strokes, frame and inline art are kept apart from the region first. A clip group in a
+    // clipping path gives only its region, which the separate art would widen.
+    if !w.hooks.clipping
+        && n.clips()
         && n.children().and_then(|c| c.first()).is_some_and(|first| first.visible && matches!(first.kind, NodeKind::Text(_)))
         && let Some(separated) = w.hooks.separate_clip.and_then(|h| h(n))
     {
-        return map_node(&separated, w);
+        return w.map_separated(n, &separated);
+    }
+    // A bent stroke outline or pattern tile in the clipping path itself would change its region.
+    if w.clip_paint_bends(n)
+        && let Some(separated) = w.hooks.separate_clip_paint.and_then(|h| h(n))
+    {
+        return w.map_separated(n, &separated);
     }
     let deeper = w.deeper();
     // Distort Appearance: strokes and geometry effects bend with the art.
@@ -353,6 +410,11 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     {
         out.appearance.warp_linear_gradients(b, &|p| affine_near(w.f, p, w.eps));
     }
+    if w.hooks.without_masks
+        && let Some(extras) = out.extras_if_any()
+    {
+        extras.mask = None;
+    }
     // A linked opacity mask, and any mask of a design's copy in a graph, bends with the object it
     // masks; another unlinked one stays where it is.
     if let Some(m) = out.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| w.scope.moves(m)) {
@@ -360,7 +422,9 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         // A disabled mask, and the mask of an object that paints nothing, keeps its art, which does
         // not show, without generating more of it.
         let hidden = w.hidden || hooks.geometry_only || (m.disabled && hooks.visible_appearance_only);
-        m.art = Arc::new(map_node(&m.art, &Warper { hidden, hooks, scope: w.scope.mask_art(), ..*w })?);
+        let visible = m.art.visible;
+        let art = if hidden || m.disabled { Arc::clone(&m.art) } else { m.drawn_art() };
+        m.art = Arc::new(Node { visible, ..map_node(&art, &Warper { hidden, hooks, scope: w.scope.mask_art(), ..*w })? });
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
@@ -925,7 +989,28 @@ pub fn charging_unreserved<T>(build: impl FnOnce() -> T, count: impl FnOnce(&T) 
 
 /// [`expanded_group`] with [`Hooks`].
 pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
+    let unmasked;
+    let n = if hooks.without_masks && n.extras().mask.is_some() {
+        unmasked = n.clone().with_mask(None);
+        &unmasked
+    } else {
+        n
+    };
     expanded_group_from(n, || expand_live_hooks(n, hooks))
+}
+
+/// [`expanded_group_hooks`] for a clipping path, counted against [`MAX_GENERATED`]. The placement
+/// budget pays once for each object: what the evaluation reserved is not charged again. `None`
+/// when either limit refuses it.
+pub(crate) fn expanded_clip_group(n: &Node, hooks: Hooks) -> Option<Node> {
+    let before = PlacementBudget::left();
+    let art = expanded_group_hooks(n, hooks);
+    let fits = !PlacementBudget::active() || {
+        let reserved = before - PlacementBudget::left();
+        let uncharged = art.count_with_masks().saturating_sub(reserved);
+        PlacementBudget::charge_generated(uncharged)
+    };
+    Generating::charge_after_placement(art.count(), fits).then_some(art)
 }
 
 fn expanded_group_from(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Node {
@@ -1204,21 +1289,27 @@ impl Generating {
 
     /// Spend `n` objects; `false` (and nothing left) when there aren't that many.
     fn charge(n: usize) -> bool {
-        let fits = PlacementBudget::reserve(n)
-            && match GENERATED_LEFT.get() {
-                None => true,
-                Some(left) => {
-                    GENERATED_LEFT.set(Some(left.saturating_sub(n)));
-                    if n > left {
-                        PlacementBudget::refuse();
-                    }
-                    n <= left
-                }
-            };
-        if !fits {
+        Self::charge_after_placement(n, PlacementBudget::reserve(n))
+    }
+
+    /// [`Self::charge`] for objects the placement budget has taken (`placed`) or refused already.
+    fn charge_after_placement(n: usize, placed: bool) -> bool {
+        if placed {
+            return Self::charge_unplaced(n);
+        }
+        GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+        false
+    }
+
+    /// [`Self::charge`] without the placement budget, for objects that spend it some other way.
+    fn charge_unplaced(n: usize) -> bool {
+        let Some(left) = GENERATED_LEFT.get() else { return true };
+        GENERATED_LEFT.set(Some(left.saturating_sub(n)));
+        if n > left {
+            PlacementBudget::refuse();
             GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
         }
-        fits
+        n <= left
     }
 }
 
@@ -1249,45 +1340,74 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// ([`crate::TextObject::char_paint_outset`]): in an envelope they paint at their own weight
 /// around the bent glyphs, past its grid where the glyphs reach its edge (#6644). Strokes on
 /// type frames and baselines also count outside perspective, where the type path draws. With
-/// `symbols`, the outsets in the art of the symbols its instances show count too
-/// ([`crate::symbols::ArtBox::reach`]), those only their overrides show included
-/// ([`crate::SymbolBoxes::shown_art`]), grown by [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
+/// `symbols`, the strokes in inline graphics count ([`crate::SymbolBoxes::inline_outset`]), and so do
+/// the outsets in the art of the symbols its instances show ([`crate::symbols::ArtBox::reach`]), those
+/// only their overrides show included ([`crate::SymbolBoxes::shown_art`]), grown by
+/// [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
 /// does. Unpainted Repeater boundary subtrees are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
+    outset_of(nodes, symbols, Some(false))
+}
+
+/// [`max_outset`] where the nodes, when `turned`, can also be drawn at any angle and smaller: as a
+/// Repeat's copies, a symbol's instances, or steps that follow a spine, or measured in a turned frame.
+/// The strokes in inline graphics then count by [`crate::SymbolBoxes::inline_reach`].
+pub(crate) fn max_outset_turned(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: bool) -> f64 {
+    outset_of(nodes, symbols, Some(turned))
+}
+
+/// [`max_outset`] of the content of an envelope, which draws its type without the inline graphics.
+pub(crate) fn max_outset_enveloped(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
+    outset_of(nodes, symbols, None)
+}
+
+/// [`max_outset`], without the strokes in the inline graphics of the type in `nodes` when `turned` is
+/// `None`, and otherwise [`max_outset_turned`]. The Repeats and blends in `nodes` that turn their art
+/// turn the type in it too.
+fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>) -> f64 {
     let mut o = 0.0f64;
-    for n in nodes {
-        n.walk_art(&mut |c| {
-            o = o.max(c.appearance.outset());
-            if let NodeKind::Text(t) = &c.kind {
-                o = o.max(t.char_paint_outset());
-                if c.extras().perspective.is_none() {
-                    o = o.max(t.type_path_outset());
-                }
+    for c in nodes {
+        o = o.max(c.appearance.outset());
+        let (art, turns) = match &c.kind {
+            NodeKind::Repeat(r) => (r.repeated(), r.turns_copies()),
+            NodeKind::Blend { children, spec } => (children.as_slice(), spec.turns_steps()),
+            _ => (c.children().map_or(&[][..], |children| children.as_slice()), false),
+        };
+        if let NodeKind::Text(t) = &c.kind {
+            o = o.max(t.char_paint_outset());
+            if c.extras().perspective.is_none() {
+                o = o.max(t.type_path_outset());
             }
-            if let (Some(s), NodeKind::SymbolInstance { symbol, xf }) = (symbols, &c.kind)
-                && let Some(art) = s.art(symbol)
-            {
-                let reach = if s.art_strokes() {
-                    let (stretch, k) = (s.placed_stretch(symbol, *xf), c.art_stroke_scale());
-                    let shown = s.shown_art(c, symbol).map_or(0.0, |shown| shown.placed_reach(stretch, k));
-                    art.placed_reach(stretch, k).max(shown)
-                } else {
-                    0.0
-                };
-                o = o.max(reach + s.scaled_brush_pad(c, symbol));
+            if let (Some(s), Some(turned)) = (symbols, turned) {
+                o = o.max(if turned { s.inline_reach(t) } else { s.inline_outset(t) });
             }
-        });
+        }
+        if let (Some(s), NodeKind::SymbolInstance { symbol, xf }) = (symbols, &c.kind)
+            && let Some(art) = s.art(symbol)
+        {
+            let reach = if s.art_strokes() {
+                let (stretch, k) = (s.placed_stretch(symbol, *xf), c.art_stroke_scale());
+                let shown = s.shown_art(c, symbol).map_or(0.0, |shown| shown.placed_reach(stretch, k));
+                art.placed_reach(stretch, k).max(shown)
+            } else {
+                0.0
+            };
+            o = o.max(reach + s.scaled_brush_pad(c, symbol));
+        }
+        o = o.max(outset_of(art, symbols, turned.map(|turned| turned || turns)));
     }
     o
 }
 
 /// The farthest the character fills and strokes in symbol art `art` can paint past their glyphs in
-/// any direction ([`crate::TextObject::char_paint_radius`]), those in the art of the symbols its
-/// instances show included, stretched as the instances and the cells of Repeaters place them.
+/// any direction ([`crate::TextObject::char_paint_radius`]), or the strokes in the type's inline
+/// graphics, which also scale with it, past their room ([`crate::SymbolBoxes::inline_reach`]). The
+/// art of the symbols its instances show counts too, stretched as the instances and the cells of
+/// Repeaters place it.
 pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
     match &art.kind {
-        NodeKind::Text(t) => t.char_paint_radius(art.projection().as_ref()),
+        NodeKind::Text(t) => t.char_paint_radius(art.projection().as_ref()).max(symbols.inline_reach(t)),
         NodeKind::SymbolInstance { symbol, xf } => symbols.art(symbol).map_or(0.0, |own| {
             let shown = symbols.shown_art(art, symbol).map_or(0.0, |shown| shown.char_reach);
             own.char_reach.max(shown) * symbols.placed_stretch(symbol, *xf)
