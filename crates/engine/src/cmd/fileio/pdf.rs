@@ -626,11 +626,17 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
     Ok((bytes, notes))
 }
 
+/// How far (points) art may reach past every artboard before it counts as outside them: as far as
+/// PDF import leaves art unclipped past its page ([`vectorcraft_pdf::PAGE_EDGE_TOLERANCE`]), and a
+/// thousandth of a point for rounding.
+const PASTEBOARD_TOLERANCE: f64 = vectorcraft_pdf::PAGE_EDGE_TOLERANCE + 0.001;
+
+/// Does art of `doc` reach past every artboard by more than [`PASTEBOARD_TOLERANCE`]?
+///
 /// Measure a layer's own appearance when it paints or transforms its children. Check the
 /// children of plain layers individually so artwork on separate artboards counts separately.
-/// Tolerate rounding at the page edge, as in `Document::art_on_artboard`.
 fn has_pasteboard_art(doc: &Document) -> bool {
-    let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(1e-6, 1e-6)).collect();
+    let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(PASTEBOARD_TOLERANCE, PASTEBOARD_TOLERANCE)).collect();
     let symbols = doc.symbol_boxes();
     let mut objects: Vec<(&Node, bool, bool)> = doc.layers.iter().map(|layer| (layer.as_ref(), true, false)).collect();
     while let Some((node, measure_drawn, ancestor_hidden)) = objects.pop() {
