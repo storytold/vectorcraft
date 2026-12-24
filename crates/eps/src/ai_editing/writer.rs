@@ -69,7 +69,7 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 /// [`vectorcraft_doc::MAX_DEPTH`].
 pub(super) const MAX_NEST: u32 = 8;
 
-pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted type in a symbol's definition or an envelope's contents or with a pattern that can't be written as a pattern, and type with inline graphics, ruby or gradient paint, or fills, strokes, effects or an opacity mask of the object's own, is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted type in a symbol's definition or an envelope's contents or with a pattern that can't be written as a pattern, and type with inline graphics, ruby or gradient paint, or fills, strokes, effects or an opacity mask of the object's own, is written as its outlines in the editing data for other apps";
 pub(super) const PATTERNS: &str = "pattern fills whose tiles aren't a grid or whose art reaches past the tile, pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills nested more than 8 deep are written as their tiles cut to the shape in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
@@ -268,7 +268,8 @@ pub(super) struct Writer<'a> {
     /// art being written is in.
     hidden: u32,
     /// The `hidden` and `nest` values at which the objects of the opacity mask's art being written
-    /// are written: objects there may be written with their art styles.
+    /// are written: objects there may be written with their art styles, and type in it or in its
+    /// groups as type ([`Self::text`]).
     mask_level: Option<(u32, u32)>,
     /// The envelope contents currently being written ([`Self::envelope`]). Its level allows text
     /// objects to keep their type, and only the direct member can keep a text-variable binding.
@@ -1282,6 +1283,7 @@ impl<'a> Writer<'a> {
         let (state, gs, clip) = (self.state, self.gs, self.clip.take());
         let shown_by = std::mem::take(&mut self.shown);
         let (charges, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
+        let (texts, defined) = (self.texts.written(), self.defined_symbols.len());
         (self.state, self.gs) = (Some((false, false)), Some(Xy::OPAQUE));
         // The canvas draws the art's root even when it is hidden, and the reader puts a hidden object
         // in a group that doesn't draw it, so a hidden root is written shown.
@@ -1318,10 +1320,14 @@ impl<'a> Writer<'a> {
         let lines = std::mem::replace(&mut self.body, outer);
         self.shown = shown_by;
         if self.left_out_since(charges) {
-            // The art isn't written, nor are the variable bindings of its objects.
+            // The art isn't written, nor are the variable bindings of its objects or its type's stories.
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
+            // A committed definition may still refer to stories written after the mark.
+            if self.defined_symbols.len() == defined {
+                self.texts.take_back(texts);
+            }
             (self.state, self.gs, self.clip, self.block_end) = (state, gs, clip, usize::MAX);
             return false;
         }
@@ -1824,8 +1830,9 @@ impl<'a> Writer<'a> {
     // ---------- type ----------
 
     /// Type `n`: a text object stub naming its story in the text document ([`texts`]) when the
-    /// text document can hold it, on the layers or in an envelope's contents, outside opacity
-    /// masks, pattern tiles, envelopes in symbols' art and art cut to a clipping object; else its outlines
+    /// text document can hold it, on the layers, in the opacity masks of their objects or in an
+    /// envelope's contents, outside pattern tiles, envelopes and opacity masks in symbols' art,
+    /// opacity masks in envelopes' art and art cut to a clipping object; else its outlines
     /// ([`Self::outlined_text`]). A frame of threaded area type names the story of its thread,
     /// which its first frame holds.
     fn text(&mut self, n: &Node, xy: Xy) {
@@ -1837,10 +1844,18 @@ impl<'a> Writer<'a> {
         // A symbol definition is read as self-contained, single-frame stories.
         let thread = (!self.in_symbol).then(|| doc.text_threads.iter().find(|th| th.contains(&n.id))).flatten();
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
+        // The reader fills the type of the masks on the layers' objects, each text object a story of
+        // its own. It leaves out a symbol whose masks hold type, and compares an envelope with its
+        // drawn art before the type in the masks of its contents is made: with outlines there, the
+        // envelope is written as its art ([`Self::envelope`]).
+        let in_mask = self.mask_level.is_some_and(|(hidden, _)| hidden == self.hidden)
+            && !self.in_symbol
+            && self.defining.is_empty()
+            && self.contents_level.is_none();
         // Type that can't be a stub is written as its outlines, which count their own objects. The
         // reader doesn't open a symbol whose art holds an envelope of type: such type is written as
         // its outlines, which writes the envelope as its art.
-        if (self.hidden > 0 && contents.is_none())
+        if (self.hidden > 0 && contents.is_none() && !(in_mask && thread.is_none()))
             || self.clip.is_some()
             || (self.in_symbol && (!self.symbols_live || contents.is_some()))
             || (thread.is_none() && !texts::holds(n, t, self.wraps_held.contains(&n.id)))
@@ -1880,7 +1895,9 @@ impl<'a> Writer<'a> {
             }
             held
         });
-        let placed = if !held {
+        // Type whose attributes the text document can't all hold (a painted frame, say) would change
+        // what its mask shows.
+        let placed = if !held || (in_mask && self.texts.loses(t)) {
             None
         } else if let Some(thread) = thread {
             // A thread is checked for what it loses, in every frame, when its story is written.

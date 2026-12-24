@@ -198,9 +198,10 @@
 //! the first artboard's top-left corner. On the canvas ([`CANVAS_SIZE`] points square, y down) the
 //! artboards together are centered; each artboard's `RulerOrigin` is its top-left corner there, and
 //! `%AI3_TemplateBox` holds the canvas's center in art space. What the form above can't hold is written as plain filled and stroked paths, each such
-//! loss a warning: type the text document can't hold (in opacity masks, pattern tiles, symbols and
-//! art cut to a clipping object, mirrored, turned or unevenly scaled area type and type on a path, inline graphics, ruby,
-//! gradient paint, pattern paint in a symbol's definition or an envelope's contents or of a pattern that
+//! loss a warning: type the text document can't hold (threaded in opacity masks or there with
+//! attributes the text document doesn't hold, in the opacity masks of symbols' art, in pattern tiles,
+//! large-canvas symbols and art cut to a clipping object, mirrored, turned or unevenly scaled area type
+//! and type on a path, inline graphics, ruby, gradient paint, pattern paint in a symbol's definition or an envelope's contents or of a pattern that
 //! can't be written as a pattern, an appearance of its own) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients, gradients
 //! along or across a stroke and gradients without stops, with more than 256 stops or without extent

@@ -190,7 +190,7 @@ pub(super) fn symbols_hold_type(doc: &Document) -> bool {
 
 /// Does `n` or an object in it hold a text slot? Art deeper than any the reader keeps counts as
 /// holding one, so that the import fills or leaves out what it holds.
-fn holds_slot(n: &Node, depth: usize) -> bool {
+pub(super) fn holds_slot(n: &Node, depth: usize) -> bool {
     if ai::slot_of(n.name.as_deref()).is_some() || depth > MAX_GROUP_DEPTH {
         return true;
     }

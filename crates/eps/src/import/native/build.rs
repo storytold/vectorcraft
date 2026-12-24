@@ -2,6 +2,7 @@ use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
     comparison_samples, non_printing_in, on_page, pixels_compared,
 };
+use super::mask_type::{MaskPlaces, mask_type_made, masks_show_type, take_mask_type};
 use super::plan::{FlowedPathMatches, StoryReads, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
@@ -189,7 +190,7 @@ pub(super) fn alone_scale(structure: &Structure, data: &[u8], pages: &[(f64, f64
 #[derive(Default)]
 pub(super) struct ReadText {
     /// [`ai::text_frames`] of the copy, once scanned.
-    frames: Option<std::collections::HashMap<(u32, usize), kurbo::BezPath>>,
+    frames: Option<Arc<std::collections::HashMap<(u32, usize), kurbo::BezPath>>>,
     /// [`Texts::read`] of the copy, once read: `Some(None)` when it has no text document that can
     /// be read.
     texts: Option<Option<Texts>>,
@@ -211,9 +212,9 @@ impl ReadText {
     }
 
     /// The `/Art` path of each text object of `data` ([`ai::text_frames`]).
-    fn frames(&mut self, data: &[u8]) -> &std::collections::HashMap<(u32, usize), kurbo::BezPath> {
+    fn frames(&mut self, data: &[u8]) -> Arc<std::collections::HashMap<(u32, usize), kurbo::BezPath>> {
         self.forget_in_tests();
-        self.frames.get_or_insert_with(|| ai::text_frames(data))
+        self.frames.get_or_insert_with(|| Arc::new(ai::text_frames(data))).clone()
     }
 
     /// The text document of `data` ([`Texts::read`]), if it has one that can be read, with the widths
@@ -260,21 +261,25 @@ fn nothing_waits_on_page(structure: &Structure) -> bool {
 
 /// Does the text document of `data` (read as `structure`) make the type of every text object, those
 /// that don't show included, with at least one that shows, and none of them type that a look draws?
-/// The frames and the text document are read into `text` when it doesn't have them yet.
+/// Neither may the type of a symbol's art or of an opacity mask's art be left out. The frames and the
+/// text document are read into `text` when it doesn't have them yet.
 fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> bool {
     let mut infos = vec![];
     collect_slots(&structure.doc.layers, true, &mut infos);
     if !infos.iter().any(|i| i.shown) || infos.iter().any(|i| i.look.is_some()) {
         return false;
     }
-    place_frames(&mut infos, &structure.slot_frames, text.frames(data), structure.to_doc);
+    let scanned = text.frames(data);
+    place_frames(&mut infos, &structure.slot_frames, &scanned, structure.to_doc);
     let Some(texts) = text.texts(data, &structure.page_widths) else { return false };
     let mut read = StoryReads::of(Some(texts));
     let template = structure.template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
     // The symbols' type is made too: the page isn't there to draw it.
     let Some(symbol_text) = symbol_type_made(&structure.doc, &mut read, &structure.slot_frames, template) else { return false };
-    // Each slot needs its story, and the layers and symbols share the text limit.
-    if read.size_of_all(&infos).saturating_add(symbol_text) > MAX_TEXT {
+    let places = MaskPlaces { own: &structure.slot_frames, scanned: &scanned, template, to_doc: structure.to_doc };
+    let Some(mask_text) = mask_type_made(&structure.doc.layers, &mut read, places, MAX_TEXT - symbol_text) else { return false };
+    // Each slot needs its story, and the layers, symbols and masks share the text limit.
+    if read.size_of_all(&infos).saturating_add(symbol_text).saturating_add(mask_text) > MAX_TEXT {
         return false;
     }
     let stories = read.stories(&infos);
@@ -282,10 +287,23 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
         && make_slots(&infos, &stories, template, structure.to_doc, &mut vec![], |_| false).iter().all(Option::is_some)
 }
 
-/// Gives each of `infos` the frame or path of its text object, which `to_doc` takes to the document:
-/// the object's own, by its slot's id ([`Structure::slot_frames`]), or for an object that carries none,
-/// the first that `scanned` ([`ai::text_frames`]) has for its story and frame. Text objects of a file
-/// can share both, so one whose own path can't be read gets none: it keeps its story's frame.
+/// The frame or path in art space of the text object of slot `info`: the object's own, by its slot's
+/// id (`own`, [`Structure::slot_frames`]), or for an object that carries none, the first that
+/// `scanned` ([`ai::text_frames`]) has for its story and frame. Text objects of a file can share
+/// both, so one whose own path can't be read gets none: it keeps its story's frame.
+pub(super) fn frame_path<'a>(
+    info: &SlotInfo,
+    own: &'a std::collections::HashMap<NodeId, Option<kurbo::BezPath>>,
+    scanned: &'a std::collections::HashMap<(u32, usize), kurbo::BezPath>,
+) -> Option<&'a kurbo::BezPath> {
+    match own.get(&info.id) {
+        Some(own) => own.as_ref(),
+        None => info.story.and_then(|story| scanned.get(&(story, info.frame))),
+    }
+}
+
+/// Gives each of `infos` the frame or path of its text object ([`frame_path`]), which `to_doc` takes
+/// to the document.
 fn place_frames(
     infos: &mut [SlotInfo],
     own: &std::collections::HashMap<NodeId, Option<kurbo::BezPath>>,
@@ -293,11 +311,7 @@ fn place_frames(
     to_doc: Affine,
 ) {
     for info in infos {
-        let path = match own.get(&info.id) {
-            Some(own) => own.as_ref(),
-            None => info.story.and_then(|story| scanned.get(&(story, info.frame))),
-        };
-        info.art_path = path.map(|p| PathData::from_bezpath(&(to_doc * p.clone())));
+        info.art_path = frame_path(info, own, scanned).map(|p| PathData::from_bezpath(&(to_doc * p.clone())));
     }
 }
 
@@ -483,7 +497,7 @@ pub(super) fn build_weighing(
         placed_elsewhere,
         placed_pages,
         placed_eps,
-        envelopes_drawn,
+        mut envelopes_drawn,
         styles_read,
         text_paints,
         page_widths,
@@ -631,11 +645,12 @@ pub(super) fn build_weighing(
     let mut infos = vec![];
     collect_slots(&doc.layers, true, &mut infos);
     super::slots::limit_look_slots(&mut doc.layers, &mut infos, shown.len(), outlined);
-    place_frames(&mut infos, &slot_frames, text.frames(data), to_doc);
+    let scanned = text.frames(data);
+    place_frames(&mut infos, &slot_frames, &scanned, to_doc);
     let in_symbols = symbols_hold_type(&doc);
-    // Type asked for as outlines is the page's: the text objects that show, and the symbols' type,
-    // can't be filled.
-    if outlined && (in_symbols || infos.iter().any(|i| i.shown)) {
+    // Type asked for as outlines is the page's: the text objects that show, the symbols' type and that
+    // of the opacity masks of what shows can't be filled.
+    if outlined && (in_symbols || infos.iter().any(|i| i.shown) || doc.layers.iter().any(|l| masks_show_type(l))) {
         return Err("its type is to come in as outlines, which only its page has".into());
     }
     let texts = text.texts_with(data, text_paints, &page_widths);
@@ -656,6 +671,18 @@ pub(super) fn build_weighing(
         &mut page_fonts,
         &mut warnings,
     )?;
+    // Before the layers' slots are filled: a text object's own opacity mask goes to its type with it.
+    let mask_type = take_mask_type(
+        &mut doc,
+        &mut envelopes_drawn,
+        &mut read,
+        MaskPlaces { own: &slot_frames, scanned: &scanned, template: center, to_doc },
+        &slot_names,
+        &type_clips,
+        MAX_TEXT.saturating_sub(symbol_text),
+        &mut page_fonts,
+        &mut warnings,
+    )?;
     // The page's type inside an unread object's box comes in with the page's art that replaces the
     // object (see [`replace_unread`]), not in a text object.
     let unread_type = take_unread_type(&doc, frame.as_ref(), &unread, &unread_elsewhere, &mut shown);
@@ -664,7 +691,7 @@ pub(super) fn build_weighing(
     let as_outlines = page_type_elsewhere(infos.is_empty(), none_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
     take_type_proportions(&mut doc.setup, texts);
     // The stories' sizes are held to the limit before any is decoded.
-    if read.size_of_all(&infos).saturating_add(symbol_text) > MAX_TEXT {
+    if read.size_of_all(&infos).saturating_add(symbol_text).saturating_add(mask_type.size) > MAX_TEXT {
         return Err("it has too much text".into());
     }
     let stories = read.stories(&infos);
@@ -689,7 +716,7 @@ pub(super) fn build_weighing(
     };
     let short = content.iter().filter(|c| matches!(c, Content::Page(p) if p.iter().any(next_to_missing))).count();
     let framed = place_frame_paint(&mut doc, &infos, &mut content, &type_clips, &mut notes);
-    let mut empty = 0;
+    let mut empty = mask_type.left_out;
     let mut layers = std::mem::take(&mut doc.layers);
     let mut made = vec![];
     let mut filled = std::collections::HashMap::new();
@@ -850,6 +877,9 @@ pub(super) fn build_weighing(
             let NodeKind::Text(t) = &doc.node(*id)?.kind else { return None };
             Some((read.own_scale(*story, *frame)?, &**t))
         });
+        // The opacity masks' type is made at the art's scale, as the layers' is.
+        let in_masks = mask_type.in_masks(&doc, &read);
+        let kept = kept.chain(in_masks.iter().copied());
         // The symbols' type is made without the art's scale, which the styles are defined at.
         let scale = crate::import::ate::art_scale(to_doc);
         let in_symbols = symbol_text_objects(&doc);
@@ -2783,7 +2813,7 @@ fn unmark(nodes: &mut [Arc<Node>], shown: bool, prints: bool, exported: bool, fo
 /// Make the clipping groups in `layers` that their type clips ([`Structure::type_clips`]) clip by it,
 /// where its slot became one text object (`filled`). The page shows that type by what it clips, so
 /// it is never weighed as type the page doesn't draw ([`prune_unseen`]).
-fn clip_by_type(
+pub(super) fn clip_by_type(
     layers: &mut [Arc<Node>],
     type_clips: &std::collections::HashMap<NodeId, NodeId>,
     filled: &std::collections::HashMap<NodeId, Filled>,
