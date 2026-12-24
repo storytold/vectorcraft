@@ -770,31 +770,34 @@ pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
 
 /// Settle the groups of an object's flat pieces in `art` and its opacity masks
 /// ([`vectorcraft_doc::NodeExtras::object_pieces`]) for a document, which does not save their mark: a
-/// group whose 3D effect builds nothing loses its visible Pathfinder effects, which would combine the
-/// flat pieces.
-pub fn settle_object_pieces(doc: &Document, art: &mut Node) {
+/// group whose 3D effect builds nothing, or that is in a clipping path, which clips by the flat
+/// pieces, loses its visible Pathfinder effects, which would combine those pieces. `clipping` is set
+/// for art that is, or is in, a clipping path of the document; the art that a nested clip group
+/// clips is in none.
+pub fn settle_object_pieces(doc: &Document, art: &mut Node, clipping: bool) {
     fn holds(n: &Node) -> bool {
         n.extras().object_pieces
             || n.extras().mask.as_ref().is_some_and(|mask| holds(&mask.art))
             || n.children().into_iter().flatten().any(|child| holds(child))
     }
-    fn settle(doc: &Document, art: &mut Node) {
+    fn settle(doc: &Document, art: &mut Node, clipping: bool) {
         if art.extras().object_pieces {
-            if art.awaits_faces() && crate::three_d_bounds_art_in(Some(doc), art).is_none() {
+            if art.awaits_faces() && (clipping || crate::three_d_bounds_art_in(Some(doc), art).is_none()) {
                 art.appearance.effects.retain(Effect::goes_on_art);
             }
             art.extras_mut().object_pieces = false;
         }
         if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-            settle(doc, Arc::make_mut(&mut mask.art));
+            settle(doc, Arc::make_mut(&mut mask.art), false);
         }
-        for child in art.children_mut().into_iter().flatten() {
-            settle(doc, Arc::make_mut(child));
+        let clips = art.clips();
+        for (index, child) in art.children_mut().into_iter().flatten().enumerate() {
+            settle(doc, Arc::make_mut(child), if clips { index == 0 } else { clipping });
         }
     }
     // Most art holds none, and keeps the objects it shares.
     if holds(art) {
-        settle(doc, art);
+        settle(doc, art, clipping);
     }
 }
 

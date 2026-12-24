@@ -428,7 +428,7 @@ fn a_pathfinder_effect_combines_the_faces_of_a_bent_object() {
 
         // Expanded into a document, it draws the same faces.
         let mut settled = art;
-        crate::settle_object_pieces(&doc, &mut settled);
+        crate::settle_object_pieces(&doc, &mut settled, false);
         assert_eq!(painted_faces(&doc, &settled), combined, "{what}");
 
         // So does the Pathfinder effect listed before the 3D effect, and a second 3D effect after the
@@ -474,13 +474,53 @@ fn a_pathfinder_effect_leaves_the_flat_pieces_of_a_bent_object_apart() {
 
     // Expanded into a document, which saves no mark of the pieces, the group has no Pathfinder effect.
     let mut settled = art;
-    crate::settle_object_pieces(&doc, &mut settled);
+    crate::settle_object_pieces(&doc, &mut settled, false);
     let mut left = vec![];
     settled.walk(&mut |n| {
         assert!(!n.extras().object_pieces);
         left.extend(n.appearance.effects.iter().map(|e| e.id.clone()));
     });
     assert_eq!(left, ["threeD.extrude"]);
+}
+
+/// Bent type that clips a group clips by its flat characters, which have no 3D faces: expanded into a
+/// document, it has no Pathfinder effect, which would intersect them.
+#[test]
+fn a_pathfinder_effect_leaves_the_region_of_bent_clipping_type() {
+    let doc = Document::new(400.0, 400.0);
+    let rotate = fx("threeD.rotate", json!({}));
+    let clip = with_effects(&two_run_type(102), &[rotate.clone(), fx("pathfinder.intersect", json!({}))]);
+    let shown = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0));
+    let shown = Node::path(NodeId(103), shown, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let group = Node::new(NodeId(104), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true });
+    let clips = |art: &Node| {
+        let mut found = vec![];
+        art.walk(&mut |n| found.extend(n.children().filter(|_| n.clips()).and_then(|c| c.first()).cloned()));
+        found
+    };
+    let art = expand_live_deep(Some(&doc), &squeezed(group, EnvelopeOptions::default()));
+    let settled = |art: &Node| {
+        let mut art = art.clone();
+        crate::settle_object_pieces(&doc, &mut art, false);
+        art
+    };
+    let (bent, stored) = (clips(&art), clips(&settled(&art)));
+    assert_eq!((bent.len(), stored.len()), (1, 1));
+    assert!(bent[0].awaits_faces());
+    assert_eq!(stored[0].appearance.effects, [rotate]);
+    assert_eq!(crate::clip_outline(&stored[0]), crate::clip_outline(&bent[0]));
+
+    // The art that a clip group clips keeps its effects, also when that clip group is a clipping path.
+    let bent_type = with_effects(&two_run_type(105), &[extrude(), fx("pathfinder.intersect", json!({}))]);
+    let bent_type = expand_live_deep(Some(&doc), &squeezed(bent_type, EnvelopeOptions::default()));
+    let square = Node::path(NodeId(106), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::default());
+    let clip_group = |id: u64, children: Vec<Node>| {
+        Node::new(NodeId(id), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: true })
+    };
+    let nested = settled(&clip_group(107, vec![clip_group(108, vec![square.clone(), bent_type]), square]));
+    let mut kept = 0;
+    nested.walk(&mut |n| kept += usize::from(n.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id))));
+    assert_eq!(kept, 1);
 }
 
 /// Area type with a painted frame that has an effect of its own is exported with the faces the

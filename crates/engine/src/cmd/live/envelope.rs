@@ -375,7 +375,7 @@ pub(in super::super) fn envelope_art(d: &mut Document, n: &Node, expand: impl Fn
     if g.extras().envelope_edit_margin.is_some() {
         g.extras_mut().envelope_edit_margin = None;
     }
-    vectorcraft_render::effects::settle_object_pieces(d, &mut g);
+    vectorcraft_render::effects::settle_object_pieces(d, &mut g, crate::cmd::flatten::in_clipping_path(d, n.id));
     fix_ids(d, &mut g);
     // Outlined type's emoji take their pixels into the document.
     d.adopt_pixels(&mut g);

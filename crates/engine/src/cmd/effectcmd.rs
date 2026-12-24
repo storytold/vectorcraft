@@ -1859,7 +1859,7 @@ fn expand_node_except(
     if let Some(mut m) = m {
         // Art made from type takes its emoji's pixels into the document.
         d.adopt_pixels(&mut m);
-        effects::settle_object_pieces(d, &mut m);
+        effects::settle_object_pieces(d, &mut m, super::flatten::in_clipping_path(d, at));
         if let Some(slot) = d.node_mut(at) {
             *slot = m;
         }

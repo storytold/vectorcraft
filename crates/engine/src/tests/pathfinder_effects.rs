@@ -550,6 +550,41 @@ fn release_envelope_keeps_the_effect_of_a_group_in_it() {
     assert_eq!(united, [Some(2)], "only the group of the two bars");
 }
 
+/// An envelope of type that is the clipping path of a group clips by flat characters. Expanded, its
+/// art lists no Pathfinder effect, which would combine them; elsewhere it combines the 3D faces.
+#[test]
+fn expand_envelope_leaves_the_effect_of_type_off_a_clipping_path() {
+    for clips in [true, false] {
+        let mut s = session();
+        let r = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 60})).unwrap();
+        let text = NodeId(r["id"].as_u64().unwrap());
+        add_effect(&mut s, text, "threeD.rotate", true);
+        add_effect(&mut s, text, "pathfinder.intersect", true);
+        select(&mut s, &[text]);
+        let r = s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+        let holder = NodeId(r["id"].as_u64().unwrap());
+        // The envelope goes in a group with a rectangle over it.
+        let mut id = holder;
+        s.edit("test", |d, _| {
+            let mut envelope = d.node(holder).cloned().unwrap();
+            id = d.alloc_id();
+            envelope.id = id;
+            let NodeKind::Envelope { options, .. } = &mut envelope.kind else { panic!("an envelope") };
+            options.distort_appearance = false;
+            let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::basic(red(), Paint::None, 0.0));
+            d.node_mut(holder).unwrap().kind = NodeKind::Group { children: vec![envelope.into(), square.into()], clip: clips };
+            Ok(())
+        })
+        .unwrap();
+        select(&mut s, &[id]);
+        s.execute("object.envelope.expand", &json!({})).unwrap();
+        let mut listed = vec![];
+        node(&s, id).walk(&mut |n| listed.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        let kept: &[&str] = if clips { &["threeD.rotate"] } else { &["threeD.rotate", "pathfinder.intersect"] };
+        assert_eq!(listed, kept, "clips: {clips}");
+    }
+}
+
 /// Outline Stroke puts the fill and the outlined stroke of a path in a group, without the path's
 /// visible Pathfinder effect. One part alone is no group and keeps the effect listed.
 #[test]
