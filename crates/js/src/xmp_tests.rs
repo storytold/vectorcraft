@@ -451,7 +451,8 @@ fn malformed_and_huge_packets_are_refused() {
         "<rdf:Description>".repeat(200),
         "</rdf:Description>".repeat(200)
     );
-    assert_eq!(xmp::parse(&deep, &mut Registry::default()), Err(XmpError::TooLarge));
+    let refused = crate::tests::with_stack(1 << 20, || xmp::parse(&deep, &mut Registry::default()).err());
+    assert_eq!(refused, Some(XmpError::TooLarge));
     let huge = "x".repeat(xmp::MAX_BYTES + 1);
     assert_eq!(xmp::parse(&huge, &mut Registry::default()), Err(XmpError::TooLarge));
     let r = realm().run("new ExternalObject('lib:AdobeXMPScript'); var s = 'xxxxxxxx'; while (s.length < 9000000) s += s; try { new XMPMeta(s); 'read' } catch (e) { e.name + ': ' + e.message }");

@@ -15,6 +15,7 @@ mod color_flyout;
 mod font_menu;
 mod layers_locate;
 mod stop_popover;
+mod tool_options;
 mod tool_rail;
 mod typing_focus;
 
@@ -860,13 +861,13 @@ fn painted_text(h: &Harness, matches: impl Fn(&str) -> bool) -> Option<(Rect, Re
     })
 }
 
-/// The Tabs, Character, Paragraph and Links flyouts are tall enough for their empty states. In German, whose messages
+/// The Tabs, Paragraph and Links flyouts are tall enough for their empty states. In German, whose messages
 /// wrap onto more lines than the English ones, at the default flyout width and at a narrow one, every line of the
 /// message shows inside the flyout, and the Links message ends above the Link Information section.
 #[test]
 fn an_empty_state_flyout_shows_its_whole_message() {
     for width in [None, Some(259.0)] {
-        for (panel, needle) in [("tabs", "Tabstopps"), ("character", "Zeichenattribute"), ("paragraph", "Absatzattribute"), ("links", "Platzieren")] {
+        for (panel, needle) in [("tabs", "Tabstopps"), ("paragraph", "Absatzattribute"), ("links", "Platzieren")] {
             let mut h = Harness::new();
             h.app.session.prefs.interface_language = "de".into();
             let mut layout = h.layout();
@@ -1709,8 +1710,10 @@ fn cycle_options_uses_rendered_panel_flags() {
     }
 }
 
+/// With no text selected Paragraph has nothing to lay out, so its size stays, while Character sets
+/// new type and changes size. With text selected both do.
 #[test]
-fn empty_text_panels_do_not_cycle_display_sizes() {
+fn text_panels_cycle_display_sizes_only_with_text_to_set() {
     use egui::accesskit::Role;
 
     for (panel, title) in [("character", "Character"), ("paragraph", "Paragraph")] {
@@ -1736,13 +1739,21 @@ fn empty_text_panels_do_not_cycle_display_sizes() {
                 .expect("the active panel has a display-size button")
         };
         let (disabled, point) = button(&h);
-        assert!(disabled, "{panel} cannot change size without selected text");
-        h.click(point);
-        assert!(!hidden(&h.app), "clicking the disabled button keeps the panel's saved size");
-        assert!(h.app.run("window.panel.cycleOptions", params.clone()).is_err(), "{panel} has no text to lay out");
-        assert!(!hidden(&h.app), "{panel} did not change its saved size");
-        let (_, tooltip) = sizes::button(&h.app, panel).unwrap();
-        assert_eq!(tooltip.disabled_text.unwrap().as_str(), "Select text to change this panel's size");
+        if panel == "character" {
+            assert!(!disabled, "the panel shows new type's settings");
+            h.click(point);
+            assert!(hidden(&h.app));
+            h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+            assert!(!hidden(&h.app));
+        } else {
+            assert!(disabled, "{panel} cannot change size without selected text");
+            h.click(point);
+            assert!(!hidden(&h.app), "clicking the disabled button keeps the panel's saved size");
+            assert!(h.app.run("window.panel.cycleOptions", params.clone()).is_err(), "{panel} has no text to lay out");
+            assert!(!hidden(&h.app), "{panel} did not change its saved size");
+            let (_, tooltip) = sizes::button(&h.app, panel).unwrap();
+            assert_eq!(tooltip.disabled_text.unwrap().as_str(), "Select text to change this panel's size");
+        }
         let id = h.app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX"})).unwrap()["id"].clone();
         h.app.run("select.set", json!({"ids": [id]})).unwrap();
         h.frames(3);
@@ -1781,9 +1792,11 @@ fn text_panel_sizes_accept_caret_and_group_text_contexts() {
         h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
         assert!(!hidden(&h.app));
         h.app.run("select.none", json!({})).unwrap();
-        assert!(!sizes::button(&h.app, panel).unwrap().0);
-        assert!(h.app.run("window.panel.cycleOptions", params).is_err());
-        assert!(!hidden(&h.app));
+        // Character sets new type then.
+        let new_type = panel == "character";
+        assert_eq!(sizes::button(&h.app, panel).unwrap().0, new_type);
+        assert_eq!(h.app.run("window.panel.cycleOptions", params).is_ok(), new_type);
+        assert_eq!(hidden(&h.app), new_type);
     }
 }
 
@@ -1928,14 +1941,25 @@ fn an_icon_flyout_opens_with_the_focus_off_cycle_display_sizes() {
 }
 
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
-/// and Fold Lines, and every Image Trace control down to the top of its Advanced section, lies
-/// between the body's top and bottom, none scrolled or clipped away.
+/// and Fold Lines, every Image Trace control down to the top of its Advanced section, and every
+/// control 3D and Materials shows for an extruded object, lies between the body's top and bottom,
+/// none scrolled or clipped away.
 #[test]
 fn window_menu_floats_open_tall_enough_for_their_content() {
-    for (panel, title, until) in
-        [("assetExport", "Asset Export", None), ("foldLines", "Fold Lines", None), ("imageTrace", "Image Trace", Some("Advanced"))]
-    {
+    for (panel, title, until) in [
+        ("assetExport", "Asset Export", None),
+        ("foldLines", "Fold Lines", None),
+        ("imageTrace", "Image Trace", Some("Advanced")),
+        ("threeD", "3D and Materials", None),
+    ] {
         let mut h = Harness::new();
+        if panel == "threeD" {
+            // A window with room for the whole panel, and an extruded object for it to show.
+            h.screen = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1200.0));
+            h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 80})).unwrap();
+            h.app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {}})).unwrap();
+            h.frames(3);
+        }
         h.app.run("window.panel", json!({"panel": panel})).unwrap();
         assert!(floating_window(&h.layout(), panel).is_some(), "{panel} floats");
         h.frames(3);
@@ -1968,7 +1992,44 @@ fn window_menu_floats_open_tall_enough_for_their_content() {
             .map(|(node, r)| (node.role(), node.label().map(str::to_owned), *r))
             .collect();
         assert!(outside.is_empty(), "{panel}: controls outside its body {body:?}: {outside:?}");
+        if panel == "threeD" {
+            let export = drawn.iter().any(|(node, _)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Export 3D Object"));
+            assert!(export, "the panel's last button is drawn");
+        }
     }
+}
+
+/// Export 3D Object opens Asset Export large enough to show its export settings, down to the 3D format, above the
+/// Export button, and no larger than a small laptop's window.
+#[test]
+fn export_3d_object_opens_asset_export_with_its_settings_in_view() {
+    let mut h = Harness::new();
+    h.screen = Rect::from_min_max(Pos2::ZERO, pos2(1366.0, 768.0));
+    h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 80})).unwrap();
+    h.app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {}})).unwrap();
+    h.frames(3);
+    crate::panels::three_d::export_3d_object(&mut h.app).unwrap();
+    h.frames(3);
+    let window = floating_window(&h.layout(), "assetExport").expect("the panel floats").rect;
+    assert!(h.screen.contains_rect(window), "the panel opens at {window:?}, inside {:?}", h.screen);
+    let export = h.nodes.iter().find(|(_, node)| node.label() == Some("Export")).and_then(|(_, node)| node.bounds()).expect("Export is drawn");
+    // What is painted, against its clip: the accessibility bounds are clipped to the scroll area, so a cut off row passes.
+    for label in ["+ Add Scale", "3D Format:"] {
+        let (text, clip) = painted_text(&h, |text| text == label).unwrap_or_else(|| panic!("{label} is painted"));
+        assert!(clip.expand(0.5).contains_rect(text), "{label} at {text:?} is cut off at {clip:?}");
+        assert!(text.bottom() <= export.y0 as f32 + 0.5, "{label} at {text:?} is above Export at {export:?}");
+    }
+}
+
+/// In a small laptop's window, shorter than the size 3D and Materials floats at, the panel opens inside the window.
+#[test]
+fn the_three_d_panel_opens_inside_a_small_window() {
+    let mut h = Harness::new();
+    h.screen = Rect::from_min_max(Pos2::ZERO, pos2(1366.0, 768.0));
+    h.frames(3);
+    h.app.run("window.panel", json!({"panel": "threeD"})).unwrap();
+    let rect = floating_window(&h.layout(), "threeD").expect("the panel floats").rect;
+    assert!(h.screen.contains_rect(rect), "the panel opens at {rect:?}, inside {:?}", h.screen);
 }
 
 /// An unknown panel, a panel without display sizes or a missing `panel` is an error, and the
@@ -2403,6 +2464,9 @@ fn a_panel_picked_from_more_tabs_takes_the_strips_keyboard_focus() {
 #[test]
 fn a_key_a_panel_control_takes_rebuilds_the_menus() {
     let mut h = Harness::new();
+    // The end of the installed-font scan would build the menus again without the key.
+    vectorcraft_text::FontDb::global().family_list();
+    h.frames(2);
     let strip = h.named("Panels", egui::accesskit::Role::TabList).expect("a group's tab strip");
     h.click(h.empty_body_point(strip));
     assert!(h.strip_has_focus(), "a press in the group focuses its strip");
