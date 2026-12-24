@@ -29,8 +29,8 @@ mod texts;
 mod variables;
 
 #[cfg(test)]
-pub(super) use blends::BLENDS;
-pub(super) use blends::{counted_at_full_size, symbols_with_blends, unbaked_blends};
+pub(super) use blends::{BLENDS, FILE_OBJECTS_LOOKED_AT};
+pub(super) use blends::{FileBlends, counted_at_full_size, symbols_with_blends, unbaked_blends};
 #[cfg(test)]
 pub(super) use brushes::BRUSHES;
 #[cfg(test)]
@@ -410,6 +410,8 @@ pub(super) struct Writer<'a> {
     full_size_drawn: u32,
     /// On a large canvas, the symbols whose art draws a blend ([`blends::symbols_with_blends`]).
     pub(super) blend_symbols: HashSet<String>,
+    /// On a large canvas, whether the art of the placed files met so far can draw a blend.
+    pub(super) file_blends: blends::FileBlends,
     /// How many more objects the reader's blends may lay out ([`crate::import::BLEND_BUDGET`]).
     blend_budget: usize,
     /// How many blends with type in their key objects were written live, and how many text objects
@@ -541,6 +543,7 @@ impl<'a> Writer<'a> {
             full_size: HashMap::new(),
             full_size_drawn: 0,
             blend_symbols: HashSet::new(),
+            file_blends: blends::FileBlends::default(),
             blend_budget: crate::import::BLEND_BUDGET,
             typed_blends: (0, 0),
             has_text_wrap: None,
@@ -658,9 +661,12 @@ impl<'a> Writer<'a> {
 
     /// Whether the art of a symbol, `art`, may be written: the objects of the symbol art written
     /// so far stay within [`vectorcraft_doc::MAX_SYMBOL_NODES`], as in the PDF part (instances of
-    /// symbols that hold instances multiply). Past it the art is left out, with a warning.
-    fn take_symbol(&mut self, art: &Node) -> bool {
-        let total = self.symbol_nodes.saturating_add(art.count() as u64);
+    /// symbols that hold instances multiply). Past it the art is left out, with a warning. With
+    /// `masks`, for art that [`Self::node_on_canvas`] looks through with its opacity masks, their
+    /// objects count too.
+    fn take_symbol(&mut self, art: &Node, masks: bool) -> bool {
+        let objects = if masks { art.count_with_masks() } else { art.count() };
+        let total = self.symbol_nodes.saturating_add(objects as u64);
         if total > vectorcraft_doc::MAX_SYMBOL_NODES {
             self.warn(SYMBOL_LIMIT);
             return false;
@@ -1000,7 +1006,11 @@ impl<'a> Writer<'a> {
                     // placing through them needs room for the most objects it can make, and the
                     // objects it makes count.
                     let map = doc.symbol_slice_map(symbol, xf);
-                    let most = map.map_or(stained.count() as u64, |m| m.most_placed(&stained, doc));
+                    // Art placed at the document's own size is looked through with its opacity masks
+                    // ([`Self::node_on_canvas`]), which count then too.
+                    let masks = map.is_some() || full;
+                    let count = |art: &Node| if masks { art.count_with_masks() } else { art.count() } as u64;
+                    let most = map.map_or_else(|| count(&stained), |m| m.most_placed(&stained, doc));
                     let placed = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
                         let art = match map {
                             Some(m) => m.place(&stained, doc),
@@ -1010,8 +1020,8 @@ impl<'a> Writer<'a> {
                                 a
                             }
                         };
-                        let count = if map.is_some() { art.count_with_masks() } else { art.count() } as u64;
-                        (art, count)
+                        let objects = count(&art);
+                        (art, objects)
                     });
                     if let Some(mut art) = placed {
                         art.visible = true;
@@ -2050,7 +2060,7 @@ impl<'a> Writer<'a> {
                 let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
                 let (from, xf, full) = self.symbol_placement(&art.symbol, t.xf * ig.xf * doc.symbol_natural_xf(&art.symbol));
                 let Some(sym) = from.symbols.iter().find(|x| x.name == art.symbol) else { continue };
-                if !self.take_symbol(&sym.art) {
+                if !self.take_symbol(&sym.art, full) {
                     continue;
                 }
                 self.warn(LIVE);

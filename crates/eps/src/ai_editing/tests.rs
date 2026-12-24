@@ -19837,6 +19837,69 @@ fn blends_in_placed_documents_on_a_large_canvas_keep_their_step_count() {
     }
 }
 
+/// On a large canvas, a save looks into a placed file's art for blends once for all the placements of
+/// the file, on the layers and in the art of symbols whose instances are written as their art: at
+/// every object of a file without a blend, and no further than the blend of a file with one in
+/// front. Each placement keeps the steps that the blend makes on a plain canvas.
+#[test]
+fn placed_files_are_looked_into_for_blends_once_on_a_large_canvas() {
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    let frame = Rect::new(0.0, 0.0, 500.0, 100.0);
+    for blended in [false, true] {
+        let mut file = Document::new(500.0, 100.0);
+        let mut members: Vec<Node> = (0..200).map(|i| square(&mut file, Rect::new(f64::from(i), 50.0, 500.0, 60.0), Color::BLACK)).collect();
+        if blended {
+            members.insert(0, blend_across(&mut file, 400.0, BlendSpacing::Distance(25.0)));
+        }
+        let art = group(&mut file, members, false);
+        let placed = PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("squares.vectorcraft"),
+            key: format!("ai-editing-large-canvas-looked-into-once-{blended}"),
+            bounding: false,
+            page_box: Default::default(),
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", placed.key.as_bytes().to_vec());
+        prime(&placed, blob.bytes.clone(), (file, art, frame));
+        // `placements` of the file on the layer, and `instances` of a symbol of a blend and the file.
+        let document = |placements: u32, instances: u32| {
+            let mut doc = Document::new(600.0, 100.0);
+            doc.images.insert(placed.key.clone(), blob.clone());
+            for i in 0..placements {
+                let p = PlacedDocument { xf: Affine::translate((f64::from(i), 0.0)), ..placed.clone() };
+                let n = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+                put(&mut doc, n);
+            }
+            let blend = blend_across(&mut doc, 400.0, BlendSpacing::Distance(25.0));
+            let inner = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed.clone())));
+            let holder = group(&mut doc, vec![blend, inner], false);
+            doc.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(holder), dynamic: false });
+            for i in 0..instances {
+                let n = instance(&mut doc, "Holder", Affine::translate((f64::from(i), 0.0)));
+                put(&mut doc, n);
+            }
+            doc.with_placed_art().into_owned()
+        };
+        let doc = on_large_canvas(document(8, 8));
+        let read = placed.art_read(Some(&doc)).0.unwrap();
+        writer::FILE_OBJECTS_LOOKED_AT.with(|n| n.set(0));
+        assert!(program(&doc).contains("%AI24_LargeCanvasScale: 10\n"));
+        let looked = writer::FILE_OBJECTS_LOOKED_AT.with(std::cell::Cell::get);
+        // The group, and its first member with the blend or all 200 without one.
+        assert_eq!(looked, if blended { 2 } else { read.art.count_with_masks() }, "blended: {blended}");
+        assert!(read.art.count_with_masks() > 200, "blended: {blended}");
+
+        let doc = document(3, 0);
+        let plain = paths_held(read_back(&doc).layers[0].children().unwrap());
+        assert!(plain >= 3 * 200, "blended: {blended}: {plain} paths");
+        let back = read_back(&on_large_canvas(doc));
+        assert_eq!(paths_held(back.layers[0].children().unwrap()), plain, "blended: {blended}");
+    }
+}
+
 /// On a large canvas, a blend in the opacity mask of an object in a blend, or in an envelope written
 /// as its distorted art, is written with the steps it makes on a plain canvas.
 #[test]

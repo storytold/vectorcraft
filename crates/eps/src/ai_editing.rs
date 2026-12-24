@@ -481,8 +481,12 @@ fn export_held_inner(
         }
         d
     });
-    let blend_symbols = if scale == 1.0 { HashSet::new() } else { writer::symbols_with_blends(doc) };
-    let full_size = if scale == 1.0 { HashMap::new() } else { writer::counted_at_full_size(doc, &doc.layers, &blend_symbols, 1.0 / scale) };
+    let mut file_blends = writer::FileBlends::default();
+    let (mut blend_symbols, mut full_size) = (HashSet::new(), HashMap::new());
+    if scale != 1.0 {
+        blend_symbols = writer::symbols_with_blends(doc, &mut file_blends);
+        full_size = writer::counted_at_full_size(doc, &doc.layers, &blend_symbols, &mut file_blends, 1.0 / scale);
+    }
     // Symbols are defined at their own size, whatever the canvas.
     let symbol_doc = doc;
     let doc = reduced.as_ref().unwrap_or(doc);
@@ -501,6 +505,7 @@ fn export_held_inner(
     w.canvas_scale = scale;
     w.full_size = full_size;
     w.blend_symbols = blend_symbols;
+    w.file_blends = file_blends;
     w.unbaked_blends = unbaked_blends;
     w.symbol_doc = symbol_doc;
     w.texts.canvas_scale = scale;
