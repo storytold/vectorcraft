@@ -6881,8 +6881,10 @@ rules for these objects:
   `iterator()` ran. A property with more parts than can be reached is
   given whole: `skipSubtree()` or the next property follows it, and a `next()` that goes into it throws `… the XMP data
   is too large`, after which the walk goes on with the next property. Every prefix in a path
-  is the one registered when `next()` runs. A path names a property by its prefix or alias, so when that prefix or alias
-  is deleted and registered again for something else, a later lookup finds what it stands for then. After `deleteNamespace`, `next()` throws `… the metadata uses a namespace that
+  is the one registered when `next()` runs. A later lookup uses the prefixes and aliases registered
+  then. An alias, or the prefix of a field or qualifier, that was deleted and registered again for something else leads
+  to what it stands for at the lookup. The first prefix in a path must still stand for the `namespace`, or the lookup
+  throws. After `deleteNamespace`, `next()` throws `… the metadata uses a namespace that
   is not registered` for a property, field or qualifier in that namespace, and the walk goes on with the next property.
 - `XMPMeta.registerAlias` makes a name stand for a property, or for the first or `x-default` item of an array, and every
   member that takes a path follows it. Metadata that already has a property with the alias's own name keeps it, and
