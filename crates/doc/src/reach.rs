@@ -106,7 +106,9 @@ fn sample_profile(st: &StrokeLayer, profile: &WidthProfile, closed: bool, u: f64
 /// (left, right) width factors where `p`'s nearest point on the subpath `segs` sits (segment `i`
 /// at `t`): the profile at that fraction of the subpath's length, or wider where an end of the
 /// segment is a corner. The stroke draws the sides there straight to the corner's join and inner
-/// meeting point, which can lie outside the exact width all along the segment.
+/// meeting point, which can lie outside the exact width all along the segment. A closed subpath of
+/// one curve has its corner's width at the corner only ([`corner_widths`]): [`other_half`] and
+/// [`StrokeLayer::seam_step`] take in what else its corner adds.
 fn profile_at(
     st: &StrokeLayer,
     profile: &WidthProfile,
@@ -116,6 +118,9 @@ fn profile_at(
     closed: bool,
     (i, t): (usize, f64),
 ) -> (f64, f64) {
+    if let Some(w) = corner_widths(st, profile, segs, closed, t) {
+        return w;
+    }
     let n = segs.len();
     let before = lens[..i].iter().sum::<f64>();
     let mut w = sample_profile(st, profile, closed, (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / total);
@@ -131,6 +136,57 @@ fn profile_at(
         }
     }
     w
+}
+
+/// The one of the (left, right) width factors `(l, r)` that counts at `p`, whose nearest point on
+/// `seg` is at `t`. Nearest to a segment's end, `p` is beside a join or past a cap, which spans the
+/// widths of both sides.
+fn factor_on_side(seg: &PathSeg, t: f64, p: Point, (l, r): (f64, f64)) -> f64 {
+    if at_end(t) {
+        return l.max(r);
+    }
+    if (p - seg.eval(t)).dot(left(tangent(seg, t))) >= 0.0 { l } else { r }
+}
+
+/// Is the parameter `t` at an end of its segment?
+fn at_end(t: f64) -> bool {
+    t <= 1e-9 || t >= 1.0 - 1e-9
+}
+
+/// The left normal of the unit tangent `t`: left of the direction of travel, y down.
+fn left(t: Vec2) -> Vec2 {
+    Vec2::new(t.y, -t.x)
+}
+
+/// The curve of the subpath `segs` when it is a closed one of one curve with a corner where it
+/// closes.
+fn cornered_loop(segs: &[PathSeg], closed: bool) -> Option<&PathSeg> {
+    match segs {
+        [seg] if closed && kink(seg, seg) => Some(seg),
+        _ => None,
+    }
+}
+
+/// The point nearest to `p`, as its parameter and its distance, on the half of a
+/// [`cornered_loop`] that does not hold `t`, the parameter of the point nearest to `p` on the whole
+/// curve. Near the corner the stroke along the wider end of the curve can paint past the narrower
+/// end, which is nearer. `None` for other subpaths, and where that half comes nearest at one of its
+/// ends: from the middle of the curve the curve runs on toward `p`, and at the corner `p` is behind
+/// that end, or past the corner, which [`corner_widths`] measures.
+fn other_half(segs: &[PathSeg], closed: bool, t: f64, p: Point) -> Option<(f64, f64)> {
+    let seg = cornered_loop(segs, closed)?;
+    let from = if t < 0.5 { 0.5 } else { 0.0 };
+    let nr = seg.subsegment(from..from + 0.5).nearest(p, 1e-9);
+    (!at_end(nr.t)).then_some((from + 0.5 * nr.t, nr.distance_sq.sqrt()))
+}
+
+/// The wider (left, right) width factors of those the outline has coming in to and going out of the
+/// corner of a [`cornered_loop`], where its join has both. `None` for other subpaths and where `t`
+/// is not at the corner.
+fn corner_widths(st: &StrokeLayer, profile: &WidthProfile, segs: &[PathSeg], closed: bool, t: f64) -> Option<(f64, f64)> {
+    cornered_loop(segs, closed).filter(|_| at_end(t))?;
+    let (into, out) = st.seam_widths(profile);
+    Some((into.0.max(out.0), into.1.max(out.1)))
 }
 
 /// Does the curvature of `seg` stay below one over `side` all along it? A curve's first derivative
@@ -448,15 +504,18 @@ impl StrokeLayer {
             let squared = self.profile.is_none() && self.stops_at_corners(closed);
             // Every segment near enough to reach `p`: with a width profile the wider side of a
             // farther segment can paint past the nearest one, so the nearest alone is not enough.
-            let near = segs.iter().enumerate().filter_map(|(i, s)| {
+            // The two ends of a loop of one curve count like two segments.
+            let profiled = self.profile.is_some() && dash_caps.is_none();
+            let near = segs.iter().enumerate().flat_map(|(i, s)| {
                 let nr = s.nearest(p, 1e-9);
-                (nr.distance_sq.sqrt() <= full + tol).then_some((i, nr))
+                let first = Some((i, nr.t, nr.distance_sq.sqrt())).filter(|n| n.2 <= full + tol);
+                let other = first.filter(|_| profiled).and_then(|_| other_half(&segs, closed, nr.t, p));
+                first.into_iter().chain(other.map(|(t, d)| (i, t, d)))
             });
             // The lengths are only needed when a profiled candidate reaches `p`; compute them
             // once for the whole subpath rather than once per candidate.
             let mut lengths: Option<(Vec<f64>, f64)> = None;
-            for (i, nr) in near {
-                let d = nr.distance_sq.sqrt();
+            for (i, t, d) in near {
                 let factor = if dash_caps.is_some() {
                     full / half.max(1e-12)
                 } else {
@@ -466,29 +525,21 @@ impl StrokeLayer {
                             let total = lens.iter().sum::<f64>().max(1e-12);
                             (lens, total)
                         });
-                        let (l, rt) = profile_at(self, pr, &segs, lens, *total, closed, (i, nr.t));
-                        // Nearest to a segment's end, `p` is beside a join or past a cap, which
-                        // spans the widths of both sides.
-                        let at_end = nr.t <= 1e-9 || nr.t >= 1.0 - 1e-9;
-                        // Left of the direction of travel (y down) reads the left width.
-                        let tn = tangent(&segs[i], nr.t);
-                        let left = (p - segs[i].eval(nr.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
-                        if at_end {
-                            l.max(rt)
-                        } else if left {
-                            l
-                        } else {
-                            rt
-                        }
+                        factor_on_side(&segs[i], t, p, profile_at(self, pr, &segs, lens, *total, closed, (i, t)))
                     })
                 };
-                if d <= half * factor.max(0.0) + tol && on_side(region, d) && (!squared || self.paints_at_end(&segs, closed, (i, nr.t), p, half, tol))
-                {
+                if d <= half * factor.max(0.0) + tol && on_side(region, d) && (!squared || self.paints_at_end(&segs, closed, (i, t), p, half, tol)) {
                     return true;
                 }
             }
             if full <= 0.0 {
                 continue;
+            }
+            // Within the triangle's own reach: `in_convex` lets a thin one reach past its tips.
+            if self.seam_step(&segs, closed, half).is_some_and(|[at, a, b]| {
+                p.distance(at) <= at.distance(a).max(at.distance(b)) + tol && in_convex(&[at, a, b], p, tol) && on_side(region, f64::INFINITY)
+            }) {
+                return true;
             }
             if self.join == LineJoin::Miter
                 && joints(&segs, closed).any(|(at, t_in, t_out)| {
@@ -599,6 +650,9 @@ impl StrokeLayer {
             }
             if full <= 0.0 {
                 continue;
+            }
+            if self.seam_step(&segs, closed, half).and_then(|step| segment_in_convex(&step, a, b)).is_some_and(on_side) {
+                return true;
             }
             if self.join == LineJoin::Miter
                 && joints(&segs, closed).any(|(at, t_in, t_out)| {
@@ -848,18 +902,12 @@ impl StrokeLayer {
         let side_clearance = |lam: f64, al: &SubpathArcLen| -> f64 {
             let p = ca.lerp(cb, lam);
             let n = seg.nearest(p, 1e-9);
-            let (lw, rw) = profile_at_prefix(self, pr, sub.segs, al, sub.closed, i, n.t);
-            let at_end = n.t <= 1e-9 || n.t >= 1.0 - 1e-9;
-            let tn = tangent(&seg, n.t);
-            let left = (p - seg.eval(n.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
-            let factor = if at_end {
-                lw.max(rw)
-            } else if left {
-                lw
-            } else {
-                rw
+            let clearance = |t: f64, d: f64| {
+                let factor = factor_on_side(&seg, t, p, profile_at_prefix(self, pr, sub.segs, al, sub.closed, i, t));
+                d - half * factor.max(0.0)
             };
-            n.distance_sq.sqrt() - half * factor.max(0.0)
+            let nearest = clearance(n.t, n.distance_sq.sqrt());
+            other_half(sub.segs, sub.closed, n.t, p).map_or(nearest, |(t, d)| nearest.min(clearance(t, d)))
         };
         let refine_interval = |mut a_l: f64, mut b_l: f64, al: &SubpathArcLen| -> bool {
             const INV_PHI: f64 = 0.618_033_988_749_894_9;
@@ -927,6 +975,29 @@ impl StrokeLayer {
             queue.sort_by(|x, y| y.0.total_cmp(&x.0));
         }
         false
+    }
+
+    /// The (left, right) factors of `profile` just before and just after the point where a closed
+    /// subpath closes, as the outline steps there.
+    fn seam_widths(&self, profile: &WidthProfile) -> ((f64, f64), (f64, f64)) {
+        let start = self.profile_start_norm();
+        if start == 0.0 { profile.seam_limits() } else { profile.around(1.0 - start) }
+    }
+
+    /// The triangle this stroke, `half` wide each side at full width, paints on the inner side of
+    /// the corner of a [`cornered_loop`] when its width profile has another width there coming in
+    /// than going out. The inner side runs from the end of the curve's stroke at the first width
+    /// through the corner, and steps to the second width straight across, which can lie past the
+    /// curve on its other side. `None` without such a step.
+    fn seam_step(&self, segs: &[PathSeg], closed: bool, half: f64) -> Option<[Point; 3]> {
+        let (profile, seg) = (self.profile.as_ref()?, cornered_loop(segs, closed)?);
+        let ((left_in, right_in), (left_out, right_out)) = self.seam_widths(profile);
+        // The normals at the curve's end and start, on the side the path turns to.
+        let (n_in, n_out) = (left(tangent(seg, 1.0)), left(tangent(seg, 0.0)));
+        let turn = tangent(seg, 0.0).dot(n_in);
+        let (side, w_in, w_out) = if turn > 0.0 { (half, left_in, left_out) } else { (-half, right_in, right_out) };
+        let at = seg.start();
+        (turn != 0.0 && w_in > 0.0 && w_out > 0.0 && w_in != w_out).then(|| [at, at + n_out * (side * w_in), at + n_in * (side * w_out)])
     }
 
     /// Does this stroke draw a dot for a subpath that never leaves its first point? A round or a
@@ -1193,6 +1264,9 @@ impl SubpathArcLen {
 
 /// O(1) prefix-indexed equivalent of [`profile_at`].
 fn profile_at_prefix(st: &StrokeLayer, profile: &WidthProfile, segs: &[PathSeg], al: &SubpathArcLen, closed: bool, i: usize, t: f64) -> (f64, f64) {
+    if let Some(w) = corner_widths(st, profile, segs, closed, t) {
+        return w;
+    }
     let n = segs.len();
     let before = al.prefix[i];
     let mut w = sample_profile(st, profile, closed, (before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / al.total);
@@ -1238,7 +1312,7 @@ impl SubpathCtx<'_> {
         } else {
             None
         };
-        self.hits_seg_nr(stroke, i, p, nr, d, al_ref)
+        self.hits_seg_nr(stroke, i, p, (nr.t, d), al_ref)
     }
 
     fn hits_seg_with(&self, stroke: &StrokeLayer, i: usize, p: Point, al: Option<&SubpathArcLen>) -> bool {
@@ -1247,30 +1321,30 @@ impl SubpathCtx<'_> {
         if d > self.full {
             return false;
         }
-        self.hits_seg_nr(stroke, i, p, nr, d, al)
+        self.hits_seg_nr(stroke, i, p, (nr.t, d), al)
     }
 
-    fn hits_seg_nr(&self, stroke: &StrokeLayer, i: usize, p: Point, nr: craft_geom::kurbo::Nearest, d: f64, al: Option<&SubpathArcLen>) -> bool {
+    /// Does the stroke along `self.segs[i]` paint `p`, which is `d` from its nearest point on that
+    /// segment, at `t`? With a width profile the other end of a [`cornered_loop`] counts too.
+    fn hits_seg_nr(&self, stroke: &StrokeLayer, i: usize, p: Point, (t, d): (f64, f64), al: Option<&SubpathArcLen>) -> bool {
+        self.hits_from(stroke, i, p, (t, d), al)
+            || (self.dash_caps.is_none()
+                && stroke.profile.is_some()
+                && other_half(self.segs, self.closed, t, p).is_some_and(|other| self.hits_from(stroke, i, p, other, al)))
+    }
+
+    /// Does the stroke paint `p` from the point at `t` of `self.segs[i]`, which is `d` from it?
+    fn hits_from(&self, stroke: &StrokeLayer, i: usize, p: Point, (t, d): (f64, f64), al: Option<&SubpathArcLen>) -> bool {
         let factor = if self.dash_caps.is_some() {
             self.full / self.half.max(1e-12)
         } else if let (Some(pr), Some(al)) = (&stroke.profile, al) {
-            let (l, rt) = profile_at_prefix(stroke, pr, self.segs, al, self.closed, i, nr.t);
-            let at_end = nr.t <= 1e-9 || nr.t >= 1.0 - 1e-9;
-            let tn = tangent(&self.segs[i], nr.t);
-            let left = (p - self.segs[i].eval(nr.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
-            if at_end {
-                l.max(rt)
-            } else if left {
-                l
-            } else {
-                rt
-            }
+            factor_on_side(&self.segs[i], t, p, profile_at_prefix(stroke, pr, self.segs, al, self.closed, i, t))
         } else {
             1.0
         };
         d <= self.half * factor.max(0.0)
             && self.on_side(p, d)
-            && (!self.squared || stroke.paints_at_end(self.segs, self.closed, (i, nr.t), p, self.half, 0.0))
+            && (!self.squared || stroke.paints_at_end(self.segs, self.closed, (i, t), p, self.half, 0.0))
     }
 }
 
@@ -1945,6 +2019,112 @@ mod tests {
         let (low, round) = (stroke(12.0, |s| s.miter_limit = 1.6), stroke(12.0, |s| s.join = LineJoin::Round));
         for (what, st) in [("beveled by the limit", low), ("a round join", round)] {
             assert!(!st.hits(&bp, FillRule::NonZero, on, 0.1) && !across(&st, on.x), "{what}");
+        }
+    }
+
+    /// [`teardrop`] four times as large, starting upward, or downward with `up` -1.
+    fn large_teardrop(up: f64) -> BezPath {
+        let mut bp = BezPath::new();
+        bp.move_to((0.0, 0.0));
+        bp.curve_to((160.0, -120.0 * up), (160.0, 120.0 * up), (0.0, 0.0));
+        bp.close_path();
+        bp
+    }
+
+    /// A stroke on a loop of one curve that is 20 pt wide each side at one end of the curve and 2 pt
+    /// at the other. A click beside the narrow end hits where the wide end paints past it, and a
+    /// click farther along misses between the profile's width there and the wide end's.
+    #[test]
+    fn clicks_hit_the_wide_end_of_a_loop_of_one_curve_past_its_narrow_end() {
+        let taper = |a: f64, b: f64| WidthProfile { points: vec![(0.0, a, a), (1.0, b, b)] };
+        // The same widths along the path, from a profile that starts halfway along it.
+        let halfway = WidthProfile { points: vec![(0.0, 0.55, 0.55), (0.5, 0.1, 0.1), (0.5, 1.0, 1.0), (1.0, 0.55, 0.55)] };
+        // The narrow end is the lower side of the loop when `y` is 1.
+        for (name, up, profile, start, y) in [
+            ("a wide start", 1.0, taper(1.0, 0.1), 0.0, 1.0),
+            ("a wide end", 1.0, taper(0.1, 1.0), 0.0, -1.0),
+            ("a wide start, reversed path", -1.0, taper(1.0, 0.1), 0.0, -1.0),
+            ("a profile start halfway", 1.0, halfway, 0.5, 1.0),
+        ] {
+            let bp = large_teardrop(up);
+            for (align, weight) in [(StrokeAlign::Center, 40.0), (StrokeAlign::Inside, 20.0), (StrokeAlign::Outside, 20.0)] {
+                for dash in [None, Some(Dash { pattern: vec![7.0, 4.0], offset: 0.0, align_corners: false })] {
+                    let what = format!("{name}, {align:?}, dashed {}", dash.is_some());
+                    let st = stroke(weight, |s| {
+                        (s.align, s.join, s.dash) = (align, LineJoin::Round, dash);
+                        (s.profile, s.profile_start) = (Some(profile.clone()), start);
+                    });
+                    let (inside, outside) = (align != StrokeAlign::Outside, align != StrokeAlign::Inside);
+                    for (at, painted) in [
+                        // Beside the narrow end, in the loop and out of it, and past the corner.
+                        ((12.0, 4.0), inside),
+                        ((11.0, 12.5), outside),
+                        ((-10.0, 0.0), outside),
+                        // 14 pt from the narrow half, where it is 8 pt wide, in the loop and out of it.
+                        ((90.0, 19.75), false),
+                        ((90.0, 47.75), false),
+                    ] {
+                        let p = Point::new(at.0, at.1 * y);
+                        assert_eq!(st.hits(&bp, FillRule::NonZero, p, 0.1), painted, "{what}: {p:?}");
+                        let beside = p + Vec2::new(0.01, 0.0);
+                        assert_eq!(st.hits_segment(&bp, FillRule::NonZero, p, beside), painted, "{what}: a short line at {p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Where the inner side of a loop's corner steps from one width to another, the stroke paints a
+    /// triangle that reaches past the curve, to a side on which the profile has no width.
+    #[test]
+    fn clicks_hit_the_step_at_the_corner_of_a_loop_of_one_curve() {
+        let bp = large_teardrop(1.0);
+        let step = WidthProfile { points: vec![(0.0, 0.0, 1.0), (1.0, 0.0, 0.4)] };
+        let halfway = WidthProfile { points: vec![(0.0, 0.0, 0.7), (0.5, 0.0, 0.4), (0.5, 0.0, 1.0), (1.0, 0.0, 0.7)] };
+        for (name, profile, start) in [("at the profile's ends", step, 0.0), ("in the profile", halfway, 0.5)] {
+            let st = stroke(20.0, |s| (s.profile, s.profile_start) = (Some(profile), start));
+            let segs = drawn(bp.elements());
+            let [at, a, b] = st.seam_step(&segs, true, 10.0).expect("a step");
+            for (got, want) in [(at, (0.0, 0.0)), (a, (2.4, 3.2)), (b, (6.0, -8.0))] {
+                assert!(got.distance(Point::new(want.0, want.1)) < 1e-6, "{name}: {got:?} is not at {want:?}");
+            }
+            let hits = |x: f64, y: f64| st.hits(&bp, FillRule::NonZero, Point::new(x, y), 0.1);
+            assert!(hits(4.0, -4.4), "{name}: in the step");
+            assert!(!hits(4.0, -9.0) && !hits(0.8, -2.0) && !hits(7.2, -6.8), "{name}: beside it");
+            assert!(st.hits_segment(&bp, FillRule::NonZero, Point::new(0.8, -2.0), Point::new(7.2, -6.8)), "{name}: a line across it");
+            assert!(!st.hits_segment(&bp, FillRule::NonZero, Point::new(2.0, -9.0), Point::new(9.0, -12.0)), "{name}: a line past it");
+        }
+    }
+
+    /// The stroke bulges 14 pt from the start of the loop, toward the other end of the curve. A line
+    /// that crosses the bulge, nearer to that other end all the way, hits.
+    #[test]
+    fn a_line_hits_the_width_of_the_far_end_of_a_loop_of_one_curve() {
+        let bp = large_teardrop(1.0);
+        let bump = [(0.0, 0.05), (0.02, 0.05), (0.04, 1.0), (0.06, 0.05), (1.0, 0.05)];
+        let st = stroke(28.0, |s| s.profile = Some(WidthProfile { points: bump.map(|(t, w)| (t, w, w)).to_vec() }));
+        let (a, b) = (Point::new(20.4, 0.2), Point::new(12.2, 5.9));
+        assert!(!st.hits(&bp, FillRule::NonZero, a, 0.0) && !st.hits(&bp, FillRule::NonZero, b, 0.0), "the line starts and ends beside the bulge");
+        assert!(st.hits_segment(&bp, FillRule::NonZero, a, b));
+    }
+
+    /// Only a closed subpath of one curve with a corner where it closes has its two ends measured
+    /// apart.
+    #[test]
+    fn other_subpaths_are_measured_from_the_nearest_point_of_each_segment() {
+        let p = Point::new(12.0, 4.0);
+        let one = drawn(large_teardrop(1.0).elements());
+        let two = [one[0].subsegment(0.0..0.5), one[0].subsegment(0.5..1.0)];
+        let mut smooth = BezPath::new();
+        smooth.move_to((0.0, 0.0));
+        smooth.curve_to((40.0, 0.0), (-40.0, 0.0), (0.0, 0.0));
+        smooth.close_path();
+        let smooth = drawn(smooth.elements());
+        let st = stroke(40.0, |s| s.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.1, 0.1)] }));
+        assert!(other_half(&one, true, 0.9, p).is_some() && st.seam_step(&one, true, 20.0).is_some());
+        for (name, segs, closed) in [("an open curve", &one[..], false), ("two curves", &two[..], true), ("a smooth seam", &smooth[..], true)] {
+            assert_eq!(other_half(segs, closed, 0.9, p), None, "{name}");
+            assert_eq!(st.seam_step(segs, closed, 20.0), None, "{name}");
         }
     }
 

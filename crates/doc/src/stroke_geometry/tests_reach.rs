@@ -135,6 +135,27 @@ fn the_corner_of_a_closed_path_of_one_curve_is_measured_where_it_paints() {
     }
 }
 
+/// A loop of one curve whose profile is wider at the start than at the end: everything it paints near
+/// its corner hits, where the wide end paints past the narrow one too.
+#[test]
+fn clicks_cover_a_loop_of_one_curve_with_another_width_at_each_end() {
+    let mut loop_ = BezPath::new();
+    loop_.move_to((20.0, 60.0));
+    loop_.curve_to((180.0, -60.0), (180.0, 180.0), (20.0, 60.0));
+    loop_.close_path();
+    let both = WidthProfile { points: vec![(0.0, 2.0, 2.0), (1.0, 0.2, 0.2)] };
+    let one_side = WidthProfile { points: vec![(0.0, 0.0, 2.0), (1.0, 0.0, 0.6)] };
+    for (name, profile) in [("both sides", both), ("one side", one_side)] {
+        for align in [StrokeAlign::Center, StrokeAlign::Inside, StrokeAlign::Outside] {
+            for join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
+                let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 12.0);
+                (st.align, st.join, st.profile) = (align, join, Some(profile.clone()));
+                check(&loop_, &st, &format!("{name} {align:?} {join:?}"));
+            }
+        }
+    }
+}
+
 #[test]
 fn bounds_and_clicks_cover_what_every_stroke_paints() {
     let profiles = [None, Some(WidthProfile::lens()), Some(WidthProfile { points: vec![(0.0, 2.0, 0.5), (0.6, 0.8, 1.6), (1.0, 1.2, 0.3)] })];
