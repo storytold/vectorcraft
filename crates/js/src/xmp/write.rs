@@ -357,10 +357,11 @@ pub(crate) fn write(meta: &Meta, registry: &Registry, aliases: &Aliases, layout:
     let mut namespaces: Vec<(&str, &str)> = Vec::new();
     let mut declared = HashSet::new();
     for p in &meta.props {
+        // A kept value declares its own namespaces, but its property's must still be registered.
+        let prefix = registry.prefix_of(&p.ns).ok_or(XmpError::NoPrefix)?;
         if matches!(p.value, Value::Other { .. }) || !declared.insert(&*p.ns) {
             continue;
         }
-        let prefix = registry.prefix_of(&p.ns).ok_or(XmpError::NoPrefix)?;
         namespaces.push((prefix, &*p.ns));
     }
     // A read takes at most `MAX_ATTRS` declarations in scope at one element: those of `x:xmpmeta`
