@@ -334,6 +334,12 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     {
         out.appearance.warp_linear_gradients(b, &|p| affine_near(w.f, p, w.eps));
     }
+    // Art evaluated to measure its region needs no masks once the Repeats in it are expanded.
+    if placement_counts_anchors()
+        && let Some(extras) = out.extras_if_any()
+    {
+        extras.mask = None;
+    }
     // A linked opacity mask, and any mask of a design's copy in a graph, bends with the object it
     // masks; another unlinked one stays where it is.
     if let Some(m) = out.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| w.scope.moves(m)) {
@@ -877,7 +883,7 @@ fn expanded_group_from(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Node {
     let _generating = Generating::enter();
     let one_group = matches!(&n.kind, NodeKind::Repeat(r) if r.expands_to_one_group());
     if PlacementBudget::active() {
-        let mask = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
+        let mask = n.extras().mask.as_ref().map_or(0, |m| placement_size(&m.art));
         // A clipped or distorted Repeater's expansion already includes the group that becomes its root.
         if !PlacementBudget::reserve(mask.saturating_add(usize::from(!one_group))) {
             return Node::group(n.id, vec![]);
@@ -1094,16 +1100,19 @@ pub(crate) fn placement_counts_anchors() -> bool {
 }
 
 /// What a copy of `n` takes from the placement budget: its objects with those of its opacity masks,
-/// and the anchors of its paths and Intertwine areas where the budget counts them
+/// and the anchors of its paths, Intertwine areas and masks' art where the budget counts them
 /// ([`placement_counts_anchors`]).
 pub(crate) fn placement_size(n: &Node) -> usize {
-    let mut anchors = 0usize;
-    if placement_counts_anchors() {
+    fn held_anchors(n: &Node) -> usize {
+        let mut anchors = 0usize;
         n.walk(&mut |c| {
             let path = c.path_data().map_or(0, |p| p.anchor_count());
-            anchors = anchors.saturating_add(path).saturating_add(crate::intertwine::area_anchors(c));
+            let mask = c.extras().mask.as_ref().map_or(0, |m| held_anchors(&m.art));
+            anchors = [path, crate::intertwine::area_anchors(c), mask].into_iter().fold(anchors, usize::saturating_add);
         });
+        anchors
     }
+    let anchors = if placement_counts_anchors() { held_anchors(n) } else { 0 };
     n.count_with_masks().saturating_add(anchors)
 }
 
@@ -1556,7 +1565,14 @@ mod tests {
         assert_eq!(reserved.get(), size(art));
 
         let compound = Node::new(NodeId(4), NodeKind::Compound { children: vec![path(5, rect(100.0)), path(6, circle())], rule: Default::default() });
-        for boundary in [path(4, rect(100.0)), Arc::new(compound)] {
+        // Opacity masks on the boundary and on a member of a compound one.
+        let masked =
+            |n: &Node, anchors: usize| n.clone().with_mask(Some(Box::new(crate::OpacityMask::new((*path(7, outline(anchors))).clone(), true))));
+        let member = Arc::new(masked(&path(5, rect(100.0)), 700));
+        let masked_compound = Node::new(NodeId(4), NodeKind::Compound { children: vec![member, path(6, circle())], rule: Default::default() });
+        let boundaries =
+            [path(4, rect(100.0)), Arc::new(compound), Arc::new(masked(&path(4, rect(100.0)), 400)), Arc::new(masked(&masked_compound, 400))];
+        for boundary in boundaries {
             for reshaped in [None, Some((outline(300), craft_geom::FillRule::NonZero))] {
                 let what = format!("a compound boundary: {}, reshaped: {}", boundary.children().is_some(), reshaped.is_some());
                 let mut repeater = crate::RepeatSpec::repeater(vec![path(3, rect(10.0))], boundary.clone());

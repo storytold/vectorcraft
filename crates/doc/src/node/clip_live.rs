@@ -8,6 +8,7 @@ use std::rc::Rc;
 use super::kind::NodeKind;
 use super::{Affine, Arc, Node, Rect, shapes};
 use crate::hit::{LIVE_KEPT_SIZE, art_size};
+use crate::live::EnvelopeKind;
 
 /// The shapes a live object clips by ([`Node::evaluated_clip`]).
 pub(crate) struct EvaluatedShapes {
@@ -101,7 +102,7 @@ impl Node {
         if let Some(shapes) = kept {
             return shapes;
         }
-        let own = art_size(std::slice::from_ref(self));
+        let own = held_size(self);
         if own > LIVE_KEPT_SIZE {
             return None;
         }
@@ -134,8 +135,17 @@ impl Node {
                 None => Node::group(n.id, vec![]),
             })
         };
-        let art = crate::live::expanded_for_measuring(&region_source(self), Some(&type_box), LIVE_KEPT_SIZE)?;
-        let sources: Vec<Arc<Node>> = art.clip_sources()?.into_iter().cloned().collect();
+        let mut source = region_source(self, false, &mut std::iter::empty());
+        let mut limited = vec![];
+        if holds_mask(self, true) {
+            let (masked, bare) = (crate::pattern::kept_instances(self), crate::pattern::kept_instances(&source));
+            limited = masked.iter().zip(&bare).map(|(masked, bare)| masked != bare).collect();
+        }
+        if limited.contains(&true) {
+            source = region_source(self, false, &mut limited.iter().copied());
+        }
+        let art = crate::live::expanded_for_measuring(&source, Some(&type_box), LIVE_KEPT_SIZE)?;
+        let sources: Vec<Arc<Node>> = art.clip_sources()?.into_iter().map(without_masks).collect();
         let size = sources.iter().map(|n| art_size(std::slice::from_ref(&**n))).fold(0, usize::saturating_add);
         let bounds = sources.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric(None)));
         Some(EvaluatedShapes { sources, bounds, size })
@@ -150,17 +160,68 @@ impl Node {
     }
 }
 
-/// `n` without the opacity masks in it, which do not change a region, and with a path of its frame in
-/// place of every placed document, whose art would be read from its file.
-fn region_source(n: &Node) -> Node {
-    let mut out = n.clone();
+/// The size of `n` as [`Node::evaluated_clip`] keeps it: its [`art_size`] with the anchors of its
+/// Intertwine areas, blend spines and envelope outlines, the points of its meshes, and the same of
+/// the art of its opacity masks.
+fn held_size(n: &Node) -> usize {
+    let mut size = 0usize;
+    n.walk(&mut |c| {
+        let kind = match &c.kind {
+            NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, |p| p.anchor_count()),
+            NodeKind::Mesh(m) => m.points.len(),
+            NodeKind::Envelope { kind, .. } => match &**kind {
+                EnvelopeKind::Mesh { points, handles, .. } => points.len().saturating_add(handles.len()),
+                EnvelopeKind::TopObject { path, .. } => path.anchor_count(),
+                EnvelopeKind::Warp { .. } => 0,
+            },
+            _ => c.path_data().map_or(0, |p| p.anchor_count()),
+        };
+        let areas = crate::intertwine::tier_areas(c).fold(0, |total: usize, (_, area)| total.saturating_add(area.anchor_count()));
+        let mask = c.extras().mask.as_ref().map_or(0, |m| held_size(&m.art));
+        size = [1, kind, areas, mask].into_iter().fold(size, usize::saturating_add);
+    });
+    size
+}
+
+/// Whether `n` or an object in it has an opacity mask, with `enabled` one that is not disabled.
+fn holds_mask(n: &Node, enabled: bool) -> bool {
+    let mut any = false;
+    n.walk(&mut |c| any |= c.extras().mask.as_ref().is_some_and(|m| !(enabled && m.disabled)));
+    any
+}
+
+/// `n` without the opacity masks in it.
+fn without_masks(n: &Arc<Node>) -> Arc<Node> {
+    if !holds_mask(n, false) {
+        return n.clone();
+    }
+    let mut out = (**n).clone();
     if let Some(extras) = out.extras_if_any() {
         extras.mask = None;
     }
+    out.children_mut().into_iter().flatten().for_each(|c| *c = without_masks(c));
+    Arc::new(out)
+}
+
+/// `n` to evaluate for its region, with a path of its frame in place of every placed document, whose
+/// art would be read from its file. The opacity masks in it add nothing to a region and are left out,
+/// except the enabled ones in a Repeat that keeps fewer instances because of them
+/// ([`crate::pattern::kept_instances`]). `limited` tells which Repeats do, in the order of
+/// [`Node::walk`], and `masks` whether `n` is in one.
+fn region_source(n: &Node, masks: bool, limited: &mut dyn Iterator<Item = bool>) -> Node {
+    let mut out = n.clone();
+    if let Some(extras) = out.extras_if_any()
+        && !(masks && extras.mask.as_ref().is_some_and(|m| !m.disabled))
+    {
+        extras.mask = None;
+    }
+    // Read for every Repeat, so the later ones read their own.
+    let own = matches!(n.kind, NodeKind::Repeat(_)) && limited.next().unwrap_or(false);
+    let masks = masks || own;
     if let NodeKind::PlacedDocument(p) = &n.kind {
         out.kind = Node::path(n.id, shapes::rectangle(p.natural()).transformed(p.xf), Default::default()).kind;
     } else if let Some(children) = out.children_mut() {
-        children.iter_mut().for_each(|c| *c = Arc::new(region_source(c)));
+        children.iter_mut().for_each(|c| *c = Arc::new(region_source(c, masks, limited)));
     }
     out
 }
@@ -171,8 +232,8 @@ mod tests {
     use craft_geom::kurbo::Shape as _;
 
     use super::*;
-    use crate::live::{BlendSpacing, BlendSpec, EnvelopeKind};
-    use crate::{Document, NodeId, RepeatKind, RepeatSpec, TextObject};
+    use crate::live::{BlendSpacing, BlendSpec};
+    use crate::{Document, NodeId, OpacityMask, RepeatKind, RepeatSpec, TextObject};
 
     fn square(id: u64, x: f64, y: f64, side: f64) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, y, x + side, y + side)), Default::default()))
@@ -389,6 +450,99 @@ mod tests {
         }
         assert_eq!(CLIPS_EVALUATED.with(std::cell::Cell::get) - evaluated, 1);
         assert_eq!(crate::live::generation_refusals(), refusals);
+    }
+
+    /// The size an object is kept under counts its Intertwine areas and the art of its opacity masks,
+    /// and an object that holds more than the limit in them is measured whole without an evaluation.
+    #[test]
+    fn the_kept_size_counts_intertwine_areas_and_opacity_masks() {
+        let area = |anchors: usize| dense(9, anchors).path_data().cloned().unwrap();
+        let mask = |masked: usize| {
+            let mut member = (*square(1, 0.0, 0.0, 20.0)).clone().with_mask(Some(Box::new(OpacityMask::new((*dense(3, masked)).clone(), true))));
+            member.extras_mut().intertwine = Some(Box::new(area(5_000)));
+            member.extras_mut().intertwine_tiers = vec![area(3_000)];
+            Arc::new(Node::new(NodeId(50), NodeKind::Intertwine { children: vec![Arc::new(member), instance(2, 300.0)] }))
+        };
+        let small = mask(2_000);
+        let shapes = small.evaluated_clip().unwrap();
+        let kept = KEPT.with_borrow(|(kept, _)| kept.back().map(|k| k.size)).unwrap();
+        // The group, the instance and the art of the mask, and the square with its anchors.
+        assert_eq!(kept - shapes.size, 3 + 5 + 5_000 + 3_000 + 2_000);
+
+        let large = mask(LIVE_KEPT_SIZE);
+        let evaluated = CLIPS_EVALUATED.with(std::cell::Cell::get);
+        assert_eq!(clip(&large).geometric_bounds(), large.geometric_bounds());
+        assert_eq!(CLIPS_EVALUATED.with(std::cell::Cell::get), evaluated);
+    }
+
+    /// A Repeat whose source has an opacity mask of 250,000 instances keeps one of its own. Its box is
+    /// that of the one copy, on its own and in an envelope.
+    #[test]
+    fn opacity_masks_that_limit_a_repeat_limit_its_box() {
+        let masked = || {
+            let mut art = grid(vec![square(4, 0.0, 0.0, 1.0)]);
+            if let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { rows, cols, .. }, .. }) = &mut art.kind {
+                (*rows, *cols) = (500, 500);
+            }
+            Arc::new((*square(1, 0.0, 0.0, 20.0)).clone().with_mask(Some(Box::new(OpacityMask::new(art, true)))))
+        };
+        let limited = Arc::new(grid(vec![masked(), instance(2, 300.0)]));
+        let mut single = grid(vec![square(1, 0.0, 0.0, 20.0), instance(2, 300.0)]);
+        if let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { rows, cols, .. }, .. }) = &mut single.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        let single = Arc::new(single);
+        assert_close(region(&limited, Affine::IDENTITY), region(&single, Affine::IDENTITY), "the region of one copy");
+        assert_close(clip(&limited).geometric_bounds(), region(&limited, Affine::IDENTITY), "the box of one copy");
+        let shapes = limited.evaluated_clip().unwrap();
+        assert!(!shapes.sources.iter().any(|n| holds_mask(n, false)), "the kept shapes hold no masks");
+        let bent = |n: &Arc<Node>| clip(&Arc::new(envelope(vec![n.clone()]))).geometric_bounds();
+        assert_close(bent(&limited), bent(&single), "the box of one copy in an envelope");
+
+        // Two limited Repeats, the first with another Repeat in its source.
+        let nested = Arc::new(grid(vec![masked(), Arc::new(grid(vec![square(7, 0.0, 0.0, 5.0)]))]));
+        let both = Arc::new(Node::new(NodeId(51), NodeKind::Intertwine { children: vec![nested, limited] }));
+        assert_close(clip(&both).geometric_bounds(), region(&both, Affine::IDENTITY), "the box of two limited Repeats");
+    }
+
+    /// Dense opacity masks that do not change how many copies a Repeat or a Repeater makes, and
+    /// disabled ones in a Repeat that another mask limits, are left out of the evaluation.
+    #[test]
+    fn opacity_masks_that_limit_no_copies_are_left_out() {
+        let masked = |anchors: usize, disabled: bool| {
+            let mut mask = OpacityMask::new((*dense(3, anchors)).clone(), true);
+            mask.disabled = disabled;
+            Arc::new((*square(1, 0.0, 0.0, 20.0)).clone().with_mask(Some(Box::new(mask))))
+        };
+        let mut repeater = RepeatSpec::repeater(vec![masked(20_000, false), instance(2, 40.0)], square(5, 0.0, 0.0, 300.0));
+        let RepeatKind::Repeater(options) = &mut repeater.kind else { panic!("a Repeater") };
+        options.clipped = false;
+        let repeater = Node::new(NodeId(50), NodeKind::Repeat(repeater));
+        // The mask on the second square makes 10,000 instances, so the Repeat keeps 25 of its 36.
+        let mut art = grid(vec![square(4, 0.0, 0.0, 1.0)]);
+        if let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { rows, cols, .. }, .. }) = &mut art.kind {
+            (*rows, *cols) = (100, 100);
+        }
+        let limiting = Arc::new((*square(6, 0.0, 0.0, 20.0)).clone().with_mask(Some(Box::new(OpacityMask::new(art, true)))));
+        let mut limited = grid(vec![masked(20_000, true), limiting, instance(2, 300.0)]);
+        if let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { rows, cols, .. }, .. }) = &mut limited.kind {
+            (*rows, *cols) = (6, 6);
+        }
+        let repeat = grid(vec![masked(40_000, false), instance(2, 300.0)]);
+        for (what, mask) in [("a Repeat", repeat), ("a Repeater", repeater), ("a limited Repeat", limited)] {
+            let mask = Arc::new(mask);
+            assert!(mask.evaluated_clip().is_some(), "{what}");
+            assert_close(clip(&mask).geometric_bounds(), region(&mask, Affine::IDENTITY), what);
+        }
+    }
+
+    /// The copies of dense opacity masks are taken from the limit of the evaluation.
+    #[test]
+    fn the_limit_counts_the_anchors_of_copied_opacity_masks() {
+        let masked = (*square(1, 0.0, 0.0, 20.0)).clone().with_mask(Some(Box::new(OpacityMask::new((*dense(3, 1_000)).clone(), true))));
+        let mask = grid(vec![Arc::new(masked)]);
+        assert!(crate::live::expanded_for_measuring(&mask, None, 9_000).is_none());
+        assert!(crate::live::expanded_for_measuring(&mask, None, 9_100).is_some());
     }
 
     /// Text Wrap, an envelope's contents (with type in them or not, in the page's axes or turned) and

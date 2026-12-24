@@ -4952,7 +4952,7 @@ impl Lerp {
             }
             // A rectangle has two anchors at each corner at most.
             Shape::LiveRect(_) if counts_anchors => 1 + 8,
-            Shape::Other => crate::live::placement_size(base) - base.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks()),
+            Shape::Other => crate::live::placement_size(base) - base.extras().mask.as_ref().map_or(0, |m| crate::live::placement_size(&m.art)),
             _ => 1,
         }
     }

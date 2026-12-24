@@ -1103,6 +1103,19 @@ impl<'a> NestedCount<'a> {
     }
 }
 
+/// How many instances each Repeat in `n` draws without symbols ([`RepeatSpec::instances`]), in the
+/// order of [`Node::walk`]. The Repeats in the opacity masks of a source count toward its limit.
+pub(crate) fn kept_instances(n: &Node) -> Vec<usize> {
+    let count = NestedCount::new(None);
+    let mut kept = vec![];
+    n.walk(&mut |c| {
+        if let NodeKind::Repeat(r) = &c.kind {
+            kept.push(r.kept(&count, count.nodes(r.repeated())).min(r.count_from(&count)));
+        }
+    });
+    kept
+}
+
 /// A bound on the linear parts of the transforms that place some art.
 #[derive(Clone, Copy)]
 struct Placing {
@@ -2434,22 +2447,22 @@ impl RepeatSpec {
                 let copy = instance.source.map_or(every, |index| sources.get(index).map_or(1, |source| source.saturating_add(1)));
                 total.saturating_add(copy)
             });
-            // The clip path and its group. A compound boundary becomes one path that keeps only
-            // its own opacity mask ([`Self::expand_with`]).
+            // The clip path and its group. The boundary, compound or not, becomes one path that
+            // keeps only its own opacity mask ([`Self::expand_with`]).
             let clipping = match (&self.kind, self.boundary()) {
                 (RepeatKind::Repeater(g), Some(b)) if g.clipped => {
-                    let count = b.count_with_masks();
-                    let objects = match &b.kind {
-                        NodeKind::Compound { .. } => b.extras().mask.as_ref().map_or(1, |m| m.art.count_with_masks().saturating_add(1)),
-                        _ => count,
-                    };
+                    let mask = b.extras().mask.as_ref().map_or(0, |m| crate::live::placement_size(&m.art));
                     // The reshaped outline of the boundary replaces its paths.
                     let reshaped = if g.distorted { None } else { g.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()) };
-                    let anchors = match reshaped {
-                        Some((path, _)) if crate::live::placement_counts_anchors() => path.anchor_count(),
-                        _ => crate::live::placement_size(b).saturating_sub(count),
-                    };
-                    objects.saturating_add(anchors).saturating_add(1)
+                    let mut anchors = crate::intertwine::area_anchors(b);
+                    if crate::live::placement_counts_anchors() {
+                        let mut add = |path: &craft_geom::PathData| anchors = anchors.saturating_add(path.anchor_count());
+                        match reshaped {
+                            Some((path, _)) => add(path),
+                            None => b.walk(&mut |c| c.path_data().into_iter().for_each(&mut add)),
+                        }
+                    }
+                    mask.saturating_add(anchors).saturating_add(2)
                 }
                 _ => 0,
             };
