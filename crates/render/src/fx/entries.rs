@@ -171,6 +171,9 @@ pub(crate) struct ShadowEntry {
     /// cropped to the view, or made over such a raster, the view and the rect it was made for: it
     /// draws only there ([`PixelEntry::view`]).
     pub(super) view: Option<ViewCrop>,
+    /// The size of the tiles of the picture it was made for, which the scale of a cropped raster
+    /// follows ([`super::raster::tile_scale`]).
+    pub(super) tile_side: Option<u32>,
     pub(super) made: Made,
     /// What the silhouette read when the raster was made.
     pub(super) inputs: Inputs,

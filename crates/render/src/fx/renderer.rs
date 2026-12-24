@@ -146,6 +146,7 @@ impl Renderer {
         let inputs = self.raster_inputs(f, n, reads).with(f.coarser.to_bits());
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
         let work = self.work_state(content);
+        let tile_side = self.tile_side;
         let exact = |e: &ShadowEntry| {
             e.linear == linear
                 && e.node.is(n)
@@ -154,7 +155,7 @@ impl Renderer {
                 && e.charge.repeats_in(&work)
                 && e.short == short
                 && (interacting || !e.moved)
-                && e.view.is_none_or(|v| v.serves(f.view, screen, f.exact_pans))
+                && e.view.is_none_or(|v| e.tile_side == tile_side && v.serves(f.view, screen, f.exact_pans))
                 && !e.failed.has_more_room()
         };
         if interacting && !self.shadows.get(&key).is_some_and(exact) {
@@ -345,6 +346,7 @@ impl Renderer {
                     image: image.clone(),
                     scale,
                     view,
+                    tile_side: self.tile_side,
                     made,
                     inputs,
                     moved,

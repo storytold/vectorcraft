@@ -446,6 +446,31 @@ fn in_a_group_with(mut d: Document, id: &str, params: serde_json::Value) -> Docu
     d
 }
 
+/// A tile draws the shadow of a path in a group with a shadow once, for the group's shadow and for
+/// the group itself, as a picture drawn in one piece does.
+#[test]
+fn a_tile_draws_a_nested_shadow_once() {
+    use crate::renderer::PixelRect;
+
+    let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let opts = RenderOptions { supersample: false, ..Default::default() };
+    let shadow = json!({"x": 2, "y": 2, "blur": 2});
+    let path = doc_with(Rect::new(50.0, 50.0, 70.0, 70.0), Color::BLACK, vec![("stylize.dropShadow", shadow.clone())]);
+    let d = in_a_group_with(path, "stylize.dropShadow", shadow);
+    let drawn = |draw: &dyn Fn(&mut Renderer)| {
+        let before = super::renderer::silhouettes();
+        draw(&mut Renderer::new());
+        super::renderer::silhouettes() - before
+    };
+    let whole = drawn(&|r| {
+        r.render_region_with(&d, page, 1.0, &opts);
+    });
+    let tile = drawn(&|r| {
+        r.render_region_part(&d, page, 1.0, &opts, PixelRect { x: 32, y: 32, width: 64, height: 64 }, 64);
+    });
+    assert_eq!((whole, tile), (2, 2), "one silhouette for the path and one for the group");
+}
+
 /// A group's shadow drawn on a grid of half the resolution, to stay within its pixel budget, blurs
 /// the group's art as far as one at full resolution does.
 #[test]

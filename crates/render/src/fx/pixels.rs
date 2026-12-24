@@ -448,6 +448,7 @@ impl Renderer {
         // What the content reads (as the raster kept for it found it, else found now), with the
         // channels the effects run on and, under De-Interlace, Color Halftone (its dots are sized
         // in the grid's pixels) or Rasterize, the resolution, and what the least stroke width follows.
+        // The scale of a raster cropped to a tile of a picture follows the tile's size.
         let inputs = key.map(|key| {
             let reads = self.pixel_fx.get(&key).filter(|e| e.node.is(content.node)).map_or_else(|| Reads::of(content.node), |e| e.inputs.reads);
             let interlaced = chain
@@ -458,6 +459,7 @@ impl Renderer {
                 interlaced.then_some(ppi.to_bits()),
                 plate.map(|p| p.generation),
                 f.coarser.to_bits(),
+                tile_side.filter(|_| crop_margin.is_some()),
             ))
         });
         let interacting = f.opts.interacting;
@@ -1094,8 +1096,9 @@ impl Renderer {
             .hash(&mut h);
         (draws_in_bands(f.opts), self.rasterize_band.is_some(), self.rasterize_band_fixed_grid, f.opts.coverage_opacity, f.opts.coverage_bands)
             .hash(&mut h);
-        // The tiles of a picture draw effects at a scale of their own ([`tile_scale`]).
-        self.tile_side.hash(&mut h);
+        // The tiles of a picture draw effects at a scale of their own ([`tile_scale`]). The size of
+        // the tiles is compared where a raster follows it.
+        self.tile_side.is_some().hash(&mut h);
         // Cached effects on containers can include paths made into guides, drawn in the guide
         // color and style, template layers, and sublayers drawn as their Layer Options show them.
         let o = f.opts;
