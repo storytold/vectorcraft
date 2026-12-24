@@ -1868,6 +1868,87 @@ fn an_appended_type_row_keeps_its_side_of_the_characters() {
     assert_eq!(s.appearance_item(), Some(0));
 }
 
+/// Rows appended while a preview is open are dropped with it, and the active row goes back to the row it was, also when
+/// another preview replaces the open one. A row chosen after the append stays the active one.
+#[test]
+fn canceling_a_preview_puts_back_the_row_an_append_moved() {
+    for (previewed, replaced, chosen) in
+        [(false, false, None), (true, false, None), (true, true, None), (true, false, Some(0)), (true, true, Some(0))]
+    {
+        let mut s = session();
+        let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+        let dst = type_with_rows(&mut s, 10.0, "#000000", &[("#777777", Some(9.0))], &[("#0000ff", None)]);
+        s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+        let before = node(&s, dst);
+        s.begin_interaction("Move").unwrap();
+        if previewed {
+            s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        }
+        let append = json!({"source": src.0, "append": true});
+        s.execute("appearance.copyFrom", &append).unwrap();
+        assert_eq!(s.appearance_item(), Some(2));
+        s.execute("appearance.copyFrom", &append).unwrap();
+        assert_eq!(s.appearance_item(), Some(3));
+        if let Some(index) = chosen {
+            s.execute("appearance.setActiveItem", &json!({"index": index})).unwrap();
+        }
+        let row = chosen.or(Some(1));
+        if replaced {
+            s.preview("object.move", &json!({"dx": 9, "dy": 0})).unwrap();
+            assert_eq!(s.appearance_item(), row, "chosen: {chosen:?}");
+        }
+        s.cancel_interaction().unwrap();
+        assert_eq!(node(&s, dst), before);
+        assert_eq!(s.appearance_item(), row, "previewed: {previewed}, replaced: {replaced}, chosen: {chosen:?}");
+    }
+}
+
+/// Canceling a scope that joined an undo group drops the rows appended in it. Rows appended in the open preview before
+/// the scope stay, and the active row stays the same row, also when the scope canceled the preview. A row chosen in the
+/// scope stays the active one.
+#[test]
+fn canceling_a_joined_scope_keeps_the_row_an_earlier_append_moved() {
+    let cases = [
+        (false, "append", 1),
+        (true, "append", 2),
+        (true, "cancel the preview", 2),
+        (true, "cancel the preview, begin another", 2),
+        (true, "choose a row", 0),
+        (true, "choose a row", 1),
+    ];
+    for (earlier, step, row) in cases {
+        let mut s = session();
+        let src = type_with_rows(&mut s, 300.0, "#ff0000", &[("#ffffff", Some(5.0))], &[]);
+        let dst = type_with_rows(&mut s, 10.0, "#000000", &[("#777777", Some(9.0))], &[("#0000ff", None)]);
+        let append = json!({"source": src.0, "append": true});
+        s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+        s.begin_undo_group();
+        s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        s.begin_interaction("Move").unwrap();
+        if earlier {
+            s.execute("appearance.copyFrom", &append).unwrap();
+        }
+        let before = node(&s, dst);
+        let scope = s.begin_undo_scope().unwrap();
+        if step == "choose a row" {
+            s.execute("appearance.setActiveItem", &json!({"index": row})).unwrap();
+        }
+        s.execute("appearance.copyFrom", &append).unwrap();
+        assert_ne!(node(&s, dst), before, "earlier append: {earlier}, {step}");
+        if step.starts_with("cancel the preview") {
+            s.cancel_interaction().unwrap();
+            assert_eq!(s.appearance_item(), Some(1));
+        }
+        if step.ends_with("begin another") {
+            s.begin_interaction("Move").unwrap();
+        }
+        s.end_undo_scope(scope, true);
+        assert_eq!(node(&s, dst), before, "earlier append: {earlier}, {step}");
+        assert_eq!(s.appearance_item(), Some(row), "earlier append: {earlier}, {step}");
+        s.end_undo_group(false);
+    }
+}
+
 /// An append with only stroke color picked up leaves out the characters' fill and keeps the strokes' sides, and brings
 /// the effect of type without rows.
 #[test]
@@ -1944,13 +2025,13 @@ fn a_copied_character_gradient_is_placed_on_the_resized_type() {
 
     let rows = [("#0000ff", None), ("#ffffff", Some(5.0))];
     let cases = [
-        ("whole", &rows[..0], json!({}), false),
-        ("with rows", &rows[..], json!({}), false),
-        ("fill only", &rows[..0], json!({"appearance": {"stroke": false}}), false),
-        ("paragraph", &rows[..0], json!({"character": false}), false),
-        ("highlighted", &rows[..0], json!({}), true),
+        ("whole", &rows[..0], json!({}), false, 72.0),
+        ("with rows", &rows[..], json!({}), false, 72.0),
+        ("fill only", &rows[..0], json!({"appearance": {"stroke": false}}), false, 72.0),
+        ("paragraph", &rows[..0], json!({"character": false}), false, 12.0),
+        ("highlighted", &rows[..0], json!({}), true, 72.0),
     ];
-    for (case, rows, options, highlighted) in cases {
+    for (case, rows, options, highlighted, size) in cases {
         let mut s = session();
         let src = type_with_rows(&mut s, 500.0, "#ff0000", rows, &[]);
         s.execute("text.setStyle", &json!({"size": 72, "justify": "right"})).unwrap();
@@ -1975,6 +2056,8 @@ fn a_copied_character_gradient_is_placed_on_the_resized_type() {
             pick["ids"] = json!([dst.0]);
         }
         s.execute("appearance.copyFrom", &pick).unwrap();
+        let NodeKind::Text(t) = &node(&s, dst).kind else { panic!("not type") };
+        assert_eq!((t.first_style().size, t.para.justify), (size, Justify::Right), "{case}");
         let (x, y) = character_gradient_start(&node(&s, dst));
         assert!((x - 0.25).abs() < 1e-6 && (y - 0.5).abs() < 1e-6, "{case}: ({x}, {y})");
         let undo = undo_len(&s);

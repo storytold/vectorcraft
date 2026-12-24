@@ -365,9 +365,20 @@ impl Session {
             && !a.type_paths
             && ids.contains(&a.owner)
         {
+            let before = changed.then(|| a.clone());
             match f(a.index) {
                 Some(i) => a.index = i,
                 None => self.active_appearance_item = None,
+            }
+            // A command run during a preview is dropped when the preview is canceled or replaced, so the row goes back.
+            let after = self.active_appearance_item.clone();
+            if before.is_some()
+                && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
+            {
+                match &mut it.active_appearance_item {
+                    Some(row) if row.after == before => row.after = after,
+                    row => *row = Some(crate::interaction::PreviewAppearanceItem { before, after }),
+                }
             }
         }
         if changed && let Some(st) = self.active_mut() {
@@ -1285,6 +1296,7 @@ fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn clear_preview_item(s: &mut Session) {
     if !s.previewing {
+        s.appearance_item_writes = s.appearance_item_writes.wrapping_add(1);
         if let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.active_appearance_item = None;
         }
