@@ -9658,6 +9658,18 @@ fn type_keeps_fills_strokes_and_effects_of_its_own() {
     }
 }
 
+/// The [`type_lines`] that `doc` is read back with when the last object of its first layer is point type
+/// of one run, scaled by `scale` in its matrix: the scale is in its size, and its matrix only turns and
+/// moves it.
+fn lines_with_scaled_type(doc: &Document, scale: f64) -> Vec<String> {
+    let mut held = doc.clone();
+    let last = held.layers[0].children().unwrap().last().unwrap().id;
+    let NodeKind::Text(t) = &mut held.node_mut(last).unwrap().kind else { panic!("type") };
+    t.xf *= Affine::scale(1.0 / scale);
+    t.runs[0].style.size *= scale;
+    type_lines(&held)
+}
+
 /// Type `got` has the appearance of type `want`, each gradient placed on the box of `want`'s layout,
 /// where the type draws it: the same stops (place, color, opacity, midpoint) and the same parameter
 /// at the corners, edge midpoints and center of that box; each pattern under its name, placed within
@@ -9705,7 +9717,9 @@ fn assert_type_stays_live(doc: &Document, what: &str) {
     assert!(warnings.is_empty(), "{what}: {warnings:?}");
     let (back, notes) = crate::ai_alone(&p.data).unwrap();
     assert!(!notes.iter().any(|n| n.starts_with(crate::import::WARPED_TYPE_DRAWN)), "{what}: {notes:?}");
-    same_lines(&type_lines(&back), &type_lines(doc));
+    let NodeKind::Text(last) = &doc.layers[0].children().unwrap().last().unwrap().kind else { panic!("{what}: type") };
+    let scale = last.xf.determinant().abs().sqrt();
+    same_lines(&type_lines(&back), &lines_with_scaled_type(doc, scale));
     let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
     assert_eq!(got.len(), want.len(), "{what}");
     for (got, want) in got.iter().zip(want) {
@@ -10111,7 +10125,7 @@ fn type_keeps_gradient_fills_and_strokes_of_its_own() {
     let text = program(&doc);
     assert_eq!(text.matches("/AI11Text :").count(), count, "one text object each: {text}");
     let back = read_back(&doc);
-    same_lines(&type_lines(&back), &type_lines(&doc));
+    same_lines(&type_lines(&back), &lines_with_scaled_type(&doc, 1.5));
     let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
     assert_eq!(got.len(), want.len());
     for (got, want) in got.iter().zip(want) {
@@ -10196,7 +10210,7 @@ fn type_keeps_pattern_fills_and_strokes_of_its_own() {
     assert_eq!(text.matches("/AI11Text :").count(), count, "one text object each: {text}");
     assert_eq!(text.matches("%AI3_BeginPattern: ").count(), 2, "{text}");
     let back = read_back(&doc);
-    same_lines(&type_lines(&back), &type_lines(&doc));
+    same_lines(&type_lines(&back), &lines_with_scaled_type(&doc, 1.5));
     let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
     assert_eq!(got.len(), want.len());
     for (got, want) in got.iter().zip(want) {
@@ -10412,7 +10426,7 @@ fn type_keeps_a_calligraphic_brush_on_strokes_of_its_own() {
     let text = program(&doc);
     assert_eq!(text.matches("/AI11Text :").count(), count, "one text object each: {text}");
     let back = read_back(&doc);
-    same_lines(&type_lines(&back), &type_lines(&doc));
+    same_lines(&type_lines(&back), &lines_with_scaled_type(&doc, 1.5));
     assert_eq!(vectorcraft_brush::library(&back), nibs());
     let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
     assert_eq!(got.len(), want.len());
