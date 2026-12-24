@@ -471,7 +471,7 @@ fn shaped_item(
         leaves(doc, &art, None, &SymbolNodes::default(), &mut pieces);
         if !path.is_empty() && pieces.iter().all(has_no_points) {
             let mut it = item.clone();
-            crate::bake::clear_item_effects(&mut it);
+            crate::bake::clear_item_effects(&mut it, ctx.seed);
             return Some((PathData::default(), it));
         }
         let [one] = pieces.as_slice() else { return None };
@@ -480,7 +480,7 @@ fn shaped_item(
         return Some((g, it.clone()));
     }
     let (g, mut it) = crate::bake::apply_item(item, item, path, ctx);
-    crate::bake::clear_item_effects(&mut it);
+    crate::bake::clear_item_effects(&mut it, ctx.seed);
     Some((g, it))
 }
 
