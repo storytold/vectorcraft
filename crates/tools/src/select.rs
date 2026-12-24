@@ -2624,6 +2624,8 @@ impl Tool for SelectionTool {
                 let a = shear_for_side(bx.rect, handle, delta, m.alt);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", shear_angle(handle, a))));
                 let mut params = json!({"matrix": matrix_json(bx.conjugate(a)), "copy": false});
+                // The committed shear keeps the boxes' angles (a shear slants the axes).
+                params["keepBoxAngle"] = json!(true);
                 self.last_pattern_mode.apply(&mut params);
                 out.push(Action::Preview("object.transform".into(), transform_on_canvas(cx, params)));
                 out
