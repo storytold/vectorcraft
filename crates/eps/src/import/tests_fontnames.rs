@@ -86,8 +86,8 @@ fn codes_of_symbol_and_dingbats_read_by_their_own_encodings() {
     };
     assert_eq!(shown(&format!("{} (ab\\001) show", copy("/Encoding Encoding 256 array copy dup 1 /gamma put dup 98 /b put def"))), ["αbγ"]);
 
-    // The codes Symbol leaves out show nothing in a copy, also with a Latin name at 97, and a copy
-    // built from a standard encoding reads as Latin text.
+    // The codes Symbol leaves out show nothing in a copy, also with a Latin name at 97. The letters
+    // of a copy with a standard encoding are Latin.
     assert_eq!(shown(&format!("{} (ab\\360) show", copy("/Encoding Encoding 256 array copy dup 97 /a put def"))), ["aβ"]);
     assert_eq!(shown(&format!("{} (ab) show", copy("/Encoding StandardEncoding 256 array copy def"))), ["ab"]);
     // Symbol's names in a copy of another font leave its other codes as they are.
@@ -108,12 +108,12 @@ fn codes_of_symbol_and_dingbats_read_by_their_own_encodings() {
     assert!(groups.iter().any(|name| name == "αβ"), "{groups:?}");
 
     for font in ["ZapfDingbatsNowhere", "ZapfDingbatsNowhere,Bold"] {
-        assert_eq!(shown(&format!("/{font} {set} (a4\\254) show")), ["❁✔①"], "{font}");
+        assert_eq!(shown(&format!("/{font} {set} (a4\\254\\240) show")), ["❁✔①"], "{font}");
     }
     // An installed dingbats font that has its ornaments at the codes of letters keeps the codes.
     let by_code = vectorcraft_text::test_fonts::limited_font("Zapf Dingbats Coded", "ZapfDingbatsCoded", "4").unwrap();
     assert_eq!(FontDb::global().add_font(by_code), 1);
-    assert_eq!(shown(&format!("/ZapfDingbatsCoded {set} (4) show")), ["4"]);
+    assert_eq!(shown(&format!("/ZapfDingbatsCoded {set} (4\\360) show")), ["4ð"]);
 }
 
 /// A family can hold hyphens: the name splits before the part that names the style, not at its

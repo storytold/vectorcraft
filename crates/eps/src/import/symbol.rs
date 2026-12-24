@@ -67,9 +67,9 @@ fn table(font: &str) -> Option<&'static str> {
 /// program's copy of the font has it too, whatever name and encoding the program gives the copy.
 pub(super) const BUILT_IN: &str = ".BuiltInEncoding";
 
-/// The codes that the built-in encoding of font `font` has no glyph for. Only these: a code that it
-/// has a glyph for and that has none in a copy's encoding reads as in other fonts, since the standard
-/// encodings a program puts together its own from are nameless here.
+/// The codes that the built-in encoding of font `font` has no glyph for: they show nothing, also in a
+/// copy whose encoding doesn't name them. The other codes without a name in a copy's encoding read as
+/// in other fonts, since the standard encodings a program makes its own from are nameless here.
 pub(super) fn left_out(font: &Dict) -> Option<&'static [bool; 256]> {
     fn gaps(table: &'static str) -> [bool; 256] {
         let mut out = [true; 256];

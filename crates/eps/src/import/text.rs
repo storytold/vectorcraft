@@ -720,7 +720,7 @@ impl Interp<'_> {
         if let Some(encoding) = super::symbol::encoding(&text) {
             let mut font = font.borrow_mut();
             font.insert(Key::name("Encoding"), encoding);
-            font.insert(Key::name(super::symbol::BUILT_IN), Obj::name(&text));
+            font.insert(Key::name(super::symbol::BUILT_IN), key.obj());
         }
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
         Ok(font)
@@ -1737,7 +1737,8 @@ impl Interp<'_> {
                 kerned.push(before..self.out.drawn.len());
             }
             // A CID stands for no character (its code is only the CID's low byte).
-            let c = if g.cid.is_some() { '\u{2022}' } else { g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code).unwrap_or('\u{2022}'), glyph_char) };
+            let by_code = || code_char(&g.font.borrow(), g.code).unwrap_or('\u{2022}');
+            let c = if g.cid.is_some() { '\u{2022}' } else { g.name.as_deref().map_or_else(by_code, glyph_char) };
             if c != '\u{2022}' {
                 text.push(c);
             }
@@ -2051,6 +2052,7 @@ const MAX_TYPE42: usize = 16;
 
 /// The character code `code` of font `f` stands for: its glyph name's, or the code read as
 /// Latin-1 when the font names no glyph for it (a font found by name, whose program isn't run).
+/// `None` for a name that says no character and a code Symbol or ITC Zapf Dingbats leaves out.
 fn code_char(f: &Dict, code: u8) -> Option<char> {
     match &*glyph_name(f, code) {
         ".notdef" => super::symbol::left_out(f).is_none_or(|gaps| !gaps[usize::from(code)]).then_some(char::from(code)),
