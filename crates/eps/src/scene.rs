@@ -254,6 +254,15 @@ fn invertible(a: Affine) -> bool {
     det.is_finite() && det.abs() > 1e-12
 }
 
+/// Is a stroke in `p` painted over its area, as a pattern's tiles or a gradient's image?
+fn paints_area(p: &Paint) -> bool {
+    match p {
+        Paint::Pattern { .. } => true,
+        Paint::Gradient(g) => matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour),
+        _ => false,
+    }
+}
+
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
@@ -973,12 +982,7 @@ impl<'a> Scene<'a> {
         self.note_item(st.opacity, st.blend);
         let overprint = self.overprints(st.overprint, &st.paint);
         let paint_bounds = st.paint_bounds(bounds);
-        let area_paint = match &st.paint {
-            Paint::Pattern { .. } => true,
-            Paint::Gradient(g) => matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour),
-            _ => false,
-        };
-        if area_paint {
+        if paints_area(&st.paint) {
             // The area the stroke paints, as Outline Stroke makes it, painted with the pattern's
             // tiles or the gradient's image.
             let path = PathData::from_bezpath(bp);
@@ -1059,6 +1063,58 @@ impl<'a> Scene<'a> {
         if sided {
             self.line("Q");
         }
+    }
+
+    /// Paint character stroke `st` of the glyphs `bp` in text space, which `xf` places. A stroke
+    /// written as its outline is drawn in a space enlarged to about the size it is shown at
+    /// ([`stroke::enlarged_for_writer`]), whose coordinates keep their precision in the decimals a
+    /// number is written with.
+    fn char_stroke(&mut self, bp: &BezPath, st: &StrokeLayer, bounds: Rect, xf: Affine) {
+        let clear = matches!(&st.paint, Paint::Gradient(g) if g.contour().is_some() && g.has_only_transparent_stops());
+        let enlarged = if clear { None } else { stroke::enlarged_for_writer(bp, FillRule::NonZero, st, xf, paints_area(&st.paint)) };
+        let Some((enlarged, area)) = enlarged else {
+            self.stroke(bp, FillRule::NonZero, st, bounds);
+            return;
+        };
+        let st = &enlarged.stroke;
+        let larger = Affine::scale(enlarged.scale);
+        let bounds = larger.transform_rect_bbox(bounds);
+        self.line("q");
+        let _ = writeln!(self.body, "1 {} div dup scale", ps::num(enlarged.scale));
+        let region = self.region;
+        self.region = larger.transform_rect_bbox(region);
+        match area {
+            Some(area) => {
+                self.note_item(st.opacity, st.blend);
+                let overprint = self.overprints(st.overprint, &st.paint);
+                let area = area.to_bezpath();
+                match &st.paint {
+                    Paint::Pattern { pattern, xf } if invertible(*xf) => self.placed_pattern(&area, pattern, *xf, overprint),
+                    paint => self.fill(&area, FillRule::NonZero, &paint.stroke_as_fill(), st.paint_bounds(bounds), overprint),
+                }
+            }
+            None => enlarged.outlined(|| self.stroke(&enlarged.path, FillRule::NonZero, st, bounds)),
+        }
+        self.region = region;
+        self.line("Q");
+    }
+
+    /// Fill `bp` with pattern `name` as the canvas draws it: the tiles are drawn in pattern space,
+    /// and `xf`, which has an inverse, scales the strokes in them with their art.
+    fn placed_pattern(&mut self, bp: &BezPath, name: &str, xf: Affine, overprint: bool) {
+        let on = self.overprint_on(overprint);
+        self.line("q");
+        push_path(&mut self.body, bp);
+        self.body.push_str(clip_op(FillRule::NonZero));
+        let _ = writeln!(self.body, "{} cm", ps::matrix(xf));
+        let to_pattern = xf.inverse();
+        let area = to_pattern.transform_rect_bbox(bp.bounding_box());
+        let region = self.region;
+        self.region = to_pattern.transform_rect_bbox(region);
+        self.paint_overprinting(overprint, &Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }, area, area);
+        self.region = region;
+        self.line("Q");
+        self.overprint_off(on);
     }
 
     /// The line width, cap, join, miter limit and dashes of `st` at `width`.
@@ -1192,7 +1248,7 @@ impl<'a> Scene<'a> {
             }
             if run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
-                self.stroke(&bp, FillRule::NonZero, &run.style.stroke_layer(), layout.bounds);
+                self.char_stroke(&bp, &run.style.stroke_layer(), layout.bounds, t.xf);
             }
         }
         self.region = region;

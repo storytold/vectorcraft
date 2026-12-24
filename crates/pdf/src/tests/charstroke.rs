@@ -1,8 +1,12 @@
-//! Strokes on type in PDF: the characters' and the object's strokes keep their join and dashes.
+//! Strokes on type in PDF: the characters' and the object's strokes keep their join and dashes, and
+//! outlined strokes of tiny type keep their shape when the type is enlarged.
 
-use craft_geom::Point;
+use std::sync::Arc;
+
+use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{AppearanceItem, CharStyle, Dash, Document, LineJoin, Node, NodeKind, StrokeLayer, TextObject};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Dash, Document, LineJoin, Node, NodeKind, PatternDef, StrokeLayer, TextObject};
+use vectorcraft_testkit::raster::{assert_similar, render_artboard};
 
 use crate::*;
 
@@ -37,4 +41,35 @@ fn character_and_object_strokes_on_type_keep_join_and_dashes() {
     let pattern = |s: &StrokeLayer| s.dash.as_ref().map(|d| d.pattern.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>());
     assert!(strokes.iter().any(|s| s.join == LineJoin::Round && pattern(s) == Some(vec![3.0, 2.0])), "character stroke: {strokes:?}");
     assert!(strokes.iter().any(|s| s.join == LineJoin::Bevel && pattern(s) == Some(vec![5.0, 5.0])), "object stroke: {strokes:?}");
+}
+
+/// An O set at `size` and stretched to 84 by 42, stroked with dots of a pattern (`patterned`) or
+/// with dashes fitted to corners. It looks the same at every size.
+fn stretched_o(size: f64, patterned: bool) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let dot = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 3.0, 3.0)), black);
+    let mut dots = PatternDef::new("Dots", vec![Arc::new(dot)]);
+    dots.tile = Rect::new(0.0, 0.0, 6.0, 6.0);
+    d.patterns.push(dots);
+    let stroke = if patterned { Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(size / 14.0) } } else { Paint::solid(Color::BLACK) };
+    let dash = Dash { pattern: vec![0.3 * size, 0.4 * size], offset: 0.0, align_corners: true };
+    let stroke_dash = (!patterned).then_some(dash);
+    let style = CharStyle { size, fill: Paint::None, stroke, stroke_width: 0.15 * size, stroke_dash, ..Default::default() };
+    let mut text = TextObject::point(Point::new(40.0, 120.0), "O", style);
+    text.xf *= Affine::scale_non_uniform(84.0 / size, 42.0 / size);
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, text).unwrap();
+    d
+}
+
+#[test]
+fn tiny_stretched_type_keeps_its_outlined_strokes() {
+    for patterned in [false, true] {
+        let back = import(&export(&stretched_o(0.014, patterned), &PdfOptions::default()).unwrap()).unwrap();
+        let canvas = render_artboard(&stretched_o(14.0, patterned));
+        assert!(canvas.ink() > 200, "the stroke shows on the canvas");
+        assert_similar(&canvas, &render_artboard(&back), 24.0, 0.003);
+    }
 }
