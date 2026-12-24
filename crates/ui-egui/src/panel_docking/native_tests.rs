@@ -1730,6 +1730,42 @@ fn a_native_appearance_windows_popovers_stay_open_when_their_window_takes_the_fo
     }
 }
 
+/// The Image Map list of a floating Attributes panel stays open while the focus settles after it opens: its popup
+/// window has the focus for a frame, no window of the app has it for two, and then the popup window has it again
+/// (#14289). A click on Rectangle then sets the object's image map.
+#[test]
+fn a_native_attributes_windows_image_map_list_stays_open_while_the_focus_settles() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    h.app.run("select.all", json!({})).unwrap();
+    let image_map = |h: &Harness| h.app.session.attributes_info().image_map;
+    assert_eq!(image_map(&h), Some(vectorcraft_doc::ImageMap::None), "the object starts without an image map");
+    let viewport = h.float("attributes");
+    h.frames(2);
+    let at = h.control(viewport, Role::ComboBox, "Image Map").center();
+    let before: Vec<ViewportId> = h.host.borrow().windows.keys().copied().collect();
+    frame_in(&mut h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+    frame_in(&mut h, viewport, vec![button(at, false)]);
+    h.frames(1);
+    let popup = h.host.borrow().windows.iter().find(|(id, w)| !before.contains(id) && w.visible).map(|(id, _)| *id);
+    let popup = popup.expect("the Image Map list shows in a popup window");
+    for (focus, frames) in [(popup, 1), (ViewportId::from_hash_of("another app"), 2), (popup, 12)] {
+        h.host.borrow_mut().focus = focus;
+        h.frames(frames);
+    }
+    let shown = {
+        let host = h.host.borrow();
+        host.windows[&popup].drawn_in == host.main_frames
+    };
+    assert!(shown, "the list is still open after the focus settled");
+    let rectangle = h.control(popup, Role::ListBoxOption, "Rectangle").center();
+    frame_in(&mut h, popup, vec![Event::PointerMoved(rectangle), button(rectangle, true)]);
+    frame_in(&mut h, popup, vec![button(rectangle, false)]);
+    h.frames(2);
+    assert_eq!(image_map(&h), Some(vectorcraft_doc::ImageMap::Rectangle), "the pick sets the object's image map");
+}
+
 /// While a dialog shows, the palette windows are hidden and leave the canvas uncovered.
 #[test]
 fn a_hidden_palette_window_does_not_cover_the_canvas() {
