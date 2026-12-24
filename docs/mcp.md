@@ -19545,7 +19545,8 @@ are VectorCraft's own rules:
   can't be converted into the profile is merged with other layers, their colors are converted to sRGB first, and the
   image of that merge carries no profile. A fill that is hidden doesn't cause this: one at 0 opacity, one its layer mask
   hides, one in a group that is merged at 0 opacity or whose mask hides the fill, and one clipped to a layer it doesn't
-  overlap.
+  overlap or whose mask hides it. When a group or a layer that others are clipped to keeps its mask in the document, the
+  mask can be turned off there, and the fill's color is then only approximate.
 - The copies of the profile the layers of one file carry take at most the memory allowed for one image. The layers past
   that are converted to sRGB and carry none.
 

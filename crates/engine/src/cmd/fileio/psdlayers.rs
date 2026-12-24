@@ -1020,10 +1020,11 @@ struct Builder<'a, F> {
     hidden: bool,
     max_alloc: u64,
     /// Bytes held by the copies of what is below the pass-through groups being merged, and by the
-    /// masks in [`Self::veils`] of the groups being drawn alone.
+    /// masks [`Self::veil`] reads.
     held: u64,
-    /// The opacity and layer mask of each group whose layers are being drawn, outermost first: what
-    /// a layer draws where one of them is 0 doesn't show.
+    /// The opacity and layer mask of each group whose layers are being drawn, and the layer mask of
+    /// each clipping base being merged, outermost first: what a layer draws where one of them is 0
+    /// doesn't show.
     veils: Vec<(f32, Option<Mask>)>,
     cmyk: F,
     /// The file's CMYK ICC profile, which the images kept as inks carry.
@@ -1581,6 +1582,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let mut base: Option<Option<usize>> = None;
         // The next clipped layers come in unclipped: a merge with their base didn't fit.
         let mut unclipped = false;
+        // The layer mask of that layer, once a merge with it needed it (see `clip`).
+        let mut veil: Option<Mask> = None;
         for item in items {
             let (i, body) = match item {
                 Item::Layer(i) => (*i, Body::Layer(*i)),
@@ -1616,7 +1619,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                         }
                         let spent = self.spent.get();
                         let outer = self.try_from_here();
-                        let made = !unclipped && self.clip(&mut out, b, &body, i, &name, blend, opacity)?;
+                        let made = !unclipped && self.clip(&mut out, b, &body, i, &name, blend, opacity, &mut veil)?;
                         self.tried(outer, made)?;
                         if made {
                             continue;
@@ -1638,6 +1641,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 continue;
             }
             unclipped = false;
+            veil = None;
             if hidden && !keep_hidden {
                 self.skip(i);
                 base = Some(None);
@@ -1656,9 +1660,40 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// Merge the layer of record `i` (`body`, named `name`, drawn alone with its layer mask, at
     /// `opacity` in `blend`) into unit `b` of `out`, which it is clipped to. The base's own layer
     /// mask stays its opacity mask, which hides the clipped layers with it. `false`, with `out` as
-    /// it was, when the canvases would need more memory than allowed.
+    /// it was, when the canvases would need more memory than allowed. `veil` holds that mask once it
+    /// has been read, so that it is read once for all the layers clipped to the base.
     #[allow(clippy::too_many_arguments)]
-    fn clip(&mut self, out: &mut [Unit<'_>], b: usize, body: &Body<'_>, i: usize, name: &str, blend: Blend, opacity: f32) -> Result<bool, String> {
+    fn clip(
+        &mut self,
+        out: &mut [Unit<'_>],
+        b: usize,
+        body: &Body<'_>,
+        i: usize,
+        name: &str,
+        blend: Blend,
+        opacity: f32,
+        veil: &mut Option<Mask>,
+    ) -> Result<bool, String> {
+        let Some(u) = out.get(b) else { return Ok(true) };
+        // The base's mask isn't applied here, but sRGB colors that it hides don't change the others.
+        if veil.is_none() {
+            *veil = u.mask_of.map_or(Ok(None), |m| self.veil(m, &[&u.body, body]))?;
+        }
+        self.behind(veil, |s| s.clip_veiled(out, b, body, i, name, blend, opacity))
+    }
+
+    /// [`Self::clip`], with the base's layer mask in [`Self::veils`].
+    #[allow(clippy::too_many_arguments)]
+    fn clip_veiled(
+        &mut self,
+        out: &mut [Unit<'_>],
+        b: usize,
+        body: &Body<'_>,
+        i: usize,
+        name: &str,
+        blend: Blend,
+        opacity: f32,
+    ) -> Result<bool, String> {
         let Some(u) = out.get(b) else { return Ok(true) };
         let (whole, undrawn, fill, base_opacity, base_adjusts, base_adjustment) = {
             let r = self.record(u.record)?;
@@ -1751,11 +1786,10 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 if (20 * c.px.len() as u64).saturating_add(layer_bytes) > room {
                     return Ok(false);
                 }
-                // A layer in other colors that shows nowhere in the shape leaves the base's as they are.
-                if c.srgb == layer.srgb || self.shows_in(c, shape, &layer) {
-                    self.same_colors(c, &mut layer, opacity);
-                    clip_onto(c, &layer, blend, opacity, i);
-                }
+                // sRGB colors that show nowhere in the shape don't change the base's.
+                layer.srgb = layer.srgb && (c.srgb || self.shows_in(c, shape, &layer));
+                self.same_colors(c, &mut layer, opacity);
+                clip_onto(c, &layer, blend, opacity, i);
             }
             _ => {
                 let mut acc = (!c.px.is_empty()).then(|| std::mem::take(c));
@@ -2631,14 +2665,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                     None => {
                         let painted = self.painted.get();
                         let mut acc: Option<Canvas> = None;
-                        let veil = mask_of.map_or(Ok(None), |i| self.veil(i, items))?;
-                        let bytes = veil.as_ref().map_or(0, |(_, _, m, _)| m.len() as u64);
-                        self.held = self.held.saturating_add(bytes);
-                        self.veils.push((1.0, veil));
-                        let laid = self.lay(&mut acc, items, Level::Group);
-                        self.veils.pop();
-                        self.held = self.held.saturating_sub(bytes);
-                        if !laid? {
+                        let mut veil = mask_of.map_or(Ok(None), |i| self.veil(i, &[body]))?;
+                        if !self.behind(&mut veil, |s| s.lay(&mut acc, items, Level::Group))? {
                             return Ok(Drawn::TooLarge);
                         }
                         let d = acc.map_or(Drawn::Nothing, Drawn::Canvas);
@@ -2726,15 +2754,38 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         })
     }
 
-    /// Record `i`'s layer mask, for [`Self::veils`] while `items`, the layers of its group, are drawn
-    /// alone. `None` when none of them is a fill in sRGB numbers ([`Self::srgb_fill`]), when the
-    /// group has no mask, or when the mask is damaged or can't be read within the memory allowed
-    /// (applying it to the group says so).
-    fn veil(&self, i: usize, items: &[Item]) -> Result<Option<Mask>, String> {
-        if self.rgb.is_none() || self.in_profile([1.0; 3]).is_some() || !self.holds_srgb_fill(items)? || !self.mask_fits(i, 0)? {
+    /// Record `i`'s layer mask, for [`Self::veils`] while `bodies`, which it hides, are drawn alone.
+    /// `None` when none of them is or holds a fill in sRGB numbers ([`Self::srgb_fill`]), when the
+    /// record has no mask, or when the mask is damaged or can't be read within the memory allowed
+    /// (applying it, or making the opacity mask from it, says so).
+    fn veil(&self, i: usize, bodies: &[&Body<'_>]) -> Result<Option<Mask>, String> {
+        if self.rgb.is_none() || self.in_profile([1.0; 3]).is_some() {
+            return Ok(None);
+        }
+        let mut found = false;
+        for body in bodies {
+            found |= match body {
+                Body::Layer(i) => self.srgb_fill(*i)?,
+                Body::Group(_, items) => self.holds_srgb_fill(items)?,
+                Body::Merged(_) => false,
+            };
+        }
+        if !found || !self.mask_fits(i, 0)? {
             return Ok(None);
         }
         Ok(self.mask(i, false).unwrap_or(None))
+    }
+
+    /// What `draw` makes with `veil`, a mask from [`Self::veil`], in [`Self::veils`] and its bytes
+    /// counted as held. The mask is back in `veil` afterwards.
+    fn behind<T>(&mut self, veil: &mut Option<Mask>, draw: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        let bytes = veil.as_ref().map_or(0, |(_, _, m, _)| m.len() as u64);
+        self.held = self.held.saturating_add(bytes);
+        self.veils.push((1.0, veil.take()));
+        let made = draw(self);
+        *veil = self.veils.pop().and_then(|(_, m)| m);
+        self.held = self.held.saturating_sub(bytes);
+        made
     }
 
     /// Is one of `items`, or of the layers of the groups among them, a fill in sRGB numbers
@@ -2867,7 +2918,12 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 }
                 None => return Ok(None),
             },
-            Body::Group(_, items) => self.list(items, if u.blend == Blend::Pass { Level::Pass } else { Level::Group })?,
+            Body::Group(_, items) => {
+                // The group's mask becomes its opacity mask, but sRGB colors that it hides don't change
+                // the others in a merge of its layers.
+                let mut veil = u.mask_of.map_or(Ok(None), |m| self.veil(m, &[&u.body]))?;
+                self.behind(&mut veil, |s| s.list(items, if u.blend == Blend::Pass { Level::Pass } else { Level::Group }))?
+            }
         };
         let mut layer = self.layer(&u.name);
         layer.visible = u.visible;
