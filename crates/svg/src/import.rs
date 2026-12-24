@@ -42,7 +42,7 @@ mod prepass;
 
 pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
-use convert::{aff, made_up, mask_flags, midpoint_stops, only_clips};
+use convert::{aff, clip_path_ids, made_up, mask_flags, midpoint_stops, only_clips};
 pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
@@ -60,9 +60,12 @@ mod files;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
+mod server_transform;
 mod symbol_units;
 mod text;
+mod uneven_stroke;
 mod unused_symbols;
+mod variables;
 mod vector_effect;
 
 /// The XML of `svg`.
@@ -72,6 +75,45 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, SvgError> {
     }
     roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() })
         .map_err(|e| SvgError::Parse(e.to_string()))
+}
+
+/// An SVG's text, with what one pass over it finds, its XML, what usvg would make of it, and the
+/// warnings about what it couldn't keep so far.
+struct Source<'t> {
+    svg: &'t str,
+    scan: depth::Prescan<'t>,
+    xml: roxmltree::Document<'t>,
+    spent: budget::Cost,
+    warnings: Vec<String>,
+    /// The XML as it was written, when its custom properties were worked out.
+    written: Option<roxmltree::Document<'t>>,
+}
+
+impl<'t> Source<'t> {
+    /// `svg` as it is written. One nested too deep is refused before the XML reader, which recurses,
+    /// and one past [`budget`]'s limits before any style cascade.
+    fn of(svg: &'t str) -> Result<Self, SvgError> {
+        let scan = depth::prescan(svg);
+        if scan.too_deep {
+            return Err(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH));
+        }
+        let xml = parse(svg)?;
+        let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
+        Ok(Source { svg, scan, xml, spent, warnings: vec![], written: None })
+    }
+
+    /// `svg` with its custom properties worked out ([`variables`]), its text then in `resolved`.
+    fn read(svg: &'t str, resolved: &'t mut Option<variables::Resolved>) -> Result<Self, SvgError> {
+        let source = Source::of(svg)?;
+        *resolved = variables::resolve(svg, &source.scan.markers, &source.xml);
+        match resolved {
+            Some(variables::Resolved { svg, warnings }) => Ok(match Source::of(svg) {
+                Ok(resolved) => Source { warnings: std::mem::take(warnings), written: Some(source.xml), ..resolved },
+                Err(_) => Source { warnings: vec![variables::UNRESOLVED.into()], ..source },
+            }),
+            None => Ok(source),
+        }
+    }
 }
 
 /// Whether the root width establishes point-sized SVG export provenance.
@@ -121,15 +163,10 @@ fn convolve_matrices_ok(xml: &roxmltree::Document) -> Result<(), SvgError> {
 /// the limits on depth and entities that [`import`] reads documents with: up to `room`, leaving
 /// out the names `taken` says.
 pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
-    let too_deep = || SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH);
-    if depth::prescan(svg).too_deep {
-        return Err(too_deep());
-    }
-    let xml = parse(svg)?;
-    // Before the style cascade of `depth::height`, as `import` measures it.
-    budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
+    let mut resolved = None;
+    let Source { svg, xml, .. } = Source::read(svg, &mut resolved)?;
     if depth::height(&xml, depth::MAX_ELEMENT_DEPTH).is_none() {
-        return Err(too_deep());
+        return Err(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH));
     }
     Ok(vectorcraft_effects::svg_filter::filters_of(&xml, svg, room, taken))
 }
@@ -151,20 +188,17 @@ pub(crate) fn import_finding(
     // Before anything reads the tree: the XML reader, usvg, and what is made of its tree, all by
     // recursion.
     let too_deep = || SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH);
-    let scan = depth::prescan(svg);
-    if scan.too_deep {
-        return Err(too_deep());
-    }
-    let xml = parse(svg)?;
     // Before the style cascade of `depth::height` and the prepass, which keeps the declarations of
     // each element it reads; measured again below on the text usvg reads when that differs.
-    let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
+    let mut resolved = None;
+    let Source { svg, scan, xml, spent, mut warnings, written } = Source::read(svg, &mut resolved)?;
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
     let (svg, found) = prepass(svg, &scan.markers, &xml, opts)?;
-    // In the XML as written: the prepass's edits show the undisplayed objects.
-    let foreign = foreign_object::note(&xml);
+    // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
+    // with a custom property.
+    let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
     let rewritten = matches!(svg, Cow::Owned(_));
     // The prepass's edits are in the text: the XML is read again only when it made any.
     let xml = match &svg {
@@ -177,7 +211,7 @@ pub(crate) fn import_finding(
     let svg = svg.as_ref();
     let units = RootUnits::of(xml.root_element(), sizing);
     let root_name = root_layer_name(xml.root_element());
-    let mut warnings = found.warnings;
+    warnings.extend(found.warnings);
     warnings.extend(foreign);
     let text_xml = found.text_source.as_deref().map(parse).transpose()?;
     let (src, slots) = text::prepare(svg, &xml, text_xml.as_ref(), units.dpi, &mut warnings);
@@ -231,6 +265,8 @@ pub(crate) fn import_finding(
         files,
         image_keys: HashMap::new(),
         non_scaling: found.non_scaling,
+        non_scaling_lost: found.non_scaling_lost,
+        uneven: uneven_stroke::Uneven::default(),
         data: found.data,
         events: found.events,
         foreign: found.foreign,
@@ -239,6 +275,9 @@ pub(crate) fn import_finding(
         guide_layers: HashSet::new(),
         filter_clips: HashSet::new(),
         ellipses: found.ellipses,
+        mixing: found.mixing,
+        clip_paths: clip_path_ids(&xml),
+        blending: HashMap::new(),
         screen: k,
         converted_nodes: 1,
         max_nodes,
@@ -343,7 +382,7 @@ pub(crate) fn import_finding(
             let name = im.name_of(g.id()).to_string();
             let mut art = im.children(g, ts);
             // A clip path with no shape shows nothing of the layer: it stays, empty.
-            let clip = match g.clip_path() {
+            let clip = match im.clip(g) {
                 Some(cp) => {
                     art = im.clipped(cp, ts, art, &format!("layer '{name}'")).unwrap_or_default();
                     !art.is_empty()
@@ -356,6 +395,7 @@ pub(crate) fn import_finding(
             let preset = (im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8;
             let mut l = Node::layer(id, &name, LayerColor::Preset(preset));
             l.set_clips(clip);
+            l.isolate = g.isolate() || im.limits_blending(g);
             if let Some(ch) = l.children_mut() {
                 *ch = art;
             }
@@ -392,6 +432,8 @@ pub(crate) fn import_finding(
     if let Some(err) = im.error {
         return Err(err);
     }
+    let size = im.doc.artboards.first().map_or(f64::INFINITY, |board| board.rect.width().max(board.rect.height()));
+    im.warnings.extend(im.uneven.warning(size));
     if !im.sublayer_groups.is_empty() {
         for l in &mut im.doc.layers {
             promote_sublayers(Arc::make_mut(l), &im.sublayer_groups);
@@ -460,6 +502,11 @@ struct Importer {
     image_keys: HashMap<usize, (Arc<Vec<u8>>, String)>,
     /// Ids of the shapes whose strokes don't scale ([`vector_effect`]).
     non_scaling: HashSet<String>,
+    /// Ids of the shapes that ask for a non-scaling stroke and can't always keep it, with an empty
+    /// one for their copies, which nothing tells from other copies ([`vector_effect::find`]).
+    non_scaling_lost: HashSet<String>,
+    /// The strokes that came in with the mean width of an uneven scale.
+    uneven: uneven_stroke::Uneven,
     /// The `data-*` attributes of elements, by id ([`user_data`]).
     data: HashMap<String, Extras>,
     /// The event attributes of elements, by id ([`user_events`]).
@@ -476,6 +523,13 @@ struct Importer {
     filter_clips: HashSet<usize>,
     /// Ids of the `<circle>` and `<ellipse>` elements ([`prepass`]).
     ellipses: HashSet<String>,
+    /// Ids of the clip paths of the groups our export marked as not isolated ([`prepass`]).
+    mixing: HashSet<String>,
+    /// The ids of the file's own clip paths ([`Importer::isolates`]).
+    clip_paths: HashSet<String>,
+    /// Whether something in a group blends with the art below the group, unless it is isolated, by
+    /// address in the usvg tree ([`Importer::blends`]).
+    blending: HashMap<usize, bool>,
     /// Points per screen pixel (the root's user unit before its `viewBox`): what a non-scaling
     /// stroke's width is measured in.
     screen: f64,

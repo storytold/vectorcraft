@@ -175,6 +175,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "artboardUpdateWhileDragging",
         "With Fade Region Outside Artboard on, the area outside the artboards stays dark while you drag with the Artboard tool.",
     ),
+    (
+        "convertToArtboardsOffset",
+        "How far Convert to Artboards moves each edge of a new artboard out from the object's bounds; a negative value moves it in.",
+    ),
     // Type
     (
         "typeSizeIncrement",
@@ -237,6 +241,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("placeholderText", "New type made with a Type tool starts with placeholder text, selected, so typing replaces it."),
     ("typedLists", "Typing a list marker such as 1. or * and then a space at the start of a paragraph makes the paragraph a list."),
     ("fontsFolder", "Fonts in this folder show in the font menus and can be used without being installed."),
+    (
+        "loadDocumentFonts",
+        "A document that opens without some of its fonts uses the matching ones in the Fonts folder next to it while it is open; nothing is copied or installed.",
+    ),
     (
         "overrideCharColor",
         "Applying a graphic style to type removes the characters' own fill or stroke where the style has one, so the style's paint shows.",
@@ -416,6 +424,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "How near on screen the pointer or a dragged point must come to art for Smart Guides to snap to it; the distance is the same at every zoom.",
     ),
     ("snapTangent", "Snaps the end of a line segment, or a circle drawn from its center, so that it touches a nearby curve."),
+    (
+        "snapMovedTangent",
+        "With Smart Guides and Snap to Tangent on, dragged art lands where its outline is tangent to a nearby path, or to two paths at once, unless its bounds line up sooner.",
+    ),
     ("snapPerpendicular", "Snaps the end of a line segment so that it meets a nearby straight segment at a right angle."),
     (
         "snapActiveArtboardOnly",
