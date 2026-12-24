@@ -612,6 +612,9 @@ struct Reader<'a> {
     placed_tails: Vec<PlacedTail>,
     /// The last object read is the last child of the innermost frame, and nothing started since.
     after_object: bool,
+    /// An envelope's plugin `XP` was just read: the envelope, or the drawn art it stays, is the last
+    /// child of the innermost frame, and its style marker ([`Reader::style_marker`]) may follow.
+    envelope_ended: bool,
     /// The last object read is an image, and only the operators that end its raster (`XH`, `Xr`,
     /// `N`, or an image mask's `F`) came since: its name and opacity mask still follow.
     image_tail: bool,
@@ -1006,6 +1009,7 @@ impl<'a> Reader<'a> {
             place: None,
             foreign_data: None,
             after_object: false,
+            envelope_ended: false,
             image_tail: false,
             mask_tail: false,
             alpha_masked: HashSet::new(),

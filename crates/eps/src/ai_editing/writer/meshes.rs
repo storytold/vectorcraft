@@ -155,14 +155,23 @@ impl Writer<'_> {
     /// its name and opacity mask go before ([`Self::node`]). The mesh is one object
     /// ([`Self::take_objects`]); nothing is written when there is no room for it.
     pub(super) fn write_mesh(&mut self, record: &str, xy: Xy) {
-        if !self.take_objects(1) {
+        if !self.styled_mesh(record, xy) {
             return;
         }
-        self.set_object_xy(xy.object());
-        self.body.push_str(record);
         self.block_start = self.body.len();
         self.line("0 0 Xd\n6 () XW");
         self.block_end = self.body.len();
+    }
+
+    /// [`Self::write_mesh`] without the state block, for a mesh whose art style follows its dictionary
+    /// ([`Self::with_style`]). False when there is no room for it.
+    pub(super) fn styled_mesh(&mut self, record: &str, xy: Xy) -> bool {
+        if !self.take_objects(1) {
+            return false;
+        }
+        self.set_object_xy(xy.object());
+        self.body.push_str(record);
+        true
     }
 }
 

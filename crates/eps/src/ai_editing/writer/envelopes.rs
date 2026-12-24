@@ -43,7 +43,7 @@ const MARGIN_SLACK: f32 = 1e-5;
 /// each on a line of its own, the kind (`AIDeformStyle`) and the grid that shapes it (`rows`, `cols`
 /// and its points with their handles, row by row from the top left, in the document), when it has
 /// one.
-struct Record {
+pub(super) struct Record {
     keys: String,
     style: u8,
     grid: Option<(usize, usize, Vec<GridPoint>)>,
@@ -360,19 +360,31 @@ impl Writer<'_> {
     /// the document's reduced size, its saved box size included, which the reader reads at the
     /// declared scale. Type in its contents is written as type, which the reader makes the
     /// envelope's contents again.
-    /// False, writing nothing, where it is written as its art instead: where the reader would open it
-    /// in another shape, or with its type as drawn art (threaded type, type with text wrap options,
-    /// type written as its outlines), or some of it is left out for the object limit
-    /// ([`Self::take_objects`]).
+    /// False, writing nothing, where it is written as its art instead ([`Self::envelope_record`]), or
+    /// where some of it is left out for the object limit ([`Self::take_objects`]).
     pub(super) fn envelope(&mut self, n: &Node, xy: Xy) -> bool {
-        let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return false };
+        let Some(record) = self.envelope_record(n) else { return false };
+        self.write_envelope(&record, n, xy)
+    }
+
+    /// What envelope `n` is written live with, or `None` where it is written as its art: in opacity
+    /// masks' art, pattern tiles and art cut to a clipping object, and where the reader would open it
+    /// in another shape, or with its type as drawn art (threaded type, type with text wrap options).
+    pub(super) fn envelope_record(&self, n: &Node) -> Option<Record> {
+        let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return None };
         if self.hidden > 0 || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
-            return false;
+            return None;
         }
         if content.iter().any(|c| holds_type(c)) && !content.iter().all(|c| type_reads_back(c, self.doc)) {
-            return false;
+            return None;
         }
-        let Some(record) = record(n, content, kind, *fidelity, *editing, options, **frame) else { return false };
+        record(n, content, kind, *fidelity, *editing, options, **frame)
+    }
+
+    /// Envelope `n` as `record` holds it ([`Self::envelope`]). False, writing nothing, where type in it
+    /// is written as its outlines or some of it is left out for the object limit.
+    pub(super) fn write_envelope(&mut self, record: &Record, n: &Node, xy: Xy) -> bool {
+        let NodeKind::Envelope { content, editing, .. } = &n.kind else { return false };
         // These definitions outlive a failed envelope write. Write them before taking the marks
         // for the envelope's temporary art so each rollback can restore its own text and warnings.
         for child in content {

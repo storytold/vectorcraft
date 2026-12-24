@@ -9819,6 +9819,27 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     assert_eq!(live, 0, "{:#?}", outer.art);
 }
 
+/// An envelope on `%_` lines after its drawn look takes its style across the plugin's `XP`: a live
+/// envelope, whose drawn art, kept in case it takes its place again, takes the style too, and one
+/// that stays its drawn art.
+#[test]
+fn an_envelope_takes_a_style_of_effects_live_or_as_its_drawn_art() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let apart = format!("{RED}{}f\n", rect_path(30.0, 10.0, 170.0, 90.0));
+    for (drawn, live) in [(envelope_content(), true), (apart, false)] {
+        let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &envelope_content(), 2, &drawn);
+        let hidden: String = own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+        let r = read_ok(&(styles.clone() + &layer(&format!("0 Ae\nu\n{drawn}U\n1 0.6 0 2 0 Xy\n0 0 Xd\n6 () XW\n{hidden}1 (Shadow) XW\n"))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "live: {live}: {a:#?}");
+        assert_eq!(matches!(a[0].kind, NodeKind::Envelope { .. }), live, "{:#?}", a[0]);
+        let look = |n: &Node| (n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>(), n.opacity, n.blend);
+        assert_eq!(look(&a[0]), (vec!["stylize.dropShadow".to_string()], 0.6, BlendMode::Multiply), "live: {live}");
+        let kept: Vec<_> = r.envelopes_drawn.iter().map(|(id, n)| (*id, look(n))).collect();
+        assert_eq!(kept, if live { vec![(a[0].id, look(&a[0]))] } else { vec![] });
+    }
+}
+
 #[test]
 fn an_object_whose_transparency_differs_from_its_listed_style_is_not_linked() {
     let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");

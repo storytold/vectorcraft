@@ -676,6 +676,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.after_object = false;
+        self.envelope_ended = false;
         self.legacy_apart = None;
         if !matches!(w, "J" | "j" | "w" | "M" | "d" | "XR") {
             self.layer_state = None;
@@ -832,7 +833,8 @@ impl<'a> Reader<'a> {
         use crate::import::ai::style::{ArtStyle, StyleItem};
         let code = Self::nums(vals).last().copied().unwrap_or(0.0);
         let style = vals.iter().rev().find_map(|v| self.names.text(v)).unwrap_or_default();
-        let after = std::mem::take(&mut self.after_object);
+        // An envelope's plugin `XP` comes between its art and its style.
+        let after = std::mem::take(&mut self.after_object) | std::mem::take(&mut self.envelope_ended);
         // An object's own state block ends `6 () XW` (a layer's `7 () XW`): an `Xy` before it isn't the layer's.
         if code == 6.0 {
             self.layer_state = None;
@@ -1009,6 +1011,7 @@ impl<'a> Reader<'a> {
             // The object's transparency is written on its look, after the look's group ends.
             (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                 (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
+            style_drawn_envelope(&mut self.envelopes_drawn, &object);
             // Now the object itself, not a copy an enclosing look's `strip` would remove, and so is
             // what it holds.
             self.hidden_ids.remove(&object.id);
@@ -1552,6 +1555,18 @@ pub(super) fn show_members(n: &mut Node) {
         let c = Arc::make_mut(c);
         c.visible = true;
         show_members(c);
+    }
+}
+
+/// Give the drawn art of envelope `object`, the last of `drawn` ([`super::Structure::envelopes_drawn`])
+/// when it is one, the appearance and transparency `object` took from its art style and look: the art
+/// may take the envelope's place again.
+fn style_drawn_envelope(drawn: &mut [(NodeId, Node)], object: &Node) {
+    let Some((id, art)) = drawn.last_mut() else { return };
+    if *id == object.id {
+        art.appearance = object.appearance.clone();
+        (art.opacity, art.blend, art.isolate, art.knockout, art.knockout_shape) =
+            (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape);
     }
 }
 
