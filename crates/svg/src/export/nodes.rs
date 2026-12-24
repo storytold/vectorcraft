@@ -1423,12 +1423,11 @@ impl Writer<'_> {
         let blends = all.get(1..).is_some_and(|above| self.holds_blend(above));
         let min_extent = 2.0 * 10_f64.powi(-i32::from(self.decimals));
         self.knockout_restores = self.knockout_restores && !all.is_empty() && all.iter().all(|c| knockout_import(self, c, min_extent).0);
-        // Import puts what a marked page group holds in one layer. Without masks around them, the
-        // layers of an unmarked one come back as they are.
+        // Import puts what a marked page group holds in one layer. Without masks or isolated groups
+        // around them, the layers of an unmarked one come back as they are.
         let page_layers = self.layer_nest == 0 && all.iter().any(|c| c.is_layer());
-        // A group that knocks out only because an unmarked group around it does comes back with its
-        // own setting, unless it is written with masks or isolated elements.
-        let plain = page_layers || self.knockout_unrestored && !blends;
+        // So does a group that knocks out only because an unmarked group around it does.
+        let plain = (page_layers || self.knockout_unrestored) && !blends;
         // Drawing an element that paints as its knockout shape over those below knocks out as
         // much as the shape does.
         if all.iter().skip(1).all(|c| knockout_opacity(c).is_none()) {

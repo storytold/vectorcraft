@@ -311,7 +311,7 @@ fn a_group_in_a_knockout_group_comes_back_as_one_element() {
 
 /// A knockout group whose elements all paint as their knockout shapes is written without masks,
 /// and comes back as one, also with a single element. On the page, layers that aren't in masks
-/// come back as layers instead.
+/// come back as layers instead, unless one blends and is written in an isolated group.
 #[test]
 fn a_knockout_group_without_masks_comes_back() {
     for (elements, want) in [(2, "Neutral[o On[o o]]"), (1, "Neutral[o On[o]]")] {
@@ -327,20 +327,28 @@ fn a_knockout_group_without_masks_comes_back() {
         assert_same_picture(&d, &back, &svg);
     }
 
-    let mut d = Document::new(100.0, 100.0);
-    d.page_knockout = true;
-    let above = Node::layer(d.alloc_id(), "Above", LayerColor::Preset(1));
-    d.insert(None, usize::MAX, above).unwrap();
-    for (i, rgb) in [(0, [255, 0, 0]), (1, [0, 0, 255])] {
-        let mut n = glass(&mut d, 15.0 * i as f64, rgb);
-        n.opacity = 1.0;
-        let l = d.layers[i].id;
-        d.insert(Some(l), 0, n).unwrap();
-        Arc::make_mut(&mut d.layers[i]).knockout = Knockout::Off;
+    for (blend, want) in [(BlendMode::Normal, &["Neutral[o]", "Neutral[o]"][..]), (BlendMode::Multiply, &["Neutral[On[Off[o] Off[o]]]"])] {
+        let mut d = Document::new(100.0, 100.0);
+        d.page_knockout = true;
+        let above = Node::layer(d.alloc_id(), "Above", LayerColor::Preset(1));
+        d.insert(None, usize::MAX, above).unwrap();
+        for (i, rgb) in [(0, [255, 0, 0]), (1, [0, 200, 200])] {
+            let mut n = glass(&mut d, 15.0 * i as f64, rgb);
+            n.opacity = 1.0;
+            if i == 1 {
+                n.blend = blend;
+            }
+            let l = d.layers[i].id;
+            d.insert(Some(l), 0, n).unwrap();
+            Arc::make_mut(&mut d.layers[i]).knockout = Knockout::Off;
+        }
+        let (svg, back) = round_trip(&d);
+        assert!(!svg.contains("<mask"), "{svg}");
+        assert_eq!(back.layers.iter().map(|l| outline(l)).collect::<Vec<_>>(), want, "{svg}");
+        let names = [Some("Layer 1"), Some("Above")];
+        assert_eq!(back.layers.iter().map(|l| l.name.as_deref()).collect::<Vec<_>>(), names[..want.len()], "{svg}");
+        assert_same_picture(&d, &back, &svg);
     }
-    let (svg, back) = round_trip(&d);
-    assert_eq!(back.layers.iter().map(|l| l.name.as_deref()).collect::<Vec<_>>(), [Some("Layer 1"), Some("Above")], "{svg}");
-    assert_same_picture(&d, &back, &svg);
 }
 
 /// Translucent elements that don't overlap need no masks either: the mark alone tells import that

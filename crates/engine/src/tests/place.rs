@@ -1896,6 +1896,7 @@ fn a_placed_knockout_layer_leaves_its_guides_and_template_sublayers_out() {
 
 /// The group that takes the place of a knockout layer adds a level: art that was as deep as a
 /// document allows is merged to fit, with a warning, so that it can still be pasted.
+/// `clipboard.importSvg` lists the warning.
 #[test]
 fn grouping_a_knockout_layer_keeps_its_art_within_the_depth_limit() {
     let mut d = Document::new(100.0, 100.0);
@@ -1907,12 +1908,18 @@ fn grouping_a_knockout_layer_keeps_its_art_within_the_depth_limit() {
     d.insert(Some(layer), 0, art).unwrap();
     Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
     assert!(!d.too_deep(None), "as deep as allowed");
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
     let mut warnings = vec![];
     crate::cmd::place::group_knockout_layers(&mut d, false, &mut warnings);
     assert!(!d.too_deep(None));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("one group") };
     assert!(matches!(group.kind, NodeKind::Group { clip: false, .. }) && group.knockout == Knockout::On, "{group:?}");
+
+    let loaded = session().execute("clipboard.importSvg", &json!({"svg": svg})).unwrap();
+    assert_eq!(loaded, json!({"count": 1, "warnings": warnings}));
 }
 
 /// The objects of a layer arrive without the layer's lock, and pasting takes those of hidden layers

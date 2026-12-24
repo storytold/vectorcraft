@@ -7239,16 +7239,19 @@ across them. Export leaves the mark out, and import reads any masks as opacity m
 - a knockout clip group has a filled clipping path;
 - an element has `knockoutShape: true` with opacity;
 - an element is itself a group with a single translucent member that import can fold into it (a clip group cannot);
-- the group knocks out only because a group around it that is not marked does, and it needs no masks;
-- a page knockout group holds layers and writes no masks, so that the layers come back as layers.
+- the group knocks out only because a group around it that is not marked does, and it needs no masks and none
+  of its elements above the lowest blends;
+- a page knockout group holds layers, needs no masks, and no layer above the lowest blends, so that the layers come back
+  as layers.
 
 SVG isolates every knockout group. The mark of a group keeps its Isolate Blending setting, which comes back with it. An
 unmarked group comes back with Isolate Blending on. A marked group in a symbol comes back in the symbol's art.
 
-A page knockout group that needs masks comes back as one knockout group in `Layer 1`, and the page's own setting stays
+A page knockout group that is marked comes back as one knockout group in `Layer 1`, and the page's own setting stays
 off. A neutral group in a knockout group that has no opacity, blend mode or other setting of its own is not kept: its
 members come back as elements of the group around it. Place and `clipboard.importSvg` leave the layers of a file out,
 and put the objects of a knockout layer in one knockout group, without its guides and template sublayers.
+That group adds a level: `warnings` of both commands reports art that is then too deep and is merged or left out.
 When editable art of any file nests too deep where `file.place` puts it (inside an isolated group, or in place of an object in
 groups), the deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
 left out; `warnings` reports both. A place where the art's group fits but nothing in it does is still refused.

@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load SVG into Clipboard",
             [],
             None,
-            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count}; then run edit.pasteInPlace",
+            "{svg | dataBase64 (SVG or SVGZ bytes), center?: [x, y]} replace the clipboard with the SVG's objects (and the images, patterns and symbols they use), centred on `center` (default: the first artboard) → {count, warnings}; then run edit.pasteInPlace",
             has_doc,
             import_svg
         ),
@@ -661,7 +661,8 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     if clip.is_empty() {
         return Err(bad(C, "the SVG has no drawable objects"));
     }
-    Ok(json!({ "count": s.load_clipboard(clip, p)? }))
+    let count = s.load_clipboard(clip, p)?;
+    Ok(json!({ "count": count, "warnings": warnings }))
 }
 
 fn conflicts(s: &mut Session, p: &Value) -> Result<Value> {
