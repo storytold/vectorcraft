@@ -670,6 +670,7 @@ fn compressing_intents_map_black_to_the_black_of_the_table() {
         for intent in [Intent::Perceptual, Intent::Saturation] {
             let inks = press.from_srgb_with_bpc([0.0; 3], intent, true).unwrap();
             let expected = press.from_srgb([lab::linear_to_srgb(black); 3], intent).unwrap();
+            assert_eq!((inks.len(), expected.len()), (4, 4));
             assert!(inks.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 0.002), "{version:?} {intent:?}: {inks:?}, not {expected:?}");
         }
     }
@@ -685,6 +686,7 @@ fn compressing_intents_keep_the_black_between_version_4_presses() {
     for intent in [Intent::Perceptual, Intent::Saturation] {
         let convert = |bpc| source.to_cmyk_of(&dest, &black, intent, bpc).unwrap();
         let (on, off) = (convert(true), convert(false));
+        assert_eq!((on.len(), off.len()), (4, 4));
         assert!(on.iter().zip(&off).all(|(a, b)| (a - b).abs() < 0.002), "{intent:?}: with {on:?}, without {off:?}");
     }
 }
