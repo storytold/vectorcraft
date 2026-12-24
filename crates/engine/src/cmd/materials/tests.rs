@@ -204,6 +204,27 @@ fn gltf_height_conversion_respects_each_surface_wrap_axis() {
     }
 }
 
+/// The document would keep an AVIF map as it is, which only builds with the decoder could draw.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn avif_material_maps_are_refused() {
+    let avif = include_bytes!("../../../tests/fixtures/avif/quadrants.avif");
+    let mut s = set_up();
+    let name = import(&mut s);
+    let doc = s.doc().unwrap().doc.clone();
+    let map = json!({"name": name, "role": "baseColor", "dataBase64": vectorcraft_format::base64_encode(avif)});
+    let e = s.execute("material.setMap", &map).unwrap_err().to_string();
+    assert!(e.contains("read AVIF images"), "{e}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &doc), "the map stays");
+    // A material package whose map is an AVIF file.
+    let exported = command(&mut s, "material.export", json!({"name": name, "format": "zip"}));
+    let zip = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap();
+    let mut package = craft_zip::Archive::open(&zip, craft_zip::Limits { max_entries: 16, max_total_bytes: 1 << 20 }).unwrap();
+    let manifest = package.read("vectorcraft-material.json", 1 << 20).unwrap().unwrap();
+    let e = super::package::read_manifest(&manifest, |_| Ok(avif.to_vec())).err().unwrap();
+    assert!(e.contains("read AVIF images"), "{e}");
+}
+
 /// The open-format package keeps mapping parameters and original map bytes. Its MaterialX
 /// document is valid XML, and the glTF formats can re-import their editable base-color map.
 #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
