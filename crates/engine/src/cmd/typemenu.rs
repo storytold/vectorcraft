@@ -990,7 +990,9 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             for (b, line_start) in breaks.into_iter().rev() {
                 // A forced line break keeps the line in its paragraph: no new list number, first-line
                 // indent or paragraph space.
-                let a = plain.get(..b).map_or(b, |s| s.trim_end_matches(' ').len()).max(line_start).min(b);
+                // The spaces are those that hang at a wrap (`SGlyph::is_space`).
+                let space = |c: char| matches!(c, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}');
+                let a = plain.get(..b).map_or(b, |s| s.trim_end_matches(space).len()).max(line_start).min(b);
                 vectorcraft_text::edit::replace_range(&mut t.runs, a, b, "\u{2028}");
                 t.ruby_after_replace(a, b, '\u{2028}'.len_utf8());
             }
@@ -1017,7 +1019,8 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             // where it was. After the conversion every line starts a paragraph or follows a forced
             // line break, so the lines of both layouts match one for one. A paragraph whose lines
             // differ (a forced line break after clipped spaces) keeps its indent, so its line with
-            // clipped spaces still moves by its share of them.
+            // clipped spaces still moves by its share of them. That includes the last line of a
+            // wrapped paragraph, as its soft wraps are now forced line breaks.
             let share = |j: Justify| match j {
                 Justify::Center | Justify::JustifyCenter => 0.5,
                 Justify::Right | Justify::JustifyRight => 1.0,

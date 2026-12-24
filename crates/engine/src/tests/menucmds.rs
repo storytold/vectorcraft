@@ -4568,6 +4568,22 @@ fn area_type_whose_frame_cut_its_typed_spaces_short_converts_to_point_type_in_pl
             }
         }
     }
+    // A wrapped paragraph: its wrap becomes a forced line break, so its lines differ, and the last
+    // one moves by its share of the spaces the frame had no room for.
+    let words = format!("Wavewave Zorbin{}", " ".repeat(40));
+    for justify in ["center", "right"] {
+        let mut s = session();
+        let t = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": words, "area": {"width": 80, "height": 80}})).unwrap());
+        s.execute("text.setStyle", &json!({"ids": [t.0], "justify": justify})).unwrap();
+        let before = starts(&s, t);
+        assert_eq!(before.len(), 2, "{justify}: it wraps");
+        sel(&mut s, &[t]);
+        s.execute("type.convertToPointType", &json!({})).unwrap();
+        let after = starts(&s, t);
+        assert_eq!(after.len(), 2, "{justify}");
+        assert!((after[0] - before[0]).abs() < 1e-3, "{justify}: {before:?} → {after:?}");
+        assert!(after[1] < before[1] - 1.0, "{justify}: {before:?} → {after:?}");
+    }
 }
 
 #[test]
@@ -4655,6 +4671,27 @@ fn area_to_point_keeps_the_paragraphs_of_a_wrapped_list() {
     for (a, b) in after.iter().zip(&before) {
         assert!((*a - *b).hypot() < 0.01, "{before:?} → {after:?}");
     }
+}
+
+/// Ruby on a word after a wrap stays on that word, though the forced line break takes more bytes
+/// than the space it replaces.
+#[test]
+fn area_to_point_moves_ruby_with_its_word() {
+    let mut s = session();
+    let words = "alpha bravo delta gamma kappa omega";
+    let a = id_of(&s.execute("text.create", &json!({"x": 0, "y": 0, "text": words, "area": {"width": 80, "height": 200}})).unwrap());
+    let NodeKind::Text(t) = &node(&s, a).kind else { panic!("type") };
+    let lines = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines;
+    assert!(lines.len() > 1, "it wraps");
+    let (start, end) = (lines[1].start, lines[1].start + 5);
+    let word = &words[start..end];
+    let ruby = json!([{"start": start, "end": end, "text": "up"}]);
+    s.execute("text.editRange", &json!({"id": a.0, "start": start, "end": end, "insert": word, "ruby": ruby})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    let NodeKind::Text(t) = &node(&s, a).kind else { panic!("type") };
+    let plain = t.plain_text();
+    assert_eq!(t.ruby.iter().map(|r| plain.get(r.start..r.end)).collect::<Vec<_>>(), [Some(word)], "{plain:?}");
 }
 
 /// Convert To Point Type keeps the lines that a paragraph return or a forced line break (U+2028)

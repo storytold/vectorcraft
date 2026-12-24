@@ -555,6 +555,20 @@ fn preserve_text_writes_point_type_as_a_type_layer_between_pixel_layers() {
 }
 
 #[test]
+fn a_type_layer_keeps_a_forced_line_break_inside_its_paragraph() {
+    let mut b = DocBuilder::new(100.0, 60.0);
+    let t = type_node(&mut b, (20.0, 20.0), "Hi\u{2028}you", |_| {});
+    b.add(t);
+    let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+    let p = parse(&file);
+    let t = type_tool(p.records.iter().find_map(|r| r.type_tool.as_deref()).expect("a type layer"));
+    assert_eq!(item(&t.text, "Txt "), &Item::Text("Hi\u{3}you".into()));
+    let Item::Raw(engine) = item(&t.text, "EngineData") else { panic!("EngineData") };
+    let has = |needle: &[u8]| engine.windows(needle.len()).any(|w| w == needle);
+    assert!(has(&engine_string("Hi\u{3}you\r")), "one paragraph break, at the end");
+}
+
+#[test]
 fn type_a_type_layer_cant_draw_stays_pixels() {
     use craft_geom::PathData;
     use vectorcraft_doc::{NodeKind, TextKind};
@@ -902,13 +916,13 @@ fn an_html_text_slice_writes_one_break_for_each_line_ending() {
     use craft_geom::Point;
     use vectorcraft_doc::{CharStyle, NodeKind, TextObject};
     let mut d = DocBuilder::new(100.0, 60.0).build();
-    let t = TextObject::point(Point::new(10.0, 30.0), "A\r\nB\rC\nD\u{2029}E", CharStyle { size: 12.0, ..CharStyle::default() });
+    let t = TextObject::point(Point::new(10.0, 30.0), "A\r\nB\rC\nD\u{2029}E\u{2028}F", CharStyle { size: 12.0, ..CharStyle::default() });
     let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
     n.extras_mut().slice = Some(Box::new(SliceOptions { kind: SliceKind::HtmlText, ..SliceOptions::default() }));
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
     let res = slices_of(&export(&d, &opts(PsdOptions::default()))).unwrap();
-    assert_eq!(res.slices[0].cell_text, "A<br>B<br>C<br>D<br>E");
+    assert_eq!(res.slices[0].cell_text, "A<br>B<br>C<br>D<br>E<br>F");
 }
 
 #[test]

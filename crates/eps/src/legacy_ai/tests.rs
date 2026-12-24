@@ -2978,6 +2978,22 @@ fn typed_in(family: &str, text: &str, change: impl FnOnce(&mut vectorcraft_doc::
     doc
 }
 
+/// A forced line break (U+2028) doesn't turn type into outlines: it is the byte 0x03 in its
+/// paragraph, in Latin and Japanese type, and reads back as the break.
+#[test]
+fn a_forced_line_break_is_written_as_text_and_reads_back() {
+    for (family, text, needle) in
+        [("MissingSans", "One\u{2028}Two", "(One\\003Two) Tx\n"), ("Missingmincho", "日本\u{2028}key", "(\\003) Tx\n")]
+    {
+        let out = write(&typed_in(family, text, |_| ()));
+        assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
+        let file = String::from_utf8(out.bytes.clone()).unwrap();
+        assert!(file.contains(needle), "missing {needle:?} in\n{file}");
+        let back = texts(&crate::import(&out.bytes).unwrap().document);
+        assert_eq!(back.iter().map(|(_, t)| t.plain_text()).collect::<Vec<_>>(), [text], "{family}");
+    }
+}
+
 /// Horizontal Japanese type is written as text in its font's Japanese form (`name-83pv-RKSJ-H`,
 /// specification §15.4.12), with é, which that encoding lacks, in the font's Windows-1252 form;
 /// it reads back as one run with its characters and paragraphs. 鍵 reads back with the

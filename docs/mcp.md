@@ -20601,7 +20601,7 @@ of a thread goes into the symbol, the copy of the last frame keeps the text it h
 With the Selection tool, a single selected point or area type object shows the type widget: a small circle beside
 the middle of its bounding box's right side, hollow on point type and filled on area type. Double-clicking it runs
 `type.convertToAreaType` (point type gets a frame around its text, which keeps its place and doesn't rewrap) or
-`type.convertToPointType` (soft line wraps become forced line breaks, U+2028, in place of the spaces at the wrap, so
+`type.convertToPointType` (soft line wraps become forced line breaks, U+2028, in place of any spaces at the wrap, so
 paragraphs stay as they are), the same commands as the Type menu's Convert To Area Type and Convert To Point Type.
 Either keeps the text and its styles and is one undo step; `ids` picks the objects (default: the selection). A frame of
 threaded text that `type.convertToPointType` converts leaves its thread with the text it holds, and the story flows

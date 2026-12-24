@@ -3007,7 +3007,7 @@ fn converting_tracked_type_between_point_and_area_keeps_it_in_place() {
             }
         }
         // Area type wrapped at a space and after a hyphen, to point type.
-        for text in ["Wave Wave Wave", "Wave  Wave  Wave", "Mode-Mode-Mode"] {
+        for text in ["Wave Wave Wave", "Wave  Wave  Wave", "Wave\u{3000}Wave\u{3000}Wave", "Mode-Mode-Mode"] {
             let mut s = session();
             let r = s.execute("text.create", &json!({"x": 50, "y": 100, "text": text, "size": 20, "area": {"width": 90, "height": 200}})).unwrap();
             let id = NodeId(r["id"].as_u64().unwrap());

@@ -1103,7 +1103,9 @@ impl<'a> Writer<'a> {
                     // In a run with Japanese characters, those its encoding lacks (é, €) are set in
                     // the font's Windows-1252 form.
                     let in_encoding = if run_japanese { japanese_code(c, selector) } else { None };
-                    let Some(code) = in_encoding.or_else(|| latin::encode(c).map(u16::from)) else { continue };
+                    // A forced line break is the byte 0x03, inside its paragraph.
+                    let forced = (c == '\u{2028}').then_some(3);
+                    let Some(code) = in_encoding.or(forced).or_else(|| latin::encode(c).map(u16::from)) else { continue };
                     if japanese != in_encoding.is_some() {
                         self.text_string(&mut bytes);
                         japanese = !japanese;

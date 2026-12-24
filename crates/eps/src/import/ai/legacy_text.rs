@@ -345,7 +345,8 @@ impl TypeState {
                 }
                 own.and_then(|e| e.get(usize::from(b)).copied().flatten())
                     .or_else(|| if te { self.encoding.get(usize::from(b)).copied().flatten() } else { None })
-                    .unwrap_or_else(|| latin::decode(b))
+                    // A 0x03 that no encoding names is a forced line break.
+                    .unwrap_or_else(|| if b == 3 { '\u{2028}' } else { latin::decode(b) })
             })
             .collect()
     }
