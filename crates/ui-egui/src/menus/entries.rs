@@ -103,6 +103,7 @@ const UI_STEP_COMMANDS: [&str; 32] = [
     "view.cornerWidget",
     "view.livePaintGaps",
     "view.curvatureComb",
+    "view.objectCenters",
     "view.guides",
     "view.smartGuides",
     "view.grid",

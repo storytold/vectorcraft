@@ -776,7 +776,7 @@ fn apply_transform_moving_guides(
         let (targets, refreshed) = edited?;
         snapped |= refreshed;
         let st = s.doc_mut()?;
-        st.moved = from.and_then(|from| moved_by(&from, st, &held, Vec2::new(c[4], c[5])));
+        st.moved = from.filter(|_| !snapped).and_then(|from| moved_by(&from, st, &held, Vec2::new(c[4], c[5])));
         targets
     };
     // Every command that does more than move notes the resolved value, whatever is selected or the resolved matrix:
@@ -862,7 +862,15 @@ fn moved_by(from: &Arc<Document>, st: &crate::DocState, held: &[(Vec<usize>, Arc
     if !shown.all(|id| moved.contains(&id)) {
         return None;
     }
-    Some(crate::Moved { from: Arc::downgrade(from), to: Arc::downgrade(d), by, selection: sel.clone() })
+    let mut roots: Vec<NodeId> = held.iter().map(|(_, n)| n.id).collect();
+    if let Some(global_edit) = &st.global_edit {
+        for (id, _) in &global_edit.members {
+            if !roots.contains(id) && from.node(*id).zip(d.node(*id)).is_some_and(|(before, after)| !std::ptr::eq(before, after)) {
+                roots.push(*id);
+            }
+        }
+    }
+    Some(crate::Moved { from: Arc::downgrade(from), to: Arc::downgrade(d), by, roots, selection: sel.clone() })
 }
 
 /// Returns the copies of `roots` for a transform or a perspective edit with `copy` in an interaction

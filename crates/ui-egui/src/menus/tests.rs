@@ -1242,6 +1242,7 @@ fn last_effect_dialog_and_view_toggles() {
         ("view.gradientAnnotator", "Hide Gradient Annotator", "Show Gradient Annotator"),
         ("view.livePaintGaps", "Show Live Paint Gaps", "Hide Live Paint Gaps"),
         ("view.curvatureComb", "Show Curvature Comb", "Hide Curvature Comb"),
+        ("view.objectCenters", "Show Object Centers", "Hide Object Centers"),
         ("type.hiddenCharacters", "Show Hidden Characters", "Hide Hidden Characters"),
         ("view.template", "Hide Template", "Show Template"),
     ] {
@@ -1249,6 +1250,9 @@ fn last_effect_dialog_and_view_toggles() {
         app.run(id, json!({})).unwrap();
         assert_eq!(dynamic_label(&app, id, ""), off);
     }
+    let strings = crate::menus::labels::menu_strings();
+    assert!(strings.contains("Show Object Centers"));
+    assert!(strings.contains("Hide Object Centers"));
 }
 
 /// Edit › Undo and Edit › Redo name the step in the UI language as the History panel lists it: a

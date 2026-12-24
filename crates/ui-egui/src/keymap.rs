@@ -24,6 +24,7 @@ pub const TOGGLES: &[&str] = &[
     "view.cornerWidget",
     "view.shapeWidgets",
     "view.textThreads",
+    "view.objectCenters",
     "type.hiddenCharacters",
     "view.gradientAnnotator",
     "view.artboards",

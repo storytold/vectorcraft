@@ -405,11 +405,37 @@ fn a_huge_selection_shows_its_bounds_instead_of_every_outline() {
     assert!(outlines(&app, st)[0].paths[0].elements().len() < 10, "a rectangle, not the outline");
     assert!(shown_paths(&marks(&app)).is_empty(), "no anchors either");
     assert!(dots(&app, st).origins.is_empty());
+    app.run("attributes.set", json!({"showCenter": true})).unwrap();
+    app.ui.view.object_centers = true;
+    assert_eq!(
+        dots(&app, app.session.active().unwrap()).centers.len(),
+        1,
+        "the center has its own one-per-visible-object budget, independent of the outline and anchor budget"
+    );
+    app.ui.view.object_centers = false;
+    app.run("edit.undo", json!({})).unwrap();
     app.run("edit.undo", json!({})).unwrap();
     app.run("path.create", json!({"d": format!("M20 20 {} Z", points(200))})).unwrap();
     let st = app.session.active().unwrap();
     assert!(outlines(&app, st)[0].paths[0].elements().len() > 200, "a path of few points is outlined whole");
     assert_eq!(shown_paths(&marks(&app)).len(), 1);
+}
+
+#[test]
+fn global_centers_do_not_restore_selection_origins_over_the_mark_budget() {
+    let mut app = blank();
+    let n = OVERLAY_MAX_ANCHORS + 10;
+    let points = (0..n).map(|i| format!("L{} {}", 20.0 + 360.0 * i as f64 / n as f64, 100 + (i % 2) * 50)).collect::<String>();
+    let huge = id_of(&app.run("path.create", json!({"d": format!("M20 20 {points} Z")})).unwrap());
+    app.run("attributes.set", json!({"ids": [huge.0], "showCenter": true})).unwrap();
+    let point_text = id_of(&app.run("text.create", json!({"x": 260, "y": 180, "text": "Origin", "size": 16})).unwrap());
+    app.run("select.set", json!({"ids": [huge.0, point_text.0]})).unwrap();
+    app.ui.view.object_centers = true;
+
+    let dots = dots(&app, app.session.active().unwrap());
+    assert_eq!(dots.centers.len(), 1, "global center traversal keeps its own bounded center marks");
+    assert!(dots.origins.is_empty(), "the over-budget selection still suppresses ordinary text-origin marks");
+    assert!(dots.key_anchor.is_none(), "the over-budget selection still suppresses key-anchor marks");
 }
 
 /// Anchors and handles cost far more to draw than outlines: a selection with too many points for them keeps its
@@ -1605,6 +1631,158 @@ fn an_empty_selection_has_no_marks() {
     assert_eq!(dots(&app, st).centers.len() + dots(&app, st).origins.len(), 0);
 }
 
+#[test]
+fn the_view_toggle_keeps_deselected_shape_centers_at_anchor_size() {
+    let mut app = blank();
+    let first = id_of(&app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 40, "height": 20})).unwrap());
+    let opted_out = id_of(&app.run("shape.ellipse", json!({"x": 100, "y": 80, "width": 30, "height": 50})).unwrap());
+    let opted_in = id_of(&app.run("path.create", json!({"d": "M200 10 L240 10 L240 50 L200 50 Z"})).unwrap());
+    app.run("attributes.set", json!({"ids": [opted_out.0], "showCenter": false})).unwrap();
+    app.run("attributes.set", json!({"ids": [opted_in.0], "showCenter": true})).unwrap();
+    let clip = id_of(&app.run("shape.rectangle", json!({"x": 300, "y": 10, "width": 40, "height": 40})).unwrap());
+    let clipped = id_of(&app.run("shape.rectangle", json!({"x": 310, "y": 20, "width": 80, "height": 70})).unwrap());
+    app.run("select.set", json!({"ids": [clip.0, clipped.0]})).unwrap();
+    app.run("object.clippingMask.make", json!({})).unwrap();
+    assert!(!app.ui.view.object_centers, "off by default");
+
+    app.run("select.none", json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    assert!(dots(&app, st).centers.is_empty(), "deselected centers stay hidden by default");
+
+    assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(true));
+    let st = app.session.active().unwrap();
+    let shown = dots(&app, st);
+    assert_eq!(shown.centers.len(), 4, "live shapes and objects opted into Show Center are shown after deselection");
+    assert!(shown.centers.iter().any(|(p, _)| *p == craft_geom::Point::new(30.0, 30.0)));
+    assert!(shown.centers.iter().any(|(p, _)| *p == craft_geom::Point::new(220.0, 30.0)), "a path with Show Center enabled is included");
+    assert!(shown.centers.iter().any(|(p, _)| *p == craft_geom::Point::new(350.0, 55.0)), "a visible shape inside a clipping group is included");
+
+    // The canvas paints the global centers even after `select.none`; a direct `dots` query alone
+    // would miss `show`'s empty-selection early return.
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() })
+    };
+    app.run("select.none", json!({})).unwrap();
+    frame(&mut app);
+    let out = frame(&mut app);
+    let center = app.canvas_view().unwrap().to_screen(craft_geom::Point::new(30.0, 30.0));
+    let painted_center = crate::tests::labels::flat_painted_shapes(&out.shapes)
+        .into_iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT && rect.rect.center().distance(center) < 1.0 => Some(rect.rect),
+            _ => None,
+        })
+        .expect("Show Object Centers paints the deselected object's center on the canvas");
+
+    // Zoom changes the marks' screen position while their diameter remains tied to anchor size.
+    let zoom = app.canvas_view().unwrap().zoom;
+    app.view_mut().unwrap().zoom = zoom * 2.0;
+    frame(&mut app);
+    let zoomed = frame(&mut app);
+    let zoomed_center = app.canvas_view().unwrap().to_screen(craft_geom::Point::new(30.0, 30.0));
+    let zoomed_mark = crate::tests::labels::flat_painted_shapes(&zoomed.shapes)
+        .into_iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT && rect.rect.center().distance(zoomed_center) < 1.0 => Some(rect.rect),
+            _ => None,
+        })
+        .expect("the global center follows the zoomed canvas view");
+    assert_ne!(zoomed_center, center, "zoom changes the center's screen coordinate");
+    assert!((zoomed_mark.width() - painted_center.width()).abs() < 0.01, "zoom does not resize the center mark");
+    assert!((zoomed_mark.height() - painted_center.height()).abs() < 0.01, "zoom does not resize the center mark");
+
+    assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(false));
+    frame(&mut app);
+    let out = frame(&mut app);
+    let hidden_center = crate::tests::labels::flat_painted_shapes(&out.shapes).into_iter().any(
+        |shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT && rect.rect.center().distance(zoomed_center) < 1.0),
+    );
+    assert!(!hidden_center, "turning Show Object Centers off hides the deselected object's center");
+    assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(true));
+
+    app.session.prefs.anchor_size = 7;
+    assert_eq!(dots(&app, app.session.active().unwrap()).grow, 4.0, "center marks follow Selection & Anchor Display › Size");
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    let before = dots(&app, app.session.active().unwrap()).centers;
+    assert_eq!(before.len(), 4);
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    let after = dots(&app, app.session.active().unwrap()).centers;
+    assert!(after.iter().any(|(p, _)| *p == craft_geom::Point::new(35.0, 30.0)), "the selected center moves");
+    assert!(after.iter().any(|(p, _)| *p == craft_geom::Point::new(220.0, 30.0)), "a deselected opted-in center stays put");
+    assert!(after.iter().any(|(p, _)| *p == craft_geom::Point::new(350.0, 55.0)), "centers inside a clipping group stay with its art");
+
+    assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(false));
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    assert_eq!(dots(&app, app.session.active().unwrap()).centers.len(), 1, "the existing selected-object center remains");
+}
+
+#[test]
+fn object_center_dots_skip_hidden_roots_and_keep_visible_locked_objects() {
+    let mut app = blank();
+    let hidden = id_of(&app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20})).unwrap());
+    let hidden_layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("layer.setProps", json!({"id": hidden_layer.0, "visible": false})).unwrap();
+    let template_layer = id_of(&app.run("layer.new", json!({"name": "Template"})).unwrap());
+    let template_art = id_of(&app.run("shape.rectangle", json!({"x": 60, "y": 20, "width": 20, "height": 20})).unwrap());
+    app.run("layer.setProps", json!({"id": template_layer.0, "template": true})).unwrap();
+    let visible_layer = id_of(&app.run("layer.new", json!({"name": "Visible"})).unwrap());
+    let locked = id_of(&app.run("shape.rectangle", json!({"x": 100, "y": 40, "width": 30, "height": 30})).unwrap());
+    app.run("object.setProps", json!({"ids": [locked.0], "locked": true})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("view.objectCenters", json!({})).unwrap();
+    app.ui.view.templates = false;
+
+    let dots = dots(&app, app.session.active().unwrap());
+    assert!(!dots.center_ids.contains(&hidden), "an invisible root and its contents are not drawn");
+    assert!(!dots.center_ids.contains(&template_art), "a root hidden by the current view and its contents are not drawn");
+    assert!(dots.center_ids.contains(&locked), "locked art on a visible root remains drawn");
+    assert!(app.session.active().unwrap().doc.node(visible_layer).unwrap().visible);
+}
+
+#[test]
+fn moving_a_selected_child_recomputes_its_cached_group_center() {
+    let mut app = blank();
+    let first = id_of(&app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap());
+    let second = id_of(&app.run("shape.rectangle", json!({"x": 100, "y": 20, "width": 60, "height": 40})).unwrap());
+    let unrelated = id_of(&app.run("shape.rectangle", json!({"x": 200, "y": 180, "width": 20, "height": 20})).unwrap());
+    app.run("select.set", json!({"ids": [first.0, second.0]})).unwrap();
+    let group = id_of(&app.run("object.group", json!({})).unwrap());
+    app.run("attributes.set", json!({"ids": [group.0], "showCenter": true})).unwrap();
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    app.run("view.objectCenters", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    canvas_frame(&mut app, &ctx, vec![]);
+
+    let center_for = |app: &VectorcraftApp, id| {
+        let dots = &app.canvas.selection_marks.as_ref().unwrap().dots;
+        dots.center_ids.iter().position(|candidate| *candidate == id).map(|i| dots.centers[i].0).unwrap()
+    };
+    let group_before = center_for(&app, group);
+    let first_before = center_for(&app, first);
+    let unrelated_before = center_for(&app, unrelated);
+    app.run("object.move", json!({"dx": 70, "dy": 0})).unwrap();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let group_after = center_for(&app, group);
+    let first_after = center_for(&app, first);
+    assert_ne!(
+        group_after,
+        group_before + craft_geom::Vec2::new(70.0, 0.0),
+        "an unequal child move changes the group bounds, not just its translated center"
+    );
+    assert_eq!(first_after, first_before + craft_geom::Vec2::new(70.0, 0.0));
+    assert_eq!(center_for(&app, unrelated), unrelated_before, "unrelated cached centers stay put");
+    assert_eq!(
+        group_after,
+        app.session.active().unwrap().doc.node(group).unwrap().center_point_with(&app.session.active().unwrap().doc.symbol_boxes()).unwrap()
+    );
+
+    app.run("edit.undo", json!({})).unwrap();
+    canvas_frame(&mut app, &ctx, vec![]);
+    assert_eq!(center_for(&app, group), group_before, "undo rebuilds the group's original center");
+}
+
 /// A path key that counts the comparisons made with it.
 #[derive(Clone, Copy, Debug)]
 struct Counted<'a>(u64, &'a std::cell::Cell<usize>);
@@ -2289,6 +2467,68 @@ fn a_move_of_the_selection_moves_its_marks_without_building_them() {
     assert!(kept_marks_are_current(&app), "after an undo");
 }
 
+#[test]
+fn explicit_moves_refresh_global_centers_outside_selection_coverage() {
+    let mut app = blank();
+    let first = id_of(&app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 30, "height": 30})).unwrap());
+    let second = id_of(&app.run("shape.ellipse", json!({"x": 90, "y": 20, "width": 30, "height": 30})).unwrap());
+    app.run("select.none", json!({})).unwrap();
+    app.ui.view.object_centers = true;
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MARKS_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+            crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+        }
+        MARKS_BUILT.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(frames(&mut app, 2), 1, "initial deselected global centers build once");
+
+    app.run("object.move", json!({"ids": [first.0], "dx": 15, "dy": 0})).unwrap();
+    assert_eq!(frames(&mut app, 2), 1, "moving with no selection rebuilds global centers");
+    assert!(kept_marks_are_current(&app), "the canvas shows the explicit move's new center");
+
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    frames(&mut app, 2);
+    app.run("object.move", json!({"ids": [first.0, second.0], "dx": 8, "dy": 0})).unwrap();
+    assert_eq!(frames(&mut app, 2), 1, "an explicit superset move rebuilds centers outside the selected root");
+    assert!(kept_marks_are_current(&app), "both moved and unmoved global centers match the current document");
+
+    app.ui.view.object_centers = false;
+    frames(&mut app, 2);
+    app.run("object.move", json!({"ids": [first.0], "dx": 4, "dy": 0})).unwrap();
+    frames(&mut app, 2);
+    // Explicit IDs are not the ordinary selected-object fast path, which has its own zero-build control above.
+    assert!(kept_marks_are_current(&app), "an explicit selected-object move keeps its marks current when global centers are off");
+}
+
+#[test]
+fn global_edit_peer_moves_refresh_cached_global_centers() {
+    let mut app = blank();
+    let first = id_of(&app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 30, "height": 30})).unwrap());
+    let peer = id_of(&app.run("shape.rectangle", json!({"x": 90, "y": 20, "width": 30, "height": 30})).unwrap());
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    app.run("select.globalEdit", json!({})).unwrap();
+    assert!(app.session.active().unwrap().global_edit.as_ref().unwrap().members.iter().any(|(id, _)| *id == peer));
+    app.ui.view.object_centers = true;
+
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MARKS_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+            crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+        }
+        MARKS_BUILT.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(frames(&mut app, 2), 1, "initial global centers build once");
+
+    app.run("object.move", json!({"dx": 12, "dy": 0})).unwrap();
+    assert_eq!(frames(&mut app, 2), 1, "a changed Global Edit peer invalidates cached global centers");
+    assert!(kept_marks_are_current(&app), "the canvas shows the peer's updated center");
+}
+
 /// A blend whose spine turns a quarter turn on the way to its last key, aligned to the path: the
 /// blend and that key, a bar (220, 240)–(280, 260) drawn turned as (240, 220)–(260, 280).
 fn turned_bar(app: &mut VectorcraftApp) -> (NodeId, NodeId) {
@@ -2402,6 +2642,32 @@ fn a_turned_blend_keys_edge_follows_the_pointer_in_a_rotated_view() {
     assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(*app.session.active().unwrap().doc.node(bar).unwrap(), before, "one undo step");
+}
+
+#[test]
+fn global_and_selected_centers_follow_a_turned_blend_key() {
+    let (mut app, _) = canvas_app();
+    let bar = id_of(&app.run("shape.rectangle", json!({"x": 220, "y": 240, "width": 60, "height": 8})).unwrap());
+    let other = id_of(&app.run("shape.rectangle", json!({"x": 220, "y": 252, "width": 60, "height": 8})).unwrap());
+    let key = id_of(&app.run("object.group", json!({"ids": [bar.0, other.0]})).unwrap());
+    turning_blend(&mut app, key);
+    app.run("select.set", json!({"ids": [bar.0]})).unwrap();
+    let center_for = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        let dots = dots(app, st);
+        let center = dots.center_ids.iter().position(|id| *id == bar).unwrap();
+        dots.centers[center].0
+    };
+    let st = app.session.active().unwrap();
+    let symbols = st.doc.symbol_boxes();
+    let expected = drawn_object(&st.doc, bar).unwrap().center_point_with(&symbols).unwrap();
+    let stored = st.doc.node(bar).unwrap().center_point_with(&symbols).unwrap();
+    assert!(expected.distance(stored) > 1.0, "the blend really moved the child's center");
+    assert!(center_for(&app).distance(expected) < 1e-6, "selected center uses drawn geometry");
+
+    app.run("select.none", json!({})).unwrap();
+    app.ui.view.object_centers = true;
+    assert!(center_for(&app).distance(expected) < 1e-6, "deselected center uses the same drawn geometry");
 }
 
 /// The mesh of the anchor marks the canvas keeps.

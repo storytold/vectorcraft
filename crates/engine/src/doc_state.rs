@@ -327,6 +327,8 @@ pub struct Moved {
     pub from: std::sync::Weak<Document>,
     pub to: std::sync::Weak<Document>,
     pub by: craft_geom::Vec2,
+    /// The transform roots and changed Global Edit peer roots, retained so cached global canvas marks can detect moves outside the selection.
+    pub roots: Vec<NodeId>,
     /// The selection the move was made with, which is also the selection after it.
     pub selection: Selection,
 }
