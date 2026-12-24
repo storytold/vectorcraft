@@ -392,12 +392,24 @@ impl Obj {
         }
     }
 
-    /// Is `name` this object's [`Self::text`]? A string longer than `name` isn't read: its text is
-    /// at least as long as it is.
+    /// Is `name` this object's [`Self::text`]? A string is read in place up to the first difference,
+    /// and one longer than `name` not at all: its text is at least as long as it is.
     pub fn is(&self, name: &str) -> bool {
         match self {
             Self::Name(n) | Self::Exec(n) => **n == *name,
-            Self::Str(s) | Self::ExecStr(s) => s.len() <= name.len() && String::from_utf8_lossy(&s.borrow()) == *name,
+            Self::Str(s) | Self::ExecStr(s) if s.len() <= name.len() => {
+                let mut rest = Some(name);
+                for chunk in s.borrow().utf8_chunks() {
+                    rest = rest.and_then(|r| r.strip_prefix(chunk.valid()));
+                    if !chunk.invalid().is_empty() {
+                        rest = rest.and_then(|r| r.strip_prefix(char::REPLACEMENT_CHARACTER));
+                    }
+                    if rest.is_none() {
+                        break;
+                    }
+                }
+                rest == Some("")
+            }
             _ => false,
         }
     }
