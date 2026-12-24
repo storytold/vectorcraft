@@ -1530,6 +1530,38 @@ fn doc_notes_place_after_the_text_boxes_with_their_numbers_at_their_references()
 }
 
 #[test]
+fn a_doc_text_box_whose_anchor_cant_be_read_is_warned_about_before_the_notes() {
+    let mut s = session();
+    // The main text refers to a footnote at 1 and an endnote at 2 and has an anchor at 3, but no list
+    // of anchors. The footnote is 5 to 9, the endnote 10 to 14 and the text box from 15.
+    let doc = |text| Word97 {
+        pieces: vec![(text, true)],
+        ccp_text: Some(5),
+        stories: [5, 0, 0, 5, 5, 0],
+        note_refs: [vec![(1, 1)], vec![(2, 1)]],
+        note_cps: [vec![0, 4, 5], vec![0, 4, 5]],
+        box_cps: vec![0, 4, 5],
+        boxes: vec![(0, 1), (1, 0)],
+        ..Word97::default()
+    };
+    let pictures = "the Word document's pictures and embedded objects were left out";
+    let footnotes = "the Word document's footnotes were placed after its text, numbered from 1";
+    let endnotes = "the Word document's endnotes were placed after its text, numbered from i";
+    let warnings = json!([
+        pictures,
+        "the Word document's text boxes were placed after its text",
+        "the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included",
+        footnotes,
+        endnotes,
+    ]);
+    let boxed = doc("a\u{2}\u{2}\u{8}\r\u{2} n\r\r\u{2} e\r\rBox\r\r");
+    assert_eq!(place_doc(&mut s, &boxed), Ok(("a1i\nBox\n1 n\ni e".into(), warnings)));
+    // A blank text box places nothing, and the notes after it give no warning about its anchor.
+    let blank = doc("a\u{2}\u{2}\u{8}\r\u{2} n\r\r\u{2} e\r\r   \r\r");
+    assert_eq!(place_doc(&mut s, &blank), Ok(("a1i\n1 n\ni e".into(), json!([pictures, footnotes, endnotes]))));
+}
+
+#[test]
 fn a_doc_note_referred_to_in_text_that_is_left_out_is_left_out_and_not_counted() {
     let mut s = session();
     for (kind, story, name, first, numbered) in [(0, 0, "footnotes", "1", "a1bcd2\n1p\n2t"), (1, 3, "endnotes", "i", "aibcdii\nip\niit")] {
