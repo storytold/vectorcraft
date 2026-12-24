@@ -17602,7 +17602,9 @@ paths, type and other art stay editable. It takes the options of Object › Rast
 `resolution` (1 to 2400 ppi), `background` (`transparent` by default, or `white`), `antiAlias` (`art`, `type` or
 `none`), `clippingMask` and `addAround` (points). The image covers the object's bounds and the room around them,
 its first pixel at their top-left corner. Guides and template layers in the object that the view or an
-export leaves out do not count in those bounds, and `object.rasterize` always leaves them out. Both `object.rasterize` and the effect measure the art as drawn: with its
+export leaves out do not count in those bounds, and `object.rasterize` always leaves them out. When there is no
+other art, the effect draws no image, and `object.rasterize` makes a blank image the size of those guides and template
+layers with the room around them. Both `object.rasterize` and the effect measure the art as drawn: with its
 geometry effects, its brush art and its raster effects. The effects above Rasterize in the stack, shadows included,
 are part of the image, and the shadows and glows below it are cast by the image. The canvas and raster exports (PNG,
 JPEG and the others) draw an image of up to 8.4 million pixels, at most 32,768 a side, on its own grid and then at the

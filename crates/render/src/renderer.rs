@@ -170,6 +170,9 @@ impl Renderer {
             #[cfg(test)]
             three_d_sweeps: 0,
             shown_bounds: PtrMap::default(),
+            shown_kept: 0,
+            #[cfg(test)]
+            shown_sweeps: 0,
             #[cfg(test)]
             shown_measured: 0,
             placed_arts: FrameCache::new(lru::PLACED_ART_BUDGET, 256),

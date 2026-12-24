@@ -1084,7 +1084,7 @@ impl Renderer {
     /// The bounds of what `a` draws without the view `items` in it, which its frame leaves out
     /// ([`drawn_bounds_without`]), measured on `art`, the art [`Self::fx_art`] made for it, when that
     /// is a 3D effect's. With `cache`, measured once while `a` is held and what it reads stays the same.
-    fn shown_bounds(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, art: &Arc<Node>, items: ViewItems, cache: bool) -> Option<Rect> {
+    pub(super) fn shown_bounds(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, art: &Arc<Node>, items: ViewItems, cache: bool) -> Option<Rect> {
         let at = (super::raster::doc_raster_ppi(symbols.document()).to_bits(), self.brushes.library_key(symbols.document(), self.stamp));
         let key = crate::ShownKey { items, mode: crate::placed_document::LayerMode::now(), at, outside: self.outside_key(symbols, a) };
         let ptr = Arc::as_ptr(a) as usize;
@@ -1098,8 +1098,13 @@ impl Renderer {
         let three_d = self.three_d_bounds.get(&(Arc::as_ptr(art) as usize)).is_some_and(|e| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(art)));
         let b = if three_d { three_d_art_bounds_without(symbols, art, items) } else { drawn_bounds_without(symbols, a, items) };
         if cache {
-            if self.shown_bounds.len() >= 1024 {
+            if self.shown_bounds.len() >= (2 * self.shown_kept).max(1024) {
                 self.shown_bounds.retain(|_, e| e.0.strong_count() > 0);
+                self.shown_kept = self.shown_bounds.len();
+                #[cfg(test)]
+                {
+                    self.shown_sweeps += 1;
+                }
             }
             self.shown_bounds.insert(ptr, (Arc::downgrade(a), key, b));
         }

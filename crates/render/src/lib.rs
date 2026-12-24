@@ -349,8 +349,15 @@ pub struct Renderer {
     three_d_sweeps: usize,
     /// The boxes of the Rasterize images of objects that hold guides or template layers their frame
     /// leaves out, by the object's address ([`Self::shown_bounds`]). Entries whose object is gone are
-    /// swept when a frame ends and when the map holds 1024.
+    /// swept when a frame ends and when the map reaches twice the size it kept at the last sweep (at
+    /// least 1024).
     shown_bounds: PtrMap<usize, ShownBounds>,
+    /// How many entries `shown_bounds` kept when it last let go of the objects that are gone: it does
+    /// so again when it holds twice as many.
+    shown_kept: usize,
+    /// How many times `shown_bounds` was swept for objects that are gone between frames.
+    #[cfg(test)]
+    shown_sweeps: usize,
     /// How many boxes were measured for `shown_bounds`.
     #[cfg(test)]
     shown_measured: usize,
