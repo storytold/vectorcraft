@@ -898,6 +898,27 @@ fn a_control_client_does_not_overtake_held_work() {
     assert!(!queues(&mut app));
 }
 
+/// A document whose queued save a dialog holds back still gets a recovery copy of its later edits.
+#[test]
+fn a_held_save_does_not_hold_the_recovery_copy() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    let store = recovery(&mut app);
+    crate::recovery::set_checked(&mut app, true);
+    start_save(&mut app, A);
+    rect(&mut app);
+    app.run("file.save", json!({"path": B})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("ui.fileInfoDialog", json!({})).unwrap();
+    gate.open();
+    background::wait_until(&mut app, |_| false);
+    crate::recovery::tick(&mut app, 0.0);
+    crate::recovery::tick(&mut app, 1e6);
+    background::wait_until(&mut app, |_| false);
+    assert_eq!(app.background.queued_labels().count(), 1, "the dialog holds the save");
+    assert_eq!(copies(&store), 1, "{}", app.ui.status);
+}
+
 /// A control client's save writes its own document, also when the queued work of another document, which it waits
 /// for, asks something and stays in front.
 #[test]
