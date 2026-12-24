@@ -1474,12 +1474,13 @@ mod linked_swatch_tests {
     fn placing_again_shares_a_swatch_that_lost_its_link_to_its_own_tint() {
         let source = holding(&[("Aa", linked("Bb")), ("Bb", linked("Aa"))]);
         let mut target = holding(&[("Aa", Paint::solid(Color::BLACK))]);
+        let defaults = holding(&[]).swatches.len();
         for time in 1..=3 {
             let mut placed = [filled(1, linked("Bb"))];
             adopt(&mut target, &source, &mut placed, "file.place").unwrap();
             assert_eq!(fill(&placed[0]), &linked("Bb"), "time {time}");
             assert_eq!(target.swatch("Bb").map(|w| &w.paint), Some(&Paint::solid(RED)), "time {time}");
-            assert_eq!(target.swatches.len(), 2, "time {time}");
+            assert_eq!(target.swatches.len() - defaults, 2, "time {time}");
         }
     }
 
@@ -1740,10 +1741,11 @@ mod separated_image_tests {
         {
             let (source, node) = raster_with_tints(&tints, inks);
             let mut target = Document::new(10.0, 10.0);
+            let defaults = target.swatches.len();
             target.swatches.extend(["Aa", "Bb", "A tint"].map(|name| spot(name, Color::BLACK, None)));
             for time in 1..=3 {
                 assert_eq!(place_raster(&mut target, &source, &node), want, "time {time}");
-                assert_eq!((target.swatches.len(), target.images.len()), (count, 1), "{inks:?}, time {time}");
+                assert_eq!((target.swatches.len() - defaults, target.images.len()), (count, 1), "{inks:?}, time {time}");
             }
         }
     }
@@ -1755,12 +1757,13 @@ mod separated_image_tests {
         for (inks, want, link, count) in [(&["Tint"][..], &["Tint 2"][..], None, 3), (&["Tint", "Zinc"], &["Tint 2", "Zinc 2"], Some("Zinc 2"), 4)] {
             let (source, node) = raster_with_tints(&[("Zinc", None), ("Tint", Some("Zinc"))], inks);
             let mut target = Document::new(10.0, 10.0);
+            let defaults = target.swatches.len();
             target.swatches.extend([spot("Zinc", Color::BLACK, None), source.swatch("Tint").unwrap().clone()]);
             for time in 1..=3 {
                 assert_eq!(place_raster(&mut target, &source, &node), want, "time {time}");
                 let Paint::Solid { swatch, .. } = &target.swatch("Tint 2").unwrap().paint else { panic!("a solid color") };
                 assert_eq!(swatch.as_deref(), link, "{inks:?}, time {time}");
-                assert_eq!((target.swatches.len(), target.images.len()), (count, 1), "{inks:?}, time {time}");
+                assert_eq!((target.swatches.len() - defaults, target.images.len()), (count, 1), "{inks:?}, time {time}");
             }
         }
     }
