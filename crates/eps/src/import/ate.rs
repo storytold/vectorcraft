@@ -2702,9 +2702,11 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
     }
 }
 
-/// Does a pattern's tile place by `xf`: a transform of finite numbers that can be inverted?
+/// Does a pattern's tile place by `xf`: a transform of finite numbers that can be inverted? One whose
+/// determinant is past the range of numbers can't.
 pub(super) fn pattern_places(xf: &Affine) -> bool {
-    xf.determinant().abs() >= 1e-12 && xf.is_finite()
+    let det = xf.determinant();
+    det.is_finite() && det.abs() >= 1e-12 && xf.is_finite()
 }
 
 /// The character style of character attributes `s`: its font from the fonts the app has (the
@@ -3643,6 +3645,8 @@ mod tests {
         let run = read(format!("/6 << /53 {} >>", black("/5 (Anon 1)")).as_bytes()).unwrap();
         for to_text in [
             Affine::new([1e308, 0.0, 0.0, 1e308, 0.0, 0.0]),
+            // The numbers are finite and the determinant isn't.
+            Affine::new([1e200, 0.0, 0.0, 1e200, 0.0, 0.0]),
             Affine::new([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]),
             Affine::new([5e-7, 0.0, 0.0, 5e-7, 0.0, 0.0]),
         ] {
@@ -3716,8 +3720,11 @@ mod tests {
             for (paint, at) in [(&t.runs[0].style.fill, Point::new(10.0, 20.0)), (&t.runs[0].style.stroke, Point::new(-3.0, 8.0))] {
                 let Paint::Pattern { pattern, xf } = paint else { panic!("{paint:?}") };
                 assert_eq!(pattern, "Dots");
-                let (corner, at) = (t.xf * *xf * Point::ZERO, to_doc * at);
-                assert!((corner - at).hypot() < 1e-6, "{to_doc:?}, {frame:?}: {corner:?} for {at:?}");
+                // The tile's corner and a point on each of its axes, for its turn and scale too.
+                for tile in [Point::ZERO, Point::new(1.0, 0.0), Point::new(0.0, 1.0)] {
+                    let (got, want) = (t.xf * *xf * tile, to_doc * (at + tile.to_vec2()));
+                    assert!((got - want).hypot() < 1e-6, "{to_doc:?}, {frame:?}, {tile:?}: {got:?} for {want:?}");
+                }
             }
         }
     }

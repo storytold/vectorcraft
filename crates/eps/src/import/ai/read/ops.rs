@@ -1997,7 +1997,7 @@ pub(crate) fn parsed_type_color(parsed: &ParsedStyle) -> Option<&Paint> {
 pub(crate) fn parsed_type_pattern(parsed: &ParsedStyle) -> Option<&str> {
     let crate::import::ai::style::StyleItem::Pattern { name, matrix, .. } = parsed.style.simple_pattern.as_ref()? else { return None };
     let xf = paint::affine(matrix.as_ref()?)?;
-    (xf.determinant().abs() >= 1e-12).then_some(name.as_str())
+    crate::import::ate::pattern_places(&xf).then_some(name.as_str())
 }
 
 /// Art style `parsed` as the reader reads it ([`StyleRead`]): [`appearance_from_art_style`], with a

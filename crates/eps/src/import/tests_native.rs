@@ -5398,26 +5398,33 @@ fn type_painted_with_a_pattern_in_a_symbol_has_it_in_the_symbols_space() {
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
     assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
     assert_eq!(symbol_names(&r.document), ["Tag"], "{:?}", r.warnings);
-    // Where the tile's top left corner is, for the fill and the stroke of each run.
-    let corners = |t: &vectorcraft_doc::TextObject| -> Vec<Point> {
-        let corner = |p: &Paint| match p {
-            Paint::Pattern { pattern, xf } if pattern == "Dots" => t.xf * *xf * Point::ZERO,
+    // Where the tile's top left corner and the points one unit right of it and below it are, for the
+    // fill and the stroke of each run.
+    let tiles = |t: &vectorcraft_doc::TextObject| -> Vec<[Point; 3]> {
+        let tile = |p: &Paint| match p {
+            Paint::Pattern { pattern, xf } if pattern == "Dots" => {
+                [Point::ZERO, Point::new(1.0, 0.0), Point::new(0.0, 1.0)].map(|at| t.xf * *xf * at)
+            }
             other => panic!("not the pattern: {other:?}"),
         };
-        t.runs.iter().flat_map(|r| [corner(&r.style.fill), corner(&r.style.stroke)]).collect()
+        t.runs.iter().flat_map(|r| [tile(&r.style.fill), tile(&r.style.stroke)]).collect()
     };
-    let near = |got: Vec<Point>, want: Point| {
+    // The tile isn't turned, mirrored or scaled.
+    let near = |got: Vec<[Point; 3]>, corner: Point| {
         assert_eq!(got.len(), 2, "{got:?}");
-        assert!(got.iter().all(|p| (*p - want).hypot() < 1e-6), "{got:?} for {want:?}");
+        let want = [corner, corner + (1.0, 0.0), corner + (0.0, 1.0)];
+        for (p, w) in got.iter().flat_map(|tile| tile.iter().zip(&want)) {
+            assert!((*p - *w).hypot() < 1e-6, "{got:?} for {want:?}");
+        }
     };
     let mut tags = vec![];
     symbol_texts(&r.document.symbols[0].art, &mut tags);
     assert_eq!(tags.iter().map(vectorcraft_doc::TextObject::plain_text).collect::<Vec<_>>(), ["Tag"]);
     // At the type's own place in the symbol.
-    near(corners(&tags[0]), Point::new(5.0, 12.0));
+    near(tiles(&tags[0]), Point::new(5.0, 12.0));
     let notes = text_of(&r.document.layers[1]);
     assert_eq!(notes.len(), 1, "{:?}", r.warnings);
-    near(corners(notes[0]), Point::new(-8136.5, 100.0 - 8229.5));
+    near(tiles(notes[0]), Point::new(-8136.5, 100.0 - 8229.5));
 }
 
 /// Whether the pattern of type's art style places is told at the type's size on the page: a matrix
