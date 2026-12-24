@@ -10,7 +10,7 @@ use crate::{RasterFx, raster_effects};
 const FILTERS: [&str; 5] = ["sketch.basRelief", "sketch.chrome", "sketch.notePaper", "sketch.plaster", "sketch.tornEdges"];
 
 /// A `w` × `h` raster whose pixels are document points (origin top-left), of an object that fills it.
-fn space(w: usize, h: usize) -> PixelSpace {
+pub(super) fn space(w: usize, h: usize) -> PixelSpace {
     let (w, h) = (w as f64, h as f64);
     PixelSpace {
         to_doc: Affine::IDENTITY,
@@ -23,11 +23,11 @@ fn space(w: usize, h: usize) -> PixelSpace {
     }
 }
 
-fn image(w: usize, h: usize, f: impl Fn(usize, usize) -> [u8; 4]) -> Vec<u8> {
+pub(super) fn image(w: usize, h: usize, f: impl Fn(usize, usize) -> [u8; 4]) -> Vec<u8> {
     (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).flat_map(|(x, y)| f(x, y)).collect()
 }
 
-fn fx(id: &str, p: Value) -> PixelFx {
+pub(super) fn fx(id: &str, p: Value) -> PixelFx {
     let e = Effect { id: id.into(), params: p, visible: true };
     match raster_effects(&[e]).first() {
         Some(RasterFx::Pixel(p)) => p.clone(),
@@ -35,18 +35,18 @@ fn fx(id: &str, p: Value) -> PixelFx {
     }
 }
 
-fn run(id: &str, p: Value, src: &[u8], w: usize, h: usize) -> Vec<u8> {
+pub(super) fn run(id: &str, p: Value, src: &[u8], w: usize, h: usize) -> Vec<u8> {
     let mut out = src.to_vec();
     fx(id, p).apply(&mut out, w, h, &space(w, h));
     out
 }
 
-fn gray(v: u8) -> [u8; 4] {
+pub(super) fn gray(v: u8) -> [u8; 4] {
     [v, v, v, 255]
 }
 
 /// Channel 0 of pixel (`x`, `y`).
-fn at(d: &[u8], w: usize, x: usize, y: usize) -> i32 {
+pub(super) fn at(d: &[u8], w: usize, x: usize, y: usize) -> i32 {
     i32::from(d[(y * w + x) * 4])
 }
 

@@ -36,12 +36,12 @@ pub(super) struct Content<'a> {
 /// is made the first time the effects after the split draw the content and drawn from here the
 /// other times, so the content before the split is drawn once.
 pub(crate) struct Kept {
-    /// Where the effects after the split take the content from: the visible area grown by how
-    /// far they paint.
+    /// Where the effects after the split take the content from
+    /// ([`super::raster::carried_window`]).
     pub(super) window: Rect,
-    /// The view and pixel size of the split's frame, when the image is over
+    /// The view, pixel size and [`crate::Frame::coarser`] of the split's frame, when the image is over
     /// [`Renderer::rasterize_image`]'s limits: the content is then drawn in that frame.
-    pub(super) frame: Option<(Affine, f64)>,
+    pub(super) frame: Option<(Affine, f64, f64)>,
     /// In a picture drawn in tiles, the pixels of the longer side of a whole tile's window in
     /// [`Self::frame`]: the image is drawn at one scale in all the tiles.
     pub(super) tile_side: Option<u32>,
@@ -72,7 +72,7 @@ pub(super) struct KeptBands {
 
 impl Kept {
     /// Keep an image for the passes that draw the effects after a split.
-    pub(super) fn for_split(window: Rect, frame: Option<(Affine, f64)>, tile_side: Option<u32>) -> Self {
+    pub(super) fn for_split(window: Rect, frame: Option<(Affine, f64, f64)>, tile_side: Option<u32>) -> Self {
         Self { window, frame, tile_side, ..Self::empty(false) }
     }
 

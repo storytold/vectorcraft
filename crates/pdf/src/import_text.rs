@@ -21,6 +21,8 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::TextLayout;
 
+use crate::import_syllables;
+
 /// One glyph's placement: its baseline origin, advance direction, size and horizontal scale.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Placement {
@@ -54,7 +56,7 @@ impl Placement {
         let up = Vec2::new(dir.y, -dir.x);
         let size = ey.dot(up);
         let slant = ey.dot(dir) / size;
-        (origin.is_finite() && size.is_finite() && slant.is_finite() && size > 0.01 && size < 1e5 && upright).then(|| Self {
+        (origin.is_finite() && size.is_finite() && slant.is_finite() && size > 0.01 && size < 1e5 && upright).then_some(Self {
             origin,
             dir,
             size,
@@ -394,6 +396,9 @@ pub(crate) struct LineFacts {
     /// Set in a font the file carries for a family that isn't available: what its spacing is
     /// measured from, to measure it again once that font is kept ([`keep_file_fonts`]).
     pub respace: Option<Box<Spacing>>,
+    /// Horizontal point type in an available font with a character that may be drawn out of reading
+    /// order: what its spacing is measured from, for [`in_reading_order`].
+    pub as_drawn: Option<Box<Spacing>>,
 }
 
 /// The most a glyph on a curve turns from the one before it (about 20°).
@@ -1152,6 +1157,7 @@ impl TextLine {
             t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(path), start: 0.0, end: None };
             t.xf = Affine::IDENTITY;
         }
+        place_paints(&mut t);
         // The spaces read from gaps or drawn between glyphs keep their own place only in a line
         // left in the file's order (not along a path).
         let total: usize = t.runs.iter().map(|r| r.text.len()).sum();
@@ -1165,15 +1171,91 @@ impl TextLine {
             size: self.at.size,
             length: path_length.unwrap_or(length),
             gaps,
+            syllables: false,
         };
         space_line(&mut t, &s);
         // Set in a font the file carries for a family that isn't available: spaced again once that
         // font is kept with the document ([`keep_file_fonts`]).
         if self.file_font {
             facts.respace = Some(Box::new(s));
+        } else if path.is_none() && !t.vertical && s.along.is_some() && import_syllables::may_move(&t.plain_text()) {
+            facts.as_drawn = Some(Box::new(s));
         }
         Some((t, self.opacity, facts))
     }
+}
+
+/// Gives the characters of `t`, painted as on the page, the same paint in the type's own space,
+/// where the gradients and patterns of characters are placed.
+fn place_paints(t: &mut TextObject) {
+    let to_type = t.xf.inverse();
+    if t.xf == Affine::IDENTITY || !to_type.is_finite() {
+        return;
+    }
+    for run in &mut t.runs {
+        run.style.transform_placed_paints(to_type);
+    }
+}
+
+/// Type `t`, spaced from `s` with its characters in the order the file draws them, with the
+/// characters of each syllable in reading order ([`import_syllables::reading_order`]) and each
+/// syllable where the file put it. `None` when there is no certain other order, or when a syllable
+/// to reorder is drawn in more than one look.
+pub(crate) fn in_reading_order(t: &TextObject, mut s: Spacing) -> Option<TextObject> {
+    let (chars, runs): (Vec<char>, Vec<usize>) =
+        s.runs.iter().enumerate().flat_map(|(run, r)| r.text.chars().map(move |c| (c, run)).collect::<Vec<_>>()).unzip();
+    if chars.len() != s.slots.len() {
+        return None;
+    }
+    let glyphs: Vec<usize> = s.slots.iter().map(|slot| slot.map_or(0, |slot| slot.characters)).collect();
+    let read = import_syllables::reading_order(&chars, &glyphs)?;
+    for moved in read.moved {
+        if !runs.get(moved.clone())?.windows(2).all(|w| w[0] == w[1]) {
+            return None;
+        }
+        // The syllable stands where its leftmost glyph does.
+        let slots = s.slots.get_mut(moved)?;
+        let leftmost = slots.first().copied().flatten().map(|slot| Slot { advance: None, characters: slots.len(), ..slot });
+        slots.fill(None);
+        if let Some(first) = slots.first_mut() {
+            *first = leftmost;
+        }
+    }
+    for run in &mut s.runs {
+        run.text.clear();
+    }
+    let mut slots = Vec::with_capacity(s.slots.len());
+    // The bytes read so far, and how many fewer the text takes than it did as drawn.
+    let (mut bytes, mut fewer) = (0, 0);
+    let mut gaps = s.gaps.iter_mut().map(|(at, _)| at).peekable();
+    for (i, slot) in read.order.into_iter().zip(&s.slots) {
+        while let Some(at) = gaps.next_if(|at| **at < bytes) {
+            *at = at.saturating_sub(fewer);
+        }
+        let c = *chars.get(i)?;
+        bytes += c.len_utf8();
+        let text = &mut s.runs.get_mut(*runs.get(i)?)?.text;
+        // The two parts of a vowel sign are written as the one character for it.
+        if slot.is_none()
+            && let Some(left) = text.chars().next_back()
+            && let Some(whole) = import_syllables::whole_vowel(left, c)
+        {
+            text.pop();
+            text.push(whole);
+            fewer += left.len_utf8() + c.len_utf8() - whole.len_utf8();
+            continue;
+        }
+        text.push(c);
+        slots.push(*slot);
+    }
+    for at in gaps {
+        *at = at.saturating_sub(fewer);
+    }
+    s.slots = slots;
+    s.syllables = true;
+    let mut t = t.clone();
+    space_line(&mut t, &s);
+    Some(t)
 }
 
 /// What a line's spacing is measured from: where the file put its glyphs. Kept with a line set in
@@ -1196,14 +1278,17 @@ pub(crate) struct Spacing {
     length: f64,
     /// The spaces read from gaps or drawn between glyphs: byte offset, width (points).
     gaps: Vec<(usize, f64)>,
+    /// The characters of some syllables are not in the order the file draws them, and each of those
+    /// syllables has one slot, at its first character ([`in_reading_order`]).
+    syllables: bool,
 }
 
 /// Space `t` (whose runs are `s`'s, unspaced) as the file did ([`Spacing`]): each glyph where the
 /// file put it (#722) with the kerning (the font's, or none) and tracking (one value for the line,
-/// or each character its own) that place them there ([`place_each`]); else tracking that makes
-/// the line as long as in the file (the PDF placed each glyph, the layout sets them by their
-/// advances), spread over the gaps between characters or shaped vertical clusters. Its bounds
-/// are laid out too.
+/// or each character its own) that place them there ([`place_each`], or [`place_syllables`] for a
+/// line whose syllables are put in reading order); else tracking that makes the line as long as in
+/// the file (the PDF placed each glyph, the layout sets them by their advances), spread over the
+/// gaps between characters or shaped vertical clusters. Its bounds are laid out too.
 fn space_line(t: &mut TextObject, s: &Spacing) {
     let db = vectorcraft_text::FontDb::global();
     t.runs = s.runs.clone();
@@ -1216,8 +1301,11 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
     {
         t.runs = runs;
     }
+    let place = |along: &Vec<f64>| {
+        if s.syllables { place_syllables(&point(t), s, along) } else { place_each(&point(t), &s.slots, along, s.slant, s.size) }
+    };
     if !t.vertical
-        && let Some((runs, laid)) = s.along.as_ref().and_then(|along| place_each(&point(t), &s.slots, along, s.slant, s.size))
+        && let Some((runs, laid)) = s.along.as_ref().and_then(place)
     {
         t.runs = runs;
         t.cached_bounds = Some(if on_path { vectorcraft_text::layout(db, t).bounds } else { laid.bounds });
@@ -1247,6 +1335,56 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
         bounds = None;
     }
     t.cached_bounds = Some(bounds.unwrap_or_else(|| vectorcraft_text::layout(db, t).bounds));
+}
+
+/// The runs of horizontal type `t` that put each shaped cluster with a slot at its first character
+/// where the file did, `along` the line, and their layout. The characters of a cluster share one
+/// tracking, so the cluster stays whole. `None` when the clusters can't be placed so.
+fn place_syllables(t: &TextObject, s: &Spacing, along: &[f64]) -> Option<(Vec<TextRun>, TextLayout)> {
+    let db = vectorcraft_text::FontDb::global();
+    let chars: Vec<usize> = t.plain_text().char_indices().map(|(byte, _)| byte).collect();
+    if chars.len() != s.slots.len() {
+        return None;
+    }
+    let shifts: Vec<f64> = t.runs.iter().flat_map(|r| r.text.chars().map(|_| r.style.baseline_shift)).collect();
+    // Each cluster's characters, advance, and place along the line if it has one.
+    let mut clusters: Vec<(std::ops::Range<usize>, f64, Option<f64>)> = vec![];
+    for glyphs in vectorcraft_text::layout(db, t).glyphs.chunk_by(|a, b| a.byte == b.byte) {
+        let first = glyphs.first()?;
+        let start = chars.binary_search(&first.byte).ok()?;
+        let end = chars.partition_point(|&byte| byte < first.byte + first.len);
+        let want = match s.slots.get(start)? {
+            Some(slot) => Some(*along.get(slot.glyph)? - s.slant * shifts.get(start)?),
+            None => None,
+        };
+        clusters.push((start..end, glyphs.iter().map(|g| g.advance).sum(), want));
+    }
+    // The spacing most clusters take after them; a file's rounded widths add none.
+    let steps = clusters.windows(2).filter_map(|w| Some(w[1].2? - w[0].2? - w[0].1)).collect();
+    let line = median(steps).filter(|step| step.abs() > s.size * 0.002).unwrap_or(0.0);
+    let mut own = vec![line; chars.len()];
+    let mut pen = 0.0;
+    let mut before = None;
+    for (cluster, advance, want) in &clusters {
+        if let (Some(want), Some(before)) = (want, before.replace(cluster.clone())) {
+            let off = want - pen;
+            if !off.is_finite() {
+                return None;
+            }
+            if off.abs() > s.size * 0.01 {
+                own.get_mut(before)?.fill(line + off);
+                pen = *want;
+            }
+        }
+        pen += advance + line;
+    }
+    let probe = TextObject { runs: restyled(t, None, &own), ..t.clone() };
+    let placed = vectorcraft_text::layout(db, &probe);
+    let got = pens(&placed, &chars);
+    let ok = clusters.iter().all(|(cluster, _, want)| {
+        want.is_none_or(|want| got.get(cluster.start).copied().flatten().is_some_and(|(pen, _)| (pen - want).abs() <= s.size * 0.02))
+    });
+    ok.then_some((probe.runs, placed))
 }
 
 /// Restores the recorded origins of a retained vertical line whose glyph clusters match its slots.
@@ -1780,6 +1918,16 @@ impl Families {
         Self(vectorcraft_text::FontDb::global().families().into_iter().map(|f| (norm(&f), f)).collect())
     }
 
+    /// The available families, excluding only those provided solely by a document's own font files.
+    pub fn installed() -> Self {
+        let db = vectorcraft_text::FontDb::global();
+        if !db.has_document_faces() {
+            return Self::available();
+        }
+        let names = db.families().into_iter().filter(|f| db.has_installed_family(f) || db.composite_font(f).is_some());
+        Self(names.map(|f| (norm(&f), f)).collect())
+    }
+
     /// Just the families `names`, for tests that mustn't depend on the fonts installed.
     #[cfg(test)]
     pub fn of(names: &[&str]) -> Self {
@@ -1981,5 +2129,52 @@ mod tests {
         assert_eq!(text.plain_text(), "Aא1");
         assert_eq!(slots[1].map(|slot| (slot.glyph, slot.characters)), Some((1, 2)));
         assert!(slots[2].is_none());
+    }
+
+    /// The spacing of `t`, drawn with a glyph for each character, on a line of no known length.
+    fn drawn(t: &TextObject) -> Spacing {
+        Spacing {
+            runs: t.runs.clone(),
+            slots: (0..t.plain_text().chars().count()).map(|glyph| Some(Slot { glyph, advance: None, characters: 1 })).collect(),
+            along: None,
+            slant: 0.0,
+            size: 12.0,
+            length: f64::NAN,
+            gaps: vec![],
+            syllables: false,
+        }
+    }
+
+    /// The left and right parts of the Bengali vowel sign O, drawn on both sides of Ka, are read as
+    /// the one character for it (U+09CB), before the second Ka.
+    #[test]
+    fn a_vowel_drawn_in_two_parts_is_read_as_one_character() {
+        let t = TextObject::point(Point::ORIGIN, "\u{09C7}\u{0995}\u{09BE}\u{0995}", CharStyle::default());
+        let read = in_reading_order(&t, drawn(&t)).expect("the signs belong to the first Ka");
+        assert_eq!(read.plain_text(), "\u{0995}\u{09CB}\u{0995}");
+    }
+
+    /// The spaces after vowels drawn in two parts keep the spacing of their own: each is a run apart,
+    /// at its place in the shorter text.
+    #[test]
+    fn spaces_after_vowels_drawn_in_two_parts_keep_their_spacing() {
+        let t = TextObject::point(Point::ORIGIN, "\u{09C7}\u{0995}\u{09BE} \u{09C7}\u{0995}\u{09BE} \u{0995}", CharStyle::default());
+        let spacing = Spacing { length: 1000.0, gaps: vec![(9, 30.0), (19, 30.0)], ..drawn(&t) };
+        let read = in_reading_order(&t, spacing).expect("the signs belong to the Ka between them");
+        let runs: Vec<&str> = read.runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(runs, ["\u{0995}\u{09CB}", " ", "\u{0995}\u{09CB}", " ", "\u{0995}"]);
+    }
+
+    /// A vowel sign in one color and its consonant in another make no syllable of one look, so the
+    /// line has no reading order that keeps both. In one color they have.
+    #[test]
+    fn a_syllable_drawn_in_two_colors_has_no_reading_order() {
+        let mut t = TextObject::point(Point::ORIGIN, "\u{093F}\u{0915}", CharStyle::default());
+        let read = in_reading_order(&t, drawn(&t)).expect("the sign belongs to the Ka");
+        assert_eq!(read.plain_text(), "\u{0915}\u{093F}");
+        let run = |text: &str, fill| TextRun { text: text.into(), style: CharStyle { fill, ..CharStyle::default() }, inline: None };
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        t.runs = vec![run("\u{093F}", CharStyle::default().fill), run("\u{0915}", red)];
+        assert_eq!(in_reading_order(&t, drawn(&t)), None);
     }
 }

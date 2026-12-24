@@ -300,9 +300,22 @@ impl GenericCmyk {
 
     /// Solve CMY for a fixed K so that the media-relative Lab matches `target` (bounded).
     fn solve_cmy(&self, target: Lab, k: f32, init: [f32; 3]) -> [f32; 3] {
+        Self::solve_cmy_in(|[c, m, y]| self.to_lab_rel([c, m, y, k]), target, init)
+    }
+
+    /// The C, M and Y (with no black) that print closest to `inks`, within the TAC limit, searched
+    /// for from `init`.
+    pub(super) fn without_black(&self, inks: [f32; 4], init: [f32; 3]) -> [f32; 3] {
+        let cmy = self.solve_cmy(self.to_lab_rel(inks), 0.0, init);
+        let sum = cmy.iter().sum::<f32>();
+        if sum > self.params.tac { cmy.map(|v| v * self.params.tac / sum) } else { cmy }
+    }
+
+    /// Solve C, M and Y so that the Lab `lab` gives for them matches `target` (bounded).
+    pub(super) fn solve_cmy_in(lab: impl Fn([f32; 3]) -> Lab, target: Lab, init: [f32; 3]) -> [f32; 3] {
         let mut x = init.map(|v| v.clamp(0.0, 1.0));
         let f = |x: [f32; 3]| {
-            let l = self.to_lab_rel([x[0], x[1], x[2], k]);
+            let l = lab(x);
             [l.l - target.l, l.a - target.a, l.b - target.b]
         };
         let mut r = f(x);
