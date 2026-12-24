@@ -412,6 +412,24 @@ fn a_control_clients_close_keeps_a_quit_that_a_replace_question_holds() {
     assert!(asks_to_save(&app), "and went on to the next one");
 }
 
+/// A control client that answers a replace question can close the document before the next frame.
+#[test]
+fn a_control_clients_close_follows_its_answer_to_a_replace_question() {
+    use crate::dialogs::confirm::{REPLACE_FILES, ReplaceFilesPrompt, ask_replace_files};
+    let (mut app, _) = app(Gate::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let doc = app.session.active().unwrap().uid;
+    ask_replace_files(&mut app, doc, &["/docs/Box.usda".to_string()], &[], "edit.undo", json!({}));
+    app.ui.answering_control = true;
+    assert_eq!(app.run("file.close", json!({})).unwrap(), json!({"pending": REPLACE_FILES}));
+    assert!(uids(&app).contains(&doc));
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(app.dialogs().unwrap().with(|h| h.cancel::<ReplaceFilesPrompt>(&ctx)));
+    app.run("file.close", json!({})).unwrap();
+    app.ui.answering_control = false;
+    assert!(!uids(&app).contains(&doc), "the question has its answer");
+}
+
 /// Quit does not go through before the message about an export that failed under its prompt has shown.
 #[test]
 fn a_message_behind_the_prompt_shows_before_the_app_quits() {

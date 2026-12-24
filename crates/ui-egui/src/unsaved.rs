@@ -176,6 +176,8 @@ fn covered(app: &VectorcraftApp, subject: Subject, doc: Option<u64>) -> bool {
 fn put_off(app: &mut VectorcraftApp, subject: Subject) -> Option<Value> {
     let mut asked = None;
     if background::answers_client(app) {
+        // Its answer to a replace question may be younger than the last frame.
+        crate::file_asks::settle_replace_answer(app);
         let answered = answer_writing(app);
         if writing(app, subject) || answered.is_some() {
             background::wait_all(app);
