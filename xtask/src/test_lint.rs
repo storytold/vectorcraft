@@ -169,6 +169,8 @@
 //!   with a rectangle of numbers ([`fitted_bounds`]).
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
+//! - `unlisted-param`: a parameter given to a command whose params text does not list it, which many
+//!   commands ignore ([`command_params`]).
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
@@ -222,6 +224,7 @@ use std::process::{Command, Stdio};
 
 mod cache_key;
 mod clock_step;
+mod command_params;
 mod deep_stack;
 mod default_swatch;
 mod document_date;
@@ -335,6 +338,7 @@ pub enum Rule {
     ValueSkip,
     FittedBounds,
     CacheKey,
+    UnlistedParam,
     SessionFonts,
     SetCompare,
     SilentFontSkip,
@@ -350,7 +354,7 @@ pub enum Rule {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 48] = [
+    pub const ALL: [Rule; 49] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -387,6 +391,7 @@ impl Rule {
         Rule::ValueSkip,
         Rule::FittedBounds,
         Rule::CacheKey,
+        Rule::UnlistedParam,
         Rule::SessionFonts,
         Rule::SetCompare,
         Rule::SilentFontSkip,
@@ -439,6 +444,7 @@ impl Rule {
             Rule::ValueSkip => "value-skip",
             Rule::FittedBounds => "fitted-bounds",
             Rule::CacheKey => "cache-key",
+            Rule::UnlistedParam => "unlisted-param",
             Rule::SessionFonts => "session-fonts",
             Rule::SetCompare => "set-compare",
             Rule::SilentFontSkip => "silent-font-skip",
@@ -526,6 +532,9 @@ impl Rule {
             Rule::CacheKey => {
                 "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
             }
+            Rule::UnlistedParam => {
+                "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
+            }
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
             }
@@ -607,14 +616,16 @@ impl Hit {
 }
 
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
-/// `cfg` predicates each file's module inherits from the `mod` declarations above it, and by
-/// module the titles of the collapsible sections with whether each starts open.
+/// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
+/// titles of the collapsible sections with whether each starts open, and the parameters each command
+/// lists.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
     pub module_cfgs: HashMap<String, Vec<String>>,
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
+    pub params: HashMap<String, BTreeSet<String>>,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -669,7 +680,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let sources = read_all(root, &files)?;
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections: section_name::titles(&sources) };
+        let params = command_params::listed(&sources);
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections: section_name::titles(&sources), params };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
@@ -705,7 +717,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         module_cfgs.insert(path.clone(), vec!["any()".to_owned()]);
     }
     let beside = read_all(root, &helper_files)?;
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside) };
+    // A test of any crate can run a command, so the commands are read wherever the change is.
+    let commands: Vec<String> = files.iter().filter(|p| command_params::declares(p)).cloned().collect();
+    let params = command_params::listed(&read_all(root, &commands)?);
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside), params };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off or moves from report-only to failing.
     let base_gates = module_gates(&gated, &read_base, &base_overrides);
@@ -2916,6 +2931,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
     hits.extend(cache_key::hits(&file));
+    hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
     hits.extend(set_compare::hits(&file));
     hits.extend(font_skip::hits(&file));

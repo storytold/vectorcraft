@@ -523,6 +523,12 @@ A test that counts the elements of an exported file by a guessed tag and compare
 
 The rule does not report a test that expects a count of the tag to equal another value, that asserts that the tag is there (`assert!(svg.contains("<mask"))`), or that expects two counts of it to differ, in the test itself or in a function of the file that it calls. A count of 0, an upper bound and `!svg.contains("<mask")` do not count, because they also pass when the tag is absent. `drawn(&one) > 0` does not show which of two tags was found, so it counts only for a single tag.
 
+### Parameters a command does not list
+
+Most commands refuse a parameter that their params text does not list. The commands in `UNCHECKED` of `crates/engine/src/cmd/params.rs`, and the ones whose text refers to one of those with a `…` entry, ignore it. `s.execute("paint.setStroke", &json!({"color": "#000000", "width": 6})).unwrap()` keeps the stroke's weight, so a test that needs a wide stroke runs with a 1 pt one. The lint also fails on a hit of `unlisted-param`, which reports each such key. Use the command that takes the parameter (`stroke.set` with `weight`) or the name the text gives it (`blend`, not `blendMode`). When the command reads the parameter, add it to the params object at the start of the text.
+
+The rule reads the text the way the engine does, and the keys written in the `json!` of an `execute` or a `preview` that has to succeed: one followed by `unwrap()`, `expect(…)`, `?` or an `unwrap_or_else` that panics. It follows an id and parameters through a function or a closure of the file, such as `run(&mut s, "paint.setStroke", json!({…}))`. It does not report a call that the test expects to be refused, a `replay`, a key that another command of the same function takes, parameters held in a local, or a command whose text leaves its keys open. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
+
 ### Waits and memory bounds
 
 The lint also fails on a hit of these two rules:
