@@ -933,14 +933,14 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let measure = |c: &Node| self.bounds_in(c, a);
             return self.paint(&art, a, &mut || measure(&art), &measure, whole);
         }
-        // A path without paint of its own has only what an effect such as a Rasterize on white paints.
-        if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects_of(&n.appearance.effects, n.id.0)) {
-            return Painted::default();
-        }
         // Raster effects after the Transform effects that place a Rasterize image paint around it.
         if leaf && let Some(group) = placed_image_group(n) {
             let measure = |c: &Node| self.bounds_in(c, a);
             return self.paint(&group, a, &mut || measure(&group), &measure, true);
+        }
+        // A path without paint of its own has only what an effect such as a Rasterize on white paints.
+        if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects_of(&n.appearance.effects, n.id.0)) {
+            return Painted::default();
         }
         let copies = outer_effects(n).len() < n.appearance.effects.len() || has_copied_row_raster(n);
         let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
@@ -1905,6 +1905,27 @@ mod tests {
             let moved = n as f64;
             assert!(bounds.inflate(1.0, 1.0).contains_rect(Rect::new(moved, 0.0, moved + 55.0, 55.0)), "{n}: {bounds:?}");
         }
+    }
+
+    /// The image of a path without paint, on white and placed 100 pt to the right, is drawn with
+    /// sixteen Rasterize effects around it: the last sixteen are counted in the image and around it
+    /// apart.
+    #[test]
+    fn a_placed_image_on_white_of_a_path_without_paint_counts_under_sixteen_rasterize_effects() {
+        use craft_geom::shapes;
+        use serde_json::json;
+        use vectorcraft_doc::Effect;
+
+        let raster = |background: &str| ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": background}));
+        let mut effects = vec![raster("white"), ("distort.transform", json!({"moveH": 100}))];
+        effects.extend(std::iter::repeat_with(|| raster("transparent")).take(16));
+        let mut doc = Document::new(400.0, 300.0);
+        let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+        let mut n = Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+        n.appearance.effects = effects.into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+        doc.insert(Some(layer), 0, n).unwrap();
+        let right = bounds_of(&doc, &[id], true).unwrap().x1;
+        assert!((149.0..=151.0).contains(&right), "{right}");
     }
 
     /// A shadow in an image on white does not follow a Transform effect that the geometry pass left
