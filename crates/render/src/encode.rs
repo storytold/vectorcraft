@@ -266,8 +266,9 @@ pub fn art_bounds(doc: &Document) -> Option<Rect> {
 /// [`art_bounds`] of `doc` with the art of its template sublayers, which the effects of the layers
 /// that hold them read: for a caller that has emptied them, or that draws `doc` as it is.
 pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes();
-    doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
+    let drawn = doc.with_open_fills_hidden();
+    let symbols = drawn.symbol_boxes();
+    drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
 }
 
 /// The first artboard (else the art, [`art_bounds`]) rendered with a transparent background, its
@@ -320,6 +321,8 @@ impl crate::Renderer {
 }
 
 fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // Art flush with an edge from outside can overlap it by a rounding error (#1295).
     let rect = rect.inflate(-1e-6, -1e-6);
     fn is_placement(n: &Node, parent: vectorcraft_doc::NodeId) -> bool {
