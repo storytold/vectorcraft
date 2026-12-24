@@ -7629,7 +7629,9 @@ opacity masks and inline graphics in type do not change the areas.
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
 placed in a group that is a member becomes part of that member and is drawn with it. An object that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused, as
-`object.intertwine.make` refuses it, in a group inside the group too, and nothing changes. A member moved out of the group (also by
+`object.intertwine.make` refuses it, in a group inside the group too, and nothing changes. `file.place` refuses a file
+whose art holds one there, with `parent` or `replace` too, and places a linked document there as one object whatever its file
+holds. A member moved out of the group (also by
 `object.arrange.sendToCurrentLayer`) drops its arranged areas. A group left with one member is replaced by that member, or
 becomes a plain group of that member when the group has an opacity, blending, appearance, opacity mask, lock or hidden
 state of its own. A group left with none is removed. Each of these happens in the move's undo step.
