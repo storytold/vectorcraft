@@ -991,13 +991,17 @@ fn a_clip_whose_box_holds_the_picture_still_clips() {
     // POLYLINE top-left, top-right, top-left, bottom-left, bottom-right, bottom-left.
     let mut retraced = le(&[0, 0, 0, 0, 6]);
     retraced.extend(le(&[-500, -500, 5500, -500, -500, -500, -500, 3500, 5500, 3500, -500, 3500]));
-    for clip in [vec![(3, diamond)], vec![(3, bow_tie)], edges, vec![(4, retraced)]] {
+    let clipped = |clip: Vec<(u32, Vec<u8>)>| {
         let records = [vec![(59, vec![])], clip, vec![(60, vec![]), (67, le(&[5])), (43, le(&[0, 0, 5000, 3000]))]].concat();
-        let back = import(&hand_emf(5000, 3000, &records)).unwrap();
-        let layer = back.document.layers[0].children().unwrap();
+        import(&hand_emf(5000, 3000, &records)).unwrap().document.layers[0].children().unwrap().to_vec()
+    };
+    for clip in [vec![(3, diamond)], vec![(3, bow_tie)], vec![(4, retraced)]] {
+        let layer = clipped(clip);
         assert_eq!(layer.len(), 1);
         assert!(matches!(layer[0].kind, NodeKind::Group { clip: true, .. }), "{:?}", layer[0].kind);
     }
+    // Nothing shows inside two lines, so the rectangle is left out.
+    assert!(clipped(edges).is_empty());
 }
 
 #[test]

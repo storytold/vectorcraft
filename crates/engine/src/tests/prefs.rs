@@ -3789,6 +3789,19 @@ fn the_embedded_fonts_preference_reaches_the_import_options() {
     assert!(LoadOptions::from_params("x", &json!({"embeddedFonts": "yes"})).is_err());
 }
 
+/// Type › Load fonts from the document's Fonts folder (`loadDocumentFonts`, off by default) reaches
+/// Open as the `loadDocumentFonts` choice, unless a call gives its own.
+#[test]
+fn the_document_fonts_preference_reaches_the_open_options() {
+    use crate::cmd::fileio::LoadOptions;
+    let mut s = Session::new();
+    let loads = |s: &Session, p: &Value| LoadOptions::from_params("x", &s.prefs.with_open_import_choices(p)).unwrap().load_document_fonts;
+    assert!(!loads(&s, &json!({})), "off by default");
+    s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
+    assert!(loads(&s, &json!({"page": 2})) && loads(&s, &Value::Null));
+    assert!(!loads(&s, &json!({"loadDocumentFonts": false})), "the call's own choice wins");
+}
+
 /// Pixel Snapping Options: `view.snapToPixel.options` reads and sets While Drawing, While Moving
 /// and While Scaling, all on by default, kept as the `pixelSnap` preference group; bad keys and
 /// values change nothing, preferences saved without the group read it as all on, and resetting the
