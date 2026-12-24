@@ -328,11 +328,11 @@ pub struct TransformGrowth {
 }
 
 /// The [`TransformGrowth`] of `effects`. `seed` is the object's for Random, or `None` when the effects
-/// apply to several objects, each with its own: any share of each value then counts.
+/// apply to several objects, each with its own: any share of each value then counts. Neither number
+/// passes [`MAX_REACH`], and an effect shrinks what those before it grew in full.
 pub fn transform_growth(effects: &[vectorcraft_doc::Effect], seed: Option<u64>) -> TransformGrowth {
-    let most = crate::reshape::MAX_STROKE_SCALE;
     let transforms = effects.iter().filter(|e| e.visible && e.id == "distort.transform");
-    transforms.fold(TransformGrowth { strokes: 1.0, paths: 1.0, turned: false }, |acc, e| {
+    let grown = transforms.fold(TransformGrowth { strokes: 1.0, paths: 1.0, turned: false }, |acc, e| {
         let p = crate::merged_params(&e.id, &e.params);
         let options = TransformOptions::of(&p);
         let (strokes, paths, turned) = if seed.is_none() && flag(&p, "random", false) {
@@ -348,15 +348,21 @@ pub fn transform_growth(effects: &[vectorcraft_doc::Effect], seed: Option<u64>) 
             let paths = ((squares + (squares * squares - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
             (det.abs().sqrt(), paths, turned)
         };
-        // Each copy applies the map once more to the last, and the object stays.
+        // Each copy applies the map once more to the last, and the object stays. The copies stop before
+        // one grows more than `most` times.
         let copies = if options.objects { num(&p, "copies", 0.0).clamp(0.0, 1000.0) as i32 } else { 0 };
-        let grown = |by: f64| if copies > 0 { by.max(1.0).powi(copies) } else { by };
+        let grown = |by: f64, most: f64| if copies > 0 { by.max(1.0).powi(copies).min(most) } else { by };
+        // With Transform Objects off, a map that flattens leaves the strokes as they are.
+        let scaled = options.strokes && (options.objects || strokes > 0.0);
+        // Finite, so that a scale of 0 after it gives 0.
+        let after = |before: f64, by: f64| (before * by).min(f64::MAX);
         TransformGrowth {
-            strokes: (acc.strokes * if options.strokes { grown(strokes) } else { 1.0 }).min(most),
-            paths: (acc.paths * if options.objects { grown(paths) } else { 1.0 }).min(most),
+            strokes: after(acc.strokes, if scaled { grown(strokes, crate::reshape::MAX_STROKE_SCALE) } else { 1.0 }),
+            paths: after(acc.paths, if options.objects { grown(paths, MAX_REACH) } else { 1.0 }),
             turned: acc.turned || (options.objects && turned),
         }
-    })
+    });
+    TransformGrowth { strokes: grown.strokes.min(MAX_REACH), paths: grown.paths.min(MAX_REACH), ..grown }
 }
 
 /// Tweak: random displacement of anchors and/or control points.
