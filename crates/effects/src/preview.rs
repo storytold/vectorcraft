@@ -463,7 +463,8 @@ fn overlap(r: Rect, clip: Rect) -> Option<Rect> {
 
 /// Whether filling `g` by `rule` covers any area, with its open subpaths closed. A straight path
 /// covers none, and neither do contours that cancel one another, such as two alike by the even-odd
-/// rule. Bent contours that the path operations refuse count as covering an area.
+/// rule. Bent contours that the path operations refuse count as covering an area. A strip less than
+/// 0.001 pt wide covers none: a straight line with a point rounded to three decimals has that shape.
 pub fn encloses_area(g: &BezPath, rule: FillRule) -> bool {
     if !bends(g) {
         return false;
@@ -1931,7 +1932,16 @@ mod tests {
         // The middle of its upright edge is level with the point to its left.
         let triangle = contour(&[(175.74, 7.58), (224.04, -33.57), (224.04, 48.73)]);
         let turned = contour(&[(175.74, 7.58), (224.04, 48.73), (224.04, -33.57)]);
+        // A strip 0.01 pt wide at its middle, and a line with a point rounded to three decimals.
+        let strip = contour(&[(0.0, 0.005), (50.0, 0.0), (100.0, 0.005), (50.0, 0.01)]);
+        let rounded = contour(&[(0.0, 0.0), (33.333, 23.333), (100.0, 70.0)]);
+        // A triangle, and its reverse with that point on one side.
+        let slope = contour(&[(0.0, 0.0), (100.0, 70.0), (0.0, 70.0)]);
+        let slope_turned = contour(&[(0.0, 0.0), (0.0, 70.0), (100.0, 70.0), (33.333, 23.333)]);
         let cases = [
+            ("a thin strip", vec![&strip], true, true),
+            ("a line with a rounded point", vec![&rounded], false, false),
+            ("a triangle and its reverse with a rounded point", vec![&slope, &slope_turned], false, false),
             ("a square with a hole", vec![&square, &hole], true, true),
             ("a square twice", vec![&square, &square], true, false),
             ("a square and its reverse", vec![&square, &reversed], false, false),
