@@ -31,8 +31,10 @@ fn assert_geom_near(got: vectorcraft_color::GradientGeom, want: vectorcraft_colo
     );
 }
 
+/// A document with `n` in its layer. A bake gives out ids above the ones the tests write.
 fn doc_with(n: Node) -> Document {
     let mut d = Document::new(400.0, 400.0);
+    d.raise_next_id(10_000);
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
     d
@@ -692,6 +694,7 @@ fn a_baked_transform_copy_keeps_its_scaled_stroke() {
     let w = widths(&m);
     assert_eq!(w.len(), 2, "{w:?}");
     assert!((w[1] - 102.0).abs() < 0.5 && (w[0] - 204.0).abs() < 0.5, "the original on top: {w:?}");
+    assert_eq!(baked_paths(&m).len(), 2);
     assert!(baked_paths(&m).iter().all(|p| p.appearance.stroke().is_none()), "the strokes are outlined");
 }
 

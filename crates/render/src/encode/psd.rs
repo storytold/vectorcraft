@@ -4,19 +4,25 @@
 //! merged image, which readers that skip layers show. RGB, CMYK (stored as 255 − ink, as the
 //! format keeps inks) or grayscale.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Point, Rect};
+use craft_geom::{PathData, Point, Rect};
 use vectorcraft_color::{BlendMode, cms};
+use vectorcraft_doc::open_fills::fills_only_closed;
 use vectorcraft_doc::text::TypeAntiAlias;
-use vectorcraft_doc::{Document, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, TextObject};
+use vectorcraft_doc::{
+    AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, SymbolBoxes, TextObject,
+    TextRun,
+};
 
 use super::jpeg::{self, ColorModel};
 use super::psd_type;
 use super::tiff::packbits;
 use super::{RasterExportOptions, RasterFormat, on_white};
-use crate::{AntiAlias, RenderOptions, Rendered, Renderer, fx};
+use crate::bounds::result_piece_paints;
+use crate::{AntiAlias, RenderOptions, Rendered, Renderer, effects, fx};
 
 /// Most pixels a side of a PSD can have (larger images need the format's large-document variant).
 pub const MAX_SIDE: u32 = 30_000;
@@ -24,17 +30,23 @@ pub const MAX_SIDE: u32 = 30_000;
 /// The name of the record that closes a group (the format's convention).
 const GROUP_END: &str = "</Layer group>";
 
+/// The name of the group that keeps layers with blend modes from blending with the background.
+const ART_GROUP: &str = "Artwork";
+
 /// The PSD options of a raster export.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PsdOptions {
     pub color_model: ColorModel,
-    /// Write Layers: each top-level layer becomes a pixel layer. Off: one flat image, on white where
-    /// nothing is drawn.
+    /// Write Layers: each top-level layer becomes a pixel layer. A layer holding objects that blend
+    /// with the layers below it becomes a group of those objects, each a pixel layer with its blend
+    /// mode, and pixel layers of the art between them. Off: one flat image, on white where nothing
+    /// is drawn.
     pub layers: bool,
     /// With `layers`: layers and sublayers become groups, and every object in them a pixel layer of
     /// its own, named as the Layers panel names it (text by its text). A layer whose look comes from
     /// its objects together (a clipping mask, an opacity mask, its own appearance, knockout) stays
-    /// one pixel layer.
+    /// one pixel layer. So does a group, unless it is split for the objects in it that blend with
+    /// the art below, as `layers` does.
     pub max_editability: bool,
     /// With `layers`: horizontal and vertical point type in layers and sublayers is written as type
     /// layers that a reader can edit, each with its pixels: type in solid colours without strokes,
@@ -368,17 +380,11 @@ impl File {
             out.extend(0u32.to_be_bytes());
             return Ok(());
         }
-        let count = i16::try_from(self.records.len()).map_err(|_| "too many layers for PSD (at most 32767)".to_string())?;
-        // A negative count: the merged image's alpha is its transparency.
-        let mut info = (if self.alpha { -count } else { count }).to_be_bytes().to_vec();
-        for r in &self.records {
-            r.write(&mut info)?;
-        }
+        let (mut info, len) = layer_info(&self.records, self.alpha)?;
         for (_, data) in self.records.iter().flat_map(|r| &r.channels) {
             info.extend(data);
         }
-        info.resize(info.len().next_multiple_of(2), 0);
-        let len = len32(info.len())?;
+        info.resize(len as usize, 0);
         // The section: the layer info's length and the info, then no global layer mask.
         out.extend(len.checked_add(8).ok_or_else(too_large)?.to_be_bytes());
         out.extend(len.to_be_bytes());
@@ -386,6 +392,22 @@ impl File {
         out.extend(0u32.to_be_bytes());
         Ok(())
     }
+}
+
+/// The layer info of `records` up to their channel data, and its length with the data, padded to an
+/// even length: an error when there are more records, or more bytes, than a file holds.
+fn layer_info(records: &[Record], alpha: bool) -> Result<(Vec<u8>, u32), String> {
+    let count = i16::try_from(records.len()).map_err(|_| "too many layers for PSD (at most 32767)".to_string())?;
+    // A negative count: the merged image's alpha is its transparency.
+    let mut info = (if alpha { -count } else { count }).to_be_bytes().to_vec();
+    for r in records {
+        r.write(&mut info)?;
+    }
+    let data: usize = records.iter().flat_map(|r| &r.channels).map(|(_, data)| data.len()).sum();
+    let len = len32((info.len() + data).next_multiple_of(2))?;
+    // The section holds 8 bytes more.
+    len.checked_add(8).ok_or_else(too_large)?;
+    Ok((info, len))
 }
 
 fn icc(o: &PsdOptions) -> Result<Option<Arc<[u8]>>, String> {
@@ -404,8 +426,9 @@ pub fn encode(img: &Rendered, ppi: f64, o: &PsdOptions) -> Result<Vec<u8>, Strin
 /// `region` of `doc` as a PSD with `opts` (see [`PsdOptions`]). The merged image is the export's
 /// render; with Write Layers each part is also drawn alone as its own layer, cropped to what it
 /// paints, its opacity and blend mode in the layer's record. The user and object slices that reach
-/// into `region` are written with or without layers ([`slices`]).
-pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<Vec<u8>, String> {
+/// into `region` are written with or without layers ([`slices`]). Returned with the file: what its
+/// layers hold and lose.
+pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, LayerReport), String> {
     export_within(r, doc, region, opts, MAX_LAYER_BYTES)
 }
 
@@ -415,7 +438,15 @@ const MAX_LAYER_BYTES: u64 = u32::MAX as u64;
 /// [`export`] whose layers hold at most `layer_bytes` of channel data together
 /// ([`MAX_LAYER_BYTES`]): an error as soon as the layers drawn so far hold more, before the rest are
 /// drawn and all of them copied into the file.
-pub(crate) fn export_within(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions, layer_bytes: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn export_within(
+    r: &mut Renderer,
+    doc: &Document,
+    region: Rect,
+    opts: &RasterExportOptions,
+    layer_bytes: u64,
+) -> Result<(Vec<u8>, LayerReport), String> {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let o = &opts.psd;
     let scale = opts.scale();
     let (width, height) = crate::region_pixels(region, scale);
@@ -436,26 +467,52 @@ pub(crate) fn export_within(r: &mut Renderer, doc: &Document, region: Rect, opts
         let alpha = px.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
         (planes(o.color_model, &px, inks.as_deref(), true, alpha), alpha)
     };
-    let mut records = vec![];
+    let (mut records, mut report) = (vec![], LayerReport::default());
     if o.layers {
         let mut base = doc.clone();
         base.layers.clear();
-        let mut parts =
-            Parts { r, base, region, scale, width, height, ro: RenderOptions { background: None, ..ro }, o, records: vec![], budget: layer_bytes };
-        if let Some(bg) = opts.background {
-            parts.background(bg)?;
+        let ro = RenderOptions { background: None, ..ro };
+        let symbols = blending_symbols(doc);
+        let mut parts = Parts {
+            r,
+            base,
+            region,
+            scale,
+            width,
+            height,
+            ro,
+            o,
+            records: vec![],
+            budget: layer_bytes,
+            below: vec![],
+            apart: 0,
+            most_apart: MAX_APART,
+            split: false,
+            symbols,
+            placed: RefCell::default(),
+            lost: vec![],
+            art: vec![],
+        };
+        let mut written = parts.add_all(doc, opts.background);
+        if written.is_err() && parts.split {
+            // Split layers can hold more than whole ones do: made again without splitting any.
+            parts.records.clear();
+            parts.below.clear();
+            parts.lost.clear();
+            parts.art.clear();
+            (parts.budget, parts.apart, parts.most_apart) = (layer_bytes, 0, 0);
+            written = parts.add_all(doc, opts.background);
         }
-        for l in &doc.layers {
-            parts.add(l)?;
-        }
-        records = parts.records;
+        written?;
+        (records, report) = (parts.records, LayerReport { lost: parts.lost, art: parts.art });
     }
     // Without layers an alpha plane would be read as an extra channel: the colours, on white, stay.
     if records.is_empty() && alpha {
         merged.pop();
         alpha = false;
     }
-    File { width, height, model: o.color_model, merged, alpha, records, ppi: opts.ppi, icc: icc(o)?, slices }.write()
+    let file = File { width, height, model: o.color_model, merged, alpha, records, ppi: opts.ppi, icc: icc(o)?, slices }.write()?;
+    Ok((file, report))
 }
 
 /// The image resource that holds the slices.
@@ -622,6 +679,49 @@ struct Parts<'a> {
     records: Vec<Record>,
     /// Bytes of channel data the records may still take.
     budget: u64,
+    /// Where the visible records paint, in canvas pixels: what the next one can blend with.
+    below: Vec<Rect>,
+    /// How many objects are written apart from the art around them because they, or objects in them,
+    /// blend with the art below.
+    apart: usize,
+    /// How many there may be ([`MAX_APART`], or none when a file can't hold the split layers).
+    most_apart: usize,
+    /// A layer or group with blending objects is written in parts that `most_apart` can keep together.
+    split: bool,
+    /// The symbols whose instances blend with the art below ([`blending_symbols`]).
+    symbols: HashSet<String>,
+    /// The type laid out for its inline graphics.
+    placed: RefCell<PlacedInlines>,
+    /// Objects written as pixels that no longer blend with the art below.
+    lost: Vec<LostBlend>,
+    /// What the parts drawn so far show ([`LayerReport::art`]).
+    art: Vec<Arc<Node>>,
+}
+
+/// What the layer records of an exported PSD hold and lose.
+#[derive(Clone, Debug, Default)]
+pub struct LayerReport {
+    /// The objects whose pixels no longer blend with the layers below them.
+    pub lost: Vec<LostBlend>,
+    /// The art that the records draw, bottom first, each part visible as its record draws it (a
+    /// hidden layer's record holds its pixels) and holding the hidden objects its pixels leave out.
+    /// The merged image draws the visible art of the document besides.
+    pub art: Vec<Arc<Node>>,
+}
+
+/// The most objects ([`Inner::count`]) that Write Layers writes apart because they blend with the
+/// art below them: past it, a layer with such objects stays one pixel layer. Each adds up to four
+/// records (its own or its group's two, and the art under it and on top in its group), so they stay
+/// far under the 32767 a file holds.
+pub(crate) const MAX_APART: usize = 2_000;
+
+/// An object written as pixels that no longer blend with the layers below it, though the art in the
+/// object does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LostBlend {
+    pub id: NodeId,
+    /// The name the Layers panel shows.
+    pub name: String,
 }
 
 impl Parts<'_> {
@@ -629,12 +729,38 @@ impl Parts<'_> {
         self.o.color_model.channels()
     }
 
-    /// Keeps `record`, or an error when its channel data is more than the `budget` has left.
-    fn push(&mut self, record: Record) -> Result<(), String> {
+    /// Takes the channel data of `record` from the `budget`: an error when it is more than is left.
+    fn charge(&mut self, record: &Record) -> Result<(), String> {
         let bytes: u64 = record.channels.iter().map(|(_, data)| data.len() as u64).sum();
         self.budget = self.budget.checked_sub(bytes).ok_or_else(too_large)?;
+        Ok(())
+    }
+
+    /// Keeps `record`, or an error when the `budget` has no room for it ([`Self::charge`]). What it
+    /// paints is below the records that follow it.
+    fn push(&mut self, record: Record) -> Result<(), String> {
+        self.charge(&record)?;
+        if !record.hidden && record.rect != [0; 4] {
+            let [top, left, bottom, right] = record.rect.map(f64::from);
+            self.below.push(Rect::new(left, top, right, bottom));
+        }
         self.records.push(record);
         Ok(())
+    }
+
+    /// Every layer of `doc`, over the `background` colour when there is one: an error when a file
+    /// can't hold their records.
+    fn add_all(&mut self, doc: &Document, background: Option<[u8; 3]>) -> Result<(), String> {
+        if let Some(bg) = background {
+            self.background(bg)?;
+        }
+        for l in &doc.layers {
+            self.add(l)?;
+        }
+        if background.is_some() {
+            self.keep_background_apart()?;
+        }
+        layer_info(&self.records, false).map(|_| ())
     }
 
     /// The export's background colour as the bottom layer.
@@ -642,51 +768,178 @@ impl Parts<'_> {
         let px = [rgb[0], rgb[1], rgb[2], 255];
         let inks = (self.o.color_model == ColorModel::Cmyk).then(|| jpeg::separated(&Rendered { width: 1, height: 1, pixels: px.to_vec() }));
         let values: Vec<u8> = planes(self.o.color_model, &px, inks.as_deref(), false, true).iter().map(|p| p.first().copied().unwrap_or(0)).collect();
-        self.push(Record::solid("Background".into(), &values, self.width, self.height))
+        // Not in `below`: the art doesn't blend with the background ([`Self::keep_background_apart`]).
+        let record = Record::solid("Background".into(), &values, self.width, self.height);
+        self.charge(&record)?;
+        self.records.push(record);
+        Ok(())
     }
 
-    /// Node `n` (a top-level layer, or with Maximum Editability anything in one) and its parts.
+    /// The render puts the background under the finished art, which blends only with itself: when a
+    /// layer over the background (the first record) has a blend mode, all of them go in one group
+    /// that blends only what is in it.
+    fn keep_background_apart(&mut self) -> Result<(), String> {
+        if self.records.iter().all(|r| matches!(&r.blend, b"norm" | b"pass")) {
+            return Ok(());
+        }
+        let colors = self.colors();
+        let end = Record { divider: Some(END_GROUP), ..Record::empty(GROUP_END.into(), colors) };
+        self.charge(&end)?;
+        self.records.insert(1, end);
+        self.push(Record { divider: Some(OPEN_GROUP), ..Record::empty(ART_GROUP.into(), colors) })
+    }
+
+    /// Node `n` (a top-level layer, or a part of one that gets records of its own) and its parts.
     fn add(&mut self, n: &Node) -> Result<(), String> {
+        // Templates and guides aren't artwork.
+        if n.is_template() || n.is_guide() || !(n.visible || self.o.hidden_layers) {
+            return Ok(());
+        }
+        let (below, lost) = (self.below.len(), self.lost.len());
+        self.add_parts(n)?;
+        if !drawn(n) {
+            // Nothing in it shows: it is below nothing, and blends with nothing.
+            self.below.truncate(below);
+            self.lost.truncate(lost);
+        }
+        Ok(())
+    }
+
+    /// [`Self::add`] of a node that is written.
+    fn add_parts(&mut self, n: &Node) -> Result<(), String> {
         let (hidden, opacity) = (!n.visible, opacity_byte(n.opacity));
-        match written(n, self.o) {
-            Written::Nothing => Ok(()),
-            Written::Type(t) => {
-                let record = self.draw(n);
-                let [top, left, bottom, right] = record.rect.map(f64::from);
-                let origin = Point::new(self.region.x0, self.region.y0);
-                let aa = if self.ro.anti_alias == AntiAlias::None { TypeAntiAlias::None } else { t.anti_alias };
-                let type_tool = Some(psd_type::type_block(t, origin, self.scale, Rect::new(left, top, right, bottom), aa));
-                self.push(Record { blend: blend_key(n.blend), opacity, hidden, type_tool, ..record })
-            }
-            Written::Group(parts) => {
-                self.push(Record { divider: Some(END_GROUP), ..Record::empty(GROUP_END.into(), self.colors()) })?;
-                for part in parts {
-                    match part {
-                        GroupPart::Child(c) => self.add(c)?,
-                        // Nothing when the stretch paints nothing.
-                        GroupPart::Stretch(part) => {
-                            let record = self.draw(&part);
-                            if record.rect != [0; 4] {
-                                self.push(record)?;
-                            }
-                        }
+        if self.o.preserve_text
+            && let Some(t) = psd_type::editable(n)
+        {
+            let record = self.draw(n);
+            let [top, left, bottom, right] = record.rect.map(f64::from);
+            let origin = Point::new(self.region.x0, self.region.y0);
+            let aa = if self.ro.anti_alias == AntiAlias::None { TypeAntiAlias::None } else { t.anti_alias };
+            let type_tool = Some(psd_type::type_block(t, origin, self.scale, Rect::new(left, top, right, bottom), aa));
+            return self.push(Record { blend: blend_key(n.blend), opacity, hidden, type_tool, ..record });
+        }
+        let hidden_layers = self.o.hidden_layers;
+        let per_object = self.o.max_editability && splits(n);
+        let inner = self.inner(n);
+        let blending = members(n, self.blending(), &|_| false).count;
+        // On a page that is a knockout group, art blends only with what its layer holds: that layer
+        // stays whole.
+        let fits = self.apart + blending <= self.most_apart && (blending == 0 || !self.base.page_knockout);
+        // A layer with a blend mode of its own blends as a whole either way, so its type stays type.
+        let typed = self.o.preserve_text && holds_type(n, self.blending(), hidden_layers);
+        let split = per_object || fits && (typed || inner.over && !inner.lost);
+        self.split |= split && !per_object && blending > 0;
+        // A group in normal blending that isn't isolated lets its layers blend with what is below it.
+        let pass = n.blend == BlendMode::Normal && !n.isolate;
+        if inner.over && !(split && pass) {
+            self.lost.push(LostBlend { id: n.id, name: n.display_name() });
+        }
+        if split && let Some(children) = n.children() {
+            // Other groups blend only what is in them.
+            let outer = (!pass).then(|| std::mem::take(&mut self.below));
+            self.push(Record { divider: Some(END_GROUP), ..Record::empty(GROUP_END.into(), self.colors()) })?;
+            if per_object {
+                for c in children {
+                    self.add(c)?;
+                }
+            } else {
+                // The art between type layers and objects that blend with the art below stays
+                // together, one pixel layer per stretch.
+                let mut stretch: Vec<Arc<Node>> = vec![];
+                for c in children {
+                    let blends = self.blends_over(c);
+                    if blends || self.o.preserve_text && type_layer(c, self.blending(), hidden_layers) {
+                        self.add_stretch(n, std::mem::take(&mut stretch))?;
+                        self.apart += usize::from(blends);
+                        self.add(c)?;
+                    } else {
+                        stretch.push(c.clone());
                     }
                 }
-                // A group in normal blending lets its layers blend with what is below it.
-                let blend = if n.blend == BlendMode::Normal && !n.isolate { *b"pass" } else { blend_key(n.blend) };
-                self.push(Record { divider: Some(OPEN_GROUP), blend, opacity, hidden, ..Record::empty(n.display_name(), self.colors()) })
+                self.add_stretch(n, stretch)?;
             }
-            Written::Pixels => {
-                let record = self.draw(n);
-                self.push(Record { blend: blend_key(n.blend), opacity, hidden, ..record })
+            if let Some(outer) = outer {
+                let own = std::mem::replace(&mut self.below, outer);
+                self.below.extend(own);
             }
+            let blend = if pass { *b"pass" } else { blend_key(n.blend) };
+            return self.push(Record { divider: Some(OPEN_GROUP), blend, opacity, hidden, ..Record::empty(n.display_name(), self.colors()) });
         }
+        let record = self.draw(n);
+        self.push(Record { blend: blend_key(n.blend), opacity, hidden, ..record })
+    }
+
+    /// The blending inside `n` ([`inner`]), over the layers written so far.
+    fn inner(&self, n: &Node) -> Inner {
+        let symbols = self.base.symbol_boxes();
+        inner(n, self.blending(), &|c| self.over(&symbols, c))
+    }
+
+    fn blending(&self) -> Blending<'_> {
+        Blending { doc: &self.base, symbols: &self.symbols, placed: &self.placed, in_symbol: false }
+    }
+
+    /// Does child `c` of a group that is split blend, itself or something inside it, with a layer
+    /// written so far?
+    fn blends_over(&self, c: &Node) -> bool {
+        drawn(c) && (c.blend != BlendMode::Normal && self.over(&self.base.symbol_boxes(), c) || self.inner(c).over)
+    }
+
+    /// Does `n` paint in `region` where a layer written so far paints (judged by their bounds)?
+    /// Never on a page that is a knockout group: its art doesn't blend with the art below.
+    fn over(&self, symbols: &SymbolBoxes, n: &Node) -> bool {
+        if self.below.is_empty() || self.base.page_knockout {
+            return false;
+        }
+        let bounds = if reaches_beyond(n) { Some(self.canvas()) } else { super::drawn_bounds(symbols, n).and_then(|b| self.pixels(b)) };
+        bounds.is_some_and(|b| self.below.iter().any(|r| r.x0 < b.x1 && b.x0 < r.x1 && r.y0 < b.y1 && b.y0 < r.y1))
+    }
+
+    /// The whole canvas, in its pixels.
+    fn canvas(&self) -> Rect {
+        Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height))
+    }
+
+    /// The canvas pixels that art with bounds `b` can paint, with a pixel's margin for
+    /// anti-aliasing. `None` when there are none.
+    fn pixels(&self, b: Rect) -> Option<Rect> {
+        let (o, s, canvas) = (self.region, self.scale, self.canvas());
+        let b = [
+            ((b.x0 - o.x0) * s).floor() - 1.0,
+            ((b.y0 - o.y0) * s).floor() - 1.0,
+            ((b.x1 - o.x0) * s).ceil() + 1.0,
+            ((b.y1 - o.y0) * s).ceil() + 1.0,
+        ];
+        if !b.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let [x0, y0, x1, y1] = b;
+        let b = Rect::new(x0.clamp(0.0, canvas.x1), y0.clamp(0.0, canvas.y1), x1.clamp(0.0, canvas.x1), y1.clamp(0.0, canvas.y1));
+        (b.x0 < b.x1 && b.y0 < b.y1).then_some(b)
+    }
+
+    /// `nodes`, children of group or layer `layer` next to each other, drawn together as one pixel
+    /// layer named after it (nothing when they paint nothing).
+    fn add_stretch(&mut self, layer: &Node, nodes: Vec<Arc<Node>>) -> Result<(), String> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let mut part = layer.clone();
+        if let Some(children) = part.children_mut() {
+            *children = nodes;
+        }
+        let record = self.draw(&part);
+        if record.rect == [0; 4] {
+            return Ok(());
+        }
+        self.push(record)
     }
 
     /// `n` drawn alone, visible, at full opacity in normal blending (its record carries those).
     fn draw(&mut self, n: &Node) -> Record {
         let name = n.display_name();
         let mut part = n.clone();
+        self.art.push(Arc::new(Node { visible: true, ..n.clone() }));
         (part.visible, part.opacity, part.blend) = (true, 1.0, BlendMode::Normal);
         let layer = if part.is_layer() {
             part
@@ -699,27 +952,13 @@ impl Parts<'_> {
         };
         // What the part paints, in canvas pixels (all of it when effects may reach further than the
         // art's bounds say).
-        let (w, h) = (f64::from(self.width), f64::from(self.height));
-        let bounds = if reaches_beyond(&layer) { Some(Rect::new(0.0, 0.0, w, h)) } else { None };
+        let whole = reaches_beyond(&layer);
         self.base.layers = vec![Arc::new(layer)];
         let (region, s) = (self.region, self.scale);
-        let bounds = bounds.or_else(|| {
-            // `base` is drawn as it is held.
-            let b = super::art_bounds_as_held(&self.base)?;
-            // A pixel's margin for anti-aliasing.
-            Some(Rect::new(
-                ((b.x0 - region.x0) * s).floor() - 1.0,
-                ((b.y0 - region.y0) * s).floor() - 1.0,
-                ((b.x1 - region.x0) * s).ceil() + 1.0,
-                ((b.y1 - region.y0) * s).ceil() + 1.0,
-            ))
-        });
+        // `base` is drawn as it is held.
+        let bounds = if whole { Some(self.canvas()) } else { super::art_bounds_as_held(&self.base).and_then(|b| self.pixels(b)) };
         let colors = self.colors();
-        let Some(b) = bounds.filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())) else { return Record::empty(name, colors) };
-        let (x0, y0, x1, y1) = (b.x0.clamp(0.0, w), b.y0.clamp(0.0, h), b.x1.clamp(0.0, w), b.y1.clamp(0.0, h));
-        if x1 <= x0 || y1 <= y0 {
-            return Record::empty(name, colors);
-        }
+        let Some(Rect { x0, y0, x1, y1 }) = bounds else { return Record::empty(name, colors) };
         let sub = Rect::new(region.x0 + x0 / s, region.y0 + y0 / s, region.x0 + x1 / s, region.y0 + y1 / s);
         let img = self.r.render_region_with(&self.base, sub, s, &self.ro);
         let inks = (self.o.color_model == ColorModel::Cmyk).then(|| self.r.render_region_inks(&self.base, sub, s, &self.ro));
@@ -743,122 +982,202 @@ impl Parts<'_> {
     }
 }
 
-/// How a node is written as layer records.
-enum Written<'a> {
-    /// Left out.
-    Nothing,
-    /// A type layer.
-    Type(&'a TextObject),
-    /// A group of these parts, bottom first.
-    Group(Vec<GroupPart<'a>>),
-    /// One pixel layer.
-    Pixels,
+/// Is `n`, a member of a layer or group, part of what an export shows? An object at no opacity, or
+/// whose art has no paint, isn't ([`result_piece_paints`]).
+fn drawn(n: &Node) -> bool {
+    n.visible && !n.is_template() && !n.is_guide() && result_piece_paints(n)
 }
 
-/// A part of a layer written as a group.
-enum GroupPart<'a> {
-    /// A child, written as records of its own.
-    Child(&'a Node),
-    /// The layer with only some of its children, next to each other: one pixel layer named after it.
-    Stretch(Node),
-}
-
-/// How `n` (a top-level layer, or a part of a group) is written with options `o`.
-fn written<'a>(n: &'a Node, o: &PsdOptions) -> Written<'a> {
-    // Templates and guides aren't artwork.
-    if n.is_template() || n.is_guide() || !(n.visible || o.hidden_layers) {
-        return Written::Nothing;
-    }
-    if o.preserve_text
-        && let Some(t) = psd_type::editable(n)
-    {
-        return Written::Type(t);
-    }
-    let group = (o.max_editability || o.preserve_text && holds_type(n, o.hidden_layers)) && splits(n);
-    let Some(children) = n.children().filter(|_| group) else { return Written::Pixels };
-    if o.max_editability {
-        return Written::Group(children.iter().map(|c| GroupPart::Child(c)).collect());
-    }
-    // The art between type layers stays together, one pixel layer per stretch.
-    let stretch = |nodes: Vec<Arc<Node>>| {
-        let mut part = n.clone();
-        if let Some(children) = part.children_mut() {
-            *children = nodes;
-        }
-        GroupPart::Stretch(part)
-    };
-    let (mut parts, mut between) = (vec![], vec![]);
-    for c in children {
-        if type_layer(c, o.hidden_layers) {
-            if !between.is_empty() {
-                parts.push(stretch(std::mem::take(&mut between)));
-            }
-            parts.push(GroupPart::Child(c));
-        } else {
-            between.push(c.clone());
-        }
-    }
-    if !between.is_empty() {
-        parts.push(stretch(between));
-    }
-    Written::Group(parts)
-}
-
-/// The art that the layer records of a PSD of `doc` written with `o` draw, bottom first, each part
-/// visible as its record draws it (a hidden layer's record holds its pixels) and holding the hidden
-/// objects its pixels leave out. The merged image draws the visible art of `doc` besides.
-pub fn layer_art(doc: &Document, o: &PsdOptions) -> Vec<Arc<Node>> {
-    fn add(n: &Node, o: &PsdOptions, out: &mut Vec<Arc<Node>>) {
-        let drawn = |part: Node| Arc::new(Node { visible: true, ..part });
-        match written(n, o) {
-            Written::Nothing => {}
-            Written::Type(_) | Written::Pixels => out.push(drawn(n.clone())),
-            Written::Group(parts) => {
-                for part in parts {
-                    match part {
-                        GroupPart::Child(c) => add(c, o, out),
-                        GroupPart::Stretch(part) => out.push(drawn(part)),
-                    }
-                }
-            }
-        }
-    }
-    let mut out = vec![];
-    if o.layers {
-        for l in &doc.layers {
-            add(l, o, &mut out);
-        }
-    }
-    out
+/// The members of layer or group `n` when it can be written as a group of them without changing its
+/// look.
+fn parts(n: &Node) -> Option<&[Arc<Node>]> {
+    let (NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }) = &n.kind else { return None };
+    // A Shaper group doesn't draw its first member, and a Pathfinder effect draws its result.
+    let whole =
+        n.extras().mask.is_some() || n.extras().shaper.is_some() || n.knockout == Knockout::On || fx::has_object_fx(n) || effects::has_pathfinder(n);
+    (!whole).then_some(children)
 }
 
 /// Can layer `n` be written as a group of its parts without changing its look?
 fn splits(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Layer { clip: false, .. }) && n.extras().mask.is_none() && n.knockout != Knockout::On && !fx::has_object_fx(n)
+    n.is_layer() && parts(n).is_some()
+}
+
+/// The art inside an object that blends with what is below the object.
+#[derive(Clone, Copy, Default)]
+struct Inner {
+    /// How many objects blend, with the groups and layers that hold them.
+    count: usize,
+    /// One of them paints over a layer already written.
+    over: bool,
+    /// One of them can't have a PSD layer of its own that blends as it does: its blend mode is on a
+    /// fill or stroke or in a symbol's art, or it is inside an object that isn't split ([`parts`])
+    /// or that has a blend mode of its own.
+    lost: bool,
+}
+
+/// What finding the art that blends takes from the document.
+#[derive(Clone, Copy)]
+struct Blending<'a> {
+    /// Its symbols, for the shapes of its art ([`has_shape`]).
+    doc: &'a Document,
+    /// Its [`blending_symbols`].
+    symbols: &'a HashSet<String>,
+    /// The type in it laid out so far.
+    placed: &'a RefCell<PlacedInlines>,
+    /// The art is a symbol's, which its instances can scale.
+    in_symbol: bool,
+}
+
+/// The runs whose inline graphics the layout places, by the address of their type in the exported
+/// document, which stays as it is during the export ([`inline_blends`]).
+type PlacedInlines = HashMap<*const TextObject, Vec<usize>>;
+
+/// What blends inside `n` with what is below `n`. `over` tells whether an object paints over a layer
+/// already written.
+fn inner(n: &Node, by: Blending, over: &dyn Fn(&Node) -> bool) -> Inner {
+    if n.isolate {
+        return Inner::default();
+    }
+    if parts(n).is_none() {
+        return if blends_through(n, by) { Inner { count: 1, over: over(n), lost: true } } else { Inner::default() };
+    }
+    let found = members(n, by, over);
+    let blends = found.count > 0;
+    Inner { count: found.count + usize::from(blends), lost: found.lost || blends && n.blend != BlendMode::Normal, ..found }
+}
+
+/// What blends among the members of `n` ([`parts`]), whether or not `n` lets it reach what is below
+/// `n`.
+fn members(n: &Node, by: Blending, over: &dyn Fn(&Node) -> bool) -> Inner {
+    let mut found = Inner::default();
+    for c in parts(n).unwrap_or_default().iter().filter(|c| drawn(c)) {
+        let own = c.blend != BlendMode::Normal;
+        let inside = inner(c, by, over);
+        found.count += inside.count + usize::from(own);
+        found.over = found.over || inside.over || own && over(c);
+        found.lost |= inside.lost;
+    }
+    found
 }
 
 /// Does layer `n`, or a sublayer that can be written as a group, hold point type that can be a type
-/// layer? Not when other art in it blends in a mode other than normal (the object, or a fill or
-/// stroke of it, as [`Node::blends_through`] sees it): drawn as a pixel layer of its own, it would no
-/// longer blend with the type or the art below. Hidden type counts only when `hidden` (Include
-/// Hidden Layers) writes it.
-fn holds_type(n: &Node, hidden: bool) -> bool {
+/// layer? Not when art in it blends in a way that a PSD layer of its own can't ([`Inner::lost`]):
+/// split from the art around it, it would no longer blend with it. Hidden type counts only when
+/// `hidden` (Include Hidden Layers) writes it.
+fn holds_type(n: &Node, by: Blending, hidden: bool) -> bool {
     let Some(children) = n.children().filter(|_| splits(n)) else { return false };
-    let mut held = false;
-    for c in children {
-        if type_layer(c, hidden) {
-            held = true;
-        } else if Node::children_blend(std::slice::from_ref(c), &mut |c| c.blends_through()) {
-            return false;
-        }
-    }
-    held
+    children.iter().any(|c| type_layer(c, by, hidden)) && !members(n, by, &|_| false).lost
 }
 
 /// Is child `c` written as a type layer, or as a group holding one ([`holds_type`])? A hidden child
 /// is written only when `hidden`.
-fn type_layer(c: &Node, hidden: bool) -> bool {
-    (c.visible || hidden) && (psd_type::editable(c).is_some() || holds_type(c, hidden))
+fn type_layer(c: &Node, by: Blending, hidden: bool) -> bool {
+    (c.visible || hidden) && (psd_type::editable(c).is_some() || holds_type(c, by, hidden))
+}
+
+/// Does own fill or stroke `i` of layer or group `n` have a shape to paint? Its Pathfinder and
+/// geometry effects are applied first, as [`effects::evaluate_container`] applies them, and the
+/// shapes are the ones it paints ([`effects::member_shapes`]): images, symbol instances and guides
+/// give none, and a clipping path gives its outline. Raster effects, color adjustments, Crop Marks
+/// and Vector Halftone work on what the fills and strokes have painted, and add no shape. A 3D
+/// effect builds its own. A fill that Don't Fill Open Paths limits to closed subpaths
+/// ([`fills_only_closed`]) needs one among the members.
+fn has_shape(doc: &Document, n: &Node, i: &AppearanceItem) -> bool {
+    if effects::has_solid(n) || effects::has_revolve(n) {
+        return true;
+    }
+    let closed = |(path, _): &(PathData, _)| path.subpaths.iter().any(|sp| sp.closed);
+    if fills_only_closed(i) && !effects::member_shapes(Some(doc), n).iter().any(closed) {
+        return false;
+    }
+    let reshaped = effects::has_pathfinder(n) || effects::has_geometry(&n.appearance.effects);
+    let art = reshaped.then(|| effects::evaluate_container(Some(doc), n)).flatten();
+    effects::member_shapes(Some(doc), art.as_ref().unwrap_or(n)).iter().any(|(path, _)| !path.is_empty())
+}
+
+/// Does fill or stroke `i` of `n` paint in a blend mode, given a shape? One with no paint or at no
+/// opacity doesn't. A stroke of no weight does when an effect of its own paints for it (Rasterize's
+/// white background).
+fn item_blends(n: &Node, i: &AppearanceItem) -> bool {
+    let adds_paint = |e: &Effect| e.visible && !effects::is_geometry_only(&e.id);
+    i.blend() != BlendMode::Normal && i.opacity() > 0.0 && (effects::paints(i) || effects::draws_effects(n, i) && i.effects().iter().any(adds_paint))
+}
+
+/// Does art inside `n` blend with what is below `n` when `n` doesn't isolate it? Only what the
+/// renderer paints counts:
+/// - The fills and strokes of paths, compound paths and type paint them, and those of a type path
+///   paint the path.
+/// - Those of a layer or group paint the shapes in it ([`has_shape`]).
+/// - Those of an image paint only with an effect that gives them a shape.
+/// - Those of a symbol instance only stain its art, and other live objects don't draw theirs.
+///
+/// An instance blends when its symbol does or when it gives an object of its art a blend mode. One
+/// that takes its symbol's blend modes away still counts. Type blends when the symbol of an inline
+/// graphic that it draws does ([`inline_blends`]).
+fn blends_through(n: &Node, by: Blending) -> bool {
+    let items = || n.appearance.items.iter().filter(|i| item_blends(n, i));
+    let inside = |c: &Node| c.blend != BlendMode::Normal || !c.isolate && blends_through(c, by);
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => items().next().is_some(),
+        NodeKind::Text(t) => {
+            items().next().is_some()
+                || n.type_path_shape().is_some_and(|path| path.appearance.items.iter().any(|i| item_blends(&path, i)))
+                || inline_blends(t, by)
+        }
+        NodeKind::Image(_) => items().any(|i| effects::gives_image_shape(i.effects())),
+        NodeKind::SymbolInstance { symbol, .. } => {
+            by.symbols.contains(symbol) || n.extras().symbol_overrides.iter().any(|o| o.blend.is_some_and(|b| b != BlendMode::Normal))
+        }
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+            // A Shaper group doesn't draw its first member, and a compound shape draws its members
+            // as one area in its own fills and strokes, unless they are too many to combine.
+            let mut members = children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| drawn(c));
+            let outlined = |c: &Node| effects::outline_object(Some(by.doc), c);
+            members.any(|c| inside(c)) && effects::compound_shape_area(Some(by.doc), n, Some(&outlined)).is_none()
+                || items().any(|i| effects::paints(i) && has_shape(by.doc, n, i))
+        }
+        // Their art is made from these: a blend's steps from two of them, whatever each one paints.
+        _ => n.children().is_some_and(|children| children.iter().any(|c| c.visible && inside(c))),
+    }
+}
+
+/// Does an inline graphic of type `t` blend? Only the ones the layout places are drawn: one past
+/// the end of the frame or path isn't. Type is laid out only when the symbol of one of them blends.
+fn inline_blends(t: &TextObject, by: Blending) -> bool {
+    let blends = |r: &TextRun| r.inline.as_ref().is_some_and(|art| by.symbols.contains(&art.symbol));
+    if !t.runs.iter().any(blends) {
+        return false;
+    }
+    // Shrink Text and Dynamic Text fit the type in document points, so a scaled instance of the
+    // symbol that holds it can place graphics that the symbol's own art doesn't.
+    let refits = t.area.fit.min_scale().is_some() || t.dynamic_text;
+    if by.in_symbol && refits {
+        return true;
+    }
+    let mut placed = by.placed.borrow_mut();
+    let runs = placed.entry(std::ptr::from_ref(t)).or_insert_with(|| {
+        let t = by.doc.inline_resolved(t);
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).inlines.iter().map(|g| g.run).collect()
+    });
+    runs.iter().any(|run| t.runs.get(*run).is_some_and(blends))
+}
+
+/// The symbols of `doc` whose art blends with what is below an instance of them, directly or
+/// through the symbols in it.
+fn blending_symbols(doc: &Document) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let placed = RefCell::default();
+    // Until a round finds no more: symbols nest, and a damaged file may nest them in a circle.
+    loop {
+        let by = Blending { doc, symbols: &found, placed: &placed, in_symbol: true };
+        let blends = |art: &Node| art.blend != BlendMode::Normal || !art.isolate && blends_through(art, by);
+        let more: Vec<String> = doc.symbols.iter().filter(|s| !found.contains(&s.name) && blends(&s.art)).map(|s| s.name.clone()).collect();
+        if more.is_empty() {
+            return found;
+        }
+        found.extend(more);
+    }
 }
 
 /// Does anything in `n` carry effects of its own that may paint outside the art's bounds?

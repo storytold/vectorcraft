@@ -139,6 +139,7 @@ fn built_in_views_apply_by_name_or_type() {
     assert_eq!(&names[..3], ["[1P-Normal View]", "[1P-Low View]", "[1P-High View]"]);
     assert!(names.contains(&"[3P-Normal View]".to_string()));
     let r = run(&mut s, "perspective.presets.list", json!({}));
+    assert_eq!(r["presets"].as_array().unwrap().len(), 8);
     assert!(r["presets"].as_array().unwrap().iter().all(|p| p["builtIn"] == json!(true)));
     run(&mut s, "perspective.grid.preset", json!({"name": "[2P-low view]"}));
     let low = grid(&s);
@@ -881,6 +882,71 @@ fn the_plane_widget_stays_on_screen_and_takes_clicks_with_any_tool() {
     assert_eq!(grid(&s).plane, Plane::Left, "a hidden widget takes no clicks");
     assert!(s.execute("perspective.widget.options", &json!({"position": "middle"})).is_err());
     assert!(s.execute("perspective.widget.options", &json!({"show": "yes"})).is_err());
+}
+
+/// A press on the widget, which the tool does not see, ends a drag whose release never came, and
+/// keeps it as one undo step. The press picks its plane, and a tool Cmd lent the drag from is back.
+#[test]
+fn a_press_on_the_plane_widget_ends_a_drag_whose_release_never_came() {
+    for (tool, cmd) in [("selection", false), ("pen", true), ("ellipse", false)] {
+        let mut s = session();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "shape.rectangle", json!({"x": 300, "y": 200, "width": 60, "height": 60}));
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        let view = windowed();
+        s.select_tool(tool, view).unwrap();
+        let (before, steps) = (s.doc().unwrap().doc.layers.clone(), undo_len(&s));
+        for (kind, x) in [(PointerKind::Down, 320.0), (PointerKind::Drag, 340.0), (PointerKind::Drag, 360.0)] {
+            s.pointer(&PointerEvent::new(kind, x, x - 100.0).with_mods(Mods { cmd, ..Mods::default() }), view).unwrap();
+        }
+        assert!(s.in_interaction(), "{tool}: the drag is open");
+        let p = face(&s, view, WidgetCorner::TopLeft, Plane::Right);
+        click(&mut s, p, view);
+        assert_eq!(grid(&s).plane, Plane::Right, "{tool}");
+        assert!(!s.in_interaction() && !s.tool_busy(), "{tool}: the drag is over");
+        assert_eq!((undo_len(&s), s.tool_id()), (steps + 1, tool), "{tool}");
+        assert_ne!(s.doc().unwrap().doc.layers, before, "{tool}: the drag is kept");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc.layers, before, "{tool}: one Undo takes it back");
+    }
+}
+
+/// A press on the widget whose release never came does not take the drag and the release of the
+/// next press.
+#[test]
+fn a_drag_after_a_widget_press_without_its_release_draws() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let view = windowed();
+    s.select_tool("pen", view).unwrap();
+    let p = face(&s, view, WidgetCorner::TopLeft, Plane::Right);
+    s.pointer(&PointerEvent::new(PointerKind::Down, p.x, p.y), view).unwrap();
+    s.select_tool("ellipse", view).unwrap();
+    let steps = undo_len(&s);
+    for (kind, x) in [(PointerKind::Down, 320.0), (PointerKind::Drag, 340.0), (PointerKind::Drag, 360.0), (PointerKind::Up, 360.0)] {
+        s.pointer(&PointerEvent::new(kind, x, x - 100.0), view).unwrap();
+    }
+    assert_eq!(undo_len(&s), steps + 1, "the ellipse is drawn");
+}
+
+/// Typing begun after a press whose release never came is no drag: a click on the widget leaves it
+/// open, with its text.
+#[test]
+fn a_press_on_the_plane_widget_keeps_typing_after_a_lost_release() {
+    let mut s = session();
+    s.prefs.placeholder_text = false;
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    run(&mut s, "text.create", json!({"x": 300, "y": 220, "text": "XYZ", "size": 20}));
+    let view = windowed();
+    s.select_tool("type", view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 301.0, 215.0), view).unwrap();
+    s.tool_text("abc", view).unwrap();
+    let (typed, steps) = (s.doc().unwrap().doc.layers.clone(), undo_len(&s));
+    let p = face(&s, view, WidgetCorner::TopLeft, Plane::Right);
+    click(&mut s, p, view);
+    s.select_tool("selection", view).unwrap();
+    assert_eq!(grid(&s).plane, Plane::Right);
+    assert_eq!((s.doc().unwrap().doc.layers.clone(), undo_len(&s)), (typed, steps + 1));
 }
 
 #[test]

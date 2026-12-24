@@ -2,7 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft_geom::kurbo::PathEl;
-use vectorcraft_doc::{Knockout, MaskId, OpacityMask};
+use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{StrokePlan, has_raster, pixel_gradient};
@@ -533,6 +533,17 @@ pub(super) const MASK: &str = "maskUnits=\"userSpaceOnUse\" color-interpolation=
 /// ([`super::knockouts_intact`]).
 pub(crate) const MASK_FLAGS: &str = "data-vectorcraft-mask";
 
+/// Attribute of an exported group in which art blends with the art below the group, as on the
+/// canvas, though SVG isolates it. Import then opens the group as it was; browsers don't read it.
+pub(crate) const MIXES: &str = "data-vc-blend-through";
+const MIXES_ATTR: &str = " data-vc-blend-through=\"true\"";
+
+/// The [`MIXES`] attribute of the filter groups around fill or stroke `item`: the canvas blends it with
+/// the art below the object.
+fn item_mixes(item: &AppearanceItem) -> &'static str {
+    if item.blend() != BlendMode::Normal { MIXES_ATTR } else { "" }
+}
+
 /// The masks one object with an opacity mask, or one knockout group, was written with.
 struct WrittenMasks {
     of: Masked,
@@ -693,8 +704,7 @@ impl Writer<'_> {
         let local_bounds = bounds.map(|b| s.paint_bounds(b));
         let mut paint_from_local = Affine::IDENTITY;
         let mut paint_box = local_bounds;
-        let mut paint_stroke =
-            if placed.is_some() && matches!(s.paint, Paint::Gradient(_)) { self.placed_stroke(s, plan_xf) } else { std::borrow::Cow::Borrowed(s) };
+        let mut paint_stroke = std::borrow::Cow::Borrowed(s);
         // Fit the gradient to the placed stroke and map it back with the outlines.
         if let (Some(line), Paint::Gradient(g)) = (placed, &s.paint)
             && s.path_gradient().is_none()
@@ -718,7 +728,6 @@ impl Writer<'_> {
     /// on its side of an aligned stroke's path. `None` when it can't be made: the line's own
     /// outline is then clipped to its side.
     fn image_stroke_region(
-        &self,
         s: &StrokeLayer,
         placed: Option<&BezPath>,
         plan_xf: Affine,
@@ -726,10 +735,10 @@ impl Writer<'_> {
         paths: &[&PathData],
         rule: FillRule,
     ) -> Option<BezPath> {
-        let clean = |line: &BezPath, st: &StrokeLayer| stroke::written_region(&PathData::from_bezpath(line), rule, st);
+        let clean = |line: &BezPath| stroke::written_region(&PathData::from_bezpath(line), rule, s);
         match placed {
-            Some(line) => clean(line, &self.placed_stroke(s, plan_xf)).map(|region| plan_xf.inverse() * region.to_bezpath()),
-            None => clean(bp.get_or_insert_with(|| doc_path(paths)), s).map(|region| region.to_bezpath()),
+            Some(line) => clean(line).map(|region| plan_xf.inverse() * region.to_bezpath()),
+            None => clean(bp.get_or_insert_with(|| doc_path(paths))).map(|region| region.to_bezpath()),
         }
     }
 
@@ -802,7 +811,8 @@ impl Writer<'_> {
         for ((local, original), plan) in items.into_iter().zip(plans) {
             let it = if matches!(&plan, Some(StrokePlan::Written { placed: Some(_), .. })) { original } else { local };
             // The item's own raster effects filter that item alone, with its opacity.
-            let (filters, _) = self.open_filters(n, it.effects(), &mut None);
+            let mixes = item_mixes(it);
+            let (filters, _) = self.open_filters(n, it.effects(), &mut None, mixes);
             if clear_contour(it) {
                 self.close_filters(filters);
                 continue;
@@ -870,7 +880,7 @@ impl Writer<'_> {
                     let xf = self.xf;
                     let plan_xf = self.stroke_plan_xf();
                     let image = matches!(w.shape, WrittenShape::Stroke { .. }) && pixel_gradient(&s.paint, false).is_some();
-                    let region = image.then(|| self.image_stroke_region(s, placed.as_ref(), plan_xf, &mut bp, paths, rule)).flatten();
+                    let region = image.then(|| Self::image_stroke_region(s, placed.as_ref(), plan_xf, &mut bp, paths, rule)).flatten();
                     let sided = w.side.filter(|_| region.is_none());
                     let d = sided.map_or("", |_| path_data(self));
                     let side = self.side_attr(sided, d, rule, w.reach(s, bounds.unwrap_or_default()));
@@ -1020,7 +1030,8 @@ impl Writer<'_> {
         let masks = MaskLog::masks(self, of, |w| vec![Some(if is_shared { w.shared_mask_def(m, &region) } else { w.mask_def(m, &region) })]);
         let mid = masks.ids.first().and_then(Option::as_deref).unwrap_or_default();
         let blend = self.attrs(&blend);
-        self.line(&format!("<g mask=\"url(#{mid})\"{blend}>"));
+        let mixes = self.mixes(n);
+        self.line(&format!("<g mask=\"url(#{mid})\"{mixes}{blend}>"));
         self.depth += 1;
         self.spanning_rect(&bare, &region);
         self.node_body(&bare);
@@ -1308,7 +1319,7 @@ impl Writer<'_> {
         // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
         let grow = 18.0 / self.doc.raster_ppi();
         let reach = |effects: &[vectorcraft_doc::Effect]| -> f64 {
-            vectorcraft_effects::raster_effects(effects)
+            vectorcraft_effects::raster_effects_of(effects, n.id.0)
                 .iter()
                 .map(|f| f.outset(b) + if matches!(f, RasterFx::OuterGlow { .. }) { grow } else { 0.0 })
                 .sum()
@@ -1365,6 +1376,15 @@ impl Writer<'_> {
             inner = inner.max(art * xx.hypot(xy).max(yx.hypot(yy)).max(1.0));
         }
         Some(own + inner)
+    }
+
+    /// The [`MIXES`] attribute of the element of `n`, when SVG isolates it and the canvas doesn't.
+    pub(super) fn mixes(&self, n: &Node) -> &'static str {
+        let clips = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
+        let masked = n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
+        let is_isolated = clips || masked || n.opacity < 1.0 || n.blend != BlendMode::Normal || has_raster(&n.appearance.effects);
+        // SVG Tiny has no blend modes.
+        if is_isolated && !n.isolate && !n.knocks_out(self.knockout) && !self.tiny() && n.blends_through() { MIXES_ATTR } else { "" }
     }
 
     /// Props of a group (or layer): a knockout group is isolated, a hidden one not displayed.
@@ -1947,7 +1967,9 @@ impl Writer<'_> {
                             self.line("</g>");
                         }
                     }
-                    self.line(&format!("<g clip-path=\"url(#{cid})\">"));
+                    // The group around it is what isolates: the art still blends with the paint in there.
+                    let mixes = if n.blends_through() && !self.tiny() { MIXES_ATTR } else { "" };
+                    self.line(&format!("<g clip-path=\"url(#{cid})\"{mixes}>"));
                 } else {
                     self.line(&format!("<g{id} clip-path=\"url(#{cid})\"{a}>"));
                 }
@@ -2056,7 +2078,7 @@ impl Writer<'_> {
                     // transforms of the instances it sits in. The placed art of all such instances in
                     // the export holds at most `MAX_SYMBOL_NODES` objects: an instance that would take
                     // it past that is left out, as the canvas leaves it out.
-                    if let Some(map) = doc.symbol_slice_map(symbol, self.xf * *xf).filter(|_| !inline) {
+                    if let Some(map) = doc.symbol_slice_map(symbol, self.xf * *xf).filter(|_| inline.is_none()) {
                         let stained = vectorcraft_brush::instance_art(&sym.art, n);
                         let most = map.most_placed(&stained, doc);
                         let Some(art) = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
@@ -2083,6 +2105,8 @@ impl Writer<'_> {
                     }
                     let m = self.xf * *xf;
                     let stroke_xf = self.stroke_instance_xf * *xf;
+                    // The type inside the instances around it is sized by them too.
+                    let inline = inline.map(|scale| scale * self.stroke_instance_xf.determinant().abs().sqrt());
                     if let Some(def) = self.symbol_use(sym, n, m, stroke_xf, inline) {
                         let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
                         self.line(&format!("<use{id} xlink:href=\"#{def}\"{tr}{a}/>"));
@@ -2093,19 +2117,32 @@ impl Writer<'_> {
                     let mut art = vectorcraft_brush::instance_art(&sym.art, n);
                     let moved = self.instance_xf * *xf;
                     let saved = (self.xf, self.instance_xf, self.stroke_instance_xf, self.stroke_space);
-                    self.xf = saved.0 * *xf;
-                    self.instance_xf = moved;
-                    self.stroke_instance_xf = stroke_xf;
-                    self.stroke_space = if inline { StrokeSpace::Inline } else { StrokeSpace::Placed };
-                    if moved.determinant().abs() > 1e-12 {
-                        // `stroke_xf` and `moved` are the same here: both start again in symbol defs
-                        // and in pattern tiles.
-                        if placed_first(&art, stroke_xf) {
-                            art.transform(stroke_xf, inline);
+                    self.stroke_space = StrokeSpace::Placed;
+                    // `stroke_xf` and `moved` are the same: both start again in symbol defs and in
+                    // pattern tiles.
+                    if let Some(stroke_scale) = inline {
+                        // As the canvas does, the art is placed before it is written: its strokes and
+                        // dashes scale with the type.
+                        if saved.2.determinant().abs() > 1e-12 {
+                            InlinePlacement { xf: stroke_xf, stroke_scale }.place(&mut art);
                             self.xf = saved.0 * saved.2.inverse();
                             (self.instance_xf, self.stroke_instance_xf) = (Affine::IDENTITY, Affine::IDENTITY);
                         } else {
-                            pin_to_page(&mut art, moved.inverse(), Default::default());
+                            // Nothing leads back to the page from instances that flatten the type.
+                            InlinePlacement { xf: *xf, stroke_scale }.place(&mut art);
+                        }
+                    } else {
+                        self.xf = saved.0 * *xf;
+                        self.instance_xf = moved;
+                        self.stroke_instance_xf = stroke_xf;
+                        if moved.determinant().abs() > 1e-12 {
+                            if placed_first(&art, stroke_xf) {
+                                art.transform(stroke_xf, false);
+                                self.xf = saved.0 * saved.2.inverse();
+                                (self.instance_xf, self.stroke_instance_xf) = (Affine::IDENTITY, Affine::IDENTITY);
+                            } else {
+                                pin_to_page(&mut art, moved.inverse(), Default::default());
+                            }
                         }
                     }
                     self.line(&format!("<g{id}{a}>"));
@@ -2157,7 +2194,9 @@ impl Writer<'_> {
     /// transform after those of the instances it sits in), written on first use. Instances whose
     /// appearance ([`SymbolAppearance::of`]) or transform ([`Reuse`]) prevents reuse get their own
     /// art. When trimming, check stroke placement even when writing into a transformed definition.
-    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: bool) -> Option<String> {
+    /// `inline` is what the strokes in the art of an inline graphic scale by: art with strokes of its
+    /// own is shared only where the `<use>` scales them by as much.
+    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: Option<f64>) -> Option<String> {
         // SVG Tiny has no `<symbol>`.
         if self.tiny() {
             return None;
@@ -2183,6 +2222,10 @@ impl Writer<'_> {
         if !def.reuse.allows(xf) {
             return None;
         }
+        // Strokes keep the definition from scaling, so a `<use>` of it leaves their weights alone.
+        if !def.reuse.scales && inline.is_some_and(|k| (k - 1.0).abs() > 1e-9) {
+            return None;
+        }
         if trim {
             // The canvas decides the lobes of strokes that scale with the art at their placed size,
             // so the def stands for them only under placements that keep stroke weights.
@@ -2190,7 +2233,7 @@ impl Writer<'_> {
             let stretched = !is_similarity(stroke_xf);
             let nested = &def.nested_strokes;
             let own_strokes_change =
-                if inline { (!def.reuse.scales && stretched) || (nested.own_lobes && resized) } else { !def.reuse.allows(stroke_xf) };
+                if inline.is_some() { (!def.reuse.scales && stretched) || (nested.own_lobes && resized) } else { !def.reuse.allows(stroke_xf) };
             let inline_widths_reverse = nested.inline_uneven_width && stroke_xf.determinant() < 0.0;
             if own_strokes_change || inline_widths_reverse || (resized && (nested.ordinary || nested.inline_lobes || (stretched && nested.inline))) {
                 return None;

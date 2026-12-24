@@ -467,6 +467,30 @@ fn a_blending_element_of_a_knockout_group_comes_back_as_itself() {
     }
 }
 
+/// SVG isolates a translucent knockout group, and a translucent group around it, for their opacity
+/// too. The lowest element, which is in no group of its own, blends with what is below the groups:
+/// each comes back with the setting it had.
+#[test]
+fn a_translucent_knockout_group_keeps_its_isolation_setting() {
+    for (inner, outer) in [(false, false), (true, false), (false, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = blending_pair(&mut d);
+        children[0].blend = BlendMode::Multiply;
+        let mut group = knockout_group(&mut d, children);
+        (group.opacity, group.isolate) = (0.8, inner);
+        let beside = glass(&mut d, 30.0, [0, 200, 0]);
+        let mut around = Node::group(d.alloc_id(), vec![group.into(), beside.into()]);
+        (around.opacity, around.isolate) = (0.9, outer);
+        let d = page(d, around);
+        let (svg, back) = round_trip(&d);
+        assert_eq!(outline(&back.layers[0]), "Neutral[o Neutral[On[o o] o]]", "{svg}");
+        let around = back.layers[0].children().and_then(|c| c.last()).unwrap();
+        let group = around.children().and_then(|c| c.first()).unwrap();
+        assert_eq!((group.isolate, around.isolate), (inner, outer), "{svg}");
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
 /// The same for a clip group whose clipping path has a stroke, which is written in two groups, and
 /// for the art of a symbol.
 #[test]

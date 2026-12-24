@@ -204,6 +204,12 @@ pub(crate) const MAX_COPY_ANCHORS: usize = 2_000_000;
 /// not on each effect's count.
 pub(crate) const MAX_COPY_OBJECTS: usize = 2_000_000;
 
+#[cfg(test)]
+thread_local! {
+    /// The copies Transform effects have made on this thread.
+    pub(crate) static COPIES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Does `r` stay within [`MAX_REACH`] of the origin? A Transform effect's copies stop before one
 /// doesn't.
 pub(crate) fn within_reach(r: Rect) -> bool {
@@ -221,7 +227,8 @@ pub fn transform(path: &PathData, b: Rect, p: &Value, seed: u64) -> PathData {
     transform_within(path, b, p, seed, MAX_COPY_ANCHORS)
 }
 
-/// [`transform`] whose copies make at most `max` anchors of the path, the original included.
+/// [`transform`] whose copies make at most `max` anchors of the path, the original included, and
+/// stop once the placement limit refuses one ([`vectorcraft_doc::live::reserve_copy_work`]).
 pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, max: usize) -> PathData {
     let (m, copies) = transform_map(b, p, seed);
     if copies == 0 {
@@ -238,6 +245,11 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
         if anchors > max {
             break;
         }
+        if !vectorcraft_doc::live::reserve_copy_work(cur.subpaths.len()) {
+            break;
+        }
+        #[cfg(test)]
+        COPIES_MADE.with(|n| n.set(n.get() + 1));
         cur = cur.transformed(m);
         if !cur.bounds().is_some_and(within_reach) {
             break;
@@ -287,8 +299,9 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
 }
 
 /// The one transformation of the Transform effect with params `p` on an object of bounds `b`
-/// (the reference point lies on them; `seed` for Random), whatever Transform Objects says. Each
-/// copy applies it once more to the last.
+/// (the reference point lies on them, with the room of the raster effects before the effect that `p`
+/// holds, [`crate::raster::reference_box`]; `seed` for Random), whatever Transform Objects says.
+/// Each copy applies it once more to the last.
 pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let random = flag(p, "random", false);
     // The share (0..1) of value `k` applied.
@@ -296,7 +309,7 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let scale = |key: &str, k: u64| 1.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0 - 1.0) * share(k);
     let moved = |key: &str, k: u64| num(p, key, 0.0).clamp(-MAX_MOVE, MAX_MOVE) * share(k);
     let reflect = |key: &str| if flag(p, key, false) { -1.0 } else { 1.0 };
-    let o = craft_geom::reference_point(b, num(p, "reference", 4.0).clamp(0.0, 8.0) as usize).to_vec2();
+    let o = craft_geom::reference_point(crate::raster::reference_box(b, p, seed), num(p, "reference", 4.0).clamp(0.0, 8.0) as usize).to_vec2();
     // Reflect X flips the x coordinates (left to right), Reflect Y the y coordinates.
     Affine::translate(Vec2::new(moved("moveH", 2), moved("moveV", 3)) + o)
         * Affine::rotate(-(num(p, "rotate", 0.0) * share(4)).to_radians())

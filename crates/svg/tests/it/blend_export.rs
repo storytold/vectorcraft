@@ -185,7 +185,9 @@ fn hidden_members_keep_their_place_under_nested_knockout_masks() {
     let places = ["First", "Mid", "High", "Last"].map(masks_around);
     assert_eq!(places.map(|p| p.map(|(_, masks)| masks)), [Some(2), Some(1), Some(0), Some(0)], "{kept}");
     assert!(places.is_sorted_by_key(|p| p.map(|(at, _)| at)), "{places:?} {kept}");
-    assert_eq!([&kept, &left_out].map(|svg| svg.matches("<mask ").count()), [2, 2], "{kept}");
+    // One mask for each of the two half-opaque groups.
+    assert_eq!(left_out.matches("<mask ").count(), 2, "{left_out}");
+    assert_eq!(kept.matches("<mask ").count(), left_out.matches("<mask ").count(), "{kept}");
     let canvas = render_artboard(&d).over_white(10, 10);
     for svg in [&left_out, &kept] {
         let got = resvg_render(svg, 20, 20).over_white(10, 10);

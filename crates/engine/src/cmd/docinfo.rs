@@ -2640,6 +2640,7 @@ mod tests {
         // A linked image gives no memory and no stored bytes: the document holds only its preview.
         assert_eq!((objects[3]["memoryBytes"].clone(), objects[3]["storedBytes"].clone()), (Value::Null, Value::Null));
         let ppi = |o: &Value| -> Vec<f64> { o["effectivePpi"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect() };
+        assert_eq!(ppi(&objects[3]).len(), 2, "{}", objects[3]);
         assert!(ppi(&objects[3]).iter().all(|v| (v - 150.0).abs() < 1e-9), "{}", objects[3]);
         assert_eq!(ppi(&objects[5]), [144.0, 72.0]);
         assert_eq!((objects[7]["effectivePpi"].clone(), objects[8]["effectivePpi"].clone()), (Value::Null, Value::Null));

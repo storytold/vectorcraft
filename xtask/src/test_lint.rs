@@ -98,6 +98,8 @@
 //!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out;
 //! * `default-swatch`: a test that adds a swatch under a name a new document already has, so a link
 //!   by that name finds the default one ([`default_swatch`]);
+//! * `default-brush`: a test that takes a brush of the default library by its position, so a change
+//!   of the library's order gives it a brush of another type ([`default_brush`]);
 //! * `path-text`: an assertion in test code that compares the text of a path (`.display()`,
 //!   `.to_string_lossy()`, `.to_str()`) with a literal of several names, or the text of a path one
 //!   `join` built from several names (`dir.join("a/b.png")`): Windows writes `\` between names. In
@@ -155,12 +157,22 @@
 //!   the process it shares with the crate's other tests ([`shared_process`]).
 //! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
 //!   differ when a second passes between them ([`document_date`]).
+//! - `export-date`: a comparison of two whole PDF, EPS or AI exports that hold the clock's
+//!   date ([`export_date`]).
+//! - `font-scan`: a test that counts the app's builds without a wait for the scan of the installed
+//!   fonts, whose end adds one ([`font_scan`]).
+//! - `shared-state`: a test that changes a setting of the whole process, other than the color
+//!   settings, without a lock or a process of its own ([`shared_state`]).
+//! - `render-origin`: a part of a view drawn from an origin of its own, compared exactly with the
+//!   whole view ([`render_origin`]).
 //! - `value-skip`: a return with only a comment to explain it, when a value the test computed does
 //!   not fit ([`value_skip`]).
 //! - `fitted-bounds`: an exact comparison of the bounds of art that a projection or a curve fit made
 //!   with a rectangle of numbers ([`fitted_bounds`]).
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
+//! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
+//!   every command refuses ([`command_params`]).
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
@@ -175,6 +187,28 @@
 //!   change between them ([`font_version`]).
 //! - `tag-count`: counts of a file's elements by their tags that a test compares only with each other
 //!   ([`tag_count`]).
+//! - `unbounded-wait`: a loop that waits for another thread with no time limit, so the test hangs when
+//!   what it waits for does not happen ([`unbounded_wait`]).
+//! - `timed-gate`: a fake that holds a thread for the test and fails when a time limit runs out, so a
+//!   slow test fails ([`timed_gate`]).
+//! - `fixed-bytes`: an upper bound in fixed bytes on the memory a document keeps, which a new field of
+//!   `Document` or `Node` breaks ([`fixed_bytes`]).
+//! - `dropped-parse`: a list of parsed values that leaves out what it cannot read ([`dropped_parse`]).
+//! - `message-borrow`: an `assert_eq!` whose failure message borrows or locks what its operands still
+//!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
+//! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
+//!   a texture ([`dropped_frame`]).
+//! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
+//!   it ([`held_wait`]).
+//! - `written-id`: an object looked up by an id the test wrote out, in a document that can give the id
+//!   to another object ([`written_id`]).
+//! - `empty-maximum`: an upper bound on the maximum of a collection that can be empty, which the start
+//!   value of the maximum passes ([`empty_maximum`]).
+//! - `fill-presence`: a check that some path of a list is filled, whatever its shape
+//!   ([`fill_presence`]).
+//! - `color-presence`: a check that some pixel of a picture has a color, wherever it is
+//!   ([`color_presence`]).
+//! - `unpainted-stroke`: an edit of the stroke of an object that has no stroke ([`unpainted_stroke`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -205,27 +239,45 @@ use std::process::{Command, Stdio};
 
 mod cache_key;
 mod clock_step;
+mod color_presence;
+mod command_params;
 mod deep_stack;
+mod default_brush;
 mod default_swatch;
 mod document_date;
+mod dropped_frame;
+mod dropped_parse;
+mod empty_maximum;
+mod export_date;
+mod fill_presence;
 mod fitted_bounds;
+mod fixed_bytes;
 mod flow;
+mod font_scan;
 mod font_skip;
 mod font_version;
+mod held_wait;
 mod link_time;
 mod memo;
+mod message_borrow;
 mod name_scopes;
 mod os_paths;
 mod panel_dialog;
 mod parallel;
 mod path_word;
 mod reach;
+mod render_origin;
 mod section_name;
 mod session_fonts;
 mod set_compare;
 mod shared_process;
+mod shared_state;
 mod tag_count;
+mod timed_gate;
+mod unbounded_wait;
+mod unpainted_stroke;
 mod value_skip;
+mod written_id;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
 pub const SOURCE_AUDITS: &[&str] = &[
@@ -291,6 +343,7 @@ pub enum Rule {
     NeverRun,
     ExactPixel,
     DefaultSwatch,
+    DefaultBrush,
     PathText,
     PathFormat,
     VerbatimPath,
@@ -302,9 +355,14 @@ pub enum Rule {
     SharedFolder,
     SharedColor,
     DocumentDate,
+    ExportDate,
+    FontScan,
+    SharedState,
+    RenderOrigin,
     ValueSkip,
     FittedBounds,
     CacheKey,
+    UnlistedParam,
     SessionFonts,
     SetCompare,
     SilentFontSkip,
@@ -312,10 +370,22 @@ pub enum Rule {
     SectionName,
     FontVersion,
     TagCount,
+    UnboundedWait,
+    TimedGate,
+    FixedBytes,
+    DroppedParse,
+    MessageBorrow,
+    DroppedFrame,
+    HeldWait,
+    WrittenId,
+    EmptyMaximum,
+    FillPresence,
+    ColorPresence,
+    UnpaintedStroke,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 39] = [
+    pub const ALL: [Rule; 57] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -334,6 +404,7 @@ impl Rule {
         Rule::NeverRun,
         Rule::ExactPixel,
         Rule::DefaultSwatch,
+        Rule::DefaultBrush,
         Rule::PathText,
         Rule::PathFormat,
         Rule::VerbatimPath,
@@ -345,9 +416,14 @@ impl Rule {
         Rule::SharedFolder,
         Rule::SharedColor,
         Rule::DocumentDate,
+        Rule::ExportDate,
+        Rule::FontScan,
+        Rule::SharedState,
+        Rule::RenderOrigin,
         Rule::ValueSkip,
         Rule::FittedBounds,
         Rule::CacheKey,
+        Rule::UnlistedParam,
         Rule::SessionFonts,
         Rule::SetCompare,
         Rule::SilentFontSkip,
@@ -355,6 +431,18 @@ impl Rule {
         Rule::SectionName,
         Rule::FontVersion,
         Rule::TagCount,
+        Rule::UnboundedWait,
+        Rule::TimedGate,
+        Rule::FixedBytes,
+        Rule::DroppedParse,
+        Rule::MessageBorrow,
+        Rule::DroppedFrame,
+        Rule::HeldWait,
+        Rule::WrittenId,
+        Rule::EmptyMaximum,
+        Rule::FillPresence,
+        Rule::ColorPresence,
+        Rule::UnpaintedStroke,
     ];
 
     pub fn id(self) -> &'static str {
@@ -377,6 +465,7 @@ impl Rule {
             Rule::NeverRun => "never-run",
             Rule::ExactPixel => "exact-pixel",
             Rule::DefaultSwatch => "default-swatch",
+            Rule::DefaultBrush => "default-brush",
             Rule::PathText => "path-text",
             Rule::PathFormat => "path-format",
             Rule::VerbatimPath => "verbatim-path",
@@ -388,9 +477,14 @@ impl Rule {
             Rule::SharedFolder => "shared-folder",
             Rule::SharedColor => "shared-color",
             Rule::DocumentDate => "document-date",
+            Rule::ExportDate => "export-date",
+            Rule::FontScan => "font-scan",
+            Rule::SharedState => "shared-state",
+            Rule::RenderOrigin => "render-origin",
             Rule::ValueSkip => "value-skip",
             Rule::FittedBounds => "fitted-bounds",
             Rule::CacheKey => "cache-key",
+            Rule::UnlistedParam => "unlisted-param",
             Rule::SessionFonts => "session-fonts",
             Rule::SetCompare => "set-compare",
             Rule::SilentFontSkip => "silent-font-skip",
@@ -398,6 +492,18 @@ impl Rule {
             Rule::SectionName => "section-name",
             Rule::FontVersion => "font-version",
             Rule::TagCount => "tag-count",
+            Rule::UnboundedWait => "unbounded-wait",
+            Rule::TimedGate => "timed-gate",
+            Rule::FixedBytes => "fixed-bytes",
+            Rule::DroppedParse => "dropped-parse",
+            Rule::MessageBorrow => "message-borrow",
+            Rule::DroppedFrame => "dropped-frame",
+            Rule::HeldWait => "held-wait",
+            Rule::WrittenId => "written-id",
+            Rule::EmptyMaximum => "empty-maximum",
+            Rule::FillPresence => "fill-presence",
+            Rule::ColorPresence => "color-presence",
+            Rule::UnpaintedStroke => "unpainted-stroke",
         }
     }
 
@@ -424,6 +530,9 @@ impl Rule {
             }
             Rule::DefaultSwatch => {
                 "use a name the default palette lacks (crates/color/src/swatch.rs), or take the default swatch out before adding this one"
+            }
+            Rule::DefaultBrush => {
+                "look the brush up by its name (`vectorcraft_brush::find(&d, \"3 pt. Round\")`) or by its kind: another brush can take its position"
             }
             Rule::PathText => "compare `Path`s, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names",
             Rule::PathFormat => "build the path with `Path::join`, one name at a time",
@@ -452,6 +561,18 @@ impl Rule {
             Rule::DocumentDate => {
                 "pass `\"created\": null` (or one number for both) to `file.new` where the test makes the documents: without it each document takes the current second"
             }
+            Rule::ExportDate => {
+                "compare what the test is about (the page content, the objects read back), or write both PDF files with `PdfOptions { created: Some(0), .. }`: page information and Preserve Editing still hold the time of writing"
+            }
+            Rule::FontScan => {
+                "call `vectorcraft_text::FontDb::global().family_list()` before the app draws its first frame, or before frames without input in front of the first count: it waits until the installed fonts are read"
+            }
+            Rule::SharedState => {
+                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process"
+            }
+            Rule::RenderOrigin => {
+                "compare within one level where a pixel differs from its neighbors, or draw both views from one origin: coordinates round differently from another origin"
+            }
             Rule::ValueSkip => {
                 "build the input so that the value is always there and `expect` it, or print `SKIPPED: …` before the return, which `cargo test -- --nocapture` shows: a comment is in no log"
             }
@@ -460,6 +581,9 @@ impl Rule {
             }
             Rule::CacheKey => {
                 "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
+            }
+            Rule::UnlistedParam => {
+                "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
             }
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
@@ -478,6 +602,38 @@ impl Rule {
                 "hold `steady_fonts(FontDb::global())` from before the first read (before the app is made): the scan of the system's fonts changes the value when it ends"
             }
             Rule::TagCount => "assert the exact number of the element that the writer emits: counts of a tag it does not use are 0 on both sides",
+            Rule::UnboundedWait => {
+                "wait with `vectorcraft_testkit::wait_until(what, || …)`, which fails with `what` when the wait takes too long, or panic in the loop once a deadline has passed"
+            }
+            Rule::TimedGate => "wait with `recv()`: the time runs while the test works, and a test that fails drops its sender, which ends the wait",
+            Rule::FixedBytes => "compute the bound from `size_of`, or compare with what an unchanged copy keeps: a new field changes the count",
+            Rule::DroppedParse => {
+                "`unwrap` the parse of each value, after leaving out what is no value by what it is (an empty part, another operator): a value written wrong otherwise disappears"
+            }
+            Rule::MessageBorrow => {
+                "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
+            }
+            Rule::DroppedFrame => {
+                "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
+            }
+            Rule::HeldWait => {
+                "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
+            }
+            Rule::WrittenId => {
+                "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
+            }
+            Rule::EmptyMaximum => {
+                "also assert the number of entries, or that there are some: the maximum of an empty collection is the start value of the `fold`"
+            }
+            Rule::FillPresence => {
+                "also check the shape of the filled path: its bounds, its edges, or that its fill covers a point inside the shape and leaves out one outside it"
+            }
+            Rule::ColorPresence => {
+                "look at the pixels where the color belongs, such as `img.get_pixel(20, 30)`: the color can also be drawn in another place"
+            }
+            Rule::UnpaintedStroke => {
+                "edit the entry that has the paint: `items[0]` for the fill, or find it with `items.iter_mut().find(|item| item.is_fill())`; or give the object a stroke"
+            }
         }
     }
 
@@ -529,14 +685,16 @@ impl Hit {
 }
 
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
-/// `cfg` predicates each file's module inherits from the `mod` declarations above it, and by
-/// module the titles of the collapsible sections with whether each starts open.
+/// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
+/// titles of the collapsible sections with whether each starts open, and the parameters each command
+/// lists.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
     pub module_cfgs: HashMap<String, Vec<String>>,
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
+    pub params: HashMap<String, BTreeSet<String>>,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -591,7 +749,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let sources = read_all(root, &files)?;
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections: section_name::titles(&sources) };
+        let params = command_params::listed(&sources);
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections: section_name::titles(&sources), params };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
@@ -627,7 +786,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         module_cfgs.insert(path.clone(), vec!["any()".to_owned()]);
     }
     let beside = read_all(root, &helper_files)?;
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside) };
+    // A test of any crate can run a command, so the commands are read wherever the change is.
+    let commands: Vec<String> = files.iter().filter(|p| command_params::declares(p)).cloned().collect();
+    let params = command_params::listed(&read_all(root, &commands)?);
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside), params };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off or moves from report-only to failing.
     let base_gates = module_gates(&gated, &read_base, &base_overrides);
@@ -2594,7 +2756,9 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
     for (path, own, _) in &by_file {
         defs.entry(crate_of(path)).or_default().extend(own.iter().cloned());
     }
-    let testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
+    // `wait_until` panics when a wait takes too long, which checks nothing about the result.
+    let mut testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
+    testkit.retain(|(name, ..)| name != "wait_until");
     let mut out: HashMap<String, HashSet<String>> = defs
         .iter()
         .map(|(krate, own)| (krate.clone(), checking(HashSet::new(), own.iter().chain(if krate == TESTKIT { &[][..] } else { &testkit[..] }))))
@@ -2827,11 +2991,17 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(link_time::hits(&file));
     hits.extend(path_word::hits(&file));
     hits.extend(default_swatch::hits(&file));
+    hits.extend(default_brush::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
+    hits.extend(export_date::hits(&file));
+    hits.extend(font_scan::hits(&file));
+    hits.extend(shared_state::hits(&file));
+    hits.extend(render_origin::hits(&file));
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
     hits.extend(cache_key::hits(&file));
+    hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
     hits.extend(set_compare::hits(&file));
     hits.extend(font_skip::hits(&file));
@@ -2839,6 +3009,18 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(section_name::hits(&file, &ctx.sections));
     hits.extend(font_version::hits(&file));
     hits.extend(tag_count::hits(&file));
+    hits.extend(unbounded_wait::hits(&file));
+    hits.extend(timed_gate::hits(&file));
+    hits.extend(fixed_bytes::hits(&file));
+    hits.extend(dropped_parse::hits(&file));
+    hits.extend(message_borrow::hits(&file));
+    hits.extend(dropped_frame::hits(&file));
+    hits.extend(held_wait::hits(&file));
+    hits.extend(written_id::hits(&file));
+    hits.extend(empty_maximum::hits(&file));
+    hits.extend(fill_presence::hits(&file));
+    hits.extend(color_presence::hits(&file));
+    hits.extend(unpainted_stroke::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -17053,6 +17235,9 @@ mod tests {
         assert_eq!(hits_in("crates/y/tests/it.rs", src, &ctx), [(8, "no-assertion")], "another crate's helper does not count");
         let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), src.to_owned()), ("crates/y/src/lib.rs".to_owned(), String::new())]);
         assert!(kit["crates/y"].contains("twice"), "testkit helpers count in every crate: {kit:?}");
+        let waits = src.replace("same", "wait_until");
+        let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), waits), ("crates/y/src/lib.rs".to_owned(), String::new())]);
+        assert!(!kit["crates/y"].contains("wait_until"), "a wait checks no result: {kit:?}");
         assert_eq!(hits_in("crates/x/tests/it.rs", src, &Ctx::default()), [(8, "no-assertion")]);
     }
 
@@ -20870,7 +21055,9 @@ mod tests {
             "fn wait(q: &Q) {\n    while 3 > { q.len() } {\n        thread::sleep(D);\n    }\n}\n",
         ];
         for src in polls {
-            assert_eq!(hits(src), [], "{src}");
+            // Some of these loops never give up, which `unbounded-wait` reports.
+            let found: Vec<_> = hits(src).into_iter().filter(|h| h.1 != "unbounded-wait").collect();
+            assert_eq!(found, [], "{src}");
         }
         let timed = [
             "fn wait() {\n    for _ in 0..3 {\n        if ready() {\n            thread::sleep(D);\n        }\n    }\n}\n",

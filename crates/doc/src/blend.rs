@@ -17,8 +17,10 @@
 //!   key's stroke with no paint is drawn at every step as it is, its weight growing from 0; a back
 //!   key's stroke against a front key's stroke with no paint is not drawn. With [`BlendSpec::rings`],
 //!   a closed key with only a fill against a closed key with only a stroke steps as inside strokes
-//!   that go from filling the step to the stroke key's stroke ([`Lerp::with_rings`]). Between two paths or
-//!   compound paths of which one is a single point, the point takes the other key's fills and
+//!   that go from filling the step to the stroke key's stroke ([`Lerp::with_rings`]). Stroke alignment
+//!   switches halfway too; with [`BlendSpec::stroke_edges`], the inner and outer edges of two closed
+//!   keys' strokes of different alignments interpolate instead ([`Lerp::with_stroke_edges`]).
+//!   Between two paths or compound paths of which one is a single point, the point takes the other key's fills and
 //!   strokes, keeping its own painted ones where both keys paint, and the steps are plain paths.
 //!   Gradients move with the steps: a placed one keeps its place relative to the step, and its
 //!   angle turns the shorter way round. Two freeform gradients with the same number of points
@@ -1302,6 +1304,96 @@ fn ring_fill_ratio(key: &Node, step_width: impl FnOnce() -> f64, work: usize) ->
     }
 }
 
+/// Whether [`Lerp::with_stroke_edges`] interpolates the edges of strokes `x` and `y` of closed keys:
+/// their alignments differ, both have a paint other than a contour gradient, and neither has a
+/// brush or effects of its own. When either has a gradient that can be laid along or across the path
+/// (not a freeform one), neither has a mode that lays it so: a step takes its mode from the nearer
+/// key, even from a solid stroke. The mode that a pattern or freeform stroke keeps does not count:
+/// a pattern's steps take paint and mode from one key, and so do a freeform gradient's, unless they
+/// are freeform, which no mode lays along or across the path.
+fn blends_edges(x: &StrokeLayer, y: &StrokeLayer) -> bool {
+    let plain = |s: &StrokeLayer| {
+        let painted = match source_paint(s) {
+            Paint::None => false,
+            Paint::Gradient(g) => g.gradient.kind != GradientKind::Contour,
+            _ => true,
+        };
+        painted && s.brush.is_none() && s.effects.is_empty()
+    };
+    let freeform = |g: &GradientPaint| g.gradient.kind == GradientKind::Freeform;
+    let gradient = [x, y].iter().any(|s| matches!(source_paint(s), Paint::Gradient(g) if !freeform(g)));
+    let on_path = [x, y].iter().any(|s| {
+        s.gradient_mode != StrokeGradientMode::Within
+            && match source_paint(s) {
+                Paint::Pattern { .. } => false,
+                Paint::Gradient(g) => !freeform(g),
+                _ => true,
+            }
+    });
+    x.align != y.align && plain(x) && plain(y) && !(gradient && on_path)
+}
+
+/// Whether `ap` or a fill or stroke of it has effects. Those of an object or a fill can read the
+/// object's top stroke, which would be only part of a stroke that a step draws as two. The ones that
+/// Don't Fill Open Paths gives a fill ([`crate::open_fills::is_part_effect`]) read no stroke.
+fn has_effects(ap: &Appearance) -> bool {
+    let reads = |e: &crate::Effect| !crate::open_fills::is_part_effect(&e.id);
+    !ap.effects.is_empty() || ap.items.iter().any(|item| item.effects().iter().any(reads))
+}
+
+/// How far stroke `s` of a closed path reaches inside and outside the path, before its width
+/// profile.
+fn stroke_reaches(s: &StrokeLayer) -> (f64, f64) {
+    match s.align {
+        StrokeAlign::Center => (s.width / 2.0, s.width / 2.0),
+        StrokeAlign::Inside => (s.width, 0.0),
+        StrokeAlign::Outside => (0.0, s.width),
+    }
+}
+
+/// Make stroke `s` of a closed path reach `inner` inside and `outer` outside the path, and return
+/// the second stroke that takes, if any, to draw right above it.
+///
+/// An inside or outside stroke covers the farther reach and a centered one the nearer reach on both
+/// sides of the path, so that the first is clipped to its side as the keys' strokes are and no gap
+/// shows along the path. Where the overlap would show ([`hides_overlap`]), an inside and an outside
+/// stroke meet at the path instead. An unplaced gradient, which would fit each stroke's own weight,
+/// is placed as it fits `s` on a shape with the box `step`.
+fn split_reaches(s: &mut StrokeLayer, (inner, outer): (f64, f64), step: Rect) -> Option<StrokeLayer> {
+    let grown = step.inflate(s.width / 2.0, s.width / 2.0);
+    for paint in std::iter::once(&mut s.paint).chain(s.plate_source.as_deref_mut()) {
+        if let Paint::Gradient(g) = paint {
+            g.pin(grown);
+        }
+    }
+    let (far, near) = (inner.max(outer), inner.min(outer));
+    if far - near <= far * 1e-9 {
+        (s.align, s.width) = (StrokeAlign::Center, far + near);
+        return None;
+    }
+    let (side, other) = if inner > outer { (StrokeAlign::Inside, StrokeAlign::Outside) } else { (StrokeAlign::Outside, StrokeAlign::Inside) };
+    (s.align, s.width) = (side, far);
+    (near > 0.0).then(|| {
+        let mut shared = s.clone();
+        (shared.align, shared.width) = if hides_overlap(s) { (StrokeAlign::Center, 2.0 * near) } else { (other, near) };
+        shared
+    })
+}
+
+/// Whether drawing stroke `s` twice looks the same as drawing it once: it is opaque, in Normal
+/// mode, with a solid color or a gradient whose colors are all opaque. A pattern may not be.
+fn hides_overlap(s: &StrokeLayer) -> bool {
+    s.opacity >= 1.0
+        && s.blend == vectorcraft_color::BlendMode::Normal
+        && match source_paint(s) {
+            Paint::Solid { .. } => true,
+            Paint::Gradient(g) => {
+                g.gradient.stops.iter().all(|stop| stop.opacity >= 1.0) && g.freeform.iter().flat_map(|f| &f.points).all(|point| point.opacity >= 1.0)
+            }
+            Paint::None | Paint::Pattern { .. } => false,
+        }
+}
+
 /// The fills and strokes of a ring step at color position `tc` (strictly between the keys) whose
 /// shape has the geometric box `step`, between keys `a` and `b` of which `fill_side` has only a
 /// fill and the other only a stroke ([`ring_fill_side`]). The step takes the stroke key's rows,
@@ -2351,7 +2443,7 @@ fn miter_ratios(sp: &SubPath) -> Vec<Option<f64>> {
         let (back, ahead) = (back?, ahead?);
         // The sine of half the angle between the two sides.
         let sine = ((1.0 - back.dot(ahead) / (back.hypot() * ahead.hypot())) / 2.0).max(0.0).sqrt();
-        (sine > 1e-9).then(|| 1.0 / sine)
+        (sine > 1e-9).then_some(1.0 / sine)
     };
     back.into_iter().zip(ahead).map(ratio).collect()
 }
@@ -3971,6 +4063,9 @@ pub struct Lerp {
     boxes: Option<(Rect, Rect)>,
     /// The fill side, key ratios and width measure for ring steps ([`Self::with_rings`]).
     rings: Option<RingSteps>,
+    /// Whether the edges of strokes with different alignments interpolate
+    /// ([`Self::with_stroke_edges`]).
+    stroke_edges: bool,
 }
 
 /// What the ring steps of a pair of keys are drawn from ([`Lerp::with_rings`]).
@@ -4726,15 +4821,16 @@ pub(crate) fn point_pair_pad(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crat
     point_pair_reach_with(a, b, symbols, (0.0, false), &Node::geometric_bounds).1
 }
 
-/// Combine measured keys, interpolated point strokes, and a spine in the same measuring frame.
+/// Combine measured keys, interpolated point strokes, and a spine in the same measuring frame. The paint
+/// of the keys reaches `outset` past them there.
 pub(crate) fn visual_bounds(
     keys: &[Arc<Node>],
     spine: Option<Rect>,
     bounds: Option<Rect>,
+    mut outset: f64,
     symbols: Option<&crate::SymbolBoxes>,
     measure: impl Fn(&Node) -> Option<Rect>,
 ) -> Option<Rect> {
-    let mut outset = crate::live::max_outset(keys, symbols);
     let bounds = keys.windows(2).fold(bounds, |acc, pair| {
         let (reach, pad) = point_pair_reach_with(&pair[0], &pair[1], symbols, (0.0, false), &measure);
         outset = outset.max(pad);
@@ -5109,7 +5205,74 @@ impl Lerp {
         }
         let profiles = fold_profiles
             .unwrap_or_else(|| prepare_appearance_profiles(&a.appearance, &b.appearance, |x, y, _| prepare_stroke_profile(x, y, closure)));
-        Self { a, b, closure, shape, heads_from, profiles, boxes, rings: None }
+        Self { a, b, closure, shape, heads_from, profiles, boxes, rings: None, stroke_edges: false }
+    }
+
+    /// With `on`, a stroke of a step between two closed paths or compound paths whose strokes have
+    /// different alignments reaches from its path as far inside as lies evenly between the two
+    /// keys' reaches inside, and as far outside as lies evenly between their reaches outside
+    /// ([`split_reaches`] draws it, and [`blends_edges`] lists what the two strokes need). Strokes
+    /// pair as in [`lerp_appearance`]. Other strokes, and every stroke with `on` false, take the
+    /// nearer key's alignment. So do the strokes of a pair with an open contour, of a pair with
+    /// effects on a key or on one of its rows, of a pair whose width profiles are long enough to
+    /// count toward the step limit ([`profile_weight`]), and of a pair that steps as rings
+    /// ([`Self::with_rings`]). Members of groups follow the same rule pair by pair.
+    pub fn with_stroke_edges(mut self, on: bool) -> Self {
+        self.set_stroke_edges(on);
+        self
+    }
+
+    fn set_stroke_edges(&mut self, on: bool) {
+        // A group's effects can read its members' top strokes too.
+        let on = on && !has_effects(&self.a.appearance) && !has_effects(&self.b.appearance);
+        if let Shape::Group { children, .. } = &mut self.shape {
+            for child in children {
+                child.set_stroke_edges(on);
+            }
+        }
+        // The step limits charge for one copy of a long width profile, and a split stroke has two.
+        self.stroke_edges = on
+            && matches!(self.shape, Shape::Path { .. } | Shape::LiveRect(_))
+            && self.closure == (StrokeClosure::Closed, StrokeClosure::Closed)
+            && profile_weight(&self.a.appearance, &self.b.appearance, self.closure, false, &self.profiles) == 0;
+    }
+
+    /// Draw the strokes of the `appearance` that `step` gets at color position `t` with their edges
+    /// between the keys', when the pair takes that option ([`Self::with_stroke_edges`]) and `step`
+    /// has a geometric box.
+    fn place_stroke_edges(&self, appearance: &mut Appearance, t: f64, step: &Node) {
+        if !self.stroke_edges || self.rings.is_some() {
+            return;
+        }
+        let Some(step) = step.flat_geometric_bounds() else { return };
+        let (a, b) = (&self.a.appearance, &self.b.appearance);
+        let reaches = |x: &StrokeLayer, y: &StrokeLayer| {
+            let (p, q) = (stroke_reaches(x), stroke_reaches(y));
+            blends_edges(x, y).then(|| (lerp_f64(p.0, q.0, t), lerp_f64(p.1, q.1, t)))
+        };
+        let rows: Vec<(usize, (f64, f64))> = if appearance_stacks_match(a, b) {
+            let pairs = a.items.iter().zip(&b.items).enumerate();
+            pairs
+                .filter_map(|(i, items)| match items {
+                    (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => Some((i, reaches(x, y)?)),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            let top = appearance.items.iter().rposition(|item| !item.is_fill());
+            top.zip(a.stroke().zip(b.stroke()).and_then(|(x, y)| reaches(x, y))).into_iter().collect()
+        };
+        // From the top down, so that the rows still to come keep their places.
+        for (row, reach) in rows.into_iter().rev() {
+            let Some(AppearanceItem::Stroke(stroke)) = appearance.items.get_mut(row) else { continue };
+            if let Some(shared) = split_reaches(stroke, reach, step) {
+                let contents = appearance.contents_at();
+                appearance.items.insert(row + 1, AppearanceItem::Stroke(shared));
+                if row < contents {
+                    appearance.set_contents_at(contents + 1);
+                }
+            }
+        }
     }
 
     /// With `on`, the steps between a closed key whose only drawn row is a solid or gradient fill
@@ -5369,6 +5532,8 @@ impl Lerp {
         if n.contents_label().is_some() {
             keep_contents_sides(&mut appearance, &a.appearance, &b.appearance, tc);
         }
+        self.place_stroke_edges(&mut appearance, tc, &n);
+        crate::open_fills::settle_step(&mut appearance, &n);
         n.appearance = appearance.into();
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
@@ -7624,6 +7789,35 @@ pub fn blend_matches(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<BlendPairMatch
     if matches.iter().all(|p| p.contours.is_empty()) { vec![] } else { matches }
 }
 
+std::thread_local! {
+    /// Whether [`SingleStrokes`] is on for this thread.
+    static SINGLE_STROKES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While one made with `true` is alive, blends evaluated on this thread leave
+/// [`BlendSpec::stroke_edges`] out, so that a step draws one stroke for each stroke of its keys;
+/// once dropped, the setting before it applies again. A writer that stands a line for every stroke
+/// holds one: two strokes on one path would be the same line twice.
+#[must_use]
+pub struct SingleStrokes(bool);
+
+impl SingleStrokes {
+    pub fn set(on: bool) -> Self {
+        Self(SINGLE_STROKES.with(|single| single.replace(on)))
+    }
+}
+
+impl Drop for SingleStrokes {
+    fn drop(&mut self) {
+        SINGLE_STROKES.with(|single| single.set(self.0));
+    }
+}
+
+/// Whether a [`SingleStrokes`] made with `true` is in effect on this thread.
+pub(crate) fn single_strokes() -> bool {
+    SINGLE_STROKES.with(std::cell::Cell::get)
+}
+
 /// Evaluate a blend: the keys and generated steps in paint order. The steps keep to
 /// [`MAX_BLEND_STEPS`] in all ([`blend_steps`]).
 pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
@@ -7675,6 +7869,7 @@ pub(crate) fn blend_expand_with(
             }
             if j == 1 {
                 lerp.set_rings(spec.rings, share, RING_HULL_WORK / pair_count / n);
+                lerp.set_stroke_edges(spec.stroke_edges && !single_strokes());
             }
             #[cfg(test)]
             EXPANDED_STEPS.with(|steps| steps.set(steps.get() + 1));
@@ -9253,6 +9448,301 @@ mod tests {
                 assert_eq!(r.appearance.stroke().map(|s| s.align), Some(StrokeAlign::Inside));
             }
         }
+    }
+
+    /// A black stroke of `width` with `align` on a square of side 40 centered at `x`, with no fill.
+    fn aligned_key(x: f64, width: f64, align: StrokeAlign) -> Node {
+        let mut n = smooth_key((x, 0.0), (40.0, 40.0), Paint::None, Paint::solid(Color::BLACK), width);
+        n.appearance.stroke_mut().unwrap().align = align;
+        n
+    }
+
+    /// `n` with its stroke changed by `edit`.
+    fn restroked(mut n: Node, edit: impl FnOnce(&mut StrokeLayer)) -> Node {
+        edit(n.appearance.stroke_mut().unwrap());
+        n
+    }
+
+    /// The alignment and weight of each stroke `n` paints, bottom first.
+    fn stroke_rows(n: &Node) -> Vec<(StrokeAlign, f64)> {
+        n.appearance.painted_strokes().map(|s| (s.align, s.width)).collect()
+    }
+
+    /// Each edge of the stroke goes evenly from one key to the other, whatever the weights, and the
+    /// contours stay as they are without the option.
+    #[test]
+    fn stroke_edges_go_evenly_between_two_alignments() {
+        use StrokeAlign::{Center, Inside, Outside};
+        // The two keys' alignments and weights, a position, and the strokes of the step there.
+        let cases = [
+            ((Inside, 4.0), (Outside, 8.0), 0.25, vec![(Inside, 3.0), (Center, 4.0)]),
+            ((Inside, 4.0), (Outside, 8.0), 0.5, vec![(Outside, 4.0), (Center, 4.0)]),
+            ((Inside, 4.0), (Outside, 8.0), 0.75, vec![(Outside, 6.0), (Center, 2.0)]),
+            ((Outside, 8.0), (Center, 6.0), 0.5, vec![(Outside, 5.5), (Center, 3.0)]),
+            ((Center, 6.0), (Inside, 4.0), 0.5, vec![(Inside, 3.5), (Center, 3.0)]),
+            ((Inside, 4.0), (Outside, 4.0), 0.5, vec![(Center, 4.0)]),
+            ((Inside, 4.0), (Outside, 0.0), 0.5, vec![(Inside, 2.0)]),
+            ((Center, 0.0), (Outside, 4.0), 0.25, vec![(Outside, 1.0)]),
+        ];
+        for (a, b, t, want) in cases {
+            let pair = Lerp::new(&aligned_key(0.0, a.1, a.0), &aligned_key(200.0, b.1, b.0), (None, None));
+            let plain = pair.at(t);
+            let step = pair.with_stroke_edges(true).at(t);
+            assert_eq!(stroke_rows(&step), want, "{a:?} to {b:?} at {t}");
+            assert_eq!(step.kind, plain.kind, "{a:?} to {b:?} at {t}");
+        }
+    }
+
+    /// Where a stroke drawn over itself shows, the two strokes of a step meet at the path.
+    #[test]
+    fn stroke_edges_of_see_through_strokes_do_not_overlap() {
+        let see_through: [fn(&mut StrokeLayer); 4] = [
+            |s| s.opacity = 0.5,
+            |s| s.blend = vectorcraft_color::BlendMode::Multiply,
+            |s| s.paint = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY },
+            |s| {
+                let mut g = red_to_blue(GradientKind::Linear);
+                g.gradient.stops[0].opacity = 0.5;
+                s.paint = gradient_fill(g);
+            },
+        ];
+        for (i, edit) in see_through.into_iter().enumerate() {
+            let a = restroked(aligned_key(0.0, 4.0, StrokeAlign::Inside), edit);
+            let b = restroked(aligned_key(200.0, 8.0, StrokeAlign::Outside), edit);
+            let step = Lerp::new(&a, &b, (None, None)).with_stroke_edges(true).at(0.25);
+            assert_eq!(stroke_rows(&step), [(StrokeAlign::Inside, 3.0), (StrokeAlign::Outside, 2.0)], "case {i}");
+        }
+    }
+
+    /// Both strokes of a step show the gradient where one stroke of the step's weight does.
+    #[test]
+    fn stroke_edges_share_one_gradient_placement() {
+        let graded = |s: &mut StrokeLayer| s.paint = gradient_fill(red_to_blue(GradientKind::Linear));
+        let a = restroked(aligned_key(0.0, 4.0, StrokeAlign::Inside), graded);
+        let b = restroked(aligned_key(200.0, 8.0, StrokeAlign::Outside), graded);
+        let pair = Lerp::new(&a, &b, (None, None));
+        let plain = pair.at(0.25);
+        let one = plain.appearance.stroke().unwrap();
+        assert_eq!(one.width, 5.0);
+        let Paint::Gradient(fitted) = &one.paint else { panic!("a gradient stroke") };
+        let want = fitted.resolve(plain.geometric_bounds().unwrap().inflate(2.5, 2.5));
+        let step = pair.with_stroke_edges(true).at(0.25);
+        let placed: Vec<_> = step.appearance.painted_strokes().map(|s| if let Paint::Gradient(g) = &s.paint { g.geom } else { None }).collect();
+        assert_eq!(placed, [Some(want), Some(want)]);
+    }
+
+    /// Both strokes of a step take the interpolated dashes and width profile and the nearer key's
+    /// caps and joins.
+    #[test]
+    fn stroke_edges_keep_width_profiles_dashes_and_caps() {
+        let even = |f: f64| Some(WidthProfile { points: vec![(0.0, f, f), (1.0, f, f)] });
+        let a = restroked(aligned_key(0.0, 4.0, StrokeAlign::Inside), |s| {
+            s.dash = Some(Dash { pattern: vec![10.0, 20.0], ..Default::default() });
+            s.profile = even(1.0);
+            (s.cap, s.join) = (LineCap::Square, LineJoin::Round);
+        });
+        let b = restroked(aligned_key(200.0, 8.0, StrokeAlign::Outside), |s| {
+            s.dash = Some(Dash { pattern: vec![30.0, 20.0], ..Default::default() });
+            s.profile = even(0.5);
+        });
+        let step = Lerp::new(&a, &b, (None, None)).with_stroke_edges(true).at(0.25);
+        assert_eq!(stroke_rows(&step), [(StrokeAlign::Inside, 3.0), (StrokeAlign::Center, 4.0)]);
+        for stroke in step.appearance.painted_strokes() {
+            assert_eq!(stroke.dash.as_ref().map(|d| d.pattern.clone()), Some(vec![15.0, 20.0]));
+            assert_eq!(stroke.profile.as_ref().map(|p| p.at(0.5)), Some((0.875, 0.875)));
+            assert_eq!((stroke.cap, stroke.join), (LineCap::Square, LineJoin::Round));
+        }
+    }
+
+    /// Pairs that do not qualify take the nearer key's alignment, as every pair does without the
+    /// option.
+    #[test]
+    fn stroke_edges_leave_other_pairs_to_the_plain_rule() {
+        let (inside, outside) = (aligned_key(0.0, 4.0, StrokeAlign::Inside), aligned_key(200.0, 8.0, StrokeAlign::Outside));
+        let mut open = Node::path(NodeId(1), PathData::new(lines(-20.0, 20.0, &[0.0])), Appearance::default());
+        open.appearance = inside.appearance.clone();
+        let mut mixed = inside.clone();
+        if let NodeKind::Path { path, .. } = &mut mixed.kind {
+            path.subpaths.extend(lines(-20.0, 20.0, &[60.0]));
+        }
+        // Widths that go up and down from each point to the next, so that no point can be left out.
+        let detailed = |n: usize| {
+            let width = |i: usize| if i.is_multiple_of(2) { 1.0 } else { 0.5 };
+            WidthProfile { points: (0..n).map(|i| (i as f64 / (n - 1) as f64, width(i), width(i))).collect() }
+        };
+        let offset = crate::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 3.0}), visible: true };
+        let mut object_effect = inside.clone();
+        object_effect.appearance.effects.push(offset.clone());
+        let mut fill_effect = inside.clone();
+        fill_effect.appearance.set_fill(Paint::solid(Color::WHITE));
+        fill_effect.appearance.fill_mut().unwrap().effects.push(offset.clone());
+        let cases = [
+            (open, "an open key"),
+            (mixed, "a key with an open and a closed contour"),
+            (restroked(inside.clone(), |s| s.brush = Some("Pen".into())), "a brush"),
+            (restroked(inside.clone(), |s| s.align = StrokeAlign::Outside), "one alignment"),
+            (
+                restroked(inside.clone(), |s| {
+                    s.paint = gradient_fill(red_to_blue(GradientKind::Linear));
+                    s.gradient_mode = StrokeGradientMode::Along;
+                }),
+                "a gradient along the path",
+            ),
+            (restroked(inside.clone(), |s| s.paint = gradient_fill(red_to_blue(GradientKind::Contour))), "a contour gradient"),
+            (restroked(inside.clone(), |s| s.paint = Paint::None), "a stroke with no paint"),
+            (restroked(inside.clone(), |s| s.effects.push(offset.clone())), "a stroke effect"),
+            (object_effect, "an object-level effect"),
+            (fill_effect, "a fill effect"),
+            (restroked(inside.clone(), |s| s.profile = Some(detailed(4000))), "a width profile of 4,000 points"),
+        ];
+        for (a, what) in &cases {
+            let pair = Lerp::new(a, &outside, (None, None));
+            let plain = [0.25, 0.75].map(|t| pair.at(t));
+            let on = pair.with_stroke_edges(true);
+            assert_eq!([0.25, 0.75].map(|t| on.at(t)), plain, "{what} follows the plain rule");
+        }
+        let mut group = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(inside.clone())], clip: false });
+        group.appearance.effects.push(offset);
+        let other = Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(outside.clone())], clip: false });
+        let pair = Lerp::new(&group, &other, (None, None));
+        let plain = pair.at(0.25);
+        assert_eq!(pair.with_stroke_edges(true).at(0.25), plain, "a group with an effect follows the plain rule");
+        // Don't Fill Open Paths limits a group's fill to closed subpaths, which reads no stroke.
+        let limited = |n: &Node, id: u64| {
+            let mut group = Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(n.clone())], clip: false });
+            group.appearance.set_fill(Paint::solid(Color::WHITE));
+            let closed = crate::Effect { id: crate::open_fills::CLOSED_PARTS.into(), params: serde_json::Value::Null, visible: true };
+            group.appearance.fill_mut().unwrap().effects.push(closed);
+            group
+        };
+        let step = Lerp::new(&limited(&inside, 3), &limited(&outside, 4), (None, None)).with_stroke_edges(true).at(0.25);
+        let rows = stroke_rows(&step.children().unwrap()[0]);
+        assert_eq!(rows, [(StrokeAlign::Inside, 3.0), (StrokeAlign::Center, 4.0)], "groups whose fills paint closed subpaths");
+        let shorter = restroked(inside.clone(), |s| s.profile = Some(detailed(128)));
+        let step = Lerp::new(&shorter, &outside, (None, None)).with_stroke_edges(true).at(0.25);
+        assert_eq!(stroke_rows(&step), [(StrokeAlign::Inside, 3.0), (StrokeAlign::Center, 4.0)], "a width profile of 128 points");
+        let off = Lerp::new(&inside, &outside, (None, None)).with_stroke_edges(false);
+        assert_eq!([0.25, 0.75].map(|t| stroke_rows(&off.at(t))), [[(StrokeAlign::Inside, 5.0)], [(StrokeAlign::Outside, 7.0)]], "off");
+    }
+
+    /// A ring step keeps its one inside stroke, though the fill key has a stroke of no weight.
+    #[test]
+    fn stroke_edges_leave_ring_steps_alone() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let filled = restroked(smooth_key((0.0, 0.0), (40.0, 40.0), red, blue.clone(), 0.0), |s| s.align = StrokeAlign::Outside);
+        let stroked = smooth_key((200.0, 0.0), (40.0, 40.0), Paint::None, blue, 4.0);
+        let rings = Lerp::new(&filled, &stroked, (None, None)).with_rings(true);
+        assert!(rings.rings.is_some());
+        let plain = rings.at(0.5);
+        assert_eq!(rings.with_stroke_edges(true).at(0.5), plain);
+    }
+
+    /// Rows pair as in other steps: only the pair with two alignments changes, right where it is in
+    /// the stack, and stacks that do not match pair their top strokes.
+    #[test]
+    fn stroke_edges_pair_rows_as_other_steps_do() {
+        use StrokeAlign::{Center, Inside, Outside};
+        let mut a = aligned_key(0.0, 4.0, Inside);
+        let mut b = aligned_key(200.0, 8.0, Outside);
+        let mut other = StrokeLayer::new(Paint::solid(Color::WHITE), 10.0);
+        other.align = Outside;
+        a.appearance.items.insert(0, AppearanceItem::Stroke(other.clone()));
+        let step = Lerp::new(&a, &b, (None, None)).with_stroke_edges(true).at(0.25);
+        assert_eq!(stroke_rows(&step), [(Outside, 10.0), (Inside, 3.0), (Center, 4.0)], "stacks that do not match");
+        b.appearance.items.insert(0, AppearanceItem::Stroke(other.clone()));
+        for n in [&mut a, &mut b] {
+            n.appearance.items.push(AppearanceItem::Stroke(other.clone()));
+        }
+        let step = Lerp::new(&a, &b, (None, None)).with_stroke_edges(true).at(0.25);
+        assert_eq!(stroke_rows(&step), [(Outside, 10.0), (Inside, 3.0), (Center, 4.0), (Outside, 10.0)], "stacks that match");
+    }
+
+    /// A live rectangle's steps stay live rectangles.
+    #[test]
+    fn stroke_edges_of_live_rectangles_go_evenly_and_the_steps_stay_live() {
+        let styled = |x: f64, width, align| {
+            let mut n = rounded(x, 40.0, 40.0, 5.0);
+            n.appearance = aligned_key(0.0, width, align).appearance;
+            n
+        };
+        let (a, b) = (styled(0.0, 4.0, StrokeAlign::Inside), styled(200.0, 8.0, StrokeAlign::Outside));
+        let step = Lerp::new(&a, &b, (None, None)).with_stroke_edges(true).at(0.25);
+        assert!(matches!(&step.kind, NodeKind::Path { live: Some(_), .. }));
+        assert_eq!(stroke_rows(&step), [(StrokeAlign::Inside, 3.0), (StrokeAlign::Center, 4.0)]);
+    }
+
+    /// A blend with `stroke_edges` set expands to steps with both edges between the keys', members
+    /// of groups included, and its keys keep their strokes.
+    #[test]
+    fn a_blend_with_stroke_edges_expands_to_evenly_spaced_edges() {
+        use StrokeAlign::{Center, Inside, Outside};
+        let grouped = |n: &Node| Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(n.clone())], clip: false });
+        let (a, b) = (aligned_key(0.0, 4.0, Inside), aligned_key(200.0, 8.0, Outside));
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), stroke_edges: true, ..Default::default() };
+        for (a, b) in [(a.clone(), b.clone()), (grouped(&a), grouped(&b))] {
+            let steps = blend_expand(&[Arc::new(a), Arc::new(b)], &spec);
+            let rows: Vec<_> = steps.iter().map(|n| stroke_rows(n.children().and_then(|c| c.first()).map_or(n, |c| c))).collect();
+            let want = [
+                vec![(Inside, 4.0)],
+                vec![(Inside, 3.0), (Center, 4.0)],
+                vec![(Outside, 4.0), (Center, 4.0)],
+                vec![(Outside, 6.0), (Center, 2.0)],
+                vec![(Outside, 8.0)],
+            ];
+            assert_eq!(rows, want);
+        }
+    }
+
+    /// A solid stroke that keeps a gradient mode gives it to the steps near it, so a gradient key
+    /// beside it follows the plain rule. Solid and freeform strokes, which ignore the mode, take the
+    /// option whatever their modes, a freeform one beside a linear gradient too.
+    #[test]
+    fn stroke_edges_look_at_the_gradient_mode_a_solid_stroke_keeps() {
+        let across = restroked(aligned_key(200.0, 8.0, StrokeAlign::Outside), |s| s.gradient_mode = StrokeGradientMode::Across);
+        let solid = aligned_key(0.0, 4.0, StrokeAlign::Inside);
+        let graded = restroked(solid.clone(), |s| s.paint = gradient_fill(red_to_blue(GradientKind::Linear)));
+        let pair = Lerp::new(&graded, &across, (None, None));
+        let plain = pair.at(0.75);
+        assert_eq!(pair.with_stroke_edges(true).at(0.75), plain);
+        let freeform = restroked(solid.clone(), |s| s.paint = gradient_fill(red_to_blue(GradientKind::Freeform)));
+        let freeform_across = restroked(across.clone(), |s| s.paint = gradient_fill(red_to_blue(GradientKind::Freeform)));
+        for (key, other, what) in [(solid, &across, "solid"), (freeform, &across, "freeform"), (graded, &freeform_across, "linear beside freeform")] {
+            let step = Lerp::new(&key, other, (None, None)).with_stroke_edges(true).at(0.75);
+            assert_eq!(stroke_rows(&step), [(StrokeAlign::Outside, 6.0), (StrokeAlign::Center, 2.0)], "{what}");
+        }
+    }
+
+    /// While [`SingleStrokes`] is on, a blend with `stroke_edges` set has the steps of one without
+    /// it, and the option applies again once it is dropped.
+    #[test]
+    fn single_strokes_leave_the_stroke_edges_option_out_while_on() {
+        let keys = [Arc::new(aligned_key(0.0, 4.0, StrokeAlign::Inside)), Arc::new(aligned_key(200.0, 8.0, StrokeAlign::Outside))];
+        let rows = |stroke_edges| {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), stroke_edges, ..Default::default() };
+            blend_expand(&keys, &spec).iter().map(stroke_rows).collect::<Vec<_>>()
+        };
+        let (off, on) = (rows(false), rows(true));
+        assert_eq!((off[1].len(), on[1].len()), (1, 2));
+        {
+            let _single = SingleStrokes::set(true);
+            assert_eq!(rows(true), off);
+        }
+        assert_eq!(rows(true), on);
+    }
+
+    /// A plate whose ink the strokes do not hold draws them where the composite does.
+    #[test]
+    fn stroke_edges_stay_where_they_are_on_a_plate() {
+        let (a, b) = (aligned_key(0.0, 4.0, StrokeAlign::Inside), aligned_key(200.0, 8.0, StrokeAlign::Outside));
+        let cleared = |n: Node| restroked(n, |s| s.plate_source = Some(Box::new(std::mem::replace(&mut s.paint, Paint::None))));
+        let plate = Lerp::new(&cleared(a), &cleared(b), (None, None)).with_stroke_edges(true).at(0.25);
+        let rows: Vec<_> = plate
+            .appearance
+            .items
+            .iter()
+            .filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some((s.align, s.width, s.plate_source.is_some())) } else { None })
+            .collect();
+        assert_eq!(rows, [(StrokeAlign::Inside, 3.0, true), (StrokeAlign::Center, 4.0, true)]);
     }
 
     /// A front key's stroke copied whole against a back key's stroke with no paint is charged to
@@ -12269,6 +12759,7 @@ mod tests {
         for (b, t) in [(&flipped, 0.5), (&mirror, 0.5), (&mirror, 0.45)] {
             let got = Lerp::new(&a, b, (None, None)).at(t).image_corners().unwrap();
             let near = (if t < 0.5 { &a } else { b }).image_corners().unwrap();
+            // test-lint: allow all-unguarded image_corners gives [Point; 4]
             assert!(got.iter().zip(near).all(|(g, w)| g.distance(w) < 1e-9), "{t}: {got:?} against {near:?}");
         }
         // Toward an image whose transform has no height, neither the step's corners nor the
@@ -12891,6 +13382,7 @@ mod tests {
                 let mut path = spine.clone();
                 assert_eq!(spread_anchors(&mut path, k), None, "closed {closed}, {k} keys");
                 assert_eq!(path, spine);
+                assert_eq!(path.subpaths[0].anchors.len(), 3);
                 assert!(path.subpaths[0].anchors.iter().all(|a| a.p.x.is_finite() && a.h_in.x.is_finite() && a.h_out.x.is_finite()));
             }
         }
@@ -12921,6 +13413,7 @@ mod tests {
                 let e = BlendEase { kind, ramp };
                 assert_eq!((e.apply(0.0), e.apply(1.0)), (0.0, 1.0));
                 let ys: Vec<f64> = (0..=100).map(|i| e.apply(i as f64 / 100.0)).collect();
+                // test-lint: allow all-unguarded ys holds the 101 values of the range above
                 assert!(ys.windows(2).all(|w| w[0] <= w[1]));
                 assert_eq!(e.apply(f64::NAN), 0.0);
                 if ramp == 0.0 {
@@ -15659,15 +16152,17 @@ mod tests {
         };
         let a = key(1, Rect::new(0.0, -40.0, 80.0, 40.0), crate::StrokeAlign::Inside);
         let b = key(2, Rect::new(200.0, -35.0, 270.0, 35.0), crate::StrokeAlign::Center);
-        let spec = BlendSpec { spacing: BlendSpacing::Steps(4), ..Default::default() };
-        let mut blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![a, b], spec: Box::new(spec) });
-        for offset in [(0.0, 0.0), (300.0, 100.0)] {
-            blend.transform(Affine::translate(offset), false);
-            let bounds = blend.visual_bounds().expect("the blend has bounds").inflate(1e-9, 1e-9);
-            let NodeKind::Blend { children, spec } = &blend.kind else { panic!("the moved blend stays editable") };
-            for child in blend_expand(children, spec) {
-                let step = child.visual_bounds().expect("the stroked step has bounds");
-                assert!(bounds.contains_rect(step), "at {offset:?}, step {step:?} lies outside {bounds:?}");
+        for stroke_edges in [false, true] {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(4), stroke_edges, ..Default::default() };
+            let mut blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![a.clone(), b.clone()], spec: Box::new(spec) });
+            for offset in [(0.0, 0.0), (300.0, 100.0)] {
+                blend.transform(Affine::translate(offset), false);
+                let bounds = blend.visual_bounds().expect("the blend has bounds").inflate(1e-9, 1e-9);
+                let NodeKind::Blend { children, spec } = &blend.kind else { panic!("the moved blend stays editable") };
+                for child in blend_expand(children, spec) {
+                    let step = child.visual_bounds().expect("the stroked step has bounds");
+                    assert!(bounds.contains_rect(step), "at {offset:?}, stroke edges {stroke_edges}: step {step:?} lies outside {bounds:?}");
+                }
             }
         }
     }

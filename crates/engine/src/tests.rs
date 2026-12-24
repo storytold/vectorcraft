@@ -43,6 +43,7 @@ pub(super) mod colormgmt;
 mod colorthemes;
 mod colourfonts;
 mod compare;
+mod compound_path_holes;
 mod compound_shape;
 mod compoundpaint;
 mod constrain_new;
@@ -141,7 +142,9 @@ mod newdoc;
 mod newtype;
 mod objects_on_path;
 mod objexpand;
+mod offset_groups;
 mod opacitymask;
+mod open_path_fills;
 mod outlineobject;
 pub(super) mod outlinestroke;
 mod outside_align;
@@ -1481,6 +1484,9 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
         }
         if id == "object.rotate" {
             recorded["pivot"] = json!("shape");
+        }
+        if id == "object.shear" {
+            recorded["keepBoxAngle"] = json!(true);
         }
         assert_eq!(s.journal.last().unwrap(), &(id.to_string(), recorded));
     }
@@ -2825,18 +2831,21 @@ fn joined_compound_paths_keep_their_holes() {
         s.execute("select.set", &json!({"ids": [outer.0, inner.0]})).unwrap();
         rings.push(made(&mut s, "object.compoundPath.make"));
     }
+    let turns = |s: &Session, id: u64| -> Vec<f64> {
+        let d = &s.doc().unwrap().doc;
+        d.node(NodeId(id)).unwrap().children().unwrap().iter().map(|p| p.path_data().unwrap().subpaths[0].signed_area().signum()).collect()
+    };
+    let drawn: Vec<f64> = rings.iter().flat_map(|&r| turns(&s, r)).collect();
     s.execute("select.set", &json!({"ids": rings})).unwrap();
     made(&mut s, "object.group");
     let c = made(&mut s, "object.compoundPath.make");
-    let d = &s.doc().unwrap().doc;
-    let turns: Vec<f64> =
-        d.node(NodeId(c)).unwrap().children().unwrap().iter().map(|p| p.path_data().unwrap().subpaths[0].signed_area().signum()).collect();
+    let turns = turns(&s, c);
     assert_eq!(turns.len(), 6);
     for ring in turns.chunks(2) {
         assert_eq!(ring[0], -ring[1], "a hole runs against its outline: {turns:?}");
     }
-    // The rings in front run against the backmost one (#1197).
-    assert_eq!((turns[2], turns[4]), (-turns[0], -turns[0]), "{turns:?}");
+    // The rings are apart, so each runs the way it did.
+    assert_eq!(turns, drawn, "each contour keeps its direction");
 }
 /// `document.node {summary: true}` answers the `document.inspect` shape for one node:
 /// the same fields the full-tree summary carries, without serializing the whole tree.
@@ -3517,6 +3526,7 @@ fn command_lookup_timing() {
     println!("select.none: {runs:.0?} ns a command, median {:.0}", median(runs.clone()));
 }
 
+// test-lint: allow no-assertion a robustness test: a command may refuse `{}`, but must not panic
 #[test]
 fn every_command_survives_empty_params() {
     // Robustness: no command may panic on {} (with and without a selection).

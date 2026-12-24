@@ -458,6 +458,7 @@ fn only_live_type_drawn_in_a_carried_font_is_outlined_for_it() {
 proptest::proptest! {
     /// Reading any bytes as SVG text never panics: byte order marks with odd or unpaired UTF-16,
     /// declarations naming encodings, junk.
+    // test-lint: allow no-assertion a fuzz test: any bytes may decode or not; they only must not panic
     #[test]
     fn any_bytes_decode_or_fail_cleanly(
         head in proptest::sample::select(vec![&b""[..], &[0xfe, 0xff][..], &[0xff, 0xfe][..], &[0xef, 0xbb, 0xbf][..], &b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>"[..], &b"<?xml encoding='latin1"[..]]),

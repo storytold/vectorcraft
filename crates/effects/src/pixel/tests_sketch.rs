@@ -80,7 +80,7 @@ fn survives(id: &str, params: &[serde_json::Value]) {
 
 #[test]
 fn photocopy_copies_the_edges_of_dark_areas() {
-    assert_eq!(fx("sketch.photocopy", json!({})), PixelFx::Photocopy { detail: 7.0, darkness: 25.0 });
+    assert_eq!(fx("sketch.photocopy", json!({})), PixelFx::Photocopy { detail: 7.0, darkness: 8.0 });
     assert_eq!(fx("sketch.photocopy", json!({"detail": 1e308, "darkness": -5})), PixelFx::Photocopy { detail: 24.0, darkness: 1.0 });
     let (w, h) = (64, 16);
     let src = image(w, h, |x, _| grey(if x < 32 { 30 } else { 230 }));
@@ -118,27 +118,24 @@ fn stamp_prints_solid_black_and_white() {
 }
 
 #[test]
-fn charcoal_draws_bold_edges_and_sketches_the_midtones() {
-    assert_eq!(fx("sketch.charcoal", json!({})), PixelFx::Charcoal { thickness: 1.0, detail: 1.0, balance: 50.0 });
+fn charcoal_smears_dark_detail_and_leaves_flat_areas_paper() {
+    assert_eq!(fx("sketch.charcoal", json!({})), PixelFx::Charcoal { thickness: 1.0, detail: 5.0, balance: 50.0 });
     assert_eq!(
         fx("sketch.charcoal", json!({"thickness": 1e308, "detail": -5, "lightDarkBalance": "x"})),
         PixelFx::Charcoal { thickness: 7.0, detail: 0.0, balance: 50.0 }
     );
     let (w, h) = (64, 48);
-    // Black on the left, white on the right: a bold line at the edge, nothing in the white.
+    // Black on the left, white on the right: bold charcoal draws the edge and leaves both paper.
     let step = image(w, h, |x, _| grey(if x < 32 { 0 } else { 255 }));
-    let out = run("sketch.charcoal", json!({}), &step, w, h);
+    let out = run("sketch.charcoal", json!({"thickness": 7}), &step, w, h);
     assert!((28..36).any(|x| at(&out, w, x, 24) < 64), "edge");
-    assert!((48..64).all(|x| at(&out, w, x, 24) == 255), "white stays white");
-    // A midtone is sketched in strokes, more of it the more the balance reaches into the lights.
-    let mid = image(w, h, |_, _| grey(128));
-    let sketched = run("sketch.charcoal", json!({}), &mid, w, h);
-    let (n, total) = (black(&sketched), w * h);
-    assert!(n > total / 50 && n < total * 9 / 10, "{n} of {total}");
+    assert!((8..16).chain(48..64).all(|x| at(&out, w, x, 24) == 255), "flat areas stay paper");
+    // Detail in a midtone takes charcoal, the more the balance reaches into the lights.
+    let mid = image(w, h, |x, y| grey(if (x / 2 + y / 2) % 2 == 0 { 80 } else { 150 }));
     let darker = run("sketch.charcoal", json!({"lightDarkBalance": 100}), &mid, w, h);
     let lighter = run("sketch.charcoal", json!({"lightDarkBalance": 0}), &mid, w, h);
-    assert!(black(&darker) > black(&lighter));
-    assert_eq!(sketched, run("sketch.charcoal", json!({}), &mid, w, h), "deterministic");
+    assert!(black(&darker) > black(&lighter) + w * h / 4, "{} vs {}", black(&darker), black(&lighter));
+    assert_eq!(darker, run("sketch.charcoal", json!({"lightDarkBalance": 100}), &mid, w, h), "deterministic");
     let white = image(w, h, |_, _| grey(255));
     assert_eq!(black(&run("sketch.charcoal", json!({"lightDarkBalance": 0}), &white, w, h)), 0);
     survives(
@@ -170,9 +167,12 @@ fn bas_relief_lights_the_surfaces_facing_the_light() {
 #[test]
 fn sketch_filters_reach_beyond_nothing_they_do_not_paint() {
     for id in ["sketch.charcoal", "sketch.conteCrayon", "sketch.photocopy", "sketch.stamp"] {
-        let f = fx(id, json!({}));
-        assert_eq!(f.outset(Rect::new(0.0, 0.0, 50.0, 50.0)), 0.0, "{id} keeps the object's coverage");
-        assert!(f.reach(1.0).is_some_and(|r| r.is_finite() && r > 0.0), "{id} reach");
+        assert_eq!(fx(id, json!({})).outset(Rect::new(0.0, 0.0, 50.0, 50.0)), 0.0, "{id} keeps the object's coverage");
+    }
+    assert!(fx("sketch.stamp", json!({})).reach(1.0).is_some_and(|r| r.is_finite() && r > 0.0));
+    // These look for the object's edges in all of it.
+    for id in ["sketch.charcoal", "sketch.conteCrayon", "sketch.photocopy"] {
+        assert_eq!(fx(id, json!({})).reach(1.0), None, "{id}");
     }
 }
 
@@ -190,8 +190,8 @@ fn white(d: &[u8]) -> usize {
 #[test]
 fn conte_crayon_params_take_defaults_and_stay_in_range() {
     let defaults = PixelFx::ConteCrayon {
-        foreground: 12.0,
-        background: 10.0,
+        foreground: 11.0,
+        background: 7.0,
         texture: Texture::Canvas,
         scaling: 1.0,
         relief: 4.0,
@@ -221,7 +221,7 @@ fn conte_crayon_params_take_defaults_and_stay_in_range() {
         assert_eq!(fx("sketch.conteCrayon", junk.clone()), defaults, "{junk}");
     }
     let doc = crate::effect_info("sketch.conteCrayon").unwrap().params;
-    assert!(doc.contains("unverified") && doc.contains("foregroundLevel") && doc.contains("backgroundLevel"), "{doc}");
+    assert!(doc.contains("foregroundLevel") && doc.contains("backgroundLevel"), "{doc}");
 }
 
 /// A grey ramp: its shadows in black crayon, its highlights in white crayon, the midtones on grey
@@ -242,6 +242,7 @@ fn conte_crayon_draws_the_shadows_black_and_the_highlights_white() {
     // The relief shades the paper but keeps it grey.
     let lit = run("sketch.conteCrayon", json!({}), &src, w, h);
     assert_ne!(lit, out);
+    assert_eq!(lit.as_chunks::<4>().0.len(), w * h);
     assert!(lit.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
 }
 
@@ -260,20 +261,20 @@ fn conte_crayon_levels_spread_each_crayon_into_the_midtones() {
     assert!(white(&many) > white(&few) + w * h / 4, "{} vs {}", white(&many), white(&few));
 }
 
-/// The paper's texture, scale and inversion break the crayon differently; the relief is lit from
-/// the chosen side.
+/// The paper's texture, scale and inversion break the crayon differently where the paper has a
+/// relief; the relief is lit from the chosen side.
 #[test]
 fn conte_crayon_texture_options_change_the_paper() {
     let (w, h) = (64, 64);
     let mid = image(w, h, |x, y| grey((64 + x + y) as u8));
     let with = |p: serde_json::Value| run("sketch.conteCrayon", p, &mid, w, h);
-    let canvas = with(json!({"relief": 0}));
-    for other in [
-        json!({"relief": 0, "texture": "brick"}),
-        json!({"relief": 0, "texture": "sandstone"}),
-        json!({"relief": 0, "scaling": 200}),
-        json!({"relief": 0, "invert": true}),
-    ] {
+    let canvas = with(json!({"relief": 10}));
+    let papers = [json!({"texture": "brick"}), json!({"texture": "sandstone"}), json!({"scaling": 200}), json!({"invert": true})];
+    for mut other in papers {
+        // Without a relief the paper is smooth, whatever its texture.
+        other["relief"] = json!(0);
+        assert_eq!(with(other.clone()), with(json!({"relief": 0})), "{other}");
+        other["relief"] = json!(10);
         assert_ne!(with(other.clone()), canvas, "{other}");
     }
     let top = with(json!({"texture": "brick", "relief": 20, "lightDirection": "top"}));
