@@ -3038,7 +3038,8 @@ fn clip_stroke_in(
         return false;
     }
     if let Some(art) = drawn_art(symbols, n, false) {
-        return art.iter().any(|a| paints_stroke_at(a, p, tol)) && take(n.id);
+        // The art keeps the lock of each object it is drawn from.
+        return art.iter().any(|a| paints_stroke_at(a, p, tol, admits)) && take(n.id);
     }
     if let NodeKind::Group { children, clip: false } = &n.kind {
         return children.iter().enumerate().rev().any(|(i, c)| {
@@ -3050,17 +3051,17 @@ fn clip_stroke_in(
             hit
         });
     }
-    paints_stroke_at(n, p, tol) && take(n.id)
+    paints_stroke_at(n, p, tol, admits) && take(n.id)
 }
 
-/// Does path or compound path `n`, or one in plain group `n`, paint a stroke within `tol` of `p`,
-/// one with an opacity above 0?
-fn paints_stroke_at(n: &Node, p: Point, tol: f64) -> bool {
+/// Does path or compound path `n`, or one in plain group `n` that `admits` lets a click hit, paint a
+/// stroke within `tol` of `p`, one with an opacity above 0?
+fn paints_stroke_at(n: &Node, p: Point, tol: f64, admits: &dyn Fn(&Node) -> bool) -> bool {
     if !n.visible || n.opacity <= 0.0 {
         return false;
     }
     let (bp, rule) = match &n.kind {
-        NodeKind::Group { children, clip: false } => return children.iter().any(|c| paints_stroke_at(c, p, tol)),
+        NodeKind::Group { children, clip: false } => return children.iter().any(|c| admits(c) && paints_stroke_at(c, p, tol, admits)),
         NodeKind::Path { path, rule, guide: false, .. } if n.appearance.has_drawn_stroke() => (path.to_bezpath(), *rule),
         NodeKind::Compound { rule, .. } if n.appearance.has_drawn_stroke() => match n.stroke_path() {
             Some(bp) => (bp, *rule),

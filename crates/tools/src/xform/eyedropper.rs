@@ -521,7 +521,7 @@ fn effected_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &N
         return None;
     }
     s.spend(n.count())?;
-    let mut art = path_paint_art(n)?;
+    let mut art = path_paint_art(s.doc, n)?;
     s.spend(art.count())?;
     // Apply object opacity once after composing its paints.
     art.opacity = 1.0;
@@ -594,9 +594,16 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
 }
 
 /// Geometry for sampling, with one path per paint in appearance order. The hit-test
-/// preview groups plain paints together, which can move them below effected paints.
-fn path_paint_art(n: &Node) -> Option<Node> {
+/// preview groups plain paints together, which can move them below effected paints. A path that is
+/// drawn through the art its Transform effects make of it (scaled strokes, moved patterns, copies
+/// painted apart) is sampled in that art.
+fn path_paint_art(doc: &Document, n: &Node) -> Option<Node> {
     use vectorcraft_effects::{GeomContext, apply_geometry_with};
+    if vectorcraft_effects::has_transform_art(n) {
+        let mut art = vectorcraft_effects::reshape(Some(doc), n, None)?;
+        art.extras_mut().mask = None;
+        return Some(art);
+    }
     let (path, rule) = match &n.kind {
         NodeKind::Path { path, rule, .. } => (path.clone(), *rule),
         NodeKind::Compound { children, rule } => {
@@ -3356,6 +3363,40 @@ mod tests {
         let (selection, paint) = (Selection::default(), paint());
         let got = sample_color_at(&cx(&d, &selection, &paint), Point::new(160.0, 50.0)).unwrap().to_rgb();
         assert!(got.iter().zip([0.5, 1.0, 0.5]).all(|(g, w): (&f32, f32)| (g - w).abs() < 0.01), "green over paper: {got:?}");
+    }
+
+    /// A stroke that a Transform effect widens with Scale Strokes & Effects is sampled as wide as it
+    /// is drawn, on a clipping path and on a path of its own.
+    #[test]
+    fn a_stroke_widened_by_its_transform_samples_where_it_is_drawn() {
+        use vectorcraft_doc::Effect;
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_clip_region(vectorcraft_effects::reshaped_clip_outline);
+        let (green, blue) = (Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        for clips in [true, false] {
+            let mut d = Document::new(300.0, 300.0);
+            let layer = d.layers[0].id;
+            // The square is drawn from 50 to 250 and its 20 pt stroke 40 pt wide: from 30 to 70 on
+            // the left. A 20 pt stroke would end at 60.
+            let square = filled_rect(Rect::new(100.0, 100.0, 200.0, 200.0), Paint::None);
+            let mut stroked = Node::new(NodeId(0), NodeKind::Compound { children: vec![square], rule: Default::default() });
+            stroked.appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(green), 20.0).into();
+            stroked.appearance.effects.push(Effect {
+                id: "distort.transform".into(),
+                params: json!({"scaleH": 200, "scaleV": 200, "strokes": true}),
+                visible: true,
+            });
+            stroked.opacity = 0.5;
+            stroked.set_clipping_path(clips);
+            let art = (*filled_rect(Rect::new(0.0, 0.0, 300.0, 300.0), Paint::solid(blue))).clone();
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(stroked)]);
+            group.set_clips(clips);
+            renumber(&mut d, &mut group);
+            d.insert(Some(layer), usize::MAX, group).unwrap();
+            let (selection, paint) = (Selection::default(), paint());
+            let got = sample_color_at(&cx(&d, &selection, &paint), Point::new(65.0, 150.0)).unwrap().to_rgb();
+            assert!(got.iter().zip([0.0, 0.5, 0.5]).all(|(g, w): (&f32, f32)| (g - w).abs() < 0.01), "clips {clips}: {got:?}");
+        }
     }
 
     #[test]
