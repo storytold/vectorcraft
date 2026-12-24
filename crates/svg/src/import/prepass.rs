@@ -308,15 +308,7 @@ pub(super) fn prepass<'s>(
     }
     found.sublayers = elements().filter(|g| marked_layer(*g)).filter_map(|g| g.attribute("id")).map(str::to_string).collect();
     if intact {
-        let mut masks = HashMap::new();
-        for (g, mark) in elements().filter(|n| n.tag_name().name() == "g").filter_map(|g| Some((g, KnockoutMark::of(g)?))) {
-            let id = if g.ancestors().any(|a| a.tag_name().name() == "symbol") {
-                mark_in_symbol(svg, g, masks.entry(mark), &mut edits)
-            } else {
-                edits.id(svg, g)
-            };
-            found.knockouts.insert(id, mark);
-        }
+        found.knockouts = knockout_marks(svg, xml, &mut edits);
     }
     let symbols: HashSet<&str> = elements().filter(|n| n.tag_name().name() == "symbol").filter_map(|n| n.attribute("id")).collect();
     for u in elements().filter(|n| n.tag_name().name() == "use") {
@@ -364,6 +356,24 @@ pub(super) fn prepass<'s>(
         id_styles::preserve_matches(svg, xml, &mut edits, &mut found.warnings)?;
     }
     Ok((edits.apply(svg), found))
+}
+
+/// The marks our export left on the parts of knockout groups, by the id of the element or, in a
+/// symbol, of the mask that stands for its mark ([`mark_in_symbol`]).
+fn knockout_marks(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashMap<String, KnockoutMark> {
+    let mut masks = HashMap::new();
+    let groups = xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "g");
+    groups
+        .filter_map(|g| {
+            let mark = KnockoutMark::of(g)?;
+            let id = if g.ancestors().any(|a| a.tag_name().name() == "symbol") {
+                mark_in_symbol(svg, g, masks.entry(mark), edits)
+            } else {
+                edits.id(svg, g)
+            };
+            Some((id, mark))
+        })
+        .collect()
 }
 
 /// Marks `g`, a `<g>` in a `<symbol>`, with a mask, and returns the mask's id. usvg drops the ids of

@@ -9,8 +9,8 @@ use craft_svg::tree::draw::resvg;
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{
-    Appearance, CharStyle, Document, Guide, ImageBlob, ImageObject, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeAlign, Symbol,
-    TextKind, TextObject,
+    Appearance, CharStyle, Document, Effect, Guide, ImageBlob, ImageObject, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeAlign,
+    Symbol, TextKind, TextObject,
 };
 use vectorcraft_svg::{ExportOptions, ObjectIds, Styling, editing, export, export_full, import_with_report};
 use vectorcraft_testkit::raster::{Image, render_artboard};
@@ -488,6 +488,36 @@ fn a_translucent_knockout_group_keeps_its_isolation_setting() {
         let group = around.children().and_then(|c| c.first()).unwrap();
         assert_eq!((group.isolate, around.isolate), (inner, outer), "{svg}");
         assert_same_picture(&d, &back, &svg);
+    }
+}
+
+/// The mask and the effects of a knockout group are written on groups around it, which SVG isolates
+/// too: nothing comes back isolated unless the group was.
+#[test]
+fn a_masked_or_shadowed_knockout_group_keeps_its_isolation_setting() {
+    fn settings(n: &Node, out: &mut Vec<(Knockout, bool)>) {
+        let Some(children) = n.children() else { return };
+        out.push((n.knockout, n.isolate));
+        children.iter().for_each(|c| settings(c, out));
+    }
+    for (masked, isolate) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = blending_pair(&mut d);
+        children[0].blend = BlendMode::Multiply;
+        let mut group = knockout_group(&mut d, children);
+        group.isolate = isolate;
+        if masked {
+            let art = glass(&mut d, 5.0, [255, 255, 255]);
+            group.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        } else {
+            group.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        }
+        let svg = export(&page(d, group), &ExportOptions::default());
+        let (back, _) = import_with_report(&svg).unwrap();
+        let mut found = vec![];
+        settings(back.layers[0].children().and_then(|c| c.last()).unwrap(), &mut found);
+        assert!(found.contains(&(Knockout::On, isolate)), "masked {masked}: {found:?} {svg}");
+        assert!(isolate || found.iter().all(|(_, isolate)| !isolate), "masked {masked}: {found:?} {svg}");
     }
 }
 

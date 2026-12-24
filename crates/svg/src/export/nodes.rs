@@ -1030,7 +1030,7 @@ impl Writer<'_> {
         let masks = MaskLog::masks(self, of, |w| vec![Some(if is_shared { w.shared_mask_def(m, &region) } else { w.mask_def(m, &region) })]);
         let mid = masks.ids.first().and_then(Option::as_deref).unwrap_or_default();
         let blend = self.attrs(&blend);
-        let mixes = self.mixes(n);
+        let mixes = self.wrapper_mixes(n);
         self.line(&format!("<g mask=\"url(#{mid})\"{mixes}{blend}>"));
         self.depth += 1;
         self.spanning_rect(&bare, &region);
@@ -1378,13 +1378,20 @@ impl Writer<'_> {
         Some(own + inner)
     }
 
-    /// The [`MIXES`] attribute of the element of `n`, when SVG isolates it and the canvas doesn't.
+    /// The [`MIXES`] attribute of the element of `n`, when SVG isolates it and the canvas doesn't. A
+    /// knockout group has its own mark ([`KnockoutMark`]) or comes back isolated.
     pub(super) fn mixes(&self, n: &Node) -> &'static str {
+        if n.knocks_out(self.knockout) { "" } else { self.wrapper_mixes(n) }
+    }
+
+    /// The [`MIXES`] attribute of the groups around the element of `n` that hold its mask and its
+    /// effects, when SVG isolates them and the canvas doesn't.
+    pub(super) fn wrapper_mixes(&self, n: &Node) -> &'static str {
         let clips = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
         let masked = n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
         let is_isolated = clips || masked || n.opacity < 1.0 || n.blend != BlendMode::Normal || has_raster(&n.appearance.effects);
         // SVG Tiny has no blend modes.
-        if is_isolated && !n.isolate && !n.knocks_out(self.knockout) && !self.tiny() && n.blends_through() { MIXES_ATTR } else { "" }
+        if is_isolated && !n.isolate && !self.tiny() && n.blends_through() { MIXES_ATTR } else { "" }
     }
 
     /// Props of a group (or layer): a knockout group is isolated, a hidden one not displayed.
