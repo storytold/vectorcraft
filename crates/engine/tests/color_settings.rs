@@ -3259,14 +3259,14 @@ fn an_unusable_embedded_profile_is_reported_instead_of_converted() {
 /// larger one.
 #[test]
 fn an_image_converted_without_black_point_compensation_is_reported() {
-    const DEST: &str = "Test Image CMYK Without Saturation Readback";
+    const DEST: &str = "Test Image CMYK Without Measurable Black";
     let _g = settings();
     let _reset = ColorSettingsReset { profile: Some(DEST), paths: vec![] };
-    cms::register_icc(&cmyk_without_saturation_readback().unwrap(), Some(DEST.into())).unwrap();
+    cms::register_icc(&cmyk_without_measurable_black().unwrap(), Some(DEST.into())).unwrap();
     let source = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
     for (bpc, side) in [(true, 16), (true, 300), (false, 16)] {
         let mut s = session();
-        exec(&mut s, "edit.colorSettings", json!({"cmyk": DEST, "intent": "saturation", "bpc": bpc, "cmykPolicy": "convert"}));
+        exec(&mut s, "edit.colorSettings", json!({"cmyk": DEST, "intent": "relative", "bpc": bpc, "cmykPolicy": "convert"}));
         let tiff = cmyk_tiff(side, [0, 255, 0, 0], Some(&source));
         let r = exec(&mut s, "file.place", json!({"name": "magenta.tif", "dataBase64": b64(&tiff)}));
         let images = &s.doc().unwrap().doc.images;
