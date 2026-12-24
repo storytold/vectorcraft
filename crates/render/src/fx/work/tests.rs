@@ -135,7 +135,7 @@ fn the_mask_of_an_inner_glow_holds_the_symbols_that_cast_it() {
     assert!(once > 0, "the brush draws symbols");
     let d = scattered(vec![inner_glow()]);
     let whole = draw(&mut Renderer::new(), &d, 1000, &plain());
-    assert!(whole.pixels.chunks_exact(4).any(|p| p[0] > 40), "the glow paints red");
+    assert!(whole.pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 40), "the glow paints red");
     // One draw of the symbols for the stroke and one for its glow.
     let full = draw(&mut Renderer::new(), &d, 2 * once, &plain());
     assert!(full.pixels == whole.pixels, "the glow shows with room for its symbols once");
