@@ -1516,6 +1516,29 @@ mod mask_tests {
         assert!(magenta.overprint && magenta.paint.is_none(), "{magenta:?}");
     }
 
+    /// The overprinting fill of a clipping path counts on the plates it puts no ink on too, before the
+    /// art it clips.
+    #[test]
+    fn plates_take_the_stand_in_paint_of_a_clipping_path_from_one_row() {
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let square = |id: u64, color: Color, overprint: bool| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(id), shape, Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            Arc::new(n)
+        };
+        let children = vec![square(901, Color::cmyk(1.0, 0.0, 0.0, 0.0), true), square(902, Color::cmyk(0.0, 1.0, 0.0, 0.0), false)];
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = ColorMode::Cmyk;
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(Node::new(NodeId(903), NodeKind::Group { children, clip: true }))]));
+        let separator = Separator::new(&d, &PrintSettings::default(), false);
+        let stand_in = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true, &|_| false).unwrap();
+        assert!(matches!(stand_in("Cyan").paint, Paint::Solid { .. }));
+        let magenta = stand_in("Magenta");
+        assert!(magenta.overprint && magenta.paint.is_none(), "{magenta:?}");
+    }
+
     /// An overprinting gradient whose stops are all at 0% opacity shows on no plate, so each plate
     /// takes a dense pattern's color from the row after it.
     #[test]

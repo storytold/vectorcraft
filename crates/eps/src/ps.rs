@@ -77,16 +77,21 @@ pub(crate) fn push_path(s: &mut String, bp: &BezPath, places: u32) {
 
 /// Append the matrix operand of the placement `m` of a pattern's tile, to nine decimals: a tile
 /// drawn at a small scale keeps its size and place. A scale or slant too small for those keeps nine
-/// digits, unless it is what rounding left of a turn.
+/// digits, unless it is what rounding left of a turn. One without which the tile would be flat is
+/// always kept.
 pub(crate) fn push_placement(s: &mut String, m: Affine) {
     let coeffs = m.as_coeffs();
     let largest = coeffs.iter().take(4).fold(0.0_f64, |most, v| most.max(v.abs()));
+    let [a, b, c, d, ..] = coeffs.map(|v| v / largest);
+    // Whether the area rests on the first and last coefficients, or on the two between them.
+    let (straight, crossed) = ((a * d).abs() > 1e-9 * (b * c).abs(), (b * c).abs() > 1e-9 * (a * d).abs());
     s.push('[');
     for (i, v) in coeffs.into_iter().enumerate() {
         if i > 0 {
             s.push(' ');
         }
-        if i < 4 && v.is_finite() && v.abs() < 1e-4 && v.abs() > largest * 1e-14 {
+        let needed = if matches!(i, 0 | 3) { straight } else { crossed };
+        if i < 4 && v != 0.0 && v.is_finite() && v.abs() < 1e-4 && (needed || v.abs() > largest * 1e-14) {
             let places = (8.0 - v.abs().log10().floor()).min(300.0) as usize;
             let digits = format!("{v:.places$}");
             s.push_str(digits.trim_end_matches('0').trim_end_matches('.'));
@@ -277,6 +282,10 @@ mod tests {
         assert_eq!(written([-1.234_567_891_2e-7, 0.0, 2.5e-5, 3.0, 0.0, 0.0]), "[-0.000000123456789 0 0.000025 3 0 0]");
         assert_eq!(written([6e-17, 1.0, -1.0, 6e-17, 0.0, 0.0]), "[0 1 -1 0 0 0]");
         assert_eq!(written([4.0, 0.0, 0.0, 4.0, 0.0, 1e-10]), "[4 0 0 4 0 0]");
+        // A tile far wider than it is tall, placed upright, turned and slanted.
+        assert_eq!(written([1e-10, 0.0, 0.0, 1e5, 0.0, 0.0]), "[0.0000000001 0 0 100000 0 0]");
+        assert_eq!(written([6e-12, 1e5, -1e-10, 6e-27, 0.0, 0.0]), "[0 100000 -0.0000000001 0 0 0]");
+        assert_eq!(written([1e-10, 1e5, 0.0, 1e5, 0.0, 0.0]), "[0.0000000001 100000 0 100000 0 0]");
     }
 
     #[test]
