@@ -100,7 +100,13 @@ impl Interp<'_> {
         use Op::*;
         match op {
             Gsave => self.gsave()?,
-            Grestore => self.grestore_to_save()?,
+            Grestore => {
+                let unpainted = self.out.unpainted(self.saved.len(), &self.g.clips);
+                self.grestore_to_save()?;
+                if let Some(path) = unpainted {
+                    self.out.push(path, &self.g.clips);
+                }
+            }
             GrestoreAll => self.grestore_all()?,
             InitGraphics => {
                 let font = self.g.font.take();
