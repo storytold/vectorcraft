@@ -777,6 +777,25 @@ proptest! {
         let bytes = vectorcraft_freehand::synth::compound_children(children, nodes);
         prop_assert_eq!(freehand_artboards("FreeHand compound children", &bytes)?, Some(1));
     }
+
+    #[test]
+    fn freehand_path_text_renders_and_exports(text in "\\PC{0,12}", version in 9u8..=11) {
+        let bytes = vectorcraft_freehand::synth::text_on_path(&text, version);
+        prop_assert_eq!(freehand_artboards("FreeHand text on a path", &bytes)?, Some(1));
+        // The text itself opens as one line of type on a path, or as nothing when it is empty.
+        let doc = vectorcraft_engine::cmd::fileio::load("x.fh9", &bytes).unwrap().doc;
+        let mut lines: Vec<String> = Vec::new();
+        doc.walk(|n| {
+            if let vectorcraft_doc::NodeKind::Text(t) = &n.kind
+                && matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. })
+            {
+                lines.push(t.runs.iter().map(|r| r.text.as_str()).collect());
+            }
+        });
+        let pdf = vectorcraft_engine::export_pdf(&doc, &vectorcraft_pdf::PdfOptions::default());
+        prop_assert!(pdf.is_ok(), "{:?}", pdf.err());
+        prop_assert_eq!(lines, if text.is_empty() { vec![] } else { vec![text] });
+    }
 }
 
 /// Run the same import, render and export checks for every input. Damaged files

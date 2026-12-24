@@ -1137,7 +1137,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - `.ai` and EPS open: some live constructs come in as their drawn look: Scatter, Pattern and Bristle brushes and several kinds of Art brush on paths; a path's own brush settings; dynamic symbol changes from other apps; and graph data in legacy files;
 
-- FreeHand import is partial: placed images, tile fills, arrowheads and brushes are left out, versions before 8 are refused, and files with text effects, version 8 files with a placed image or text on a path, and version 8 and 9 files with a contour gradient fail;
+- FreeHand import is partial: placed images, tile fills, arrowheads and brushes are left out, text on a path is laid out again from the start of its path, versions before 8 are refused, and files with text effects, version 8 files with a placed image or text on a path, and version 8 and 9 files with a contour gradient fail;
 
 - PDF editable import: replacement text over several lines or styles and general mixed-direction paragraphs are approximate;
 
