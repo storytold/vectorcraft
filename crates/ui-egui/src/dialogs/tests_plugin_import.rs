@@ -525,7 +525,8 @@ fn file_open_refuses_an_importer_s_file_past_the_limit_before_reading_it() {
 }
 
 /// Where only the start of a file can be read, File › Open looks at an importer's file up to the
-/// importer's input limit first. A file that ends within it is not read a second time.
+/// importer's input limit first, or up to the FreeHand limit where that is smaller (32-bit builds).
+/// A file that ends within it is not read a second time.
 #[test]
 fn file_open_reads_an_importer_s_file_within_the_limit_once() {
     let mut app = app();
@@ -539,6 +540,7 @@ fn file_open_reads_an_importer_s_file_within_the_limit_once() {
     }));
     crate::io::open_path(&mut app, "small.tuo").unwrap();
     assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0));
-    assert_eq!(*reads.borrow(), [vectorcraft_plugins::import::MAX_INPUT_BYTES + 1]);
+    let first = vectorcraft_plugins::import::MAX_INPUT_BYTES.min(vectorcraft_engine::cmd::fileio::freehand_input_limit());
+    assert_eq!(*reads.borrow(), [first + 1]);
     app.run("plugin.remove", json!({"id": "test.ui.once"})).unwrap();
 }
