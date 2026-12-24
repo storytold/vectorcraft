@@ -11624,9 +11624,10 @@ If the edit's automatic Text Wrap passes exceed their shared work limit, the edi
 Symbol copies with sampled colors become editable artwork, including nested symbol art. Sampled copies in perspective
 or with visible effects on their own fills or strokes stay linked. Both commands return their IDs, including copies
 in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Object Expand reports the
-final IDs after applying effects that make copies. When Object Expand also expands a group around the Repeater that has
-a geometry effect, a sampled copy with a geometry effect on its own topmost fill or stroke becomes the editable art it
-draws there; it stays linked when only the Repeater is expanded. In such a group these copies still stay linked: a copy
+final IDs after applying effects that make copies. When Object Expand also expands a geometry effect of the Repeater
+itself or of a group around it, a sampled copy with a geometry effect on its own topmost fill or stroke, visible and
+with an opacity above 0, becomes the editable art it draws there; without such an effect it stays linked. With one,
+these copies still stay linked: a copy with a visible 3D effect (Extrude & Bevel, Inflate, Rotate or Revolve); a copy
 whose linked opacity mask, or that of an object in its art, holds an image, a symbol instance, a live object or type
 with inline graphics (a disabled mask counts too); a copy with an image in its art that has a linked opacity mask; a
 copy of a symbol inside that symbol's own art; and the copies past the 262,144 objects that the art of such copies and
@@ -17768,6 +17769,17 @@ and form a basis with a finite inverse. Keep this key when reapplying parameters
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"artistic.roughPastels","params":{"relief":12,"textureImage":{"path":"/tmp/texture.png"}}}}}
 ```
+
+A Transform effect (`distort.transform`) scales, rotates and reflects about the `reference` point of a box: the bounds
+of the art, grown by what the visible raster effects listed before it in the same list paint past the art. Rasterize,
+SVG filters and Radial Blur do not grow it, and after a Transform effect that makes copies the earlier effects count at
+their own distances. While the Transform effect stores no `_rasterEffects`, `effect.remove` and hiding a raster effect
+take it out of the box, so the art can move. Where export,
+Object › Expand Appearance or another command keeps what a raster effect paints and takes only the effect out of the list,
+it stores the effect, with the Transform effects between the two, on the Transform effect as
+`_rasterEffects: [{id, params, visible}, …]`, and the art keeps its place. The box then takes in what the stored
+effects paint in place of what the raster effects still listed paint, so removing or hiding a listed one does not change
+the box. Keep this key when reapplying parameters returned by `effect.list`.
 
 ## Linked images
 

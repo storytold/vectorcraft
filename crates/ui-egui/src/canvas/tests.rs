@@ -4918,6 +4918,7 @@ fn appearance_of_black_on_screen_shows_pure_black_as_rgb_black() {
     fill(&mut app, [0, 0, 0, 100]);
     let accurate = middle(&mut app).expect("the first frame renders the art");
     assert!(near(accurate, shown([0.0, 0.0, 0.0, 1.0])), "accurate: through the CMYK profile, {accurate:?}");
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(accurate[..3].iter().all(|v| *v > 10), "accurate: a dark grey, {accurate:?}");
     app.run("prefs.set", json!({"key": "blackOnScreen", "value": "rich"})).unwrap();
     assert_eq!(middle(&mut app).expect("the preference change re-renders"), [0, 0, 0, 255], "rich: RGB black");

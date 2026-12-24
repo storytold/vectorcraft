@@ -555,12 +555,13 @@ pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
     (triangle.closed && straight).then_some([a.p, b.p, c.p])
 }
 
-/// Move piece `n` of an image that [`mesh_warp_image`] cut into any number of cells
-/// ([`warp_piece_corners`]) through point map `f`, as that function places a piece: the image takes
-/// the affine map from the corners of the piece in its pixels to where `f` takes them, so pieces
-/// that share a corner still meet there, and the triangle that clips it reaches past them again. A
-/// piece whose triangle does not match one of a cell takes `f` at the triangle's own corners. Other
-/// objects, a piece without an area and one that `f` takes out of the finite plane stay as they are.
+/// Move piece `n` of an image that [`mesh_warp_image`] cut into cells ([`warp_piece_corners`])
+/// through point map `f`, as that function places a piece: the image takes the affine map from the
+/// corners of the piece in its pixels to where `f` takes them, so pieces that share a corner still
+/// meet there, and the triangle that clips it reaches past them again. With more than 150 cells along
+/// each side, a few pieces scaled since they were cut can take the corners of a cell of nearly the
+/// same size, because the piece does not tell which it is ([`overlap_misfit`]). A piece whose triangle
+/// does not match one of a cell takes `f` at the triangle's own corners. Other objects, a piece without an area and one that `f` takes out of the finite plane stay as they are.
 pub fn move_warp_piece(n: &mut Node, f: &dyn Fn(Point) -> Point) {
     let Some(clipped) = warp_piece_corners(n) else { return };
     let Some([clip, image]) = n.children_mut().map(Vec::as_mut_slice) else { return };
