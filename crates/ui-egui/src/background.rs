@@ -1186,7 +1186,7 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
         }
     };
     Some(export_progress::Shown {
-        title: format!("{}…", crate::i18n::msg(&first.label)),
+        title: format!("{}…", crate::i18n::msg_job(&first.label)),
         step: tl!("Encoding and writing the file…").to_string(),
         fraction,
         counts,
