@@ -444,16 +444,20 @@ pub(crate) fn raster_fx_below(n: &Node, row: usize) -> Vec<RasterFx> {
     std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects_of(e, n.id.0)).collect()
 }
 
-/// Remove the raster effects that [`raster_fx_below`] lists.
+/// Remove the raster effects that [`raster_fx_below`] lists. Its Transform effects keep their
+/// reference points ([`effects::pin_transforms`]).
 pub(crate) fn strip_raster_below(n: &mut Node, row: usize) {
+    effects::pin_transforms(n);
     n.appearance.effects.retain(|e| !effects::is_raster(&e.id));
     for it in n.appearance.items.iter_mut().take(row) {
         it.effects_mut().retain(|e| !effects::is_raster(&e.id));
     }
 }
 
-/// Remove the raster effects of the fills and strokes of `n` from `row` up.
+/// Remove the raster effects of the fills and strokes of `n` from `row` up. Its Transform effects
+/// keep their reference points ([`effects::pin_transforms`]).
 pub(crate) fn strip_raster_rows(n: &mut Node, row: usize) {
+    effects::pin_transforms(n);
     for it in n.appearance.items.iter_mut().skip(row) {
         it.effects_mut().retain(|e| !effects::is_raster(&e.id));
     }
@@ -466,8 +470,10 @@ pub(crate) fn strip_raster(n: &mut Node, members: bool) {
 }
 
 /// Keep the effects of `n` (its own and its fills' and strokes') that `keep` accepts and, with
-/// `members`, of everything inside it.
+/// `members`, of everything inside it. The Transform effects among them keep their reference points
+/// ([`effects::pin_transforms`]).
 fn retain_effects(n: &mut Node, members: bool, keep: &dyn Fn(&Effect) -> bool) {
+    effects::pin_transforms(n);
     n.appearance.effects.retain(keep);
     for it in &mut n.appearance.items {
         it.effects_mut().retain(keep);

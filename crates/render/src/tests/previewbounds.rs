@@ -1051,6 +1051,11 @@ fn raster_effects_in_blends_repeats_and_envelopes_measure_as_they_are_painted() 
     for kind in ["blend", "grid", "mirror", "unclipped repeater", "envelope"] {
         assert_live_object_takes_in_shadows(kind, &member_square(&[]), &member_square(&fx));
     }
+    // An envelope draws the shadow that a live object in it has itself.
+    for inner in ["blend", "grid", "envelope"] {
+        let shadowed = |d: &mut Document, _: f64| with(live_object(d, inner, &member_square(&[])), &fx);
+        assert_live_object_takes_in_shadows("envelope", &|d, _| live_object(d, inner, &member_square(&[])), &shadowed);
+    }
     // A clipped Repeater paints nothing past its boundary, and gives an image no room for it.
     for image in [false, true] {
         let mut d = doc();
