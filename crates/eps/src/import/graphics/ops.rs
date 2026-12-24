@@ -156,18 +156,18 @@ impl Interp<'_> {
             GStateNew => {
                 self.spend_elements(self.g.path.elements().len())?;
                 self.alloc(std::mem::size_of_val(self.g.path.elements()))?;
-                self.push(Obj::GState(Rc::new(self.g.clone())))?;
+                self.push(self.g.to_object())?;
             }
             CurrentGState => {
                 self.pop()?;
                 self.spend_elements(self.g.path.elements().len())?;
                 self.alloc(std::mem::size_of_val(self.g.path.elements()))?;
-                self.push(Obj::GState(Rc::new(self.g.clone())))?;
+                self.push(self.g.to_object())?;
             }
             SetGState => match self.pop()? {
                 Obj::GState(g) => {
                     self.spend_elements(g.path.elements().len())?;
-                    self.g = (*g).clone();
+                    self.g = GState::from_object(&g);
                 }
                 _ => return ps_err("typecheck", ""),
             },

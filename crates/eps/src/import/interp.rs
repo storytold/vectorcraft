@@ -50,6 +50,40 @@ pub(crate) fn with_ops_limit<R>(limit: u64, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The most memory the objects a program holds take at one time on this thread ([`MAX_MEMORY`]
+    /// unless a test lowered it).
+    static LIVE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_MEMORY) };
+}
+
+/// The most memory (bytes) the strings, arrays, dictionaries and graphics states a program holds
+/// take at one time: [`MAX_MEMORY`].
+#[cfg(not(test))]
+const fn max_live() -> usize {
+    MAX_MEMORY
+}
+
+/// The most memory (bytes) the strings, arrays, dictionaries and graphics states a program holds
+/// take at one time: [`LIVE_LIMIT`] of this thread.
+#[cfg(test)]
+fn max_live() -> usize {
+    LIVE_LIMIT.get()
+}
+
+/// Runs `f` with [`max_live`] set to `limit` on this thread, and restores it afterwards.
+#[cfg(test)]
+pub(crate) fn with_live_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LIVE_LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(LIVE_LIMIT.replace(limit));
+    f()
+}
+
 /// More operations a file may run for each byte of its program: a large file that draws a lot
 /// runs proportionally more, and stays bounded by its length.
 const OPS_PER_BYTE: u64 = 64;
@@ -66,12 +100,18 @@ pub(crate) const MAX_GSAVE: usize = 1000;
 /// Most read-only procedures remembered (see `Interp::readonly`); each keeps its procedure.
 const MAX_READONLY: usize = 1 << 16;
 /// Most memory (bytes) a program may ask for in all: strings, arrays, decoded data, images,
-/// saved paths.
+/// saved paths. The strings, arrays and dictionaries a program holds at one time have a limit of
+/// their own, as large ([`max_live`]).
 const MAX_MEMORY: usize = 1 << 30;
 
 pub(crate) struct Interp<'a> {
     /// The list of the arrays and dictionaries made since this started ([`super::obj::track`]).
     made: u64,
+    /// The bytes of the strings, arrays and dictionaries alive on this thread when this started
+    /// ([`super::obj::live_bytes`]).
+    live_before: usize,
+    /// The program's own file, one object whatever number of times `currentfile` gives it.
+    pub own_file: Rc<RefCell<Stream>>,
     pub lex: Lexer<'a>,
     /// The files being run (`cvx exec`), innermost last: the program reads from the last one, and
     /// it is `currentfile` while it runs.
@@ -186,6 +226,7 @@ const CATEGORIES: &str = "Category Generic Font CIDFont CMap FontSet Encoding Fo
 impl<'a> Interp<'a> {
     pub fn new(src: &'a [u8], g: GState, out: Out) -> Self {
         let made = super::obj::track();
+        let live_before = super::obj::live_bytes();
         let system = new_dict();
         // The standard encodings are also instances of the Encoding category, the same arrays
         // (PLRM 3rd ed., §3.9.2 and `findencoding`, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>).
@@ -247,6 +288,8 @@ impl<'a> Interp<'a> {
         }
         Self {
             made,
+            live_before,
+            own_file: Rc::new(RefCell::new(Stream::Current)),
             lex: Lexer::new(src),
             running: vec![],
             stack: vec![],
@@ -451,7 +494,13 @@ impl<'a> Interp<'a> {
         self.allocated = self.allocated.saturating_sub(bytes);
     }
 
+    /// Count one operation, and check what the program holds by then: the entries and elements made
+    /// from operands are counted where they are held ([`super::obj::live_bytes`]), not by
+    /// [`Self::alloc`].
     fn tick(&mut self) -> Res {
+        if super::obj::live_bytes().saturating_sub(self.live_before) > max_live() {
+            return Err(PsError::Limit("the program uses too much memory"));
+        }
         self.spend(1)
     }
 

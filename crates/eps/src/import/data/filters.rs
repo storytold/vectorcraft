@@ -25,9 +25,26 @@ pub(super) fn io<T>(at: &str) -> Res<T> {
     ps_err("ioerror", at)
 }
 
+/// The work a run of a filter did that neither its source nor its result shows, for the caller to
+/// count.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Cost {
+    /// The bytes it had made, whether or not it went on to fail.
+    pub(super) made: usize,
+    /// The other work, as the bytes that would take as long.
+    pub(super) searched: usize,
+}
+
 /// The bytes `RunLengthDecode` makes of `raw`, and how many it read.
-fn run_length(raw: &[u8]) -> Res<(Vec<u8>, usize)> {
+fn run_length(raw: &[u8], cost: &mut Cost) -> Res<(Vec<u8>, usize)> {
     let mut out = vec![];
+    let used = run_length_into(raw, &mut out);
+    cost.made = out.len();
+    Ok((out, used?))
+}
+
+/// The bytes `RunLengthDecode` makes of `raw` added to `out`, and how many it read.
+fn run_length_into(raw: &[u8], out: &mut Vec<u8>) -> Res<usize> {
     let mut i = 0;
     while let Some(&n) = raw.get(i) {
         i += 1;
@@ -48,11 +65,11 @@ fn run_length(raw: &[u8]) -> Res<(Vec<u8>, usize)> {
             return Err(PsError::Limit("decoded data is too large"));
         }
     }
-    Ok((out, i))
+    Ok(i)
 }
 
 /// zlib data inflated, and how many bytes of `raw` it took.
-fn flate(raw: &[u8]) -> Res<(Vec<u8>, usize)> {
+fn flate(raw: &[u8], cost: &mut Cost) -> Res<(Vec<u8>, usize)> {
     let mut z = flate2::Decompress::new(true);
     let mut out = Vec::with_capacity(raw.len().saturating_mul(3).min(max_data()));
     loop {
@@ -61,7 +78,9 @@ fn flate(raw: &[u8]) -> Res<(Vec<u8>, usize)> {
             out.reserve(256 * 1024);
         }
         let input = raw.get(z.total_in() as usize..).unwrap_or_default();
-        let status = z.decompress_vec(input, &mut out, flate2::FlushDecompress::None).map_err(|_| PsError::Ps("ioerror", "FlateDecode".into()))?;
+        let status = z.decompress_vec(input, &mut out, flate2::FlushDecompress::None);
+        cost.made = out.len();
+        let status = status.map_err(|_| PsError::Ps("ioerror", "FlateDecode".into()))?;
         if out.len() > max_data() {
             return Err(PsError::Limit("decoded data is too large"));
         }
@@ -75,7 +94,7 @@ fn flate(raw: &[u8]) -> Res<(Vec<u8>, usize)> {
 }
 
 /// LZW data (`EarlyChange` 1) decoded, and how many bytes of `raw` it took.
-fn lzw(raw: &[u8]) -> Res<(Vec<u8>, usize)> {
+fn lzw(raw: &[u8], cost: &mut Cost) -> Res<(Vec<u8>, usize)> {
     let mut out = vec![];
     let used = lzw_into(raw, &mut |bytes| {
         out.extend_from_slice(bytes);
@@ -83,8 +102,9 @@ fn lzw(raw: &[u8]) -> Res<(Vec<u8>, usize)> {
             return Err(PsError::Limit("decoded data is too large"));
         }
         Ok(())
-    })?;
-    Ok((out, used))
+    });
+    cost.made = out.len();
+    Ok((out, used?))
 }
 
 /// LZW data (`EarlyChange` 1) decoded into `sink` as it goes, and how many bytes of `raw` it
@@ -214,15 +234,18 @@ const MAX_DCT_PIXELS: u64 = 1 << 27;
 /// A JPEG's pixels (gray, RGB or CMYK, 8 bits) with its channel count, and how many bytes of
 /// `raw` it took. A CMYK JPEG gives its samples as stored, for the image's Decode array to read
 /// (Adobe's CMYK JPEGs store them inverted, which a Decode array of `[1 0 1 0 1 0 1 0]` undoes).
-fn dct(raw: &[u8]) -> Res<(Vec<u8>, usize, u8)> {
+fn dct(raw: &[u8], cost: &mut Cost) -> Res<(Vec<u8>, usize, u8)> {
     let end = find(raw, &[0xFF, 0xD9]).map_or(raw.len(), |e| e + 2);
     let jpeg = raw.get(..end).unwrap_or_default();
     // The header's size is checked before either decoder allocates for it (a progressive JPEG keeps
     // its coefficients besides its output).
     let size = image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg).into_dimensions();
-    if size.is_ok_and(|(w, h)| u64::from(w) * u64::from(h) > MAX_DCT_PIXELS) {
+    let pixels = size.map_or(0, |(w, h)| u64::from(w) * u64::from(h));
+    if pixels > MAX_DCT_PIXELS {
         return Err(PsError::Limit("decoded data is too large"));
     }
+    // A decoder doesn't say how far it came before it failed: all of the image.
+    cost.made = usize::try_from(pixels * 4).unwrap_or(usize::MAX);
     // `cmyk` gives the ink amounts of inverted samples: inverted back, they are the samples.
     if jpeg_components(jpeg) == Some(4)
         && let Some(inks) = ImageBlob::new("image/jpeg", jpeg.to_vec()).cmyk()
@@ -239,7 +262,7 @@ fn dct(raw: &[u8]) -> Res<(Vec<u8>, usize, u8)> {
 /// `Rows`; without it they end after `Rows` rows, or at the end of the data when `Rows` is 0.
 /// Damaged data ends the rows: those decoded before it are kept, and damage in the first row is an
 /// `ioerror`. Rows that would take more than [`max_data`] bytes are refused.
-fn fax(raw: &[u8], settings: CcittParams) -> Res<(Vec<u8>, usize)> {
+fn fax(raw: &[u8], settings: CcittParams, cost: &mut Cost) -> Res<(Vec<u8>, usize)> {
     let row = (settings.columns as usize).div_ceil(8).max(1);
     let most = u32::try_from(max_data() / row).unwrap_or(u32::MAX);
     if !settings.end_of_block && settings.rows > i64::from(most) {
@@ -250,9 +273,19 @@ fn fax(raw: &[u8], settings: CcittParams) -> Res<(Vec<u8>, usize)> {
     // With `EndOfBlock` the rows end at the end-of-block code, whatever `Rows` says.
     let params = if settings.end_of_block { CcittParams { rows: 0, ..settings } } else { settings };
     // The decoder reads the RTC of Group 3 two-dimensional data as rows: it gets the data before it.
-    let rtc = if settings.k > 0 && settings.end_of_block { rtc(raw) } else { None };
+    let rtc = if settings.k > 0 && settings.end_of_block {
+        let found = rtc(raw);
+        // The search reads bit by bit, to the end of the data when there is no RTC.
+        cost.searched = found.map_or(raw.len(), |(_, end)| end).saturating_mul(8);
+        found
+    } else {
+        None
+    };
     let data = rtc.and_then(|(cut, _)| raw.get(..cut)).unwrap_or(raw);
     let out = craft_stream_codecs::decode_ccitt_raw(data, &params, rows).map_err(|_| PsError::Limit("decoded data is too large"))?;
+    cost.made = out.data.len();
+    // One bit can make a row, and a narrow row is one byte: each row counts as one operation.
+    cost.searched = cost.searched.saturating_add((out.rows_decoded as usize).saturating_mul(64));
     if out.rows_decoded > most {
         return Err(PsError::Limit("decoded data is too large"));
     }
@@ -463,8 +496,9 @@ pub(super) fn fax_settings(d: Option<&DictRef>) -> Res<CcittParams> {
     })
 }
 
-/// The bytes `f` decodes from `raw`, how many it read, and the channels of a decoded JPEG.
-pub(super) fn decode(f: &Filter, raw: &[u8]) -> Res<(Vec<u8>, usize, Option<u8>)> {
+/// The bytes `f` decodes from `raw`, how many it read, and the channels of a decoded JPEG. `cost`
+/// gets the work it did, also when it fails.
+pub(super) fn decode(f: &Filter, raw: &[u8], cost: &mut Cost) -> Res<(Vec<u8>, usize, Option<u8>)> {
     let (data, used) = match &*f.name {
         "ASCIIHexDecode" => {
             let end = raw.iter().position(|b| *b == b'>');
@@ -477,20 +511,20 @@ pub(super) fn decode(f: &Filter, raw: &[u8]) -> Res<(Vec<u8>, usize, Option<u8>)
             text.push_str("~>");
             (ps::ascii85_decode(&text).ok_or(PsError::Ps("ioerror", "ASCII85Decode".into()))?, end.map_or(raw.len(), |e| e.end))
         }
-        "RunLengthDecode" => run_length(raw)?,
+        "RunLengthDecode" => run_length(raw, cost)?,
         "FlateDecode" | "LZWDecode" => {
-            let (data, used) = if &*f.name == "FlateDecode" { flate(raw)? } else { lzw(raw)? };
+            let (data, used) = if &*f.name == "FlateDecode" { flate(raw, cost)? } else { lzw(raw, cost)? };
             match f.predictor {
                 Some(p) => (p.undo(&data), used),
                 None => (data, used),
             }
         }
         "DCTDecode" => {
-            let (d, used, channels) = dct(raw)?;
+            let (d, used, channels) = dct(raw, cost)?;
             return Ok((d, used, Some(channels)));
         }
         "CCITTFaxDecode" => match f.fax {
-            Some(settings) => fax(raw, settings)?,
+            Some(settings) => fax(raw, settings, cost)?,
             None => return io("CCITTFaxDecode"),
         },
         "SubFileDecode" => {
@@ -562,8 +596,9 @@ mod tests {
     fn cmyk_jpegs_past_the_dct_limit_are_refused() {
         let (w, h) = (16_384u16, 8_193u16);
         assert!(u64::from(w) * u64::from(h) > MAX_DCT_PIXELS);
-        assert!(matches!(dct(&blank_cmyk_jpeg(w, h)), Err(PsError::Limit(_))));
-        let (data, _, channels) = dct(&blank_cmyk_jpeg(16, 8)).expect("a small blank CMYK JPEG");
+        let mut cost = Cost::default();
+        assert!(matches!(dct(&blank_cmyk_jpeg(w, h), &mut cost), Err(PsError::Limit(_))));
+        let (data, _, channels) = dct(&blank_cmyk_jpeg(16, 8), &mut cost).expect("a small blank CMYK JPEG");
         assert_eq!((data.len(), channels), (16 * 8 * 4, 4));
     }
 }
