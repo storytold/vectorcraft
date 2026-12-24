@@ -13,6 +13,7 @@ use vectorcraft_tools::addons::shared_edge::{COINCIDENCE, DIAMETER, DIAMETER_RAN
 
 use super::{row, run, typed};
 use crate::VectorcraftApp;
+use crate::addons::options_focus;
 
 /// The menu's command: the tool, with the panel its values are in.
 pub const COMMAND: &str = "addon.pathtools.sharedEdgeTool";
@@ -30,8 +31,13 @@ pub(super) fn section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let together = options["together"].as_bool().unwrap_or(false);
     Text::new(tl!("Shared Edges")).show(ui);
     let mut set: Option<Value> = None;
+    let focus = options_focus::take(app, ui, ID);
     let diameter_field = |ui: &mut Ui| {
         let field = NumberField::new(tl!("Diameter"), Bind::given(Some(diameter))).range(DIAMETER_RANGE.0..=DIAMETER_RANGE.1);
+        let field = match focus {
+            Some(focus) => field.request_focus(focus),
+            None => field,
+        };
         typed(field.unit_kind(UnitKind::Points).fixed_decimals(2).show(ui).events.landed())
     };
     if let Some(v) = row(ui, "Diameter", "shared-edge-diameter", diameter_field) {

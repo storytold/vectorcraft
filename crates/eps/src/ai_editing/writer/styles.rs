@@ -16,9 +16,11 @@ use craft_geom::bez::subpaths;
 use craft_geom::{BezPath, FillRule, Rect, Shape};
 use serde_json::Value;
 use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextObject,
+};
 
-use super::{Writer, Xy, blend_code, compound_path, hide};
+use super::{Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
 
@@ -27,7 +29,7 @@ pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradie
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
 pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes and images with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
-pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
+pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
 
 /// How many objects of `doc`'s layers, opacity masks, symbols and pattern tiles are linked to a
 /// graphic style.
@@ -49,8 +51,9 @@ pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
 /// The objects of `doc`'s layers and of their opacity masks' art that may be written with an art
 /// style ([`Writer::styled_object`]), by id (a mask's art root shown, as [`Writer::mask`] writes
 /// it): paths and compound paths with points and groups, with live effects, linked to a graphic
-/// style or (paths and compound paths) with a solid paint stack or a brush on a stroke, and images with one Warp
-/// ([`warped_image`]), without Opacity & Mask Define
+/// style or (paths and compound paths) with a solid paint stack or a brush on a stroke, images with one Warp
+/// ([`warped_image`]), and type with fills, strokes or live effects of its own or linked to a graphic
+/// style ([`Writer::with_style`] tells which of it is), without Opacity & Mask Define
 /// Knockout Shape (the reader takes an object's transparency
 /// from its look, which doesn't carry it). A group's members are paths, compound paths or such
 /// groups, none with effects or anything baking changes.
@@ -114,7 +117,7 @@ fn bakes_members(n: &Node) -> bool {
 /// Whether `n` may be written with an art style ([`styled_objects`]).
 fn candidate(n: &Node) -> bool {
     let brushed = brushed(n) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    let styled = !n.appearance.effects.is_empty() || n.extras().graphic_style.is_some() || brushed || solid_paint_stack(n);
+    let styled = !n.appearance.effects.is_empty() || n.extras().graphic_style.is_some() || brushed || solid_paint_stack(n) || painted_type(n);
     if !styled || n.knockout_shape {
         return false;
     }
@@ -123,8 +126,36 @@ fn candidate(n: &Node) -> bool {
         NodeKind::Compound { .. } => has_points(&compound_path(n)),
         NodeKind::Group { children, clip: false } => !n.is_compound_shape() && children.iter().all(|c| plain_member(c)),
         NodeKind::Image(_) => warped_image(n),
+        NodeKind::Text(_) => true,
         _ => false,
     }
+}
+
+/// Is `n` type, or a group holding any?
+fn holds_type(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_)) || n.children().is_some_and(|c| c.iter().any(|c| holds_type(c)))
+}
+
+/// Has type `n` fills or strokes of its own, apart from its characters' colors, shown or hidden?
+fn painted_type(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.iter().any(|i| !i.paint().is_none())
+}
+
+/// Does the reader give type `n` an art style of its appearance without weighing it against the drawn
+/// look: without an opacity mask, a Warp, a brush on a stroke that paints, or dashes aligned to
+/// corners and path ends (such type may come in as its drawn look)? Not type in perspective: its text
+/// object is flat.
+fn type_style_reads(n: &Node) -> bool {
+    let ap = &n.appearance;
+    let warp = |e: &Effect| e.id.starts_with("warp.");
+    let plain_line = |i: &AppearanceItem| match i {
+        AppearanceItem::Stroke(s) if !s.paint.is_none() => s.brush.is_none() && !s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed()),
+        _ => true,
+    };
+    n.extras().mask.is_none()
+        && n.projection().is_none()
+        && !ap.effects.iter().any(warp)
+        && ap.items.iter().all(|i| plain_line(i) && !i.effects().iter().any(warp))
 }
 
 /// Is `n` an image, embedded or linked, without an opacity mask whose appearance is one Warp, with
@@ -194,9 +225,9 @@ pub(in crate::ai_editing) struct Styles {
     next_anon: u64,
     /// How many objects were written with the graphic style they are linked to.
     pub(super) links_written: usize,
-    /// The styles that only link type's colors to their swatches ([`Writer::type_color_style`]):
-    /// written only when the text document names them.
-    type_colors: HashSet<String>,
+    /// The styles that only hold type's paints, its colors' swatch links and its patterns
+    /// ([`Writer::type_paint_style`]): written only when the text document names them.
+    type_paints: HashSet<String>,
     /// The style texts checked so far, as the reader parses them.
     pub(super) parsed: Parsed,
 }
@@ -223,6 +254,9 @@ pub(super) struct Parsed {
 thread_local! {
     /// While set on this thread, [`Parsed`] keeps nothing: every check parses its style text again.
     pub(in crate::ai_editing) static REPARSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many times [`Writer::with_style`] has written a story to look for a type object's art
+    /// style on this thread.
+    pub(in crate::ai_editing) static TYPE_STYLES_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Parsed {
@@ -352,37 +386,55 @@ fn flag(p: &Value, key: &str) -> Option<bool> {
 }
 
 impl Writer<'_> {
-    /// What `paint` writes with [`Self::color`] (a color, a spot or global color), as a string.
+    /// What `paint` writes with [`Self::color`] (a color, a spot or global color, a pattern), as a
+    /// string.
     pub(super) fn color_ops(&mut self, paint: &Paint, stroke: bool) -> String {
         let saved = std::mem::take(&mut self.body);
         self.color(paint, stroke);
         std::mem::replace(&mut self.body, saved)
     }
 
-    /// Look at the swatch links of the colors of type `texts` ([`super::texts::TextDoc::set_link`]):
-    /// each is held by an art style of one paint, its color with its swatch at its tint, which key 5
-    /// of a run's paint names ([`Self::type_color_style`]), or by none.
-    pub(super) fn link_type_colors(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
+    /// Look at the swatch links of the colors of type `texts` and at its patterns
+    /// ([`super::texts::TextDoc::set_link`]): each is held by an art style of one paint, its color
+    /// with its swatch at its tint or its pattern as placed in the document, which key 5 of a run's
+    /// paint names ([`Self::type_paint_style`]), or by none.
+    pub(super) fn link_type_paints(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
         for p in self.texts.unlooked_links(texts) {
-            let style = self.type_color_style(p);
-            self.texts.set_link(p, style);
+            let style = self.type_paint_style(&p);
+            self.texts.set_link(&p, style);
         }
     }
 
-    /// The name of the art style that holds the swatch link of type colored `p`: a style of one
-    /// paint, its fill alone on (`0 1 Xd`), whose paint is `p` as a path's fill writes it (a spot or
-    /// global process color by its name and tint, Registration). The reader gives type whose paint
-    /// names that style the style's color at its tint, linked to its swatch
-    /// ([`crate::import::parsed_type_color`]); `None`, and no style, when it wouldn't give the same
-    /// swatch and tint (a swatch that is neither spot nor global, for one).
-    fn type_color_style(&mut self, p: &Paint) -> Option<String> {
-        let Paint::Solid { swatch: Some(name), tint, .. } = p else { return None };
+    /// The name of the art style that holds the swatch link of type colored `p`, or the pattern `p`
+    /// placed in the document: a style of one paint, its fill alone on (`0 1 Xd`), whose paint is `p`
+    /// as a path's fill writes it (a spot or global process color by its name and tint, Registration,
+    /// a pattern by its name and matrix). The reader gives type whose paint names that style the
+    /// style's color at its tint, linked to its swatch ([`crate::import::parsed_type_color`]), or its
+    /// pattern ([`crate::import::parsed_type_pattern`]); `None`, and no style, when it wouldn't give
+    /// the same swatch and tint (a swatch that is neither spot nor global, for one) or the same
+    /// pattern (one that can't be defined, [`Self::pattern_writable`]).
+    fn type_paint_style(&mut self, p: &Paint) -> Option<String> {
+        match p {
+            Paint::Solid { swatch: Some(_), .. } => {}
+            Paint::Pattern { pattern, .. } if self.pattern_writable(pattern) => {}
+            _ => return None,
+        }
         let ops = self.color_ops(p, false);
         let text = format!("/SimpleStyle :\n0 O\n{ops}0 1 0 0 0 Xy\n{NO_LINE}0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n");
-        let back = self.styles.parsed.get(&text).and_then(crate::import::parsed_type_color);
-        let same = matches!(back, Some(Paint::Solid { swatch: Some(n), tint: t, .. }) if n == name && (t - tint).abs() <= 1e-4);
+        let back = self.styles.parsed.get(&text);
+        let same = match p {
+            Paint::Solid { swatch: Some(name), tint, .. } => {
+                let back = back.and_then(crate::import::parsed_type_color);
+                matches!(back, Some(Paint::Solid { swatch: Some(n), tint: t, .. }) if n == name && (t - tint).abs() <= 1e-4)
+            }
+            Paint::Pattern { pattern, .. } => {
+                let back = back.and_then(crate::import::parsed_type_pattern);
+                back.is_some() && back == self.patterns.written_name(pattern)
+            }
+            _ => false,
+        };
         let name = same.then(|| self.styles.object_style(text))?;
-        self.styles.type_colors.insert(name.clone());
+        self.styles.type_paints.insert(name.clone());
         Some(name)
     }
 
@@ -422,13 +474,14 @@ impl Writer<'_> {
 
     /// A stroke's basic filter: a color, its line style, and its width profile as the arrays
     /// `BSVariableWidthTValuesArray`, `BSLeftWidthsArray` and `BSRightWidthsArray`; a stroke with a
-    /// brush, the brush's filter ([`Self::brush_filter`]). `None` for other paint or a shifted
-    /// profile that cannot be expressed in path coordinates.
+    /// brush, the brush's filter ([`Self::brush_filter`]). `None` for other paint, a shifted
+    /// profile that cannot be expressed in path coordinates, or any profile in version 14 data, which
+    /// is older than them.
     fn stroke_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, closed: Option<bool>) -> Option<()> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible);
         }
-        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) {
+        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) || (self.v14 && st.profile.is_some()) {
             return None;
         }
         let rotated: Option<Cow<'_, vectorcraft_doc::WidthProfile>> = match &st.profile {
@@ -843,8 +896,10 @@ impl Writer<'_> {
             return Some(name.clone());
         }
         let brushed = brushed(orig);
-        if (orig.appearance.effects.is_empty() && !brushed && !solid_paint_stack(orig)) || !(own_style_holds(&orig.appearance) || warped_image(orig))
-        {
+        let styled = !orig.appearance.effects.is_empty() || brushed || solid_paint_stack(orig) || painted_type(orig);
+        // Type takes any style the reader reads ([`object_reads`]).
+        let held = matches!(orig.kind, NodeKind::Text(_)) || own_style_holds(&orig.appearance) || warped_image(orig);
+        if !styled || !held {
             return None;
         }
         let graded = orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
@@ -895,27 +950,88 @@ impl Writer<'_> {
         false
     }
 
+    /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
+    /// one that the reader reads as its appearance ([`Self::object_style`]). False, writing nothing,
+    /// when there isn't. Type is written so on the layers only, outside symbols' art, opacity masks
+    /// and the art of a graph written as a graph, and only when the text document holds its story
+    /// ([`Self::styled_type`]), which is taken out again when it isn't written with a style. A style
+    /// is looked for once: the outlines the type is written as without one have its id. Type that
+    /// baking made into its outlines warns here when it is written as them.
+    pub(super) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
+        let NodeKind::Text(t) = &orig.kind else {
+            let Some(name) = self.object_style(n, orig) else { return false };
+            self.styled_object(n, orig, &name, None);
+            return true;
+        };
+        self.styled.remove(&orig.id);
+        let on_layers = self.hidden == 0 && self.nest == 0 && !self.in_symbol && !self.in_graph;
+        let mut name = None;
+        if on_layers && type_style_reads(orig) {
+            #[cfg(test)]
+            TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
+            let before = self.texts.written();
+            let typed = self.styled_type(orig.id, t);
+            name = typed.as_ref().and_then(|_| self.object_style(n, orig));
+            let written = match (&name, &typed) {
+                (Some(name), Some(typed)) => self.styled_object(n, orig, name, Some(typed)),
+                _ => false,
+            };
+            if !written {
+                self.texts.take_back(before);
+            }
+        }
+        if name.is_none() && !holds_type(n) {
+            self.warn(super::TYPE);
+        }
+        // Without room for its objects, the type is left out, as other objects are.
+        name.is_some()
+    }
+
+    /// The story of type `t` of object `id`, added to the text document for the type to be written
+    /// with an art style: type that isn't in a thread, which the text document holds
+    /// ([`texts::holds_type`]) with all its characters' patterns ([`Self::link_type_paints`]) and all
+    /// its attributes ([`texts::TYPE_ATTRIBUTES`]): those left out (an underline, a painted frame)
+    /// show in the drawn look, which the reader replaces with the type. Dynamic Text is written as the sizes its layout draws the type at.
+    fn styled_type<'t>(&mut self, id: NodeId, t: &'t TextObject) -> Option<StyledType<'t>> {
+        if self.doc.text_threads.iter().any(|th| th.contains(&id)) {
+            return None;
+        }
+        let text = if t.dynamic_text { vectorcraft_text::drawn(t) } else { Cow::Borrowed(t) };
+        if !texts::holds_type(&text, self.wraps_held.contains(&id)) {
+            return None;
+        }
+        self.link_type_paints(&[&*text]);
+        if !self.texts.patterns_held(&[&*text]) {
+            return None;
+        }
+        let story = self.texts.add(&text, self.canvas)?;
+        if self.texts.loses(&text) {
+            return None;
+        }
+        Some(StyledType { text, fitted: t.dynamic_text, story })
+    }
+
     /// Object `n` (as baking left it; `orig` before baking) with the style `name`: its lock and
     /// hidden state; its drawn look (a group of its vector art as baking left it, without shadows,
     /// glows or feathers, the object's transparency
     /// after the group's end, `0 0 Xd`, `6 () XW`); the object itself on `%_` lines (a path's or
     /// compound path's points painted with nothing, or with its gradient fill when its style has
     /// one; a group with its members; an image with its pixels, or on the layers a linked image as
-    /// a placed file with its path, folder and preview), its name and opacity mask; then
-    /// `1 (name) XW`.
+    /// a placed file with its path, folder and preview; type as the text object of its story,
+    /// `typed`), its name, opacity mask and, for type, variables; then `1 (name) XW`.
     /// The look's group and the object itself are counted first ([`Self::take_objects`]): without
-    /// room for them, nothing is written, and the object counts neither as written with its graphic
-    /// style nor as written with a brush on its stroke. An image written as an image takes one of
-    /// the reader's checks ([`Self::check_left`]).
-    pub(super) fn styled_object(&mut self, n: &Node, orig: &Node, name: &str) {
+    /// room for them, nothing is written (false), and the object counts neither as written with its
+    /// graphic style nor as written with a brush on its stroke. An image written as an image takes
+    /// one of the reader's checks ([`Self::check_left`]).
+    fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> bool {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
             NodeKind::Compound { .. } => super::object_count(compound_path(orig).subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
             NodeKind::Group { .. } | NodeKind::Image(_) => 1,
-            _ => 0,
+            _ => typed.map_or(0, |typed| texts::stub_objects(&typed.text)),
         };
         if !self.take_objects(1 + own) {
-            return;
+            return false;
         }
         let linked = orig
             .extras()
@@ -963,7 +1079,7 @@ impl Writer<'_> {
         self.hidden += 1;
         let fit = drawn_outline(n, orig).map(|p| p.bounding_box());
         // A path's or an image's objects were kept for it above; it counts them itself.
-        if !matches!(orig.kind, NodeKind::Group { .. }) {
+        if !matches!(orig.kind, NodeKind::Group { .. } | NodeKind::Text(_)) {
             self.objects -= own;
         }
         match &orig.kind {
@@ -984,15 +1100,36 @@ impl Writer<'_> {
                 }
                 self.line("U");
             }
-            _ => {}
+            _ => {
+                if let Some(typed) = typed {
+                    self.styled_stub(typed, xy);
+                    // It is the document's own object, whose variables its dictionary names.
+                    self.bound_type = self.doc.node(n.id).filter(|d| std::ptr::eq(*d, n)).map(|d| d.id);
+                }
+            }
         }
         self.dictionary(orig);
+        self.bound_type = None;
         self.hidden -= 1;
         self.shown = shown_by;
         let part = std::mem::replace(&mut self.body, saved);
         hide(&part, &mut self.body);
         self.block_end = usize::MAX;
         let _ = writeln!(self.body, "1 {} XW", ps::bytes(name.as_bytes()));
+        true
+    }
+
+    /// The text object of type written with an art style ([`texts::stub`]), and the warning
+    /// about Dynamic Text, as [`Self::text`] writes type without a style. Its transparency's
+    /// isolation and knockout are its drawn look's.
+    fn styled_stub(&mut self, typed: &StyledType, xy: Xy) {
+        self.typed = true;
+        self.wrapped_typed |= !typed.text.wrap.is_empty();
+        if typed.fitted {
+            self.warn(super::DYNAMIC_TEXT);
+        }
+        self.set_object_xy(xy.object());
+        texts::stub(&mut self.body, typed.story, 0, &typed.text, self.to_art, !self.v14);
     }
 
     /// A styled path's or compound path's points: painted with nothing, or with its gradient fill
@@ -1014,12 +1151,12 @@ impl Writer<'_> {
 
     /// The art styles written, in a non-printing block: `%AI9_BeginArtStyles`, each style,
     /// `%AI9_EndArtStyles`.
-    /// A style that only links type's colors is written when the text document names it: type
+    /// A style that only holds a paint of type is written when the text document names it: type
     /// whose story isn't written (written as its outlines instead) leaves none behind.
     pub(in crate::ai_editing) fn art_styles(&self, s: &mut String) {
         let named = self.texts.named_styles();
         let written: Vec<&(String, String)> =
-            self.styles.known.iter().filter(|(name, _)| !self.styles.type_colors.contains(name) || named.contains(name.as_str())).collect();
+            self.styles.known.iter().filter(|(name, _)| !self.styles.type_paints.contains(name) || named.contains(name.as_str())).collect();
         if written.is_empty() {
             return;
         }
@@ -1043,6 +1180,16 @@ impl Writer<'_> {
         }
         s.push_str("%AI9_EndArtStyleList\n%AI5_End_NonPrinting--\n");
     }
+}
+
+/// Type to be written with an art style ([`Writer::styled_type`]).
+struct StyledType<'t> {
+    /// The type as its story holds it.
+    text: Cow<'t, TextObject>,
+    /// Whether the story holds the sizes Dynamic Text draws the type at, without the setting.
+    fitted: bool,
+    /// Its story in the text document.
+    story: usize,
 }
 
 /// The outline a path's or compound path's style places a gradient fill on.
@@ -1128,11 +1275,17 @@ fn may_lose_strokes(n: &Node) -> bool {
 /// gives its Pathfinder effects no strokes that an app may leave out when it draws them again
 /// ([`may_lose_strokes`]): Trim, Merge and Crop remove strokes, and Divide and Outline can leave out
 /// the pieces of art with no fill, as the filter's `ExtractUnpainted` is on, the value the reader
-/// reads. `parsed` holds the texts already parsed.
+/// reads. Type takes any style without Pathfinder effects that has a fill, a stroke or an effect,
+/// with its characters where the style has them. `parsed` holds the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let Some(st) = parsed.get(text) else { return false };
     let own = n.appearance.fill().map(|f| &f.paint).filter(|p| matches!(p, Paint::Gradient(_)));
     let Some(mut read) = crate::import::read_parsed_style(st, own) else { return false };
+    if matches!(n.kind, NodeKind::Text(_)) {
+        // The reader leaves the style, and its link, off type when it reads nothing in it.
+        let empty = read.appearance.items.is_empty() && read.appearance.effects.is_empty();
+        return !empty && !read.pathfinder && same_appearance(&read.appearance, &n.appearance);
+    }
     let group = matches!(n.kind, NodeKind::Group { .. });
     let image = matches!(n.kind, NodeKind::Image(_));
     if (image && !(read.image_warp && warped_image(n)))

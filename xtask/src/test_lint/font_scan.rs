@@ -1,0 +1,334 @@
+//! The `font-scan` rule: a test that counts how often the app builds its menus or runs its docked
+//! panels while the scan of the installed fonts can still end.
+//!
+//! The app starts that scan in the background. When it ends, the fonts' generation changes, and the
+//! menus and the docked panels, whose keys hold that generation, are built once more. A test that
+//! counts builds gets one too many when the scan ends between its two readings, and a test that
+//! asks for a build passes without the change it is about. A process of its own does not help: the
+//! scan runs there too.
+//!
+//! The rule reads the tests that read `menus.rebuilds`, `menus.tree_builds` or `dock_runs()`,
+//! themselves or through a function of the test code of their file that they call. It reports one
+//! when, up to the first count, neither the test nor any function or method of the file with a name
+//! that it calls, itself or through another one, waits for the scan:
+//! `FontDb::global().family_list()` or another call that lists the installed families.
+//!
+//! A test that calls a function of another file with `settle` or `steady` in its name
+//! (`settled_app()`) is not reported.
+
+use super::document_date::{Code, Source, Span};
+use super::{
+    File, Hit, Rule, calls_at, contains, enclosing_open, in_regions, in_stringify, is_ident, let_pattern_end, matching, norm, skip_ws, split_args,
+    statement_end, statement_start, words,
+};
+
+/// Calls that wait until the installed fonts are read.
+const WAITS: &[&str] = &["family_list", "families", "listed_families"];
+
+pub(super) fn hits(file: &File) -> Vec<Hit> {
+    if !COUNTS.iter().any(|(name, _)| contains(&file.m, name.as_bytes())) {
+        return vec![];
+    }
+    let Some(source) = Source::new(file) else { return vec![] };
+    let mut hits = vec![];
+    for t in &file.tests {
+        let test = Code { params: (t.open, t.open), body: (t.open + 1, t.close) };
+        let own = counts(&source, test).map(|at| (at, at, None));
+        let called = calls_at(source.m, test.body.0, test.body.1).into_iter().filter(|(_, _, method)| !method).find_map(|(at, name, _)| {
+            let [(helper, _)] = source.functions.get(&name)?[..] else { return None };
+            in_regions(&file.regions, helper.body.0).then(|| counts(&source, helper)).flatten().map(|inner| (at, inner, Some(helper)))
+        });
+        let Some((at, inner, helper)) = own.into_iter().chain(called).min_by_key(|&(at, ..)| at) else { continue };
+        let mut first = before(&source, test, at);
+        if let Some(helper) = helper {
+            let run = before(&source, helper, inner);
+            first.extend(arguments(&source, test, at, |index| {
+                // The helper can call this argument before it counts, itself or through another function.
+                let params = split_args(source.m, helper.params.0, helper.params.1);
+                let Some(&(from, to)) = params.get(index) else { return false };
+                let param = source.m[from..to].trim_ascii_start();
+                let param = param.strip_prefix(b"mut ").unwrap_or(param).trim_ascii_start();
+                let name = &param[..param.iter().take_while(|&&c| is_ident(c)).count()];
+                !name.is_empty() && run.iter().any(|code| !words(source.m, name, code.body.0, code.body.1).is_empty())
+            }));
+            first.extend(run);
+        }
+        let run = reached(&source, first, inner);
+        if run.iter().any(|&code| waits(&source, code)) {
+            continue;
+        }
+        let note = "counts builds that the end of the installed-font scan adds to".to_owned();
+        let mut hit = file.hit(at, Rule::FontScan, &t.name, note);
+        // A change to any function that runs up to the count can take the wait out.
+        let places: Vec<usize> = run.iter().map(|code| code.body.0).chain([inner]).collect();
+        hit.gates = source.gates(file, t, places.iter());
+        hits.push(hit);
+    }
+    hits
+}
+
+/// The counters: a field of the menus, or a function without arguments.
+const COUNTS: &[(&str, &str)] = &[("rebuilds", "menus.rebuilds"), ("tree_builds", "menus.tree_builds"), ("dock_runs", "dock_runs()")];
+
+/// The first place where `code` reads a counter.
+fn counts(source: &Source, code: Code) -> Option<usize> {
+    let m = source.m;
+    COUNTS
+        .iter()
+        .flat_map(|(name, read)| {
+            words(m, name.as_bytes(), code.body.0, code.body.1).into_iter().filter(move |&at| {
+                let (from, to) = (statement_start(m, code.body.0, at), statement_end(m, at).min(code.body.1));
+                let (before, after) = read.split_at(read.find(name).unwrap_or(0));
+                norm(&m[from..at]).ends_with(before) && norm(&m[at..to]).starts_with(after) && !in_stringify(m, code.body.0, code.body.1, at)
+            })
+        })
+        .min()
+}
+
+/// The parts of `code` that run before what is at `at`: the code in front of it and, when it is in
+/// a closure that a local holds, the code between that closure and its first call. When it is in a
+/// function that `code` declares, they are the code in front of the first call of that function and
+/// the parts of the function.
+fn before(source: &Source, code: Code, at: usize) -> Vec<Code> {
+    let m = source.m;
+    let within = |inner: &Code| code.body.0 <= inner.params.0 && (inner.body.0..inner.body.1).contains(&at) && inner.body.1 < code.body.1;
+    let functions = source.functions.iter().flat_map(|(name, codes)| codes.iter().map(move |&(inner, _)| (name, inner)));
+    if let Some((name, inner)) = functions.filter(|(_, inner)| within(inner)).min_by_key(|(_, inner)| inner.body.0) {
+        let calls = words(m, name.as_bytes(), code.body.0, code.body.1).into_iter();
+        let mut calls = calls.filter(|at| !(inner.params.0..inner.body.1).contains(at) && !m[..*at].trim_ascii_end().ends_with(b"fn"));
+        let Some(call) = calls.next() else { return vec![] };
+        // The body of the declaration does not run where it is written.
+        let around = before(source, code, call).into_iter().flat_map(|part| {
+            let (from, to) = part.body;
+            [(from, to.min(inner.params.0)), (from.max(inner.body.1), to)].map(|body| Code { body, ..part })
+        });
+        let mut parts: Vec<Code> = around.filter(|part| part.body.0 < part.body.1).collect();
+        parts.extend(arguments(source, code, call, |_| false));
+        parts.extend(before(source, inner, at));
+        return parts;
+    }
+    let mut parts = vec![Code { body: (code.body.0, at), ..code }];
+    if source.in_closure(code, at)
+        && let Some((end, call)) = first_call(m, code, at)
+    {
+        parts.push(Code { body: (end, call), ..code });
+        parts.extend(arguments(source, code, call, |_| false));
+    }
+    parts
+}
+
+/// The arguments of the call at `at` in `code`, which run before the function that is called. A
+/// closure among them runs later, unless the function calls it `early`.
+fn arguments(source: &Source, code: Code, at: usize, early: impl Fn(usize) -> bool) -> Vec<Code> {
+    let m = source.m;
+    let open = skip_ws(m, at + m[at..].iter().take_while(|&&c| is_ident(c)).count());
+    let Some(close) = matching(m, open).filter(|_| m[open] == b'(') else { return vec![] };
+    let closure = |span: Span| is_closure(&m[source.bare(span).0..span.1]);
+    let arguments = split_args(m, open + 1, close).into_iter().enumerate();
+    arguments.filter(|&(index, argument)| !closure(argument) || early(index)).map(|(_, body)| Code { body, ..code }).collect()
+}
+
+/// Whether `value` starts with the parameters of a closure, also of one that is borrowed, in
+/// brackets or in a new box (`&mut |app| …`, `Box::new(|| …)`).
+fn is_closure(value: &[u8]) -> bool {
+    let mut value = value.trim_ascii_start();
+    loop {
+        let len = value.iter().take_while(|&&c| is_ident(c) || c == b':').count();
+        value = match (&value[..len], value.get(len)) {
+            (b"" | b"move", Some(b'|')) => return true,
+            (b"", Some(b'&' | b'(')) => value[1..].trim_ascii_start(),
+            (b"mut" | b"move", Some(_)) => value[len..].trim_ascii_start(),
+            (path, Some(b'(')) if path.ends_with(b"::new") => value[len + 1..].trim_ascii_start(),
+            _ => return false,
+        };
+    }
+}
+
+/// Whether the value that starts at `value` keeps the closure that `at` is in: the closure itself,
+/// or a struct, a tuple, an array, a box or an iterator with it, and not what another function that
+/// takes it gives.
+fn keeps(m: &[u8], value: usize, at: usize) -> bool {
+    let starts = |&p: &usize| {
+        let before = m[value..p].trim_ascii_end();
+        m[p] == b'|' && (before.last().is_none_or(|c| b"(,:{[&".contains(c)) || before.ends_with(b"move") || before.ends_with(b"mut"))
+    };
+    let Some(closure) = (value..at).find(starts) else { return false };
+    let mut outer = enclosing_open(m, closure);
+    while let Some(open) = outer.filter(|&open| open >= value) {
+        let head = m[value..open].trim_ascii_end();
+        let name = &head[head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count()..];
+        if ![&b"new"[..], b"map", b"filter_map", b"from_fn", b"repeat_with"].contains(&name) && !name.first().is_none_or(u8::is_ascii_uppercase) {
+            return false;
+        }
+        outer = enclosing_open(m, open);
+    }
+    true
+}
+
+/// The end of the `let` of the closure that `at` is in, and where `test` first uses its local.
+fn first_call(m: &[u8], test: Code, at: usize) -> Option<(usize, usize)> {
+    let holds = |start: usize| keeps(m, (let_pattern_end(m, skip_ws(m, start + "let".len())) + 1).min(at), at);
+    let (start, end) =
+        words(m, b"let", test.body.0, at).into_iter().map(|start| (start, statement_end(m, start))).find(|&(start, end)| at < end && holds(start))?;
+    let name = m[start + "let".len()..].trim_ascii_start();
+    let name = name.strip_prefix(b"mut ").unwrap_or(name);
+    let name = &name[..name.iter().take_while(|&&c| is_ident(c)).count()];
+    words(m, name, end, test.body.1).first().map(|&call| (end, call))
+}
+
+/// The code in `first` and the functions and methods of the file that can run in it: those with a
+/// name that it calls, itself or through another one, up to the `count`. `App::new()` runs no `new`
+/// of another type.
+fn reached(source: &Source, first: Vec<Code>, count: usize) -> Vec<Code> {
+    let m = source.m;
+    let mut found = first;
+    let mut next = 0;
+    while let Some(&code) = found.get(next) {
+        next += 1;
+        for (at, name, _) in calls_at(m, code.body.0, code.body.1) {
+            let head = m[..at].trim_ascii_end().strip_suffix(b"::").unwrap_or_default();
+            let owner = &head[head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count()..];
+            let of_type = owner.first().is_some_and(u8::is_ascii_uppercase) && owner != b"Self";
+            for &(called, _) in source.functions.get(&name).into_iter().flatten() {
+                let block = enclosing_open(m, called.params.0 - 1);
+                let other = of_type && block.is_none_or(|open| words(m, owner, statement_start(m, 0, open), open).is_empty());
+                if !other && found.iter().all(|seen| seen.body.0 != called.body.0) {
+                    let (from, to) = called.body;
+                    let to = if (from..to).contains(&count) { count } else { to };
+                    found.push(Code { body: (from, to), ..called });
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether `code` waits for the scan of the installed fonts, or calls something that can.
+fn waits(source: &Source, code: Code) -> bool {
+    let (from, to) = code.body;
+    calls_at(source.m, from, to).iter().any(|(at, name, _)| {
+        let other = || !source.functions.contains_key(name) && ["settle", "steady"].iter().any(|part| name.contains(part));
+        (WAITS.contains(&name.as_str()) || other()) && !in_stringify(source.m, from, to, *at)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Ctx, finish, lint_file, touches};
+
+    fn found(src: &str) -> Vec<(usize, String)> {
+        let hits = lint_file("crates/x/src/tests.rs", src, &Ctx::default());
+        hits.into_iter().filter(|h| h.rule.id() == "font-scan").map(|h| (h.line, h.test)).collect()
+    }
+
+    const COUNTED: &str = "let before = app.menus.rebuilds;\nframe(&mut app);\nassert_eq!(app.menus.rebuilds, before);";
+
+    #[test]
+    fn a_count_without_a_wait_for_the_fonts_is_found() {
+        let test = |body: &str| format!("#[test]\nfn t() {{\nlet mut app = app();\n{body}\n}}\n");
+        assert_eq!(found(&test(COUNTED)), [(4, "t".to_owned())]);
+        for (body, line) in [
+            (
+                "let builds = |app: &mut App| {\nlet before = app.menus.tree_builds;\nframe(app);\napp.menus.tree_builds - before\n};\nassert_eq!(builds(&mut app), 1);",
+                5,
+            ),
+            ("let builds = |app: &App| app.menus.rebuilds;\nlet n = builds(&app);\nFontDb::global().family_list();\nassert_eq!(builds(&app), n);", 4),
+            ("FontDb::global().scan_in_background();\nassert_eq!(app.menus.rebuilds, 1);", 5),
+            ("if !in_own_process(\"t\") {\nreturn;\n}\nlet n = app\n.menus\n.rebuilds;\nassert_eq!(n, 1);", 9),
+            ("let before = dock_runs();\nframe(&mut app);\nassert_eq!(dock_runs(), before);", 4),
+            ("let before = dock_runs();\nFontDb::global().family_list();\nassert_eq!(dock_runs(), before);", 4),
+        ] {
+            assert_eq!(found(&test(body)), [(line, "t".to_owned())], "{body}");
+        }
+        let helper = "fn builds(app: &mut App) -> u64 {\nlet before = app.menus.rebuilds;\nframe(app);\napp.menus.rebuilds - before\n}\n";
+        assert_eq!(found(&format!("{helper}{}", test("assert_eq!(builds(&mut app), 0);"))), [(9, "t".to_owned())], "a helper that counts");
+        let late = helper.replace("frame(app);", "FontDb::global().family_list();");
+        assert_eq!(found(&format!("{late}{}", test("assert_eq!(builds(&mut app), 0);"))), [(9, "t".to_owned())], "a helper that waits too late");
+        let later = helper.replace("frame(app);", "read_fonts();") + "fn read_fonts() {\nFontDb::global().family_list();\n}\n";
+        assert_eq!(found(&format!("{later}{}", test("assert_eq!(builds(&mut app), 0);"))), [(12, "t".to_owned())], "one that waits later");
+        let mixed = test("let n = builds(&mut app);\nFontDb::global().family_list();\nassert_eq!(app.menus.rebuilds, n);");
+        assert_eq!(found(&format!("{helper}{mixed}")), [(9, "t".to_owned())], "a helper that counts before the wait");
+        // The callback runs after the helper's first count, the other arguments before it.
+        let around =
+            "fn runs_in(app: &mut App, change: impl Fn(&mut App)) -> u64 {\nlet before = dock_runs();\nchange(app);\ndock_runs() - before\n}\n";
+        let callback = "assert_eq!(runs_in(&mut app, |app| {\nFontDb::global().family_list();\nframe(app);\n}), 0);";
+        assert_eq!(found(&format!("{around}{}", test(callback))), [(9, "t".to_owned())], "a wait in the callback");
+        let moved = callback.replace("|app|", "move |app|");
+        assert_eq!(found(&format!("{around}{}", test(&moved))), [(9, "t".to_owned())], "a wait in a `move` callback");
+        let borrowed = callback.replace("|app|", "&mut |app: &mut App|");
+        assert_eq!(found(&format!("{around}{}", test(&borrowed))), [(9, "t".to_owned())], "a wait in a borrowed callback");
+        let inside = "let runs = || {\nlet before = dock_runs();\nFontDb::global().family_list();\ndock_runs() - before\n};\nassert_eq!(runs(), 0);";
+        assert_eq!(found(&test(inside)), [(5, "t".to_owned())], "a closure that waits after its count");
+        let given = "let n = measure(|| dock_runs());\nFontDb::global().family_list();\nassert_eq!(n, 0);";
+        assert_eq!(found(&test(given)), [(4, "t".to_owned())], "a closure that runs where it is given");
+        let late = "fn runs() -> u64 {\nfn inner() -> u64 {\ndock_runs()\n}\nlet n = inner();\nFontDb::global().family_list();\nn\n}\n";
+        assert_eq!(found(&format!("{late}{}", test("assert_eq!(runs(), 0);"))), [(12, "t".to_owned())], "a nested function that counts first");
+        let same = "assert_eq!((dock_runs(), FontDb::global().family_list().len()), (0, 1));";
+        assert_eq!(found(&test(same)), [(4, "t".to_owned())], "a wait after the count in one statement");
+        let quoted = format!("let text = stringify!(FontDb::global().family_list());\n{COUNTED}");
+        assert_eq!(found(&test(&quoted)), [(5, "t".to_owned())], "a wait that is only text");
+        let other = "impl Other {\nfn new() -> Other {\nFontDb::global().family_list();\nOther\n}\n}\n";
+        let src = format!("{other}#[test]\nfn t() {{\nlet mut app = App::new();\n{COUNTED}\n}}\n");
+        assert_eq!(found(&src), [(10, "t".to_owned())], "another type's function waits");
+        assert_eq!(found(&src.replace("App::new", "Other::new")), [], "the type that waits");
+    }
+
+    #[test]
+    fn a_count_after_a_wait_and_other_counts_pass() {
+        let waits = "fn settled() -> App {\nlet app = App::new();\nFontDb::global().family_list();\napp\n}\n";
+        let around =
+            "fn runs_in(app: &mut App, change: impl Fn(&mut App)) -> u64 {\nlet before = dock_runs();\nchange(app);\ndock_runs() - before\n}\n";
+        // A helper that runs its callback before it counts.
+        let early = |run: &str| {
+            let test = "#[test]\nfn t() {\nassert_eq!(runs_in(&mut app(), |app| {\nFontDb::global().family_list();\n}), 0);\n}\n";
+            around.replace("let before", &format!("{run}\nlet before")) + test
+        };
+        for src in [
+            format!("#[test]\nfn t() {{\nvectorcraft_text::FontDb::global().family_list();\n{COUNTED}\n}}\n"),
+            format!("{waits}#[test]\nfn t() {{\nlet mut app = settled();\n{COUNTED}\n}}\n"),
+            format!("{waits}fn open() -> App {{\nsettled()\n}}\n#[test]\nfn t() {{\nlet mut app = open();\n{COUNTED}\n}}\n"),
+            format!("#[test]\nfn t() {{\nlet mut app = crate::testing::settled_app();\n{COUNTED}\n}}\n"),
+            "#[test]\nfn t() {\nlet builds = |app: &App| app.menus.rebuilds;\nFontDb::global().family_list();\nassert_eq!(builds(&app), 1);\n}\n"
+                .to_owned(),
+            "#[test]\nfn t() {\nassert_eq!(app.previews.rebuilds, 1);\nassert_eq!(tree_builds, 1);\n}\n".to_owned(),
+            format!("fn frame(app: &mut App) {{\n{COUNTED}\n}}\n"),
+            format!("{around}#[test]\nfn t() {{\nFontDb::global().family_list();\nassert_eq!(runs_in(&mut app(), |app| frame(app)), 0);\n}}\n"),
+            format!("{waits}{around}#[test]\nfn t() {{\nassert_eq!(runs_in(&mut settled(), |app| frame(app)), 0);\n}}\n"),
+            "#[test]\nfn t() {\nassert_eq!((FontDb::global().family_list().len(), dock_runs()), (1, 0));\n}\n".to_owned(),
+            "#[test]\nfn t() {\nlet runs = Box::new(|| dock_runs());\nFontDb::global().family_list();\nassert_eq!(runs(), 0);\n}\n".to_owned(),
+            "fn runs() -> u64 {\nFontDb::global().family_list();\nfn inner() -> u64 {\ndock_runs()\n}\ninner()\n}\n#[test]\nfn t() {\nassert_eq!(runs(), 0);\n}\n"
+                .to_owned(),
+            "fn runs() -> u64 {\nfn inner() -> u64 {\ndock_runs()\n}\nFontDb::global().family_list();\ninner()\n}\n#[test]\nfn t() {\nassert_eq!(runs(), 0);\n}\n"
+                .to_owned(),
+            "#[test]\nfn t() {\nlet probe = Probe { read: Box::new(|| dock_runs()) };\nFontDb::global().family_list();\nassert_eq!((probe.read)(), 0);\n}\n"
+                .to_owned(),
+            "fn runs() -> u64 {\nfn inner() -> u64 {\ndock_runs()\n}\nlet read = || inner();\nFontDb::global().family_list();\nread()\n}\n#[test]\nfn t() {\nassert_eq!(runs(), 0);\n}\n"
+                .to_owned(),
+            "#[test]\nfn t() {\nlet runs = (0..2).map(|_| dock_runs());\nFontDb::global().family_list();\nassert_eq!(runs.sum::<u64>(), 0);\n}\n"
+                .to_owned(),
+            early("change(app);"),
+            early("apply(app, &change);"),
+            early("mutate(app);").replace("change", "mutate"),
+            "#[test]\nfn t() {\nassert_eq!(stringify!(app.menus.rebuilds), text());\n}\n".to_owned(),
+        ] {
+            assert_eq!(found(&src), [], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_reason_allows_the_count_and_a_bare_hit_fails_the_run() {
+        let src = format!("fn other() {{}}\n#[test]\nfn t() {{\nlet mut app = app();\n{COUNTED}\n}}\n");
+        let hits = lint_file("crates/x/src/tests.rs", &src, &Ctx::default());
+        let hit = hits.iter().find(|h| h.rule.id() == "font-scan").unwrap();
+        assert!(touches(hit, Some(&[4].into())), "the line that makes the app");
+        assert!(!touches(hit, Some(&[1].into())), "another function");
+        let made = src.replace("fn other() {}", "fn app() -> App { App::new() }");
+        let hits = lint_file("crates/x/src/tests.rs", &made, &Ctx::default());
+        let hit = hits.iter().find(|h| h.rule.id() == "font-scan").unwrap();
+        assert!(touches(hit, Some(&[1].into())), "a function that runs before the count, where a wait can go missing");
+        let failed = finish(&hits, 0, 1, "main").unwrap_err();
+        assert!(failed.contains("font-scan") && failed.contains("family_list()"), "{failed}");
+        let allowed = src.replace("let before", "// test-lint: allow font-scan no fonts are read\nlet before");
+        assert_eq!(found(&allowed), []);
+    }
+}
