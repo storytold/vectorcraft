@@ -18,8 +18,10 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, path_start, plain_let, source, unborrowed};
-use super::shared_process::{Scope, ignored, isolated, literal, one_item};
+use super::flow::{
+    Callable, Source, Span, arguments, binding, callables, called, calls_of, holder, locals, path_start, plain_let, source, unborrowed,
+};
+use super::shared_process::{Scope, ignored, isolated, literal, one_item, type_head};
 use super::{
     File, Hit, Rule, annotation_start, block_close, calls_at, contains, enclosing_open, in_regions, is_ident, let_pattern_end, matching, norm,
     skip_ws, split_args, statement_end, statement_start, words,
@@ -137,16 +139,20 @@ impl Search<'_> {
         let Some((Some(key), _)) = self.key_field(self.all[callee].body) else { return vec![] };
         let mut key = unborrowed(m, without_conversions(m, key));
         // Through the locals of the function: this call alone gives its parameter.
-        for _ in 0..STEPS {
-            match std::str::from_utf8(&m[key.0..key.1]).ok().and_then(|name| source(m, &self.all, name, key.0)) {
-                Some(Source::Param(owner, param)) if owner == callee => {
-                    return arguments(m, last).get(param).map_or(vec![], |&given| self.keys(given, at, steps + 1));
+        for _ in 0..=STEPS {
+            let given = match std::str::from_utf8(&m[key.0..key.1]).ok().and_then(|name| source(m, &self.all, name, key.0)) {
+                Some(Source::Param(owner, param)) if owner == callee => arguments(m, last).get(param).copied(),
+                Some(Source::Let(value)) => {
+                    key = unborrowed(m, without_conversions(m, value));
+                    continue;
                 }
-                Some(Source::Let(value)) => key = unborrowed(m, without_conversions(m, value)),
-                _ => break,
-            }
+                _ => Some(key),
+            };
+            let mut keys = given.map_or(vec![], |given| self.keys(given, at, steps + 1));
+            keys.iter_mut().for_each(|key| key.through.push(self.all[callee].span));
+            return keys;
         }
-        self.keys(key, at, steps + 1)
+        vec![]
     }
 
     /// The value of `key` in the `PlacedDocument { … }` that the expression holds, or the `..base` of
@@ -247,9 +253,9 @@ impl Search<'_> {
         let (m, Callable { name, span, body, scope, .. }) = (&self.file.m, &self.all[own]);
         let nested = || self.all.iter().any(|c| c.body.0 < span.0 && span.1 < c.body.1);
         let scope = scope.or_else(|| enclosing_open(m, span.0).filter(|_| nested()).map(|open| (open + 1, block_close(m, span.0))));
-        let value = |at: usize| match source(m, &self.all, name, at) {
-            Some(Source::Let((from, to))) => from <= body.0 && body.0 < to,
-            Some(Source::Param(..)) => false,
+        let value = |at: usize| match binding(m, &self.all, name, at) {
+            Some((_, Some(Source::Let((from, to))))) => from <= body.0 && body.0 < to,
+            Some(_) => false,
             None => m[span.0..].starts_with(b"fn"),
         };
         let values = scope.map_or(vec![], |scope| locals(m, scope)).into_iter().filter(|(at, own)| own == name && value(*at));
@@ -269,13 +275,17 @@ impl Search<'_> {
         let borrowed = mutable.unwrap_or(head);
         let given = borrowed.strip_suffix(b"&").map_or(borrowed, |head| head.trim_ascii_end());
         let dropped = given.strip_suffix(b"(").is_some_and(|head| {
-            let word = head.trim_ascii_end().strip_suffix(b"drop");
-            word.is_some_and(|before| !before.last().copied().is_some_and(is_ident)) && m.get(skip_ws(m, own.1)) == Some(&b')')
+            let end = head.trim_ascii_end().len();
+            let from = path_start(m, end);
+            let method = m[..from].trim_ascii_end().ends_with(b".");
+            m.get(skip_ws(m, own.1)) == Some(&b')') && !method && self.std_drop((from, end))
         });
-        if bound || dropped || steps > STEPS {
+        let start = skip_ws(m, statement_start(m, 0, at));
+        // `let (put, n) = …` gives the name to another value.
+        let pattern = m[start..].starts_with(b"let ") && at < let_pattern_end(m, start + "let".len());
+        if bound || pattern || dropped || steps > STEPS {
             return vec![];
         }
-        let start = skip_ws(m, statement_start(m, 0, at));
         let given = m[start..].starts_with(b"let ").then(|| plain_let(m, start)).flatten();
         let Some((alias, value)) = given.filter(|&(_, value)| unborrowed(m, value) == own) else { return vec![at] };
         if alias == "_" {
@@ -289,6 +299,25 @@ impl Search<'_> {
             found.extend(self.value_runs(&alias, at, steps + 1));
         }
         found
+    }
+
+    /// Whether the path names the `drop` of the standard library, and not one that can run its argument.
+    fn std_drop(&self, (from, to): Span) -> bool {
+        let m = &self.file.m;
+        match norm(&m[from..to]).trim_start_matches("::") {
+            "drop" => {
+                let other = |at: usize| {
+                    let import = (at, statement_end(m, at));
+                    !words(m, b"drop", import.0, import.1).is_empty() && words(m, b"mem", import.0, import.1).is_empty()
+                };
+                let at = to - "drop".len();
+                binding(m, &self.all, "drop", at).is_none()
+                    // The `drop` of an `impl Drop` runs only by a path.
+                    && called(self.file, &self.all, "drop", at).into_iter().all(|i| type_head(m, self.all[i].span.0).is_some())
+                    && !words(m, b"use", 0, m.len()).into_iter().any(other)
+            }
+            path => matches!(path, "mem::drop" | "std::mem::drop" | "core::mem::drop"),
+        }
     }
 
     /// The tests that come to `at` with the locks `held`. `route` holds the functions between `at`
@@ -548,6 +577,27 @@ mod tests {
             assert_eq!(pair(&file, k, "let p = file(\"k\");\nassert_eq!(p.width, 1.0);"), 0, "{key}");
             assert_eq!(pair(&file, k, "prime(&file(\"other\"), bytes, read);"), 0, "{key}");
         }
+        // As many locals as the rule follows, and one more.
+        for (count, found) in [(8, 1), (9, 0)] {
+            let locals: String = (1..count).map(|i| format!("let own{} = own{i};\n", i + 1)).collect();
+            let file =
+                format!("fn file(key: &str) -> PlacedDocument {{\nlet own1 = key;\n{locals}PlacedDocument {{ key: own{count}, width: 1.0 }}\n}}\n");
+            let k = "prime(&file(\"k\"), bytes, read);";
+            assert_eq!(pair(&file, k, k), found, "{count} locals");
+            assert_eq!(pair(&file, k, "let p = file(\"k\");\nassert_eq!(p.width, 1.0);"), 0, "{count} locals");
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_function_that_makes_the_document_counts() {
+        for key in ["key.into()", "\"k\".into()"] {
+            let file = format!("fn file(key: &str) -> PlacedDocument {{\nPlacedDocument {{\nkey: {key},\nwidth: 1.0,\n}}\n}}\nfn other() {{}}\n");
+            let k = "prime(&file(\"k\"), bytes, read);";
+            let hit = hits(&format!("{file}#[test]\nfn a() {{\n{k}\n}}\n#[test]\nfn b() {{\n{k}\n}}\n")).remove(0);
+            for (line, changed) in [(3, true), (7, false)] {
+                assert_eq!(touches(&hit, Some(&BTreeSet::from([line]))), changed, "{key}, line {line}");
+            }
+        }
     }
 
     #[test]
@@ -698,6 +748,14 @@ mod tests {
             ("let put = 1;\nuse_it(put);", 0),
             ("drop(put);", 0),
             ("std::mem::drop(&put);", 0),
+            ("use std::mem::drop;\ndrop(put);", 0),
+            ("impl Drop for Guard {\nfn drop(&mut self) {}\n}\ndrop(put);", 0),
+            ("callbacks::drop(put);", 1),
+            ("pool.drop(put);", 1),
+            ("use callbacks::drop;\ndrop(put);", 1),
+            ("fn drop(f: impl FnOnce()) {\nf();\n}\ndrop(put);", 1),
+            ("let drop = |f: &dyn Fn()| f();\ndrop(&put);", 1),
+            ("let (put, _) = (noop, ());\nlist.iter().for_each(put);", 0),
             ("let unused = put;", 0),
             ("let _ = put;", 0),
             ("let kept = &put;\ndrop(kept);", 0),
