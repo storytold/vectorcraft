@@ -611,6 +611,7 @@ impl<'a> Device<'a> for Builder<'_> {
     // that adds nothing straight onto its parent, without pushing it.)
     fn set_knockout(&mut self) {
         if let Some(Frame { kind: FrameKind::Group { knockout, .. }, .. }) = self.stack.last_mut() {
+            self.open_knockouts += usize::from(!*knockout);
             *knockout = true;
         }
     }

@@ -421,6 +421,213 @@ fn half_opaque_elements_of_a_knockout_group_knock_out_the_whole_area_they_paint(
     vectorcraft_testkit::raster::assert_rgb(&drawn, 33, 50, [255, 0, 0], 4);
 }
 
+/// A page that draws a yellow square, if `yellow`, and a form over it: a red square and then `ops`, a
+/// knockout group or not, cut to the box from 0, 0 to `width`, 100. The graphics states /H and /Q are
+/// 50% and 25% opaque, /M is 50% and multiplies, and /S has a soft mask, 50% left of x = 30. /X1 is a
+/// group of a blue rectangle and a black one over its right half.
+fn drawn_in_a_form(knockout: bool, yellow: bool, width: u32, ops: &str) -> Document {
+    let x = first_extra(1);
+    let form = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 {width} 100] /Group << /S /Transparency /K {knockout} >> /Resources << /XObject << /X1 {} 0 R >> /ExtGState << /H << /ca 0.5 >> /Q << /ca 0.25 /BM /Normal >> /M << /ca 0.5 /BM /Multiply >> /S << /SMask << /S /Luminosity /G {} 0 R >> >> >> >>",
+            x + 1,
+            x + 2
+        ),
+        &format!("1 0 0 rg 0 0 100 100 re f {ops}"),
+    );
+    let group =
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >>", "0 0 1 rg 10 40 40 20 re f 0 g 30 40 20 20 re f");
+    let mask = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+        "0.5 g 0 0 30 100 re f 1 g 30 0 70 100 re f",
+    );
+    let below = if yellow { "1 1 0 rg 0 0 100 100 re f" } else { "" };
+    open(&one_page(&format!("{below} /X0 Do"), &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &group, &mask]))
+}
+
+/// How many objects each clip group of `d` holds, its clipping path left out.
+fn clip_groups(d: &Document) -> Vec<usize> {
+    all(d).iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).map(|n| n.children().unwrap().len() - 1).collect()
+}
+
+/// How many objects each knockout group of `d` holds.
+fn knockout_groups(d: &Document) -> Vec<usize> {
+    all(d).iter().filter(|n| n.knockout == Knockout::On).map(|n| n.children().unwrap().len()).collect()
+}
+
+/// A clipping path that cuts the top corners of the page off.
+const CORNERS_CUT: &str = "-20 0 m 120 0 l 50 140 l h W n";
+
+/// Objects of different opacities or blend modes in a clipping path of a knockout group are elements of
+/// that group, as those drawn with no clip are (ISO 32000-1, 8.5.4 and 11.4.6): each hides the art of the
+/// group below it. Each case has the clip groups the objects open in, and the colors at 50 pt of the
+/// height.
+#[test]
+fn objects_of_different_opacities_in_a_clip_replace_the_art_of_a_knockout_group_below_them() {
+    let (red, half_blue, light_green) = ([255, 0, 0], [128, 128, 255], [191, 255, 191]);
+    let blue = "/H gs 0 0 1 rg 10 40 40 20 re f";
+    let green = "/Q gs 0 1 0 rg 30 40 40 20 re f";
+    type Colors = Vec<(u32, [u8; 3])>;
+    let cases: [(&str, bool, String, Vec<usize>, Colors); 5] = [
+        (
+            "two opacities",
+            false,
+            format!("q {CORNERS_CUT} {blue} {green} Q"),
+            vec![1, 1],
+            vec![(5, red), (20, half_blue), (40, light_green), (60, light_green), (80, red)],
+        ),
+        (
+            "an opaque object below",
+            false,
+            format!("q {CORNERS_CUT} 0 g 0 40 100 20 re f {blue} Q"),
+            vec![1, 1],
+            vec![(7, [0, 0, 0]), (20, half_blue), (80, [0, 0, 0])],
+        ),
+        (
+            // The inner clip leaves the green right of x = 57.5.
+            "a clip in a clip",
+            false,
+            format!("q {CORNERS_CUT} {blue} q 25 0 m 90 0 l 90 100 l h W n {green} Q Q"),
+            vec![1, 1, 1],
+            vec![(20, half_blue), (40, half_blue), (53, red), (65, light_green), (80, red)],
+        ),
+        (
+            // Cyan multiplied with the yellow below the knockout group is green.
+            "a blend mode",
+            true,
+            format!("q {CORNERS_CUT} /M gs 0 1 1 rg 10 40 40 20 re f {green} Q"),
+            vec![1, 1],
+            vec![(5, red), (20, [128, 255, 0]), (40, [191, 255, 0]), (60, [191, 255, 0])],
+        ),
+        (
+            "a group",
+            false,
+            format!("q {CORNERS_CUT} {green} /H gs /X1 Do Q"),
+            vec![1, 1],
+            vec![(5, red), (20, half_blue), (40, [128, 128, 128]), (60, light_green), (80, red)],
+        ),
+    ];
+    for (case, yellow, ops, clips, colors) in cases {
+        let d = drawn_in_a_form(true, yellow, 100, &ops);
+        assert_eq!(clip_groups(&d), clips, "{case}");
+        // The red square, and each clip group that is in no other.
+        assert_eq!(knockout_groups(&d), [3], "{case}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        for (at, want) in colors {
+            let got = drawn.over_white(at, 50);
+            assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 4), "{case}, x = {at}: {got:?}, not {want:?}");
+        }
+    }
+}
+
+/// An object with a soft mask in a clipping path of a knockout group hides the art of the group below it
+/// where the mask lets half of it show too, as one drawn with no clip does.
+#[test]
+fn a_masked_object_in_a_clip_replaces_the_art_of_a_knockout_group_below_it() {
+    let blue = "/S gs 0 0 1 rg 10 40 40 20 re f";
+    let [clipped, open] = [format!("q {CORNERS_CUT} {blue} Q"), blue.to_string()].map(|ops| drawn_in_a_form(true, false, 100, &ops));
+    assert_eq!((clip_groups(&clipped), clip_groups(&open)), (vec![1], vec![]));
+    let masked: Vec<bool> = all(&clipped).iter().filter(|n| n.extras().mask.is_some()).map(|n| n.is_container()).collect();
+    assert_eq!(masked, [true], "the clip group has the mask, and the object in it none");
+    let [clipped, open] = [clipped, open].map(|d| vectorcraft_testkit::raster::render_artboard(&d));
+    for at in [5, 20, 40, 60] {
+        let (got, want) = (clipped.over_white(at, 50), open.over_white(at, 50));
+        assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 4), "x = {at}: {got:?}, not {want:?}");
+    }
+    let half = clipped.over_white(20, 50);
+    assert!(half[0].abs_diff(half[1]) <= 4, "blue on white, with no red: {half:?}");
+}
+
+/// The box of a knockout group's form, and clips in it, that hold all of its art go round the knockout
+/// group, whose elements replace each other.
+#[test]
+fn a_clip_round_all_the_art_of_a_knockout_group_keeps_it_knocking_out() {
+    let art = "/H gs 0 0 1 rg 10 40 40 20 re f /Q gs 0 1 0 rg 30 40 40 20 re f";
+    let d = drawn_in_a_form(true, false, 60, art);
+    assert_eq!((clip_groups(&d), knockout_groups(&d)), (vec![1], vec![3]), "the knockout group, and the three objects in it");
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    for (at, want) in [(5, [255, 0, 0]), (20, [128, 128, 255]), (40, [191, 255, 191]), (55, [191, 255, 191]), (80, [255, 255, 255])] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+    }
+    // One object in the box has nothing to knock out.
+    let d = drawn_in_a_form(true, false, 60, "");
+    assert_eq!((clip_groups(&d), knockout_groups(&d)), (vec![1], vec![]));
+}
+
+/// Objects of a group that a knockout group's form draws are one element of the knockout group together,
+/// and show through each other (ISO 32000-1, 11.4.6): the box of the form is a clip round them.
+#[test]
+fn a_group_in_the_box_of_a_knockout_group_does_not_knock_itself_out() {
+    let x = first_extra(1);
+    let form = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 60 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> >>",
+            x + 1
+        ),
+        "/X1 Do",
+    );
+    // The box of the group holds its art, or cuts it too.
+    for width in [100, 55] {
+        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &see_through_group(width)]));
+        assert!(knockout_groups(&d).is_empty(), "{width}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        for (at, want) in [(20, [255, 128, 128]), (40, [128, 64, 191]), (52, [128, 128, 255])] {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
+/// The form of a group, cut to the box from 0, 0 to `width`, 100, that does not knock out: a red
+/// rectangle and a blue one over its right half, both 50% opaque.
+fn see_through_group(width: u32) -> String {
+    stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 {width} 100] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /H << /ca 0.5 >> >> >>"
+        ),
+        "/H gs 1 0 0 rg 10 40 40 20 re f 0 0 1 rg 30 40 40 20 re f",
+    )
+}
+
+/// A group with an opacity of its own in a knockout group does not knock out as that group does: its
+/// flag is its own (ISO 32000-1, 11.6.6), whether the knockout group's box cuts the art or not.
+#[test]
+fn a_see_through_group_in_a_knockout_group_does_not_knock_itself_out() {
+    let x = first_extra(1);
+    for width in [100, 60] {
+        let form = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 {width} 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> /ExtGState << /H << /ca 0.5 >> >> >>",
+                x + 1
+            ),
+            "0 g 0 0 5 5 re f /H gs /X1 Do",
+        );
+        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&form, &see_through_group(100)]));
+        assert_eq!(knockout_groups(&d), [2], "{width}: the black square and the group");
+        // Half of red under blue, 50% opaque each, on white.
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        vectorcraft_testkit::raster::assert_rgb(&drawn, 40, 50, [191, 159, 223], 4);
+    }
+}
+
+/// A clip group outside a knockout group, and one whose objects have one opacity, stay one clip group.
+/// The second takes the opacity.
+#[test]
+fn a_clip_group_outside_a_knockout_group_or_of_one_opacity_stays_whole() {
+    let clip_group = |d: &Document| {
+        let groups: Vec<Node> = all(d).into_iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).collect();
+        let [g] = groups.as_slice() else { panic!("one clip group: {groups:?}") };
+        let opacities = |n: &Node| [n.opacity, n.appearance.fill().map_or(1.0, |f| f.opacity)].map(|o| (o * 100.0).round());
+        (opacities(g), g.children().unwrap()[1..].iter().map(|n| opacities(n)).collect::<Vec<_>>())
+    };
+    let ops = |second: &str| format!("q {CORNERS_CUT} /H gs 0 0 1 rg 10 40 40 20 re f /{second} gs 0 1 0 rg 30 40 40 20 re f Q");
+    let d = drawn_in_a_form(false, false, 100, &ops("Q"));
+    assert!(knockout_groups(&d).is_empty());
+    assert_eq!(clip_group(&d), ([100.0, 100.0], vec![[100.0, 50.0], [100.0, 25.0]]));
+    let d = drawn_in_a_form(true, false, 100, &ops("H"));
+    assert_eq!(knockout_groups(&d), [2]);
+    assert_eq!(clip_group(&d), ([50.0, 100.0], vec![[100.0, 100.0], [100.0, 100.0]]));
+}
+
 #[test]
 fn knockout_groups_after_a_group_drawn_straight_keep_their_flag() {
     // Two knockout groups (ISO 32000-1, 11.4.6.3), each of a full-opacity element and a 50% one,

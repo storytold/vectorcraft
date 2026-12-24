@@ -37,11 +37,13 @@ pub(super) struct Frame {
     /// The group each child was drawn in, where the frame's art goes when the frame dissolves
     /// into its parent (a layer's form drawing its sublayers' forms).
     pub(super) child_groups: Vec<Option<usize>>,
+    /// Whether the art of a transparency group of its own is among `children`, without that group.
+    pub(super) regrouped: bool,
 }
 
 impl Frame {
     pub(super) fn new(kind: FrameKind) -> Self {
-        Self { kind, children: vec![], group: None, child_groups: vec![] }
+        Self { kind, children: vec![], group: None, child_groups: vec![], regrouped: false }
     }
 }
 
@@ -435,6 +437,10 @@ pub(super) struct Builder<'p> {
     pub(super) function_budget: FunctionBudget,
     /// What is left of the import's objects ([`super::entry::max_objects`]).
     pub(super) objects_left: usize,
+    /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`]).
+    pub(super) clip_anchors_left: usize,
+    /// How many of the open groups are knockout groups.
+    pub(super) open_knockouts: usize,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
     pub(super) tag_at: usize,
