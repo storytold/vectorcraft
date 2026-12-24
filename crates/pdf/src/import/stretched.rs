@@ -8,6 +8,9 @@ use vectorcraft_doc::stroke_geometry::stretched::{FileLine, LINE_OUTLINE, MAX_OU
 use super::state::{Builder, line_cap, mean_scale, stroke_layer};
 use super::{Affine, Appearance, AppearanceItem, BezPath, FillLayer, Node, Paint, PathData, Rect, Shape, StrokeLayer, StrokeProps};
 
+/// How many objects back the type a line may belong to is looked for.
+const MAX_LINES_BACK: usize = 1024;
+
 /// What draws a line of the file.
 pub(super) enum DrawnLine {
     /// A stroke whose weight and dashes are so many times larger than the file's.
@@ -102,12 +105,34 @@ impl Builder<'_> {
         let ap = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
         let mut n = Node::path(self.id(), PathData::from_bezpath(outline), ap);
         n.name = Some(LINE_OUTLINE.into());
-        // Only the page's own art is measured, and only its lines are looked at for strokes of type.
-        if self.nested == 0
-            && let Some(along) = along
-        {
+        if let Some(along) = along {
             self.outlined_lines.insert(n.id, (along, st));
         }
         n
+    }
+
+    /// A line that paints nothing along a path with the bounds `along`, on a glyph: as an outline
+    /// without points, so that the type still finds a stroke for each glyph. The import leaves out
+    /// those no type takes.
+    pub(super) fn unpainted_line(&mut self, along: Rect, st: StrokeLayer) -> Node {
+        self.line_outline(&BezPath::new(), Some(along), st)
+    }
+
+    /// Is a path with the bounds `b`, drawn next, the outline of a glyph of the type before it,
+    /// whose glyphs before that one are each followed by their line?
+    pub(super) fn follows_glyph(&self, b: Rect) -> bool {
+        if self.mask.is_some() {
+            return false;
+        }
+        let Some(frame) = self.stack.last() else { return false };
+        for (i, n) in frame.children.iter().rev().take(MAX_LINES_BACK).enumerate() {
+            if let Some(facts) = self.lines.get(&n.id) {
+                return facts.ink.get(i).is_some_and(|ink| crate::import_lines::is_box_of(b, *ink));
+            }
+            if !self.outlined_lines.contains_key(&n.id) && !matches!(n.appearance.items.as_slice(), [AppearanceItem::Stroke(_)]) {
+                return false;
+            }
+        }
+        false
     }
 }

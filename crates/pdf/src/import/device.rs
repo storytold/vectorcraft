@@ -238,6 +238,13 @@ impl<'a> Device<'a> for Builder<'_> {
                 DrawnLine::Outline(outline) => ((mean, mean), Some(outline)),
                 DrawnLine::Nothing => {
                     self.last_fill = None;
+                    let along = bp.bounding_box();
+                    if self.follows_glyph(along) {
+                        let mut st = stroke_layer(paint, opacity, p, (mean, mean));
+                        st.overprint = overprint;
+                        let n = self.unpainted_line(along, st);
+                        self.push_node(n);
+                    }
                     return;
                 }
             },

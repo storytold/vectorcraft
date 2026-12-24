@@ -77,6 +77,18 @@ fn a_line_in_the_gap_of_a_long_dash_pattern_counts_its_dashes() {
     assert!(work >= 3 * 100, "{work}");
 }
 
+/// A pattern of one entry has half as many dashes for its periods, so the limit on dashes alone
+/// would let such a line through.
+#[test]
+fn a_line_is_not_outlined_undashed_within_limits() {
+    let wide = FileLine { dashed: true, ..line(Affine::scale_non_uniform(4.0, 1.0)) };
+    let mut st = StrokeLayer::new(Paint::None, wide.width * wide.outline_scale());
+    st.dash = Some(Dash { pattern: vec![0.1 * wide.outline_scale()], ..Default::default() });
+    let down = path("M0 0V15000");
+    assert!(wide.outline(&down, st.clone(), true).is_none(), "150,000 periods");
+    assert!(wide.outline(&path("M0 0V1500"), st, true).is_some(), "15,000 periods");
+}
+
 #[test]
 fn a_line_with_too_many_corners_has_no_outline_within_limits() {
     let wide = line(Affine::scale_non_uniform(4.0, 1.0));

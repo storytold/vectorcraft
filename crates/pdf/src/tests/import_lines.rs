@@ -88,7 +88,7 @@ fn outline(c: char, x: f64, y: f64) -> String {
 }
 
 /// [`outline`] to be drawn under a matrix that stretches `wide` times across.
-fn outline_under(c: char, x: f64, y: f64, wide: f64) -> String {
+pub(super) fn outline_under(c: char, x: f64, y: f64, wide: f64) -> String {
     let opts = ImportOptions { text_as: TextAs::Outlines, ..Default::default() };
     let d = import_with_report(&page(&format!("BT /F1 24 Tf {x} {y} Td ({c}) Tj ET")), &opts).unwrap().document;
     let mut p: Option<BezPath> = None;
@@ -184,6 +184,27 @@ fn a_stretched_stroke_on_the_types_glyphs_is_the_types_stroke() {
     let art = d.layers[1].children().unwrap();
     assert_eq!(art.len(), 2, "the note and the type: {art:?}");
     types_stroke(&art[1]);
+}
+
+/// A glyph whose line lies in a gap of the dashes counts as stroked with the others. When the type
+/// doesn't take the strokes, nothing is left of the line that paints nothing.
+#[test]
+fn a_glyph_in_a_gap_of_the_dashes_is_stroked_with_its_type() {
+    let period = 10.0 + 0.722 * 24.0;
+    let open = |period_color: &str| {
+        let (h, dot) = (outline_under('H', 10.0, 50.0, 2.25), outline_under('.', period, 50.0, 2.25));
+        let lines = format!("q 2.25 0 0 1 0 0 cm 0.5 w [5 20] 10 d 0 0 1 RG {h}{period_color} {dot}Q");
+        import(&page(&format!("BT 1 0 0 rg /F1 24 Tf 10 50 Td (H.) Tj ET {lines}"))).unwrap()
+    };
+    let d = open("0 0 1 RG");
+    let art = d.layers[0].children().unwrap();
+    assert_eq!(art.len(), 1, "one object: {art:?}");
+    assert!(matches!(&art[0].kind, NodeKind::Text(t) if t.plain_text() == "H."), "{art:?}");
+    let [AppearanceItem::Stroke(st)] = art[0].appearance.items.as_slice() else { panic!("{:?}", art[0].appearance) };
+    assert!((st.width - 0.75).abs() < 1e-6, "{st:?}");
+    let d = open("0 1 0 RG");
+    let art = d.layers[0].children().unwrap();
+    assert!(art.len() == 2 && art[0].appearance.items.is_empty(), "the type and the line of H: {art:?}");
 }
 
 /// The gradient of such a stroke moves with the page the type is on.

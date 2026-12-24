@@ -29,7 +29,8 @@ const MAX_OUTLINED_CURVES: usize = 1 << 14;
 /// Most path elements of a line that is outlined within limits: each corner has a join of several
 /// pieces.
 const MAX_OUTLINED_ELEMENTS: usize = 1 << 17;
-/// Most dashes the outline of a line has (one with more is outlined undashed).
+/// Most periods of its dash pattern a line is outlined with. One with more is outlined undashed, or
+/// not at all within limits.
 const MAX_DASHES: f64 = 1e5;
 /// How far away (points) a curve is outlined within limits.
 const FAR: f64 = 1e6;
@@ -174,6 +175,7 @@ impl FileLine {
         // A dash pattern far finer than the path would make countless pieces.
         let period: f64 = st.dash.as_ref().map_or(0.0, |d| d.pattern.iter().sum());
         let periods = if st.dash.is_some() && period > 0.0 { line.perimeter(1e-3) / period } else { 0.0 };
+        let too_fine = st.dash.is_some() && !(period > 0.0 && periods < MAX_DASHES);
         // Each entry of the dash pattern in each period.
         let dashes = st.dash.as_ref().map_or(0.0, |d| periods * d.pattern.len() as f64) as usize;
         if within_limits {
@@ -182,12 +184,12 @@ impl FileLine {
             let b = bp.control_box();
             let curves_fit =
                 curves == 0 || (curves.saturating_add(dashes) <= MAX_OUTLINED_CURVES && near(b.origin()) && near(Point::new(b.x1, b.y1)));
-            let fits = curves_fit && bp.elements().len() <= MAX_OUTLINED_ELEMENTS;
+            let fits = curves_fit && bp.elements().len() <= MAX_OUTLINED_ELEMENTS && !too_fine;
             if !fits || st.dash.as_ref().is_some_and(|d| dash(&line, d).is_none()) {
                 return None;
             }
         }
-        if st.dash.is_some() && !(period > 0.0 && periods < MAX_DASHES) {
+        if too_fine {
             st.dash = None;
         }
         // The file's own stroke geometry: Trim Inner Stroke Lobes on Tight Curves does not apply.

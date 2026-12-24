@@ -9,6 +9,7 @@ use vectorcraft_doc::{Document, Node, NodeKind, StrokeLayer};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
 use super::import_fidelity::stream;
+use super::import_lines::outline_under;
 use crate::*;
 
 const HELVETICA: &str = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
@@ -155,6 +156,42 @@ fn a_page_cropped_to_its_art_is_measured_without_the_weight_of_lines() {
             assert!((art.width() - 60.0).abs() < 0.05 && (art.height() - 30.0).abs() < 0.05, "{content}: {art:?}");
         }
     }
+}
+
+/// So is one with a line in a glyph whose font draws it with page content (Type 3).
+#[test]
+fn a_page_cropped_to_a_drawn_glyph_is_measured_without_the_weight_of_its_lines() {
+    let n = first_extra(1);
+    let glyph = stream("", "10 0 d0 0 G 2 0 0 1 0 0 cm 0.4 w 1 1 m 1 9 3 9 4 1 c S");
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] /CharProcs << /A {} 0 R >> \
+         /Encoding << /Type /Encoding /Differences [65 /A] >> /FirstChar 65 /LastChar 65 /Widths [10] /Resources << >> >>",
+        n + 1
+    );
+    let bytes = page("BT /T3 40 Tf 10 20 Td (A) Tj ET", &format!("/Font << /T3 {n} 0 R >>"), &[&font, &glyph]);
+    let d = import_with_report(&bytes, &ImportOptions { crop: CropTo::Bounding, ..Default::default() }).unwrap().document;
+    let o = objects(&d);
+    assert!(o.len() == 1 && is_outline(&o[0]), "{o:?}");
+    // The curve is 6 by 6 units of the glyph, 4 pt each.
+    let art = d.artboards[0].rect;
+    assert!((art.width() - 24.0).abs() < 0.05 && (art.height() - 24.0).abs() < 0.05, "{art:?}");
+}
+
+/// Strokes on the glyphs of type are its stroke when the limit on outlines is reached among them:
+/// one is then an outline, and the next a stroke of the mean weight.
+#[test]
+fn strokes_on_type_are_its_stroke_across_the_limit_on_outlines() {
+    let line = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", &unpainted(1000));
+    let on = |c: char, x: f64| format!("q 2.25 0 0 1 0 0 cm 0 0 1 RG 0.5 w {}Q ", outline_under(c, x, 50.0, 2.25));
+    let (h, i) = (on('H', 10.0), on('i', 10.0 + 0.722 * 24.0));
+    let content = format!("BT 1 0 0 rg /F1 24 Tf 10 50 Td (Hi) Tj ET {h}{}{i}", "/X0 Do ".repeat(45));
+    let r =
+        import_with_report(&page(&content, &format!("{HELVETICA} /XObject << /X0 {} 0 R >>", first_extra(1)), &[&line]), &ImportOptions::default())
+            .unwrap();
+    assert!(r.warnings.iter().any(|w| w == MEAN_WEIGHTS), "the limit is reached: {:?}", r.warnings);
+    let o = objects(&r.document);
+    assert!(o.len() == 1 && matches!(o[0].kind, NodeKind::Text(_)), "{o:?}");
+    assert!(stroke(&o[0]).is_some_and(|st| (st.width - 0.75).abs() < 1e-6), "{o:?}");
 }
 
 /// The matrix a line is drawn under includes that of the form it is in, a soft mask applies to the

@@ -19,7 +19,9 @@ use std::sync::Arc;
 use craft_geom::shapes;
 use kurbo::{Affine, Join, Point, Rect, Shape, Stroke, StrokeOpts};
 use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{AppearanceItem, CharStyle, FileFont, FileFonts, Justify, LineJoin, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{
+    AppearanceItem, CharStyle, FileFont, FileFonts, Justify, LineJoin, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject, TextRun,
+};
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
 use crate::import::OutlinedLines;
@@ -28,7 +30,7 @@ use crate::import_text::{LineFacts, median};
 /// Rebuild the type among `nodes` (and in their groups) from what its lines tell (`lines`).
 /// `outlined`: the paths that are outlines of strokes.
 pub(crate) fn rebuild(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, outlined: &OutlinedLines) {
-    if lines.is_empty() {
+    if lines.is_empty() && outlined.is_empty() {
         return;
     }
     for n in nodes.iter_mut() {
@@ -39,43 +41,43 @@ pub(crate) fn rebuild(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFa
         }
     }
     join_strokes(nodes, lines, outlined);
+    // The lines that paint nothing were kept for the type to find.
+    nodes.retain(|n| !outlined.contains_key(&n.id) || n.geometric_bounds().is_some());
     join_paragraphs(nodes, lines);
 }
 
+/// Is `b` the box `ink` of a glyph, but for rounding?
+pub(crate) fn is_box_of(b: Rect, ink: Rect) -> bool {
+    let tol = 0.01 * (ink.width() + ink.height()) + 0.01;
+    [(b.x0, ink.x0), (b.y0, ink.y0), (b.x1, ink.x1), (b.y1, ink.y1)].iter().all(|(a, b)| (a - b).abs() <= tol)
+}
+
+/// The bounds of the path the line `n` goes along and its stroke, when `n` is nothing else (no
+/// fill, mask or blending, fully opaque). Type has a stroke of one weight: a line drawn as its own
+/// outline (`outlined`) has the stroke of its mean weight.
+fn line_of(n: &Node, outlined: &OutlinedLines) -> Option<(Rect, StrokeLayer)> {
+    let NodeKind::Path { path, clipping: false, guide: false, live: None, .. } = &n.kind else { return None };
+    if n.extras().mask.is_some() || n.opacity < 0.999 || n.blend != BlendMode::Normal {
+        return None;
+    }
+    match (outlined.get(&n.id), n.appearance.items.as_slice()) {
+        // The paint is where the outline is now: a page moved after it was read takes its
+        // gradients along.
+        (Some((along, st)), [AppearanceItem::Fill(f)]) => Some((*along, StrokeLayer { paint: f.paint.clone(), ..st.clone() })),
+        (None, [AppearanceItem::Stroke(st)]) => Some((path.to_bezpath().bounding_box(), st.clone())),
+        _ => None,
+    }
+}
+
 /// The stroke paths `nodes` draw when they are the outlines of the glyphs whose ink boxes are
-/// `ink`, stroked one by one alike (no fill, mask or blending, fully opaque). Type has a stroke of
-/// one weight: a stroke drawn as its own outline (`outlined`) is the one of its mean weight.
+/// `ink`, stroked one by one alike ([`line_of`]).
 fn outline_stroke(nodes: &[Arc<Node>], ink: &[Rect], outlined: &OutlinedLines) -> Option<AppearanceItem> {
-    let first = nodes.first()?;
-    let of_line = outlined.get(&first.id);
-    let stroke = match (of_line, first.appearance.items.as_slice()) {
-        (Some((_, st)), items) => {
-            let mut st = st.clone();
-            // The paint is where the outline is now: a page moved after it was read takes its
-            // gradients along.
-            if let [AppearanceItem::Fill(f)] = items {
-                st.paint = f.paint.clone();
-            }
-            AppearanceItem::Stroke(st)
-        }
-        (None, [stroke @ AppearanceItem::Stroke(_)]) => stroke.clone(),
-        _ => return None,
-    };
-    let on_glyph = |n: &Node, r: &Rect| {
-        let tol = 0.01 * (r.width() + r.height()) + 0.01;
-        let NodeKind::Path { path, clipping: false, guide: false, live: None, .. } = &n.kind else { return false };
-        let (b, stroked_alike) = match (outlined.get(&n.id), of_line) {
-            (Some((along, st)), Some((_, first))) => (*along, st == first),
-            (line, _) => (path.to_bezpath().bounding_box(), line.is_none() && of_line.is_none()),
-        };
-        stroked_alike
-            && n.appearance == first.appearance
-            && n.extras().mask.is_none()
-            && n.opacity >= 0.999
-            && n.blend == BlendMode::Normal
-            && [(b.x0, r.x0), (b.y0, r.y0), (b.x1, r.x1), (b.y1, r.y1)].iter().all(|(a, b)| (a - b).abs() <= tol)
-    };
-    (nodes.len() == ink.len() && nodes.iter().zip(ink).all(|(n, r)| on_glyph(n, r))).then_some(stroke)
+    let (_, stroke) = line_of(nodes.first()?, outlined)?;
+    // An outline is filled with the paint as strokes draw it.
+    let drawn = |st: &StrokeLayer| StrokeLayer { paint: st.paint.stroke_as_fill(), ..st.clone() };
+    let first = drawn(&stroke);
+    let on_glyph = |n: &Node, r: &Rect| line_of(n, outlined).is_some_and(|(b, st)| is_box_of(b, *r) && drawn(&st) == first);
+    (nodes.len() == ink.len() && nodes.iter().zip(ink).all(|(n, r)| on_glyph(n, r))).then_some(AppearanceItem::Stroke(stroke))
 }
 
 /// Each type object among `nodes` whose glyphs' outlines are stroked by the paths right after it

@@ -1077,8 +1077,7 @@ impl<'p> Builder<'p> {
         let mut bp = path.clone();
         bp.apply_affine(transform);
         let b = bp.bounding_box();
-        let tol = 0.01 * (ink.width() + ink.height()) + 0.01;
-        if ![(b.x0, ink.x0), (b.y0, ink.y0), (b.x1, ink.x1), (b.y1, ink.y1)].iter().all(|(a, c)| (a - c).abs() <= tol) {
+        if !crate::import_lines::is_box_of(b, *ink) {
             return false;
         }
         // Every painted path takes its turn in the scan's overprint list, a held one too.
@@ -1088,7 +1087,7 @@ impl<'p> Builder<'p> {
             let mean = mean_scale(transform);
             let mut st = stroke_layer(p, opacity, props, (mean, mean));
             st.overprint = overprint;
-            Node::path(self.id(), PathData::from_bezpath(&bp), Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() })
+            self.unpainted_line(b, st)
         });
         if let Some(line) = &mut self.text {
             line.held.push(n);

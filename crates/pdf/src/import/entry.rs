@@ -882,7 +882,7 @@ fn measure_lines_by_path(art: &mut [Arc<Node>], outlined: &OutlinedLines) {
         return;
     }
     for n in art {
-        if let Some((along, _)) = outlined.get(&n.id) {
+        if let Some((along, _)) = outlined.get(&n.id).filter(|_| n.geometric_bounds().is_some()) {
             *n = Arc::new(Node::path(n.id, PathData::from_bezpath(&along.to_path(0.1)), Appearance::default()));
         } else if n.children().is_some_and(|c| !c.is_empty())
             && let Some(children) = Arc::make_mut(n).children_mut()
