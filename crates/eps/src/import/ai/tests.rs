@@ -13364,12 +13364,13 @@ fn a_blend_in_a_kept_look_keeps_its_keys() {
     let mut blend = String::from("%_0 Ae\n%_u\n");
     blend += &format!("{}{}", commented(&grouped(0.0, from)), blend_part("K", Some("A")));
     blend += &format!("{}{}", commented(&grouped(100.0, to)), blend_part("K", Some("B")));
-    blend += &format!("%_10 50 m\n%_110 50 L\n%_N\n{}%_U\n%_9 () XW\nu\n", blend_part("S", None));
+    let mut steps = String::new();
     for i in 0..5 {
         let t = f64::from(i) / 4.0;
-        blend += &grouped(t * 100.0, [1.0 - t, 0.0, t]);
+        steps += &grouped(t * 100.0, [1.0 - t, 0.0, t]);
     }
-    blend += "U\n9 () XW\n0 Ae\n";
+    let steps = format!("u\n{steps}U\n");
+    blend += &format!("%_10 50 m\n%_110 50 L\n%_N\n{}%_U\n%_9 () XW\n{steps}9 () XW\n0 Ae\n", blend_part("S", None));
     // On its own, a hidden blend shows its keys or, where its record isn't read, its drawn steps.
     let garbled = "(Adobe Path Blends) 1 0 16 XP\n%00112233445566778899AABBCCDDEEFF\n".to_string();
     for (record, live, fills) in [(blend_record(&['A', 'B']), true, 2), (garbled, false, 5)] {
@@ -13388,6 +13389,15 @@ fn a_blend_in_a_kept_look_keeps_its_keys() {
         let [b] = look.children().unwrap().as_slice() else { panic!("{hidden}: {look:#?}") };
         assert!(matches!(b.kind, NodeKind::Blend { .. }), "{hidden}: {b:#?}");
         assert_eq!(fills_when_shown(look), [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)], "{hidden}: {b:#?}");
+    }
+    // Steps with a state of their own, the art of text that was never updated: the blend has it.
+    for (state, shown) in [("", true), ("1 Xw\n", false)] {
+        let own_steps = never_updated(&format!("{state}{}", steps.replacen("u\n", "u\n0 Xw\n", 1)));
+        let r = read_ok(&layer(&format!("1 Xw\n{}0 Xw\n", object.replace(&steps, &own_steps))));
+        let look = &art(&r.doc)[0];
+        let [b] = look.children().unwrap().as_slice() else { panic!("{state:?}: {look:#?}") };
+        assert!(matches!(b.kind, NodeKind::Blend { .. }), "{state:?}: {b:#?}");
+        assert_eq!((look.visible, b.visible, fills_when_shown(b).len()), (false, shown, 2), "{state:?}: {look:#?}");
     }
 }
 
@@ -15316,6 +15326,30 @@ fn a_hidden_envelope_is_checked_against_its_drawn_art_and_shows_when_it_is_shown
             // The drawn art that may take the live envelope's place again shows in the look too.
             let art: Vec<_> = r.envelopes_drawn.iter().map(|(id, n)| (*id, n.visible, fills_when_shown(n))).collect();
             assert_eq!(art, if live { vec![(e.id, true, vec![expected])] } else { vec![] }, "{what}");
+        }
+    }
+}
+
+/// An envelope in a hidden object's look whose drawn art has a state of its own, as the art of text
+/// that was never updated has, takes that state: hidden for itself, it stays hidden with the look shown.
+#[test]
+fn an_envelope_takes_the_own_state_of_its_drawn_art_in_a_hidden_look() {
+    // GUARDS: the live envelope has an id of its own, the state kept for the drawn art was lost, and it showed.
+    let (mesh, _, drawn) = flat_mesh();
+    let own = commented(&format!("{}f\n", rect_path(40.0, 20.0, 160.0, 80.0)));
+    for editing in [false, true] {
+        for (state, shown) in [("", true), ("1 Xw\n", false)] {
+            let what = format!("editing {editing}, {state:?}");
+            let never = never_updated(&format!("{state}u\n0 Xw\n{drawn}U\n"));
+            let envelope = mesh_envelope(&mesh, editing, &envelope_content(), &drawn).replace(&format!("u\n{drawn}U\n"), &never);
+            let r = read_ok(&layer(&format!("1 Xw\n0 Ae\nu\n{envelope}U\n9 () XW\n{own}1 (Unlisted) XW\n0 Xw\n")));
+            let look = &art(&r.doc)[0];
+            let [e] = look.children().unwrap().as_slice() else { panic!("{what}: {look:#?}") };
+            assert!(matches!(e.kind, NodeKind::Envelope { .. }), "{what}: {e:#?}");
+            assert_eq!((look.visible, e.visible), (false, shown), "{what}: {look:#?}");
+            // So does the drawn art that may take the envelope's place again.
+            let art: Vec<_> = r.envelopes_drawn.iter().map(|(id, n)| (*id, n.visible)).collect();
+            assert_eq!(art, [(e.id, shown)], "{what}");
         }
     }
 }

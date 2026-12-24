@@ -1256,6 +1256,10 @@ impl<'a> Reader<'a> {
                     keep_contents(&blend, &mut self.hidden_ids, &mut self.kept_type);
                 }
                 show_look_members(&mut blend, &self.own_states, &self.joined_hidden);
+                // Steps with a state of their own give it to the blend.
+                if let Some(own) = self.own_states.get(&steps.id).copied() {
+                    self.own_states.insert(blend.id, own);
+                }
                 f.children.push(blend);
             }
             None => {
@@ -1363,6 +1367,10 @@ impl<'a> Reader<'a> {
         {
             let id = envelope.id;
             let drawn = std::mem::replace(slot, envelope);
+            // Drawn art with a state of its own gives it to the envelope.
+            if let Some(own) = self.own_states.get(&drawn.id).copied() {
+                self.own_states.insert(id, own);
+            }
             self.envelopes_drawn.push((id, drawn));
         }
     }
