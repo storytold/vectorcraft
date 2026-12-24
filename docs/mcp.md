@@ -11723,12 +11723,14 @@ shape of its own, which an effect gives it as above, the face has only those of 
 shapes that such a fill paints.
 Crop still cuts to the frontmost member that has a shape: it skips one that its effects or its clip leave nothing of. A
 nested clipping group or clipping layer takes part, in these effects and in a compound shape, as what its clipping path
-shows of its members, and takes part without area when the path shows nothing of them and has no fill. A fill of the
-clipping path takes part behind the members, a stroke of it adds no area, and a clipping path without a fill is no shape of its own. A
+shows of its visible members. A fill of the clipping path takes part behind them when the path is visible. A stroke of
+the path adds no area, and a path that is hidden or has no fill is no shape of its own. Without such a fill, a group whose
+path shows nothing of its visible members takes part without area, and one with no visible members takes no part. A
 clipping layer with a Pathfinder effect of its own takes part without its clip: as all the shapes that the effect leaves,
 or with Trap as all its members. Making a compound shape takes the paint of the frontmost shape that such a group shows.
-The own paint of a nested clipping group is in its clipping path only. The art of a symbol instance is not painted,
-except where an envelope holds the nested group with the instance. An unplaced gradient spans the whole nested group. The
+The own fills and strokes of a nested clipping group paint the region of its clipping path, so in these effects its own
+fill takes part there even when no member shows. The art of a symbol instance keeps its own paint, and the own fills and
+strokes of the nested group around it do not paint it, except where an envelope holds the nested group with the instance. An unplaced gradient spans the whole nested group. The
 area of a compound shape takes only the paths of a member group without a Pathfinder effect, not where such a fill
 paints. The region that a clipping path with a Pathfinder effect clips to takes only the members' shapes too, so with
 `removeUnpainted` it leaves out the pieces that only a nested group's fill paints.
