@@ -129,11 +129,13 @@ fn fonts_only_named_say_where_their_underline_is() {
     assert_eq!(super::tests::all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count(), 1);
 }
 
-/// The names a `FontInfo` copies count against the memory limit.
+/// The names a `FontInfo` copies count against the memory limit: with most of it used up, a few fonts
+/// of a long name reach it.
 #[test]
 fn font_infos_of_long_names_use_up_the_memory_budget() {
     let r = super::tests::read(
-        "0 0 10 10 rectfill /s 1000000 string def 0 1 999999 { s exch 65 put } for /n s cvn def { n findfont pop n undefinefont } loop",
+        "0 0 10 10 rectfill 250 { 4194304 string pop } repeat /s 1000000 string def 0 1 999999 { s exch 65 put } for \
+         /n s cvn def 10 { n findfont pop n undefinefont } repeat",
     );
     assert!(r.warnings.iter().any(|w| w.contains("uses too much memory")), "{:?}", r.warnings);
 }
