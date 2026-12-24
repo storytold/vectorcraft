@@ -6166,8 +6166,9 @@ VectorCraft reads them by these rules of its own:
   and functions earlier ones left. A script without the line, and `#targetengine main`, get a new engine for each
   run, as before. The rest are VectorCraft's own rules, described under Script engines below.
 - `#engine name` and `//@engine name` name the engine as `#targetengine` does, with the same place and length rules, and
-  a script has one of the two lines. A `//@engine` line in an included or evaluated file, or after the script's first
-  code, ends the run as a `//@targetengine` line there does. An earlier scripting reference describes the line on page 321
+  a script has one of the two lines. A `//@engine` line in an included file, or after the script's first code, ends the
+  run as a `//@targetengine` line there does. In a file `$.evalFile` runs, either line makes that call throw a
+  `SyntaxError`, which the script can catch. An earlier scripting reference describes the line on page 321
   (https://web.archive.org/web/20211230134545/https://www.adobe.com/content/dam/acom/en/devnet/illustrator/pdf/AICS2-JavaScriptGuide.pdf):
   it names the engine that runs the script, with a name written as a JavaScript identifier. So the name, quoted or
   not, has only letters, digits, `_` and `$` and does not start with a digit (`#engine library`, `#engine "$lib"`).
@@ -6345,9 +6346,12 @@ A named engine (`#targetengine` or `#engine`) keeps its globals and functions be
 is dropped or the session ends. Engines stay on the thread that made them: a session used on another thread starts there with
 no engines, and the engines it left are dropped when their own thread next uses engines. These are VectorCraft's own rules:
 
-- The name is either a name of ASCII letters, digits and `_` that does not start with a digit, or a name in single or
-  double quotes of 1 to 64 bytes of UTF-8 without control characters. Names are matched as written: `Session` and
-  `session` are two engines. `main` is the engine of a script without the line, which is new for each run.
+- The name in a `#targetengine` line is either a name of ASCII letters, digits and `_` that does not start with a digit,
+  or a name in single or double quotes of 1 to 64 bytes of UTF-8 without control characters. The name in an `#engine`
+  line has at most 64 bytes too, and with or without quotes it holds only letters, digits, `_` and `$` and does not start
+  with a digit: `#engine $lib` names an engine, and `#engine "my lib"` ends the run with an error. Names are matched as
+  written: `Session` and `session` are two engines. `main` is the engine of a script without either line, which is new
+  for each run.
 - Only the script itself has the line, once, before its code and its `#include` lines; blanks, comments and the other
   preprocessor lines may come before it. A second line, a late line, a bad name, or the line in an included file ends
   the run at that line before any of it runs, and makes no engine. In a file `$.evalFile` runs, the line makes that
@@ -6695,9 +6699,9 @@ A palette is a ScriptUI window that stays open beside the documents after the sc
 that the person can use while they work (the window-object help page above). A script builds it like a dialog, with
 the same controls, handlers and limits:
 
-- A palette needs a named engine, which keeps its controls and handlers after the run. In a script without
-  `#targetengine`, or with `#targetengine main`, `new Window("palette")` throws an `Error` that says to add a
-  `#targetengine` line (see [Script engines](#script-engines)).
+- A palette needs a named engine, which keeps its controls and handlers after the run. In a script without a
+  `#targetengine` or `#engine` line, or whose line names `main`, `new Window("palette")` throws an `Error` that says to
+  add a `#targetengine` line (see [Script engines](#script-engines)).
 - `show()` runs `onShow` and returns `undefined` at once. `hide()` hides the palette, and `show()` shows it again.
   While a palette is hidden, `script.palettes` lists its controls as they were when it was hidden; `show()` gives
   the controls as they are then. `close()` runs `onClose` and closes the palette unless `onClose` returns `false`; the close box does the same.
