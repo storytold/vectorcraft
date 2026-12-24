@@ -17448,8 +17448,8 @@ the files themselves still counts. Once a compressed file unpacks past what is l
 after it is read. Compressed data that holds
 anything else, a second compressed layer included, is left out as another format, and data that holds two files is left
 out as damaged. An embedded or linked object (`w:object`) places as its preview: the pictures and text boxes of all its
-VML shapes, or of its drawing when no shape has one that can be read. The object itself is never read, and one without a
-preview is left out.
+VML shapes, or of its drawing when no shape has one that can be read and none is hidden. The object itself is never read,
+and one without a preview is left out.
 
 A Word 97-2003 document (a compound file named `.doc`, or one that holds a `WordDocument` stream; an RTF file named
 `.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default
