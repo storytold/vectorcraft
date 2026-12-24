@@ -1073,7 +1073,7 @@ impl Interp<'_> {
             let mut tracking = tracking_over(&natural);
             // Letters the file placed as the font kerns them keep the font's kerning, as in PDF
             // import, when that takes less tracking than their plain widths do.
-            if !kept && !even(&tracking) && t.runs.iter().any(|r| r.style.kerning.is_some()) {
+            if !kept && !untracked(&tracking) && t.runs.iter().any(|r| r.style.kerning.is_some()) {
                 let mut auto = t.clone();
                 for run in &mut auto.runs {
                     run.style.kerning = None;
@@ -1081,7 +1081,7 @@ impl Interp<'_> {
                 self.spend(layout_work(text.len()))?;
                 let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &auto);
                 let over = tracking_over(&advances(&layout, &starts));
-                if even(&over) || changes(&over) < changes(&tracking) {
+                if untracked(&over) || (!even(&tracking) && (even(&over) || changes(&over) < changes(&tracking))) {
                     (t, tracking) = (auto, over);
                     t.cached_bounds = Some(layout.bounds);
                 }
@@ -1299,6 +1299,12 @@ fn even(tracking: &[f64]) -> bool {
     let between = tracking.split_last().map_or(tracking, |(_, b)| b);
     let (min, max) = between.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| (lo.min(*t), hi.max(*t)));
     between.is_empty() || max - min <= 4.0
+}
+
+/// Do letters with `tracking` after each stand as if they had none, give or take the rounding of
+/// the file's numbers?
+fn untracked(tracking: &[f64]) -> bool {
+    tracking.split_last().is_none_or(|(_, between)| between.iter().all(|t| t.abs() <= 2.0))
 }
 
 /// How often `tracking` changes from one letter to the next, but for what follows the last.
