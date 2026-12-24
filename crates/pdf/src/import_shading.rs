@@ -44,22 +44,23 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
     let sample = |t: f32| -> Option<Sample> {
         let v = at(t)?;
         let [r, g, b, _] = cs.to_rgba(&v, 1.0, false).components();
-        Some(Sample { offset: t, read: t, rgb: [round3(r), round3(g), round3(b)], tints: colors.ink_tints(space, &v) })
+        Some(Sample { offset: t, read: t, rgb: [round3(r), round3(g), round3(b)], profiled: Tints::new(), tints: colors.ink_tints(space, &v) })
     };
-    // Sample densely, halving each span between samples where its middle strays from the line
-    // between them (so a sharp step between two colors, as repeated stops make, is found to
-    // within [`EDGE_DEPTH`] halvings), then drop samples that linear interpolation reproduces.
-    const N: usize = 64;
-    let mut pts: Vec<Sample> = Vec::with_capacity(N + 1);
-    for i in 0..=N {
-        let s = sample(i as f32 / N as f32)?;
-        if let Some(last) = pts.last().cloned() {
-            refine(&sample, &last, &s, 0, &mut pts);
-        }
-        pts.push(s);
+    // The numbers in a profile decide too, where they are kept.
+    let profiled_sample = |t: f32| Some(Sample { profiled: colors.profiled_numbers(space, &at(t)?), ..sample(t)? });
+    let read = |sample: &dyn Fn(f32) -> Option<Sample>| {
+        let pieces = [axis_samples(sample)?];
+        let stops = stop_samples(&pieces, sample, &|tints| colors.fits_one_stop(space, tints));
+        Some((pieces, stops))
+    };
+    let mut profiled = None;
+    if !colors.profiled_numbers(space, &at(0.0)?).is_empty() {
+        profiled = read(&profiled_sample).filter(|([pts], (kept, _))| pts.len() < MAX_EDGE_SAMPLES && kept.len() <= MAX_PROFILED_STOPS);
     }
-    let pieces = [pts];
-    let (kept, exact) = stop_samples(&pieces, &sample, &|tints| colors.fits_one_stop(space, tints));
+    let (pieces, (kept, exact)) = match profiled {
+        Some(stops) => stops,
+        None => read(&sample)?,
+    };
     colors.lost_tints |= !exact;
     // An ink that paints only at samples dropped is still a spot swatch.
     for s in pieces.iter().flatten() {
@@ -109,6 +110,10 @@ fn shading_stop(colors: &mut Colors<'_>, space: Space, comps: Option<&[f32]>, of
 const EDGE_DEPTH: u32 = 14;
 /// The most samples of one axial or radial shading [`refine`] takes.
 const MAX_EDGE_SAMPLES: usize = 16_384;
+/// The most stops of an axial or radial shading chosen for its numbers in a profile. One that needs
+/// more has those of its color in sRGB: the import tells few colors apart that are the same there
+/// ([`Colors::rgb_apart`]).
+const MAX_PROFILED_STOPS: usize = 32;
 /// Where in a span [`refine`] looks a second time when the span's middle lies on the line: at
 /// the golden section, which no whole number of repeated steps across the span puts on the same
 /// place in a step as the ends.
@@ -132,6 +137,10 @@ struct Sample {
     /// Where along the axis its color is read: just beside its offset at a hard color change.
     read: f32,
     rgb: [f32; 3],
+    /// The numbers in an ICC profile that choose the stops of an axial or radial shading beside
+    /// `rgb`, which can be the same for colors outside sRGB ([`Colors::profiled_numbers`]). Empty
+    /// when they don't.
+    profiled: Tints,
     /// The tint of each colorant in a space of readable inks, empty in any other space
     /// ([`Colors::ink_tints`]).
     tints: Tints,
@@ -143,9 +152,9 @@ impl Sample {
         if self.tints.is_empty() { value(self.read) } else { Some(self.tints.clone()) }
     }
 
-    /// Its RGB numbers, then its tints.
+    /// Its RGB numbers, those in its profile, then its tints.
     fn components(&self) -> impl Iterator<Item = f32> + '_ {
-        self.rgb.iter().chain(&self.tints).copied()
+        self.rgb.iter().chain(&self.profiled).chain(&self.tints).copied()
     }
 
     /// Whether it has the color and the ink tints of `other`, within [`LEVELS`].
@@ -164,6 +173,22 @@ impl Sample {
         let steps = !self.tints.is_empty() && same_tints(&self.tints, &other.tints);
         !self.same(other) && !(steps && self.rgb.iter().zip(&other.rgb).all(|(a, b)| (a - b).abs() <= RGB_STEP))
     }
+}
+
+/// Samples of `sample` along an axis: dense ones, halving each span between two where its middle
+/// strays from the line between them ([`refine`]), so a sharp step between two colors, as repeated
+/// stops make, is found to within [`EDGE_DEPTH`] halvings.
+fn axis_samples(sample: &dyn Fn(f32) -> Option<Sample>) -> Option<Vec<Sample>> {
+    const N: usize = 64;
+    let mut pts: Vec<Sample> = Vec::with_capacity(N + 1);
+    for i in 0..=N {
+        let s = sample(i as f32 / N as f32)?;
+        if let Some(last) = pts.last().cloned() {
+            refine(sample, &last, &s, 0, &mut pts);
+        }
+        pts.push(s);
+    }
+    Some(pts)
 }
 
 /// Samples of `sample` between `a` and `b`, pushed onto `out` in order: the span's middle where
@@ -190,14 +215,14 @@ fn refine(sample: &dyn Fn(f32) -> Option<Sample>, a: &Sample, b: &Sample, depth:
 /// The samples of `pts` (at least one) a gradient keeps as stops for the components `values`
 /// gives: the first, the last, and each one that linear interpolation between its neighbouring
 /// stops doesn't reproduce.
-fn linear_keep(pts: &[Sample], values: impl Fn(&Sample) -> &[f32]) -> Vec<usize> {
+fn linear_keep<'a, V: IntoIterator<Item = &'a f32>>(pts: &'a [Sample], values: impl Fn(&'a Sample) -> V) -> Vec<usize> {
     let n = pts.len().saturating_sub(1);
     let run = |a: &Sample, b: &Sample| f64::from(b.offset - a.offset).max(1e-9);
     // Every sample dropped since the last stop is checked against the line to the next one, not
     // just its neighbours: a gentle curve (an exponential's N) looks straight between neighbours.
     // Each of them leaves a range of slopes the line may have in each component.
     let any = (f64::NEG_INFINITY, f64::INFINITY);
-    let mut slopes = vec![any; pts.first().map_or(0, |p| values(p).len())];
+    let mut slopes = vec![any; pts.first().map_or(0, |p| values(p).into_iter().count())];
     let mut keep = vec![0usize];
     for w in 1..n {
         let (Some(a), Some(p), Some(b)) = (keep.last().and_then(|&k| pts.get(k)), pts.get(w), pts.get(w + 1)) else { continue };
@@ -347,16 +372,17 @@ fn ink_stops(pts: &[Sample], sample: &dyn Fn(f32) -> Option<Sample>, fits: &dyn 
 
 /// The samples a gradient keeps as stops, chosen for each of the `pieces` of its axis between
 /// hard color changes (`sample` takes others), and whether they keep its inks or mark where they
-/// don't. In each piece, keep the samples its color bends at when each `fits` one stop and the
-/// ink tints run straight between them too. Otherwise keep those its ink tints bend at, when
-/// possible ([`ink_stops`]). When neither holds, keep the samples its color bends at: one that
-/// doesn't fit becomes an RGB stop, and when each fits, the tints between them are lost
-/// (the returned flag is false).
+/// don't. In each piece, keep the samples its color bends at, in sRGB or in its profile, when each
+/// `fits` one stop and the ink tints run straight between them too. Otherwise keep those its ink
+/// tints bend at, when possible ([`ink_stops`]). When neither holds, keep the samples its color
+/// bends at: one that doesn't fit becomes an RGB stop, and when each fits, the tints between them
+/// are lost (the returned flag is false).
 fn stop_samples(pieces: &[Vec<Sample>], sample: &dyn Fn(f32) -> Option<Sample>, fits: &dyn Fn(&[f32]) -> bool) -> (Vec<Sample>, bool) {
     let mut out = vec![];
     let mut exact = true;
     for piece in pieces {
-        let look: Vec<Sample> = linear_keep(piece, |s| &s.rgb).into_iter().filter_map(|k| piece.get(k).cloned()).collect();
+        let bends = linear_keep(piece, |s| s.rgb.iter().chain(&s.profiled));
+        let look: Vec<Sample> = bends.into_iter().filter_map(|k| piece.get(k).cloned()).collect();
         let all_fit = look.iter().all(|s| fits(&s.tints));
         if all_fit && tints_follow(piece, &look) {
             out.extend(look);
@@ -886,7 +912,7 @@ fn function_stops(
         for (seen, tint) in seen.borrow_mut().iter_mut().zip(&tints) {
             *seen = seen.max(*tint);
         }
-        Some(Sample { offset: s, read: s, rgb: [r, g, b], tints })
+        Some(Sample { offset: s, read: s, rgb: [r, g, b], profiled: Tints::new(), tints })
     };
     let (pieces, mut lost_tints) = function_pieces(&sample, budget, by_color)?;
     let mut kept = vec![];
@@ -991,7 +1017,7 @@ fn function_pieces(sample: &dyn Fn(f32) -> Option<Sample>, budget: &FunctionBudg
 fn visible_color_edges_do_not_use_the_tint_search_allowance() {
     let sample = |offset: f32| {
         let t = if offset >= 0.5 { 1.0 } else { 0.0 };
-        Some(Sample { offset, read: offset, rgb: [t; 3], tints: smallvec::smallvec![t, 1.0 - t] })
+        Some(Sample { offset, read: offset, rgb: [t; 3], profiled: Tints::new(), tints: smallvec::smallvec![t, 1.0 - t] })
     };
     let budget = FunctionBudget::new();
     budget.tint_search_left.set(0);
@@ -1014,7 +1040,7 @@ fn a_tight_budget_prioritizes_the_visible_edge_of_a_mixed_span() {
             }
             let tint = if offset >= tint_edge && (!tint_returns || offset < color_edge) { 1.0 } else { 0.0 };
             let color = if offset >= color_edge { 1.0 } else { 0.0 };
-            Some(Sample { offset, read: offset, rgb: [color; 3], tints: smallvec::smallvec![tint, 1.0 - tint] })
+            Some(Sample { offset, read: offset, rgb: [color; 3], profiled: Tints::new(), tints: smallvec::smallvec![tint, 1.0 - tint] })
         };
         let (pieces, lost_tints) = function_pieces(&sample, &budget, false).unwrap();
         assert_eq!(pieces.len(), 2);

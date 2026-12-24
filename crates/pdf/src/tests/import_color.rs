@@ -1210,6 +1210,49 @@ fn colors_that_come_in_the_same_keep_their_own_numbers() {
     assert_eq!(kept, [Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.02, 1.0, 0.0), Color::rgb(0.0, 1.0, 0.0)].map(Some));
 }
 
+/// A gradient in an ICC profile has a stop where its numbers there turn or jump, though all of it is
+/// one color in sRGB. One where they do at more places than it takes stops for has its two ends, as
+/// in a PDF that isn't placed.
+#[test]
+fn a_profiled_gradient_has_stops_where_its_color_changes_outside_srgb() {
+    use crate::IccDigest;
+    use vectorcraft_color::cms::{self, DISPLAY_P3};
+    let p3 = cms::icc_bytes(DISPLAY_P3).unwrap().to_vec();
+    let of = Some(IccDigest::of(&p3));
+    let half = |a: f32, b: f32| format!("<< /FunctionType 2 /Domain [0 1] /C0 [{a} 1 0] /C1 [{b} 1 0] /N 1 >>");
+    let axial = |first: String, second: String| {
+        format!("{AXIAL} /Function << /FunctionType 3 /Domain [0 1] /Functions [{first} {second}] /Bounds [0.5] /Encode [0 1 0 1] >>")
+    };
+    // 41 steps.
+    let step = "{ 20.6 mul dup truncate sub 0.5 lt { 0 } { 0.3 } ifelse 1 0 }";
+    let steps = format!("<< /FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1] /Length {} >>\nstream\n{step}\nendstream", step.len());
+    let stepped = format!("{AXIAL} /Function {} 0 R", first_extra(1) + 1);
+    let read = |entries: &str, placed: bool| {
+        let resources = format!("/Shading << /Sh0 << {entries} /ColorSpace [/ICCBased {} 0 R] >> >>", first_extra(1));
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "q 0 0 100 100 re W n /Sh0 sh Q") };
+        let bytes = pdf_with(&[page], &[&vectorcraft_testkit::pdf::rgb_profile_object(&p3), &steps], None);
+        import_with_report(&bytes, &ImportOptions { placed, ..Default::default() }).unwrap()
+    };
+    for (what, entries, want) in [
+        ("a turn", axial(half(0.0, 0.3), half(0.3, 0.0)), vec![(0.0, 0.0), (0.5, 0.3), (1.0, 0.0)]),
+        ("a jump", axial(half(0.0, 0.0), half(0.3, 0.3)), vec![(0.0, 0.0), (0.5, 0.0), (0.5, 0.3), (1.0, 0.3)]),
+        ("many jumps", stepped, vec![(0.0, 0.0), (1.0, 0.3)]),
+    ] {
+        let report = read(&entries, true);
+        // The document without the profile has the one color, at the ends.
+        assert_eq!(gradient_stops(&report.document).iter().map(|s| s.offset).collect::<Vec<_>>(), [0.0, 1.0], "{what}");
+        let numbers = report.srgb_but.unwrap();
+        let stops = gradient_stops(&report.apart.unwrap());
+        assert_eq!(stops.len(), want.len(), "{what}: {stops:?}");
+        for (stop, (offset, r)) in stops.iter().zip(want) {
+            assert!((stop.offset - offset).abs() < 1e-3, "{what}: {stops:?}");
+            assert!(near(stop.color, Color::rgb(0.0, 1.0, 0.0)), "{what}: {stops:?}");
+            assert_eq!(numbers.of(&stop.color, of), Some(Color::rgb(r, 1.0, 0.0)), "{what}: {stops:?}");
+        }
+        assert_eq!(gradient_stops(&read(&entries, false).document).len(), 2, "{what}");
+    }
+}
+
 /// Different colors with the same sRGB numbers come in apart, but with the same 8-bit values: 0.1, 0.3,
 /// 0.5, 0.7 and 0.9 lie halfway between two of them.
 #[test]
@@ -1218,11 +1261,12 @@ fn colors_kept_apart_have_the_same_8_bit_values() {
     let mut c = Colors::new(&pdf, vec![]);
     c.rgb_apart = true;
     let bytes = |c: Color| c.to_rgb().map(|v| (v * 255.0).round() as u8);
-    for rgb in [[0.1, 0.3, 0.5], [0.7, 0.9, 0.7], [0.0, 1.0, 1.0], [0.999, 1.0, 1.0]] {
+    for (rgb, free) in [([0.1, 0.3, 0.5], 3u8), ([0.7, 0.9, 0.7], 3), ([0.0, 1.0, 0.0], 2), ([0.0, 1.0, 1.0], 1), ([0.999, 1.0, 1.0], 1)] {
         let plain = c.interpreted(Space::Rgb, &[], rgb);
         let mut seen = vec![plain];
-        for n in 0..20u8 {
-            let color = c.interpreted(Space::Profiled, &[f32::from(n) / 50.0, 0.5, 0.5], rgb);
+        // As many as the numbers that aren't full leave room for.
+        for n in 0..64 * free {
+            let color = c.interpreted(Space::Profiled, &[f32::from(n) / 200.0, 0.5, 0.5], rgb);
             assert_eq!(bytes(color), bytes(plain), "{rgb:?} {n}");
             assert!(!seen.contains(&color), "{rgb:?} {n}: {color:?}");
             seen.push(color);
