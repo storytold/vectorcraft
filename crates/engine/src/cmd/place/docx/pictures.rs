@@ -242,12 +242,14 @@ struct Target {
     art: Option<std::result::Result<usize, LeftOut>>,
 }
 
-/// The folder and the relationships of a part whose pictures are shown in other parts, as
-/// [`Drawings::folder`] and [`Drawings::targets`] are those of the part being read.
+/// The folder, the relationships and the VML shape types of a part whose pictures are shown in other
+/// parts, as [`Drawings::folder`], [`Drawings::targets`] and [`Drawings::filled`] are those of the part
+/// being read.
 #[derive(Default)]
 struct Aside {
     folder: String,
     targets: HashMap<String, Target>,
+    filled: HashMap<String, bool>,
 }
 
 /// A picture bullet (`w:numPicBullet`), and the number of its picture, or why it has none, once a
@@ -360,20 +362,21 @@ impl<'a> Drawings<'a> {
         self.define(doc);
     }
 
-    /// The relationships of the part `source`, whose pictures are shown in other parts. When they
-    /// don't fit in `room` or can't be read, there are none.
-    fn aside(&self, source: &str, room: &mut Room, cmd: &str) -> Aside {
+    /// The relationships and the shape types of the part `source`, parsed as `doc`, whose pictures are
+    /// shown in other parts. When the relationships don't fit in `room` or can't be read, there are none.
+    fn aside(&self, source: &str, doc: &El, room: &mut Room, cmd: &str) -> Aside {
         let targets = self.package.filter(|zip| room.take_rels(zip, source)).and_then(|zip| targets(zip, source, cmd).ok());
-        Aside { folder: rels_part(source).0.to_string(), targets: targets.unwrap_or_default() }
+        Aside { folder: rels_part(source).0.to_string(), targets: targets.unwrap_or_default(), filled: filled_types(doc) }
     }
 
-    /// What `read` gives with the folder and the relationships of `part` in place of those of the part
-    /// being read.
+    /// What `read` gives with the folder, the relationships and the shape types of `part` in place of
+    /// those of the part being read.
     fn with<T>(&mut self, part: fn(&mut Self) -> &mut Aside, read: impl FnOnce(&mut Self) -> T) -> T {
         let mut aside = std::mem::take(part(self));
         let mut swap = |d: &mut Self| {
             std::mem::swap(&mut d.folder, &mut aside.folder);
             std::mem::swap(&mut d.targets, &mut aside.targets);
+            std::mem::swap(&mut d.filled, &mut aside.filled);
         };
         swap(self);
         let out = read(self);
@@ -404,7 +407,7 @@ impl<'a> Drawings<'a> {
             }
         }
         if !self.bullets.is_empty() {
-            self.numbering = self.aside(name, room, cmd);
+            self.numbering = self.aside(name, doc, room, cmd);
         }
     }
 
@@ -415,7 +418,7 @@ impl<'a> Drawings<'a> {
         self.theme_fills =
             ["a:fillStyleLst", "a:bgFillStyleLst"].map(|list| get(formats, list).into_iter().flat_map(El::elements).map(picture).collect());
         if self.theme_fills.iter().flatten().any(Option::is_some) {
-            self.theme = self.aside(name, room, cmd);
+            self.theme = self.aside(name, doc, room, cmd);
         }
     }
 
@@ -468,14 +471,9 @@ impl<'a> Drawings<'a> {
 
     /// Reads which of the VML shape types in `doc`, all the text of the part being read, are filled,
     /// in place of those of the part before: a shape can name one that is in a drawing that isn't read,
-    /// or further on in its part. Of two types with one id, the first that says so is read.
+    /// or further on in its part.
     pub(super) fn define(&mut self, doc: &El) {
-        self.filled.clear();
-        for n in doc.descendants().filter(|n| n.name == "v:shapetype") {
-            if let (Some(id), Some(filled)) = (n.attr("id"), n.attr("filled")) {
-                self.filled.entry(id.to_string()).or_insert(!off(Some(filled)));
-            }
-        }
+        self.filled = filled_types(doc);
     }
 
     /// The part that the relationship `id` of the part being read names. None: it names a file outside
@@ -640,7 +638,7 @@ impl<'a> Drawings<'a> {
                 return;
             }
         } else if let Some(fill) = get(n, "v:fill")
-            && self.is_filled(n)
+            && self.is_filled(n, fill)
             && let Some(shown) = vml_filled(n, fill, space)
         {
             self.vml_image(fill, shown.and_then(|p| if behind { Err(LeftOut::Fitted) } else { Ok(p) }))
@@ -655,10 +653,11 @@ impl<'a> Drawings<'a> {
         }
     }
 
-    /// Is the VML shape `n` filled? One that doesn't say is as its type says, and the type of
-    /// pictures, which isn't filled, can be missing.
-    fn is_filled(&self, n: &El) -> bool {
-        if let Some(filled) = n.attr("filled") {
+    /// Is the VML shape `n`, with the fill `fill` (`v:fill`), filled? The fill's `on` goes before the
+    /// shape's `filled` (<https://www.w3.org/TR/NOTE-VML>). A shape with neither is as its type says, and
+    /// the type of pictures, which isn't filled, can be missing.
+    fn is_filled(&self, n: &El, fill: &El) -> bool {
+        if let Some(filled) = fill.attr("on").or_else(|| n.attr("filled")) {
             return !off(Some(filled));
         }
         let kind = n.attr("type").unwrap_or_default().trim_start_matches('#');
@@ -1183,14 +1182,23 @@ impl Stretch {
     }
 }
 
-/// How `fill` (`v:fill`) shows its image in the VML shape `shape` in `space`. None: the fill is off, or
-/// isn't an image.
+/// Whether the shapes of each VML shape type in `doc` that says so are filled, by the type's id. Of two
+/// types with one id, the first that says so is read.
+fn filled_types(doc: &El) -> HashMap<String, bool> {
+    let mut types = HashMap::new();
+    for n in doc.descendants().filter(|n| n.name == "v:shapetype") {
+        if let (Some(id), Some(filled)) = (n.attr("id"), n.attr("filled")) {
+            types.entry(id.to_string()).or_insert(!off(Some(filled)));
+        }
+    }
+    types
+}
+
+/// How `fill` (`v:fill`) shows its image in the VML shape `shape`, which is filled, in `space`. None:
+/// the fill isn't an image.
 ///
 /// The types of a fill: <https://learn.microsoft.com/en-us/windows/win32/vml/type-attribute--fill--vml>.
 fn vml_filled(shape: &El, fill: &El, space: Space) -> Option<Shown> {
-    if off(fill.attr("on")) {
-        return None;
-    }
     let kind = fill.attr("type").map(str::trim)?;
     if kind.eq_ignore_ascii_case("tile") {
         return Some(Err(LeftOut::Tiled));

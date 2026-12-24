@@ -12,14 +12,15 @@
 //! The rest is VectorCraft's own. The headers and footers go after the notes, each from a new
 //! paragraph: section after section, first the headers and then the footers, of the first page, of odd
 //! pages and of even pages. A part is placed once, at the first reference to it that a page shows,
-//! however many sections refer to it or take it from the section before. The text boxes anchored in
-//! the headers and footers come after all of them. The lists start again in each header or footer, and
-//! in the text boxes of each one. One that no page shows is left out with its text boxes. Of two
-//! references in a section for the same pages, the first is read. A `w:type` that §17.18.36 doesn't
-//! list, or none, is read as `default`. A `w:sectPr` in a table, a text box, a note, a header or a
-//! footer ends no section, and neither does one whose paragraph mark was deleted or moved away with
-//! Track Changes: its text belongs to the next section, which takes its headers and footers where it
-//! has none of its own.
+//! however many sections refer to it or take it from the section before. A reference is in the section
+//! that has it, also when the first page that shows it is one of a later section that takes it from
+//! there. The text boxes anchored in the headers and footers come after all of them. The lists start
+//! again in each header or footer, and in the text boxes of each one. One that no page shows is left
+//! out with its text boxes. Of two references in a section for the same pages, the first is read. A
+//! `w:type` that §17.18.36 doesn't list, or none, is read as `default`. A `w:sectPr` in a table, a
+//! text box, a note, a header or a footer ends no section, and neither does one whose paragraph mark
+//! was deleted or moved away with Track Changes: its text belongs to the next section, which takes its
+//! headers and footers where it has none of its own.
 
 use std::collections::HashSet;
 
