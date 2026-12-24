@@ -242,8 +242,8 @@ fn variable_font_instances_embed_as_themselves() {
 
 /// Variable Font settings are written as `font-variation-settings`, with the `wght` setting as the
 /// weight and the `wdth` setting as the width; the font embeds as a static font at the settings,
-/// and the settings read back. Faces that one weight, style and width describe and that share
-/// characters are warned about.
+/// and the settings read back. A named instance whose width type doesn't write (Condensed) embeds
+/// under its own name.
 #[test]
 fn variable_font_settings_are_written_embedded_and_read_back() {
     use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY as FAMILY, two_axis_font};
@@ -260,11 +260,13 @@ fn variable_font_settings_are_written_embedded_and_read_back() {
     assert_eq!(fonts.iter().map(|f| f.1).collect::<Vec<_>>(), [400, 650], "{:?}", o.warnings);
     assert!(o.svg.contains("font-style:normal;font-stretch:90%;src:"), "{}", o.svg);
     assert!(o.warnings.is_empty(), "{:?}", o.warnings);
-    // The Condensed instance and Regular: one description, the same characters.
+    // The Condensed instance and Regular: one weight and style, the same characters.
     let mut same = Document::new(300.0, 200.0);
     add(&mut same, text(Point::new(20.0, 60.0), &[("ll", style(FAMILY, "Regular")), ("ll", style(FAMILY, "Condensed"))]));
-    let warnings = export_full(&same, &ExportOptions { embed_fonts: true, ..Default::default() }, None).warnings;
-    assert!(warnings.iter().any(|w| w.contains(FAMILY) && w.contains("share characters")), "{warnings:?}");
+    let two = export_full(&same, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+    let families: Vec<String> = embedded(&two.svg).into_iter().map(|f| f.0).collect();
+    assert_eq!(families, [format!("\"{FAMILY}\""), "\"BiaxtestSans-Condensed\"".to_string()], "{}", two.svg);
+    assert!(two.warnings.is_empty(), "{:?}", two.warnings);
     let face = db.style_face(&varied).unwrap();
     let f = skrifa::FontRef::new(&fonts[1].2).unwrap();
     assert!(f.fvar().is_err() && f.gvar().is_err(), "a static font");
