@@ -1430,7 +1430,8 @@ fn appearance_in_path_coords(ap: &Appearance, closed: Option<bool>) -> Cow<'_, A
 
 /// Do appearances `a` and `b` draw the same, as the reader reads one written from the other: the
 /// fills and strokes that paint, within the written numbers' precision, and the effects with
-/// their settings filled in from their defaults (blending modes in any case, colors as colors).
+/// their settings filled in from their defaults (blending modes in any case, colors as colors). A
+/// width profile that a stroke's brush doesn't follow doesn't draw, and the reader gives it none.
 pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> bool {
     let norm = |ap: &Appearance| -> Value {
         let mut ap = ap.clone();
@@ -1438,6 +1439,14 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
         let below = ap.items.iter().take(ci).filter(|i| !i.paint().is_none()).count();
         ap.items.retain(|i| !i.paint().is_none());
         ap.contents_index = (below > 0).then_some(below);
+        for i in &mut ap.items {
+            if let AppearanceItem::Stroke(st) = i
+                && st.brush.is_some()
+                && !st.brush_uses_width_profile
+            {
+                (st.profile, st.profile_start) = (None, 0.0);
+            }
+        }
         // The writer shortens repeated dash lists without changing their painted period.
         // Compare those representations equally so a linked style can stay live.
         for i in &mut ap.items {
