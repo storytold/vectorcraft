@@ -31,6 +31,7 @@ mod path_joins;
 mod recently_added;
 pub(crate) mod regular_style;
 mod ruby;
+mod scale_attributes;
 mod scripts;
 mod shape_plans;
 mod similar;

@@ -84,6 +84,57 @@ impl<T> std::ops::Deref for Counted<T> {
     }
 }
 
+/// About how many bytes a name takes besides its text, with its place in [`Names`].
+const NAME_BYTES: usize = 32;
+
+/// [`Names`] with fewer bytes than this are not looked through for dropped ones.
+const NAMES_SWEEP_MIN: usize = 1 << 20;
+
+/// The names the scanner made that the program can keep, counted in [`live_bytes`]. A name has no
+/// count of its own where it is held: a dropped one keeps its memory, and its count, until the list
+/// is swept.
+#[derive(Debug, Default)]
+pub(crate) struct Names {
+    made: Vec<Weak<str>>,
+    live: Live,
+    /// The list is swept when its names take this many bytes.
+    sweep_at: usize,
+}
+
+impl Names {
+    /// Count `name`, unless it is counted already.
+    pub fn add(&mut self, name: &Rc<str>) {
+        // Only this list refers to names weakly.
+        if Rc::weak_count(name) > 0 {
+            return;
+        }
+        self.live.grow(name.len().saturating_add(NAME_BYTES));
+        self.made.push(Rc::downgrade(name));
+        if self.live.0 >= self.sweep_at.max(NAMES_SWEEP_MIN) {
+            self.sweep();
+            // Twice what is alive at most, so sweeping costs no more than making the names.
+            self.sweep_at = self.live.0.saturating_mul(2);
+        }
+    }
+
+    /// Free the names the program dropped and stop counting them.
+    pub fn sweep(&mut self) {
+        let mut bytes = 0usize;
+        self.made.retain(|name| {
+            let Some(name) = name.upgrade() else { return false };
+            bytes = bytes.saturating_add(name.len().saturating_add(NAME_BYTES));
+            true
+        });
+        self.made.shrink_to(self.made.len().saturating_mul(2));
+        self.live = Live::new(bytes);
+    }
+
+    /// How many names a sweep looks at.
+    pub fn len(&self) -> usize {
+        self.made.len()
+    }
+}
+
 /// The bytes the values of an array or a string take, with the room it has for more.
 fn value_bytes<T>(values: &Vec<T>) -> usize {
     values.capacity().saturating_mul(std::mem::size_of::<T>())

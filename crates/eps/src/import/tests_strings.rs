@@ -321,6 +321,7 @@ fn operators_that_go_through_a_long_array_count_its_elements() {
     for (operands, op, least, broken) in [
         ("sh", Op::ShFill, read, false),
         ("<< /PatternType 2 /Shading sh >> matrix makepattern", Op::SetPattern, read, false),
+        ("<< /PatternType 2 /Shading sh >> matrix makepattern setpattern 2 1 true [2 0 0 1 0 0] <40>", Op::ImageMask, read, false),
         ("<< /BBox a /PaintProc { } >>", Op::ExecForm, read, false),
         ("/Helvetica findfont 10 scalefont setfont 0 0 moveto (a) a", Op::XShow, read, false),
         ("65536 array 0 a", Op::PutInterval, 65536, false),
