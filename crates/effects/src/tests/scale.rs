@@ -35,4 +35,14 @@ fn scale_effect_scales_distances_only() {
     let mut t = new_effect("distort.tweak", &json!({"h": 10, "relative": true})).unwrap();
     scale_effect(&mut t, 2.0);
     assert_eq!(t.params["h"], json!(10));
+    // Mosaic Tiles' grout keeps its share of the tiles.
+    let mut m = new_effect("texture.mosaicTiles", &json!({"tileSize": 12, "groutWidth": 3})).unwrap();
+    scale_effect(&mut m, 2.0);
+    assert_eq!((&m.params["tileSize"], &m.params["groutWidth"]), (&json!(24.0), &json!(6.0)));
+    // Patchwork's squares are 5 pt wider than their size: 9 pt squares become 13.5 pt ones, and back.
+    let mut p = new_effect("texture.patchwork", &json!({"squareSize": 4})).unwrap();
+    scale_effect(&mut p, 1.5);
+    assert_eq!(p.params["squareSize"], json!(8.5));
+    scale_effect(&mut p, 1.0 / 1.5);
+    assert_eq!(p.params["squareSize"], json!(4.0));
 }
