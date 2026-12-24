@@ -518,13 +518,14 @@ fn rasterize_before_a_transform_keeps_its_options() {
 }
 
 /// The Transform effects after the last Rasterize effect move or copy its image when, from the
-/// first of them on, every visible effect is a Transform effect that does not move at random and at
-/// most one of them makes copies. Hidden ones, and ones with Transform Objects off, leave the image
-/// where it is.
+/// first of them on, every visible effect is a Transform effect that does not move at random and
+/// they ask for at most 1001 places in all, the original's included. Hidden ones, and ones with
+/// Transform Objects off, leave the image where it is.
 #[test]
 fn rasterize_following_ignores_hidden_and_objects_off() {
     let rasterize = || fx(crate::RASTERIZE, json!({}));
     let scale = || transform(json!({"scaleH": 200, "scaleV": 200}));
+    let copies = |n: u32| transform(json!({"moveH": 10, "copies": n}));
     let mut hidden = scale();
     hidden.visible = false;
     let off = transform(json!({"scaleH": 200, "objects": false}));
@@ -545,7 +546,17 @@ fn rasterize_following_ignores_hidden_and_objects_off() {
         (vec![rasterize(), transform(json!({"copies": 2}))], Some(vec![1])),
         (vec![rasterize(), transform(json!({"moveH": 10, "copies": 2})), scale()], Some(vec![1, 2])),
         (vec![rasterize(), transform(json!({"moveH": 10, "copies": 2, "objects": false}))], None),
-        (vec![rasterize(), transform(json!({"moveH": 10, "copies": 2})), transform(json!({"moveV": 10, "copies": 3}))], None),
+        // Copies of copies carry it too, up to as many places as one Transform effect can ask for:
+        // 1001 = 11 × 91.
+        (vec![rasterize(), copies(2), copies(3)], Some(vec![1, 2])),
+        (vec![rasterize(), copies(1), scale(), copies(1), copies(1)], Some(vec![1, 2, 3, 4])),
+        (vec![rasterize(), copies(1000)], Some(vec![1])),
+        (vec![rasterize(), copies(10), copies(90)], Some(vec![1, 2])),
+        (vec![rasterize(), copies(10), copies(91)], None),
+        (vec![rasterize(), copies(1000), copies(1)], None),
+        (vec![rasterize(), copies(1000), copies(1000), copies(1000), copies(1000), copies(1000), copies(1000), copies(1000)], None),
+        (vec![rasterize(), copies(2), shadow.clone(), copies(2)], None),
+        (vec![rasterize(), copies(2), transform(json!({"moveH": 10, "copies": 2, "random": true}))], None),
         (vec![rasterize(), transform(json!({"moveH": 10, "copies": 2})), shadow], None),
         (vec![rasterize(), transform(json!({"scaleH": 200, "random": true}))], None),
         (vec![rasterize(), transform(json!({"scaleH": 200, "copies": 2, "random": true}))], None),
@@ -625,6 +636,24 @@ fn each_copy_carries_the_image() {
     let effects = [rasterize, transform(json!({"moveH": 1.0e7, "copies": 1000}))];
     let maps = crate::stage_maps(&effects, &[1], &staged).unwrap();
     assert_eq!(maps.len(), 100, "{}", maps.len());
+}
+
+/// A second Transform effect with copies repeats every place the first one made, about the bounds
+/// of all of them: its last copy of the last copy is lowest and the original is on top.
+#[test]
+fn copies_of_copies_carry_the_image() {
+    let staged = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let rasterize = fx(crate::RASTERIZE, json!({}));
+    let effects = [rasterize.clone(), transform(json!({"moveH": 100, "copies": 2})), transform(json!({"moveV": 50, "copies": 1}))];
+    let maps = crate::stage_maps(&effects, &[1, 2], &staged).unwrap();
+    let want = [(200.0, 50.0), (100.0, 50.0), (0.0, 50.0), (200.0, 0.0), (100.0, 0.0), (0.0, 0.0)].map(Affine::translate);
+    assert!(same_maps(&maps, &want), "{maps:?}");
+    // The two copies span 10..130 pt, so the second effect turns both about (70, 20).
+    let effects = [rasterize, transform(json!({"moveH": 100, "copies": 1})), transform(json!({"rotate": 90, "copies": 1}))];
+    let maps = crate::stage_maps(&effects, &[1, 2], &staged).unwrap();
+    let turn = Affine::translate((70.0, 20.0)) * Affine::rotate(-90f64.to_radians()) * Affine::translate((-70.0, -20.0));
+    let moved = Affine::translate((100.0, 0.0));
+    assert!(same_maps(&maps, &[turn * moved, turn, moved, Affine::IDENTITY]), "{maps:?}");
 }
 
 /// An SVG filter keeps its options: it paints in its own user space.
