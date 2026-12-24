@@ -4,8 +4,29 @@ on:
   push:
     branches: [main]
     paths: ["crates/**", "xtask/**", "Cargo.toml", "Cargo.lock", ".github/workflows/affinity-corpus.yml"]
+  # A pull request runs these tests only when it changes the Affinity import, its tests or the
+  # dependencies. Pushes to main run them for every other code change.
   pull_request:
-    paths: ["crates/**", "xtask/**", "Cargo.toml", "Cargo.lock", ".github/workflows/affinity-corpus.yml"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/affinity/**"
+      - "crates/engine/Cargo.toml"
+      - "crates/engine/src/cmd/fileio.rs"
+      - "crates/engine/src/cmd/fileio/affinity.rs"
+      - "crates/engine/src/cmd/fileio/affinity/**"
+      - "crates/engine/src/cmd/fileio/formats.rs"
+      - "crates/engine/src/cmd/fileio/load.rs"
+      - "crates/engine/src/cmd/fileio/tests_affinity.rs"
+      - "crates/engine/tests/affinity_*.rs"
+      - "crates/engine/tests/it/affinity_*.rs"
+      - "crates/engine/tests/support/affinity_docs.rs"
+      - "xtask/Cargo.toml"
+      - "xtask/affinity-corpus.sha256"
+      - "xtask/src/affinity_corpus.rs"
+      - "xtask/src/main.rs"
+      - "xtask/src/sha256.rs"
+      - ".github/workflows/affinity-corpus.yml"
   workflow_dispatch:
 
 permissions:
