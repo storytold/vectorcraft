@@ -417,7 +417,8 @@ private editing data. VectorCraft:
   blocks of a text object that would take the file past 65,536 or past its total of type styles (below) are not
   marked: the text object then opens in the direction of its first visible character, with a warning. Horizontal
   type, in a Kumi block or not, whose only vertical characters are in Kumi blocks opens horizontal, with the same
-  warning. A character with no width, such as a soft hyphen or a variation selector, sets no direction and, away from Kumi
+  warning. A tab in a Kumi block that a horizontal block touches opens without the Tate-chu-yoko setting, so it ends that block too, and it counts toward the 65,536.
+  A character with no width, such as a soft hyphen or a variation selector, sets no direction and, away from Kumi
   blocks, ends no horizontal block. Font names are read up to 256 bytes, a composite font's without its CMap, and the
   names of color swatches up to 1,024, the end of a longer swatch name replaced by a code of its own, with a warning. The font names, language, paints and dashes
   in the styles of a file's runs of type share a total of 256 MiB, symbols and patterns included, also those left out. Past it a run keeps
