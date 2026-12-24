@@ -7,8 +7,10 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 use vectorcraft_svg::{CssOptions, CssSheet, css_rules};
 
-use super::fileio::{Note, default_name, encode_with_notes, isolated, note_texts, write_file};
-use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, targets};
+use super::fileio::{
+    Note, check_files_not_lossy_overwrite, default_name, encode_with_notes, isolated, lossy_source, note_texts, write_export_file, write_file,
+};
+use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, switch_or, targets};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -27,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export CSS",
             [],
             None,
-            "{path?: string, scope?: selection|all (default selection when left out; ids? picks the objects), …options as css.selection, id?: object id (default: the selection)} a path or scope given as anything but a string, null included, is an error, and so is a malformed ids or id with scope all, which does not use them; write the CSS (css.selection, or css.generate for all) to path and, with rasterize, each picture its rules refer to next to it (PNG of what the object draws, with the clips, masks and effects of the groups and layers that hold it, 1 px per point) → {path, bytes, rules: n, images: [path…], warnings}; no path → {data: the CSS, name: <document>.css, rules, images: [{name, dataBase64}], warnings}; warnings are css.selection's and the pictures' as document.export gives them (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame), each once",
+            "{path?: string, scope?: selection|all (default selection when left out; ids? picks the objects), …options as css.selection, id?: object id (default: the selection), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written)} a path or scope given as anything but a string, null included, is an error, and so is a malformed ids or id with scope all, which does not use them; write the CSS (css.selection, or css.generate for all; with rasterize, an object that holds no art gets no rule, and is an error when nothing else has one; a path without a fill or stroke, also as a clipping path, keeps its rule) to path and, with rasterize, each picture its rules refer to next to it (PNG of what the object draws, with the clips, masks and effects of the groups and layers that hold it, 1 px per point) → {path, bytes, rules: n, images: [path…], warnings}; no path → {data: the CSS, name: <document>.css, rules, images: [{name, dataBase64}], warnings}; warnings are css.selection's and the pictures' as document.export gives them (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame), each once",
             has_doc,
             export
         ),
@@ -99,6 +101,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "css.export";
     let scope = given_text(p, "scope", C)?;
     let path = given_text(p, "path", C)?;
+    switch_or(p, "acknowledgeLoss", false, C)?;
     let ids = match scope.unwrap_or("selection") {
         "selection" => targets(s, p)?,
         "all" => {
@@ -107,8 +110,30 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         other => return Err(bad(C, format!("scope must be selection or all (got {other})"))),
     };
-    let sheet = sheet(s, p, ids, C)?;
+    let mut sheet = sheet(s, p, ids, C)?;
+    let doc = &s.doc()?.doc;
+    // The picture of each rule that refers to one. An object that holds no art gets no rule, and is an
+    // error when no other object has one. A path that paints nothing has a box, so it keeps its rule.
+    let mut pictures = Vec::new();
+    let mut paints_nothing = None;
+    let mut rules = Vec::with_capacity(sheet.rules.len());
+    for r in std::mem::take(&mut sheet.rules) {
+        if let Some(name) = &r.image {
+            match isolated(doc, &[r.id], name) {
+                Some((d, _)) => pictures.push((name.clone(), encode_with_notes(&d, "png", &json!({}))?)),
+                None => {
+                    paints_nothing.get_or_insert(r.selector);
+                    continue;
+                }
+            }
+        }
+        rules.push(r);
+    }
+    sheet.rules = rules;
     if sheet.rules.is_empty() {
+        if let Some(selector) = paints_nothing {
+            return Err(bad(C, format!("{selector} paints nothing to rasterize")));
+        }
         let why = if sheet.skipped > 0 {
             "the objects are unnamed: name them, or give unnamed: true"
         } else {
@@ -117,15 +142,10 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, why));
     }
     let css = format!("{}\n", sheet.text());
-    let doc = &s.doc()?.doc;
-    // Encode the pictures of rasterized art, and add each of their warnings once. What CSS can't
-    // describe is a loss.
+    // Add each warning of the pictures once. What CSS can't describe is a loss.
     let mut images = Vec::new();
     let mut notes: Vec<Note> = sheet.warnings.iter().cloned().map(Note::loss).collect();
-    for r in &sheet.rules {
-        let Some(name) = &r.image else { continue };
-        let (d, _) = isolated(doc, &[r.id], name).ok_or_else(|| bad(C, format!("{} paints nothing to rasterize", r.selector)))?;
-        let (png, given) = encode_with_notes(&d, "png", &json!({}))?;
+    for (name, (png, given)) in pictures {
         images.push((name, png));
         for n in given {
             if !notes.iter().any(|x| x.text == n.text) {
@@ -137,13 +157,17 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let n = sheet.rules.len();
     match path {
         Some(path) => {
-            write_file(path, css.as_bytes())?;
             let folder = std::path::Path::new(path).parent();
-            let mut written = Vec::new();
-            for (name, bytes) in &images {
-                let at = folder.map_or_else(|| name.to_string(), |f| f.join(name).to_string_lossy().into_owned());
-                write_file(&at, bytes)?;
-                written.push(at);
+            let beside = |name: &String| folder.map_or_else(|| name.clone(), |f| f.join(name).to_string_lossy().into_owned());
+            let written: Vec<String> = images.iter().map(|(name, _)| beside(name)).collect();
+            let lossy = lossy_source(s.doc()?, p);
+            if let Some(source) = &lossy {
+                check_files_not_lossy_overwrite(source, std::iter::once(path).chain(written.iter().map(String::as_str)), C)?;
+            }
+            write_file(path, css.as_bytes())?;
+            for (at, (_, bytes)) in written.iter().zip(&images) {
+                // An image's path may have come to lead to that file since.
+                write_export_file(at, bytes, None, lossy.as_ref().map(|source| (source, C)))?;
             }
             Ok(json!({ "path": path, "bytes": css.len(), "rules": n, "images": written, "warnings": warnings }))
         }

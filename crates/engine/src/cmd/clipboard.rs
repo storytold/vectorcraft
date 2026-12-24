@@ -124,6 +124,8 @@ pub struct Clipboard {
     /// Graph designs the copied graphs draw their columns, bars or markers with. Pasting adds the
     /// ones the document lacks; a design the document has under the same name stays as it is.
     pub graph_designs: Vec<GraphDesign>,
+    /// The composite fonts the objects' type, graph labels, dimensions and text styles name.
+    pub composite_fonts: Vec<vectorcraft_doc::CompositeFont>,
     /// The artboard the objects were copied from (none when they lie on no artboard; the first of
     /// [`Self::artboards`] when there are any): Paste on All Artboards keeps their offset to it.
     pub source_artboard: Option<Rect>,
@@ -152,6 +154,10 @@ pub struct Clipboard {
     /// source document its resources of the same names are compared with them, as another
     /// document's are, while its layers are still found by id.
     pub colors_converted: bool,
+    /// The objects' type was reset to the default character style for this paste (Paste without
+    /// Formatting): its family is that of the document it is pasted into, not one of
+    /// [`Self::composite_fonts`].
+    pub unformatted: bool,
     /// The units of the document the objects came from. The clipboard's SVG writes its size in
     /// them, as Save As SVG writes that document's.
     pub units: vectorcraft_doc::Unit,
@@ -159,6 +165,12 @@ pub struct Clipboard {
     /// into type being edited; none for copied objects. [`Self::nodes`] then holds it as point
     /// type.
     pub type_range: Option<Arc<TypeFragment>>,
+    /// When the copied type was measured, as [`Document::type_measured`] says it of a document's:
+    /// type measured before the fonts last changed is measured again ([`Session::poll_fonts`]).
+    pub type_measured: vectorcraft_doc::TypeMeasured,
+    /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
+    /// frames measured again here.
+    pub source_canvas: vectorcraft_doc::CanvasKind,
 }
 
 /// The layer an object was copied from, as Paste Remembers Layers finds it again: the top-level
@@ -350,9 +362,12 @@ impl Clipboard {
         t.runs = fragment.runs.clone();
         t.ruby = fragment.ruby.clone();
         t.set_paragraph_styles(fragment.paras.clone());
+        t.keep_type_values_in_range();
         let mut clip = Self::gather(doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
         clip.source_doc = Some(uid);
         clip.source_profiles = Some(super::colormgmt::effective_profiles(doc));
+        clip.type_measured = doc.type_measured.clone();
+        clip.source_canvas = doc.canvas;
         clip.type_range = Some(Arc::new(fragment));
         Some(clip)
     }
@@ -417,6 +432,8 @@ impl Clipboard {
             source_layers,
             source_doc: Some(st.uid),
             source_profiles: Some(super::colormgmt::effective_profiles(d)),
+            type_measured: d.type_measured.clone(),
+            source_canvas: d.canvas,
             ..Self::gather(d, nodes)
         }
     }
@@ -436,7 +453,19 @@ impl Clipboard {
                 n
             })
             .collect();
-        Self::gather(src, nodes)
+        Self { type_measured: src.type_measured.clone(), source_canvas: src.canvas, ..Self::gather(src, nodes) }
+    }
+
+    /// Measure the type of `doc`, a file or copy just read for the clipboard, that has no bounds yet
+    /// (a native document does not store them, and the SVG and CAD readers leave them out), in
+    /// `doc`'s own composite fonts: the clipboard is centered on its bounds. `fonts` is the count of
+    /// font changes ([`super::fonts::generation`]) before the read → the notes of measuring.
+    fn measure_read(doc: &mut Document, fonts: u64) -> Vec<String> {
+        let own = doc.composite_fonts.clone();
+        let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&own);
+        let notes = Session::refresh_text_bounds(doc);
+        doc.type_measured.set(fonts);
+        notes
     }
 
     /// Union of the objects' visual bounds, with symbol instances measured by the art of the
@@ -468,6 +497,7 @@ impl Clipboard {
         d.char_styles = self.char_styles.clone().into();
         d.para_styles = self.para_styles.clone().into();
         d.graph_designs = self.graph_designs.clone();
+        d.composite_fonts = self.composite_fonts.clone().into();
         if !self.brushes.is_empty() {
             let mut lib = vectorcraft_brush::library(&d);
             // Each brush's place in the library by name: finding it by scanning the growing list
@@ -541,6 +571,7 @@ impl Clipboard {
             para_styles: d.para_styles.to_vec(),
             brushes: vectorcraft_brush::library(d),
             graph_designs: d.graph_designs.clone(),
+            composite_fonts: d.composite_fonts.to_vec(),
             images: self.images.clone(),
             symbol_options: self.symbol_options.clone(),
             source_artboard: self.source_artboard,
@@ -551,9 +582,21 @@ impl Clipboard {
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
+            unformatted: self.unformatted,
             units: self.units,
             type_range: self.type_range.clone(),
+            type_measured: self.type_measured.clone(),
+            source_canvas: self.source_canvas,
         }
+    }
+
+    /// The clipboard with the art that can hold type (its objects, symbols, patterns and graph
+    /// designs) and the text threads taken from `d`, [`Self::to_document`] with that type measured
+    /// again, and the rest from `self`.
+    pub(crate) fn with_type_of(&self, d: Document) -> Self {
+        // `to_document` puts the objects in its one layer.
+        let nodes = d.layers.first().and_then(|l| l.children()).map(|ch| ch.iter().map(|n| (**n).clone()).collect()).unwrap_or_default();
+        Self { nodes, text_threads: d.text_threads, symbols: d.symbols, patterns: d.patterns, graph_designs: d.graph_designs, ..self.clone() }
     }
 
     /// The clipboard with every color of its objects and of the resources it carries (swatches,
@@ -591,10 +634,11 @@ impl Clipboard {
         // which every other reader takes as CSS pixels (75% of the size). Say `pt`. Pixel
         // documents keep bare numbers: they are pixels to web consumers too.
         d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
+        let d = &*d.without_template_sublayers();
         // SVG has no filters for the Photoshop-style effects: their objects go in as images.
-        let flat = super::rasterfx::flatten_pixel_effects(&d);
+        let flat = super::rasterfx::flatten_pixel_effects(d);
         Some(vectorcraft_svg::export(
-            flat.as_ref().unwrap_or(&d),
+            flat.as_ref().unwrap_or(d),
             &vectorcraft_svg::ExportOptions { artboard: None, object_ids: vectorcraft_svg::ObjectIds::Minimal, ..Default::default() },
         ))
     }
@@ -644,7 +688,9 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, None) => return Err(bad(C, "give svg, or dataBase64 of an SVG or SVGZ file")),
     };
-    let (src, _) = super::fileio::import_svg(&svg, None).map_err(|e| bad(C, e.to_string()))?;
+    let fonts = super::fonts::generation();
+    let (mut src, _) = super::fileio::import_svg(&svg, None).map_err(|e| bad(C, e.to_string()))?;
+    Clipboard::measure_read(&mut src, fonts);
     let clip = Clipboard::from_document(&src);
     if clip.is_empty() {
         return Err(bad(C, "the SVG has no drawable objects"));

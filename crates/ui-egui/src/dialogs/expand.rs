@@ -142,7 +142,7 @@ fn refresh(info: ExpandInfo, fields: &mut DialogFields) {
 /// The rows of the dialog.
 fn rows() -> Vec<Param> {
     let mut rows = vec![Param::section(tl!("Expand"))];
-    rows.extend(OPTIONS.map(|(key, label)| Param::new(key, label, ParamKind::bool(true)).enabled_when(can_key(key), true)));
+    rows.extend(OPTIONS.map(|(key, label)| Param::new(key, tl!(label), ParamKind::bool(true)).enabled_when(can_key(key), true)));
     rows.push(Param::section(tl!("Expand Gradient To")));
     let choices = vec![("mesh".to_owned(), tl!("Gradient Mesh").into()), ("objects".to_owned(), tl!("Specify:").into())];
     rows.push(Param::new("gradient", "", ParamKind::radio(choices, Some("objects".to_owned()))).enabled_when(can_key("gradient"), true));

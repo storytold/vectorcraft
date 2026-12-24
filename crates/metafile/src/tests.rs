@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Point, Rect, shapes};
-use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
+use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{
     Appearance, CharStyle, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeId, NodeKind, PatternDef, TextObject,
 };
@@ -300,6 +300,31 @@ fn emf_reports_the_flat_color_fallback_for_a_contour_gradient() {
     assert_eq!(count(&kinds(&emf_records(&out.bytes)), 81), 0, "a contour is not exported as a linear gradient bitmap");
 }
 
+/// The image of a gradient between two spot inks shows them printed over each other, as the canvas
+/// draws it; with a process color at one end the two mix evenly.
+#[test]
+fn a_gradient_between_two_spot_inks_prints_them_over_each_other() {
+    let colors = [("Warm", Color::rgb(1.0, 0.3, 0.0)), ("Ink", Color::BLACK)];
+    let halfway = |spot| {
+        let stops = colors.iter().zip([0.0, 1.0]).map(|((name, c), at)| GradientStop { swatch: Some((*name).into()), ..GradientStop::new(at, *c) });
+        let g = Paint::Gradient(Box::new(GradientPaint::new(Gradient { stops: stops.collect(), ..Gradient::default() })));
+        let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), g, Paint::None, 0.0)]);
+        d.raster_effects_ppi = 72.0;
+        for (name, color) in colors {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: spot || name == "Warm" });
+        }
+        let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, .. } = o { Some(image) } else { None }).expect("an image");
+        let at = (image.height / 2 * image.width + image.width / 2) as usize * 4;
+        [image.rgba[at], image.rgba[at + 1], image.rgba[at + 2]]
+    };
+    let near = |got: [u8; 3], want: [u8; 3]| got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 8);
+    // Half of each ink lets half of the red through, 0.65 × 0.5 of the green and 0.5 × 0.5 of the blue.
+    let (over, even) = (halfway(true), halfway(false));
+    assert!(near(over, [128, 83, 64]), "between spot inks: {over:?}");
+    assert!(near(even, [128, 38, 0]), "to a process color: {even:?}");
+}
+
 /// Gradient images stop at a budget of pixels in all: the gradients past it are written as one
 /// color each, with a warning, and the ones before it keep their images.
 #[test]
@@ -424,6 +449,53 @@ fn type_is_written_as_outlines() {
     assert!(out.warnings.iter().any(|w| w.contains("type is written as outlines")), "{:?}", out.warnings);
 }
 
+/// Type left of the region whose character stroke's miter spike reaches onto it is written, alone
+/// and in a group and a symbol. Without the stroke, the type is left out.
+#[test]
+fn type_whose_miter_spike_reaches_the_region_is_written() {
+    for (what, mitered) in [("type", true), ("group", true), ("symbol", true), ("type", false), ("group", false), ("symbol", false)] {
+        let stroke = if mitered { blue() } else { Paint::None };
+        let style = CharStyle { fill: red(), stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..CharStyle::default() };
+        // The wedge's tip is at x = -15 and the spike's point at about x = 13.
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        let mut d = Document::new(100.0, 100.0);
+        let n = match what {
+            "group" => Node::group(NodeId(0), vec![Arc::new(text)]),
+            "symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY })
+            }
+            _ => text,
+        };
+        add(&mut d, n);
+        let art = painted_layers(&d, d.artboards[0].rect).unwrap();
+        assert_eq!(art.layers.iter().any(|(_, painted)| !painted.is_empty()), mitered, "{what}: {:?}", art.layers);
+    }
+}
+
+/// Type in a clip group whose clipping path is off the region shows nothing on it, so a format
+/// without clipping leaves it out too, even when a miter spike would reach the region without the clip.
+#[test]
+fn clipped_type_whose_clip_is_off_the_region_is_not_written() {
+    for (clip, symbol) in [(false, false), (true, false), (false, true), (true, true)] {
+        let style = CharStyle { fill: red(), stroke: blue(), stroke_width: 8.0, stroke_miter_limit: 10.0, ..CharStyle::default() };
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        let square = path(shapes::rectangle(Rect::new(-90.0, 0.0, -20.0, 90.0)), Paint::None, Paint::None, 0.0);
+        let children = vec![Arc::new(square), Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t))))];
+        let mut n = Node::new(NodeId(0), NodeKind::Group { children, clip });
+        let mut d = Document::new(100.0, 100.0);
+        if symbol {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(n) });
+            n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+        }
+        add(&mut d, n);
+        let art = painted_layers(&d, d.artboards[0].rect).unwrap();
+        let written = art.layers.iter().any(|(_, painted)| !painted.is_empty());
+        assert_eq!(written, !clip, "clip: {clip}, symbol: {symbol}: {:?}", art.layers);
+    }
+}
+
 /// Ruby (furigana) is written with its base text, as the canvas draws it: one more `MoveToEx`
 /// per contour of the reading's glyphs in EMF, more polygons in WMF.
 #[test]
@@ -517,6 +589,246 @@ fn hidden_and_offboard_art_is_left_out() {
     let k = kinds(&emf_records(&emf(&d).bytes));
     assert!(!k.contains(&62) && !k.contains(&39));
     assert!(export(&d, Rect::new(0.0, 0.0, 0.0, 10.0), Kind::Emf).is_err(), "an empty region");
+}
+
+/// Objects, groups, layers, images, fills and strokes at 0% opacity draw nothing: they are left
+/// out, not written opaque over the red square below them, and without a warning.
+#[test]
+fn art_at_no_opacity_is_left_out() {
+    let blue_square = || path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), blue(), blue(), 2.0);
+    let mut faded = blue_square();
+    faded.opacity = 0.0;
+    faded.blend = vectorcraft_color::BlendMode::Multiply;
+    let mut group = Node::group(NodeId(0), vec![Arc::new(blue_square())]);
+    group.opacity = 0.0;
+    let mut clear_items = blue_square();
+    clear_items.appearance.fill_mut().unwrap().opacity = 0.0;
+    clear_items.appearance.stroke_mut().unwrap().opacity = 0.0;
+    let shown = path(shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), red(), Paint::None, 0.0);
+    let mut d = doc_with(100.0, 100.0, vec![shown, faded, group, clear_items]);
+    let mut image = image_node(&mut d, png(4, 4, [10, 20, 30, 255]), 4, 4, Affine::translate((20.0, 20.0)));
+    image.opacity = 0.0;
+    add(&mut d, image);
+    let layer = d.add_layer(Some("Clear"));
+    let mut on_layer = blue_square();
+    on_layer.id = d.alloc_id();
+    d.insert(Some(layer), 0, on_layer).unwrap();
+    d.node_mut(layer).unwrap().opacity = 0.0;
+
+    let region = d.artboards[0].rect;
+    for clips in [true, false] {
+        let (ops, warnings) = crate::scene::Scene::new(&d, region, clips).run();
+        let colors: Vec<[u8; 3]> = fills(&ops).into_iter().map(|(_, rgb)| rgb).collect();
+        assert_eq!(colors, [[255, 0, 0]], "clips: {clips}");
+        assert!(!ops.iter().any(|op| matches!(op, crate::scene::Op::Stroke { .. } | crate::scene::Op::Image { .. })), "clips: {clips}");
+        assert!(warnings.is_empty(), "clips: {clips}: {warnings:?}");
+    }
+    for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
+        let out = export(&d, region, kind).unwrap();
+        assert!(out.warnings.is_empty(), "{kind:?}: {:?}", out.warnings);
+    }
+    // The art CMX files are written from.
+    let art = painted_layers(&d, region).unwrap();
+    assert_eq!(art.layers.iter().map(|(_, painted)| painted.len()).collect::<Vec<_>>(), [1, 0]);
+    assert!(!art.images && art.warnings.is_empty(), "{:?}", art.warnings);
+}
+
+/// A brushed stroke without a paint writes no brush art, on a path and on type, and the blending
+/// mode of a fill or stroke without a paint gives no warning. With a paint the art is written.
+#[test]
+fn a_brushed_stroke_without_a_paint_writes_no_brush_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter, store};
+    const GREEN: [u8; 3] = [0, 255, 0];
+    let art = || path(shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.0);
+    let brushes = [
+        ("Scatter", BrushKind::Scatter(Scatter { art: art(), ..Default::default() })),
+        ("Art", BrushKind::Art(ArtBrush { art: art(), colorization: vectorcraft_brush::Colorization::None, ..Default::default() })),
+    ];
+    // Both objects have a blue fill: the path's own, below, and the character's.
+    let square = path(shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), blue(), Paint::None, 0.0);
+    let style = CharStyle { size: 60.0, fill: blue(), ..CharStyle::default() };
+    let letter = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 80.0), "H", style))));
+    for (brush, kind) in brushes {
+        for (object, node, fill) in [("path", &square, blue()), ("type", &letter, Paint::None)] {
+            for painted in [false, true] {
+                let mut look = Appearance::basic(fill.clone(), if painted { red() } else { Paint::None }, 2.0);
+                if fill.is_none() {
+                    look.fill_mut().unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+                }
+                let stroke = look.stroke_mut().unwrap();
+                stroke.brush = Some(brush.into());
+                stroke.blend = vectorcraft_color::BlendMode::Multiply;
+                let mut n = node.clone();
+                n.appearance = look.into();
+                let mut d = doc_with(100.0, 100.0, vec![n]);
+                store(&mut d, &[Brush { name: brush.into(), kind: kind.clone() }]);
+                for clips in [true, false] {
+                    let name = format!("{brush} brush, {object}, painted: {painted}, clips: {clips}");
+                    let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+                    let fills = fills(&ops);
+                    assert!(fills.iter().any(|(_, rgb)| *rgb == [0, 0, 255]), "{name}: {fills:?}");
+                    assert_eq!(fills.iter().any(|(_, rgb)| *rgb == GREEN), painted, "{name}: {fills:?}");
+                    assert_eq!(warnings.iter().any(|w| w.contains("blending modes")), painted, "{name}: {warnings:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A gradient written as one colour is left out when every stop is at 0% opacity, as a fill and as
+/// a stroke; with one stop above that it is written.
+#[test]
+fn a_flat_gradient_with_only_clear_stops_is_left_out() {
+    use vectorcraft_color::{GradientKind, GradientStop};
+    for (kind, clips) in [(GradientKind::Linear, false), (GradientKind::Freeform, false), (GradientKind::Contour, true)] {
+        for last in [0.0, 1.0] {
+            let stop = |offset, opacity| GradientStop { opacity, ..GradientStop::new(offset, Color::rgb8(255, 0, 0)) };
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, vec![stop(0.0, 0.0), stop(1.0, last)]))));
+            let filled = path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 30.0)), paint.clone(), Paint::None, 0.0);
+            let stroked = path(shapes::line(Point::new(10.0, 50.0), Point::new(60.0, 50.0)), Paint::None, paint, 4.0);
+            for n in [filled, stroked] {
+                let d = doc_with(100.0, 100.0, vec![n]);
+                let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+                let drawn = ops.iter().filter(|op| matches!(op, crate::scene::Op::Fill { .. } | crate::scene::Op::Stroke { .. })).count();
+                assert_eq!(drawn, usize::from(last > 0.0), "{kind:?}, last stop {last}: {ops:?}");
+                assert_eq!(warnings.is_empty(), last == 0.0, "{kind:?}, last stop {last}: {warnings:?}");
+            }
+        }
+    }
+}
+
+/// A blending mode, clipping mask or raster effect is reported only for art that was written: not
+/// for fills, strokes and gradients that are all at 0% opacity, nor for a group that holds only
+/// such art. A gradient with only clear stops is left out with clipping too, not written as an image.
+#[test]
+fn the_look_of_art_that_is_left_out_gives_no_warning() {
+    use vectorcraft_color::{BlendMode, GradientKind, GradientStop};
+    let square = |fill, stroke| path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), fill, stroke, 4.0);
+    let solids = |opacity| {
+        let mut n = square(red(), blue());
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        n.appearance.stroke_mut().unwrap().opacity = opacity;
+        n
+    };
+    let gradients = |last| {
+        let stop = |offset, opacity| GradientStop { opacity, ..GradientStop::new(offset, Color::rgb8(255, 0, 0)) };
+        let gradient = Gradient::new(GradientKind::Linear, vec![stop(0.0, 0.0), stop(1.0, last)]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        square(paint.clone(), paint)
+    };
+    let multiplied = |mut n: Node| {
+        n.blend = BlendMode::Multiply;
+        n
+    };
+    let multiplied_items = |mut n: Node| {
+        n.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+        n.appearance.stroke_mut().unwrap().blend = BlendMode::Multiply;
+        n
+    };
+    let grouped = |n: Node| {
+        let clip = square(Paint::None, Paint::None);
+        multiplied(Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true }))
+    };
+    for clips in [true, false] {
+        for opacity in [0.0, 1.0] {
+            let cases = [
+                ("object", multiplied(solids(opacity))),
+                ("object with gradients", multiplied(gradients(opacity))),
+                ("gradient fill and stroke", multiplied_items(gradients(opacity))),
+                ("clipping group", grouped(solids(opacity))),
+            ];
+            for (name, n) in cases {
+                let what = format!("{name}, opacity {opacity}, clips {clips}");
+                let d = doc_with(100.0, 100.0, vec![n]);
+                let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+                if opacity > 0.0 {
+                    assert!(warnings.iter().any(|w| w.contains("blending modes")), "{what}: {warnings:?}");
+                    assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), name == "clipping group" && !clips, "{what}: {warnings:?}");
+                } else {
+                    assert!(!ops.iter().any(|op| matches!(op, crate::scene::Op::Image { .. })), "{what}: {ops:?}");
+                    assert!(warnings.is_empty(), "{what}: {warnings:?}");
+                }
+            }
+        }
+        // The stroke is written; only the blurred fill is clear.
+        for opacity in [0.0, 1.0] {
+            let mut n = square(red(), blue());
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            fill.opacity = opacity;
+            let d = doc_with(100.0, 100.0, vec![n]);
+            let (_, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), opacity > 0.0, "clips {clips}, fill opacity {opacity}: {warnings:?}");
+        }
+    }
+}
+
+/// The art of a brush is written under a gradient with only clear stops, so the blur of its stroke
+/// is reported. A stroke with no brush, or with one that draws with the stroke's paint, is clear,
+/// and so is one on a path too short for the brush's first copy.
+#[test]
+fn the_blur_of_brush_art_under_a_clear_gradient_gives_a_warning() {
+    use vectorcraft_color::{GradientKind, GradientStop};
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::rgb8(255, 0, 0)) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (brush, side, art) in [(Some("Leaves"), 60.0, true), (Some("Leaves"), 1.0, false), (Some("3 pt. Round"), 60.0, false), (None, 60.0, false)] {
+        let mut n = path(shapes::rectangle(Rect::new(20.0, 20.0, 20.0 + side, 20.0 + side)), red(), paint.clone(), 1.0);
+        let stroke = n.appearance.stroke_mut().unwrap();
+        stroke.brush = brush.map(Into::into);
+        stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+        let d = doc_with(100.0, 100.0, vec![n]);
+        for clips in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+            assert_eq!(fills(&ops).len() > 1, art, "{brush:?}, side {side}, clips {clips}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), art, "{brush:?}, side {side}, clips {clips}: {warnings:?}");
+        }
+    }
+}
+
+/// The shadow of a group can reach the artboard from art on both sides of it, so it is reported
+/// though the art is off the page. The shadow of art that draws nothing isn't: objects or fills at
+/// 0% opacity, and groups of such objects.
+#[test]
+fn the_shadow_of_art_off_the_page_gives_a_warning() {
+    for (object, fill, nested) in [(1.0, 1.0, false), (0.0, 1.0, false), (1.0, 0.0, false), (1.0, 1.0, true), (1.0, 0.0, true)] {
+        let what = format!("object {object}, fill {fill}, nested {nested}");
+        let square = |x: f64| {
+            let mut n = path(shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), red(), Paint::None, 0.0);
+            n.opacity = object;
+            n.appearance.fill_mut().unwrap().opacity = fill;
+            Arc::new(if nested { Node::group(NodeId(0), vec![Arc::new(n)]) } else { n })
+        };
+        let mut group = Node::group(NodeId(0), vec![square(-35.0), square(105.0)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        let d = doc_with(100.0, 100.0, vec![group]);
+        for clips in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+            assert!(fills(&ops).is_empty(), "{what}, clips {clips}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), object * fill > 0.0, "{what}, clips {clips}: {warnings:?}");
+        }
+    }
+}
+
+/// The steps of a blend with hidden keys draw, so the shadow of such blends off the page is
+/// reported.
+#[test]
+fn the_shadow_of_blend_steps_off_the_page_gives_a_warning() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    for opacity in [0.0, 1.0] {
+        let blend = |x: f64| {
+            let mut key = path(shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), red(), Paint::None, 0.0);
+            (key.visible, key.opacity) = (false, opacity);
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+            Arc::new(Node::new(NodeId(0), NodeKind::Blend { children: vec![Arc::new(key.clone()), Arc::new(key)], spec }))
+        };
+        let mut group = Node::group(NodeId(0), vec![blend(-35.0), blend(105.0)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        let d = doc_with(100.0, 100.0, vec![group]);
+        for clips in [true, false] {
+            let (_, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), opacity > 0.0, "keys at {opacity}, clips {clips}: {warnings:?}");
+        }
+    }
 }
 
 /// PICT outlines the pen at write time and keeps only the trimmed band.

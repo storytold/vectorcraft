@@ -97,6 +97,15 @@ pub(crate) fn naming_as(e: EngineError, path: &str, name: &str) -> EngineError {
     }
 }
 
+/// [`naming_in_error`] for `real`, the real path of an open file that the read check refused
+/// ([`crate::file_access::check_read_real`]): the message names it by its file name, or as
+/// [`UNNAMED`] when that is not valid text, without looking the path up again.
+#[cfg(any(unix, windows))]
+pub(crate) fn naming_refused(e: EngineError, real: &std::path::Path) -> EngineError {
+    let name = real.file_name().and_then(|n| n.to_str()).unwrap_or(UNNAMED);
+    naming_as(e, &real.display().to_string(), name)
+}
+
 /// `msg` with `path` given as `name` where it begins a path the message is about: at the start of
 /// `msg` (`<path>: <reason>`), after a `: ` (`... outside the write root <root>: <path>`) or after
 /// `cannot resolve `, followed by the end, a separator, a `:` or a space. A root the message names
@@ -527,8 +536,21 @@ pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// Commit an engine export with replacement checks. A name taken during encoding is returned
-/// to the caller for confirmation; an approved existing destination may be replaced.
-pub(crate) fn write_export_file(path: &str, bytes: &[u8], check: Option<&super::ReplaceCheck>) -> Result<bool> {
+/// to the caller for confirmation; an approved existing destination may be replaced, unless it has
+/// come to lead to the file of `lossy` (a [`super::lossy_source`] and the command) since the command
+/// checked its files.
+pub(crate) fn write_export_file(
+    path: &str,
+    bytes: &[u8],
+    check: Option<&super::ReplaceCheck>,
+    lossy: Option<(&(String, Vec<String>), &str)>,
+) -> Result<bool> {
+    let write_file = |path: &str, bytes: &[u8]| {
+        if let Some((source, cmd)) = lossy {
+            super::check_files_not_lossy_overwrite(source, [path], cmd)?;
+        }
+        write_file(path, bytes)
+    };
     let Some(check) = check else {
         write_file(path, bytes)?;
         return Ok(true);
@@ -589,11 +611,15 @@ fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::R
 /// Gives `path`, where a write put its file (the path its last check was given, when writes are
 /// checked), to the thread's write record ([`crate::file_access::with_write_record`]) when the write
 /// that ended with `written` put the file in place, also when only flushing its folder failed
-/// afterwards ([`vectorcraft_format::put_in_place`]).
+/// afterwards ([`vectorcraft_format::put_in_place`]). A write that failed while it overwrote the file
+/// ([`vectorcraft_format::overwrite_cut_short`]) is not given to the record, but the contents noted
+/// for the file are forgotten.
 #[cfg(not(target_arch = "wasm32"))]
 fn note_in_place(path: &std::path::Path, written: &std::io::Result<()>) {
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
         crate::file_access::note_written(path);
+    } else if written.as_ref().is_err_and(vectorcraft_format::overwrite_cut_short) {
+        crate::file_access::forget_overwritten(path);
     }
 }
 
@@ -1102,6 +1128,39 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A write that fails while it overwrites the file makes a batch forget the contents noted for the
+    /// file, with and without a checked write. A write that fails before that, and a new-file write
+    /// where a file is there, leave the file and its note as they were.
+    #[test]
+    fn a_write_cut_short_forgets_the_noted_contents() {
+        use crate::file_access::{note_contents, with_written_contents, wrote_contents};
+
+        let dir = vectorcraft_testkit::TempDir::new("access-failed-write");
+        let file = dir.join("image.png");
+        let path = file.to_str().unwrap();
+        let roots = AutomationRoots::new(&[], &[dir.as_path()]).unwrap();
+        // The writer's own error for a copy into the file that failed, given here by `fill`.
+        let cut_short = || std::io::Error::other(vectorcraft_format::OverwriteError("the disk went away".into()));
+        let fails = |error: std::io::Error| {
+            let mut error = Some(error);
+            let failed = write_file_with(path, &mut |_| Err(error.take().unwrap())).unwrap_err().to_string();
+            assert!(failed.contains("the disk went away"), "{failed}");
+        };
+        let check = |checked: bool| {
+            write_file(path, b"one").unwrap();
+            note_contents(path, b"one");
+            assert!(write_new_file(path, b"two").is_err(), "checked: {checked}");
+            fails(std::io::Error::other("the disk went away"));
+            assert!(wrote_contents(path, b"one"), "the file is as it was, checked: {checked}");
+            fails(cut_short());
+            assert!(!wrote_contents(path, b"one"), "the file was being overwritten, checked: {checked}");
+        };
+        with_written_contents(|| {
+            check(false);
+            confine(roots.as_ref(), || check(true));
+        });
+    }
+
     /// An error about a path the client did not give, under roots that don't let it be read: the
     /// path is named by its file name (after a `/` or a `\`), or as [`UNNAMED`] when it ends in no
     /// name or its name is not valid text, and every root and the reason stay whole. A path inside the
@@ -1163,6 +1222,35 @@ mod tests {
         assert!(confine(roots.as_ref(), || crate::file_access::check_write_unrecorded(&real.to_string_lossy())).is_ok(), "looked up, it passes");
         let checked = confine(roots.as_ref(), || crate::file_access::check_write_real(&real));
         assert!(checked.is_err_and(|e| e.contains("outside the write root")));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A refused real path is named by its file name without looking it up again: also when the path,
+    /// looked up now, leads into the read root through a link put in place of a folder on it. A name
+    /// that is not valid text is named as [`UNNAMED`].
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_real_path_is_named_by_its_name_without_looking_it_up_again() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("vc-access-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, out) = (base.join("root"), base.join("out"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&root, out.join("x")).unwrap();
+        let roots = AutomationRoots::new(&[root.as_path()], &[]).unwrap();
+        let named = |real: &std::path::Path| {
+            confine(roots.as_ref(), || {
+                let refused = crate::file_access::check_read_real(real).unwrap_err();
+                naming_refused(EngineError::Other(refused), real).to_string()
+            })
+        };
+        let real = out.join("x").join("doc.wasm");
+        assert!(confine(roots.as_ref(), || shown(&real.to_string_lossy())), "looked up, it is inside the root");
+        let shown_root = crate::cmd::findfiles::plain(std::fs::canonicalize(&root).unwrap()).display().to_string();
+        assert_eq!(named(&real), format!("automation path rejected: outside the read root {shown_root}: doc.wasm"));
+        let lossy = out.join(std::ffi::OsStr::from_bytes(b"bad\xff.wasm"));
+        assert_eq!(named(&lossy), format!("automation path rejected: outside the read root {shown_root}: {UNNAMED}"));
         let _ = std::fs::remove_dir_all(base);
     }
 

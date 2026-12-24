@@ -20,8 +20,8 @@ use crate::edits::EditPath;
 use crate::panels::transform;
 
 /// The panel with nothing selected: the document's units, Document Setup and artboards, the
-/// Appearance fill and stroke, the view's rulers, grids, guides and snapping, the keyboard
-/// increment and Scale Strokes & Effects, and Quick Actions.
+/// Appearance fill and stroke, the view's rulers, grids, guides and snapping (unless Preferences hide
+/// Snap Options), the keyboard increment and Scale Strokes & Effects, and Quick Actions.
 ///
 /// Every section but Appearance shows in a `MemoView` keyed on what it reads, header and body together,
 /// so a frame that changes none of it replays the whole section. What a section picks comes back
@@ -41,12 +41,15 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
     super::section(tl!("Appearance")).show(ui, |ui, _| super::appearance_section::fill_stroke_rows(app, ui));
     memoized("properties-rulers", ShownProps { shown: shown(app, &RULERS), lang }, rulers_section, ui);
     memoized("properties-guides", ShownProps { shown: shown(app, &GUIDES), lang }, guides_section, ui);
-    let mut snaps = Vec::new();
-    let (point, grid) = (app.ui.view.snap_to_point, app.ui.view.snap_to_grid);
-    let snap = SnapProps { point, grid, lang, picked: Outbox::new(&mut snaps) };
-    memoized("properties-snap", snap, snap_section, ui);
-    for command in snaps {
-        app.run(command, json!({})).ok();
+    // Preferences › User Interface › Hide Snap Options in the Properties Panel.
+    if !app.session.prefs.hide_properties_snap_options {
+        let mut snaps = Vec::new();
+        let (point, grid) = (app.ui.view.snap_to_point, app.ui.view.snap_to_grid);
+        let snap = SnapProps { point, grid, lang, picked: Outbox::new(&mut snaps) };
+        memoized("properties-snap", snap, snap_section, ui);
+        for command in snaps {
+            app.run(command, json!({})).ok();
+        }
     }
     let mut prefs = Vec::new();
     // Read again after the Units commit above, so the key and `lengths` come from the same General unit.

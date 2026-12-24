@@ -21,6 +21,7 @@ use vectorcraft_color::freeform::painted_box;
 use vello_cpu::peniko::{Extend, ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
 
+use crate::Frame;
 use crate::ink::Ink;
 use crate::lru::{self, FrameCache};
 
@@ -93,13 +94,10 @@ fn window(xf: Affine, w: u16, h: u16, b: Rect, cols: u16, rows: u16) -> Option<[
 
 /// Cells `win` (columns, rows) of `g` placed on `place`, sampled as a `cols` × `rows` grid over
 /// `b`, as a premultiplied pixmap, colors as `ink` paints them, with dither's noise when it
-/// paints a fill (`fill`).
+/// paints a fill (`fill`). `g` is as the frame samples it ([`Frame::gradient`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize(g: &GradientPaint, place: Rect, b: Rect, cols: u16, rows: u16, win: [Range<u16>; 2], ink: Ink, fill: bool) -> Pixmap {
     let (w, h) = (win[0].len() as u16, win[1].len() as u16);
-    let adjusted = ink.gradient(&g.gradient).map(|gradient| GradientPaint { gradient, ..g.clone() });
-    let ink = if adjusted.is_some() { ink.base() } else { ink };
-    let g = adjusted.as_ref().unwrap_or(g);
     let data = g
         .pixels_within(place, b, cols, rows, win, fill, &|c| ink.rgb(c))
         .map(|[r, gr, bl, a]| {
@@ -113,9 +111,9 @@ pub(crate) fn rasterize(g: &GradientPaint, place: Rect, b: Rect, cols: u16, rows
 /// Set gradient `g` placed on box `bounds` (in the paint's space, which the context's current
 /// transform maps to pixels) as the context paint, drawn as pixels over that box and box `area`
 /// (a stroke's outline, whose miters, caps and arrowheads can reach past `bounds`), with dither's
-/// noise when it paints a fill (`fill`). Returns false for an empty box or one off the render
-/// target. Past both boxes, the pixels at their edge continue.
-pub(crate) fn set_dithered_paint(ctx: &mut RenderContext, g: &GradientPaint, bounds: Rect, area: Rect, ink: Ink, fill: bool) -> bool {
+/// noise when it paints a fill (`fill`), in the colors of frame `f`. Returns false for an empty box
+/// or one off the render target. Past both boxes, the pixels at their edge continue.
+pub(crate) fn set_dithered_paint(ctx: &mut RenderContext, g: &GradientPaint, bounds: Rect, area: Rect, f: &Frame, fill: bool) -> bool {
     let Some(place) = painted_box(bounds) else { return false };
     let b = Some(place.union(area.abs())).filter(|r| r.is_finite()).unwrap_or(place);
     // Device pixels per unit along the box's sides.
@@ -128,6 +126,10 @@ pub(crate) fn set_dithered_paint(ctx: &mut RenderContext, g: &GradientPaint, bou
     let (cols, rows) = (cells(wpx), cells(hpx));
     let Some(win) = window(*ctx.transform(), ctx.width(), ctx.height(), b, cols, rows) else { return false };
     let (first_col, first_row) = (win[0].start, win[1].start);
+    // The key holds the stops that are sampled, which the document's swatches can change.
+    let adjusted = f.gradient(&g.gradient).map(|gradient| GradientPaint { gradient, ..g.clone() });
+    let ink = if adjusted.is_some() { f.ink.base() } else { f.ink };
+    let g = adjusted.as_ref().unwrap_or(g);
     let k = key(g, place, b, cols, rows, &win, ink, fill);
     let pm = GRIDS
         .with(|c| {

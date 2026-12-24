@@ -23,28 +23,30 @@ use crate::{
 
 use craft_svg::write::SvgWriter;
 
-use crate::css::{self, Props, blend_css, css_string, font_descriptor};
+use crate::css::{self, Props, blend_css, css_string};
 
+mod images;
 mod nodes;
 mod output;
 mod paint;
 mod text;
 mod variables;
 
-pub(crate) use nodes::{MASK_FLAGS, Reuse};
-use nodes::{MaskLog, SymbolDef, SymbolKey};
+pub(crate) use images::SHARED_IMAGE;
+use images::{ImageLog, ImageTag};
+pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse};
+use nodes::{MaskLog, SharedMasks, SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
-use text::FontUse;
+use text::{FaceKey, FontUse};
 
 /// The space in which a stroke's weight and turns are measured.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum StrokeSpace {
-    /// Ordinary instances keep the stroke weight.
+    /// Instances keep the stroke weight. The art of an inline graphic is placed, with its strokes
+    /// scaled, before it is written.
     #[default]
     Placed,
-    /// Inline graphics scale the stroke with the placement.
-    Inline,
     /// Character strokes follow their glyph outlines in text space.
     Text,
 }
@@ -184,10 +186,12 @@ fn write(
         filter_context: FilterContext::default(),
         brushes: None,
         knockout: doc.page_knockout,
+        knockout_levels: 0,
         anonymous: false,
         suppress_identity: false,
         knockout_filters: HashMap::new(),
         masks: MaskLog::default(),
+        shared_masks: SharedMasks::new(),
         region_boxes: None,
         art_reach: HashMap::new(),
         warnings: vec![],
@@ -203,12 +207,11 @@ fn write(
         symbol_lookup: doc.symbol_boxes(),
         symbol_nest: 0,
         symbol_nodes: 0,
-        inline_graphic: false,
+        inline_graphic: None,
         fonts: Vec::new(),
-        shared_images: HashMap::new(),
-        colorized_counts: HashMap::new(),
-        colorized_hrefs: HashMap::new(),
-        shared_colorized: HashMap::new(),
+        face_names: HashMap::new(),
+        images: ImageLog::default(),
+        colorized: HashMap::new(),
         layer_nest: 0,
         non_latin1_names: false,
         foreign_ns: BTreeMap::new(),
@@ -219,9 +222,6 @@ fn write(
     };
     w.assign_name_ids();
     w.assign_bound_ids();
-    for layer in &doc.layers {
-        w.count_colorized_images(layer);
-    }
     // Page Isolated Blending / Page Knockout Group: the page content is one isolated group.
     let page_group = doc.page_isolate || doc.page_knockout;
     if page_group {
@@ -234,6 +234,7 @@ fn write(
         w.depth -= 1;
         w.line("</g>");
     }
+    w.place_images();
 
     // Include Variable Data, once the body has written the bound objects' ids.
     let variables = w.variable_sets();
@@ -371,10 +372,6 @@ fn write(
 /// component bits, since its midtones are tints in that model.
 type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
 
-// Shared external images must carry the same saved source identity to the observer.
-type SharedImageLink = (String, Option<String>, BTreeMap<String, String>);
-type SharedImageKey = (String, u32, u32, Option<SharedImageLink>);
-
 pub(crate) const GENERATED_CLASSES: &str = "data-vc-generated-classes";
 const CLASS_PREFIX_SLOT: &str = "\0vc-css-class\0";
 
@@ -429,15 +426,21 @@ struct Writer<'a> {
     filter_context: FilterContext,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
+    /// The masks around the lower elements of knockout groups that hold what is being written.
+    /// Symbol definitions, opacity masks and pattern tiles are pictures of their own and start at 0.
+    knockout_levels: usize,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
     suppress_identity: bool,
-    /// The filters that paint art black keeping its alpha (knockout masks), by the region
-    /// attributes they were defined with.
+    /// The filters that paint knockout shapes black (knockout masks), by the region attributes
+    /// they were defined with and the opacity they were made for.
     knockout_filters: HashMap<String, String>,
     /// The masks written with the picture being written, which knockout shapes use again.
     masks: MaskLog,
+    /// While a part a clipping path paints is written: the masks its parts share
+    /// ([`vectorcraft_doc::OpacityMask::shared_by`]). Empty while mask art is written.
+    shared_masks: SharedMasks,
     /// The document's symbol boxes, measured once for every mask and filter region.
     region_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
     /// How far each symbol's art paints past its box, by name, once measured for a region.
@@ -454,9 +457,10 @@ struct Writer<'a> {
     linked: Vec<LinkedImage>,
     observe_image: Option<&'a ImageSourceObserver<'a>>,
     /// The transform of the symbol instances written out as their own art around the object
-    /// being written (document space; identity outside them and in symbol defs).
+    /// being written (document space; identity outside them, in symbol defs and in pattern tiles).
     instance_xf: Affine,
-    /// The full instance placement, including inline graphics, relative to the current definition.
+    /// The placement of the instances written out as their own art around the current art, relative
+    /// to the current definition. Art placed before it is written starts again from identity.
     stroke_instance_xf: Affine,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
@@ -473,18 +477,19 @@ struct Writer<'a> {
     /// The objects in the placed art of the 9-slice instances written so far (see
     /// [`vectorcraft_doc::charge_symbol_art`]).
     symbol_nodes: u64,
-    /// An inline graphic in type is being written: its symbol's 9-slice guides do not apply, as
-    /// on the canvas.
-    inline_graphic: bool,
+    /// An inline graphic in type is being written, and its type scales the strokes in its art by
+    /// this ([`vectorcraft_doc::InlinePlacement::stroke_scale`]). Its symbol's 9-slice guides do not
+    /// apply, as on the canvas.
+    inline_graphic: Option<f64>,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
-    /// Image definitions shared by pixel key, dimensions, and the exported link, if any.
-    shared_images: HashMap<SharedImageKey, String>,
-    /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB, each
-    /// href with whether its coverage is black and white ([`vectorcraft_doc::bilevel_coverage`]).
-    colorized_counts: HashMap<ColorizedKey, usize>,
-    colorized_hrefs: HashMap<ColorizedKey, (String, bool)>,
-    shared_colorized: HashMap<ColorizedKey, String>,
+    /// How each font that type names is written ([`Writer::face_names`]).
+    face_names: HashMap<FaceKey, Arc<css::FaceNames>>,
+    /// The images written, which the ones drawn more than once share.
+    images: ImageLog,
+    /// The generated PNGs of gray images, keyed by source, size and baked RGB, each with whether
+    /// its coverage is black and white ([`vectorcraft_doc::bilevel_coverage`]).
+    colorized: HashMap<ColorizedKey, (ImageTag, bool)>,
     /// Layers being written inside one another (more than one: a sublayer).
     layer_nest: usize,
     /// An emitted attribute name requires an encoding wider than Latin-1.

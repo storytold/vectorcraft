@@ -372,14 +372,61 @@ fn ask_open_many_or_contents(
 
 /// Object › Plug-ins › Install Plug-in…: installs the module `p` gives (`path`, or `dataBase64`
 /// with `name`), else a picked `.wasm` (the web's file picker hands the file to [`open_bytes`],
-/// which installs it) → [`install_module`]'s result.
+/// which installs it) → [`install_module`]'s result. With the Look Inside ZIP Archives preference
+/// on, the desktop picker also offers `.zip` files ([`install_or_ask_entry`]).
 pub fn install_plugin(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let given = |k: &str| p.get(k).and_then(Value::as_str).is_some_and(|v| !v.is_empty());
     if given("path") || given("dataBase64") {
-        return install_module(app, p.clone());
+        return install_or_ask_entry(app, p.clone());
     }
-    let request = open_request("plugin", None, [("Plug-ins", vectorcraft_engine::cmd::plugin::EXTS)]);
-    ask_open(app, request, Owner::Free, |app, path| install_module(app, json!({ "path": path })))
+    if ["entry", "archiveHash"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        return Err("`entry` and `archiveHash` name a plug-in in the .zip archive `path` gives, and need one".into());
+    }
+    let request = open_request("plugin", None, [("Plug-ins", plugin_exts(app).as_slice())]);
+    ask_open(app, request, Owner::Free, |app, path| install_or_ask_entry(app, json!({ "path": path })))
+}
+
+/// The extensions Install Plug-in…'s picker offers: the plug-in files, and on the desktop `.zip`
+/// while the Look Inside ZIP Archives preference is on.
+pub(crate) fn plugin_exts(app: &VectorcraftApp) -> Vec<&'static str> {
+    let mut exts = vectorcraft_engine::cmd::plugin::EXTS.to_vec();
+    if cfg!(not(target_arch = "wasm32")) && app.session.prefs.plugin_zip_archives {
+        exts.push(vectorcraft_engine::cmd::plugin::ARCHIVE_EXT);
+    }
+    exts
+}
+
+/// [`install_module`], except that a `.zip` `path` without `entry` or `dataBase64`, while the Look Inside .zip
+/// Archives preference is on, that holds several plug-ins opens Install Plug-in from Archive on the desktop
+/// to ask which one → `{pending: "pluginArchive"}`. An archive with one plug-in installs it directly.
+/// When listed, the install uses the archive's SHA-256 even if it holds no plug-ins. An archive with
+/// none, or the preference off, gives `plugin.install`'s error.
+fn install_or_ask_entry(app: &mut VectorcraftApp, module: Value) -> Result<Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = module.get("path").and_then(Value::as_str)
+        && module.get("entry").is_none_or(Value::is_null)
+        && module.get("dataBase64").and_then(Value::as_str).is_none()
+        && app.session.prefs.plugin_zip_archives
+        && vectorcraft_engine::cmd::plugin::is_archive(path)
+    {
+        let (entries, hash) = vectorcraft_engine::cmd::plugin::archive_plugins(path)?;
+        return install_listed_archive(app, module, entries, hash);
+    }
+    install_module(app, module)
+}
+
+/// Installs from the archive with the listed SHA-256, asking which plug-in to install when there are several.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn install_listed_archive(app: &mut VectorcraftApp, mut module: Value, entries: Vec<String>, hash: String) -> Result<Value, String> {
+    if module.get("archiveHash").is_some_and(|given| !given.is_null() && given.as_str() != Some(hash.as_str())) {
+        return Err("the archive does not have the SHA-256 `archiveHash` gives: nothing was installed".into());
+    }
+    module["archiveHash"] = json!(hash);
+    if entries.len() > 1 {
+        let automated = app.automation_asked();
+        return dialogs::plugin_archive::open(app, module, entries, automated);
+    }
+    install_module(app, module)
 }
 
 /// What permission `name` lets a plug-in do, in plain words in the UI language, with the ids of
@@ -405,6 +452,8 @@ fn permission_words(name: &str, commands: &[String], context: bool) -> String {
         Some(permissions::Permission::Cache) => tl!("Keep a cache of its own, which you can clear"),
         Some(permissions::Permission::Events) => tl!("Run on its own when the selection, a document or a layer changes"),
         Some(permissions::Permission::UiPanel) => tl!("Show a panel of its own in Window › Plug-ins"),
+        Some(permissions::Permission::UiTool) => tl!("Add a tool to the toolbar and see where you point while you use it"),
+        Some(permissions::Permission::FilesRead) => tl!("Read the files you choose for it in its dialog, for that run only"),
         None => return permissions::display_text(name, permissions::MAX_SHOWN_FIELD),
     };
     words.to_string()
@@ -438,8 +487,9 @@ pub(crate) fn install_module_as(app: &mut VectorcraftApp, module: Value, automat
     }
     let origin = if automated { dialogs::plugin::InstallOrigin::Automation } else { dialogs::plugin::InstallOrigin::Person };
     let given = |k: &str| module.get(k).map(|v| (k.to_string(), v.clone()));
-    let source = Value::Object(["path", "dataBase64", "name"].into_iter().filter_map(given).collect());
-    let mut install = Value::Object(["path", "dataBase64", "name", "replace", "hash"].into_iter().filter_map(given).collect());
+    let source = Value::Object(["path", "entry", "archiveHash", "dataBase64", "name"].into_iter().filter_map(given).collect());
+    let mut install =
+        Value::Object(["path", "entry", "archiveHash", "dataBase64", "name", "replace", "hash"].into_iter().filter_map(given).collect());
     let info = app.run("plugin.inspect", source)?;
     let (needs_grant, heavy) = (info["needsApproval"] == true, info["budget"] == "heavy");
     // `replace: false` asks for no replacing, so only a module without `replace` asks, or one whose
@@ -566,11 +616,7 @@ pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     app.session.finish_plugin_loads();
     let request = PickRequest {
         kind: PickKind::OpenMany,
-        ..open_request(
-            "document",
-            open_dialog_folder(app),
-            fileio::open_filters().chain(std::iter::once(("3D materials", &["zip", "mtlx", "gltf", "glb"][..]))),
-        )
+        ..open_request("document", open_dialog_folder(app), fileio::open_filters_with([("3D materials", &["zip", "mtlx", "gltf", "glb"][..])]))
     };
     ask_open_many(app, request, Owner::Free, open_each_reporting)
 }
@@ -860,20 +906,14 @@ pub fn open_reporting(app: &mut VectorcraftApp, path: &str) -> Result<Value, Str
 /// A file already open in a tab is not opened again: its tab comes to the front, unsaved edits
 /// and all (#3455), without the questions asked after an open (missing links and fonts), and
 /// `path` goes to the top of the recent files as an open puts it there.
-/// → `{activated: true, …}` as `document.open`'s result, or None.
+/// → [`vectorcraft_engine::Session::activated_reply`], or None when no tab is open from the file.
 fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: Option<&Path>) -> Result<Option<Value>, String> {
     let Some(index) = document_index_for_path(app, path, canonical) else {
         return Ok(None);
     };
-    let st = &app.session.documents()[index];
-    let r = json!({
-        "index": index,
-        "title": st.title(),
-        "format": st.format,
-        "warnings": [],
-        "restored": false,
-        "activated": true,
-    });
+    let Some(r) = app.session.activated_reply(index) else {
+        return Ok(None);
+    };
     app.run("document.activate", json!({ "index": index }))?;
     app.sync_views();
     // Home, shown over the document that was already active, gives way to it too.
@@ -883,9 +923,9 @@ fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: O
 }
 
 /// The tab of the document opened from the file `path` (`canonical`: its resolved form, made once
-/// by the caller).
+/// by the caller); of several, the active one if it is among them.
 fn document_index_for_path(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> Option<usize> {
-    app.session.documents().iter().position(|st| st.path.as_deref().is_some_and(|p| same_file(Path::new(p), Path::new(path), canonical)))
+    app.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical))
 }
 
 fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
@@ -1385,19 +1425,14 @@ pub fn recent_files(app: &VectorcraftApp) -> &[String] {
     &r[..r.len().min(app.session.prefs.recent_files_count as usize)]
 }
 
-/// File → Revert: ask first; OK runs `file.revert` with `confirmed`, which goes to the engine.
+/// File → Revert: ask first ([`dialogs::confirm::ask_revert`]); Revert runs `file.revert` with `confirmed`, which goes
+/// to the engine.
 pub fn ask_revert(app: &mut VectorcraftApp) -> Result<Value, String> {
     let c = vectorcraft_engine::find_command("file.revert").ok_or("no revert command")?;
     (c.enabled)(&app.session)?;
     let name = app.session.active().map(|d| d.title()).unwrap_or_default();
     let message = crate::i18n::fmt(tl!("Revert to the saved version of “{name}”?"), &[("name", &name)]);
-    dialogs::confirm::ask_in_document(
-        app,
-        &message,
-        tl!("Changes made since it was last saved will be lost."),
-        "file.revert",
-        json!({ "confirmed": true }),
-    );
+    dialogs::confirm::ask_revert(app, &message, tl!("Changes made since it was last saved will be lost."));
     Ok(json!({ "pending": dialogs::confirm::KIND }))
 }
 

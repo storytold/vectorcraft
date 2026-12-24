@@ -56,6 +56,9 @@ pub mod export_progress;
 mod fields;
 mod file_asks;
 pub mod find_font;
+/// Downloads into the Craft apps' shared font store (desktop: the web has no store).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod font_downloads;
 pub mod font_menu;
 mod font_studio;
 mod frame_rate;
@@ -86,6 +89,7 @@ pub mod place;
 pub mod placing;
 pub mod plugin_runs;
 pub mod prefs_dialog;
+mod preset_keys;
 pub mod print;
 pub mod recovery;
 pub mod render_worker;
@@ -144,6 +148,7 @@ mod services;
 
 pub use app::MAX_RECENT_FONTS;
 pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, Perf, PlacedKey, PrintTilingCache, SliceCache};
+pub use canvas::InvertTriangles;
 #[cfg(test)]
 pub(crate) use services::browsable_url;
 pub use services::{DownloadFn, ExistsFn, Inbox, ReadFn, SaveStreamFn, SaveWriteFn, ScreenDensity, ScreenPpi, Services, WriteFn};
@@ -286,15 +291,25 @@ pub struct VectorcraftApp {
     pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
     pub retype_runs: retype_runs::RetypeRuns,
+    /// The fonts next to documents being read off the UI thread ([`dialogs::missing_fonts`]).
+    pub(crate) document_fonts: Vec<dialogs::missing_fonts::Reading>,
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) language_packs: language_packs::Runtime,
+    /// The font list and the font download running ([`font_downloads`]). The web has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) font_downloads: font_downloads::Runtime,
+    /// The Retype panel's fonts to download that look like the selection ([`panels::retype::similar`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) similar_fonts: panels::retype::similar::Similar,
     /// Save Changes to File Automatically's timer ([`autosave`]).
     pub autosave: autosave::Timer,
     /// Data Recovery's timer and startup question ([`recovery`]).
     pub recovery: recovery::Timer,
     /// The Close, Close All or Quit in progress, which asks about each unsaved document in turn.
     pub(crate) closing: Option<unsaved::Closing>,
+    /// The closes put off until files being written in the background are done.
+    pub(crate) close_waits: unsaved::Waiting,
     /// The Preferences window, while it is open.
     pub(crate) prefs: Option<Box<prefs_dialog::PrefsWindow>>,
     /// The preferences the interface last applied, to apply only what changed.

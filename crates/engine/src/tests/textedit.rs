@@ -490,6 +490,36 @@ fn horizontally_scaled_pair_reads_as_the_kerning_that_keeps_it() {
     assert!((moved - s.prefs.tracking_increment * 0.05).abs() < 0.01, "V moves by half a kerning increment at 100%: {moved}");
 }
 
+/// Letters standing upright in vertical type are kerned in the em at their Vertical Scale
+/// (`vectorcraft_text::upright_spacing_scale`): the font's pair reads as the same thousandths of an
+/// em at any scale, and a step moves V down by the increment in that em.
+#[test]
+fn an_upright_scaled_pair_reads_and_steps_in_the_em_down_the_column() {
+    use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(pair_kerning_font().unwrap());
+    let drawn_v = |t: &TextObject| vectorcraft_text::layout(db, t).glyphs.iter().find(|g| g.byte == 1).unwrap().xf.as_coeffs()[5];
+    let mut reads = Vec::new();
+    for (h_scale, v_scale) in [(100.0, 100.0), (50.0, 100.0), (100.0, 50.0)] {
+        let mut s = session();
+        let p = json!({"x": 10, "y": 10, "text": "AV", "size": 100, "font": PAIR_KERNING_FAMILY, "vertical": true});
+        let id = NodeId(s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap());
+        let scales = json!({"id": id.0, "start": 0, "end": 2, "hScale": h_scale, "vScale": v_scale, "standardVerticalRoman": true});
+        s.execute("text.setRangeStyle", &scales).unwrap();
+        let before = obj(&s, id);
+        assert!(before.vertical);
+        reads.push(crate::cmd::effective_kerning(db, &before, &vectorcraft_text::layout(db, &before), 0, 1));
+
+        s.execute("type.step", &json!({"id": id.0, "start": 1, "end": 1, "attribute": "kerning", "by": 1})).unwrap();
+        let moved = drawn_v(&obj(&s, id)) - drawn_v(&before);
+        let want = s.prefs.tracking_increment * 0.1 * v_scale / 100.0;
+        assert!((moved - want).abs() < 0.01, "{h_scale}% wide, {v_scale}% high: V moves {moved}, not {want}");
+    }
+    assert!(reads[0] < -1.0, "the font closes A-V up: {reads:?}");
+    assert!(reads.iter().all(|r| (r - reads[0]).abs() < 0.01), "one value at every scale: {reads:?}");
+}
+
 #[test]
 fn effective_auto_kerning_at_area_line_end_survives_unkerned_wrap() {
     use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
@@ -2056,7 +2086,7 @@ fn select_all_in_a_threaded_frame_selects_the_whole_story() {
     assert_eq!(r["length"], json!(story.len()));
     // The selection is highlighted in both frames.
     let v = ViewInfo::default();
-    let in_b = |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::Highlight { quad, color: [60, 120, 255, 90] } if quad.iter().all(|p| p.x > 190.0));
+    let in_b = |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::TextSelection { quad } if quad.iter().all(|p| p.x > 190.0));
     assert!(s.overlays(v).iter().any(in_b), "the text of the second frame is highlighted");
     // A fill reaches the text of both frames, as one undo step.
     let steps = undo_labels(&s).len();
@@ -2237,7 +2267,7 @@ fn pick_red_source(s: &mut Session, mods: Mods) {
 }
 
 fn highlights(s: &mut Session) -> usize {
-    s.overlays(ViewInfo::default()).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Highlight { .. })).count()
+    s.overlays(ViewInfo::default()).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::TextSelection { .. })).count()
 }
 
 #[test]
@@ -2325,7 +2355,8 @@ fn an_eyedropper_pick_from_a_frame_of_the_selected_story_styles_the_other_frames
 
 /// Whether a character in the frame that `text.thread.add` places at [`THREADED_AT`] is highlighted.
 fn third_frame_highlighted(s: &mut Session) -> bool {
-    let in_frame = |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::Highlight { quad, color: [60, 120, 255, 90] } if quad.iter().all(|p| p.x > 690.0));
+    let in_frame =
+        |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::TextSelection { quad } if quad.iter().all(|p| p.x > 690.0));
     s.overlays(ViewInfo::default()).iter().any(in_frame)
 }
 
@@ -3053,6 +3084,122 @@ fn converting_vertical_type_between_point_and_area_keeps_it_in_place() {
                 assert!((*a - *b).hypot() < 0.01, "vertical {vertical}, {j}, from area, area again: {before:?} → {area:?}");
             }
         }
+    }
+}
+
+fn laid(t: &TextObject) -> vectorcraft_text::TextLayout {
+    vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t)
+}
+
+/// Converts point type `id` to area type and back twice: every line stays where it is and none is
+/// left out of the frame.
+fn assert_conversions_keep_lines(s: &mut Session, id: NodeId, case: &str) {
+    let before = line_starts_doc(&obj(s, id));
+    assert!(!before.is_empty(), "{case}");
+    for round in 0..2 {
+        for command in ["type.convertToAreaType", "type.convertToPointType"] {
+            s.execute(command, &json!({"ids": [id.0]})).unwrap();
+            let t = obj(s, id);
+            assert!(!laid(&t).overflow, "{case}, round {round}, {command}: every line has room");
+            let after = line_starts_doc(&t);
+            assert_eq!(after.len(), before.len(), "{case}, round {round}, {command}: no rewrap");
+            for (a, b) in after.iter().zip(&before) {
+                assert!((*a - *b).hypot() < 0.01, "{case}, round {round}, {command}: {before:?} → {after:?}");
+            }
+        }
+    }
+}
+
+/// Whether the ink of `t` reaches higher than its first line's ascent, across its lines.
+fn ink_reaches_above_the_ascent(t: &TextObject) -> bool {
+    let lay = laid(t);
+    let bounds = lay.line_xf.inverse().transform_rect_bbox(lay.bounds);
+    bounds.y0 < lay.lines[0].baseline - lay.lines[0].ascent - 0.5
+}
+
+/// Convert To Area Type keeps type whose letters reach above its first line's ascent where it is
+/// (#14172): upright letters in vertical type at a small Vertical Scale, and horizontal type in a
+/// font whose letters are taller than its ascent.
+#[test]
+fn convert_to_area_keeps_letters_taller_than_the_ascent_in_place() {
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"x": 300, "y": 40, "text": "ABC", "size": 80, "vertical": true})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    s.execute("text.setFormat", &json!({"ids": [id.0], "standardVerticalRoman": true, "vScale": 40})).unwrap();
+    assert!(ink_reaches_above_the_ascent(&obj(&s, id)), "the letters are wider than the scaled column");
+    assert_conversions_keep_lines(&mut s, id, "vertical");
+
+    const FAMILY: &str = "Convert Tall Letters";
+    let info = vectorcraft_text::FileFontInfo {
+        family: FAMILY.into(),
+        style: "Regular".into(),
+        postscript: "ConvertTallLetters-Regular".into(),
+        ascent: 500.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 550.0, 900.0), 0.1);
+    let glyphs = [vectorcraft_text::FileGlyph { ch: 'l', outline, advance: 600.0 }];
+    vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+    let r = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "lll\nll", "size": 50, "font": FAMILY})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    assert!(ink_reaches_above_the_ascent(&obj(&s, id)), "the letters are taller than the font's ascent");
+    assert_conversions_keep_lines(&mut s, id, "horizontal");
+}
+
+/// Convert To Area Type measures the frame's top as area type places its first line: from the em
+/// box with top-to-top leading, and with room for the ruby above or below the line.
+#[test]
+fn convert_to_area_keeps_em_box_leading_and_ruby_in_place() {
+    let mut s = session();
+    let id = text(&mut s, "Base\nNext");
+    s.execute("text.setFormat", &json!({"ids": [id.0], "leadingModel": "emBoxTop"})).unwrap();
+    let lay = laid(&obj(&s, id));
+    assert!((lay.lines[0].first_baseline - lay.lines[0].ascent).abs() > 0.1, "the em box top is not the ascent");
+    assert_conversions_keep_lines(&mut s, id, "em box leading");
+
+    for vertical in [false, true] {
+        for position in ["above", "below"] {
+            let r = s.execute("text.create", &json!({"x": 300, "y": 100, "text": "Base\nNext", "size": 20, "vertical": vertical})).unwrap();
+            let id = NodeId(r["id"].as_u64().unwrap());
+            let plain = laid(&obj(&s, id)).lines[0].clone();
+            s.execute("type.ruby", &json!({"ids": [id.0], "text": "read", "start": 0, "end": 4, "position": position})).unwrap();
+            let ruby = laid(&obj(&s, id)).lines[0].clone();
+            assert!(ruby.ascent + ruby.descent > plain.ascent + plain.descent, "vertical {vertical}, {position}: the ruby needs room");
+            assert_conversions_keep_lines(&mut s, id, &format!("ruby {position}, vertical {vertical}"));
+        }
+    }
+}
+
+/// Convert To Area Type does not take the Area Type Options point type kept from a frame it had
+/// before: they were set for that frame, and would move the type or leave lines out of the new one.
+/// Auto Size and Shrink Text to Fit stay, and so do Dynamic Text's gaps.
+#[test]
+fn convert_to_area_leaves_the_options_of_an_earlier_frame_out() {
+    use vectorcraft_doc::AreaFit;
+    let mut s = session();
+    for (name, options, fit) in [
+        ("first baseline", json!({"firstBaseline": "xHeight"}), AreaFit::None),
+        ("first baseline minimum", json!({"firstBaseline": "fixed", "firstBaselineMin": 60}), AreaFit::None),
+        ("columns and inset", json!({"columns": 2, "gutter": 12, "inset": 6, "verticalAlign": "bottom"}), AreaFit::None),
+        ("Auto Size", json!({"fit": "autoHeight", "inset": 6}), AreaFit::AutoHeight),
+        ("Shrink Text to Fit", json!({"fit": "shrinkText", "fitMinPercent": 40}), AreaFit::ShrinkText { min_percent: 40.0 }),
+    ] {
+        let r =
+            s.execute("text.create", &json!({"x": 100, "y": 100, "text": "Wave\nWaves", "size": 20, "area": {"width": 300, "height": 200}})).unwrap();
+        let id = NodeId(r["id"].as_u64().unwrap());
+        let mut params = options.clone();
+        params["ids"] = json!([id.0]);
+        params["wordGap"] = json!(150);
+        s.execute("text.areaOptions", &params).unwrap();
+        s.execute("type.convertToPointType", &json!({"ids": [id.0]})).unwrap();
+        let point = obj(&s, id);
+        s.execute("type.convertToAreaType", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(obj(&s, id).area, vectorcraft_doc::AreaOptions { fit, word_gap: 150.0, ..Default::default() }, "{name}");
+        // One undo step takes the frame and its options back.
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(obj(&s, id), point, "{name}");
+        assert_conversions_keep_lines(&mut s, id, name);
     }
 }
 

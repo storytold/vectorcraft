@@ -7,6 +7,18 @@ fn lang(code: &str) -> Lang {
     Lang::from_code(code).unwrap_or_else(|| panic!("{code} registered"))
 }
 
+/// The outer language is back after a nested call and after one that panics.
+#[test]
+fn in_language_puts_the_outer_language_back() {
+    in_language(lang("fr"), || {
+        assert_eq!(in_language(lang("de"), current), lang("de"));
+        assert_eq!(current(), lang("fr"));
+        let unwound = std::panic::catch_unwind(|| in_language(lang("de"), || panic!("the rows failed")));
+        assert!(unwound.is_err());
+        assert_eq!(current(), lang("fr"));
+    });
+}
+
 #[test]
 fn compensation_warning_translates_alone_and_in_an_open_summary() {
     let warning = vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING;

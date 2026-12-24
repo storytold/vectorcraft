@@ -8,8 +8,10 @@
 //! proxy or the Gradient panel's thumbnail dropped on the panel becomes a swatch (`swatch.new`).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use craft::behavior::{EditEvent, IconId, Selection};
 use craft::color_ui::palette::{SwatchColor, SwatchEntry, SwatchGroup, SwatchKind, SwatchPaint};
@@ -33,10 +35,13 @@ use egui::{Color32, Painter, Rect, Response, Shape, Stroke, StrokeKind, Ui, pos2
 use serde_json::{Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, GradientKind, Paint, Swatch};
-use vectorcraft_doc::{ColorMode, Document};
+use vectorcraft_doc::pattern::PatternDef;
+use vectorcraft_doc::{ColorMode, Document, Node, inks};
+use vectorcraft_engine::cmd::clipboard::{ArtResources, art_resources};
 
 use super::color::printable_paint;
 use super::library_panel::{self, LibraryKind};
+use super::memo::Memo;
 use super::{active_paint, apply_click, color_json, proxy_cmd};
 use crate::VectorcraftApp;
 use crate::panel_drag::PanelDrag;
@@ -938,6 +943,7 @@ fn row_items(app: &VectorcraftApp, index: &SwatchIndex, key: &SwatchKey) -> Vec<
             vec![
                 ("editGroup", tl!("Edit or Apply Color Group…")),
                 ("groupOptions", tl!("Color Group Options…")),
+                ("addToLibrary", tl!("Add to Library")),
                 ("ungroup", tl!("Ungroup Color Group")),
                 ("deleteGroup", tl!("Delete Swatch")),
             ],
@@ -962,6 +968,7 @@ fn menu_command(app: &mut VectorcraftApp, key: &SwatchKey, command: &str) {
         (SwatchKey::Group(group), "groupOptions") => {
             app.run("ui.colorGroupOptions", json!({"group": group})).ok();
         }
+        (SwatchKey::Group(group), "addToLibrary") => actions::add_to_library(app, group),
         (SwatchKey::Group(group), "ungroup") => {
             app.run("swatch.ungroup", json!({"name": group})).ok();
         }
@@ -1001,9 +1008,9 @@ fn thumb(t: &Thumbs, cx: &ContentPainterCx<'_>, rect: Rect, info: ThumbInfo<'_, 
     paint_swatch(cx, rect, &paint, cmyk, selected, (global, spot), Some(&t.doc));
 }
 
-/// A swatch's tile: the framework's swatch face (its edge and selected ring) in the paint's colour, with a gradient,
-/// a pattern (its rendered tile from `pattern`'s document), None's slash or Registration's mark inside, and the corner
-/// of a global colour (with the dot of a spot one). `cmyk` is whether the document the paint is for is in CMYK color
+/// A swatch's tile: the framework's swatch face (its edge and selected ring) in the paint's colour, with a gradient
+/// (two spot inks of `doc` side by side printed over each other), a pattern (its rendered tile from `doc`), None's
+/// slash or Registration's mark inside, and the corner of a global colour (with the dot of a spot one). `cmyk` is whether the document the paint is for is in CMYK color
 /// mode: the tile then shows out-of-gamut colors, those of Lab spot inks too, as [`printable_paint`] gives them, since
 /// the canvas draws the art painted with them in CMYK.
 /// `kind` is (global, spot).
@@ -1014,9 +1021,10 @@ pub(super) fn paint_swatch(
     cmyk: bool,
     selected: bool,
     kind: (bool, bool),
-    pattern: Option<&Document>,
+    doc: Option<&Arc<Document>>,
 ) {
-    let printable = printable_paint(cmyk, paint);
+    let shown = doc.map_or(Cow::Borrowed(paint), |doc| inks::shown_paint(doc, paint));
+    let printable = printable_paint(cmyk, &shown);
     let face = printable.color().filter(|_| !paint.is_registration()).map_or(Srgba::rgb(1.0, 1.0, 1.0), |c| super::srgba(&c));
     SwatchFace::new(face).selected(selected).paint(cx, rect);
     let inner = rect.shrink(cx.stroke_width(StrokeWidth::Medium));
@@ -1024,7 +1032,7 @@ pub(super) fn paint_swatch(
         _ if paint.is_registration() => registration_mark(cx, inner),
         Paint::Solid { .. } => {}
         Paint::None => none_slash(cx, inner),
-        Paint::Pattern { .. } if pattern.is_some_and(|doc| pattern_thumb_in(doc, cx, inner, paint)) => {}
+        Paint::Pattern { .. } if doc.is_some_and(|doc| pattern_thumb_in(doc, cx, inner, paint)) => {}
         _ => crate::paint_preview::paint_rect(cx, inner, &printable),
     }
     if kind.0 || kind.1 {
@@ -1034,17 +1042,17 @@ pub(super) fn paint_swatch(
 
 /// Draws a pattern swatch from the pattern of its name in `doc` (cached by [`pattern_key`]); `false` when the pattern
 /// renders nothing.
-fn pattern_thumb_in(doc: &Document, cx: &ContentPainterCx<'_>, r: Rect, paint: &Paint) -> bool {
-    use std::collections::HashMap;
+fn pattern_thumb_in(doc: &Arc<Document>, cx: &ContentPainterCx<'_>, r: Rect, paint: &Paint) -> bool {
+    type Images = HashMap<PatternKey, (Option<egui::TextureHandle>, Rc<PatternUses>)>;
     thread_local! {
-        static CACHE: crate::graphics::TexCache<HashMap<PatternKey, Option<egui::TextureHandle>>> = crate::graphics::TexCache::default();
+        static CACHE: crate::graphics::TexCache<Images> = crate::graphics::TexCache::default();
     }
     let Paint::Pattern { pattern, .. } = paint else { return false };
     let ctx = cx.painter.ctx();
     let px = (r.width() * ctx.pixels_per_point()).round().max(4.0) as u32;
     let cms = vectorcraft_color::cms::active();
-    let Some(key) = pattern_key(doc, &cms, pattern, px) else { return false };
-    let tex = CACHE.with(|c| c.borrow().get(&key).cloned()).unwrap_or_else(|| {
+    let Some((key, uses)) = pattern_key(doc, &cms, pattern, px) else { return false };
+    let tex = CACHE.with(|c| c.borrow().get(&key).map(|(tex, _)| tex.clone())).unwrap_or_else(|| {
         #[cfg(test)]
         PATTERN_RENDERS.with(|n| n.set(n.get() + 1));
         let tex = pattern_image(doc, pattern, px)
@@ -1054,7 +1062,7 @@ fn pattern_thumb_in(doc: &Document, cx: &ContentPainterCx<'_>, r: Rect, paint: &
             if c.len() > 256 {
                 c.clear();
             }
-            c.insert(key, tex.clone());
+            c.insert(key, (tex.clone(), uses));
         });
         tex
     });
@@ -1070,17 +1078,46 @@ thread_local! {
     static PATTERN_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// What a pattern swatch's cached image depends on: the pattern's name, art, tiling, the document's color mode, the
-/// active color settings, profile generation and the size in pixels.
-type PatternKey = (String, Vec<usize>, String, bool, u64, u64, u32);
+/// What a pattern swatch's cached image depends on: the pattern's name, art, the resources the art uses, tiling, the
+/// document's color mode, the active color settings, profile generation and the size in pixels.
+type PatternKey = (String, Vec<usize>, u64, String, bool, u64, u64, u32);
 
-/// The cache key of pattern `name`'s swatch in `doc` at `px` pixels square, drawn with color settings `cms`; `None`
-/// when `doc` has no such pattern.
-fn pattern_key(doc: &Document, cms: &vectorcraft_color::cms::Cms, name: &str, px: u32) -> Option<PatternKey> {
+/// The resources a pattern's art uses. It keeps the addresses a [`PatternKey`] counts from being reused: those of the art
+/// and of what the art uses.
+struct PatternUses {
+    _art: Vec<Weak<Node>>,
+    deps: ArtResources,
+}
+
+/// The resources the art of pattern `def` of `doc` uses, worked out once while that version of the document is shown.
+fn pattern_uses(doc: &Arc<Document>, def: &PatternDef) -> Rc<PatternUses> {
+    type ByName = RefCell<HashMap<String, Rc<PatternUses>>>;
+    thread_local! {
+        static MEMO: RefCell<Memo<Document, ByName>> = RefCell::new(Memo::default());
+    }
+    // The memo's weak reference moves an edited document to another address, so the address alone names the version.
+    let by_name = MEMO.with(|m| m.borrow_mut().get(doc, 0, ByName::default));
+    let mut by_name = by_name.borrow_mut();
+    if let Some(uses) = by_name.get(&def.name) {
+        return Rc::clone(uses);
+    }
+    let deps = art_resources(doc, def.art.iter().map(|a| &**a));
+    let uses = Rc::new(PatternUses { _art: def.art.iter().map(Arc::downgrade).collect(), deps });
+    by_name.insert(def.name.clone(), Rc::clone(&uses));
+    uses
+}
+
+/// The cache key of pattern `name`'s swatch in `doc` at `px` pixels square, drawn with color settings `cms`, and what
+/// keeps the key's addresses; `None` when `doc` has no such pattern.
+fn pattern_key(doc: &Arc<Document>, cms: &vectorcraft_color::cms::Cms, name: &str, px: u32) -> Option<(PatternKey, Rc<PatternUses>)> {
     let def = doc.pattern(name)?;
-    Some((
+    let uses = pattern_uses(doc, def);
+    let key = (
         name.to_owned(),
         def.art.iter().map(|a| Arc::as_ptr(a) as usize).collect(),
+        // The swatches the art links to (a gradient between two spot inks shows them printed over each other), and the
+        // patterns, symbols, brushes and images it shows, can change while the art stays as it is.
+        uses.deps.key,
         format!("{:?}{:?}{:?}", def.tile, def.tile_type, def.overlap),
         // A CMYK document draws its swatches through ink planes, and a Gray color keeps its value when the mode
         // changes, so the same art draws a different swatch in each mode.
@@ -1090,7 +1127,8 @@ fn pattern_key(doc: &Document, cms: &vectorcraft_color::cms::Cms, name: &str, px
         // Stroke trimming changes how the tile's strokes draw.
         vectorcraft_render::effects::stroke::trim_generation(),
         px,
-    ))
+    );
+    Some((key, uses))
 }
 
 /// The swatch image of pattern `name` in `doc`, `px` pixels square; `None` when `doc` has no such pattern.

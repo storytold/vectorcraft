@@ -166,6 +166,37 @@ fn a_rasterize_image_under_a_reused_shadow_is_charged_once() {
     assert!(warm.pixels == cold.pixels);
 }
 
+/// The bands inside a Rasterize image are charged once in a frame that reuses the shadow of the
+/// image and draws the image again over it.
+#[test]
+fn the_bands_in_a_rasterize_image_under_a_reused_shadow_are_charged_once() {
+    use crate::fx::raster::RASTERIZE_BUDGET;
+
+    let mut d = doc();
+    add(&mut d, 10.0, &[rasterize()]);
+    let layer = Some(d.layers[0].id);
+    let inner = d.children_mut(layer).unwrap().remove(0);
+    let mut outer = Node::group(d.alloc_id(), vec![inner]);
+    let coarse = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 36});
+    outer.appearance.effects =
+        [("rasterize", coarse), shadow()].into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+    d.insert(layer, 0, outer).unwrap();
+    let opts = RenderOptions { rasterize_bands: true, ..plain() };
+    // The inner image of about 40 by 40 pixels is drawn in bands, and the outer one of about 10 by 10 whole.
+    let budget = RASTERIZE_BUDGET.replace(800.0);
+    let empty = Renderer::new().band_pixels.left();
+    let mut r = Renderer::new();
+    let cold = draw(&mut r, &d, 1_000, &opts);
+    let cold_left = r.band_pixels.left();
+    let before = silhouettes();
+    let warm = draw(&mut r, &d, 1_000, &opts);
+    RASTERIZE_BUDGET.set(budget);
+    assert_eq!(silhouettes(), before, "the second frame reuses the shadow");
+    assert!(cold_left < empty, "the inner image plans bands");
+    assert_eq!(r.band_pixels.left(), cold_left, "the reused shadow and the image over it charge the bands once");
+    assert!(warm.pixels == cold.pixels);
+}
+
 /// A shadow over content that draws a cached raster charges the symbols of that raster as often
 /// when both are reused as when both were made.
 #[test]

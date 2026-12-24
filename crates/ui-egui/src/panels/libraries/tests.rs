@@ -1,4 +1,5 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use egui::{Key, Modifiers, Pos2, pos2};
 use serde_json::json;
@@ -285,7 +286,7 @@ fn a_library_drop_of_a_swatch_row_held_across_file_revert_adds_nothing() {
     app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
     app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
     app.run("library.create", json!({"name": "Brand"})).unwrap();
-    let name = "Sunset";
+    let name = "Dusk";
     let gradient = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
     app.run("swatch.new", json!({"name": name, "gradient": gradient})).unwrap();
     let folder = vectorcraft_testkit::TempDir::new("library-swatch-drop-revert");
@@ -325,7 +326,7 @@ fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
     let mut app = app();
     app.run("library.create", json!({"name": "Brand"})).unwrap();
     let sunset = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
-    app.run("swatch.new", json!({"name": "Sunset", "gradient": sunset})).unwrap();
+    app.run("swatch.new", json!({"name": "Dusk", "gradient": sunset})).unwrap();
     let dot = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 8, "height": 8})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [dot]})).unwrap();
     app.run("object.pattern.make", json!({"name": "Checks", "width": 16, "height": 16})).unwrap();
@@ -333,7 +334,7 @@ fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
     app.ui.libraries_list_view = true;
     let mut panel = Harness::new(app, with_source);
     panel.frame();
-    for name in ["Sunset", "Checks"] {
+    for name in ["Dusk", "Checks"] {
         let paint = panel.app().session.active().unwrap().doc.swatch(name).unwrap().paint.clone();
         drop_at(&mut panel, PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: None, library: None, source: None }, BELOW);
     }
@@ -342,13 +343,13 @@ fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
         let lib = app.session.libraries.get("Brand").unwrap();
         assert_eq!((lib.gradients.len(), lib.patterns.len()), (1, 1));
     }
-    for s in ["Gradients", "Sunset", "Patterns", "Checks"] {
+    for s in ["Gradients", "Dusk", "Patterns", "Checks"] {
         assert!(panel.shows(s), "{s} shows");
     }
     let id = panel.app().run("shape.rectangle", json!({"x": 40, "y": 40, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
     panel.app().run("select.set", json!({"ids": [id]})).unwrap();
     let fill = |panel: &Harness| panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.fill_paint();
-    panel.click("Sunset");
+    panel.click("Dusk");
     assert!(matches!(fill(&panel), Paint::Gradient(_)), "{:?}", fill(&panel));
     panel.click("Checks");
     assert!(matches!(fill(&panel), Paint::Pattern { ref pattern, .. } if pattern == "Checks"), "{:?}", fill(&panel));
@@ -673,6 +674,93 @@ fn a_character_styles_menu_applies_adds_renames_and_deletes() {
     assert_eq!(panel.app().session.active().unwrap().doc.char_styles.len(), 1, "the document's style stays");
 }
 
+/// A color theme shows under Color Themes in both views. Its menu and a double click add it to the
+/// document's swatches as a color group, a click does not, and without a document the menu's row is
+/// disabled. Rename… and Delete act on the library's theme.
+#[test]
+fn a_color_theme_is_added_to_the_swatches() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    app.run("swatch.newGroup", json!({"name": "Duo", "colors": ["#112233", "#445566"]})).unwrap();
+    app.run("library.add", json!({"kind": "colorTheme", "colorGroup": "Duo"})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    let added = |panel: &Harness| {
+        let app = panel.app();
+        let groups = &app.session.active().unwrap().doc.swatch_groups;
+        groups.iter().filter(|g| g.name.starts_with("Duo")).map(|g| (g.name.clone(), g.swatches.len())).collect::<Vec<_>>()
+    };
+    // A tile is named with its colors.
+    let tile = "Duo, R=17 G=34 B=51, R=68 G=85 B=102";
+    assert!(panel.shows("Color Themes") && panel.shows(tile));
+    panel.click(tile);
+    assert!(added(&panel).is_empty(), "a click adds nothing");
+    // Away from the click's time, so the next click does not count as its second.
+    panel.advance(2.0);
+    panel.secondary_click(tile);
+    let undo = panel.app().session.active().unwrap().history.undo.len();
+    panel.click("Add to Swatches");
+    assert_eq!(added(&panel), [("Duo".to_string(), 2)]);
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+    for list in [false, true] {
+        panel.app().ui.libraries_list_view = list;
+        panel.advance(2.0);
+        panel.frame();
+        let before = added(&panel).len();
+        panel.double_click(if list { "Duo" } else { tile });
+        assert_eq!(added(&panel).len(), before + 1, "a double click adds it, list view {list}");
+    }
+    panel.advance(2.0);
+    panel.secondary_click("Duo");
+    panel.click("Rename…");
+    let (id, name) = last_dialog(&panel.app());
+    assert_eq!(name, json!("Duo"));
+    answer_dialog(&mut panel.app(), id, &[("name", json!("Pair"))], true);
+    for _ in 0..2 {
+        panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+    }
+    assert!(panel.app().session.active().is_none());
+    panel.frame();
+    panel.secondary_click("Pair");
+    assert!(panel.shows("Add to Swatches") && !panel.enabled("Add to Swatches"), "no document to add to");
+    panel.click("Delete");
+    assert!(panel.app().session.libraries.all()[0].1.color_themes.is_empty());
+}
+
+/// Rename… in the menu of a graphic, a gradient, a pattern and a paragraph style opens the name
+/// dialog with the item's name (a graphic's name, not its id), and OK renames that item alone.
+#[test]
+fn a_graphic_gradient_pattern_and_paragraph_style_rename_from_their_menu() {
+    let mut app = app();
+    let data = json!({
+        "name": "Brand",
+        "graphics": [{"id": "graphic-7", "name": "Logo", "width": 10.0, "height": 10.0, "data": ""}],
+        "patterns": [{"name": "Checks", "pattern": "Checks", "data": ""}],
+        "paraStyles": [{"name": "Body", "attrs": {}}],
+    });
+    app.run("library.import", json!({"data": data.to_string()})).unwrap();
+    let glow = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
+    app.run("swatch.new", json!({"name": "Glow", "gradient": glow})).unwrap();
+    app.run("library.add", json!({"kind": "fillGradient", "swatch": "Glow"})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    let mut names = ["Glow", "Checks", "Body", "Logo"];
+    for (i, new) in ["Dusk", "Tiles", "Text", "Mark"].into_iter().enumerate() {
+        let old = std::mem::replace(&mut names[i], new);
+        panel.secondary_click(old);
+        panel.click("Rename…");
+        let (id, name) = last_dialog(&panel.app());
+        assert_eq!(name, json!(old), "the dialog opens with the item's name");
+        answer_dialog(&mut panel.app(), id, &[("name", json!(new))], true);
+        panel.frame();
+        let app = panel.app();
+        let lib = app.session.libraries.get("Brand").unwrap();
+        assert_eq!(lib.items().map(|(.., name)| name).collect::<Vec<_>>(), names);
+    }
+    assert_eq!(panel.app().session.libraries.get("Brand").unwrap().graphics[0].id, "graphic-7");
+}
+
 fn the_panel_menu_creates_a_library_and_acts_on_the_current_one() {
     let mut panel = Harness::new(app(), show);
     panel.frame();
@@ -838,6 +926,32 @@ fn graphic_thumbnails_decode_a_few_a_frame_and_once() {
     assert_eq!(decoded(&mut panel), 0, "a shown thumbnail is not decoded again");
 }
 
+/// A pattern renamed to the name another pattern had shows its own thumbnail, also when the two
+/// PNGs are as long as each other and end alike, as with the same comment after the pixels.
+#[test]
+fn a_pattern_that_takes_anothers_name_shows_its_own_thumbnail() {
+    // A PNG header, which the import checks, `pixels` in place of the pixels, and a comment.
+    let png = |pixels: u8| {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01".to_vec();
+        bytes.extend([pixels; 24]);
+        bytes.extend(b"the same comment at the end of both of the pictures");
+        vectorcraft_format::base64_encode(&bytes)
+    };
+    assert_eq!(png(1).len(), png(2).len());
+    let pattern = |name: &str, end: u8| json!({"name": name, "pattern": name, "data": "", "thumbnail": png(end)});
+    let data = json!({"name": "Brand", "patterns": [pattern("Dots", 1), pattern("Checks", 2)]});
+    let mut app = app();
+    app.run("library.import", json!({"data": data.to_string()})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    super::counters::READ.with(|c| c.set(0));
+    assert_eq!(decoded(&mut panel), 0, "both thumbnails show");
+    assert_eq!(super::counters::READ.with(std::cell::Cell::get), 0, "a shown thumbnail is not read again in every frame");
+    panel.app().run("library.removeItem", json!({"kind": "fillPattern", "item": "Dots"})).unwrap();
+    panel.app().run("library.renameItem", json!({"kind": "fillPattern", "item": "Checks", "name": "Dots"})).unwrap();
+    assert_eq!(decoded(&mut panel), 1, "the renamed pattern's picture is made, not the removed one's shown");
+}
+
 /// The kinds of the shapes the frame paints, in the order they are drawn.
 type Drawn = Vec<std::mem::Discriminant<Shape>>;
 
@@ -865,6 +979,56 @@ fn chip(paint: GradientPaint) -> (Drawn, Vec<egui::epaint::Vertex>) {
     fixture.frame_shapes().iter().for_each(|s| walk(s, &mut drawn, &mut meshes));
     let vertices = meshes.pop().filter(|mesh| !mesh.indices.is_empty()).map(|mesh| mesh.vertices).unwrap_or_default();
     (drawn, vertices)
+}
+
+/// A color theme's thumbnail is its colors side by side in order, filling it, a tint shown as the tint.
+#[test]
+fn a_color_theme_thumbnail_shows_its_colors_in_order() {
+    use craft::ui::display::Picture;
+    use craft::ui::testing::Fixture;
+    fn walk(shape: &Shape, found: &mut Vec<(Color32, Rect)>) {
+        match shape {
+            Shape::Vec(inner) => inner.iter().for_each(|s| walk(s, found)),
+            Shape::Rect(r) => found.push((r.fill, r.rect)),
+            _ => {}
+        }
+    }
+    let ink = Color::rgb(0.8, 0.1, 0.4);
+    let color = |color, spot: Option<&str>, tint| LibraryColor { name: String::new(), color, spot: spot.map(str::to_string), tint };
+    let colors = [color(Color::rgb(0.1, 0.5, 0.2), None, 1.0), color(ink, Some("Ink"), 1.0), color(ink, Some("Ink"), 0.5)];
+    let want = [colors[0].color, ink, ink.tinted(0.5)].map(|c| {
+        let [r, g, b, _] = c.to_rgba8(1.0);
+        Color32::from_rgb(r, g, b)
+    });
+    let thumbnail = Rc::new(Cell::new(Rect::NOTHING));
+    let given = thumbnail.clone();
+    let mut fixture = Fixture::new(move |ui| {
+        let (colors, given) = (colors.clone(), given.clone());
+        let paint = move |cx: &ContentPainterCx, rect: Rect| {
+            given.set(rect);
+            Look::Theme(&colors).paint(cx, rect);
+        };
+        Picture::painter("", ThumbAspect::new(1, 1), paint).show(ui);
+    });
+    fixture.frame(vec![]);
+    let mut found = Vec::new();
+    fixture.frame_shapes().iter().for_each(|s| walk(s, &mut found));
+    found.retain(|(fill, _)| want.contains(fill));
+    assert_eq!(found.iter().map(|(fill, _)| *fill).collect::<Vec<_>>(), want);
+    for (a, b) in found.iter().zip(&found[1..]) {
+        assert!((a.1.right() - b.1.left()).abs() < 0.01 && (a.1.width() - b.1.width()).abs() < 0.01, "{found:?}");
+    }
+    let (filled, thumbnail) = (found[0].1.union(found[1].1).union(found[2].1), thumbnail.get());
+    assert!(thumbnail.is_positive(), "{thumbnail:?}");
+    assert!((filled.min - thumbnail.min).length() < 0.01 && (filled.max - thumbnail.max).length() < 0.01, "{filled:?} in {thumbnail:?}");
+}
+
+/// A theme's tip shows the first 256 characters of a swatch's name, which a library file can hold
+/// longer.
+#[test]
+fn a_color_theme_tip_shortens_long_swatch_names() {
+    let color = |name: String| LibraryColor { name, color: Color::rgb(0.1, 0.5, 0.2), spot: None, tint: 1.0 };
+    assert_eq!(theme_value(&[color("n".repeat(300)), color("Sky".into())]), format!("{}, Sky", "n".repeat(256)));
 }
 
 /// The middle of the box around `vertices`.

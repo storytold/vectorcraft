@@ -160,6 +160,7 @@ fn diamond_pixel_paint_matches_the_reference_for_each_stop_list() {
         view: Affine::IDENTITY,
         visible: bounds,
         px: 1.0,
+        coarser: 1.0,
         opts: &opts,
         hidden_inputs: Frame::hidden_inputs(&opts),
         ink: Ink::Display,
@@ -202,10 +203,10 @@ fn diamond_pixel_paint_matches_the_reference_for_each_stop_list() {
         let gradient = adjusted.as_ref().unwrap_or(&g.gradient);
         let ink = if adjusted.is_some() { frame.ink.base() } else { frame.ink };
         let stops: Vec<ColorStop> = gradient.expanded_stops().iter().map(|(o, c, a)| ColorStop::from((*o, ink.color(c, *a)))).collect();
-        let reference = !stops.is_empty() && dither::set_dithered_paint(&mut old, &g, bounds, bounds, frame.ink, false);
+        let reference = !stops.is_empty() && dither::set_dithered_paint(&mut old, &g, bounds, bounds, &frame, false);
 
         let mut new = crate::threads::single_threaded_context(96, 96);
-        let actual = paint::set_paint(&mut new, &Paint::Gradient(Box::new(g)), bounds, &frame, &mut 0);
+        let actual = paint::set_paint(&mut new, &Paint::Gradient(Box::new(g)), bounds, &frame, &mut Renderer::new());
         assert_eq!(actual, reference, "{count} stops paint result");
         assert_eq!(actual, count > 0);
         assert!(pixels(new, actual).data_as_u8_slice() == pixels(old, reference).data_as_u8_slice(), "{count} stops: exact reference pixels");

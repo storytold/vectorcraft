@@ -1,6 +1,6 @@
 # Effects parity
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-11-20 · **Change:** minor (3D summary: what's left names base and Substance materials and shadows from lights after the first, and no longer lists angular cut caps, which Revolve's Cap closes, #8312; scores and estimates unchanged; previously: Twist: a strongly twisted path joins its pieces without kinks, #7069; scores and estimates unchanged; previously: Extrude & Bevel, Inflate and Rotate seams have round joins under a white light and in the 3D (Classic) effects too, no longer reaching past the solid as thorns; previously: Effect Gallery: a thumbnail for each filter and an in-dialog preview on an original drawing; the 1–2 h for those is done; Extrude & Bevel, Inflate and Rotate merge contours that cross, touch or overlap, as type often draws a glyph, before building a solid; previously: Extrude & Bevel, Inflate and Rotate apply to groups and layers, their objects turning about one shared axis (#4506); the Transform effect's copies of a path with a fill and a stroke (or several fills and strokes, an even-odd fill, or a partly transparent one) are drawn each above the one before, as Expand Appearance makes them (#5920); Expand Appearance makes each copy of a path's Transform effect an object of its own (#5612); previously: Pixelate › Color Halftone: Max Radius in pixels of the Document Raster Effects resolution, 4–127 px, with older documents converted on opening and radii written back in points for older app versions (#3260); Effect dialogs clamp bounded length inputs immediately on commit and flash rejection on invalid input (#4638); previously: Drop Shadow Darkness uses fixed RGB subtraction and CMYK black addition; scores unchanged; Pathfinder › Trap: the Pathfinder panel's Trap… and Effect › Pathfinder › Trap… add an overprinting strip of the lighter colour where two solid colours meet; recounted with Hard Mix (#3061) and Soft Mix already in the catalogue: Pathfinder 13/13, Illustrator effects 49/50) · **Target:** Adobe Illustrator 2026 (30.x)
+> **Last reviewed:** 2026-12-23 · **Last updated:** 2026-12-23 · **Change:** minor (3D and depth figures from the scored pass of 2026-12-23; previously: 3D summary: what's left names base and Substance materials and shadows from lights after the first, and no longer lists angular cut caps, which Revolve's Cap closes, #8312; scores and estimates unchanged; previously: Twist: a strongly twisted path joins its pieces without kinks, #7069; scores and estimates unchanged; previously: Extrude & Bevel, Inflate and Rotate seams have round joins under a white light and in the 3D (Classic) effects too, no longer reaching past the solid as thorns; previously: Effect Gallery: a thumbnail for each filter and an in-dialog preview on an original drawing; the 1–2 h for those is done; Extrude & Bevel, Inflate and Rotate merge contours that cross, touch or overlap, as type often draws a glyph, before building a solid; previously: Extrude & Bevel, Inflate and Rotate apply to groups and layers, their objects turning about one shared axis (#4506); the Transform effect's copies of a path with a fill and a stroke (or several fills and strokes, an even-odd fill, or a partly transparent one) are drawn each above the one before, as Expand Appearance makes them (#5920); Expand Appearance makes each copy of a path's Transform effect an object of its own (#5612); previously: Pixelate › Color Halftone: Max Radius in pixels of the Document Raster Effects resolution, 4–127 px, with older documents converted on opening and radii written back in points for older app versions (#3260); Effect dialogs clamp bounded length inputs immediately on commit and flash rejection on invalid input (#4638); previously: Drop Shadow Darkness uses fixed RGB subtraction and CMYK black addition; scores unchanged; Pathfinder › Trap: the Pathfinder panel's Trap… and Effect › Pathfinder › Trap… add an overprinting strip of the lighter colour where two solid colours meet; recounted with Hard Mix (#3061) and Soft Mix already in the catalogue: Pathfinder 13/13, Illustrator effects 49/50) · **Target:** Adobe Illustrator 2026 (30.x)
 
 Every entry of Illustrator's Effect menu, by its public feature name, against VectorCraft's effects catalogue
 (`effect_catalog()` in `crates/effects/src/lib.rs`) and the Effect menu built from it
@@ -13,12 +13,12 @@ Part of [target-app-parity.md](target-app-parity.md); open work is in [gaps.md](
 |---|---:|---:|---:|---:|
 | Illustrator effects (vector and stylize) | 50 | 50 | 100% | — |
 | Photoshop effects (raster, Effect Gallery) | 57 | 57 | 100% | — |
-| 3D and Materials | 4 (+3 Classic) | 4 (+3 Classic; initial: Extrude & Bevel, Revolve, Inflate, Rotate, Extrude & Bevel (Classic), Revolve (Classic), Rotate (Classic)) | ~35% | 25–45 |
+| 3D and Materials | 4 (+3 Classic) | 4 (+3 Classic; initial: Extrude & Bevel, Revolve, Inflate, Rotate, Extrude & Bevel (Classic), Revolve (Classic), Rotate (Classic)) | 67.5% (depth) | 20–37 |
 | Beyond Illustrator: Effect › Color Adjustments (6), effect plug-ins (WebAssembly) | — | 6 + plug-ins | — | — |
 
 ## Current implementation (2026-12-21)
 
-The catalogue counts above describe named menu entries. Several filters still use approximate rendering, and the 3D depth estimate has not been recalculated. The following changes are present on the main branch.
+The catalogue counts above describe named menu entries. By depth, in the scored pass of 2026-12-23, live vector effects are at 93% (2–5 h left) and the raster effects at 40% (25–30 h left), because the look of 40 of the 57 filters is being reworked ([target-app-parity.md](target-app-parity.md#feature-areas)). The following changes are present on the main branch.
 
 - **Effect Gallery and Appearance.** The Gallery uses separate preview, filter-folder and settings columns (#10980). The Effect menu and Gallery respect an Appearance-targeted layer (#11673, #12068). Editing a matching effect on multiple selected objects leaves other effects in place (#12601), and inline Warp and Rasterize editors apply their changes (#10982).
 - **Raster effects and output.** Preserve Spot Colors keeps spot inks in raster effect images (#11734). A transparent bitmap Rasterize retains black and clear pixels (#12206), including through Flatten Transparency (#12854). Large Rasterize images can export in bands on their own pixel grid within the band planner limits, including up to 64 million pixels and 32,768 pixels wide (#12619). When those limits or the available band work are exceeded, export uses the surrounding drawing resolution and reports a warning. Use Preview Bounds measures the painted extent of shadows, glows, blurs, raster effects and group effects (#12452, #12835).
@@ -97,6 +97,31 @@ Document Raster Effects resolution, and use the generic effect dialog with live 
 defaults are chosen for VectorCraft. Evidence: `crates/effects/src/pixel/artistic.rs`, the
 `artistic_*`, `cutout_*`, `poster_edges_*` and `neon_glow_*` tests in `crates/effects/src/pixel/tests.rs`,
 and `artistic_settings_survive_a_save_and_open` in `crates/engine/src/tests/rasterfilters.rs`.
+
+Dry Brush, Fresco, Paint Daubs and Palette Knife (`artistic.dryBrush`, `artistic.fresco`,
+`artistic.paintDaubs`, `artistic.paletteKnife`) repaint the object in flat patches, with original
+algorithms and ranges and defaults chosen for VectorCraft. They keep coverage and read only pixels the object
+covers. Art below about 6% opacity is too faint to repaint and stays as it is, unless other art lies beside it.
+The tone of a color is its largest channel, so Fresco and Watercolor draw no dark border between white and a
+pure color. Both spread the tones of the whole object, so a zoomed-in view draws them from a raster of all of
+it, as with Cutout. In a CMYK document they leave the tones of the black ink unspread, except in Separations
+Preview, which filters screen colors.
+- Dry Brush (Brush Size 1–10, default 2; Brush Detail 0–10, default 8; Texture 1–3, default 1): small dabs
+  that meet at crisp borders, wider with Brush Size and narrower with Brush Detail. Texture strengthens their
+  colours.
+- Fresco (Brush Size 1–10, default 2; Brush Detail 0–10, default 8; Texture 1–3, default 1): short, coarse
+  dabs on dark plaster. The darkest fifth of the object's tones turns black and the lightest fifth white, and
+  busy areas darken, more with Texture. A tone that fills over four fifths of the object stays.
+- Paint Daubs (Brush Size 1–50, default 8; Sharpness 0–40, default 7; Brush Type): thick dabs in which lighter
+  paint covers darker. The two rough brushes add light or dark bristle marks, the two wide ones paint flatter,
+  wider dabs, which become square as the view is rotated towards the diagonal, and Sparkle adds bright specks
+  on light areas.
+- Palette Knife (Stroke Size 1–50, default 25; Stroke Detail 1–3, default 3; Softness 0–10, default 0): broad
+  patches, each of the commonest tone around it, their hues blended over as wide a window. Less Stroke Detail
+  rounds their outlines and Softness blurs them.
+
+Tests: `pixel::tests_patches::*` and `tests_rasterfilters`.
+
 Smudge Stick (`artistic.smudgeStick`), Sponge (`artistic.sponge`) and Watercolor (`artistic.watercolor`),
 Effect › Artistic, are original visual approximations from the public descriptions in
 [Illustrator's effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html) and the
@@ -106,12 +131,13 @@ object, bounded work per pixel and kept coverage (they paint nothing outside the
 image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not asserted as measured.
 - Smudge Stick (Stroke Length 0–10, Highlight Area 0–20, Intensity 0–10): dark areas smudged along short
   diagonal strokes; light areas smudged with strokes twice as long and lightened towards white.
-- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): the object softened, then lighter and darker
-  blobs of the same hue, their contrast set by Definition, their edges by Smoothness.
-- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): detail simplified by an edge-keeping
-  average whose brush widens as Brush Detail falls, colour saturated and pooled darker where tones change at
-  edges, shadows deepened, a faint paper grain. Edges are found from tone only, so a change of hue at equal
-  brightness is not saturated.
+- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): flat, crisp-edged blobs a little lighter and
+  darker than the object's colours, in the same hue. Definition sets their contrast. A larger Brush Size or
+  Smoothness makes the blobs larger or simpler and keeps less detail.
+- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders,
+  larger as Brush Detail falls, the object's tones spread from black to white. Shadow Intensity turns more of
+  the dark tones black. Texture above 1 draws tide lines beside the edges and brightens the paper there. An
+  object of a single color keeps it.
 
 Tests: `pixel::tests_paint::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
 `tests_labels::effect_menu_lists_the_artistic_filters_*` and the `command_sweep` structured junk.
@@ -137,54 +163,84 @@ object, bounded work per pixel and kept coverage (they paint nothing outside the
 image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not asserted as measured.
 - Smudge Stick (Stroke Length 0–10, Highlight Area 0–20, Intensity 0–10): dark areas smudged along short
   diagonal strokes; light areas smudged with strokes twice as long and lightened towards white.
-- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): the object softened, then lighter and darker
-  blobs of the same hue, their contrast set by Definition, their edges by Smoothness.
-- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): detail simplified by an edge-keeping
-  average whose brush widens as Brush Detail falls, colour saturated and pooled darker where tones change at
-  edges, shadows deepened, a faint paper grain. Edges are found from tone only, so a change of hue at equal
-  brightness is not saturated.
+- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): flat, crisp-edged blobs a little lighter and
+  darker than the object's colours, in the same hue. Definition sets their contrast. A larger Brush Size or
+  Smoothness makes the blobs larger or simpler and keeps less detail.
+- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders,
+  larger as Brush Detail falls, the object's tones spread from black to white. Shadow Intensity turns more of
+  the dark tones black. Texture above 1 draws tide lines beside the edges and brightens the paper there. An
+  object of a single color keeps it.
 
 Tests: `pixel::tests_paint::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
 `tests_labels::effect_menu_lists_the_artistic_filters_*` and the `command_sweep` structured junk.
 
-Bas Relief, Charcoal, Photocopy and Stamp (`sketch.basRelief`, `sketch.charcoal`, `sketch.photocopy`,
+Bas Relief, Chrome, Note Paper, Plaster and Torn Edges (`sketch.basRelief`, `sketch.chrome`,
+`sketch.notePaper`, `sketch.plaster`, `sketch.tornEdges`, Effect › Sketch; `pixel/sketch_relief.rs`) redraw
+the object in grays and keep its coverage. Bas Relief carves it in low relief lit from one of eight
+directions: flat areas run from white near the light to black, and the edges have white and black rims
+(Detail, Smoothness, Light Direction). Chrome treats its tones as a polished surface whose slopes mirror
+other parts of the object (Detail, Smoothness). Note Paper cuts it from a light and a dark grainy paper,
+embossed and lit from the top (Image Balance, Graininess, Relief). Plaster raises the dark areas as black
+shapes with a lit slope on one side and a dark one on the other, on plaster that runs from white to black
+(Image Balance, Smoothness, Light Direction). Torn Edges draws it in black and white with ragged edges (Image
+Balance, Smoothness, Contrast). Image Balance is the tone the object is split at: the higher it is, the more
+is dark. Sizes are in document points at any Document Raster Effects resolution. The filters are original
+visual approximations based on
+[Illustrator's public effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html)
+and the [public Sketch filters guide](https://helpx.adobe.com/photoshop-elements/using/sketch-filters.html),
+which give no numbers for the ranges and defaults; those are VectorCraft's own. Tests:
+`pixel::tests_relief::*`.
+
+Charcoal, Photocopy and Stamp (`sketch.charcoal`, `sketch.photocopy`,
 `sketch.stamp`, Effect › Sketch; `pixel/sketch_ink.rs`) redraw the object in black ink on white paper
-and keep its coverage. Bas Relief carves low relief lit from one of eight directions (Detail, Smoothness,
-Light Direction); Charcoal draws bold edges and sketches the midtones in diagonal strokes (Thickness,
-Detail, Light/Dark Balance); Photocopy prints only where a pixel is darker than its surroundings, so large
-dark areas copy around their edges (Detail, Darkness); Stamp reduces the object to solid black and
-white (Light/Dark Balance, Smoothness). Sizes are in document points at any Document Raster Effects
-resolution, strokes and noise lie in document space around the object's centre, and all four preview
+and keep its coverage. Charcoal smears dark areas with detail in them along both diagonals and draws thin
+lines along edges in light areas; flat areas stay paper (Thickness, Detail, Light/Dark Balance).
+Photocopy prints where a pixel is darker than its surroundings, so large dark areas copy darkest along
+their edges and fade to paper inside (Detail widens the surroundings, Darkness sets the density of the
+black). Stamp reduces the object to solid black and white (Light/Dark Balance, Smoothness). Sizes are in document points at any Document Raster Effects
+resolution, strokes and noise lie in document space around the object's centre, and all three preview
 live. Behaviour is an original visual approximation based on
 [Illustrator's public effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html)
 and the [public Sketch filters guide](https://helpx.adobe.com/photoshop-elements/using/sketch-filters.html),
 not a pixel-identical proprietary implementation; the parameter ranges and defaults are chosen for
 VectorCraft, not asserted as measured proprietary defaults. Tests: `pixel::tests_sketch::*`,
-`tests_rasterfilters`, `command_sweep`, `dialogs::tests::raster_filter_dialogs_preview_and_apply` and
+`pixel::tests_ink::*`, `tests_rasterfilters`, `command_sweep`, `dialogs::tests::raster_filter_dialogs_preview_and_apply` and
 `tests_labels::effect_menu_lists_the_sketch_filters_*`.
 
-Effect › Sketch › Halftone Pattern and Note Paper (`sketch.halftonePattern`, `sketch.notePaper`) are
-original black-and-white filters guided by [Illustrator's public Sketch effects summary](https://helpx.adobe.com/illustrator/using/summary-effects.html)
-and [effects overview](https://helpx.adobe.com/illustrator/using/effects.html) (Halftone Size in points at any Document Raster Effects resolution).
+Effect › Sketch › Chalk & Charcoal, Graphic Pen, Reticulation and Water Paper (`sketch.chalkCharcoal`,
+`sketch.graphicPen`, `sketch.reticulation`, `sketch.waterPaper`; `pixel/sketch.rs` and
+`pixel/brushstrokes.rs`) keep the object's coverage and draw nothing beyond it. Chalk & Charcoal draws the
+light areas in strokes of white chalk that rise to the right and the dark areas in strokes of black
+charcoal that fall to the right, on mid-gray paper. Graphic Pen fills the dark areas with black ink, leaves
+the light ones white and breaks the midtones into fine lines. Reticulation gathers the shadows into dark
+clumps with a gray grain and leaves light areas lightly speckled. Water Paper blends the object's colors
+into each other and lets the dark ones creep along horizontal and vertical fibers. Sizes are in document
+points at any Document Raster Effects resolution. The filters are original visual approximations guided by
+the same public pages; the ranges and defaults are VectorCraft's own. Tests: `pixel::tests_ink::*`.
+
+Effect › Sketch › Halftone Pattern (`sketch.halftonePattern`) redraws the object in grays under a soft
+screen of dots, lines or rings, with its darkest tone black and its lightest white; the marks repeat every
+4 × Size + 2 points and Contrast 50 draws pure black and white. It is an original filter guided by [Illustrator's public Sketch effects summary](https://helpx.adobe.com/illustrator/using/summary-effects.html)
+and [effects overview](https://helpx.adobe.com/illustrator/using/effects.html) (at any Document Raster Effects resolution).
 The public help pages name each control but publish no numeric defaults or slider limits; VectorCraft's ranges
-follow those control names and the emboss/halftone behaviour described there, while dialog defaults are chosen
+follow those control names and the halftone behaviour described there, while dialog defaults are chosen
 for VectorCraft and are not verified against proprietary defaults. Evidence: `crates/effects/src/pixel/sketch.rs`,
-`halftone_*` and `note_paper_*` in `crates/effects/src/pixel/tests.rs`, `SKETCH` and
+`halftone_*` in `crates/effects/src/pixel/tests.rs`, `SKETCH` and
 `halftone_pattern_settings_survive_a_save_and_open` in `crates/engine/src/tests/rasterfilters.rs`, and
 `tests_labels::effect_menu_lists_the_sketch_filters_between_sharpen_and_stylize`.
 
 Effect › Sketch › Conté Crayon (`sketch.conteCrayon`; `pixel/sketch.rs`) redraws the object in a dense
-black crayon where it is dark and a pure white crayon where it is light, on mid-grey paper, as
+black crayon where it is dark and a pure white crayon where it is light, on mid-gray paper, as
 [Illustrator's public effects summary](https://helpx.adobe.com/illustrator/using/summary-effects.html) describes
 (black for dark areas, white for light areas). Its controls follow the public
 [Photoshop filter reference](https://helpx.adobe.com/photoshop/using/filter-effects-reference.html) and the
 [Photoshop Elements Sketch filters guide](https://helpx.adobe.com/photoshop-elements/using/sketch-filters.html)
 (foreground and background levels, texture options): Foreground Level and Background Level (0–20) set how far
 each crayon reaches into the midtones; Texture (Brick, Burlap, Canvas, Sandstone, the surfaces Texturizer
-draws), Scaling, Relief, Light Direction and Invert make the paper's tooth, which breaks the diagonal crayon
-strokes, and its relief. The public pages publish no slider ranges or defaults, so those are unverified
-VectorCraft choices; an original approximation, never compared with another application's output. Tests:
-`pixel::tests_sketch::conte_crayon_*`, `tests_rasterfilters`, `command_sweep`,
+draws), Scaling, Relief, Light Direction and Invert make the paper's tooth: the slopes facing the light take
+more white and those behind them more black, in long marks across the light. The public pages publish no
+slider ranges or defaults, so those are VectorCraft's own; an original approximation. Tests:
+`pixel::tests_sketch::conte_crayon_*`, `pixel::tests_ink::*`, `tests_rasterfilters`, `command_sweep`,
 `dialogs::tests::raster_filter_dialogs_preview_and_apply` and
 `tests_labels::effect_menu_lists_the_sketch_filters_between_sharpen_and_stylize`.
 
@@ -200,8 +256,10 @@ VectorCraft choices; an original approximation, never compared with another appl
 | Export 3D objects (OBJ, USDA, glTF) | initial: Asset Export's Export 3D Object, and the 3D and Materials panel's Export 3D Object button (which then shows Asset Export with the new assets selected, [three-d.md](three-d.md#3d-and-materials-panel)), collect an object with Extrude & Bevel, Revolve, Inflate or Rotate as a 3D asset, and Export writes its solids as a USDA (the default), USDZ, glTF or OBJ mesh with a material in each solid's paint color (`assets.add3D`, `assets.set3DFormat`, `assets.export3D`); graphics mapped onto a plane or Extrude & Bevel's caps are exported as PNG textures of those faces, flat and unlit, and the graphics on Revolve's side as a texture of the side unrolled; every corner carries texture coordinates and a normal, smoothed across a curved bevel and over Inflate's puff ([three-d.md](three-d.md#3d-meshes)); glTF and USD carry each solid's Roughness and Metallic as its roughness and metallic factors ([three-d.md](three-d.md#material-properties)); glTF exports the library material textures, while library surfaces currently cannot export to OBJ or USD ([three-d.md](three-d.md#material-library)); lighting is not exported ([3D export help](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/export-3d-vector-artwork.html)) |
 
 The `three-d` crate (depends on `geom` and `pathops`, with no UI or GPU dependencies) builds, rotates, projects, shades and depth-sorts the surfaces;
-the effects crate turns them into art. Remaining depth includes Substance material compatibility, shadows from lights after the first in shaded vector faces,
-ray-traced rendering, exact visibility and Turntable. The historical 25–45 h estimate has not been recalculated.
+the effects crate turns them into art. Remaining depth includes Substance materials and a counterpart to the documented material library,
+ray-traced rendering, exact visibility in the shaded view, Render Settings › Rendered for gradients, patterns, mapped graphics and group masks,
+OBJ, USDA and USDZ export of objects with a library material, and gradient, pattern and side graphics in 3D export: 20–37 h (estimated 2026-12-22).
+Turntable is counted with the generative AI features. In the shaded view, only the first light casts a shadow.
 
 ## Revision history
 

@@ -264,6 +264,35 @@ fn clip_groups_count_by_their_clipping_paths() {
     assert!(rect_near(bounds(&s, id), Rect::new(10.0, 10.0, 60.0, 60.0), 1e-6));
 }
 
+/// The circle around a clip group whose clipping path is a group leaves out the members that do not
+/// clip, a symbol instance and a hidden path. When the group clips to where its members overlap, the
+/// circle holds the box of the overlap.
+#[test]
+fn a_clip_group_counts_by_the_members_of_its_clipping_path_that_clip() {
+    use std::sync::Arc;
+    let square = |id: u64, r: Rect| Node::path(NodeId(id), shapes::rectangle(r), Default::default());
+    let art = Arc::new(square(1, Rect::new(0.0, 0.0, 300.0, 300.0)));
+    let shape = Arc::new(square(2, Rect::new(20.0, 20.0, 30.0, 30.0)));
+    let xf = craft_geom::Affine::translate((200.0, 200.0));
+    let instance = Arc::new(Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Dot".into(), xf }));
+    let mut hidden = square(4, Rect::new(200.0, 0.0, 210.0, 10.0));
+    hidden.visible = false;
+    let hidden = Arc::new(hidden);
+    let left = Arc::new(square(5, Rect::new(0.0, 20.0, 30.0, 30.0)));
+    let right = Arc::new(square(6, Rect::new(20.0, 20.0, 60.0, 30.0)));
+    let s = session();
+    let symbols = s.doc().unwrap().doc.symbol_boxes();
+    for (overlap, members) in [(false, vec![shape, instance, hidden.clone()]), (true, vec![left, right, hidden])] {
+        let mut mask = Node::group(NodeId(7), members);
+        mask.extras_mut().clip_intersect = overlap;
+        let clip = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(mask), art.clone()], clip: true });
+        let mut g = Gathered::new();
+        super::outline_points(&clip, &symbols, &mut g, 0);
+        let (center, r) = shapes::enclosing_circle(&g.points).unwrap();
+        assert!(center.distance(Point::new(25.0, 25.0)) < 1e-3 && (r - 5.0 * 2f64.sqrt()).abs() < 1e-3, "overlap: {overlap}: {center:?} {r}");
+    }
+}
+
 /// A sublayer that clips its contents counts by its clipping path, and the hidden objects of a
 /// sublayer are left out; a sublayer inside a selected group (as an opened file can put one there)
 /// counts the same way.

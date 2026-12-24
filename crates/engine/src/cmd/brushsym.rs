@@ -19,7 +19,7 @@ use super::edit::{outermost, roots_in_paint_order, selected_roots};
 use super::pathops::{remove_each, separate};
 use super::swatch::{anchor, names_param};
 use super::{
-    CommandSpec, Result, Session, appearance_owner, bad, check_numbers, cmd, color_param, find_command, given_objects, has_doc, has_selection,
+    CommandSpec, Result, Session, appearance_owner, bad, check_numbers, cmd, color_param, find_command, given, given_objects, has_doc, has_selection,
     named_ids, number_or, ok, owns_members_appearance, str_param, switch_or,
 };
 use crate::EngineError;
@@ -46,11 +46,13 @@ use brushes::{
 pub use brushes::{brush_targets, drawn_brush};
 pub(crate) use dynamic::{edit_part, fit_parts, part_only, selected_part};
 use dynamic::{symbol_instance_reset, symbol_instance_select_part, symbol_instance_set_appearance};
+pub(crate) use symbolism::record_set_density;
 use symbolism::symbol_set_density;
 use symbols::selected_instances;
 pub(crate) use symbols::{
-    MAX_EXPAND_NODES, Placement, expand_colored_instance, expand_instances_under, expandable_instances, instance_in_place, natural_size, normalize,
-    place_xf, sampled_instance_stays_linked, set_natural_size, store_symbol, stored_natural_size,
+    DEFAULT_SPRAY_DENSITY, MAX_EXPAND_NODES, Placement, SYMBOL_SET, expand_colored_instance, expand_instances_under, expandable_instances,
+    instance_in_place, natural_size, normalize, place_xf, sampled_instance_stays_linked, set_natural_size, set_symbol, store_symbol,
+    stored_natural_size,
 };
 use symbols::{
     symbol_adjust, symbol_break_link, symbol_delete, symbol_duplicate, symbol_duplicate_linked, symbol_instance_reset_transform, symbol_list,
@@ -109,7 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Brush Stroke",
             [],
             None,
-            "{ids?|id?} remove brushes from the selected strokes, of the objects brush.apply gives a brush → {ids}",
+            "{ids?|id?} remove brushes from the selected strokes, of the objects brush.apply gives a brush; the current brush stops being current when it was one of them; when no stroke has a brush, the command changes nothing and records no undo step of its own; typing in progress is kept first as its own undo step → {ids}",
             has_selection,
             brush_remove
         ),
@@ -181,7 +183,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Options of Selected Object…",
             [],
             None,
-            "{ids?|id?, params?: {…the fields brush.options takes that a path can set for itself: calligraphic angle (counter-clockwise from level), roundness, size, variation, modes; scatter size, spacing, scatter, rotation (counter-clockwise), modes, rotation_relative_to_path, colorization, hue_jitter, saturation_jitter, brightness_jitter; art width, width_mode, width_max, flip_along, flip_across, overlap, colorization; pattern scale, scale_mode, scale_max, spacing, fit, flip_along, flip_across, colorization (values outside their ranges are clamped; a colorization object changes only the fields it gives; a null item of an array such as size: [40, null] keeps each stroke's own item, else the brush's)}, reset?: bool} set the brush settings of the brushed strokes of the selected paths on those strokes only, leaving the brush and its other strokes as they are (the Brushes panel's Options of Selected Object); params add to each stroke's own settings, a mode params does not set (no modes, or a null item) stays the one each stroke draws with when a changed variation or range would change it, a setting equal to the brush's own value is dropped, and reset: true clears them so the strokes draw the brush again; without params or reset nothing changes; one undo step, none when nothing changes. The brushes' own edits (brush.options) still reach the settings a stroke does not set, applying a brush (brush.apply, stroke.setAdvanced or a brush.freehand extend with another brush) or removing it clears them, and a renamed brush keeps them. Refused with nothing painted with a brush selected, for paths painted with brushes of different types, for a bristle brush, for a field the type does not take and for a value of the wrong kind → {ids: the brushed paths, changed: the paths whose settings changed, options: the first stroke's own settings}",
+            "{ids?|id?, params?: {…the fields brush.options takes that a path can set for itself: calligraphic angle (counter-clockwise from level), roundness, size, variation, modes; scatter size, spacing, scatter, rotation (counter-clockwise), modes, rotation_relative_to_path, colorization, hue_jitter, saturation_jitter, brightness_jitter; art width, width_mode, width_max, flip_along, flip_across, overlap, colorization; pattern scale, scale_mode, scale_max, spacing, fit, flip_along, flip_across, colorization (values outside their ranges are clamped; a colorization object changes only the fields it gives; a null item of an array such as size: [40, null] keeps each stroke's own item, else the brush's)}, useWidthProfile?: bool (Art and Pattern strokes only, true requires a profile on every stroke and uses its width points, false restores the brush size source), reset?: bool} set the brush settings of the brushed strokes of the selected paths on those strokes only, leaving the brush and its other strokes as they are (the Brushes panel's Options of Selected Object); params add to each stroke's own settings, a mode params does not set (no modes, or a null item) stays the one each stroke draws with when a changed variation or range would change it, a setting equal to the brush's own value is dropped, and reset: true clears them so the strokes draw the brush again; without params, useWidthProfile or reset nothing changes; one undo step, none when nothing changes. The brushes' own edits (brush.options) still reach the settings a stroke does not set, applying a brush (brush.apply, stroke.setAdvanced or a brush.freehand extend with another brush) or removing it clears them, and a renamed brush keeps them. Refused with nothing painted with a brush selected, for paths painted with brushes of different types, for a bristle brush, for a field the type does not take and for a value of the wrong kind → {ids: the brushed paths, changed: the paths whose settings changed, options: the first stroke's own settings, useWidthProfile: whether its brush uses width points, canUseWidthProfile: whether every selected brush stroke has a profile it can use, canStopUsingWidthProfile: whether any selected stroke uses its profile, mixedWidthProfileSource: whether the selected strokes use different size sources}",
             has_doc,
             brush_object_options
         ),
@@ -236,7 +238,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Symbol Options…",
             [],
             None,
-            "{name?, newName?, registration?: 0..8, exportType?: movieClip|graphic, nineSlice?: bool, nineSliceGuides?: array, type?: static|dynamic, alignToPixelGrid?: bool} rename a symbol (its instances and the graphics and Map Art maps on 3D objects follow the new name) and/or set Symbol Options › Registration, Export Type, 9-slice guides (nineSliceGuides [left, top, right, bottom] fractions in from each edge, each -16..16, with left + right < 1 and top + bottom < 1), Symbol Type (a dynamic symbol's instances may change the appearance of objects in its art and stay linked; making it static drops those changes) and Align to Pixel Grid (on: the horizontal and vertical straight segments of the paths in the symbol's art snap to whole points, or half points for an odd centered stroke, at the symbol's natural size, its stroke weights of 1 point or more become whole points, and every instance placed at that size, reflected across one axis or not, moves to whole points and goes back to them after each move; a scaled, rotated (a half turn included) or sheared instance, and an instance in another symbol's art, is left where it is; the art snaps again after it is edited); values the symbol already has, newName included, change nothing and add no undo step; default name: current → {name, registration, exportType, nineSlice, type, alignToPixelGrid}",
+            "{name?, newName?, registration?: 0..8, exportType?: movieClip|graphic, nineSlice?: bool, nineSliceGuides?: array, type?: static|dynamic, alignToPixelGrid?: bool} rename a symbol (its instances, inline graphics in type, and the graphics and Map Art maps on 3D objects and type paths follow the new name, also in the art of symbols, patterns, graph designs, brushes and opacity masks and in graphic styles; the areas of a Repeater's template that an unnamed instance fills by the symbol's name take the new name too, or, when another repeated object has the old name, or another repeated object or area has the new one, they keep their name and the instance takes the old name as its object name) and/or set Symbol Options › Registration, Export Type, 9-slice guides (nineSliceGuides [left, top, right, bottom] fractions in from each edge, each -16..16, with left + right < 1 and top + bottom < 1), Symbol Type (a dynamic symbol's instances may change the appearance of objects in its art and stay linked; making it static drops those changes) and Align to Pixel Grid (on: the horizontal and vertical straight segments of the paths in the symbol's art snap to whole points, or half points for an odd centered stroke, at the symbol's natural size, its stroke weights of 1 point or more become whole points, and every instance placed at that size, reflected across one axis or not, moves to whole points and goes back to them after each move; a scaled, rotated (a half turn included) or sheared instance, and an instance in another symbol's art, is left where it is; the art snaps again after it is edited); values the symbol already has, newName included, change nothing and add no undo step; default name: current → {name, registration, exportType, nineSlice, type, alignToPixelGrid}",
             has_doc,
             symbol_options
         ),

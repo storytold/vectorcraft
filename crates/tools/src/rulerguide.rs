@@ -4,7 +4,8 @@
 //! adds it to the selected guides or, released without a drag, takes it out; a click on a guide
 //! selected with objects makes it the key object Align lines them up on, `select.key`, and a
 //! click on the key guide again cancels it); dragging moves the
-//! selected guides (Alt copies them), and a marquee selects the guides it crosses along with the
+//! selected guides (Alt copies them) to where they are released, with the Shift and Alt held at the
+//! release, and a marquee selects the guides it crosses along with the
 //! art ([`marquee_select`]). A dragged guide snaps ([`GuideSnap`]): with Shift to the
 //! ruler's ticks, else to whole pixels, the grid, with Smart Guides the art's and the artboards'
 //! edges, centres and anchors, or with Snap to Point the anchors. Dropped off the canvas onto its
@@ -114,14 +115,18 @@ struct Drag {
     /// Pressed (no Shift) on a guide selected with objects: released without a drag, it becomes
     /// the key object Align lines them up on, or stops being it when it was.
     key: bool,
+    /// The Shift and Alt states of the last move shown.
+    shift: bool,
+    alt: bool,
 }
 
 /// Snapping for a dragged ruler guide, its targets gathered when the drag begins.
 #[derive(Default)]
 struct GuideSnap {
-    /// With Smart Guides the art's and the artboards' edges, centres and anchors, else with Snap
-    /// to Point the anchors, and how near (in screen pixels) they pull; none while pixels or the
-    /// grid snap instead, or nothing is on, until that changes during the drag.
+    /// With Smart Guides the art's and the artboards' edges, centres and anchors, and with Snap to
+    /// Slices the user slices' edges and centers, else with Snap to Point the anchors, and how near
+    /// (in screen pixels) they pull; none while pixels or the grid snap instead, or nothing is on,
+    /// until that changes during the drag.
     targets: Option<(ShownTargets, f64)>,
     /// The target the guide snapped to.
     snapped: Vec<Overlay>,
@@ -134,11 +139,11 @@ impl GuideSnap {
 
     /// The targets a guide goes to as `cx` snaps, if it goes to any.
     fn gather(cx: &ToolContext) -> Option<(ShownTargets, f64)> {
-        let targets = || Targets::collect(cx.doc, &[], None);
+        let targets = || Targets::collect(cx.snap_art(), &[], None);
         if cx.snaps_to_pixel(PixelOp::Moving) || cx.grid_overrides_snap_targets() {
             None
         } else if cx.smart_guides {
-            Some((ShownTargets::new(targets().styled(cx)), cx.snapping_tolerance))
+            Some((ShownTargets::new(targets().styled(cx).with_slices(cx, None)), cx.snapping_tolerance))
         } else if cx.snap_to_point {
             Some((ShownTargets::new(targets().anchors_only()), cx.snap_tolerance))
         } else {
@@ -339,6 +344,8 @@ impl GuideEdit {
             began: false,
             deselect: shift && selected,
             key: !shift && selected && !cx.selection.is_empty(),
+            shift,
+            alt: ev.mods.alt,
         });
         self.snap = GuideSnap::default();
         Some(match (selected, shift) {
@@ -359,8 +366,7 @@ impl GuideEdit {
             }
             PointerKind::Up => {
                 self.drag = None;
-                self.snap = GuideSnap::default();
-                if d.began && d.slant.is_none() && on_ruler(cx, d.vertical, ev.pos) {
+                let out = if d.began && d.slant.is_none() && on_ruler(cx, d.vertical, ev.pos) {
                     // Dropped on its ruler: the guide goes (a copy is just not made).
                     let mut out = vec![Action::Cancel];
                     if !ev.mods.alt {
@@ -368,7 +374,11 @@ impl GuideEdit {
                     }
                     out
                 } else if d.began {
-                    vec![Action::Commit]
+                    // The release can be the first event at its position or with its Shift and Alt.
+                    let shown = (d.pointer, d.shift, d.alt) == (ev.pos, ev.mods.shift, ev.mods.alt);
+                    let mut out = if shown { vec![] } else { self.drag_to(cx, &mut d, ev) };
+                    out.push(Action::Commit);
+                    out
                 } else if d.deselect {
                     vec![Action::Exec("guide.select".into(), json!({ "indexes": [d.index], "toggle": true }))]
                 } else if d.key && cx.selection.key_guide == Some(d.id) {
@@ -378,7 +388,9 @@ impl GuideEdit {
                     vec![Action::Exec("select.key".into(), json!({ "guide": d.index }))]
                 } else {
                     vec![]
-                }
+                };
+                self.snap = GuideSnap::default();
+                out
             }
             // Another press ends the gesture.
             _ => {
@@ -399,6 +411,7 @@ impl GuideEdit {
             out.push(Action::Begin(if ev.mods.alt { "Copy Guide" } else { "Move Guide" }.into()));
             self.snap = GuideSnap::new(cx);
         }
+        (d.shift, d.alt) = (ev.mods.shift, ev.mods.alt);
         let moved = p - d.start;
         if d.slant.is_some() {
             // An angled guide follows the pointer square to its line, and the other selected

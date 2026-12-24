@@ -13,7 +13,10 @@
 //! the pasteboard is a marquee: the artboards it touches leave the selection or join it. Drag inside
 //! moves it (with its artwork when the `moveArt` option is on; Alt moves a copy and
 //! leaves the artboard where it was; Shift held once the drag is under way keeps the move or copy
-//! to the level, upright or 45° line, counted from General › Constrain Angle), drag a handle resizes it
+//! to the level, upright or 45° line, counted from General › Constrain Angle), drag a handle resizes it, or
+//! press without modifiers anywhere along the active artboard's edge and drag, as from that side's
+//! handle (another artboard under the pointer takes the press instead, unless the active one lies on
+//! top of it, and a click there does what it does beside the edge)
 //! (Shift proportional, Alt from centre; with the `scaleArt` option on, Scale Artwork with Artboard,
 //! always proportional, and the art on it scales with it, as a move takes it), drag on the pasteboard draws a new artboard, Delete removes
 //! the active one (Copy, Cut and Paste take it with its art: `artboard.copy`), the arrow keys move the
@@ -64,6 +67,8 @@ enum Drag {
         handle: Handle,
         rect: Rect,
         grab: Vec2,
+        /// The press was on the edge away from the handles.
+        edge: Option<EdgePress>,
         began: bool,
     },
     Create {
@@ -77,6 +82,24 @@ enum Drag {
         start: Point,
         cur: Point,
     },
+}
+
+/// A press on the active artboard's edge away from its handles. It resizes the artboard once the
+/// pointer has moved across the edge; until then it can still end as a click.
+#[derive(Clone, Copy, Debug)]
+struct EdgePress {
+    start: Point,
+    /// The artboard under the press, `None` on the pasteboard: what a click there selects.
+    board: Option<usize>,
+}
+
+impl EdgePress {
+    /// Has the pointer, now at `p`, moved at least `tol` across the edge that `handle` drags?
+    /// Moving along the edge doesn't resize the artboard.
+    fn pulled(&self, handle: Handle, p: Point, tol: f64) -> bool {
+        let d = p - self.start;
+        (if handle.axes().0 { d.x } else { d.y }).abs() >= tol
+    }
 }
 
 pub struct ArtboardTool {
@@ -241,10 +264,10 @@ impl ArtboardTool {
                     }
                 }
             }
-            ShownTargets::new(Targets::for_artboard(cx.doc, index, &art).styled(cx))
+            ShownTargets::new(Targets::for_artboard(cx.doc, index, &art).styled(cx).with_whole_slices(cx))
         });
-        // Nothing to skip: no artboard has this index.
-        self.copy_targets = cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboard(cx.doc, usize::MAX, &[]).styled(cx)));
+        // Nothing to skip: no artboard has this index. A copy leaves the slices' clip box as it is.
+        self.copy_targets = cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboard(cx.doc, usize::MAX, &[]).styled(cx).with_all_slices(cx)));
     }
 
     /// Snap a dragged handle: to whole pixels (Snap to Pixel's While Scaling option), the grid, or
@@ -325,7 +348,24 @@ impl ArtboardTool {
         d + adj
     }
 
+    /// A press on the edge released without resizing is a click on the artboard under it, which
+    /// selects just that one unless it is selected already.
+    fn click_edge(&mut self) {
+        if let Some(Drag::Resize { edge: Some(EdgePress { board: Some(i), .. }), began: false, .. }) = self.drag
+            && i != self.active
+            && !self.others.contains(&i)
+        {
+            self.others.clear();
+            self.active = i;
+        }
+    }
+
     fn end_drag(&mut self) {
+        // On the pasteboard, a press on the edge that didn't resize leaves only the active artboard
+        // selected, as any other press there does, also when it is canceled.
+        if let Some(Drag::Resize { edge: Some(EdgePress { board: None, .. }), began: false, .. }) = self.drag {
+            self.others.clear();
+        }
         self.drag = None;
         self.click_art = None;
         self.matched_art = None;
@@ -397,6 +437,23 @@ fn art_press(cx: &ToolContext, p: Point) -> Option<ArtPress> {
     object_art(cx, p, false).and_then(|(id, r)| {
         board_for(r).map(|i| ArtPress::Board(i, id)).or_else(|| (r.width() >= MIN_SIDE && r.height() >= MIN_SIDE).then_some(ArtPress::Fit(r)))
     })
+}
+
+/// The side handle whose edge of `r` passes within `tol` of `p`. Inside a narrow artboard the edges
+/// reach only a third of the way across, so the middle still moves it.
+fn hit_edge(r: Rect, p: Point, tol: f64) -> Option<Handle> {
+    let (across, down) = ((r.x0..=r.x1).contains(&p.x), (r.y0..=r.y1).contains(&p.y));
+    // Each side with whether `p` is level with it, how far outside it `p` is, and the depth of `r` behind it.
+    [
+        (Handle::Top, across, r.y0 - p.y, r.height()),
+        (Handle::Right, down, p.x - r.x1, r.width()),
+        (Handle::Bottom, across, p.y - r.y1, r.height()),
+        (Handle::Left, down, r.x0 - p.x, r.width()),
+    ]
+    .into_iter()
+    .filter(|&(_, level, out, depth)| level && out <= tol && -out <= tol.min(depth / 3.0))
+    .min_by(|a, b| a.2.abs().total_cmp(&b.2.abs()))
+    .map(|(handle, ..)| handle)
 }
 
 /// `r` grown about `anchor` until both sides are at least [`MIN_SIDE`], by one factor, so a
@@ -474,9 +531,65 @@ impl ArtboardTool {
         }
     }
 
+    /// What a press at `p` with `m` resizes the active artboard by: its rectangle, the handle that
+    /// follows the pointer, and whether the press is on the edge away from the handles. The edge
+    /// takes a press without modifiers unless another artboard is there, under the pointer or by its
+    /// art ([`art_press`]); one the active artboard lies on top of ([`Self::lies_on`]) doesn't count.
+    fn resize_at(&self, cx: &ToolContext, p: Point, m: Mods) -> Option<(Rect, Handle, bool)> {
+        let r = self.resizable_rect(cx)?;
+        let tol = cx.tol(5.0);
+        if let Some(handle) = hit_handle(r, p, tol) {
+            return Some((r, handle, false));
+        }
+        let handle = hit_edge(r, p, tol).filter(|_| m == Mods::default())?;
+        let matched = match art_press(cx, p) {
+            Some(ArtPress::Board(i, _)) => Some(i),
+            _ => None,
+        };
+        let taken = [matched, cx.doc.artboard_at(p)].into_iter().flatten().any(|i| i != self.active && !self.lies_on(cx, i));
+        (!taken).then_some((r, handle, true))
+    }
+
+    /// Does the active artboard lie on top of artboard `i`, covering some of it? One that only
+    /// touches artboard `i` doesn't.
+    fn lies_on(&self, cx: &ToolContext, i: usize) -> bool {
+        let (Some(r), Some(under)) = (self.active_rect(cx), cx.doc.artboards.get(i).map(|a| a.rect)) else { return false };
+        i < self.active && r.intersect(under).area() > 0.0
+    }
+
+    /// Start the resize a press at `p` with `m` stands for ([`Self::resize_at`]), if any. A press on
+    /// the edge keeps what a click there does ([`Self::press_on_art`]).
+    fn press_resize(&mut self, cx: &ToolContext, p: Point, m: Mods) -> bool {
+        let Some((rect, handle, on_edge)) = self.resize_at(cx, p, m) else { return false };
+        let edge = on_edge.then(|| {
+            let board = self.press_on_art(cx, p, m).or_else(|| cx.doc.artboard_at(p));
+            EdgePress { start: p, board }
+        });
+        self.drag = Some(Drag::Resize { index: self.active, handle, rect, grab: handle.pos(rect) - p, edge, began: false });
+        true
+    }
+
     /// The add button under `p`, if any.
     fn edge_button_at(&self, cx: &ToolContext, p: Point) -> Option<ArtboardSide> {
         self.edge_buttons(cx).into_iter().find(|(_, at)| at.distance(p) <= cx.tol(EDGE_BUTTON_RADIUS)).map(|(side, _)| side)
+    }
+
+    /// What a press at `p` with `m` on an add button does, `None` off the buttons: an empty artboard
+    /// of the same size on that side, or with Alt a copy of the artboard and its art there; the new
+    /// one becomes active. An Alt-click on a locked artboard's button does nothing: the tool doesn't
+    /// copy a locked artboard.
+    fn press_add_button(&self, cx: &ToolContext, p: Point, m: Mods) -> Option<Vec<Action>> {
+        let side = self.edge_button_at(cx, p)?;
+        let index = self.active;
+        if m.alt && cx.doc.artboards.get(index).is_some_and(|a| a.locked) {
+            return Some(vec![]);
+        }
+        let (id, v) = if m.alt {
+            ("artboard.duplicate", json!({ "index": index, "side": side.name(), "art": true }))
+        } else {
+            ("artboard.new", json!({ "beside": index, "side": side.name() }))
+        };
+        Some(vec![Action::Exec(id.into(), v), Action::Notify("created".into())])
     }
 
     /// Retain grid feedback only for edges that remain snapped after applying the artboard's minimum size.
@@ -521,25 +634,10 @@ impl Tool for ArtboardTool {
             (PointerKind::Down, _) => {
                 self.click_art = None;
                 self.matched_art = None;
-                // An add button: an empty artboard of the same size on that side, or with Alt a
-                // copy of the artboard and its art there; the new one becomes active. An Alt-click
-                // on a locked artboard's button does nothing: the tool doesn't copy a locked artboard.
-                if let Some(side) = self.edge_button_at(cx, p) {
-                    let index = self.active;
-                    if m.alt && cx.doc.artboards.get(index).is_some_and(|a| a.locked) {
-                        return vec![];
-                    }
-                    let (id, v) = if m.alt {
-                        ("artboard.duplicate", json!({ "index": index, "side": side.name(), "art": true }))
-                    } else {
-                        ("artboard.new", json!({ "beside": index, "side": side.name() }))
-                    };
-                    return vec![Action::Exec(id.into(), v), Action::Notify("created".into())];
+                if let Some(actions) = self.press_add_button(cx, p, m) {
+                    return actions;
                 }
-                if let Some(r) = self.resizable_rect(cx)
-                    && let Some(handle) = hit_handle(r, p, cx.tol(5.0))
-                {
-                    self.drag = Some(Drag::Resize { index: self.active, handle, rect: r, grab: handle.pos(r) - p, began: false });
+                if self.press_resize(cx, p, m) {
                     return vec![];
                 }
                 let art_board = self.press_on_art(cx, p, m);
@@ -610,20 +708,24 @@ impl Tool for ArtboardTool {
                 out.push(Action::Preview("artboard.move".into(), v));
                 out
             }
-            (PointerKind::Drag, Some(Drag::Resize { index, handle, rect, grab, began })) => {
+            (PointerKind::Drag, Some(Drag::Resize { index, handle, rect, grab, edge, began })) => {
                 let mut out = vec![];
                 if !began {
+                    if edge.is_some_and(|edge| !edge.pulled(handle, p, cx.tol(3.0))) {
+                        return out;
+                    }
                     out.push(Action::Begin("Resize Artboard".into()));
                     self.begin_snapping(cx, index, &[index], self.scale_art, false);
                 }
-                self.drag = Some(Drag::Resize { index, handle, rect, grab, began: true });
+                self.drag = Some(Drag::Resize { index, handle, rect, grab, edge, began: true });
                 let proportional = m.shift || self.scale_art;
                 let scale = if proportional && handle.is_corner() {
                     let scale = scale_for_drag(rect, handle, p + grab, proportional, m.alt);
                     let bounds = OrientedBox { rect, angle: 0.0 };
                     self.guides.clear();
                     if cx.snaps_to_pixel(PixelOp::Scaling) || cx.snap_to_grid {
-                        let (scale, guides) = PointSnap::scaling(cx, Targets::default).snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
+                        let snap = PointSnap::scaling_without_slices(cx, Targets::default);
+                        let (scale, guides) = snap.snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
                         self.guides = guides;
                         scale
                     } else if cx.smart_guides
@@ -671,6 +773,7 @@ impl Tool for ArtboardTool {
             }
             (PointerKind::Up, Some(d)) => {
                 let click_art = self.click_art;
+                self.click_edge();
                 self.end_drag();
                 if m == Mods::default()
                     && !skip_fit
@@ -884,9 +987,13 @@ impl Tool for ArtboardTool {
         if self.edge_button_at(cx, p).is_some() {
             return Cursor::Arrow;
         }
-        if let Some(r) = self.resizable_rect(cx)
-            && let Some(h) = hit_handle(r, p, cx.tol(5.0))
-        {
+        let resize = match self.drag {
+            None => self.resize_at(cx, p, m).map(|(_, handle, _)| handle),
+            // A side keeps its cursor while it is dragged: the pointer can be anywhere along it.
+            Some(Drag::Resize { handle, .. }) if !handle.is_corner() => Some(handle),
+            Some(_) => self.resizable_rect(cx).and_then(|r| hit_handle(r, p, cx.tol(5.0))),
+        };
+        if let Some(h) = resize {
             return match h {
                 Handle::Top | Handle::Bottom => Cursor::ResizeV,
                 Handle::Left | Handle::Right => Cursor::ResizeH,

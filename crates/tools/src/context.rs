@@ -1,4 +1,4 @@
-use super::{Document, NodeId, Paint, Point, Selection, Unit, Vec2, distort, select, xform};
+use super::{Document, NodeId, Paint, Point, Selection, Unit, Vec2, distort, guides, select, xform};
 
 /// Which objects a Selection-tool marquee reaches before E reverses its rule for this drag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,28 +28,26 @@ pub struct PaintDefaults {
     /// The document `style` is in (its session id): new art in another document is not linked.
     pub style_doc: Option<u64>,
     /// The template is the last selection's appearance (New Art Has Basic Appearance off): with
-    /// the option on again, new art takes only its basic fill and stroke.
+    /// the option on again, new art takes nothing from it ([`PaintDefaults::template`]).
     pub inherited: bool,
     /// The patterns taken out of these paints while the document in front lacks them
-    /// ([`PaintDefaults::settle_patterns`]); every value equals every other.
+    /// ([`PaintDefaults::settle_patterns`]), and whether the fill and stroke are untouched defaults
+    /// ([`PaintDefaults::follow_color_mode`]); every value equals every other.
     pub patterns: super::KeptPatterns,
 }
 
 impl Default for PaintDefaults {
-    /// White fill, 1 pt black stroke, nothing else.
+    /// White fill, 1 pt black stroke, nothing else, in RGB ([`PaintDefaults::for_mode`]).
     fn default() -> Self {
-        Self {
-            fill: Paint::solid(vectorcraft_color::Color::WHITE),
-            stroke: Paint::solid(vectorcraft_color::Color::BLACK),
-            stroke_width: 1.0,
-            appearance: None,
-            opacity: 1.0,
-            blend: Default::default(),
-            style: None,
-            style_doc: None,
-            inherited: false,
-            patterns: Default::default(),
-        }
+        Self::for_mode(vectorcraft_doc::ColorMode::Rgb)
+    }
+}
+
+impl PaintDefaults {
+    /// The template as new art takes it now: with New Art Has Basic Appearance on (`basic`), one
+    /// inherited from a selection gives new art nothing, so it gets one plain fill and stroke.
+    pub fn template(&self, basic: bool) -> Option<&vectorcraft_doc::Appearance> {
+        self.appearance.as_ref().filter(|_| !(basic && self.inherited))
     }
 }
 
@@ -238,10 +236,21 @@ pub struct ToolContext<'a> {
     pub marquee_mode: MarqueeMode,
     pub isolation: Option<NodeId>,
     pub paint: &'a PaintDefaults,
+    /// New Art Has Basic Appearance is on ([`PaintDefaults::template`]).
+    pub new_art_basic: bool,
     pub outline: bool,
+    /// View → Show Artboards: the canvas draws the artboard backgrounds.
+    pub show_artboards: bool,
+    /// The transparency grid replaces the artboard paper outside Outline view.
+    pub show_transparency_grid: bool,
+    /// View Opacity Mask: the canvas shows only the edited opacity mask, in grayscale.
+    pub mask_view: bool,
     pub smart_guides: bool,
     /// A marked width and height used by selection resize snapping.
     pub snap_size_reference: Option<[f64; 2]>,
+    /// Smart Guides › Snap to Slices while the slices are shown (View → Show Slices): with Smart
+    /// Guides on, the edges and centers of the user slices are snap targets too.
+    pub snap_to_slices: bool,
     /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
@@ -411,6 +420,10 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Show handles when multiple anchors are selected: off, Direct
     /// Selection shows and drags handles only while a single anchor is selected.
     pub handles_multiple: bool,
+    /// Selection & Anchor Display → Cmd/Ctrl-Drag Scales Both Handles in Proportion (off by
+    /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its
+    /// anchor's handles by one factor, each on its own line, instead of mirroring the opposite one.
+    pub cmd_drag_scales_handles: bool,
     /// Selection & Anchor Display → Hide Corner Widget for angles greater than (degrees): corners
     /// wider than this show no Live Corners widget.
     pub corner_widget_max_angle: f64,
@@ -424,6 +437,9 @@ pub struct ToolContext<'a> {
     /// Type → Fill New Type Objects With Placeholder Text: type the Type tools place starts with
     /// placeholder text, selected.
     pub placeholder_text: bool,
+    /// The character settings chosen with no type selected (`text.newTypeStyle`), which the type the
+    /// Type tools place starts with: the `attrs` of `text.create`. `None` when none is chosen.
+    pub new_type_attrs: Option<&'a serde_json::Map<String, serde_json::Value>>,
     /// Type → Start Lists From Typed Markers: a list marker and a space typed at the start of a
     /// paragraph start a list ([`crate::text::TypeTool`]).
     pub typed_lists: bool,
@@ -432,7 +448,7 @@ pub struct ToolContext<'a> {
     /// Smart Guides → Alignment Guides: the lines along the edges and centres the art lines up
     /// with show. Off, the art still snaps into line.
     pub alignment_guides: bool,
-    /// Smart Guides → Anchor/Path Labels: the "anchor", "center", "path"… labels show.
+    /// Smart Guides → Anchor/Path Labels: the "anchor", "center", "midpoint", "path"… labels show.
     pub anchor_path_labels: bool,
     /// Smart Guides → Measurement Labels: the size and offset readouts while drawing and moving.
     pub measurement_labels: bool,
@@ -462,6 +478,17 @@ pub struct ToolContext<'a> {
     /// Smart Guides → Snap to Last Location: a selection moved by dragging goes back to where the
     /// move began while it is within Snapping Tolerance of it ([`guides::Targets::snap_back`]).
     pub snap_to_last_location: bool,
+    /// Smart Guides → Snap Moved Objects by Nearest Point: a selection dragged from inside its art
+    /// lands its nearest anchor or edge on the other art's paths
+    /// ([`guides::Targets::snap_moved_art`]).
+    pub snap_moved_nearest: bool,
+    /// Smart Guides → Snap Moved Objects Tangent to Paths: with [`Self::snap_tangent`], the outline of
+    /// a dragged selection lands tangent to the other art's paths, wherever it was grabbed
+    /// ([`guides::Targets::snap_moved_art`]).
+    pub snap_moved_tangent: bool,
+    /// Smart Guides → Snapping Scope: the art whose anchors, edges, centres, gaps and glyphs give
+    /// snap targets ([`Self::snap_art`]); the whole document by default.
+    pub snap_scope: guides::SnapScope,
     /// Smart Guides → Snapping Tolerance (screen pixels): how near a smart guide target pulls the
     /// pointer, a dragged edge or a drawn point.
     pub snapping_tolerance: f64,
@@ -489,6 +516,14 @@ pub struct ToolContext<'a> {
     /// which each preview of the interaction replaces the document with before it applies. None
     /// outside an interaction.
     pub interaction_doc: Option<&'a Document>,
+}
+
+impl<'a> ToolContext<'a> {
+    /// The art snap targets are gathered from: the document, limited as Smart Guides › Snapping
+    /// Scope asks ([`Self::snap_scope`]).
+    pub fn snap_art(&self) -> guides::SnapArt<'a> {
+        guides::SnapArt { doc: self.doc, scope: self.snap_scope }
+    }
 }
 
 impl ToolContext<'_> {
@@ -631,6 +666,7 @@ impl ToolContext<'_> {
             painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
+            hides_below: false,
             hide_templates: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,

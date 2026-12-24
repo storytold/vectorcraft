@@ -5,6 +5,7 @@ use super::{
     effects,
 };
 use vectorcraft_doc::symbol_overrides::dynamic_art;
+use vectorcraft_effects::glyphs_box;
 
 /// Maximum external art placements expanded for one output measurement before conservative fallback.
 const OUTPUT_PLACEMENTS: usize = 256;
@@ -132,14 +133,14 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     if !has_fx(n) {
         return None;
     }
-    let at = effects::rasterize_stage(&n.appearance.effects)?;
+    let at = effects::rasterize_stage(&n.appearance.effects, n.id.0)?;
     let mut stage = n.clone();
     stage.appearance.effects = effects::staged_effects(&n.appearance.effects, &at);
     if has_object_fx(&stage) {
         return None;
     }
     let g = effected_path(doc, &stage, &node_bezpath(n)?);
-    let maps = effects::stage_maps(&n.appearance.effects, &at, &craft_geom::PathData::from_bezpath(&g))?;
+    let maps = effects::stage_maps(&n.appearance.effects, &at, &craft_geom::PathData::from_bezpath(&g), n.id.0)?;
     Some((stage, maps))
 }
 
@@ -163,10 +164,10 @@ pub(super) fn item_effects(item: &AppearanceItem) -> &[Effect] {
     }
 }
 
-/// The effects of `item`, a fill or stroke of `n`, that its raster effects are drawn from: each
-/// one following `n`'s Transform effects as well ([`effects::item_effects_in`]).
-pub(super) fn item_raster<'a>(n: &Node, item: &'a AppearanceItem) -> std::borrow::Cow<'a, [Effect]> {
-    effects::item_effects_in(&n.appearance.effects, item_effects(item))
+/// The raster effects of `item`, a fill or stroke of `n`, as they are drawn: each one following its
+/// own Transform effects and `n`'s ([`effects::item_effects_in`]).
+pub(super) fn item_raster(n: &Node, item: &AppearanceItem) -> Vec<effects::RasterFx> {
+    effects::raster_effects_of(&effects::item_effects_in(&n.appearance.effects, item_effects(item), n.id.0), n.id.0)
 }
 
 /// Visual bounds including geometry effects, stroke outsets and shadows/glows (symbol instances
@@ -289,7 +290,7 @@ fn ran<'a>(doc: &Document, n: &'a Node) -> std::borrow::Cow<'a, Node> {
 /// strokes and then `n`'s own paint past it.
 fn with_raster_reach(symbols: &SymbolBoxes, n: &Node, r: Rect) -> Rect {
     let r = n.appearance.items.iter().filter(|i| paints(i)).map(|i| spread(symbols, &item_raster(n, i), r)).fold(r, |acc, b| acc.union(b));
-    let o = outset(symbols, &n.appearance.effects, r);
+    let o = outset(symbols, &effects::raster_effects_of(&n.appearance.effects, n.id.0), r);
     r.inflate(o, o)
 }
 
@@ -455,9 +456,9 @@ fn item_dots(item: &AppearanceItem) -> bool {
 
 /// `b` grown by how far raster effects `fx` paint past it, each spreading what the ones before it
 /// paint (Rasterize at the document's raster effects resolution where it takes it).
-fn spread(symbols: &SymbolBoxes, fx: &[Effect], b: Rect) -> Rect {
+fn spread(symbols: &SymbolBoxes, fx: &[effects::RasterFx], b: Rect) -> Rect {
     let ppi = doc_raster_ppi(symbols.document());
-    effects::raster_effects(fx).iter().fold(b, |r, e| e.at_document_ppi(ppi).spread(r, 72.0 / ppi))
+    fx.iter().fold(b, |r, e| e.at_document_ppi(ppi).spread(r, 72.0 / ppi))
 }
 
 /// [`drawn_bounds`] before the raster effects of `n`'s fills and strokes: its art, and the art of
@@ -574,10 +575,10 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
             }
             .or_else(|| own_box(symbols, n))?;
             let a = match &reshaped {
-                Some(r) => reshaped_art_effects_reach(symbols, n, r),
+                Some(r) => reshaped_art_effects_reach(symbols, n, r, false),
                 None => art_effects_reach(symbols, n),
             };
-            let a = a.max(live_content_reach(symbols, n));
+            let a = a.max(live_content_reach(symbols, n, false));
             Some(b.inflate(a, a))
         }
         _ => plain_shape_bounds(symbols, n),
@@ -588,7 +589,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// how far the effects in a symbol instance's art and a live object's content paint past them.
 fn plain_shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let b = n.visual_bounds_with(symbols)?;
-    let a = art_effects_reach(symbols, n).max(live_content_reach(symbols, n));
+    let a = art_effects_reach(symbols, n).max(live_content_reach(symbols, n, false));
     Some(b.inflate(a, a))
 }
 
@@ -660,7 +661,7 @@ pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     }
     let ran = ran(symbols.document(), n);
     let b = drawn_bounds_ran(symbols, n, Some(&ran))?;
-    Some(spread(symbols, &ran.appearance.effects, b))
+    Some(spread(symbols, &effects::raster_effects_of(&ran.appearance.effects, n.id.0), b))
 }
 
 /// The outline the renderer clips `n`'s Feather, Inner Glow and Rasterize with Create Clipping
@@ -759,7 +760,7 @@ fn push_outline(path: Option<BezPath>, left: &mut usize, out: &mut Vec<BezPath>)
 
 /// How far raster effects `fx` paint beyond `b`, each spreading what the ones before it paint
 /// ([`spread`]).
-fn outset(symbols: &SymbolBoxes, fx: &[Effect], b: Rect) -> f64 {
+fn outset(symbols: &SymbolBoxes, fx: &[effects::RasterFx], b: Rect) -> f64 {
     let s = spread(symbols, fx, b);
     [b.x0 - s.x0, b.y0 - s.y0, s.x1 - b.x1, s.y1 - b.y1].into_iter().fold(0.0, f64::max)
 }
@@ -839,7 +840,7 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
         && !has_object_fx(n);
     plain.then(|| {
         let b = visual()?;
-        let a = live_content_reach(symbols, n);
+        let a = live_content_reach(symbols, n, true);
         Some(b.inflate(a, a))
     })
 }
@@ -1040,19 +1041,19 @@ fn measured_cull_bounds_in(
         _ if has_object_fx(n) => object_cull_bounds(symbols, n, after_reshape, painted_results, work),
         NodeKind::SymbolInstance { .. } => {
             let b = n.visual_bounds_with(symbols)?;
-            let a = art_effects_reach(symbols, n);
+            let a = art_effects_reach(symbols, n).max(placed_type_reach(symbols, n));
             Some(b.inflate(a, a))
         }
         // A spine can rotate a blend's keys and steps past their unrotated visual bounds.
         NodeKind::Blend { .. } => {
             let b = n.reach_bounds_with(symbols)?;
-            let a = live_content_reach(symbols, n);
+            let a = live_content_reach(symbols, n, true);
             craft_geom::union_opt(Some(b.inflate(a, a)), placed_live_effect_bounds(symbols, n))
         }
         // Repeat instances are placed before their source's geometry effects run.
         NodeKind::Repeat(_) => {
             let b = n.visual_bounds_with(symbols)?;
-            let a = live_content_reach(symbols, n);
+            let a = live_content_reach(symbols, n, true);
             craft_geom::union_opt(Some(b.inflate(a, a)), placed_live_effect_bounds(symbols, n))
         }
         _ => plain_cull_bounds(symbols, n),
@@ -1074,7 +1075,7 @@ fn object_cull_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pain
     if effects::outer_effects(n).len() < n.appearance.effects.len()
         && let Some(r) = &reshaped
     {
-        let a = live_content_reach(symbols, n);
+        let a = live_content_reach(symbols, n, true);
         return cull_bounds_in(symbols, r, after_reshape, false, painted_results, work).map(|b| b.inflate(a, a));
     }
     let b = match &reshaped {
@@ -1089,10 +1090,11 @@ fn object_cull_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pain
     }
     .or_else(|| own_box(symbols, n))?;
     let a = match &reshaped {
-        Some(r) if after_reshape => reshaped_art_effects_reach(symbols, n, r),
+        Some(r) if after_reshape => reshaped_art_effects_reach(symbols, n, r, true),
         _ => art_effects_reach(symbols, n),
     };
-    let a = a.max(live_content_reach(symbols, n));
+    let a = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { a.max(placed_type_reach(symbols, n)) } else { a };
+    let a = a.max(live_content_reach(symbols, n, true));
     let b = b.inflate(a, a);
     Some(with_own_raster_reach(symbols, n, b))
 }
@@ -1140,7 +1142,7 @@ fn placed_fallback_bounds(
 /// source bounds; overrides and scaled art strokes keep separate measurements. Each placement maps those bounds afresh.
 fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: bool, work: &OutputWork) -> Option<Rect> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
-    let reach = art_effects_reach(symbols, n);
+    let reach = art_effects_reach(symbols, n).max(placed_type_reach(symbols, n));
     let frame = n.visual_bounds_with(symbols).map(|b| b.inflate(reach, reach));
     let sliced = symbols
         .document()
@@ -1195,30 +1197,36 @@ pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
     let b = n.visual_bounds_with(symbols)?;
     let b = match &n.kind {
         NodeKind::Text(t) => {
-            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let text = craft_geom::union_opt(Some(b), glyphs_box(symbols, t, n.appearance.outset()));
             let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
             craft_geom::union_opt(text, path).unwrap_or(b)
         }
         _ => with_clip_region(symbols, n, b),
     };
-    let a = live_content_reach(symbols, n);
+    let a = live_content_reach(symbols, n, true);
     Some(b.inflate(a, a))
 }
 
 /// `b`, the visual bounds of `n`, grown to the region a clip group's or clipping layer's clipping
 /// path clips to when geometry effects in it move or grow that region ([`effects::clip_outline`])
-/// past its plain shape, and to where its stroke and unclipped frame background paint. Other objects keep `b`.
+/// past its plain shape, and to where its stroke and unclipped frame background paint, with room for
+/// the glyphs of clipping type and their strokes ([`type_reach_past`]). Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
     match &n.kind {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             let Some(c) = children.first() else { return b };
+            let past = type_reach_past(symbols, c);
+            let b = b.inflate(past, past);
             let background = matches!(c.kind, NodeKind::Text(_))
                 .then(|| c.clip_paint().background)
                 .flatten()
                 .and_then(|n| crate::brush_fx::cull_bounds(symbols, &n));
             let b = craft_geom::union_opt(Some(b), background).unwrap_or(b);
             if effects::needs_bake(c) {
-                let s = c.appearance.outset();
+                let s = match &c.kind {
+                    NodeKind::Text(t) => c.appearance.outset().max(t.char_paint_reach()),
+                    _ => c.appearance.outset(),
+                };
                 let region = effects::clip_outline(c).map(|(bp, _)| bp.bounding_box().inflate(s, s));
                 let painted = if has_fx(c) { visual_bounds(symbols, c) } else { None };
                 craft_geom::union_opt(craft_geom::union_opt(Some(b), region), painted).unwrap_or(b)
@@ -1274,7 +1282,7 @@ pub(crate) fn three_d_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Re
 /// around its whole art ([`effects::outer_effects`]), as the copies of a Transform effect that carry
 /// the ones listed before it are measured in `b`.
 pub(crate) fn with_own_raster_reach(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
-    let o = outset(symbols, effects::outer_effects(n), b);
+    let o = outset(symbols, &effects::raster_effects_of(effects::outer_effects(n), n.id.0), b);
     b.inflate(o, o)
 }
 
@@ -1289,7 +1297,7 @@ fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     }?;
     Some(match &n.kind {
         NodeKind::Text(t) => {
-            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let text = craft_geom::union_opt(Some(b), glyphs_box(symbols, t, n.appearance.outset()));
             let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
             craft_geom::union_opt(text, path).unwrap_or(b)
         }
@@ -1347,14 +1355,16 @@ fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     effects::expand_live(Some(symbols.document()), n).iter().fold(None, |acc, c| craft_geom::union_opt(acc, cull_bounds(symbols, c)))
 }
 
-/// The box of type `t`'s glyphs as laid out (its layout bounds, else laid out now), grown by its
-/// characters' strokes, miter spikes included, and by `outset`: on a path they stand above it and
-/// run past its ends, in an area they can hang past its frame, where its own box
-/// ([`Node::visual_bounds_with`]) doesn't.
-fn glyphs_box(t: &vectorcraft_doc::TextObject, outset: f64) -> Option<Rect> {
-    let b = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
-    let o = outset.max(t.char_paint_reach());
-    (b.width() > 0.0 || b.height() > 0.0).then(|| t.xf.transform_rect_bbox(b).inflate(o, o))
+/// How far the glyphs of type `n` and their strokes can paint past its visual bounds
+/// ([`effects::type_reach_past`]), with type in perspective measured by its [`cull_bounds`].
+fn type_reach_past(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    effects::type_reach_past(symbols, n, cull_bounds)
+}
+
+/// How far type in `n` can paint past its own geometric bounds ([`effects::placed_type_reach`]),
+/// with type in perspective measured by its [`cull_bounds`].
+fn placed_type_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    effects::placed_type_reach(symbols, n, cull_bounds)
 }
 
 /// How far the content of live object `n` (a blend, envelope or repeat) can paint past its visual
@@ -1365,8 +1375,10 @@ fn glyphs_box(t: &vectorcraft_doc::TextObject, outset: f64) -> Option<Rect> {
 /// it ([`painted_cull_bounds`]). 0 for a clipped Repeater, whose source effects cannot escape
 /// its boundary, and for any other kind of object. An envelope with Distort Appearance bakes the
 /// effects in its symbols' art into the paths it draws, in Outline view too, so when `n` holds one,
-/// the effects in symbol art are measured as Preview draws them ([`art_effects_reach_in`]).
-fn live_content_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
+/// the effects in symbol art are measured as Preview draws them ([`art_effects_reach_in`]). With
+/// `culls`, for bounds that leave room rather than measure what is drawn, type counts as far as it
+/// can paint past its box as `n` places it ([`placed_type_reach`]), in symbol art too.
+fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
     if !vectorcraft_doc::live::is_live(n)
         || matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped))
     {
@@ -1374,7 +1386,7 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
     }
     let mut baked = false;
     n.walk(&mut |c| baked |= matches!(&c.kind, NodeKind::Envelope { options, .. } if options.distort_appearance));
-    let mut reach = 0.0f64;
+    let mut reach = if culls { placed_type_reach(symbols, n) } else { 0.0 };
     n.walk_art(&mut |c| {
         let own = match painted_cull_bounds(symbols, c) {
             Some(b) => match (b, c.visual_bounds_with(symbols)) {
@@ -1476,10 +1488,11 @@ fn art_holds(symbols: &SymbolBoxes, kind: &'static str, name: &str, test: fn(&No
 /// geometry effects reshape it ([`effects::reshape`]), on its farthest side: 0 when the art has no
 /// visible effects, and for any other kind of object. The art in `r` is measured without the raster
 /// effects of `n` that `r` carries, by [`cull_bounds_in`] with `after_reshape` false: the effects in
-/// the art of an instance in it are measured before that instance's own geometry effects run.
-fn reshaped_art_effects_reach(symbols: &SymbolBoxes, n: &Node, r: &Node) -> f64 {
+/// the art of an instance in it are measured before that instance's own geometry effects run. With
+/// `culls`, art that holds type that paints past its box ([`placed_type_reach`]) is measured too.
+fn reshaped_art_effects_reach(symbols: &SymbolBoxes, n: &Node, r: &Node, culls: bool) -> f64 {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return 0.0 };
-    if !symbols.has_effects(symbol) {
+    if !symbols.has_effects(symbol) && !(culls && placed_type_reach(symbols, n) > 0.0) {
         return 0.0;
     }
     let art = r
@@ -1533,7 +1546,7 @@ mod tests {
         let symbols = doc.symbol_boxes();
         let live = Node::new(NodeId(3), NodeKind::Repeat(spec));
         assert!(placed_live_effect_bounds(&symbols, &live).is_none());
-        assert_eq!(live_content_reach(&symbols, &live), 0.0);
+        assert_eq!(live_content_reach(&symbols, &live, true), 0.0);
     }
 
     #[test]

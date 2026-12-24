@@ -22,9 +22,9 @@
 //!
 //! A path is checked, then opened: a process that can change the folders in between (swapping in
 //! a link) can still win that race. The roots keep an agent to the files it was given; they don't
-//! guard against other programs on the computer. Plug-in files are also checked once open, by the
-//! real path the system gives the open file on Linux, Android, Apple platforms and Windows
-//! ([`check_read_real`]).
+//! guard against other programs on the computer. Plug-in files and the font files that
+//! `text.findFontFiles` and `text.addFontFiles` read are also checked once open, by the real path
+//! of the open file ([`check_read_real`]).
 //!
 //! [`ScriptScope`] holds the folders a running script's own files (its includes and `$.evalFile`)
 //! are read from, and the places its `File` and `Folder` objects read and write, inside the roots.
@@ -71,6 +71,57 @@ impl Root {
             .map_err(|e| format!("cannot open the automation {kind} root `{}`: {e}", path.display()))?;
         Ok(Self { shown: crate::cmd::findfiles::plain(resolved.clone()), resolved })
     }
+
+    /// Walks the absolute `path` down from this folder, written `written` in it, to its first link.
+    /// `None` when `path` isn't inside the folder, something in it doesn't exist, or a link has taken
+    /// the place of the folder or of one above it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn walk(&self, path: &Path, written: &Path) -> Option<Walked> {
+        let mut parts = path.components();
+        if !written.components().all(|r| parts.next().is_some_and(|p| same_component(p, r))) {
+            return None;
+        }
+        // A link put in the folder's place, or above it, since it was granted leads elsewhere.
+        let above: Vec<&Path> = self.resolved.ancestors().collect();
+        for folder in above.into_iter().rev() {
+            note_lookup(folder);
+            if std::fs::symlink_metadata(folder).ok()?.file_type().is_symlink() {
+                return None;
+            }
+        }
+        let mut at = self.resolved.clone();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::Normal(name) => at.push(name),
+                // No link leads to `at`, so its parent is the folder that holds it.
+                Component::ParentDir if at != self.resolved => {
+                    at.pop();
+                    continue;
+                }
+                _ => return None,
+            }
+            note_lookup(&at);
+            let found = std::fs::symlink_metadata(&at).ok()?;
+            if found.file_type().is_symlink() {
+                let target = std::fs::read_link(&at).ok()?;
+                return Some(Walked::Link(at.parent()?.join(target).join(parts.as_path())));
+            }
+            // Nothing is below a file, not even its parent folder as `..`.
+            if !found.is_dir() && parts.clone().next().is_some() {
+                return None;
+            }
+        }
+        Some(Walked::Place(at))
+    }
+}
+
+/// How far [`Root::walk`] came.
+#[cfg(not(target_arch = "wasm32"))]
+enum Walked {
+    /// To the end: the path has no link.
+    Place(PathBuf),
+    /// To a link: the path with the link's target in its place, not looked up.
+    Link(PathBuf),
 }
 
 impl AutomationRoots {
@@ -99,9 +150,26 @@ impl AutomationRoots {
         Arc::new(Self { read: Vec::new(), write: Vec::new() })
     }
 
+    /// Roots that grant reading inside `real`, a folder's path with its links followed already. It
+    /// is not looked up again, so a link put in its place since leads outside it. A path that isn't
+    /// absolute grants nothing.
+    pub(crate) fn reading(real: &Path) -> Arc<Self> {
+        if !real.is_absolute() {
+            return Self::none();
+        }
+        let root = Root { resolved: real.to_path_buf(), shown: crate::cmd::findfiles::plain(real.to_path_buf()) };
+        Arc::new(Self { read: vec![root], write: Vec::new() })
+    }
+
     /// May the file or folder at `path` be read (or written)? It must lie inside one of the roots
     /// of that kind. `Err` says why not.
     pub fn check(&self, path: &str, access: Access) -> Result<(), String> {
+        self.check_resolved(path, access).map(drop)
+    }
+
+    /// [`AutomationRoots::check`] → `path` with its links followed, as it was compared with the
+    /// roots. Looked up again, `path` may lead to a place that was not checked.
+    pub(crate) fn check_resolved(&self, path: &str, access: Access) -> Result<PathBuf, String> {
         let roots = self.of(access);
         if roots.is_empty() {
             return Err(refused(roots, path, access));
@@ -112,7 +180,7 @@ impl AutomationRoots {
         if !remote {
             let resolved = resolve(path)?;
             if roots.iter().any(|r| inside(&resolved, &r.resolved)) {
-                return Ok(());
+                return Ok(resolved);
             }
         }
         Err(refused(roots, path, access))
@@ -124,6 +192,24 @@ impl AutomationRoots {
     pub(crate) fn check_real(&self, real: &Path, access: Access) -> Result<(), String> {
         let roots = self.of(access);
         if roots.iter().any(|r| inside(real, &r.resolved)) { Ok(()) } else { Err(refused(roots, &real.display().to_string(), access)) }
+    }
+
+    /// Where `path`, saved by an earlier caller, is with its links followed, when these roots allow
+    /// looking it up. It is walked one name at a time, and a link is read, not opened: `None` when
+    /// the path, or a link in it, leads outside the roots, or when something in it doesn't exist. No
+    /// place outside the roots is asked about.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn locate_saved(&self, path: &Path, access: Access) -> Option<PathBuf> {
+        /// The links followed at most, as many as Linux follows.
+        const MAX_LINKS: usize = 40;
+        let mut path = std::path::absolute(path).ok()?;
+        for _ in 0..=MAX_LINKS {
+            match self.of(access).iter().find_map(|r| r.walk(&path, &r.resolved).or_else(|| r.walk(&path, &r.shown)))? {
+                Walked::Place(place) => return Some(place),
+                Walked::Link(next) => path = next,
+            }
+        }
+        None
     }
 
     /// The folders of the kind `access`, as people read them.
@@ -689,13 +775,190 @@ pub(crate) fn with_write_record<T>(record: WriteRecord, f: impl FnOnce() -> T) -
 }
 
 /// Gives `path`, where a file writer has just put a file, to this thread's write record
-/// ([`with_write_record`]).
+/// ([`with_write_record`]). The contents noted for the file before ([`note_contents`]) are forgotten.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn note_written(path: &Path) {
+    forget_noted(path, true, true);
     let record = WRITE_RECORD.with(|r| r.borrow().clone());
     if let Some(record) = record {
         record(path);
     }
+}
+
+/// Forgets the contents noted ([`note_contents`]) for the file that a write to `path` was changing
+/// when it failed. A link at `path` is followed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn forget_overwritten(path: &Path) {
+    forget_noted(path, true, true);
+}
+
+/// Forgets the contents noted ([`note_contents`]) for the file at the real path `real`, also when
+/// they were noted under another name (hard link) of that file. A link at `real` is not followed:
+/// the notes of the file it leads to stay. For a change that no file writer made, such as a script's
+/// copy, which is not given to the write record.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn forget_contents(real: &Path) {
+    forget_noted(real, false, true);
+}
+
+/// Forgets the contents noted at the real path `real`, or for every file in the folder there, after
+/// a rename or removal, which leaves the bytes of the file as they were: a note of the same file
+/// under another name (hard link) stays. `real` may be gone, and a link there is not followed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn forget_name(real: &Path) {
+    forget_noted(real, false, false);
+}
+
+/// Forgets the contents noted for the file at `path`, or for every file in the folder there, and with
+/// `every_name` those noted for the same file under another name. A link at `path` is followed when
+/// `follow` is set.
+#[cfg(not(target_arch = "wasm32"))]
+fn forget_noted(path: &Path, follow: bool, every_name: bool) {
+    WRITTEN_CONTENTS.with(|w| {
+        let mut contents = w.borrow_mut();
+        let Some(contents) = contents.as_mut().filter(|contents| !contents.is_empty()) else { return };
+        let follow = follow || !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+        let given = crate::cmd::findfiles::plain(path.to_path_buf());
+        let real = if follow { contents_key(path) } else { given.clone() };
+        let file = if follow && every_name { file_identity(path) } else { None };
+        contents.retain(|noted, write| {
+            let named = noted.starts_with(&given) || noted.starts_with(&real);
+            !named && (file.is_none() || write.file != file)
+        });
+    });
+}
+
+/// What tells the file at `path` from every other file, with links followed: its device and inode.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// What tells the file at `path` from every other file, with links followed: its volume serial number
+/// and file index. The file is opened with no read or write access, so one that may not be read has
+/// an identity too. A folder has none, and neither has a file whose index the volume gives as 0 or as
+/// the invalid index (all ones).
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let info = winapi_util::file::information(std::fs::OpenOptions::new().access_mode(0).open(path).ok()?).ok()?;
+    (!matches!(info.file_index(), 0 | u64::MAX)).then(|| (info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(not(any(unix, windows, target_arch = "wasm32")))]
+fn file_identity(_: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// The last noted write to a path.
+#[cfg(not(target_arch = "wasm32"))]
+struct NotedWrite {
+    /// The SHA-256 digest of the bytes written.
+    digest: [u8; 32],
+    /// The file written ([`file_identity`]).
+    file: Option<(u64, u64)>,
+}
+
+/// The last noted write to each path ([`contents_key`]).
+#[cfg(not(target_arch = "wasm32"))]
+type WrittenContents = std::collections::HashMap<PathBuf, NotedWrite>;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static WRITTEN_CONTENTS: RefCell<Option<WrittenContents>> = const { RefCell::new(None) };
+}
+
+/// Ends the noting of contents for [`with_written_contents`] on drop (also when `f` panics).
+#[cfg(not(target_arch = "wasm32"))]
+struct ForgetWrittenContents;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ForgetWrittenContents {
+    fn drop(&mut self) {
+        WRITTEN_CONTENTS.with(|w| *w.borrow_mut() = None);
+    }
+}
+
+/// Runs `f` with [`note_contents`] recording writes for [`wrote_contents`]. A call inside another
+/// shares what the outer one keeps.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_written_contents<T>(f: impl FnOnce() -> T) -> T {
+    let nested = WRITTEN_CONTENTS.with(|w| w.borrow().is_some());
+    if nested {
+        return f();
+    }
+    WRITTEN_CONTENTS.with(|w| *w.borrow_mut() = Some(WrittenContents::new()));
+    let _forget = ForgetWrittenContents;
+    f()
+}
+
+/// The key a file's contents are kept under: its real path, or the path as given when the system
+/// cannot tell that.
+#[cfg(not(target_arch = "wasm32"))]
+fn contents_key(path: &Path) -> PathBuf {
+    crate::cmd::findfiles::real_path(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Records a completed write of `bytes` to `path` inside [`with_written_contents`]. Elsewhere it
+/// does nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn note_contents(path: &str, bytes: &[u8]) {
+    use sha2::Digest as _;
+
+    WRITTEN_CONTENTS.with(|w| {
+        if let Some(contents) = w.borrow_mut().as_mut() {
+            let path = Path::new(path);
+            let write = NotedWrite { digest: sha2::Sha256::digest(bytes).into(), file: file_identity(path) };
+            contents.insert(contents_key(path), write);
+        }
+    });
+}
+
+/// Whether the last noted write to `path` is of `bytes`, with no later change to that file by the
+/// engine or a script, and the file there has the identity of the one written ([`file_identity`]). A
+/// file that another program put in its place is noticed only when that differs. This says nothing
+/// about the file's current contents.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn wrote_contents(path: &str, bytes: &[u8]) -> bool {
+    use sha2::Digest as _;
+
+    WRITTEN_CONTENTS.with(|w| {
+        let contents = w.borrow();
+        let path = Path::new(path);
+        let Some(write) = contents.as_ref().and_then(|contents| contents.get(&contents_key(path))) else { return false };
+        let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+        write.digest == digest && write.file == file_identity(path)
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static WRITING_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores the previous flag on drop (also when `f` panics).
+#[cfg(not(target_arch = "wasm32"))]
+struct RestoreWritingAgain(bool);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RestoreWritingAgain {
+    fn drop(&mut self) {
+        WRITING_AGAIN.with(|a| a.set(self.0));
+    }
+}
+
+/// Runs `f` with the write-again flag set to `again`, restoring its previous value on exit.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn writing_again<T>(again: bool, f: impl FnOnce() -> T) -> T {
+    let _restore = RestoreWritingAgain(WRITING_AGAIN.with(|a| a.replace(again)));
+    f()
+}
+
+/// Whether the current write is a repeat of a noted write of the same bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_writing_again() -> bool {
+    WRITING_AGAIN.with(|a| a.get())
 }
 
 /// [`check_write`] without adding `path` to the files a script run reports as written, for a
@@ -767,6 +1030,7 @@ pub(crate) fn resolve(path: &str) -> Result<PathBuf, String> {
         return Err(format!("automation path rejected: {why}: {path}"));
     }
     let absolute = std::path::absolute(path).map_err(|e| format!("automation path rejected: cannot resolve {path}: {e}"))?;
+    note_lookup(&absolute);
     // The names below the nearest existing folder, last first.
     let mut missing: Vec<OsString> = vec![];
     let mut at = absolute.as_path();
@@ -814,6 +1078,62 @@ fn inside(path: &Path, root: &Path) -> bool {
 /// compares them?
 pub(crate) fn path_inside(path: &Path, root: &Path) -> bool {
     inside(path, root)
+}
+
+/// Are `a` and `b`, both with their links followed, one folder? Their paths are the same, or both
+/// exist with one identity: the device and inode on Unix, the volume and file index on Windows.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
+    if same_path(a, b) {
+        return true;
+    }
+    note_lookup(a);
+    note_lookup(b);
+    same_identity(a, b)
+}
+
+/// Are `a` and `b`, both with their links followed, one path? Neither is looked up.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    inside(a, b) && inside(b, a)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The paths [`resolve`], [`same_folder`] and [`AutomationRoots::locate_saved`] asked the file
+    /// system about on this thread.
+    static LOOKUPS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Notes for the tests that the file system is asked about `path`.
+fn note_lookup(path: &Path) {
+    #[cfg(test)]
+    LOOKUPS.with(|l| l.borrow_mut().push(path.to_path_buf()));
+    #[cfg(not(test))]
+    let _ = path;
+}
+
+/// The paths looked up on this thread since this was last called.
+#[cfg(test)]
+pub(crate) fn take_lookups() -> Vec<PathBuf> {
+    LOOKUPS.with(|l| std::mem::take(&mut *l.borrow_mut()))
+}
+
+#[cfg(unix)]
+fn same_identity(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let identity = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    identity(a).is_some_and(|a| identity(b) == Some(a))
+}
+
+#[cfg(windows)]
+fn same_identity(a: &Path, b: &Path) -> bool {
+    ::same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(unix), not(windows)))]
+fn same_identity(_: &Path, _: &Path) -> bool {
+    false
 }
 
 fn same_component(a: Component, b: Component) -> bool {
@@ -1586,6 +1906,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// A saved path is found inside the roots however it is written, a relative one included.
+    #[test]
+    fn a_saved_path_is_located_inside_the_roots() {
+        // The tests' working directory is the crate's folder.
+        let roots = AutomationRoots::new(&[Path::new(".")], &[]).unwrap().unwrap();
+        let src = std::fs::canonicalize("src").unwrap();
+        assert_eq!(roots.locate_saved(Path::new("src"), Access::Read), Some(src.clone()), "relative");
+        assert_eq!(roots.locate_saved(&src, Access::Read), Some(src.clone()), "resolved");
+        assert_eq!(roots.locate_saved(&Path::new("src").join("..").join("src"), Access::Read), Some(src), "with a parent part");
+        for path in ["", "..", "no-such-folder"] {
+            assert_eq!(roots.locate_saved(Path::new(path), Access::Read), None, "{path:?}");
+        }
+    }
+
+    /// Links that stay inside the roots are followed; one that leads out, and a link to itself, are not.
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_path_follows_links_inside_the_roots_only() {
+        use std::os::unix::fs::symlink;
+        let (base, roots) = folders("saved-links");
+        let root = std::fs::canonicalize(base.join("in")).unwrap();
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        symlink("sub", root.join("near")).unwrap();
+        symlink("../near", root.join("sub/back")).unwrap();
+        symlink(root.join("sub/back"), root.join("far")).unwrap();
+        symlink(base.join("outside"), root.join("door")).unwrap();
+        symlink("loop", root.join("loop")).unwrap();
+        for link in ["near", "sub/back", "far"] {
+            let found = roots.locate_saved(&root.join(link).join("deep"), Access::Read);
+            assert_eq!(found, Some(root.join("sub/deep")), "{link}");
+        }
+        for link in ["door", "loop"] {
+            assert_eq!(roots.locate_saved(&root.join(link), Access::Read), None, "{link}");
+        }
+        assert_eq!(roots.locate_saved(&root.join("a.svg/../sub"), Access::Read), None, "through a file");
+        // A link takes the root's place.
+        std::fs::create_dir_all(base.join("in2/sub")).unwrap();
+        std::fs::rename(&root, base.join("was")).unwrap();
+        symlink(base.join("in2"), &root).unwrap();
+        assert_eq!(roots.locate_saved(&root.join("sub"), Access::Read), None, "the root is now a link");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[test]
     fn a_missing_root_is_an_error_and_none_is_no_confinement() {
         let (base, _) = folders("missing");
@@ -1877,6 +2240,53 @@ mod tests {
         assert_eq!(gate.check_real(device, Access::Read), Err(format!("Script file access denied: {}", device.display())));
         let elsewhere = Path::new(r"\\?\UNC\server\other\a.wasm");
         assert_eq!(gate.check_real(elsewhere, Access::Read), Err(format!("Script file access denied: {}", elsewhere.display())));
+    }
+
+    /// Noted contents record the last noted write until another engine write to the path, another
+    /// file in its place or the end of the outermost [`with_written_contents`]. The write-again flag is
+    /// scoped to each call.
+    #[test]
+    fn noted_contents_are_known_until_the_file_is_written_again() {
+        let (base, _) = folders("contents");
+        let (a, b) = (s(base.join("out/a.png")), s(base.join("out/b.png")));
+        let write = |path: &str, bytes: &[u8]| {
+            std::fs::write(path, bytes).unwrap();
+            note_written(Path::new(path));
+        };
+        with_written_contents(|| {
+            for path in [&a, &b] {
+                write(path, b"one");
+                assert!(!wrote_contents(path, b"one"), "not noted yet");
+                note_contents(path, b"one");
+            }
+            assert!(!wrote_contents(&a, b"two"), "other bytes");
+            assert!(with_written_contents(|| wrote_contents(&a, b"one")), "a call inside another shares the notes");
+            assert!(wrote_contents(&a, b"one"), "and keeps them");
+            write(&a, b"two");
+            assert!(!wrote_contents(&a, b"one") && !wrote_contents(&a, b"two"), "a file writer wrote it again");
+            assert!(wrote_contents(&b, b"one"));
+            // Another program puts a file of its own with the same length at the path.
+            let theirs = base.join("out/theirs.png");
+            std::fs::write(&theirs, b"1st").unwrap();
+            std::fs::rename(&theirs, &b).unwrap();
+            assert!(!wrote_contents(&b, b"one"), "the file there is not the one written");
+            note_contents(&a, b"two");
+            assert!(!is_writing_again());
+            writing_again(wrote_contents(&a, b"two"), || {
+                assert!(is_writing_again());
+                writing_again(false, || {
+                    assert!(!is_writing_again());
+                    writing_again(true, || assert!(is_writing_again()));
+                    assert!(!is_writing_again());
+                });
+                assert!(is_writing_again());
+            });
+            assert!(!is_writing_again());
+        });
+        assert!(!wrote_contents(&a, b"two"), "forgotten");
+        note_contents(&a, b"two");
+        assert!(!wrote_contents(&a, b"two"), "nothing is noted outside");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// A file opened already whose real path the system failed to give is refused under read roots

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 
-use super::super::{Result, Session, bad, str_param};
+use super::super::{Result, Session, bad, changes_fonts, str_param};
 use crate::interaction::BatchStash;
 use crate::{BatchStepGroups, DocState, EngineError};
 
@@ -212,6 +212,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     );
     let (clipboard_copied, copies, repeater_geometry) = (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard.clone());
     let repeater_presets = s.prefs.repeater_presets.clone();
+    let repeater_last = s.repeater_last.clone();
     let gradient_marks = s.gradient_marks();
     let press_point = s.press_point;
     let appearance_item = s.active_appearance_item.clone();
@@ -223,13 +224,12 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let active = s.active;
     // A font scan may reflow the Type selection into another frame. On error the old drawing
     // comes back, but the available fonts do not. Keep the original tool range for that rollback.
-    let font_selection = if cmds.iter().any(|step| matches!(step["command"].as_str(), Some("text.rescanFonts" | "text.addFontFiles")))
-        && super::super::font_reflow_selection(s).is_some()
-    {
-        Some((s.tool_id(), s.tool_options(), super::super::fonts::generation()))
-    } else {
-        None
-    };
+    let font_selection =
+        if cmds.iter().any(|step| step["command"].as_str().is_some_and(changes_fonts)) && super::super::font_reflow_selection(s).is_some() {
+            Some((s.tool_id(), s.tool_options(), super::super::fonts::generation()))
+        } else {
+            None
+        };
     let style_trail = s.script_in_run.then(|| s.script_style_trail.clone());
     // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
     let swatch_renames = s.swatch_renames.clone();
@@ -283,6 +283,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard) = (clipboard_copied, copies, repeater_geometry);
             s.prefs.repeater_presets = repeater_presets;
+            s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
             s.active_appearance_item = appearance_item;
@@ -336,6 +337,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
         if discarded {
             s.batch_steps = None;
+            s.repeater_last = repeater_last;
             // The live preview's swatch edits were taken back without reaching the frontends.
             s.swatch_renames = swatch_renames;
             s.paint.clone_from(&saved.0);
@@ -370,6 +372,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 st.active_layer = before.active_layer;
                 st.layer_rows.clone_from(&before.layer_rows);
                 st.variables_highlight.clone_from(&before.variables_highlight);
+                st.new_type_attrs.clone_from(&before.new_type_attrs);
                 st.isolation = before.isolation;
                 st.isolation_changes = before.isolation_changes;
                 st.revision += 1;
@@ -472,17 +475,14 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, appearance_item) = (s.clipboard_copied, s.copies, s.active_appearance_item.clone());
+    let repeater_last = s.repeater_last.clone();
     let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
     let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
-    let refreshes_fonts = parsed.iter().any(|(id, _)| matches!(*id, "text.rescanFonts" | "text.addFontFiles"))
+    let refreshes_fonts = parsed.iter().any(|(id, _)| changes_fonts(id))
         || preview.as_ref().is_some_and(|(id, params)| {
-            matches!(*id, "text.rescanFonts" | "text.addFontFiles")
+            changes_fonts(id)
                 || (*id == "command.batch"
-                    && params["commands"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|step| matches!(step["command"].as_str(), Some("text.rescanFonts" | "text.addFontFiles"))))
+                    && params["commands"].as_array().into_iter().flatten().any(|step| step["command"].as_str().is_some_and(changes_fonts)))
         });
     let font_selection =
         refreshes_fonts.then(|| super::super::font_reflow_selection(s)).flatten().map(|range| (range, super::super::fonts::generation()));
@@ -505,10 +505,14 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let (results, entry) = match r {
         Ok((results, preview, commands)) => {
+            if let (Some(before), Some(st)) = (active.and_then(|i| start.get(i)), s.active_mut()) {
+                st.document_fonts.clone_from(&before.document_fonts);
+                st.looked_for_document_fonts.clone_from(&before.looked_for_document_fonts);
+            }
             if let Some((range, generation)) = font_selection
                 && generation != super::super::fonts::generation()
             {
-                // The document was restored, but the available fonts survived the discard.
+                // The available fonts may have changed while the steps ran.
                 // Remap the restored range before the outer command's quiet font poll.
                 s.notify_text_tool("batch.rollBack");
                 if s.measure_type_in_fonts_now(true).0 {
@@ -544,6 +548,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.active_appearance_item) = (clipboard_copied, copies, appearance_item);
+            s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
             (s.caps_lock, s.caps_lock_set) = caps_lock;

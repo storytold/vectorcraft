@@ -22,6 +22,7 @@ mod move_offsets;
 mod pen;
 mod persp;
 mod place;
+mod plugin_tool;
 mod protocol;
 mod shapewidgets;
 mod svg;
@@ -452,10 +453,10 @@ fn headless_end_to_end() {
     let svg = std::fs::read_to_string(&svg_path).unwrap();
     assert!(svg.contains("<svg") && (svg.contains("<rect") || svg.contains("<path")), "{svg}");
 
-    // Save native, open it back.
+    // Save native, read it back (`open_file` would bring the open document to the front).
     let dc = dir.file("out.vectorcraft");
     assert_eq!(call(&mut s, 7, "save_file", json!({"path": dc.to_str().unwrap()}))["isError"], false);
-    let r = call(&mut s, 8, "open_file", json!({"path": dc.to_str().unwrap()}));
+    let r = call(&mut s, 8, "run_command", json!({"command": "document.open", "params": {"path": dc.to_str().unwrap()}}));
     assert_eq!(r["isError"], false, "{r}");
     let r = call(&mut s, 9, "open_file", json!({"path": svg_path.to_str().unwrap()}));
     assert_eq!(r["isError"], false, "{r}");

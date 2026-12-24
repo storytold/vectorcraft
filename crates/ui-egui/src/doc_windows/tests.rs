@@ -156,6 +156,57 @@ fn tab_drawn(shapes: &[Shape], title: &str) -> bool {
 }
 
 #[test]
+fn tab_menu_closes_the_displayed_docked_view_while_a_floating_view_is_current() {
+    let mut app = app_with(2);
+    let floating = app.session.documents()[1].uid;
+    app.run("window.arrange.floatInWindow", json!({})).unwrap();
+    assert_eq!(current(&app), Some((1, 1)));
+    let displayed = tab_window(&app).unwrap();
+    crate::chrome::TabCommand::Close(displayed).run(&mut app);
+
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(app.session.documents()[0].uid, floating);
+    assert_eq!(floating_windows(&app), [(0, 1)]);
+}
+
+#[test]
+fn tab_menu_consolidates_every_floating_view() {
+    let mut app = app_with(3);
+    app.run("window.arrange.floatInWindow", json!({"index": 1})).unwrap();
+    app.run("window.arrange.floatInWindow", json!({"index": 2})).unwrap();
+    assert_eq!(floating_windows(&app), [(1, 1), (2, 1)]);
+    crate::chrome::TabCommand::Consolidate.run(&mut app);
+
+    assert!(floating_windows(&app).is_empty());
+    assert_eq!(docked(&app), [0, 1, 2]);
+}
+
+/// The release and a pointer move can come in one pass. The menu follows the release.
+#[test]
+fn tab_menu_opens_by_where_the_secondary_button_was_released() {
+    let mut app = app_with(2);
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let shapes = frame(&mut app, &ctx, vec![]);
+    let tab = tab_at(&shapes, &app.session.documents()[0].title());
+    let room = pos2(strip(&ctx).right() - 20.0, tab.y);
+    let below = pos2(room.x, strip(&ctx).bottom() + 200.0);
+    let mut release_then_move = |at: Pos2, to: Pos2| {
+        let secondary =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), secondary(true)]);
+        frame(&mut app, &ctx, vec![secondary(false), egui::Event::PointerMoved(to)]);
+        frame(&mut app, &ctx, vec![]);
+        let shapes = frame(&mut app, &ctx, vec![]);
+        shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.text() == "New Document"))
+    };
+
+    assert!(!release_then_move(tab, room), "a release on a tab leaves the menu closed");
+    assert!(!release_then_move(below, room), "a release below the strip leaves the menu closed");
+    assert!(release_then_move(room, tab), "a release beside the tabs opens the menu");
+}
+
+#[test]
 fn float_in_window_moves_the_current_document_out_of_the_tabs() {
     let mut app = app_with(3);
     let ctx = crate::testing::ui_context();
@@ -853,6 +904,42 @@ fn a_floating_documents_tab_closes_its_window() {
     frame(&mut app, &ctx, vec![]);
     assert_eq!(app.session.documents().len(), 1, "its document closed");
     assert!(app.ui.floating.is_empty(), "its window closed");
+}
+
+/// Closing a floating window whose document's file is being written keeps the window until the file is written.
+#[test]
+fn a_floating_window_closes_once_its_save_is_written() {
+    use crate::tests::background::{Gate, threaded};
+    let mut app = app_with(2);
+    let gate = Gate::default();
+    let writer = gate.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |_: &str, _: &[u8]| {
+        writer.wait();
+        Ok(())
+    }));
+    threaded(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    frame(&mut app, &ctx, vec![]);
+    app.run("window.arrange.floatInWindow", json!({"index": 0})).unwrap();
+    app.session.set_active(0);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.run("file.save", json!({"path": "/docs/float.vectorcraft"})).unwrap()["background"], true);
+    let shapes = frame(&mut app, &ctx, vec![]);
+    let title = app.session.documents()[0].title();
+    let tab = window_tab_at(&shapes, &title, window_of(&app, &ctx, 0));
+    let middle = |pressed| egui::Event::PointerButton { pos: tab, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE };
+    let waited = gate.open_on_wait();
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(tab), middle(true)]);
+    frame(&mut app, &ctx, vec![middle(false)]);
+    frame(&mut app, &ctx, vec![]);
+    crate::background::ON_WAIT.set(None);
+    assert!(!waited.get(), "the interface waited for the file");
+    assert_eq!((app.session.documents().len(), app.ui.floating.len()), (2, 1), "the window stays");
+    gate.open();
+    crate::background::wait_until(&mut app, |_| false);
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!((app.session.documents().len(), app.ui.floating.len()), (1, 0));
 }
 
 /// A Shift-click on the × of a floating document's tab runs File › Close All as the command does: a font preview ends

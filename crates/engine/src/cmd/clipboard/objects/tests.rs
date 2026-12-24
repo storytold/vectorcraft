@@ -639,6 +639,46 @@ fn mixed_clipboard_profiles_convert_each_paint_to_the_destination() {
     assert_eq!(super::from_objects_in(decoded, &destination).0.nodes, clip.nodes);
 }
 
+/// Versions up to 0.27 put Display P3 on the clipboard by its ID alone, and packed it into a file
+/// of another ID. This version sends the file along.
+#[test]
+fn display_p3_paint_copied_by_an_earlier_version_keeps_its_profile() {
+    use craft_objects::model::{Profile, ProfileId};
+    use vectorcraft_color::cms::{self, Cms, IccProfile};
+
+    let numbers = [0.9, 0.2, 0.1];
+    let mut payload = fixtures::minimal();
+    payload.profiles.push(Profile { name: cms::DISPLAY_P3.into(), icc_hash: "debc00887d205cb9b3e6824a60bb4dd1".into(), bytes: None });
+    let CoKind::Path(path) = &mut payload.nodes[0].kind else { panic!("fixture must have a path") };
+    let colour = Colour { space: ColourSpace::Rgb, components: numbers.map(f64::from).to_vec(), profile: Some(ProfileId(0)), spot: None };
+    path.fills = vec![CoPaint::Solid(Solid { colour, opacity: 1.0, swatch: None, tint: None })];
+
+    let destination = Cms::default();
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let (clip, report) = Clipboard::from_copy_in(super::super::OBJECTS, &bytes, &destination).unwrap();
+    assert!(!report.dropped().contains(&Feature::Profile));
+    let p3 = IccProfile::from_bytes(None, &cms::icc_bytes(cms::DISPLAY_P3).unwrap()).unwrap();
+    let [r, g, b] = destination.tagged_to_rgb(&p3, &numbers).unwrap();
+    assert_ne!([r, g, b], numbers);
+    assert_eq!(*clip.nodes[0].appearance.items[0].paint(), Paint::solid(Color::rgb(r, g, b)));
+
+    // A document in that space takes the numbers as they are.
+    let same = Cms::new(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..cms::ColorSettings::default() }).unwrap();
+    let (clip, _) = Clipboard::from_copy_in(super::super::OBJECTS, &bytes, &same).unwrap();
+    let [r, g, b] = numbers;
+    assert_eq!(*clip.nodes[0].appearance.items[0].paint(), Paint::solid(Color::rgb(r, g, b)));
+
+    let n = path_in_p3();
+    let clip = Clipboard { nodes: vec![n], source_profiles: Some([cms::DISPLAY_P3.into(), cms::working_settings().cmyk]), ..Clipboard::default() };
+    let sent = to_objects(&clip);
+    let profile = sent.profiles.iter().find(|p| p.name == cms::DISPLAY_P3).unwrap();
+    assert_eq!(sent.assets.get(profile.bytes.unwrap()).unwrap().bytes, *cms::icc_bytes(cms::DISPLAY_P3).unwrap());
+}
+
+fn path_in_p3() -> Node {
+    path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(Paint::solid(Color::rgb(0.9, 0.2, 0.1)))])
+}
+
 /// A profile without an inverse transform can't be a working space, but colors read through it.
 #[test]
 fn a_forward_only_profile_converts_the_paints_that_carry_it() {

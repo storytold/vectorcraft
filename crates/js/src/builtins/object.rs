@@ -6,7 +6,7 @@
 
 use super::{ELEMENT_BYTES, arg, create_at, method, new_array};
 use crate::heap::{CONFIGURABLE, ENUMERABLE, Key, OBJECT_BYTES, OPEN, ObjId, Object, Prop, WRITABLE, key};
-use crate::interp::{Desc, Interp, JsResult};
+use crate::interp::{Desc, Interp, JsResult, same_value};
 use crate::proxy::desc_values;
 use crate::symbol::PropKey;
 use crate::value::{Str, Value};
@@ -27,6 +27,7 @@ pub(super) fn install(interp: &mut Interp, object: ObjId) -> JsResult<()> {
     method(interp, object, "keys", keys, 1)?;
     if interp.options.es2015 {
         method(interp, object, "assign", assign, 2)?;
+        method(interp, object, "is", is, 2)?;
         method(interp, object, "setPrototypeOf", set_prototype_of, 2)?;
     }
     Ok(())
@@ -252,6 +253,13 @@ fn copy_enumerable(interp: &mut Interp, from: ObjId, to: ObjId) -> JsResult<()> 
         }
         Ok(())
     })
+}
+
+/// `Object.is(value1, value2)` (ECMA-262 2015 section 19.1.2.10): whether the two are the same
+/// value. As `===`, except that `NaN` is `NaN` and `+0` is not `-0`. A missing argument is
+/// `undefined`.
+fn is(_: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
+    Ok(Value::Bool(same_value(&arg(args, 0), &arg(args, 1))))
 }
 
 /// `Object.setPrototypeOf(o, proto)` (ECMA-262 2015 section 19.1.2.18): `o` with `proto` as its

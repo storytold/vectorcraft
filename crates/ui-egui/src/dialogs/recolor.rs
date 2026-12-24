@@ -154,7 +154,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Model;
 use vectorcraft_color::harmony::{self, Harmony, move_on_wheel};
-use vectorcraft_color::recolor::{ColorKey, GlobalAdjust, Method};
+use vectorcraft_color::recolor::{ColorKey, GlobalAdjust, Method, unrounded};
 use vectorcraft_color::{Color, hsb_to_rgb, keep_model};
 use vectorcraft_doc::Selection as ArtworkSelection;
 use vectorcraft_engine::cmd::color_value;
@@ -1771,11 +1771,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 return;
             }
             // The picker answers display sRGB: the same colour in the working RGB space. A colour picked as RGB
-            // keeps the model of the row's new colour (CMYK in a CMYK document); inks or Lab values the picker's
-            // fields answered stay as they are, in their own model.
-            let picked = crate::screen_color::sampled(&vectorcraft_color::cms::active(), [c.r, c.g, c.b]);
+            // keeps the model of the row's new colour (CMYK in a CMYK document, through its CMYK profile); inks or
+            // Lab values the picker's fields answered stay as they are, in their own model.
             let was = rows(&d.fields).get(row).and_then(to_color);
-            let in_model = exact.unwrap_or_else(|| was.map_or(picked, |was| keep_model(was, picked)));
+            let in_model = exact.unwrap_or_else(|| in_row_model(was, [c.r, c.g, c.b]));
             // A colour picked from a global or spot swatch is that swatch, in its own colour model; one
             // picked from another swatch takes the row's swatch away.
             match d.picked_swatch.take().filter(|(r, _)| *r == row) {
@@ -2382,6 +2381,32 @@ fn hex_rgba(c: &Color) -> Rgba {
     Rgba::from_hex(&c.to_hex()).unwrap_or(Rgba::rgb(0, 0, 0))
 }
 
+/// The color that shows as display sRGB `shown`, in the color model of `was`, the new color of its row (RGB for a row
+/// without one). A CMYK row takes the inks of the active CMYK profile, which the row shows its inks through.
+fn in_row_model(was: Option<Color>, shown: [f32; 3]) -> Color {
+    let profiles = vectorcraft_color::cms::active();
+    if was.is_some_and(|was| was.model() == Model::Cmyk) {
+        let [c, m, y, k] = profiles.srgb_to_cmyk(shown.map(|v| v.clamp(0.0, 1.0)), profiles.settings().intent);
+        return Color::Cmyk { c, m, y, k };
+    }
+    let picked = crate::screen_color::sampled(&profiles, shown);
+    was.map_or(picked, |was| keep_model(was, picked))
+}
+
+/// The new color of a row that has `was` once the hex field holds `typed`, a display color: in the row's color model, and
+/// `was` itself while the field shows it as `typed`.
+fn typed_hex(was: Color, typed: Rgba) -> Color {
+    let Rgba([red, green, blue, _]) = typed;
+    let shown = [red, green, blue].map(|v| f32::from(v) / 255.0);
+    if hex_rgba(&was) == typed {
+        was
+    } else if was.model() == Model::Cmyk {
+        in_row_model(Some(was), shown)
+    } else {
+        was.showing(shown)
+    }
+}
+
 /// The colors side by side across `rect`, each an equal part of it.
 fn chips(rect: egui::Rect, colors: &[egui::Color32]) -> Vec<egui::Shape> {
     let w = rect.width() / colors.len().max(1) as f32;
@@ -2524,9 +2549,8 @@ fn assign_tab(
             RowEdit::Hex(i, c) => {
                 if let Some(r) = rows.get_mut(i) {
                     // The field shows and takes display colors, and the row keeps its color model.
-                    let Rgba([red, green, blue, _]) = c;
                     let to = to_color(r).unwrap_or_default();
-                    set_to(r, &to.showing([red, green, blue].map(|v| f32::from(v) / 255.0)));
+                    set_to(r, &typed_hex(to, c));
                     changed = true;
                 }
             }
@@ -2915,7 +2939,8 @@ fn link_rewritten(app: &VectorcraftApp, links: &RowLinks, w: &vectorcraft_color:
 /// The names of the color group's global swatches that OK's rewrite (`groupColors` of
 /// [`apply_params`]) gives a color other than their own, as `recolor.apply` reads it: each color
 /// takes the Global Adjust and, with Limit to Library, the library's nearest color (`palette`);
-/// `"keep"` and a removed color give none. Art whose row picked such a swatch links nothing.
+/// `"keep"`, the key of the swatch's own color and a removed color give none. Art whose row picked
+/// such a swatch links nothing.
 fn rewritten_to_another(app: &VectorcraftApp, d: &Fields, palette: Option<&vectorcraft_color::recolor::Palette>) -> Vec<String> {
     let p = apply_params(d);
     let (Some(group), Some(colors)) = (p["group"].as_str(), p["groupColors"].as_array()) else { return Vec::new() };
@@ -2928,7 +2953,7 @@ fn rewritten_to_another(app: &VectorcraftApp, d: &Fields, palette: Option<&vecto
         .zip(colors)
         .filter(|((w, own), v)| {
             let new = color_value(v).filter(|_| v.as_str() != Some("keep")).map(|c| adjust.apply(c));
-            let new = new.map(|c| palette.map_or(c, |pl| pl.nearest(c)));
+            let new = new.map(|c| unrounded(palette.map_or(c, |pl| pl.nearest(c)), *own));
             w.global && !w.is_reserved() && new.is_some_and(|c| doc.linked_color(c, w.spot) != doc.linked_color(*own, w.spot))
         })
         .map(|((w, _), _)| w.name.clone())
@@ -5095,6 +5120,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// In a CMYK drawing with an assigned CMYK profile, a color picked in a row's Color Picker and one typed in its hex
+    /// field become that profile's inks for it: the row then shows the color as given. The hex the row shows already
+    /// leaves its inks alone.
+    #[test]
+    fn a_cmyk_row_takes_the_inks_of_its_drawings_profile() {
+        use craft::color_ui::ui::ColorPickerDialog;
+        use vectorcraft_color::cms;
+
+        if !crate::testing::in_own_process("dialogs::recolor::tests::a_cmyk_row_takes_the_inks_of_its_drawings_profile") {
+            return;
+        }
+        let mut app = app(100);
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        app.run("edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+        square(&mut app, 10.0, "#808080");
+        app.run("select.all", json!({})).unwrap();
+        let mut rc = opened(app, json!({"colors": [{"c": 0, "m": 60, "y": 20, "k": 10}]}));
+        rc.set("method", json!(Method::Exact.id())).unwrap();
+        rc.settled();
+        let opened_on = to_color(&rc.rows()[0]).expect("a new color");
+        assert_eq!(typed_hex(opened_on, hex_rgba(&opened_on)), opened_on, "the hex the field shows keeps the inks");
+
+        let shows = |rc: &Recolor, want: [u8; 3], how: &str| {
+            let to = to_color(&rc.rows()[0]).expect("a new color");
+            assert!(matches!(to, Color::Cmyk { .. }), "{how}: {to:?}");
+            let [r, g, b, _] = to.to_rgba8(1.0);
+            let off = [r.abs_diff(want[0]), g.abs_diff(want[1]), b.abs_diff(want[2])];
+            assert!(off.iter().max() <= Some(&3), "{how}: {to:?} shows {:?}, not {want:?}", [r, g, b]);
+        };
+        rc.type_into("Color 1", "8a9a78").settled();
+        shows(&rc, [0x8a, 0x9a, 0x78], "typed");
+
+        rc.double_click(&format!("{} 1", tl!("New"))).frame();
+        let id = rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten().expect("a double-click opens the Color Picker");
+        rc.host(|host, ctx| host.set_json_field(ctx, id, "color", json!("#b08a80"))).unwrap().unwrap();
+        rc.host(|host, ctx| host.confirm_by_id(ctx, id));
+        rc.frame().frame();
+        shows(&rc, [0xb0, 0x8a, 0x80], "picked");
     }
 
     /// An excluded row keeps its picked spot swatch and tint, but `recolor.apply` skips its art, so

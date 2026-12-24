@@ -13,7 +13,7 @@
 //! groups, paths, colours, gradients, images) with newer ones (transparency, hidden objects) and
 //! dictionaries (names, artboards, type). `lex` scans it, `read` builds the document.
 //!
-//! Reading is bounded: the data decompresses to at most [`max_data`], and the reader caps nesting,
+//! Reading is bounded by [`max_data`] (or [`large_stream_limit`] for large Zstandard streams), and the reader caps nesting,
 //! objects and points. Anything it doesn't read is an error: the caller opens the file the way it
 //! did before (the printed page, or the PDF), with a warning saying why.
 
@@ -56,7 +56,6 @@ pub(crate) use frames::text_frames;
 pub(crate) use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
 pub(crate) use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
-#[cfg(test)]
 pub(crate) use read::TYPE_STYLE_UNREAD;
 #[cfg(test)]
 pub(crate) use read::objects_read;
@@ -66,18 +65,18 @@ pub use read::read;
 pub(crate) use read::with_image_limits;
 pub(crate) use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_SYMBOLS, ParsedStyle,
-    join_and, parse_art_style, parsed_moves_with, parsed_type_color, read_over_page, read_parsed_style, read_program, read_style_list, slot_frame,
-    slot_of, symbol_art_member,
+    join_and, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_over_page, read_parsed_style, read_program,
+    read_style_list, slot_frame, slot_of, symbol_art_member,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
-    Symbols, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
+    Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
 };
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;
 
 pub(crate) use read::{clip_by_type, is_look_slot};
-pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, warp_number};
+pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, pathfinder_command, warp_number};
 
 #[cfg(test)]
 mod tests;
@@ -86,11 +85,11 @@ mod tests;
 /// 30 MB poker box template with embedded rasters unpacks to 322 MiB), 256 MiB in a 32-bit address
 /// space (wasm).
 pub const MIN_DATA: u64 = if cfg!(target_pointer_width = "64") { 512 << 20 } else { 256 << 20 };
-/// Most editing data read on any machine (bytes). Reading takes about as much memory again as the
+/// Maximum ordinary allowance (bytes). Reading takes about as much memory again as the
 /// data (1.1 GB of data with 24 embedded 4096 x 4096 images peaked 1.1 GB above the start).
 pub const MAX_DATA: u64 = if cfg!(target_pointer_width = "64") { 2 << 30 } else { 256 << 20 };
 
-/// Largest editing data read, decompressed (bytes): an eighth of installed memory, from
+/// Ordinary allowance for decompressed editing data (bytes): an eighth of installed memory, from
 /// [`MIN_DATA`] to [`MAX_DATA`], so a file whose embedded rasters unpack past 512 MiB keeps its
 /// layers on a machine with room for it (#3510), while a small file that unpacks without end
 /// still stops early.
@@ -102,6 +101,16 @@ pub fn max_data() -> u64 {
 /// [`max_data`] on a machine with `memory` bytes installed (`None`: not known).
 fn data_limit(memory: Option<u64>) -> u64 {
     memory.map_or(MIN_DATA, |m| (m / 8).clamp(MIN_DATA, MAX_DATA))
+}
+
+/// A 32-artboard file with embedded images expands to 5.36 GiB. Only extend the
+/// ordinary allowance on large machines, at most to a fifth of memory and never past 6 GiB.
+/// At each growth boundary, check the output so far against the input consumed.
+fn large_stream_limit(memory: Option<u64>) -> u64 {
+    match memory {
+        Some(m) if cfg!(target_pointer_width = "64") && m > 16 << 30 => (m / 5).min(6 << 30),
+        _ => data_limit(memory),
+    }
 }
 /// Largest Zstandard window accepted (a frame asking for more is damaged data).
 const MAX_ZSTD_WINDOW: u64 = 64 << 20;
@@ -188,22 +197,30 @@ const PRIVATE_MARKERS: [(&[u8], Codec); 2] = [(b"%AI24_ZStandard_Data", Codec::Z
 /// The editing data of a `.ai` file: its `AIPrivateData` streams joined (`raw`), decompressed, as
 /// [`decode_private_from`] reads them.
 pub fn decode_private(raw: &[u8]) -> Result<Vec<u8>, String> {
-    decode_private_from(raw)
+    decode_private_from(raw, false)
 }
 
 /// The editing data of a `.ai` file, read from its `AIPrivateData` streams one after the other
 /// (`raw`) and decompressed as it is read: the streams are never joined in memory. The compressed
 /// data follows the first [`PRIVATE_MARKERS`] marker, which may follow header comments that aren't
 /// compressed; without a marker the streams are the data itself. The data decompresses to at most
-/// [`max_data`] bytes, and at most [`max_encoded`] bytes are read from `raw`.
-pub fn decode_private_from(raw: impl std::io::Read) -> Result<Vec<u8>, String> {
-    decode_private_within(raw, max_encoded())
+/// [`max_data`] bytes unless reading layers from unfiltered streams, and at most
+/// [`max_encoded`] bytes are read from `raw`.
+pub fn decode_private_from(raw: impl std::io::Read, unfiltered_layers: bool) -> Result<Vec<u8>, String> {
+    decode_private_within(raw, max_encoded(), unfiltered_layers)
 }
 
 /// [`decode_private_from`], reading at most `most` bytes of `raw`.
-fn decode_private_within(raw: impl std::io::Read, most: u64) -> Result<Vec<u8>, String> {
+fn decode_private_within(raw: impl std::io::Read, most: u64, unfiltered_layers: bool) -> Result<Vec<u8>, String> {
+    #[cfg(any(test, feature = "work-count"))]
+    crate::AI_DECODES.set(crate::ai_decodes().saturating_add(1));
+    let ordinary = max_data();
+    let ceiling = if unfiltered_layers { large_stream_limit(vectorcraft_render::installed_memory()) } else { ordinary };
+    #[cfg(any(test, feature = "work-count"))]
+    let (ordinary, ceiling) =
+        crate::AI_LIMITS.get().map_or((ordinary, ceiling), |(small, large)| (small, if unfiltered_layers { large } else { small }));
     let mut counted = Counted { inner: raw.take(most + 1), read: 0 };
-    let data = private_from(&mut counted);
+    let data = private_from(&mut counted, ordinary, ceiling);
     if counted.read > most {
         return Err(too_large());
     }
@@ -219,7 +236,7 @@ fn max_encoded() -> u64 {
 }
 
 /// [`decode_private_from`] of `raw`, with no limit on what it reads of `raw`.
-fn private_from(raw: impl std::io::Read) -> Result<Vec<u8>, String> {
+fn private_from(raw: impl std::io::Read, ordinary: u64, ceiling: u64) -> Result<Vec<u8>, String> {
     use std::io::BufRead as _;
     let longest = PRIVATE_MARKERS.iter().map(|(m, _)| m.len()).max().unwrap_or(0);
     let mut src = std::io::BufReader::with_capacity(64 << 10, raw);
@@ -235,16 +252,16 @@ fn private_from(raw: impl std::io::Read) -> Result<Vec<u8>, String> {
         let tail = data.get(from..).unwrap_or_default();
         let marker = PRIVATE_MARKERS.iter().filter_map(|&(m, codec)| Some((from + find(tail, m)?, m.len(), codec))).min_by_key(|&(at, ..)| at);
         if let Some((at, len, codec)) = marker {
-            if at as u64 > max_data() {
-                return Err(too_large());
+            if at as u64 > ordinary {
+                return Err(too_large_at(ordinary));
             }
             let body = data.split_off(at + len);
             data.truncate(at);
-            data.extend(codec.decode(std::io::Cursor::new(body).chain(src), max_data() - at as u64)?);
-            return Ok(data);
+            let input = std::io::Cursor::new(body).chain(src);
+            return codec.decode_with_room(input, data, ordinary, ceiling);
         }
-        if data.len() as u64 > max_data() {
-            return Err(too_large());
+        if data.len() as u64 > ordinary {
+            return Err(too_large_at(ordinary));
         }
     }
 }
@@ -272,17 +289,25 @@ enum Codec {
 impl Codec {
     /// `data` decompressed, at most `max` bytes.
     fn decode(self, data: impl std::io::Read, max: u64) -> Result<Vec<u8>, String> {
+        self.decode_with_room(data, Vec::new(), max, max)
+    }
+
+    /// Append to the uncompressed header in place. Both limits include the header.
+    fn decode_with_room(self, data: impl std::io::Read, mut out: Vec<u8>, mut max: u64, ceiling: u64) -> Result<Vec<u8>, String> {
         use std::io::BufRead as _;
-        let mut out = Vec::new();
+        let header = out.len() as u64;
+        if header > max {
+            return Err(too_large());
+        }
         match self {
             Codec::Zlib => {
-                flate2::read::ZlibDecoder::new(data).take(max + 1).read_to_end(&mut out).map_err(|_| damaged("its zlib compression"))?;
+                flate2::read::ZlibDecoder::new(data).take(max + 1 - header).read_to_end(&mut out).map_err(|_| damaged("its zlib compression"))?;
             }
             Codec::Zstd => {
                 // The data may be several frames one after the other, padded with zeros. A frame
                 // can itself end in a zero byte, so the padding is what is left after the last frame.
                 let zstd_damaged = || damaged("its Zstandard compression");
-                let mut src = std::io::BufReader::new(data);
+                let mut src = std::io::BufReader::new(Counted { inner: data, read: 0 });
                 let mut frames = 0usize;
                 loop {
                     // Zeros before a frame aren't padding: the frame that would start there is damaged.
@@ -310,15 +335,32 @@ impl Codec {
                     if frames > MAX_FRAMES {
                         return Err(zstd_damaged());
                     }
-                    let left = (max + 1).saturating_sub(out.len() as u64);
-                    if left == 0 {
-                        break;
-                    }
                     if after_zeros {
                         return Err(zstd_damaged());
                     }
-                    let d = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(&mut src, MAX_ZSTD_WINDOW).map_err(|_| zstd_damaged())?;
-                    d.take(left).read_to_end(&mut out).map_err(|_| zstd_damaged())?;
+                    let mut d =
+                        ruzstd::decoding::StreamingDecoder::new_with_max_window_size(&mut src, MAX_ZSTD_WINDOW).map_err(|_| zstd_damaged())?;
+                    loop {
+                        let left = max - out.len() as u64;
+                        d.by_ref().take(left).read_to_end(&mut out).map_err(|_| zstd_damaged())?;
+                        // Probe separately so refusing one extra byte doesn't double a GiB-sized buffer.
+                        let mut probe = [0];
+                        if (out.len() as u64) < max || d.read(&mut probe).map_err(|_| zstd_damaged())? == 0 {
+                            break;
+                        }
+                        // Count only compressed bytes consumed, excluding the reader's lookahead.
+                        let input = d.get_ref();
+                        let consumed = input.get_ref().read.saturating_sub(input.buffer().len() as u64);
+                        // Compare the output at this boundary, not the space for the next read.
+                        let next = ceiling.min(max.saturating_add(max / 2));
+                        if next <= max || max > consumed.saturating_mul(16) {
+                            return Err(too_large_at(max));
+                        }
+                        let extra = usize::try_from(next - max).map_err(|_| too_large())?;
+                        out.try_reserve_exact(extra).map_err(|_| too_large())?;
+                        out.push(probe[0]);
+                        max = next;
+                    }
                 }
             }
         }
@@ -334,5 +376,9 @@ fn damaged(what: &str) -> String {
 }
 
 fn too_large() -> String {
-    format!("it decompresses to more than {} MB", max_data() >> 20)
+    too_large_at(max_data())
+}
+
+fn too_large_at(limit: u64) -> String {
+    format!("it decompresses to more than {} MB", limit >> 20)
 }

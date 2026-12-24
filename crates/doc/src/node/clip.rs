@@ -1,5 +1,5 @@
 use super::kind::NodeKind;
-use super::{BezPath, FillRule, Node, Outliner, Rect, shapes};
+use super::{Arc, BezPath, FillRule, Node, Outliner, Rect, shapes};
 
 /// Unites filled regions (each under its own fill rule) into one path filled non-zero. Booleans
 /// live above this crate (`craft-pathops`), so callers supply it.
@@ -14,12 +14,13 @@ impl Node {
     /// space, each with its fill rule: a path, a compound path (with its holes), an image's frame,
     /// text outlined by `text` (glyph outlines need the font engine, above this crate), the visible
     /// members of a group (their union) and the clipping path of a nested clip group. Live objects
-    /// are evaluated first. Guides and symbol instances add nothing. A group that clips by its
-    /// members' overlap ([`crate::NodeExtras::clip_intersect`]) is clipped to by
+    /// are evaluated first, without the live art in them that adds nothing: hidden members, what a
+    /// nested clip group clips and opacity masks. Guides and symbol instances add nothing. A group
+    /// that clips by its members' overlap ([`crate::NodeExtras::clip_intersect`]) is clipped to by
     /// [`Self::clip_parts`], not by these shapes alone.
     pub fn clip_shapes(&self, text: Outliner) -> Vec<(BezPath, FillRule)> {
         let mut out = vec![];
-        self.push_clip_shapes(text, &mut out);
+        self.push_clip_shapes(text, false, &mut out);
         out
     }
 
@@ -49,7 +50,9 @@ impl Node {
         }
     }
 
-    fn push_clip_shapes(&self, text: Outliner, out: &mut Vec<(BezPath, FillRule)>) {
+    /// [`Self::clip_shapes`]. In the art of a live object (`in_live`), a placed document clips by
+    /// its art instead of its frame.
+    fn push_clip_shapes(&self, text: Outliner, in_live: bool, out: &mut Vec<(BezPath, FillRule)>) {
         match &self.kind {
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } | NodeKind::SymbolInstance { .. } => {}
             NodeKind::Path { path, rule, .. } => out.push((path.to_bezpath(), *rule)),
@@ -62,17 +65,17 @@ impl Node {
             }
             NodeKind::Group { children, clip: true } => {
                 if let Some(c) = children.first() {
-                    c.push_clip_shapes(text, out);
+                    c.push_clip_shapes(text, in_live, out);
                 }
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 for c in children.iter().skip(usize::from(self.extras().shaper.is_some())).filter(|c| c.visible) {
-                    c.push_clip_shapes(text, out);
+                    c.push_clip_shapes(text, in_live, out);
                 }
             }
             NodeKind::Text(_) => {
                 if let Some(o) = text.and_then(|f| f(self)) {
-                    o.push_clip_shapes(None, out);
+                    o.push_clip_shapes(None, in_live, out);
                 }
             }
             NodeKind::Image(im) => {
@@ -83,13 +86,114 @@ impl Node {
                 };
                 out.push((frame, FillRule::NonZero));
             }
-            NodeKind::PlacedDocument(p) => {
+            NodeKind::PlacedDocument(p) if !in_live => {
                 let frame = shapes::rectangle(p.natural()).transformed(p.xf);
                 out.push((frame.to_bezpath(), FillRule::NonZero));
             }
-            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-                crate::live::expand_deep(self, text).push_clip_shapes(text, out);
+            NodeKind::Blend { .. }
+            | NodeKind::Envelope { .. }
+            | NodeKind::Mesh(_)
+            | NodeKind::Repeat(_)
+            | NodeKind::Intertwine { .. }
+            | NodeKind::PlacedDocument(_) => self.push_live_clip_shapes(text, out),
+        }
+    }
+
+    /// The shapes of live object `self`, evaluated one level at a time so that the live objects in
+    /// its art are evaluated only where they add to the region. All of them count against one
+    /// [`crate::live::MAX_GENERATED`]; one past it adds nothing
+    /// ([`crate::live::generation_refusals`]).
+    fn push_live_clip_shapes(&self, text: Outliner, out: &mut Vec<(BezPath, FillRule)>) {
+        use crate::live::{Hooks, MAX_GENERATED, expanded_clip_group, with_generation_budget};
+
+        let hooks = Hooks { outline: text, clipping: true, visible_appearance_only: true, without_masks: true, ..Default::default() };
+        with_generation_budget(MAX_GENERATED, || {
+            if let Some(art) = expanded_clip_group(self, hooks) {
+                art.push_clip_shapes(text, true, out);
             }
+        });
+    }
+
+    /// The box of the region this object clips to as the clipping path of a clip group: the union of
+    /// the boxes `measure` gives the objects that supply its shapes ([`Self::clip_shapes`]). `None`
+    /// when nothing does, as for a clipping path of symbol instances alone.
+    pub(crate) fn clip_shapes_box(&self, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
+        match self.clip_sources() {
+            Some(sources) => sources.into_iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure(n))),
+            None if self.has_clip_shapes() => measure(self),
+            None => None,
+        }
+    }
+
+    /// The objects in this group or layer that supply the shapes it clips to
+    /// ([`Self::clip_shapes`]), at any depth of the groups and layers in it. `None` for any other
+    /// object, which supplies its own.
+    pub(crate) fn clip_sources(&self) -> Option<Vec<&Arc<Node>>> {
+        fn push<'a>(holder: &'a Node, out: &mut Vec<&'a Arc<Node>>) {
+            for c in holder.clip_members() {
+                if matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+                    push(c, out);
+                } else if c.has_clip_shapes() {
+                    out.push(c);
+                }
+            }
+        }
+        matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }).then(|| {
+            let mut out = vec![];
+            push(self, &mut out);
+            out
+        })
+    }
+
+    /// The objects that a walk over art measures in place of this object when it is the clipping path
+    /// of a clip group: the members of a group or layer that supply its shapes
+    /// ([`Self::clip_shapes`]), at any depth, or this object itself. A nested clip group is given
+    /// whole, to be measured by its own clipping path. None when nothing clips: the clipped art is
+    /// then hidden. For a group that clips by its members' overlap ([`Self::clips_by_overlap`]) these
+    /// are the objects of every member, not their overlap.
+    pub fn clip_objects(self: &Arc<Self>) -> Vec<&Arc<Node>> {
+        if matches!(self.kind, NodeKind::Group { clip: true, .. }) {
+            return vec![self];
+        }
+        match self.clip_sources() {
+            Some(sources) => sources,
+            None if !self.has_clip_shapes() => vec![],
+            None => vec![self],
+        }
+    }
+
+    /// The members of this group or layer that shape the region it clips to: the visible ones after
+    /// a Shaper group's source art, or a clip group's clipping path, shown or hidden. None for other
+    /// objects.
+    fn clip_members(&self) -> impl Iterator<Item = &Arc<Node>> {
+        let members: &[Arc<Node>] = match &self.kind {
+            NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                children.get(usize::from(self.extras().shaper.is_some())..).unwrap_or_default()
+            }
+            _ => &[],
+        };
+        let nested = matches!(self.kind, NodeKind::Group { clip: true, .. });
+        members.iter().filter(move |c| nested || c.visible)
+    }
+
+    /// Whether this object supplies a shape to the region it clips to ([`Self::clip_shapes`]).
+    /// Guides, symbol instances and the hidden objects in a live object supply none. Live objects
+    /// can also supply generated shapes.
+    pub fn has_clip_shapes(&self) -> bool {
+        let any = |nodes: &[Arc<Node>]| nodes.iter().any(|c| c.visible && c.has_clip_shapes());
+        match &self.kind {
+            NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } | NodeKind::SymbolInstance { .. } => false,
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => self.clip_members().any(|c| c.has_clip_shapes()),
+            // Blend steps can generate ordinary paths from guides and show hidden members.
+            NodeKind::Blend { children, .. } => children.len() > 1 || any(children),
+            NodeKind::Envelope { content, .. } => any(content),
+            NodeKind::Intertwine { children } => {
+                any(children) || children.iter().any(|c| c.visible && crate::intertwine::tier_areas(c).next().is_some())
+            }
+            // A clipped Repeater clips to its boundary.
+            NodeKind::Repeat(r) => any(r.repeated()) || matches!(&r.kind, crate::RepeatKind::Repeater(g) if g.clipped),
+            _ => true,
         }
     }
 

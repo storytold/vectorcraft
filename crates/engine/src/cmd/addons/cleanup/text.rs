@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Break Text",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{by?: \"lines\"|\"paragraphs\"|\"words\"|\"glyphs\" (lines), ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} each horizontal point or area type object becomes point type objects, one per line, paragraph, word or glyph, each where its characters were and with their character styles, as one undo step; spaces between pieces go, a paragraph's lines stay lines (a wrapped line ends in a line break), justified lines close up, and a paragraph broken out whole keeps its bullet (not its number; other pieces have no list markers). Type on a path, vertical type, threaded type and area type whose text doesn't fit stay as they are → {ids (the pieces, selected), skipped}",
+            "{by?: \"lines\"|\"paragraphs\"|\"words\"|\"glyphs\" (lines), ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} each horizontal point or area type object becomes point type objects, one per line, paragraph, word or glyph, each where its characters were and with their character styles (pattern tiles and placed gradients stay where they were), as one undo step; spaces between pieces go, a paragraph's lines stay lines (a wrapped line ends in a line break), justified lines close up, and a paragraph broken out whole keeps its bullet (not its number; other pieces have no list markers). Type on a path, vertical type, threaded type and area type whose text doesn't fit stay as they are → {ids (the pieces, selected), skipped}",
             has_selection,
             break_text
         ),
@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Combine Point Text",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} merge one-line horizontal point type into as few objects as it can, every glyph staying where it was: pieces turned and sheared alike, as visible and as locked (their groups and layers included), whose baselines line up (within 0.4 em; the difference becomes baseline shift) join left to right, a space goes between pieces at least half a space apart, and tracking on the character before each piece keeps the spacing; each object keeps its character styles, and the leftmost piece of each run its place and paint, as one undo step → {ids (the objects made, selected), combined (pieces merged into them), warning?, skipped?: [{id, reason}] (character contour scale refusals)}",
+            "{ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} merge one-line horizontal point type into as few objects as it can, every glyph staying where it was: pieces turned and sheared alike, as visible and as locked (their groups and layers included), whose baselines line up (within 0.4 em; the difference becomes baseline shift) join left to right, a space goes between pieces at least half a space apart, and tracking on the character before each piece keeps the spacing; each object keeps its character styles, their pattern tiles and placed gradients staying where they were, and the leftmost piece of each run its place and paint, as one undo step → {ids (the objects made, selected), combined (pieces merged into them), warning?, skipped?: [{id, reason}] (character contour scale refusals)}",
             has_selection,
             combine_text
         ),
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Join Point Text",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} join one-line horizontal point type into one point type object, as one undo step: pieces turned and sheared like the top-left one, and as visible and as locked (their groups and layers included), are read as lines (baselines within 0.4 em of each other), top to bottom, each line's pieces left to right with a space between them; each line becomes a paragraph, left aligned, and keeps the distance between baselines as its leading. The text keeps its character styles; the object takes the top-left piece's place and paint, and the other pieces go → {id (selected), joined (pieces merged into it), lines, warning?, skipped?: [{id, reason}] (character contour scale refusals)}",
+            "{ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} join one-line horizontal point type into one point type object, as one undo step: pieces turned and sheared like the top-left one, and as visible and as locked (their groups and layers included), are read as lines (baselines within 0.4 em of each other), top to bottom, each line's pieces left to right with a space between them; each line becomes a paragraph, left aligned, and keeps the distance between baselines as its leading. The text keeps its character styles, and the pattern tiles and placed gradients of each piece move with its characters; the object takes the top-left piece's place and paint, and the other pieces go → {id (selected), joined (pieces merged into it), lines, warning?, skipped?: [{id, reason}] (character contour scale refusals)}",
             has_selection,
             join_text
         ),
@@ -81,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Split Text at Cursor",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{} while a Type tool edits horizontal point or area type: the text before the selected characters, they and the text after become point type objects of their own (at a cursor: before and after it), each where its characters were, as one undo step; spaces at the ends of each piece go, and editing ends with the pieces selected → {ids}",
+            "{} while a Type tool edits horizontal point or area type: the text before the selected characters, they and the text after become point type objects of their own (at a cursor: before and after it), each where its characters and their pattern tiles and placed gradients were, as one undo step; spaces at the ends of each piece go, and editing ends with the pieces selected → {ids}",
             editing_text,
             split_text
         ),
@@ -347,7 +347,8 @@ impl Source {
 
     /// Move `p` (cut from byte `a`) so the glyph of its first character lands where it was drawn.
     /// A piece of several lines that starts inside a left-aligned line takes a first-line indent,
-    /// so its later lines stay where they were too.
+    /// so its later lines stay where they were too. The pattern tiles and placed gradients of its
+    /// characters, which are in the object's space, stay where they were drawn.
     fn place(&self, p: &mut TextObject, a: usize) -> Option<()> {
         let lay = layout(p);
         let mut shift: Vec2 = glyph_at(&self.lay, a)? - glyph_at(&lay, 0)?;
@@ -365,6 +366,7 @@ impl Source {
             }
         }
         p.xf = self.t.xf * Affine::translate(shift);
+        p.runs.iter_mut().for_each(|r| r.style.transform_placed_paints(Affine::translate(-shift)));
         Some(())
     }
 }
@@ -473,6 +475,8 @@ struct Piece {
     turn: [f64; 4],
     /// Where its first character's glyph starts on its baseline, in that frame.
     at: Point,
+    /// Its first character's pen position in its own text space.
+    pen: Point,
     /// Where its last glyph ends along the line, in that frame.
     end: f64,
     /// Its first character's size.
@@ -490,7 +494,7 @@ impl Piece {
             return Ok(None);
         }
         let mut t = (**t).clone();
-        t.try_scale_text_attributes()?;
+        t.try_scale_text_attributes_to_join()?;
         Ok(Self::from_scaled(d, id, t).map(|piece| (piece, node)))
     }
 
@@ -511,7 +515,7 @@ impl Piece {
             return None;
         }
         let state = d.ancestry(id)?.iter().filter_map(|i| d.node(*i)).fold((true, true), |(v, u), n| (v && n.visible, u && !n.locked));
-        Some(Self { id, t, state, turn: [a, b, c, dd], at, end: at.x + end, size, pens })
+        Some(Self { id, t, state, turn: [a, b, c, dd], at, pen: first, end: at.x + end, size, pens })
     }
 
     /// Whether `o` is turned and sheared alike.
@@ -558,11 +562,25 @@ fn space_width(style: &CharStyle) -> f64 {
     layout(&probe).glyphs.first().map_or(style.size * 0.25, |g| g.advance)
 }
 
+/// Give the pattern tiles and placed gradients of each run the exact places of the run before it
+/// where they are within rounding of them, so that runs painted alike become one.
+fn snap_paints(runs: &mut [TextRun]) {
+    for i in 1..runs.len() {
+        if let Some([before, run]) = runs.get_mut(i - 1..=i) {
+            run.style.snap_placed_paints(&before.style);
+        }
+    }
+}
+
 /// `chain` (pieces left to right on one line) as one point type object whose glyphs land where
-/// theirs were, or the index of the first piece that can't join the ones before it so.
+/// theirs were, with their pattern tiles and placed gradients, or the index of the first piece that
+/// can't join the ones before it so.
 fn merge(chain: &[&Piece]) -> std::result::Result<TextObject, usize> {
     let Some(first) = chain.first() else { return Err(0) };
-    let mut runs = vec![];
+    let [a, b, c, d] = first.turn;
+    let base = Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::translate(first.at.to_vec2());
+    let to_base = base.inverse();
+    let mut runs: Vec<TextRun> = vec![];
     // Each piece's first byte, and the byte range of the character before it (whose tracking sets
     // the gap).
     let (mut starts, mut before) = (vec![], vec![]);
@@ -570,8 +588,9 @@ fn merge(chain: &[&Piece]) -> std::result::Result<TextObject, usize> {
     for (k, p) in chain.iter().enumerate() {
         if let Some(prev) = k.checked_sub(1).and_then(|i| chain.get(i)) {
             let starts_blank = p.t.plain_text().starts_with(char::is_whitespace);
-            let last = prev.t.runs.iter().rev().find(|r| !r.text.is_empty()).map(|r| r.style.clone()).unwrap_or_default();
+            let mut last = prev.t.runs.iter().rev().find(|r| !r.text.is_empty()).map(|r| r.style.clone()).unwrap_or_default();
             if !text.ends_with(char::is_whitespace) && !starts_blank && p.at.x - prev.end >= 0.5 * space_width(&last) {
+                last.transform_placed_paints(to_base * prev.t.xf);
                 runs.push(vectorcraft_doc::TextRun::new(" ", last));
                 text.push(' ');
             }
@@ -584,14 +603,14 @@ fn merge(chain: &[&Piece]) -> std::result::Result<TextObject, usize> {
         for r in &p.t.runs {
             let mut r = r.clone();
             r.style.baseline_shift += shift;
+            r.style.transform_placed_paints(to_base * p.t.xf);
             text.push_str(&r.text);
             runs.push(r);
         }
     }
+    snap_paints(&mut runs);
     let mut m = first.t.clone();
     m.set_all_paras(ParaStyle { justify: Justify::Left, ..first.t.para.clone() });
-    let [a, b, c, d] = first.turn;
-    let base = Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::translate(first.at.to_vec2());
     m.xf = base;
     m.runs = runs;
     m.ruby.clear();
@@ -635,6 +654,7 @@ fn merge(chain: &[&Piece]) -> std::result::Result<TextObject, usize> {
         }
     }
     m.xf = base * Affine::translate((-x0, 0.0));
+    m.runs.iter_mut().for_each(|r| r.style.transform_placed_paints(Affine::translate((x0, 0.0))));
     Ok(m)
 }
 
@@ -755,6 +775,8 @@ fn join_text(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other(reason.into()));
     };
     let mut runs: Vec<vectorcraft_doc::TextRun> = vec![];
+    // Each piece's first run, and where its first glyph is in its own text space.
+    let mut heads: Vec<(usize, Point)> = vec![];
     let mut prev_y = None;
     for line in &lines {
         let y = line.first().map_or(top.at.y, |p| p.at.y);
@@ -771,6 +793,7 @@ fn join_text(s: &mut Session, p: &Value) -> Result<Value> {
             if k > 0 && !blank {
                 runs.push(vectorcraft_doc::TextRun::new(" ", last(&runs)));
             }
+            heads.push((runs.len(), piece.pen));
             runs.extend(piece.t.runs.iter().cloned());
         }
         if let Some(l) = leading {
@@ -781,15 +804,34 @@ fn join_text(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut m = top.t.clone();
     m.set_all_paras(ParaStyle { justify: Justify::Left, ..top.t.para.clone() });
-    m.runs = runs;
+    m.runs.clone_from(&runs);
     edit::normalize(&mut m.runs);
     m.ruby.clear();
     // The top-left piece's first glyph stays where it was.
     let [a, b, c, dd] = top.turn;
     let base = Affine::new([a, b, c, dd, 0.0, 0.0]) * Affine::translate(top.at.to_vec2());
     m.xf = base;
-    let x0 = glyph_starting(&layout(&m), 0).map_or(0.0, |g| g.x);
+    let lay = layout(&m);
+    let x0 = glyph_starting(&lay, 0).map_or(0.0, |g| g.x);
     m.xf = base * Affine::translate((-x0, 0.0));
+    // Each piece's pattern tiles and placed gradients move with its characters; a space or return
+    // added after it takes them as they are on its last character.
+    let mut pens = std::collections::BTreeMap::new();
+    for g in lay.glyphs.iter().filter(|g| g.len > 0) {
+        pens.entry(g.byte).or_insert(g.origin);
+    }
+    let mut heads = heads.into_iter().peekable();
+    let (mut byte, mut moved) = (0, Vec2::ZERO);
+    for (i, r) in runs.iter_mut().enumerate() {
+        if let Some((_, was)) = heads.next_if(|(run, _)| *run == i) {
+            moved = pens.range(..=byte).next_back().map_or(Vec2::ZERO, |(_, now)| *now - was);
+        }
+        r.style.transform_placed_paints(Affine::translate(moved));
+        byte += r.text.len();
+    }
+    snap_paints(&mut runs);
+    edit::normalize(&mut runs);
+    m.runs = runs;
     refresh_bounds(&mut m);
     let id = top.id;
     let gone: Vec<NodeId> = lines.iter().flatten().map(|p| p.id).filter(|g| *g != id).collect();

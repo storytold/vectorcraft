@@ -379,6 +379,13 @@ pub fn pdf_with_content(private: &[u8], page: &str, content: &str) -> Vec<u8> {
     with_private(private, page, "AIPDFPrivateData", "", content)
 }
 
+/// [`ai`] whose page has the colour spaces `color_spaces` (`/CS0 [/ICCBased 7 0 R]`) in its
+/// resources, with `extra` objects after the two private data streams (numbered from 7 on).
+pub fn ai_with_color_spaces(private: &[u8], page: &str, color_spaces: &str, extra: &[&str]) -> Vec<u8> {
+    let (first, second) = private.split_at(private.len() / 2);
+    with_parts_and(&[first, second], page, "AIPrivateData", "", "", "", (color_spaces, extra))
+}
+
 /// The file of [`ai`] and [`pdf`], with `private` in the streams `{key}1` and `{key}2`, `entries`
 /// more in the page dictionary and `content` more in its content stream's dictionary.
 fn with_private(private: &[u8], page: &str, key: &str, entries: &str, content: &str) -> Vec<u8> {
@@ -394,6 +401,13 @@ fn with_private_streams(private: &[u8], page: &str, key: &str, entries: &str, co
 /// [`with_private_streams`] with the private data in `parts`, one stream each, under `{key}1`,
 /// `{key}2`, ….
 fn with_parts(parts: &[&[u8]], page: &str, key: &str, entries: &str, content: &str, streams: &str) -> Vec<u8> {
+    with_parts_and(parts, page, key, entries, content, streams, ("", &[]))
+}
+
+/// [`with_parts`] with `color_spaces` in the page's resources and `extra` objects after the parts.
+fn with_parts_and(parts: &[&[u8]], page: &str, key: &str, entries: &str, content: &str, streams: &str, more: (&str, &[&str])) -> Vec<u8> {
+    let (color_spaces, extra) = more;
+    let color_spaces = if color_spaces.is_empty() { String::new() } else { format!("/ColorSpace << {color_spaces} >> ") };
     let stream = |part: &[u8], more: &str| {
         let mut s = format!("<< /Length {} {more}>>\nstream\n", part.len()).into_bytes();
         s.extend_from_slice(part);
@@ -406,7 +420,7 @@ fn with_parts(parts: &[&[u8]], page: &str, key: &str, entries: &str, content: &s
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] {entries} /Contents 4 0 R \
-             /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> \
+             /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> {color_spaces}>> \
              /PieceInfo << /{PIECE} << /Private << {refs}/NumBlock {} >> >> >> >>",
             parts.len()
         )
@@ -414,6 +428,7 @@ fn with_parts(parts: &[&[u8]], page: &str, key: &str, entries: &str, content: &s
         stream(page.as_bytes(), content),
     ];
     objects.extend(parts.iter().map(|part| stream(part, streams)));
+    objects.extend(extra.iter().map(|o| o.as_bytes().to_vec()));
     let mut out = b"%PDF-1.5\n".to_vec();
     let mut offsets = vec![];
     for (i, o) in objects.iter().enumerate() {

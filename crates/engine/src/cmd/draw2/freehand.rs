@@ -527,7 +527,7 @@ fn no_stroke(name: &str) -> EngineError {
 fn set_brush(d: &mut Document, id: NodeId, name: &str) {
     if let Some(st) = d.node_mut(id).and_then(|n| n.appearance.stroke_mut()) {
         if st.brush.as_deref() != Some(name) {
-            st.brush_options.clear();
+            st.clear_brush_options();
         }
         st.brush = Some(name.to_string());
     }
@@ -548,7 +548,7 @@ fn dot_strokes(items: &mut [vectorcraft_doc::AppearanceItem]) {
             st.start_arrow = None;
             st.end_arrow = None;
             st.brush = None;
-            st.brush_options.clear();
+            st.clear_brush_options();
         }
     }
 }

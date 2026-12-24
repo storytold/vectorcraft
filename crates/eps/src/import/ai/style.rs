@@ -154,6 +154,12 @@ const PATHFINDER_COMMANDS: [&str; 12] = [
     "pathfinder.softMix",
 ];
 
+/// The `Command` number of Effect › Pathfinder effect `id` ([`PATHFINDER_COMMANDS`]).
+pub(crate) fn pathfinder_command(id: &str) -> Option<i64> {
+    let at = PATHFINDER_COMMANDS.iter().position(|known| *known == id)?;
+    i64::try_from(at).ok()
+}
+
 /// The keys of an Effect › Pathfinder filter's dictionary besides `Command` and `DisplayString`,
 /// each with the kind and the one value read: its Pathfinder Options, Soft Mix's mix and the Trap
 /// settings. Every operation needs each of them at this value, even where the operation doesn't use
@@ -189,8 +195,11 @@ pub(super) struct ArtStyle {
     /// (and Pathfinder effects when it has no fills or strokes): what any object is read with. Type takes the other plain styles too (its drawn look
     /// can't be retyped), paths and compound paths [`Self::stacked`] ones; other objects keep their drawn look, which is the app's own rendering.
     pub simple: bool,
-    /// It would be [`Self::simple`] but for a Stroke Style filter's variable width written as one
-    /// centered array ([`centered_widths`]): an object whose drawn look is empty takes it with its profile.
+    /// A Stroke Style filter in it has a variable width written as one centered array
+    /// ([`centered_widths`]): an object other than type takes the style with its profile where it
+    /// draws as its drawn look, or where that look is empty.
+    pub centered: bool,
+    /// It would be [`Self::simple`] but for being [`Self::centered`].
     pub uneven: bool,
     /// It is several fills and strokes in solid colours, gradients or patterns (strokes without a
     /// brush or a pattern), each with its own visibility, opacity and blend mode but no effects of its own, under
@@ -2045,10 +2054,10 @@ fn style(filters: &[Filter]) -> ArtStyle {
         && (!st.moves_outline() || st.effects.len() == 1)
         // Pathfinder effects on a group with no fills or strokes of its own (`styled` checks the group).
         && (!st.pathfinder || st.items.is_empty());
-    // A stroke with one centered width array comes in as the drawn look, which holds the outline as the file draws it.
-    let centered = filters.iter().any(centered_widths);
-    (st.simple, st.uneven) = (simple && !centered, simple && centered);
-    st.stacked = !centered
+    // A stroke with one centered width array is checked against the drawn look, which holds the outline as the file draws it.
+    st.centered = filters.iter().any(centered_widths);
+    (st.simple, st.uneven) = (simple && !st.centered, simple && st.centered);
+    st.stacked = !st.uneven
         && st.plain
         && !st.pathfinder
         && !st.moves_outline()

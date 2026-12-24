@@ -126,7 +126,7 @@ fn bilevel_process_and_spot_use_coverage_in_embed_link_and_tiny() {
             let opts = ExportOptions { profile, artboard: Some(0), ..Default::default() };
             let embedded = export_full(&d, &opts, None);
             assert_eq!(rendered(&embedded.svg), ([255, 0, 0, 255], [255, 255, 255, 255]), "{}", embedded.svg);
-            assert!(!embedded.svg.contains("colorize-image"), "single images stay inline");
+            assert!(!embedded.svg.contains("data-vc-shared-image"), "single images stay inline");
             assert_eq!(embedded.svg.contains("<mask id=\"colorize-mask"), profile == Profile::Svg11);
             assert!(embedded.svg.contains("image-rendering=\"pixelated\""));
             let linked = export_full(&d, &ExportOptions { images: ImageMode::Link, ..opts }, None);
@@ -392,7 +392,7 @@ fn a_black_and_white_colorized_image_keeps_hard_pixels_at_a_fractional_scale() {
         for (doc, shared) in [(&d, false), (&twice, true)] {
             let what = format!("{:?}, {:?}, shared {shared}", opts.profile, opts.styling);
             let svg = export_full(doc, &opts, None).svg;
-            assert_eq!(svg.contains("id=\"colorize-image"), shared, "{what}: {svg}");
+            assert_eq!(svg.contains("data-vc-shared-image"), shared, "{what}: {svg}");
             let hard = across(&svg, FRACTIONAL);
             assert_eq!(hard.len(), 98, "{what}");
             assert!(hard.contains(&[255, 0, 0, 255]) && hard.contains(&[255, 255, 255, 255]), "{what}: {hard:?}");

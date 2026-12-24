@@ -477,6 +477,143 @@ fn color_indicators_show_the_nearest_cmyk_color_in_a_cmyk_document() {
     }
 }
 
+/// A gradient between two spot inks shows them printed over each other in the indicators and on
+/// the Gradient panel's ramp, which follows the stops being edited; the stored gradient is as it was.
+#[test]
+fn gradients_between_spot_inks_show_their_overprint() {
+    use crate::panels::gradient::{app_stops, editor_stops, ramp_sampler};
+    use vectorcraft_color::{Gradient, GradientKind, GradientStop, Swatch};
+    let mut app = app();
+    let colors = [("Warm", Color::rgb(1.0, 0.3, 0.0)), ("Ink", Color::BLACK)];
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    for (name, color) in colors {
+        doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+    }
+    let stops = colors.into_iter().zip([0.0, 1.0]).map(|((name, c), at)| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, c) });
+    let gradient = Gradient::new(GradientKind::Linear, stops.collect());
+    let stored = Paint::Gradient(Box::new(GradientPaint::new(gradient.clone())));
+    let near = |c: Color, want: [f32; 3]| c.to_rgb().into_iter().zip(want).all(|(a, b)| (a - b).abs() < 0.005);
+
+    let Paint::Gradient(shown) = indicator_paint(&app, &stored) else { panic!("a gradient indicator") };
+    assert!(near(shown.gradient.sample(0.5).0, [0.5, 0.325, 0.25]), "{:?}", shown.gradient.sample(0.5));
+
+    let spots = vectorcraft_doc::inks::SpotInks::of(&app.session.active().unwrap().doc, &gradient);
+    let mut edited = editor_stops(&gradient.stops);
+    // A stop added in the middle takes the color the ramp has there.
+    let mut with = edited.clone();
+    with.color.insert(1, with.color[0]);
+    (with.color[1].tag, with.color[1].location) = (0, 0.5);
+    let added = app_stops(&gradient, &gradient.stops, &with, spots.as_ref())[1].color;
+    assert!(near(added, [0.5, 0.325, 0.25]), "{added:?}");
+    let ramp = ramp_sampler(gradient.clone(), &gradient.stops, gradient.stops.clone(), spots);
+    assert!(near(ramp(&edited, 0.5).0, [0.5, 0.325, 0.25]), "{:?}", ramp(&edited, 0.5));
+    // The midpoint moved to a quarter: the same mix is there.
+    edited.color[0].midpoint = 0.25;
+    assert!(near(ramp(&edited, 0.25).0, [0.5, 0.325, 0.25]), "{:?}", ramp(&edited, 0.25));
+
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.swatches.iter_mut().filter(|w| w.name == "Ink").for_each(|w| w.spot = false);
+    let Paint::Gradient(shown) = indicator_paint(&app, &stored) else { panic!("a gradient indicator") };
+    assert_eq!(shown.gradient, gradient, "with a process color the stops mix evenly");
+}
+
+/// Beside a mix of two spot inks, a span to a process color shows display colors in an RGB document
+/// and inks in a CMYK one, also when every stop is CMYK.
+#[test]
+fn mixed_gradient_process_span_samples_in_document_color_mode() {
+    use crate::panels::gradient::{app_stops, editor_stops, ramp_sampler};
+    use vectorcraft_color::gradient::Ramp;
+    use vectorcraft_color::{Gradient, GradientKind, GradientStop, Swatch};
+    use vectorcraft_doc::{ColorMode, inks::SpotInks};
+
+    let mut app = app();
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    let a = Color::cmyk(1.0, 0.2, 0.0, 0.0);
+    let b = Color::cmyk(1.0, 0.0, 0.5, 0.0);
+    let process = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    for (name, color) in [("A", a), ("B", b)] {
+        doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+    }
+    let gradient = Gradient::new(
+        GradientKind::Linear,
+        vec![
+            GradientStop { swatch: Some("A".into()), ..GradientStop::new(0.0, a) },
+            GradientStop { swatch: Some("B".into()), ..GradientStop::new(0.5, b) },
+            GradientStop::new(1.0, process),
+        ],
+    );
+    let original = editor_stops(&gradient.stops);
+    let mut edited = original.clone();
+    edited.color.insert(2, edited.color[1]);
+    (edited.color[2].tag, edited.color[2].location) = (0, 0.75);
+    let ink_mix = b.lerp_keep_model(&process, 0.5);
+    let [r, g, b, _] = Ramp::new(&gradient, &Color::to_rgb).at(0.75);
+    let display_mix = Color::from_display_rgb([r, g, b]);
+
+    for (mode, want) in [(ColorMode::Rgb, display_mix), (ColorMode::Cmyk, ink_mix)] {
+        doc.color_mode = mode;
+        let spots = SpotInks::of(doc, &gradient).unwrap();
+        assert!(spots.mixed(&gradient).unwrap().mixes_as_inks(), "the shown stops are all CMYK");
+        let added = app_stops(&gradient, &gradient.stops, &edited, Some(&spots));
+        let matches = |got: Color| {
+            assert_eq!(got.model(), want.model());
+            match mode {
+                ColorMode::Rgb => {
+                    let ([r, g, b], [wr, wg, wb]) = (got.to_rgb(), want.to_rgb());
+                    assert!((r - wr).abs() < 0.005 && (g - wg).abs() < 0.005 && (b - wb).abs() < 0.005, "{got:?} against {want:?}");
+                }
+                ColorMode::Cmyk => assert_eq!(got, want),
+            }
+        };
+        matches(added[2].color);
+        assert!(added[2].swatch.is_none());
+        let ramp = ramp_sampler(gradient.clone(), &gradient.stops, gradient.stops.clone(), Some(spots));
+        matches(ramp(&original, 0.75).0);
+    }
+}
+
+/// In a CMYK document the ramp separates the stored colors of two spot inks, as the canvas does,
+/// also for a stop inserted between them; without two spot inks it shows the colors given to show.
+#[test]
+fn cmyk_spot_ramp_mixes_stored_colors() {
+    use crate::panels::gradient::{app_stops, editor_stops, ramp_sampler};
+    use vectorcraft_color::{Gradient, GradientKind, GradientStop, Swatch};
+    use vectorcraft_doc::ColorMode;
+    use vectorcraft_doc::inks::{SpotInks, shown_gradient};
+
+    let mut app = app();
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.color_mode = ColorMode::Cmyk;
+    let colors = [("Spot Red", Color::rgb(1.0, 0.0, 0.0)), ("Spot Blue", Color::rgb(0.0, 0.0, 1.0))];
+    for (name, color) in colors {
+        doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+    }
+    let stops =
+        colors.into_iter().zip([0.0, 1.0]).map(|((name, color), at)| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) });
+    let gradient = Gradient::new(GradientKind::Linear, stops.collect());
+    // Duller colors stand for the printable ones the slider shows, so their inks differ from the stored colors'.
+    let mut shown = gradient.clone();
+    (shown.stops[0].color, shown.stops[1].color) = (Color::rgb(0.7, 0.3, 0.3), Color::rgb(0.3, 0.3, 0.7));
+    let edited = editor_stops(&shown.stops);
+    let want = shown_gradient(doc, &gradient).unwrap().sample_keep_model(0.5);
+    let spots = SpotInks::of(doc, &gradient);
+    let ramp = ramp_sampler(gradient.clone(), &gradient.stops, shown.stops.clone(), spots.clone());
+    assert_eq!(ramp(&edited, 0.5), want);
+
+    let mut with = edited.clone();
+    with.color.insert(1, with.color[0]);
+    (with.color[1].tag, with.color[1].location) = (0, 0.5);
+    let added = app_stops(&gradient, &gradient.stops, &with, spots.as_ref())[1].color;
+    let shown_added = app_stops(&gradient, &shown.stops, &with, spots.as_ref())[1].color;
+    assert_ne!(added, shown_added);
+    assert!(ramp(&with, 0.5).0.to_rgb().into_iter().zip(added.to_rgb()).all(|(a, b)| (a - b).abs() < 0.005));
+
+    doc.swatches.iter_mut().filter(|swatch| swatch.name == "Spot Blue").for_each(|swatch| swatch.spot = false);
+    let spots = SpotInks::of(doc, &gradient);
+    let ramp = ramp_sampler(gradient.clone(), &gradient.stops, shown.stops.clone(), spots);
+    assert_eq!(ramp(&edited, 0.5), shown.sample(0.5));
+}
+
 /// A CMYK document's gradient indicators show the nearest printable colour for each RGB or Lab
 /// stop while the stored gradient keeps its own colours.
 #[test]

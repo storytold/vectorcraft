@@ -11,12 +11,13 @@ workspace = true
 
 [features]
 default = ["wgpu", "accessibility"]
-wgpu = ["eframe/wgpu", "dep:winsafe"]
+wgpu = ["eframe/wgpu", "dep:vectorcraft-overlay-gpu", "dep:winsafe"]
 accessibility = ["eframe/accesskit"]
 
 [dependencies]
-vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif"] }
+vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif", "avif"] }
 vectorcraft-ui-egui = { workspace = true }
+vectorcraft-overlay-gpu = { workspace = true, optional = true }
 vectorcraft-text = { workspace = true }
 # Shared across the Craft suite: the UI runtime and its eframe hooks, settings, control server, file dialogs, the window
 # frame policy and placement store (so VectorCraft matches the rest on Linux, see #217), printing and
@@ -46,7 +47,7 @@ clipboard-win = { workspace = true }
 # Reads a print queue's Standard TCP/IP RAW port for the direct-PDF transport (src/direct_pdf.rs),
 # and writes the setting the Explorer thumbnail handler reads (src/windows_explorer_icons.rs).
 # MIT, already in the build through the update client.
-winreg = "0.55"
+winreg = "0.56"
 # Which GPU drives which display (EnumDisplayDevices, src/gpu.rs), so the window is drawn on the
 # GPU that shows it: drawing on a GPU without a monitor reset the display driver. Safe wrappers over
 # Win32 (MIT); the `user` feature is User32.dll only. Only the wgpu renderer chooses an adapter.

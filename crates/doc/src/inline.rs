@@ -10,7 +10,7 @@ use craft_geom::{Affine, Rect};
 
 use crate::dependencies::dependency_order as components;
 use crate::symbols::SymbolNames;
-use crate::{Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes, TextObject};
+use crate::{Document, Node, NodeId, NodeKind, Scaling, Symbol, SymbolBoxes, TextObject, TextRun};
 
 /// The document key under which the app records each symbol's natural size (`{name: [w, h]}`).
 pub const SYMBOL_SIZES: &str = "symbolSizes";
@@ -30,7 +30,36 @@ fn usable(r: Option<Rect>) -> Option<Rect> {
     r.filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) && r.width() >= 0.0 && r.height() > 1e-9)
 }
 
+/// How an inline graphic places its symbol's art ([`Document::inline_placement`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InlinePlacement {
+    /// Symbol space → where the type shows the art.
+    pub xf: Affine,
+    /// What the strokes and dashes in the art scale by: the mean scale the type gives the art's
+    /// natural size. The stretch from symbol space to that size leaves them as they are, as it does
+    /// in an instance of the symbol.
+    pub stroke_scale: f64,
+}
+
+impl InlinePlacement {
+    /// What scales with the art besides its geometry: strokes and dashes, by `stroke_scale`.
+    pub fn scaling(self) -> Scaling {
+        Scaling { strokes: true, stroke_scale: Some(self.stroke_scale), ..Scaling::default() }
+    }
+
+    /// Places `art`, a copy of the symbol's art in symbol space.
+    pub fn place(self, art: &mut Node) {
+        art.transform(self.xf, self.scaling());
+    }
+}
+
 impl Document {
+    /// How an inline graphic of the symbol named `symbol` places its art when the type maps the
+    /// art at its natural size by `type_xf`: the type's transform times the graphic's in the type.
+    pub fn inline_placement(&self, symbol: &str, type_xf: Affine) -> InlinePlacement {
+        InlinePlacement { xf: type_xf * self.symbol_natural_xf(symbol), stroke_scale: type_xf.determinant().abs().sqrt() }
+    }
+
     /// Symbol space → the symbol's art at its natural size. Symbols made in the app keep their
     /// art in a 20 × 20 square around the origin and their size as drawn in the document's
     /// `symbolSizes` (an instance is placed with that scale); other symbols are as they are.
@@ -113,6 +142,13 @@ impl Document {
     pub fn resolve_text_inline(&self, t: &mut TextObject) -> bool {
         let bounds = self.inline_bounds();
         resolve_runs(t, &|name| bounds.bounds(name))
+    }
+
+    /// Fill in the art bounds of the inline graphics in `runs` ([`Self::inline_art_bounds`]), such
+    /// as copied type read from JSON, which holds none; returns whether any changed.
+    pub fn resolve_runs_inline(&self, runs: &mut [TextRun]) -> bool {
+        let bounds = self.inline_bounds();
+        fill_bounds(runs, &|name| bounds.bounds(name))
     }
 
     /// Resolve the inline graphics of every text object in the document (after opening a document
@@ -262,18 +298,25 @@ fn stale_by(t: &TextObject, bounds: &dyn Fn(&str) -> Option<Rect>) -> bool {
 /// Gives `t`'s inline graphics the bounds `bounds` gives their symbols; returns whether any changed
 /// (the text's cached layout is then cleared).
 fn resolve_runs(t: &mut TextObject, bounds: &dyn Fn(&str) -> Option<Rect>) -> bool {
+    let changed = fill_bounds(&mut t.runs, bounds);
+    if changed {
+        t.cached_bounds = None;
+        t.cached_baselines.clear();
+        t.cached_ink = None;
+    }
+    changed
+}
+
+/// Gives the inline graphics in `runs` the bounds `bounds` gives their symbols; returns whether any
+/// changed.
+fn fill_bounds(runs: &mut [TextRun], bounds: &dyn Fn(&str) -> Option<Rect>) -> bool {
     let mut changed = false;
-    for a in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
+    for a in runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
         let b = bounds(&a.symbol);
         if a.bounds != b {
             a.bounds = b;
             changed = true;
         }
-    }
-    if changed {
-        t.cached_bounds = None;
-        t.cached_baselines.clear();
-        t.cached_ink = None;
     }
     changed
 }

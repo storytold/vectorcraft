@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2, normalize_deg, union_opt};
 
+use crate::pattern::MaskScope;
 use crate::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 
 /// Angles closer than this (degrees) are the same.
@@ -104,6 +105,14 @@ pub fn transformed_angle(angle: f64, a: Affine) -> f64 {
     }
 }
 
+/// Whether `xf` tilts its axes out of perpendicular (a shear / skew).
+pub fn has_shear(xf: Affine) -> bool {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    let lx = a.hypot(b);
+    let ly = c.hypot(d);
+    lx > 1e-9 && ly > 1e-9 && (a * c + b * d).abs() > 1e-6 * lx * ly
+}
+
 /// The turn (counter-clockwise degrees) from the boxes of art placed by a symbol instance's
 /// transform `xf` to the instance's own box at `angle`: 0 while the box turns with the transform,
 /// otherwise the change Reset Bounding Box made to it. Under a mirroring `xf` the instance's box can
@@ -114,23 +123,32 @@ pub fn placed_turn(angle: f64, xf: Affine) -> f64 {
     if turn.is_finite() && turn.abs() > EPS_DEG { turn } else { 0.0 }
 }
 
+impl MaskScope {
+    /// [`Node::turn_boxes`] of `n`, taken from this scope: the boxes that [`MaskScope::transform`]
+    /// turns.
+    pub fn turn_boxes(self, n: &mut Node, by: f64) {
+        let scope = self.at(n);
+        if !n.is_layer() {
+            let a = normalize_deg(n.bbox_angle + by);
+            n.bbox_angle = if a.abs() <= EPS_DEG { 0.0 } else { a };
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            scope.turn_boxes(Arc::make_mut(c), by);
+        }
+        if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+            && scope.moves(m)
+        {
+            scope.mask_art().turn_boxes(Arc::make_mut(&mut m.art), by);
+        }
+    }
+}
+
 impl Node {
     /// Turns the box of this object, and of every object that turns with it ([`Node::transform`]:
-    /// its children and the art of a linked opacity mask), by `by` degrees counter-clockwise.
-    /// Layers have no box.
+    /// its children and the art of the opacity masks that move with it, [`MaskScope`]), by `by`
+    /// degrees counter-clockwise. Layers have no box.
     pub fn turn_boxes(&mut self, by: f64) {
-        if !self.is_layer() {
-            let a = normalize_deg(self.bbox_angle + by);
-            self.bbox_angle = if a.abs() <= EPS_DEG { 0.0 } else { a };
-        }
-        for c in self.children_mut().into_iter().flatten() {
-            Arc::make_mut(c).turn_boxes(by);
-        }
-        if let Some(m) = self.extras_if_any().and_then(|e| e.mask.as_mut())
-            && m.linked
-        {
-            Arc::make_mut(&mut m.art).turn_boxes(by);
-        }
+        MaskScope::default().turn_boxes(self, by);
     }
 
     /// This object's center point (Attributes panel › Show Center), symbol instances measured by
@@ -266,7 +284,7 @@ impl Node {
 
     /// Whether this is a clip group or clip layer that shows no art ([`Node::shows_art`]), whatever
     /// its own visibility.
-    fn is_clip_without_art(&self) -> bool {
+    pub(crate) fn is_clip_without_art(&self) -> bool {
         matches!(self.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. }) && !self.shows_drawn_art()
     }
 
@@ -318,8 +336,11 @@ impl Node {
                     let placed = clip.in_measuring_frame(a, frame);
                     return placed.clip_box(Some(symbols));
                 }
-                let stroked = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || clip.extras().clip_pieces;
-                clip.bounds_after_transform(symbols, a, visual && stroked, frame)
+                if visual && clip.strokes_past_clip() {
+                    clip.bounds_after_transform(symbols, a, true, frame)
+                } else {
+                    clip.clip_shapes_box(&|n| n.bounds_after_transform(symbols, a, false, frame))
+                }
             }
             _ if selection && a == Affine::IDENTITY => {
                 if visual {
@@ -339,7 +360,11 @@ impl Node {
                     path.bounds()
                 });
                 if visual {
-                    crate::blend::visual_bounds(children, spine, keys, Some(symbols), |key| key.bounds_after_transform(symbols, a, false, frame))
+                    let turned = spec.turns_steps() || !crate::pattern::keeps_axes(a);
+                    let outset = crate::live::max_outset_turned(children, Some(symbols), turned);
+                    crate::blend::visual_bounds(children, spine, keys, outset, Some(symbols), |key| {
+                        key.bounds_after_transform(symbols, a, false, frame)
+                    })
                 } else {
                     union_opt(keys, spine)
                 }
@@ -347,7 +372,7 @@ impl Node {
             NodeKind::Repeat(repeat) if frame => repeat.bounds_in_frame(symbols, a, visual),
             NodeKind::SymbolInstance { symbol, xf } if frame && self.projection().is_none() => {
                 if let Some(bounds) = symbols.live_placement_in_frame(self, symbol, *xf, a, visual) {
-                    let outset = if visual { self.appearance.outset() + symbols.scaled_brush_pad(symbol, self.art_stroke_scale()) } else { 0.0 };
+                    let outset = if visual { self.appearance.outset() + symbols.scaled_brush_pad(self, symbol) } else { 0.0 };
                     return Some(bounds.inflate(outset, outset));
                 }
                 self.transformed_bounds(symbols, a, visual, frame)
@@ -594,6 +619,43 @@ mod tests {
     }
 
     #[test]
+    fn turn_boxes_turns_the_unlinked_masks_of_design_copies_in_a_graph() {
+        let mut d = Document::new(500.0, 500.0);
+        let mut path = || Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let unlinked = |art: Node| {
+            let mut mask = crate::OpacityMask::new(art, true);
+            mask.linked = false;
+            Some(Box::new(mask))
+        };
+        // The mask of `n` and the mask inside its art.
+        let mask_angles = |n: &Node| {
+            let art = &n.extras().mask.as_ref().unwrap().art;
+            (art.bbox_angle, art.extras().mask.as_ref().unwrap().art.bbox_angle)
+        };
+        let (mut held, mut copy) = (path(), path());
+        held.extras_mut().mask = unlinked(path());
+        copy.extras_mut().mask = unlinked(held);
+        let plain = copy.clone();
+        copy.extras_mut().graph_design_art = true;
+        for (n, turned) in [(&copy, 20.0), (&plain, 0.0)] {
+            let mut graph = Node::group(NodeId(900), vec![Arc::new(n.clone())]);
+            graph.extras_mut().graph = Some(Box::default());
+            graph.turn_boxes(20.0);
+            let member = &graph.children().unwrap()[0];
+            assert!(close(graph.bbox_angle, 20.0) && close(member.bbox_angle, 20.0));
+            assert_eq!(mask_angles(member), (turned, turned), "in a graph");
+
+            let mut child = n.clone();
+            MaskScope::GRAPH.turn_boxes(&mut child, 20.0);
+            assert_eq!((child.bbox_angle, mask_angles(&child)), (20.0, (turned, turned)), "a graph's child");
+
+            let mut alone = n.clone();
+            alone.turn_boxes(20.0);
+            assert_eq!((alone.bbox_angle, mask_angles(&alone)), (20.0, (0.0, 0.0)), "on its own");
+        }
+    }
+
+    #[test]
     fn transform_review_blend_keys_keep_their_layout_in_box_axes() {
         let mut d = Document::new(100.0, 100.0);
         let fill = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
@@ -737,5 +799,27 @@ mod tests {
         assert!(close(b.angle, 30.0));
         assert!(close(b.rect.width(), 40.0) && close(b.rect.height(), 10.0), "the bar, not the 20 × 20 square: {b:?}");
         assert!(b.center().distance(c) < 1e-9);
+    }
+
+    /// `Scaling::keep_box_angle` keeps the box angle through a shear, and its absence tracks the
+    /// x-axis image as before: shear operations opt in, everything else is unchanged.
+    #[test]
+    fn keep_box_angle_freezes_the_box_angle() {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let shear =
+            Affine::translate(Vec2::new(100.0, 50.0)) * Affine::new([1.0, 0.2, 0.0, 1.0, 0.0, 0.0]) * Affine::translate(-Vec2::new(100.0, 50.0));
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art())).unwrap();
+        let keep = crate::node::Scaling { keep_box_angle: true, ..Default::default() };
+        d.node_mut(id).unwrap().transform(shear, keep);
+        let b = d.oriented_bounds(&[id], false).unwrap();
+        assert_eq!(b.angle, 0.0);
+        assert!(close(b.rect.width(), 100.0) && close(b.rect.height(), 120.0), "{b:?}");
+        // Without the flag the box tracks the shear, as before.
+        let id2 = d.alloc_id();
+        d.insert(Some(l), 1, Node::path(id2, shapes::rectangle(Rect::new(200.0, 0.0, 100.0, 100.0)), Appearance::default_art())).unwrap();
+        d.node_mut(id2).unwrap().transform(shear, crate::node::Scaling::default());
+        assert!(close(d.oriented_bounds(&[id2], false).unwrap().angle, -(0.2f64).atan().to_degrees()));
     }
 }

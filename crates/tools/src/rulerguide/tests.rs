@@ -108,6 +108,32 @@ fn a_new_guide_snaps_to_the_art_and_the_artboard() {
     assert_eq!(drag(true, 320.0), (320.0, None), "nothing within reach");
 }
 
+/// A guide dragged out of a ruler, or one moved, lands on a user slice's edge, labeled, with Snap
+/// to Slices on.
+#[test]
+fn a_guide_snaps_to_slices_with_snap_to_slices_on() {
+    let mut d = guides_doc();
+    let id = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id, rect: craft_geom::Rect::new(320.0, 300.0, 380.0, 340.0), options: Default::default() });
+    let mut s = Selection::default();
+    s.set_guides([gid(&d, 0)]);
+    let p = paint();
+    for (on, at) in [(false, 323.0), (true, 320.0)] {
+        let c = ToolContext { snap_to_slices: on, ..cx(&d, &s, &p) };
+        let mut g = NewGuide::new(&c, true, None);
+        let a = g.pointer(&c, &ev(PointerKind::Drag, 323.0, 50.0, Mods::default()), true);
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        assert_eq!(v["pos"], at);
+        assert_eq!(g.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "slice")), on);
+        // The guide at x = 300, moved.
+        let mut g = GuideEdit::default();
+        g.press(&c, &ev(PointerKind::Down, 300.0, 50.0, Mods::default()));
+        let a = g.pointer(&c, &ev(PointerKind::Drag, 323.0, 50.0, Mods::default())).unwrap();
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        assert_eq!(v["dx"], at - 300.0);
+    }
+}
+
 /// A guide dragged out of a ruler lands on a guide object's edge until the guides are hidden, with
 /// Smart Guides or Snap to Point.
 #[test]
@@ -379,6 +405,34 @@ fn shift_click_toggles_and_alt_drag_copies() {
     let a = g.pointer(&c, &ev(PointerKind::Drag, 50.0, 420.0, alt)).unwrap();
     assert_eq!(a[0], Action::Begin("Copy Guide".into()));
     assert_eq!(a[1], Action::Preview("guide.move".into(), json!({"dx": 0.0, "dy": 20.0, "copy": true})));
+}
+
+/// A release at another position than the last move, or with another Shift or Alt, places the guide
+/// for the release before it is committed.
+#[test]
+fn a_release_moves_the_guide_to_its_own_position_and_modifiers() {
+    let d = guides_doc();
+    let mut s = Selection::default();
+    s.set_guides([gid(&d, 0)]);
+    let p = paint();
+    let c = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let plain = Mods::default();
+    let (shift, alt) = (Mods { shift: true, ..plain }, Mods { alt: true, ..plain });
+    // Shift lands on the ruler's ticks, 5 pt apart.
+    for (held, x, released, dx, copy) in [
+        (plain, 337.0, plain, 37.0, false),
+        (plain, 323.0, shift, 25.0, false),
+        (shift, 323.0, plain, 23.0, false),
+        (plain, 323.0, alt, 23.0, true),
+        (alt, 323.0, plain, 23.0, false),
+    ] {
+        let mut g = GuideEdit::default();
+        g.press(&c, &ev(PointerKind::Down, 300.0, 50.0, plain));
+        g.pointer(&c, &ev(PointerKind::Drag, 323.0, 50.0, held)).unwrap();
+        let moved = Action::Preview("guide.move".into(), json!({"dx": dx, "dy": 0.0, "copy": copy}));
+        assert_eq!(g.pointer(&c, &ev(PointerKind::Up, x, 50.0, released)), Some(vec![moved, Action::Commit]), "{held:?}, {released:?} at {x}");
+        assert!(!g.busy() && g.overlays(&c).is_empty());
+    }
 }
 
 /// #2143: a click on a guide selected with objects makes it the key; on the key guide again,
@@ -720,7 +774,9 @@ fn an_angled_guide_is_picked_dragged_and_snapped_to_along_its_line() {
     let a = g.pointer(&c, &ev(PointerKind::Drag, 410.0, 210.0, m)).unwrap();
     assert_eq!(a[1], Action::Preview("guide.move".into(), json!({"dx": 10.0, "dy": 10.0, "copy": false})));
     assert!(g.overlays(&c).is_empty(), "no X or Y readout for an angled guide");
-    assert_eq!(g.pointer(&c, &ev(PointerKind::Up, 410.0, 210.0, m)), Some(vec![Action::Commit]));
+    // Released farther on with Alt, it is copied there.
+    let copied = Action::Preview("guide.move".into(), json!({"dx": 20.0, "dy": 20.0, "copy": true}));
+    assert_eq!(g.pointer(&c, &ev(PointerKind::Up, 420.0, 220.0, Mods { alt: true, ..m })), Some(vec![copied, Action::Commit]));
     // Snap to Point lands a point near the line on it.
     let t = Targets::snap_to_point(&ToolContext { smart_guides: false, ..cx(&d, &s, &p) }, &[]).unwrap();
     let (q, _) = t.snap_point(Point::new(401.0, 201.0), 2.0);
@@ -739,6 +795,20 @@ fn an_angled_guide_is_picked_dragged_and_snapped_to_along_its_line() {
     let (moved, _, held, _) = t.snap_moved_to_rulers(p, None, 2.0, [false, false]);
     assert!(held);
     assert_eq!(p + moved, q);
+}
+
+/// The crossing of two ruler guides is told from a point beside it at any zoom, also where Snapping
+/// Tolerance is a hundredth of a point.
+#[test]
+fn a_point_where_two_ruler_guides_cross_is_known_at_any_zoom() {
+    let (d, s, p) = (guides_doc(), Selection::default(), paint());
+    let t = Targets::rulers(&cx(&d, &s, &p));
+    for tol in [4.0, 0.01] {
+        let at = Point::new(300.0, 400.0);
+        assert!(t.is_crossing(at, tol) && t.is_crossing_or_midpoint(at, tol, Some(&t)), "within {tol}");
+        let beside = at + Vec2::new(0.1 * tol, 0.0);
+        assert!(!t.is_crossing(beside, tol) && !t.is_crossing_or_midpoint(beside, tol, Some(&t)), "within {tol}");
+    }
 }
 
 #[test]

@@ -30,7 +30,7 @@ pub use graphics::map_art::{
 use graphics::map_art::{MapArt, MapBudget, SolidLayout};
 pub use graphics::{
     GRAPHICS, GraphicFrame, MAX_GRAPHICS, MappedGraphic, MeshGraphics, SymbolArt, graphic_symbols, mapped_graphics, mesh_graphics_art,
-    mesh_graphics_read, missing_symbol, names_graphic_symbol, rename_graphic_symbol, rename_graphic_symbol_in, takes_graphics, with_graphic,
+    mesh_graphics_read, missing_symbol, takes_graphics, with_graphic, with_symbol_renamed,
 };
 pub use graphics::{
     MAX_OFFSET as GRAPHIC_MAX_OFFSET, NOT_TAKEN as GRAPHICS_NOT_TAKEN, SCALE_RANGE as GRAPHIC_SCALE_RANGE, appearance_graphic_symbols,
@@ -42,8 +42,8 @@ pub(crate) mod shadow;
 
 pub(crate) mod wireframe;
 pub use wireframe::{
-    RENDER, RENDER_BACKGROUNDS, RENDER_COLOR_MODELS, RENDER_MODES, RENDER_QUALITIES, RenderSettings, render_settings, renders_image,
-    renders_wireframe, three_d_wireframe_in,
+    RENDER, RENDER_BACKGROUNDS, RENDER_COLOR_MODELS, RENDER_MODES, RENDER_QUALITIES, RenderSettings, WireStrokes, render_settings, renders_image,
+    renders_wireframe, three_d_wireframe_in, three_d_wireframe_with,
 };
 
 pub mod rendered;
@@ -968,8 +968,11 @@ pub(crate) fn facets_bounds(facets: &[Facet]) -> Rect {
 /// neighbors. No wider than the facet is thick: seen at a grazing angle a facet can be thinner than
 /// the stroke, and its stroke would then paint over its neighbors.
 pub(crate) fn seam_width(face: &Facet) -> f64 {
-    (face.thickness() / 2.0).clamp(0.05, 0.75)
+    (face.thickness() / 2.0).clamp(0.05, MAX_SEAM)
 }
+
+/// The widest [`seam_width`], in points.
+pub(crate) const MAX_SEAM: f64 = 0.75;
 
 /// Is a surface of `facets` in `paint` one composite of all its facets when [`surface`] draws it
 /// whole: a solid color under colored lights with smooth shading, and no material highlight?
@@ -2978,14 +2981,14 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
         )?;
         children.extend(shadow.into_iter().chain(surfaces));
         // Later geometry effects act on the projected art as a whole.
-        remaining = past_effect(&n.appearance.effects, index);
+        remaining = past_effect(&n.appearance.effects, index, n.id.0);
     } else {
         let path = geometry(&path, &n.appearance.effects, &ctx);
-        remaining = crate::without_geometry(&n.appearance.effects);
+        remaining = crate::without_geometry(&n.appearance.effects, n.id.0);
         // The object's Transform effects, applied to the path above, transform the items' raster
         // effects too.
         let mut paints = paints;
-        crate::raster::follow_paints(&mut paints, &n.appearance.effects);
+        crate::raster::follow_paints(&mut paints, n);
         // Every item's shadow goes behind every item's art.
         let mut shadows = vec![];
         for (source, item) in sources.into_iter().zip(&paints) {
@@ -3035,7 +3038,7 @@ fn group_solid_art(doc: Option<&Document>, n: &Node, build: Build, warning: &mut
     reshape_members(n, n.appearance.effects.get(..index)?, &mut shapes);
     let (shadow, surfaces) = art_for(doc, n, &n.appearance.effects[index..], &shapes, build, false, warning)?;
     let children = shadow.into_iter().chain(surfaces).collect();
-    let remaining = past_effect(&n.appearance.effects, index);
+    let remaining = past_effect(&n.appearance.effects, index, n.id.0);
     let mut art = n.clone();
     art.kind = NodeKind::Group { children, clip: false };
     art.appearance = Appearance { effects: remaining, ..Default::default() }.into();
@@ -3089,11 +3092,16 @@ fn frame_shapes(doc: Option<&Document>, n: &Node, item: Option<usize>, pick: &Pi
 /// [`graphic_frame`] of the 3D effect `pick` finds in the effects of `n` or its `item`.
 fn frame_of(doc: Option<&Document>, n: &Node, item: Option<usize>, pick: &Pick<'_>) -> Option<graphics::GraphicFrame> {
     let (fx, shapes) = frame_shapes(doc, n, item, pick)?;
+    frame_for(&fx, &shapes)
+}
+
+/// [`graphic_frame`] of 3D effect `fx` on `shapes` ([`frame_shapes`]).
+fn frame_for(fx: &Effect, shapes: &[Profile]) -> Option<graphics::GraphicFrame> {
     if !takes_graphics(&fx.id) {
         return None;
     }
     let p = crate::merged_params(&fx.id, &fx.params);
-    let b = union_bounds(&shapes)?;
+    let b = union_bounds(shapes)?;
     if fx.id == crate::REVOLVE {
         // Revolve's graphics lie on its unrolled side (in a group, the side of the member with the
         // longest profile): the frame is the part of it seen from the front, with no planar face
@@ -3114,7 +3122,7 @@ fn frame_of(doc: Option<&Document>, n: &Node, item: Option<usize>, pick: &Pick<'
         let plane = vectorcraft_three_d::plane_face_map(b, view);
         return Some(graphics::GraphicFrame::new(b, plane, None));
     }
-    let (parts, bounds) = solid_parts(&shapes, b);
+    let (parts, bounds) = solid_parts(shapes, b);
     if fx.id == INFLATE {
         // Inflate's graphics lie on its puffed front and back: the pieces the viewer sees place
         // their handles. A stroke left out places none of its own. When a fill's solid can't be
@@ -3138,6 +3146,67 @@ fn frame_of(doc: Option<&Document>, n: &Node, item: Option<usize>, pick: &Pick<'
         Some(side) => frame.with_side(side),
         None => frame,
     })
+}
+
+/// The symbols that the visible 3D effects of `n`, and of its fills and strokes that paint, draw on
+/// faces the viewer sees. A graphic or a Map Art map on a face turned away, on a face the solid
+/// does not have, on art with no paint or on a wireframe draws nothing, so its symbol is left out.
+/// A symbol stays in when its effect's shapes can't be worked out.
+pub fn shown_graphic_symbols(doc: &Document, n: &Node) -> Vec<String> {
+    let items = n.appearance.items.iter().enumerate().filter(|(_, i)| crate::paints(i) && i.opacity() > 0.0).map(|(k, i)| (Some(k), i.effects()));
+    std::iter::once((None, &n.appearance.effects))
+        .chain(items)
+        .flat_map(|(item, effects)| effects.iter().enumerate().filter(|(_, e)| e.visible).map(move |(index, e)| (item, index, e)))
+        .flat_map(|(item, index, e)| {
+            if takes_graphics(&e.id) {
+                shown_mapped_graphics(doc, n, (item, index), e)
+            } else if takes_map_art(&e.id) {
+                shown_surface_maps(doc, n, (item, index), e)
+            } else {
+                vec![]
+            }
+        })
+        .collect()
+}
+
+/// The symbols of the graphics that 3D effect `fx`, at `index` of the effects of `n` or its `item`,
+/// draws ([`shown_graphic_symbols`]).
+fn shown_mapped_graphics(doc: &Document, n: &Node, (item, index): (Option<usize>, usize), fx: &Effect) -> Vec<String> {
+    let mut list = mapped_graphics(&fx.params);
+    if list.is_empty() || renders_wireframe(fx) {
+        return vec![];
+    }
+    if let Some((fx, shapes)) = frame_shapes(Some(doc), n, item, &|effects: &[Effect]| effects.get(index).map(|e| (index, e))) {
+        // Type with no paint of its own can carry the effect on its painted type path.
+        if !shapes.iter().any(|s| s.items.iter().any(crate::paints)) && n.type_path_shape().is_none() {
+            return vec![];
+        }
+        if fx.id == crate::REVOLVE {
+            list.retain(|g| g.face == PlanarFace::Front);
+        } else if let Some(frame) = frame_for(&fx, &shapes) {
+            list.retain(|g| frame.shows(g.face));
+        }
+    }
+    list.into_iter().map(|g| g.symbol).collect()
+}
+
+/// The symbols of the maps that 3D (Classic) effect `fx`, at `index` of the effects of `n` or its
+/// `item`, draws ([`shown_graphic_symbols`]).
+fn shown_surface_maps(doc: &Document, n: &Node, (item, index): (Option<usize>, usize), fx: &Effect) -> Vec<String> {
+    let mut maps = surface_maps(&fx.params);
+    if maps.is_empty() || classic_shading(&crate::merged_params(&fx.id, &fx.params)).surface == vectorcraft_three_d::ClassicSurface::Wireframe {
+        return vec![];
+    }
+    // An effect on type as a whole can also draw its painted type path, whose surfaces are not
+    // numbered here.
+    if (item.is_some() || n.type_path_shape().is_none())
+        && let Some(surfaces) = map_surfaces_at(Some(doc), n, item, index)
+    {
+        // The viewer sees some of Revolve (Classic)'s one surface from every side.
+        let shown = |s: &MapSurface| s.visible || s.kind == SurfaceKind::Side;
+        maps.retain(|m| m.surface.checked_sub(1).and_then(|k| surfaces.get(k)).is_some_and(shown));
+    }
+    maps.into_iter().map(|m| m.symbol).collect()
 }
 
 /// One numbered surface of a 3D object that takes Map Art: what it is, its size laid out flat in
@@ -3314,17 +3383,17 @@ pub fn graphic_bounds(doc: &Document, name: &str) -> Option<Rect> {
     graphics::art_bounds(doc, name)
 }
 
-/// `effects` without the 3D effect at `index` and the geometry effects before it, which shape the
-/// art it projects. Each raster effect before it follows the Transform effects among those
-/// ([`crate::without_geometry`]), unless a Transform effect after it makes copies or moves at
-/// random ([`crate::raster::holds_back`]); the effects after it stay as they are.
-pub(crate) fn past_effect(effects: &[Effect], index: usize) -> Vec<Effect> {
+/// `effects`, those of the object `seed` names, without the 3D effect at `index` and the geometry
+/// effects before it, which shape the art it projects. Each raster effect before it follows the
+/// Transform effects among those ([`crate::without_geometry`]), unless a Transform effect after it
+/// makes copies ([`crate::raster::holds_back`]); the effects after it stay as they are.
+pub(crate) fn past_effect(effects: &[Effect], index: usize, seed: u64) -> Vec<Effect> {
     let (before, after) = effects.split_at(index.min(effects.len()));
     let after = after.get(1..).unwrap_or_default();
     let kept: Vec<Effect> = if after.iter().any(crate::raster::holds_back) {
         before.iter().filter(|e| !is_geometry(&e.id)).cloned().collect()
     } else {
-        crate::without_geometry(before)
+        crate::without_geometry(before, seed)
     };
     kept.into_iter().chain(after.iter().cloned()).collect()
 }

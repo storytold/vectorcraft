@@ -3,7 +3,7 @@ use super::kind::NodeKind;
 use super::live_shape::LiveShape;
 use super::opacity::OpacityMask;
 use super::{Node, NodeId, PathData};
-use craft_geom::{Affine, Point};
+use craft_geom::{Affine, Point, Rect};
 
 /// The clipping child and separated paint excluded from its parent's geometry effects.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -56,6 +56,14 @@ pub struct NodeExtras {
     /// Export preparation kept the lobes of a stroke baked into this artwork.
     /// Documents do not save this flag.
     pub baked_stroke_lobes: bool,
+    /// Which run of an effect or projection linked the object's unlinked opacity mask for its time,
+    /// so that the mask of a graph's design copy follows the art. Copies keep it, also those
+    /// without ids. Documents do not save it.
+    pub design_mask_link: Option<std::num::NonZeroUsize>,
+    /// While an effect runs on art whose masked objects share ids: whether a Transform effect's
+    /// copies of the art of the object's opacity mask copy it whole, read before the first effect.
+    /// Copies keep it. Documents do not save it.
+    pub mask_copied_whole: Option<bool>,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -64,6 +72,9 @@ pub struct NodeExtras {
     pub expanded_mesh_session: Option<(u64, NodeId, NodeId)>,
     /// Opacity mask (Transparency panel). Its art lives here, outside the layer tree.
     pub mask: Option<Box<OpacityMask>>,
+    /// During AI import, this is the root art of an unlinked mask in the layer's reduced units.
+    /// Documents do not save this flag.
+    pub compact_unlinked_mask: bool,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace
     /// panel shows them; `view` is its [`crate::TraceView`] id, absent for the tracing result, and
     /// `split` the Split view's divider, [`crate::TraceView::split_of`]).
@@ -92,8 +103,10 @@ pub struct NodeExtras {
     /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
     /// it draws; documents do not save it.
     pub converted_type: bool,
-    /// A filled text stroke on the temporary print copy. Inherited symbol effects still use
-    /// the stroke row after an Envelope maps this path. Documents do not save this flag.
+    /// A filled path that was a stroke, in temporary art: a text stroke on the print copy, or a
+    /// stroke that an Envelope with Distort Appearance outlines in a symbol's art. Inherited symbol
+    /// effects still use the stroke row after an Envelope maps this path. Documents do not save
+    /// this flag.
     pub outlined_text_stroke: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off).
@@ -234,6 +247,16 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The box that a path stands for where the box that 9-slice guides cut is measured, when it is
+    /// not the box of the path: the guide path that [`crate::Document::without_template_sublayers`]
+    /// leaves in a template layer has it for the art that is hidden in the symbols the layer showed.
+    /// Documents do not save it.
+    pub slicing_box: Option<Rect>,
+    /// The box that a path stands for where a repeat measures its source to lay out its copies, when
+    /// it is not the box of the path. A repeat measures a symbol instance as a square, not by its art
+    /// ([`Node::geometric_bounds`]), so the guide path that stands for a template layer has the box
+    /// with those squares here. Documents do not save it.
+    pub layout_box: Option<Rect>,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -241,9 +264,12 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     exclude_effect_paint: false,
     mesh_ink_sources: None,
     baked_stroke_lobes: false,
+    design_mask_link: None,
+    mask_copied_whole: None,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,
+    compact_unlinked_mask: false,
     trace: None,
     wrap: None,
     auto_layer_name: None,
@@ -297,6 +323,8 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    slicing_box: None,
+    layout_box: None,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal

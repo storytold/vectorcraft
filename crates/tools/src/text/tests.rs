@@ -719,7 +719,7 @@ fn drag_selects_and_overlay_highlights() {
     tool.pointer(&c, &PointerEvent::new(PointerKind::Up, b.x + 0.1, b.y));
     assert_eq!(tool.sel(), (7, 9));
     let o = tool.overlays(&c);
-    assert!(o.iter().any(|o| matches!(o, Overlay::Highlight { .. })));
+    assert!(o.iter().any(|o| matches!(o, Overlay::TextSelection { .. })));
     let opts = tool.options();
     assert_eq!((opts["start"].as_u64(), opts["end"].as_u64()), (Some(7), Some(9)));
 }
@@ -1038,6 +1038,29 @@ fn shift_switches_between_the_horizontal_and_the_vertical_type_tool() {
     let acts = gesture(&mut tool, &c, (300.0, 300.0), Some((400.0, 400.0)), SHIFT, Mods::default());
     let (cmd, params) = made(&acts).unwrap_or_else(|| panic!("{acts:?}"));
     assert_eq!((cmd, &params["area"], &params["vertical"]), ("text.create", &json!({"width": 100.0, "height": 100.0}), &json!(true)));
+}
+
+/// The character settings chosen with no type selected go with the command that makes the type, for a
+/// click, a dragged frame and type in or on a path; with none chosen the command has no `attrs`.
+#[test]
+fn new_type_takes_the_settings_chosen_with_no_type_selected() {
+    let (d, _) = crate::testutil::doc_with_rect();
+    let (sel, p) = (Selection::default(), paint());
+    let mut c = cx(&d, &sel, &p);
+    let attrs = json!({"size": 30.0, "features": ["frac"]});
+    for chosen in [None, Some(&attrs)] {
+        c.new_type_attrs = chosen.and_then(Value::as_object);
+        for (id, from, to) in [
+            ("type", (400.0, 400.0), None),
+            ("type", (300.0, 300.0), Some((400.0, 400.0))),
+            ("areaType", (100.0, 150.0), None),
+            ("typeOnPath", (150.0, 100.0), None),
+        ] {
+            let acts = gesture(&mut TypeTool::new(id), &c, from, to, Mods::default(), Mods::default());
+            let (_, params) = made(&acts).unwrap_or_else(|| panic!("{id}: {acts:?}"));
+            assert_eq!(params.get("attrs"), chosen, "{id}");
+        }
+    }
 }
 
 /// Alt held at the press makes the new type as Type on a Path would with the Area Type tools and
@@ -2009,7 +2032,7 @@ fn type_overlays_keep_a_selected_storys_layouts() {
     tool.start_editing(ids[0], 0);
     tool.set_option("selectAll", &story);
     assert_eq!(tool.story_others(&c).len(), 3);
-    let highlights = |o: &[Overlay]| o.iter().filter(|o| matches!(o, Overlay::Highlight { color: [60, 120, 255, 90], .. })).count();
+    let highlights = |o: &[Overlay]| o.iter().filter(|o| matches!(o, Overlay::TextSelection { .. })).count();
     let (first, n) = counted(|| tool.overlays(&c));
     assert!(n > 0);
     let (second, n) = counted(|| tool.overlays(&c));
@@ -2585,6 +2608,66 @@ fn deferred_paste_keeps_attributes_for_typing_and_deletion() {
         assert!(!tool.typing.as_ref().unwrap().pasted);
         assert!(tool.current(&changed_cx).unwrap().ruby.is_empty());
     }
+}
+
+/// Pasting type of a scaled object over itself begins no typing session, and pasting it into its
+/// own run splits nothing off.
+#[test]
+fn pasting_scaled_type_back_keeps_its_runs() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    for scale in [0.72, 2.0] {
+        let (mut d, id, mut tool) = editing("ab");
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+        t.xf = craft_geom::Affine::scale(scale);
+        let style = &mut t.runs[0].style;
+        style.fill = vectorcraft_doc::pattern::pattern_paint("Dots");
+        style.stroke = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops.clone()))));
+        let (sel, p) = (Selection::default(), paint());
+        let c = cx(&d, &sel, &p);
+        let t = TypeTool::text(&c, id).unwrap();
+        tool.clipboard = t.fragment_to_document(edit::copy_range(t, 0, 2));
+        (tool.anchor, tool.caret) = (0, 2);
+        let copied = tool.copied_type(&c);
+        assert_eq!(tool.replace(&c, "", Some(copied.clone())), vec![], "at {scale}");
+        assert!(tool.typing.is_none());
+
+        (tool.anchor, tool.caret) = (1, 1);
+        assert!(!tool.replace(&c, "", Some(copied)).is_empty());
+        let runs = &tool.typing.as_ref().unwrap().cur;
+        assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["aabb"], "at {scale}");
+    }
+}
+
+/// Pasted type at the end of a scaled object joins the final run when its attributes match.
+#[test]
+fn pasting_scaled_type_at_end_keeps_final_run() {
+    use vectorcraft_color::{Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let (mut d, id, mut tool) = editing("ab");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.xf = craft_geom::Affine::scale(0.72);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let mut contour = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+    contour.contour = None;
+    let mut first = t.runs[0].style.clone();
+    first.stroke = Paint::Gradient(Box::new(contour.clone()));
+    contour.contour = Some(ContourGradient::default());
+    let mut last = first.clone();
+    last.stroke = Paint::Gradient(Box::new(contour));
+    t.runs = vec![TextRun::new("a", first), TextRun::new("b", last.clone())];
+
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let t = TypeTool::text(&c, id).unwrap();
+    tool.clipboard = t.fragment_to_document(edit::copy_range(t, 1, 2));
+    (tool.anchor, tool.caret) = (2, 2);
+    let copied = tool.copied_type(&c);
+    assert!(!tool.replace(&c, "", Some(copied)).is_empty());
+    let runs = &tool.typing.as_ref().unwrap().cur;
+    assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["a", "bb"]);
+    assert_eq!(runs[1].style, last);
 }
 
 /// Pending runs remain authoritative until their preview is applied; an outside edit still wins.

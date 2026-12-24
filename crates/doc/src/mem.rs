@@ -127,6 +127,9 @@ impl Document {
                     })
                     .sum::<usize>()
         });
+        n += shared(&self.mojikumi_sets, &newer.mojikumi_sets, |sets| {
+            vec_bytes(sets) + sets.iter().map(crate::MojikumiSet::heap_bytes).sum::<usize>()
+        });
         n += shared(&self.saved_selections, &newer.saved_selections, |s| {
             vec_bytes(s) + s.iter().map(|s: &SavedSelection| s.name.capacity() + vec_bytes(&s.objects)).sum::<usize>()
         });
@@ -507,7 +510,8 @@ mod tests {
         let d = doc_with_rects(10);
         let copy = d.clone();
         // Only the document itself and its own lists: no node, no shared resource.
-        assert!(d.retained_bytes(&copy) < 2048, "{}", d.retained_bytes(&copy));
+        let own = size_of::<Document>() + ALLOC + ARC + d.lists_bytes() + d.resources_bytes(&d);
+        assert_eq!(d.retained_bytes(&copy), own);
         assert_eq!(d.retained_bytes(&d), 0);
     }
 
@@ -555,7 +559,10 @@ mod tests {
             }
         }
         let per = before.retained_bytes(&after) / n;
-        assert!((400..1200).contains(&per), "{per} bytes per moved rectangle");
+        assert!(per >= 400, "{per} bytes per moved rectangle");
+        // The node, its subpath and its four anchors, and what the allocations around them add.
+        let most = 2 * (size_of::<Node>() + size_of::<SubPath>() + 4 * size_of::<Anchor>());
+        assert!(per < most, "{per} bytes per moved rectangle, at most {most}");
     }
 
     /// An object's attributes count with their text: a version of a rectangle with a long tag and
@@ -584,8 +591,12 @@ mod tests {
         let kids = std::mem::take(layer.children_mut().unwrap());
         layer.children_mut().unwrap().push(Arc::new(Node::group(gid, kids)));
         assert_eq!(ids.len(), 100);
-        let bytes = before.retained_bytes(&after);
-        assert!(bytes < 8192, "only the old layer and its child list: {bytes}");
+        assert_eq!(before.retained_bytes(&after), with_its_layer(&before, &after), "only the old layer and its child list");
+    }
+
+    /// What `before` keeps when only its first layer and that layer's child list are its own.
+    fn with_its_layer(before: &Document, after: &Document) -> usize {
+        before.retained_bytes(&before.clone()) + node_bytes(&before.layers[0], Some(&after.layers[0]), &mut HashSet::new())
     }
 
     /// One walk gives both ways, each what a walk the other way gives; an insertion and a deletion
@@ -604,7 +615,7 @@ mod tests {
         assert_eq!((kept, added), (before.retained_bytes(&after), after.retained_bytes(&before)));
         assert_eq!(after.retained_bytes_each(&before), (added, kept));
         // The old layer and its list are the old version's own; the new one holds three new nodes.
-        assert!(kept < 4096, "{kept}");
+        assert_eq!(kept, with_its_layer(&before, &after));
         assert!(added > kept + 3 * 300, "{added} for three new rectangles");
     }
 

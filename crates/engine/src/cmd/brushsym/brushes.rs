@@ -1,6 +1,6 @@
 use super::{
     AppearanceItem, Arc, BTreeSet, Bristle, Brush, BrushKind, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, Result, Session, Value,
-    anchor, appearance_owner, bad, brush, check_numbers, find_command, given_objects, ids_json, json, name_param, names_param, ok,
+    anchor, appearance_owner, bad, brush, check_numbers, find_command, given, given_objects, ids_json, json, name_param, names_param, ok,
     owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
 
@@ -79,7 +79,7 @@ pub(crate) fn apply_brush(d: &mut Document, ids: &[NodeId], name: &str, stroke: 
             }
             st.brush = Some(name.to_string());
             // The path's own brush settings (Options of Selected Object) go with the brush they set.
-            st.brush_options.clear();
+            st.clear_brush_options();
         }
     }
 }
@@ -103,18 +103,30 @@ pub(super) fn brush_apply(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn brush_remove(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
-    s.edit("Remove Brush Stroke", |d, _| {
+    crate::cmd::colorcmds::edit_if_changed(s, "Remove Brush Stroke", |before, d| {
+        let current = brush::current(before);
+        let (mut removed, mut removed_current) = (false, false);
         for id in &ids {
             if let Some(n) = d.node_mut(*id) {
                 for it in &mut n.appearance.items {
-                    if let AppearanceItem::Stroke(st) = it {
+                    // A stroke without a brush keeps how its width profile applies to a brush.
+                    if let AppearanceItem::Stroke(st) = it
+                        && st.brush.is_some()
+                    {
+                        removed = true;
+                        removed_current |= st.brush == current;
                         st.brush = None;
-                        st.brush_options.clear();
+                        st.clear_brush_options();
                     }
                 }
             }
         }
-        Ok(())
+        // Applying a brush also made it current, and nothing else in the UI clears it, so without
+        // this every later Paintbrush stroke keeps the brush the user just removed (#8552).
+        if removed_current {
+            d.unknown.remove(brush::CURRENT_KEY);
+        }
+        Ok(((), removed))
     })?;
     Ok(json!({ "ids": ids_json(&ids) }))
 }
@@ -164,7 +176,7 @@ fn set_stroke_brush(items: &mut [AppearanceItem], from: &str, to: Option<&str>) 
         {
             st.brush = to.map(str::to_string);
             if to.is_none() {
-                st.brush_options.clear();
+                st.clear_brush_options();
             }
         }
     }
@@ -596,9 +608,10 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
             return Err(bad(C, format!("`{key}` must be an object")));
         }
     };
+    let profile_source = given(p, "useWidthProfile").map(|_| switch_or(p, "useWidthProfile", false, C)).transpose()?;
     let reset = switch_or(p, "reset", false, C)?;
-    if reset && !params.is_empty() {
-        return Err(bad(C, "give `params` or `reset`, not both"));
+    if reset && (!params.is_empty() || profile_source.is_some()) {
+        return Err(bad(C, "`reset` cannot be combined with `params` or `useWidthProfile`"));
     }
     let d = &s.doc()?.doc;
     let lib = brush::library(d);
@@ -610,29 +623,46 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
         for (i, it) in n.appearance.items.iter().enumerate() {
             let AppearanceItem::Stroke(st) = it else { continue };
             if let Some(b) = st.brush.as_deref().and_then(|name| lib.iter().find(|b| b.name == name)) {
-                strokes.push((*id, i, b, &st.brush_options));
+                strokes.push((*id, i, b, &st.brush_options, st.brush_uses_width_profile, st.profile.is_some()));
             }
         }
     }
-    let Some(&(_, _, first, _)) = strokes.first() else { return Err(bad(C, "no path painted with a brush is selected")) };
-    if strokes.iter().any(|(_, _, b, _)| b.kind.type_id() != first.kind.type_id()) {
+    let Some(&(_, _, first, _, first_profile_source, first_has_profile)) = strokes.first() else {
+        return Err(bad(C, "no path painted with a brush is selected"));
+    };
+    if strokes.iter().any(|(_, _, b, ..)| b.kind.type_id() != first.kind.type_id()) {
         return Err(bad(C, "the selected paths are painted with brushes of different types"));
     }
     // Only a bristle brush has none.
     if first.kind.stroke_option_keys().is_empty() {
         return Err(bad(C, "a bristle brush has no options of its own on a path"));
     }
+    let takes_profile = first.kind.takes_width_profile();
+    if profile_source.is_some() && !takes_profile {
+        return Err(bad(C, "this brush does not take width profiles"));
+    }
+    let can_use_profile = takes_profile && strokes.iter().all(|(_, _, _, _, _, has_profile)| *has_profile);
+    let can_stop_using_profile = takes_profile && strokes.iter().any(|(_, _, _, _, uses_profile, has_profile)| *uses_profile && *has_profile);
+    let mixed_profile_source =
+        can_stop_using_profile && strokes.iter().any(|(_, _, _, _, uses_profile, has_profile)| !(*uses_profile && *has_profile));
+    if profile_source == Some(true) && !can_use_profile {
+        return Err(bad(C, "each selected brush stroke needs a width profile"));
+    }
     let out: Vec<NodeId> = ids.iter().copied().filter(|id| strokes.iter().any(|(s, ..)| s == id)).collect();
     // Without params or reset the settings are only given: nothing is normalized or changed.
-    if !reset && params.is_empty() {
+    if !reset && params.is_empty() && profile_source.is_none() {
         let keys = first.kind.stroke_option_keys();
         let own: serde_json::Map<String, Value> =
             strokes[0].3.iter().filter(|(k, _)| keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
-        return Ok(json!({ "ids": ids_json(&out), "changed": [], "options": own }));
+        return Ok(
+            json!({ "ids": ids_json(&out), "changed": [], "options": own, "useWidthProfile": takes_profile && first_has_profile && first_profile_source, "canUseWidthProfile": can_use_profile, "canStopUsingWidthProfile": can_stop_using_profile, "mixedWidthProfileSource": mixed_profile_source }),
+        );
     }
     let mut changes = vec![];
     let mut options = None;
-    for (id, i, b, own) in &strokes {
+    let mut first_use_profile = first_profile_source;
+    let mut active_profiles = 0;
+    for (id, i, b, own, uses_profile, has_profile) in &strokes {
         let next = if reset {
             serde_json::Map::new()
         } else {
@@ -659,23 +689,38 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
             keep_second_value(b, &was, &params, &mut merged);
             b.stroke_options_that_differ(&merged).map_err(|e| bad(C, e))?
         };
-        options.get_or_insert_with(|| next.clone());
-        if &next != *own {
-            changes.push((*id, *i, next));
+        let use_profile = if reset { false } else { profile_source.unwrap_or(*uses_profile) };
+        active_profiles += usize::from(takes_profile && use_profile && *has_profile);
+        options.get_or_insert_with(|| {
+            first_use_profile = use_profile;
+            next.clone()
+        });
+        if &next != *own || use_profile != *uses_profile {
+            changes.push((*id, *i, next, use_profile));
         }
     }
+    let mixed_profile_source = active_profiles > 0 && active_profiles != strokes.len();
     let changed: Vec<NodeId> = ids.iter().copied().filter(|id| changes.iter().any(|(c, ..)| c == id)).collect();
     if !changes.is_empty() {
         s.edit("Options of Selected Object", |d, _| {
-            for (id, i, next) in changes {
+            for (id, i, next, use_profile) in changes {
                 if let Some(AppearanceItem::Stroke(st)) = d.node_mut(id).and_then(|n| n.appearance.items.get_mut(i)) {
                     st.brush_options = next;
+                    st.brush_uses_width_profile = use_profile;
                 }
             }
             Ok(())
         })?;
     }
-    Ok(json!({ "ids": ids_json(&out), "changed": ids_json(&changed), "options": options.unwrap_or_default() }))
+    Ok(json!({
+        "ids": ids_json(&out),
+        "changed": ids_json(&changed),
+        "options": options.unwrap_or_default(),
+        "useWidthProfile": takes_profile && first_has_profile && first_use_profile,
+        "canUseWidthProfile": can_use_profile,
+        "canStopUsingWidthProfile": active_profiles > 0,
+        "mixedWidthProfileSource": mixed_profile_source,
+    }))
 }
 
 /// The modes brush `b` draws with, for a Calligraphic or a Scatter brush.

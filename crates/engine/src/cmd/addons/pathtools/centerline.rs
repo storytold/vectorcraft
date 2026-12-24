@@ -4,7 +4,7 @@ use crate::{Result, Session};
 use craft_geom::{Affine, FillRule, PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, LineCap, LineJoin, Node, NodeKind, WidthProfile};
+use vectorcraft_doc::{Appearance, LineCap, LineJoin, Node, NodeId, NodeKind, WidthProfile};
 
 const COMMAND: &str = "addon.pathtools.centerline";
 /// The most mask cells sampled in one command, over all its objects.
@@ -12,8 +12,13 @@ const MAX_CELLS: usize = 50_000_000;
 mod mask;
 #[cfg(test)]
 mod outline_tests;
+mod run;
+#[cfg(test)]
+mod run_tests;
 #[cfg(test)]
 mod tests;
+
+pub use run::{CenterlineFound, CenterlineRun};
 
 pub(super) fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -27,23 +32,79 @@ pub(super) fn specs() -> Vec<CommandSpec> {
     )]
 }
 
-fn centerline(s: &mut Session, p: &Value) -> Result<Value> {
-    let tolerance = number_or(p, "tolerance", 0.5, COMMAND)?;
-    let minimum = number_or(p, "minimumBranchLength", 1.0, COMMAND)?;
-    if !tolerance.is_finite() || !(0.01..=10.0).contains(&tolerance) || !minimum.is_finite() || !(0.0..=1e6).contains(&minimum) {
-        return Err(bad(COMMAND, "invalid tolerance or minimum branch length"));
+/// The parameters that decide what is traced.
+#[derive(Clone, Copy, PartialEq)]
+struct Settings {
+    tolerance: f64,
+    minimum: f64,
+    variable: bool,
+}
+
+impl Settings {
+    /// The settings in the command's params `p`, whose `keepOriginal` is checked as well.
+    fn of(p: &Value) -> Result<Self> {
+        switch_or(p, "keepOriginal", false, COMMAND)?;
+        let tolerance = number_or(p, "tolerance", 0.5, COMMAND)?;
+        let minimum = number_or(p, "minimumBranchLength", 1.0, COMMAND)?;
+        if !tolerance.is_finite() || !(0.01..=10.0).contains(&tolerance) || !minimum.is_finite() || !(0.0..=1e6).contains(&minimum) {
+            return Err(bad(COMMAND, "invalid tolerance or minimum branch length"));
+        }
+        Ok(Self { tolerance, minimum, variable: switch_or(p, "variableWidth", false, COMMAND)? })
     }
+}
+
+/// The strokes of each source object.
+type Strokes = Vec<(NodeId, Vec<(PathData, Appearance)>)>;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has traced a command's shapes.
+    static TRACES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn centerline(s: &mut Session, p: &Value) -> Result<Value> {
+    let handed = s.centerline_hand_off.take();
+    let settings = Settings::of(p)?;
     let keep = switch_or(p, "keepOriginal", false, COMMAND)?;
-    let variable = switch_or(p, "variableWidth", false, COMMAND)?;
     let roots = checked_ids_or_selection(s, p, COMMAND)?;
     if roots.is_empty() {
         return Err(bad(COMMAND, "select closed filled paths"));
     }
-    let doc = &s.doc()?.doc;
+    let shapes = run::Shapes { doc: s.doc()?.doc.clone(), roots, settings };
+    let prepared = handed.and_then(|found| found.strokes_of(&shapes)).unwrap_or_else(|| trace(&shapes))?;
+    drop(shapes);
+    vectorcraft_doc::cancel::check()?;
+    let ids = s.edit("Centerline", |doc, selection| {
+        let mut ids = vec![];
+        for (source, lines) in prepared {
+            let (parent, index, _) = doc.position(source).ok_or(crate::EngineError::NoNode(source))?;
+            for (offset, (path, appearance)) in lines.into_iter().enumerate() {
+                let id = doc.alloc_id();
+                let mut node = Node::new(id, NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false });
+                node.appearance = appearance.into();
+                doc.insert(parent, index + 1 + offset, node)?;
+                ids.push(id);
+            }
+            if !keep {
+                doc.remove(source)?;
+            }
+        }
+        selection.set(ids.iter().copied());
+        Ok(ids)
+    })?;
+    Ok(json!({"count":ids.len(),"ids":ids.iter().map(|id|id.0).collect::<Vec<_>>()}))
+}
+
+/// The centerline strokes of `shapes`, without changing the document.
+fn trace(shapes: &run::Shapes) -> Result<Strokes> {
+    #[cfg(test)]
+    TRACES.set(TRACES.get() + 1);
+    let run::Shapes { doc, roots, settings: Settings { tolerance, minimum, variable } } = shapes;
+    let (tolerance, minimum, variable) = (*tolerance, *minimum, *variable);
     let mut cells = 0usize;
     let mut work = mask::Work::default();
     let mut prepared = vec![];
-    for id in roots {
+    for &id in roots {
         vectorcraft_doc::cancel::check()?;
         if !doc.is_editable(id) {
             return Err(bad(COMMAND, "selected object is locked or hidden"));
@@ -108,26 +169,7 @@ fn centerline(s: &mut Session, p: &Value) -> Result<Value> {
         vectorcraft_doc::cancel::check()?;
         prepared.push((id, prepare_strokes(lines, node, paint, origin, step, variable.then_some((&mask, w)))?));
     }
-    vectorcraft_doc::cancel::check()?;
-    let ids = s.edit("Centerline", |doc, selection| {
-        let mut ids = vec![];
-        for (source, lines) in prepared {
-            let (parent, index, _) = doc.position(source).ok_or(crate::EngineError::NoNode(source))?;
-            for (offset, (path, appearance)) in lines.into_iter().enumerate() {
-                let id = doc.alloc_id();
-                let mut node = Node::new(id, NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false });
-                node.appearance = appearance.into();
-                doc.insert(parent, index + 1 + offset, node)?;
-                ids.push(id);
-            }
-            if !keep {
-                doc.remove(source)?;
-            }
-        }
-        selection.set(ids.iter().copied());
-        Ok(ids)
-    })?;
-    Ok(json!({"count":ids.len(),"ids":ids.iter().map(|id|id.0).collect::<Vec<_>>()}))
+    Ok(prepared)
 }
 
 /// The strokes of one shape. `outline` is the mask the lines came from and its width, for strokes

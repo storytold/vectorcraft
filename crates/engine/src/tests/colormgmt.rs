@@ -914,6 +914,52 @@ fn separation_plates_render_ink_coverage() {
 }
 
 #[test]
+fn sample_plate_reads_ink_coverage_at_the_document_point() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 60.0, 60.0, json!({"c": 50, "m": 0, "y": 0, "k": 0}));
+    s.execute("swatch.new", &json!({"name": "Spot Ink", "color": {"c": 0, "m": 60, "y": 100, "k": 0}, "spot": true})).unwrap();
+    let upper = rect(&mut s, 30.0, 0.0, 30.0, 60.0, json!("#000000"));
+    s.execute("paint.setFill", &json!({"ids": [upper.0], "swatch": "Spot Ink", "tint": 40})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [upper.0], "fill": true})).unwrap();
+    let mut sample = |x, plate| {
+        s.execute("color.samplePlate", &json!({"x": x, "y": 20, "plate": plate})).unwrap()["percent"]
+            .as_f64()
+            .expect("the response has an ink percentage")
+    };
+    assert!((sample(20, "Cyan") - 50.0).abs() < 1.0);
+    assert_eq!(sample(20, "Magenta"), 0.0);
+    assert_eq!(sample(90, "Cyan"), 0.0);
+    assert!((sample(40, "Cyan") - sample(20, "Cyan")).abs() < 1.0, "the overprinting spot keeps the cyan beneath it");
+    assert!((sample(40, "Spot Ink") - 40.0).abs() < 1.0, "the spot plate records its own tint");
+}
+
+#[test]
+fn sample_plate_reads_the_cell_containing_a_fractional_point() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    rect(&mut s, 10.0, 0.0, 20.0, 40.0, json!({"c":100,"m":0,"y":0,"k":0}));
+    let mut sample = |x: f64| s.execute("color.samplePlate", &json!({"x":x,"y":20.3,"plate":"Cyan"})).unwrap()["percent"].as_f64().unwrap();
+    assert_eq!(sample(9.8), 0.0);
+    assert_eq!(sample(10.3), sample(10.5));
+    assert!(sample(10.3) > 99.0);
+}
+
+#[test]
+fn sample_plate_uses_the_documents_canvas_limits() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let x = vectorcraft_doc::MAX_COORD + 100.0;
+    let point = json!({"x": x, "y": 20, "plate": "Cyan"});
+    assert!(s.execute("color.samplePlate", &point).is_err());
+
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    rect(&mut s, x - 10.0, 0.0, 30.0, 40.0, json!({"c": 60, "m": 0, "y": 0, "k": 0}));
+    let percent = s.execute("color.samplePlate", &point).unwrap()["percent"].as_f64().unwrap();
+    assert!((percent - 60.0).abs() < 1.0, "{percent}");
+}
+
+#[test]
 fn rgb_art_separates_with_gcr() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = session();

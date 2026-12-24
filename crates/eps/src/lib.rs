@@ -52,7 +52,8 @@ mod scene;
 mod tiff;
 
 pub use ai_editing::{
-    AiEditingOptions, AiEditingOutput, CREATOR_VERSION, EpsEditingData, eps_editing_data, export_ai_editing, private_data as ai_private_data,
+    AiEditingOptions, AiEditingOutput, AiVersion, CREATOR_VERSION, CREATOR_VERSION_14, EpsEditingData, eps_editing_data, export_ai_editing,
+    private_data as ai_private_data,
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use import::blend_work;
@@ -60,7 +61,8 @@ pub use import::{
     AiLayers, Imported, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS, PageFonts, STYLES_UNREAD, ai_alone, ai_alone_decoded,
     ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone, ai_layers_alone_decoded,
     ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, family_style, import, import_ai,
-    import_names, import_trusting, import_with, is_graphic_style_tile_loss, is_loss, layered_ai, layered_ai_from, page, page_widths_note,
+    import_names, import_trusting, import_with, is_graphic_style_tile_loss, is_loss, layered_ai, layered_ai_from, layered_ai_with_mismatch, page,
+    page_widths_note,
 };
 pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
 pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
@@ -71,8 +73,29 @@ use vectorcraft_doc::Document;
 
 #[cfg(any(test, feature = "work-count"))]
 std::thread_local! {
+    static AI_LIMITS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    static AI_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Included EPS files parsed by open checks on this thread.
     pub(crate) static INCLUDED_EPS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run an import with small decoded-byte allowances so tests need no multi-GiB allocation.
+#[cfg(any(test, feature = "work-count"))]
+pub fn with_ai_decode_limits<T>(ordinary: u64, ceiling: u64, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(u64, u64)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AI_LIMITS.set(self.0);
+        }
+    }
+    let _restore = Restore(AI_LIMITS.replace(Some((ordinary, ceiling))));
+    run()
+}
+
+/// Attempts to decode an editing copy on this thread, including failed attempts.
+#[cfg(any(test, feature = "work-count"))]
+pub fn ai_decodes() -> usize {
+    AI_DECODES.get()
 }
 
 /// Included EPS files parsed by open checks on this thread, for tests that count work instead of timing it.

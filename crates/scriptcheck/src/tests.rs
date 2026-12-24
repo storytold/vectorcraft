@@ -2661,7 +2661,9 @@ fn a_value_in_grouping_parentheses_is_what_the_name_holds() {
         "sel.length;\n",
     )
     .to_string();
-    let r = report(&(src + &deep));
+    // A small stack: following the parentheses once per level would overflow it.
+    let checked = std::thread::Builder::new().stack_size(256 << 10).spawn(move || report(&(src + &deep)));
+    let r = checked.unwrap().join().unwrap();
     let (lines, members) = written_lines_and_members(&r);
     assert_eq!(lines, [2, 4, 8, 9, 11, 12, 13, 17]);
     assert_eq!(members, ["app.activeDocument", "app.activeDocument.acmeLayers", "selection", "selection.length"]);

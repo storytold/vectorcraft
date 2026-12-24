@@ -48,7 +48,7 @@ fn make_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId]) -> Result<
     let gid = d.alloc_id();
     let mut g = Node::group(gid, children);
     g.name = Some(LIVE_PAINT_NAME.into());
-    replace_roots(d, roots, vec![g])?;
+    d.keep_template_sources(roots, |d| replace_roots(d, roots, vec![g]))?;
     sel.set([gid]);
     Ok((gid, nf, ne))
 }
@@ -258,14 +258,16 @@ fn merge_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId], keep_empt
             }
         }
     }
-    let mut merged = Beside::replacing(d, roots);
-    for r in roots.iter().filter(|r| **r != target) {
-        if d.node(*r).is_some() {
-            merged.put(d, *r, vec![])?;
+    d.keep_template_sources(roots, |d| {
+        let mut merged = Beside::replacing(d, roots);
+        for r in roots.iter().filter(|r| **r != target) {
+            if d.node(*r).is_some() {
+                merged.put(d, *r, vec![])?;
+            }
         }
-    }
-    merged.put(d, target, vec![g])?;
-    merged.finish(d)?;
+        merged.put(d, target, vec![g])?;
+        merged.finish(d)
+    })?;
     sel.set([target]);
     Ok((target, nf, ne))
 }

@@ -346,7 +346,7 @@ fn side(
     rail: &RangeInclusive<f64>,
     limit: f64,
 ) -> Option<f64> {
-    let name: Label = format!("{row} {label}").into();
+    let name: Label = side_name(row, label).into();
     let mut edit = None;
     Field::new(label).side(SideLabel::new().role(FieldLabelRole::Describes)).id_salt(key).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
@@ -399,6 +399,28 @@ fn rotate_row(ui: &mut Ui, angle: f64) -> Option<f64> {
     edit
 }
 
+/// The captions over the groups of [`rows`]: Scale, Move and Rotate.
+fn group_labels() -> [&'static str; 3] {
+    [tl!("Scale"), tl!("Move"), tl!("Rotate")]
+}
+
+/// The labels of the two sides of Scale and of Move.
+fn side_labels() -> [&'static str; 2] {
+    [tl!("Horizontal:"), tl!("Vertical:")]
+}
+
+/// The name of the control `label` in group `group`.
+fn side_name(group: &str, label: &str) -> String {
+    format!("{group} {label}")
+}
+
+/// The names of the settings of [`rows`], in the current language: each side of Scale and Move, then Rotate's angle.
+pub(crate) fn setting_labels() -> Vec<String> {
+    let [scale, shift, turn] = group_labels();
+    let sides = [scale, shift].into_iter().flat_map(|group| side_labels().map(|label| side_name(group, label)));
+    sides.chain([side_name(turn, tl!("Angle:"))]).collect()
+}
+
 /// The Scale, Move and Rotate rows of Transform Each and the Transform effect: sliders and fields
 /// for `scaleH` and `scaleV` (rails 0–200 %; with `link` also the proportion link and the Relative
 /// and Absolute choice, whose Absolute edits `absH` and `absV`), `moveH` and `moveV` (rails
@@ -413,11 +435,11 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut DialogFields, lengths: LengthUnits,
     let (mut angle, mut toggled, mut mode) = (None, None, None);
     let read: &DialogFields = fields;
     let shown = Stack::new().show(ui, |ui, _| {
-        let scale = tl!("Scale");
+        let [scale, shift, turn] = group_labels();
         Text::new(scale).show(ui);
         Row::new().show(ui, |ui, _| {
             Stack::new().show(ui, |ui, _| {
-                for (at, (key, label)) in [(hk, tl!("Horizontal:")), (vk, tl!("Vertical:"))].into_iter().enumerate() {
+                for (at, (key, label)) in [hk, vk].into_iter().zip(side_labels()).enumerate() {
                     scales[at] = side(ui, key, (scale, label), field_number(read, key), measure, &rail, limit);
                 }
             });
@@ -428,12 +450,11 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut DialogFields, lengths: LengthUnits,
         if link == ScaleLink::Toggle {
             mode = mode_radios(ui, !absolute);
         }
-        let shift = tl!("Move");
         Text::new(shift).show(ui);
-        for (at, (key, label)) in [("moveH", tl!("Horizontal:")), ("moveV", tl!("Vertical:"))].into_iter().enumerate() {
+        for (at, (key, label)) in ["moveH", "moveV"].into_iter().zip(side_labels()).enumerate() {
             moves[at] = side(ui, key, (shift, label), Some(num(read, key, 0.0)), Measure::Length(lengths), &MOVE_RAIL, move_limit);
         }
-        Text::new(tl!("Rotate")).show(ui);
+        Text::new(turn).show(ui);
         angle = rotate_row(ui, num(read, "rotate", 0.0));
     });
     for (key, edit) in [(hk, scales[0]), (vk, scales[1]), ("moveH", moves[0]), ("moveV", moves[1]), ("rotate", angle)] {
