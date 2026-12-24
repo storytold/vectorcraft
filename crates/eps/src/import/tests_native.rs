@@ -6531,6 +6531,27 @@ fn an_object_the_page_doesnt_draw_makes_the_file_come_in_as_its_page() {
     assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("differs from the page's")), "{:?}", r.warnings);
 }
 
+/// An RGB file saved with its page in CMYK opens from its layers, in RGB, when they draw as the page
+/// with their transparency blended in inks: a green screened over a gray of black ink leaves no ink
+/// there. A note says that the document draws in screen colors. A page with a color that neither way
+/// of blending gives still takes the page's art.
+#[test]
+fn an_rgb_file_with_its_page_blended_in_cmyk_opens_from_its_layers() {
+    let gray = "0 0 0 0.6 k\n0 0 m\n100 0 L\n100 100 L\n0 100 L\nf";
+    let green = "2 1 0 0 0 Xy\n1 0 1 0 k\n20 20 m\n80 20 L\n80 80 L\n20 80 L\nf\n0 1 0 0 0 Xy";
+    let art = native(&layer("Art", true, &format!("{gray}\n{green}"))).replace("%AI5_NumLayers", "%AI9_ColorModel: 1\n%AI5_NumLayers");
+    let page = |middle: &str| format!("0 0 0 0.6 setcmykcolor 0 0 100 100 rectfill {middle} setcmykcolor 20 20 60 60 rectfill");
+    let r = import(&eps(&page("0 0 0 0"), &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(r.document.color_mode, vectorcraft_doc::ColorMode::Rgb);
+    let blends: Vec<_> = r.document.layers[0].children().unwrap().iter().map(|n| n.blend).collect();
+    assert_eq!(blends, [vectorcraft_color::BlendMode::Normal, vectorcraft_color::BlendMode::Screen]);
+    let [note] = &r.warnings[..] else { panic!("{:?}", r.warnings) };
+    assert!(note.starts_with("the file's own page is in CMYK, and the document opens in RGB") && !crate::is_loss(note), "{note}");
+    let r = import(&eps(&page("0 1 0 0.5"), &art)).unwrap();
+    assert!(r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
 /// The page sets "Hi there" in pieces, and the layers lay the line out again as one: the page and
 /// the layers differ only where the type is.
 fn page_in_pieces_and_layers(art: &str) -> Vec<u8> {
@@ -7878,6 +7899,37 @@ fn all_caps_type_along_a_line_the_page_draws_as_one_piece_takes_its_words_in_cap
     assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["go", "24"], "{:?}", r.warnings);
     assert!(texts[0].runs[0].style.all_caps);
     assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// Copies of two text objects stacked on a line: the page draws one of each as a piece of its own,
+/// its fill and then its stroke over it in the same place, and the other two as one string. That is
+/// two copies of each, not three: with both in the layers there's no loss note, and with one of them
+/// missing there is.
+#[test]
+fn stacked_copies_the_page_draws_in_part_as_one_piece_are_counted_one_to_one() {
+    let stroked = "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 0.0 1.0 0.0 0.0 0.0 ] >> >> /54 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 0.0 0.0 1.0 ] >> >> /57 true /63 1.0";
+    let filled = "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >>";
+    let open = |stories: &[Story<'_>]| {
+        // The first two stories, the copies at the back, are stroked too.
+        let doc = sans_text_document(stories).replacen(filled, stroked, 2);
+        let body: String = (0..stories.len() as u32).map(text_object).collect();
+        let piece = |s: &str, x: f64| {
+            format!(
+                "0 1 0 0 setcmykcolor {x} 61.5 moveto ({s}) show 0 0 0 1 setcmykcolor newpath {x} 61.5 moveto ({s}) false charpath 1 setlinewidth stroke"
+            )
+        };
+        let page = format!("{SANS_PAGE} {} {} 0 1 0 0 setcmykcolor 20 61.5 moveto (20          24) show", piece("20", 20.0), piece("24", 61.916));
+        import(&eps(&page, &native_with_text(&layer("Art", true, &body), &doc))).unwrap()
+    };
+    let left_out = |r: &crate::import::Imported| r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers"));
+    let at = |text: &'static str, x: f64| -> Story<'static> { (text, 0, (x, 8180.0), (0.0, 0.0), 0.0) };
+    let (one, two) = (at("20\r", 8161.5), at("24\r", 8203.5));
+    let r = open(&[one, two, one, two]);
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(text_of(&r.document.layers[0]).len(), 4, "{:?}", r.warnings);
+    assert!(!left_out(&r), "{:?}", r.warnings);
+    let r = open(&[one, two, one]);
+    assert!(left_out(&r), "{:?}", r.warnings);
 }
 
 /// Along a line the page draws as one piece, only the type the page draws there is its type: a
@@ -11187,6 +11239,13 @@ fn warped_type_that_draws_as_its_look_stays_live_type() {
 
 /// What the live Arc at 40% draws of the type `TILT` that [`warped_file`] places, as look operators.
 fn plain_warped_look() -> String {
+    let mut text = plain_tilt();
+    text.appearance = warped_appearance().into();
+    drawn_as_operators(&outlines_of(&vectorcraft_effects::expand_outlined(None, &text, None).unwrap()))
+}
+
+/// The type `TILT` that [`warped_file`] and [`dashed_type_file`] place, with no style.
+fn plain_tilt() -> Node {
     let doc = text_document(&[("TILT\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
     let plain = layer("Art", true, &text_object(0));
     let (d, notes) = crate::ai_alone(&private(&native_with_text(&plain, &doc))).unwrap();
@@ -11196,9 +11255,7 @@ fn plain_warped_look() -> String {
             text = Some(n.clone());
         }
     });
-    let mut text = text.unwrap_or_else(|| panic!("no type: {notes:?}"));
-    text.appearance = warped_appearance().into();
-    drawn_as_operators(&outlines_of(&vectorcraft_effects::expand_outlined(None, &text, None).unwrap()))
+    text.unwrap_or_else(|| panic!("no type: {notes:?}"))
 }
 
 /// The appearance that [`warped_style`] at 40% on the object reads as.
@@ -11349,29 +11406,389 @@ fn the_reads_apart_from_the_layers_check_no_aligned_dashes() {
     assert_eq!(checks(&|| drop(crate::import::ai::palette(data.as_bytes(), &[], &mut names()))), 0);
 }
 
-/// Type under a style with dashes aligned to corners keeps its drawn look, as before, and takes no
-/// such stroke: the look check isn't made for type.
-#[test]
-fn type_with_dashes_aligned_to_corners_keeps_its_drawn_look() {
-    let doc = text_document(&[("TILT\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
-    let own: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
-    let look = format!("u\n{}\nU\n9 () XW\n", aligned_dash_look(true));
-    let file = native_with_text(&(aligned_dash_style() + &layer("Art", true, &format!("{look}{own}1 (Dashed) XW\n"))), &doc);
-    let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
-    // The look stays, and the type takes no stroke with aligned dashes.
-    let kids = d.layers[0].children().unwrap();
-    assert!(kids.iter().any(|c| matches!(c.kind, NodeKind::Group { .. }) && c.visual_bounds().is_some()), "{notes:?}");
-    let mut aligned = false;
+/// A black stroke `width` units wide with butt caps, miter joins and width points `points` (their
+/// position along the path and both sides' share of the width), as VectorCraft holds it.
+fn tapered_stroke(width: f64, points: &[(f64, f64)]) -> vectorcraft_doc::StrokeLayer {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer, WidthProfile};
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+    (stroke.cap, stroke.join, stroke.miter_limit) = (LineCap::Butt, LineJoin::Miter, 10.0);
+    stroke.profile = (!points.is_empty()).then(|| WidthProfile { points: points.iter().map(|&(t, w)| (t, w, w)).collect() });
+    stroke
+}
+
+/// An art style section with style `Tapered`: [`tapered_stroke`], its widths written as one centered
+/// array, over a red stroke `under` units wide of one width when it is given.
+fn tapered_style(width: f64, points: &[(f64, f64)], under: Option<f64>) -> String {
+    tapered_stack(width, points, under, None)
+}
+
+/// [`tapered_style`], under another red stroke `over` units wide when it is given.
+fn tapered_stack(width: f64, points: &[(f64, f64)], under: Option<f64>, over: Option<f64>) -> String {
+    let array =
+        |key: &str, values: Vec<f64>| format!("/Array :\n{}; ({key}) ,\n", values.iter().map(|v| format!("{v} /Real ,\n")).collect::<String>());
+    let stroke = |color: &str, width: f64, entries: &str| {
+        format!(
+            "/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
+             /StrokeStyle : 0 R\n{color} XA\n0 J 0 j {width} w 10 M []0 d\n0 XR\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n{entries}; /Dict ;\n /Part ,\n"
+        )
+    };
+    let widths = format!(
+        "/Dictionary : /NotRecorded ,\n{}{}; (kAIBeautifulStrokesParamsDictKey) ,\n",
+        array("BSVariableWidthTValuesArray", points.iter().map(|p| p.0).collect()),
+        array("BSCenteredWidthsArray", points.iter().map(|p| p.1).collect())
+    );
+    // Listed top first.
+    let red = |width: Option<f64>| width.map(|w| stroke("0 1 1 0 1 0 0", w, "")).unwrap_or_default();
+    let strokes = red(over) + &stroke("0 0 0 1 0 0 0", width, &widths) + &red(under);
+    format!(
+        "%AI9_BeginArtStyles\n/KnownStyle :\n(Tapered) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+         /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{strokes}\
+         /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n;\n%AI9_EndArtStyles\n"
+    )
+}
+
+/// What [`tapered_stroke`] draws along [`aligned_dash_path`], as look operators in black.
+fn tapered_look(width: f64, points: &[(f64, f64)]) -> String {
+    let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &tapered_stroke(width, points), width, 0.01);
+    assert!(!outline.elements().is_empty());
+    drawn_as_operators(&outline).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa")
+}
+
+/// [`aligned_dash_path`] under the style `Tapered`, with the look `drawing`.
+fn tapered_object(drawing: &str) -> String {
+    let own = "%_0 0 0 1 0 0 0 XA\n%_8 w\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_S\n";
+    format!("u\n{drawing}\nU\n9 () XW\n{own}1 (Tapered) XW\n")
+}
+
+/// A path's strokes, bottom first: each one's width and its width profile's points.
+type Strokes = Vec<(f64, Option<Vec<(f64, f64, f64)>>)>;
+
+/// The strokes of each path of `d` that has a stroke with a width profile.
+fn tapered_paths(d: &Document) -> Vec<Strokes> {
+    let mut out = vec![];
     d.walk(|n| {
-        if matches!(n.kind, NodeKind::Text(_)) {
-            aligned |= n
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            let strokes: Strokes = n
                 .appearance
                 .items
                 .iter()
-                .any(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners)));
+                .filter_map(|i| match i {
+                    vectorcraft_doc::AppearanceItem::Stroke(s) => Some((s.width, s.profile.as_ref().map(|p| p.points.clone()))),
+                    _ => None,
+                })
+                .collect();
+            if strokes.iter().any(|(_, profile)| profile.is_some()) {
+                out.push(strokes);
+            }
         }
     });
-    assert!(!aligned, "{notes:?}");
+    out
+}
+
+/// The width points of a stroke that narrows to a fifth of its width at the end of its path.
+const TAPER: [(f64, f64); 2] = [(0.0, 1.0), (1.0, 0.2)];
+
+/// A stroke whose variable widths are written as one centered array comes in as the path with that
+/// stroke, editable, where VectorCraft draws it as its drawn look.
+#[test]
+fn centered_widths_that_draw_as_the_look_come_in_live() {
+    // GUARDS: every object whose look draws something kept that look, its outline in place of the stroke.
+    let file = native(&(tapered_style(8.0, &TAPER, None) + &layer("Art", true, &tapered_object(&tapered_look(8.0, &TAPER)))));
+    let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+    assert_eq!(tapered_paths(&d), [vec![(8.0, Some(vec![(0.0, 1.0, 1.0), (1.0, 0.2, 0.2)]))]], "{notes:?}");
+    assert_eq!(d.layers[0].children().unwrap().len(), 1, "the path alone, without its look");
+    assert!(!notes.iter().any(|w| w.contains("drawn look")), "{notes:?}");
+}
+
+/// So does one of several strokes on the path, over another stroke.
+#[test]
+fn centered_widths_in_a_stack_that_draws_as_the_look_come_in_live() {
+    let under = {
+        let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &tapered_stroke(14.0, &[]), 14.0, 0.01);
+        drawn_as_operators(&outline)
+    };
+    let style = tapered_style(8.0, &TAPER, Some(14.0));
+    let open = |drawing: &str| crate::ai_alone(&private(&native(&(style.clone() + &layer("Art", true, &tapered_object(drawing)))))).unwrap();
+    let (d, notes) = open(&(under.clone() + &tapered_look(8.0, &TAPER)));
+    assert_eq!(tapered_paths(&d), [vec![(14.0, None), (8.0, Some(vec![(0.0, 1.0, 1.0), (1.0, 0.2, 0.2)]))]], "{notes:?}");
+    assert!(!notes.iter().any(|w| w.contains("drawn look")), "{notes:?}");
+    // A look without the variable-width stroke isn't what the stack draws.
+    let (d, notes) = open(&under);
+    assert_eq!(tapered_paths(&d), Vec::<Strokes>::new(), "{notes:?}");
+    assert!(notes.iter().any(|w| w.contains("drawn look")), "{notes:?}");
+}
+
+/// Where the look has other widths (here, narrow at the other end), the path keeps its drawn look.
+#[test]
+fn centered_widths_that_draw_apart_from_the_look_keep_it() {
+    let look = tapered_look(8.0, &[(0.0, 0.2), (1.0, 1.0)]);
+    let file = native(&(tapered_style(8.0, &TAPER, None) + &layer("Art", true, &tapered_object(&look))));
+    let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+    assert_eq!(tapered_paths(&d), Vec::<Strokes>::new(), "{notes:?}");
+    let looks = d.layers[0].children().unwrap();
+    assert!(matches!(looks.as_slice(), [l] if matches!(l.kind, NodeKind::Group { .. }) && l.visual_bounds().is_some()), "{looks:#?}");
+}
+
+/// The differences are weighed against the variable-width stroke alone: over a much wider stroke,
+/// widths unlike the look's are a small share of all that the path draws, and it keeps its look.
+#[test]
+fn centered_widths_over_much_other_paint_are_still_told_apart() {
+    // GUARDS: the reversed taper is about 3% of what this stack draws, within the comparison's limits.
+    let under = {
+        let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &tapered_stroke(40.0, &[]), 40.0, 0.01);
+        drawn_as_operators(&outline)
+    };
+    for (look, live) in [(TAPER, 1), ([(0.0, 0.2), (1.0, 1.0)], 0)] {
+        let object = tapered_object(&(under.clone() + &tapered_look(3.0, &look)));
+        let file = native(&(tapered_style(3.0, &TAPER, Some(40.0)) + &layer("Art", true, &object)));
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        assert_eq!(tapered_paths(&d).len(), live, "{look:?}: {notes:?}");
+    }
+}
+
+/// So are widths that show only past the edges of a stroke over them: only the pixels where the
+/// variable-width stroke shows count.
+#[test]
+fn centered_widths_mostly_covered_are_still_told_apart() {
+    // GUARDS: against all that the covered stroke inks, the reversed taper differs by about 8%.
+    let over = {
+        let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &tapered_stroke(8.0, &[]), 8.0, 0.01);
+        drawn_as_operators(&outline)
+    };
+    for (look, live) in [(TAPER, 1), ([(0.0, 0.2), (1.0, 1.0)], 0)] {
+        let object = tapered_object(&(tapered_look(10.0, &look) + &over));
+        let file = native(&(tapered_stack(10.0, &TAPER, None, Some(8.0)) + &layer("Art", true, &object)));
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        assert_eq!(tapered_paths(&d).len(), live, "{look:?}: {notes:?}");
+    }
+}
+
+/// A stroke too faint against what is under it for its edges to be compared keeps its drawn look.
+#[test]
+fn centered_widths_too_faint_to_compare_keep_the_look() {
+    // GUARDS: light gray on white, a thin stroke's reversed taper differed nowhere by enough to count.
+    let pale = |art: String| art.replace("0 1 1 0 1 0 0 X", "0 0 0 0 1 1 1 X").replace("0 0 0 1 0 0 0 X", "0 0 0 0.25 0.75 0.75 0.75 X");
+    let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &tapered_stroke(40.0, &[]), 40.0, 0.01);
+    let look = pale(drawn_as_operators(&outline) + &tapered_look(0.5, &[(0.0, 0.3), (1.0, 1.0)]));
+    let style = pale(tapered_style(0.5, &[(0.0, 1.0), (1.0, 0.3)], Some(40.0)));
+    let (d, notes) = crate::ai_alone(&private(&native(&(style + &layer("Art", true, &tapered_object(&look)))))).unwrap();
+    assert_eq!(tapered_paths(&d), Vec::<Strokes>::new(), "{notes:?}");
+}
+
+/// A hidden path's look, hidden with it, is compared as a shown one is. A look that stays shows
+/// what it draws once it is shown itself.
+#[test]
+fn centered_widths_of_a_hidden_path_are_checked_against_its_look() {
+    // GUARDS: a hidden look counted as empty, so the stroke came in live whatever the look draws.
+    for (look, live) in [(TAPER, 1), ([(0.0, 0.2), (1.0, 1.0)], 0)] {
+        let object = format!("1 Xw\n{}0 Xw\n", tapered_object(&tapered_look(8.0, &look)));
+        let file = native(&(tapered_style(8.0, &TAPER, None) + &layer("Art", true, &object)));
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        assert_eq!((tapered_paths(&d).len(), crate::import::ai::DASH_CHECKS_MADE.get()), (live, 1), "{look:?}: {notes:?}");
+        let [object] = d.layers[0].children().unwrap().as_slice() else { panic!("{look:?}: {notes:?}") };
+        assert!(!object.visible && object.children().is_none_or(|c| c.iter().any(|c| c.visible)), "{look:?}: {object:#?}");
+    }
+}
+
+/// A stroke too thin for the comparison to show its widths keeps its drawn look, and takes no check,
+/// whatever its look draws.
+#[test]
+fn centered_widths_too_thin_to_compare_keep_the_look() {
+    // At 4 pixels a point, 1.6 pixels across and 8.
+    for (width, live, made) in [(0.4, 0, 0), (2.0, 1, 1)] {
+        let file = native(&(tapered_style(width, &TAPER, None) + &layer("Art", true, &tapered_object(&tapered_look(width, &TAPER)))));
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        assert_eq!((tapered_paths(&d).len(), crate::import::ai::DASH_CHECKS_MADE.get()), (live, made), "{width}: {notes:?}");
+    }
+}
+
+/// Strokes with one centered width array take the checks of the strokes with aligned dashes
+/// ([`crate::import::ai::MAX_DASH_CHECKS`] in all): past them, a path that would draw as its look
+/// keeps the look.
+#[test]
+fn centered_widths_share_the_checks_of_aligned_dashes() {
+    let n = crate::import::ai::MAX_DASH_CHECKS;
+    let styles = aligned_dash_style().replace("%AI9_EndArtStyles\n", "") + &tapered_style(8.0, &TAPER, None).replace("%AI9_BeginArtStyles\n", "");
+    let own = "%_0 0 0 1 0 0 0 XA\n%_2 w\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_S\n";
+    let dashed = format!("u\n{}\nU\n9 () XW\n{own}1 (Dashed) XW\n", aligned_dash_look(true));
+    let art = dashed + &tapered_object(&tapered_look(8.0, &TAPER)).repeat(n);
+    crate::import::ai::DASH_CHECKS_MADE.set(0);
+    let (d, notes) = crate::ai_alone(&private(&native(&(styles + &layer("Art", true, &art))))).unwrap();
+    assert_eq!((dashed_paths(&d).len(), tapered_paths(&d).len()), (1, n - 1), "{notes:?}");
+    assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), n as u64);
+    let looks = d.layers[0].children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Group { .. })).count();
+    assert_eq!(looks, 1);
+}
+
+/// What a black stroke `width` units wide with dashes `dash` draws round the characters of the type
+/// `TILT` that [`dashed_type_file`] places, as look operators, with the characters as type before it.
+fn dashed_type_look(width: f64, dash: Option<vectorcraft_doc::Dash>) -> String {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer};
+    let glyphs = outlines_of(&vectorcraft_effects::outline_text(&plain_tilt()).unwrap());
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+    (stroke.cap, stroke.join, stroke.miter_limit, stroke.dash) = (LineCap::Butt, LineJoin::Miter, 10.0, dash);
+    let outline = vectorcraft_effects::stroke::line_outline(&glyphs, &stroke, width, 0.01);
+    assert!(!outline.elements().is_empty());
+    format!("{LOOK_TYPE}{}", drawn_as_operators(&outline).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa"))
+}
+
+/// The dashes of [`aligned_dash_style`].
+fn aligned_dashes() -> Option<vectorcraft_doc::Dash> {
+    Some(vectorcraft_doc::Dash { pattern: vec![6.0, 4.0], offset: 0.0, align_corners: true })
+}
+
+/// The editing copy of `before`, then the type `TILT` under [`aligned_dash_style`] with its stroke
+/// `width` units wide, with the look `drawing`.
+fn dashed_type_file(width: f64, before: &str, drawing: &str) -> String {
+    file_with_dashed_type(width, &format!("{before}{}", dashed_type_object(drawing, false)))
+}
+
+/// The type `TILT` that [`file_with_dashed_type`] places, under [`aligned_dash_style`], with the look
+/// `drawing`, half opaque when `faded`.
+fn dashed_type_object(drawing: &str, faded: bool) -> String {
+    let own: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
+    let state = if faded { "0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n" } else { "9 () XW\n" };
+    format!("0 Ae\nu\n{drawing}\nU\n{state}{own}1 (Dashed) XW\n")
+}
+
+/// The editing copy of `art` in one layer, with the type `TILT` for its [`dashed_type_object`] and
+/// [`aligned_dash_style`] with its stroke `width` units wide.
+fn file_with_dashed_type(width: f64, art: &str) -> String {
+    let doc = unsplit_text_document(&[("TILT\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let style = aligned_dash_style().replace("0 j 2 w", &format!("0 j {width} w"));
+    native_with_text(&(style + &layer("Art", true, art)), &doc)
+}
+
+/// The objects in `within`: for each, whether it is type, and the dashes of its strokes.
+fn dashes_of_type(within: &Node) -> Vec<(bool, Vec<vectorcraft_doc::Dash>)> {
+    let dashes = |n: &Node| {
+        let dash = |i: &vectorcraft_doc::AppearanceItem| if let vectorcraft_doc::AppearanceItem::Stroke(s) = i { s.dash.clone() } else { None };
+        n.appearance.items.iter().filter_map(dash).collect()
+    };
+    within.children().unwrap().iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), dashes(n))).collect()
+}
+
+/// Type under a style with dashes aligned to corners comes in as type with that stroke, editable,
+/// where it draws as its drawn look once it is laid out. The look goes.
+#[test]
+fn type_with_dashes_aligned_to_corners_that_draws_as_its_look_comes_in_live() {
+    crate::import::ai::DASH_CHECKS_MADE.set(0);
+    let file = dashed_type_file(2.0, "", &dashed_type_look(2.0, aligned_dashes()));
+    let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+    assert_eq!(dashes_of_type(&d.layers[0]), [(true, vec![aligned_dashes().unwrap()])], "{notes:?}");
+    assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), 1);
+}
+
+/// So does type in a clipping group, over the clipping path. A half opaque look and its type leave no
+/// group behind there.
+#[test]
+fn type_with_aligned_dashes_in_a_clipping_group_comes_in_live() {
+    for (faded, opacity) in [(false, 1.0), (true, 0.5)] {
+        let object = dashed_type_object(&dashed_type_look(2.0, aligned_dashes()), faded);
+        let art = format!("0 Ae\nq\n10 10 m\n95 10 L\n95 95 L\n10 95 L\nh\nW\nn\n{object}Q\n");
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let (d, notes) = crate::ai_alone(&private(&file_with_dashed_type(2.0, &art))).unwrap();
+        assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), 1, "{faded}: {notes:?}");
+        let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("{faded}: {notes:?}") };
+        assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }), "{faded}: {group:#?}");
+        assert_eq!(dashes_of_type(group), [(false, vec![]), (true, vec![aligned_dashes().unwrap()])], "{faded}: {notes:?}");
+        let [path, text] = group.children().unwrap().as_slice() else { panic!("{faded}: {group:#?}") };
+        assert!(path.is_clipping_path(), "{faded}: {path:?}");
+        assert_eq!(text.opacity, opacity, "{faded}");
+    }
+}
+
+/// Hidden type is compared with its look, hidden with it, as shown type is, and opens live and hidden.
+/// A look that stays shows all that it draws once the type or the group of both is shown.
+#[test]
+fn hidden_type_with_aligned_dashes_is_checked_against_its_look() {
+    // GUARDS: each object of a hidden look is hidden, so the look counted as empty and stayed so.
+    fn members(n: &Node) -> Vec<bool> {
+        n.children().into_iter().flatten().flat_map(|c| std::iter::once(c.visible).chain(members(c))).collect()
+    }
+    let unfitted = || aligned_dashes().map(|d| vectorcraft_doc::Dash { align_corners: false, ..d });
+    for (dash, faded, live) in [(aligned_dashes(), false, true), (unfitted(), false, false), (unfitted(), true, false)] {
+        let art = format!("1 Xw\n{}0 Xw\n", dashed_type_object(&dashed_type_look(2.0, dash), faded));
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let (d, notes) = crate::ai_alone(&private(&file_with_dashed_type(2.0, &art))).unwrap();
+        assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), 1, "{live} {faded}: {notes:?}");
+        let layer = &d.layers[0];
+        if live {
+            assert_eq!(dashes_of_type(layer), [(true, vec![aligned_dashes().unwrap()])], "{notes:?}");
+            assert!(!layer.children().unwrap()[0].visible, "{notes:?}");
+            continue;
+        }
+        // The group of both hides them, or each is hidden itself.
+        let (holder, visible) = if faded { (&*layer.children().unwrap()[0], true) } else { (&**layer, false) };
+        assert_eq!(holder.visible, !faded, "{faded}: {notes:?}");
+        assert_eq!(dashes_of_type(holder), [(false, vec![]), (true, vec![])], "{faded}: {notes:?}");
+        let [look, text] = holder.children().unwrap().as_slice() else { panic!("{faded}: {holder:#?}") };
+        assert_eq!((look.visible, text.visible), (visible, visible), "{faded}: {notes:?}");
+        let members = members(look);
+        assert!(!members.is_empty() && !members.contains(&false), "{faded}: {look:#?}");
+    }
+}
+
+/// Where the look draws the dashes elsewhere (here, not fitted), the type stays plain over its drawn
+/// look. So it does, without a check, where the stroke is too thin to compare.
+#[test]
+fn type_with_dashes_aligned_to_corners_that_draws_apart_from_its_look_keeps_it() {
+    let unfitted = aligned_dashes().map(|d| vectorcraft_doc::Dash { align_corners: false, ..d });
+    for (width, dash, made) in [(2.0, unfitted, 1), (0.4, aligned_dashes(), 0)] {
+        let file = dashed_type_file(width, "", &dashed_type_look(width, dash));
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        assert_eq!(dashes_of_type(&d.layers[0]), [(false, vec![]), (true, vec![])], "{width}: {notes:?}");
+        assert!(d.layers[0].children().unwrap()[0].visual_bounds().is_some(), "{width}: {notes:?}");
+        assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), made, "{width}");
+    }
+}
+
+/// Type takes its check from the same limit as paths ([`crate::import::ai::MAX_DASH_CHECKS`]), after
+/// all of the paths: with none left, type that would draw as its look keeps the look.
+#[test]
+fn type_with_dashes_aligned_to_corners_shares_the_checks_of_paths() {
+    let limit = crate::import::ai::MAX_DASH_CHECKS;
+    let own = "%_0 0 0 1 0 0 0 XA\n%_2 w\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_S\n";
+    let path = format!("u\n{}\nU\n9 () XW\n{own}1 (Dashed) XW\n", aligned_dash_look(true));
+    let look = dashed_type_look(2.0, aligned_dashes());
+    for (paths, live) in [(limit - 1, true), (limit, false)] {
+        let file = dashed_type_file(2.0, &path.repeat(paths), &look);
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        assert_eq!(dashed_paths(&d).len(), paths, "{notes:?}");
+        let all = dashes_of_type(&d.layers[0]);
+        let kept = [(false, vec![]), (true, vec![])];
+        let opened = [(true, vec![aligned_dashes().unwrap()])];
+        assert_eq!(&all[paths..], if live { opened.as_slice() } else { kept.as_slice() }, "{notes:?}");
+        assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), limit as u64);
+    }
+}
+
+/// Hidden, locked type with aligned dashes and a half opaque look opens live in place of the group of
+/// its look and the type, with that opacity, hidden and locked. A visibility variable binds the type.
+#[test]
+fn type_with_aligned_dashes_takes_the_place_of_the_group_with_its_look() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let reference = "/XMLUIDREF : (type_x5F_1) ;";
+    let attributes = [("trait", XmlValue::Str("visibility")), ("varName", XmlValue::Unicode("v_shown")), ("docRef", XmlValue::Raw(reference))];
+    let declared = [xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let doc = unsplit_text_document(&[("TILT\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let look = format!("0 Ae\nu\n{}\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n", dashed_type_look(2.0, aligned_dashes()));
+    let own: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
+    let styled = format!("{look}1 Xw\n1 A\n{own}{}1 (Dashed) XW\n0 Xw\n0 A\n", named("type_x5F_1"));
+    let file = native_with_text(&(library + &aligned_dash_style() + &layer("Art", true, &styled)), &doc);
+    let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+    assert_eq!(dashes_of_type(&d.layers[0]), [(true, vec![aligned_dashes().unwrap()])], "{notes:?}");
+    let text = &d.layers[0].children().unwrap()[0];
+    assert_eq!((text.opacity, text.visible, text.locked), (0.5, false, true), "{notes:?}");
+    assert_eq!(d.variables.objects_of("v_shown"), [text.id], "{notes:?}");
 }
 
 /// Warped type that a text variable binds stays type with the effect live and keeps its binding,

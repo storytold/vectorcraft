@@ -583,9 +583,11 @@ fn a_wmf_reports_unread_pattern_brushes_and_raster_operations() {
 
 #[test]
 fn clips_that_are_not_applied_are_counted() {
-    // BEGINPATH, a rectangle, ENDPATH, SELECTCLIPPATH with RGN_XOR (3), then a rectangle drawn after it.
-    let records = vec![(59, vec![]), (43, le(&[100, 100, 2000, 2000])), (60, vec![]), (67, le(&[3])), (43, le(&[500, 500, 600, 600]))];
-    let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+    // BEGINPATH, a rectangle, ENDPATH, SELECTCLIPPATH with RGN_OR (2), then a rectangle drawn after it.
+    // The clip path before it is a rectangle the new one overlaps.
+    let first = [(59, vec![]), (43, le(&[0, 0, 1000, 1000])), (60, vec![]), (67, le(&[5]))];
+    let records = vec![(59, vec![]), (43, le(&[100, 100, 2000, 2000])), (60, vec![]), (67, le(&[2])), (43, le(&[500, 500, 600, 600]))];
+    let back = import(&hand_emf(5000, 3000, &[first.to_vec(), records.clone()].concat())).unwrap();
     assert_eq!(paths(&back.document).len(), 1);
     assert_eq!(
         back.warnings,
@@ -596,6 +598,59 @@ fn clips_that_are_not_applied_are_counted() {
     records[3] = (67, le(&[1]));
     let back = import(&hand_emf(5000, 3000, &records)).unwrap();
     assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+}
+
+/// The area the clipping groups around the first drawn path leave of it, at a point: each group's
+/// clipping path by its fill rule.
+fn shown_at(d: &Document, x: f64, y: f64) -> bool {
+    let mut node = d.layers[0].children().unwrap()[0].clone();
+    while let NodeKind::Group { children, clip: true } = &node.kind {
+        let NodeKind::Path { path, rule, .. } = &children[0].kind else { panic!("a clipping path: {:?}", children[0].kind) };
+        let winding = kurbo::Shape::winding(&path.to_bezpath(), kurbo::Point::new(x, y));
+        let inside = if *rule == craft_geom::FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
+        if !inside {
+            return false;
+        }
+        node = children.last().unwrap().clone();
+    }
+    node.geometric_bounds().unwrap().contains(craft_geom::Point::new(x, y))
+}
+
+#[test]
+fn clip_paths_intersect_cut_and_leave_out_what_they_share() {
+    // Two overlapping clip paths, 0 to 20 mm and 10 to 30 mm across; the second is combined with the
+    // first in an RGN_* mode, and the picture is filled.
+    let clip = |l: i32, r: i32, mode: i32| [(59, vec![]), (43, le(&[l, 1000, r, 2000])), (60, vec![]), (67, le(&[mode]))];
+    let mm = 72.0 / 25.4;
+    // Whether 5, 15, 25 and 40 mm across are drawn.
+    let cases =
+        [(1, [false, true, false, false]), (3, [true, false, true, false]), (4, [true, false, false, false]), (5, [false, true, true, false])];
+    for (mode, want) in cases {
+        let mut records = [clip(0, 2000, 5), clip(1000, 3000, mode)].concat();
+        records.push((43, le(&[0, 0, 5000, 3000])));
+        let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+        assert!(back.warnings.is_empty(), "mode {mode}: {:?}", back.warnings);
+        assert_eq!([5.0, 15.0, 25.0, 40.0].map(|x| shown_at(&back.document, x * mm, 15.0 * mm)), want, "mode {mode}");
+        assert!(!shown_at(&back.document, 15.0 * mm, 5.0 * mm), "mode {mode}: above both");
+    }
+}
+
+#[test]
+fn a_clip_to_the_outside_keeps_its_art_when_something_lies_far_away() {
+    // A hole of 10 to 20 mm (SELECTCLIPPATH, RGN_DIFF), the picture filled, then a rectangle 1 km
+    // away: the clip reaches around both, and only the far rectangle is left out.
+    let records = vec![
+        (59, vec![]),
+        (43, le(&[1000, 1000, 2000, 2000])),
+        (60, vec![]),
+        (67, le(&[4])),
+        (43, le(&[0, 0, 5000, 3000])),
+        (43, le(&[100_000_000, 0, 100_001_000, 1000])),
+    ];
+    let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+    assert_eq!(paths(&back.document).len(), 1);
+    let mm = 72.0 / 25.4;
+    assert!(shown_at(&back.document, 5.0 * mm, 5.0 * mm) && !shown_at(&back.document, 15.0 * mm, 15.0 * mm));
 }
 
 /// An EMR_BITBLT of the 100 × 100 box at the origin with `rop` and no source bitmap.
@@ -936,13 +991,17 @@ fn a_clip_whose_box_holds_the_picture_still_clips() {
     // POLYLINE top-left, top-right, top-left, bottom-left, bottom-right, bottom-left.
     let mut retraced = le(&[0, 0, 0, 0, 6]);
     retraced.extend(le(&[-500, -500, 5500, -500, -500, -500, -500, 3500, 5500, 3500, -500, 3500]));
-    for clip in [vec![(3, diamond)], vec![(3, bow_tie)], edges, vec![(4, retraced)]] {
+    let clipped = |clip: Vec<(u32, Vec<u8>)>| {
         let records = [vec![(59, vec![])], clip, vec![(60, vec![]), (67, le(&[5])), (43, le(&[0, 0, 5000, 3000]))]].concat();
-        let back = import(&hand_emf(5000, 3000, &records)).unwrap();
-        let layer = back.document.layers[0].children().unwrap();
+        import(&hand_emf(5000, 3000, &records)).unwrap().document.layers[0].children().unwrap().to_vec()
+    };
+    for clip in [vec![(3, diamond)], vec![(3, bow_tie)], vec![(4, retraced)]] {
+        let layer = clipped(clip);
         assert_eq!(layer.len(), 1);
         assert!(matches!(layer[0].kind, NodeKind::Group { clip: true, .. }), "{:?}", layer[0].kind);
     }
+    // Nothing shows inside two lines, so the rectangle is left out.
+    assert!(clipped(edges).is_empty());
 }
 
 #[test]
@@ -1287,7 +1346,7 @@ fn text_is_spaced_by_its_advances() {
         let back = import(&hand_emf(5000, 3000, &records)).unwrap();
         let t = first_text(&back.document);
         assert_eq!(t.plain_text(), "Hi");
-        assert!(t.runs.iter().all(|r| r.style.kerning == Some(0.0)), "{:?}", t.runs);
+        assert!(!t.runs.is_empty() && t.runs.iter().all(|r| r.style.kerning == Some(0.0)), "{:?}", t.runs);
         let (xs, end) = glyph_xs(&t);
         assert_eq!(xs.len(), 2, "{align}");
         assert!((xs[0] - 10.0 * mm).abs() < 0.01 && (xs[1] - 30.0 * mm).abs() < 0.01, "{align}: {xs:?}");

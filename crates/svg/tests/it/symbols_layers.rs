@@ -512,12 +512,14 @@ fn sampled_symbol_scaling_keeps_nested_override_strokes_at_their_width() {
 }
 
 #[test]
-fn sampled_inline_symbol_scaling_preserves_stroke_width() {
+fn sampled_inline_symbols_share_a_definition_with_the_stroke_scaled_by_the_type() {
     use vectorcraft_doc::{CharStyle, InlineArt, TextObject};
 
     let mut d = symbol_doc(4.0, &[]);
     let mut text = TextObject::point(craft_geom::Point::ZERO, "\u{fffc}", CharStyle::default());
-    text.runs[0].inline = Some(InlineArt { symbol: "My Mark".into(), scale: 2.0, baseline_shift: 0.0, bounds: None });
+    // The type shows the 24 pt high art at 1.5 times its size.
+    text.runs[0].style.size = 12.0;
+    text.runs[0].inline = Some(InlineArt { symbol: "My Mark".into(), scale: 3.0, baseline_shift: 0.0, bounds: None });
     let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
     d.symbols.push(Symbol { name: "Inline Holder".into(), dynamic: false, art: Arc::new(art) });
     for xf in [Affine::translate((30.0, 60.0)), Affine::translate((95.0, 75.0)) * Affine::scale(3.0)] {
@@ -526,10 +528,10 @@ fn sampled_inline_symbol_scaling_preserves_stroke_width() {
     }
     d.resolve_inline_art();
     let svg = export(&d, &ExportOptions::default());
-    // Inline graphics scale their strokes with the placement, so the scaled copy shares the
-    // sampled definition, whose inline art keeps its own weight.
+    // An instance that scales the type scales the strokes in its inline graphics too, so the scaled
+    // copy shares the sampled definition, where the 4 pt stroke is 6 pt wide.
     assert_eq!(svg.matches("xlink:href=\"#Inline_Holder-repeater\"").count(), 2, "{svg}");
-    assert_eq!(svg.matches("stroke-width=\"4\"").count(), 1, "{svg}");
+    assert_eq!(svg.matches("stroke-width=\"6\"").count(), 1, "{svg}");
 }
 
 #[test]
@@ -732,10 +734,10 @@ fn a_nine_slice_instance_past_the_object_limit_is_left_out() {
 /// objects, as on the canvas: of two instances whose art placed through the guides could hold
 /// about 9,009,000 objects each (a gradient square in all nine cells, each copy with a disabled
 /// opacity mask of 1,001,001 objects), the first is written in its nine clip groups and the
-/// second is left out. With a small mask both are written. One such instance over a square in a
-/// knockout group is written twice, as itself and in the group's knockout mask, which copies it
-/// with the count it was written with: after another such instance, it is left out of both. The
-/// same goes for an instance after one in an opacity mask, which the knockout mask uses again
+/// second is left out. With a small mask both are written. One such instance at half opacity over a
+/// square in a knockout group is written twice, as itself and in the group's knockout mask, which
+/// copies it with the count it was written with: after another such instance, it is left out of
+/// both. The same goes for an instance after one in an opacity mask, which the knockout mask uses again
 /// instead of copying it: with small masks, the instance beside the masked square is copied. Of
 /// two instances of a symbol "Outer" whose art holds one such instance, the first is a `<use>` of
 /// a def holding the instance's nine clip groups, and the second, which the def's art would take
@@ -765,7 +767,9 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
         let l = d.layers[0].id;
         if layout == "knockout" {
             let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), Appearance::default());
-            let top = panel(&mut d, 60.0);
+            let mut top = panel(&mut d, 60.0);
+            // At full opacity it would be drawn over the square without a mask.
+            top.opacity = 0.5;
             let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
             group.knockout = vectorcraft_doc::Knockout::On;
             d.insert(Some(l), usize::MAX, group).unwrap();
@@ -1042,25 +1046,57 @@ fn path_data(svg: &str) -> Vec<String> {
     svg.split("<path d=\"").skip(1).filter_map(|p| p.split_once('"').map(|(d, _)| d.to_string())).collect()
 }
 
-/// The paths of the outline the canvas draws for `stroke` along `arc` placed by `xf` (its weight
-/// scaled with it), exported with `opts`. A plain placed stroke is written as its clean outline,
-/// or as its line's outline when that can't be made.
+/// An inline graphic drawn at half its natural size, which is twice its size in symbol space, is only
+/// moved from there. Its strokes and dashes are half those of an instance that is only moved, so the
+/// two do not share a definition. At the natural size of its symbol space they do.
+#[test]
+fn inline_strokes_scale_with_the_type_and_not_with_the_natural_size() {
+    use vectorcraft_doc::{CharStyle, Dash, InlineArt, SYMBOL_SIZES, TextObject};
+
+    // The art and its 4 pt stroke are 24 pt high in symbol space.
+    for (natural, widths, dashes, uses) in [(Some(40.0), vec![2.0, 4.0], 2, 1), (None, vec![4.0], 1, 2)] {
+        let mut d = symbol_doc(4.0, &[Affine::translate((150.0, 60.0))]);
+        Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap().dash =
+            Some(Dash { pattern: vec![8.0, 4.0], offset: 0.0, align_corners: false });
+        if let Some(side) = natural {
+            d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "My Mark": [side, side] }));
+        }
+        let mut text = TextObject::point(craft_geom::Point::new(30.0, 70.0), "\u{fffc}", CharStyle { size: 24.0, ..Default::default() });
+        text.runs[0].inline = Some(InlineArt::new("My Mark"));
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        d.insert(Some(d.layers[0].id), usize::MAX, text).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        let mut written = stroke_widths(&svg);
+        written.sort_by(f64::total_cmp);
+        assert_eq!(written, widths, "{natural:?}: {svg}");
+        assert_eq!(svg.matches("stroke-dasharray=").count(), dashes, "{svg}");
+        assert_eq!(svg.contains("stroke-dasharray=\"4 2\""), natural.is_some(), "{svg}");
+        assert_eq!(svg.matches("xlink:href=\"#My_Mark\"").count(), uses, "{svg}");
+        assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.005);
+    }
+}
+
+/// The `stroke-width` attributes of an SVG.
+fn stroke_widths(svg: &str) -> Vec<f64> {
+    svg.split("stroke-width=\"").skip(1).map(|s| s.split_once('"').unwrap().0.parse().unwrap()).collect()
+}
+
+/// The paths of what the canvas draws for `stroke` along `arc` placed by `xf` (its weight scaled
+/// with it), exported with `opts`: its outline, or the placed arc itself when a plain stroke draws
+/// the same.
 fn placed_stroke_paths(arc: &craft_geom::BezPath, stroke: &vectorcraft_doc::StrokeLayer, xf: Affine, opts: &ExportOptions) -> Vec<String> {
     use craft_geom::PathData;
-    use vectorcraft_effects::stroke::{OUTLINE_TOL, WrittenShape, for_writer, line_outline, written_region};
+    use vectorcraft_effects::stroke::{WrittenShape, for_writer};
 
     let mut placed_stroke = stroke.clone();
     placed_stroke.width *= xf.determinant().abs().sqrt();
     let placed = xf * arc.clone();
-    let outlines = match for_writer(&placed, FillRule::NonZero, &placed_stroke).shape {
+    let written = match for_writer(&placed, FillRule::NonZero, &placed_stroke).shape {
         WrittenShape::Fill(outlines) => outlines,
-        WrittenShape::Stroke { width } => match written_region(&PathData::from_bezpath(&placed), FillRule::NonZero, &placed_stroke) {
-            Some(region) => vec![region.to_bezpath()],
-            None => vec![line_outline(&placed, &placed_stroke, width, OUTLINE_TOL)],
-        },
+        WrittenShape::Stroke { .. } => vec![placed],
     };
     let mut expected = Document::new(400.0, 400.0);
-    for outline in outlines {
+    for outline in written {
         let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         let shape = Node::path(expected.alloc_id(), PathData::from_bezpath(&outline), ap);
         expected.insert(Some(expected.layers[0].id), usize::MAX, shape).unwrap();
@@ -1212,14 +1248,16 @@ fn stretched_inline_graphic_trims_in_placed_space() {
     let lay = layout(FontDb::global(), &doc.inline_resolved(&t));
     let [inline] = lay.inlines.as_slice() else { panic!("the fixture has one inline graphic") };
     let stretch = Affine::translate((100.0, 120.0)) * Affine::scale_non_uniform(1.0, 0.125);
-    let xf = stretch * (t.xf * inline.xf * doc.symbol_natural_xf("Arc"));
+    let xf = stretch * (t.xf * inline.xf);
+    let in_type = 150.0 * (t.xf * inline.xf).determinant().abs().sqrt();
     let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
     doc.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
     instance(&mut doc, "Type", stretch);
 
     let opts = ExportOptions { outline_text: true, decimals: 2, ..Default::default() };
     let off = with_trim_inner_lobes(false, || export(&doc, &opts));
-    assert!(off.contains("stroke-width=\"150\"") && off.contains("xlink:href=\"#Type\""), "{off}");
+    let [width] = stroke_widths(&off)[..] else { panic!("one stroke: {off}") };
+    assert!((width - in_type).abs() < 0.01 && off.contains("xlink:href=\"#Type\""), "{in_type}: {off}");
 
     with_trim_inner_lobes(true, || {
         let arc = path.to_bezpath();
@@ -1703,7 +1741,9 @@ fn a_mask_in_a_scaled_instance_covers_the_strokes_at_their_weight() {
     // The stroke runs 10 either side of the 20 × 20 square's edge at (50, 50).
     for (x, y) in [(43, 60), (77, 60), (60, 43), (60, 77)] {
         let (c, w) = (canvas.over_white(x, y), written.over_white(x, y));
+        // test-lint: allow all-unguarded c is [u8; 3]
         assert!(c.iter().all(|v| *v < 60), "the stroke shows on the canvas at {x},{y}: {c:?}");
+        // test-lint: allow all-unguarded c and w are [u8; 3]
         assert!(c.iter().zip(w).all(|(a, b)| (*a as i32 - b as i32).abs() <= 8), "at {x},{y}: canvas {c:?}, svg {w:?}\n{svg}");
     }
 }

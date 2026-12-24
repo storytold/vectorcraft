@@ -2957,6 +2957,7 @@ fn a_swatch_edit_refuses_a_paint_it_would_use_in_part() {
         assert!(e.contains(message), "{p}: {e}");
         assert_eq!((doc(&s).clone(), undo_len(&s)), before, "{p}");
     }
+    // test-lint: allow unlisted-param another paint that is null or false is not one given beside `paint`
     run(&mut s, "swatch.edit", json!({"name": "Red", "paint": blue, "color": null, "swatch": null, "none": false}));
     assert_eq!(doc(&s).swatch("Red").unwrap().paint, Paint::solid(Color::from_hex("#0000ff").unwrap()));
 }

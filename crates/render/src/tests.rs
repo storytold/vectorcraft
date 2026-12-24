@@ -22,6 +22,7 @@ mod framebuffer;
 mod freeform;
 mod fxzoom;
 mod guardband;
+mod inksupersample;
 mod isolation;
 mod keptpath;
 mod knockout;
@@ -2489,6 +2490,33 @@ fn supersampled_art_leaves_no_seam_between_shapes_that_meet() {
     assert_eq!(supersample_factor(40_000, 10), None);
 }
 
+/// A frame drawn by ink planes is drawn finer to resolve fine images (#10546), never coarser than
+/// other exports, no finer than the cap however fine the images, and within the same pixel budget
+/// at any size.
+#[test]
+fn ink_plane_supersampling_follows_fine_images_within_its_limits() {
+    use crate::options::{MAX_INK_SUPERSAMPLE, MAX_SUPERSAMPLED_PIXELS, ink_supersample_factor};
+    for (w, h) in [(16, 16), (100, 100), (2000, 2000), (3000, 3000), (40_000, 10)] {
+        let base = supersample_factor(w, h);
+        assert_eq!(ink_supersample_factor(w, h, None), base, "{w}×{h}: no image, the usual factor");
+        let mut last = base;
+        for finest in [1.0, 0.5, 0.25, 0.1, 1e-3, 1e-9] {
+            let k = ink_supersample_factor(w, h, Some(finest));
+            assert!(k >= last, "{w}×{h}: finer images, no coarser frame ({finest}: {k:?} after {last:?})");
+            if let Some(k) = k {
+                assert!(k <= MAX_INK_SUPERSAMPLE, "{w}×{h}: capped, got {k}");
+                assert!(u64::from(w * k) * u64::from(h * k) <= MAX_SUPERSAMPLED_PIXELS, "{w}×{h} at {k}: over the pixel budget");
+            }
+            last = k;
+        }
+    }
+    // Within the limits, just fine enough that each image pixel covers a pixel of the frame.
+    for finest in [0.3, 0.2, 0.1, 0.07] {
+        let k = ink_supersample_factor(16, 16, Some(finest)).map_or(0.0, f64::from);
+        assert!(k * finest >= 1.0 && (k - 1.0) * finest < 1.0, "{finest}: got {k}");
+    }
+}
+
 /// A supersampled render draws Outline view's lines one output pixel wide, as an unsupersampled
 /// one does, instead of a quarter of a pixel: the line down x = 50.5 draws darker than 64 of 255
 /// either way, and no wider than one pixel. So does a dotted guide along y = 90.5. Live type,
@@ -2620,6 +2648,7 @@ fn dashed_stroke_opacity_folds_into_its_colour() {
     let layered = render(&doc(1.0, 0.6));
     assert_ne!(folded.pixel(20, 40), [255, 255, 255, 255], "the stroke is drawn");
     for (a, b) in folded.pixels.chunks(4).zip(layered.pixels.chunks(4)) {
+        // test-lint: allow all-unguarded a pixel is always four channels
         assert!(a.iter().zip(b).all(|(x, y)| (*x as i32 - *y as i32).abs() <= 1), "folded {a:?} vs layered {b:?}");
     }
 }
