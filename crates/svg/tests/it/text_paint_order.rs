@@ -43,6 +43,7 @@ fn a_stroke_first_text_strokes_under_its_characters() {
     let (n, t) = text(&d);
     let s = under(&n);
     assert_eq!((s.paint.clone(), s.width, s.join), (Paint::solid(Color::BLACK), 8.0, vectorcraft_doc::LineJoin::Round));
+    assert!(!t.runs.is_empty());
     assert!(t.runs.iter().all(|r| !r.style.has_stroke() && r.style.fill == Paint::solid(Color::rgb8(0xff, 0xcc, 0))), "{:?}", t.runs);
 
     // The letters stay yellow inside their black halo.

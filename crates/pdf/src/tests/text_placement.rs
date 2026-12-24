@@ -320,7 +320,7 @@ fn character_spacing_in_horizontally_scaled_type_is_the_files_tc() {
     assert_eq!(t.len(), 1);
     assert!(t[0].runs.iter().all(|r| (r.style.h_scale - 80.0).abs() < 1e-6), "{:?}", t[0].runs);
     let tracking: Vec<f64> = t[0].runs.iter().map(|r| r.style.tracking).collect();
-    assert!(tracking.iter().all(|v| (v - 93.75).abs() < 0.5), "{tracking:?}");
+    assert!(!tracking.is_empty() && tracking.iter().all(|v| (v - 93.75).abs() < 0.5), "{tracking:?}");
     assert!(displacement(&bytes) < 0.02);
 }
 
