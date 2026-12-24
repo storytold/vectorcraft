@@ -32,6 +32,8 @@ const MIN_BAND: f64 = 0.25;
 const MAX_IMAGE_PIXELS: u64 = 1 << 26;
 /// Most pairs of contours compared to tell whether a shape's contours overlap.
 const MAX_CONTOUR_PAIRS: usize = 1 << 22;
+/// Most pairs of lines compared to tell whether a shape's contours cross themselves.
+const MAX_LINE_PAIRS: usize = 1 << 26;
 /// Smallest longer side a shape is united at (points).
 const UNITED_SIZE: f64 = 1000.0;
 
@@ -270,13 +272,14 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 
 /// The path that clips, by the even-odd rule, to what of `frame` lies outside `shape` filled by
 /// `rule`: the frame plus the shape. Where contours of a nonzero shape overlap (a strikethrough
-/// over a letter), even-odd would count the overlap as outside, so such a shape is united first.
+/// over a letter) or one crosses itself (the middle of a five-pointed star drawn in one stroke),
+/// even-odd would count what is covered twice as outside, so such a shape is united first.
 /// The flag is false when the union could not be made or verified; the clip then takes the
 /// unverified union, or without one the shape as it is. `stretch` is how many times as large as here
 /// the clip is drawn.
 pub(crate) fn outside_clip(shape: &BezPath, rule: FillRule, frame: Rect, stretch: f64) -> (BezPath, bool) {
     let mut outside = frame.to_path(0.1);
-    if rule != FillRule::NonZero || !contours_overlap(shape, MAX_CONTOUR_PAIRS) {
+    if rule != FillRule::NonZero || !(contours_overlap(shape, MAX_CONTOUR_PAIRS) || crosses_itself(shape, MAX_LINE_PAIRS)) {
         outside.extend(shape.iter());
         return (outside, true);
     }
@@ -322,6 +325,58 @@ pub(crate) fn contours_overlap(shape: &BezPath, max_pairs: usize) -> bool {
             pairs > max_pairs || (area * other > 0.0 && a.intersect(*b).area() > 0.0)
         })
     })
+}
+
+/// Does a contour of `shape`, closed as a fill closes it, cross or touch itself? Its curves are
+/// compared as lines that keep to within 1/10,000 of the shape's size. Past `max_pairs` compared
+/// pairs of lines it is taken to.
+pub(crate) fn crosses_itself(shape: &BezPath, max_pairs: usize) -> bool {
+    let b = shape.bounding_box();
+    let tolerance = b.width().max(b.height()) * 1e-4;
+    if !(tolerance > 0.0 && tolerance.is_finite()) {
+        return false;
+    }
+    let mut contours: Vec<Vec<Point>> = vec![];
+    kurbo::flatten(shape, tolerance, |el| match el {
+        kurbo::PathEl::MoveTo(p) => contours.push(vec![p]),
+        kurbo::PathEl::LineTo(p) => {
+            if let Some(contour) = contours.last_mut()
+                && contour.last() != Some(&p)
+            {
+                contour.push(p);
+            }
+        }
+        _ => {}
+    });
+    let mut pairs = 0;
+    contours.iter_mut().any(|points| {
+        while points.len() > 1 && points.first() == points.last() {
+            points.pop();
+        }
+        let count = points.len();
+        let ends = points.iter().zip(points.iter().cycle().skip(1));
+        let mut lines: Vec<(usize, kurbo::Line)> = ends.map(|(a, b)| kurbo::Line::new(*a, *b)).enumerate().collect();
+        lines.sort_unstable_by(|(_, a), (_, b)| a.p0.x.min(a.p1.x).total_cmp(&b.p0.x.min(b.p1.x)));
+        lines.iter().enumerate().any(|(k, (i, a))| {
+            let right = a.p0.x.max(a.p1.x);
+            lines.iter().skip(k + 1).take_while(|(_, b)| b.p0.x.min(b.p1.x) <= right).any(|(j, b)| {
+                pairs += 1;
+                let apart = i.abs_diff(*j);
+                // Neighbors meet at the point they share.
+                pairs > max_pairs || (apart > 1 && apart + 1 < count && lines_meet(*a, *b))
+            })
+        })
+    })
+}
+
+/// Do lines `a` and `b` cross or touch?
+fn lines_meet(a: kurbo::Line, b: kurbo::Line) -> bool {
+    // Whether both ends of `line` lie strictly on one side of the line through `through`.
+    let beside = |through: kurbo::Line, line: kurbo::Line| {
+        let side = |p: Point| (through.p1 - through.p0).cross(p - through.p0);
+        side(line.p0) * side(line.p1) > 0.0
+    };
+    overlaps(a.bounding_box(), b.bounding_box()) && !beside(a, b) && !beside(b, a)
 }
 
 pub(crate) struct Scene<'a> {
