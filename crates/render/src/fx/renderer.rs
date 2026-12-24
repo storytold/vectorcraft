@@ -6,12 +6,12 @@ use crate::frame::FxArtWarnings;
 
 use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, Reads, Shadow, ShadowEntry};
-use super::pixels::FilterReach;
+use super::pixels::{FilterReach, crop_budget};
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
     doc_raster_ppi, draws_from_whole_color, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin,
-    rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, transparent_bitmap,
+    rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, split_window, transparent_bitmap,
 };
 use super::work::ShortShadow;
 use super::{
@@ -141,7 +141,8 @@ impl Renderer {
         let interacting = f.opts.interacting;
         // What the silhouette reads: as the raster kept for `n` found it, else found now.
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
-        let inputs = self.raster_inputs(f, n, reads);
+        // The least stroke width in the silhouette follows the full-size frame's pixels.
+        let inputs = self.raster_inputs(f, n, reads).with(f.coarser.to_bits());
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
         let work = self.work_state(content);
         let exact = |e: &ShadowEntry| {
@@ -183,7 +184,7 @@ impl Renderer {
             None => {
                 // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
                 let grow = if matches!(fx, RasterFx::OuterGlow { .. }) { 18.0 / doc_raster_ppi(f.doc) } else { 0.0 };
-                let spread = (blur.max(0.0) * 1.5 + grow) / f.px + 2.0;
+                let spread = (blur.max(0.0) * 1.5 + grow) / f.own_px() + 2.0;
                 let reach = reach + Vec2::new(dx, dy);
                 let whole = f.view.transform_rect_bbox(reach).inflate(spread, spread);
                 // The raster's region and scale within `budget` pixels: `None` when over the limits.
@@ -191,7 +192,7 @@ impl Renderer {
                     let (x0, y0) = (r.x0.floor(), r.y0.floor());
                     let (w, h) = (r.x1.ceil() - x0, r.y1.ceil() - y0);
                     let scale = if coarser { (w * h / budget).sqrt().ceil().max(1.0) } else { 1.0 };
-                    if !scale.is_finite() || scale > 1.0 && blur / 2.0 / f.px / scale < 2.0 {
+                    if !scale.is_finite() || scale > 1.0 && blur / 2.0 / f.own_px() / scale < 2.0 {
                         return None;
                     }
                     let (w, h) = ((w / scale).ceil(), (h / scale).ceil());
@@ -212,7 +213,7 @@ impl Renderer {
                 let ((x0, y0, w, h, scale), cropped) = match full {
                     Some(r) => (r, None),
                     None => {
-                        let m = spread + around / f.px;
+                        let m = spread + around / f.own_px();
                         let again = band_request.is_none() && self.shadows.get(&key).is_some_and(|e| e.linear == linear) && !f.opts.dragging;
                         let e = if again { pan_margin((screen.width(), screen.height()), m, budget, 8192.0) } else { 0.0 };
                         let room = over.map_or(screen.inflate(e, e), |o| screen.inflate(e, e).intersect(o));
@@ -244,7 +245,7 @@ impl Renderer {
                 // Art is culled against the raster's own area: members of a group outside the view cast their shadows in it.
                 let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
                 let ink = darkness.map_or(f.ink, |d| f.ink.darkened(d));
-                let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
+                let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: f.coarser * scale, ink, ..*f };
                 let before = self.stats.moved;
                 let fallbacks = self.stats.contour_fallbacks;
                 let (decoded, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
@@ -276,7 +277,7 @@ impl Renderer {
                 let made =
                     Made { pixels: silhouette(&pm, darkness.is_some()), fx: vec![fx.clone()], size: reach.size(), channels: None, outline: None };
                 let (wu, hu) = (w as usize, h as usize);
-                let sigma = blur / 2.0 / f.px / scale;
+                let sigma = blur / 2.0 / f.own_px() / scale;
                 if darkness.is_some() {
                     // The object's own colors, blurred, with the black Darkness adds (premultiplied).
                     let mut planes: [Vec<f32>; 4] = [
@@ -298,7 +299,7 @@ impl Renderer {
                     // An Outer Glow blurs a solid silhouette: wherever the art has any alpha, as AI files draw a glow round a glow.
                     let solid = matches!(fx, RasterFx::OuterGlow { .. });
                     let mut a: Vec<f32> = pm.data().iter().map(|p| if solid && p.a > 0 { 255.0 } else { p.a as f32 }).collect();
-                    effects::pixel::dilate_plane(&mut a, wu, hu, grow / f.px / scale);
+                    effects::pixel::dilate_plane(&mut a, wu, hu, grow / f.own_px() / scale);
                     effects::pixel::blur_plane(&mut a, wu, hu, sigma);
                     let [cr, cg, cb] = effect_rgb(f, color);
                     let tint = |v: f32, ch: f32| (v * ch).round().clamp(0.0, 255.0) as u8;
@@ -466,7 +467,7 @@ impl Renderer {
             RasterFx::DropShadow { darkness: Some(d), .. } => f.ink.darkened(*d),
             _ => f.ink,
         };
-        let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
+        let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: f.coarser * scale, ink, ..*f };
         let (fallbacks, decoded, raster_room) = (self.stats.contour_fallbacks, crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
         let work = self.start_raster_work(content);
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
@@ -616,7 +617,7 @@ impl Renderer {
     /// (then `true` in the third place: the stage is kept, and so are its caches).
     fn rasterize_stage_of(&mut self, f: &Frame, n: &Node, owner: Option<Arc<Node>>) -> Option<(Arc<Node>, Arc<[Affine]>, bool)> {
         // Checked first: this runs for every path with effects drawn.
-        effects::rasterize_stage(&n.appearance.effects)?;
+        effects::rasterize_stage(&n.appearance.effects, n.id.0)?;
         let Some(owner) = owner else {
             return rasterize_stage(f.symbols.document(), n).map(|(stage, maps)| (Arc::new(stage), maps.into(), false));
         };
@@ -693,7 +694,7 @@ impl Renderer {
         }
         let gctx = GeomContext { doc: Some(f.symbols.document()), ..GeomContext::of(paints) };
         // `paints` hides the Transform effects that did not move `g`.
-        let rfx = effects::raster_effects(&paints.appearance.effects);
+        let rfx = effects::raster_effects_of(&paints.appearance.effects, paints.id.0);
         // Document-space reach of the painted geometry (strokes, arrowheads…).
         let outset = n.appearance.outset();
         let reach = drawn_box(g, paints.appearance.painted_strokes().any(dotted)).unwrap_or_default().inflate(outset, outset);
@@ -814,6 +815,9 @@ impl Renderer {
                 if let Some((_, bounds)) = self.three_d_bounds.remove(&(Arc::as_ptr(&art) as usize)) {
                     self.three_d_bounds.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), bounds));
                 }
+                if let Some(drawn) = self.effects_around(&art).map(<[_]>::to_vec) {
+                    self.drawn_effects.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), drawn));
+                }
                 if cache
                     && let Some((node, _, found, original_warnings)) =
                         self.fx_arts.get(&key, self.stamp).filter(|entry| Arc::ptr_eq(&entry.0, a) && Arc::ptr_eq(&entry.1, &art)).cloned()
@@ -824,6 +828,11 @@ impl Renderer {
                 art = made;
             }
         }
+        self.with_placed_resources(f, a, |r, f| r.draw_made_fx_art(ctx, f, a, cache, &art));
+    }
+
+    /// Draws `art`, what [`Self::draw_object_fx_art`] made of `a`, with the object's raster effects.
+    fn draw_made_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool, art: &Arc<Node>) {
         // Restore COLR foregrounds from source paints after the same live adjustments,
         // including adjustments inherited from a containing group or symbol instance.
         let original = f.unseparated.and_then(|symbols| {
@@ -845,7 +854,7 @@ impl Renderer {
         let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
         let f = &frame;
         // Art the cache did not keep is made again in the next frame.
-        let kept = cache && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &art));
+        let kept = cache && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, art));
         let outer = self.made_again;
         self.made_again = outer || !kept;
         // With Crop Marks, the object inside the art paints its own raster effects; Vector
@@ -854,21 +863,21 @@ impl Renderer {
         let rfx = if effects::has_crop_marks(a) || effects::addons::halftone::has_halftone(a) {
             vec![]
         } else {
-            effects::raster_effects(effects::outer_effects(a))
+            effects::raster_effects_of(self.effects_around(art).unwrap_or_else(|| effects::outer_effects(a)), a.id.0)
         };
-        match cull_bounds(f.symbols, &art) {
+        match cull_bounds(f.symbols, art) {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
                 // Feather, Inner Glow and Rasterize with Create Clipping Mask clip to the art's outline.
                 let clipped = rfx.iter().any(|x| {
                     matches!(x, RasterFx::Feather { .. } | RasterFx::InnerGlow { .. }) || matches!(x, RasterFx::Rasterize(r) if r.clipping_mask)
                 });
-                let region = if clipped { self.clip_of(&art) } else { None };
+                let region = if clipped { self.clip_of(art) } else { None };
                 // A symbol's art can change while the instance doesn't: no cached shadows.
                 let cache = (cache && !matches!(a.kind, NodeKind::SymbolInstance { .. })).then_some(0);
                 // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
                 // kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
-                let bounds = match rasterizes.then(|| self.three_d_art_bounds(f.symbols, &art)).flatten() {
+                let bounds = match rasterizes.then(|| self.three_d_art_bounds(f.symbols, art)).flatten() {
                     Some(b) => b,
                     None => rasterize_bounds(f.symbols, a, &rfx),
                 };
@@ -884,10 +893,10 @@ impl Renderer {
                     kept: None,
                     split: None,
                 };
-                self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.draw_fx_art(c, fr, a, &art));
+                self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.draw_fx_art(c, fr, a, art));
                 ctx.set_transform(Affine::IDENTITY);
             }
-            _ => self.draw_fx_art(ctx, f, a, &art),
+            _ => self.draw_fx_art(ctx, f, a, art),
         }
         self.made_again = outer;
     }
@@ -1040,6 +1049,14 @@ impl Renderer {
         art
     }
 
+    /// The raster effects drawn around `art`, art [`Self::fx_art`] made with one of its object's
+    /// Transform effects left out ([`Renderer::drawn_effects`]); `None` for any other art, which
+    /// has its object's own ([`effects::outer_effects`]).
+    fn effects_around(&self, art: &Arc<Node>) -> Option<&[vectorcraft_doc::Effect]> {
+        let (held, drawn) = self.drawn_effects.get(&(Arc::as_ptr(art) as usize))?;
+        std::ptr::eq(held.as_ptr(), Arc::as_ptr(art)).then_some(drawn.as_slice())
+    }
+
     /// The bounds of `art`, art [`Self::fx_art`] made for an object, when it is a 3D effect's art
     /// ([`super::three_d_art_bounds`]), measured once while it is kept; `None` for any other art.
     pub(crate) fn three_d_art_bounds(&mut self, symbols: &SymbolBoxes, art: &Arc<Node>) -> Option<Option<Rect>> {
@@ -1077,6 +1094,9 @@ impl Renderer {
 
     /// The art [`Self::fx_art`] draws for `a`, made now.
     fn make_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
+        let placed = crate::placed_document::shown_resources(symbols, a);
+        let placed_symbols = placed.as_deref().map(|d| d.symbol_boxes().quick());
+        let symbols = placed_symbols.as_ref().unwrap_or(symbols);
         let doc = symbols.document();
         // Whether the art is a 3D effect's ([`Self::three_d_art_bounds`]).
         let mut three_d = false;
@@ -1119,8 +1139,17 @@ impl Renderer {
         // Vector Halftone samples the object with its colour adjustments: its dots keep their inks.
         let outer = if effects::addons::halftone::has_halftone(a) { None } else { effects::color_map(&a.appearance.effects) };
         let mut art = self.adjusted_art(doc, art, outer.as_ref());
-        // A path's geometry effects still apply when it is drawn.
+        // A path's geometry effects still apply when it is drawn, its Transform effects about the
+        // reference points they have with the raster effects.
         let path = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        if path {
+            effects::pin_transforms(&mut art);
+        }
+        // Its raster effects are drawn around it; kept here when they are not its object's own.
+        let drawn = match effects::drawn_outer_effects(a, &art) {
+            std::borrow::Cow::Owned(drawn) => Some(drawn),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
         art.appearance.effects.retain(|e| path && effects::is_geometry(&e.id));
         let mut art = art.with_mask(None);
         art.opacity = 1.0;
@@ -1130,6 +1159,10 @@ impl Renderer {
         // knockout setting says).
         art.knockout = if container { a.knockout } else { vectorcraft_doc::Knockout::Off };
         let art = Arc::new(art);
+        if let Some(drawn) = drawn {
+            self.drawn_effects.retain(|_, e| e.0.strong_count() > 0);
+            self.drawn_effects.insert(Arc::as_ptr(&art) as usize, (Arc::downgrade(&art), drawn));
+        }
         if three_d {
             // A renderer that only measures (an export, Fit to Artwork Bounds) ends no frame: what
             // it no longer holds is let go here too.
@@ -1271,11 +1304,9 @@ impl Renderer {
                 // When the split comes after the Rasterize, the shadows and glows after it and the
                 // content each draw the content before the split. The first draw makes the image,
                 // and the others draw the one it keeps.
-                let window = after.iter().fold(f.visible, |w, fx| {
-                    let o = fx.outset(w);
-                    w.inflate(o, o)
-                });
-                let frame = last_over.then_some((f.view, f.px));
+                let size = (f64::from(ctx.width()), f64::from(ctx.height()));
+                let window = split_window(f.visible, reach, after, line, f.own_px(), size, crop_budget(f.opts.dragging));
+                let frame = last_over.then_some((f.view, f.px, f.coarser));
                 // One of several placements of a path's Rasterize image ([`Self::draw_staged`])
                 // starts from the image on its own grid that the placements share.
                 let placements = content.kept.filter(|k| k.shared);
@@ -1333,7 +1364,7 @@ impl Renderer {
                     let image = match recolored.iter().find(|(k, _)| *k == drawn) {
                         Some((_, image)) => image.clone(),
                         None => {
-                            let image = std::rc::Rc::new(Kept::for_split(window, last_over.then_some((f.view, f.px))));
+                            let image = std::rc::Rc::new(Kept::for_split(window, last_over.then_some((f.view, f.px, f.coarser))));
                             recolored.push((drawn, image.clone()));
                             image
                         }
@@ -1460,7 +1491,7 @@ impl Renderer {
                 if pixels {
                     if !*center {
                         // Everything around the visible pixels, so the glow bleeds in from their edges.
-                        let pad = blur * 2.0 + 4.0 * fr.px;
+                        let pad = blur * 2.0 + 4.0 * fr.own_px();
                         c.fill_rect(&g.bounding_box().inflate(pad, pad));
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                     }
@@ -1474,7 +1505,7 @@ impl Renderer {
                     c.fill_path(g);
                 } else {
                     // Everything outside the shape, so the glow bleeds in from the edges.
-                    let pad = blur * 2.0 + 4.0 * fr.px;
+                    let pad = blur * 2.0 + 4.0 * fr.own_px();
                     let mut inv = g.bounding_box().inflate(pad, pad).to_path(0.1);
                     inv.extend(g.iter());
                     c.set_fill_rule(peniko::Fill::EvenOdd);
@@ -1726,6 +1757,7 @@ mod tests {
             view: Affine::IDENTITY,
             visible: Rect::new(0.0, 0.0, 100.0, 100.0),
             px: 1.0,
+            coarser: 1.0,
             opts: &opts,
             hidden_inputs: Frame::hidden_inputs(&opts),
             ink: crate::Ink::Display,

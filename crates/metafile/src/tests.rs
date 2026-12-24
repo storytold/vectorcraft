@@ -370,6 +370,7 @@ fn a_distorted_image_is_its_mesh_with_clips_and_its_nearest_parallelogram_withou
         crate::scene::Op::Image { xf, .. } => Some(*xf),
         _ => None,
     });
+    // test-lint: allow all-unguarded an affine transform has 6 coefficients
     assert!(placed.unwrap().as_coeffs().iter().zip(near.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9), "{placed:?} against {near:?}");
 }
 
@@ -416,6 +417,7 @@ fn the_pieces_of_a_distorted_image_store_only_the_pixels_they_show() {
         // The part's first pixel names where it starts in the image.
         let (x0, y0) = (f64::from(part.rgba[0] / 4), f64::from(part.rgba[1] / 4));
         let want = *full * Affine::translate((x0, y0));
+        // test-lint: allow all-unguarded an affine transform has 6 coefficients
         assert!(xf.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6), "{xf:?} against {want:?}");
         // Each row runs on from that pixel.
         let last = (part.width as usize - 1) * 4;
@@ -449,6 +451,53 @@ fn type_is_written_as_outlines() {
     assert!(out.warnings.iter().any(|w| w.contains("type is written as outlines")), "{:?}", out.warnings);
 }
 
+/// Type left of the region whose character stroke's miter spike reaches onto it is written, alone
+/// and in a group and a symbol. Without the stroke, the type is left out.
+#[test]
+fn type_whose_miter_spike_reaches_the_region_is_written() {
+    for (what, mitered) in [("type", true), ("group", true), ("symbol", true), ("type", false), ("group", false), ("symbol", false)] {
+        let stroke = if mitered { blue() } else { Paint::None };
+        let style = CharStyle { fill: red(), stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..CharStyle::default() };
+        // The wedge's tip is at x = -15 and the spike's point at about x = 13.
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        let mut d = Document::new(100.0, 100.0);
+        let n = match what {
+            "group" => Node::group(NodeId(0), vec![Arc::new(text)]),
+            "symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY })
+            }
+            _ => text,
+        };
+        add(&mut d, n);
+        let art = painted_layers(&d, d.artboards[0].rect).unwrap();
+        assert_eq!(art.layers.iter().any(|(_, painted)| !painted.is_empty()), mitered, "{what}: {:?}", art.layers);
+    }
+}
+
+/// Type in a clip group whose clipping path is off the region shows nothing on it, so a format
+/// without clipping leaves it out too, even when a miter spike would reach the region without the clip.
+#[test]
+fn clipped_type_whose_clip_is_off_the_region_is_not_written() {
+    for (clip, symbol) in [(false, false), (true, false), (false, true), (true, true)] {
+        let style = CharStyle { fill: red(), stroke: blue(), stroke_width: 8.0, stroke_miter_limit: 10.0, ..CharStyle::default() };
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        let square = path(shapes::rectangle(Rect::new(-90.0, 0.0, -20.0, 90.0)), Paint::None, Paint::None, 0.0);
+        let children = vec![Arc::new(square), Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t))))];
+        let mut n = Node::new(NodeId(0), NodeKind::Group { children, clip });
+        let mut d = Document::new(100.0, 100.0);
+        if symbol {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(n) });
+            n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+        }
+        add(&mut d, n);
+        let art = painted_layers(&d, d.artboards[0].rect).unwrap();
+        let written = art.layers.iter().any(|(_, painted)| !painted.is_empty());
+        assert_eq!(written, !clip, "clip: {clip}, symbol: {symbol}: {:?}", art.layers);
+    }
+}
+
 /// Ruby (furigana) is written with its base text, as the canvas draws it: one more `MoveToEx`
 /// per contour of the reading's glyphs in EMF, more polygons in WMF.
 #[test]
@@ -468,6 +517,7 @@ fn ruby_is_written_with_its_type() {
     assert!(reading >= 3, "the reading has ink: {reading}");
     let doc = |ruby: bool| doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::Text(Box::new(typed(ruby))))]);
     let moves = |d: &Document| count(&kinds(&emf_records(&emf(d).bytes)), 27 /* EMR_MOVETOEX */);
+    // test-lint: allow mirror the difference is counted in the type's own layout, not in the file
     assert_eq!(moves(&doc(true)), moves(&doc(false)) + reading, "the reading's contours are written");
     assert!(wmf(&doc(true)).bytes.len() > wmf(&doc(false)).bytes.len(), "WMF writes the reading too");
 }

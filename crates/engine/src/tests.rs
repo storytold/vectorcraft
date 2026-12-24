@@ -144,6 +144,7 @@ mod objects_on_path;
 mod objexpand;
 mod offset_groups;
 mod opacitymask;
+mod open_path_fills;
 mod outlineobject;
 pub(super) mod outlinestroke;
 mod outside_align;
@@ -1483,6 +1484,9 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
         }
         if id == "object.rotate" {
             recorded["pivot"] = json!("shape");
+        }
+        if id == "object.shear" {
+            recorded["keepBoxAngle"] = json!(true);
         }
         assert_eq!(s.journal.last().unwrap(), &(id.to_string(), recorded));
     }
@@ -3522,6 +3526,7 @@ fn command_lookup_timing() {
     println!("select.none: {runs:.0?} ns a command, median {:.0}", median(runs.clone()));
 }
 
+// test-lint: allow no-assertion a robustness test: a command may refuse `{}`, but must not panic
 #[test]
 fn every_command_survives_empty_params() {
     // Robustness: no command may panic on {} (with and without a selection).

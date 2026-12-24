@@ -876,6 +876,7 @@ fn global_adjust_on_a_new_group_keeps_its_colors_in_the_library() {
     assert_eq!(field(&r, "limitTo"), "web-safe-216");
     let web = |k: &Value| vectorcraft_engine::cmd::color_value(k).unwrap().to_rgb().iter().all(|v| ((v * 5.0).round() - v * 5.0).abs() < 1e-3);
     let rows: Vec<Value> = field(&r, "rows").as_array().unwrap().iter().map(|row| row["to"].clone()).collect();
+    assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(web), "the rows open snapped: {rows:?}");
     r.set("globalAdjust", json!({"brightness": -60})).unwrap();
     r.confirm().unwrap();
@@ -952,6 +953,7 @@ fn dragging_a_wheel_handle_keeps_the_other_handles_apart() {
     }
     let held = handles(&r);
     let held_v = brightness(&r);
+    assert_eq!((moved_v.len(), held_v.len()), (2, 2));
     assert!(
         moved_v.iter().zip(&held_v).all(|(a, b)| (a - b).abs() < 0.01),
         "the brightness changed while the pointer was held still: {moved_v:?} -> {held_v:?}"
@@ -2420,7 +2422,7 @@ fn a_one_color_job_limited_to_document_swatches_links_gray_art_to_the_ink() {
         let ink = r.app().session.doc().unwrap().doc.swatch("Ink").unwrap().paint.color().unwrap();
         let mut rows = field(&r, "rows").as_array().unwrap().clone();
         let row = rows.iter().position(|r| !r["exclude"].as_bool().unwrap_or(false)).unwrap();
-        assert!(rows.iter().enumerate().all(|(i, r)| i == row || r["exclude"].as_bool().unwrap_or(false)), "one row: {rows:?}");
+        assert_eq!(rows.iter().filter(|r| !r["exclude"].as_bool().unwrap_or(false)).count(), 1, "one row: {rows:?}");
         rows[row]["to"] = json!(ColorKey::of(&ink).to_string());
         r.set("rows", Value::Array(rows)).unwrap();
         r.settled();

@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ArrowAlign, Arrowhead, Document, Effect, FillLayer, Node, NodeId, PatternDef, StrokeAlign, StrokeLayer, WidthProfile,
+    Appearance, AppearanceItem, ArrowAlign, Arrowhead, Document, Effect, FillLayer, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
+    WidthProfile,
 };
 use vectorcraft_effects::{
     addons::halftone::{HALFTONE, Halftone},
@@ -54,6 +55,7 @@ fn the_effect_draws_the_grey_as_black_dots_on_white() {
     let mut plain = d.clone();
     let id = d.layers[0].children().unwrap()[0].id;
     plain.node_mut(id).unwrap().appearance.effects.clear();
+    assert_eq!(square_pixels(&plain, 10.0, 60.0).len(), 60 * 60);
     assert!(square_pixels(&plain, 10.0, 60.0).iter().all(|p| (100..=160).contains(&p[0])));
 }
 
@@ -97,6 +99,18 @@ fn unchanged_art_is_not_sampled_again() {
     let (moved, m) = doc(31.0, 50.0, json!({"frequency": 12}));
     art(&moved, &m).unwrap();
     assert_eq!(sampled(), before + 3);
+}
+
+/// The dots kept for an open path are not those of the path with Don't Fill Open Paths turned on.
+#[test]
+fn art_kept_with_the_fill_of_an_open_path_is_not_used_without_it() {
+    let (mut d, mut n) = doc(30.0, 50.0, json!({"frequency": 12}));
+    let NodeKind::Path { path, .. } = &mut n.kind else { panic!("a path") };
+    path.subpaths[0].closed = false;
+    let filled = art(&d, &n);
+    assert!(filled.is_some());
+    d.setup.dont_fill_open_paths = true;
+    assert_ne!(art(&d, &n), filled, "the path has no fill to make dots of");
 }
 
 /// The profiled body fails to outline, but the ordinary renderer can still use the arrowhead.
@@ -154,9 +168,35 @@ fn too_many_cells_draw_the_object_as_it_is() {
     let (d, n) = doc(40.0, 10_000.0, json!({"frequency": 300}));
     assert!(art(&d, &n).is_none());
     // Drawn without dots, and without a panic.
+    assert_eq!(square_pixels(&d, 40.0, 100.0).len(), 100 * 100);
     assert!(square_pixels(&d, 40.0, 100.0).iter().all(|p| (100..=160).contains(&p[0])));
     let (d, n) = doc(40.0, 0.0, json!({}));
     assert!(art(&d, &n).is_none(), "no area");
+}
+
+/// The dots of a blend evaluated with single strokes, as a DXF export of lines does, are kept apart
+/// from the dots the canvas draws.
+#[test]
+fn dots_of_single_strokes_are_kept_apart() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeKind, blend::SingleStrokes};
+    let mut d = Document::new(300.0, 200.0);
+    let keys = [(20.0, 8.0, StrokeAlign::Inside), (180.0, 16.0, StrokeAlign::Outside)].map(|(x, width, align)| {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+        look.stroke_mut().unwrap().align = align;
+        Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 40.0, x + 50.0, 90.0)), look))
+    });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), stroke_edges: true, ..Default::default() });
+    let mut n = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+    n.appearance.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 18}), visible: true });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n.clone()).unwrap();
+    let drawn = art(&d, &n);
+    assert!(drawn.is_some());
+    {
+        let _single = SingleStrokes::set(true);
+        assert_ne!(art(&d, &n), drawn, "the dots kept for the canvas are not used");
+    }
+    assert_eq!(art(&d, &n), drawn, "the dots of single strokes are not used");
 }
 
 /// The art drawn while a 3D and Materials panel control is dragged samples the 3D effect under the

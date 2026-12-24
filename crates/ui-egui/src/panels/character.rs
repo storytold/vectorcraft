@@ -1887,6 +1887,7 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
         .properties(true)
         .sets(&sets)
         .scripts(&FontScript::ALL)
+        .remember_popup_size(font_menu::FONT_FAMILY_POPUP)
         .filter_layout(FilterLayout::Toolbar);
     if let Some(text) = &sample {
         source = source.preview_text(text);

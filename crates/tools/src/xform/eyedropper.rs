@@ -13,6 +13,17 @@
 //! placed document (a linked PDF page) samples the color its art shows there, the pixels of an
 //! image on the page included.
 //!
+//! A click that hits no visible art samples the artboard's paper color, as the canvas draws it,
+//! when it is inside an artboard (`paint.sampleColor`). That includes a gap inside a layer's
+//! bounding box and a transparent part of an image or a placed document (unless a fill, a stroke or
+//! a live effect of it or of its container may paint there). A click between the shapes of a symbol
+//! instance's art copies the instance's attributes, and a Shift-click there samples the paper
+//! through the gap under the same conditions (the instance's own fill only stains its art). A drop
+//! shadow outside its object, or brush art away from its stroke, is not hit, so the paper under it
+//! is sampled. An armed pick (a gradient stop, say) still waits for an object, Alt has nothing to
+//! paint onto, picked mesh points keep their fills, and no paper is sampled on the transparency
+//! grid, outside every artboard, while a pattern is edited or while an opacity mask is shown alone.
+//!
 //! With a gradient mesh selected, a click on one of its points gives that point the current solid
 //! fill color, and a click inside one of its patches gives it to the patch's four points
 //! (`object.mesh.setPointColor`).
@@ -52,7 +63,7 @@ use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping, painted_stroke_hit};
 use vectorcraft_doc::placed_document as placed;
-use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, PlacedDocument};
+use vectorcraft_doc::{ColorMode, Document, ImageBlob, ImageObjectSample, Node, NodeId, NodeKind, PlacedDocument};
 use vectorcraft_effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use super::paint_owner;
@@ -76,6 +87,8 @@ pub struct EyedropperTool {
     mesh_points: MeshPointSelection,
     /// The points `meshPoints` was given, in its order; those in [`Self::mesh_points`] are still picked.
     given_mesh_points: Vec<(NodeId, usize)>,
+    /// A click where no art shows does nothing ([`Self::art_only`]).
+    art_only: bool,
 }
 
 /// The point of each of `points` that a selected, editable gradient mesh in `cx` has.
@@ -164,6 +177,8 @@ struct Sampler<'a> {
     initial_hit: bool,
     /// The work ran out: the sample gives no color.
     exhausted: bool,
+    /// Artwork was encountered whose coverage could not be established.
+    coverage_unknown: bool,
     /// Coverage of the last color returned by nested art sampling.
     alpha: f32,
     /// How many patterns the art being sampled is inside.
@@ -184,6 +199,11 @@ impl Sampler<'_> {
                 None
             }
         }
+    }
+
+    fn require_coverage<T>(&mut self, value: Option<T>) -> Option<T> {
+        self.coverage_unknown |= value.is_none();
+        value
     }
 }
 
@@ -275,7 +295,9 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
         }
         Some((out.0 * n.opacity, out.1 * n.opacity))
     }
-    let (doc, opts) = (cx.doc, HitOptions { tol: 0.0, ..sample_options(cx) });
+    let drawn = cx.doc.with_open_fills_hidden();
+    let art = &*cx.doc.with_open_fills_hidden_in(&mask.art);
+    let (doc, opts) = (&*drawn, HitOptions { tol: 0.0, ..sample_options(cx) });
     // The sampler thread otherwise cannot see the caller's scoped stroke trimming setting.
     let trim = trims_inner_lobes();
     let run = || {
@@ -288,11 +310,12 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
             work: MAX_WORK,
             initial_hit: false,
             exhausted: false,
+            coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
         };
         let mut levels = (0..MAX_NESTING).map(|_| None).collect::<Vec<_>>();
-        let (l, a) = composite(&mut s, &mut levels, &mask.art, p)?;
+        let (l, a) = composite(&mut s, &mut levels, art, p)?;
         let value = l + if mask.clip { 0.0 } else { 1.0 - a };
         Some(if mask.invert { 1.0 - value } else { value })
     };
@@ -305,11 +328,33 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
 /// shared work budget, using cached art on hover or reading linked files on a click.
 /// Failed lookups are retained within their source document and effective read mode.
 fn sample_at(cx: &ToolContext, p: Point, read_files: bool) -> Option<(Color, NodeId)> {
-    sample_with_work(cx, p, read_files, MAX_WORK)
+    sample_under(cx, p, read_files, MAX_WORK).color()
 }
 
-fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -> Option<(Color, NodeId)> {
-    let (doc, opts, raster_sample) = (cx.doc, sample_options(cx), cx.raster_sample);
+#[cfg(test)]
+fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, work: usize) -> Option<(Color, NodeId)> {
+    sample_under(cx, p, read_files, work).color()
+}
+
+enum PointSample {
+    Color(Color, NodeId),
+    Empty,
+    Unavailable,
+}
+
+impl PointSample {
+    fn color(self) -> Option<(Color, NodeId)> {
+        match self {
+            Self::Color(color, source) => Some((color, source)),
+            Self::Empty | Self::Unavailable => None,
+        }
+    }
+}
+
+fn sample_under(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -> PointSample {
+    // The colors on the canvas, where Don't Fill Open Paths hides some fills.
+    let drawn = cx.doc.with_open_fills_hidden();
+    let (doc, opts, raster_sample) = (&*drawn, sample_options(cx), cx.raster_sample);
     // The sampler thread otherwise cannot see the caller's scoped stroke trimming setting.
     let trim = trims_inner_lobes();
     // Reads retain their source documents for the entire sample, keeping these identities stable.
@@ -327,8 +372,19 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usiz
                 read
             };
             let symbol_nodes = doc.symbols.iter().map(|s| s.art.count()).sum();
-            let mut s =
-                Sampler { doc, placed: &placed, opts, raster_sample, symbol_nodes, work, initial_hit, exhausted: false, alpha: 1.0, patterns: 0 };
+            let mut s = Sampler {
+                doc,
+                placed: &placed,
+                opts,
+                raster_sample,
+                symbol_nodes,
+                work,
+                initial_hit,
+                exhausted: false,
+                coverage_unknown: false,
+                alpha: 1.0,
+                patterns: 0,
+            };
             let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
             let c = color_under(&mut s, doc, &mut levels, p, opts).map(|(c, id)| {
                 if s.alpha >= 1.0 {
@@ -338,7 +394,12 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usiz
                 (mix_sample(doc_inks(doc).as_deref(), (paper, 1.0), (c, s.alpha)).0, id)
             });
             let left = s.work;
-            (c.filter(|_| !s.exhausted), unread.into_inner(), left)
+            let result = match c.filter(|_| !s.exhausted) {
+                Some((c, id)) => PointSample::Color(c, id),
+                None if !s.exhausted && !s.coverage_unknown => PointSample::Empty,
+                None => PointSample::Unavailable,
+            };
+            (result, unread.into_inner(), left)
         };
         vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
     };
@@ -359,7 +420,8 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usiz
         let mut resolved = false;
         let mut loaded = HashSet::new();
         for (key, (pd, blob, root)) in pending {
-            work = work.checked_sub(1)?;
+            let Some(remaining) = work.checked_sub(1) else { return PointSample::Unavailable };
+            work = remaining;
             let read = blob.and_then(|blob| {
                 let bytes = if read_files && root { placed::full_bytes(&pd, &blob)? } else { placed::full_bytes_cached(&pd, &blob)? };
                 if read_files && root { placed::read(&pd, &bytes) } else { placed::read_cached_file(&pd, &bytes) }
@@ -417,6 +479,8 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
                 if s.alpha > 0.0 {
                     front.push((c, s.alpha, live.id));
                 }
+            } else {
+                s.coverage_unknown = true;
             }
             if !passed.insert(live.id) {
                 return None;
@@ -425,6 +489,7 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
         }
         let id = paint_owner(doc, h.leaf);
         let n = doc.node(id)?;
+        let paints = |id: &NodeId| doc.node(*id).is_some_and(paints_besides_contents);
         let on_stroke = h.kind == HitKind::Stroke;
         if let Some((c, alpha)) = path_paint_sample(s, levels, n, h.kind, p) {
             if alpha >= 1.0 {
@@ -433,6 +498,12 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
             }
             if alpha > 0.0 {
                 front.push((c, alpha, id));
+            } else if n.opacity > 0.0 && has_live_effect(n, |id| !vectorcraft_effects::is_geometry_only(id))
+                || h.ancestry.iter().any(|a| *a != id && *a != h.leaf && paints(a))
+            {
+                // The path is sampled with its geometry effects, but its other effects and the
+                // paint of its containers are not sampled.
+                s.coverage_unknown = true;
             }
             passed.insert(id);
             continue;
@@ -453,10 +524,44 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
             passed.insert(id);
             continue;
         }
+        // Image, placement and symbol sampling report art they can't establish separately. Other
+        // kinds can miss for reasons other than transparency, including an unsupported paint. The
+        // fills, strokes and live effects of such an object or a container that holds one are not
+        // sampled and may paint there. An instance in perspective is sampled flat, so its misses
+        // say nothing about what it draws.
+        if !reports_empty(n) || n.projection().is_some() || paints_besides_contents(n) || h.ancestry.iter().any(paints) {
+            s.coverage_unknown = true;
+        }
         if !passed.insert(id) {
             return None;
         }
     }
+}
+
+/// Does sampling `n` tell a point its contents leave empty from one it can't establish?
+fn reports_empty(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. })
+}
+
+/// Has `n`, or a fill or stroke that it draws, a visible live effect whose id `counts`? A symbol
+/// instance passes the effects of a visible fill or stroke on to its art even without a paint.
+fn has_live_effect(n: &Node, counts: impl Fn(&str) -> bool) -> bool {
+    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    let any = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|effect| effect.visible && counts(&effect.id));
+    any(&n.appearance.effects)
+        || n.appearance
+            .items
+            .iter()
+            .any(|item| item.visible() && item.opacity() > 0.0 && (instance || !item.paint().is_none()) && any(item.effects()))
+}
+
+/// Can the appearance of `n` paint where its contents are empty: has it a visible fill or stroke,
+/// or a visible live effect (a drop shadow)? A symbol instance's fill without effects only stains
+/// its art, so it paints nothing where the art is empty.
+fn paints_besides_contents(n: &Node) -> bool {
+    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    has_live_effect(n, |_| true)
+        || n.appearance.items.iter().any(|item| item.visible() && item.opacity() > 0.0 && !item.paint().is_none() && !(instance && item.is_fill()))
 }
 
 /// Path paint opacity is composited for both native and placed art. Each layer retains
@@ -525,6 +630,9 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
             if sample.1 >= 1.0 {
                 break;
             }
+        } else if !matches!(item.paint(), Paint::Pattern { .. }) {
+            // Only a pattern leaves gaps: any other paint without a color here was not sampled.
+            s.coverage_unknown = true;
         }
     }
     let alpha = sample.1 * n.opacity.clamp(0.0, 1.0);
@@ -534,7 +642,7 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
 /// Geometry for sampling, with one path per paint in appearance order. The hit-test
 /// preview groups plain paints together, which can move them below effected paints.
 fn path_paint_art(n: &Node) -> Option<Node> {
-    use vectorcraft_effects::{GeomContext, apply_geometry_with};
+    use vectorcraft_effects::{GeomContext, apply_geometry_carrying, apply_geometry_with};
     let (path, rule) = match &n.kind {
         NodeKind::Path { path, rule, .. } => (path.clone(), *rule),
         NodeKind::Compound { children, rule } => {
@@ -543,7 +651,9 @@ fn path_paint_art(n: &Node) -> Option<Node> {
         _ => return None,
     };
     let ctx = GeomContext::of(n);
-    let geometry = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+    let (geometry, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+    // The items' effects measure their raster effects as the Transform effects that ran left them.
+    let ctx = ctx.after(&carry);
     let bounds = geometry.bounds().unwrap_or_default();
     let mut pieces = Vec::new();
     let mut appearance_base = (*n.appearance).clone();
@@ -682,8 +792,9 @@ fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &Placed
     let Some(read) = (s.placed)(s.doc, pd) else {
         return placed_preview_color_at(s, pd, p);
     };
-    let to_doc = pd.art_xf(read.frame)?;
+    let to_doc = s.require_coverage(pd.art_xf(read.frame))?;
     if to_doc.determinant().abs() < 1e-12 {
+        s.coverage_unknown = true;
         return None;
     }
     s.spend(read.art.count())?;
@@ -698,6 +809,7 @@ fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &Placed
         work: s.work,
         initial_hit: false,
         exhausted: false,
+        coverage_unknown: false,
         alpha: 1.0,
         patterns: s.patterns,
     };
@@ -707,20 +819,22 @@ fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &Placed
     s.alpha = inner.alpha;
     s.work = inner.work;
     s.exhausted |= inner.exhausted;
+    s.coverage_unknown |= inner.coverage_unknown;
     c
 }
 
 /// Sample only the placement's own saved preview, including at the art depth limit.
-fn placed_preview_color_at(s: &Sampler, pd: &PlacedDocument, p: Point) -> Option<Color> {
-    let blob = s.doc.images.get(&pd.key)?;
-    let bytes = if blob.is_proxy() { &blob.bytes } else { blob.proxy.as_ref()? };
-    let preview = pd.preview_image(bytes)?;
+fn placed_preview_color_at(s: &mut Sampler, pd: &PlacedDocument, p: Point) -> Option<Color> {
+    let blob = s.require_coverage(s.doc.images.get(&pd.key))?;
+    let bytes = if blob.is_proxy() { &blob.bytes } else { s.require_coverage(blob.proxy.as_ref())? };
+    let preview = s.require_coverage(pd.preview_image(bytes))?;
     if preview.xf.determinant().abs() < 1e-12 {
+        s.coverage_unknown = true;
         return None;
     }
     let mime = if bytes.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
     let preview_blob = ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() };
-    sample_image_blob(&preview_blob, preview.xf.inverse() * p, (preview.width, preview.height), s.raster_sample)
+    sample_image_blob(s, &preview_blob, preview.xf.inverse() * p, (preview.width, preview.height))
 }
 
 /// The color the art of symbol `name` shows at `p` as instance `inst` draws it: stained by the
@@ -728,10 +842,11 @@ fn placed_preview_color_at(s: &Sampler, pd: &PlacedDocument, p: Point) -> Option
 /// has them), its strokes and patterns unscaled. The objects the guides add count as work too.
 fn symbol_color_at(s: &mut Sampler, levels: &mut [Option<Document>], inst: &Node, name: &str, xf: Affine, p: Point) -> Option<Color> {
     if xf.determinant().abs() < 1e-12 {
+        s.coverage_unknown = true;
         return None;
     }
     let doc = s.doc;
-    let sym = doc.symbols.iter().find(|s| s.name == name)?;
+    let sym = s.require_coverage(doc.symbols.iter().find(|s| s.name == name))?;
     s.spend(sym.art.count())?;
     let art = vectorcraft_brush::instance_art(&sym.art, inst);
     let art = match doc.symbol_slice_map(name, xf) {
@@ -927,14 +1042,14 @@ fn art_color_at(s: &mut Sampler, levels: &mut [Option<Document>], art: impl Into
         d.symbols = doc.symbols.clone();
         d
     });
-    let layer = scratch.layers.first()?;
+    let layer = s.require_coverage(scratch.layers.first())?;
     let (layer, placed) = (layer.id, layer.children().map(|c| c.iter().map(|n| n.id).collect::<Vec<_>>()).unwrap_or_default());
     for id in placed {
-        scratch.remove(id).ok()?;
+        s.require_coverage(scratch.remove(id).ok())?;
     }
     for mut n in art {
         renumber(scratch, &mut n);
-        scratch.insert(Some(layer), usize::MAX, n).ok()?;
+        s.require_coverage(scratch.insert(Some(layer), usize::MAX, n).ok())?;
     }
     let opts = HitOptions { scope: None, tol: 0.0, outline: false, ..s.opts };
     color_under(s, scratch, deeper, p, opts).map(|(c, _)| c)
@@ -953,29 +1068,37 @@ fn renumber(doc: &mut Document, n: &mut Node) {
 /// The color of image `n`'s pixels at `p`, averaged over the raster sample size: a CMYK image's ink
 /// amounts as they are, other images' sRGB pixels in the working RGB space (the color that shows
 /// as that pixel).
-fn image_color_at(s: &Sampler, n: &Node, p: Point) -> Option<Color> {
+fn image_color_at(s: &mut Sampler, n: &Node, p: Point) -> Option<Color> {
     let NodeKind::Image(im) = &n.kind else { return None };
     // A distorted image's pixel under `p` is found through its projective map.
     let px = if n.is_distorted_image() {
-        n.image_map()?.inverse()?.apply(p)?
+        s.require_coverage(n.image_map().and_then(|map| map.inverse()).and_then(|map| map.apply(p)))?
     } else {
         if im.xf.determinant().abs() < 1e-12 {
+            s.coverage_unknown = true;
             return None;
         }
         im.xf.inverse() * p
     };
-    let blob = s.doc.images.get(&im.key)?;
-    sample_image_blob(blob, px, (im.width, im.height), s.raster_sample)
+    let blob = s.require_coverage(s.doc.images.get(&im.key))?;
+    sample_image_blob(s, blob, px, (im.width, im.height))
 }
 
 /// The color of `blob`'s pixels at `px`, in the pixel space of an image object `object` pixels in
 /// size, averaged over `raster_sample` pixels, as [`image_color_at`] gives it.
-fn sample_image_blob(blob: &ImageBlob, px: Point, object: (u32, u32), raster_sample: u32) -> Option<Color> {
-    if let Some(inks) = blob.sample_cmyk_object(px.x, px.y, object, raster_sample) {
+fn sample_image_blob(s: &mut Sampler, blob: &ImageBlob, px: Point, object: (u32, u32)) -> Option<Color> {
+    if let Some(inks) = blob.sample_cmyk_object(px.x, px.y, object, s.raster_sample) {
         let [c, m, y, k] = inks.map(|v| f32::from(v) / 255.0);
         return Some(Color::cmyk(c, m, y, k));
     }
-    let [r, g, b, _] = blob.sample_object_srgb(px.x, px.y, object, raster_sample)?;
+    let [r, g, b, _] = match blob.sample_object_srgb(px.x, px.y, object, s.raster_sample) {
+        ImageObjectSample::Color(rgba) => rgba,
+        ImageObjectSample::Empty => return None,
+        ImageObjectSample::Unavailable => {
+            s.coverage_unknown = true;
+            return None;
+        }
+    };
     let [r, g, b] = vectorcraft_color::cms::active().srgb_to_rgb([r, g, b].map(|v| f32::from(v) / 255.0));
     Some(Color::rgb(r, g, b))
 }
@@ -1025,6 +1148,7 @@ impl Tool for EyedropperTool {
                 self.point = None;
                 vec![Action::SwitchTool(back)]
             }
+            Click::Paper(color) => vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color_json(&color) }))],
             Click::SamplePoint(color, _, index, back) => {
                 self.point = None;
                 let params = json!({ "index": index, "stroke": !cx.fill_active, "color": color_json(&color), "keepModel": true });
@@ -1220,13 +1344,15 @@ enum Click {
     /// gradient stop of `stop` (the tool to switch back to and the stop), else to the active fill
     /// or stroke.
     Sample { color: Color, source: NodeId, meshes: Vec<NodeId>, stop: Option<(String, usize)> },
+    /// The artboard's background, sampled where no visible art was hit.
+    Paper(Color),
 }
 
 impl Click {
     /// The object of the document the click reads from or writes to.
     fn object(&self) -> Option<NodeId> {
         match self {
-            Click::ImageTrace(_) | Click::Back(_) => None,
+            Click::ImageTrace(_) | Click::Back(_) | Click::Paper(_) => None,
             Click::BrushKeyColor(_, id)
             | Click::SamplePoint(_, id, ..)
             | Click::MeshPoints(id, ..)
@@ -1237,9 +1363,47 @@ impl Click {
 }
 
 impl EyedropperTool {
+    /// An Eyedropper that samples art and never the artboard's paper, for the Live Paint Selection
+    /// tool's Alt-click.
+    pub(crate) fn art_only() -> Self {
+        Self { art_only: true, ..Self::default() }
+    }
+
     /// Is a gradient stop, freeform point, Brush Key Color or Image Trace Ignore Color pick armed?
     fn picking(&self) -> bool {
         self.stop.is_some() || self.point.is_some() || self.brush_key_color || self.image_trace_ignore_color.is_some()
+    }
+
+    /// A click at `p`, where no art shows, as a sample of the paper the canvas shows there: the
+    /// topmost artboard's color over the paper color, the paper alone with the artboards hidden, or
+    /// white in Outline view. None for a tool that samples art only, for an armed pick, with Alt,
+    /// with picked mesh points taking the samples, while a pattern is edited or an opacity mask is
+    /// shown alone, on the transparency grid and outside every artboard.
+    fn artboard_paper(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<Click> {
+        if self.art_only || self.picking() || mods.alt || (cx.fill_active && !picked_meshes(cx, &self.mesh_points).is_empty()) {
+            return None;
+        }
+        // The canvas shows the mask alone, or dimmed copies of the pattern tile that no click hits.
+        if cx.mask_view || cx.doc.pattern_edit.is_some() {
+            return None;
+        }
+        let board = cx.doc.artboards.iter().rev().find(|board| board.rect.contains(p))?;
+        let paper = if cx.doc.setup.simulate_paper { cx.doc.setup.paper() } else { Color::WHITE };
+        if cx.outline {
+            return Some(Click::Paper(Color::WHITE));
+        }
+        if cx.show_artboards && cx.show_transparency_grid {
+            return None;
+        }
+        let Some(own) = board.color.filter(|_| cx.show_artboards) else { return Some(Click::Paper(paper)) };
+        let [r, g, b, _] = paper.to_rgba8(1.0);
+        // White paper leaves the artboard's color as it is, inks included.
+        if [r, g, b] == [255; 3] {
+            return Some(Click::Paper(own));
+        }
+        let display = board.canvas_paper_rgb([r, g, b]).map(|v| f32::from(v) / 255.0);
+        let [r, g, b] = vectorcraft_color::cms::active().srgb_to_rgb(display);
+        Some(Click::Paper(Color::rgb(r, g, b)))
     }
 
     /// What a click at `p` with `mods` does, or None when it does nothing.
@@ -1297,7 +1461,9 @@ impl EyedropperTool {
         } else {
             *source.get_or_init(|| sample_source(cx, p))
         };
-        let (src, _) = source?;
+        let Some((src, _)) = source else {
+            return self.artboard_paper(cx, p, mods);
+        };
         let n = cx.doc.node(src)?;
         if mods.alt && stop.is_none() {
             return Some(Click::CopyFrom(src, Some(if mods.shift { "append" } else { "reverse" })));
@@ -1313,8 +1479,11 @@ impl EyedropperTool {
         if !(mods.shift || stop.is_some() || image || !meshes.is_empty()) {
             return Some(Click::CopyFrom(src, None));
         }
-        let (color, source) = sample_at(cx, p, read_files)?;
-        Some(Click::Sample { color, source, meshes, stop })
+        match sample_under(cx, p, read_files, MAX_WORK) {
+            PointSample::Color(color, source) => Some(Click::Sample { color, source, meshes, stop }),
+            PointSample::Empty if reports_empty(n) && !cx.outline => self.artboard_paper(cx, p, mods),
+            PointSample::Empty | PointSample::Unavailable => None,
+        }
     }
 }
 
@@ -1356,7 +1525,110 @@ mod tests {
         // On the stroke edge → the stroke colour.
         let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 150.0).with_mods(shift));
         assert_eq!(a, vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&Color::BLACK)}))]);
-        assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 400.0, 400.0)).is_empty());
+        // On the artboard, past every object: the paper colour.
+        let paper = color_json(&d.setup.paper());
+        assert_eq!(
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 400.0, 400.0)),
+            vec![Action::Exec("paint.sampleColor".into(), json!({"color": paper}))]
+        );
+        // Outside every artboard there is nothing to sample.
+        assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 2000.0, 2000.0)).is_empty());
+    }
+
+    /// A click in the empty gap between two objects on one layer is a hit-test miss, so it
+    /// samples the paper. The layer's bounding box covers that gap and must not count as art.
+    #[test]
+    fn a_gap_between_objects_on_one_layer_samples_the_paper() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::Appearance;
+        let (mut d, _) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let id = d.alloc_id();
+        d.insert(Some(layer), 1, Node::path(id, shapes::rectangle(Rect::new(300.0, 100.0, 400.0, 200.0)), Appearance::default_art())).unwrap();
+        let at = Point::new(250.0, 150.0);
+        assert!(d.layers[0].geometric_bounds().is_some_and(|b| b.contains(at)));
+        let (s, p) = (Selection::default(), paint());
+        assert!(sample_source(&cx(&d, &s, &p), at).is_none());
+        let paper = color_json(&d.setup.paper());
+        assert_eq!(
+            EyedropperTool::default().pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, at.x, at.y)),
+            vec![Action::Exec("paint.sampleColor".into(), json!({"color": paper}))]
+        );
+    }
+
+    #[test]
+    fn an_empty_artboard_samples_its_own_background() {
+        let (mut doc, _) = doc_with_rect();
+        let fill = Color::rgb8(57, 164, 118);
+        doc.artboards[0].color = Some(fill);
+        let selection = Selection::default();
+        let paint = paint();
+        let at = Point::new(400.0, 400.0);
+        let actions = EyedropperTool::default().pointer(&cx(&doc, &selection, &paint), &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        assert_eq!(actions, vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&fill)}))]);
+
+        doc.setup.simulate_paper = true;
+        doc.setup.grid_colors[0] = Color::rgb8(128, 128, 255);
+        let tinted = EyedropperTool::default().pointer(&cx(&doc, &selection, &paint), &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        let expected = Color::rgb8(29, 82, 118);
+        assert_eq!(tinted, vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&expected)}))]);
+
+        let click = PointerEvent::new(PointerKind::Down, at.x, at.y);
+        let mut tool = EyedropperTool::default();
+        let black_ink = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        doc.artboards[0].color = Some(black_ink);
+        doc.setup.grid_colors[0] = Color::WHITE;
+        assert_eq!(
+            tool.pointer(&cx(&doc, &selection, &paint), &click),
+            vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&black_ink)}))],
+            "white simulated paper keeps the artboard's inks"
+        );
+
+        doc.artboards[0].color = None;
+        let inks = Color::cmyk(0.2, 0.2, 0.2, 0.0);
+        doc.setup.grid_colors[0] = inks;
+        assert_eq!(
+            tool.pointer(&cx(&doc, &selection, &paint), &click),
+            vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&inks)}))]
+        );
+
+        let mut top = doc.artboards[0].clone();
+        top.id += 1;
+        let top_fill = Color::rgb8(144, 38, 93);
+        top.color = Some(top_fill);
+        doc.artboards.push(top);
+        doc.setup.simulate_paper = false;
+        let mut context = cx(&doc, &selection, &paint);
+        assert_eq!(tool.pointer(&context, &click), vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&top_fill)}))]);
+        let white = vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&Color::WHITE)}))];
+        context.outline = true;
+        assert_eq!(tool.pointer(&context, &click), white);
+        // Outline view stays white with the artboards hidden, whatever the simulated paper.
+        let mut simulated = doc.clone();
+        simulated.setup.simulate_paper = true;
+        let mut outlined = cx(&simulated, &selection, &paint);
+        (outlined.outline, outlined.show_artboards) = (true, false);
+        assert_eq!(tool.pointer(&outlined, &click), white);
+        outlined.outline = false;
+        let inks = vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&inks)}))];
+        assert_eq!(tool.pointer(&outlined, &click), inks, "hidden artboards show the simulated paper alone");
+        context.outline = false;
+        context.show_artboards = false;
+        assert_eq!(tool.pointer(&context, &click), white);
+        context.show_artboards = true;
+        context.show_transparency_grid = true;
+        assert!(tool.pointer(&context, &click).is_empty(), "the checkerboard is not a paper color");
+        context.show_transparency_grid = false;
+        context.mask_view = true;
+        assert!(tool.pointer(&context, &click).is_empty(), "the canvas shows the opacity mask, not the paper");
+        context.mask_view = false;
+        let mut editing = doc.clone();
+        editing.pattern_edit = Some(vectorcraft_doc::pattern::PatternEdit { pattern: "P".into(), layer: doc.layers[0].id, original: None });
+        assert!(tool.pointer(&cx(&editing, &selection, &paint), &click).is_empty(), "a copy of the pattern tile may show there");
+        let outside = PointerEvent::new(PointerKind::Down, -0.000_000_5, at.y);
+        assert!(tool.pointer(&context, &outside).is_empty());
+        tool.set_option("stop", &json!("gradient"));
+        assert!(tool.pointer(&context, &click).is_empty(), "an armed gradient pick with no stop cannot apply an artboard fill");
     }
 
     /// With points of a selected gradient mesh picked, a click on other art samples the color under
@@ -1401,6 +1673,11 @@ mod tests {
         )];
         assert_eq!(click(&mut t, &s, Mods::default()), sample);
         assert_eq!(click(&mut t, &s, Mods { shift: true, ..Default::default() }), sample);
+        let paper = PointerEvent::new(PointerKind::Down, 400.0, 400.0);
+        let mut context = cx(&d, &s, &p);
+        assert!(t.pointer(&context, &paper).is_empty(), "blank paper leaves the picked mesh fills alone");
+        context.fill_active = false;
+        assert_eq!(t.pointer(&context, &paper), vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&Color::WHITE)}))]);
         // Other selected art does not take the sample.
         let mut both = Selection::default();
         both.set([mesh, red]);
@@ -1750,14 +2027,20 @@ mod tests {
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &click)), "#00ff00");
         cx.raster_sample = 3;
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &click)), "#555555", "3 x 3 average");
-        // A template layer and a locked image still supply pixels. Hidden layers do not.
+        // A template layer and a locked image still supply pixels. A hidden layer is not visible,
+        // so the click falls through to the artboard paper.
         d.node_mut(id).unwrap().locked = true;
         if let NodeKind::Layer { template, .. } = &mut d.node_mut(l).unwrap().kind {
             *template = true;
         }
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &click)), "#00ff00");
+        // A hidden layer is not a hit. The click is still on the artboard, so it samples the paper.
         d.node_mut(l).unwrap().visible = false;
-        assert!(EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &click).is_empty());
+        let paper = color_json(&d.setup.paper());
+        assert_eq!(
+            EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &click),
+            vec![Action::Exec("paint.sampleColor".into(), json!({"color": paper}))]
+        );
         // Distorted with its left and right swapped, the blue pixel is drawn at the left.
         d.node_mut(l).unwrap().visible = true;
         let q = [(30.0, 0.0), (0.0, 0.0), (0.0, 10.0), (40.0, 10.0)].map(|(x, y)| craft_geom::Point::new(x, y));
@@ -1780,7 +2063,22 @@ mod tests {
             let image = craft_image_codecs::Image::from_u8(3, 3, craft_image_codecs::ChannelLayout::Rgb, raw.repeat(9)).unwrap().with_icc(icc);
             let opts = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
             let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &opts).unwrap();
-            let color = sample_image_blob(&ImageBlob::png(png), Point::new(1.5, 1.5), (3, 3), 3).unwrap();
+            let doc = Document::new(10.0, 10.0);
+            let (selection, paint) = (Selection::default(), paint());
+            let mut sampler = Sampler {
+                doc: &doc,
+                placed: &|_, pd| placed::read_cached(pd),
+                opts: sample_options(&cx(&doc, &selection, &paint)),
+                raster_sample: 3,
+                symbol_nodes: 0,
+                work: MAX_WORK,
+                initial_hit: true,
+                exhausted: false,
+                coverage_unknown: false,
+                alpha: 1.0,
+                patterns: 0,
+            };
+            let color = sample_image_blob(&mut sampler, &ImageBlob::png(png), Point::new(1.5, 1.5), (3, 3)).unwrap();
             let Color::Rgb { r, g, b } = color else { panic!("expected RGB, got {color:?}") };
             let actual = cms::active().rgb_to_srgb([r, g, b]);
             assert!(actual.iter().zip(expected).all(|(&a, b)| (a - b).abs() <= 1.0 / 255.0), "sampled {actual:?}, expected {expected:?}");
@@ -1794,16 +2092,15 @@ mod tests {
     fn clicking_a_linked_page_samples_the_color_it_shows() {
         use craft_geom::shapes::rectangle;
         use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PlacedDocument};
-        // The page: 40 × 20 pt, an orange square at its left, then an image of two pixels, red and
-        // blue, 10 pt each.
-        let mut page = Document::new(40.0, 20.0);
+        // The page: a 50 × 20 pt frame, orange square, then red, blue, and transparent pixels.
+        let mut page = Document::new(50.0, 20.0);
         page.layers.clear();
         let img = craft_image_codecs::Image::from_raw(
-            2,
+            3,
             1,
             craft_image_codecs::ChannelLayout::Rgba,
             craft_image_codecs::SampleType::U8,
-            vec![255, 0, 0, 255, 0, 0, 255, 255],
+            vec![255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0],
         )
         .unwrap();
         let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
@@ -1812,7 +2109,7 @@ mod tests {
         let square = Node::path(NodeId(1), rectangle(Rect::new(0.0, 0.0, 15.0, 15.0)), Appearance::basic(Paint::solid(orange), Paint::None, 0.0));
         let im = ImageObject {
             key: "px".into(),
-            width: 2,
+            width: 3,
             height: 1,
             xf: Affine::translate((20.0, 0.0)) * Affine::scale_non_uniform(10.0, 20.0),
             link: None,
@@ -1820,19 +2117,19 @@ mod tests {
             pixels: None,
         };
         let art = Node::group(NodeId(0), vec![Arc::new(square), Arc::new(Node::new(NodeId(2), NodeKind::Image(Box::new(im))))]);
-        // Placed at twice its size, from (100, 100) to (180, 140).
+        // Placed at twice its size, from (100, 100) to (200, 140).
         let placed = PlacedDocument {
             link: LinkInfo { page: Some(1), ..LinkInfo::new("/art/reference.pdf") },
             key: "eyedropper-linked-page".into(),
             bounding: false,
             page_box: Default::default(),
-            width: 80.0,
+            width: 100.0,
             height: 40.0,
             xf: Affine::translate((100.0, 100.0)),
             placement: Default::default(),
         };
         let bytes = Arc::new(b"eyedropper-linked-page".to_vec());
-        vectorcraft_doc::placed_document::prime(&placed, bytes.clone(), (page, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        vectorcraft_doc::placed_document::prime(&placed, bytes.clone(), (page, art, Rect::new(0.0, 0.0, 50.0, 20.0)));
         let mut d = Document::new(500.0, 500.0);
         // The document holds the very bytes the page was read from, as placing it leaves them.
         d.images.insert(placed.key.clone(), ImageBlob { mime: "application/pdf".into(), bytes, proxy: None, file_font: Default::default() });
@@ -1848,12 +2145,14 @@ mod tests {
             assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(120.0))), orange.to_hex(), "the square, {mods:?}");
             assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(150.0))), "#ff0000", "the red pixel, {mods:?}");
             assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(170.0))), "#0000ff", "the blue pixel, {mods:?}");
+            assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(190.0))), "#ffffff", "paper behind the transparent pixel, {mods:?}");
         }
         assert_eq!(EyedropperTool::default().hover_object(&cx, Point::new(150.0, 120.0), Mods::default()).map(|h| h.id), Some(id));
         let blank = Point::new(120.0, 137.0);
-        let tool = EyedropperTool::default();
+        let mut tool = EyedropperTool::default();
         assert_eq!(sample_source(&cx, blank).map(|(id, _)| id), Some(id));
-        assert!(tool.click(&cx, blank, Mods::default(), true).is_none());
+        let click = PointerEvent::new(PointerKind::Down, blank.x, blank.y);
+        assert_eq!(tool.pointer(&cx, &click), vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&Color::WHITE)}))]);
         assert!(tool.hover_object(&cx, blank, Mods::default()).is_none());
 
         // A page whose file can't be read shows its saved preview, and gives the preview's pixel.
@@ -1867,7 +2166,7 @@ mod tests {
         .unwrap();
         let png =
             Arc::new(craft_image_codecs::encode(&preview, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap());
-        // Placed from (300, 100) to (380, 140), its file never read.
+        // Placed from (300, 100) to (400, 140), its file never read.
         let unread = PlacedDocument { key: "eyedropper-unread-page".into(), xf: Affine::translate((300.0, 100.0)), ..first };
         let mut d = d.clone();
         let unread_key = unread.key.clone();
@@ -2231,6 +2530,7 @@ mod tests {
                 work: MAX_WORK,
                 initial_hit: true,
                 exhausted: false,
+                coverage_unknown: false,
                 alpha: 1.0,
                 patterns: 0,
             };
@@ -2591,6 +2891,195 @@ mod tests {
         assert_eq!(LINKED_FILE_READS.with(std::cell::Cell::get), reads, "hover never reads the linked file");
     }
 
+    /// A click on a transparent pixel of an image samples the paper that shows through it, but not
+    /// where a fill or a live effect of the image or of its group may paint there, nor where its
+    /// pixels can't be read.
+    #[test]
+    fn a_transparent_image_pixel_samples_the_artboard_that_shows_through() {
+        use vectorcraft_doc::{Appearance, Effect, ImageObject};
+        let mut doc = Document::new(500.0, 500.0);
+        let paper = Color::rgb8(35, 166, 80);
+        doc.artboards[0].color = Some(paper);
+        doc.images.insert("clear".into(), preview_pixel([0, 0, 0, 0]));
+        let image = ImageObject {
+            key: "clear".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::translate((100.0, 100.0)) * Affine::scale(20.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let id = doc.alloc_id();
+        doc.insert(Some(doc.layers[0].id), 0, Node::new(id, NodeKind::Image(Box::new(image)))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let sampled = |doc: &Document| {
+            let cx = cx(doc, &selection, &paint);
+            assert!(sample_source(&cx, Point::new(110.0, 110.0)).is_some(), "the click hits the image");
+            EyedropperTool::default().pointer(&cx, &PointerEvent::new(PointerKind::Down, 110.0, 110.0))
+        };
+        assert_eq!(sampled(&doc), vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&paper)}))]);
+        let mut filled = doc.clone();
+        filled.node_mut(id).unwrap().appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        assert!(sampled(&filled).is_empty(), "the image's own fill shows there, not the paper");
+        let mut grouped = Document::new(500.0, 500.0);
+        grouped.images = doc.images.clone();
+        let art = Arc::new(doc.node(id).unwrap().clone());
+        let mut group = Node::group(NodeId(1_000), vec![art]);
+        group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        grouped.insert(Some(grouped.layers[0].id), 0, group).unwrap();
+        assert!(sampled(&grouped).is_empty(), "the group's fill shows there, not the paper");
+        let mut shadowed = doc.clone();
+        let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": 0, "blur": 0}), visible: true };
+        shadowed.node_mut(id).unwrap().appearance.effects.push(shadow);
+        assert!(sampled(&shadowed).is_empty(), "a live effect may paint there");
+        shadowed.node_mut(id).unwrap().appearance.effects[0].visible = false;
+        assert_eq!(sampled(&shadowed), sampled(&doc), "a hidden effect paints nothing");
+        doc.images.insert("clear".into(), ImageBlob::png(b"not an image".to_vec()));
+        assert!(sampled(&doc).is_empty(), "unreadable pixels cannot prove the paper is visible");
+    }
+
+    /// Between the shapes of a symbol instance's art, a Shift-click samples the paper, and so does a
+    /// click on a transparent image over the gap or on a placed page whose art is the instance. An
+    /// effect on the instance or art that can't be read gives no sample. A plain click on the
+    /// instance copies from it as before.
+    #[test]
+    fn a_gap_in_a_symbol_instance_samples_the_artboard_that_shows_through() {
+        use vectorcraft_doc::{Effect, ImageObject, PerspectiveAttachment, Symbol};
+        let paper = Color::rgb8(35, 166, 80);
+        let black = || Paint::solid(Color::BLACK);
+        let square = |x: f64| filled_rect(Rect::new(x, 0.0, x + 10.0, 10.0), black());
+        let pair = |extra: Vec<Arc<Node>>| {
+            let art = [square(0.0), square(20.0)].into_iter().chain(extra).collect();
+            Symbol { dynamic: false, name: "Pair".into(), art: Arc::new(Node::group(NodeId(0), art)) }
+        };
+        let instance = |id, x, y| Node::new(id, NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::translate((x, y)) });
+        let image = |x: f64, y: f64| {
+            NodeKind::Image(Box::new(ImageObject {
+                key: "clear".into(),
+                width: 1,
+                height: 1,
+                xf: Affine::translate((x, y)) * Affine::scale(20.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            }))
+        };
+        let mut empty = Document::new(500.0, 500.0);
+        empty.artboards[0].color = Some(paper);
+        empty.images.insert("clear".into(), preview_pixel([0, 0, 0, 0]));
+        let layer = empty.layers[0].id;
+        let mut doc = empty.clone();
+        doc.symbols.push(pair(vec![]));
+        let id = doc.alloc_id();
+        doc.insert(Some(layer), usize::MAX, instance(id, 100.0, 140.0)).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let shift = Mods { shift: true, ..Default::default() };
+        let click = |doc: &Document, mods: Mods| {
+            let down = PointerEvent::new(PointerKind::Down, 115.0, 145.0).with_mods(mods);
+            EyedropperTool::default().pointer(&cx(doc, &selection, &paint), &down)
+        };
+        let sample = vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&paper)}))];
+        assert_eq!(click(&doc, shift), sample, "the gap shows the paper");
+        assert_eq!(click(&doc, Mods::default()), vec![Action::Exec("appearance.copyFrom".into(), json!({"source": id.0}))]);
+
+        let mut stained = doc.clone();
+        stained.node_mut(id).unwrap().appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        assert_eq!(click(&stained, shift), sample, "a stain paints nothing in the gap");
+        let mut shadowed = doc.clone();
+        let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": 0, "blur": 0}), visible: true };
+        shadowed.node_mut(id).unwrap().appearance.effects.push(shadow.clone());
+        assert!(click(&shadowed, shift).is_empty(), "the instance's effect may paint in the gap");
+        let effects = std::mem::take(&mut shadowed.node_mut(id).unwrap().appearance.effects);
+        let row = &mut shadowed.node_mut(id).unwrap().appearance;
+        row.set_fill(Paint::None);
+        *row.items[0].effects_mut() = effects;
+        assert!(click(&shadowed, shift).is_empty(), "the effect of a fill without paint reaches the instance's art");
+        let mut tilted = doc.clone();
+        let projection = Some([1.0, 0.0, 10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        tilted.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..Default::default() }));
+        assert!(tilted.node(id).unwrap().projection().is_some());
+        assert!(click(&tilted, shift).is_empty(), "an instance in perspective is not sampled as drawn");
+        let mut unread = doc.clone();
+        unread.symbols[0] = pair(vec![Arc::new(Node::new(NodeId(0), image(5.0, -5.0)))]);
+        assert_eq!(click(&unread, shift), sample, "a transparent image in the symbol's art");
+        unread.images.insert("clear".into(), ImageBlob::png(b"not an image".to_vec()));
+        assert!(click(&unread, shift).is_empty(), "unreadable art cannot prove the paper is visible");
+
+        let mut covered = doc.clone();
+        let over = covered.alloc_id();
+        covered.insert(Some(layer), usize::MAX, Node::new(over, image(105.0, 135.0))).unwrap();
+        assert_eq!(click(&covered, Mods::default()), sample, "a transparent image over the gap");
+
+        // The same image over a gap in a path's pattern fill, with and without a shadow on the path.
+        let mut tiled = empty.clone();
+        let mut dots = vectorcraft_doc::PatternDef::new("Dots", vec![square(0.0)]);
+        dots.tile = Rect::new(0.0, 0.0, 20.0, 10.0);
+        tiled.patterns.push(dots);
+        let (dotted, over) = (tiled.alloc_id(), tiled.alloc_id());
+        let mut art = (*filled_rect(Rect::new(100.0, 100.0, 200.0, 200.0), vectorcraft_doc::pattern::pattern_paint("Dots"))).clone();
+        art.id = dotted;
+        tiled.insert(Some(layer), usize::MAX, art).unwrap();
+        tiled.insert(Some(layer), usize::MAX, Node::new(over, image(105.0, 135.0))).unwrap();
+        assert_eq!(click(&tiled, Mods::default()), sample, "a gap in a pattern");
+        let mut unpainted = tiled.clone();
+        let row = &mut unpainted.node_mut(over).unwrap().appearance;
+        row.set_fill(Paint::None);
+        row.items[0].effects_mut().push(shadow.clone());
+        assert_eq!(click(&unpainted, Mods::default()), sample, "an image draws nothing for a fill without paint");
+        tiled.node_mut(dotted).unwrap().appearance.effects.push(shadow);
+        assert!(click(&tiled, Mods::default()).is_empty(), "the path's shadow may show in its pattern's gap");
+        tiled.node_mut(dotted).unwrap().opacity = 0.0;
+        assert_eq!(click(&tiled, Mods::default()), sample, "a path at 0% opacity draws no shadow");
+
+        let mut page = test_page("symbol-gap-page");
+        page.xf = Affine::translate((105.0, 135.0));
+        let mut file = Document::new(20.0, 20.0);
+        file.symbols.push(pair(vec![]));
+        let mut blob = test_preview();
+        blob.mime = "application/pdf".into();
+        blob.bytes = Arc::new(page.key.as_bytes().to_vec());
+        placed::prime(&page, blob.bytes.clone(), (file, instance(NodeId(1), -5.0, 5.0), Rect::new(0.0, 0.0, 20.0, 20.0)));
+        let mut placing = empty;
+        placing.images.insert(page.key.clone(), blob);
+        let placement = placing.alloc_id();
+        placing.insert(Some(layer), usize::MAX, Node::new(placement, NodeKind::PlacedDocument(Box::new(page)))).unwrap();
+        assert_eq!(click(&placing, Mods::default()), sample, "an instance in a placed page");
+    }
+
+    #[test]
+    fn transparent_linked_page_preview_samples_the_artboard_only_when_it_shows_through() {
+        let (mut doc, below) = doc_with_rect();
+        let paper = Color::rgb8(35, 166, 80);
+        doc.artboards[0].color = Some(paper);
+        let mut page = test_page("transparent-paper-preview");
+        page.xf = Affine::translate((140.0, 140.0));
+        let key = page.key.clone();
+        doc.images.insert(key.clone(), preview_pixel([0, 0, 0, 0]));
+        let id = doc.alloc_id();
+        doc.insert(Some(doc.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(page)))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let click = PointerEvent::new(PointerKind::Down, 150.0, 150.0);
+        let mut tool = EyedropperTool::default();
+        let sample = |color| vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&color)}))];
+        assert_eq!(tool.pointer(&cx(&doc, &selection, &paint), &click), sample(Color::WHITE), "visible art underneath takes precedence");
+        doc.remove(below).unwrap();
+        assert_eq!(tool.pointer(&cx(&doc, &selection, &paint), &click), sample(paper), "transparent pixels leave the artboard visible");
+        tool.set_option("stop", &json!("gradient"));
+        let mut context = cx(&doc, &selection, &paint);
+        context.gradient_stop = Some(0);
+        assert!(tool.pointer(&context, &click).is_empty(), "a stop pick needs an object");
+        assert_eq!(tool.options()["stop"], json!("gradient"));
+        tool.set_option("stop", &Value::Null);
+        context.show_transparency_grid = true;
+        assert!(tool.pointer(&context, &click).is_empty(), "the transparency grid covers the paper");
+        let invalid = Arc::new(b"invalid preview".to_vec());
+        doc.images.insert(key.clone(), ImageBlob { mime: "image/png".into(), bytes: invalid, proxy: None, file_font: Default::default() });
+        assert!(tool.pointer(&cx(&doc, &selection, &paint), &click).is_empty(), "a broken preview cannot prove the paper is visible");
+        doc.images.remove(&key);
+        assert!(tool.pointer(&cx(&doc, &selection, &paint), &click).is_empty(), "a missing file and preview cannot prove the paper is visible");
+    }
+
     #[test]
     fn linked_page_sampling_resolves_newly_exposed_pages() {
         linked_page_test_loader();
@@ -2864,6 +3353,34 @@ mod tests {
         d.insert(Some(l), usize::MAX, Node::new(inst, kind)).unwrap();
         let a = EyedropperTool::default().pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, 310.0, 310.0).with_mods(shift));
         assert_eq!(sampled_hex(&a), "#00ff00");
+    }
+
+    /// With Don't Fill Open Paths on, a click samples what shows under an open path's hidden fill,
+    /// in the document and in a symbol's art.
+    #[test]
+    fn the_hidden_fill_of_an_open_path_is_not_sampled() {
+        let square = |hex: Color| filled_rect(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::solid(hex));
+        let mut open = (*square(Color::rgb(1.0, 0.0, 0.0))).clone();
+        if let NodeKind::Path { path, .. } = &mut open.kind {
+            path.subpaths[0].closed = false;
+        }
+        let pair = || Node::group(vectorcraft_doc::NodeId(0), vec![square(Color::rgb(0.0, 0.0, 1.0)), std::sync::Arc::new(open.clone())]);
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let mut art = pair();
+        renumber(&mut d, &mut art);
+        d.insert(Some(l), usize::MAX, art).unwrap();
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Pair".into(), art: std::sync::Arc::new(pair()) });
+        let inst = d.alloc_id();
+        let kind = NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::translate((100.0, 100.0)) };
+        d.insert(Some(l), usize::MAX, Node::new(inst, kind)).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        for (on, hex) in [(false, "#ff0000"), (true, "#0000ff")] {
+            d.setup.dont_fill_open_paths = on;
+            for at in [Point::new(20.0, 20.0), Point::new(120.0, 120.0)] {
+                assert_eq!(sample_color_at(&cx(&d, &s, &p), at).map(|c| c.to_hex()).as_deref(), Some(hex), "{on} {at:?}");
+            }
+        }
     }
 
     /// A symbol instance is sampled as it draws: its art stained by the instance's fill, and a
@@ -3149,6 +3666,7 @@ mod tests {
                 work: MAX_WORK,
                 initial_hit: true,
                 exhausted: false,
+                coverage_unknown: false,
                 alpha: 1.0,
                 patterns: 0,
             };
@@ -3201,6 +3719,7 @@ mod tests {
             work: MAX_WORK,
             initial_hit: true,
             exhausted: false,
+            coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
         };
@@ -3274,6 +3793,7 @@ mod tests {
             work: MAX_WORK,
             initial_hit: false,
             exhausted: false,
+            coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
         };
@@ -3424,6 +3944,7 @@ mod tests {
                                     work: MAX_WORK,
                                     initial_hit: true,
                                     exhausted: false,
+                                    coverage_unknown: false,
                                     alpha: 1.0,
                                     patterns: 0,
                                 };
@@ -3533,8 +4054,10 @@ mod tests {
         assert!(matches!(&click(&s, &p, 125.0, 125.0, shift)[0], Action::Exec(c, _) if c == "paint.sampleColor"));
         let alt = Mods { alt: true, ..Default::default() };
         assert!(matches!(&click(&s, &p, 125.0, 125.0, alt)[0], Action::Exec(c, v) if c == "appearance.copyFrom" && v["reverse"] == true));
-        // Off the mesh, or with a fill that is not a solid color, nothing goes to its points.
-        assert!(click(&s, &p, 400.0, 400.0, plain).is_empty());
+        // Off the mesh the click hits no art, so it samples the paper and does not paint the points.
+        // A fill that is not a solid color also leaves the points alone.
+        let paper = color_json(&d.setup.paper());
+        assert_eq!(click(&s, &p, 400.0, 400.0, plain), vec![Action::Exec("paint.sampleColor".into(), json!({"color": paper}))]);
         p.fill = Paint::None;
         assert!(matches!(&click(&s, &p, 125.0, 125.0, plain)[0], Action::Exec(c, _) if c == "appearance.copyFrom"));
     }
@@ -3586,6 +4109,7 @@ mod tests {
             work: 1_000,
             initial_hit: true,
             exhausted: false,
+            coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
         };
@@ -3964,6 +4488,7 @@ mod tests {
             work: 900,
             initial_hit: true,
             exhausted: false,
+            coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
         };
@@ -3979,6 +4504,7 @@ mod tests {
             work: MAX_WORK,
             initial_hit: true,
             exhausted: false,
+            coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
         };
@@ -4025,6 +4551,7 @@ mod tests {
             work: 1_000,
             initial_hit: true,
             exhausted: false,
+            coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
         };
@@ -4040,6 +4567,7 @@ mod tests {
             work: MAX_WORK,
             initial_hit: true,
             exhausted: false,
+            coverage_unknown: false,
             alpha: 1.0,
             patterns: 0,
         };
@@ -4211,6 +4739,26 @@ mod tests {
         assert!(d.node(id.unwrap()).unwrap().geometric_bounds().is_some_and(|b| !b.inflate(3.0, 3.0).contains(at)));
         assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), id);
         assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), at).map(|c| c.to_hex()), Some("#0000ff".into()));
+    }
+
+    /// An object's Transform effect left out past the effects budget does not move the reference
+    /// point of its fill's Transform effect: the fill is sampled where it is drawn, as without it.
+    #[test]
+    fn a_skipped_transform_leaves_the_sampled_fill_in_place() {
+        use craft_geom::{Anchor, PathData, SubPath};
+        let anchors = (0..=30_000).map(|i| {
+            let x = 2.0 * f64::from(i);
+            Anchor::with_handles(Point::new(x, 0.0), Point::new(x - 0.5, -20.0), Point::new(x + 0.5, 20.0))
+        });
+        let wavy = PathData::single(SubPath::new(anchors.collect(), true));
+        let fx = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let mut n = Node::path(NodeId(1), wavy, vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+        *n.appearance.items[0].effects_mut() =
+            vec![fx("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0})), fx("distort.transform", json!({"reflectX": true}))];
+        let drawn = path_paint_art(&n).unwrap().geometric_bounds().unwrap();
+        n.appearance.effects = vec![fx("distort.transform", json!({"scaleH": 100_000, "scaleV": 100_000}))];
+        let sampled = path_paint_art(&n).unwrap().geometric_bounds().unwrap();
+        assert!((sampled.x0 - drawn.x0).abs() < 1e-6 && (sampled.x1 - drawn.x1).abs() < 1e-6, "{sampled:?}, not {drawn:?}");
     }
 
     /// Shift-click on an envelope samples its distorted contents where they are drawn, and a point
