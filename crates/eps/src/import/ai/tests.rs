@@ -10589,10 +10589,15 @@ fn copied(copies: usize, step: f64) -> String {
 /// A file with a 2 pt line from (0, 50) to (100, 50) that has [`END_WEDGE`] on its end and a
 /// Transform with the entries `keys`, drawn as `look`.
 fn transformed_arrow(keys: &str, look: &str) -> String {
+    transformed_heads(END_WEDGE, keys, look)
+}
+
+/// [`transformed_arrow`] with the arrowhead entries `heads` in place of [`END_WEDGE`].
+fn transformed_heads(heads: &str, keys: &str, look: &str) -> String {
     let chain = "(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n";
     let effect =
         format!("{chain}/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{keys}; /Dict ;\n /Part ,\n");
-    let style = arrow_style("Arrowed", END_WEDGE, 2.0).replacen(chain, &effect, 1);
+    let style = arrow_style("Arrowed", heads, 2.0).replacen(chain, &effect, 1);
     let styles = styles_and_list(&[style], &["Arrowed"]);
     format!("{}{styles}{}", symbols(&symbol("Wedge", WEDGE_ART, 5)), layer(&arrowed_line("Arrowed", look)))
 }
@@ -10638,12 +10643,53 @@ fn an_arrowed_line_whose_copies_are_drawn_another_way_keeps_the_drawn_look() {
         ("the last copy missing", arrow(130.0) + &arrow(0.0)),
         ("copies on the other side", arrow(-260.0) + &arrow(-130.0) + &arrow(0.0)),
     ] {
-        let r = read_ok(&transformed_arrow(&copied(2, 130.0), &look));
-        let a = art(&r.doc);
-        assert_eq!(a.len(), 1, "{what}: {a:#?}");
-        assert!(matches!(a[0].kind, NodeKind::Group { .. }), "{what}: the drawn look: {a:#?}");
-        assert!(a[0].appearance.effects.is_empty(), "{what}: {:?}", a[0].appearance);
-        assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+        keeps_the_look(what, &transformed_arrow(&copied(2, 130.0), &look));
+    }
+}
+
+/// The one object of file `text` comes in as its drawn look.
+fn keeps_the_look(what: &str, text: &str) {
+    let r = read_ok(text);
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{what}: {a:#?}");
+    assert!(matches!(a[0].kind, NodeKind::Group { .. }), "{what}: the drawn look: {a:#?}");
+    assert!(a[0].appearance.effects.is_empty(), "{what}: {:?}", a[0].appearance);
+    assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+}
+
+#[test]
+fn a_line_with_two_arrowheads_is_live_only_where_every_copy_has_both() {
+    // GUARDS: one head was compared of the two, so a copy without the other one was taken as alike.
+    let begin = END_WEDGE.replace("End", "Begin");
+    let heads = format!("{begin}{END_WEDGE}");
+    // The line moved `x` pt to the right, with a head on its start and on its end or without.
+    let line = |x: f64, start: bool, end: bool| {
+        let (from, to) = (if start { x + 4.0 } else { x }, if end { x + 96.0 } else { x + 100.0 });
+        let head = |tip: f64, back: f64| format!("0 0 0 1 0 0 0 Xa\n{back} 53 m\n{tip} 50 l\n{back} 47 l\nf\n");
+        let mut look = format!("0 0 0 1 0 0 0 XA\n2 w\n{from} 50 m\n{to} 50 l\nS\n");
+        look.extend(start.then(|| head(x, x + 6.0)));
+        look.extend(end.then(|| head(x + 100.0, x + 94.0)));
+        look
+    };
+    let file = |start: bool, end: bool| {
+        let look = line(260.0, true, true) + &line(130.0, start, end) + &line(0.0, true, true);
+        transformed_heads(&heads, &copied(2, 130.0), &look)
+    };
+    let (object, s) = arrowed(&read_ok(&file(true, true)));
+    assert!(s.start_arrow.is_some() && s.end_arrow.is_some(), "{s:?}");
+    assert_eq!(object.appearance.effects.len(), 1);
+    keeps_the_look("a middle copy without its end head", &file(true, false));
+    keeps_the_look("a middle copy without its start head", &file(false, true));
+}
+
+#[test]
+fn an_arrowhead_that_shows_on_some_copies_only_is_not_compared_on_the_others() {
+    // GUARDS: drawn this small, a head changes a pixel enough to be seen on some of the copies and not
+    // on others, and one of the others without its head was taken as alike.
+    let places = || (0..=10).rev().map(|i| f64::from(i) * 130.0);
+    for missing in places() {
+        let look: String = places().map(|x| moved_arrow(x, (x != missing).then_some(0.0))).collect();
+        keeps_the_look(&format!("the head {missing} pt along missing"), &transformed_arrow(&copied(10, 130.0), &look));
     }
 }
 

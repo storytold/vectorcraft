@@ -1741,9 +1741,9 @@ fn moved_bounds(bounds: Rect, effect: &vectorcraft_doc::Effect) -> Rect {
 /// the path, or past them by the line's length under each head (Extend), whichever gives the
 /// object, moved and copied as its Transform effects say ([`moved_bounds`]), the look's bounds
 /// within a quarter of the least distance a head moves between the two (at least 0.05 pt, at most
-/// 0.5 pt). `None`
-/// when neither does (the file draws the heads elsewhere: on other subpaths, say), or when both do
-/// and any head moves 0.2 pt or more between them (the bounds can't tell which the file draws).
+/// 0.5 pt). `None` when neither does (the file draws the heads elsewhere: on other subpaths, say),
+/// or when both do and any head moves 0.2 pt or more between them (the bounds can't tell which the
+/// file draws).
 fn heads_placed(object: &Node, look: &Node, mut appearance: Appearance, space: Affine) -> Option<Appearance> {
     let k = space.determinant().abs().sqrt();
     let k = if k.is_finite() && k > 0.0 { k } else { 1.0 };

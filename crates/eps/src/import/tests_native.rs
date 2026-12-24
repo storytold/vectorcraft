@@ -11566,6 +11566,39 @@ fn centered_widths_share_the_checks_of_aligned_dashes() {
     assert_eq!(looks, 1);
 }
 
+/// A path with one centered width array and a Transform with a copy comes in as itself where both the
+/// widths and the copy draw as its look, and takes a check of each kind: past the checks of strokes,
+/// it keeps the look.
+#[test]
+fn centered_widths_with_copies_are_checked_as_both() {
+    // Moved 15 to the right and 15 up, where the copy crosses nothing of the original.
+    let chain = "(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n";
+    let effect = format!(
+        "{chain}/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n15 /Real (moveH_Pts) ,\n\
+         15 /Real (moveV_Pts) ,\n1 /Int (numCopies) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n; /Dict ;\n /Part ,\n"
+    );
+    let style = tapered_style(8.0, &TAPER, None).replacen(chain, &effect, 1);
+    let drawn = |points: &[(f64, f64)], copies: u32| -> String {
+        let outline = vectorcraft_effects::stroke::line_outline(&aligned_dash_path(), &tapered_stroke(8.0, points), 8.0, 0.01);
+        let places = (0..=copies).rev().map(|n| kurbo::Affine::translate((15.0 * f64::from(n), -15.0 * f64::from(n))) * outline.clone());
+        places.map(|o| drawn_as_operators(&o).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa")).collect()
+    };
+    let open = |look: &str, objects: usize| {
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let file = native(&(style.clone() + &layer("Art", true, &tapered_object(look).repeat(objects))));
+        let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+        (tapered_paths(&d).len(), crate::import::ai::DASH_CHECKS_MADE.get(), notes)
+    };
+    let reversed = [(0.0, 0.2), (1.0, 1.0)];
+    for (what, look, live) in [("alike", drawn(&TAPER, 1), 1), ("other widths", drawn(&reversed, 1), 0), ("no copy", drawn(&TAPER, 0), 0)] {
+        let (paths, checks, notes) = open(&look, 1);
+        assert_eq!((paths, checks), (live, 1), "{what}: {notes:?}");
+    }
+    let most = crate::import::ai::MAX_DASH_CHECKS;
+    let (paths, checks, notes) = open(&drawn(&TAPER, 1), most + 1);
+    assert_eq!((paths, checks), (most, most as u64), "{notes:?}");
+}
+
 /// Type under a style with dashes aligned to corners keeps its drawn look, as before, and takes no
 /// such stroke: the look check isn't made for type.
 #[test]
