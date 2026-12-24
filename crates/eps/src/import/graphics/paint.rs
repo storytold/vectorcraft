@@ -289,6 +289,7 @@ impl Interp<'_> {
         let page = std::mem::replace(&mut self.out.page, Affine::IDENTITY);
         let frame = std::mem::replace(&mut self.out.frame, frame);
         let merge = self.out.merge.take();
+        let (last_clip, repeated) = (self.out.last_clip.take(), self.out.repeated.take());
         // The art isn't in the groups open around it.
         let groups = std::mem::take(&mut self.out.groups);
         let too_deep = std::mem::take(&mut self.out.too_deep);
@@ -298,6 +299,7 @@ impl Interp<'_> {
         let art = std::mem::replace(&mut self.out.drawn, drawn);
         (self.out.page, self.out.frame, self.out.merge) = (page, frame, merge);
         (self.out.groups, self.out.too_deep) = (groups, too_deep);
+        (self.out.last_clip, self.out.repeated) = (last_clip, repeated);
         (self.g, self.saved) = (g, saved);
         r?;
         let mut nodes = vectorcraft_doc::clipnest::nest(&mut self.out.doc, art);

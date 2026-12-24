@@ -652,12 +652,17 @@ impl Interp<'_> {
     }
 
     pub(super) fn clip_with(&mut self, path: BezPath, rule: FillRule) {
-        let Some(c) = self.out.clip(path, rule) else { return };
-        if self.g.clips.len() < MAX_NEST {
-            self.g.clips.push(c);
-        } else {
-            self.out.warn(&deep_clips());
+        if self.out.repeats_clip(&path, rule, self.saved.len(), &self.g.clips) {
+            return;
         }
+        if let Some(c) = self.out.clip(path, rule) {
+            if self.g.clips.len() < MAX_NEST {
+                self.g.clips.push(c);
+            } else {
+                self.out.warn(&deep_clips());
+            }
+        }
+        self.out.clipped(&self.g.clips);
     }
 
     /// The area the clip leaves, in document space (the page without a clip). The clip path read
