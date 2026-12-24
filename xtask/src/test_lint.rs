@@ -175,6 +175,10 @@
 //!   change between them ([`font_version`]).
 //! - `tag-count`: counts of a file's elements by their tags that a test compares only with each other
 //!   ([`tag_count`]).
+//! - `unbounded-wait`: a loop that waits for another thread with no time limit, so the test hangs when
+//!   what it waits for does not happen ([`unbounded_wait`]).
+//! - `fixed-bytes`: an upper bound in fixed bytes on the memory a document keeps, which a new field of
+//!   `Document` or `Node` breaks ([`fixed_bytes`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -209,6 +213,7 @@ mod deep_stack;
 mod default_swatch;
 mod document_date;
 mod fitted_bounds;
+mod fixed_bytes;
 mod flow;
 mod font_skip;
 mod font_version;
@@ -225,6 +230,7 @@ mod session_fonts;
 mod set_compare;
 mod shared_process;
 mod tag_count;
+mod unbounded_wait;
 mod value_skip;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
@@ -312,10 +318,12 @@ pub enum Rule {
     SectionName,
     FontVersion,
     TagCount,
+    UnboundedWait,
+    FixedBytes,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 39] = [
+    pub const ALL: [Rule; 41] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -355,6 +363,8 @@ impl Rule {
         Rule::SectionName,
         Rule::FontVersion,
         Rule::TagCount,
+        Rule::UnboundedWait,
+        Rule::FixedBytes,
     ];
 
     pub fn id(self) -> &'static str {
@@ -398,6 +408,8 @@ impl Rule {
             Rule::SectionName => "section-name",
             Rule::FontVersion => "font-version",
             Rule::TagCount => "tag-count",
+            Rule::UnboundedWait => "unbounded-wait",
+            Rule::FixedBytes => "fixed-bytes",
         }
     }
 
@@ -478,6 +490,10 @@ impl Rule {
                 "hold `steady_fonts(FontDb::global())` from before the first read (before the app is made): the scan of the system's fonts changes the value when it ends"
             }
             Rule::TagCount => "assert the exact number of the element that the writer emits: counts of a tag it does not use are 0 on both sides",
+            Rule::UnboundedWait => {
+                "wait with `vectorcraft_testkit::wait_until(what, || …)`, which fails with `what` when the wait takes too long, or panic in the loop once a deadline has passed"
+            }
+            Rule::FixedBytes => "compute the bound from `size_of`, or compare with what an unchanged copy keeps: a new field changes the count",
         }
     }
 
@@ -2594,7 +2610,9 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
     for (path, own, _) in &by_file {
         defs.entry(crate_of(path)).or_default().extend(own.iter().cloned());
     }
-    let testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
+    // `wait_until` panics when a wait takes too long, which checks nothing about the result.
+    let mut testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
+    testkit.retain(|(name, ..)| name != "wait_until");
     let mut out: HashMap<String, HashSet<String>> = defs
         .iter()
         .map(|(krate, own)| (krate.clone(), checking(HashSet::new(), own.iter().chain(if krate == TESTKIT { &[][..] } else { &testkit[..] }))))
@@ -2839,6 +2857,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(section_name::hits(&file, &ctx.sections));
     hits.extend(font_version::hits(&file));
     hits.extend(tag_count::hits(&file));
+    hits.extend(unbounded_wait::hits(&file));
+    hits.extend(fixed_bytes::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -17053,6 +17073,9 @@ mod tests {
         assert_eq!(hits_in("crates/y/tests/it.rs", src, &ctx), [(8, "no-assertion")], "another crate's helper does not count");
         let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), src.to_owned()), ("crates/y/src/lib.rs".to_owned(), String::new())]);
         assert!(kit["crates/y"].contains("twice"), "testkit helpers count in every crate: {kit:?}");
+        let waits = src.replace("same", "wait_until");
+        let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), waits), ("crates/y/src/lib.rs".to_owned(), String::new())]);
+        assert!(!kit["crates/y"].contains("wait_until"), "a wait checks no result: {kit:?}");
         assert_eq!(hits_in("crates/x/tests/it.rs", src, &Ctx::default()), [(8, "no-assertion")]);
     }
 
