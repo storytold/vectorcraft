@@ -17433,6 +17433,12 @@ forms (`mc:AlternateContent`) is placed once. When a form's only pictures fill
 shapes, the text of the next form that has some is placed if it has none, and the fills of the next form that has one are
 placed if none of its own can be read.
 
+The text of a shape in a locked canvas (`lc:lockedCanvas`), which is DrawingML, is placed as that of a text box, in the
+same order and within the same limits. Its size, font, bold, italic, underline, strikethrough, caps, superscript and
+subscript, RGB color, alignment, indents, direction and the paragraph spacing given in points are read, from its runs,
+its paragraphs and their levels of the shape's list styles; a size that none of these gives is 18 pt. Bullets, line
+spacing and theme colors are not, and the document's styles don't format it: these are VectorCraft's own rules.
+
 The footnotes, then the endnotes, of a Word document are placed after its text and text boxes with their formatting, in
 the order in which the text refers to them. Each note starts a new paragraph, and the text of the text boxes anchored in
 it comes right after it. The automatic marks are text, at the reference and in the note: 1, 2, 3 for footnotes and i, ii,

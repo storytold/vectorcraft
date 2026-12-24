@@ -65,6 +65,7 @@ mod docx_picture_bullets;
 mod docx_picture_opacity;
 mod docx_pictures;
 mod docx_shape_fills;
+mod docx_shape_text;
 mod docx_theme_fills;
 mod double_click_adds_anchor;
 mod drag_tool_switch;

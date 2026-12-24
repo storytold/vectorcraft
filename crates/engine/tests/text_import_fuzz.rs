@@ -726,6 +726,31 @@ fn arb_docx_picture() -> impl Strategy<Value = String> {
     ]
 }
 
+/// The DrawingML text of a shape in a locked canvas: runs, breaks and fields of paragraphs at a level of
+/// the shape's list styles, with properties in or out of range.
+fn arb_docx_shape_text() -> impl Strategy<Value = String> {
+    let run = prop::sample::select(vec![
+        "sz=\"1800\" b=\"1\"",
+        "sz=\"-5\" i=\"x\"",
+        "sz=\"1e300\" baseline=\"-1e300%\"",
+        "u=\"sng\" strike=\"dblStrike\" cap=\"small\"",
+        "",
+    ]);
+    let font = prop::sample::select(vec!["+mn-lt", "+mj-lt", "", "Arial"]);
+    let value = || prop::sample::select(vec!["457200", "-99999999999999", "1e308", "2in", "x"]);
+    let level = prop::sample::select(vec!["0", "1", "8", "9", "-1", "99999999999999999999"]);
+    let part = prop::sample::select(vec!["r", "fld", "br", "pPr"]);
+    (run, font, (value(), value(), value()), level, part, "[a-z \n]{0,6}").prop_map(|(run, font, (margin, indent, space), level, part, text)| {
+        let paragraph = format!("lvl=\"{level}\" marL=\"{margin}\" indent=\"{indent}\" algn=\"just\" rtl=\"1\"");
+        let props = format!("{run}><a:solidFill><a:srgbClr val=\"0{level}FF00\"/></a:solidFill><a:latin typeface=\"{font}\"/>");
+        format!(
+            "<a:sp><a:txSp><a:txBody><a:lstStyle><a:defPPr {paragraph}/><a:lvl{level}pPr><a:spcBef><a:spcPts val=\"{space}\"/></a:spcBef>\
+             <a:defRPr {props}</a:defRPr></a:lvl{level}pPr></a:lstStyle><a:p><a:pPr {paragraph}/><a:r><a:t>{text}</a:t></a:r>\
+             <a:{part}><a:rPr {props}</a:rPr><a:t>{text}</a:t></a:{part}><a:endParaRPr {props}</a:endParaRPr></a:p><a:p/></a:txBody></a:txSp></a:sp>"
+        )
+    })
+}
+
 /// Pictures and text boxes in up to four levels of DrawingML or VML groups, locked canvases, embedded
 /// objects or text boxes in the text of text boxes, the groups' sizes, units, turns and flips in or out of range.
 fn arb_docx_group() -> impl Strategy<Value = String> {
@@ -733,7 +758,7 @@ fn arb_docx_group() -> impl Strategy<Value = String> {
     let text = leaves.prop_map(|(ppr, rpr, t)| {
         format!("<w:txbxContent><w:p><w:pPr>{ppr}</w:pPr><w:r><w:rPr>{rpr}</w:rPr><w:t>{t}</w:t></w:r></w:p></w:txbxContent>")
     });
-    prop_oneof![arb_docx_picture(), text].prop_recursive(4, 16, 3, |inside| {
+    prop_oneof![arb_docx_picture(), text, arb_docx_shape_text()].prop_recursive(4, 16, 3, |inside| {
         let length = || prop::sample::select(vec!["127000", "0", "-5", "9999999999999", "2in", "1e999", "x"]);
         let turn = prop::sample::select(vec!["0", "5400000", "-99999999999999", "1e308"]);
         let units = prop::sample::select(vec!["1000,1000", "21600", "0,-1", "1e-300,1e300", "x"]);

@@ -39,7 +39,8 @@
 //! - Text boxes (`w:txbxContent`, of a DrawingML or a VML shape, in groups and drawing canvases
 //!   too): their text is placed after the main text, box after box in the order of their anchors,
 //!   each from a new paragraph and without blank paragraphs at its end. A text box inside another
-//!   comes right after it. This order is VectorCraft's own.
+//!   comes right after it. This order is VectorCraft's own. The text of a shape in a locked canvas
+//!   ([`shape_text`]) is that of a text box too.
 //! - Footnotes and endnotes ([`notes`]): their text is placed after the main text and its text
 //!   boxes, and their automatic marks are text, at the reference and in the note.
 //! - Headers and footers ([`headers`]): the text of each one that a section's pages show is placed
@@ -79,6 +80,7 @@ mod headers;
 mod lists;
 mod notes;
 mod pictures;
+mod shape_text;
 
 /// Word documents as `file.place` reports them (not a format `document.open` reads).
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -450,6 +452,16 @@ fn twips(n: &El, name: &str) -> Option<f64> {
     attr(n, name).and_then(|v| measure(v, 20.0))
 }
 
+/// The red, green and blue of a color written as six hexadecimal digits.
+fn hex(v: &str) -> Option<[u8; 3]> {
+    let v = v.trim();
+    if v.len() != 6 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| v.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
+    Some([byte(0)?, byte(2)?, byte(4)?])
+}
+
 /// Half points.
 fn half_points(n: &El) -> Option<f64> {
     attr(n, "val").and_then(|v| measure(v, 2.0))
@@ -775,6 +787,11 @@ impl<'a> Reader<'a> {
             .or_else(|| attr(n, "hAnsiTheme").and_then(theme))
             .or_else(|| attr(n, "hAnsi"))
             .map(font_name)?;
+        self.font_number(name)
+    }
+
+    /// The number of the font `name`. None: it has no name, or is past [`MAX_FONTS`].
+    fn font_number(&mut self, name: String) -> Option<usize> {
         if name.is_empty() {
             return None;
         }
@@ -814,14 +831,6 @@ impl<'a> Reader<'a> {
                 Some("position") => p.shift = half_points(n).or(p.shift),
                 Some("sz") => p.half_points = half_points(n).filter(|v| *v > 0.0).or(p.half_points),
                 Some("color") => {
-                    let hex = |v: &str| -> Option<[u8; 3]> {
-                        let v = v.trim();
-                        if v.len() != 6 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return None;
-                        }
-                        let byte = |i: usize| v.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
-                        Some([byte(0)?, byte(2)?, byte(4)?])
-                    };
                     p.color = match attr(n, "val") {
                         Some("auto") => Some(None),
                         Some(v) => hex(v).map(Some).or(p.color),
@@ -1173,7 +1182,11 @@ impl<'a> Reader<'a> {
         while !self.full
             && let Some(content) = boxes.pop()
         {
-            self.block(content, 0);
+            if content.name == "a:txBody" {
+                self.shape_text(content);
+            } else {
+                self.block(content, 0);
+            }
             self.boxes_placed |= self.end_story();
             boxes.extend(self.boxes.drain(..).rev());
         }

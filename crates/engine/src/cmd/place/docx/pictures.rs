@@ -23,7 +23,8 @@
 //! - A shape without a fill of its own has the theme's fill that its style names (`a:fillRef`,
 //!   §20.1.4.2.10), which can be a picture too. The theme's fills that are not pictures are left out
 //!   with the shape.
-//! - A locked canvas (`lc:lockedCanvas`, §20.3.2.1) is a group whose pictures are `a:pic`.
+//! - A locked canvas (`lc:lockedCanvas`, §20.3.2.1) is a group whose pictures are `a:pic` and whose
+//!   text boxes are the DrawingML text of its shapes (`a:txSp`).
 //! - A picture bullet (`w:numPicBullet`, §17.9.20) is the first picture of its drawing that can be
 //!   placed, at the size it has there ([`Drawings::bullet`]).
 //! - `mc:AlternateContent` holds one drawing in several forms (ECMA-376 Part 3): the first form with
@@ -54,6 +55,7 @@ use vectorcraft_doc::{MAX_RASTER_ALLOC, cancel};
 use super::super::pictures::{Picture, Pictures, Source};
 use super::super::symbols::copied_bytes;
 use super::super::{Affine, Art, Loaded, Rect, on_artboard, pt_per_px};
+use super::shape_text::has_text;
 use super::{Archive, El, Result, Room, attr, fileio, font_name, local, measure, parse, rels_part, resolve, sized_part};
 use crate::cmd::links;
 
@@ -143,7 +145,7 @@ enum Reads {
 pub(super) struct Found<'e> {
     /// The numbers in [`Pictures::pictures`] of its pictures.
     pub(super) pictures: Vec<usize>,
-    /// The contents of its text boxes (`w:txbxContent`).
+    /// The contents of its text boxes (`w:txbxContent`, or `a:txBody` in a locked canvas).
     pub(super) boxes: Vec<&'e El>,
     /// Part of it isn't shown in the document: it is hidden, or a picture cropped away.
     unseen: bool,
@@ -504,6 +506,8 @@ impl<'a> Drawings<'a> {
         }
         match n.name.as_str() {
             "w:txbxContent" => found.boxes.push(n),
+            // A shape without text can have a blank one, which says nothing of the drawing's text boxes.
+            "a:txSp" => found.boxes.extend(get(n, "a:txBody").filter(|body| has_text(body))),
             "mc:AlternateContent" => {
                 let forms = n.elements().filter(|c| matches!(c.name.as_str(), "mc:Choice" | "mc:Fallback"));
                 self.first(forms, |d, form, held| d.shapes(form, space, held), found);
@@ -978,8 +982,8 @@ fn theme_fill<'l, 'a>(lists: &'l mut [Vec<Option<ThemeFill<'a>>>; 2], n: &El) ->
     list.get_mut(index.checked_sub(1)?)?.as_mut()
 }
 
-/// Do the shape properties `props` say how the shape is filled?
-fn has_fill(props: &El) -> bool {
+/// Do the shape properties, or the properties of a shape's text, `props` say how it is filled?
+pub(super) fn has_fill(props: &El) -> bool {
     props.elements().any(|c| matches!(c.name.as_str(), "a:noFill" | "a:solidFill" | "a:gradFill" | "a:blipFill" | "a:pattFill" | "a:grpFill"))
 }
 
@@ -1267,17 +1271,17 @@ fn targets(zip: &Archive, source: &str, cmd: &str) -> Result<HashMap<String, Tar
 }
 
 /// `n`'s first child element named `name`, prefix included.
-fn get<'e>(n: &'e El, name: &str) -> Option<&'e El> {
+pub(super) fn get<'e>(n: &'e El, name: &str) -> Option<&'e El> {
     n.elements().find(|c| c.name == name)
 }
 
 /// The finite number in `n`'s attribute `name`.
-fn number(n: &El, name: &str) -> Option<f64> {
+pub(super) fn number(n: &El, name: &str) -> Option<f64> {
     n.attr(name)?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// A length of DrawingML in points: EMUs, or a number with a unit.
-fn emu(n: &El, name: &str) -> Option<f64> {
+pub(super) fn emu(n: &El, name: &str) -> Option<f64> {
     n.attr(name).and_then(|v| measure(v, EMU)).map(|v| v / EMU)
 }
 
@@ -1287,7 +1291,7 @@ fn extent(n: &El) -> Option<(f64, f64)> {
 }
 
 /// A percentage of DrawingML as a fraction: thousandths of a percent, or a number with `%`.
-fn percentage(v: &str) -> Option<f64> {
+pub(super) fn percentage(v: &str) -> Option<f64> {
     let v = v.trim();
     let n = match v.strip_suffix('%') {
         Some(v) => v.trim().parse::<f64>().ok()? / 100.0,
