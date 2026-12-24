@@ -27,6 +27,7 @@ use vectorcraft_doc::{TRACE_NAME, TraceMade, TraceView};
 use vectorcraft_trace::{Method, Mode, Palette, TraceParams};
 
 use super::legacy_object::last_kept;
+use super::obj::Names;
 use super::{Affine, Arc, BlendMode, HashSet, Knockout, Node, NodeId, NodeKind, Obj, Reader, Rect, V};
 
 /// The plug-in that writes Image Trace objects.
@@ -69,8 +70,8 @@ fn flag(o: &Obj, key: &str, default: bool) -> Option<bool> {
 }
 
 /// The tracing settings of the options `o`; `None` for another view, or options
-/// [`TraceParams`] can't hold.
-fn params(o: &Obj) -> Option<TraceParams> {
+/// [`TraceParams`] can't hold. `names` reads the color group's name as it reads the palette's.
+fn params(o: &Obj, names: &Names) -> Option<TraceParams> {
     let mut p = TraceParams::default();
     if whole(o, "visualize", (0.0, 4.0), 0)? != 0 {
         return None;
@@ -80,7 +81,7 @@ fn params(o: &Obj) -> Option<TraceParams> {
     match whole(o, "mode", (0.0, 2.0), 0)? {
         0 => {
             p.mode = Mode::Color;
-            colors(o, &mut p)?;
+            colors(o, names, &mut p)?;
         }
         1 => {
             p.mode = Mode::Grayscale;
@@ -111,7 +112,7 @@ fn params(o: &Obj) -> Option<TraceParams> {
 }
 
 /// Where Color mode's colors come from.
-fn colors(o: &Obj, p: &mut TraceParams) -> Option<()> {
+fn colors(o: &Obj, names: &Names, p: &mut TraceParams) -> Option<()> {
     let limit = whole(o, "ip/Limitedcolors", (0.0, 256.0), p.colors)?.max(2);
     match o.text(&format!("{PREFIX}ip/LibraryName")).as_deref() {
         None | Some("" | "NoLib") => match whole(o, "ip/typecolor", (0.0, 2.0), 1)? {
@@ -128,7 +129,12 @@ fn colors(o: &Obj, p: &mut TraceParams) -> Option<()> {
         // The document's swatches, those of one color group when it names one.
         Some("Document Library") => {
             (p.palette, p.colors) = (Palette::DocumentLibrary, limit);
-            p.color_group = o.text(&format!("{PREFIX}ip/ColorGroupName")).filter(|g| !g.is_empty() && g != "All");
+            // The palette, where the group is defined, has the note on a name that isn't UTF-8.
+            let group = o.get(&format!("{PREFIX}ip/ColorGroupName")).into_iter().flatten().find_map(|v| match v {
+                V::Str(bytes) => Some(names.quiet(bytes)),
+                _ => None,
+            });
+            p.color_group = group.filter(|g| !g.is_empty() && g != "All");
         }
         // The swatches of a library this document may not have.
         Some(_) => return None,
@@ -146,9 +152,10 @@ fn ignored(o: &Obj) -> Option<(bool, Option<String>)> {
     }
     let mut items = o.obj(&format!("{PREFIX}output/ignoreColors"))?.items();
     let (Some(color), None) = (items.next(), items.next()) else { return None };
-    let channels: Vec<f64> = color.entries.iter().flat_map(|(_, v)| v.iter().filter_map(V::num)).collect();
-    let [r, g, b] = channels.as_slice() else { return None };
-    if ![r, g, b].into_iter().all(|v| (0.0..=65_535.0).contains(v)) {
+    // An array's last value may have no `,` after it, which leaves it in the content.
+    let mut channels = color.entries.iter().flat_map(|(_, v)| v).chain(&color.content).filter_map(V::num);
+    let (Some(r), Some(g), Some(b), None) = (channels.next(), channels.next(), channels.next(), channels.next()) else { return None };
+    if ![r, g, b].iter().all(|v| (0.0..=65_535.0).contains(v)) {
         return None;
     }
     let [r, g, b] = [r, g, b].map(|v| (v / 257.0).round() as u8);
@@ -223,7 +230,7 @@ impl Reader<'_> {
             let eps = self.placed_eps.iter().rev().map(|p| p.id).take_while(|p| *p >= image);
             let links = self.placeholder_images.iter().rev().copied().take_while(|p| *p >= image);
             let no_pixels = pages.chain(eps).chain(links).any(|p| p == image);
-            let params = params(options).filter(|_| !no_pixels);
+            let params = params(options, &self.names).filter(|_| !no_pixels);
             if self.trace.replace(PendingTrace { source: id, params, counts: None }).is_some() {
                 self.warn(DRAWN);
             }
@@ -460,6 +467,28 @@ mod tests {
         assert_eq!(p.color_group.as_deref(), Some("Brand"));
     }
 
+    /// A tracing's color group has the name the palette gives that group, in the encoding picked for
+    /// names that aren't UTF-8.
+    #[test]
+    fn a_tracings_color_group_is_named_as_in_the_palette_in_a_legacy_encoding() {
+        use crate::import::ai::NameEncoding;
+        // 色 (color) in Shift_JIS.
+        let name = r"\220F";
+        let palette = format!("%AI5_BeginPalette\n0 0 Pb\n1 ({name}) 1 Pg\n0 1 1 0 (Red ink) 0 x\n(Red ink)\nPc\nPB\n%AI5_EndPalette\n");
+        let group = format!("({name}) /UnicodeString");
+        let options = [RESULT, ("mode", "0 /Int"), ("ip/LibraryName", "(Document Library) /UnicodeString"), ("ip/ColorGroupName", group.as_str())];
+        let art = ai::layer("Art", &(source(&options) + &drawn("") + &end()));
+        let data = ai::editing_data(200.0, 100.0, &(palette + &art));
+        for (encoding, want) in [(NameEncoding::ShiftJis, "色"), (NameEncoding::Windows1252, "\u{90}F")] {
+            let s = crate::import::ai::read_in(data.as_bytes(), true, encoding).unwrap();
+            assert_eq!(s.doc.swatch_groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), [want], "{encoding:?}");
+            let trace = s.doc.layers[0].children().unwrap().last().unwrap().extras().trace.clone().unwrap();
+            let params: TraceParams = serde_json::from_value(trace["params"].clone()).unwrap();
+            assert_eq!((params.palette, params.color_group.as_deref()), (Palette::DocumentLibrary, Some(want)), "{encoding:?}");
+            assert_eq!(s.warnings.iter().filter(|w| w.contains("isn't UTF-8")).count(), 1, "one note on the name: {:?}", s.warnings);
+        }
+    }
+
     /// The `ignoreColors` array of 16-bit colors.
     fn colors_ignored(colors: &[[u32; 3]]) -> String {
         let colors: String = colors.iter().map(|c| format!("/Array :\n%_{} /Int ,\n%_{} /Int ,\n%_{} /Int ,\n%_; ,\n%_", c[0], c[1], c[2])).collect();
@@ -477,6 +506,26 @@ mod tests {
         assert_eq!(ignoring(&[[65_535, 32_896, 0]]), Some((true, Some("#ff8000".into()))));
         assert_eq!(ignoring(&[[65_535; 3], [0; 3]]), None, "two colors");
         assert_eq!(ignoring(&[]), None, "no color");
+        // The last channel, the last color or both without a `,` after them.
+        let written = |list: &str| {
+            let p = settings(&[RESULT, ("mode", "2 /Int"), ("output/shouldIgnoreColors", "1 /Bool"), ("output/ignoreColors", list)])?;
+            Some((p.ignore_white, p.ignore_color))
+        };
+        let orange = Some((true, Some("#ff8000".into())));
+        for list in [
+            "/Array :\n%_/Array : 65535 /Int , 32896 /Int , 0 /Int ; ,\n%_;",
+            "/Array :\n%_/Array : 65535 /Int , 32896 /Int , 0 /Int , ;\n%_;",
+            "/Array :\n%_/Array : 65535 /Int , 32896 /Int , 0 /Int ;\n%_;",
+        ] {
+            assert_eq!(written(list), orange, "{list}");
+        }
+        for list in [
+            "/Array :\n%_/Array : 65535 /Int , 32896 /Int ; ,\n%_;",
+            "/Array :\n%_/Array : 65535 /Int , 32896 /Int , 0 /Int , 0 /Int ; ,\n%_;",
+            "/Array :\n%_/Array : 65535 /Int , 32896 /Int , 65536 /Int ; ,\n%_;",
+        ] {
+            assert_eq!(written(list), None, "{list}");
+        }
         let red = colors_ignored(&[[65_535, 0, 0]]);
         let both = [
             RESULT,
