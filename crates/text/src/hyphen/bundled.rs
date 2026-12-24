@@ -36,15 +36,18 @@ fn patterns(index: usize) -> Option<&'static Patterns> {
 }
 
 /// The letters of `word` as the patterns spell them (composed, lowercase, `'` for `’`), each with
-/// the index in `word` of the character it starts at.
+/// the index in `word` of the character it starts at. `İ` keeps the dot of its lowercase (`i` +
+/// U+0307), a letter none of these languages uses.
 fn letters(word: &str) -> (Vec<char>, Vec<usize>) {
     let chars: Vec<char> = word.chars().collect();
     let (mut letters, mut starts) = (Vec::with_capacity(chars.len()), Vec::with_capacity(chars.len()));
     let mut start = 0;
     for group in chars.chunk_by(|_, c| is_combining_mark(*c)) {
         for c in group.iter().copied().nfc() {
-            letters.push(if c == '’' { '\'' } else { c.to_lowercase().next().unwrap_or(c) });
-            starts.push(start);
+            for letter in c.to_lowercase() {
+                letters.push(if letter == '’' { '\'' } else { letter });
+                starts.push(start);
+            }
         }
         start += group.len();
     }

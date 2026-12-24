@@ -506,7 +506,8 @@ mod tests {
             assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
         }
         for tag in bundled::TAGS {
-            for word in ["Łódzkaliano", "родина", "typo\u{200d}graphy", "", "a", "'", "’’"] {
+            // "İ" lowercases to "i" and a combining dot, so it is not the "i" of the patterns.
+            for word in ["Łódzkaliano", "родина", "typographİe", "typographI\u{307}e", "typo\u{200d}graphy", "", "a", "'", "’’"] {
                 assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
             }
         }
@@ -563,6 +564,10 @@ mod tests {
         with_exceptions("typographie, desar-rollo", || {
             assert!(hyphen_points_for_language("typographie", &d, Some("fr")).is_empty());
             assert_eq!(hyphen_points_for_language("desarrollo", &d, Some("es")), vec![5]);
+        });
+        // An exception's points stay where the letter limits and the capitals rule allow none.
+        with_exceptions("t-ypographie", || {
+            assert_eq!(hyphen_points_for_language("TYPOGRAPHIE", &d, Some("fr")), vec![1]);
         });
         // Quotation marks around a word count toward no limit and don't hide an exception.
         assert_eq!(hyphen_points_for_language("'typographie'", &d, Some("fr")), vec![5, 8]);
