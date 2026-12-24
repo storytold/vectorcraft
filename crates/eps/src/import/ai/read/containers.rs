@@ -1230,7 +1230,9 @@ impl<'a> Reader<'a> {
         // Type that isn't waited for can't be compared: the drawn steps stay, with theirs.
         let record = record.filter(|_| !self.blend_art.holds_type(edit) && !self.blend_art.holds_type(steps));
         let mut budget = self.blend_budget;
-        let live = record.and_then(|record| crate::import::ai::blend::live_blend(edit, steps, &record, roles, &mut budget));
+        let live = record
+            .and_then(|record| crate::import::ai::blend::live_blend(edit, steps, &record, roles, &mut budget))
+            .filter(|kind| crate::import::ai::blend::same_steps_scaled(kind, self.symbol_grown));
         self.blend_budget = budget;
         let mut steps = f.children.remove(drawn);
         f.children.remove(at);

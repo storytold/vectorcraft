@@ -29,7 +29,8 @@
 //! distance is read in the units the art is read in. Where the art is read at that fraction and drawn
 //! larger once it is read, a blend that would then make another number of steps is its drawn steps
 //! again ([`DrawnSteps`]): VectorCraft counts Smooth Color's steps from the keys' sizes in points
-//! too, so a small blend can make more steps at its own size.
+//! too, so a small blend can make more steps at its own size. In a symbol's definition, whose art is
+//! checked before the layers are read, such a blend is read as its drawn steps to begin with.
 //!
 //! Type is a text object that names a story of the text document, which is read after the layers. A
 //! blend whose keys hold type waits for it ([`TypedBlend`]) and is then checked against its drawn
@@ -349,7 +350,8 @@ impl DrawnSteps {
 
     /// The blends of `art` that would make another number of steps when it is drawn `k` times as
     /// large ([`same_steps_scaled`]) are their drawn steps again, under their ids; to be called
-    /// before it is drawn so. Is there one?
+    /// before it is drawn so. Is there one? The steps are as the file nests them: the caller holds
+    /// the document to its caps after.
     pub(crate) fn put_back<'a>(&self, art: impl IntoIterator<Item = &'a mut Arc<Node>>, k: f64) -> bool {
         fn walk(n: &mut Arc<Node>, steps: &HashMap<NodeId, Vec<Arc<Node>>>, k: f64) -> bool {
             let n = Arc::make_mut(n);

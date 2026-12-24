@@ -686,6 +686,7 @@ impl<'a> Reader<'a> {
         sub.subreader_depth = self.subreader_depth + 1;
         sub.symbol = Some(SymbolHead::default());
         sub.template = self.template;
+        sub.symbol_grown = if self.symbols_own_size { 1.0 } else { self.canvas_scale };
         // The gradients, art styles and patterns defined so far and the names given, lent.
         sub.gradients = std::mem::take(&mut self.gradients);
         sub.global_names = std::mem::take(&mut self.global_names);
@@ -776,6 +777,7 @@ impl<'a> Reader<'a> {
         self.rgb_colors += sub.rgb_colors;
         self.mixed_inks |= sub.mixed_inks;
         self.drawn_looks += sub.drawn_looks;
+        self.symbol_blends_drawn |= sub.warnings.iter().any(|w| w == crate::import::ai::blend::DRAWN);
         for w in &sub.warnings {
             self.warn(w);
         }

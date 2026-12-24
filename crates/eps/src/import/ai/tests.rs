@@ -13358,6 +13358,144 @@ fn a_blend_opens_as_its_steps_only_where_its_page_is_larger() {
     }
 }
 
+/// Drawn steps that come back on a larger page can nest deeper than the key objects they replace
+/// (here the first one's opacity mask, 40 groups deep): a document with symbols is back within the
+/// depth cap before anything draws it, with one note for the steps and one for the merged groups.
+#[test]
+fn drawn_steps_put_back_are_held_to_the_depth_cap() {
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let red = square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], false);
+    assert_eq!(near.matches(&red).count(), 1, "the first step");
+    let (open, close) = ("%_u\n".repeat(40), "%_U\n".repeat(40));
+    let deep = format!("{open}{}{close}", square(0.0, 40.0, 20.0, [1.0, 1.0, 1.0], true));
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{deep}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
+    let mut s = read_ok(&(symbols(&symbol("Dot", &dot(), 5)) + &layer(&near.replacen(&red, &format!("{red}{mask}"), 1))));
+    assert_eq!(s.doc.symbols.len(), 1);
+    let blend = art(&s.doc).into_iter().next().expect("an object");
+    assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{:?} {:?}", blend.kind, s.warnings);
+    assert!(!s.doc.too_deep(None), "the live blend's key objects aren't nested");
+    let mut unlimited = s.doc.clone();
+    assert!(s.drawn_steps.put_back(&mut unlimited.layers, 10.0));
+    assert!(unlimited.too_deep(None), "the steps are as the file nests them");
+
+    crate::import::native::ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, 10.0, &mut s.warnings);
+    assert!(!s.doc.too_deep(None), "{:?}", s.warnings);
+    let back = art(&s.doc).into_iter().next().expect("an object");
+    let steps = back.children().expect("the drawn steps");
+    assert_eq!(steps.len(), 162);
+    assert!(steps[0].extras().mask.is_some(), "the first step keeps its mask");
+    for note in [super::blend::DRAWN.to_string(), vectorcraft_doc::depth::merged_note()] {
+        assert_eq!(s.warnings.iter().filter(|w| **w == note).count(), 1, "{note}: {:?}", s.warnings);
+    }
+}
+
+/// How many live blends `n` holds, and how many groups of the 162 objects (the key objects and 160
+/// steps) that the blends of the symbol tests draw.
+fn blends_and_steps(n: &Node) -> (usize, usize) {
+    let mut found = (0, 0);
+    n.walk(&mut |n| match &n.kind {
+        NodeKind::Blend { .. } => found.0 += 1,
+        NodeKind::Group { children, .. } if children.len() == 162 => found.1 += 1,
+        _ => {}
+    });
+    found
+}
+
+/// A blend in a symbol's definition is live where it makes as many steps at the scale the file
+/// declares its art at, and otherwise the steps the file draws, whether the symbols are read at that
+/// scale or drawn larger later. A symbol VectorCraft wrote is at its own size.
+#[test]
+fn a_blend_in_a_symbol_is_live_where_its_steps_stay_as_many() {
+    use vectorcraft_doc::live::BlendSpacing;
+    let straight = "%_10 50 m\n%_110 50 L\n";
+    let spaced = blend_file(straight, [Some("A"), Some("B")], &blend_record_spaced(&['A', 'B'], 2, 25.0, 3));
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let own = format!("%%Creator: {}", crate::ai_editing::CREATOR_TEXT);
+    for (what, blend, scale, creator, live) in [
+        ("as many steps", &spaced, 10.0, "%%Creator: test", true),
+        ("more steps", &near, 10.0, "%%Creator: test", false),
+        ("its own size", &near, 10.0, own.as_str(), true),
+        ("no large canvas", &near, 1.0, "%%Creator: test", true),
+    ] {
+        let header = format!("%AI24_LargeCanvasScale: {scale}\n%%EndComments");
+        let body = symbols(&symbol("Blend", blend, 5)) + &layer(&dot());
+        let data = stream(&body).replacen("%%Creator: test", creator, 1).replacen("%%EndComments", &header, 1);
+        for at_full_size in [true, false] {
+            let s = super::read(data.as_bytes(), at_full_size).unwrap_or_else(|e| panic!("{what}, {at_full_size}: {e}"));
+            assert_eq!(s.doc.symbols.len(), 1, "{what}, {at_full_size}: {:?}", s.warnings);
+            let art = &s.doc.symbols[0].art;
+            assert_eq!(blends_and_steps(art), if live { (1, 0) } else { (0, 1) }, "{what}, {at_full_size}: {:?}", s.warnings);
+            let noted = s.warnings.iter().any(|w| w == super::blend::DRAWN);
+            assert_eq!(noted, !live, "{what}, {at_full_size}: {:?}", s.warnings);
+            let mut distances = vec![];
+            art.walk(&mut |n| {
+                if let NodeKind::Blend { spec, .. } = &n.kind
+                    && let BlendSpacing::Distance(d) = spec.spacing
+                {
+                    distances.push(d);
+                }
+            });
+            let expected = if what != "as many steps" { vec![] } else { vec![if at_full_size { 250.0 } else { 25.0 }] };
+            assert_eq!(distances, expected, "{what}, {at_full_size}");
+        }
+    }
+}
+
+/// A symbol library, which has no layers, notes a blend of its symbols that keeps its drawn steps at
+/// its large canvas scale, as a file with layers does; at its own size the blend is live, with no note.
+#[test]
+fn a_symbol_library_notes_a_blend_that_keeps_its_steps() {
+    use crate::import::tests_native;
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let defs = symbols(&symbol("Blend", &near, 5));
+    for (scale, live) in [(10.0, false), (1.0, true)] {
+        let data = tests_native::private(&tests_native::native_large_canvas(100.0, scale, &defs));
+        let (doc, notes, read) = crate::layered_ai(&data, Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap();
+        assert!(!read, "{scale}: {notes:?}");
+        assert_eq!(doc.symbols.len(), 1, "{scale}: {notes:?}");
+        assert_eq!(blends_and_steps(&doc.symbols[0].art), if live { (1, 0) } else { (0, 1) }, "{scale}: {notes:?}");
+        assert_eq!(notes.iter().filter(|n| *n == super::blend::DRAWN).count(), usize::from(!live), "{scale}: {notes:?}");
+    }
+}
+
+/// The steps a blend in a symbol keeps are checked with the symbols: an instance of the symbol
+/// itself in them is left out, and with one of a symbol the file doesn't have, the symbol isn't kept.
+#[test]
+fn the_steps_a_blend_in_a_symbol_keeps_are_checked_with_the_symbols() {
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let red = square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], false);
+    assert_eq!(near.matches(&red).count(), 1, "the first step");
+    for (used, kept) in [("Loop", 1), ("Ghost", 0)] {
+        let shown = commented(&instance(used, [1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
+        let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{shown}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
+        let defs = symbols(&symbol("Loop", &near.replacen(&red, &format!("{red}{mask}"), 1), 5));
+        let data = stream(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{defs}{}", layer(&dot()))).replacen(
+            "%%EndComments",
+            "%AI24_LargeCanvasScale: 10\n%%EndComments",
+            1,
+        );
+        for at_full_size in [true, false] {
+            let s = super::read(data.as_bytes(), at_full_size).unwrap_or_else(|e| panic!("{used}, {at_full_size}: {e}"));
+            assert_eq!(s.doc.symbols.len(), kept, "{used}, {at_full_size}: {:?}", s.warnings);
+            assert!(!s.doc.too_deep(None), "{used}, {at_full_size}: {:?}", s.warnings);
+            let left_out = s.warnings.contains(&vectorcraft_doc::depth::symbols_note());
+            assert_eq!(left_out, kept == 1, "{used}, {at_full_size}: {:?}", s.warnings);
+            for symbol in &s.doc.symbols {
+                assert_eq!(blends_and_steps(&symbol.art), (0, 1), "{used}, {at_full_size}: {:?}", s.warnings);
+                let mut instances = 0;
+                vectorcraft_doc::swatches::walk_with_masks(&symbol.art, &mut |n| {
+                    instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
+                });
+                assert_eq!(instances, 0, "{used}, {at_full_size}");
+            }
+        }
+    }
+}
+
 /// A blend whose spacing doesn't lay out its drawn steps keeps them: a distance that lays out
 /// nine, and Smooth Color between red and blue (more steps than the three drawn); and so does a
 /// spacing the reader doesn't know or a distance that isn't a positive number.
