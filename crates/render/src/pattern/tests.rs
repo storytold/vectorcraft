@@ -1682,6 +1682,32 @@ fn tile_renderer_depth_survives_caught_panics() {
     assert!(with_tile_renderer(|_| ()).is_some(), "depth leaked after caught panics");
 }
 
+/// A missing pattern draws its gray in a document and nothing on a separation's plate, where gray is
+/// ink. Mask art has no inks, so a missing pattern in an opacity mask masks alike on both.
+#[test]
+fn a_missing_pattern_draws_nothing_on_a_plate() {
+    let mut filled = doc_with_pattern(TileType::Grid);
+    filled.patterns.clear();
+    let mut masked = filled.clone();
+    let layer = Some(masked.layers[0].id);
+    let mask = Arc::unwrap_or_clone(masked.children_mut(layer).unwrap().remove(0));
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = Node::path(NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), black)
+        .with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
+    masked.insert(layer, 0, square).unwrap();
+    let on_plate = |d: &Document| {
+        let mut plate = d.clone();
+        plate.brush_plate = Some(vectorcraft_doc::BrushPlate::new(|_| {}, None));
+        plate
+    };
+    let at = |d: &Document| render(d, 1.0).pixel(100, 100);
+    assert_eq!(at(&filled), [128, 128, 128, 255]);
+    assert_eq!(at(&on_plate(&filled)), [255; 4]);
+    let half = at(&masked);
+    assert!(half[0] > 0 && half[0] < 255, "the mask's gray shows part of the square: {half:?}");
+    assert_eq!(at(&on_plate(&masked)), half);
+}
+
 #[test]
 fn pattern_swatch_uses_the_brush_plate_in_each_color_mode() {
     let mut doc = doc_with_pattern(TileType::Grid);

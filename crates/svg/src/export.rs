@@ -88,6 +88,8 @@ fn export_scoped(
     native: Option<&[u8]>,
     observe: Option<&ImageSourceObserver<'_>>,
 ) -> (Output, HashMap<NodeId, String>) {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
@@ -203,6 +205,7 @@ fn write(
         observe_image,
         instance_xf: Affine::IDENTITY,
         stroke_instance_xf: Affine::IDENTITY,
+        around_stretch: 1.0,
         stroke_space: StrokeSpace::Placed,
         symbols: HashMap::new(),
         symbol_has_placements: HashMap::new(),
@@ -420,8 +423,9 @@ struct Writer<'a> {
     linked_names: HashSet<String>,
     names: HashMap<NodeId, String>,
     depth: usize,
-    /// `<pattern>` def ids by pattern name + placement.
-    patterns: HashMap<String, String>,
+    /// `<pattern>` def ids by pattern name + placement, each with the [`Self::around_stretch`] it was
+    /// written for (1 except in SVG Tiny), smallest first.
+    patterns: HashMap<String, Vec<(f64, String)>>,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
     pattern_nest: u32,
@@ -464,6 +468,9 @@ struct Writer<'a> {
     /// The placement of the instances written out as their own art around the current art, relative
     /// to the current definition. Art placed before it is written starts again from identity.
     stroke_instance_xf: Affine,
+    /// How much the patterns and the groups of scaled type around the current art enlarge it, which
+    /// [`Self::xf`] leaves out: clips outside strokes are as fine as both ask for.
+    around_stretch: f64,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
     /// What each symbol's instances can share, by name, appearance and applicable depth.

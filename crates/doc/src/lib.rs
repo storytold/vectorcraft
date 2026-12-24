@@ -68,6 +68,7 @@ mod nearest;
 pub use nearest::NearestFinder;
 pub mod node;
 pub mod objects_on_path;
+pub mod open_fills;
 pub mod orient;
 pub mod overprint;
 pub mod pattern;
@@ -150,7 +151,7 @@ pub use node::{
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use orient::OrientedBox;
-pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType};
+pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, StandIn, TileType};
 pub use perspective::PerspectiveAttachment;
 pub use placed_document::{PageBox, PlacedDocument};
 pub use profiles::ColorProfiles;
@@ -551,6 +552,13 @@ pub struct Document {
     /// The ruler guides as [`Document::ruler_guides`] lists them: a cache, never saved.
     #[serde(skip)]
     guide_cache: document_guides::GuideCache,
+    /// The objects as Don't Fill Open Paths draws them ([`Document::with_open_fills_hidden`]): a
+    /// cache, never saved.
+    #[serde(skip)]
+    open_fill_cache: open_fills::OpenFillCache,
+    /// This is a document as [`Document::with_open_fills_hidden`] gives it. Never saved.
+    #[serde(skip)]
+    open_fills_hidden: bool,
     /// The symbols that show themselves inline ([`Document::inline_art_bounds`]): a cache, never
     /// saved.
     #[serde(skip)]

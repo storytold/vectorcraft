@@ -11,6 +11,8 @@ use super::{
 };
 use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED};
 use crate::gradient_key::gradient_key;
+use crate::scene::PATTERN_TILES;
+use vectorcraft_doc::PatternDef;
 
 #[cfg(test)]
 thread_local! {
@@ -75,6 +77,16 @@ fn valid_stroke_width(s: &StrokeLayer) -> bool {
     s.width > 0.0 && s.width.is_finite()
 }
 
+/// `st` along a path drawn `k` times larger: its width and dashes with it.
+fn scaled_stroke(st: &StrokeLayer, k: f64) -> StrokeLayer {
+    let mut s = st.clone();
+    s.width *= k;
+    if let Some(dash) = &mut s.dash {
+        dash.scale(k);
+    }
+    s
+}
+
 /// An image's coverage ([`ImageBlob::coverage`]): its width, its height and one byte a pixel.
 type Coverage = (u32, u32, Arc<Vec<u8>>);
 
@@ -89,7 +101,8 @@ pub(super) struct Font {
 
 pub(super) struct Writer<'a> {
     doc: &'a Document,
-    /// The document → art space.
+    /// Maps the space being drawn in into art space: the document's, a flip and a move, or a pattern
+    /// tile's own ([`Self::tiles`]), whose placement can scale, turn or slant it.
     to_art: Affine,
     cms: Arc<Cms>,
     pub(super) body: String,
@@ -110,8 +123,9 @@ pub(super) struct Writer<'a> {
     hidden: HiddenObjects,
     /// Type as outlines.
     outline_text: bool,
-    /// The layer being written's hidden objects for its hidden layer, and whether each is locked.
-    hidden_art: Vec<(Node, bool)>,
+    /// The layer being written's hidden objects for its hidden layer, whether each is locked and
+    /// what maps it into art space ([`Self::to_art`] where it was found).
+    hidden_art: Vec<(Node, bool, Affine)>,
     /// Writing a layer that is hidden (or the hidden layer of one's hidden objects): hidden objects
     /// are written where they are.
     in_hidden: bool,
@@ -121,7 +135,7 @@ pub(super) struct Writer<'a> {
     roman: bool,
     /// Inside a Kumi block `1 TY` began (Tate-chu-yoko in horizontal type).
     kumi: bool,
-    /// The outlines of the clipping groups the art being written is in, in the document.
+    /// The outlines of the clipping groups the art being written is in, in art space.
     clips: Vec<BezPath>,
     /// The image decoded last (`None` when it can't be): the pieces of a warped image, which follow
     /// one another, decode it once.
@@ -313,9 +327,12 @@ impl<'a> Writer<'a> {
         self.locked = false;
         self.line("0 A");
         self.in_hidden = true;
-        for (node, locked) in &art {
+        let to_art = self.to_art;
+        for (node, locked, placed) in &art {
+            self.to_art = *placed;
             self.node(node, *locked);
         }
+        self.to_art = to_art;
         self.in_hidden = false;
         self.line("LB\n%AI5_EndLayer--");
         true
@@ -362,7 +379,7 @@ impl<'a> Writer<'a> {
                 }
                 HiddenObjects::Layer => {
                     self.warn(HIDDEN_LAYER);
-                    self.hidden_art.push((n.clone(), locked || n.locked));
+                    self.hidden_art.push((n.clone(), locked || n.locked, self.to_art));
                     return;
                 }
                 HiddenObjects::Visible => self.note_setting(HIDDEN_SHOWN),
@@ -374,9 +391,12 @@ impl<'a> Writer<'a> {
         if n.name.as_deref().is_some_and(|s| !s.is_empty()) && !n.is_layer() {
             self.warn(NAMES);
         }
-        // A graph on the layers keeps its data and settings when its records read back whole.
+        // A graph on the layers keeps its data and settings when its records read back whole. The
+        // records hold its widths at the size it is stored at, so a graph in a tile that isn't
+        // drawn at that size is written as its art.
+        let stored_size = self.to_art.as_coeffs().iter().zip([1.0, 0.0, 0.0, -1.0]).all(|(v, stored)| (v - stored).abs() < 1e-9);
         let graph = match n.extras().graph.is_some() {
-            true if self.nest == 0 && !self.in_graph => crate::ai_graph::records(n, self.to_art),
+            true if self.nest == 0 && !self.in_graph && stored_size => crate::ai_graph::records(n, self.to_art),
             _ => None,
         };
         if n.extras().graph.is_some() && graph.is_none() {
@@ -456,7 +476,7 @@ impl<'a> Writer<'a> {
                     if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
                         self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                     }
-                    let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                    let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.to_art);
                     self.nest += 1;
                     if let Some(children) = g.children() {
                         self.group(children, false, locked);
@@ -528,7 +548,7 @@ impl<'a> Writer<'a> {
         if several {
             self.line("*U");
         }
-        self.clips.push(outline);
+        self.clips.push(self.to_art * outline);
         if let Some(fill) = &paint.fill {
             self.node(fill, locked);
         }
@@ -580,8 +600,8 @@ impl<'a> Writer<'a> {
         match items.as_slice() {
             [] => self.path_object(path, rule, None, None),
             [AppearanceItem::Fill(f)] if direct_fill(&f.paint) => self.path_object(path, rule, Some(f), None),
-            [AppearanceItem::Stroke(s)] if direct_stroke(s) => self.path_object(path, rule, None, Some(s)),
-            [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] if direct_fill(&f.paint) && direct_stroke(s) => {
+            [AppearanceItem::Stroke(s)] if self.direct_stroke(s) => self.path_object(path, rule, None, Some(s)),
+            [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] if direct_fill(&f.paint) && self.direct_stroke(s) => {
                 self.path_object(path, rule, Some(f), Some(s))
             }
             [one] => self.item(path, rule, one),
@@ -595,21 +615,35 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Can stroke `s` be written as the stroke of a path object ([`direct_stroke`]) here? Not in a
+    /// tile that is stretched or slanted, which no line of one width draws.
+    fn direct_stroke(&self, s: &StrokeLayer) -> bool {
+        direct_stroke(s) && stroke::placed_width_scale(self.to_art).is_some()
+    }
+
+    /// The type path's own fill and stroke as text object `t`'s ([`type_path_inline`]) here:
+    /// `None` too when its stroke isn't a [`Self::direct_stroke`].
+    fn type_path_inline<'t>(&self, t: &'t TextObject) -> Option<(Option<&'t FillLayer>, Option<&'t StrokeLayer>)> {
+        type_path_inline(t).filter(|(_, s)| s.is_none_or(|s| self.direct_stroke(s)))
+    }
+
     /// One fill or stroke of a path as an object of its own.
     fn item(&mut self, path: &PathData, rule: FillRule, item: &AppearanceItem) {
         match item {
             AppearanceItem::Fill(f) => self.fill_object(path, rule, f),
-            AppearanceItem::Stroke(s) if direct_stroke(s) => self.path_object(path, rule, None, Some(s)),
+            AppearanceItem::Stroke(s) if self.direct_stroke(s) => self.path_object(path, rule, None, Some(s)),
             AppearanceItem::Stroke(s) => {
                 self.warn(STROKES);
-                let outline = stroke::outline_region(path, rule, s);
+                let outline = stroke::outline_region_placed(path, rule, s, self.to_art);
                 let fill = FillLayer { overprint: s.overprint, ..FillLayer::new(s.paint.clone()) };
                 self.fill_object(&outline, FillRule::NonZero, &fill);
             }
         }
     }
 
-    /// A fill as an object of its own: patterns as their tiles clipped to the path.
+    /// A fill as an object of its own: patterns as their tiles clipped to the path. One that isn't
+    /// found fills the path gray, and one that needs more tiles than a fill places fills it with one
+    /// paint of its art.
     fn fill_object(&mut self, path: &PathData, rule: FillRule, f: &FillLayer) {
         if direct_fill(&f.paint) {
             return self.path_object(path, rule, Some(f), None);
@@ -645,7 +679,21 @@ impl<'a> Writer<'a> {
             return self.path_object(path, rule, Some(&flat), None);
         };
         let area = path.to_bezpath().bounding_box();
-        let tiles = def.instances_in(*xf, area);
+        let offsets = def.offsets_placed(*xf, area);
+        if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
+            let brushes = vectorcraft_brush::BrushLookup::default();
+            let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
+            let vectorcraft_doc::StandIn { paint, overprint, blend, opacity } =
+                found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
+            if !paint.is_none() {
+                self.warn(PATTERN_TILES);
+                if opacity < 1.0 || blend != BlendMode::Normal {
+                    self.warn(TRANSPARENCY);
+                }
+                self.path_object(path, rule, Some(&FillLayer { paint, overprint: f.overprint || overprint, ..f.clone() }), None);
+            }
+            return;
+        }
         self.line("q");
         self.fill_rule(rule);
         let several = path.subpaths.len() > 1;
@@ -659,11 +707,23 @@ impl<'a> Writer<'a> {
             self.line("*U");
         }
         let locked = self.locked;
-        for t in &tiles {
-            self.node(t, locked);
-        }
+        self.tiles(def, *xf, &offsets, locked);
         self.lock(locked);
         self.line("Q");
+    }
+
+    /// Write the tiles of `def`, placed by `paint_xf`, at `offsets` ([`PatternDef::offsets_covering`]).
+    /// Each is written in the space its art is stored in, as the canvas draws it: its strokes,
+    /// dashes, brush art and symbols take the pattern's scale with it.
+    fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2], locked: bool) {
+        let to_art = self.to_art;
+        for &o in offsets {
+            self.to_art = to_art * paint_xf * def.instance_xf(o);
+            for n in &def.art {
+                self.node(n, locked);
+            }
+        }
+        self.to_art = to_art;
     }
 
     /// A conic gradient fill (the format has no conic gradient) as [`CONIC_WEDGES`] solid wedges
@@ -755,7 +815,7 @@ impl<'a> Writer<'a> {
         if let Some(s) = stroke {
             self.color(&s.paint, true);
             self.line(if s.overprint { "1 R" } else { "0 R" });
-            self.line_style(s);
+            self.placed_line_style(s);
         }
         self.fill_rule(rule);
         let op = match (fill.is_some(), stroke.is_some()) {
@@ -798,7 +858,17 @@ impl<'a> Writer<'a> {
         ai_ops::subpath(&mut self.body, self.to_art, sp);
     }
 
-    /// The stroke's width, cap, join, miter limit and dashes ([`ai_ops::line_style`]).
+    /// The width, cap, join, miter limit and dashes of the stroke of a path whose points are
+    /// written in art space: at the size the tile around it is drawn at.
+    fn placed_line_style(&mut self, st: &StrokeLayer) {
+        match stroke::placed_width_scale(self.to_art) {
+            Some(k) if (k - 1.0).abs() > 1e-9 => self.line_style(&scaled_stroke(st, k)),
+            _ => self.line_style(st),
+        }
+    }
+
+    /// The stroke's width, cap, join, miter limit and dashes ([`ai_ops::line_style`]) as `st` has
+    /// them.
     fn line_style(&mut self, st: &StrokeLayer) {
         ai_ops::line_style(&mut self.body, st);
     }
@@ -911,8 +981,16 @@ impl<'a> Writer<'a> {
                 }
             }
         }
-        let geom = g.resolve(bounds);
-        let (start, end) = (self.to_art * geom.start, self.to_art * geom.end);
+        // In a tile that is stretched or slanted, a linear gradient's vector stays across its bands.
+        let (geom, placed) = match stroke::placed_width_scale(self.to_art) {
+            Some(_) => (g.resolve(bounds), self.to_art),
+            None => {
+                let mut geom = g.resolve(bounds);
+                geom.transform(self.to_art, g.gradient.kind);
+                (geom, Affine::IDENTITY)
+            }
+        };
+        let (start, end) = (placed * geom.start, placed * geom.end);
         let d = end - start;
         let (angle, length) = (d.y.atan2(d.x).to_degrees(), d.hypot());
         // The matrix is relative to the origin of a canvas whose size the specification doesn't
@@ -924,7 +1002,7 @@ impl<'a> Writer<'a> {
         if g.gradient.kind == GradientKind::Radial {
             // Every radial instance has a highlight (§3.5.5), `0 0 0 0 Bh` at the center (§3.5.6).
             // It lies within the gradient's circle: one past the radius is written on it.
-            let off: Vec2 = geom.focal.map_or(Vec2::ZERO, |f| self.to_art * f - start);
+            let off: Vec2 = geom.focal.map_or(Vec2::ZERO, |f| placed * f - start);
             let fraction = if off.hypot() > 1e-9 && length > 1e-9 { off.hypot() / length } else { 0.0 };
             let (off, angle) = if fraction > 0.0 { (off / fraction.max(1.0), off.y.atan2(off.x).to_degrees()) } else { (Vec2::ZERO, 0.0) };
             ps::push_nums(&mut s, &[off.x, off.y, angle, fraction.min(1.0)]);
@@ -979,7 +1057,7 @@ impl<'a> Writer<'a> {
         // object's frame or path when it holds them there, else as a path object of their own.
         let frame = n.type_path_shape();
         if let Some(shape) = &frame
-            && !(as_text && type_path_inline(t).is_some())
+            && !(as_text && self.type_path_inline(t).is_some())
             && let NodeKind::Path { path, rule, .. } = &shape.kind
         {
             let locked = self.locked;
@@ -1039,7 +1117,7 @@ impl<'a> Writer<'a> {
         self.line("Tp");
         if let Some(sp) = path {
             // The type path's own fill and stroke paint the frame or path (`F`, `S` or `B`).
-            let (fill, stroke) = if paint_path { type_path_inline(t).unwrap_or((None, None)) } else { (None, None) };
+            let (fill, stroke) = if paint_path { self.type_path_inline(t).unwrap_or((None, None)) } else { (None, None) };
             if let Some(f) = fill {
                 self.color(&f.paint, false);
                 self.line(if f.overprint { "1 O" } else { "0 O" });
@@ -1047,7 +1125,7 @@ impl<'a> Writer<'a> {
             if let Some(s) = stroke {
                 self.color(&s.paint, true);
                 self.line(if s.overprint { "1 R" } else { "0 R" });
-                self.line_style(s);
+                self.placed_line_style(s);
             }
             self.line("0 XR");
             let placed = SubPath::new(sp.anchors.iter().map(|a| a.transform(t.xf)).collect(), sp.closed);
@@ -1227,19 +1305,36 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Type as its glyphs' outlines: a group of a compound path for each run, with the run's fill
-    /// and stroke.
+    /// Type as its glyphs' outlines with their underline and strikethrough bars: a group of a
+    /// compound path for each run, with the run's fill and stroke, over the run's color glyphs.
     fn outlines(&mut self, t: &TextObject) {
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
         let scale = t.xf.determinant().abs().sqrt();
         self.line("u");
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
+        let bars = vectorcraft_text::ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         for (i, run) in t.runs.iter().enumerate() {
             let mut bp = BezPath::new();
-            // Ruby (furigana) glyphs in their base text's run's paint, as the canvas draws them.
-            for (_, g) in glyphs.of(i).chain(ruby.of(i)) {
+            for (_, g) in glyphs.of(i) {
                 bp.extend(g.outline.iter());
+                // Colour bitmap glyphs (emoji): their images, which the run's paint doesn't paint.
+                if let Some((image, to_text)) = g.placed_image() {
+                    self.image(Some(&image.blob), image.width, image.height, t.xf * to_text, None);
+                }
+                // COLR glyphs: their layers, as art, locked as the type is.
+                if let Some(art) = g.placed_colour(t.xf) {
+                    self.node(&art, self.locked);
+                }
+            }
+            // Ruby (furigana) glyphs in their base text's run's paint, and the run's underline and
+            // strikethrough bars, as the canvas draws them.
+            for (_, g) in ruby.of(i) {
+                bp.extend(g.outline.iter());
+            }
+            for (_, (_, bar)) in bars.of(i) {
+                bp.extend(bar.iter());
             }
             if bp.elements().is_empty() {
                 continue;
@@ -1248,25 +1343,21 @@ impl<'a> Writer<'a> {
             let path = PathData::from_bezpath(&bp);
             let fill =
                 (!run.style.fill.is_none()).then(|| FillLayer { overprint: run.style.overprint_fill, ..FillLayer::new(run.style.fill.clone()) });
-            let stroke = run.style.has_stroke().then(|| {
-                let mut s = run.style.stroke_layer();
-                s.width *= scale;
-                s
-            });
+            let stroke = run.style.has_stroke().then(|| run.style.stroke_layer());
             let items: Vec<AppearanceItem> = fill.map(AppearanceItem::Fill).into_iter().chain(stroke.map(AppearanceItem::Stroke)).collect();
+            // The run's gradients are placed in text space, unplaced ones over the whole type.
+            let mut appearance = vectorcraft_doc::Appearance { items, ..vectorcraft_doc::Appearance::default() };
+            appearance.pin_gradients(layout.bounds);
+            appearance.transform_gradients(t.xf);
+            for item in &mut appearance.items {
+                if let AppearanceItem::Stroke(s) = item {
+                    // The dashes are in text space, as the width is.
+                    *s = scaled_stroke(s, scale);
+                }
+            }
             let mut n = Node::path(vectorcraft_doc::NodeId(0), path.clone(), vectorcraft_doc::Appearance::default());
-            n.appearance = vectorcraft_doc::Appearance { items, ..vectorcraft_doc::Appearance::default() }.into();
+            n.appearance = appearance.into();
             self.shape(&n, &path, FillRule::NonZero);
-        }
-        // Colour bitmap glyphs (emoji): their images, which the runs' paint doesn't paint.
-        for g in &layout.glyphs {
-            if let Some((image, to_text)) = g.placed_image() {
-                self.image(Some(&image.blob), image.width, image.height, t.xf * to_text, None);
-            }
-            // COLR glyphs: their layers, as art.
-            if let Some(art) = g.placed_colour(t.xf) {
-                self.node(&art, false);
-            }
         }
         self.line("U");
     }
@@ -1323,7 +1414,7 @@ impl<'a> Writer<'a> {
         // An image written whole already, cut to a clipping group: the part the group shows, placed
         // where it is in the image (the pieces of a warped image each show a small part of the same one).
         let key = Arc::as_ptr(&blob.bytes) as usize;
-        let window = if self.whole_images.contains_key(&key) { ai_ops::image_window(&self.clips, xf * fit, (w, h)) } else { None };
+        let window = if self.whole_images.contains_key(&key) { ai_ops::image_window(&self.clips, self.to_art * xf * fit, (w, h)) } else { None };
         if window.is_none() {
             self.whole_images.insert(key, blob.bytes.clone());
         }

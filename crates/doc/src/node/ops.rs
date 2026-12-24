@@ -203,6 +203,12 @@ impl Node {
         matches!(self.kind, NodeKind::Layer { template: true, .. })
     }
 
+    /// Does this object leave no paint of its own on the page: hidden, a template layer, or at 0%
+    /// opacity? It can still give a clipping path, a contour or a knockout its shape.
+    pub fn draws_nothing(&self) -> bool {
+        !self.visible || self.is_template() || self.opacity <= 0.0
+    }
+
     /// Whether a view that hides template layers (`templates`) or guides (`guides`) leaves this
     /// object out: a template layer while templates are hidden, or a path made into a guide while
     /// guides are hidden. The canvas draws ruler guides apart from the art.
@@ -1509,8 +1515,7 @@ impl Node {
 
     /// The object's own transparency, as [`Self::shows_transparency_with`] counts it.
     fn own_transparency(&self, colorize: &dyn Fn(&Node) -> bool) -> bool {
-        use vectorcraft_color::Paint;
-        let see_through = |p: &Paint| matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 1.0));
+        let see_through = crate::coverage::paint_shows_below;
         let effects = |fx: &[crate::Effect]| fx.iter().any(|e| e.visible);
         self.opacity < 1.0
             || self.type_path_shape().is_some_and(|shape| shape.shows_transparency_with(colorize))

@@ -81,6 +81,8 @@ struct Deps {
     /// shortcut: any change to the document's other data draws the tile again, not only a brush
     /// edit; compare the brush library alone if that ever costs a frame.
     unknown: Weak<vectorcraft_brush::serde_json::Map<String, vectorcraft_brush::serde_json::Value>>,
+    /// Whether the brushes' open paths draw without their fills ([`Document::hides_open_fills`]).
+    open_fills_hidden: bool,
     fonts: u64,
 }
 
@@ -100,6 +102,7 @@ impl Deps {
             swatches: vectorcraft_doc::Shared::downgrade(&doc.swatches),
             swatch_groups: vectorcraft_doc::Shared::downgrade(&doc.swatch_groups),
             unknown: vectorcraft_doc::Shared::downgrade(&doc.unknown),
+            open_fills_hidden: doc.hides_open_fills(),
             fonts: vectorcraft_text::layout_inputs(),
         }
     }
@@ -107,6 +110,7 @@ impl Deps {
     /// Does `doc` hold what the tile was drawn from?
     fn current(&self, doc: &Document) -> bool {
         self.fonts == vectorcraft_text::layout_inputs()
+            && self.open_fills_hidden == doc.hides_open_fills()
             && std::ptr::eq(self.swatches.as_ptr(), &*doc.swatches)
             && std::ptr::eq(self.swatch_groups.as_ptr(), &*doc.swatch_groups)
             && std::ptr::eq(self.unknown.as_ptr(), &*doc.unknown)
@@ -589,11 +593,16 @@ impl Drop for TileFrame {
 
 /// Set a pattern paint on `ctx` (its current transform maps the paint's user space to pixels), as
 /// frame `f` paints it. `r`, which paints with it, is charged for the tile's contour fallbacks and
-/// band pixels.
+/// band pixels. `false`, with no paint set, when it paints nothing: a pattern without art, or a
+/// missing one on a separation's plate, where gray is the plate's own ink and the printed plate
+/// leaves it out.
 pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine, f: &Frame, r: &mut Renderer) -> bool {
     let (doc, ink) = (f.doc, f.ink);
     let missing = || f.editor_paint([128, 128, 128, 255]);
     let Some(def) = doc.pattern(name) else {
+        if f.brush_plate.is_some() {
+            return false;
+        }
         ctx.set_paint(missing());
         return true;
     };
@@ -875,6 +884,8 @@ pub fn render_pattern_swatch_words(doc: &Document, name: &str, size: u32) -> Opt
 }
 
 fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Option<Rendered<P>> {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let def = doc.pattern(name)?;
     let (w, h) = (def.width(), def.height());
     let side = w.max(h);

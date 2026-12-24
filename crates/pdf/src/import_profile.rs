@@ -227,7 +227,10 @@ impl Probe {
         if let Some(m) = mask {
             let outer = std::mem::replace(&mut self.white_images, m.mask_type() == MaskType::Alpha);
             let key = Nested { art: m.cache_key(), paint: (0, false), setting: None, stroke: false, white_images: self.white_images };
-            self.nested(key, |p| m.interpret(p));
+            self.nested(key, |p| {
+                p.found |= crate::import_mask::gray_backdrop(&m).is_some() && paints_icc_cmyk(&m.background_color());
+                m.interpret(p);
+            });
             self.white_images = outer;
         }
     }

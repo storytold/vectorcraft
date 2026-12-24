@@ -1,3 +1,7 @@
+use std::borrow::Cow;
+
+use vectorcraft_doc::image_quad::max_stretch;
+
 use super::nodes::{MASK, UNDECODED, doc_path, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
@@ -303,21 +307,30 @@ impl Writer<'_> {
         let doc = self.doc;
         let def = doc.pattern(name)?;
         let m = self.xf * xf;
+        // Tiny's clips outside strokes are as fine as the patterns around this one enlarge them: a def
+        // written for a smaller size is too coarse, unless no more can be written.
+        let stretch = if self.tiny() { self.around_stretch } else { 1.0 };
         let key = format!("{name}|{}|{:?}", self.decimals, m.as_coeffs());
-        if let Some(id) = self.patterns.get(&key) {
+        let nested = self.pattern_nest > 4;
+        if let Some(sizes) = self.patterns.get(&key)
+            && let Some((finest, id)) = sizes.last()
+            && (*finest >= stretch || nested || sizes.len() >= MAX_PATTERN_SIZES)
+        {
             return Some(id.clone());
         }
-        if self.pattern_nest > 4 {
+        if nested {
             return None;
         }
         let id = self.fresh_id("pattern");
-        self.patterns.insert(key, id.clone());
+        self.patterns.entry(key).or_default().push((stretch, id.clone()));
         let (pw, ph) = def.period();
         let (saved_body, saved_xf, saved_depth) = (std::mem::take(&mut self.body), self.xf, self.depth);
         // The instances around the painted object leave the tile as it is.
         let saved_instance_xf = std::mem::replace(&mut self.instance_xf, Affine::IDENTITY);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
+        let around = self.around_stretch;
+        self.around_stretch *= max_stretch(m);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
         // The tile takes no part in a knockout group around the object.
@@ -344,6 +357,7 @@ impl Writer<'_> {
         self.instance_xf = saved_instance_xf;
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
+        self.around_stretch = around;
         self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
@@ -552,11 +566,12 @@ impl Writer<'_> {
     }
 
     /// The `clip-path` (inside) or `mask` (outside) attribute that keeps an aligned stroke on its
-    /// side of the shape `d`; `reach` (document space) is what the stroke covers.
-    pub(super) fn side_attr(&mut self, side: Option<StrokeAlign>, d: &str, rule: FillRule, reach: Rect) -> String {
+    /// side of `shape` (document space), whose path data is `d`; `reach` (document space) is what
+    /// the stroke covers.
+    pub(super) fn side_attr(&mut self, side: StrokeAlign, (shape, d): (&BezPath, &str), rule: FillRule, reach: Rect) -> String {
         match side {
-            None | Some(StrokeAlign::Center) => String::new(),
-            Some(StrokeAlign::Inside) => {
+            StrokeAlign::Center => String::new(),
+            StrokeAlign::Inside => {
                 let cid = self.fresh_id("clip-path");
                 let r = if rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
@@ -564,8 +579,17 @@ impl Writer<'_> {
                 self.def(1, "</clipPath>");
                 format!(" clip-path=\"url(#{cid})\"")
             }
-            Some(StrokeAlign::Outside) if self.tiny() => {
+            StrokeAlign::Outside if self.tiny() => {
                 // No masks: clipped by everything around the shape instead.
+                let stretch = self.around_stretch * max_stretch(self.xf);
+                let (shape, exact) = stroke::even_odd_shape(shape, rule, stretch);
+                if !exact {
+                    self.warn(stroke::OUTSIDE_CLIP_INEXACT);
+                }
+                let d = match shape {
+                    Cow::Borrowed(_) => Cow::Borrowed(d),
+                    Cow::Owned(united) => Cow::Owned(self.path_d(&PathData::from_bezpath(&united), self.xf)),
+                };
                 let cid = self.fresh_id("clip-path");
                 let b = self.xf.transform_rect_bbox(reach).inflate(1.0, 1.0);
                 let (x0, y0, x1, y1) = (self.num(b.x0), self.num(b.y0), self.num(b.x1), self.num(b.y1));
@@ -574,7 +598,7 @@ impl Writer<'_> {
                 self.def(1, "</clipPath>");
                 format!(" clip-path=\"url(#{cid})\"")
             }
-            Some(StrokeAlign::Outside) => {
+            StrokeAlign::Outside => {
                 let mid = self.fresh_id("mask");
                 let b = self.xf.transform_rect_bbox(reach).inflate(1.0, 1.0);
                 let (x, y, w, h) = (self.num(b.x0), self.num(b.y0), self.num(b.width()), self.num(b.height()));
@@ -1115,6 +1139,9 @@ impl Writer<'_> {
         }
     }
 }
+
+/// Most times a pattern at one placement is written for the sizes SVG Tiny draws it at.
+const MAX_PATTERN_SIZES: usize = 8;
 
 /// Most pixels along a side of a linear, radial, conic or diamond gradient's image.
 const MAX_GRADIENT_PX: f64 = 4096.0;

@@ -295,6 +295,8 @@ fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thu
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
     // The page holds pattern tiles, and leaves opacity masks out.
     let layers = vectorcraft_effects::WrittenLayers { non_printing: true, tiles: true, ..Default::default() };
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     let page = scene::Scene::new(doc, opts).run();

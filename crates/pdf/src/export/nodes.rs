@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use craft_geom::Vec2;
 use krilla::geom::Transform;
+use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::{MaskId, OpacityMask};
 
 use crate::tags::Tagging;
@@ -12,6 +13,10 @@ use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, WrittenShape, krilla, stroke,
 };
+
+const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color";
+const PATTERN_OFF_PLATE: &str =
+    "pattern fills with more tiles than a fill places are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
 
 #[derive(Clone, Copy)]
 pub(super) enum PaintOverprint {
@@ -712,8 +717,10 @@ impl Exporter<'_> {
         // Whether this container's children knock each other out (a knockout group is written as a group).
         let knockout = n.knocks_out(self.knockout);
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
-        let (mut pushes, isolated_children) = transparency(s, n, page, container, knockout);
-        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
+        // A reader can leave out a transparency group in which nothing is painted.
+        let unpainted = self.doc.hides_open_fills() && vectorcraft_doc::open_fills::holds_only_outlines(n);
+        let (mut pushes, isolated_children) = if unpainted { (0, false) } else { transparency(s, n, page, container, knockout) };
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
         let masked = match (&n.kind, mask) {
             // The mask's image shares the pixel grid only when it has the same corners (or none).
             (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => Some(self.image_with_mask(n, im, m)),
@@ -935,11 +942,11 @@ impl Exporter<'_> {
         let g = expanded.unwrap_or_else(|| {
             vectorcraft_doc::symbol_overrides::with_source_inks(|| {
                 if let Some(source) = &n.extras().mounted_live_source {
-                    let mut art = vectorcraft_effects::expand_live_deep_mounted(self.doc, source, craft_geom::Vec2::ZERO);
+                    let mut art = vectorcraft_effects::expand_live_deep_mounted(self.doc, source, craft_geom::Vec2::ZERO, self.tile_placement);
                     vectorcraft_doc::placed_document::rebase_mounted_art(&mut art, self.mounted_origin);
                     art
                 } else {
-                    vectorcraft_effects::expand_live_deep_mounted(self.doc, n, self.mounted_origin)
+                    vectorcraft_effects::expand_live_deep_mounted(self.doc, n, self.mounted_origin, self.tile_placement)
                 }
             })
         });
@@ -973,8 +980,10 @@ impl Exporter<'_> {
                 let local_page = transform.inverse().transform_rect_bbox(page);
                 s.push_transform(&xf(transform));
                 let outer_origin = std::mem::replace(&mut self.mounted_origin, origin);
+                let around = self.around_stretch;
+                self.around_stretch *= max_stretch(transform);
                 self.node(s, &art, local_page, false);
-                self.mounted_origin = outer_origin;
+                (self.mounted_origin, self.around_stretch) = (outer_origin, around);
                 s.pop();
             }
         });
@@ -1078,6 +1087,9 @@ impl Exporter<'_> {
     /// Paint the shape's fill and stroke rows. Callers handle object-level effects and compositing.
     pub(super) fn shape(&mut self, s: &mut Surface, n: &Node, bp: &BezPath, r: FillRule, page: Rect) {
         let Some(path) = to_path(s, bp) else { return };
+        if n.appearance.keeps_outline() && !self.in_knockout_mask {
+            unpainted_path(s, bp, r);
+        }
         let bounds = bp.bounding_box();
         let source = n.extras().mounted_stroke_path.as_deref().filter(|(_, rebased)| rebased.elements() == bp.elements()).map(|(source, _)| source);
         for item in &n.appearance.items {
@@ -1171,10 +1183,11 @@ impl Exporter<'_> {
     /// inks ([`Self::perceptual_spot`]), a conic gradient that can't be a sweep shading (in
     /// PDF/A, or with more than [`super::paint::MAX_SWEEP_STOPS`] stops), a diamond gradient
     /// (four linear gradients, [`Self::diamond`]), or a linear or radial gradient that repeats or
-    /// reflects (its stops repeated over the area, [`Self::padded`])?
+    /// reflects (its stops repeated over the area, [`Self::padded`])? A missing pattern is one on a
+    /// separation's plate, where [`Self::area`] draws nothing for it: its gray would be plate ink.
     pub(super) fn area_paint(&self, p: &Paint, fill: bool) -> bool {
         match p {
-            Paint::Pattern { pattern, .. } => self.doc.pattern(pattern).is_some(),
+            Paint::Pattern { pattern, .. } => self.brush_plate.is_some() || self.doc.pattern(pattern).is_some(),
             Paint::Gradient(g) => {
                 let sweep_unwritable = || !self.sweeps || g.gradient.expanded().nth(super::paint::MAX_SWEEP_STOPS).is_some();
                 (g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill))
@@ -1241,8 +1254,9 @@ impl Exporter<'_> {
         }
     }
 
-    /// [`Self::area`] of pattern `name` placed by `at`. Pattern art may be painted with patterns
-    /// itself, so this is part of the walk that [`Self::measured_children`] describes.
+    /// [`Self::area`] of pattern `name` placed by `at`; nothing, with a warning, when it is missing.
+    /// Pattern art may be painted with patterns itself, so this is part of the walk that
+    /// [`Self::measured_children`] describes.
     #[inline(never)]
     fn pattern_area(
         &mut self,
@@ -1253,23 +1267,115 @@ impl Exporter<'_> {
         area: Rect,
         page: Rect,
     ) {
+        let doc = self.doc;
+        let Some(def) = doc.pattern(name) else {
+            self.warn("fills and strokes with a missing pattern are left out of plates");
+            return;
+        };
         if self.pattern_fill(s, clip, (name, at), (opacity, mode), page) {
             return;
         }
-        let pushes = self.clip_area(s, clip, (opacity, mode), page);
-        let doc = self.doc;
-        if let Some(def) = doc.pattern(name) {
-            self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
-            let tagging = std::mem::take(&mut self.tagging);
-            for inst in def.instances_in(at, area) {
-                self.node(s, &inst, area, true);
-            }
-            self.tagging = tagging;
-            self.tagging.spell_out();
+        if def.exceeds_tile_limit(at, area) {
+            return self.dense_pattern(s, clip, def, (opacity, mode), area, page);
         }
+        let pushes = self.clip_area(s, clip, (opacity, mode), page);
+        self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
+        let tagging = std::mem::take(&mut self.tagging);
+        self.tile_instances(s, def, at, area);
+        self.tagging = tagging;
+        self.tagging.spell_out();
         for _ in 0..pushes {
             s.pop();
         }
+    }
+
+    /// Fill `clip` with one paint for pattern `def`, which can't be written as a tiling pattern and
+    /// needs more tiles than a fill places.
+    #[inline(never)]
+    fn dense_pattern(
+        &mut self,
+        s: &mut Surface,
+        (clip, rule): ((&BezPath, &Path), krilla::paint::FillRule),
+        def: &vectorcraft_doc::PatternDef,
+        (opacity, mode): (f32, BlendMode),
+        area: Rect,
+        page: Rect,
+    ) {
+        let doc = self.doc;
+        // Opacity mask art on a plate keeps its own colors.
+        let plate = self.brush_plate.is_some();
+        let found = match def.stand_in_paint(plate, &|st| self.brushes.stroke(doc, st).is_some()) {
+            Some(found) if found.paint.is_none() => return,
+            Some(found) => found,
+            // Gray on a plate is the plate's own ink, which the art may not use.
+            None if plate => return self.warn(PATTERN_OFF_PLATE),
+            None => vectorcraft_doc::StandIn::plain(Paint::solid(vectorcraft_color::Color::gray(0.5))),
+        };
+        self.warn(PATTERN_TILES);
+        // The tiles of an opaque Normal fill blend with what is below as their art does
+        // ([`Self::clip_area`]).
+        let mode = if mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
+        let (p, opacity) = (found.paint, opacity * found.opacity);
+        self.overprinting(s, found.overprint, &p, |ex, s| {
+            let Some(paint) = ex.paint(s, &p, area) else { return };
+            if mode != BlendMode::Normal {
+                s.push_blend_mode(blend(mode));
+            }
+            ex.fill_path(s, clip, Fill { paint, opacity: norm(opacity), rule }, opaque_paint(&p), page);
+            s.set_fill(None);
+            if mode != BlendMode::Normal {
+                s.pop();
+            }
+        });
+    }
+
+    /// Draw the instances of `def`'s tile, placed by `at`, that reach `area`. Each is drawn in the
+    /// space its art is stored in, as the canvas draws it: the patterns in that art, and in the
+    /// symbol, brush and live art it draws, are placed there. An object whose placement or box PDF
+    /// can't hold there ([`super::exporter::MAX_COORD`]) is drawn already placed; under a placement
+    /// that also turns or scales, the patterns in its symbol, brush and live art are not placed with
+    /// it. The cell of a tiling pattern is drawn this way too ([`Self::tiling`]).
+    #[inline(never)]
+    pub(super) fn tile_instances(&mut self, s: &mut Surface, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect) {
+        let runs = super::paint::tile_art(def, &self.symbols);
+        let (mounted_origin, placement) = (self.mounted_origin, self.tile_placement);
+        for o in def.offsets_covering(at.inverse().transform_rect_bbox(area)) {
+            let instance = at * def.instance_xf(o);
+            for run in &runs {
+                let placed = instance * Affine::translate(run.origin);
+                let local_area = placed.inverse().transform_rect_bbox(area);
+                let fits: Vec<bool> = run.art.iter().map(|(_, b)| writable(s, placed, *b)).collect();
+                let mut art = run.art.iter();
+                for same in fits.chunk_by(|a, b| a == b) {
+                    let art = art.by_ref().take(same.len());
+                    if same[0] {
+                        (self.mounted_origin, self.tile_placement) = (run.origin, placement * placed);
+                        let moved = placed != Affine::IDENTITY;
+                        if moved {
+                            s.push_transform(&xf(placed));
+                        }
+                        for (n, _) in art {
+                            self.node(s, n, local_area, true);
+                        }
+                        if moved {
+                            s.pop();
+                        }
+                    } else {
+                        // A plain move is the same as another origin to draw the art about.
+                        let origin = if instance.with_translation(Vec2::ZERO) == Affine::IDENTITY { -instance.translation() } else { Vec2::ZERO };
+                        (self.mounted_origin, self.tile_placement) = (origin, placement);
+                        // One copy at a time: art this large can reach the area from many tiles.
+                        for (n, _) in art {
+                            let mut n = n.clone();
+                            let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
+                            vectorcraft_doc::pattern::place_art(&mut n, placed, scaling);
+                            self.node(s, &n, area, true);
+                        }
+                    }
+                }
+            }
+        }
+        (self.mounted_origin, self.tile_placement) = (mounted_origin, placement);
     }
 
     /// Fill `clip` with pattern `name` as a [tiling pattern](Self::tiling). `false`, with nothing
@@ -1320,10 +1426,13 @@ impl Exporter<'_> {
             .filter(|t| t.determinant().abs() > 0.0)
             .map_or(page, |t| t.inverse().transform_rect_bbox(page));
         overprint.draw_non_contour(self, s, &st.paint, |ex, s| {
+            let around = ex.around_stretch;
             if let Some(transform) = transform {
                 s.push_transform(transform);
+                ex.around_stretch *= max_stretch(crate::surface::affine(*transform));
             }
             ex.stroke_path(s, (bp, path), r, st, bounds, overprint, page);
+            ex.around_stretch = around;
             if transform.is_some() {
                 s.pop();
             }
@@ -1356,7 +1465,7 @@ impl Exporter<'_> {
             false
         };
         let region = if contour {
-            match stroke::contour_region(&geometry, rule, st, 0.0) {
+            match stroke::contour_region_placed(&geometry, rule, st, self.tile_placement) {
                 Ok(region) => region,
                 Err(_) => {
                     self.contour_stroke_left_out();
@@ -1364,7 +1473,7 @@ impl Exporter<'_> {
                 }
             }
         } else {
-            stroke::outline_region(&geometry, rule, st)
+            stroke::outline_region_placed(&geometry, rule, st, self.tile_placement)
         };
         if region.is_empty() {
             return;
@@ -1404,7 +1513,7 @@ impl Exporter<'_> {
             return;
         }
         let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };
-        let w = stroke::for_writer(bp, r, st);
+        let w = stroke::for_writer_placed(bp, r, st, self.tile_placement);
         // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
         if !writable(s, Affine::IDENTITY, w.reach(st, bp.control_box()).inflate(1.0, 1.0)) {
             return;
@@ -1420,10 +1529,15 @@ impl Exporter<'_> {
                 pushes += 1;
             }
             Some(StrokeAlign::Outside) => {
-                // Clip to everything outside the path: a frame around all the stroke reaches
-                // (miter spikes included) plus the path, even-odd.
-                let mut outside = w.reach(st, bounds).inflate(1.0, 1.0).to_path(0.1);
-                outside.extend(bp.iter());
+                // Clip to everything outside the path, in a frame around all the stroke reaches
+                // (miter spikes included). Type's bounds leave out an underline under trailing
+                // spaces.
+                let reach = w.reach(st, bounds.union(bp.bounding_box()));
+                let stretch = self.around_stretch * max_stretch(self.tile_placement);
+                let (outside, exact) = stroke::outside_clip(bp, r, reach.inflate(1.0, 1.0), stretch);
+                if !exact {
+                    self.warn(stroke::OUTSIDE_CLIP_INEXACT);
+                }
                 if let Some(p) = to_path(s, &outside) {
                     self.push_clip(s, (&outside, &p), krilla::paint::FillRule::EvenOdd, page);
                     pushes += 1;
@@ -1466,7 +1580,7 @@ impl Exporter<'_> {
             WrittenShape::Fill(outlines) if st.path_gradient().is_some() => {
                 // A gradient along or across the stroke: slices clipped to its outlines, under
                 // the stroke's opacity as a group.
-                if let Some(ws) = stroke::written_slices(bp, r, st, outlines)
+                if let Some(ws) = stroke::written_slices_placed(bp, r, st, outlines, self.tile_placement)
                     && let Some(clip) = to_path(s, &ws.clip)
                 {
                     self.warn("gradients along or across strokes are exported as slices of linear gradients");
@@ -1615,6 +1729,15 @@ fn transparency(s: &mut Surface, n: &Node, page: Rect, container: bool, knockout
         }
     }
     (pushes, isolated_children)
+}
+
+/// Write `path`, filled under `r`, without painting it ([`crate::unpainted`]).
+fn unpainted_path(s: &mut Surface, path: &BezPath, r: FillRule) {
+    let Some(clip) = to_path(s, &crate::unpainted::written(path)) else { return };
+    s.push_clip_path(&clip, &rule(r));
+    s.push_clip_path(&clip, &rule(r));
+    s.pop();
+    s.pop();
 }
 
 /// The warning for a knockout group whose elements are too many to draw through soft masks: it is
@@ -1996,11 +2119,12 @@ fn shape_is_coverage(c: &Node) -> bool {
     own && paints_opaque(c)
 }
 
-/// Whether `p` is a solid color, a gradient with opaque stops, or no paint.
+/// Whether `p` is a solid color, a gradient with opaque stops (opaque points, for a freeform one that
+/// has its own), or no paint.
 pub(super) fn opaque_paint(p: &Paint) -> bool {
     match p {
         Paint::None | Paint::Solid { .. } => true,
-        Paint::Gradient(g) => g.gradient.stops.iter().all(|s| s.opacity >= 1.0),
+        Paint::Gradient(_) => !vectorcraft_doc::coverage::paint_shows_below(p),
         _ => false,
     }
 }

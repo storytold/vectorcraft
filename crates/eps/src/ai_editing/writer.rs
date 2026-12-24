@@ -1130,7 +1130,7 @@ impl<'a> Writer<'a> {
         // image, which hold nothing: they are written at any depth.
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
-            let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written);
+            let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written, Affine::IDENTITY);
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
             let painted = self.painted;
             self.nest += 1;
@@ -1739,11 +1739,10 @@ impl<'a> Writer<'a> {
                     let flat = FillLayer { paint: Paint::solid(Color::gray(0.5)), ..f.clone() };
                     return self.path_object(path, rule, Some(&flat), None, xy);
                 };
-                let inverse = xf.inverse();
-                let tiles = def.instances_in(Affine::IDENTITY, inverse.transform_rect_bbox(path.to_bezpath().bounding_box()));
+                let offsets = def.offsets_covering(xf.inverse().transform_rect_bbox(path.to_bezpath().bounding_box()));
                 // More tiles than a fill places come back as none: the shape is filled gray, as a
                 // pattern that isn't found is.
-                if tiles.is_empty() && !def.art.is_empty() {
+                if offsets.is_empty() && !def.art.is_empty() {
                     self.warn(PATTERN_TILES);
                     let flat = FillLayer { paint: Paint::solid(Color::gray(0.5)), ..f.clone() };
                     return self.path_object(path, rule, Some(&flat), None, xy);
@@ -1754,31 +1753,32 @@ impl<'a> Writer<'a> {
                 }
                 self.wrote_pattern = true;
                 let outer = self.clip.clone();
-                let mut region = self.cut(path, rule);
-                region.transform(inverse);
-                self.clip = Some(region);
+                let region = self.cut(path, rule);
                 let shown = std::mem::take(&mut self.shown);
-                self.shown = shown
-                    .iter()
-                    .map(|p| {
-                        let mut p = p.clone();
-                        p.apply_affine(inverse);
-                        p
-                    })
-                    .collect();
-                // Outline and clip strokes in pattern space before applying its affine. Moving
+                // Draw each tile in the space its art is stored in, as the canvas does: the patterns
+                // in that art, and in the symbol, brush and live art it draws, are placed there.
+                // Strokes are outlined and clipped there before the pattern's affine applies. Moving
                 // just their centerlines first kept 2pt strokes at 2pt under a 20% pattern scale;
                 // scaling by one mean factor would still distort nonuniform/sheared patterns.
+                let art = def.tile_art();
                 let spaces = (self.to_art, self.grad_space, self.canvas, self.instance_space);
-                self.to_art *= *xf;
-                self.grad_space *= *xf;
-                self.canvas *= *xf;
-                self.instance_space *= *xf;
                 self.nest += 1;
                 self.drawn += 1;
                 let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
-                for t in &tiles {
-                    self.node(t);
+                for offset in offsets {
+                    let m = *xf * def.instance_xf(offset);
+                    let inverse = m.inverse();
+                    self.to_art = spaces.0 * m;
+                    self.grad_space = spaces.1 * m;
+                    self.canvas = spaces.2 * m;
+                    self.instance_space = spaces.3 * m;
+                    let mut clip = region.clone();
+                    clip.transform(inverse);
+                    self.clip = Some(clip);
+                    self.shown = shown.iter().map(|p| inverse * p).collect();
+                    for n in &art {
+                        self.node(n);
+                    }
                 }
                 self.pattern_mask_art = pattern_mask_art;
                 self.drawn -= 1;

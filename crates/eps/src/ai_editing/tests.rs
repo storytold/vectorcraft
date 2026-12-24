@@ -4806,6 +4806,40 @@ fn an_image_in_a_pattern_tile_reads_back_in_its_tile() {
     }
 }
 
+/// An image in the tile of a pattern that another pattern's tile is filled with is written where each
+/// of the inner tiles is placed, by the inner paint's transform and the tile's offset.
+#[test]
+fn an_image_in_a_nested_patterns_tile_is_placed_with_its_tile() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let xf = Affine::translate((33.0, 0.0)) * Affine::scale(5.0);
+    let pic = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), xf, None);
+    let mut inner = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(pic)]);
+    inner.tile = Rect::new(33.0, 0.0, 53.0, 20.0);
+    let half = Affine::scale(0.5);
+    let fill = vec![AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Pic".into(), xf: half }))];
+    let filled = painted(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0)), fill);
+    let mut outer = vectorcraft_doc::PatternDef::new("Outer", vec![Arc::new(filled)]);
+    outer.tile = Rect::new(0.0, 0.0, 20.0, 10.0);
+    doc.patterns.extend([inner, outer]);
+    let fill = vec![AppearanceItem::Fill(FillLayer::new(vectorcraft_doc::pattern::pattern_paint("Outer")))];
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 160.0, 80.0)), fill);
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let back = read_back(&doc);
+    let mut corners = vec![];
+    for art in &back.pattern("Outer").expect("the outer pattern is defined").art {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                let r = im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, 3.0, 2.0));
+                corners.push([r.x0, r.y0, r.x1, r.y1].map(|v| (v * 100.0).round() as i64));
+            }
+        });
+    }
+    corners.sort_unstable();
+    // Two inner tiles of 10 x 10 pt, each with the 15 x 10 pt image at half its size, in 1/100 pt.
+    assert_eq!(corners, [[0, 0, 750, 500], [1000, 0, 1750, 500]]);
+}
+
 /// @yoriswind's check from #10321: both matrices `.ai` save writes for an image in a pattern's tile
 /// (the `Xh` and the raster's own) are in the canvas's space turned y up about art space's origin,
 /// as Illustrator writes them, and the image reopens with the same place and pixels. A round trip

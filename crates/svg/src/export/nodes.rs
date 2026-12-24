@@ -879,8 +879,14 @@ impl Writer<'_> {
                     let image = matches!(w.shape, WrittenShape::Stroke { .. }) && pixel_gradient(&s.paint, false).is_some();
                     let region = image.then(|| Self::image_stroke_region(s, placed.as_ref(), plan_xf, &mut bp, paths, rule)).flatten();
                     let sided = w.side.filter(|_| region.is_none());
-                    let d = sided.map_or("", |_| path_data(self));
-                    let side = self.side_attr(sided, d, rule, w.reach(s, bounds.unwrap_or_default()));
+                    let side = sided.map_or_else(String::new, |side| {
+                        let shape = &*bp.get_or_insert_with(|| doc_path(paths));
+                        // Type's bounds leave out an underline under trailing spaces.
+                        let shape_box = craft_geom::kurbo::Shape::bounding_box(shape);
+                        let reach = w.reach(s, bounds.map_or(shape_box, |b| b.union(shape_box)));
+                        let d = path_data(self);
+                        self.side_attr(side, (shape, d), rule, reach)
+                    });
                     let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
                     let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     let (paint_stroke, paint_from_local, paint_box) = self.written_stroke_paint(s, placed.as_ref(), bounds, plan_xf);
@@ -2127,19 +2133,7 @@ impl Writer<'_> {
                 if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
-                let mut g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
-                // A distorted image inside instances that scale it is cut as finely on the page as
-                // one placed directly.
-                let stretch = vectorcraft_doc::image_quad::max_stretch(self.instance_xf);
-                if n.is_distorted_image()
-                    && (stretch - 1.0).abs() > 1e-9
-                    && let Some(art) = vectorcraft_doc::image_quad::distorted_art_at(n, vectorcraft_doc::image_quad::Density::page_at(stretch))
-                    && let NodeKind::Group { children, .. } = &mut g.kind
-                    && let [only] = &mut children[..]
-                    && only.id == n.id
-                {
-                    *only = std::sync::Arc::new(art);
-                }
+                let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
                 self.node_body(&g);
             }
         }

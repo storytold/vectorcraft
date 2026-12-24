@@ -1,0 +1,422 @@
+//! The strokes in the tiles of a scaled pattern: EPS and legacy `.ai` files draw them at the
+//! pattern's scale, as the canvas does.
+
+use vectorcraft_brush::{Brush, BrushKind, Calligraphic};
+use vectorcraft_doc::{NodeId, PatternDef, Symbol};
+use vectorcraft_testkit::raster::{Image, render_artboard};
+
+use super::*;
+
+/// What makes the art of a 10 × 10 pt tile.
+type Art = fn(&mut Document) -> Node;
+
+/// A tile's vertical line in the middle of its 10 pt.
+fn line() -> PathData {
+    shapes::line(Point::new(5.0, 0.0), Point::new(5.0, 10.0))
+}
+
+fn red() -> Paint {
+    Paint::solid(Color::rgb8(255, 0, 0))
+}
+
+/// The line 2 pt wide in red.
+fn stroked(_: &mut Document) -> Node {
+    Node::path(NodeId(0), line(), Appearance::basic(Paint::None, red(), 2.0))
+}
+
+/// The same line in an instance of a symbol.
+fn instance(d: &mut Document) -> Node {
+    let art = stroked(d);
+    d.symbols.push(Symbol { dynamic: false, name: "Line".into(), art: Arc::new(art) });
+    Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY })
+}
+
+/// The same line as a round 2 pt brush paints it.
+fn brushed(d: &mut Document) -> Node {
+    let nib = Calligraphic { size: 2.0, ..Default::default() };
+    vectorcraft_brush::store(d, &[Brush { name: "Nib".into(), kind: BrushKind::Calligraphic(nib) }]);
+    let mut n = stroked(d);
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.width, stroke.brush) = (1.0, Some("Nib".into()));
+    n
+}
+
+/// A square filled with "Lines" at half its size: the art of a tile twice as large.
+fn nested(d: &mut Document) -> Node {
+    let art = stroked(d);
+    define(d, "Lines", art);
+    let paint = Paint::Pattern { pattern: "Lines".into(), xf: Affine::scale(0.5) };
+    Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0))
+}
+
+fn define(d: &mut Document, name: &str, art: Node) {
+    let mut def = PatternDef::new(name, vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    d.patterns.push(def);
+}
+
+/// An 80 × 80 document filled with a pattern of `art` in a 10 pt tile, painted through `xf`.
+fn tiled(art: Art, xf: Affine) -> Document {
+    let mut d = Document::new(80.0, 80.0);
+    let art = art(&mut d);
+    define(&mut d, "Tile", art);
+    let layer = d.layers[0].id;
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf };
+    let square = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), paint, Paint::None, 0.0);
+    d.insert(Some(layer), usize::MAX, square).unwrap();
+    d
+}
+
+fn eps(d: &Document) -> Document {
+    crate::import(&export(d, &opts(d), None, None).unwrap().bytes).unwrap().document
+}
+
+fn legacy(d: &Document) -> Document {
+    let options = LegacyAiOptions { title: "Sample".into(), created: Some(0), ..Default::default() };
+    crate::import(&export_legacy_ai(d, &options).unwrap().bytes).unwrap().document
+}
+
+/// Is pixel (`x`, `y`) red (`true`) or white?
+fn is_red(image: &Image, x: u32, y: u32, case: &str) -> bool {
+    match image.over_white(x, y) {
+        [230..=255, 0..=25, 0..=25] => true,
+        [230..=255, 230..=255, 230..=255] => false,
+        other => panic!("{case}: ({x}, {y}) is {other:?}"),
+    }
+}
+
+/// `d` shows red lines from x = 16 to 24 and 56 to 64: 2 pt wide at x = 5 in a tile drawn four
+/// times as wide.
+fn assert_wide_lines(d: &Document, case: &str) {
+    let image = render_artboard(d);
+    for x in [0, 40] {
+        let row = [13, 17, 22, 26].map(|at| is_red(&image, x + at, 25, case));
+        assert_eq!(row, [false, true, true, false], "{case}, the tile at x = {x}");
+    }
+}
+
+#[test]
+fn an_eps_draws_the_strokes_of_a_scaled_pattern_as_wide_as_the_canvas_does() {
+    let stretched = Affine::scale_non_uniform(4.0, 1.0);
+    let cases: [(&str, Art, Affine); 5] = [
+        ("a stroke", stroked, Affine::scale(4.0)),
+        ("a symbol", instance, Affine::scale(4.0)),
+        ("a brush", brushed, Affine::scale(4.0)),
+        ("a stretched brush", brushed, stretched),
+        ("a pattern in a pattern", nested, Affine::scale(8.0)),
+    ];
+    for (name, art, xf) in cases {
+        let d = tiled(art, xf);
+        assert_wide_lines(&d, &format!("{name} on the canvas"));
+        assert_wide_lines(&eps(&d), &format!("{name} in the EPS"));
+    }
+}
+
+/// The format has no brushes, and no line that is wider in one direction than in another: such a
+/// stroke is written as its outline.
+#[test]
+fn a_legacy_file_draws_the_strokes_of_a_scaled_pattern_as_wide_as_the_canvas_does() {
+    let stretched = Affine::scale_non_uniform(4.0, 1.0);
+    let cases: [(&str, Art, Affine); 4] = [
+        ("a stroke", stroked, Affine::scale(4.0)),
+        ("a symbol", instance, Affine::scale(4.0)),
+        ("a stretched stroke", stroked, stretched),
+        ("a pattern in a pattern", nested, Affine::scale(8.0)),
+    ];
+    for (name, art, xf) in cases {
+        let d = tiled(art, xf);
+        assert_wide_lines(&d, &format!("{name} on the canvas"));
+        assert_wide_lines(&legacy(&d), &format!("{name} in the file"));
+    }
+}
+
+/// Dashes of 3 pt with gaps of 2 pt are 12 and 8 pt long in a tile drawn four times as large.
+#[test]
+fn the_dashes_of_a_scaled_pattern_scale_with_it() {
+    let dashed = |d: &mut Document| {
+        let mut n = stroked(d);
+        n.appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![3.0, 2.0], offset: 0.0, align_corners: false });
+        n
+    };
+    let d = tiled(dashed, Affine::scale(4.0));
+    for (name, d) in [("the canvas", d.clone()), ("the EPS", eps(&d)), ("the legacy file", legacy(&d))] {
+        let image = render_artboard(&d);
+        let column = [3, 9, 14, 17, 23, 29, 34, 37].map(|y| is_red(&image, 20, y, name));
+        assert_eq!(column, [true, true, false, false, true, true, false, false], "{name}");
+    }
+}
+
+/// Type drawn at twice its size and written as outlines strokes them with dashes twice as long, as
+/// its strokes are twice as wide.
+#[test]
+fn the_dashes_of_enlarged_type_scale_with_its_outlines() {
+    let mut style = vectorcraft_doc::CharStyle { size: 18.0, stroke: red(), stroke_width: 1.0, ..Default::default() };
+    style.stroke_dash = Some(Dash { pattern: vec![3.0, 2.0], offset: 1.0, align_corners: false });
+    let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "I", style);
+    t.xf = Affine::translate((10.0, 60.0)) * Affine::scale(2.0);
+    let mut d = Document::new(80.0, 80.0);
+    let layer = d.layers[0].id;
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.insert(Some(layer), usize::MAX, n).unwrap();
+    let options = LegacyAiOptions { outline_text: true, ..Default::default() };
+    let back = crate::import(&export_legacy_ai(&d, &options).unwrap().bytes).unwrap().document;
+    let mut strokes = vec![];
+    back.walk(|n| strokes.extend(n.appearance.stroke().map(|s| (s.width, s.dash.clone()))));
+    let scaled = Dash { pattern: vec![6.0, 4.0], offset: 2.0, align_corners: false };
+    assert_eq!(strokes, [(2.0, Some(scaled))]);
+}
+
+/// The left half of a tile filled with a pattern that needs too many tiles of its own is red, the
+/// color of that pattern's art, over the size the tile is drawn at.
+#[test]
+fn a_dense_pattern_in_a_scaled_tile_is_written_as_one_color() {
+    let art = |d: &mut Document| {
+        let dot = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(red(), Paint::None, 0.0));
+        define(d, "Dots", dot);
+        let dense = Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(1e-3) };
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 10.0)), Appearance::basic(dense, Paint::None, 0.0))
+    };
+    // The canvas draws the pattern's tiles, not the color that stands in for them.
+    let d = tiled(art, Affine::scale(4.0));
+    let (eps_file, ai_file) = (export(&d, &opts(&d), None, None).unwrap(), export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap());
+    for (name, bytes, warnings) in [("the EPS", eps_file.bytes, eps_file.warnings), ("the legacy file", ai_file.bytes, ai_file.warnings)] {
+        assert!(warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{name}: {warnings:?}");
+        let image = render_artboard(&crate::import(&bytes).unwrap().document);
+        let row = [3, 17, 23, 37, 43, 57, 63, 77].map(|x| is_red(&image, x, 25, name));
+        assert_eq!(row, [true, true, false, false, true, true, false, false], "{name}");
+    }
+}
+
+/// Fills, strokes and characters in a scaled tile: with a missing pattern they are gray on a
+/// composite page and left out of a plate, and with a pattern that needs too many tiles they take
+/// its art's color on both. The square beside them is drawn at the tile's scale each time.
+#[test]
+fn missing_and_dense_patterns_in_a_scaled_tile_are_told_apart_on_plates() {
+    let looks: [fn(Paint) -> Node; 3] = [
+        |p| Node::path(NodeId(0), shapes::rectangle(Rect::new(4.0, 1.0, 9.0, 9.0)), Appearance::basic(p, Paint::None, 0.0)),
+        |p| Node::path(NodeId(0), shapes::rectangle(Rect::new(5.0, 2.0, 8.0, 8.0)), Appearance::basic(Paint::None, p, 1.0)),
+        |p| {
+            let style = vectorcraft_doc::CharStyle { size: 8.0, fill: p, ..Default::default() };
+            Node::new(NodeId(0), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::new(4.0, 8.0), "H", style))))
+        },
+    ];
+    for (i, look) in looks.into_iter().enumerate() {
+        for missing in [true, false] {
+            let mut d = Document::new(80.0, 80.0);
+            let dot = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(red(), Paint::None, 0.0));
+            define(&mut d, "Dots", dot);
+            let name = if missing { "gone" } else { "Dots" };
+            let item = look(Paint::Pattern { pattern: name.into(), xf: Affine::scale(1e-4) });
+            let blue = Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0);
+            let square = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 3.0, 10.0)), blue);
+            define(&mut d, "Tile", Node::group(NodeId(0), vec![Arc::new(square), Arc::new(item)]));
+            let layer = d.layers[0].id;
+            let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(4.0) };
+            let page = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), paint, Paint::None, 0.0);
+            d.insert(Some(layer), usize::MAX, page).unwrap();
+            for plate in [false, true] {
+                let case = format!("item {i}, missing: {missing}, plate: {plate}");
+                let out = crate::scene::Scene::new(&d, &opts(&d)).on_plate(plate).run();
+                assert!(out.body.contains("[4 0 0 4 ") && out.body.contains("0 0 1 rg"), "{case}: {}", out.body);
+                assert_eq!(out.body.contains("0.5 g\n"), missing && !plate, "{case}: {}", out.body);
+                assert_eq!(out.body.contains("1 0 0 rg"), !missing, "{case}: {}", out.body);
+                let warned = |text: &str| out.warnings.iter().any(|w| w.contains(text));
+                let got = [warned(crate::scene::MISSING_PATTERN_OFF_PLATE), warned("mid-grey"), warned(crate::scene::PATTERN_TILES)];
+                assert_eq!(got, [missing && plate, missing && !plate, !missing], "{case}: {:?}", out.warnings);
+            }
+        }
+    }
+}
+
+/// A stroke outside two crossing bars leaves the crossing clear in a tile drawn four times as large,
+/// as on the canvas.
+#[test]
+fn an_outside_stroke_in_a_scaled_tile_stays_off_where_the_shape_crosses_itself() {
+    let art = |_: &mut Document| {
+        let mut cross = shapes::rectangle(Rect::new(1.0, 4.0, 9.0, 6.0));
+        cross.subpaths.extend(shapes::rectangle(Rect::new(4.0, 1.0, 6.0, 9.0)).subpaths);
+        let mut look = Appearance::basic(Paint::solid(Color::WHITE), red(), 1.0);
+        look.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        Node::path(NodeId(0), cross, look)
+    };
+    let d = tiled(art, Affine::scale(4.0));
+    for (name, d) in [("the canvas", d.clone()), ("the EPS", eps(&d)), ("the legacy file", legacy(&d))] {
+        let image = render_artboard(&d);
+        // The left end of a bar with its stroke from x = 0 to 4, the bar, the crossing, and the
+        // stroke along the other bar.
+        let at = [(2, 20), (10, 20), (20, 20), (13, 10)].map(|(x, y)| is_red(&image, x, y, name));
+        assert_eq!(at, [true, false, false, true], "{name}");
+    }
+}
+
+/// The clip outside bars too thin to unite at their own size leaves out their crossing when it is
+/// drawn large enough to show them.
+#[test]
+fn the_clip_outside_a_shape_is_as_fine_as_its_size_on_the_page() {
+    use kurbo::Shape;
+    let mut cross = Rect::new(0.0, 499.998, 1000.0, 500.002).to_path(0.1);
+    cross.extend(Rect::new(499.998, 0.0, 500.002, 1000.0).to_path(0.1));
+    let frame = Rect::new(-1.0, -1.0, 1001.0, 1001.0);
+    let (clip, exact) = vectorcraft_effects::stroke::outside_clip(&cross, craft_geom::FillRule::NonZero, frame, 100.0);
+    assert!(exact, "the bars are united");
+    // By the even-odd rule.
+    let open = |x: f64, y: f64| clip.winding(Point::new(x, y)) % 2 != 0;
+    assert!(!open(500.0, 500.0) && !open(200.0, 500.0), "the crossing and a bar");
+    assert!(open(200.0, 200.0), "beside them");
+}
+
+/// The clip outside parts too thin to unite at their own size is exact in the file when a pattern or
+/// the type's transform enlarges them.
+#[test]
+fn a_file_clips_outside_enlarged_art_as_finely_as_it_shows() {
+    use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
+    let inexact = |mut d: Document, n: Node| {
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let warnings = export(&d, &opts(&d), None, None).unwrap().warnings;
+        warnings.iter().any(|w| w == vectorcraft_effects::stroke::OUTSIDE_CLIP_INEXACT)
+    };
+    for (scale, want) in [(1.0, true), (100.0, false)] {
+        // Bars that cross in the middle of a 100 pt tile.
+        let mut cross = shapes::rectangle(Rect::new(0.0, 49.9998, 100.0, 50.0002));
+        cross.subpaths.extend(shapes::rectangle(Rect::new(49.9998, 0.0, 50.0002, 100.0)).subpaths);
+        let mut look = Appearance::basic(Paint::None, red(), 0.01);
+        look.stroke_mut().unwrap().align = StrokeAlign::Outside;
+        let mut d = Document::new(80.0, 80.0);
+        define(&mut d, "Tile", Node::path(NodeId(0), cross, look));
+        d.patterns[0].tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let xf = Affine::translate((40.0, 40.0)) * Affine::scale(scale) * Affine::translate((-50.0, -50.0));
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0));
+        let square = path(&mut d, square, Paint::Pattern { pattern: "Tile".into(), xf }, Paint::None, 0.0);
+        assert_eq!(inexact(d, square), want, "a tile drawn {scale} times as large");
+    }
+    for (scale, want) in [(1.0, true), (200.0, false)] {
+        // A strikethrough 0.0005 pt thick crosses two letters 100 pt apart.
+        let style = CharStyle {
+            size: 0.01,
+            tracking: 1e7,
+            strikethrough: true,
+            stroke: red(),
+            stroke_width: 0.001,
+            stroke_align: StrokeAlign::Outside,
+            ..Default::default()
+        };
+        let mut t = TextObject::point(Point::new(60.0, 150.0), "II", style);
+        t.xf *= Affine::scale(scale);
+        let mut d = Document::new(200.0, 200.0);
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        assert_eq!(inexact(d, n), want, "type drawn {scale} times as large");
+    }
+}
+
+/// A freeform gradient in a tile has the pixels its size on the page asks for, across and down:
+/// a 10 pt square is placed 40 × 2.5 pt large at 72 ppi.
+#[test]
+fn a_freeform_gradient_in_a_stretched_tile_keeps_the_resolution_of_the_page() {
+    let art = |d: &mut Document| freeform_square(d, 0.0, 0.0, 10.0, Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255));
+    let d = tiled(art, Affine::scale_non_uniform(4.0, 0.25));
+    let page = page_of(&d, &opts(&d));
+    assert!(page.contains("/Width 40 /Height 3 "), "{page}");
+}
+
+/// A linear gradient's bands lean with the tile that is stretched: its vector stays across them.
+#[test]
+fn a_legacy_file_keeps_the_bands_of_a_gradient_in_a_stretched_tile() {
+    let art = |_: &mut Document| {
+        let stops = vec![GradientStop::new(0.0, Color::rgb8(0, 0, 0)), GradientStop::new(1.0, Color::rgb8(255, 255, 255))];
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+        g.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(10.0, 10.0), aspect: 1.0, focal: None });
+        let look = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+    };
+    let d = tiled(art, Affine::scale_non_uniform(4.0, 1.0));
+    let (canvas, file) = (render_artboard(&d), render_artboard(&legacy(&d)));
+    // The corners that the band through the middle of the tile joins, and the two it lies between.
+    for (x, y) in [(35, 1), (5, 8), (3, 1), (36, 8)] {
+        let ([want, ..], [got, ..]) = (canvas.over_white(x, y), file.over_white(x, y));
+        assert!(want.abs_diff(got) <= 16, "({x}, {y}): {got}, on the canvas {want}");
+    }
+}
+
+/// Art in a tile of 0.01 pt, drawn 4,000 times as large, keeps its place and its size on the page:
+/// its lines, its stroke and the ends of its gradient.
+#[test]
+fn tiny_art_in_an_enlarged_tile_keeps_its_place_on_the_page() {
+    let mut d = tiled(stroked, Affine::scale(4000.0));
+    let shrink = Affine::scale(1e-3);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    g.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(0.001_23, 0.0), aspect: 1.0, focal: None });
+    let ramp = Node::path(
+        NodeId(0),
+        shapes::rectangle(Rect::new(0.0, 0.0, 0.001_23, 0.01)),
+        Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0),
+    );
+    let mut line = stroked(&mut Document::new(1.0, 1.0));
+    line.transform(shrink, true);
+    line.appearance.stroke_mut().unwrap().width = 0.002;
+    let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 0.01, 0.01), vec![Arc::new(ramp), Arc::new(line)]);
+    let page = page_of(&d, &opts(&d));
+    for text in ["[4000 0 0 4000 ", "0.005 0 m\n", "0.002 w ", "0.00123 0 l\n", "/Coords [0 0 1.23 0 ]", "[0.001 0 0 0.001 0 0] cm\n"] {
+        assert!(page.contains(text), "{text:?}: {page}");
+    }
+    let image = render_artboard(&eps(&d));
+    for x in [0, 40] {
+        let row = [13, 17, 22, 26].map(|at| is_red(&image, x + at, 25, "the EPS"));
+        assert_eq!(row, [false, true, true, false], "the tile at x = {x}");
+    }
+}
+
+/// A tile of 100,000,000 pt drawn at a very small scale is as large on the page as any other.
+#[test]
+fn a_huge_tile_at_a_very_small_scale_is_written() {
+    let mut d = tiled(stroked, Affine::scale(4e-7));
+    let mut line = stroked(&mut Document::new(1.0, 1.0));
+    line.transform(Affine::scale(1e7), true);
+    line.appearance.stroke_mut().unwrap().width = 2e7;
+    let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 1e8, 1e8), vec![Arc::new(line)]);
+    let page = page_of(&d, &opts(&d));
+    for text in ["[0.0000004 0 0 0.0000004 ", "50000000 0 m\n", "20000000 w "] {
+        assert!(page.contains(text), "{text:?}: {page}");
+    }
+    assert_wide_lines(&legacy(&d), "the legacy file");
+}
+
+/// A hidden object at the top of a tile's art is not drawn, as on the canvas.
+#[test]
+fn an_eps_leaves_out_a_hidden_object_of_a_tile() {
+    let mut d = tiled(stroked, Affine::scale(4.0));
+    let look = Appearance::basic(red(), Paint::None, 0.0);
+    let mut hidden = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+    hidden.visible = false;
+    d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap().art.push(Arc::new(hidden));
+    assert_wide_lines(&d, "the canvas");
+    assert_wide_lines(&eps(&d), "the EPS");
+}
+
+/// An object hidden in a tile goes to the file's hidden layer at the size and place the pattern
+/// draws the tile's art.
+#[test]
+fn a_hidden_object_in_a_scaled_tile_is_placed_in_the_hidden_layer() {
+    let art = |d: &mut Document| {
+        let mut hidden = stroked(d);
+        hidden.visible = false;
+        let square = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(red(), Paint::None, 0.0));
+        Node::group(NodeId(0), vec![Arc::new(square), Arc::new(hidden)])
+    };
+    let back = legacy(&tiled(art, Affine::scale(4.0)));
+    let layer = back.layers.iter().find(|l| l.name.as_deref().is_some_and(|n| n.ends_with("(hidden)"))).expect("a hidden layer");
+    let lines = layer.children().unwrap();
+    assert!(!lines.is_empty());
+    let mut columns = vec![];
+    for line in lines {
+        let stroke = line.appearance.stroke().unwrap();
+        assert!((stroke.width - 8.0).abs() < 1e-3, "{} pt wide", stroke.width);
+        let anchors = &line.path_data().unwrap().subpaths[0].anchors;
+        let (from, to) = (anchors[0].p, anchors[1].p);
+        assert!((from.distance(to) - 40.0).abs() < 1e-3 && (from.x - to.x).abs() < 1e-3, "{from:?} to {to:?}");
+        columns.push(from.x.round());
+    }
+    assert!(columns.contains(&20.0) && columns.contains(&60.0), "{columns:?}");
+}
