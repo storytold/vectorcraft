@@ -1952,13 +1952,13 @@ h2 span {{ font-weight: 400; color: #6c7480; }}\n\
 .card .imgs {{ display: flex; align-items: center; justify-content: center; gap: 10px; height: 52px; margin: 3px 0; }}\n\
 .card img {{ display: block; }}\n\
 .card img.one {{ width: 24px; height: 24px; }}\n\
-.card img.two {{ width: 24px; height: 24px; }}\n\
+.card img.two {{ width: 48px; height: 48px; }}\n\
 .card .meta {{ font-size: 10px; text-align: center; opacity: 0.88; }}\n\
-#ghost {{ position: fixed; left: 0; top: 0; width: 24px; height: 24px; display: none; pointer-events: none; z-index: 1000; }}\n\
+#ghost {{ position: fixed; left: 0; top: 0; width: 24px; height: 24px; display: none; pointer-events: none; z-index: 1000; will-change: transform; }}\n\
 .ghost-on, .ghost-on * {{ cursor: none !important; }}\n\
 </style>\n</head>\n<body>\n\
 <header>\n<h1>Cursor kit — test in action</h1>\n\
-<p>Hover any card to see that cursor; click a card to apply it to the test surface. A 24×24 CSS px cursor overlay follows the pointer in every browser, using the 1× or 2× raster at the same size on any display.</p>\n\
+<p>Hover any card to see that cursor; click a card to apply it to the test surface. Cards show the 1× (24×24) and 2× (48×48) rasters at their native sizes; the pointer overlay stays 24×24 CSS px and uses the selected raster at the same size in every browser.</p>\n\
 <div class=\"controls\">\n\
 <label><input type=\"radio\" name=\"res\" value=\"1x\" checked> 1× raster (24×24)</label>\n\
 <label><input type=\"radio\" name=\"res\" value=\"2x\"> Retina 2× (48×48 raster at 24 CSS px)</label>\n\
@@ -1979,12 +1979,15 @@ const dpr = window.devicePixelRatio || 1;\n\
 device.textContent = dpr > 1.01 ? 'Display ' + dpr + '×: 2× is sharper at the same 24 CSS px size' : 'Display 1×: both rasters draw at 24 CSS px';\n\
 const pointer = {{ x: 0, y: 0, inside: false }};\n\
 let ghostShown = '';\n\
-const updateGhost = () => {{\n\
-  if (!pointer.inside) {{\n\
-    ghost.style.display = 'none';\n\
-    document.body.classList.remove('ghost-on');\n\
-    return;\n\
-  }}\n\
+let ghostVisible = false;\n\
+const setGhostVisible = (visible) => {{\n\
+  if (ghostVisible === visible) return;\n\
+  ghostVisible = visible;\n\
+  ghost.style.display = visible ? 'block' : 'none';\n\
+  document.body.classList.toggle('ghost-on', visible);\n\
+}};\n\
+const showGhostCursor = () => {{\n\
+  if (!pointer.inside) return;\n\
   const i = state.hover === null ? state.sel : state.hover;\n\
   const c = CURSORS[i];\n\
   const key = state.res + ':' + i;\n\
@@ -1995,8 +1998,11 @@ const updateGhost = () => {{\n\
   }}\n\
   const h = state.res === '1x' ? c[4] : [c[5][0] / 2, c[5][1] / 2];\n\
   ghost.style.transform = 'translate3d(' + (pointer.x - h[0]) + 'px,' + (pointer.y - h[1]) + 'px,0)';\n\
-  ghost.style.display = 'block';\n\
-  document.body.classList.add('ghost-on');\n\
+  setGhostVisible(true);\n\
+}};\n\
+const refresh = () => {{\n\
+  selName.textContent = CURSORS[state.sel][0];\n\
+  showGhostCursor();\n\
 }};\n\
 const cards = [];\n\
 let curGroup = '';\n\
@@ -2017,13 +2023,19 @@ for (let i = 0; i < CURSORS.length; i++) {{\n\
   const card = document.createElement('div');\n\
   card.className = 'card';\n\
   card.dataset.i = i;\n\
+  card.addEventListener('pointerenter', (e) => {{\n\
+    if (e.pointerType !== 'touch') {{ state.hover = i; showGhostCursor(); }}\n\
+  }});\n\
+  card.addEventListener('pointerleave', () => {{\n\
+    if (state.hover === i) {{ state.hover = null; showGhostCursor(); }}\n\
+  }});\n\
   const id = document.createElement('div');\n\
   id.className = 'id'; id.textContent = c[0];\n\
   const imgs = document.createElement('div');\n\
   imgs.className = 'imgs';\n\
   const one = document.createElement('img'); one.className = 'one'; one.width = 24; one.height = 24;\n\
   one.src = 'data:image/png;base64,' + c[2]; one.alt = '';\n\
-  const two = document.createElement('img'); two.className = 'two'; two.width = 24; two.height = 24;\n\
+  const two = document.createElement('img'); two.className = 'two'; two.width = 48; two.height = 48;\n\
   two.src = 'data:image/png;base64,' + c[3]; two.alt = '';\n\
   imgs.appendChild(one); imgs.appendChild(two);\n\
   const meta = document.createElement('div');\n\
@@ -2039,25 +2051,22 @@ for (let i = 0; i < CURSORS.length; i++) {{\n\
   cards.push(card);\n\
   grid.appendChild(card);\n\
 }}\n\
-window.addEventListener('pointermove', (e) => {{\n\
+const move = (e) => {{\n\
   if (e.pointerType === 'touch') return;\n\
+  if (pointer.inside && pointer.x === e.clientX && pointer.y === e.clientY) return;\n\
   pointer.x = e.clientX; pointer.y = e.clientY; pointer.inside = true;\n\
-  const card = e.target && e.target.closest ? e.target.closest('.card') : null;\n\
-  state.hover = card ? Number(card.dataset.i) : null;\n\
-  updateGhost();\n\
-}});\n\
+  showGhostCursor();\n\
+}};\n\
+window.addEventListener('pointerrawupdate', move, {{ passive: true }});\n\
+window.addEventListener('pointermove', move, {{ passive: true }});\n\
 document.documentElement.addEventListener('pointerleave', () => {{\n\
-  pointer.inside = false;\n\
-  updateGhost();\n\
+  pointer.inside = false; state.hover = null;\n\
+  setGhostVisible(false);\n\
 }});\n\
 window.addEventListener('blur', () => {{\n\
-  pointer.inside = false;\n\
-  updateGhost();\n\
+  pointer.inside = false; state.hover = null;\n\
+  setGhostVisible(false);\n\
 }});\n\
-const refresh = () => {{\n\
-  selName.textContent = CURSORS[state.sel][0];\n\
-  updateGhost();\n\
-}};\n\
 document.querySelectorAll('input[name=\"res\"]').forEach((r) => r.addEventListener('change', () => {{\n\
   if (r.checked) {{ state.res = r.value; refresh(); }}\n\
 }}));\n\
@@ -2319,8 +2328,8 @@ mod tests {
         assert!(html.contains("ghost.src = 'data:image/png;base64,' + (state.res === '1x' ? c[2] : c[3]);"), "the overlay picks the 1× or 2× raster");
         assert!(html.contains("const h = state.res === '1x' ? c[4] : [c[5][0] / 2, c[5][1] / 2];"), "the hotspot scales with the chosen raster");
         assert!(!html.contains("image-set("), "does not rely on browser cursor image-set scaling");
-        assert!(html.contains(".card img.two { width: 24px; height: 24px; }"), "both raster previews sit in the same 24px box");
-        assert!(html.contains("two.width = 24; two.height = 24;"), "the 2× preview is drawn at 24 CSS px");
+        assert!(html.contains(".card img.two { width: 48px; height: 48px; }"), "the 2× card preview shows its native 48px size");
+        assert!(html.contains("two.width = 48; two.height = 48;"), "the 2× card preview is drawn at 48 CSS px");
         for bytes in [base64(&rasters[0].one), base64(&rasters[0].two)] {
             assert!(html.contains(&bytes), "every raster is embedded as base64 in the inline table");
         }
