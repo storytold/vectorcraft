@@ -1353,26 +1353,45 @@ fn offer_budget_counts_identical_stored_images_once() {
     assert!(super::to_objects_with_limit(&clip, png.len() - 1).is_none());
 }
 
-/// A CMYK TIFF is copied as a PNG with the colors a fill of its inks has.
+/// A CMYK TIFF is copied as a PNG with the colors the canvas shows: those a fill of its inks has,
+/// or in an RGB document those of the profile it embeds when the image shows through that one. The
+/// metafile beside it follows the same rule.
 #[test]
 fn a_cmyk_image_is_copied_in_the_colors_the_canvas_shows() {
     use vectorcraft_color::cms;
-    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![204, 51, 0, 26]).unwrap();
-    let blob = ImageBlob::cmyk_tiff(&inks).unwrap();
-    let key = blob.content_key();
-    let image = ImageObject { key: key.clone(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
-    let clip = Clipboard {
-        nodes: vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image)))],
-        images: [(key, blob)].into_iter().collect(),
-        ..Clipboard::default()
+    use vectorcraft_doc::{ColorMode, Document};
+    let fogra = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 204, 51, 0]).unwrap();
+    let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&fogra)).unwrap();
+    let copy = |mode, embedded| {
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = mode;
+        d.images.insert("pic".into(), blob.clone());
+        let image =
+            ImageObject { key: "pic".into(), width: 1, height: 1, xf: Affine::scale(20.0), link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        n.extras_mut().embedded_profile = embedded;
+        Clipboard::gather(&d, vec![n])
     };
+    let copied = |mode, embedded| {
+        let (back, _) = round_trip(&copy(mode, embedded));
+        let image = back.images.values().next().expect("the image");
+        assert_eq!(image.mime, "image/png");
+        let (.., pixel) = image.rgba().unwrap();
+        <[u8; 4]>::try_from(pixel).unwrap()
+    };
+    let near = |a: [u8; 4], b: [u8; 4]| (0..4).all(|i| a[i].abs_diff(b[i]) <= 2);
     cms::with_active(Arc::new(cms::Cms::default()), || {
-        let (back, _) = round_trip(&clip);
-        let copied = back.images.values().next().expect("the image");
-        assert_eq!(copied.mime, "image/png");
-        let (.., got) = copied.rgba().unwrap();
-        let fill = Color::cmyk(0.8, 0.2, 0.0, 26.0 / 255.0).to_rgba8(1.0);
-        assert_eq!(got.len(), 4);
-        assert!(got.iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{got:?}, not {fill:?}");
+        let fill = Color::cmyk(0.0, 0.8, 0.2, 0.0).to_rgba8(1.0);
+        let [r, g, b] = cms::Cms::default().with_cmyk_icc(&fogra).unwrap().cmyk_to_srgb([0.0, 0.8, 0.2, 0.0], false);
+        let own = Color::rgb(r, g, b).to_rgba8(1.0);
+        assert!(!near(fill, own), "{fill:?} {own:?}");
+        for (mode, embedded, want) in [(ColorMode::Rgb, false, fill), (ColorMode::Rgb, true, own), (ColorMode::Cmyk, true, fill)] {
+            let got = copied(mode, embedded);
+            assert!(near(got, want), "{mode:?}, embedded {embedded}: {got:?}, not {want:?}");
+        }
+        let emf = |mode, embedded| copy(mode, embedded).emf().unwrap().expect("a metafile").0;
+        assert!(emf(ColorMode::Cmyk, true) == emf(ColorMode::Cmyk, false), "a CMYK document's own profile");
+        assert!(emf(ColorMode::Rgb, true) != emf(ColorMode::Rgb, false), "the image's own profile");
     });
 }

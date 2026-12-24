@@ -12,7 +12,7 @@ use craft_objects::{Payload, model::Paint as CoPaint};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, cms};
 use vectorcraft_doc::appearance::{AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer};
-use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeKind, Scaling};
+use vectorcraft_doc::{Appearance, ColorMode, Document, Knockout, Node, NodeKind, Scaling};
 
 use super::super::Clipboard;
 use super::text;
@@ -361,7 +361,9 @@ impl<'a> Writer<'a> {
                         own.push(name);
                     }
                 }
-                match self.image(img, vectorcraft_render::shows_embedded_profile(&self.doc, n)) {
+                // [`Self::doc`] is an RGB document whatever the objects were copied from.
+                let embedded = self.clip.source_color_mode != ColorMode::Cmyk && vectorcraft_render::shows_embedded_profile(&self.doc, n);
+                match self.image(img, embedded) {
                     Some(kind) => kind,
                     None => {
                         own.push(needs::IMAGE_PIXELS);

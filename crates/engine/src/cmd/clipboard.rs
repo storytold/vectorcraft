@@ -175,6 +175,9 @@ pub struct Clipboard {
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
+    /// The color mode of the document the objects came from: a CMYK document shows a CMYK image
+    /// through its own profile, never through the one the image embeds.
+    pub source_color_mode: vectorcraft_doc::ColorMode,
 }
 
 /// The layer an object was copied from, as Paste Remembers Layers finds it again: the top-level
@@ -490,6 +493,16 @@ impl Clipboard {
         self.conflicts(&st.doc, &self.used(&st.doc))
     }
 
+    /// [`Self::to_document`] for a picture other apps get: it is an RGB document, so the CMYK images
+    /// of a CMYK document don't show through the profiles they embed in it either.
+    fn picture_document(&self) -> Document {
+        let mut d = self.to_document();
+        if self.source_color_mode == vectorcraft_doc::ColorMode::Cmyk {
+            d.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
+        }
+        d
+    }
+
     /// A standalone document holding the objects and their resources (SVG export).
     pub fn to_document(&self) -> Document {
         let mut d = Document::new(100.0, 100.0);
@@ -593,6 +606,7 @@ impl Clipboard {
             type_range: self.type_range.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
+            source_color_mode: self.source_color_mode,
         }
     }
 
@@ -632,7 +646,7 @@ impl Clipboard {
         if !self.has_art() {
             return None;
         }
-        let mut d = self.to_document();
+        let mut d = self.picture_document();
         // Sized in the source document's units, so SVG readers that treat unitless lengths as
         // CSS pixels (96 per inch) read a millimeter document's art at its size.
         d.units = self.units;
