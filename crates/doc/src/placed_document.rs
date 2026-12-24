@@ -1968,7 +1968,8 @@ mod tests {
             let NodeKind::SymbolInstance { symbol, .. } = &art[0].children().unwrap()[0].kind else { panic!("the file's symbol") };
             assert_eq!(symbol, "placed:read-numbered~2/Star");
         }
-        let nested = |d: &Document| d.nested_resource_reads(&outer.key).map(|(k, read)| (k.to_owned(), read.map(|r| Arc::as_ptr(&r)))).collect::<Vec<_>>();
+        let nested =
+            |d: &Document| d.nested_resource_reads(&outer.key).map(|(k, read)| (k.to_owned(), read.map(|r| Arc::as_ptr(&r)))).collect::<Vec<_>>();
         assert_eq!(nested(&first).iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), [inner.key.as_str()]);
         assert_eq!(nested(&first), nested(&again));
         let shown = |d: &Document| outer.art_read(Some(d)).0.map(|read| Arc::as_ptr(&read));
@@ -2178,9 +2179,12 @@ mod tests {
         let mut again = mounted.with_placed_art().into_owned();
         assert_eq!(links(&p.art_in(&n, Some(&again))[0]), relinked);
         for d in [&mounted, &again] {
-            let badge = d.symbols.iter().find(|s| s.name == "placed:separated-swatches/Badge").unwrap();
+            // The document's own resources there leave the file's a numbered name.
+            let start = d.placed_prefix(&p.key);
+            assert_eq!(start, "placed:separated-swatches~2/");
+            let badge = d.symbols.iter().find(|s| s.name == format!("{start}Badge")).unwrap();
             assert_eq!(links(&badge.art), [Some(own.to_owned())]);
-            let ghost = d.symbols.iter().find(|s| s.name == "placed:separated-swatches/Ghost").unwrap();
+            let ghost = d.symbols.iter().find(|s| s.name == format!("{start}Ghost")).unwrap();
             assert_eq!(links(&ghost.art), [None]);
             let symbol = d.symbols.iter().find(|s| s.name == kept).unwrap();
             for art in [&symbol.art, &d.pattern(kept).unwrap().art[0]] {

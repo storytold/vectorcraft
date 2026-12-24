@@ -117,6 +117,13 @@ fn picking_a_reference_point_drops_the_map_of_a_placement() {
         s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"reference": reference}})).unwrap();
         assert_eq!(node(&s, id).appearance.effects[0].params.get("referenceMap"), map_after, "to {reference}");
     }
+    // The map given back with whole numbers written as integers is the same map.
+    let quarter = json!({"reference": 0, "referenceMap": [0.0, 1.0, -1.0, 0.0]});
+    s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": quarter})).unwrap();
+    let picked = json!({"reference": 8, "referenceMap": [0, 1, -1, 0]});
+    s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": picked})).unwrap();
+    let params = node(&s, id).appearance.effects[0].params.clone();
+    assert_eq!((params["reference"].as_u64(), params.get("referenceMap")), (Some(8), None), "another point, the map in integers");
 }
 
 /// The look of an object placed at an angle, copied to another object or kept as a graphic style,

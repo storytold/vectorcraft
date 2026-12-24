@@ -344,10 +344,18 @@ pub fn edit_settled(id: &str, cur: &mut Map<String, Value>, new: &mut Map<String
         return;
     }
     let was = crate::merged_params(id, &Value::Object(cur.clone()));
-    let same = |a: &Value, b: &Value| a == b || a.as_f64().is_some_and(|a| b.as_f64() == Some(a));
-    if new.iter().any(|(key, v)| key != RANDOM_SETTLED && !was.get(key).is_some_and(|was| same(was, v))) {
+    if new.iter().any(|(key, v)| key != RANDOM_SETTLED && !was.get(key).is_some_and(|was| same_value(was, v))) {
         cur.remove(RANDOM_SETTLED);
         new.remove(RANDOM_SETTLED);
+    }
+}
+
+/// Whether effect values `a` and `b` are the same, their numbers compared as an effect reads them:
+/// 1 is 1.0, in the four numbers of a placement's map too.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b)),
+        _ => a == b || a.as_f64().is_some_and(|a| b.as_f64() == Some(a)),
     }
 }
 
@@ -468,7 +476,7 @@ fn pinned_reference(p: &Value) -> Option<Point> {
 pub fn pick_reference(id: &str, cur: &mut Map<String, Value>, new: &mut Map<String, Value>) {
     let at = |p: &Map<String, Value>| reference(&serde_json::json!({ "reference": p.get("reference") }));
     if id == "distort.transform" && new.contains_key("reference") && at(new) != at(cur) {
-        if new.get(REFERENCE_MAP) == cur.get(REFERENCE_MAP) {
+        if new.get(REFERENCE_MAP).zip(cur.get(REFERENCE_MAP)).is_some_and(|(new, cur)| same_value(new, cur)) {
             new.remove(REFERENCE_MAP);
         }
         cur.remove(REFERENCE_MAP);

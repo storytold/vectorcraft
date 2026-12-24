@@ -395,10 +395,10 @@ mod tests {
             assert_eq!(designs(&d.layers[0]), ["Coin 2", "Gone 2"], "{own}");
             let symbols = d.symbols.iter().map(|s| (&s.name, &s.art));
             let named = symbols.chain(d.patterns.iter().map(|p| (&p.name, &p.art[0]))).map(|(name, art)| (name.clone(), designs(art)));
-            let want = ["Chart", "Added", "Tile", "Added"].map(|name| {
-                let names = if name == own { ["Coin", "Gone"] } else { ["Coin 2", "Gone 2"] };
-                (format!("placed:older-own/{name}"), names.map(str::to_owned).to_vec())
-            });
+            // The document's own is there first, and the file's come in beside it under a number.
+            let mut want = ["Chart", "Added", "Tile", "Added"].map(|name| (format!("placed:older-own~2/{name}"), ["Coin 2", "Gone 2"])).to_vec();
+            want.insert(if in_symbol { 0 } else { 2 }, (format!("placed:older-own/{own}"), ["Coin", "Gone"]));
+            let want: Vec<_> = want.into_iter().map(|(name, designs)| (name, designs.map(str::to_owned).to_vec())).collect();
             assert_eq!(named.collect::<Vec<_>>(), want, "{own}");
         }
     }

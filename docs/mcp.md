@@ -23610,14 +23610,14 @@ the group, and `object.expand` expands them, except those that Expand Appearance
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
 A placed document inside the envelope becomes its file's art. When the file cannot be read, `object.envelope.expand`
-gives its saved preview, or no art when there is no readable one, and `object.expand` fails and changes nothing. A file
-placed inside the placed one becomes its art
+gives its saved preview, and `object.expand` fails and changes nothing. A file placed inside the placed one becomes its art
 too. When that file cannot be read, both commands give its saved preview if there is a readable one, but `object.expand`
 can fail instead, changing nothing, when it also expands symbol instances. When neither the file nor the preview of a
 document placed directly in the envelope can be read, both commands fail and change nothing. `object.expand` also fails
 for one placed in that document, and `object.envelope.expand` leaves the art of that one out.
-Transform effects with Random on in that art keep the results the canvas showed, with Random off. Effects in blends,
-repeats and Intertwine groups and on a fill or stroke of a symbol instance keep Random on and can give other results.
+Transform effects with Random on in that art keep the results the canvas showed, with Random off, except a move that is
+shortened as described below. Effects in blends, repeats and Intertwine groups and on a fill or stroke of a symbol instance
+keep Random on and can give other results.
 The images, symbols, patterns, swatches, brushes, graph designs and composite fonts that the art uses join the document.
 Where the document has a different image, symbol, pattern, brush, graph design or composite font of the same name, the
 new one gets a free name (`Star 2`), as does a design whose name a graph in the document gives for a design that the

@@ -302,6 +302,24 @@ fn the_outer_edge_of_a_bent_image_is_drawn_once() {
     }
 }
 
+/// The sides that an image's pieces stop at, kept for each zoom, do not keep its pieces and outlines
+/// once the renderer drops those.
+#[test]
+fn the_kept_sides_of_warp_pieces_let_go_of_dropped_images() {
+    // GUARDS: the kept sides held the pieces and outlines without counting their bytes.
+    let d = warped(&|p| p, false, false, |_| {});
+    let first = &d.layers[0].children().unwrap()[0].children().unwrap()[0];
+    let key = std::sync::Arc::as_ptr(first) as usize;
+    let mut r = Renderer::new();
+    for scale in [1.0, 4.0] {
+        r.render(&d, 100, 100, Affine::scale(scale), &RenderOptions::default());
+    }
+    let images = std::sync::Arc::downgrade(r.live.warp_images.get(&key, 0).expect("the image was drawn"));
+    assert_eq!(r.live.warp_edges.len(), 2, "one entry for each zoom");
+    r.live.warp_images.clear();
+    assert!(images.upgrade().is_none(), "the kept sides hold the image");
+}
+
 /// A small image that touches the edge of a larger one in the same knockout group keeps its pixels
 /// where the larger one's pieces reach past their triangles.
 #[test]

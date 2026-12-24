@@ -49,8 +49,9 @@ type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
 /// A piece of a mesh-warped image, a scale step, and the sides it stops at
 /// ([`Renderer::widened_piece`]).
 type WidenedKey = (usize, usize, Option<Sides>);
-/// The images of a knockout group, and the sides each of their pieces stops at.
-type WarpEdges = (Arc<WarpImages>, Arc<Vec<Sides>>);
+/// The images of a knockout group, held weakly (`LiveCache::warp_images` keeps them and counts their
+/// bytes), and the sides each of their pieces stops at.
+type WarpEdges = (Weak<WarpImages>, Arc<Vec<Sides>>);
 
 /// The pieces of mesh-warped images in a knockout group ([`Renderer::warp_images`]).
 pub(crate) struct WarpImages {
@@ -178,10 +179,10 @@ pub(crate) struct LiveCache {
     pub(crate) widened: FrameCache<WidenedKey, (Arc<Node>, Arc<Node>)>,
     /// The mesh-warped images of knockout groups, by the first piece in each group
     /// ([`Renderer::warp_images`]).
-    warp_images: FrameCache<usize, Arc<WarpImages>>,
+    pub(crate) warp_images: FrameCache<usize, Arc<WarpImages>>,
     /// The sides those images' pieces stop at, by the first piece in the group and scale step
     /// ([`Renderer::warp_edges`]).
-    warp_edges: FrameCache<(usize, usize), WarpEdges>,
+    pub(crate) warp_edges: FrameCache<(usize, usize), WarpEdges>,
     /// How many live objects [`Renderer::live_expanded`] evaluated and how many meshes
     /// [`Renderer::mesh_quads`] tessellated.
     #[cfg(test)]
@@ -325,7 +326,8 @@ struct Shown {
 /// ([`node_paints`]) and in those dynamic symbol instances keep ([`override_paints`]), the address
 /// of the art of each symbol that an instance or an inline graphic of type shows with its 9-slice
 /// guides and natural size, and the address of the read of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before
-/// the file is read), the mounted reads of its nested files, its brush scope, and whether that art is the crossed box
+/// the file is read), what the names of its resources start with, the mounted reads of its nested files, its brush
+/// scope, and whether that art is the crossed box
 /// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
 /// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
 /// then, one at a time from a list, the opacity-mask, pattern and symbol art it finds, each pattern
@@ -377,6 +379,7 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                     shown.reads.extend(read.as_ref().map(Arc::downgrade));
                     let mounted = symbols.placed_resources();
                     let effective = mounted.as_deref().unwrap_or(doc);
+                    read.as_ref().map(|r| effective.placed_prefix_of(&p.key, r)).hash(h);
                     for (key, read) in effective.nested_resource_reads(&p.key) {
                         key.hash(h);
                         read.as_ref().map(|r| Arc::as_ptr(r) as usize).hash(h);
@@ -775,12 +778,12 @@ impl Renderer {
         let (step, pixel) = pixel_step(f)?;
         let key = (Arc::as_ptr(images.pieces.first()?) as usize, step);
         if let Some(kept) = self.live.warp_edges.get(&key, self.stamp)
-            && Arc::ptr_eq(&kept.0, images)
+            && std::ptr::eq(kept.0.as_ptr(), Arc::as_ptr(images))
         {
             return Some(kept.1.clone());
         }
         let sides = Arc::new(crate::effects::warp_pieces_edge_over(&images.pieces, &images.image_of, SPREAD * pixel));
-        self.live.warp_edges.insert(key, (images.clone(), sides.clone()), sides.len() * size_of::<Sides>(), self.stamp);
+        self.live.warp_edges.insert(key, (Arc::downgrade(images), sides.clone()), sides.len() * size_of::<Sides>(), self.stamp);
         Some(sides)
     }
 
@@ -1000,6 +1003,39 @@ mod tests {
         vectorcraft_brush::scope_placed_brushes(&mut scoped);
         let n = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(placement)));
         assert_ne!(resources_key(&doc.symbol_boxes(), 0, 0, &n).0, resources_key(&scoped.symbol_boxes(), 0, 0, &n).0);
+    }
+
+    /// Kept art names a placed file's resources, so it is made again when the document gets or loses
+    /// a symbol of its own under those names, which gives the file's a number.
+    #[test]
+    fn a_symbol_of_the_document_under_a_placed_files_names_changes_the_live_cache_key() {
+        use vectorcraft_doc::placed_document::{PageBox, prime};
+        use vectorcraft_doc::{ImageBlob, LinkInfo, NodeId, PlacedDocument};
+        let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let placement = PlacedDocument {
+            link: LinkInfo::new("own-names.vectorcraft"),
+            key: "live-cache-own-names".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut file = Document::new(20.0, 20.0);
+        file.symbols.push(Symbol { name: "Star".into(), art: Arc::new(Node::group(NodeId(1), vec![])), dynamic: false });
+        let art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Star".into(), xf: Affine::IDENTITY });
+        let mut doc = Document::new(20.0, 20.0);
+        let blob = ImageBlob::new("application/json", b"live-cache-own-names".to_vec());
+        prime(&placement, blob.bytes.clone(), (file, art, frame));
+        doc.images.insert(placement.key.clone(), blob);
+        let mut taken = doc.clone();
+        let own = Symbol { name: "placed:live-cache-own-names/Star".into(), art: Arc::new(Node::group(NodeId(4), vec![])), dynamic: false };
+        taken.symbols.push(own);
+        let n = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(placement)));
+        let key = |doc: &Document| resources_key(&doc.symbol_boxes(), 0, 0, &n).0;
+        assert_eq!(key(&doc), key(&doc.clone()));
+        assert_ne!(key(&doc), key(&taken));
     }
 
     #[test]

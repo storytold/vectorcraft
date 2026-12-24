@@ -3645,7 +3645,8 @@ fn expanding_a_placed_document_keeps_the_results_of_random_effects() {
 fn an_edited_transform_effect_no_longer_keeps_random_results() {
     let mut s = session();
     let mut art = rect(502, 0.0, 10.0, look(RED));
-    let params = json!({"moveH": 25, "random": false, "randomSettled": true});
+    let map = json!([0.0, 1.0, -1.0, 0.0]);
+    let params = json!({"moveH": 25, "random": false, "randomSettled": true, "referenceMap": map, "moveMap": map});
     art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
     let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     host.raise_next_id(1000);
@@ -3653,6 +3654,7 @@ fn an_edited_transform_effect_no_longer_keeps_random_results() {
     for (edit, kept) in [
         (json!({"visible": false}), true),
         (json!({"params": {"moveH": 25.0, "scaleH": 100, "random": false, "randomSettled": true}}), true),
+        (json!({"params": {"moveH": 25, "referenceMap": [0, 1, -1, 0], "moveMap": [0, 1, -1, 0], "randomSettled": true}}), true),
         (json!({"params": {"moveH": 25, "rotate": 90, "randomSettled": true}}), false),
     ] {
         let mut p = json!({"ids": [502], "index": 0, "item": null});
@@ -4712,6 +4714,8 @@ fn expanded_placed_art_shows_the_moves_of_its_transform_effects() {
             let (sin, cos) = angle.to_radians().sin_cos();
             let across = (h * sin - v * cos).abs();
             assert!(h.max(v) > 0.0 && across < 1e-6 * h.max(v), "turned by {angle}: {e} does not move along the turned axis");
+            // Enlarged, the long move is past the longest one: its longer part becomes that long.
+            assert!(i == 0 || (h.max(v) - 1.0e7).abs() < 1.0, "turned by {angle}: {e} is not shortened to the longest move");
         }
     }
 }
