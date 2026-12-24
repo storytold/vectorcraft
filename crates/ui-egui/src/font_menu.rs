@@ -607,6 +607,7 @@ fn style_command(app: &VectorcraftApp, mut p: serde_json::Value) -> Option<(&'st
             Some(("text.setRangeStyle", p))
         }
         None if crate::panels::character::text_editing_shown(app).is_some() => None,
+        None if crate::panels::character::sets_new_type(app) => Some(("text.newTypeStyle", p)),
         None => {
             // With the Selection tool: every frame of each selected story.
             crate::panels::character::target_selected_stories(app, &mut p);

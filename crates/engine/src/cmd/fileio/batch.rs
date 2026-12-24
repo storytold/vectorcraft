@@ -373,6 +373,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 st.active_layer = before.active_layer;
                 st.layer_rows.clone_from(&before.layer_rows);
                 st.variables_highlight.clone_from(&before.variables_highlight);
+                st.new_type_attrs.clone_from(&before.new_type_attrs);
                 st.isolation = before.isolation;
                 st.isolation_changes = before.isolation_changes;
                 st.revision += 1;

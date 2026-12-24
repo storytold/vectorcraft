@@ -182,9 +182,11 @@
 //!   and size, `/Data` (the reader passes over the version and `/Data`), and each patch's place, color
 //!   space and four corners (color, opacity, point and handles) as `X#` entries on `%_` lines,
 //!   `/End X!`; the mesh's transparency before it, its name and opacity mask after it
-//!   (`writer::meshes`). A mesh is written as it is only when the reader reads it back so, when every
-//!   patch turns the same way (a reflected mesh's columns are written in reverse order), and outside
-//!   pattern tiles, art cut to a clipping object and a large canvas.
+//!   (`writer::meshes`). A point in a Lab color is written in RGB. A mesh is written as a mesh only
+//!   when the reader reads it back so (a reflected mesh's columns are written in reverse order), when
+//!   it has no point in a Lab spot color or in a Lab swatch's color that RGB can't show and isn't
+//!   folded and mostly turned over, and outside pattern tiles, art cut to a clipping object and a
+//!   large canvas.
 //! - Blends, as the reader reads them (`blend.rs`): the blend's key objects and spine as a group on
 //!   `%_` lines, each key's `/ArtDictionary` naming it a key and its id and the spine's naming it the
 //!   spine (written when the blend has a spine of its own); its steps drawn, a group;
@@ -222,10 +224,10 @@
 //! symbols past 4,096 as their art (symbol art past [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects
 //! in all left out), instances of symbols the document doesn't have as empty groups, symbols' 9-slice
 //! guides, export types left out, gradient meshes the reader wouldn't read back as
-//! they are, folded meshes, meshes in pattern tiles and in art cut to a clipping object and every mesh
-//! on a large canvas as their drawn look, blends the reader wouldn't read back live as
-//! their steps, other live objects (placed documents included) as their art,
-//! strokes a plain line can't draw and the object's art style doesn't hold
+//! they are, folded meshes mostly turned over, meshes with a point in a Lab spot color or
+//! in a Lab swatch's color that RGB can't show, meshes in pattern tiles and in art cut to a clipping
+//! object and every mesh on a large canvas as their drawn look, blends the reader wouldn't read back live as their steps, other live objects (placed
+//! documents included) as their art, strokes a plain line can't draw and the object's art style doesn't hold
 //! as their filled outlines, several fills or strokes as a group of a path for each, freeform
 //! gradient swatches, gradient swatches of more than 256 stops, swatches of patterns written as
 //! tiles and the placement of pattern swatches that move, turn or scale their pattern, the opacity and blending modes of single fills and strokes, opacity masks on

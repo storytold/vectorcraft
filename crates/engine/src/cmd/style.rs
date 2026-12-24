@@ -613,11 +613,22 @@ pub(crate) fn redefine_in(d: &mut Document, before: &Document, i: usize, look: G
     let edited: HashSet<NodeId> = edited.into_iter().collect();
     let takes_style = |nid: NodeId| d.node(nid).is_some_and(|n| n.extras().graphic_style.is_none_or(|g| g == id));
     follow_marks.retain(|nid| Some(*nid) != src && !edited.contains(nid) && takes_style(*nid));
-    super::appearance::clear_stood_for(d, &super::appearance::stood_for(&follow, &follow_marks));
+    let groups = super::appearance::stood_for(&follow, &follow_marks);
+    super::appearance::clear_stood_for(d, &groups);
+    // The Transform effects that a group passes on were placed with the group. A member with its own link to the
+    // style has effects of its own.
+    let group_looks: HashMap<NodeId, &Appearance> =
+        groups.iter().filter_map(|nid| Some((*nid, &*before.node(*nid)?.appearance))).filter(|(_, look)| effects::has_reference_maps(look)).collect();
+    let group_look = |nid: NodeId| {
+        if group_looks.is_empty() || before.node(nid)?.extras().graphic_style.is_some() {
+            return None;
+        }
+        group_looks.get(&before.parent_of(nid)?).copied()
+    };
     let g = d.graphic_styles[i].clone();
     let mut shared = None;
     for nid in &follow_marks {
-        let was = d.node(*nid).and_then(placed_look).cloned();
+        let was = group_look(*nid).or_else(|| d.node(*nid).and_then(placed_look)).cloned();
         apply_style(d, *nid, &g, &mut shared, chars);
         // The object is still placed as it was.
         if let Some((was, n)) = was.zip(d.node_mut(*nid)) {

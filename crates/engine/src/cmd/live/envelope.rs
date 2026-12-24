@@ -362,18 +362,19 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
 /// Envelope `n` as a group of its distorted content (type outlined), which `expand` makes, with its
 /// id, name, transparency, opacity mask, object effects and object attributes ([`keep_own_look`]);
 /// the generated pieces get ids of their own, and so does the art of placed documents, whose
-/// resources join `d` ([`with_placed_art`](super::super::place::live_art::with_placed_art)). An
-/// error when `expand` gives one, when Distort Appearance needs the outline of a stroke too complex
-/// to outline completely, when a geometry effect that the distorted content replaces could not be
-/// applied in full, or, naming `cmd`, when the resources of a placed document can't join `d`.
-pub(in super::super) fn envelope_art(d: &mut Document, n: &Node, cmd: &str, expand: impl FnOnce(&Document, &Node) -> Result<Node>) -> Result<Node> {
+/// resources join `d` ([`with_placed_art`](super::super::place::live_art::with_placed_art)). An error
+/// when `expand` gives one, when Distort Appearance needs the outline of a stroke too complex to
+/// outline completely, when a geometry effect that the distorted content replaces could not be
+/// applied in full, or when the resources of a placed document can't join `d`: that one starts with
+/// `label`.
+pub(in super::super) fn envelope_art(d: &mut Document, n: &Node, label: &str, expand: impl FnOnce(&Document, &Node) -> Result<Node>) -> Result<Node> {
     use vectorcraft_render::effects::{fresh_ids_with, plain_transforms, try_live_outlines, try_whole_effects};
     // The ids of the envelope's objects, those in mask art included, and 0, of generated objects.
     let mut own = HashSet::from([NodeId(0)]);
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
         own.insert(n.id);
     });
-    let placed = super::super::place::live_art::with_placed_art(d, n, &own, cmd)?;
+    let placed = super::super::place::live_art::with_placed_art(d, n, &own, label)?;
     let doc = placed.as_ref().unwrap_or(&*d);
     // The composite fonts that came with the placed documents draw their type.
     let lent = placed.as_ref().map(|doc| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts));

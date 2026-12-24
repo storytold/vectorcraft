@@ -866,8 +866,9 @@ impl<'a> Writer<'a> {
     /// follow each other are in a clipping group cut by the image's outline, so its outer edge is
     /// drawn once however many pieces meet there. A piece that can't be drawn so
     /// ([`vectorcraft_render::joined_warp_pieces`]) is a member of its own, inside its image's own
-    /// frame, as are all of them in art cut to a clipping object and in a group so deep that the
-    /// clipping group would put their clipping paths past [`vectorcraft_doc::MAX_DEPTH`].
+    /// frame, as are all of them in art cut to a clipping object. So is a piece in which the
+    /// clipping group would put anything past [`vectorcraft_doc::MAX_DEPTH`]: its clipping path, or
+    /// hidden art in a piece that shows nothing.
     fn warp_pieces(&mut self, children: &[Arc<Node>]) {
         if self.clip.is_some() || self.depth + 3 > vectorcraft_doc::MAX_DEPTH {
             return children.iter().for_each(|c| self.wide_piece(c));
@@ -882,7 +883,9 @@ impl<'a> Writer<'a> {
         // The image of the pieces in `run`, and each of them with the piece it is written in place of.
         let mut run: (usize, Vec<(&Arc<Node>, Node)>) = (0, vec![]);
         for (c, piece) in children.iter().zip(joined.pieces) {
-            let piece = piece.filter(|(image, _)| outlines.get(*image).is_some_and(Option::is_some));
+            let piece = piece.filter(|(image, _)| {
+                outlines.get(*image).is_some_and(Option::is_some) && !vectorcraft_doc::depth::nested_deeper(std::slice::from_ref(c), self.depth + 2)
+            });
             if piece.as_ref().is_none_or(|(image, _)| *image != run.0) {
                 self.joined_pieces(outlines.get(run.0).and_then(Option::as_ref), std::mem::take(&mut run.1));
             }
@@ -912,7 +915,10 @@ impl<'a> Writer<'a> {
         }
         let outer = std::mem::replace(&mut self.widened, copies);
         self.state(false, false);
+        // The pieces are a level deeper than the clipping group.
+        self.depth += 1;
         self.clip_group(&children, Xy::PLAIN);
+        self.depth -= 1;
         self.widened = outer;
     }
 

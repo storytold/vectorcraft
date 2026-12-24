@@ -793,7 +793,7 @@ pub(super) const ALLOWED: &[&str] = &[
 ];
 
 /// Commands a plug-in may not call although no rule refuses them, in order: they change the
-/// preferences, the active tool, a tool's options, a drag's state or the font names the whole app
+/// preferences, the active tool, a tool's options, the settings of new type, a drag's state or the font names the whole app
 /// knows, list the fonts installed on the system as `text.fontList` does, run plug-ins again, read a file and
 /// report where it is on disk, edit text once per match with no limit on the matches in one call,
 /// render plate previews, or hand an image to a Concept to Vector provider and its results.
@@ -833,6 +833,7 @@ pub(super) const DENIED: &[&str] = &[
     "shape.drawTrail",
     "stroke.arrowheads.edit",
     "stroke.arrowheads.list",
+    "text.newTypeStyle",
     "text.similarFonts",
     "threeD.bevels.edit",
     "threeD.bevels.list",

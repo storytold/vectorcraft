@@ -305,7 +305,8 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     d.guides_to_saved();
     // Older apps don't know placed documents: they get the art the objects show, with its
     // resources. Otherwise resources only exporting adds are never saved. The images and placed
-    // documents in the stored brushes' art count as those in the layers do.
+    // documents in the stored brushes' art, and the designs its graphs name, count as those in the
+    // layers do.
     let linked = with_brush_art(&mut d, |d| {
         if version < PLACED_SINCE {
             placed_as_groups(d);
@@ -348,12 +349,12 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
 /// `f` run on `d` with the art of its stored brushes set on it with the ids it is stored with
 /// ([`StoredArt::mount_as_stored`]); the brushes whose art `f` changed are then written back into
 /// the library, and the art is taken off `d` again. `f` runs on `d` as it is when no stored brush's
-/// art holds an image or a placed document, or when art is set on `d` already.
+/// art holds an image, a placed document or a graph, or when art is set on `d` already.
 pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -> T {
     if !d.mounted_art.is_empty() {
         return f(d);
     }
-    let art = StoredArt::read(d);
+    let art = StoredArt::read_with_graphs(d);
     if art.is_empty() {
         return f(d);
     }

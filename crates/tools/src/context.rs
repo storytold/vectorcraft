@@ -421,6 +421,9 @@ pub struct ToolContext<'a> {
     /// Type → Fill New Type Objects With Placeholder Text: type the Type tools place starts with
     /// placeholder text, selected.
     pub placeholder_text: bool,
+    /// The character settings chosen with no type selected (`text.newTypeStyle`), which the type the
+    /// Type tools place starts with: the `attrs` of `text.create`. `None` when none is chosen.
+    pub new_type_attrs: Option<&'a serde_json::Map<String, serde_json::Value>>,
     /// Type → Start Lists From Typed Markers: a list marker and a space typed at the start of a
     /// paragraph start a list ([`crate::text::TypeTool`]).
     pub typed_lists: bool,
@@ -463,6 +466,10 @@ pub struct ToolContext<'a> {
     /// lands its nearest anchor or edge on the other art's paths
     /// ([`guides::Targets::snap_moved_art`]).
     pub snap_moved_nearest: bool,
+    /// Smart Guides → Snap Moved Objects Tangent to Paths: with [`Self::snap_tangent`], the outline of
+    /// a dragged selection lands tangent to the other art's paths, wherever it was grabbed
+    /// ([`guides::Targets::snap_moved_art`]).
+    pub snap_moved_tangent: bool,
     /// Smart Guides → Snapping Scope: the art whose anchors, edges, centres, gaps and glyphs give
     /// snap targets ([`Self::snap_art`]); the whole document by default.
     pub snap_scope: guides::SnapScope,

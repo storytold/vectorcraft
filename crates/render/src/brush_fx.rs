@@ -166,8 +166,14 @@ impl BrushCache {
     /// [`Self::library_key`] checked now, between frames: `doc` may be the document of the last
     /// frame, edited in place.
     pub(crate) fn library_key_now(&mut self, doc: &Document, stamp: u64) -> u64 {
-        self.checked = (u64::MAX, 0);
+        self.forget_document();
         self.library_key(doc, stamp)
+    }
+
+    /// Makes the next lookup check the library again: another document can have the address of the
+    /// one checked last.
+    pub(crate) fn forget_document(&mut self) {
+        self.checked = (u64::MAX, 0);
     }
 }
 

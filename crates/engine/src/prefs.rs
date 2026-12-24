@@ -394,6 +394,8 @@ pub struct Prefs {
     pub snap_to_last_location: bool,
     /// A selection dragged from inside its art lands its nearest anchor or edge on other paths.
     pub snap_moved_nearest: bool,
+    /// The outline of a dragged selection lands tangent to other paths while `snap_tangent` is on.
+    pub snap_moved_tangent: bool,
     pub snap_active_artboard_only: bool,
     pub snap_isolated_group_only: bool,
     /// With Snap to Grid enabled, a plain arrow key moves artwork to the next gridline.
@@ -1118,6 +1120,7 @@ impl Default for Prefs {
             rotation_level_guides: false,
             snap_to_last_location: false,
             snap_moved_nearest: true,
+            snap_moved_tangent: true,
             snap_active_artboard_only: false,
             snap_isolated_group_only: false,
             snap_keyboard_nudges_to_grid: false,

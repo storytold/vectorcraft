@@ -2780,6 +2780,8 @@ and reflected or repeated gradients (`spreadMethod`) import as gradients that re
 found in the SVG's folder; only files on this computer or the SVG's network share are read, and pasted SVG reads only
 absolute paths) stay linked images (see Linked images); SVG files and `data:` SVGs become art; a file that
 can't be read becomes a placeholder in its box, named in `warnings` and `missingLinks`.
+CSS custom properties (`--name`) and `var()` are worked out, and `warnings` names those without a usable value. Those set in an at-rule (`@media`) or with a selector import doesn't read aren't seen. What a `<use>` shows doesn't take the ones set on or around the `<use>`; those that would change it
+are named too.
 
 Native files: `run_command document.save {compress: true}` writes a gzip-compressed `.vectorcraft` (the
 `useCompression` preference makes that the default for saves; compressed files open like any other, told apart by
@@ -8262,7 +8264,13 @@ already walks Image Trace. Short agent entry points:
   its clip group is an error. `dx` and `dy` are point offsets, defaulting to Paste Offset; both instances can be
   moved and transformed independently. Use `symbol.edit` to edit their shared artwork or `symbol.breakLink` to
   unlink one. The result includes `name`, `original` and `id`),
-  `symbol.options {name?, newName?, registration?, exportType?, nineSlice?, nineSliceGuides?, type?, alignToPixelGrid?}` (`nineSlice` bool turns
+  `symbol.options {name?, newName?, registration?, exportType?, nineSlice?, nineSliceGuides?, type?, alignToPixelGrid?}` (`newName`
+  renames the symbol in everything that shows it, in one undo step: its instances, inline graphics in type, and the
+  graphics and Map Art maps on 3D objects and type paths, in the layers, in the art of symbols, patterns, graph designs,
+  brushes and opacity masks, and in graphic styles. The areas of a Repeater's template that an unnamed instance fills by the
+  symbol's name take the new name too. When another repeated object has the old name, or another repeated object or area has the
+  new one, those areas keep their name and the instance takes the old name as its object name. The areas keep their art either
+  way; `nineSlice` bool turns
   9-slice guides on or off; `nineSliceGuides` is `[left, top, right, bottom]`, fractions of the symbol size in from
   each edge, each -16..16 with `left + right < 1` and `top + bottom < 1`, a quarter each when none are given; below 0
   or above 1 puts a guide outside the art, and the art then scales by the cells it falls in; rows of `symbol.list` carry `nineSlice`: the guides or `null`; a scaled instance of
@@ -8410,8 +8418,8 @@ already walks Image Trace. Short agent entry points:
   instance's own values as they are. `attributes.set` without `ids` or `id` changes the instance's `imageMap`,
   `url` and `note` as one undo step, and refuses `overprintFill`, `overprintStroke` and `showCenter`, which belong to the
   selected object; `attributes.info` and the Attributes panel show the instance's image map, URL and note, with
-  `symbolPart` true and no value for overprinting, Show Center, the fill rule and the path direction, whose controls the
-  panel dims. `appearance.copyFrom` takes the source's
+  `symbolPart` true, the selected object's own overprint values, and no value for Show Center, the fill rule and the
+  path direction. The panel dims the overprint boxes and those controls. `appearance.copyFrom` takes the source's
   fill and stroke (including a gradient or pattern) for this instance only when `ids` is omitted and `reverse`,
   `append` and `defaultsOnly` are false or omitted, and only for each paint the Eyedropper Options pick up and
   apply; a paint disabled in either tree stays as it was. With `ids`, and `reverse` false or omitted, it copies
@@ -9320,6 +9328,8 @@ already walks Image Trace. Short agent entry points:
   Enter or OK runs `imageTrace.presets.save` (with the panel's settings for a new preset, with `newName` for a rename),
   and Escape or Cancel saves nothing. A built-in preset's name, `Custom` or another saved preset's name shows a message
   under the field and keeps it open. Its Delete (a saved preset) runs `imageTrace.presets.delete`.
+  In the open preset list, the row menu of a saved preset renames or deletes it with the same commands; a refused name
+  shows in the status bar, and both items are disabled for a built-in preset.
   `ui.tracingPresetsDialog {selected?}` opens Edit › Tracing Presets…: the built-in presets in brackets (read-only)
   and the saved ones, with the selected preset's settings. Its New… (from the selected preset) and Edit… (a saved
   preset) open an editor with the Image Trace panel's settings; OK saves with `imageTrace.presets.save` and Cancel saves
@@ -11252,7 +11262,9 @@ reported. The rule is the same when only an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
 and repeats make too many objects". The symbol art in the opacity masks of a placed file counts too, and so do the
-objects that effects such as Transform add to them. In EPS, PDF and print output that flattens transparency, only the
+objects that effects such as Transform make in them, those that a later effect takes away again and the copies inside
+one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's own. In EPS, PDF
+and print output that flattens transparency, only the
 masks of objects in the exported area count. Where the placed file or a group around it has an effect that does more
 than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area,
 the masks of all its objects count. The same goes for the objects under such an effect inside the file. In a blend,
@@ -11434,8 +11446,8 @@ named Symbol Set with one symbol instance per copy of each shape, where Expand p
 VectorCraft's own. Each shape becomes a new symbol of the document with the shape's name, or New Symbol for an unnamed
 shape, with a number after a name that a symbol has already (Tile 2); a shape that is a symbol instance keeps its symbol as it is, with any Repeat in it live, and one without bounds, such as an empty group, is left out. A
 Repeat in a shape, a Repeater included, becomes its copies in the symbol, a blend with a Repeat in a key becomes its steps,
-and an envelope with one in its content becomes the art it draws; these are no longer live. That envelope's placed
-documents become their files' art, as `object.envelope.expand` makes it, with the same errors. The steps and that art are made from the
+and an envelope with one in its content becomes the art it draws; these are no longer live. The resources of placed documents in such
+an envelope join the document as they do for `object.envelope.expand`. The steps and that art are made from the
 shape's own colors, before a sampled color goes on the instance, and at the shape's own size: a larger or smaller copy of
 a blend with Specified Distance has the same number of steps, and one of a Repeater with `scaledPath` off has the same
 number of copies. As after Expand, a Transform effect with
@@ -12533,7 +12545,9 @@ export writes as an image in process colors, such as a dithered fill, has no spo
 The Attributes panel (`window.panel {panel: "attributes"}`, Cmd+F11) reads `attributes.info {ids?}`:
 `overprintFill`, `overprintStroke`, `showCenter`, `imageMap`, `url`, `note`, `fillRule` and `reversed` (null where the
 objects differ), `recentUrls` and `symbolPart` (true while an object of a dynamic symbol instance's art is selected:
-the values are then the instance's image map, URL and note, and the rest are null). `attributes.set {overprintFill?,
+the values are then the instance's image map, URL and note and the selected object's own overprint values, and the rest
+are null). `overprintFill` and `overprintStroke` are also null where nothing has a fill or a stroke; the panel shows a
+dash in a box only where the overprint values of the targeted fills or strokes differ (also within one object), and an unchecked box where there is nothing to overprint. `attributes.set {overprintFill?,
 overprintStroke?, showCenter?, imageMap?, url?, note?, ids?}` sets them in one undo step; `path.setFillRule {rule: "nonZero"|"evenOdd"}` sets the fill rule of the
 paths and compound paths, and `path.reverse {reversed?}` makes subpaths run counter-clockwise (true) or clockwise
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
@@ -13219,6 +13233,23 @@ the dialog on those settings next time.
 `object.pathfinder.trap` and `addon.contour.set` reject a param of the wrong type, such as `"offset": true`,
 `"joins": 3`, `"rows": "many"` or `"addGuides": "yes"`, and change nothing. A distance still takes a string with a unit
 (`"5 mm"`). `joins` must be `miter`, `round` or `bevel`. Omitting a param or giving null keeps its default.
+
+`object.path.offsetPath` puts one new object above each selected path or group and returns their ids; a group gives a
+group of its paths' offsets. A path that an inset leaves nothing of gives no object and no id, so `ids` can be shorter
+than the selection; when nothing is left of any of them, the command gives an error and changes nothing. Clipping paths,
+hidden and locked members of a group and the source shapes of a Shaper Group get no offset. When a selected group clips,
+or has opacity, a blend mode, an opacity mask, isolated blending, knockout, fills, strokes or effects of its own, or
+holds such a group, the offsets go inside it instead, each directly above its original, so the group's clipping path and
+look apply to them. The returned ids are then those of the objects inside the group. A plain group in there gets a group
+of offsets above it. A compound shape, a graph, other live or generated art, a group used as a clipping path and a group
+other than a clip group with a Pathfinder effect keep their members: a group of offsets goes above each one, with its
+opacity, blend mode, isolated blending, knockout and opacity mask. A selected group inside one of these keeps its
+members too. Locked members of these get offsets, since they are part of the art the group draws. A clip group in one
+of these gives a clip group of offsets with an unpainted copy of its clipping path, except in a compound shape and in a
+group whose Pathfinder effect combines or divides its members, which use the paths of the groups in them without those
+groups' clipping and look. The offset of a path keeps the path's fills, strokes, effects, opacity, blend mode, isolated
+blending, knockout and opacity mask. In the groups of offsets above those last two, whose result is drawn without the
+opacity masks, isolated blending and knockout of their paths, it has none of these three.
 
 `object.path.cleanUp` with `hairlineSlivers: true` also removes hairline slivers: closed paths and compound paths with
 a visible fill, no visible stroke and no effect, so thin that no circle `sliverWidth` across fits inside their fill
@@ -15795,14 +15826,34 @@ lands on:
   this off: whichever of the two is nearer happens, measured to where the art meets the other art before it slides
   along it or goes to a crossing or a midpoint there, and it lines up when both are as near. Lined up on one axis alone,
   it also slides along the other onto the other art. With Shift it slides along the drag's own line until they meet,
-  unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up as described and its art
-  does not land. A selection grabbed by an anchor or by its edge lands that point, with this on or off. The contents of
-  an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the selection. A guide
-  object that Lock Guides deselects during the drag stays behind and does not count either. The
-  search is limited, so in very dense art the selection may land on the nearest contact found by then, not the nearest
-  of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
+  unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up as described and its
+  anchors and edges do not land; its outline still lands tangent with `snapMovedTangent` on. A selection grabbed by an
+  anchor or by its edge lands that point, with this on or off, unless `snapMovedTangent` lands the outline instead. The
+  contents of an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the
+  selection. A guide object that Lock Guides deselects during the drag stays behind and does not count either until
+  the guides are unlocked, nor do the selected guide objects once one of them is deleted, hidden or locked. The search is limited, so in very dense art the selection may land on the nearest contact
+  found by then, not the nearest of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
   `moving` option on, its art does not land and the move snaps to the grid (with `forceSnapToGrid` off, only near a
-  grid line) or to whole pixels instead. A value other than `true` or `false` (a boolean or that string) is refused.
+  grid line) or to whole pixels instead, with Shift on one axis alone, as it stays on its line. A value other than
+  `true` or `false` (a boolean or that string) is refused.
+- `snapMovedTangent` (Snap Moved Objects Tangent to Paths, on by default; also in the Snapping menu): with Smart Guides
+  and `snapTangent` on, a selection moved by dragging (as for `snapMovedNearest`) lands where its outline is tangent to
+  another path within `snappingTolerance`: a curve against a curve, from outside or inside, or a curve against a
+  straight segment. It may be grabbed inside, by an anchor or by its edge, however far from where the outlines touch.
+  Where it can touch in two places at once within `snappingTolerance`, it does, even when touching in one is nearer. Each
+  touch shows a line along the tangent (with `alignmentGuides` on) and the label "tangent" (with `anchorPathLabels` on). Going back with `snapToLastLocation` comes first. A
+  grabbed point that comes near an anchor, corner or center, or that lands where paths or ruler guides cross or in the
+  middle of a segment, stays there. When the bounds or a ruler guide line up as near or nearer, the selection lines up;
+  in line on one axis alone, it also slides along the other until it touches. Where lining up on both axes also makes it
+  touch, as with two circles side by side, it goes there even when another touch is nearer or the point of the edge it
+  is held by is near a path. A grabbed anchor that lands elsewhere on a path stays there when that is as near or
+  nearer; a point of the edge does not. With `snapMovedNearest` on, an anchor of the selection landing on an anchor nearer than lining up comes before touching, and its other landings
+  come after. With Shift the selection slides along the drag's own line until it touches in one place. No slide goes along
+  a straight side to the end of a rounded corner or of the side: it only lines up there. An Alt copy also lands tangent to
+  the original. Straight edges against straight segments, images, type and the contents of an envelope do not count. The
+  search is limited, as for `snapMovedNearest`. With `false` the outline does not land tangent. With View › Snap to Grid
+  or Snap to Pixel the move snaps as described for `snapMovedNearest`. A value other than `true` or `false` (a boolean or
+  that string) is refused.
 - `snapActiveArtboardOnly` (Snap Only to the Active Artboard, off by default): moved, resized and drawn points
   snap only to art whose bounds touch the view's active artboard (`ViewInfo.artboard`; on its edge counts), and of
   the artboards only to that one, with Smart Guides and with View › Snap to Point alike. Ruler guides, the grid and pixels still snap, the path
@@ -15917,11 +15968,11 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   shows it, in the same text; at a caret it leaves the text as it is. In the app, `type.highlightKerning` (Cmd+Alt+K),
   `type.highlightTracking` (no default key) and `type.highlightFontName` (Cmd+Alt+Shift+F) show the Character panel and
   give its Kerning or Tracking field the keyboard focus with the value selected, or open its font family menu with the
-  search field focused; each replies `{field: "kerning" | "tracking" | "fontName"}`. Without selected type or text the
-  Type tool edits, the panel shows and the command fails. Type › Size › Other… runs `type.highlightFontSize` (`{}`, no
+  search field focused; each replies `{field: "kerning" | "tracking" | "fontName"}`. With no type selected the
+  fields set new type (`text.newTypeStyle`); without a document the panel shows and the command fails. Type › Size › Other… runs `type.highlightFontSize` (`{}`, no
   default key), which gives the Character panel's Font Size field the keyboard focus the same way (blank when the
-  selected sizes differ; the size typed and Enter apply through `text.setStyle {size}` as one undo step) and replies
-  `{field: "fontSize"}`; the menu item is dimmed without selected type or text the Type tool edits.
+  selected sizes differ; the size typed and Enter apply through `text.setStyle {size}` as one undo step, or with no type
+  selected through `text.newTypeStyle {size}` without an undo step) and replies `{field: "fontSize"}`; the menu item is dimmed without a document.
   The UI command `type.underline` (Cmd+Shift+U,
   in remote mode `press_key {key: "U", mods: {cmd: true, shift: true}}` or `invoke_menu`) does what the Character
   panel's Underline button does: it underlines the Type tool's selected text or the selected type objects, or removes
@@ -18534,18 +18585,19 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   that differs from the document's of that name gets a free name (`Coin 2`), and the graphs name it so. A graph drops
   the name of a design that its file does not hold, or that would pass the 1,000 designs a document keeps, when the
   document has a design under that name. In a design that would hold more than 2,000 objects, the most a design can have,
-  with the art of the documents placed in it, those documents are saved as images of their previews. When it would hold
-  more all the same, for example because a preview is missing, opening the saved file drops the design. The symbols,
-  patterns and images that the art uses are saved under names that start with `placed:`. Later saves of the opened file
-  keep them, in every version. The objects of the art keep the ids of their file, except those without an id (0) and
-  those whose id another object has: these get new ids, and the document's own objects, its ruler guides included, keep
-  theirs. An object with a new id can show another result of a Transform effect with Random on, which its id seeds. A
-  connector or dimension in the art that is linked to an object of its file outside the art is unlinked. Opening a file
-  in which objects have the same id, or no id, does the same: one object keeps the id, the document's own before one in
-  placed art, and the others and those without an id get new ones. A connector or dimension of the document in the
-  layers stays linked to the first of the document's own objects there that had the id, also when placed art with that
-  id comes before it. One in placed art stays linked to the object of that art. Placed art saved by an earlier version
-  is unlinked from objects outside it.
+  with the art of the documents placed in it, those that have a preview are saved as images of it. One without a preview
+  stays a group, in which a document placed in it can still become an image of its own preview. When the design would hold
+  more than 2,000 objects all the same, opening the saved file drops it. The symbols, patterns and images that the art
+  uses are saved under names that start with `placed:`. Later saves of the opened file keep them, in every version. A
+  color of the art that links to a swatch the document defines differently is saved without the link. The objects of the
+  art keep the ids of their file, except those without an id (0) and those whose id another object has: these get new
+  ids, and the document's own objects, its ruler guides included, keep theirs. An object with a new id can show another
+  result of a Transform effect with Random on, which its id seeds. A connector or dimension in the art that is linked to
+  an object of its file outside the art is unlinked. Opening a file in which objects have the same id, or no id, does the
+  same: one object keeps the id, the document's own before one in placed art, and the others and those without an id get
+  new ones. A connector or dimension of the document in the layers stays linked to the first of the document's own
+  objects there that had the id, also when placed art with that id comes before it. One in placed art stays linked to the
+  object of that art. Placed art saved by an earlier version is unlinked from objects outside it.
 - `embedProfiles` (default true) carries the ICC profiles the document is tagged with that were loaded from files;
   opening the file installs them where they are missing (a warning names one that can't be used).
 - `pdfCompatible`: native files (default true) also carry a PDF of every artboard (`pdf` in the file). This makes saves
@@ -20525,8 +20577,28 @@ found, and the limits start again for that match.
 
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
 applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to
-255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves. The ink parts are
-then grouped into letters:
+255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves.
+
+Light lettering is read too. The opaque pixels that are not darker than `threshold` are the ink instead when most of the
+image's pixels, most of its border pixels and nine tenths of the opaque ones among them are darker, or when at
+least a tenth of the image is transparent and no opaque pixel is darker. The dark pixels stay the ink in these cases:
+
+- In a dark image, more than half of the light ink lies in parts with three or more holes that are at least half inked,
+  as a page of dark text is.
+- In a dark image, one light part with a hole, at least three quarters inked, holds all the other light ink within its
+  box (specks of a hundredth of its pixels in all aside), as a label with a dark letter on it does.
+- The image is colorized, and its white pixels are clear on the canvas with Overprint Preview off. The view in use does
+  not change this: light text that only Overprint Preview shows stays in the image.
+
+One image is read one way, chosen before any letter is matched. These stay in the image: light text on a dark banner in
+a light image, or on a dark badge with a transparent margin; light text on a transparent background when less than a
+tenth of the image is transparent (a heavy letter cropped to its edges) or any opaque pixel is dark (a shadow); and in a
+dark image, one or two dark letters on each of several light labels, dark letters so heavy that they cover more than a
+quarter of their label or half of their page, one heavy light letter alone (a bold A), and heavy light characters with
+three or more holes (田). When the background and the lettering are both darker than `threshold`, a lower `threshold`
+between the two tones reads the lettering. These rules are VectorCraft's own.
+
+The ink parts are then grouped into letters:
 
 - A part at most 0.4 times as tall as another part, overlapping it across by half the narrower width and at most 0.35
   of the taller part's height above or below it, joins the nearest such part: the dot of an i or a j, an accent, the
@@ -20558,9 +20630,10 @@ with the fonts such a search loads. Families named in `fonts` can be loaded on d
 
 The image stays. The matched letters become point type just above it, one object per matched run of a row, filled
 with the mean color of the retained letters' solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
-is not grayscale, which draws without it), with the image's opacity and blend mode. The image leaves the selection
-when any of its text became type. Letters that touch trace as one shape and stay in the image, as does light lettering
-on a dark background. An unmatched letter ends the current run, so one row can produce several objects.
+is not grayscale, which draws without it; light lettering takes the tint of that color for its darkness, which is white
+for white letters), with the image's opacity and blend mode. The image leaves the selection
+when any of its text became type. Letters that touch trace as one shape and stay in the image.
+An unmatched letter ends the current run, so one row can produce several objects.
 `imageLettersUnmatched` counts only letters that entered matching and did not become type; letters omitted by either
 processing limit are excluded. Only images selected themselves are read, not images inside a selected group.
 An image that is not editable (including through hidden or locked groups and layers), a distorted image, an image
@@ -21024,7 +21097,8 @@ Asian comma and full stop as hanging punctuation and the Bunri-Kinshi pairs; Non
 Type › Kinsoku Shori Settings… opens a dialog on the document's sets: Kinsoku Set picks one, New adds a set based on
 the choice in Based on (Hard, Soft, None or a set of the dialog), Delete takes the one picked out, the four fields edit
 its categories (inseparable sequences separated by spaces), and Unicode with Add puts the character of a code point
-(`U+3001` or `3001`) into Cannot Start Line, Cannot End Line or Hanging Punctuation. Nothing changes until OK, which
+(`U+3001` or `3001`) into Cannot Start Line, Cannot End Line or Hanging Punctuation. In the open Kinsoku Set list, the
+row menu of a set renames or deletes it; the set picked stays picked when another one is deleted. Nothing changes until OK, which
 runs `type.kinsokuSets.set`; a refused set keeps the dialog open. The Paragraph panel's Kinsoku Set lists the custom
 sets after None, Hard and Soft, and its last entry opens the dialog. Importing and exporting sets is not available.
 The help page:
@@ -21158,7 +21232,7 @@ them. A value that is not a number is refused with `` `tcyUpDown` must be a numb
 Tate-chu-yoko Settings dialog (the menu item shows with Show East Asian Options) on the values the selected characters
 share, a blank field where they differ; OK sends the values that changed and leaves a blank field's value alone. OK
 with a field that is not a length returns `Up/Down must be a number` or `Left/Right must be a number` and keeps the
-dialog open.
+dialog open. With no type selected it opens on new type's values and OK sets them (`text.newTypeStyle`).
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":12,"start":0,"end":4,"tateChuYoko":true,"tcyUpDown":2,"tcyLeftRight":-1}}}
@@ -21203,7 +21277,8 @@ outside its range is refused with `` `warichuLines` must be a whole number from 
 `` `warichuScale` must be from 10 to 100 ``, naming the key, and an unknown alignment with the list of the values. One
 undo step; a `text.setFormat` or `text.setRangeStyle` call that changes nothing records none. `ui.warichuSettings` opens the Warichu Settings dialog on the
 values the selected characters share, a blank field where they differ; OK sends the values that changed and leaves a
-blank field's value alone. Alignment is a row of icon buttons, one per `warichuAlign` value, with the Paragraph panel's
+blank field's value alone. With no type selected it opens on new type's values and OK sets them (`text.newTypeStyle`).
+Alignment is a row of icon buttons, one per `warichuAlign` value, with the Paragraph panel's
 icons for the alignments it shares; the dialog opens with none pressed when the characters differ. The row's automation
 key is `warichuSettings.warichuAlign`, and each button's key adds its id (`warichuSettings.warichuAlign.center`).
 Setting the dialog's `warichuAlign` field to a value that is not one of those ids is refused and leaves the field as it
@@ -21366,7 +21441,10 @@ per 100%. Switching the display unit preserves the stored percentages, and Q edi
 and retain their validated ranges. `ui.dialog.set` accepts `units` as `percent` or `q`; this affects the dialog only. New adds a
 font based on the one picked, Delete takes it out, Load… adds the fonts of a file, Replace… takes the fonts of a file in
 place of the dialog's and Save… writes the one picked. Custom shows the font's custom character sets: Character Set picks
-one, New adds a set based on the one picked, Delete takes it out, and Rename renames it. Character › Direct Entry adds the characters typed, and Character ›
+one, New adds a set based on the one picked, Delete takes it out, and Rename renames it. In the open Composite Font and
+Character Set lists, the row menu of a font or set renames or deletes it; the one picked stays picked when another one is deleted. New
+and Rename refuse the name of an installed font (in any case) for a composite font, and a notice names that font; a name
+that one of the document's composite fonts had when the dialog opened stays allowed. Character › Direct Entry adds the characters typed, and Character ›
 Unicode adds the characters of hexadecimal codes (`3042`, `U+3042`, several separated by spaces or commas); Add skips
 characters the set already lists. Delete takes the character picked out of the set. Show Sample (Hide Sample when it
 shows) draws the font picked in a line of sample text, with the first character of each custom set added, and a button
@@ -22193,6 +22271,35 @@ its own glyph (`text.setRangeStyle` takes it; any other value is refused). It is
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":7,"start":4,"end":6,"featureChanges":["-salt"]}}}
 ```
 
+## Character settings for new type
+
+With no type selected, the Character and OpenType panels, the Control bar's Character group (while a Type tool is in use),
+Type › Font, Type › Size, Type › Bold, Type › Italic and Type › Underline choose the character settings of the type the
+Type tools make next: point type, area type and type on a path
+([Line and character spacing](https://helpx.adobe.com/illustrator/using/line-character-spacing.html)). They do so through
+`text.newTypeStyle {reset?, …}`, which takes the character settings of `text.setRangeStyle` (`font`, `style`, `size`,
+`leading`, `tracking`, `kerning`, `baselineShift`, `hScale`, `vScale`, `rotation`, `features`, `featureChanges`,
+`language` and the others). A setting left out stays as chosen, except that a new font or style clears
+`fontAxes`. While an object of a symbol instance's art is selected, the controls set nothing. `reset: true` first goes
+back to `[Normal Character Style]`. With no setting given, the command changes nothing and returns the settings chosen. `id`,
+`start`, `end`, `story`, `keepLineGap`, `fill`, `stroke`, `keepModel`, `strokeWidth`, `strokeOptions`, `kerningBefore` and
+`glyphAlternate` are refused, naming the key.
+
+It returns `{attrs, warning?}`: `attrs` holds the settings that differ from `[Normal Character Style]`, by the names
+`charStyle.new` takes, and `warning` names a font or style that is not available. Each document keeps its own settings
+until it closes. They are not saved and record no undo step. A plug-in may not call the command.
+
+`text.create` and `text.createInPath` take such an object as `attrs`, checked as `charStyle.new` checks its own; `size`,
+`font`, `style` and `color` win over it. The Type tools fill it with the settings chosen. Without `attrs`, the two
+commands do not use the settings chosen: to make such type with a command, pass the `attrs` that `text.newTypeStyle {}`
+returns. The second call below gives its own settings instead.
+
+```json
+{"name":"run_command","arguments":{"command":"text.newTypeStyle","params":{"font":"Source Sans 3","size":24,"hScale":80,"features":["ordn","frac"]}}}
+{"name":"run_command","arguments":{"command":"text.create","params":{"x":40,"y":60,"text":"1/2","attrs":{"size":24,"features":["frac"]}}}}
+{"name":"run_command","arguments":{"command":"text.newTypeStyle","params":{"reset":true}}}
+```
+
 ## New type in a Japanese interface
 
 While the interface is in Japanese (Preferences › User Interface › Language, or `auto` on a Japanese system), new type starts with em
@@ -22837,7 +22944,10 @@ the same parameters and without a dialog, and returns `plugin.run`'s result, or 
 filter that runs in the background. For a filter with a `file` parameter it opens the dialog, as `plugin.lastFilter` does, and returns `null`. `plugin.lastFilter {}` (Last Filter…) opens its dialog with those parameters
 and filters the current selection. Switching to a different document closes the dialog. Both return an error with no document open, before a filter ran and once that filter was removed, installed
 again (the same module too) or no longer takes the parameters as they are; `plugin.dialog {id}` opens a filter's dialog with the
-parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A filter a script ran, a plug-in's own commands and live effects don't change what they run or the parameters `plugin.dialog` opens with. A plug-in that
+parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A dialog with parameters other than files also has the field `preset`: the name of the saved preset its
+values equal, else null. Setting it to a saved name applies that preset; an unknown name, or a preset whose values the
+plug-in no longer accepts, is an error. A parameter the plug-in itself names `preset` keeps the field.
+A filter a script ran, a plug-in's own commands and live effects don't change what they run or the parameters `plugin.dialog` opens with. A plug-in that
 lists `settings` or `cache` keeps settings or a cache of its own in the `Plug-ins` folder
 (VectorCraft's own caps: 256 settings and 1 MiB, 512 MiB of cache): `plugin.list` and `plugin.info` give the cache's
 size as `cacheBytes`, `plugin.clearCache {id?}` empties the cache of one plug-in or of all of them and returns
@@ -23550,8 +23660,7 @@ the group, and `object.expand` expands them, except those that Expand Appearance
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
 A placed document inside the envelope becomes its file's art. When the file cannot be read, `object.envelope.expand`
-gives its saved preview, or no art when there is no readable one, and `object.expand` fails and changes nothing. A file
-placed inside the placed one becomes its art
+gives its preview, and `object.expand` fails and changes nothing. A file placed inside the placed one becomes its art
 too. When that file cannot be read, both commands give its saved preview if there is a readable one, but `object.expand`
 can fail instead, changing nothing, when it also expands symbol instances. When neither the file nor the preview of a
 document placed directly in the envelope can be read, both commands fail and change nothing. `object.expand` also fails

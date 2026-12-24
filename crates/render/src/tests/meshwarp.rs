@@ -478,6 +478,20 @@ fn outline_mode_paints_a_distorted_images_pixels_once_where_its_pieces_overlap()
     assert_eq!(off, vec![], "outline alpha against preview alpha");
 }
 
+/// The sides kept for the pieces of bent images do not keep the pieces: they are freed when the
+/// cache that counts their bytes drops them.
+#[test]
+fn the_kept_sides_of_warp_pieces_do_not_hold_the_pieces() {
+    // GUARDS: the entry for the sides owned the images too and counted only the bytes of the sides.
+    let d = warped(&|p| p, false, false, |_| {});
+    let mut r = Renderer::new();
+    r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { background: None, ..Default::default() });
+    assert_eq!((r.live.warp_images.len(), r.live.warp_edges.len()), (1, 1));
+    let images = Arc::downgrade(r.live.warp_images.used_in(r.stamp).next().unwrap());
+    r.live.warp_images.clear();
+    assert!(images.upgrade().is_none(), "the sides keep the images");
+}
+
 /// The canvas cuts a distorted image's mesh for the view's scale: more pieces zoomed in, fewer
 /// zoomed out, than the mesh files and print take.
 #[test]

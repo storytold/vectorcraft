@@ -7,6 +7,7 @@ use super::*;
 mod clipfx;
 mod imageoutline;
 mod loneanchor;
+mod maskart;
 mod painted;
 mod placedfx;
 mod rasterfollow;

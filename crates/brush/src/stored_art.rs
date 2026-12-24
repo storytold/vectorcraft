@@ -10,7 +10,8 @@ use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::{Brush, BrushKind, DOC_KEY};
 
-/// The brushes of a document's stored library whose art holds images or placed documents.
+/// The brushes of a document's stored library whose art holds images or placed documents
+/// ([`StoredArt::read`]), or graphs too ([`StoredArt::read_with_graphs`]).
 #[derive(Default)]
 pub struct StoredArt {
     entries: Vec<Entry>,
@@ -18,7 +19,7 @@ pub struct StoredArt {
     read_entries: usize,
 }
 
-/// A library entry whose brush's art holds images or placed documents.
+/// A library entry that [`StoredArt`] holds.
 struct Entry {
     /// Its index in the stored library.
     slot: usize,
@@ -57,6 +58,13 @@ pub(crate) fn holds_files(n: &Node) -> bool {
     found
 }
 
+/// Whether `n` or its subtree, opacity-mask art included, holds a graph.
+fn holds_graph(n: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found |= c.extras().graph.is_some());
+    found
+}
+
 impl StoredArt {
     /// The brushes of `doc`'s stored library whose art holds an image or a placed document (opacity
     /// masks included). An entry that does not read as a brush is left out, and so is left as it
@@ -64,13 +72,24 @@ impl StoredArt {
     /// `{kind: "brush", name, index, tile?}`, with the name and index the brush has in the library as
     /// the Brushes panel lists it ([`crate::library`], a repeated name numbered).
     pub fn read(doc: &Document) -> Self {
+        Self::read_where(doc, holds_files)
+    }
+
+    /// [`Self::read`] with the brushes whose art holds a graph too, for a save, which looks for the
+    /// designs that the document's graphs name.
+    pub fn read_with_graphs(doc: &Document) -> Self {
+        Self::read_where(doc, |n| holds_files(n) || holds_graph(n))
+    }
+
+    /// The brushes of `doc`'s stored library with a root of art that `wanted` holds for.
+    fn read_where(doc: &Document, wanted: impl Fn(&Node) -> bool) -> Self {
         let Some(stored) = doc.unknown.get(DOC_KEY) else { return Self::default() };
         let Some(list) = stored.as_array() else { return Self::default() };
         let listed = crate::parse_library(stored);
         let parsed = list.iter().enumerate().filter_map(|(slot, raw)| Brush::from_json(raw.clone()).ok().map(|b| (slot, raw, b)));
         let mut entries = vec![];
         for (index, (slot, raw, brush)) in parsed.enumerate() {
-            if !brush.art().into_iter().any(holds_files) {
+            if !brush.art().into_iter().any(&wanted) {
                 continue;
             }
             let name = listed.get(index).map_or(brush.name.as_str(), |b| b.name.as_str());
@@ -107,7 +126,7 @@ impl StoredArt {
         }
     }
 
-    /// No stored brush's art holds an image or a placed document.
+    /// No stored brush has art that was read.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

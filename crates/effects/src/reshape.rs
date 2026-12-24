@@ -1804,7 +1804,14 @@ fn outline_art_with(
         },
         NodeKind::SymbolInstance { symbol, xf } => {
             let mut a = match symbols {
-                Some(d) => d.place_symbol_art(symbol, symbol_art?, *xf)?,
+                Some(d) => {
+                    let source = symbol_art?;
+                    // The caller charges the art itself, and 9-slice guides can cut it into more.
+                    d.place_symbol_art_reserving(symbol, source, *xf, |most| {
+                        let most = usize::try_from(most).unwrap_or(usize::MAX);
+                        vectorcraft_doc::live::reserve_placement_work(|| most.saturating_sub(source.count_with_masks()))
+                    })?
+                }
                 None => {
                     let mut a = symbol_art?.clone();
                     a.transform(*xf, false);
@@ -1899,7 +1906,8 @@ impl SymbolNodes {
         self.charge_count(art.count_with_masks() as u64)
     }
 
-    fn charge_count(&self, count: u64) -> bool {
+    /// Count `count` more objects, as [`Self::charge`] counts those of art.
+    pub(crate) fn charge_count(&self, count: u64) -> bool {
         let total = self.0.get().saturating_add(count);
         let fits = total <= SYMBOL_ART_MAX_NODES;
         self.0.set(if fits { total } else { u64::MAX });
@@ -3939,16 +3947,11 @@ impl Step<'_> {
             }
             let stage = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
             let ctx = GeomContext { seed, stage, ..GeomContext::of(leaf) };
-            let Some(out) = apply_one(&e.id, params, &path, bounds, &ctx, room, self.strict) else {
+            let Some(out) = charging_members(|| apply_one(&e.id, params, &path, bounds, &ctx, room, self.strict)) else {
                 kept_ids.insert(leaf.id);
                 kept_leaves.insert(at);
                 return;
             };
-            if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&out)) {
-                kept_ids.insert(leaf.id);
-                kept_leaves.insert(at);
-                return;
-            }
             took = true;
             // A Transform effect's copies of a path are subpaths of it, each with the path's anchors.
             if counts(leaf.id)
@@ -4555,6 +4558,8 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
         if nodes > crate::distort::MAX_COPY_OBJECTS || !vectorcraft_doc::live::reserve_placement_work(|| one) {
             break;
         }
+        #[cfg(test)]
+        crate::distort::COPIES_MADE.with(|n| n.set(n.get() + 1));
         let mut copy = drawn.clone();
         copy.transform(xf, scaling);
         let cost = copy_cost(&copy);
@@ -4609,6 +4614,8 @@ fn copy_leaf(leaf: &mut Node, path: &PathData, m: Affine, copies: usize, scaling
         }
         // A copy scaled up is drawn with more lines.
         let moved = path.transformed(xf);
+        #[cfg(test)]
+        crate::distort::COPIES_MADE.with(|n| n.set(n.get() + 1));
         let mut copy = leaf.clone();
         copy.transform(xf, scaling);
         keep_listed(&mut copy, kept);
@@ -4964,10 +4971,20 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         let room = limit.minus(*used);
         // The fill's or stroke's gradient follows the geometry effects before the Transform effect.
         let mut carry = crate::Carry::default();
-        let g = if crate::has_geometry(before) && !path.is_empty() {
-            crate::geometry::apply_geometry_carrying_within(before, &path, bounds, &ctx.item(item), room, Some(&mut carry))
-        } else {
-            path.clone()
+        let reshaped = crate::has_geometry(before) && !path.is_empty();
+        // A limit on the work takes the copies in the geometry as they are made. The members it
+        // becomes are charged with them, not again below.
+        let charged = reshaped && vectorcraft_doc::live::counts_work();
+        let mut geometry = || {
+            if reshaped {
+                crate::geometry::apply_geometry_carrying_within(before, &path, bounds, &ctx.item(item), room, Some(&mut carry))
+            } else {
+                path.clone()
+            }
+        };
+        let Some(g) = (if charged { charging_members(|| Some(geometry())) } else { Some(geometry()) }) else {
+            *used = used_before;
+            return;
         };
         let Some(tb) = g.bounds() else { continue };
         let mut params = merged_params(&fx[at].id, &fx[at].params);
@@ -5034,7 +5051,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
                 built
             } else {
                 crate::note_incomplete_effect();
-                if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
+                if !charged && !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
                     *used = used_before;
                     return;
                 }
@@ -5048,7 +5065,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             pieces.push(Arc::new(p));
             continue;
         }
-        if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
+        if !charged && !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
             *used = used_before;
             return;
         }
@@ -5508,10 +5525,9 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
     };
     let ctx = GeomContext { stroke, rule, seed: at.seed, appearance: Some(appearance), item: Some(index), doc: at.doc, stage: Some(at.stage) };
     let mut carry = crate::Carry::default();
-    let out = crate::geometry::apply_geometry_carrying_within(std::slice::from_ref(e), &path, at.bounds, &ctx, room, Some(&mut carry));
-    if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&out)) {
-        return None;
-    }
+    let out = charging_members(|| {
+        Some(crate::geometry::apply_geometry_carrying_within(std::slice::from_ref(e), &path, at.bounds, &ctx, room, Some(&mut carry)))
+    })?;
     let made = Budget::of(&out);
     // The fill's or stroke's gradient follows the effect as the object's does.
     if carry.moves(&leaf.appearance) {
@@ -6234,6 +6250,8 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
                 break;
             }
             xf *= m;
+            #[cfg(test)]
+            crate::distort::COPIES_MADE.with(|n| n.set(n.get() + 1));
             let copy = placed(xf);
             if !copy.geometric_bounds().is_some_and(crate::distort::within_reach) {
                 break;
@@ -6313,6 +6331,13 @@ pub(crate) fn leaf_geometry(n: &Node) -> Option<(PathData, FillRule)> {
 fn compound_members(path: &PathData) -> usize {
     let count = path.subpaths.len();
     if count > 1 { count } else { 0 }
+}
+
+/// The path a geometry effect makes in `make`, with the members of the compound path it becomes
+/// charged to the placement limit as far as making its copies did not reserve them. `None` as well
+/// when the limit refuses them.
+fn charging_members(make: impl FnOnce() -> Option<PathData>) -> Option<PathData> {
+    vectorcraft_doc::live::charging_unreserved(make, |out| out.as_ref().map_or(0, compound_members)).flatten()
 }
 
 /// Replace the geometry of path or compound `n` (a compound when `path` has several subpaths).

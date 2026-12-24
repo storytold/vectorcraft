@@ -440,8 +440,9 @@ fn type_rgb_paints_read_back_unchanged_in_a_wide_gamut_working_space() {
 }
 
 /// With a working RGB space other than sRGB, a Lab fill, a Lab gradient stop, type filled with a
-/// Lab color and a freeform gradient's average color are written as RGB values in the working RGB
-/// space, so they read back as RGB colors that show as the colors they were written for.
+/// Lab color, a gradient mesh's Lab points and a freeform gradient's average color are written as RGB
+/// values in the working RGB space, so they read back as RGB colors that show as the colors they were
+/// written for.
 #[test]
 fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
     const CHILD: &str = "VECTORCRAFT_TEST_AI_EDITING_WIDE_GAMUT_LAB";
@@ -484,6 +485,8 @@ fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
         vec![AppearanceItem::Fill(FillLayer::new(gradient_paint(free, None, None)))],
     );
     doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let n = mesh_node(&mut doc, grid_mesh(Rect::new(100.0, 10.0, 120.0, 30.0), 1, 1, |_, _| fill));
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
     let average = {
         let (a, b) = (a.to_rgb(), b.to_rgb());
         [0, 1, 2].map(|i| (a[i] + b[i]) / 2.0)
@@ -495,9 +498,15 @@ fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
         assert!(g.iter().zip(want).all(|(a, b)| (a - b).abs() < 2e-3), "{what} {got:?} shows as {g:?}, not {want:?}");
     };
     let mut solids = vec![(fill.to_rgb(), "fill"), (average, "freeform gradient's average")].into_iter();
-    let (mut stops, mut runs) = (0, 0);
+    let (mut stops, mut runs, mut points) = (0, 0, 0);
     for n in back.layers[0].children().unwrap() {
         match (&n.kind, n.appearance.fill_paint()) {
+            (NodeKind::Mesh(m), _) => {
+                for p in &m.points {
+                    shows_as(p.color, fill.to_rgb(), "mesh point");
+                    points += 1;
+                }
+            }
             (NodeKind::Text(t), _) => {
                 for r in &t.runs {
                     let Paint::Solid { color, .. } = r.style.fill else { panic!("type fill {:?}", r.style.fill) };
@@ -517,7 +526,7 @@ fn lab_paints_read_back_as_the_same_color_in_a_wide_gamut_working_space() {
             (_, p) => panic!("unexpected paint {p:?}"),
         }
     }
-    assert_eq!((solids.len(), stops), (0, 1));
+    assert_eq!((solids.len(), stops, points), (0, 1, 4));
     assert!(runs > 0, "the type is read back as type");
 }
 
@@ -11921,7 +11930,8 @@ fn the_pieces_of_an_opaque_warped_image_are_cut_by_its_outline_as_one() {
         let group = &back.layers[0].children().unwrap()[0];
         let parts: Vec<usize> = group.children().unwrap().iter().map(|c| c.children().map_or(0, Vec::len)).collect();
         assert_eq!(parts, members, "scale {scale}");
-        assert!(group.children().unwrap().iter().all(|c| c.clips()), "scale {scale}");
+        let clips: Vec<bool> = group.children().unwrap().iter().map(|c| c.clips()).collect();
+        assert_eq!(clips, vec![true; members.len()], "scale {scale}");
         let hidden: Vec<usize> = group.children().unwrap().iter().enumerate().filter(|(_, c)| !c.visible).map(|(i, _)| i).collect();
         assert_eq!(hidden, if reshaped { vec![1] } else { vec![] }, "scale {scale}");
         assert!(group.locked && group.children().unwrap().iter().all(|c| !c.locked), "scale {scale}");
@@ -11950,6 +11960,78 @@ fn the_pieces_of_a_deep_warped_image_keep_their_clipping_paths() {
         assert_eq!(parts.len(), members, "inside {around} groups");
         let pieces = parts.iter().filter(|c| c.clips() && c.children().is_some_and(|c| c.len() == 2)).count();
         assert_eq!(pieces, 32, "inside {around} groups");
+    }
+}
+
+/// A piece that the warp squeezed to a line can hold hidden art deeper than its clipping path. It is
+/// written outside the clipping group around the other pieces when that group would put the art too
+/// deep for the document that reads it.
+#[test]
+fn deep_hidden_art_in_a_squeezed_piece_keeps_its_clipping_path() {
+    // GUARDS: with one more group around it, the hidden clipping group read back without its path.
+    // Inside 27 groups on a layer, the pieces' own clipping paths fit in one more group.
+    for around in [26, 27] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let mut warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, false);
+            let square = shapes::rectangle(Rect::new(30.0, 20.0, 40.0, 30.0));
+            let mut clip = Node::path(d.alloc_id(), square.clone(), Default::default());
+            clip.set_clipping_path(true);
+            let filled = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let children = vec![Arc::new(clip), Arc::new(filled)];
+            let mut hidden = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+            hidden.visible = false;
+            let piece = Arc::make_mut(&mut warped.children_mut().unwrap()[13]);
+            let parts = piece.children_mut().unwrap();
+            let NodeKind::Image(im) = &mut Arc::make_mut(&mut parts[1]).kind else { panic!("not an image") };
+            im.xf = Affine::new([2.0, 0.0, 0.0, 0.0, 20.0, 30.0]);
+            parts.push(Arc::new(hidden));
+            (0..around).fold(warped, |n, _| Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n)], clip: false }))
+        });
+        let back = read_back(&doc);
+        let mut hidden = vec![];
+        back.layers[0].walk(&mut |n| {
+            if let Some(children) = n.children().filter(|_| !n.visible) {
+                hidden.push((n.clips(), children.len()));
+            }
+        });
+        assert_eq!(hidden, [(true, 2)], "inside {around} groups");
+    }
+}
+
+/// A piece that the warp squeezed to a line can hold a hidden warped image. The pieces of that image
+/// are in a clipping group of their own only where their clipping paths fit under both groups.
+#[test]
+fn the_pieces_of_a_warped_image_hidden_in_a_piece_keep_their_clipping_paths() {
+    // GUARDS: the clipping group around the outer pieces wasn't counted, so inside 25 groups the
+    // hidden pieces read back without their clipping paths.
+    for (around, members) in [(24, 33), (25, 32)] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let mut warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, false);
+            let hidden = Node { visible: false, ..d.reid(&warped) };
+            let piece = Arc::make_mut(&mut warped.children_mut().unwrap()[13]);
+            let parts = piece.children_mut().unwrap();
+            let NodeKind::Image(im) = &mut Arc::make_mut(&mut parts[1]).kind else { panic!("not an image") };
+            im.xf = Affine::new([2.0, 0.0, 0.0, 0.0, 20.0, 30.0]);
+            parts.push(Arc::new(hidden));
+            (0..around).fold(warped, |n, _| Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n)], clip: false }))
+        });
+        let back = read_back(&doc);
+        let mut hidden = vec![];
+        back.layers[0].walk(&mut |n| {
+            if let Some(mut children) = n.children().filter(|_| !n.visible) {
+                // The clipping group around the pieces, when there is one.
+                if let [only] = children.as_slice() {
+                    children = only.children().unwrap();
+                }
+                let pieces = children.iter().filter(|c| c.clips() && c.children().is_some_and(|c| c.len() == 2)).count();
+                hidden.push((children.len(), pieces));
+            }
+        });
+        assert_eq!(hidden, [(members, 32)], "inside {around} groups");
     }
 }
 
@@ -19278,71 +19360,178 @@ fn filled_paths(nodes: &[Arc<Node>], out: &mut Vec<(Rect, Color)>) {
     }
 }
 
+/// A 1 × 1 mesh over `r`, without handles, whose bottom right point is dragged across the patch's
+/// diagonal: the patch folds there, and its other three corners still turn as before.
+fn folded_at_a_corner(r: Rect) -> GradientMesh {
+    let mut m = grid_mesh(r, 1, 1, |_, c| Color::rgb(0.5 * c as f32, 0.0, 0.0));
+    m.points[3].p = craft_geom::Point::new(r.x0 + 10.0, r.y0 + 10.0);
+    without_handles(&mut m);
+    m
+}
+
+fn without_handles(m: &mut GradientMesh) {
+    for p in &mut m.points {
+        p.handles = [craft_geom::Vec2::ZERO; 4];
+    }
+}
+
+/// `doc`'s one mesh is written as a mesh, without the warning about drawn looks, and is read back
+/// from the editing data as the mesh `want` ([`assert_mesh_exact`]).
+fn assert_mesh_kept(doc: &Document, want: &GradientMesh, what: &str) {
+    let out = export_ai_editing(doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::MESHES), "{what}: {:?}", out.warnings);
+    let back = meshes_in(&read_back(doc));
+    assert_eq!(back.len(), 1, "{what}: one mesh read back");
+    assert_mesh_exact(mesh_of(&back[0]), want, what);
+}
+
+/// A mesh with points in Lab colors, beside one in a CMYK color, is written as a mesh and comes back
+/// with those points in the RGB colors they show as, each patch's middle showing the color it showed.
+#[test]
+fn mesh_points_in_lab_colors_are_read_back_in_rgb() {
+    let m = grid_mesh(Rect::new(20.0, 20.0, 120.0, 220.0), 2, 1, |r, c| match (r, c) {
+        (0, 0) => MINT,
+        (0, _) => Color::lab(60.0, 20.0, -30.0),
+        (1, 0) => Color::lab(45.0, -25.0, 15.0),
+        _ => Color::cmyk(0.1, 0.6, 0.2, 0.05),
+    });
+    let mut want = m.clone();
+    for p in &mut want.points {
+        if let Color::Lab { .. } = p.color {
+            let [r, g, b] = p.color.to_rgb();
+            p.color = Color::rgb(r, g, b);
+        }
+    }
+    let doc = mesh_document(|doc| mesh_node(doc, m.clone()));
+    assert_mesh_kept(&doc, &want, "Lab points");
+    let back = meshes_in(&read_back(&doc));
+    for r in 0..2 {
+        let (shown, read) = (m.color_at(r, 0, 0.5, 0.5).0.to_rgb(), mesh_of(&back[0]).color_at(r, 0, 0.5, 0.5).0.to_rgb());
+        for i in 0..3 {
+            assert!((shown[i] - read[i]).abs() < 2e-3, "patch {r}'s middle shows {read:?}, not {shown:?}");
+        }
+    }
+}
+
+/// A 1 × 1 mesh whose left points are the global Lab swatch `Tone` of `full` and whose right points
+/// are its `tint` (0 to 1). With `spot`, the swatch is a spot color.
+fn lab_swatch_mesh(full: Color, tint: f32, spot: bool) -> Document {
+    let mut doc = mesh_document(|doc| {
+        let mut m = grid_mesh(Rect::new(20.0, 20.0, 120.0, 120.0), 1, 1, |_, _| full);
+        for (i, p) in m.points.iter_mut().enumerate() {
+            p.set_paint(&linked("Tone", full, if i % 2 == 0 { 1.0 } else { tint }));
+        }
+        mesh_node(doc, m)
+    });
+    let mut swatches: Vec<Swatch> = doc.swatches.iter().cloned().collect();
+    swatches.push(Swatch { name: "Tone".into(), paint: solid(full), global: true, spot });
+    doc.swatches = swatches.into();
+    doc
+}
+
+/// Points linked to one Lab swatch mix in Lab, and written in RGB they mix in RGB. A mesh of a soft
+/// swatch, where both show nearly the same colors, is written as a mesh. Others are written as their
+/// drawn look, with a warning: one of a deep blue, where the red in the middle would be about ten
+/// 8-bit steps lower; one of a dark purple, where a color would be clearly off part of the way along
+/// but hardly in the middle; one of a cyan that RGB can't show; one of a spot color, whose ink the
+/// drawn look keeps; and one of a CMYK swatch beside white Lab points, which mix as inks.
+#[test]
+fn a_mesh_of_a_lab_swatch_is_kept_when_it_shows_the_same_colors() {
+    let tone = Color::lab(60.0, 20.0, -30.0);
+    let soft = lab_swatch_mesh(tone, 0.2, false);
+    let mut want = mesh_of(&meshes_in(&soft)[0]).clone();
+    for p in &mut want.points {
+        let [r, g, b] = p.color.to_rgb();
+        p.color = Color::rgb(r, g, b);
+    }
+    assert_mesh_kept(&soft, &want, "soft swatch");
+    let beside_white = mesh_document(|doc| {
+        let ink = Color::cmyk(1.0, 0.8, 0.0, 0.2);
+        let mut m = grid_mesh(Rect::new(20.0, 20.0, 120.0, 120.0), 1, 1, |_, c| if c == 0 { ink } else { Color::lab(100.0, 0.0, 0.0) });
+        for p in m.points.iter_mut().step_by(2) {
+            p.set_paint(&linked("Ink", ink, 1.0));
+        }
+        mesh_node(doc, m)
+    });
+    for (what, doc) in [
+        ("inks beside white", beside_white),
+        ("deep blue", lab_swatch_mesh(Color::lab(35.0, 40.0, -80.0), 0.2, false)),
+        ("dark purple", lab_swatch_mesh(Color::lab(20.0, 45.0, -50.0), 0.0, false)),
+        ("a cyan RGB can't show", lab_swatch_mesh(Color::lab(55.0, -37.0, -50.0), 1.0, false)),
+        ("spot color", lab_swatch_mesh(tone, 0.2, true)),
+    ] {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::MESHES), "{what}: {:?}", out.warnings);
+        assert!(!holds_a_mesh(&read_back(&doc)), "{what}");
+    }
+}
+
+/// Folded meshes are written as meshes with their rows and columns in order, so what lies on top
+/// where they cover themselves stays on top: a patch folded back over the one beside it, a patch
+/// folded at one corner by a point dragged across it or by handles that cross; and a mesh with a
+/// patch of no width, which has no angles.
+#[test]
+fn folded_meshes_are_read_back_as_they_are() {
+    let r = Rect::new(20.0, 20.0, 120.0, 120.0);
+    let red = |_: usize, c: usize| Color::rgb(0.5 * c as f32, 0.0, 0.0);
+    let mut back_over = grid_mesh(r, 1, 2, red);
+    let mut no_width = grid_mesh(r, 1, 2, red);
+    for row in 0..2 {
+        back_over.points[row * 3 + 2].p.x = 40.0;
+        no_width.points[row * 3 + 1].p.x = 120.0;
+    }
+    without_handles(&mut back_over);
+    without_handles(&mut no_width);
+    let mut crossed = grid_mesh(r, 1, 1, red);
+    without_handles(&mut crossed);
+    // The top left point's handle towards the point below leans right of the one towards the point
+    // beside it. The corners stay put.
+    crossed.points[0].handles[H_DOWN] = craft_geom::Vec2::new(30.0, 10.0);
+    crossed.points[0].handles[H_RIGHT] = craft_geom::Vec2::new(10.0, 30.0);
+    for (name, m) in [
+        ("folded over the patch beside it", back_over),
+        ("folded at a corner", folded_at_a_corner(r)),
+        ("handles crossed", crossed),
+        ("a patch of no width", no_width),
+    ] {
+        let doc = mesh_document(|doc| mesh_node(doc, m.clone()));
+        assert_mesh_kept(&doc, &m, name);
+    }
+}
+
+/// Meshes of up to 256 rows and columns are written as meshes.
+#[test]
+fn very_large_meshes_are_read_back_as_they_are() {
+    for (rows, cols) in [(256, 1), (1, 256), (130, 130)] {
+        let m = grid_mesh(Rect::new(20.0, 20.0, 380.0, 380.0), rows, cols, |r, c| Color::gray((r + c) as f32 / (rows + cols) as f32));
+        let doc = mesh_document(|doc| mesh_node(doc, m.clone()));
+        assert_mesh_kept(&doc, &m, &format!("{rows} × {cols}"));
+    }
+}
+
 /// Meshes the reader wouldn't read back as they are, and meshes in places where the writer doesn't
-/// write them as meshes, are written as their drawn look, with a warning: a point in a Lab color;
-/// more than 128 rows (129); more than 128 columns (129); a mesh whose points all lie in one place
-/// (the reader takes its rows for columns); a folded mesh, whose patches turn different ways; a
-/// patch folded at one corner, by a point dragged across it or by handles that cross; a mesh
-/// in art cut to a clipping object; and a mesh on a large canvas. The drawn look reads back as
+/// write them as meshes, are written as their drawn look, with a warning: more than 256 rows (257);
+/// more than 256 columns (257); a folded mesh that is also reflected, so most of its corners turn the
+/// other way; a mesh whose points all lie in one place (none of its corners has an angle); a mesh in
+/// art cut to a clipping object; and a mesh on a large canvas. The drawn look reads back as
 /// filled paths in more than one color covering the mesh's box, and no mesh.
 #[test]
 fn meshes_the_reader_cant_read_are_written_as_their_drawn_look() {
     let r = Rect::new(20.0, 20.0, 120.0, 120.0);
     let mut cases: Vec<(&str, Document)> = vec![
         (
-            "Lab point",
+            "257 rows",
+            mesh_document(|doc| mesh_node(doc, grid_mesh(Rect::new(20.0, 20.0, 120.0, 300.0), 257, 1, |r, _| Color::gray(r as f32 / 257.0)))),
+        ),
+        (
+            "257 columns",
+            mesh_document(|doc| mesh_node(doc, grid_mesh(Rect::new(20.0, 20.0, 300.0, 120.0), 1, 257, |_, c| Color::gray(c as f32 / 257.0)))),
+        ),
+        (
+            "folded and mostly turned over",
             mesh_document(|doc| {
-                let mut m = grid_mesh(r, 1, 1, |_, _| Color::rgb(0.2, 0.4, 0.6));
-                m.points[3].color = MINT;
-                mesh_node(doc, m)
-            }),
-        ),
-        (
-            "129 rows",
-            mesh_document(|doc| mesh_node(doc, grid_mesh(Rect::new(20.0, 20.0, 120.0, 300.0), 129, 1, |r, _| Color::gray(r as f32 / 129.0)))),
-        ),
-        (
-            "129 columns",
-            mesh_document(|doc| mesh_node(doc, grid_mesh(Rect::new(20.0, 20.0, 300.0, 120.0), 1, 129, |_, c| Color::gray(c as f32 / 129.0)))),
-        ),
-        (
-            "folded",
-            mesh_document(|doc| {
-                let mut m = grid_mesh(r, 1, 2, |_, c| Color::rgb(0.5 * c as f32, 0.0, 0.0));
-                // The right column's points fold back over the left patch; the edges are straight.
-                for row in 0..2 {
-                    m.points[row * 3 + 2].p = craft_geom::Point::new(40.0, m.points[row * 3 + 2].p.y);
-                }
-                for p in &mut m.points {
-                    p.handles = [craft_geom::Vec2::ZERO; 4];
-                }
-                mesh_node(doc, m)
-            }),
-        ),
-        (
-            "folded at a corner",
-            mesh_document(|doc| {
-                let mut m = grid_mesh(r, 1, 1, |_, c| Color::rgb(0.5 * c as f32, 0.0, 0.0));
-                // The bottom right point is dragged across the patch's diagonal; its top left corner
-                // still turns as before.
-                m.points[3].p = craft_geom::Point::new(30.0, 30.0);
-                for p in &mut m.points {
-                    p.handles = [craft_geom::Vec2::ZERO; 4];
-                }
-                mesh_node(doc, m)
-            }),
-        ),
-        (
-            "handles crossed",
-            mesh_document(|doc| {
-                let mut m = grid_mesh(r, 1, 1, |_, c| Color::rgb(0.5 * c as f32, 0.0, 0.0));
-                // The top left point's handles cross inside the patch: the one towards the point
-                // below leans right of the one towards the point beside it. The corners stay put.
-                for p in &mut m.points {
-                    p.handles = [craft_geom::Vec2::ZERO; 4];
-                }
-                m.points[0].handles[vectorcraft_doc::live::H_DOWN] = craft_geom::Vec2::new(30.0, 10.0);
-                m.points[0].handles[vectorcraft_doc::live::H_RIGHT] = craft_geom::Vec2::new(10.0, 30.0);
+                let mut m = folded_at_a_corner(r);
+                m.transform(Affine::new([-1.0, 0.0, 0.0, 1.0, 140.0, 0.0]));
                 mesh_node(doc, m)
             }),
         ),
@@ -19569,8 +19758,8 @@ fn a_mesh_in_a_symbol_is_written_about_the_canvas_point_of_the_origin() {
 }
 
 /// A mesh eight levels down in art written in place of symbol instances (where deeper art is left
-/// out) is written as a mesh: it holds no objects of its own. A folded one there is written as its
-/// drawn look, whose paths hold nothing either.
+/// out) is written as a mesh: it holds no objects of its own. One there that is folded and reflected
+/// is written as its drawn look, whose paths hold nothing either.
 #[test]
 fn a_mesh_eight_levels_down_is_written_as_a_mesh() {
     let nested = |fold: bool| {
@@ -19581,6 +19770,7 @@ fn a_mesh_eight_levels_down_is_written_as_a_mesh() {
                 for row in 0..2 {
                     m.points[row * 3 + 2].p.x = 10.0;
                 }
+                m.transform(Affine::new([-1.0, 0.0, 0.0, 1.0, 60.0, 0.0]));
             }
             let m = mesh_node(doc, m);
             doc.symbols.push(Symbol { dynamic: false, name: "S0".into(), art: Arc::new(m) });

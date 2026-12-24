@@ -797,6 +797,7 @@ impl Session {
                 restored
             }
         });
+        let new_type_attrs = crate::cmd::newtype::in_setup(st, &st.new_type_attrs);
         let cx = ToolContext {
             doc,
             ruler_origin: doc.ruler_origin_for(view.artboard),
@@ -888,6 +889,7 @@ impl Session {
             pen_rubber_band: self.prefs.pen_rubber_band,
             curvature_rubber_band: self.prefs.curvature_rubber_band,
             placeholder_text: self.prefs.placeholder_text,
+            new_type_attrs: Some(&*new_type_attrs).filter(|attrs| !attrs.is_empty()),
             typed_lists: self.prefs.typed_lists,
             smart_guide_color: rgb(&self.prefs.smart_guide_color, vectorcraft_tools::guides::MAGENTA),
             alignment_guides: self.prefs.alignment_guides,
@@ -903,6 +905,7 @@ impl Session {
             rotation_level_guides: self.prefs.rotation_level_guides,
             snap_to_last_location: self.prefs.snap_to_last_location,
             snap_moved_nearest: self.prefs.snap_moved_nearest,
+            snap_moved_tangent: self.prefs.snap_moved_tangent,
             snap_scope: vectorcraft_tools::guides::SnapScope {
                 // Pattern, opacity mask and symbol editing draw on a layer of their own, which may
                 // lie off every artboard: the artboard limit leaves them alone.
@@ -3053,6 +3056,7 @@ impl Session {
                 it.text_place,
                 it.text_place_on_baseline.clone(),
                 it.repeater_last.clone(),
+                it.preview_run,
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -3088,6 +3092,7 @@ impl Session {
                 it.text_place = interaction_fields.8;
                 it.text_place_on_baseline = interaction_fields.9;
                 it.repeater_last = interaction_fields.10;
+                it.preview_run = interaction_fields.11;
             }
             let uid = st.uid;
             self.restore_interaction_mesh_picks(uid);

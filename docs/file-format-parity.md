@@ -247,11 +247,13 @@ private editing data. VectorCraft:
   objects, brushed strokes), blends whose art would pass the most objects VectorCraft's reader reads, and every blend
   on a large canvas. Gradient meshes are written as meshes: each mesh point's place, color, opacity and handles, patch by
   patch; a reflected mesh is written with its columns in reverse order, and opens with each row's points in reverse
-  order. Meshes with a point in a Lab color, with
-  more than 128 rows or columns, folded meshes (patches whose corners turn different ways), meshes VectorCraft's reader
-  wouldn't open as they are drawn, meshes in pattern tiles and in art cut to a clipping object, and every mesh on a
-  large canvas are written as their drawn look with a warning. In a symbol's art, an envelope's contents are written in
-  the canvas's space with y down.
+  order. Mesh points are written without their links to swatches, and a point in a Lab color in RGB, as a Lab fill is.
+  Where the colors between the points of a mesh with a Lab point would then show more than three 8-bit steps off, the
+  mesh is written as its drawn look. A folded mesh (patches whose corners turn different ways) keeps its rows and
+  columns in order, so the same part of it lies on top. Meshes with a point in a Lab spot color or in a Lab
+  swatch's color that RGB can't show, with more than 256 rows or columns, folded meshes that are mostly turned over,
+  meshes VectorCraft's reader wouldn't open as they are drawn, meshes in pattern tiles and in art cut to a clipping
+  object, and every mesh on a large canvas are written as their drawn look with a warning. In a symbol's art, an envelope's contents are written in the canvas's space with y down.
   Point type, area type (with its rows, columns,
   gutters and first baseline, threaded frames included) and type on a path are written as text: a text object for
   each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
@@ -438,7 +440,7 @@ An object in a pattern's art or in a brush's art takes the file's art styles in 
 
 Names in the editing data that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles, swatches, brushes, symbols, variables and data sets) are read as Windows-1252 unless `legacyNameEncoding` (`convert --legacy-name-encoding`) picks `macintosh`, `windows-949`, `shift_jis`, `gbk` or `big5`; the open result's warnings list the first three such names as read and count the rest. The text values of data sets are read in the same encoding.
 
-Gradient meshes in the editing data keep each point's own color where a patch's corners differ in color model. In a symbol's art, a gradient mesh's corners and an envelope's grid are read in the space an image's matrix is read in there, and an envelope's contents in its dictionary in the canvas's space with y down. In a file without a template box such a mesh or grid is not read, and its symbol's instances open as the page draws them, as with an image there. An envelope in a symbol's art whose grid and contents are in the symbol's own space, as earlier VectorCraft builds wrote them, opens as the art it draws.
+Gradient meshes in the editing data keep each point's own color where a patch's corners differ in color model. A mesh whose patches give a point they share different colors or opacities (more than half an 8-bit step apart, or in different color models) opens as a group of its patches, each with its own, with a warning; one of more than 16,384 patches is not read, as with patches that don't meet. In a symbol's art, a gradient mesh's corners and an envelope's grid are read in the space an image's matrix is read in there, and an envelope's contents in its dictionary in the canvas's space with y down. In a file without a template box such a mesh or grid is not read, and its symbol's instances open as the page draws them, as with an image there. An envelope in a symbol's art whose grid and contents are in the symbol's own space, as earlier VectorCraft builds wrote them, opens as the art it draws.
 
 ## Format by format
 

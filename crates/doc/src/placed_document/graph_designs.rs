@@ -191,7 +191,7 @@ fn same(a: &Node, b: &Node) -> bool {
 #[cfg(test)]
 mod tests {
     use craft_geom::{Affine, Rect, shapes};
-    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_color::{Color, Gradient, GradientPaint, Paint, Swatch};
 
     use super::super::{PageBox, PlacedDocument, prime};
     use super::*;
@@ -446,6 +446,91 @@ mod tests {
             });
             assert_eq!(named.collect::<Vec<_>>(), want, "{own}");
         }
+    }
+
+    /// Colors of a placed file that link to a swatch the document defines differently keep their look
+    /// without the link in a save for an older version: in the file's art, symbols, patterns and
+    /// designs, and in the swatches it brings. The other links stay, also when the file is placed twice.
+    #[test]
+    fn placed_colors_do_not_link_to_other_swatches_of_the_document() {
+        fn links(n: &Node) -> Vec<String> {
+            let mut names = vec![];
+            walk_all(n, &mut |c| {
+                for item in &c.appearance.items {
+                    match item.paint() {
+                        Paint::Solid { swatch, .. } => names.push(swatch.clone()),
+                        Paint::Gradient(g) => names.extend([g.swatch.clone(), g.gradient.stops[0].swatch.clone()]),
+                        _ => {}
+                    }
+                }
+            });
+            names.into_iter().map(|name| name.unwrap_or_else(|| "-".into())).collect()
+        }
+        let linked = |name: &str| Paint::Solid { color: Color::BLACK, swatch: Some(name.into()), tint: 1.0 };
+        let gradient = |name: Option<&str>, base: Option<&str>| {
+            let mut paint = GradientPaint::new(Gradient::default());
+            paint.swatch = name.map(str::to_owned);
+            paint.gradient.stops[0].set_color(Color::BLACK, base.map(|base| (base.to_owned(), 1.0)));
+            Paint::Gradient(Box::new(paint))
+        };
+        let swatch = |name: &str, paint: Paint| Swatch { name: name.into(), paint, global: true, spot: false };
+        let filled = |paint: Paint| Arc::new(Node { appearance: Appearance::basic(paint, Paint::None, 0.0).into(), ..square(Color::BLACK) });
+        let (black, white) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
+
+        let mut file = Document::new(40.0, 20.0);
+        file.swatches.extend([
+            swatch("Ink", black.clone()),
+            swatch("Same", black.clone()),
+            swatch("New", black.clone()),
+            swatch("Tint", linked("Ink")),
+            swatch("Shade", linked("Ink")),
+            swatch("Fade", gradient(None, Some("Ink"))),
+            swatch("Blend", gradient(None, Some("Same"))),
+        ]);
+        let paints = [
+            linked("Ink"),
+            linked("Same"),
+            linked("New"),
+            linked("Tint"),
+            linked("Shade"),
+            gradient(Some("Fade"), Some("Ink")),
+            gradient(Some("Blend"), Some("Same")),
+            // The file has no such swatch, and the document has one.
+            linked("Lost"),
+        ];
+        let colors = Node::group(NodeId(0), paints.into_iter().map(filled).collect());
+        file.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(colors.clone()) });
+        file.patterns.push(PatternDef::new("Tile", vec![Arc::new(colors.clone())]));
+        file.graph_designs.push(design("Coin", colors.clone()));
+
+        let mut d = Document::new(200.0, 200.0);
+        // The document holds `Shade` as this save would bring it, without the link to `Ink`.
+        d.swatches.extend([
+            swatch("Ink", white.clone()),
+            swatch("Same", black.clone()),
+            swatch("Shade", black.clone()),
+            swatch("Fade", white.clone()),
+            swatch("Lost", white.clone()),
+        ]);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node { id: NodeId(30), ..(*filled(linked("Ink"))).clone() }).unwrap();
+        for key in ["older-inks", "older-inks-again"] {
+            give(&mut d, [key; 2], file.clone(), vec![graph("Coin", "Coin"), colors.clone()]);
+        }
+        let d = older(d, vec![placed_node(10, "older-inks"), placed_node(11, "older-inks-again")]);
+
+        let want = ["-", "Same", "New", "Tint", "Shade", "-", "-", "Blend", "Same", "-"];
+        assert_eq!(links(&d.layers[0]), [&want[..], &want[..], &["Ink"]].concat());
+        for key in ["older-inks", "older-inks-again"] {
+            let badge = d.symbols.iter().find(|s| s.name == format!("placed:{key}/Badge")).unwrap();
+            assert_eq!(links(&badge.art), want, "symbol of {key}");
+            assert_eq!(links(&d.pattern(&format!("placed:{key}/Tile")).unwrap().art[0]), want, "pattern of {key}");
+        }
+        assert_eq!(held(&d), ["Coin"]);
+        assert_eq!(links(&d.graph_designs[0].art), want);
+        let paint = |name: &str| d.swatch(name).unwrap().paint.clone();
+        assert_eq!(["Ink", "Tint", "New"].map(paint), [white, black.clone(), black]);
+        assert_eq!(paint("Blend"), gradient(None, Some("Same")));
     }
 
     /// The free name of a design is no longer than a design's name can be.

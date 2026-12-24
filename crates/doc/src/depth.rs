@@ -107,8 +107,9 @@ fn deeper(now: &[Arc<Node>], before: Option<&[Arc<Node>]>, depth: usize, over: &
     false
 }
 
-/// [`deeper`] for the nesting alone.
-fn nested_deeper(now: &[Arc<Node>], depth: usize) -> bool {
+/// Is anything in `now` (each `depth` deep), the art of opacity masks included, deeper than
+/// [`MAX_DEPTH`]?
+pub fn nested_deeper(now: &[Arc<Node>], depth: usize) -> bool {
     deeper(now, None, depth, &|_, _| false)
 }
 
