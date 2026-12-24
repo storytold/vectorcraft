@@ -5,8 +5,8 @@
 //! `stroke.set` whatever is selected), a graphic style clicked with nothing selected (more fills
 //! and strokes, effects, opacity and blend mode, and the link to the style) or, with the Appearance
 //! panel's New Art Has Basic Appearance off, the whole appearance of the last selection. With the
-//! option on (the default) an inherited appearance gives new art its top stroke's options only,
-//! and a change of selection loads only the proxies. `paint.default` resets it, and
+//! option on (the default) an inherited appearance gives new art nothing (it is kept for when the
+//! option goes off again), and a change of selection loads only the proxies. `paint.default` resets it, and
 //! `appearance.setNewArt` sets its fill, stroke and stroke options whatever is selected.
 //!
 //! A document whose Default Graphic Style no longer has the shipped look (a New Document profile
@@ -19,7 +19,6 @@
 //! The proxies and the template keep no paint of a pattern that the document in front lacks
 //! ([`Session::settle_new_art_patterns`]).
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -51,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Art Has Basic Appearance",
             ["Window", "Appearance"],
             None,
-            "{on?: bool (omitted: toggle)} the Appearance panel option (the preference newArtBasic, on by default): on, new art takes one fill and stroke (with the Stroke panel's options), the fill, stroke and weight the selection shares when it last changed; off, the whole appearance of the last selected object (every fill, stroke and effect, opacity and blend mode), except a dot as path.freehand with dot: true draws it, which leaves it as it was → {on}",
+            "{on?: bool (omitted: toggle)} the Appearance panel option (the preference newArtBasic, on by default): on, new art takes one fill and stroke (with the Stroke panel's options set for new art, and none of the options of a stroke taken from a selection while the option was off), the fill, stroke and weight the selection shares when it last changed; off, the whole appearance of the last selected object (every fill, stroke and effect, opacity and blend mode), except a dot as path.freehand with dot: true draws it, which leaves it as it was → {on}",
             always,
             set_basic
         ),
@@ -60,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Art Appearance",
             [],
             None,
-            "{} what the next object drawn gets → {basic: New Art Has Basic Appearance, appearance: {items, effects} (the model's JSON; placed gradients relative to the unit box), opacity: 0..100, blend, graphicStyle: the style it is linked to or null, inherited: taken from the last selection}",
+            "{} what the next object drawn gets → {basic: New Art Has Basic Appearance, appearance: {items, effects} (the model's JSON; placed gradients relative to the unit box), opacity: 0..100, blend, graphicStyle: the style it is linked to or null, inherited: whether the whole appearance was taken from the last selection, with any stroke options set for new art since (false while basic is true)}",
             always,
             describe
         ),
@@ -219,12 +218,11 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(w) = change.weight {
         s.paint.stroke_width = w;
     }
-    if !change.is_empty()
-        && let Some(st) = s.new_art_stroke_mut()
-    {
-        change.apply(st);
+    if !change.is_empty() {
+        s.edit_new_art_stroke(|st| change.apply(st));
     }
-    if let Some(on) = fill_overprint {
+    // The plain fill of a basic appearance has no overprint to turn off.
+    if let Some(on) = fill_overprint.filter(|on| *on || !s.basic_only()) {
         let t = s.new_art_template_mut();
         if t.fill().is_none() {
             t.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::None)));
@@ -233,10 +231,8 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
             f.overprint = on;
         }
     }
-    if let Some(on) = stroke_overprint
-        && let Some(st) = s.new_art_stroke_mut()
-    {
-        st.overprint = on;
+    if let Some(on) = stroke_overprint {
+        s.edit_new_art_stroke(|st| st.overprint = on);
     }
     let changed = look(s) != was;
     if changed {
@@ -276,16 +272,6 @@ fn is_dot(n: &Node) -> bool {
 /// selected object (or the compound that draws it) is a dot ([`is_dot`]).
 fn gives_no_look(doc: &Document, sel: &vectorcraft_doc::Selection) -> bool {
     sel.is_empty() || sel.subjects().first().and_then(|id| doc.node(*id)).is_some_and(|n| is_dot(super::appearance_owner(doc, n)))
-}
-
-/// `t` reduced to a basic appearance: an empty fill under its top stroke (options kept, without
-/// its own transparency or effects).
-fn basic_of(t: &Appearance) -> Appearance {
-    let mut items = vec![AppearanceItem::Fill(FillLayer::new(Paint::None))];
-    if let Some(st) = t.stroke() {
-        items.push(AppearanceItem::Stroke(StrokeLayer { opacity: 1.0, blend: BlendMode::Normal, visible: true, effects: vec![], ..st.clone() }));
-    }
-    Appearance { items, ..Default::default() }
 }
 
 /// Paint `p` on the top fill (`fill`) or stroke of `ap`, creating it unless `p` is None. A paint
@@ -407,14 +393,12 @@ impl Session {
         st.insertion_parent_for_path()
     }
 
-    /// The template as new art takes it now (an inherited one reduced to basic while New Art Has
-    /// Basic Appearance is on).
-    fn template(&self) -> Option<Cow<'_, Appearance>> {
-        let t = self.paint.appearance.as_ref()?;
-        Some(if self.basic_only() { Cow::Owned(basic_of(t)) } else { Cow::Borrowed(t) })
+    /// The template as new art takes it now ([`PaintDefaults::template`]).
+    fn template(&self) -> Option<&Appearance> {
+        self.paint.template(self.prefs.new_art_basic)
     }
 
-    /// Does an inherited template give new art only its basic fill and stroke?
+    /// Does New Art Has Basic Appearance keep an inherited template from new art?
     fn basic_only(&self) -> bool {
         self.paint.inherited && self.prefs.new_art_basic
     }
@@ -423,7 +407,7 @@ impl Session {
     /// stroke: the template's, else one plain fill and stroke.
     pub(crate) fn new_art_look(&self, fill: Paint, stroke: Paint, width: f64) -> NewArt {
         let Some(t) = self.template() else { return NewArt::plain(Appearance::basic(fill, stroke, width)) };
-        let mut appearance = t.into_owned();
+        let mut appearance = t.clone();
         repaint(&mut appearance, true, fill);
         repaint(&mut appearance, false, stroke);
         if let Some(st) = appearance.stroke_mut() {
@@ -444,12 +428,12 @@ impl Session {
         let Some(t) = self.template() else { return plain() };
         let styled = self.new_art_styled();
         let default_look =
-            || !self.paint.inherited && self.active().and_then(|st| redefined_default_style(&st.doc)).is_some_and(|g| style_look(g).approx_eq(&t));
+            || !self.paint.inherited && self.active().and_then(|st| redefined_default_style(&st.doc)).is_some_and(|g| style_look(g).approx_eq(t));
         if !styled && (t.is_basic() || default_look()) {
             return plain();
         }
         let (opacity, blend, style) = self.new_art_transparency();
-        NewArt { appearance: t.into_owned(), opacity, blend, style: style.map(str::to_string), styled, unit_box: true }
+        NewArt { appearance: t.clone(), opacity, blend, style: style.map(str::to_string), styled, unit_box: true }
     }
 
     /// Does the next object drawn take its look from a graphic style, in this document or the one
@@ -478,31 +462,46 @@ impl Session {
 
     /// The stroke of the next object drawn (the Stroke panel shows it with nothing selected).
     pub fn new_art_stroke(&self) -> StrokeLayer {
-        let template = self.paint.appearance.as_ref().and_then(Appearance::stroke);
+        let template = self.template().and_then(Appearance::stroke);
         let mut st = template.cloned().unwrap_or_else(|| StrokeLayer::new(Paint::None, 0.0));
         (st.paint, st.width) = (self.paint.stroke.clone(), self.paint.stroke_width);
         st
     }
 
-    /// The template for an edit (`stroke.set`): it becomes the user's own (an inherited one as new
-    /// art takes it now), with a stroke to edit.
+    /// The template for an edit (`stroke.set`), with a stroke to edit. One inherited from a selection
+    /// stays inherited, so New Art Has Basic Appearance still keeps all of it from new art; while the
+    /// option is on, a plain template of new art's own replaces it.
     fn new_art_template_mut(&mut self) -> &mut Appearance {
-        let own = self.template().map(Cow::into_owned);
         if self.basic_only() {
-            (self.paint.opacity, self.paint.blend, self.paint.style) = (1.0, BlendMode::Normal, None);
+            let p = &mut self.paint;
+            (p.appearance, p.opacity, p.blend, p.style, p.inherited) = (None, 1.0, BlendMode::Normal, None, false);
         }
-        self.paint.inherited = false;
-        let t = self.paint.appearance.insert(own.unwrap_or_else(|| Appearance::basic(Paint::None, Paint::None, 0.0)));
+        let t = self.paint.appearance.get_or_insert_with(|| Appearance::basic(Paint::None, Paint::None, 0.0));
         if t.stroke().is_none() {
             t.set_stroke(Paint::None);
         }
         t
     }
 
-    /// The template's top stroke for an edit (see [`Session::new_art_template_mut`], which always
-    /// gives it one).
-    pub(crate) fn new_art_stroke_mut(&mut self) -> Option<&mut StrokeLayer> {
-        self.new_art_template_mut().stroke_mut()
+    /// `edit` the template's top stroke (see [`Session::new_art_template_mut`], which always gives it
+    /// one). An inherited template that New Art Has Basic Appearance keeps from new art stays for when
+    /// the option goes off, unless the edit changes more than the weight, which the proxies hold.
+    pub(crate) fn edit_new_art_stroke(&mut self, edit: impl FnOnce(&mut StrokeLayer)) {
+        if !self.basic_only() {
+            if let Some(st) = self.new_art_template_mut().stroke_mut() {
+                edit(st);
+            }
+            return;
+        }
+        let plain = self.new_art_stroke();
+        let mut edited = plain.clone();
+        edit(&mut edited);
+        edited.width = plain.width;
+        if edited != plain
+            && let Some(st) = self.new_art_template_mut().stroke_mut()
+        {
+            *st = edited;
+        }
     }
 
     /// A graphic style clicked with nothing selected: new art takes it (`add`: its fills, strokes
@@ -688,7 +687,7 @@ fn describe(s: &mut Session, _: &Value) -> Result<Value> {
         "opacity": (opacity * 100.0).round(),
         "blend": blend.label(),
         "graphicStyle": style,
-        "inherited": s.paint.inherited,
+        "inherited": s.paint.inherited && !s.basic_only(),
     }))
 }
 

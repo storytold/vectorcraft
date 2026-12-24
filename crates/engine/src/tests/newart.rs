@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Dash, LineCap, Node};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Dash, LineCap, Node, StrokeLayer};
 
 use crate::*;
 
@@ -112,9 +112,101 @@ fn with_basic_appearance_off_new_art_takes_the_last_selections_whole_appearance(
     // Back on, new art takes only the basic fill and stroke again.
     run(&mut s, "appearance.setNewArtBasic", json!({"on": true}));
     run(&mut s, "select.none", json!({}));
+    let q = run(&mut s, "appearance.newArt", json!({}));
+    assert_eq!((q["basic"].clone(), q["inherited"].clone(), q["opacity"].clone()), (json!(true), json!(false), json!(100.0)));
     let again = rect(&mut s, 300.0);
     let again = node(&s, again);
     assert_eq!((again.appearance.items.len(), again.appearance.effects.len(), again.opacity), (2, 0, 1.0));
+}
+
+/// The top stroke of a new line, drawn at height `y` and then deselected.
+fn line_stroke(s: &mut Session, y: f64) -> StrokeLayer {
+    let id = NodeId(run(s, "shape.line", json!({"x1": 10, "y1": y, "x2": 200, "y2": y}))["id"].as_u64().unwrap());
+    run(s, "select.none", json!({}));
+    node(s, id).appearance.stroke().unwrap().clone()
+}
+
+/// A stroke inherited while New Art Has Basic Appearance was off gives new art none of its options
+/// once the option is on, and gives them again when it goes off.
+#[test]
+fn turning_basic_appearance_on_drops_the_inherited_stroke_options_at_once() {
+    // A width profile with the other options of the Stroke panel, and a brush.
+    for brushed in [false, true] {
+        let mut s = session();
+        run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+        run(&mut s, "shape.line", json!({"x1": 10, "y1": 20, "x2": 200, "y2": 20}));
+        run(&mut s, "stroke.set", json!({"weight": 6}));
+        if brushed {
+            run(&mut s, "brush.new", json!({"type": "calligraphic", "name": "Nib", "params": {"angle": 20, "roundness": 40, "size": 7}}));
+            run(&mut s, "brush.apply", json!({"name": "Nib"}));
+        } else {
+            run(&mut s, "stroke.set", json!({"cap": "round", "join": "bevel", "dash": [4, 2], "endArrow": "Arrow", "profile": "lens"}));
+        }
+        run(&mut s, "select.none", json!({}));
+        let inherited = line_stroke(&mut s, 60.0);
+        if brushed {
+            assert_eq!(inherited.brush.as_deref(), Some("Nib"));
+        } else {
+            assert!(inherited.profile.is_some() && inherited.dash.is_some() && inherited.end_arrow.is_some(), "{inherited:?}");
+            assert_eq!(inherited.cap, LineCap::Round);
+        }
+
+        run(&mut s, "appearance.setNewArtBasic", json!({"on": true}));
+        let plain = StrokeLayer::new(inherited.paint.clone(), 6.0);
+        assert_eq!(s.shown_stroke().unwrap(), plain, "the Stroke panel shows what is drawn next, brushed {brushed}");
+        assert_eq!(line_stroke(&mut s, 100.0), plain, "brushed {brushed}");
+
+        // A weight, or an option set as it already is, leaves the inherited stroke for later.
+        run(&mut s, "stroke.set", json!({"weight": 8, "cap": "butt"}));
+        run(&mut s, "appearance.setNewArt", json!({"weight": 9, "fillOverprint": false, "strokeOverprint": false}));
+        assert_eq!(line_stroke(&mut s, 120.0), StrokeLayer { width: 9.0, ..plain }, "brushed {brushed}");
+        run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+        assert_eq!(line_stroke(&mut s, 140.0), StrokeLayer { width: 9.0, ..inherited }, "off again, brushed {brushed}");
+    }
+}
+
+/// Stroke options set with nothing selected on top of an inherited look go with that look: none of
+/// it is left once the option is on, except the fill, the stroke and the weight.
+#[test]
+fn turning_basic_appearance_on_drops_an_inherited_look_edited_since() {
+    let mut s = session();
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    fancy(&mut s);
+    run(&mut s, "stroke.set", json!({"profile": "lens"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "stroke.set", json!({"weight": 6, "cap": "round"}));
+    let edited = s.new_art();
+    let st = edited.stroke().unwrap();
+    assert_eq!((st.cap, st.width, st.profile.is_some(), edited.effects.len()), (LineCap::Round, 6.0, true, 1), "off: the look with the edit");
+
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": true}));
+    let id = rect(&mut s, 120.0);
+    let n = node(&s, id);
+    assert_eq!(n.appearance, Appearance::basic(edited.fill_paint(), edited.stroke_paint(), 6.0));
+    assert_eq!(n.opacity, 1.0);
+
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    assert_eq!(s.new_art(), edited, "off again");
+}
+
+/// With the option on, a Stroke panel edit for new art starts from the plain stroke, not from one
+/// inherited while the option was off.
+#[test]
+fn a_stroke_option_set_with_basic_appearance_on_brings_back_no_inherited_option() {
+    let mut s = session();
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    run(&mut s, "shape.line", json!({"x1": 10, "y1": 20, "x2": 200, "y2": 20}));
+    run(&mut s, "stroke.set", json!({"weight": 6, "profile": "lens"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": true}));
+    run(&mut s, "stroke.set", json!({"cap": "round"}));
+    let st = line_stroke(&mut s, 60.0);
+    assert_eq!((st.cap, st.width, st.profile), (LineCap::Round, 6.0, None));
+    // The stroke set for new art replaced the inherited one.
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    let st = line_stroke(&mut s, 100.0);
+    assert_eq!((st.cap, st.width, st.profile), (LineCap::Round, 6.0, None));
 }
 
 #[test]

@@ -418,7 +418,7 @@ impl BrushPaintTool {
             Some(stroke)
         } else {
             // New art's brushed stroke always has a paint (black when the stroke proxy is None).
-            cx.paint.appearance.as_ref().and_then(|ap| ap.stroke())
+            cx.paint.template(cx.new_art_basic).and_then(|ap| ap.stroke())
         };
         let Some(stroke) = stroke else { return chosen };
         let mut stroke = stroke.clone();
@@ -969,8 +969,9 @@ mod tests {
         let (mut d, _) = doc_with_rect();
         d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::to_value(library).unwrap());
         let (s, p) = (Selection::default(), paint());
-        let message = |d: &vectorcraft_doc::Document, p: &crate::PaintDefaults, pressure: f32| {
-            let cx = cx(d, &s, p);
+        // With New Art Has Basic Appearance on (`basic`) or off.
+        let message_with = |d: &vectorcraft_doc::Document, p: &crate::PaintDefaults, pressure: f32, basic: bool| {
+            let cx = ToolContext { new_art_basic: basic, ..cx(d, &s, p) };
             let mut t = BrushPaintTool::default();
             let at = |kind, x| PointerEvent { pressure, ..PointerEvent::new(kind, x, 100.0) };
             t.pointer(&cx, &at(PointerKind::Down, 50.0));
@@ -979,6 +980,7 @@ mod tests {
             let up = t.pointer(&cx, &at(PointerKind::Up, 150.0));
             up.into_iter().find(|a| matches!(a, Action::Status(m) | Action::ClearStatus(m) if m == NO_PEN_PRESSURE))
         };
+        let message = |d: &vectorcraft_doc::Document, p: &crate::PaintDefaults, pressure: f32| message_with(d, p, pressure, false);
         assert_eq!(message(&d, &p, 1.0), None, "no brush");
         let mut inherited = p.clone();
         let mut appearance = vectorcraft_doc::Appearance::default_art();
@@ -986,6 +988,10 @@ mod tests {
         inherited.appearance = Some(appearance);
         inherited.inherited = true;
         assert_eq!(message(&d, &inherited, 1.0), Some(Action::Status(NO_PEN_PRESSURE.into())), "the new-art appearance supplies the brush");
+        assert_eq!(message_with(&d, &inherited, 1.0, true), None, "a basic appearance leaves an inherited brush out");
+        inherited.inherited = false;
+        assert_eq!(message_with(&d, &inherited, 1.0, true), Some(Action::Status(NO_PEN_PRESSURE.into())), "a brush set for new art stays");
+        inherited.inherited = true;
         inherited.appearance.as_mut().unwrap().stroke_mut().unwrap().visible = false;
         assert_eq!(message(&d, &inherited, 1.0), Some(Action::Status(NO_PEN_PRESSURE.into())), "a hidden new-art stroke keeps the brush");
         inherited.appearance.as_mut().unwrap().stroke_mut().unwrap().brush = Some("Still".into());
