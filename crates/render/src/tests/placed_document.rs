@@ -1260,6 +1260,7 @@ fn on_screen_a_placed_document_shows_a_placeholder_then_its_bitmap() {
     assert_eq!(&later.pixel(50, 30)[..3], &[0, 0, 255]);
     for (x, y) in [(12, 12), (50, 30), (88, 48), (95, 95), (5, 5)] {
         let (a, b) = (later.pixel(x, y), exact.pixel(x, y));
+        // test-lint: allow all-unguarded a pixel is always four channels
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 24), "at ({x}, {y}): {a:?} vs {b:?}");
     }
 }

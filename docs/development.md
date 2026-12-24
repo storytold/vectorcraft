@@ -561,7 +561,19 @@ The rule follows the maximum through a local and through a function or a closure
 
 `assert!(paths(&art).iter().any(|(_, fill, _)| *fill))` passes when the code under test fills the box around the shape, or another path of the page. The lint also fails on a hit of `fill-presence`, which reports an `assert!` of an `.any(…)` that looks only at the fill of each entry: the `fill` or `filled` of a tuple, or whether `x.appearance` has a fill. Check the shape of the filled path as well: compare its bounds or its edges with the expected ones, or check that its fill covers a point inside the shape and leaves out a point outside it.
 
-The rule does not report a list that a `filter` narrows. It does not report a test that uses the list for more than its length or a second such check, for example one that loops over it, reads `paths[0]` or passes it to a function. An assertion inside a function that the test calls is not checked. When any filled path is enough, write `// test-lint: allow fill-presence <reason>` above the assertion.
+The rule does not report a list that a `filter`, `skip` or `take` narrows, or a test that also asserts that no entry of another list is filled. It does not report a test that uses the list for more than its length or a second such check, for example one that loops over it, reads `paths[0]` or passes it to a function. An assertion inside a function that the test calls is not checked. When any filled path is enough, write `// test-lint: allow fill-presence <reason>` above the assertion.
+
+### Checks that a picture has a color
+
+`assert!(img.pixels().any(|p| p.0 == [255, 0, 0, 255]))` passes when the code under test draws the red in the wrong place. The lint also fails on a hit of `color-presence`, which reports an `assert!` of an `.any(…)` over every pixel of a picture, when the closure compares the whole pixel with a color or limits two or more of its red, green and blue. Look at the pixels where the color belongs instead: `assert_eq!(img.get_pixel(20, 30).0, [255, 0, 0, 255])`.
+
+The rule does not report a check for any ink (`p[3] > 0`, `*p != Color32::WHITE`, or an upper limit on each channel) or for one channel, a check of a cropped picture, or a test that also asserts that no pixel of another picture has the color, as before and after a command. It does not report a test that uses the picture for anything else, for example one that reads a pixel or the size of it, compares it with another picture or passes it to a function, or a check of the paints in a list of paths or swatches. An assertion inside a function that the test calls is not checked. When the place is not known, as with random grain, write `// test-lint: allow color-presence <reason>` above the assertion.
+
+### Edits of a stroke that is not there
+
+`Appearance::basic(fill, stroke, width)` puts the fill in `items[0]` and the stroke in `items[1]`, also when the stroke is `Paint::None`. An effect on that `items[1]` draws nothing, so a test that means a second fill checks nothing. The lint also fails on a hit of `unpainted-stroke`, which reports `n.appearance.items[1].effects_mut()` and `edit(&mut n.appearance.items[1])` when the rule can follow `n` to an `Appearance::basic` with a fill and with `Paint::None` for the stroke. Edit the entry that has the paint, or give the object a stroke.
+
+The rule does not report an object that has no fill either, because a symbol instance has its effects on such a row. It does not report a test that sets the stroke, replaces the entries or passes `&mut n` on, an `edit` of the same file that names a paint, assigns the entry or passes it on, or an `edit` of another file whose name says that it paints, such as `with_stroke`. When the missing stroke is the point of the test, write `// test-lint: allow unpainted-stroke <reason>` above the edit.
 
 ### Objects a test looks up by id
 

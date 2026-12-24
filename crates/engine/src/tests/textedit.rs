@@ -594,6 +594,7 @@ fn reset_tracking_clears_manual_pairs_without_changing_optical_mode() {
     s.set_tool_option("select", &json!({"start": 0, "end": 3}));
     s.execute("type.resetTracking", &json!({})).unwrap();
     let range = obj(&s, id);
+    assert_eq!(range.runs.len(), 1, "the whole text has one style again");
     assert!(range.runs.iter().all(|r| r.style.kerning.is_none() && r.style.tracking == 0.0));
     assert!(range.runs.iter().all(|r| r.style.optical_kerning));
 }
@@ -2798,6 +2799,7 @@ fn convert_to_text_in_one_frame_leaves_the_other_frames() {
     assert_eq!(ta.plain_text(), in_a, "the first frame's text is as it was");
     assert!(ta.para_at(0).list.is_some(), "the first frame stays a list");
     assert!(tb.paragraph_count() > 1, "{:?}", tb.plain_text());
+    // test-lint: allow all-unguarded the assertion above requires more than one paragraph in the range
     assert!((0..tb.paragraph_count()).all(|k| tb.para_at(k).list.is_none()), "the edited frame leaves its list");
     assert!(tb.plain_text().contains("\u{2022}\t"), "the edited frame holds its bullets as characters");
 }
@@ -3669,6 +3671,7 @@ fn a_colour_previewed_while_typing_keeps_the_typing() {
     s.commit_interaction().unwrap();
     let t = obj(&s, id);
     assert_eq!(t.plain_text(), "abc");
+    assert_eq!(t.runs.len(), 1);
     assert!(t.runs.iter().all(|r| r.style.fill == Paint::solid(vectorcraft_color::Color::rgb8(0, 160, 0))), "{:?}", t.runs);
     // The typing and the colour are a step each, and typing goes on after them.
     let labels = undo_labels(&s);
@@ -4016,6 +4019,7 @@ fn a_glyph_alternate_that_the_style_does_not_draw_is_an_error() {
     let err = s.execute("text.setGlyphAlternate", &json!({"id": id.0, "start": 1, "gid": u1})).unwrap_err();
     assert!(err.to_string().contains("is not drawn"), "{err}");
     assert_eq!(state(&s), before, "no edit");
+    assert_eq!(obj(&s, id).runs.len(), 1);
     assert!(obj(&s, id).runs.iter().all(|r| r.style.glyph_alternate.is_none()));
 }
 
