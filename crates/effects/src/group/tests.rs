@@ -2484,6 +2484,11 @@ fn a_symbol_with_effects_in_itself_takes_part_once() {
 /// symbol art: their widths, how much of the room they use, whether it ran out, and how many symbol
 /// instances were given as art.
 fn drawn_with_room(doc: &Document, symbol: &str, room: u64) -> (Vec<f64>, u64, bool, usize) {
+    object_with_room(doc, &instance_of(6, symbol), room)
+}
+
+/// [`drawn_with_room`] for any object `n`.
+fn object_with_room(doc: &Document, n: &Node, room: u64) -> (Vec<f64>, u64, bool, usize) {
     let made = std::cell::Cell::new(0);
     let hook = |n: &Node| {
         made.set(made.get() + 1);
@@ -2492,7 +2497,7 @@ fn drawn_with_room(doc: &Document, symbol: &str, room: u64) -> (Vec<f64>, u64, b
     let nodes = SymbolNodes::default();
     nodes.restart_with(room);
     let mut out = vec![];
-    leaves(Some(doc), &instance_of(6, symbol), Some(&hook), &nodes, &mut out);
+    leaves(Some(doc), n, Some(&hook), &nodes, &mut out);
     let widths = out.iter().filter_map(Node::geometric_bounds).map(|b| b.width().round()).collect();
     (widths, room - nodes.left(), nodes.spent(), made.get())
 }
@@ -2910,6 +2915,210 @@ fn an_instance_in_a_symbols_compound_shape_keeps_its_shape_mode() {
         let leaves = member_leaves(Some(&doc), &instance_of(6, "shape"), Some(&hook));
         assert_eq!(leaves.len(), 1);
         assert!((area(&leaves[0]) - want).abs() < 0.01, "offset {offset}: {}", area(&leaves[0]));
+    }
+}
+
+/// One object of each live kind, made of 100 pt squares whose left side is at `x`.
+fn live_kinds(x: f64) -> Vec<(&'static str, Node)> {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, EnvelopeKind, live};
+    let square = |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0)), black()));
+    let blend = NodeKind::Blend {
+        children: vec![square(101, x), square(102, x + 100.0)],
+        spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() }),
+    };
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+    let envelope = NodeKind::Envelope {
+        content: vec![square(103, x)],
+        kind: Box::new(warp),
+        fidelity: 100.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    let color = |_: usize, _: usize, _: Point| (Color::BLACK, 1.0);
+    let mesh = live::GradientMesh::from_grid(&[0.0, 1.0], &[0.0, 1.0], &|u, v| Point::new(x + 100.0 * u, 100.0 + 100.0 * v), &color);
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/live-kinds.vectorcraft"),
+        key: format!("live-kinds-at-{x}"),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: craft_geom::Affine::translate((x, 100.0)),
+        placement: Default::default(),
+    };
+    let art = Node::path(NodeId(104), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), black());
+    let file = (Document::new(0.0, 0.0), Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 100.0, 100.0));
+    vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
+    // The area where the back square is raised reaches past both squares.
+    let mut raised = square(106, x);
+    let area = shapes::rectangle(Rect::new(x + 50.0, 50.0, x + 150.0, 250.0));
+    Arc::make_mut(&mut raised).extras_mut().intertwine = Some(Box::new(area));
+    let live = |kind: NodeKind| Node::new(NodeId(110), kind);
+    vec![
+        ("blend", live(blend)),
+        ("envelope", live(envelope)),
+        ("mesh", live(NodeKind::Mesh(mesh))),
+        ("repeat", one_cell(Arc::unwrap_or_clone(square(105, x)))),
+        ("placed document", live(NodeKind::PlacedDocument(Box::new(placed)))),
+        ("intertwine", live(NodeKind::Intertwine { children: vec![raised, square(107, x + 100.0)] })),
+    ]
+}
+
+/// `n` as the art of the symbol "one", which is an object of the art of the symbol "two".
+fn doc_with_nested(n: &Node) -> Document {
+    doc_with_symbols(vec![
+        ("one", Node::group(NodeId(20), vec![Arc::new(n.clone())])),
+        ("two", Node::group(NodeId(21), vec![Arc::new(instance_of(8, "one"))])),
+    ])
+}
+
+/// A live object in a symbol, one and two symbols deep, gives a Pathfinder operation the shapes it
+/// gives outside one, with an effect of its own and without. The effect applies once: it halves the
+/// width. An Intertwine takes no geometry effects of its own.
+#[test]
+fn live_objects_in_a_symbol_take_part_as_they_do_outside_one() {
+    let width = |boxes: &[Rect]| boxes.iter().copied().reduce(|a, b| a.union(b)).unwrap().width();
+    for (what, plain) in live_kinds(100.0) {
+        let halved = with_effect(plain.clone(), scaled(50.0));
+        let mut widths = vec![];
+        for n in [plain, halved] {
+            let doc = doc_with_nested(&n);
+            let outside = leaf_boxes(&doc, &n);
+            assert!(!outside.is_empty(), "{what}: no shapes outside a symbol");
+            for symbol in ["one", "two"] {
+                let inside = leaf_boxes(&doc, &instance_of(6, symbol));
+                assert_eq!(inside.len(), outside.len(), "{what} in {symbol}");
+                for (a, b) in inside.into_iter().zip(&outside) {
+                    assert!(near(a, *b), "{what} in {symbol}: {a:?}, not {b:?}");
+                }
+            }
+            widths.push(width(&outside));
+        }
+        let scale = if what == "intertwine" { 1.0 } else { 0.5 };
+        assert!((widths[1] - scale * widths[0]).abs() < 1e-3, "{what}: {widths:?}");
+    }
+}
+
+/// The area of the compound shape of a 100 pt square and `front`, which subtracts from it: as an
+/// object of its own, and in a symbol, one and two symbols deep.
+fn subtracted_areas(mut front: Node) -> [f64; 3] {
+    front.extras_mut().shape_mode = ShapeMode::Subtract;
+    let mut shape = Node::group(NodeId(30), vec![Arc::new(square_at_100()), Arc::new(front)]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = black().into();
+    let doc = doc_with_nested(&shape);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    [shape, instance_of(6, "one"), instance_of(6, "two")].map(|n| {
+        let leaves = member_leaves(Some(&doc), &n, Some(&hook));
+        assert_eq!(leaves.len(), 1);
+        area(&leaves[0])
+    })
+}
+
+/// A live object in a compound shape inside a symbol keeps its shape mode, with an effect of its own
+/// or without. Added to the 100 pt square, each of these would make an area of more than 10,001.
+#[test]
+fn a_live_object_in_a_symbols_compound_shape_keeps_its_shape_mode() {
+    for (what, plain) in live_kinds(150.0) {
+        for (how, front) in [("plain", plain.clone()), ("scaled", with_effect(plain, scaled(50.0)))] {
+            let [outside, one, two] = subtracted_areas(front);
+            assert!(outside < 10_001.0, "{what}, {how}: {outside}");
+            assert!((one - outside).abs() < 0.1 && (two - outside).abs() < 0.1, "{what}, {how}: {one} and {two}, not {outside}");
+        }
+    }
+}
+
+/// So does type, whose outlines take its place.
+#[test]
+fn type_in_a_symbols_compound_shape_keeps_its_shape_mode() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut text = TextObject::point(Point::new(120.0, 180.0), "HH", CharStyle::default());
+    for r in &mut text.runs {
+        r.style.size = 60.0;
+    }
+    let [outside, one, two] = subtracted_areas(Node::new(NodeId(31), NodeKind::Text(Box::new(text))));
+    assert!(outside < 9_999.0, "{outside}");
+    assert!((one - outside).abs() < 0.1 && (two - outside).abs() < 0.1, "{one} and {two}, not {outside}");
+}
+
+/// The instances in an Intertwine count toward the symbol art of the operation, also when it is in a
+/// symbol: all of them take part with room for exactly their art, and room for one object less is too
+/// little.
+#[test]
+fn the_instances_in_an_intertwine_keep_to_the_symbol_art_of_the_operation() {
+    let members = [30, 31].map(|id| Arc::new(with_effect(instance_of(id, "a"), offset_10())));
+    let woven = Node::new(NodeId(32), NodeKind::Intertwine { children: members.into() });
+    let mut doc = doc_with_nested(&woven);
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "a".into(), art: Arc::new(square_at_100()) });
+    for (what, n) in [("outside", woven), ("one", instance_of(6, "one")), ("two", instance_of(6, "two"))] {
+        let (widths, used, spent, _) = object_with_room(&doc, &n, crate::SYMBOL_ART_MAX_NODES);
+        assert_eq!((widths, spent), (vec![120.0; 2], false), "{what}");
+        let (widths, _, spent, _) = object_with_room(&doc, &n, used);
+        assert_eq!((widths.len(), spent), (2, false), "{what}: room for all of it");
+        assert!(object_with_room(&doc, &n, used - 1).2, "{what}: one object too many");
+    }
+}
+
+/// An Intertwine of two 10 pt squares at 0 and 5, the back one raised in an area that reaches 5 pt
+/// past them above and below.
+fn raised_squares() -> Node {
+    let mut back = sq(1, 0.0, Color::BLACK);
+    Arc::make_mut(&mut back).extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, -5.0, 10.0, 15.0))));
+    Node::new(NodeId(32), NodeKind::Intertwine { children: vec![back, sq(2, 5.0, Color::BLACK)] })
+}
+
+/// A compound shape with an Intertwine in a member draws the shapes of its members in a group with an
+/// effect: 10 pt high, scaled to 5, without the raised area, which is 20 pt high.
+#[test]
+fn a_compound_shape_in_a_group_with_an_effect_leaves_raised_areas_out() {
+    let mut shape = Node::group(NodeId(33), vec![Arc::new(Node::group(NodeId(34), vec![Arc::new(raised_squares())]))]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = black().into();
+    let outer = with_effect(Node::group(NodeId(35), vec![Arc::new(shape)]), scaled(50.0));
+    let height = drawn_bounds(&outer).unwrap().height();
+    assert!((height - 5.0).abs() < 1e-6, "{height}");
+}
+
+/// An Intertwine in a group with an effect, in a repeat or in an envelope also gives its two members
+/// alone, without the copy of the raised one and the area that clips it.
+#[test]
+fn an_intertwine_in_other_art_takes_part_as_its_members() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let woven = raised_squares();
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(woven.clone())],
+        kind: Box::new(warp),
+        fidelity: 50.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+    };
+    let group = with_effect(Node::group(NodeId(33), vec![Arc::new(woven.clone())]), scaled(50.0));
+    for (what, n) in [("a group", group), ("a repeat", one_cell(woven)), ("an envelope", Node::new(NodeId(36), envelope))] {
+        let doc = doc_with_nested(&n);
+        let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+        for n in [n, instance_of(6, "one"), instance_of(6, "two")] {
+            assert_eq!(member_leaves(Some(&doc), &n, Some(&hook)).len(), 2, "{what}");
+        }
+    }
+}
+
+/// An Intertwine takes part as its members in their stacking order, without the area where one is
+/// raised, and its opacity and blend mode reach them, in a symbol as well.
+#[test]
+fn an_intertwine_takes_part_as_its_members_with_its_transparency() {
+    let mut woven = raised_squares();
+    (woven.opacity, woven.blend) = (0.5, BlendMode::Multiply);
+    let doc = doc_with_nested(&woven);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    for (what, n) in [("outside", woven), ("one", instance_of(6, "one")), ("two", instance_of(6, "two"))] {
+        let leaves = member_leaves(Some(&doc), &n, Some(&hook));
+        let looks: Vec<_> = leaves.iter().map(|l| (l.geometric_bounds().unwrap().x0, l.opacity, l.blend)).collect();
+        assert_eq!(looks, [(0.0, 0.5, BlendMode::Multiply), (5.0, 0.5, BlendMode::Multiply)], "{what}");
     }
 }
 

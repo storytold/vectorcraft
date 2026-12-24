@@ -473,7 +473,9 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
                 let hidden =
                     w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
                 let hooks = w.hooks.members_of(n).member(index == 0 && clips);
-                *c = Arc::new(map_node(c, &Warper { hidden, hooks, ..*w })?);
+                let mut mapped = map_node(c, &Warper { hidden, hooks, ..*w })?;
+                mapped.take_shape_mode(c);
+                *c = Arc::new(mapped);
             }
         }
         NodeKind::Mesh(m) => {
@@ -1236,7 +1238,8 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// [`MAX_GENERATED`] ([`Generating`]): blends of blends kept their inner blends live, and each
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
 /// expands to nothing. The effects of the live objects are left out, except those inside `n` that
-/// [`Hooks::live_member`] gives as the art they draw with them.
+/// [`Hooks::live_member`] gives as the art they draw with them. The art of a member of a compound
+/// shape keeps the member's shape mode.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     expand_deep_drawing(n, hooks, false)
 }
@@ -1286,10 +1289,11 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
             if subtree_has_drawn_live(c) {
                 let hooks = hooks.members_of(n).member(index == 0 && clips);
                 let _hidden = hooks.enter_if_hidden(c);
-                let art = live_member_art(c, hooks).unwrap_or_else(|| {
+                let mut art = live_member_art(c, hooks).unwrap_or_else(|| {
                     let _entered = hooks.enter_member.and_then(|enter| enter(c));
                     expand_deep_drawing(c, hooks, keep_mounted)
                 });
+                art.take_shape_mode(c);
                 *c = Arc::new(art);
             }
         }
@@ -1807,6 +1811,45 @@ mod tests {
         assert_eq!(*member(&member(&art, 1), 1), Node::group(NodeId(60), vec![]), "the hook's art stands for the object");
         assert_eq!(*member(&art, 0), expand_deep_hooks(&mesh(3), hooks), "without art from the hook, the object is evaluated");
         assert!(asked.take().is_empty(), "the evaluated object itself is left to the caller");
+    }
+
+    /// The art of a live object in a compound shape keeps the object's shape mode, when the live
+    /// member hook gives it, when it is evaluated, and when an envelope around the shape bends it.
+    #[test]
+    fn evaluated_members_of_a_compound_shape_keep_their_shape_modes() {
+        fn modes(n: &Node, out: &mut Vec<crate::ShapeMode>) {
+            out.extend(Some(n.extras().shape_mode).filter(|m| *m != crate::ShapeMode::Add));
+            for c in n.children().into_iter().flatten() {
+                modes(c, out);
+            }
+        }
+        let with_mode = |mut n: Node, id: u64, mode: crate::ShapeMode| {
+            n.id = NodeId(id);
+            n.extras_mut().shape_mode = mode;
+            Arc::new(n)
+        };
+        let woven = Node::new(NodeId(0), NodeKind::Intertwine { children: vec![Arc::new(mesh_fixture())] });
+        let members = vec![with_mode(mesh_fixture(), 3, crate::ShapeMode::Subtract), with_mode(woven, 4, crate::ShapeMode::Exclude)];
+        let mut shape = Node::group(NodeId(2), members);
+        shape.extras_mut().compound_shape = true;
+        let want = [crate::ShapeMode::Subtract, crate::ShapeMode::Exclude];
+        let own = |n: &Node, _: usize| (n.id == NodeId(3)).then(|| Node::group(NodeId(60), vec![]));
+        let version = crate::live::WARP_NET;
+        let warp = crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version };
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(shape.clone())],
+            kind: Box::new(warp),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        };
+        let root = |n: Node| Node::group(NodeId(1), vec![Arc::new(n)]);
+        for (what, n) in [("the shape", root(shape)), ("an envelope around it", root(Node::new(NodeId(5), envelope)))] {
+            let mut found = vec![];
+            modes(&expand_deep_hooks(&n, Hooks { live_member: Some(&own), ..Default::default() }), &mut found);
+            assert_eq!(found, want, "{what}");
+        }
     }
 
     /// What the hidden hook returns is held while Distort Appearance bakes a hidden object, the

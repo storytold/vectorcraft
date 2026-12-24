@@ -231,10 +231,14 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
 /// The paint and transparency of the frontmost shape `n` adds to a compound shape's area, from the
 /// same objects the area takes: a blend, an envelope or an object with a warp gives those of the
 /// art it draws, without its geometry effects; a symbol instance those of its symbol's art (with
-/// `hook`); type its first style; a compound shape its own; a group those of its frontmost member
-/// that has a shape. A shape taken from inside a group, or from the art of a blend, an envelope or
-/// a warped group, also takes that object's opacity and blend mode.
+/// `hook`); type its first style; a compound shape its own; a group or an Intertwine those of its
+/// frontmost member that has a shape. A shape taken from inside a group or an Intertwine, or from the
+/// art of a blend, an envelope or a warped group, also takes that object's opacity and blend mode.
+/// A hidden object gives none.
 fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style> {
+    if !n.visible {
+        return None;
+    }
     if let Some(art) = effects::shape_art(Some(d), n, Some(hook)) {
         let mut lv = vec![];
         pf_leaves(d, &art, &mut lv);
@@ -242,7 +246,7 @@ fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style
         return lv.last().map(|l| if inside { style_of(l).within(n) } else { style_of(l) });
     }
     match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.is_compound_shape() => {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Intertwine { children } if !n.is_compound_shape() => {
             children.iter().rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
         }
         NodeKind::SymbolInstance { .. } => effects::member_leaves(Some(d), n, Some(hook)).last().map(style_of),

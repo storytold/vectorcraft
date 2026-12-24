@@ -12,12 +12,41 @@
 //! The members stay editable, and Release gives them back as they were (the areas let go).
 //! Behaviour: <https://helpx.adobe.com/illustrator/using/intertwine-objects.html>.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use craft_geom::hit::fill_contains;
 use craft_geom::{FillRule, PathData, Point};
 
 use crate::{Node, NodeId, NodeKind};
+
+thread_local! {
+    /// Does an Intertwine group expand to its members alone ([`MembersOnly`])?
+    static MEMBERS_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until it is dropped, Intertwine groups on this thread expand to their members in their stacking
+/// order, without the raised copies: what a compound shape or a Pathfinder operation takes, as the
+/// areas that clip those copies are no shapes of the art.
+pub struct MembersOnly(bool);
+
+impl MembersOnly {
+    pub fn enter() -> Self {
+        Self(MEMBERS_ONLY.replace(true))
+    }
+}
+
+impl Drop for MembersOnly {
+    fn drop(&mut self) {
+        MEMBERS_ONLY.set(self.0);
+    }
+}
+
+/// [`tier_areas`] that the expansion draws a raised copy of `n` in: none under [`MembersOnly`].
+fn raised_areas(n: &Node) -> impl Iterator<Item = (usize, &PathData)> {
+    let raises = n.visible && !MEMBERS_ONLY.get();
+    raises.then(|| tier_areas(n)).into_iter().flatten()
+}
 
 /// The areas where `n` is drawn over other members of its Intertwine group, each with its tier
 /// (1 and up); empty ones are left out.
@@ -51,13 +80,11 @@ pub(crate) fn expand_budgeted(children: &[Arc<Node>], reserve: Option<&dyn Fn(us
         if !reserve.is_none_or(|charge| charge(count)) {
             return vec![];
         }
-        if child.visible {
-            for (tier, area) in tier_areas(child) {
-                if !reserve.is_none_or(|charge| charge(2 + count)) {
-                    return vec![];
-                }
-                over.push((tier, i, area));
+        for (tier, area) in raised_areas(child) {
+            if !reserve.is_none_or(|charge| charge(2 + count)) {
+                return vec![];
             }
+            over.push((tier, i, area));
         }
     }
     let mut out: Vec<Node> = children.iter().map(|c| plain(c)).collect();
@@ -81,7 +108,7 @@ pub(crate) fn expand_bounded(
 ) -> Option<Vec<Node>> {
     let cost = children.iter().fold(0usize, |total, child| {
         let member = child.count_with_masks();
-        let raised = if child.visible { tier_areas(child).count() } else { 0 };
+        let raised = raised_areas(child).count();
         total.saturating_add(member).saturating_add(raised.saturating_mul(member.saturating_add(2)))
     });
     reserve(cost).then(|| expand_budgeted(children, budget))

@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
+use vectorcraft_doc::intertwine::MembersOnly;
 use vectorcraft_doc::live::{DepthOutliner, Hooks};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
@@ -707,9 +708,11 @@ impl PathShapes {
     }
 
     /// [`Self::enter`] when `n` is a group or layer that takes the shapes of its members: one with a
-    /// Pathfinder effect, a compound shape, or one with a fill or stroke of its own.
-    fn for_members_of(n: &Node) -> Option<Self> {
-        (crate::group::has_pathfinder(n) || crate::group::has_own_paint(n)).then(Self::enter)
+    /// Pathfinder effect, a compound shape, or one with a fill or stroke of its own. When a Pathfinder
+    /// operation replaces the members, an Intertwine gives them its own members only.
+    fn for_members_of(n: &Node) -> Option<(Self, Option<MembersOnly>)> {
+        let shapes = crate::group::has_pathfinder(n) || crate::group::has_own_paint(n);
+        shapes.then(|| (Self::enter(), crate::group::cuts_members(n).then(MembersOnly::enter)))
     }
 
     pub(crate) fn on() -> bool {
@@ -2473,9 +2476,7 @@ fn copied_count(n: &Node) -> u64 {
 pub(crate) fn in_place_of(mut art: Node, n: &Node) -> Node {
     art.name = n.name.clone();
     (art.visible, art.opacity, art.blend, art.isolate) = (n.visible, n.opacity, n.blend, n.isolate);
-    if art.extras().shape_mode != n.extras().shape_mode {
-        art.extras_mut().shape_mode = n.extras().shape_mode;
-    }
+    art.take_shape_mode(n);
     art
 }
 
@@ -2816,7 +2817,8 @@ pub(crate) fn clip_bounds(n: &Node) -> Option<Rect> {
 /// Replace type anywhere inside `n` by its outlines, with its inline graphics when `doc` is
 /// given ([`as_art`]). Type in a clip group's clipping path (all of `n` when `clipping` is set) becomes
 /// its outlines with its visibility and effects ([`clipping_text_outline`]), and its fills and
-/// strokes become art of their own ([`paint_type_clip`]). The swatches and patterns that
+/// strokes become art of their own ([`paint_type_clip`]). The outlines of type in a compound shape
+/// keep its shape mode. The swatches and patterns that
 /// live-effect plug-ins painting their pieces name are looked up in `doc`.
 pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping: bool) {
     if !clipping {
@@ -2831,7 +2833,8 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
             NodeKind::Text(_) => as_art(doc, c, None),
             _ => None,
         };
-        if let Some(o) = art {
+        if let Some(mut o) = art {
+            o.take_shape_mode(c);
             *c = Arc::new(o);
         } else if c.children().is_some() {
             let _later = later_effects_of(c);

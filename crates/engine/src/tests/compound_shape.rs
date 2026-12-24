@@ -154,6 +154,43 @@ fn a_selected_member_takes_a_shape_mode() {
     assert!((node_area(&node(&s, NodeId(made["ids"][0].as_u64().unwrap()))) - 15_000.0).abs() < 0.5);
 }
 
+/// A group that holds an Intertwine adds the area of the Intertwine's members to a compound shape and
+/// gives it the paint of the frontmost one.
+#[test]
+fn an_intertwine_in_a_group_gives_its_area_and_paint() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    let green = square(&mut s, 200.0, "#00ff00");
+    let members = [square(&mut s, 0.0, "#ff0000"), square(&mut s, 50.0, "#0000ff")];
+    run(&mut s, "select.set", json!({"ids": members.map(|id| id.0)}));
+    let woven = run(&mut s, "object.intertwine.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [woven]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [green.0, group]}));
+    let id = NodeId(run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+    let shape = node(&s, id);
+    assert_eq!(shape.appearance.fill_paint().color(), Some(Color::rgb(0.0, 0.0, 1.0)));
+    let drawn = effects::compound_shape_area(None, &shape, None).unwrap();
+    assert!((area(&drawn) - 25_000.0).abs() < 0.5, "{}", area(&drawn));
+}
+
+/// A hidden object in a group gives a compound shape no paint, as it adds no area.
+#[test]
+fn a_hidden_object_in_a_group_gives_no_paint() {
+    let (mut s, back, front) = two_squares();
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    let green = square(&mut s, 200.0, "#00ff00");
+    run(&mut s, "object.arrange.sendToBack", json!({"ids": [green.0]}));
+    run(&mut s, "object.hide", json!({"ids": [front.0]}));
+    assert!(!node(&s, front).visible && node(&s, back).visible);
+    run(&mut s, "select.set", json!({"ids": [green.0, group]}));
+    let id = NodeId(run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+    let shape = node(&s, id);
+    assert_eq!(shape.appearance.fill_paint().color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+    let drawn = effects::compound_shape_area(None, &shape, None).unwrap();
+    assert!((area(&drawn) - 20_000.0).abs() < 0.5, "{}", area(&drawn));
+}
+
 /// A compound shape holds its paint: a fill given to it (or to a member) paints the compound shape,
 /// whose members keep theirs.
 #[test]

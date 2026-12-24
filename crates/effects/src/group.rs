@@ -24,6 +24,7 @@ use craft_geom::{FillRule, PathData, Rect};
 use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
+use vectorcraft_doc::intertwine::MembersOnly;
 use vectorcraft_doc::open_fills;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
 
@@ -154,9 +155,9 @@ pub(crate) fn cuts_members(n: &Node) -> bool {
 pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 
 /// The paths and compound paths `n` takes part in a compound shape or a Pathfinder operation as,
-/// back to front: a compound shape as its area, a blend, an envelope or an object with a warp as
-/// the art it draws, and type and symbol instances as their art through `hook`. Past
-/// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art, further
+/// back to front: a compound shape as its area, an Intertwine as its members, any other live object
+/// or an object with a warp as the art it draws, and type and symbol instances as their art through
+/// `hook`. Past [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art, further
 /// instances add nothing. The swatches and patterns that live-effect plug-ins painting their
 /// pieces name are looked up in `doc` ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
@@ -166,9 +167,11 @@ pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>
 }
 
 /// [`member_leaves`], with the symbol art given so far counted in `nodes`, inside the art of the
-/// symbols that `n` names ([`vectorcraft_doc::NodeExtras::inside_symbols`]).
+/// symbols that `n` names ([`vectorcraft_doc::NodeExtras::inside_symbols`]). An Intertwine in what
+/// `n` evaluates to is its members too ([`MembersOnly`]).
 fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
     let around = n.extras().inside_symbols.as_deref().unwrap_or_default();
+    let _members = MembersOnly::enter();
     in_symbols(around, || leaves_inside(doc, n, hook, nodes, out));
 }
 
@@ -203,6 +206,17 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                 }
             }
         },
+        // An Intertwine takes part as its members in their stacking order, drawn inside its opacity
+        // and blend mode. The areas where it raises one over another change none of their shapes.
+        NodeKind::Intertwine { children } => {
+            let first = out.len();
+            for c in children {
+                leaves(doc, c, hook, nodes, out);
+            }
+            for l in out.iter_mut().skip(first) {
+                within(l, n);
+            }
+        }
         _ => {
             // Every path of the outline art, at any depth, is drawn inside the object's opacity
             // and blend mode. A symbol's art has nothing left for `hook` to give.
@@ -403,6 +417,7 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 /// art, a group of its pieces, whose swatches and patterns must be in `doc` (without one, pieces
 /// that name one are refused and the path stays as it is).
 pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
+    let _members = MembersOnly::enter();
     shape_art_in(doc, n, hook, &SymbolNodes::default())
 }
 
