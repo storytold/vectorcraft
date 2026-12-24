@@ -130,11 +130,21 @@ fn steady_fonts_hold_back_other_threads_hyphenation_changes() {
 /// Whether the first `ask` that the thread `id` made of the font gate waited, once the thread has
 /// made it; `None` when `finished` says the thread ended without making it.
 fn first_decision(id: std::thread::ThreadId, ask: GateAsk, finished: impl Fn() -> bool) -> Option<bool> {
-    loop {
+    let mut waits = None;
+    wait_until("the thread to ask the font gate", || {
         let done = finished();
-        let waits = crate::test_fonts::gate_decisions().iter().find(|(t, a, _)| *t == id && *a == ask).map(|(_, _, waits)| *waits);
-        if waits.is_some() || done {
-            return waits;
+        waits = crate::test_fonts::gate_decisions().iter().find(|(t, a, _)| *t == id && *a == ask).map(|(_, _, waits)| *waits);
+        waits.is_some() || done
+    });
+    waits
+}
+
+/// Waits until `done` gives true, and fails when it is still false after two minutes.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        if start.elapsed().as_secs() >= 120 {
+            panic!("waited two minutes for {what}");
         }
         std::thread::yield_now();
     }
@@ -196,9 +206,7 @@ fn a_first_scan_does_not_wait_for_steady_fonts() {
     std::thread::scope(|scope| {
         let scanning = scope.spawn(|| scanned.load_system_fonts());
         let id = scanning.thread().id();
-        while !scanning.is_finished() && !crate::test_fonts::font_changers().contains(&id) {
-            std::thread::yield_now();
-        }
+        wait_until("the scan to end or to wait for the guard", || scanning.is_finished() || crate::test_fonts::font_changers().contains(&id));
         let finished = scanning.is_finished();
         drop(steady);
         assert!(finished, "the first scan waited for the guard");
@@ -226,9 +234,7 @@ fn a_font_added_while_faces_are_published_is_added() {
     });
     let id = adding.thread().id();
     let changes = || crate::test_fonts::font_changers().iter().filter(|t| **t == id).count();
-    while !adding.is_finished() && changes() < 2 {
-        std::thread::yield_now();
-    }
+    wait_until("the adds to end or to wait for each other", || adding.is_finished() || changes() >= 2);
     assert!(adding.is_finished(), "the hook's add waited for the change around it");
     assert!(adding.join().unwrap() > 0);
     let families = db.families();

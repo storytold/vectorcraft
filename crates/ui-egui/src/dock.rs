@@ -1827,11 +1827,14 @@ pub(crate) mod tests {
         UNSCROLLED_HEIGHT.with(|h| h.set(ui.min_rect().bottom() - top));
     }
 
-    /// Panel `id` drawn by `draw` over a document with nothing selected, in `room`.
+    /// Panel `id` drawn by `draw` in `room` where it shows only its empty state: Paragraph over a document with
+    /// nothing selected, Character without a document.
     fn empty_panel(id: &'static str, draw: fn(&mut VectorcraftApp, &mut Ui), room: egui::Vec2) -> Panel {
         SHOWN.with(|s| *s.borrow_mut() = id);
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        if id != "character" {
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        }
         let mut panel = Panel::new(app, draw);
         panel.room(room);
         panel.frame();
