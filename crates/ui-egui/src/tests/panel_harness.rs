@@ -378,6 +378,15 @@ impl Panel {
         self.after();
     }
 
+    /// [`Panel::focus`] on the control of `role` named `name`, where nodes of other roles share the name (a section's
+    /// region and its disclosure button).
+    pub(crate) fn focus_role(&mut self, name: &str, role: Role) {
+        self.frame();
+        let target = self.look_role(name, role);
+        self.fixture.access(craft::ui::testing::focus::AccessActionKind::Focus, &target);
+        self.after();
+    }
+
     /// Clicks the control named `name` with `mods` held.
     pub(crate) fn click_with(&mut self, name: &str, mods: Modifiers) {
         let target = self.find_aimed(name);
