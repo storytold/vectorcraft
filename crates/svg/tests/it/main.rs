@@ -6,6 +6,7 @@ mod basic_shapes;
 mod blend_export;
 mod brush_symbols;
 mod clip_text;
+mod cmyk_images;
 mod colorized_images;
 mod colour_glyphs;
 mod conic;

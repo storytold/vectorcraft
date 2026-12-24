@@ -20,7 +20,7 @@ mod guard;
 mod images;
 pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory};
 mod ink;
-pub use ink::display_inks;
+pub use ink::{cmyk_rgba, display_inks};
 pub use renderer::{RegionCoverage, RegionSample};
 mod live;
 mod lru;

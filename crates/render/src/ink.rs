@@ -860,6 +860,43 @@ pub(crate) fn cmyk_pixmap(blob: &ImageBlob, lut: &InkLut, threads: u16) -> Optio
     }
 }
 
+/// CMYK image `blob` as the canvas shows it without a proof: its size and its pixels as straight
+/// RGBA8 in sRGB. Its inks show through the working CMYK profile, or with `embedded` through the
+/// profile the image embeds when that one is usable, as an RGB document draws an image with
+/// [`vectorcraft_doc::NodeExtras::embedded_profile`]. `None` for other images and for inks that can't be read.
+pub fn cmyk_rgba(blob: &ImageBlob, embedded: bool) -> Option<(u32, u32, Vec<u8>)> {
+    if !blob.is_cmyk() {
+        return None;
+    }
+    let source = embedded.then(|| source_profile(blob, &images::blob_id(blob).content)).flatten();
+    let lut = source.map_or_else(|| display_lut().0, |s| s.table());
+    let (inks, alpha) = match vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes).ok()? {
+        Some((inks, alpha)) => (inks, Some(alpha)),
+        None => (blob.cmyk()?, None),
+    };
+    // The pixels take the place of the inks, so a large image is held once.
+    let Inks { width, height, mut data } = inks;
+    let pixels = data.len() / 4;
+    let threads = if cfg!(target_arch = "wasm32") { 1 } else { usize::from(crate::default_threads()).max(1) };
+    let band = pixels.div_ceil((pixels / BAND_PIXELS).clamp(1, threads)).max(1) * 4;
+    write_bands(&mut data, band, |at, part| {
+        // Runs of one color convert once.
+        let mut last: Option<([u8; 4], [u8; 3])> = None;
+        for (i, px) in part.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let [r, g, b] = match last {
+                Some((inks, rgb)) if inks == *px => rgb,
+                _ => {
+                    let rgb = lut.apply(px.map(|v| f32::from(v) / 255.0)).map(q);
+                    last = Some((*px, rgb));
+                    rgb
+                }
+            };
+            *px = [r, g, b, alpha.as_ref().map_or(255, |a| a.get(at / 4 + i).copied().unwrap_or(255))];
+        }
+    });
+    Some((width, height, data))
+}
+
 /// Whether image pixels `key` are a CMYK image's inks as shown (not adjusted or greyscale), so
 /// they paint those inks ([`key_inks`]).
 pub(crate) fn shows_own_inks(key: &ImageKey) -> bool {

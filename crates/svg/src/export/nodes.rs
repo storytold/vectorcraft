@@ -1753,7 +1753,9 @@ impl Writer<'_> {
                     props.push(("image-rendering", "pixelated".into()));
                 }
                 let a = self.attrs(&props);
-                let Some(ImageTag { name, size, aspect, href }) = self.placed_image_tag(im) else { return };
+                // A CMYK document draws every image's inks through its own profile.
+                let embedded = n.extras().embedded_profile && self.doc.color_mode != vectorcraft_doc::ColorMode::Cmyk;
+                let Some(ImageTag { name, size, aspect, href }) = self.placed_image_tag(im, embedded) else { return };
                 self.line(&format!("<{name}{id}{size} transform=\"{m}\"{aspect}{a} xlink:href=\"{href}\"/>"));
             }
             NodeKind::SymbolInstance { symbol, xf } => {
