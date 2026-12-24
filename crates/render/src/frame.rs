@@ -381,8 +381,13 @@ pub(crate) struct Frame<'a> {
     pub(crate) view: Affine,
     /// Visible region in document coordinates (for culling).
     pub(crate) visible: Rect,
-    /// Size of one of this frame's pixels in document units.
+    /// Size of one of this frame's pixels in document units (of the full-size frame's: [`Self::coarser`]).
     pub(crate) px: f64,
+    /// How many times larger than `px` this frame's pixels are: 1, except in the silhouette of a
+    /// shadow or glow made coarser to fit its budget. Art drawn there keeps the least stroke width
+    /// and the level of detail of the full-size frame (`px`), and the effects in it are measured in
+    /// the silhouette's own pixels ([`Self::on_own_pixels`]).
+    pub(crate) coarser: f64,
     pub(crate) opts: &'a RenderOptions,
     /// The order-independent fingerprint of `opts.hidden`, shared by this frame's raster lookups.
     pub(crate) hidden_inputs: u64,
@@ -415,6 +420,13 @@ pub(crate) struct Frame<'a> {
 #[cfg(test)]
 pub(crate) fn source_symbols_read() -> usize {
     SOURCE_SYMBOLS_READ.with(std::cell::Cell::get)
+}
+
+impl<'a> Frame<'a> {
+    /// This frame with `px` the size of its own pixels, as raster effects measure their blurs.
+    pub(crate) fn on_own_pixels(&self) -> Frame<'a> {
+        Frame { px: self.px * self.coarser, coarser: 1.0, ..*self }
+    }
 }
 
 impl Frame<'_> {

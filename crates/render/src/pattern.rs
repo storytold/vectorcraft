@@ -491,6 +491,7 @@ fn rasterize_as<T>(
                 view: v,
                 visible: v.inverse().transform_rect_bbox(px_rect),
                 px: 1.0 / v.determinant().abs().sqrt().max(1e-12),
+                coarser: 1.0,
                 opts: &opts,
                 hidden_inputs,
                 ink: tile.ink,

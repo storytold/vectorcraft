@@ -244,7 +244,7 @@ impl Renderer {
                 // Art is culled against the raster's own area: members of a group outside the view cast their shadows in it.
                 let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
                 let ink = darkness.map_or(f.ink, |d| f.ink.darkened(d));
-                let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
+                let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: scale, ink, ..*f };
                 let before = self.stats.moved;
                 let fallbacks = self.stats.contour_fallbacks;
                 let (decoded, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
@@ -466,7 +466,7 @@ impl Renderer {
             RasterFx::DropShadow { darkness: Some(d), .. } => f.ink.darkened(*d),
             _ => f.ink,
         };
-        let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
+        let crop = Frame { mt: false, exact_pans: true, view, visible, coarser: scale, ink, ..*f };
         let (fallbacks, decoded, raster_room) = (self.stats.contour_fallbacks, crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
         let work = self.start_raster_work(content);
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
@@ -1206,6 +1206,8 @@ impl Renderer {
         if !rfx.is_empty() && f.reject_patch() {
             return;
         }
+        let own = (!rfx.is_empty()).then(|| f.on_own_pixels());
+        let f = own.as_ref().unwrap_or(f);
         // Only the last MAX_RASTERIZE Rasterize effects are drawn.
         let count = rfx.iter().filter(|fx| matches!(fx, RasterFx::Rasterize(_))).count();
         let capped: Vec<RasterFx>;
@@ -1726,6 +1728,7 @@ mod tests {
             view: Affine::IDENTITY,
             visible: Rect::new(0.0, 0.0, 100.0, 100.0),
             px: 1.0,
+            coarser: 1.0,
             opts: &opts,
             hidden_inputs: Frame::hidden_inputs(&opts),
             ink: crate::Ink::Display,

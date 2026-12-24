@@ -160,6 +160,7 @@ fn diamond_pixel_paint_matches_the_reference_for_each_stop_list() {
         view: Affine::IDENTITY,
         visible: bounds,
         px: 1.0,
+        coarser: 1.0,
         opts: &opts,
         hidden_inputs: Frame::hidden_inputs(&opts),
         ink: Ink::Display,
