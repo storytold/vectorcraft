@@ -12314,6 +12314,24 @@ fn a_plugin_group_takes_the_state_after_its_xp() {
     }
 }
 
+/// Text of an older format version with no art between a plug-in group's drawn art and its
+/// `9 () XW` leaves the document: the state block after the `XP` is still the group's, or its layer's.
+#[test]
+fn a_plugin_group_takes_its_state_past_left_out_text_before_its_looks_end() {
+    let before = "9 () XW\n";
+    for (what, group) in plugin_groups("").into_iter().filter(|(_, g)| g.contains("\nU\n9 () XW\n")) {
+        assert_eq!(group.matches(&format!("\n{before}")).count(), 1, "{what}");
+        let group = group.replace(&format!("\n{before}"), &format!("\n{}{before}", never_updated("")));
+        for (end, own, of_layer) in [("6 () XW\n", 0.5, 1.0), ("7 () XW\n", 1.0, 0.5)] {
+            let doc = read_ok(&layer(&format!("{group}0 0.5 0 0 0 Xy\n0 0 Xd\n{end}"))).doc;
+            let a = art(&doc);
+            assert_eq!(a.len(), 1, "{what}: {a:#?}");
+            assert_plugin_group(&a[0], what);
+            assert_eq!((a[0].opacity, doc.layers[0].opacity), (own, of_layer), "{what}, {end:?}");
+        }
+    }
+}
+
 /// A plug-in group's state block with no `Xy` keeps the current transparency, as a group's does; a
 /// blend's too. An opacity mask or a stroke style before its `Xd` doesn't change that.
 #[test]
@@ -12361,24 +12379,49 @@ fn an_envelopes_source_state_leaves_the_preceding_group_unchanged() {
     assert_eq!(a[0].opacity, 0.8);
 }
 
-/// The state block after a dictionary whose art is left out isn't the group's before it. A dictionary
-/// with no art doesn't end what follows the group.
+/// Text of an older format version with no art doesn't make a group whose own state block ended
+/// before it the drawn art of the plug-in group whose `XP` follows the text.
+#[test]
+fn a_finished_group_before_left_out_text_is_not_a_plugin_groups_drawn_art() {
+    let group = format!("u\n{RED}{}f\nU\n0 0.8 0 0 0 Xy\n0 0 Xd\n6 () XW\n", rect_path(10.0, 10.0, 30.0, 30.0));
+    for look in ["", "9 () XW\n0 Ae\n"] {
+        let after = format!("{look}(Adobe Planar Group) 1 0 0 XP\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
+        let a = art(&read_ok(&layer(&format!("{group}{}{after}", never_updated("")))).doc);
+        assert_eq!(a.len(), 1, "{look:?}: {a:#?}");
+        assert_eq!(a[0].opacity, 0.8, "{look:?}");
+    }
+}
+
+/// The state block after a dictionary whose art is left out, or after non-native art with no data,
+/// isn't the group's before it. A dictionary with no art doesn't end what follows the group.
 #[test]
 fn a_left_out_dictionarys_state_leaves_the_preceding_group_unchanged() {
     let group = |own: &str, after: &str| format!("u\n{RED}{}f\n{own}U\n{after}", rect_path(10.0, 10.0, 30.0, 30.0));
     let (whole, ended, current) = (group("", "0 0.8 0 0 0 Xy\n0 0 Xd\n6 () XW\n"), group("", ""), group("0 0.6 0 0 0 Xy\n", ""));
     let own_art = format!("0 0.2 0 0 0 Xy\nu\n{RED}{}f\nU\n", rect_path(40.0, 20.0, 160.0, 80.0));
     let (art_in, block) = (format!("/ArtFrob :\n{own_art};\n"), format!("/ArtFrob :\nX=\n{own_art}X+\n;\n"));
-    for (what, group, dictionary, opacity) in [
-        ("art after the group's state", &whole, art_in.as_str(), 0.8),
-        ("art after the group's end", &ended, art_in.as_str(), 1.0),
-        ("an art block after the group's end", &ended, block.as_str(), 1.0),
-        ("no art", &current, "/ArtFrob :\n1 /Int (Kept) ,\n;\n", 0.6),
+    let (xp, no_data) = ("(Adobe Planar Group) 1 0 0 XP\n", "/ForeignObject :\n1 /Version ,\n;\n");
+    let (plugin, look) = (group("", xp), group("", "9 () XW\n"));
+    let (block, no_data_then_xp, empty_then_xp) = (block.as_str(), format!("{no_data}{xp}"), format!("/ArtFrob :\nu\nU\n;\n{xp}"));
+    // An `Xy` after a plug-in group's `XP` is that group's only right after it.
+    for (what, group, dictionary, xy, opacity) in [
+        ("art after the group's state", &whole, art_in.as_str(), "", 0.8),
+        ("art after the group's end", &ended, &art_in, "", 1.0),
+        ("an art block after the group's end", &ended, block, "", 1.0),
+        ("art after a plug-in group's end", &plugin, &art_in, "", 1.0),
+        ("art after a plug-in group's end, `Xy`", &plugin, &art_in, "0 0.2 0 0 0 Xy\n", 1.0),
+        ("non-native art with no data", &current, no_data, "", 1.0),
+        ("non-native art with no data after a plug-in group's end, `Xy`", &plugin, no_data, "0 0.2 0 0 0 Xy\n", 1.0),
+        ("non-native art with no data between a look's end and an `XP`", &look, &no_data_then_xp, "0 0.2 0 0 0 Xy\n", 1.0),
+        ("non-native art with no data between a group's end and an `XP`", &ended, &no_data_then_xp, "0 0.2 0 0 0 Xy\n", 1.0),
+        ("an empty group between a look's end and an `XP`", &look, &empty_then_xp, "0 0.2 0 0 0 Xy\n", 1.0),
+        ("no art", &current, "/ArtFrob :\n1 /Int (Kept) ,\n;\n", "", 0.6),
     ] {
-        let a = art(&read_ok(&layer(&format!("{group}{dictionary}0 0 Xd\n6 () XW\n"))).doc);
+        let doc = read_ok(&layer(&format!("{group}{dictionary}{xy}0 0 Xd\n6 () XW\n"))).doc;
+        let a = art(&doc);
         assert_eq!(a.len(), 1, "{what}: {a:#?}");
         assert!(matches!(a[0].kind, NodeKind::Group { .. }), "{what}: {a:#?}");
-        assert_eq!(a[0].opacity, opacity, "{what}");
+        assert_eq!((a[0].opacity, doc.layers[0].opacity), (opacity, 1.0), "{what}");
     }
 }
 

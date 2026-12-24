@@ -250,9 +250,10 @@ impl<'a> Reader<'a> {
             "X+" => return self.end_block(),
             _ => {}
         }
-        let after_object = self.after_object;
         self.state_block_continues(w);
         let look_ended = std::mem::take(&mut self.look_ended);
+        // A state block's operators before its `XW` don't end what follows an object.
+        self.look_ended = look_ended.filter(|_| self.after_object && w != "XW");
         let group_ended = std::mem::take(&mut self.group_ended);
         // A group's state block can have the stroke style before its `Xd`.
         self.group_ended = group_ended && sets_stroke_style(w);
@@ -416,7 +417,7 @@ impl<'a> Reader<'a> {
             "Ae" => self.look_ended = look_ended,
             "Xw" => self.gs.hidden = Self::nums(&vals).last() == Some(&1.0),
             "A" => self.gs.locked = Self::nums(&vals).last().is_some_and(|&v| v != 0.0),
-            "XW" => self.state_marker(&vals, hidden),
+            "XW" => self.state_marker(&vals, hidden, look_ended),
             // Gradients.
             "Bd" => self.gradient_def = GradientDef::begin(&vals, &mut self.names),
             "Bs" | "BD" => {}
@@ -521,7 +522,7 @@ impl<'a> Reader<'a> {
                 } else {
                     // The drawn art just ended (`U`, or its `9 () XW` after that): what follows is its.
                     let drawn = self.frames.last().and_then(|f| f.children.get(last_kept(&f.children, &self.legacy_left_out)?));
-                    let ended = drawn.is_some_and(|n| after_object || look_ended == Some(n.id));
+                    let ended = drawn.is_some_and(|n| look_ended == Some(n.id));
                     if name == crate::import::ai::envelope::PLUGIN {
                         self.end_envelope();
                     }
@@ -700,7 +701,7 @@ impl<'a> Reader<'a> {
     }
 
     /// `n (style) XW`: the end of a state block, or a style marker ([`Self::style_marker`]).
-    fn state_marker(&mut self, vals: &[V], hidden: bool) {
+    fn state_marker(&mut self, vals: &[V], hidden: bool, look_ended: Option<NodeId>) {
         let code = Self::nums(vals).last().copied();
         // An object's own state block ends `6 () XW`: an `Xy` after a mesh's end was the mesh's.
         if code == Some(6.0) && self.mesh_undo.take().is_some() {
@@ -712,6 +713,7 @@ impl<'a> Reader<'a> {
                 self.last_object_before_layer_state();
                 self.layer_state_block();
             }
+            Some(9.0) => self.end_look(look_ended),
             _ => {}
         }
         self.style_marker(vals, hidden)
@@ -858,6 +860,16 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// `9 () XW`: the group before it is an object's drawn look. The `XP` that can follow makes the
+    /// one that just ended, `look_ended`, a plug-in group's drawn art.
+    fn end_look(&mut self, look_ended: Option<NodeId>) {
+        self.look_ended = look_ended.filter(|id| !self.compound_groups.contains(id));
+        let last = self.frames.last().and_then(|f| f.children.last());
+        if let Some(look) = last.filter(|n| matches!(n.kind, NodeKind::Group { .. }) && !self.compound_groups.contains(&n.id)) {
+            self.looks.insert(look.id);
+        }
+    }
+
     /// `n (style) XW` after an object: `1 (style)` after the object written on `%_` lines, its
     /// drawn look before it (all on `%_` lines inside another such object). Other markers end what
     /// follows an object.
@@ -870,18 +882,6 @@ impl<'a> Reader<'a> {
         // An object's own state block ends `6 () XW` (a layer's `7 () XW`): an `Xy` before it isn't the layer's.
         if code == 6.0 {
             self.layer_state = None;
-        }
-        if code == 9.0
-            && let Some(look) = self
-                .frames
-                .last()
-                .and_then(|f| f.children.last())
-                .filter(|n| matches!(n.kind, NodeKind::Group { .. }) && !self.compound_groups.contains(&n.id))
-        {
-            let id = look.id;
-            self.looks.insert(id);
-            // The `XP` that can follow makes it a plug-in group's drawn art.
-            self.look_ended = after.then_some(id);
         }
         // The type that a text object's look draws is the object's own, whatever comes of its style.
         let mut type_copies = 0;

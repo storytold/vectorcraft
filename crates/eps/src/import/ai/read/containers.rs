@@ -45,6 +45,7 @@ impl<'a> Reader<'a> {
             hidden,
             after: self.after_object,
             group_ended: self.group_ended,
+            look_ended: self.look_ended,
             plugin_group: self.plugin_group,
             legacy_apart: self.legacy_apart,
             legacy_clip: self.legacy_clip,
@@ -80,6 +81,7 @@ impl<'a> Reader<'a> {
         if hidden {
             self.hidden_ids.insert(node.id);
         }
+        let id = node.id;
         match self.frames.last_mut() {
             Some(f) => {
                 // The layer's art goes on: a state read after its last object wasn't the layer's.
@@ -92,6 +94,7 @@ impl<'a> Reader<'a> {
             None => return Err("it has art outside its layers".into()),
         }
         self.after_object = true;
+        self.look_ended = Some(id);
         Ok(())
     }
 
@@ -844,6 +847,7 @@ impl<'a> Reader<'a> {
             pending_unread_stroke,
             after,
             group_ended,
+            look_ended,
             plugin_group,
             legacy_apart,
             legacy_clip,
@@ -864,6 +868,9 @@ impl<'a> Reader<'a> {
             self.keep_state(state);
         }
         self.after_object = after;
+        // Operators in a dictionary that is an object of its own end it, whatever comes of their art.
+        let about_it = matches!(o.ty.as_str(), "ArtDictionary" | LEGACY_TEXT) || (self.look_ended == look_ended && children.is_empty());
+        self.look_ended = look_ended.filter(|_| about_it);
         self.plugin_group = plugin_group;
         self.legacy_apart = legacy_apart;
         self.legacy_clip = legacy_clip;
@@ -877,6 +884,15 @@ impl<'a> Reader<'a> {
         let in_block = matches!(o.ty.as_str(), "ArtDictionary" | LEGACY_TEXT) && self.envelope_blocks.last() == Some(&depth);
         if !in_block && matches!(self.frames.last(), Some(Frame { kind: Kind::Obj(_), .. })) {
             return self.push(V::Obj(Rc::new(*o)));
+        }
+        // These, and other dictionaries that hold art, are objects of their own: where one adds none,
+        // an `Xd` or `XP` after it isn't for the group before it, nor is an `Xy` for a plug-in group.
+        if matches!(o.ty.as_str(), "SymbolInstance" | "ForeignObject")
+            || (!matches!(o.ty.as_str(), "ArtDictionary" | "Document") && children.iter().any(holds_art))
+        {
+            (self.group_ended, self.look_ended) = (false, None);
+            let last = self.frames.last().and_then(|f| f.children.last());
+            self.after_object &= !last.is_some_and(|n| self.plugin_group == Some(n.id));
         }
         match o.ty.as_str() {
             "ArtDictionary" => {
@@ -1269,6 +1285,7 @@ impl<'a> Reader<'a> {
             }
         }
         // The blend's own state block follows its record, as a group's follows its end.
+        self.look_ended = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
         self.after_object = true;
         self.group_ended = true;
     }
@@ -1282,7 +1299,7 @@ impl<'a> Reader<'a> {
         let Some(f) = self.frames.last_mut() else { return };
         let Some(at) = last_kept(&f.children, &self.legacy_left_out) else { return };
         if let Some(n) = f.children.get(at).filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. })) {
-            self.plugin_group = Some(n.id);
+            (self.plugin_group, self.look_ended) = (Some(n.id), Some(n.id));
             f.children.truncate(at + 1);
             self.after_object = true;
             self.group_ended = true;

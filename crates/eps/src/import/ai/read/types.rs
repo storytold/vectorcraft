@@ -242,6 +242,8 @@ pub(super) struct Frame {
     pub(super) after: bool,
     /// [`Reader::group_ended`] when it opened.
     pub(super) group_ended: bool,
+    /// [`Reader::look_ended`] when it opened.
+    pub(super) look_ended: Option<NodeId>,
     /// [`Reader::plugin_group`] when it opened.
     pub(super) plugin_group: Option<NodeId>,
     /// [`Reader::legacy_apart`] when it opened.

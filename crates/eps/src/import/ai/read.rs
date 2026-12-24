@@ -713,7 +713,8 @@ struct Reader<'a> {
     /// A group, a plug-in group or a blend just ended, its state (`Xy`, `Xd`, `XW`) not yet read: also
     /// after its dictionary (its name, its opacity mask and the mask's art) and a stroke style.
     group_ended: bool,
-    /// The group that just ended as an object's drawn look (`9 () XW`), until an operator other than
+    /// The object that just ended, also after its dictionary, after text of an older format version
+    /// with no art, and after the `9 () XW` that ends a drawn look, until an operator other than
     /// `Ae` comes: a plug-in's `XP` right after it ends the plug-in group whose drawn art it is.
     look_ended: Option<NodeId>,
     /// The drawn group or live envelope of the plug-in group whose `XP` was read last.
