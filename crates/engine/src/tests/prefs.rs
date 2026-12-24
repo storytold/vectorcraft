@@ -309,6 +309,19 @@ fn set_normalizes_strings_labels_and_colours() {
     assert!(!s.prefs.scale_strokes);
 }
 
+/// Contrast starts at Standard and takes High and System by id or label.
+#[test]
+fn contrast_takes_standard_high_and_system() {
+    let mut s = Session::new();
+    assert_eq!(s.prefs.ui_contrast, "standard");
+    for (value, saved) in [("System", "system"), ("high", "high"), ("system", "system"), ("Standard", "standard")] {
+        s.execute("prefs.set", &json!({"key": "uiContrast", "value": value})).unwrap();
+        assert_eq!(s.prefs.ui_contrast, saved);
+    }
+    assert!(s.execute("prefs.set", &json!({"key": "uiContrast", "value": "auto"})).is_err());
+    assert_eq!(s.prefs.ui_contrast, "standard");
+}
+
 #[test]
 fn batch_set_is_atomic() {
     let mut s = Session::new();

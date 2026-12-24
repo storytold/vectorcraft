@@ -577,17 +577,13 @@ fn desktop_shell_info(detected: Backend, forced_to_x11: bool) -> ShellInfo {
 /// app asks to open (Help menu, About, credits, the updater, an object's URL) handed to `open_link`, which is
 /// [`host_services::open_link`] in the app.
 ///
-/// The interface follows `system` for reduced motion and the text caret's blink. In an X11 window whose scale carries
-/// the desktop's text size (GNOME and Cinnamon), the runtime takes the text size a reader reports out of the interface
-/// scale, which would shrink the interface for larger text, so that window follows no reader.
+/// The interface follows `system` for reduced motion, the text caret's blink and, with Contrast: System, contrast.
 fn main_window_spec(
     shell_info: ShellInfo,
     windows: Arc<dyn craft::window::system::WindowSystem>,
     system: SystemReader,
     open_link: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
 ) -> InstallSpec {
-    let text_in_window = shell_info.backend == Backend::X11 && system.text_in_window();
-    let system = if text_in_window { SystemReader::unwatched() } else { system };
     InstallSpec::new(shell_info, windows).system(system).app_id(vectorcraft_ui_egui::os_window::app_id()).open_links(open_link)
 }
 
