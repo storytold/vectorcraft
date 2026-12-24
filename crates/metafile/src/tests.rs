@@ -915,6 +915,58 @@ fn overlapping_images_of_a_group_drawn_as_one_picture_change_its_look() {
     }
 }
 
+/// The pieces of a distorted image reach over one another: they look different when the image is
+/// see-through as an object or in its pixels.
+#[test]
+fn a_distorted_see_through_image_changes_its_look() {
+    for (what, opacity, alpha, warning) in
+        [("opaque", 1.0, 255, None), ("see-through", 0.5, 255, Some("overlapping images")), ("see-through pixels", 1.0, 128, Some("knockout"))]
+    {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let image = image_node(&mut d, png(4, 4, [10, 20, 30, alpha]), 4, 4, Affine::scale(10.0));
+        add(&mut d, image);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let image = d.node_mut(id).unwrap();
+        image.set_image_corners([(16.0, 0.0), (24.0, 0.0), (40.0, 40.0), (0.0, 40.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+        image.opacity = opacity;
+        let out = emf(&d);
+        assert_eq!(out.changes_look, warning.is_some(), "{what}: {:?}", out.warnings);
+        assert!(warning.is_none_or(|warning| out.warnings.iter().any(|w| w.contains(warning))), "{what}: {:?}", out.warnings);
+    }
+}
+
+/// The overlapping gradients of one see-through fill or stroke, a pattern's or a brush's, show
+/// through one another as those of a see-through object do.
+#[test]
+fn overlapping_gradients_of_a_see_through_fill_or_stroke_change_its_look() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    // A 20 pt square every 10 pt, along the stroke and in the pattern's tiles.
+    let art = path(shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), gradient, Paint::None, 0.0);
+    for (what, fill, stroke) in [("pattern", pattern("Squares"), Paint::None), ("brush", Paint::None, red())] {
+        for opacity in [1.0, 0.5] {
+            let mut n = path(shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), fill.clone(), stroke.clone(), 1.0);
+            if what == "brush" {
+                let stroke = n.appearance.stroke_mut().unwrap();
+                (stroke.brush, stroke.opacity) = (Some("Squares".into()), opacity);
+            } else {
+                n.appearance.fill_mut().unwrap().opacity = opacity;
+            }
+            let mut d = doc_with(100.0, 100.0, vec![n]);
+            let mut tiles = PatternDef::new("Squares", vec![Arc::new(art.clone())]);
+            tiles.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+            d.patterns.push(tiles);
+            let brush = Scatter { art: art.clone(), spacing: (50.0, 50.0), ..Default::default() };
+            store(&mut d, &[Brush { name: "Squares".into(), kind: BrushKind::Scatter(brush) }]);
+            let out = emf(&d);
+            let see_through = opacity < 1.0;
+            let warned = out.warnings.iter().any(|w| w.contains("overlapping images or gradients"));
+            assert_eq!(warned, see_through, "{what} at {opacity}: {:?}", out.warnings);
+            assert_eq!(out.changes_look, see_through, "{what} at {opacity}: {:?}", out.warnings);
+        }
+    }
+}
+
 /// Past the number of images compared with one another, images count as overlapping.
 #[test]
 fn many_images_count_as_overlapping_without_comparing_them() {

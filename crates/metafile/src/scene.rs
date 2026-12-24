@@ -49,8 +49,8 @@ const PATTERN_TILES: &str = "pattern fills are written as their tiles, one shape
 const PATTERN_SHAPES: &str = "pattern fills are written as their tiles, one shape for each part of the tile";
 const INLINE_GRAPHICS: &str = "inline graphics in type are left out";
 const COLORED_IMAGES: &str = "images colored with a fill are written in their own colors";
-const OVERLAPPING_IMAGES: &str = "the opacity of an object with overlapping images or gradients is applied to each of them";
-const KNOCKOUT: &str = "knockout groups are written without their knockout";
+const OVERLAPPING_IMAGES: &str = "the opacity of overlapping images or gradients in one object is applied to each of them";
+const KNOCKOUT: &str = "knockout groups, and distorted images with clear pixels, are written without their knockout";
 const NESTED: &str = "symbols nested more than 8 deep are left out, and brush strokes that deep are written plain";
 /// Most images compared with one another for [`OVERLAPPING_IMAGES`]; more count as overlapping.
 pub(crate) const MAX_COMPARED_IMAGES: usize = 1_000;
@@ -140,6 +140,11 @@ pub(crate) fn images_overlap(ops: &[Op]) -> bool {
         let mut beside = boxes.iter().skip(i + 1).take_while(|b| b.x0 + INSIDE_TOL < a.x1);
         beside.any(|b| a.y0 + INSIDE_TOL < b.y1 && b.y0 + INSIDE_TOL < a.y1)
     })
+}
+
+/// Whether an image of `ops` has a pixel that is not opaque.
+fn images_have_clear_pixels(ops: &[Op]) -> bool {
+    ops.iter().any(|op| matches!(op, Op::Image { image, .. } if image.rgba.iter().skip(3).step_by(4).any(|a| *a < u8::MAX)))
 }
 
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
@@ -427,18 +432,22 @@ impl<'a> Scene<'a> {
         if painted < 2 {
             return;
         }
-        // The pieces of one distorted image lie side by side. Paths are written opaque, with their
-        // own warning, and a format without clips writes images opaque too.
-        if self.clips
-            && n.opacity < OPAQUE
-            && !matches!(n.kind, NodeKind::Image(_))
-            && !self.warned(OVERLAPPING_IMAGES)
-            && self.ops.get(first..).is_some_and(images_overlap)
+        self.note_overlapping_images(n.opacity, first);
+        // The overlapping pieces of a distorted image are a knockout group too.
+        if n.knockout == Knockout::On
+            && !self.warned(KNOCKOUT)
+            && (vectorcraft_doc::blend::knockout_shows(n) || self.ops.get(first..).is_some_and(images_have_clear_pixels))
         {
-            self.warn(OVERLAPPING_IMAGES);
-        }
-        if n.knockout == Knockout::On && vectorcraft_doc::blend::knockout_shows(n) {
             self.warn(KNOCKOUT);
+        }
+    }
+
+    /// Warn when images written from operation `first` on, as one object, fill or stroke at
+    /// `opacity`, show through one another. Paths are written opaque, with their own warning, and a
+    /// format without clips writes images opaque too.
+    fn note_overlapping_images(&mut self, opacity: f32, first: usize) {
+        if self.clips && opacity < OPAQUE && !self.warned(OVERLAPPING_IMAGES) && self.ops.get(first..).is_some_and(images_overlap) {
+            self.warn(OVERLAPPING_IMAGES);
         }
     }
 
@@ -580,7 +589,7 @@ impl<'a> Scene<'a> {
                 // Tiles that can't overlap one another (grid and brick tilings whose art stays in
                 // its tile) may be merged: see `merge_tiles`.
                 let per_tile = self.doc.pattern(pattern).filter(|def| tiles_apart(def)).map(|def| def.art.len());
-                let (outer, painted) = (self.opacity, self.painted);
+                let (first, outer, painted) = (self.ops.len(), self.opacity, self.painted);
                 self.opacity *= opacity.clamp(0.0, 1.0);
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
@@ -598,6 +607,7 @@ impl<'a> Scene<'a> {
                 }
                 self.ops.push(Op::Unclip);
                 self.opacity = outer;
+                self.note_overlapping_images(opacity, first);
             }
             p => self.flat_fill(bp, rule, p, opacity),
         }
@@ -718,12 +728,13 @@ impl<'a> Scene<'a> {
             && self.nest < MAX_NEST
             && let Some(art) = self.brush_art(bp, st)
         {
-            let opacity = self.opacity;
+            let (first, opacity) = (self.ops.len(), self.opacity);
             self.opacity *= st.opacity.clamp(0.0, 1.0);
             self.nest += 1;
             art.iter().for_each(|piece| self.node(piece, true));
             self.nest -= 1;
             self.opacity = opacity;
+            self.note_overlapping_images(st.opacity, first);
             return;
         }
         if self.nest >= MAX_NEST && self.brush(st).is_some() {
