@@ -239,9 +239,8 @@ impl PointSnap {
         let mut snap = Self::scaling(cx, || Targets::for_scale(cx));
         snap.size_reference = true;
         if (snap.targets.is_some() || snap.pixels.is_some()) && cx.smart_guides && cx.preview_bounds {
-            let geometric = vectorcraft_effects::preview::Measure { preview: false, ..cx.bounds_measure() };
             let shown = crate::drawn::shown_selection(cx.doc, cx.selection);
-            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(&shown, &cx.selection.objects, geometric);
+            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(&shown, &cx.selection.objects, cx.edges_measure());
             snap.scaling = snap.edges.filter(|_| !cx.scale_symbol_art_strokes).and_then(|g| scaling_box(cx, &shown, g.angle));
         }
         snap

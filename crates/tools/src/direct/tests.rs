@@ -4087,6 +4087,46 @@ fn a_mixed_selection_on_whole_pixels_shows_the_guides_of_its_geometric_edges() {
     }
 }
 
+/// With Measure Type by Glyph Bounds, point type selected whole and moved with an anchor inside it
+/// lines up on whole pixels by the ink of its glyphs: Smart Guides show an edge the ink meets, and
+/// nothing for one between pixels that the em box meets.
+#[test]
+fn a_mixed_selection_with_type_measured_by_glyph_bounds_lines_up_by_its_ink() {
+    use vectorcraft_doc::{Appearance, CharStyle, TextObject};
+    // An artboard whose edges and center are out of reach.
+    let mut d = vectorcraft_doc::Document::new(2000.0, 2000.0);
+    let (l, text) = (d.layers[0].id, d.alloc_id());
+    let type_object = TextObject::point(Point::new(100.0, 300.0), "Hg", CharStyle { size: 60.0, ..Default::default() });
+    d.insert(Some(l), 0, Node::new(text, NodeKind::Text(Box::new(type_object)))).unwrap();
+    let p = paint();
+    let whole = Selection { objects: vec![text], ..Default::default() };
+    let measured = |glyph_bounds| selection_bounds(&ToolContext { glyph_bounds, ..cx(&d, &whole, &p) }).unwrap();
+    let (em, ink) = (measured(false), measured(true));
+    let on_pixel = (ink.x0 + 80.2).round();
+    let between = em.x0 + (on_pixel - ink.x0);
+    assert!((between - between.round()).abs() > 1e-3, "the em box lies between pixels: {between}");
+    let inside = d.alloc_id();
+    let small = craft_geom::shapes::rectangle(Rect::from_center_size(ink.center(), (4.0, 4.0)));
+    d.insert(Some(l), 0, Node::path(inside, small, Appearance::default_art())).unwrap();
+    let mut s = anchors_of(inside, &[(0, 0)]);
+    s.objects.insert(0, text);
+    for (edge, lines_up) in [(on_pixel, true), (between, false)] {
+        let mut d = d.clone();
+        let other = d.alloc_id();
+        let square = craft_geom::shapes::rectangle(Rect::new(edge, 700.0, edge + 500.0, 760.0));
+        d.insert(Some(l), 0, Node::path(other, square, Appearance::default_art())).unwrap();
+        let c = ToolContext { snap_to_pixel: true, glyph_bounds: true, ..cx(&d, &s, &p) };
+        let snap = PointSnap::moving(&c, || Targets::for_move(&c, &[text, inside]));
+        for shift in [false, true] {
+            let (moved, guides) = partial_grid(&c).snap_grid_only(&c, &snap, ink.center(), Vec2::new(80.2, 0.0), shift);
+            assert!((ink.x0 + moved.x - on_pixel).abs() < 1e-9, "edge {edge}, shift {shift}: {moved:?}");
+            let at = |p: &Point| (p.x - edge).abs() < 1e-6;
+            let shown = guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if at(a) && at(b)));
+            assert_eq!(shown, lines_up, "edge {edge}, shift {shift}: {guides:?}");
+        }
+    }
+}
+
 /// Group Selection and Direct Selection on a whole path keep a Shift-constrained move on its
 /// line when it snaps, as the Selection tool does: level by 13.04 with Snap to Grid on, B's
 /// right side (413.04) lands on the gridline 414, and its top stays at 300, between 297 and

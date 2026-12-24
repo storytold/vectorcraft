@@ -354,7 +354,9 @@ fn distance_overlays(cx: &ToolContext, to: DistanceTo) -> Vec<Overlay> {
 pub(crate) struct MoveSnap {
     bounds: Option<Rect>,
     /// The selection's geometric bounds, which Smart Guides line up with the other art's geometric
-    /// bounds and space evenly between them, whether Use Preview Bounds is on or off (#6436).
+    /// bounds and space evenly between them, whether Use Preview Bounds is on or off (#6436). With Snap
+    /// to Pixel, which puts the ink of point type on whole pixels while Measure Type by Glyph Bounds is
+    /// on, type lines up by that ink too ([`ToolContext::edges_measure`]).
     edges: Option<Rect>,
     targets: Option<ShownTargets>,
     points: Option<ShownTargets>,
@@ -427,9 +429,10 @@ impl MoveSnap {
         let for_move = if grip == Grip::Point && !lands { Targets::for_move } else { Targets::for_move_by_anchor };
         let points =
             |exclude: &[NodeId]| if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, exclude).map(ShownTargets::new) };
+        let measure = if cx.snaps_to_pixel(PixelOp::Moving) { cx.edges_measure() } else { Measure::default() };
         Self {
             bounds: selection_bounds(cx),
-            edges: guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, Measure::default())).flatten(),
+            edges: guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, measure)).flatten(),
             targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects).with_slices(cx, None))),
             points: points(&cx.selection.objects),
             copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]).with_slices(cx, None))),

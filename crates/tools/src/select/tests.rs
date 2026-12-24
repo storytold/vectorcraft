@@ -3205,6 +3205,46 @@ fn stroked_art_on_whole_pixels_shows_the_guides_of_its_geometric_edges() {
     }
 }
 
+/// With Measure Type by Glyph Bounds, Snap to Pixel puts the ink of moved point type on whole pixels,
+/// and Smart Guides show an edge the ink meets there, but nothing for one between pixels that the em
+/// box meets, with Use Preview Bounds on or off.
+#[test]
+fn type_measured_by_glyph_bounds_lines_up_on_whole_pixels_by_its_ink() {
+    use vectorcraft_doc::{Appearance, CharStyle, Node, NodeKind, TextObject};
+    // An artboard whose edges and center are out of reach.
+    let mut d = Document::new(2000.0, 2000.0);
+    let (l, id) = (d.layers[0].id, d.alloc_id());
+    let text = TextObject::point(Point::new(100.0, 300.0), "Hg", CharStyle { size: 60.0, ..Default::default() });
+    d.insert(Some(l), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    let s = Selection { objects: vec![id], ..Default::default() };
+    let p = paint();
+    let left = |glyph_bounds| selection_bounds(&ToolContext { glyph_bounds, ..cx(&d, &s, &p) }).unwrap().x0;
+    let (em, ink) = (left(false), left(true));
+    let on_pixel = (ink + 80.2).round();
+    let between = em + (on_pixel - ink);
+    assert!((between - between.round()).abs() > 1e-3, "the em box lies between pixels: {between}");
+    let with_edge_at = |x: f64| {
+        let mut d = d.clone();
+        let other = d.alloc_id();
+        let square = craft_geom::shapes::rectangle(Rect::new(x, 700.0, x + 500.0, 760.0));
+        d.insert(Some(l), 0, Node::path(other, square, Appearance::default_art())).unwrap();
+        d
+    };
+    let start = Point::new(120.0, 290.0);
+    for (edge, lines_up) in [(on_pixel, true), (between, false)] {
+        let d = with_edge_at(edge);
+        for (preview_bounds, shift) in [(false, false), (false, true), (true, false), (true, true)] {
+            let c = ToolContext { snap_to_pixel: true, glyph_bounds: true, preview_bounds, ..cx(&d, &s, &p) };
+            let mut snap = MoveSnap::new(&c);
+            let by = Vec2::new(80.2, 0.0);
+            let (_, guides) = if shift { snap.snap_along(&c, start, by, false) } else { snap.snap(&c, start, by, false) };
+            let at = |p: &Point| (p.x - edge).abs() < 1e-6;
+            let shown = guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if at(a) && at(b)));
+            assert_eq!(shown, lines_up, "edge {edge}, preview {preview_bounds}, shift {shift}: {guides:?}");
+        }
+    }
+}
+
 /// A Shift-constrained move that Smart Guides line up with another object stays on its line:
 /// a level or upright one lines up along its own axis only, with the guide of that axis, and
 /// a diagonal one slides along the diagonal to the target that needs the shorter way.
