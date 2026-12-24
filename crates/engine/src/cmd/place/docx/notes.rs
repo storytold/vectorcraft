@@ -75,8 +75,8 @@ struct Note<'a> {
 /// The footnotes or the endnotes.
 #[derive(Default)]
 struct List<'a> {
-    /// The name of their part.
-    part: &'a str,
+    /// Their part. None: it isn't read.
+    part: Option<&'a Part>,
     /// Why the part can't be read.
     unread: Option<&'a str>,
     notes: HashMap<i64, Note<'a>>,
@@ -107,7 +107,7 @@ impl<'a> Notes<'a> {
         for ((list, part), kind) in notes.lists.iter_mut().zip(parts).zip(&KINDS) {
             match part {
                 Some(Ok(part)) => {
-                    list.part = &part.name;
+                    list.part = Some(part);
                     for n in part.doc.elements().filter(|n| local(n) == Some(kind.note) && matches!(attr(n, "type"), None | Some("normal"))) {
                         if let Some(id) = id(n) {
                             list.notes.entry(id).or_insert(Note { text: n, referred: false, number: None });
@@ -189,17 +189,15 @@ impl<'a> Reader<'a> {
             let Some(list) = self.notes.lists.get(kind) else { return };
             let notes: Vec<(&'a El, Option<String>)> =
                 list.order.iter().filter_map(|id| list.notes.get(id)).map(|note| (note.text, note.number.clone())).collect();
-            if notes.is_empty() {
-                continue;
-            }
-            self.pictures.enter(list.part, cmd);
+            // Only a part that is read has notes.
+            let Some(part) = list.part.filter(|_| !notes.is_empty()) else { continue };
+            self.pictures.enter(&part.name, &part.doc, cmd);
             let start = self.len;
             for (text, number) in notes {
                 if self.full {
                     return;
                 }
                 self.notes.reading = Some((kind, number));
-                self.pictures.define(text);
                 self.block(text, 0);
                 self.end_story();
                 self.text_boxes();

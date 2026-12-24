@@ -4,10 +4,10 @@
 use craft_geom::{Point, Rect};
 use vectorcraft_doc::ImageObject;
 
-use super::docx_notes::notes_part;
+use super::docx_notes::{notes_part, reference};
 use super::docx_pictures::{
-    ART, BLUE, BOXES, RED, TRANSITIONAL, alternate, assert_near, assert_size, drawn, frame, group, images, main_part, package, paragraph, pic, place,
-    run, session, shown, symbol, words,
+    ART, BLUE, BOXES, RED, TRANSITIONAL, alternate, assert_near, assert_size, boxed, drawn, frame, group, images, main_part, package, paragraph, pic,
+    place, run, session, shown, symbol, words,
 };
 use super::links::png;
 use crate::*;
@@ -211,6 +211,78 @@ fn a_vml_shape_takes_whether_it_is_filled_from_its_type() {
         define("_x0000_t75", r#"filled="t""#, shape("_x0000_t75", "")),
     ];
     assert_eq!(placed(&filled), (format!("Text{ART}{ART}{ART}"), vec![]));
+}
+
+/// A VML rectangle `width` by 15 points of the shape type `kind`, with a picture that fills it.
+fn of_type(kind: &str, width: u32) -> String {
+    vml(&format!(r##"type="#{kind}" style="width:{width}pt;height:15pt""##), r#"r:id="rId1" type="frame""#, "")
+}
+
+/// [`of_type`], after the definition of the type with `attrs`.
+fn defined(kind: &str, attrs: &str, width: u32) -> String {
+    of_type(kind, width).replacen("<w:pict>", &format!(r#"<w:pict><v:shapetype id="{kind}" {attrs}><v:path/></v:shapetype>"#), 1)
+}
+
+/// The relationships `inside` of a part.
+fn relationships(inside: &[(&str, &str, &str)]) -> String {
+    let one = |(id, kind, target): &(&str, &str, &str)| format!(r#"<Relationship Id="{id}" Type="{}/{kind}" Target="{target}"/>"#, TRANSITIONAL[2]);
+    format!("<Relationships>{}</Relationships>", inside.iter().map(one).collect::<String>())
+}
+
+/// A shape in a note is of the shape type that another note defines, also when that note is placed
+/// after it or not at all.
+#[test]
+fn a_shape_type_of_a_note_is_that_of_all_notes() {
+    let body = paragraph(&[words("Text"), reference("footnote", 2), reference("footnote", 1)].concat());
+    let noted = |id: i64, shape: &str| format!(r#"<w:footnote w:id="{id}">{}</w:footnote>"#, paragraph(&[words("Note"), run(shape)].concat()));
+    let foot = [
+        noted(1, &defined("late", r#"filled="f""#, 30)),
+        noted(2, &[of_type("late", 30), of_type("unused", 30), of_type("other", 20)].concat()),
+        // The first definition of a type is the one read.
+        noted(3, &[defined("unused", r#"filled="f""#, 30), defined("late", r#"filled="t""#, 30)].concat()),
+    ];
+    let (main, foot) = (main_part(&body), notes_part("footnotes", &foot.concat()));
+    let (rels, red) = (relationships(&[("rId1", "image", "red.png")]), png(20, 10, RED));
+    let files = [
+        ("word/document.xml", main.as_bytes()),
+        ("word/footnotes.xml", foot.as_bytes()),
+        ("word/_rels/footnotes.xml.rels", rels.as_bytes()),
+        ("word/red.png", red.as_slice()),
+    ];
+    let (t, _) = place(&mut session(), &cmd::fileio::zip::store(&files).unwrap());
+    assert_eq!(t.plain_text(), format!("Text12\nNote{ART}\nNote"));
+    assert_size(drawn(&t)[0].0, (20.0, 15.0));
+}
+
+/// The shape types of the main part, a header and a footer are their own, though they share their
+/// ids, also for the text boxes of a header, which are placed after the footer.
+#[test]
+fn shape_types_are_those_of_their_own_part() {
+    let unfilled = r#"filled="f""#;
+    let refers = |kind: &str, id: &str| format!(r#"<w:{kind}Reference w:type="default" r:id="{id}"/>"#);
+    let section = format!("<w:sectPr>{}{}</w:sectPr>", refers("header", "rIdHead"), refers("footer", "rIdFoot"));
+    let text = |text: &str, drawings: &str| paragraph(&[words(text), run(drawings)].concat());
+    let main = main_part(&[text("Text", &defined("one", unfilled, 10)), section].concat());
+    let in_box = boxed(&text("Box", &of_type("two", 20)));
+    // The first type says nothing, so its shapes are filled.
+    let head = [defined("one", "", 30), defined("two", r#"filled="t""#, 40), in_box].concat();
+    let (head, foot) = (notes_part("hdr", &text("Head", &head)), notes_part("ftr", &text("Foot", &defined("two", unfilled, 50))));
+    let picture = ("rId1", "image", "red.png");
+    let main_rels = relationships(&[picture, ("rIdHead", "header", "head.xml"), ("rIdFoot", "footer", "foot.xml")]);
+    let (rels, red) = (relationships(&[picture]), png(20, 10, RED));
+    let files = [
+        ("word/document.xml", main.as_bytes()),
+        ("word/_rels/document.xml.rels", main_rels.as_bytes()),
+        ("word/head.xml", head.as_bytes()),
+        ("word/_rels/head.xml.rels", rels.as_bytes()),
+        ("word/foot.xml", foot.as_bytes()),
+        ("word/_rels/foot.xml.rels", rels.as_bytes()),
+        ("word/red.png", red.as_slice()),
+    ];
+    let (t, _) = place(&mut session(), &cmd::fileio::zip::store(&files).unwrap());
+    assert_eq!(t.plain_text(), format!("Text\nHead{ART}{ART}\nFoot\nBox{ART}"));
+    let widths: Vec<f64> = drawn(&t).iter().map(|(bounds, _)| bounds.width().round()).collect();
+    assert_eq!(widths, [30.0, 40.0, 20.0]);
 }
 
 /// A picture that fills the shape behind another picture is left out with a warning, and the picture
