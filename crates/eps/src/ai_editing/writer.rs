@@ -63,7 +63,7 @@ pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_deco
 #[cfg(test)]
 pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
 #[cfg(test)]
-pub(super) use texts::{FONT_RESOLVES, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES};
+pub(super) use texts::{FONT_RESOLVES, MAX_DOC_TABS, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES};
 #[cfg(test)]
 pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 
@@ -97,7 +97,7 @@ pub(super) const EFFECTS: &str = "live effects other than geometry effects are l
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
 pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all is left out of the editing data for other apps";
-pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes the type is drawn at in the editing data for other apps";
+pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes and word spacing the type is drawn at in the editing data for other apps";
 
 /// The transparency `mode opacity isolate knockout shape Xy` sets: the blending mode ([`blend_code`]),
 /// the opacity, Isolate Blending, Knockout Group (0 off, 1 on, 2 neutral) and Opacity & Mask Define
@@ -1871,6 +1871,14 @@ impl<'a> Writer<'a> {
 
     // ---------- type ----------
 
+    /// Reports the attributes the stories lose to make room for one another
+    /// ([`texts::TextDoc::options_dropped`]), once all the type is written.
+    pub(super) fn lost_type_options(&mut self) {
+        if self.texts.options_dropped() {
+            self.warn(texts::TYPE_ATTRIBUTES);
+        }
+    }
+
     /// Type `n`: a text object stub naming its story in the text document ([`texts`]) when the
     /// text document can hold it, on the layers or in an envelope's contents, outside opacity
     /// masks, pattern tiles, envelopes in symbols' art and art cut to a clipping object; else its outlines
@@ -1882,7 +1890,8 @@ impl<'a> Writer<'a> {
         if self.in_look {
             return self.outlined_text(n, xy);
         }
-        // Dynamic Text is written as the sizes its layout draws the type at.
+        // Dynamic Text is written as the sizes its layout draws the type at, and area type's as its
+        // word spacing too (the text document's `block_spaced`).
         let fitted = t.dynamic_text.then(|| vectorcraft_text::drawn(t));
         let t = fitted.as_deref().unwrap_or(&**t);
         let doc = self.doc;
@@ -1939,7 +1948,7 @@ impl<'a> Writer<'a> {
             let placed = self.texts.thread(doc, thread, n.id, self.canvas, &|id| !cut_to_clipping_object(doc, id), &self.wraps_held);
             placed.map(|p| (p, self.texts.take_lost()))
         } else {
-            self.texts.add(t, self.canvas).map(|story| ((story, 0), self.texts.loses(t)))
+            self.texts.add(t, self.canvas).map(|story| ((story, 0), self.texts.take_lost() || self.texts.loses(t)))
         };
         let Some(((story, frame), lost)) = placed else {
             // The text document can't hold it: the outlines count their own objects.

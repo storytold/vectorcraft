@@ -990,8 +990,10 @@ impl Writer<'_> {
     /// The story of type `t` of object `id`, added to the text document for the type to be written
     /// with an art style: type that isn't in a thread, which the text document holds
     /// ([`texts::holds_type`]) with all its characters' patterns ([`Self::link_type_paints`]) and all
-    /// its attributes ([`texts::TYPE_ATTRIBUTES`]): those left out (an underline, a painted frame)
-    /// show in the drawn look, which the reader replaces with the type. Dynamic Text is written as the sizes its layout draws the type at.
+    /// its attributes ([`texts::TYPE_ATTRIBUTES`]): those left out (an underline, a painted frame, tab
+    /// stops the text document has no room for) show in the drawn look, which the reader replaces with
+    /// the type. Dynamic Text is written as the sizes its layout draws the type at, and area type's as
+    /// its word spacing too.
     fn styled_type<'t>(&mut self, id: NodeId, t: &'t TextObject) -> Option<StyledType<'t>> {
         if self.doc.text_threads.iter().any(|th| th.contains(&id)) {
             return None;
@@ -1004,10 +1006,13 @@ impl Writer<'_> {
         if !self.texts.patterns_held(&[&*text]) {
             return None;
         }
+        let before = self.texts.written();
         let story = self.texts.add(&text, self.canvas)?;
-        if self.texts.loses(&text) {
+        if self.texts.take_lost() || self.texts.loses(&text) {
             return None;
         }
+        // A type object written later doesn't take them for its room either.
+        self.texts.keep_options(story, before);
         Some(StyledType { text, fitted: t.dynamic_text, story })
     }
 

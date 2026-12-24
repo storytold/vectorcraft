@@ -272,12 +272,18 @@ private editing data. VectorCraft:
   Point type, area type (with its rows, columns,
   gutters and first baseline, threaded frames included) and type on a path are written as text: a text object for
   each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
-  kerning turned off (0) or optical, scales, solid and pattern fills and strokes, capitals and paragraph alignment, indents, spacing and direction, and
+  kerning, language, scales, solid and pattern fills and strokes, capitals and paragraph alignment, indents, spacing, hyphenation options, justification
+  options, tab stops and direction, and
   type on a path with its effect, Align to Path and spacing (as a whole number, so it may move by up to a quarter of a
   point; only in horizontal Rainbow type spaced above 0 at Baseline or below 0 at Ascender alignment, where its path
   bends one way and the number is at most 1000, and on a large canvas, where one of the number is ten points, only
   where it moves the spacing no further than that quarter: other spacing is left out with a warning); other character
-  and paragraph attributes are left out with a warning. A pattern fill or stroke of type is written as black in the
+  and paragraph attributes are left out with a warning. Tab leaders, a decimal tab's character other than a period, Single Word Justification,
+  kerning before a line's first character and a language the reader has no number for are among those left out. Area type with Dynamic Text (Block) is
+  written with its word gap as the word spacing of its paragraphs. A story that the text document has no room for with its manual kerning,
+  language, hyphenation options, justification options and tab stops is written without them, with the warning, and the stories before it lose
+  theirs too when it still doesn't fit. Type written with an art style doesn't lose them: when there is no room for them in its
+  story, or stories before it have lost theirs, it is written as its outlines. A pattern fill or stroke of type is written as black in the
   text document and names an art style of one paint, which holds the pattern and its place on the page, in the form the
   reader above reads. A font of the text document's font set that is a variable font
   also names where in its design space the type is set (each `fvar` axis in the font's order, as 16.16 fixed: the named
