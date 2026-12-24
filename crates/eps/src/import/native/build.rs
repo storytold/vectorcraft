@@ -497,6 +497,7 @@ pub(super) fn build_weighing(
         bindings_skipped,
         warped_type,
         mixed_inks,
+        graph_labels,
         mut warnings,
     } = *structure;
     *page_inks |= mixed_inks;
@@ -839,6 +840,8 @@ pub(super) fn build_weighing(
         }
     }
     notes.extend(plain_type_note(&doc, &type_left_plain, &filled, &retyped_ids));
+    // Before the document is scaled: a graph's data keeps the file's units.
+    ai::settle_label_styles(&mut doc, graph_labels, &mut notes);
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
     }

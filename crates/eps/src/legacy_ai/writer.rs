@@ -497,10 +497,19 @@ impl<'a> Writer<'a> {
     /// ([`crate::ai_graph::definition`]). `None` when it is written as its art.
     fn graph_records(&mut self, n: &Node) -> Option<crate::ai_graph::Records> {
         let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs, false)?;
+        if !records.labels_as_text(n, &|_, t| !self.outline_text && writable(self.doc, t)) {
+            self.designs.give_back(&records);
+            return None;
+        }
         records.paint_axes(|p| {
             let body = std::mem::take(&mut self.body);
             self.color(p, true);
             std::mem::replace(&mut self.body, body)
+        });
+        records.style_labels(|st| {
+            let body = std::mem::take(&mut self.body);
+            self.color(&st.fill, false);
+            (std::mem::replace(&mut self.body, body), super::font_line(st))
         });
         let Some(made) = self.design_texts(&records.designs) else {
             self.designs.give_back(&records);

@@ -435,10 +435,14 @@ private editing data. VectorCraft:
   series, their marks or their legend swatches leaves the paint the art draws, and one given to an axis' line or tick
   marks leaves the graph the solid stroke its axis lines have. Such painted parts must have a solid stroke without dashes or none, and
   that stroke's miter limit must not cut off a corner that the graph draws pointed. A paint style given to a series that
-  is drawn with copies of a design keeps the graph plain, even when its paint is solid. A graph may set 4,096
+  is drawn with copies of a design keeps the graph plain, even when its paint is solid. A paint style or a character
+  style given to the value labels, the category labels or the legend, or to one of them, leaves the graph the character
+  style its labels of that kind are drawn in, which new data is then drawn with. By VectorCraft's own rule such labels
+  must be upright point type in one style with solid paint, told apart by their text and place, and all other type in the graph must
+  be one of its labels; otherwise the graph stays plain. A graph may set 4,096
   customizations, VectorCraft's own limit; one with more comes in as plain art.
   Other graphs (pie graphs
-  with percentages or pies on one center, graphs with a part moved, restacked, locked, given a character style or painted
+  with percentages or pies on one center, graphs with a part moved, restacked, locked, given a paragraph style or painted
   otherwise, or with a design turned in the legend, records of
   later versions) come in
   as plain groups, paths and type, with a note. Saving a graph to

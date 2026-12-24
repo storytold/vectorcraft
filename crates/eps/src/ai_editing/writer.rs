@@ -157,6 +157,9 @@ struct LiveGraph {
     /// The definitions its designs still need, each with its design's name, and the objects they count as.
     definitions: Vec<(String, String)>,
     objects: usize,
+    /// When its records style its labels, which the reader takes from its type: how many type objects had
+    /// been written as their outlines before it.
+    outlined: Option<usize>,
 }
 
 /// What the writer had charged when a part of the art started ([`Writer::charges`]).
@@ -1077,16 +1080,26 @@ impl<'a> Writer<'a> {
             return None;
         }
         let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs, true)?;
+        if !records.labels_as_text(n, &|label, t| texts::holds(label, t, false)) {
+            self.designs.give_back(&records);
+            return None;
+        }
+        let outlined = records.styles_labels().then_some(self.outlined);
         records.paint_axes(|p| {
             let body = std::mem::take(&mut self.body);
             self.color(p, true);
             std::mem::replace(&mut self.body, body)
         });
+        records.style_labels(|st| {
+            let body = std::mem::take(&mut self.body);
+            self.color(&st.fill, false);
+            (std::mem::replace(&mut self.body, body), crate::legacy_ai::font_line(st))
+        });
         let Some((definitions, objects)) = self.design_texts(&records.designs) else {
             self.designs.give_back(&records);
             return None;
         };
-        Some(LiveGraph { records, definitions, objects })
+        Some(LiveGraph { records, definitions, objects, outlined })
     }
 
     /// The definitions ([`crate::ai_graph::definition`]) of the graph designs `names` that have none yet,
@@ -1122,14 +1135,15 @@ impl<'a> Writer<'a> {
 
     /// The graph whose art was written from `start` on, charged from `charged`, ends: its records go
     /// before the art and `%_GS` after it, and its designs are defined. When art in it was left out
-    /// ([`Self::take_objects`]), or the definitions have no room beside the art, its `Go` lines are taken
-    /// out and it stays its art, with a warning. The definitions are charged after the art, so none of it
-    /// is left out to make room for them.
+    /// ([`Self::take_objects`]), type in it was outlined while the records give the style of its labels, or
+    /// the definitions have no room beside the art, its `Go` lines are taken out and it stays its art, with a
+    /// warning. The definitions are charged after the art, so none of it is left out to make room for them.
     fn graph_end(&mut self, graph: LiveGraph, start: usize, charged: Charges) {
-        let LiveGraph { records, definitions, objects } = graph;
+        let LiveGraph { records, definitions, objects, outlined } = graph;
         let tags = std::mem::take(&mut self.graph_tags);
         let room = self.objects.saturating_add(objects) <= self.max_objects;
-        if self.body.len() > start && !self.left_out_since(charged) && room {
+        let labeled = outlined.is_none_or(|before| self.outlined == before);
+        if self.body.len() > start && !self.left_out_since(charged) && room && labeled {
             let before = self.charges();
             self.objects += objects;
             self.keep_since(before);

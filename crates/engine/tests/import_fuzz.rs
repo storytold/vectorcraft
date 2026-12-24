@@ -9751,6 +9751,72 @@ fn the_fuzzed_graph_on_the_right_axis_is_live() {
     assert_eq!([(g.ticks, g.axis_max), (g.right_ticks, g.right_axis_max)], [(2, Some(10.0)), (4, Some(8.0))]);
 }
 
+/// [`live_graph_text`] with two value labels, a category's name and a series' name, and the customizations that
+/// give each kind of label a paint style and a character style.
+fn styled_labels_graph_text() -> String {
+    let label =
+        |x: f64, y: f64, text: &str, size: f64| format!("0 To\n1 0 0 1 {x} {y} 0 Tp\nTP\n0 Tr\n0 1 0 0 k\n/_Helvetica {size} Tf\n({text}) Tx\nTO\n");
+    let labels = [label(2.0, 10.0, "0", 7.0), label(2.0, 50.0, "5", 7.0), label(30.0, 2.0, "Q1", 8.0), label(120.0, 80.0, "East", 9.0)].concat();
+    live_graph_text("2", "2")
+        .replace(
+            " Gc GC\n",
+            " Gc GC\n%_2 Gt\n%_0 1 0 0 k\n%_1 0 1 0 0 Gf\n%_/_Helvetica 7 5 2 Tf\n%_0 0 Tl\n\
+             %_1 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n%_10 Gp\n%_14 0 Gx\n%_GX\n%_5 Gv\n%_20 0 Gx\n%_GX\n%_15 0 Gx\n%_GX\n%_GT\n",
+        )
+        .replace("110 10 L\nS\n", &format!("110 10 L\nS\n{labels}"))
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `.ai` graph with customized labels, cut or damaged, or with any numbers for the customizations' part,
+    /// axis, target and value and for a label's size and place, never panics, opens as one graph at most, whose
+    /// label styles have finite sizes, and keeps its two drawn paths and its type.
+    #[test]
+    fn ai_graphs_with_label_styles_never_panic(cut in 0usize..1500, edits in prop::collection::vec((0usize..1500, prop::sample::select(vec!['0', '1', '5', '9', '-', '.', ' ', '\n', '(', ')', '%', '_', 'G', 'T', 'X', 'f', 'i', 'k', 'o', 'p', 'v', 'x'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [a, b, c, d] = &numbers;
+        let graph = styled_labels_graph_text();
+        let hostile = [
+            graph.replace("%_10 Gp", &format!("%_{a} Gp")).replace("%_2 Gi", &format!("%_{b} Gi")).replace("%_5 Gv", &format!("%_{c} Gv")),
+            graph.replace("%_14 0 Gx", &format!("%_{a} {b} Gx")).replace("%_15 0 Gx", &format!("%_{c} {d} Gx")),
+            graph.replace("Helvetica 8 Tf", &format!("Helvetica {a} Tf")).replace(" 30 2 0 Tp", &format!(" {b} {c} 0 Tp")),
+            graph.replace("0 1 0 0 k", &format!("{a} {b} {c} {d} k")),
+        ];
+        for (whole, text) in std::iter::once((false, mutate_text(&graph, cut, &edits))).chain(hostile.into_iter().map(|t| (true, t))) {
+            let (mut graphs, mut paths) = (vec![], 0);
+            survive(".ai graph with label styles", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| {
+                    graphs.extend(n.extras().graph.as_deref().cloned());
+                    paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }));
+                });
+                Some(doc)
+            })?;
+            prop_assert!(graphs.len() <= 1, "{} live graphs from a file of one", graphs.len());
+            for g in &graphs {
+                let styles = &g.label_styles;
+                for st in [&styles.values, &styles.categories, &styles.legend].into_iter().flatten() {
+                    prop_assert!((0.1..=1296.0).contains(&st.size), "{}: {text}", st.size);
+                }
+            }
+            prop_assert!(!whole || paths == 2, "{paths} paths: {text}");
+        }
+    }
+}
+
+/// The graph the fuzz test above starts from reads whole, with a style for each kind of label.
+#[test]
+fn the_fuzzed_graph_with_label_styles_is_live() {
+    let data = ai_private(&styled_labels_graph_text());
+    let (doc, notes, read) = vectorcraft_eps::layered_ai(&data, Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    let mut graphs = vec![];
+    doc.walk(|n| graphs.extend(n.extras().graph.as_deref().cloned()));
+    assert_eq!(graphs.len(), 1, "{notes:?}");
+    let styles = &graphs[0].label_styles;
+    assert_eq!([&styles.values, &styles.categories, &styles.legend].map(|st| st.as_ref().map(|st| st.size)), [Some(7.0), Some(8.0), Some(9.0)]);
+}
+
 /// The pie and scatter graphs the fuzz test above starts from read whole.
 #[test]
 fn the_fuzzed_pie_and_scatter_graphs_are_live() {

@@ -20,23 +20,28 @@
 //! - The paint style (`1 Gp`) of a series, its marks or its legend's, which the drawn art has, and that of
 //!   axis lines and tick marks, when the art draws all of them with one stroke ([`axis_stroke`]). The
 //!   paint and type operators that give it go on `%_` lines too.
+//! - The paint style and the character style (`10 Gp`) of value labels, category labels and legends, when
+//!   the art draws all labels of the kind in one style ([`drawn_styles`]).
 //!
 //! Any other graph stays plain art, with a note.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use vectorcraft_color::swatch::Swatch;
 use vectorcraft_doc::{
-    Appearance, ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, MAX_GRAPH_CATEGORIES,
-    MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, SeriesPaint, TickLength, ValueAxisSide,
+    Appearance, ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, Document, Fractions, GraphDesign, GraphKind, GraphSpec, MAX_GRAPH_CATEGORIES,
+    MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PatternDef, SeriesPaint, TickLength, ValueAxisSide,
 };
 
+use super::directives::holds_text_slot;
 use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
-    Edges, UNCLIPPED, axis_edges, axis_rows, axis_stroke, band_outline, columns_per_series, default_strokes, drawn_line_style, draws_any,
-    draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, members, one_stroke, pie_layout, square, stroke_shows,
+    CATEGORIES, Edges, LEGEND, PerKind, UNCLIPPED, VALUES, axis_edges, axis_rows, axis_stroke, band_outline, columns_per_series, default_strokes,
+    drawn_line_style, drawn_styles, draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, members, one_stroke,
+    pie_layout, square, stroke_shows,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -73,8 +78,9 @@ const GRAPH_STYLE: usize = 1;
 const COLUMN_DESIGN: usize = 2;
 const MARK_DESIGN: usize = 3;
 
-/// `Gp`'s paint style.
+/// `Gp`'s paint style and character style.
 const PAINT_STYLE: usize = 1;
+const CHARACTER_STYLE: usize = 10;
 
 /// The operators of a paint style and of a text style (the specification's syntax summary, `<paint style>`
 /// and `<text style>`, with the global process and Registration colors later versions add), which
@@ -168,9 +174,128 @@ struct Records {
     /// The series the customizations paint, and whether they paint the axis lines.
     painted: PerSeries<()>,
     axes_painted: bool,
+    /// The labels the customizations style.
+    labels: StyledLabels,
     /// The column design and the mark design the customizations set for each series.
     columns: Vec<Option<Column>>,
     markers: Vec<Option<Arc<[u8]>>>,
+}
+
+/// The labels of a graph that its customizations give a paint style or a character style.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StyledLabels {
+    kinds: PerKind<bool>,
+    /// Those of the bottom axis: value labels in a scatter graph, else category labels.
+    bottom: bool,
+    /// The legend has a paint style.
+    legend_painted: bool,
+}
+
+impl StyledLabels {
+    /// Take the paint style (`painted`) or character style of the labels that `Gx`'s target `target` names
+    /// on axis `axis`, for a legend only when the table has the column `column` tells (`true`): the labels of
+    /// an axis or one of them (13, 14), all legends or one (15, 16), all category labels or one (20, 21).
+    /// `None` for another target or axis.
+    fn take(&mut self, target: usize, axis: i64, column: bool, painted: bool) -> Option<()> {
+        let kind = match (target, axis) {
+            (13 | 14, 1) => {
+                self.bottom = true;
+                return Some(());
+            }
+            (13 | 14, 2 | 4) => VALUES,
+            (20 | 21, _) => CATEGORIES,
+            (15, _) => LEGEND,
+            (16, _) if column => LEGEND,
+            _ => return None,
+        };
+        *self.kinds.get_mut(kind)? = true;
+        self.legend_painted |= kind == LEGEND && painted;
+        Some(())
+    }
+
+    /// Give `spec` the styles its labels of these kinds have in its drawn art `art`, outside the groups of
+    /// its series, which `series` picks ([`drawn_styles`]). `false` when the art doesn't show them.
+    fn keep(self, art: &Node, spec: &mut GraphSpec, series: &dyn Fn(&Node) -> bool) -> bool {
+        let mut kinds = self.kinds;
+        if let Some(kind) = kinds.get_mut(if spec.kind == GraphKind::Scatter { VALUES } else { CATEGORIES }) {
+            *kind |= self.bottom;
+        }
+        let Some([values, categories, legend]) = drawn_styles(art, spec, kinds, series) else { return false };
+        let in_wedges = spec.kind == GraphKind::Pie && spec.pie_legend_in_wedges;
+        let styles = &mut spec.label_styles;
+        (styles.values, styles.categories, styles.legend) = (values, categories, legend);
+        // Without the mark, a graph draws a black legend white on its dark wedges.
+        styles.legend_fill_set = styles.legend.is_some() && (self.legend_painted || in_wedges || styles.legend_fill_is_own());
+        true
+    }
+
+    fn any(self) -> bool {
+        self.bottom || self.kinds != [false; 3]
+    }
+}
+
+/// The graphs whose labels get their styles once the document has its type ([`settle_label_styles`]).
+#[derive(Debug, Default)]
+pub(crate) struct GraphLabels {
+    /// Each graph's group and the labels its customizations style.
+    pub(super) styled: Vec<(NodeId, StyledLabels)>,
+    /// The patterns only graphs use, which the document has as graph designs, each with its design's name.
+    pub(super) patterns: Vec<(String, PatternDef)>,
+}
+
+/// Give each graph of `doc` that `labels` names the styles its labels have, once the document has its type.
+/// A graph whose labels don't show them becomes the plain group it draws as, with a note in `notes`, and the
+/// designs only such graphs used are patterns with swatches again.
+pub(crate) fn settle_label_styles(doc: &mut Document, labels: GraphLabels, notes: &mut Vec<String>) {
+    let GraphLabels { styled, patterns } = labels;
+    let designs = |g: &GraphSpec| -> Vec<String> {
+        let columns = g.series_columns.iter().flatten().map(|c| &c.design);
+        columns.chain(g.series_markers.iter().flatten()).cloned().collect()
+    };
+    let mut plain = false;
+    let mut unused: HashSet<String> = HashSet::new();
+    let at = doc.index_paths(styled.iter().map(|(id, _)| *id));
+    for (id, labels) in styled {
+        let Some(path) = at.get(&id) else { continue };
+        let Some(n) = doc.node_at(path) else { continue };
+        let Some(mut spec) = n.extras().graph.clone() else { continue };
+        let live = labels.keep(n, &mut spec, &|c| c.extras().series_index.is_some());
+        let Some(n) = doc.node_mut_at(path) else { continue };
+        if live {
+            n.extras_mut().graph = Some(spec);
+        } else {
+            *n = GraphDesign::plain_art(n);
+            unused.extend(designs(&spec));
+            plain = true;
+        }
+    }
+    if plain && !notes.iter().any(|n| n == GRAPH_PLAIN) {
+        notes.push(GRAPH_PLAIN.to_string());
+    }
+    if unused.is_empty() {
+        return;
+    }
+    doc.walk(|n| {
+        for name in n.extras().graph.as_deref().map(designs).into_iter().flatten() {
+            unused.remove(&name);
+        }
+    });
+    doc.graph_designs.retain(|d| !unused.contains(&d.name));
+    let mut free = doc.free_swatch_names();
+    let mut taken: HashSet<String> = doc.patterns.iter().map(|p| p.name.clone()).collect();
+    for (_, mut pattern) in patterns.into_iter().filter(|(design, _)| unused.contains(design)) {
+        // Page art may have brought another pattern of the name.
+        if taken.contains(&pattern.name)
+            && let Some(name) = (2..).map(|i| format!("{} {i}", pattern.name)).find(|name| !taken.contains(name))
+        {
+            pattern.name = name;
+        }
+        taken.insert(pattern.name.clone());
+        let name = free.take(&pattern.name);
+        let paint = Paint::Pattern { pattern: pattern.name.clone(), xf: Affine::IDENTITY };
+        doc.swatches.push(Swatch { name, paint, global: false, spot: false });
+        doc.patterns.push(pattern);
+    }
 }
 
 /// The parameters of a graph's customizations (`Gt` … `GT`): each keeps the value set last until
@@ -349,7 +474,9 @@ impl Custom {
             ("Gp", [part]) => self.part = count(part, 11)?,
             ("G+", [adds]) => self.adds = flag(adds)?,
             ("Gi", [axis]) => self.axis = int(axis)?,
-            ("Gr" | "G1" | "Gf" | "Gm" | "Gv", _) => vals.iter().all(|v| finite(v).is_some()).then_some(())?,
+            // The one parameter that goes after `GX`: the value of the tick mark or label it customized.
+            ("Gv", [value]) => return finite(value).map(|_| ()),
+            ("Gr" | "G1" | "Gf" | "Gm", _) => vals.iter().all(|v| finite(v).is_some()).then_some(())?,
             // The model has no lock for a part.
             ("A", [locked]) => (!flag(locked)?).then_some(())?,
             _ if STYLE_OPS.contains(&w) => {}
@@ -526,9 +653,10 @@ impl Records {
     /// design (3) set for every series or for one, or a paint style (0 with `1 Gp`) that isn't added to
     /// another, of one or all series, of a series' marks or its legend's, or of axis lines and tick marks.
     /// The paint is the drawn art's, which has to be the same in the whole series, or on all axis lines, for
-    /// the graph to keep it. `None` for another customization or target, such as a design for one column or
-    /// for a series without its legend, or the paint of labels, and for a design turned in the legend: the
-    /// model holds none of them.
+    /// the graph to keep it. So is the paint style or character style (`10 Gp`) of labels
+    /// ([`StyledLabels::take`]), one of all labels of a kind. `None` for another customization or target,
+    /// such as a design for one column or for a series without its legend, and for a design turned in the
+    /// legend: the model holds none of them.
     fn customize(&mut self) -> Option<()> {
         let [_, cols, _, first_col] = self.size?;
         // The model has a design for each column of the table, also where a series takes two.
@@ -552,8 +680,11 @@ impl Records {
             return Some(());
         }
         if c.customization == PART {
-            (c.part == PAINT_STYLE && !c.adds).then_some(())?;
+            let painted = c.part == PAINT_STYLE;
+            ((painted || c.part == CHARACTER_STYLE) && !c.adds).then_some(())?;
             match c.target {
+                13..=16 | 20 | 21 => self.labels.take(c.target, c.axis, one.is_some(), painted)?,
+                _ if !painted => return None,
                 // All series, or all their marks.
                 1 | 5 => self.painted.set(None, ()),
                 // One series, with or without its legend, one of its columns or lines, its marks with or
@@ -1074,6 +1205,14 @@ impl<'a> Reader<'a> {
             spec.series_paints = paints;
             spec.placed = Some(placed);
             spec.placed_art = art.children().and_then(|c| vectorcraft_doc::graph::graph_art_without_type(c));
+            if let Some(labels) = live.as_ref().map(|r| r.labels).filter(|labels| labels.any()) {
+                if holds_text_slot(art, 0) {
+                    // The labels come from the text document, which the import reads after the art.
+                    self.graph_labels.styled.push((art.id, labels));
+                } else if !labels.keep(art, &mut spec, &|n| tags.contains_key(&n.id)) {
+                    return false;
+                }
+            }
             tag_series(art, &tags, &|s| draws_design(&spec, s));
             art.extras_mut().graph = Some(Box::new(spec));
             true

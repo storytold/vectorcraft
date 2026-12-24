@@ -3,14 +3,16 @@
 //! Specification, version 7.0, §17 and appendix A): `%_Gs`, the functional records on `%_` lines
 //! (`Gb`, `Gy`, `Gd`, three `Ga` … `GA` axes, `Gz`, `Gc` cells and `GC`, then `Gt` … `GT` with a
 //! customization for each graph design, for each series of another type or on another axis than the
-//! graph's style gives, and for the paint of the axis lines), the drawn art in one group
+//! graph's style gives, for the paint of the axis lines, and for the character style of the graph's
+//! labels), the drawn art in one group
 //! with each series' group followed by `%_2 column 0 axis Go`, then `%_GS`. The setup holds each
 //! design's art as a pattern definition.
 //!
 //! A graph is written so only when the `.ai` reader (`import::ai::read::graph`) reads every record
 //! back as the same graph: one of the six graph types it reads (grouped and stacked column, line,
 //! pie, scatter, area), its series of that type or of one that combines with it, the settings it
-//! keeps, a table it holds, axis lines painted with one solid line, and drawn art it attaches the graph
+//! keeps, a table it holds, axis lines painted with one solid line, labels drawn in the character
+//! styles it keeps for them ([`labels`]), and drawn art it attaches the graph
 //! to (each series' group a direct member of the graph's, of paths painted with one solid fill and one
 //! plain line, or for a line or scatter graph with the line it draws by default beside marks without
 //! one, and the plot's bottom edge and those of its value axes ([`axis_edges`]) drawn as stroked lines
@@ -27,6 +29,7 @@
 //! kept with the graph.
 
 mod designs;
+mod labels;
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
@@ -36,13 +39,14 @@ use craft_geom::{Affine, Rect, SubPath};
 use kurbo::{ParamCurve, PathSeg, Point, Shape, Vec2};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind, GraphSpec, LabelRows, LabelStyles,
-    LineCap, LineJoin, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort,
-    SERIES_LINE_WIDTH, SeriesPaint, StrokeLayer, TickLength, ValueAxisSide, default_series_color, graph::graph_art_without_type,
+    Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind, GraphSpec, LabelRows, LineCap, LineJoin,
+    MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort, SERIES_LINE_WIDTH, SeriesPaint,
+    StrokeLayer, TickLength, ValueAxisSide, default_series_color, graph::graph_art_without_type,
 };
 use vectorcraft_effects::stroke;
 
 pub(crate) use self::designs::{Copies, Designs, definition, draws_design, framed_by};
+pub(crate) use self::labels::{CATEGORIES, LEGEND, PerKind, VALUES, drawn_styles};
 use crate::ai_ops::as_written;
 use crate::ps;
 
@@ -95,6 +99,8 @@ pub(crate) struct Records {
     /// The paint and weight of the axis lines and tick marks of a graph that keeps one for them, and
     /// whether its bottom axis is a value axis: [`Self::paint_axes`] adds its customizations.
     axis_line: Option<(Paint, f64, bool)>,
+    /// The character styles the graph keeps for its labels: [`Self::style_labels`] adds their customizations.
+    labels: Option<labels::Kept>,
     /// The copies the file's graphs had taken before this one took its own ([`Designs::give_back`]).
     copies_before: Copies,
 }
@@ -142,7 +148,7 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
     (n.visible && n.extras().mask.is_none() && all_shown(n)).then_some(())?;
     let ty = kind_code(g.kind)?;
-    settings_kept(g).then_some(())?;
+    let labels = settings_kept(g).then(|| labels::kept(n, g)).flatten()?;
     let mut values = [axis(g.ticks, g.axis_min, g.axis_max)?, axis(g.right_ticks, g.right_axis_min, g.right_axis_max)?];
     if g.value_axis == ValueAxisSide::Right {
         // The graph's one scale is on the right.
@@ -305,7 +311,7 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
     if !styled.is_empty() || !designed.is_empty() {
         let _ = write!(head, "%_2 Gt\n{styled}{designed}{END_CUSTOM}");
     }
-    Some(Records { head, tags, designs, paint_left_out, axis_line, copies_before })
+    Some(Records { head, tags, designs, paint_left_out, axis_line, labels, copies_before })
 }
 
 /// Whether each of the `series` series of graph `g` is measured against the right axis, and `useBothAxis`:
@@ -637,10 +643,10 @@ fn tick(t: TickLength) -> u8 {
 /// the top (a pie graph's also in its wedges, or none), every series of the graph's type or of one that
 /// combines with it, lines filled only where they connect the points (the records ignore the setting
 /// otherwise), a Line Width of 0.01 to [`MAX_LINE_WIDTH`] points, with filled lines no line series stroked
-/// as the bands' outline ([`band_outline`]), which the reader reads as bands, no label
-/// formatting but the axis lines' ([`kept_axis_line`]), a pie position and sort only on a pie graph (where the art gives them,
-/// [`pie_layout`]), column and cluster widths of 1% to 1000%, at most [`MAX_TICK_MARKS`] tick marks a
-/// division, and no category tick marks on a scatter graph, which draws none.
+/// as the bands' outline ([`band_outline`]), which the reader reads as bands, a pie position and sort
+/// only on a pie graph (where the art gives them, [`pie_layout`]), column and cluster widths of 1% to
+/// 1000%, at most [`MAX_TICK_MARKS`] tick marks a division, and no category tick marks on a scatter graph,
+/// which draws none.
 fn settings_kept(g: &GraphSpec) -> bool {
     let percent = |p: f64| (1.0..=1000.0).contains(&p);
     let pie = if g.kind == GraphKind::Pie {
@@ -655,7 +661,6 @@ fn settings_kept(g: &GraphSpec) -> bool {
         && (g.connect_points || !g.filled_lines)
         && g.line_width.is_none_or(|w| (MIN_FILLED_LINE_WIDTH..=MAX_LINE_WIDTH).contains(&w))
         && !(g.filled_lines && g.series_paints.iter().enumerate().any(outlined))
-        && LabelStyles { axis_rows: None, ..g.label_styles.clone() } == LabelStyles::default()
         && percent(g.column_width)
         && percent(g.cluster_width)
         && [g.tick_marks, g.right_tick_marks, g.category_tick_marks].iter().all(|m| *m <= MAX_TICK_MARKS)
@@ -1121,6 +1126,7 @@ pub(crate) mod sample {
         ValueAxisSide,
     };
 
+    use super::labels::sample as labels;
     use super::{Appearance, columns_per_series, default_series_color, draws_design, draws_lines};
 
     /// A graph of kind `kind`: series East and West, categories Q1 to Q3, West blank in Q2, on the
@@ -1170,7 +1176,8 @@ pub(crate) mod sample {
     /// unfilled line, or with filled lines as an outlined band and its markers, a pie graph's as
     /// [`wedges`], the others' as filled columns), its axes but for a pie graph, a line on each edge of the
     /// plot the value axis is on and one on its bottom edge, black or with the stroke the graph keeps for
-    /// them, and a legend of a swatch for each series; its series groups named after the series.
+    /// them, and a legend of a swatch for each series, with the labels of each kind the graph keeps a
+    /// character style for ([`labels::drawn`]); its series groups named after the series.
     pub(crate) fn graph(doc: &mut Document, g: GraphSpec) -> Node {
         let r = g.rect;
         let cells = g.cells();
@@ -1237,7 +1244,7 @@ pub(crate) mod sample {
             series.extras_mut().series_index = Some(s as u32);
             members.push(Arc::new(series));
         }
-        let swatches: Vec<Arc<Node>> = (0..width)
+        let mut swatches: Vec<Arc<Node>> = (0..width)
             .map(|s| {
                 let y = r.y0 + 12.0 * s as f64;
                 path(
@@ -1248,6 +1255,7 @@ pub(crate) mod sample {
                 )
             })
             .collect();
+        swatches.extend(labels::drawn(doc, &g));
         members.push(Arc::new(Node::group(doc.alloc_id(), swatches)));
         let mut n = Node::group(doc.alloc_id(), members);
         n.extras_mut().graph = Some(Box::new(g));
@@ -1472,7 +1480,7 @@ pub(crate) mod sample {
     }
 
     /// Changes the settings of the graphs on the layers of `doc` by `f`.
-    fn edit_graphs(doc: &mut Document, f: &dyn Fn(&mut GraphSpec)) {
+    pub(super) fn edit_graphs(doc: &mut Document, f: &dyn Fn(&mut GraphSpec)) {
         for n in doc.layers.iter_mut().filter_map(|l| Arc::make_mut(l).children_mut()).flatten() {
             if let Some(g) = Arc::make_mut(n).extras_mut().graph.as_deref_mut() {
                 f(g);
@@ -1620,6 +1628,7 @@ pub(crate) mod sample {
             ),
         ]);
         cases.extend(kept_customizations());
+        cases.extend(labels::kept());
         cases.extend(kept_designs());
         cases
     }
@@ -1828,12 +1837,6 @@ pub(crate) mod sample {
             ("half opaque axis lines", axes(&|r| r.paint.stroke_opacity = Some(0.5))),
             ("filled axis lines", axes(&|r| r.paint.fill = Some(Paint::solid(Color::BLACK)))),
             ("axis lines painted otherwise than the graph keeps", black),
-            ("label formatting beside painted axis lines", {
-                of(&|g| {
-                    g.label_styles.axis_rows = Some(painted_axes());
-                    g.label_styles.values = Some(Default::default());
-                })
-            }),
         ]
     }
 
@@ -1866,7 +1869,6 @@ pub(crate) mod sample {
             ),
             ("a marker design the document doesn't have", with(&|g| g.series_markers = vec![Some("Star".into())])),
             ("a column design the document doesn't have", with(&|g| g.series_columns = vec![Some(Default::default())])),
-            ("label formatting", with(&|g| g.label_styles.values = Some(Default::default()))),
             ("a series on a right axis that isn't drawn", with(&|g| g.right_series = vec![1])),
             ("pie settings", with(&|g| g.pie_sort = PieSort::All)),
             ("a pie position on a column graph", with(&|g| g.pie_position = PiePosition::Ratio)),
@@ -1931,6 +1933,7 @@ pub(crate) mod sample {
             }),
         ]);
         cases.extend(unkept_customizations());
+        cases.extend(labels::unkept());
         cases.extend(unkept_designs());
         cases
     }
@@ -1947,7 +1950,8 @@ pub(crate) mod sample {
     }
 
     /// Whether `read` is the graph `written` was: the same data and settings, the plot in the same
-    /// place; its series' paint is the art's and its bounds are the art's as read.
+    /// place, its labels in the same styles ([`labels::same`]); its series' paint is the art's and its
+    /// bounds are the art's as read.
     pub(crate) fn same(written: &GraphSpec, read: &GraphSpec) -> bool {
         let near = |a: Rect, b: Rect| (a.x0 - b.x0).abs() + (a.y0 - b.y0).abs() + (a.x1 - b.x1).abs() + (a.y1 - b.y1).abs() < 1e-6;
         let plain = |g: &GraphSpec| GraphSpec {
@@ -1958,10 +1962,12 @@ pub(crate) mod sample {
             placed: None,
             placed_art: None,
             series_kinds: vec![],
+            label_styles: labels::without_styles(&g.label_styles),
             ..g.clone()
         };
+        let labeled = labels::same(&written.label_styles, &read.label_styles);
         let kinds = |g: &GraphSpec| g.rows.first().map_or(vec![], |row| (0..row.len()).map(|s| g.series_kind(s)).collect());
-        near(written.rect, read.rect) && written.cells() == read.cells() && kinds(written) == kinds(read) && plain(written) == plain(read)
+        labeled && near(written.rect, read.rect) && written.cells() == read.cells() && kinds(written) == kinds(read) && plain(written) == plain(read)
     }
 }
 

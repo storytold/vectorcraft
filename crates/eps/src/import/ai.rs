@@ -75,7 +75,7 @@ pub use read::{
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;
 
-pub(crate) use read::{clip_by_type, is_look_slot};
+pub(crate) use read::{clip_by_type, is_look_slot, settle_label_styles};
 pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, pathfinder_command, warp_number};
 
 #[cfg(test)]

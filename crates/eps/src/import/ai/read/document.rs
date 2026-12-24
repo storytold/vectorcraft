@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use super::super::brush;
 use super::art::{element_name, join_and, sane};
 use super::containers::drop_commented_copies;
@@ -1693,13 +1691,18 @@ impl<'a> Reader<'a> {
             doc.units_from_file = true;
         }
         // A pattern only graphs use, as a design, is a graph design and no pattern.
-        let designs: HashSet<String> = self
+        let designs: HashMap<String, String> = self
             .graph_designs
-            .keys()
-            .filter(|name| !self.paints_with(name))
-            .map(|name| self.global_names.get(Global::Pattern, name).to_string())
+            .iter()
+            .filter(|(name, _)| !self.paints_with(name))
+            .map(|(name, (design, _))| (self.global_names.get(Global::Pattern, name).to_string(), design.clone()))
             .collect();
-        doc.patterns.retain(|p| !designs.contains(&p.name));
+        let mut graph_labels = std::mem::take(&mut self.graph_labels);
+        doc.patterns.retain(|p| {
+            let design = designs.get(&p.name);
+            graph_labels.patterns.extend(design.filter(|_| !graph_labels.styled.is_empty()).map(|design| (design.clone(), p.clone())));
+            design.is_none()
+        });
         // The file's own swatches in place of the defaults, in its order and colour groups.
         let own_palette = match self.palette_swatches(&doc.patterns) {
             Some((swatches, groups)) => {
@@ -1742,7 +1745,7 @@ impl<'a> Reader<'a> {
                 for symbol in &mut doc.symbols {
                     link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
                 }
-                for pattern in &mut doc.patterns {
+                for pattern in doc.patterns.iter_mut().chain(graph_labels.patterns.iter_mut().map(|(_, p)| p)) {
                     link_styles(&mut pattern.art, &links, &styles, 0);
                 }
             }
@@ -1760,6 +1763,9 @@ impl<'a> Reader<'a> {
             doc.map_solid_paints(&mut follow);
             for a in brushes.iter_mut().flat_map(|(lib, _)| lib.iter_mut().flat_map(|b| b.art_mut())) {
                 vectorcraft_doc::swatches::map_node_solid_paints(a, &mut follow);
+            }
+            for a in graph_labels.patterns.iter_mut().flat_map(|(_, p)| p.art.iter_mut()) {
+                vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(a), &mut follow);
             }
             for w in &mut self.warped_type {
                 vectorcraft_doc::swatches::map_node_solid_paints(&mut w.look, &mut follow);
@@ -1849,6 +1855,7 @@ impl<'a> Reader<'a> {
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,
+            graph_labels,
             warnings,
         })
     }

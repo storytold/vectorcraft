@@ -1231,7 +1231,7 @@ fn paints_pattern(n: &Node, depth: usize) -> bool {
 }
 
 /// Whether `n` or an object in it is a text object's slot ([`super::document::slot_of`]).
-fn holds_text_slot(n: &Node, depth: usize) -> bool {
+pub(super) fn holds_text_slot(n: &Node, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }

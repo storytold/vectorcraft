@@ -176,6 +176,7 @@ pub use document::{
 };
 pub(crate) use document::{slot_frame, slot_of};
 use graph::Graph;
+pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
 pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legacy_data_lines};
 #[cfg(test)]
@@ -294,6 +295,9 @@ pub struct Structure {
     /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
     /// mixed inks. Only the notes of the file's own page report them.
     pub mixed_inks: bool,
+    /// The live graphs with labels of the text document whose styles the records customize: once the slots
+    /// hold their type, the importer gives the graphs those styles ([`settle_label_styles`]).
+    pub(crate) graph_labels: GraphLabels,
     pub warnings: Vec<String>,
 }
 
@@ -887,6 +891,8 @@ struct Reader<'a> {
     graph_designs: HashMap<String, (String, usize)>,
     /// The objects the graphs may still draw as copies of their designs.
     design_copies: crate::ai_graph::Copies,
+    /// [`Structure::graph_labels`].
+    graph_labels: GraphLabels,
     /// The patterns art paints with, by their names in the file: a pattern only graphs name, as a
     /// design, makes no swatch.
     painted_patterns: HashSet<String>,
@@ -1141,6 +1147,7 @@ impl<'a> Reader<'a> {
             design_past_limit: false,
             graph_designs: HashMap::new(),
             design_copies: crate::ai_graph::Copies::default(),
+            graph_labels: GraphLabels::default(),
             painted_patterns: HashSet::new(),
             text: None,
             type_state: legacy_text::TypeState::default(),

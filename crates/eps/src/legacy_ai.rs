@@ -94,6 +94,7 @@ mod encoding;
 mod prolog;
 mod writer;
 
+pub(crate) use encoding::font_line;
 use encoding::{gradient_def, latin_string};
 #[cfg(test)]
 use encoding::{rotated, writable};

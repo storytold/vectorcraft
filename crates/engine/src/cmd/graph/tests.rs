@@ -12277,6 +12277,76 @@ fn drawn_graphs_with_customized_series_and_axes_saved_as_ai_open_with_them() {
     }
 }
 
+/// Graphs whose labels are set in 12 pt with tracking, the legend in 7 pt red, saved as `.ai` in either form, open
+/// again as graphs that keep a character style for each kind of label they draw. New data then draws the labels in
+/// the same styles as in the document that was saved.
+#[test]
+fn graphs_with_label_styles_saved_as_ai_draw_their_labels_in_them_again() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-labels");
+    let labels = |s: &Session, id: NodeId| {
+        let mut out = vec![];
+        s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                out.push((n.id, t.plain_text(), t.runs[0].style.clone()));
+            }
+        });
+        out
+    };
+    let looks = |s: &Session, id: NodeId| {
+        let look = |(_, text, st): (NodeId, String, CharStyle)| (text, st.size, st.tracking, st.fill.color().map(|c| c.to_hex()));
+        labels(s, id).into_iter().map(look).collect::<Vec<_>>()
+    };
+    // Whether the graph keeps a style for its values, its categories and its legend.
+    let cases = [("column", [true; 3]), ("pie", [false, true, true]), ("scatter", [true, false, true])];
+    for (ty, kinds) in cases {
+        let kept = |g: &GraphSpec| [&g.label_styles.values, &g.label_styles.categories, &g.label_styles.legend].map(Option::is_some);
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6";
+        let id = s.execute("graph.create", &json!({"type": ty, "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let id = NodeId(id);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("text.setStyle", &json!({"size": 12, "tracking": 50})).unwrap();
+        let legend: Vec<u64> = labels(&s, id).iter().filter(|(_, text, _)| text.starts_with("202")).map(|(id, ..)| id.0).collect();
+        assert!(!legend.is_empty(), "{ty}: a legend");
+        s.execute("select.set", &json!({"ids": legend})).unwrap();
+        s.execute("text.setStyle", &json!({"size": 7, "fill": "#ff0000"})).unwrap();
+        assert_eq!(kept(&spec(&s, id)), kinds, "{ty}");
+        let redraw = |s: &mut Session, id: NodeId| {
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,1\nQ2,2,7"})).unwrap();
+            looks(s, id)
+        };
+        let mut opened = vec![];
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let path = dir.join(format!("{ty}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            let r = s.execute("file.saveAs", &p).unwrap();
+            let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+            assert!(!notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))), "{ty} {name}: {r}");
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut found = vec![];
+            again.doc().unwrap().doc.walk(|n| found.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(found.len(), 1, "{ty} {name}");
+            assert_eq!(kept(&spec(&again, found[0])), kinds, "{ty} {name}");
+            opened.push((name, redraw(&mut again, found[0])));
+        }
+        let want = redraw(&mut s, id);
+        let red = Some("#ff0000".to_string());
+        let has = |size: f64, fill: Option<&String>| want.iter().any(|(_, s, _, f)| *s == size && fill.is_none_or(|fill| f.as_ref() == Some(fill)));
+        assert!(has(12.0, None) && has(7.0, red.as_ref()), "{ty}: {want:?}");
+        for (name, got) in opened {
+            assert_eq!(got, want, "{ty} {name}");
+        }
+    }
+}
+
 /// A default legend swatch has the stroke paint and weight of its series' marks, beside the plot or across the top: the
 /// thin white line of stacked columns and bars, areas and pie wedges, and none on columns and bars. A stroke color kept
 /// on the series, with or without a weight of its own, is on the swatch too.

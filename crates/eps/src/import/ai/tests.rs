@@ -16124,6 +16124,146 @@ fn customized_series_and_parts_the_model_cant_keep_stay_plain_art() {
     }
 }
 
+/// Point type `text` at `x`, `y` in art space, `size` points and in the CMYK color `color`.
+fn label7((x, y): (f64, f64), text: &str, size: f64, color: &str) -> String {
+    format!("0 To\n1 0 0 1 {x} {y} 0 Tp\nTP\n0 Tr\n{color} k\n/_Helvetica {size} Tf\n({text}) Tx\nTO\n")
+}
+
+/// The labels of the graph [`live_graph`]: two values in 7 pt magenta, three category names in 8 pt yellow
+/// and two series names in 11 pt cyan.
+fn labels7() -> String {
+    let values = [100.0, 150.0].map(|y| label7((70.0, y), &format!("${} units", (y - 100.0) / 10.0), 7.0, "0 1 0 0"));
+    let categories = [("Q1", 120.0), ("Q2", 180.0), ("Q3", 240.0)].map(|(name, x)| label7((x, 86.0), name, 8.0, "0 0 1 0"));
+    let legend = [("East", 190.0), ("West", 178.0)].map(|(name, y)| label7((326.0, y), name, 11.0, "1 0 0 0"));
+    [values.concat(), categories.concat(), legend.concat()].concat()
+}
+
+/// [`plain_columns`] with the labels `labels` beside its axis lines.
+fn labeled_columns(customs: &str, labels: &str) -> String {
+    with_edges(&plain_columns(customs), &format!("{LEFT_EDGE}{labels}"))
+}
+
+/// The size and fill of the style graph `g` keeps for its values, its categories and its legend.
+fn label_styles7(g: &vectorcraft_doc::GraphSpec) -> [Option<(f64, Paint)>; 3] {
+    let l = &g.label_styles;
+    [&l.values, &l.categories, &l.legend].map(|st| st.as_ref().map(|st| (st.size, st.fill.clone())))
+}
+
+/// A paint style (`1 Gp`) or a character style (`10 Gp`) of a graph's labels makes the graph keep the style
+/// its art draws the labels of that kind in: the values of the left or the right axis, all or one of them
+/// (`Gv`, which comes after `GX`, gives its value), the category names by their axis, all or one, and the
+/// legend, all or one series'. The other kinds keep none.
+#[test]
+fn customized_labels_keep_the_style_their_art_has() {
+    let cmyk = |c, m, y, k| Paint::solid(Color::cmyk(c, m, y, k));
+    let drawn = [(7.0, cmyk(0.0, 1.0, 0.0, 0.0)), (8.0, cmyk(0.0, 0.0, 1.0, 0.0)), (11.0, cmyk(1.0, 0.0, 0.0, 0.0))];
+    for (target, end, kind) in [
+        ("%_2 Gi\n%_13 0 Gx", "", 0),
+        ("%_4 Gi\n%_13 0 Gx", "", 0),
+        ("%_2 Gi\n%_14 0 Gx", "%_5 Gv\n", 0),
+        ("%_1 Gi\n%_13 0 Gx", "", 1),
+        ("%_20 0 Gx", "", 1),
+        ("%_1 Gr\n%_21 0 Gx", "", 1),
+        ("%_15 0 Gx", "", 2),
+        ("%_1 Gl\n%_16 0 Gx", "", 2),
+    ] {
+        for part in [1, 10] {
+            let customs = format!("%_0 1 0 0 k\n%_/_Helvetica 7 5 2 Tf\n%_1 0 1 0 0 Gf\n%_{part} Gp\n{target}\n%_GX\n{end}");
+            let g = one_live_graph(&labeled_columns(&customs, &labels7()));
+            let mut want = [None, None, None];
+            want[kind] = Some(drawn[kind].clone());
+            assert_eq!(label_styles7(&g), want, "{part} Gp {target}");
+            assert_eq!(g.label_styles.legend_fill_set, kind == 2, "{part} Gp {target}");
+        }
+    }
+    let every = "%_10 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n%_20 0 Gx\n%_GX\n%_15 0 Gx\n%_GX\n";
+    assert_eq!(label_styles7(&one_live_graph(&labeled_columns(every, &labels7()))), drawn.clone().map(Some), "three styles in one graph");
+    // The values of both axes have one style.
+    let right = label7((306.0, 150.0), "5", 7.0, "0 1 0 0");
+    let both = labeled_columns("%_10 Gp\n%_4 Gi\n%_13 0 Gx\n%_GX\n", &format!("{}{right}", labels7())).replace(LIVE_DIALOG, BOTH_DIALOG);
+    let g = one_live_graph(&both.replace("300 100 L\nS\n", "300 100 L\n300 200 L\nS\n"));
+    assert_eq!((g.value_axis, label_styles7(&g)[0].clone()), (vectorcraft_doc::ValueAxisSide::Both, Some(drawn[0].clone())));
+    // Labels no customization names keep none.
+    assert_eq!(one_live_graph(&labeled_columns("", &labels7())).label_styles, vectorcraft_doc::LabelStyles::default());
+}
+
+/// The bottom axis of a scatter graph is a value axis, so its labels have the values' style, and a pie graph's
+/// legend in its wedges keeps the black fill its labels have.
+#[test]
+fn customized_labels_of_scatter_and_pie_graphs_keep_their_style() {
+    let points = [label7((70.0, 150.0), "$5 units", 7.0, "0 1 0 0"), label7((150.0, 86.0), "5", 7.0, "0 1 0 0")].concat();
+    let scatter = as_scatter(&with_edges(&live_graph(), &format!("{LEFT_EDGE}{points}")), SCATTER_STYLE, [1, 3]);
+    let g = one_live_graph(&scatter.replacen(" Gc GC\n", " Gc GC\n%_2 Gt\n%_10 Gp\n%_1 Gi\n%_13 0 Gx\n%_GX\n%_GT\n", 1));
+    assert_eq!((g.kind, label_styles7(&g)), (GraphKind::Scatter, [Some((7.0, Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)))), None, None]));
+    let names = [label7((120.0, 150.0), "East", 9.0, "0 0 0 1"), label7((150.0, 150.0), "West", 9.0, "0 0 0 1")].concat();
+    let pie = even_pies(&PIE_STYLE.replace(" 14 ", " 15 ")).replacen(" Gc GC\n", " Gc GC\n%_2 Gt\n%_10 Gp\n%_15 0 Gx\n%_GX\n%_GT\n", 1);
+    let g = one_live_graph(&pie.replacen("%_2 2 0 0 Go\n", &format!("%_2 2 0 0 Go\nu\n{names}U\n"), 1));
+    assert_eq!((g.kind, label_styles7(&g)), (GraphKind::Pie, [None, None, Some((9.0, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))))]));
+    assert!(g.pie_legend_in_wedges && !g.picks_legend_fill());
+}
+
+/// Customized labels that a graph would draw otherwise when its data changes leave it plain art with its
+/// type, and one note: labels of one kind in two styles, turned or on a hidden layer of paint, text that is
+/// none of the graph's labels, a target or part the model holds nothing for, and damaged records.
+#[test]
+fn customized_labels_the_model_cant_keep_stay_plain_art() {
+    let values = "%_10 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n";
+    let with = |customs: &str, more: &str| labeled_columns(customs, &format!("{}{more}", labels7()));
+    let turned = label7((70.0, 120.0), "$2 units", 7.0, "0 1 0 0").replace("1 0 0 1 70", "0 1 -1 0 70");
+    let cases = [
+        ("two sizes", with(values, &label7((70.0, 120.0), "$2 units", 9.0, "0 1 0 0"))),
+        ("two fills", with(values, &label7((70.0, 120.0), "$2 units", 7.0, "0 0 0 1"))),
+        ("a turned label", with(values, &turned)),
+        ("a size no graph draws", with(values, "").replace("/_Helvetica 7 Tf", "/_Helvetica 1297 Tf")),
+        ("a title", with(values, &label7((150.0, 210.0), "Sales", 14.0, "0 0 0 1"))),
+        ("labels that aren't drawn", labeled_columns(values, "")),
+        ("the labels of the top axis", with(&values.replace("%_2 Gi", "%_8 Gi"), "")),
+        ("the labels of no axis", with(&values.replace("%_2 Gi\n", ""), "")),
+        ("the legend of a series past the table", with("%_10 Gp\n%_2 Gl\n%_16 0 Gx\n%_GX\n", "")),
+        ("a style added to another", with(&format!("%_1 G+\n{values}"), "")),
+        ("labels moved", with(&values.replace("%_10 Gp", "%_0 Gp"), "")),
+        ("a paragraph style", with(&values.replace("%_10 Gp", "%_11 Gp"), "")),
+        ("the character style of the whole graph", with("%_10 Gp\n%_0 0 Gx\n%_GX\n", "")),
+        ("a value that isn't a number", with(&format!("{values}%_(5) Gv\n"), "")),
+        ("a customization never applied", with(&values.replace("%_GX\n", ""), "")),
+    ];
+    for (what, text) in cases {
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(r.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&r.doc), (vec![], 0), "{what}");
+        let mut labels = 0;
+        r.doc.walk(|n| labels += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        assert_eq!(labels, text.matches("TO\n").count(), "{what}: the type is kept");
+    }
+}
+
+/// A graph whose labels are type of the text document gets their styles once the document has that type. When
+/// no label shows a style the graph is plain art after all, with one note, and a design no other graph
+/// uses is a pattern with a swatch again.
+#[test]
+fn a_graph_whose_labels_dont_show_their_style_later_is_plain_art_without_its_designs() {
+    let slot = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let design = "%_(Bars) 6 0 0 GD\n%_1 2 Gx\n%_GX\n";
+    let styled = designed_columns(&format!("{design}%_0 0 Gx\n%_10 Gp\n%_2 Gi\n%_13 0 Gx\n%_GX\n"));
+    let labeled = with_edges(&styled, &format!("{LEFT_EDGE}{slot}"));
+    for (more, designs) in [(String::new(), 0), (designed_columns(design), 1)] {
+        let s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &format!("{labeled}{more}")));
+        let Structure { mut doc, graph_labels, warnings: mut notes, .. } = s;
+        assert_eq!((notes.len(), live_graphs(&doc).0.len(), doc.graph_designs.len()), (0, 1 + designs, 1), "{notes:?}");
+        settle_label_styles(&mut doc, graph_labels, &mut notes);
+        assert_eq!(notes, [GRAPH_PLAIN]);
+        assert_eq!((live_graphs(&doc).0.len(), doc.graph_designs.len()), (designs, designs));
+        assert_eq!((doc.patterns.len(), has_pattern_swatch(&doc)), (1 - designs, designs == 0));
+    }
+    // Another pattern of the design's name that the document got in between keeps the name.
+    let mut s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &labeled));
+    s.doc.patterns.push(vectorcraft_doc::PatternDef::new("Bars", vec![]));
+    settle_label_styles(&mut s.doc, s.graph_labels, &mut vec![]);
+    assert_eq!(s.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Bars", "Bars 2"]);
+    let painted = s.doc.swatches_iter().any(|s| matches!(&s.paint, Paint::Pattern { pattern, .. } if pattern == "Bars 2"));
+    assert!(painted, "the swatch paints with the design's pattern");
+}
+
 /// A graph applies 4,096 customizations at most, those of series' styles and paints counted with the rest.
 #[test]
 fn a_graphs_customizations_have_a_limit() {
