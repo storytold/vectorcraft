@@ -19,7 +19,8 @@ const INSIDE: f64 = 0.25;
 /// keep their outlines.
 const MAX_WORK: usize = 1 << 30;
 
-/// A region gets at most this part of the work that is left. One that needs more keeps its outline.
+/// A region gets at most one part in this many of the work that is left, or an even share of it when
+/// fewer regions are left. One that needs more keeps its outline.
 const SHARE: usize = 8;
 
 impl RegionFill {
@@ -58,8 +59,8 @@ fn underlap_within(regions: &mut Regions, mut work: usize) {
         if work == 0 || vectorcraft_doc::cancel::is_cancelled() {
             return;
         }
-        // One that takes a lot leaves most of the work to the others.
-        let share = work.div_ceil(SHARE);
+        // One that takes a lot leaves most of the work to the others, if there are any left.
+        let share = work.div_ceil(SHARE.min(k + 1));
         let mut rest = share;
         let wide = areas.extended(k, path, &mut rest);
         work -= share - rest;
@@ -256,7 +257,7 @@ impl SharedPixels {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{Point, SubPath};
+    use craft_geom::{Point, SubPath, Vec2};
 
     use super::*;
 
@@ -427,14 +428,67 @@ mod tests {
     fn a_region_reaches_across_the_end_of_a_hairline_gap() {
         let crack = vec![rect(50.0, 0.0, 90.0, 20.0), rect(50.0, 20.03, 90.0, 40.0)];
         let dent = vec![polygon([(50.0, 0.0), (90.0, 0.0), (90.0, 40.0), (50.0, 40.0), (50.0, 20.03), (50.05, 20.015), (50.0, 20.0)])];
-        for over in [crack, dent] {
+        // Two gaps, nearer to each other than one of them may be wide.
+        let cracks = vec![rect(50.0, 0.0, 90.0, 20.0), rect(50.0, 20.02, 90.0, 20.045), rect(50.0, 20.065, 90.0, 40.0)];
+        for over in [crack, dent, cracks] {
             let left = rect(0.0, 0.0, 50.0, 40.0);
             let mut areas = Areas::new([&left].into_iter().chain(&over).map(|path| (path, 0)), 1, INSIDE);
             let wide = areas.extended(0, &left, &mut { MAX_WORK }).unwrap();
-            for y in [19.8, 19.95, 20.1, 20.25] {
+            for y in [19.8, 19.95, 20.015, 20.1, 20.25] {
                 assert!(holds(&wide, 50.1, y) && holds(&wide, 50.9, y), "{y}: {wide:?}");
             }
         }
+    }
+
+    /// A hairline region between two others that ends with them stays off the paper there.
+    #[test]
+    fn a_hairline_region_stays_inside_the_outer_edge() {
+        let hairline = rect(50.0, 0.0, 50.03, 40.0);
+        let beside = [rect(0.0, 0.0, 50.0, 40.0), rect(50.03, 0.0, 100.0, 40.0)];
+        let mut areas = Areas::new([&hairline].into_iter().chain(&beside).map(|path| (path, 0)), 1, INSIDE);
+        let wide = areas.extended(0, &hairline, &mut { MAX_WORK }).unwrap();
+        assert!(holds(&wide, 49.1, 20.0) && holds(&wide, 50.9, 20.0), "{wide:?}");
+        let b = wide.bounds().unwrap();
+        assert!(b.y0 >= 0.0 && b.y1 <= 40.0, "{b:?}");
+    }
+
+    /// A detailed region doesn't hold back those in a hole of it, away from its edges.
+    #[test]
+    fn a_detailed_region_holds_back_only_what_it_touches() {
+        // The way around takes far more looks than the two squares in the hole.
+        let mut hole = rect(4000.0, 4000.0, 4100.0, 4100.0);
+        hole.reverse();
+        let around = PathData::new([rect(0.0, 0.0, 9000.0, 9000.0), hole].into_iter().flat_map(|p| p.subpaths).collect());
+        let (left, right) = (rect(4040.0, 4040.0, 4050.0, 4050.0), rect(4050.0, 4040.0, 4060.0, 4050.0));
+        let mut areas = Areas::new([(&left, 0), (&right, 0), (&around, 0)].into_iter(), 1, INSIDE);
+        assert!(areas.extended(0, &left, &mut 20_000).is_some());
+    }
+
+    /// A simple region that a detailed one left too little work to look at is looked at again for the
+    /// next one.
+    #[test]
+    fn a_simple_region_is_looked_at_again_when_the_work_ran_out() {
+        let strip = rect(0.0, 0.0, 1000.0, 10.0);
+        let (small, see_through) = (rect(1000.0, 0.0, 1010.0, 10.0), rect(1010.0, 0.0, 1020.0, 10.0));
+        let areas = || Areas::new([(&strip, 0), (&see_through, 0), (&small, 0)].into_iter(), 2, INSIDE);
+        let needed = (0..).map(|i| i * 200).find(|n| areas().extended(0, &strip, &mut { *n }).is_some()).unwrap();
+        for part in 90..100 {
+            let mut areas = areas();
+            assert!(areas.extended(0, &strip, &mut { needed * part / 100 }).is_none(), "{part}% of {needed}");
+            assert!(areas.extended(1, &see_through, &mut { MAX_WORK }).is_some(), "after {part}% of {needed}");
+        }
+    }
+
+    /// The last region gets all of the work that is left.
+    #[test]
+    fn the_last_region_can_use_up_the_work() {
+        let regions = || -> Regions { vec![(rect(0.0, 0.0, 100.0, 40.0), fill()), (rect(100.0, 0.0, 110.0, 40.0), fill())] };
+        let [(left, _), (right, _)] = &regions()[..] else { panic!("two regions") };
+        let needs = |n: usize| Areas::new([(left, 0), (right, 0)].into_iter(), 0, INSIDE).extended(0, left, &mut { n }).is_some();
+        let needed = (0..).map(|i| i * 50).find(|n| needs(*n)).unwrap();
+        let mut found = regions();
+        underlap_within(&mut found, needed * 5 / 4);
+        assert_ne!(found[0].0, *left, "with a little more than the {needed} it takes");
     }
 
     /// Where a region too thin for the margin lies along the outer edge, the ones beside it still
@@ -595,21 +649,30 @@ mod tests {
         assert!(many < 2 * few, "{few} for each of 100, {many} for each of 1,600");
     }
 
-    /// Where a region over another one narrows to a point between a curve and a line, the other one
-    /// keeps the paint beside the curve: the straight lines under the region don't cut it off.
+    /// A disc that only just goes under the ring around it keeps all of its own paint: the straight
+    /// lines under the ring don't cut off any of it.
     #[test]
-    fn a_region_keeps_its_paint_beside_a_narrow_tip() {
-        // Between a circle of radius 5 and the line it touches at the origin.
-        let circle = |x: f64| 5.0 - (25.0 - x * x).sqrt();
-        let curve: Vec<_> = (0..=400).map(|i| 0.01 * f64::from(i)).map(|x| (x, -circle(x))).collect();
-        let over = polygon(curve.iter().copied().chain([(4.0, 0.0)]));
-        let below = curve.iter().rev().copied();
-        let around = polygon([(-5.0, 5.0), (-5.0, -8.0), (4.0, -8.0)].into_iter().chain(below).chain([(4.0, 0.0), (4.0, 5.0)]));
-        let mut areas = Areas::new([(&around, 0), (&over, 0)].into_iter(), 1, INSIDE);
-        let wide = areas.extended(0, &around, &mut { MAX_WORK }).unwrap();
-        for i in 5..350 {
-            let x = 0.01 * f64::from(i) + 0.003;
-            assert!(holds(&wide, x, -circle(x) - 0.003), "the paint is cut off at {x}");
+    fn a_region_keeps_its_paint_under_a_narrow_ring() {
+        let circle = |r: f64| shapes::ellipse(Rect::new(-r, -r, r, r));
+        for radius in [88.0, 93.0, 98.0] {
+            let disc = circle(radius);
+            let mut inner = disc.clone();
+            inner.reverse();
+            let ring = PathData::new([circle(radius + 0.275), inner].into_iter().flat_map(|p| p.subpaths).collect());
+            let mut areas = Areas::new([(&disc, 0), (&ring, 0)].into_iter(), 1, INSIDE);
+            let wide = areas.extended(0, &disc, &mut { MAX_WORK }).unwrap();
+            let (mut lost, mut gained) = (0, 0);
+            for i in 0..10_000 {
+                // Places around the edge, from a little inside of it to a little outside.
+                let v = Vec2::from_angle(0.00628 * f64::from(i / 10)) * (radius - 0.005 + 0.0025 * f64::from(i % 10));
+                match (holds(&disc, v.x, v.y), holds(&wide, v.x, v.y)) {
+                    (true, false) => lost += 1,
+                    (false, true) => gained += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(lost, 0, "of the paint of a disc of radius {radius}");
+            assert!(gained > 1000, "{gained} places under the ring around a disc of radius {radius}");
         }
     }
 

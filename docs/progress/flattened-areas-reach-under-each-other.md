@@ -7,7 +7,7 @@ Where nothing is extended, such a viewer can still show a light line along a sha
 - Nothing is extended under a region that overprints or keeps alpha, or into that margin.
 - Type over several lines keeps each line's regions apart, so no region reaches under another line's.
 - With Clip Complex Regions off, the image is extended only when no region painted over it overprints or keeps alpha.
-- An area keeps its own outline when a spread gradient would exceed the output limits over the larger area, or when the work limit for the group is reached. The limit is about a billion comparisons with a line or with the bounds of a region, and the regions with the fewest anchor points are extended first. A region gets at most an eighth of the work that is left.
+- An area keeps its own outline when a spread gradient would exceed the output limits over the larger area, or when the work limit for the group is reached. The limit is about a billion comparisons with a line or with the bounds of a region, and the regions with the fewest anchor points are extended first. A region gets at most an eighth of the work that is left, or more when fewer than eight regions are left. The outlines are made into about two million straight lines at most, and the regions with the most anchor points keep their outlines when that is too few.
 
 Under other areas, the extended outline is made of straight lines. The part of an outline that stays visible keeps its curves. Gaps up to 0.04 pt wide between two areas count as closed, so an area that reaches under both also fills the part of the gap next to it.
 
