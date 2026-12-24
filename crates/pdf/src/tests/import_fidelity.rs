@@ -272,7 +272,8 @@ fn a_gray_background_of_a_soft_mask_stays_in_its_art() {
     }
 }
 
-/// A background of full black ink is black, whatever the profile of its space makes of it.
+/// A background of full black ink is black, whatever the profile of its space makes of it. A gray
+/// one brings that profile.
 #[test]
 fn a_black_ink_background_of_a_soft_mask_is_the_clip_option() {
     let g = first_extra(1);
@@ -285,8 +286,10 @@ fn a_black_ink_background_of_a_soft_mask_is_the_clip_option() {
     let filled = group("/DeviceCMYK", &format!("0 0 0 1 k 0 0 100 100 re f {square}"));
     for (group, backdrop, gray) in [(&icc, "/BC [0 0 0 1]", false), (&icc, "/BC [0 0 0 0.6]", true), (&filled, "", false)] {
         let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity {backdrop} /G {g} 0 R >> >> >>");
-        let (_, m) = the_mask(&open(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[group, &profile])));
+        let d = open(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[group, &profile]));
+        let (_, m) = the_mask(&d);
         assert!(gray || m.clip, "{backdrop}");
+        assert_eq!(d.color_profiles.cmyk.is_some(), gray, "{backdrop}: the gray shows through its profile");
         assert_eq!(mask_fills(&m.art).len(), if gray { 2 } else { 1 }, "{backdrop}");
     }
 }

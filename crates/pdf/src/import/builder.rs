@@ -1174,6 +1174,8 @@ impl<'p> Builder<'p> {
                 let color = crate::import_color::backdrop_color(&m.background_color());
                 let backdrop = luminance(&color);
                 if m.mask_type() == MaskType::Luminosity && gray_backdrop(&art, &color, self.seen) {
+                    // Its ink shows through its profile, as the ink of the mask's art does.
+                    self.colors.icc_cmyk |= crate::import_color::paints_icc_cmyk(&m.background_color());
                     // Blending in the mask's art doesn't reach its backdrop.
                     if Node::children_blend(&art, &mut |n| n.blends_through()) {
                         let mut g = Node::group(self.id(), art);
