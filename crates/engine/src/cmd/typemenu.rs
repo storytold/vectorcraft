@@ -1017,6 +1017,8 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
                         }
                         _ => t.runs[ri].text.insert(bi, '\n'),
                     }
+                    // The break is added here, not put in place of a space: ruby after it moves with the text.
+                    t.ruby_after_replace(b, b, 1);
                 }
                 // A word hyphenated there keeps its hyphen, before the break, as text.
                 if lay.hyphenated_at(b) {

@@ -1034,3 +1034,42 @@ fn written_hyphens_take_no_aki_or_tsume_and_leave_glyph_choices() {
         assert!(runs.iter().any(|r| r.style.glyph_alternate.is_some()), "{command}: {runs:?}");
     }
 }
+
+#[test]
+fn written_hyphens_leave_right_aligned_kerned_and_tracked_lines_in_place() {
+    let original = "Internationalization of typography requires extraordinary consideration";
+    // Manual kerning throughout in both cases, so no font pair sets the written hyphen apart from the drawn one.
+    for format in [json!({"kerning": 100}), json!({"kerning": 0, "tracking": -50})] {
+        let mut s = session();
+        let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": 400}, "text": original}));
+        s.execute("text.setFormat", &json!({"ids": [id.0], "hyphenate": true})).unwrap();
+        let mut params = format.clone();
+        params["ids"] = json!([id.0]);
+        s.execute("text.setFormat", &params).unwrap();
+        s.execute("text.setStyle", &json!({"ids": [id.0], "justify": "right"})).unwrap();
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+        assert!(lay.lines.iter().skip(1).any(|l| !original[..l.start].ends_with(' ')), "{format}: a word is hyphenated");
+        let was = glyphs(&s, &[id]);
+        select(&mut s, &[id]);
+        let converted = ids(&s.execute("type.convertToPointType", &json!({})).unwrap());
+        // The drawn hyphens are not characters of the area type; the written ones are of the point type.
+        let now: Vec<_> = glyphs(&s, &converted).into_iter().filter(|g| g.0 != '-').collect();
+        assert_same_places(&was, &now);
+    }
+}
+
+#[test]
+fn ruby_after_a_hyphenated_wrap_stays_on_its_characters() {
+    let original = "Internationalization of typography requires extraordinary consideration";
+    let mut s = session();
+    let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": 400}, "text": original}));
+    s.execute("text.setFormat", &json!({"ids": [id.0], "hyphenate": true})).unwrap();
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+    let b = lay.lines.iter().skip(1).map(|l| l.start).find(|&b| !original[..b].ends_with(' ')).expect("a word is hyphenated");
+    s.execute("type.ruby", &json!({"ids": [id.0], "text": "かん", "start": b, "end": b + 3})).unwrap();
+    select(&mut s, &[id]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    let t = obj(&s, id);
+    let spans: Vec<_> = t.ruby.iter().map(|r| t.plain_text().get(r.start..r.end).map(str::to_string)).collect();
+    assert_eq!(spans, [original.get(b..b + 3).map(str::to_string)]);
+}
