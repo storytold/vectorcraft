@@ -587,11 +587,7 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
     let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, inst);
-    let mut art = d.place_symbol_art(symbol, &art, *xf)?;
-    let turn = vectorcraft_doc::orient::placed_turn(inst.bbox_angle, *xf);
-    if turn != 0.0 {
-        art.turn_boxes(turn);
-    }
+    let art = d.place_symbol_art_for_angle(symbol, &art, *xf, inst.bbox_angle)?;
     let mut art = d.reid_with_connectors(&art);
     let mask = &inst.extras().mask;
     if inst.isolate

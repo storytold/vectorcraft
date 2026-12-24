@@ -48,7 +48,7 @@ impl Frame {
 }
 
 /// A dissolving frame's `children`, each with the group it was drawn in (`groups`, else the
-/// frame's `group`).
+/// `group` of [`Builder::shown_group`]).
 pub(super) fn grouped(
     children: Vec<Arc<Node>>,
     groups: Vec<Option<usize>>,
@@ -120,6 +120,8 @@ pub(super) struct Builder<'p> {
     pub(super) page_boxes: Vec<Rect>,
     /// The area the interpreter draws ([`Builder::place_page`]).
     pub(super) view: Rect,
+    /// The area where the art read now can show: that of the page, or the cell of a pattern.
+    pub(super) seen: Rect,
     /// For each clip open now, the area it and those around it leave of `view`, and whether it is a
     /// clip to one of `page_boxes`, which has no frame.
     pub(super) clips: Vec<(Rect, bool)>,
@@ -156,6 +158,9 @@ pub(super) struct Builder<'p> {
     pub(super) embedded_fonts: bool,
     pub(super) actual: super::actual_text::ActualText,
     pub(super) images: HashMap<String, ImageBlob>,
+    /// The images made for the transfer functions of masks, and how many functions are left to read.
+    pub(super) mapped_images: crate::import_transfer::MappedImages,
+    pub(super) transfers_left: usize,
     pub(super) image_keys: HashMap<u128, (String, u32, u32)>,
     /// The scale factors of each decoded raster by its key: drawn again, it is placed from them
     /// without its pixels being decoded and converted again.
@@ -183,6 +188,8 @@ pub(super) struct Builder<'p> {
     pub(super) fonts: FontNames,
     pub(super) font_names: HashMap<u128, FontInfo>,
     pub(super) families: Option<Families>,
+    /// Families from loaded and installed fonts, used to interpret embedded font names.
+    pub(super) installed_families: Option<Families>,
     pub(super) missing_fonts: Vec<String>,
     /// The glyphs drawn in fonts the file carries for families that aren't available, for the
     /// fonts kept with the document ([`crate::import_fonts`]).
