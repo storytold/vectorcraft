@@ -2545,6 +2545,35 @@ fn an_instance_of_an_operation_that_leaves_nothing_takes_part_without_area() {
     }
 }
 
+/// A nested Shaper group with a Pathfinder effect takes part as what it draws: all its faces, and
+/// not the original shapes it keeps as its first member.
+#[test]
+fn a_nested_shaper_groups_original_shapes_take_no_part_in_its_operation() {
+    // The original shapes cover 0 to 15, and the one face it draws covers 0 to 10.
+    let group = |faces: Vec<Arc<Node>>| {
+        let mut originals = Node::group(NodeId(12), vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)]);
+        originals.opacity = 0.0;
+        let mut g = Node::group(NodeId(11), std::iter::once(Arc::new(originals)).chain(faces).collect());
+        g.extras_mut().shaper = Some(Box::default());
+        Arc::new(with_effect(g, effect("pathfinder.add", serde_json::json!({}))))
+    };
+    let shaper = || group(vec![sq(3, 0.0, Color::BLACK)]);
+    // One without a face draws nothing.
+    let erased = || group(vec![]);
+    for (members, op, want) in [
+        (vec![erased(), sq(4, 0.0, Color::BLACK)], "pathfinder.intersect", 100.0),
+        (vec![erased(), sq(4, 0.0, Color::BLACK)], "pathfinder.subtract", 100.0),
+        (vec![sq(4, 0.0, Color::BLACK), erased()], "pathfinder.minusBack", 100.0),
+        (vec![shaper(), sq(4, 40.0, Color::BLACK)], "pathfinder.add", 200.0),
+        (vec![shaper(), sq(4, 12.0, Color::BLACK)], "pathfinder.intersect", 0.0),
+        (vec![sq(4, 12.0, Color::BLACK), shaper()], "pathfinder.subtract", 100.0),
+        (vec![sq(4, 5.0, Color::BLACK), shaper()], "pathfinder.subtract", 50.0),
+    ] {
+        let (got, _) = combined(members, op);
+        assert!((got - want).abs() < 0.01, "{op}: {got}, not {want}");
+    }
+}
+
 /// A nested Pathfinder group without visible geometry takes no part in the operation around it.
 #[test]
 fn a_nested_pathfinder_group_without_visible_geometry_takes_no_part() {
