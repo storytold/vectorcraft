@@ -18,6 +18,7 @@
 //! and the resolver decodes the URL once, the first time a key comes, within what the data URLs
 //! may decode to together ([`MAX_DATA_URL_BYTES`]); every later use of it gets the same image.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -794,6 +795,21 @@ impl Files {
         tree
     }
 
+    /// What an SVG image costs, when that is within the limits. One nested too deep is left out, and
+    /// one past another limit causes the SVG holding it to be refused.
+    fn allowed(&self, cost: Result<budget::Cost, SvgError>) -> Option<budget::Cost> {
+        match cost {
+            Ok(cost) => return Some(cost),
+            Err(SvgError::TooDeep(_)) => self.too_deep.store(true, Ordering::Relaxed),
+            Err(e) => {
+                if let Ok(mut refused) = self.refused.lock() {
+                    refused.get_or_insert(e);
+                }
+            }
+        }
+        None
+    }
+
     /// [`Files::svg`]'s image once it is counted.
     fn svg_tree(&self, text: &str, file: Option<Arc<SvgFile>>, opts: &usvg::Options) -> Option<ImageKind> {
         // The SVG holding it is refused already: no more images are read.
@@ -815,16 +831,7 @@ impl Files {
         let spent = self.spent();
         let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
         self.set_spent(spent.add(tests));
-        let cost = match result {
-            Ok(cost) => cost,
-            Err(SvgError::TooDeep(_)) => return leave_out(&self.too_deep, true),
-            Err(e) => {
-                if let Ok(mut refused) = self.refused.lock() {
-                    refused.get_or_insert(e);
-                }
-                return None;
-            }
-        };
+        let cost = self.allowed(result)?;
         // Its text with the custom properties worked out, unless that can't be read or is past a limit.
         let resolved = variables::resolve(text, text, &xml);
         let read = resolved.as_ref().and_then(|r| {
@@ -853,9 +860,24 @@ impl Files {
         super::convolve_matrices_ok(&xml).ok()?;
         self.set_spent(spent.add(cost));
         let mut edits = Edits::default();
-        super::links::open_circles(&xml, &mut edits);
+        super::links::open_circles(&xml, &mut edits, false);
         self.take_data_urls(&xml, &mut edits);
         let keyed = edits.apply(text);
+        // Measured again as usvg reads it when a rule can match an edited href.
+        let height = match &keyed {
+            Cow::Owned(edited) if super::may_select_attributes(&xml) => {
+                let xml = super::parse(edited).ok()?;
+                // The image counts once, with the selector tests of the measurement that made more.
+                let most = |c: budget::Cost| budget::Cost { tests: c.tests.max(cost.tests), rule_tests: c.rule_tests.max(cost.rule_tests), ..c };
+                let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
+                self.set_spent(spent.add(most(tests)));
+                let edited = self.allowed(result)?;
+                let Some(height) = depth::height(&xml, left) else { return leave_out(&self.too_deep, true) };
+                self.set_spent(spent.add(most(edited)));
+                height
+            }
+            _ => height,
+        };
         self.depth.store(used + height, Ordering::Relaxed);
         let within = self.within.lock().ok().map(|mut w| w.push(file)).is_some();
         // usvg's `Tree::from_data_nested`, except that hrefs to files go to the resolver.
@@ -1212,6 +1234,61 @@ mod tests {
         let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
         let Some(ImageKind::SVG(tree)) = kind else { panic!("{:?}", files.left_out()) };
         assert_eq!(tree.linear_gradients().len(), 1);
+    }
+
+    /// usvg reads an SVG image with the ids as they are written: a later element of another kind with
+    /// the id a gradient has ends the links to it, so `y` keeps its link and the spread of `z`.
+    #[test]
+    fn links_in_svg_images_end_at_any_later_element_with_the_id() {
+        for last in [r#"<text id="x"/>"#, r#"<use id="x"/>"#, r#"<circle xml:id="x"/>"#] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><linearGradient id="a" href="#y"/><linearGradient id="x" href="#y"/><linearGradient id="y" href="#z"><stop stop-color="#f00"/><stop offset="1"/></linearGradient><linearGradient id="z" href="#x" spreadMethod="reflect"/>{last}<rect width="4" height="4" fill="url(#y)"/></svg>"##
+            );
+            let files = Files::default();
+            let resolver = files.resolver(1);
+            let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            let Some(ImageKind::SVG(tree)) = kind else { panic!("{:?}", files.left_out()) };
+            let spreads: Vec<_> = tree.linear_gradients().iter().map(|g| g.spread_method()).collect();
+            assert_eq!(spreads, [usvg::SpreadMethod::Reflect], "{last}");
+        }
+    }
+
+    /// The styles usvg copies count as in the text it reads, where a link left out can match a rule.
+    #[test]
+    fn styles_that_match_a_link_left_out_count() {
+        let bytes = |c: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><style>[href=""]{{font-family:{}}}</style><filter id="a" href="#b"/><filter id="b" href="#c"/><filter id="c" href="{c}"/><rect width="4" height="4"/></svg>"##,
+                "f".repeat(1000)
+            );
+            let files = Files::default();
+            let resolver = files.resolver(1);
+            let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            assert!(matches!(kind, Some(ImageKind::SVG(_))), "{:?}", files.left_out());
+            files.spent().bytes
+        };
+        assert_eq!(bytes("#b"), bytes(""));
+    }
+
+    /// Once a link of each pair of patterns is left out, rules paint every pattern with the next one:
+    /// that chain is past the depth cap, in a file and in an SVG image.
+    #[test]
+    fn patterns_nested_by_the_links_left_out_count_toward_the_depth_cap() {
+        let rules: String = (0..=MAX_ELEMENT_DEPTH).map(|i| format!("#p{i}[href='']{{fill:url(#p{})}}", i + 1)).collect();
+        let pairs: String = (0..=MAX_ELEMENT_DEPTH)
+            .map(|i| format!("<pattern id='p{i}' href='#c{i}'><rect/></pattern><pattern id='c{i}' href='#p{i}'/><pattern id='e{i}' href='#c{i}'/>"))
+            .collect();
+        let svg = |rules: &str| {
+            format!("<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><style>{rules}</style>{pairs}<rect width='4' height='4'/></svg>")
+        };
+        for (rules, fits) in [("", true), (rules.as_str(), false)] {
+            let read = crate::import(&svg(rules));
+            assert!(if fits { read.is_ok() } else { matches!(read, Err(SvgError::TooDeep(_))) }, "{fits}");
+            let files = Files::default();
+            let resolver = files.resolver(1);
+            let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg(rules).into_bytes()), &usvg::Options::default());
+            assert_eq!((matches!(kind, Some(ImageKind::SVG(_))), files.left_out().len()), (fits, usize::from(!fits)));
+        }
     }
 
     /// An SVG file of 2 × 2 showing `hrefs`.

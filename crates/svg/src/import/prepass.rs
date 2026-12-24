@@ -106,6 +106,12 @@ impl Edits {
         id
     }
 
+    /// Does element `n` get a made-up id? One with an empty `id` in another namespace can have an id for
+    /// usvg too, which the made-up one takes the place of.
+    pub(super) fn makes_up_id(&self, n: XNode) -> bool {
+        self.ids.contains_key(&n.id())
+    }
+
     /// Set attribute `name` of element `n` (in `svg`) to `value` (XML-escaped already).
     pub(crate) fn set(&mut self, svg: &str, n: XNode, name: &str, value: &str) {
         match n.attributes().find(|a| a.name() == name && a.namespace().is_none()) {
@@ -224,9 +230,7 @@ pub(super) fn prepass<'s>(
         xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style").filter_map(|n| n.text()).any(|text| text.contains('['));
     let ellipses = !attribute_selectors && ["<circle", ":circle", "<ellipse", ":ellipse"].iter().any(|t| markers.contains(t));
     let mut edits = Edits::default();
-    links::open_circles(xml, &mut edits);
-    if edits.list.is_empty()
-        && !css_transform
+    if !css_transform
         && !not
         && !events
         && !foreign_attrs
@@ -235,7 +239,8 @@ pub(super) fn prepass<'s>(
             .iter()
             .any(|t| markers.contains(t))
     {
-        return Ok((svg.into(), found));
+        links::open_circles(xml, &mut edits, true);
+        return Ok((edits.apply(svg), found));
     }
     let elements = || xml.descendants().filter(|n| n.is_element());
     for a in elements().filter(|n| n.tag_name().name() == "a") {
@@ -317,6 +322,8 @@ pub(super) fn prepass<'s>(
     if css_transform {
         edits.list.extend(css_transform::rewrites(svg, xml));
     }
+    // After the ids are made up: links to an id an element had before lead elsewhere.
+    links::open_circles(xml, &mut edits, true);
     if attribute_selectors && !edits.ids.is_empty() {
         if elements().any(|n| matches!(n.tag_name().name(), "text" | "flowRoot")) {
             let text_edits = Edits { list: edits.list.clone(), styles: edits.styles.clone(), ..Default::default() };

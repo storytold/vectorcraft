@@ -158,6 +158,24 @@ fn convolve_matrices_ok(xml: &roxmltree::Document) -> Result<(), SvgError> {
     Ok(())
 }
 
+/// Can a style sheet of `xml` have an attribute selector? A rule with one can match an attribute that
+/// import edited, so what was measured before the edit no longer holds.
+fn may_select_attributes(xml: &roxmltree::Document) -> bool {
+    xml.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).any(|text| text.contains('['))
+}
+
+/// The XML of `edited`, the text the prepass edited, and how deep it nests: `height`, as before the
+/// edits, unless other rules can match now. The styles are measured before [`depth::height`] copies them.
+fn parse_edited(edited: &str, height: usize) -> Result<(roxmltree::Document<'_>, usize), SvgError> {
+    let xml = parse(edited)?;
+    if !may_select_attributes(&xml) {
+        return Ok((xml, height));
+    }
+    budget::check(&xml, budget::Cost::limits(), usize::MAX)?;
+    let height = depth::height(&xml, depth::MAX_ELEMENT_DEPTH).ok_or(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH))?;
+    Ok((xml, height))
+}
+
 /// The SVG filters of SVG text `svg` ([`vectorcraft_effects::svg_filter::filters_of`]), read with
 /// the limits on depth and entities that [`import`] reads documents with: up to `room`, leaving
 /// out the names `taken` says.
@@ -200,9 +218,9 @@ pub(crate) fn import_finding(
     let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
     let rewritten = matches!(svg, Cow::Owned(_));
     // The prepass's edits are in the text: the XML is read again only when it made any.
-    let xml = match &svg {
-        Cow::Borrowed(_) => xml,
-        Cow::Owned(edited) => parse(edited)?,
+    let (xml, height) = match &svg {
+        Cow::Borrowed(_) => (xml, height),
+        Cow::Owned(edited) => parse_edited(edited, height)?,
     };
     // Before usvg sees the XML: its parser overflows a hostile feConvolveMatrix's order
     // (`convolve_matrices_ok` below), and there is no panic guard to fall back on.

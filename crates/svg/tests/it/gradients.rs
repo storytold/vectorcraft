@@ -189,6 +189,28 @@ fn links_to_an_id_given_twice_lead_to_the_last() {
     assert_eq!((read[0].stops.len(), read[0].spread), (2, GradientSpread::Reflect));
 }
 
+/// A later element with the `xml:id` that a gradient has ends the links to that id, so `y` takes its
+/// spread from `z`. An object with an empty `id` in another namespace before it gets another id on
+/// import: the gradients then link in a circle that `a` links into, and `y`, which has the stops,
+/// takes no spread.
+#[test]
+fn a_later_xml_id_ends_the_links_while_the_element_keeps_it() {
+    for (last, spread) in [
+        ("<rect xml:id='x'/>", GradientSpread::Reflect),
+        ("<circle xml:id='x' r='1'/>", GradientSpread::Reflect),
+        ("<circle q:id='' xml:id='x' r='1' xmlns:q='urn:test'/>", GradientSpread::Pad),
+    ] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs><linearGradient id='a' href='#y'/><linearGradient id='x' href='#y'/>\
+             <linearGradient id='y' href='#z'><stop stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient>\
+             <linearGradient id='z' href='#x' spreadMethod='reflect'/>{last}</defs><rect width='10' height='10' fill='url(#y)'/></svg>"
+        );
+        let read = imported_gradients(&svg);
+        assert_eq!(read.len(), 1, "{last}");
+        assert_eq!((read[0].stops.len(), read[0].spread), (2, spread), "{last}");
+    }
+}
+
 /// SVG 1.1 §11.7.1 (https://www.w3.org/TR/SVG11/painting.html#ColorInterpolationProperty):
 /// `color-interpolation="linearRGB"` mixes a gradient's stops in linear light (#5878).
 #[test]

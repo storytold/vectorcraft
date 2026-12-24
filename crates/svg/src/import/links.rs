@@ -55,15 +55,11 @@ struct Links<'a, 'i> {
 }
 
 impl<'a, 'i> Links<'a, 'i> {
-    fn read(xml: &'a roxmltree::Document<'i>) -> Self {
+    /// `loses_id` says which elements of `xml` can be without their id in the text usvg reads.
+    fn read(xml: &'a roxmltree::Document<'i>, loses_id: impl Fn(XNode) -> bool) -> Self {
         // An id refers to the last element usvg keeps with it
         // (`usvg-0.48.1/src/parser/svgtree/parse.rs:116`), so the links of the others aren't followed.
-        let mut named = HashMap::new();
-        for n in elements(xml) {
-            if let Some(id) = id(n).filter(|id| kind(n).is_some() || keeps_id(n, id)) {
-                named.insert(id, n);
-            }
-        }
+        let named: HashMap<_, _> = elements(xml).filter(|n| !loses_id(*n)).filter_map(|n| Some((id(n)?, n))).collect();
         let mut links = Links::default();
         for n in elements(xml) {
             let (Some(kind), Some(id), Some((at, target))) = (kind(n), id(n), budget::link(n)) else { continue };
@@ -132,16 +128,10 @@ impl<'a, 'i> Links<'a, 'i> {
     }
 }
 
-/// Does `id` surely still refer to `n`, an element with no link that is followed on, in the text
-/// usvg reads? A `<text>` or a `<use>` can be replaced before that ([`super::text::prepare`]), and an
-/// object without an `id` gets one made up ([`Edits::id`]). Then an element before it has the id.
-fn keeps_id(n: XNode, id: &str) -> bool {
-    !matches!(budget::svg_name(n), Some("text" | "use")) && n.attribute("id") == Some(id)
-}
-
 /// The elements of `xml` that usvg keeps with their ids, in document order. It skips an element it
 /// doesn't read, and a `<style>`, with all they hold. Of what a `<text>` holds it keeps only text
-/// elements, and of a `<use>` only what it shows, without the ids.
+/// elements, which are left out here (they have no links that are followed), and of a `<use>` only
+/// what it shows, without the ids.
 fn elements<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
     let mut todo: Vec<_> = Some(xml.root_element()).filter(budget::is_part).into_iter().collect();
     std::iter::from_fn(move || {
@@ -162,9 +152,13 @@ fn id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
         .filter(|id| !id.is_empty())
 }
 
-/// Leaves out a link of each circle in `xml` that usvg would follow without end.
-pub(super) fn open_circles(xml: &roxmltree::Document, edits: &mut Edits) {
-    for link in Links::read(xml).closing() {
+/// Leaves out a link of each circle in `xml` that usvg would follow without end. `edits` has the ids
+/// made up for `xml` already. `text_replaced` says that a `<text>` or a `<use>` can still be replaced
+/// ([`super::text::prepare`]). An element before one that loses its id then has the id.
+pub(super) fn open_circles(xml: &roxmltree::Document, edits: &mut Edits, text_replaced: bool) {
+    let loses_id = |n: XNode| edits.makes_up_id(n) || text_replaced && matches!(budget::svg_name(n), Some("text" | "use"));
+    let closing = Links::read(xml, loses_id).closing();
+    for link in closing {
         // An empty `href` still wins over an `xlink:href` beside it, which usvg doesn't read then.
         edits.set_value(link, "");
     }
@@ -178,12 +172,16 @@ mod tests {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">{body}</svg>"#)
     }
 
-    /// `body` with a link of each circle left out.
-    fn opened(body: &str) -> String {
+    /// `body` with a link of each circle left out, as in a file (`true`) or an SVG image inside it.
+    fn opened_in(body: &str, text_replaced: bool) -> String {
         let svg = svg(body);
         let mut edits = Edits::default();
-        open_circles(&roxmltree::Document::parse(&svg).unwrap(), &mut edits);
+        open_circles(&roxmltree::Document::parse(&svg).unwrap(), &mut edits, text_replaced);
         edits.apply(&svg).into_owned()
+    }
+
+    fn opened(body: &str) -> String {
+        opened_in(body, true)
     }
 
     #[test]
@@ -287,15 +285,38 @@ mod tests {
             // An element of another kind, where usvg stops.
             "<pattern id='x' href='#y'/>",
             "<rect id='x'/>",
+            "<rect q:id='' xml:id='x' xmlns:q='urn:test'/>",
         ] {
             let body = format!("<filter id='a' href='#y'/><filter id='x' href='#y'/><filter id='y' href='#x'/>{last}");
             assert_eq!(opened(&body), svg(&body));
         }
-        // These can be replaced, or get another id, before usvg reads the text. An element that usvg
-        // skips doesn't have the id at all.
-        for last in ["<text id='x'/>", "<use id='x'/>", "<rect q:id='' xml:id='x' xmlns:q='urn:test'/>", "<foreignObject id='x'/>"] {
-            let body = |x: &str| format!("<filter id='a' href='#y'/><filter id='x' href='{x}'/><filter id='y' href='#x'/>{last}");
-            assert_eq!(opened(&body("#y")), svg(&body("")));
+        let body = |x: &str, last: &str| format!("<filter id='a' href='#y'/><filter id='x' href='{x}'/><filter id='y' href='#x'/>{last}");
+        // These can be replaced before usvg reads the text of a file, but not of an SVG image inside it.
+        for last in ["<text id='x'/>", "<use id='x'/>"] {
+            assert_eq!(opened(&body("#y", last)), svg(&body("", last)));
+            assert_eq!(opened_in(&body("#y", last), false), svg(&body("#y", last)));
+        }
+        // An element that usvg skips doesn't have the id at all.
+        let skipped = "<foreignObject id='x'/>";
+        assert_eq!(opened(&body("#y", skipped)), svg(&body("", skipped)));
+    }
+
+    /// An element that gets a made-up id no longer ends the links to the id it had for usvg. One with an
+    /// `xml:id` alone gets none.
+    #[test]
+    fn an_element_given_an_id_loses_the_one_it_had() {
+        for (rect, given, x) in [
+            ("<rect xml:id='x'/>", "<rect xml:id='x'/>", "#y"),
+            ("<rect q:id='' xml:id='x' xmlns:q='urn:test'/>", "<rect id=\"ID\" q:id='' xml:id='x' xmlns:q='urn:test'/>", ""),
+            ("<rect q:id='' id='x' xmlns:q='urn:test'/>", "<rect q:id='' id='ID' xmlns:q='urn:test'/>", ""),
+        ] {
+            let body = |x: &str, last: &str| svg(&format!("<filter id='a' href='#y'/><filter id='x' href='{x}'/><filter id='y' href='#x'/>{last}"));
+            let text = body("#y", rect);
+            let xml = roxmltree::Document::parse(&text).unwrap();
+            let mut edits = Edits::default();
+            let id = edits.id(&text, xml.descendants().find(|n| n.has_tag_name("rect")).unwrap());
+            open_circles(&xml, &mut edits, true);
+            assert_eq!(edits.apply(&text), body(x, &given.replace("ID", &id)), "{rect}");
         }
     }
 
