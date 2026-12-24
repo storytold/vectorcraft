@@ -11,6 +11,46 @@ fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
     (u64::try_from(bytes).ok()? <= vectorcraft_doc::MAX_RASTER_ALLOC).then_some(bytes)
 }
 
+/// What an exporter made an image from. The keys and names in it are kept apart from each other,
+/// so no image of a document is taken for another, whatever its key is.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ImageKey {
+    source: ImageSource,
+    /// The size it is resampled for, to a thousandth of a point, when the Compression settings
+    /// resample images.
+    size: Option<String>,
+    /// Viewers are asked not to smooth it, in a file whose other images they may smooth.
+    pixelated: bool,
+}
+
+/// The pixels of an [`ImageKey`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ImageSource {
+    /// An image in its own colors, by its key among the document's images.
+    Placed(String),
+    /// Image `key` colorized with a paint ([`Exporter::colorized_image`]).
+    Colorized { key: String, paint: String, overprint: bool, opaque: bool, preserved_stencil: bool },
+    /// Image `key`, shown as `shown`, with the alpha of the image `mask` ([`Exporter::masked_image`]).
+    Masked { key: String, shown: String, mask: String, clip: bool },
+    /// A font's bitmap glyph, by a hash of its image file.
+    Glyph(String),
+}
+
+impl ImageKey {
+    /// The key of a font's bitmap glyph whose image file has the hash `content`.
+    pub(super) fn glyph(content: String) -> Self {
+        Self { source: ImageSource::Glyph(content), size: None, pixelated: false }
+    }
+
+    /// The key of the image among the document's images, `None` for a font's glyph.
+    pub(super) fn document_key(&self) -> Option<&str> {
+        match &self.source {
+            ImageSource::Placed(key) | ImageSource::Colorized { key, .. } | ImageSource::Masked { key, .. } => Some(key),
+            ImageSource::Glyph(_) => None,
+        }
+    }
+}
+
 /// A colorized image's pixels: one color in every pixel, shown as much as its soft mask says, or,
 /// opaque, each pixel the color at its own tint, with the pixels' own alpha as the soft mask when
 /// they have one.
@@ -87,22 +127,8 @@ impl Exporter<'_> {
         let Paint::Solid { color, swatch, tint } = paint else { return None };
         let size = self.image_size(im);
         let interpolate = interpolate && self.interpolate;
-        let mut cache = format!("{}\u{0}{paint:?}", im.key);
-        if overprint {
-            cache.push_str("\u{0}overprint");
-        }
-        if opaque {
-            cache.push_str("\u{0}opaque");
-        }
-        if preserved_stencil {
-            cache.push_str("\u{0}preserved-stencil");
-        }
-        if self.downsampled() {
-            cache.push_str(&format!("\u{0}{:.3}x{:.3}", size.0, size.1));
-        }
-        if !interpolate && self.interpolate {
-            cache.push_str("\u{0}pixelated");
-        }
+        let source = ImageSource::Colorized { key: im.key.clone(), paint: format!("{paint:?}"), overprint, opaque, preserved_stencil };
+        let cache = self.image_key(source, size, interpolate);
         if let Some(i) = self.images.get(&cache) {
             return i.clone();
         }
@@ -229,10 +255,7 @@ impl Exporter<'_> {
         let key = im.key.as_str();
         let c = self.compression;
         let interpolate = interpolate && self.interpolate;
-        let mut cache = if self.downsampled() { format!("{key}\u{0}{:.3}x{:.3}", size.0, size.1) } else { key.to_string() };
-        if !interpolate && self.interpolate {
-            cache.push_str("\u{0}pixelated");
-        }
+        let cache = self.image_key(ImageSource::Placed(key.to_string()), size, interpolate);
         if let Some(i) = self.images.get(&cache) {
             return i.clone();
         }
@@ -342,13 +365,8 @@ impl Exporter<'_> {
         }
         let size = self.image_size(shown);
         let interpolate = interpolate && self.interpolate;
-        let mut cache = format!("{}\u{0}{}\u{0}{}\u{0}{}", im.key, shown.key, mi.key, m.clip);
-        if self.downsampled() {
-            cache.push_str(&format!("\u{0}{:.3}x{:.3}", size.0, size.1));
-        }
-        if !interpolate && self.interpolate {
-            cache.push_str("\u{0}pixelated");
-        }
+        let source = ImageSource::Masked { key: im.key.clone(), shown: shown.key.clone(), mask: mi.key.clone(), clip: m.clip };
+        let cache = self.image_key(source, size, interpolate);
         if let Some(i) = self.images.get(&cache) {
             if i.is_none() || !retain_alpha {
                 return i.clone().map(|i| (i, None));
@@ -440,6 +458,13 @@ impl Exporter<'_> {
         s.push_transform(&xf(im.xf));
         s.draw_image(img, size);
         s.pop();
+    }
+
+    /// The key of the image made from `source` for `size`; `interpolate` is whether viewers may
+    /// smooth it, the export's own setting included.
+    fn image_key(&self, source: ImageSource, size: (f64, f64), interpolate: bool) -> ImageKey {
+        let size = self.downsampled().then(|| format!("{:.3}x{:.3}", size.0, size.1));
+        ImageKey { source, size, pixelated: !interpolate && self.interpolate }
     }
 
     /// Whether the Compression settings resample any kind of image.
@@ -596,7 +621,7 @@ pub(super) fn embed_or_refusal(
 
 #[cfg(test)]
 mod tests {
-    use super::{Exporter, tinted_color_len};
+    use super::{Exporter, ImageSource, tinted_color_len};
     use craft_geom::Affine;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Document, ImageBlob, ImageObject};
@@ -698,7 +723,9 @@ mod tests {
             let image =
                 ImageObject { key: key.into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
             assert!(exporter.colorized_image(&image, &paint, true, false, false, false).is_none(), "{key}");
-            let cache = format!("{key}\u{0}{paint:?}");
+            let source =
+                ImageSource::Colorized { key: key.into(), paint: format!("{paint:?}"), overprint: false, opaque: false, preserved_stencil: false };
+            let cache = exporter.image_key(source, (1.0, 1.0), true);
             assert!(matches!(exporter.images.get(&cache), Some(None)), "rejection for {key} was not cached");
             assert!(exporter.colorized_image(&image, &paint, true, false, false, false).is_none(), "second call for {key}");
         }
@@ -740,6 +767,55 @@ mod tests {
         }
         assert_eq!(exporter.images.len(), 2, "{:?}", exporter.images.keys().collect::<Vec<_>>());
         assert!(exporter.mask_alphas.is_empty());
+    }
+
+    /// An image whose key holds another image's key and the marks of how that one is written is
+    /// written with its own pixels.
+    #[test]
+    fn an_image_key_never_stands_for_another_image_written_another_way() {
+        let gray = |width: u32, height: u32| {
+            let mut png = vec![];
+            image::GrayImage::from_pixel(width, height, image::Luma([90]))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            ImageBlob::png(png)
+        };
+        let image = |key: &str, width: u32, height: u32| ImageObject {
+            key: key.into(),
+            width,
+            height,
+            xf: Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let paint = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let pixelated = "pic\u{0}pixelated".to_string();
+        let colorized = format!("pic\u{0}{paint:?}");
+        let masked = "inks\u{0}inks\u{0}pic\u{0}true".to_string();
+        let mut doc = Document::new(100.0, 100.0);
+        doc.images.insert("pic".into(), gray(2, 2));
+        let inks = vectorcraft_doc::cmyk::Inks::new(2, 2, [0u8, 102, 255, 0].repeat(4)).unwrap();
+        doc.images.insert("inks".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+        for key in [&pixelated, &colorized, &masked] {
+            doc.images.insert(key.clone(), gray(3, 1));
+        }
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+
+        let (pic, inks) = (image("pic", 2, 2), image("inks", 2, 2));
+        let size = |i: Option<super::Image>| i.map(|i| i.size());
+        assert_eq!(size(exporter.load_image(&pic, (20.0, 20.0), false)), Some((2, 2)));
+        assert_eq!(size(exporter.colorized_image(&pic, &paint, true, false, false, false)), Some((2, 2)));
+        let art = vectorcraft_doc::Node::new(doc.layers[0].id, vectorcraft_doc::NodeKind::Image(Box::new(pic)));
+        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        assert_eq!(size(exporter.masked_image(&inks, &inks, &mask, true, false).map(|(i, _)| i)), Some((2, 2)));
+        for key in [&pixelated, &colorized, &masked] {
+            assert_eq!(size(exporter.load_image(&image(key, 3, 1), (30.0, 10.0), true)), Some((3, 1)), "{key:?}");
+            // The writer leaves an image it can't write out by this key.
+            assert!(exporter.images.keys().any(|k| k.document_key() == Some(key.as_str())), "{key:?}");
+        }
+        assert_eq!(exporter.images.len(), 6);
     }
 
     #[test]
