@@ -8,11 +8,12 @@ use craft_geom::Affine;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Knockout, Node, NodeKind, SymbolExportType};
 
+use super::gradient_art::holds_gradient_art;
 use super::{MAX_NEST, Writer, Xy};
 use crate::import::MAX_SYMBOLS;
 use crate::ps;
 
-pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols holding type, live objects, instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art, instances that scale their symbol more than 100 times, instances on the layers of a large canvas and instances of symbols past 4,096 are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols holding type, live objects, instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art, instances that scale their symbol more than 100 times, instances that stretch symbols painted with freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas and instances of symbols past 4,096 are written as their art in the editing data for other apps";
 pub(in crate::ai_editing) const SYMBOL_OPTIONS: &str =
     "the 9-slice guides and export types of symbols are left out of the editing data for other apps";
 pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
@@ -132,8 +133,21 @@ fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omiss
             }
             n = c;
         }
+        // A part painted with such a gradient is a group in the definition, which a new fill or
+        // stroke would paint over.
+        if (o.fill.is_some() || o.stroke.is_some()) && holds_gradient_art(n) {
+            return None;
+        }
     }
     Some(json)
+}
+
+/// Does `xf` scale evenly, by quarter turns and mirrors at most? A freeform gradient mixes its
+/// colors by distance over the box it paints, so its colors move with the art only then.
+fn even_scale(xf: Affine) -> bool {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let close = |x: f64, y: f64| (x.abs() - y.abs()).abs() <= 1e-6 * a.hypot(b).max(c.hypot(d));
+    (close(b, 0.0) && close(c, 0.0) && close(a, d)) || (close(a, 0.0) && close(d, 0.0) && close(b, c))
 }
 
 impl Writer<'_> {
@@ -183,15 +197,22 @@ impl Writer<'_> {
     /// instance. A definition holding art the canvas works out again after placing an instance
     /// ([`redrawn`], strokes written as outlines or brush art, and instances written as their art)
     /// takes only matrices that move it;
-    /// any other takes a scale up to [`MAX_SCALE`], nested instances' scales included. A live
-    /// instance in a symbol's art passes both to that symbol.
+    /// any other takes a scale up to [`MAX_SCALE`], nested instances' scales included, and one
+    /// holding a freeform gradient's mesh only an even one ([`even_scale`]). A live instance in a
+    /// symbol's art passes all three to that symbol.
     fn keeps_scale(&mut self, symbol: &str, xf: Affine) -> bool {
         let [a, b, c, d, ..] = xf.as_coeffs();
         let fixed = self.fixed_symbols.contains(symbol);
+        let freeform = self.freeform_symbols.contains(symbol);
         let scale = a.hypot(b).max(c.hypot(d)) * self.symbol_scales.get(symbol).copied().unwrap_or(1.0);
-        let keeps = if fixed { (a - 1.0).abs() < 1e-9 && b.abs() < 1e-9 && c.abs() < 1e-9 && (d - 1.0).abs() < 1e-9 } else { scale <= MAX_SCALE };
+        let keeps = if fixed {
+            (a - 1.0).abs() < 1e-9 && b.abs() < 1e-9 && c.abs() < 1e-9 && (d - 1.0).abs() < 1e-9
+        } else {
+            scale <= MAX_SCALE && (!freeform || even_scale(xf))
+        };
         if keeps && self.in_symbol {
             self.wrote_fixed |= fixed;
+            self.wrote_freeform |= freeform;
             self.inner_scale = self.inner_scale.max(scale);
         }
         keeps
@@ -264,6 +285,7 @@ impl Writer<'_> {
         if self.instance_entries.as_ref().is_some_and(|(id, _)| *id == n.id) {
             self.warn(SYMBOL_CHANGES);
         }
+        self.wrote_gradient_art |= self.gradient_symbols.contains(symbol);
         let m = self.instance_space * xf;
         let _ = write!(self.body, "/SymbolInstance :\n{} /SymbolRef ,\n", ps::bytes(symbol.as_bytes()));
         for v in m.as_coeffs() {
@@ -359,10 +381,11 @@ impl Writer<'_> {
             self.gs.replace(Xy::OPAQUE),
             (self.clip.take(), std::mem::take(&mut self.shown)),
             (self.block_start, self.block_end),
-            (std::mem::replace(&mut self.in_symbol, true), std::mem::take(&mut self.hidden)),
+            (std::mem::replace(&mut self.in_symbol, true), std::mem::take(&mut self.hidden), std::mem::take(&mut self.flat_gradients)),
             self.root_entries.take(),
             std::mem::take(&mut self.wrote_pattern),
             (std::mem::take(&mut self.wrote_fixed), std::mem::replace(&mut self.inner_scale, 1.0)),
+            (std::mem::take(&mut self.wrote_gradient_art), std::mem::take(&mut self.wrote_freeform)),
             // The art's masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.symbol_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
         );
@@ -413,6 +436,12 @@ impl Writer<'_> {
         if self.wrote_fixed {
             self.fixed_symbols.insert(name.to_string());
         }
+        if self.wrote_gradient_art {
+            self.gradient_symbols.insert(name.to_string());
+        }
+        if self.wrote_freeform {
+            self.freeform_symbols.insert(name.to_string());
+        }
         if self.inner_scale > 1.0 {
             self.symbol_scales.insert(name.to_string(), self.inner_scale);
         }
@@ -424,10 +453,11 @@ impl Writer<'_> {
             self.gs,
             (self.clip, self.shown),
             (self.block_start, self.block_end),
-            (self.in_symbol, self.hidden),
+            (self.in_symbol, self.hidden, self.flat_gradients),
             self.root_entries,
             self.wrote_pattern,
             (self.wrote_fixed, self.inner_scale),
+            (self.wrote_gradient_art, self.wrote_freeform),
             (self.styled, self.mask_level),
         ) = saved;
         self.doc = page_doc;

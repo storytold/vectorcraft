@@ -1,0 +1,261 @@
+//! Gradients the data has no paint for, written as art the `.ai` reader reads live: a freeform
+//! gradient as a gradient mesh ([`super::meshes`]) clipped to the shape it paints, and a gradient
+//! along or across a stroke as pieces of the stroke, each filled with a linear gradient, clipped to
+//! the stroke's outline ([`gradient_slices`], the pieces the PDF and SVG writers paint too). The
+//! pieces of one stroke share one gradient definition: each places the whole gradient so that its
+//! own part of it falls on the piece. A piece that reaches well past its part's ends, on the
+//! outside of a bend, has that part as a gradient of its own.
+
+use std::sync::Arc;
+
+use craft_geom::{FillRule, PathData, Point, Rect, Shape};
+use vectorcraft_color::freeform::{painted_box, spread_scale};
+use vectorcraft_color::gradient::GradientGeom;
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_doc::live::GradientMesh;
+use vectorcraft_doc::stroke_geometry::{Slice, gradient_slices};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
+
+use super::paints::{SPREAD, curve_as_stops, writable_gradient};
+use super::{MAX_NEST, Writer, Xy};
+
+pub(in crate::ai_editing) const GRADIENT_ART: &str = "freeform gradients are written as gradient meshes, and gradients along or across strokes as pieces of the stroke filled with linear gradients, in the editing data for other apps";
+
+/// The most patches along the longer side of the box a freeform gradient's mesh covers, and the
+/// least size of one, in document units.
+const FREEFORM_PATCHES: f64 = 16.0;
+const LEAST_PATCH: f64 = 2.0;
+/// The most patches of all the freeform gradients in a file. Past it they are their average color.
+pub(super) const MAX_FREEFORM_PATCHES: usize = 262_144;
+/// Flattening tolerance of the path a stroke's pieces follow, how far they reach past the stroke's
+/// edge, and how far opaque ones reach into their neighbors, in document units.
+const PIECE_TOL: f64 = 0.05;
+const PIECE_MARGIN: f64 = 0.5;
+const PIECE_GROW: f64 = 0.25;
+/// How far past its part of the gradient a piece may show the whole one run on, as a fraction of
+/// the gradient's length ([`reaches_past`]).
+const PIECE_PAST: f64 = 0.005;
+/// The most pieces a stroke is written as, and the most in art cut to a clipping object, where each
+/// is cut by a path operation. Past it the stroke is its outline in the gradient's average color.
+const MAX_PIECES: usize = 4096;
+const MAX_CUT_PIECES: usize = 256;
+/// The most gradient stops a stroke's pieces show between them, each piece the whole gradient's, and
+/// the most all the strokes' pieces in a file do.
+const MAX_PIECE_STOPS: usize = 65_536;
+pub(super) const MAX_FILE_STOPS: usize = 1_048_576;
+
+impl Writer<'_> {
+    /// `p` with its freeform gradient's points placed on box `bounds`, when art here can be written
+    /// as gradient meshes (otherwise `None`: [`Writer::placed`] gives its average color). A mesh
+    /// holds no overprint, so paint that overprints isn't written as one. Its `geom` runs from
+    /// corner to corner of `bounds`, which the points' spreads are fractions of.
+    pub(super) fn freeform_kept(&self, p: &Paint, overprint: bool, bounds: Rect) -> Option<Paint> {
+        let Paint::Gradient(g) = p else { return None };
+        if g.gradient.kind != GradientKind::Freeform || overprint || self.flat_gradients || !self.meshes_here() {
+            return None;
+        }
+        let b = painted_box(bounds)?;
+        let freeform = g.freeform_on(b).into_owned();
+        if self.v14 && freeform.points.iter().any(|p| p.opacity < 1.0) {
+            return None;
+        }
+        let geom = GradientGeom { start: b.origin(), end: Point::new(b.x1, b.y1), aspect: 1.0, focal: None };
+        Some(Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), freeform: Some(freeform), ..(**g).clone() })))
+    }
+
+    /// `path` painted with freeform gradient `g` ([`Self::freeform_kept`]) as a clipping group of a
+    /// gradient mesh, of transparency `xy`. False, writing nothing, when the mesh would not read
+    /// back as it is.
+    pub(super) fn freeform_art(&mut self, path: &PathData, rule: FillRule, g: &GradientPaint, xy: Xy) -> bool {
+        let Some(mesh) = self.freeform_mesh(path.to_bezpath().bounding_box(), g).filter(|m| self.nest < MAX_NEST && self.mesh_record(m).is_some())
+        else {
+            return false;
+        };
+        let Some(left) = self.freeform_patches.checked_sub(mesh.rows as usize * mesh.cols as usize) else { return false };
+        self.freeform_patches = left;
+        (self.wrote_gradient_art, self.wrote_freeform) = (true, true);
+        self.warn(GRADIENT_ART);
+        // This mesh scales with a symbol's art as the path it fills does.
+        let fixed = self.wrote_fixed;
+        self.clipped_art(path, rule, vec![Node::new(NodeId(0), NodeKind::Mesh(mesh))], xy);
+        self.wrote_fixed = fixed;
+        true
+    }
+
+    /// A mesh over box `area` whose points take the colors freeform gradient `g` has there: mixed
+    /// in the model its points share, in inks when they differ in a CMYK document, as the canvas
+    /// draws it. Lab colors, which the data's meshes don't hold, are converted to the document's.
+    fn freeform_mesh(&self, area: Rect, g: &GradientPaint) -> Option<GradientMesh> {
+        let on = g.geom.map_or(area, |at| Rect::from_points(at.start, at.end));
+        let area = painted_box(area)?;
+        let longer = area.width().max(area.height());
+        // A little past the shape, so its edge doesn't lie on the mesh's.
+        let area = area.inflate(longer * 0.01, longer * 0.01);
+        let across = (longer / LEAST_PATCH).ceil().clamp(2.0, FREEFORM_PATCHES);
+        let steps = |len: f64| {
+            let n = (across * len / area.width().max(area.height())).ceil().clamp(2.0, across) as u32;
+            (0..=n).map(|i| f64::from(i) / f64::from(n)).collect::<Vec<f64>>()
+        };
+        let (cms, model, intent) = (&self.cms, self.doc.color_mode.model(), self.cms.settings().intent);
+        let mut freeform = g.freeform_on(on);
+        if freeform.shared_model().is_none() && self.doc.color_mode == ColorMode::Cmyk {
+            for p in &mut freeform.to_mut().points {
+                p.color = cms.convert(&p.color, model, intent);
+            }
+        }
+        let field = freeform.model_field(spread_scale(on));
+        let place = |u: f64, v: f64| Point::new(area.x0 + u * area.width(), area.y0 + v * area.height());
+        Some(GradientMesh::from_grid(&steps(area.width()), &steps(area.height()), &place, &|_, _, p| {
+            let (color, opacity) = field.sample(p);
+            let lab = matches!(color, Color::Lab { .. });
+            (if lab { cms.convert(&color, model, intent) } else { color }, opacity)
+        }))
+    }
+
+    /// Stroke `s` of `path`, whose gradient runs along or across it, as a clipping group of its
+    /// pieces cut to its `outline`, of transparency `xy`. False, writing nothing, when `s` has no
+    /// such gradient or it can't be written so.
+    pub(super) fn stroke_gradient_art(&mut self, path: &PathData, rule: FillRule, s: &StrokeLayer, outline: &PathData, xy: Xy) -> bool {
+        if self.flat_gradients || self.nest >= MAX_NEST {
+            return false;
+        }
+        let Some(g) = s.path_gradient().filter(|g| !g.gradient.stops.is_empty()) else { return false };
+        // The whole ramp, as a linear gradient that pads.
+        let linear = Gradient { kind: GradientKind::Linear, ..g.gradient.clone() };
+        let spread = linear.is_spread();
+        let stops = curve_as_stops(&linear);
+        let ramp = stops.unrolled_within(crate::import::MAX_GRADIENT_STOPS);
+        if !writable_gradient(&ramp) {
+            return false;
+        }
+        let grow = if ramp.stops.iter().all(|s| s.opacity >= 1.0) { PIECE_GROW } else { 0.0 };
+        let pieces = gradient_slices(&path.to_bezpath(), rule, s, PIECE_TOL, PIECE_MARGIN, grow);
+        let most = if self.clip.is_some() { MAX_CUT_PIECES } else { MAX_PIECES };
+        let shown = pieces.len().saturating_mul(ramp.stops.len());
+        if pieces.is_empty() || pieces.len() > most || shown > MAX_PIECE_STOPS {
+            return false;
+        }
+        let Some(left) = self.piece_stops.checked_sub(shown) else { return false };
+        self.piece_stops = left;
+        self.wrote_gradient_art = true;
+        // Reported as the gradient of a fill is: its curve is written as stops, its runs repeated.
+        if !linear.method.is_classic() {
+            self.warn_curve(&linear);
+        }
+        if spread {
+            self.warn(SPREAD);
+        }
+        self.warn(GRADIENT_ART);
+        // A stroke whose gradient is a swatch's keeps its pieces linked to it.
+        let whole = GradientPaint { swatch: g.swatch.clone(), ..GradientPaint::new(ramp.into_owned()) };
+        let art = pieces.iter().map(|piece| piece_node(piece, &whole, grow, s.overprint)).collect();
+        self.clipped_art(outline, FillRule::NonZero, art, xy);
+        true
+    }
+
+    /// `art` clipped by `path` (filled by `rule`) as a clipping group of transparency `xy`
+    /// ([`Self::clip_group`]), or in art cut to a clipping object as a group of what it cuts out,
+    /// in the lock and hidden state set before it.
+    fn clipped_art(&mut self, path: &PathData, rule: FillRule, art: Vec<Node>, xy: Xy) {
+        let mut clip = Node::path(NodeId(0), path.clone(), Appearance::default());
+        if let NodeKind::Path { rule: r, .. } = &mut clip.kind {
+            *r = rule;
+        }
+        let children: Vec<Arc<Node>> = std::iter::once(clip).chain(art).map(Arc::new).collect();
+        let state = self.state;
+        self.nest += 1;
+        self.drawn += 1;
+        if self.clip.is_none() {
+            self.clip_group(&children, xy);
+        } else if self.open_group("u") {
+            // Nothing follows the group's state block, so the object's dictionary goes with it.
+            self.clip_contents(&children);
+            if let Some((locked, hidden)) = state {
+                self.state(locked, hidden);
+            }
+            self.end_group("U", xy);
+        }
+        self.drawn -= 1;
+        self.nest -= 1;
+    }
+}
+
+/// Is `n` painted with a freeform gradient or a gradient along or across its stroke, which this
+/// module may write as a group of its own?
+pub(super) fn holds_gradient_art(n: &Node) -> bool {
+    super::visible_items(n).iter().any(|i| {
+        let freeform = matches!(i.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform);
+        freeform || matches!(i, AppearanceItem::Stroke(s) if s.path_gradient().is_some())
+    })
+}
+
+/// Piece `piece` of a stroke painted with `whole`, its whole gradient: a path filled with it, placed
+/// so that the piece's part of the ramp runs from one end of the piece to the other, or with that
+/// part alone where the piece reaches past its ends ([`reaches_past`]). A piece of one color (the
+/// outside of a sharp corner, a cap) is filled with that color, its opacity the path's.
+fn piece_node(piece: &Slice, whole: &GradientPaint, grow: f64, overprint: bool) -> Node {
+    let (from, to) = piece.span;
+    let run = (piece.to - piece.from) / (to - from);
+    let (paint, opacity) = if (to - from).abs() > 1e-9 && run.is_finite() && run.hypot() > 1e-9 {
+        let part = reaches_past(piece, 1.5 * grow + PIECE_PAST * run.hypot())
+            .then(|| linked_span(&whole.gradient, from as f32, to as f32))
+            .filter(writable_gradient);
+        let start = piece.from - run * from;
+        let (g, start, end) = match part {
+            Some(part) => (GradientPaint::new(part), piece.from, piece.to),
+            None => (whole.clone(), start, start + run),
+        };
+        let geom = GradientGeom { start, end, aspect: 1.0, focal: None };
+        (Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), angle: geom.angle_deg(), ..g })), 1.0)
+    } else {
+        one_color(&whole.gradient, from as f32)
+    };
+    let items = vec![AppearanceItem::Fill(FillLayer { overprint, ..FillLayer::new(paint) })];
+    let mut n = Node::path(NodeId(0), PathData::from_bezpath(&piece.shape), Appearance { items, ..Default::default() });
+    n.opacity = opacity;
+    n
+}
+
+/// Does `piece` reach more than `by` past an end where the ramp goes on, as on the outside of a
+/// bend? Its part of the gradient stays one color there, where the whole gradient would run on.
+fn reaches_past(piece: &Slice, by: f64) -> bool {
+    let axis = piece.to - piece.from;
+    let length = axis.hypot();
+    let goes_on = |t: f64| t > 1e-6 && t < 1.0 - 1e-6;
+    let (start, end) = (goes_on(piece.span.0), goes_on(piece.span.1));
+    piece.shape.elements().iter().filter_map(|e| e.end_point()).any(|p| {
+        let along = (p - piece.from).dot(axis) / length;
+        (start && along < -by) || (end && along > length + by)
+    })
+}
+
+/// The part of `g` from `from` to `to`, its ends and midpoints linked as [`one_color`] links a color.
+fn linked_span(g: &Gradient, from: f32, to: f32) -> Gradient {
+    let mut part = g.span_in_inks(from, to);
+    for s in part.stops.iter_mut().filter(|s| s.swatch.is_none()) {
+        if let (Paint::Solid { color, swatch: Some(name), tint }, _) = one_color(g, from + (to - from) * s.offset) {
+            (s.color, s.swatch, s.tint) = (color, Some(name), tint);
+        }
+    }
+    part
+}
+
+/// The color `g` has at `t` and its opacity, linked to a global swatch where a stop is, or where
+/// all the stops are tints of one swatch.
+fn one_color(g: &Gradient, t: f32) -> (Paint, f32) {
+    let (color, opacity) = g.sample_keep_model(t);
+    let at = g.span_in_inks(t, t).stops.into_iter().next().filter(|s| s.swatch.is_some() && s.plates.is_none());
+    if let Some(s) = at {
+        return (Paint::Solid { color: s.color, swatch: s.swatch, tint: s.tint }, opacity);
+    }
+    let link = g.stops.first().and_then(|s| s.swatch.as_ref());
+    if link.is_none() || g.stops.iter().any(|s| s.swatch.as_ref() != link || s.plates.is_some()) {
+        return (Paint::solid(color), opacity);
+    }
+    let mut tints = g.clone();
+    for s in &mut tints.stops {
+        s.color = Color::Gray { k: s.tint };
+    }
+    let tint = if let (Color::Gray { k }, _) = tints.sample_keep_model(t) { k } else { 1.0 };
+    (Paint::Solid { color, swatch: link.cloned(), tint }, opacity)
+}

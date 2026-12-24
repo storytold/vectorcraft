@@ -83,20 +83,19 @@ impl Writer<'_> {
         if self.v14 && see_through(m) { MESH_OPACITY_14 } else { MESHES }
     }
 
+    /// May a mesh be written as a mesh here? Art cut to a clipping object is written cut, which a
+    /// mesh can't be, and meshes in pattern tiles and on a large canvas are written as their drawn
+    /// look too.
+    pub(super) fn meshes_here(&self) -> bool {
+        self.meshes_live && self.clip.is_none() && self.defining.is_empty()
+    }
+
     /// Mesh `m`'s record as the reader reads it, or `None` when it would read it otherwise (the
     /// mesh is then written as its drawn look).
     pub(super) fn mesh_record(&self, m: &GradientMesh) -> Option<String> {
-        // Art cut to a clipping object is written cut, which a mesh can't be. Meshes in pattern
-        // tiles and on a large canvas are written as their drawn look too. (A mesh holds no objects,
-        // so it is written as a mesh however deep it is nested.) A grid the reader doesn't read as
-        // one mesh is left before its record is built.
-        if !self.meshes_live
-            || self.clip.is_some()
-            || !self.defining.is_empty()
-            || !m.is_valid()
-            || m.rows as usize > MAX_MESH_SIDE
-            || m.cols as usize > MAX_MESH_SIDE
-            || (self.v14 && see_through(m))
+        // A mesh holds no objects, so it is written as a mesh however deep it is nested. A grid the
+        // reader doesn't read as one mesh is left before its record is built.
+        if !self.meshes_here() || !m.is_valid() || m.rows as usize > MAX_MESH_SIDE || m.cols as usize > MAX_MESH_SIDE || (self.v14 && see_through(m))
         {
             return None;
         }

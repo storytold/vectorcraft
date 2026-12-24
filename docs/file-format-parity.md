@@ -179,7 +179,8 @@ private editing data. VectorCraft:
   shape of their own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a clipping object,
   instances scaled almost flat, instances that turn, mirror or scale symbols holding type, live objects,
   instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
-  instances that scale their symbol more than 100 times and instances on the layers of a large canvas are written as their art. Pattern fills in
+  instances that scale their symbol more than 100 times, instances that stretch symbols painted with freeform gradients
+  or turn them by other than quarter turns, and instances on the layers of a large canvas are written as their art. Pattern fills in
   large-canvas symbol art are written as their tiles cut to the shape. On normal canvases, supported pattern
   fills in symbol definitions retain the shared pattern resource and their affine; VectorCraft declares that
   coordinate convention in its own dictionary entry, while unmarked foreign symbol patterns keep the reader's
@@ -277,11 +278,17 @@ private editing data. VectorCraft:
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
   type with inline graphics, ruby or gradient paint or an appearance or opacity mask of its own, pattern-painted type in a
   symbol's definition or an envelope's contents or with a pattern that isn't written as a pattern, other patterns, other clipping objects and other live
-  objects (placed documents included) are written as plain filled and stroked paths, and freeform gradients, gradients along
-  or across a stroke and gradients without stops, with more than 256 stops or without extent as their average
-  color, each with a warning. Gradients that dither are written without dither's noise, Perceptual gradients and
-  gradients mixed around the hue wheel as classic gradients of the stops on their curve in process colors (at most
-  256), and gradient stops linked to global process colors as their colors, each with a warning. The opacity
+  objects (placed documents included) are written as plain filled and stroked paths, and gradients without stops, with more
+  than 256 stops or without extent as their average color, each with a warning. A freeform gradient is written as a
+  gradient mesh clipped to the shape or stroke outline it paints, at most 16 patches along each side, and a gradient
+  along or across a stroke as pieces of the stroke filled with linear gradients and clipped to the stroke's outline,
+  each with a warning. They are written as their average color on brushed strokes, on clipping paths with an opacity
+  mask and in pattern tiles, live envelopes and blends; a freeform gradient also on a large canvas, in art cut to a clipping object, where it overprints, with a
+  see-through point in version 14 files, and past 262,144 mesh patches in the file; and a gradient along or across a
+  stroke of more than 4,096 pieces (256 in art cut to a clipping object) or whose pieces show 65,536 stops in all, and past
+  1,048,576 such stops in the file. Gradients
+  that dither are written without dither's noise, Perceptual gradients and gradients mixed around the hue wheel as
+  classic gradients of the stops on their curve in process colors (at most 256), and gradient stops linked to global process colors as their colors, each with a warning. The opacity
   and blending mode of single fills and strokes, opacity masks on layers, the placement of pattern swatches that
   move, turn or scale their pattern, and the effects of objects written without an art style, other than geometry
   effects, are left out.

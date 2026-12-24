@@ -220,6 +220,7 @@ impl Writer<'_> {
         let assets = self.asset_order.len();
         let outer = std::mem::take(&mut self.body);
         self.hidden += 1;
+        let flat = std::mem::replace(&mut self.flat_gradients, true);
         self.blend_state();
         let opened = self.open_group("u");
         if opened {
@@ -255,6 +256,7 @@ impl Writer<'_> {
             self.line("U");
             self.line("9 () XW");
         }
+        self.flat_gradients = flat;
         if !opened || !steps || self.left_out_since(charges) {
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
