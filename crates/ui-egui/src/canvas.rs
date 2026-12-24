@@ -651,7 +651,9 @@ fn show_body(
     });
     paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     drops::show(app, ui, win, kind);
+    let bitmaps = vectorcraft_render::placed_document::generation();
     raster::picture(app, ui, space, win, kind);
+    raster::show_bitmaps_made(ui.ctx(), bitmaps, vectorcraft_render::placed_document::generation());
     out
 }
 

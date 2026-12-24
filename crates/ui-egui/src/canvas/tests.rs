@@ -11870,6 +11870,24 @@ fn a_frame_without_the_memory_for_an_images_inks_is_drawn_again() {
     assert_eq!(app.canvas.no_inks, None, "the image is drawn");
 }
 
+/// A frame that made a placed document's bitmap itself asks for another, which shows that bitmap or
+/// tries again for the image it lacks. A frame that made none doesn't.
+#[test]
+fn a_frame_that_made_a_placed_documents_bitmap_asks_for_another() {
+    let ctx = crate::testing::ui_context();
+    for _ in 0..5 {
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+    }
+    assert!(!ctx.has_requested_repaint(), "the context settled");
+    raster::show_bitmaps_made(&ctx, 7, 7);
+    assert!(!ctx.has_requested_repaint(), "no bitmap was made");
+    raster::show_bitmaps_made(&ctx, 7, 8);
+    assert!(ctx.has_requested_repaint(), "a bitmap was made");
+}
+
 /// A picture of the document that isn't the canvas's gets a new revision, so it is made again, while
 /// it is shown without a CMYK image for want of memory for its inks. This holds for one made at once
 /// and for one a job makes.

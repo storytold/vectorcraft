@@ -13,6 +13,12 @@ static RED_INKS: std::sync::LazyLock<ImageBlob> = std::sync::LazyLock::new(|| {
     ImageBlob::cmyk_tiff(&inks).unwrap()
 });
 
+/// Drop the decoded pixels of [`RED_INKS`], so that the next draw reads its inks.
+fn forget_red_inks() {
+    let (key, ..) = crate::blobs::blob_key(&RED_INKS);
+    crate::images::store().remove(&key);
+}
+
 /// Every file reads as a 40×20 artboard filled blue; a file whose bytes start with `loop` also
 /// places itself (the same key) in its middle, one whose bytes start with `cut` also shows an
 /// image whose pixels can't be decoded over its left half, one whose bytes start with `pict` also
@@ -1601,7 +1607,7 @@ fn a_duplicate_bitmap_request_with_unchanged_inputs_makes_it_once() {
 fn a_bitmap_without_the_memory_for_an_images_inks_is_made_again() {
     let _serial = serial();
     settle();
-    std::sync::LazyLock::force(&RED_INKS);
+    forget_red_inks();
     let d = doc_with("no-inks-1", b"red-inks bitmap");
     let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
     let make = |scope| placed_document::make_here(p, d.images["no-inks-1"].clone(), 2.0, scope);
@@ -1632,7 +1638,7 @@ fn a_bitmap_without_the_memory_for_an_images_inks_is_made_again() {
 fn a_stand_in_bitmap_without_an_images_inks_counts_as_lacking_it() {
     let _serial = serial();
     settle();
-    std::sync::LazyLock::force(&RED_INKS);
+    forget_red_inks();
     let d = doc_with("no-inks-stand-in-1", b"red-inks stand-in");
     let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
     let make = |step, scope| placed_document::make_here(p, d.images["no-inks-stand-in-1"].clone(), step, scope);
@@ -1654,13 +1660,38 @@ fn a_stand_in_bitmap_without_an_images_inks_counts_as_lacking_it() {
     assert!(!DecodeFailures::since(before).no_memory_for_inks(), "step 4's bitmap isn't shown");
 }
 
+/// Where no worker makes the bitmap, the frame that asks for it makes it on its own thread. An image
+/// missing from that bitmap isn't counted in the frame, which shows another zoom step's bitmap with
+/// the image.
+#[test]
+fn a_bitmap_made_in_the_frame_without_an_images_inks_is_not_counted_in_the_one_shown() {
+    let _serial = serial();
+    settle();
+    forget_red_inks();
+    let key = "no-inks-in-frame-1";
+    let d = doc_with(key, b"red-inks in the frame");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    placed_document::make_here(p, d.images[key].clone(), 4.0, Box::new(|make| make()));
+    // The decoded image would let the frame's bitmap draw it without reading its inks.
+    forget_red_inks();
+    placed_document::make_here_for(key);
+    let generation = placed_document::generation();
+    let before = decode_failures();
+    let [r, g, b, _] = vectorcraft_doc::cmyk::with_image_room(1, || render(&d, true)).pixel(30, 30);
+    assert!(r > 150 && g < 100 && b < 100, "step 4's bitmap, with the image: {r} {g} {b}");
+    assert_eq!(decode_failures(), before, "the bitmap shown lacks no image");
+    assert_eq!((placed_document::scheduled(key), placed_document::generation().wrapping_sub(generation)), (1, 1), "the frame made its own");
+    render(&d, true);
+    assert_eq!(placed_document::scheduled(key), 2, "the one it made lacks the image, so it is made again");
+}
+
 /// Another zoom step's bitmap that lacks an image isn't counted once the frame's own can't be made:
 /// nothing would make either again, so the screen would draw over and over.
 #[test]
 fn a_stand_in_bitmap_without_an_images_inks_settles_when_no_other_can_be_made() {
     let _serial = serial();
     settle();
-    std::sync::LazyLock::force(&RED_INKS);
+    forget_red_inks();
     let d = doc_with("no-inks-stand-in-2", b"red-inks failed stand-in");
     let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
     let make = |step, scope| placed_document::make_here(p, d.images["no-inks-stand-in-2"].clone(), step, scope);

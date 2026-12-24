@@ -715,10 +715,14 @@ fn schedule(job: Job) {
 }
 
 /// [`run`] `job` on this thread. When it panics, its bitmap failed (it is not asked for again)
-/// and stops being pending, and the panic goes on to the caller.
+/// and stops being pending, and the panic goes on to the caller. As on a worker, the images it could
+/// not draw are not counted in the frame that asked for it, which may show another bitmap.
 fn run_here(job: Job) {
     let key = job.key.clone();
-    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut Renderer::new(), job))) {
+    let failures = crate::paint::DecodeMark::now();
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut Renderer::new(), job)));
+    failures.restore();
+    if let Err(panic) = ran {
         lock(&FAILED).insert(key.clone());
         finish(&key);
         std::panic::resume_unwind(panic);

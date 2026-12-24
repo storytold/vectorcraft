@@ -1505,6 +1505,16 @@ fn report_no_inks(app: &mut VectorcraftApp, ctx: &egui::Context, doc: usize, lac
     app.canvas.no_inks = lacks.then(|| frame::clock(ctx));
 }
 
+/// Ask for a frame when the placed documents' bitmap generation
+/// ([`vectorcraft_render::placed_document::generation`]) went from `before` to `after` while a
+/// picture ([`picture`]), or the part of it an edit changed, was drawn. Without workers the drawing
+/// made the bitmap itself, so none is pending afterwards, and it may have shown another in its place.
+pub(super) fn show_bitmaps_made(ctx: &egui::Context, before: u64, after: u64) {
+    if after != before {
+        ctx.request_repaint();
+    }
+}
+
 /// The size and view matrix of the frame to render: the pixel region in Pixel Preview, else the whole canvas.
 pub(super) fn frame_view(pixel: Option<[i64; 4]>, (w, h): (u32, u32), v: &CanvasView, ppp: f32) -> (u32, u32, Affine) {
     match pixel {
