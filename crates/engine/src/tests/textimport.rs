@@ -1162,7 +1162,7 @@ struct Word97 {
     boxes: Vec<(u16, u32)>,
     /// The PlcfSpa: each shape's anchor and identifier.
     anchors: Vec<(u32, u32)>,
-    /// Bytes written at the end of the PlcfSpa.
+    /// Bytes written at the end of the PlcfSpa, which is these bytes alone when there are no anchors.
     anchors_tail: Vec<u8>,
     /// The references of the footnotes and of the endnotes (PlcffndRef, PlcfendRef): their CPs, and
     /// whether each is numbered automatically (aFtnIdx, aEndIdx).
@@ -1339,8 +1339,9 @@ impl Word97 {
             pairs[56] = (table.len() as u32, part.len() as u32);
             table.extend(part);
         }
-        if !self.anchors.is_empty() {
-            let mut part = dwords(&mut self.anchors.iter().map(|a| a.0).chain([ccp_text]));
+        if !self.anchors.is_empty() || !self.anchors_tail.is_empty() {
+            let last = (!self.anchors.is_empty()).then_some(ccp_text);
+            let mut part = dwords(&mut self.anchors.iter().map(|a| a.0).chain(last));
             for (_, shape) in &self.anchors {
                 part.extend([&shape.to_le_bytes()[..], &[0; 22]].concat());
             }
@@ -1859,9 +1860,15 @@ fn a_doc_text_box_takes_its_first_anchor_and_none_from_a_damaged_list_of_anchors
     // Such an entry of a shape that is no text box changes nothing for the text boxes.
     assert_eq!(place(&doc(vec![(1, 2), (2, 3), (3, 1)], vec![])), ("ab\nq".into(), json!([after, hidden])));
     // A main text with no anchors: a list that names one for shape 1 is damaged, no list is not.
-    let plain = |anchors| Word97 { pieces: vec![("a-b-\rp\rq\r\r", true)], chpx: vec![], ..doc(anchors, vec![]) };
-    assert_eq!(place(&plain(vec![(1, 1)])), ("a-b-\np\nq".into(), json!([after, unread])));
-    assert_eq!(place(&plain(vec![])), ("a-b-\np\nq".into(), json!([after])));
+    let plain = |anchors, tail| Word97 { pieces: vec![("a-b-\rp\rq\r\r", true)], chpx: vec![], ..doc(anchors, tail) };
+    assert_eq!(place(&plain(vec![(1, 1)], vec![])), ("a-b-\np\nq".into(), json!([after, unread])));
+    assert_eq!(place(&plain(vec![], vec![])), ("a-b-\np\nq".into(), json!([after])));
+    // A list of four bytes has no entries. A shorter one has a wrong size, so it is damaged.
+    assert_eq!(place(&plain(vec![], vec![0; 4])), ("a-b-\np\nq".into(), json!([after])));
+    assert_eq!(place(&doc(vec![], vec![0; 4])), ("ab\np\nq".into(), json!([pictures, after, unread])));
+    for len in 1..4 {
+        assert_eq!(place(&plain(vec![], vec![0; len])), ("a-b-\np\nq".into(), json!([after, unread])), "{len} bytes");
+    }
     // A blank text box whose anchor can't be read places nothing, so no warning says it was placed.
     let blank = Word97 { pieces: vec![("a\u{8}b\u{8}\r \r \r\r", true)], ..doc(vec![], vec![]) };
     assert_eq!(place(&blank), ("ab".into(), json!([pictures])));
@@ -1895,6 +1902,16 @@ fn a_doc_whose_text_boxes_are_damaged_places_its_main_text() {
         ("text boxes past the last piece", Word97 { stories: [0, 0, 0, 0, 60, 0], ..doc() }, boxes),
         ("lengths that overflow", Word97 { stories: [0, 0, 0, u32::MAX, 6, 0], ..doc() }, "endnotes and text boxes"),
         ("half of a surrogate pair", Word97 { pieces: vec![("Main\r", true), ("Bo\u{FFFF}\r\r\r", false)], ..doc() }, boxes),
+        (
+            "half of a surrogate pair in the second text box",
+            Word97 {
+                pieces: vec![("Main\r", true), ("Bo\rx\u{FFFF}\r", false)],
+                box_cps: vec![0, 3, 5, 6],
+                boxes: vec![(0, 9), (0, 8), (1, 0)],
+                ..doc()
+            },
+            boxes,
+        ),
         ("text boxes of headers alone", Word97 { stories: [0, 0, 0, 0, 0, 6], ..doc() }, "headers and footers"),
     ] {
         assert_eq!(place(&doc), ("Main".into(), json!([format!("the Word document's {left_out} were left out")])), "{case}");
@@ -2397,22 +2414,19 @@ fn place_reads_what_open_reads_and_text_files() {
     use cmd::fileio::{DOC_EXTS, DOCX_EXTS, OPEN_EXTS, PLACE_EXTS, RTF_EXTS, TEXT_EXTS};
     assert_eq!(PLACE_EXTS, [OPEN_EXTS, TEXT_EXTS, RTF_EXTS, DOCX_EXTS, DOC_EXTS].concat());
     let filters: Vec<_> = cmd::fileio::place_filters().collect();
-    let word: (&str, &[&str]) = ("Word", &["docx", "doc"]);
-    assert_eq!((filters.first(), filters.last()), (Some(&("All placeable files", cmd::fileio::place_exts())), Some(&word)));
-    assert_eq!(filters.get(filters.len() - 3..), Some(&[("Text", TEXT_EXTS), ("RTF", RTF_EXTS), word][..]));
-    // File › Open lists them in "All readable files", after the formats it reads, and in filters
-    // of their own after the format filters; the documents File › Open reads (Batch's source files,
-    // `openExtensions`) leave them out.
+    assert_eq!(filters.first(), Some(&("All placeable files", cmd::fileio::place_exts())));
+    // File › Open lists them in "All readable files", after the formats it reads, and both dialogs
+    // in filters of their own, sorted among the format filters; the documents File › Open reads
+    // (Batch's source files, `openExtensions`) leave them out.
     let open: Vec<_> = cmd::fileio::open_filters().collect();
     assert_eq!(open[0].0, "All readable files");
     assert!(open[0].1.starts_with(cmd::fileio::place_exts()), "{:?}", open[0].1);
-    let text = open.iter().position(|f| f.0 == "Text").expect("File › Open has a Text filter");
-    assert_eq!(open.get(text..text + 3), Some(&[("Text", TEXT_EXTS), ("RTF", RTF_EXTS), word][..]));
-    assert_eq!(
-        open.get(text - 1).map(|f| f.0),
-        cmd::fileio::FORMATS.iter().rfind(|f| cmd::fileio::reads(f)).map(|f| f.label),
-        "after the format filters"
-    );
+    for filters in [&filters, &open] {
+        let at = |label: &str| filters.iter().position(|f| f.0 == label).unwrap_or_else(|| panic!("no {label} filter: {filters:?}"));
+        assert_eq!((filters[at("Text")].1, filters[at("RTF")].1, filters[at("Word")].1), (TEXT_EXTS, RTF_EXTS, &["docx", "doc"][..]));
+        assert!(at("PSD") < at("RTF") && at("RTF") < at("SVG"), "{filters:?}");
+        assert!(at("Targa") < at("Text") && at("Text") < at("TIFF") && at("WMF") < at("Word"), "{filters:?}");
+    }
     assert!(!cmd::fileio::open_extensions().iter().any(|e| ["txt", "rtf", "docx", "doc"].contains(e)));
 }
 

@@ -829,7 +829,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
             continue;
         };
         if !rest.is_empty() {
-            parts.push(styled_copy(d, l, std::mem::take(&mut rest)));
+            parts.push(unexpanded_copy(d, l, std::mem::take(&mut rest)));
         }
         parts.push(art);
         expanded = true;
@@ -838,7 +838,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
         return None;
     }
     if !rest.is_empty() {
-        parts.push(styled_copy(d, l, rest));
+        parts.push(unexpanded_copy(d, l, rest));
     }
     assemble(d, l, parts)
 }
@@ -878,7 +878,7 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
         Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
     };
     let mut art = with_transparency(d, art, f.opacity, f.blend);
-    art.appearance.effects = fill_effects(f);
+    art.appearance.effects = fill_effects(l, f);
     Some(art)
 }
 
@@ -946,7 +946,7 @@ pub(crate) fn reshaped(doc: &Document, l: &Node) -> Option<Node> {
     // moved it.
     carry.hide_skipped(&mut m.appearance.effects);
     vectorcraft_render::effects::follow_items(&mut m);
-    m.appearance.effects = without_geometry(&m.appearance.effects);
+    m.appearance.effects = without_geometry(&m.appearance.effects, l.id.0);
     Some(m)
 }
 
@@ -989,11 +989,30 @@ fn with_path(l: &Node, path: PathData) -> Node {
     m
 }
 
-/// The effects of fill `f` that stay on its expanded art: all but its geometry effects, which
-/// shape the outline it paints ([`fill_shape`]), with each raster effect following the Transform
-/// effects after it ([`without_geometry`](vectorcraft_render::effects::without_geometry)).
-fn fill_effects(f: &FillLayer) -> Vec<vectorcraft_doc::Effect> {
-    vectorcraft_render::effects::without_geometry(&f.effects)
+/// Fills and strokes `items` of path `l` that stay beside its expanded fills, on a copy of the path
+/// ([`styled_copy`]). When a Transform effect of theirs has Random on, their geometry effects are
+/// applied first: the effect takes its shares from the id of `l`, and the copy gets a new one.
+/// Strokes stay strokes, those of no weight too: their effects can still draw. The pieces of a path
+/// do not knock each other out: Knockout Group acts on a group's members.
+fn unexpanded_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> Node {
+    let random = items.iter().any(|i| i.effects().iter().any(seeded));
+    let copy = styled_copy(d, l, items);
+    if !random {
+        return copy;
+    }
+    let mut own = copy.clone();
+    own.id = l.id;
+    match vectorcraft_render::effects::bake_whole_appearance(Some(&*d), &own) {
+        Some(baked) => d.reid(&Node { knockout: vectorcraft_doc::Knockout::Off, ..baked }),
+        None => copy,
+    }
+}
+
+/// The effects of fill `f` of path `l` that stay on its expanded art: all but its geometry effects,
+/// which shape the outline it paints ([`fill_shape`]), with each raster effect following the
+/// Transform effects after it ([`without_geometry`](vectorcraft_render::effects::without_geometry)).
+fn fill_effects(l: &Node, f: &FillLayer) -> Vec<vectorcraft_doc::Effect> {
+    vectorcraft_render::effects::without_geometry(&f.effects, l.id.0)
 }
 
 /// Replace every pattern fill of the selected paths by the tiles it paints (see [`expand_patterns`]).
@@ -1350,7 +1369,7 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: impl Fn(&Document, &
         };
         left -= art.count_with_masks();
         if !rest.is_empty() {
-            parts.push(styled_copy(d, l, std::mem::take(&mut rest)));
+            parts.push(unexpanded_copy(d, l, std::mem::take(&mut rest)));
         }
         parts.push(art);
         expanded = true;
@@ -1359,7 +1378,7 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: impl Fn(&Document, &
         return None;
     }
     if !rest.is_empty() {
-        parts.push(styled_copy(d, l, rest));
+        parts.push(unexpanded_copy(d, l, rest));
     }
     assemble(d, l, parts)
 }
@@ -1647,7 +1666,7 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node]) -> Option
     let mut art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
     art.isolate = true;
     let mut art = with_transparency(d, art, f.opacity, f.blend);
-    art.appearance.effects = fill_effects(f);
+    art.appearance.effects = fill_effects(l, f);
     Some(art)
 }
 

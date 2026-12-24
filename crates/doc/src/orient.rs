@@ -360,7 +360,11 @@ impl Node {
                     path.bounds()
                 });
                 if visual {
-                    crate::blend::visual_bounds(children, spine, keys, Some(symbols), |key| key.bounds_after_transform(symbols, a, false, frame))
+                    let turned = spec.turns_steps() || !crate::pattern::keeps_axes(a);
+                    let outset = crate::live::max_outset_turned(children, Some(symbols), turned);
+                    crate::blend::visual_bounds(children, spine, keys, outset, Some(symbols), |key| {
+                        key.bounds_after_transform(symbols, a, false, frame)
+                    })
                 } else {
                     union_opt(keys, spine)
                 }
