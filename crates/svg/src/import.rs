@@ -176,14 +176,14 @@ pub(crate) fn import(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Resul
     import_finding(svg, opts, max_nodes, &HashSet::new(), ImportSizing::Legacy).map(|(doc, warnings, _)| (doc, warnings))
 }
 
-/// How deep `src`, the text usvg reads, nests: `height`, that of the SVG as it came, unless `src`
-/// `differs` from it. The prepass writes links in `style` attributes that the SVG has in rules usvg
-/// drops, and a link can lead to another element once the ids in a text are gone.
-fn height_as_read(src: &str, differs: bool, height: usize) -> Result<usize, SvgError> {
+/// How deep `src`, the text usvg reads, nests, up to `most`: `height`, that of the SVG as it came,
+/// unless `src` `differs` from it. The prepass writes links in `style` attributes that the SVG has in
+/// rules usvg drops, and a link can lead to another element once the ids in a text are gone.
+fn height_as_read(src: &str, differs: bool, height: usize, most: usize) -> Result<usize, SvgError> {
     if !differs {
         return Ok(height);
     }
-    depth::height(&parse(src)?, depth::MAX_ELEMENT_DEPTH).ok_or(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH))
+    depth::height(&parse(src)?, most).ok_or(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH))
 }
 
 /// [`import`], also finding the object made of each element whose id `wanted` lists (the first
@@ -234,7 +234,7 @@ pub(crate) fn import_finding(
     };
     let files = found.files;
     files.spent_by_svg(spent);
-    let height = height_as_read(&src, rewritten | (src != svg), height)?;
+    let height = height_as_read(&src, rewritten | (src != svg), height, depth::MAX_ELEMENT_DEPTH)?;
     let tree = {
         let opt = usvg::Options {
             dpi: units.dpi as f32,

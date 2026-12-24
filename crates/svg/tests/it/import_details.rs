@@ -486,6 +486,26 @@ fn svg_images_in_svg_images_share_the_depth_cap() {
     assert!(left_out(&w), "{w:?}");
 }
 
+/// usvg reads the first text of a `<style>` alone. In an SVG image with a group that blends through, the
+/// import writes the rules of all of it in `style` attributes, and the masks they name count.
+#[test]
+fn masks_set_after_a_comment_in_a_style_count_in_an_svg_image() {
+    let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let left_out = |n: usize, mask: &str| {
+        let sheet = format!("<style>.b {{ fill: red !important }}<!-- -->.a {{ mask: {mask} }}</style>");
+        let masks: String = (0..n).map(|i| format!("<mask id='m{i}' mask='url(#m{})'/>", i + 1)).collect();
+        let blends = "<g data-vc-blend-through='true'><path d='M0 0h1v1z'/></g>";
+        let art = format!("{}<rect class='a' width='9' height='9'/>{}", "<g>".repeat(n), "</g>".repeat(n));
+        let image = format!(r#"<svg {SVG_NS} width="20" height="10">{sheet}{masks}{blends}{art}</svg>"#);
+        let (_, w) = import_with_report(&svg(&image_of("image/svg+xml", &image))).unwrap();
+        w.iter().any(|w| w.contains("SVG images were left out"))
+    };
+    assert!(!left_out(3, "url(#m0)"));
+    // Neither the masks nor the groups are too deep alone.
+    assert!(!left_out(most / 2, "none"));
+    assert!(left_out(most / 2, "url(#m0)"));
+}
+
 #[test]
 fn nested_clips_intersect() {
     let body = r##"<defs><clipPath id="inner"><rect x="60" y="0" width="200" height="200"/></clipPath>

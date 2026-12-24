@@ -18,6 +18,7 @@
 //! and the resolver decodes the URL once, the first time a key comes, within what the data URLs
 //! may decode to together ([`MAX_DATA_URL_BYTES`]); every later use of it gets the same image.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -867,12 +868,23 @@ impl Files {
         self.take_data_urls(&xml, &mut edits);
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let keyed = edits.apply(text);
-        // What the edits add counts as text read. They leave the elements and styles measured above.
+        // What the edits add counts as text read. They leave the elements measured above.
         let read = self.svg_text.load(Ordering::Relaxed).saturating_add(keyed.len().saturating_sub(text.len()) as u64);
         if read > MAX_NESTED_SVG_TEXT {
             return leave_out(&self.too_much_svg_read, true);
         }
         self.svg_text.store(read, Ordering::Relaxed);
+        // In a `style`, the edits can write links that the image has in text usvg doesn't read.
+        let height = match super::height_as_read(&keyed, matches!(keyed, Cow::Owned(_)), height, left) {
+            Ok(height) => height,
+            Err(e) => {
+                // It isn't shown: only its text and selector tests stay counted.
+                self.set_spent(budget::Cost { elements: spent.elements, bytes: spent.bytes, ..self.spent() });
+                // The text was read before the edits: any other error is about what they add to it.
+                let why = if matches!(e, SvgError::TooDeep(_)) { &self.too_deep } else { &self.too_much_svg_read };
+                return leave_out(why, true);
+            }
+        };
         self.set_spent(spent.add(cost));
         self.depth.store(used + height, Ordering::Relaxed);
         let within = self.within.lock().ok().map(|mut w| w.push(file)).is_some();
