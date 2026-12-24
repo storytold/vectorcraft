@@ -397,8 +397,9 @@ private editing data. VectorCraft:
   drawn art. A grouped column, stacked column, line, area, pie or scatter graph also keeps its table, type, axes and
   settings when every record has the shape and values the version 7 specification's appendix A gives
   ([the specification](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf), printed pp. 109–112
-  and 146–158), its table holds at least one number, its art draws the plot's bottom edge and those its value axis is on (a pie graph's art
-  draws its wedges instead, as below), and each series' group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
+  and 146–158), its table holds at least one number, its art draws the plot's bottom edge and those its value axis is on, the left
+  and bottom edges being enough when it has series on both axes (a pie graph's art draws its wedges instead, as below), no axis line
+  is on a left or right edge without a value axis (a frame around the plot isn't one) unless the category tick marks are as long as the plot, and each series' group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
   paint; Graph Data then edits it. A series of a line or scatter graph may also have the strokes VectorCraft draws by
   default: a solid 1 pt line in the series' default black or RGB gray beside markers without a stroke. Any other line
   beside such markers, such as a dashed one, one whose miter limit cuts off a corner the graph draws pointed, or one
@@ -416,16 +417,17 @@ private editing data. VectorCraft:
   design: the pattern definition it names gives the design's art, with the pattern's tile as its frame, and
   `GD` and `Ge` give a column design's type (vertically scaled, uniformly scaled, repeating or sliding), the
   value one copy stands for and what happens to a repeating design's last copy. Such a definition is a pattern swatch
-  too only when art, a palette swatch or an art style uses it. The copies one graph draws may hold 200,000 objects and those of all graphs in a
+  too only when art, a palette swatch or an art style uses it. Copies of a repeating design are counted from the value the column
+  starts at, the end of the axis' set values nearest to 0 when they don't hold 0. The copies one graph draws may hold 200,000 objects and those of all graphs in a
   file 1,000,000, the art of opacity masks included, which are VectorCraft's own limits; a graph past them comes in as
   plain art. A customization that gives all series or one a graph style sets their type (any mix of grouped column,
   stacked column, line and area) and the value axis they are measured against. A graph with series on both axes opens
-  with a separate scale for each axis and those series on the right (a scatter graph's stays plain). One with every
+  with a separate scale for each axis and those series on the right (a scatter or pie graph's stays plain). One with every
   series on one axis has its value axis on that side, or on both sides when `useBothAxis` is 1 (printed p. 149),
   where both axes show the values of the one with the series. Three rules here are VectorCraft's own: each axis keeps its own
   tick marks and text, the set values of an axis that isn't shown stay with the graph, and a graph that shows the right
   axis' values on both sides has separate scales with its series on the right, so that a series added to it is measured
-  on the left. A graph stays plain when its series differ in another setting of the style. A paint style given to the
+  on the left; a scatter or pie graph keeps one scale, with no series on the right. A graph stays plain when its series differ in another setting of the style. A paint style given to the
   series, their marks or their legend swatches leaves the paint the art draws, and one given to an axis' line or tick
   marks leaves the graph the solid stroke its axis lines have. Such painted parts must have a solid stroke without dashes or none, and
   that stroke's miter limit must not cut off a corner that the graph draws pointed. A graph may set 4,096
@@ -449,8 +451,9 @@ private editing data. VectorCraft:
   that is written as its art; in a legacy `.ai` every graph with a design is then. In the current format a graph that keeps
   a stroke for axis lines drawn in a see-through group is written as its art too. So is, in either form, a graph that
   keeps such a stroke beside stroked type whose outlines are only level and upright lines, such as an E, in another
-  stroke: they would read as axis lines. A legend swatch the graph
-  tools draw has the stroke of its series' marks, so a drawn stacked column, line, area, scatter or pie graph is written with its records.
+  stroke: they would read as axis lines. The records give no angle, so a turned graph is written as its art too. A legend swatch the graph
+  tools draw has the stroke of its series' marks, so a drawn stacked column, line, area, scatter or pie graph that meets
+  the conditions above is written with its records.
   Legacy `.ai` patterns in the version 7 form (a list of `@` and `&` layers, `_ &` for the tile's background)
   open as pattern swatches, with a fill's offset, scale, rotation, reflection and shear applied before its
   matrix. Legacy `.ai` linked images in

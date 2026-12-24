@@ -15331,6 +15331,8 @@ fn graphs_the_model_cant_keep_stay_plain_art() {
         ("the right axis, the left one drawn", live_graph().replace("6 44 Gy", "6 45 Gy")),
         ("the left axis, the right one drawn", with_edges(&live_graph(), RIGHT_EDGE)),
         ("the right axis without the bottom one", with_edges(&live_graph().replace("6 44 Gy", "6 45 Gy"), "300 200 m\n300 100 L\n100 105 L\nS\n")),
+        ("the right axis, both drawn", with_edges(&live_graph().replace("6 44 Gy", "6 45 Gy"), BOTH_EDGES)),
+        ("the left axis, both drawn", with_edges(&live_graph(), BOTH_EDGES)),
         ("lines as shapes 0 pt wide", live_graph().replace("%_5 0 0 14 0 1 0 0 6", "%_5 0 0 14 0 1 1 0 0")),
         ("both axes alike, the right one not drawn", live_graph().replace(LIVE_DIALOG, BOTH_DIALOG)),
         ("both axes alike, the left one not drawn", with_edges(&live_graph().replace(LIVE_DIALOG, BOTH_DIALOG), RIGHT_EDGE)),
@@ -15868,7 +15870,7 @@ fn a_graphs_series_on_both_axes_have_separate_scales() {
 /// marks and text.
 #[test]
 fn a_graph_with_every_series_on_one_axis_keeps_its_value_axes() {
-    use vectorcraft_doc::ValueAxisSide::{Both, Right};
+    use vectorcraft_doc::ValueAxisSide::{Both, Left, Right};
     // Set values on the left axis, 0 to 100 in 4, and on the right one, 10 to 20 in 2.
     let axes = LIVE_AXES
         .replace("%_0 14 0 0 0 2 0 ( units) GA", "%_1 14 0 100 25 2 0 ( units) GA")
@@ -15902,6 +15904,19 @@ fn a_graph_with_every_series_on_one_axis_keeps_its_value_axes() {
         assert_eq!((g.prefix.as_str(), g.suffix.as_str(), g.tick_length, g.tick_marks), ("$", " units", TickLength::Short, 2), "{what}");
         let right_look = (g.right_prefix.as_str(), g.right_suffix.as_str(), g.right_tick_length, g.right_tick_marks);
         assert_eq!(right_look, ("+", "%", TickLength::Full, 3), "{what}");
+    }
+    // A line on the side without a value axis: a full-length tick mark of the categories, on either side, a
+    // stroked mark of a series, or a frame around the plot.
+    let frame = format!("{LEFT_EDGE}{}S\n", rect_path(100.0, 100.0, 300.0, 200.0));
+    let ticks = |style: &str| with_edges(&live_graph().replace(LIVE_STYLE, style).replace("%_0 13 0", "%_0 15 0"), BOTH_EDGES);
+    let edge_mark = format!("0 0 0 1 k\n0 0 0 1 K\n{}B\n", rect_path(280.0, 100.0, 300.0, 200.0));
+    for (what, text, side) in [
+        ("a tick mark on the right", ticks(LIVE_STYLE), Left),
+        ("a tick mark on the left", ticks(&on_right), Right),
+        ("a mark on the right", live_graph().replacen(&series_bar(140.0), &edge_mark, 1), Left),
+        ("a frame around the plot", with_edges(&live_graph(), &frame), Left),
+    ] {
+        assert_eq!(one_live_graph(&text).value_axis, side, "{what}");
     }
     // A series tagged on the axis it isn't measured against.
     let left_tagged_right = tags_right(&set(LIVE_STYLE, BOTH_DIALOG, BOTH_EDGES));

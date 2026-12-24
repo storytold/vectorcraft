@@ -5,11 +5,11 @@
 //! drawn art in one group (objects followed by `%_… Go`), then `%_GS`. The drawn art is always
 //! read as it is. The group also keeps the graph's data and settings ([`GraphSpec`]) when every
 //! record has the shape and values appendix A gives and the model holds each setting, the table
-//! has data, the art draws the plot's bottom edge and those of its value axes ([`axis_edges`]; a pie
-//! graph's, the wedges of its pies in the plot), and each series' group is tagged, is one of the graph's
-//! own groups and paints its paths with one fill and one stroke, which the graph keeps as the series'
-//! paint. A line or scatter graph's series may instead have the line the graph draws by default beside
-//! marks without a stroke.
+//! has data, the art draws the plot's bottom edge and those of its value axes ([`axis_edges`]) and no line
+//! on a side without one ([`edges_without_axis`]; a pie graph's art draws the wedges of its pies in the
+//! plot instead), and each series' group is tagged, is one of the graph's own groups and paints its paths
+//! with one fill and one stroke, which the graph keeps as the series' paint. A line or scatter
+//! graph's series may instead have the line the graph draws by default beside marks without a stroke.
 //!
 //! The customizations the model holds, each applied by `Gx` and `GX`, are:
 //! - Column and mark designs set for a series or for all of them (`Gl`, `GD`, `Ge`). A design is named
@@ -35,8 +35,8 @@ use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
-    Edges, axis_edges, axis_rows, axis_stroke, band_outline, columns_per_series, default_strokes, drawn_line_style, draws_design, draws_lines,
-    edges_drawn, flat, framed_by, one_stroke, pie_layout, square,
+    Edges, axis_edges, axis_rows, axis_stroke, band_outline, columns_per_series, default_strokes, drawn_line_style, draws_any, draws_design,
+    draws_lines, edges_drawn, edges_without_axis, flat, framed_by, one_stroke, pie_layout, square, stroke_shows,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -771,8 +771,7 @@ fn draws_axes(art: &Node, plot: Rect, needed: Edges) -> bool {
         if !n.visible || n.opacity <= 0.0 || drawn.cover(needed) {
             continue;
         }
-        let stroked = n.appearance.items.iter().any(|it| !it.is_fill() && it.visible() && it.opacity() > 0.0 && !it.paint().is_none());
-        if stroked {
+        if stroke_shows(n) {
             drawn = drawn.with(edges_drawn(n, plot));
         }
         stack.extend(n.children().into_iter().flatten().map(|c| &**c));
@@ -1057,11 +1056,11 @@ impl<'a> Reader<'a> {
                 let r = spec.rect;
                 let within = r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE;
                 let edges = axis_edges(&spec, tags.len());
-                if !within || !draws_axes(art, r, edges) {
+                let series = |n: &Node| tags.contains_key(&n.id);
+                if !within || !draws_axes(art, r, edges) || draws_any(art, r, edges_without_axis(&spec), &series) {
                     return false;
                 }
                 if axes_painted {
-                    let series = |n: &Node| tags.contains_key(&n.id);
                     let Some((paint, width)) = axis_stroke(art, (r, edges), &series, &as_drawn) else { return false };
                     spec.label_styles.axis_rows = Some(axis_rows(paint, width));
                 }

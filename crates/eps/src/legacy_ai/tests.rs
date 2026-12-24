@@ -425,8 +425,8 @@ fn write_with(doc: &Document, o: LegacyAiOptions) -> LegacyAiOutput {
 /// don't print, its type as its glyphs' outlines where the writer writes them (all type with
 /// [`LegacyAiOptions::outline_text`], else the type text strings can't hold) and left out where it
 /// writes text objects, its
-/// hidden objects shown when `o` writes them visible, and its gradient fills and strokes painted
-/// in their first stop's color.
+/// hidden objects shown when `o` writes them visible, its see-through objects, fills and strokes in
+/// full, and its gradient fills and strokes painted in their first stop's color.
 fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
     // A run's glyphs, laid out, with its ruby's, as one path with the run's fill (the renderer
     // draws no type), and its colour bitmap glyphs as images (their pixels added to `images`), its
@@ -485,10 +485,23 @@ fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
             if o.hidden == HiddenObjects::Visible && !matches!(n.kind, NodeKind::Layer { .. }) {
                 n.visible = true;
             }
+            // The writer warns about an opacity and paints what isn't clear in full.
+            let solid = |opacity: &mut f32| {
+                if *opacity > 0.0 {
+                    *opacity = 1.0;
+                }
+            };
+            solid(&mut n.opacity);
             for item in &mut n.appearance.items {
                 let paint = match item {
-                    AppearanceItem::Fill(f) => &mut f.paint,
-                    AppearanceItem::Stroke(s) => &mut s.paint,
+                    AppearanceItem::Fill(f) => {
+                        solid(&mut f.opacity);
+                        &mut f.paint
+                    }
+                    AppearanceItem::Stroke(s) => {
+                        solid(&mut s.opacity);
+                        &mut s.paint
+                    }
                 };
                 // Conic gradients are written as wedges, which print.
                 if let Paint::Gradient(g) = paint

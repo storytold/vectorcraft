@@ -10,6 +10,7 @@ use craft_geom::{Affine, FillRule, PathData, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
     Appearance, ColumnDesign, ColumnType, Document, FillLayer, Fractions, GraphDesign, GraphKind, GraphSpec, Node, NodeKind, StrokeLayer,
+    ValueAxisSide,
 };
 
 use super::{Records, as_drawn, columns_per_series, draws_lines, plain_layers, real};
@@ -27,6 +28,11 @@ const LAYER_COLORS: [&str; 6] = ["g", "G", "k", "K", "x", "X"];
 /// Most objects one graph's copies of its designs may come to, and those of a file's graphs together.
 const MAX_GRAPH_COPIES: usize = 200_000;
 const MAX_FILE_COPIES: usize = 1_000_000;
+
+/// How far past a column's end the last whole copy of a repeating design may reach, and the shortest copy a
+/// graph draws, in points.
+const COPY_TOLERANCE: f64 = 1e-6;
+const MIN_COPY: f64 = 1e-9;
 
 /// The smallest side of a design's frame, in points: a file's coordinates have four decimals.
 const MIN_SIDE: f64 = 0.01;
@@ -55,6 +61,76 @@ pub(crate) fn framed_by(art: &Node, tile: Rect) -> bool {
     on(art) && art.without_guides().is_none_or(|shown| on(&shown))
 }
 
+/// The scale a graph's columns are measured against, as far as the copies of a repeating design need it.
+#[derive(Clone, Copy)]
+struct Scale {
+    /// The value a column starts at: 0, or the end of the axis' set values nearest to it.
+    zero: f64,
+    /// The least and the most the axis' highest value is above its lowest one.
+    range: (f64, f64),
+}
+
+/// A graph's table and scales, for counting the copies of its repeating designs.
+struct Scales {
+    cells: Vec<Vec<Option<f64>>>,
+    /// Whether each series is on the right one of two scales.
+    right: Vec<bool>,
+    /// The left scale, or the graph's one scale, and the right one.
+    scales: [Scale; 2],
+}
+
+impl Scales {
+    fn new(g: &GraphSpec) -> Self {
+        let cells = g.cells();
+        let two = g.separate_scales && g.value_axis == ValueAxisSide::Both;
+        let mut right = vec![false; cells.first().map_or(0, Vec::len)];
+        for s in g.right_series.iter().filter(|_| two) {
+            if let Some(r) = right.get_mut(*s) {
+                *r = true;
+            }
+        }
+        let scale = |on_right: bool, set: Option<(f64, f64)>| {
+            if let Some((lo, hi)) = set.filter(|(lo, hi)| hi > lo && (hi - lo).is_finite()) {
+                return Scale { zero: 0.0f64.clamp(lo, hi), range: (hi - lo, hi - lo) };
+            }
+            // An axis with values from the data holds 0 and the largest value, and goes past the lowest and the
+            // highest one, stacked or not, by less than their distance. Values all about 0 have an axis of 1, and so
+            // may values too large to add up.
+            let (mut largest, mut stacked) = (0.0f64, 0.0f64);
+            for row in &cells {
+                let values = row.iter().zip(&right).filter(|(_, r)| **r == on_right).filter_map(|(v, _)| v.map(f64::abs));
+                let (most, sum) = values.fold((0.0f64, 0.0), |(most, sum), v| (most.max(v), sum + v));
+                (largest, stacked) = (largest.max(most), stacked.max(sum));
+            }
+            let most = stacked * 4.0;
+            Scale { zero: 0.0, range: if stacked < 1e-12 || !most.is_finite() { (0.0, 2.0) } else { (largest, most) } }
+        };
+        let scales = [scale(false, g.axis_min.zip(g.axis_max)), scale(true, g.right_axis_min.zip(g.right_axis_max))];
+        Self { cells, right, scales }
+    }
+
+    /// The most copies of a repeating design standing for `each` that the columns of series `s` of graph `g` are
+    /// filled with. A copy may end up to [`COPY_TOLERANCE`] past its column, and a design whose copies would be
+    /// [`MIN_COPY`] or less isn't repeated.
+    fn copies(&self, g: &GraphSpec, s: usize, each: f64) -> usize {
+        let Scale { zero, range: (least, most) } = self.scales[usize::from(self.right.get(s).copied().unwrap_or(false))];
+        if each / least * g.rect.width().max(g.rect.height()) <= MIN_COPY {
+            return 0;
+        }
+        let shortest = each / most * g.rect.width().min(g.rect.height());
+        let slack = (COPY_TOLERANCE / shortest.max(MIN_COPY)) as usize;
+        let length = |v: f64| match g.series_kind(s) {
+            // As long as its value, wherever the axis starts.
+            GraphKind::StackedColumn => v.abs(),
+            GraphKind::Column => (v - zero).abs(),
+            // The series may get either type.
+            _ => (v - zero).abs().max(v.abs()),
+        };
+        let lengths = self.cells.iter().filter_map(|row| row.get(s).copied().flatten()).map(length);
+        lengths.filter(|l| *l > 0.0).map(|l| ((l / each).ceil() as usize).saturating_add(slack)).fold(0, usize::saturating_add)
+    }
+}
+
 /// The objects the graphs of one file may still draw as copies of their designs.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Copies {
@@ -64,11 +140,13 @@ pub(crate) struct Copies {
 impl Copies {
     /// Take the copies graph `g` draws of its designs, `objects` giving the number of objects in the
     /// art of each with the art of its opacity masks ([`Node::count_with_masks`]): one for each value and
-    /// legend swatch, two for a sliding design, and for a repeating one as many as the value holds. A
+    /// legend swatch, two for a sliding design, and for a repeating one also as many as the column holds,
+    /// from where it starts on the axis to its value ([`Scales::copies`]). A
     /// design of a type `g` doesn't draw counts too, since changing the graph's type draws it. False,
     /// taking none, past a graph's limit or the file's.
     pub(crate) fn take(&mut self, g: &GraphSpec, objects: impl Fn(&str) -> usize) -> bool {
         let points = g.rows.len() + 1;
+        let mut scales = None;
         let markers = g.series_markers.iter().flatten().map(|name| (name, points));
         let columns = g.series_columns.iter().enumerate().filter_map(|(s, c)| {
             let c = c.as_ref()?;
@@ -76,7 +154,8 @@ impl Copies {
                 ColumnType::Vertical | ColumnType::Uniform => points,
                 ColumnType::Sliding => points.saturating_mul(2),
                 ColumnType::Repeating => {
-                    g.rows.iter().filter_map(|row| row.get(s)).map(|v| (v.abs() / c.each).ceil() as usize).fold(points, usize::saturating_add)
+                    let scales = scales.get_or_insert_with(|| Scales::new(g));
+                    points.saturating_add(scales.copies(g, s, c.each))
                 }
             };
             Some((&c.design, copies))
@@ -330,6 +409,50 @@ mod tests {
             assert!(copies.take(&g, |_| 8), "{:?}", g.series_columns);
             assert_eq!(copies.used, want * 10, "{:?}", g.series_columns);
         }
+    }
+
+    /// A column starts at the end of its axis' set values nearest to 0, so copies of a repeating design fill
+    /// it from there; blank cells draw none, and a stacked column is as long as its value. On an axis of values
+    /// far apart, the copies within the end's tolerance count too, and copies too short to draw don't. Only the
+    /// values on a series' own scale count for that.
+    #[test]
+    fn copies_of_a_repeating_design_fill_the_drawn_column() {
+        let set = |g: GraphSpec| GraphSpec { axis_min: Some(10_000.0), axis_max: Some(20_000.0), ticks: 1, ..g };
+        let past = |kind| GraphSpec { kind, ..set(graph(ColumnType::Repeating, &[10_005.0])) };
+        let one = graph(ColumnType::Repeating, &[1.0]);
+        let mut blank = set(graph(ColumnType::Repeating, &[1.0, 0.0]));
+        blank.set_cells(vec![vec![Some(1.0)], vec![None]]);
+        let right = GraphSpec {
+            value_axis: ValueAxisSide::Both,
+            separate_scales: true,
+            right_series: vec![0],
+            right_axis_min: Some(-300.0),
+            right_axis_max: Some(-100.0),
+            ..set(one.clone())
+        };
+        let beside = |v: f64| GraphSpec { rows: vec![vec![1.0, v]], ..one.clone() };
+        let own_scale = GraphSpec { value_axis: ValueAxisSide::Both, separate_scales: true, right_series: vec![1], ..beside(1e10) };
+        // Eight copies, of values far below 1.
+        let mut small = graph(ColumnType::Repeating, &[f64::powi(2.0, -30)]);
+        small.series_columns[0].as_mut().unwrap().each = f64::powi(2.0, -33);
+        for (what, g, want) in [
+            ("values from the data", one.clone(), 2 + 1),
+            ("set values above 0", set(one.clone()), 2 + 9_999),
+            ("a value past the lowest set one", past(GraphKind::Column), 2 + 5),
+            ("a stacked column", past(GraphKind::StackedColumn), 2 + 10_005),
+            ("a line, which may become a stacked column", past(GraphKind::Line), 2 + 10_005),
+            ("a blank cell", blank, 3 + 9_999),
+            ("the right scale's set values", right, 2 + 101),
+            ("beside a value of 1e10", beside(1e10), 2 + 1 + 266),
+            ("beside a value of 1e10 on the other scale", own_scale, 2 + 1),
+            ("beside a value of 1e13, too short to repeat", beside(1e13), 2),
+            ("values far below 1", small, 2 + 8),
+        ] {
+            let mut copies = Copies::default();
+            assert!(copies.take(&g, |_| 8), "{what}");
+            assert_eq!(copies.used, want * 10, "{what}");
+        }
+        assert!(!Copies::default().take(&set(graph(ColumnType::Repeating, &[1.0])), |_| 100), "9,999 copies of 102 objects");
     }
 
     /// A graph past its own limit takes nothing, and neither does one past what the file has left.

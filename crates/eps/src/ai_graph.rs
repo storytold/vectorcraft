@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt::Write;
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, Rect, SubPath};
 use kurbo::{ParamCurve, PathSeg, Point, Vec2};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
@@ -185,6 +185,7 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
     } else {
         // Lines on each side of the plot are on its edges after half a turn too, which the records don't give.
         (g.angle.abs() < 90.0 && draws_axes(n, r, edges)).then_some(())?;
+        (!draws_any(n, r, edges_without_axis(g), &|c| c.extras().series_index.is_some())).then_some(())?;
         let placed = n.geometric_bounds()?;
         (r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE).then_some(())?;
     }
@@ -343,6 +344,11 @@ impl Edges {
     pub(crate) fn cover(self, needed: Self) -> bool {
         self.with(needed) == self
     }
+
+    /// Whether these and `other` share an edge.
+    fn meet(self, other: Self) -> bool {
+        (self.left && other.left) || (self.right && other.right) || (self.bottom && other.bottom)
+    }
 }
 
 /// The plot edges the art of graph `g` of `series` series has axis lines on for the reader to keep the graph:
@@ -356,6 +362,49 @@ pub(crate) fn axis_edges(g: &GraphSpec, series: usize) -> Edges {
         ValueAxisSide::Both => !mixed,
     };
     Edges { left: g.value_axis != ValueAxisSide::Right, right, bottom: true }
+}
+
+/// The left or right plot edge the value axis of graph `g` isn't on: its art has an axis line there only when
+/// it draws an axis the graph doesn't have. None with full-length category tick marks, which may lie on both.
+pub(crate) fn edges_without_axis(g: &GraphSpec) -> Edges {
+    if g.category_tick_length == TickLength::Full {
+        return Edges::default();
+    }
+    Edges { left: g.value_axis == ValueAxisSide::Right, right: g.value_axis == ValueAxisSide::Left, bottom: false }
+}
+
+/// Whether `n` has a stroke that shows.
+pub(crate) fn stroke_shows(n: &Node) -> bool {
+    n.appearance.items.iter().any(|it| !it.is_fill() && it.visible() && it.opacity() > 0.0 && !it.paint().is_none())
+}
+
+/// Whether `art` draws any of the edges `unwanted` of plot `plot` as a straight line of a shown, stroked, open path
+/// outside its series' groups (the members `series` picks), whose marks may lie on an edge.
+pub(crate) fn draws_any(art: &Node, plot: Rect, unwanted: Edges, series: &dyn Fn(&Node) -> bool) -> bool {
+    if unwanted == Edges::default() {
+        return false;
+    }
+    let mut stack: Vec<&Node> = art.children().into_iter().flatten().map(|c| &**c).filter(|c| !series(c)).collect();
+    while let Some(n) = stack.pop() {
+        if !n.visible || n.opacity <= 0.0 {
+            continue;
+        }
+        if let NodeKind::Path { path, guide: false, .. } = &n.kind
+            && stroke_shows(n)
+        {
+            // A side of a closed outline, such as a frame around the plot, isn't an axis line.
+            let ends = |sp: &SubPath| sp.anchors.first().zip(sp.anchors.last()).is_some_and(|(a, b)| a.p == b.p);
+            let mut open = kurbo::BezPath::new();
+            for sp in path.subpaths.iter().filter(|sp| !sp.closed && !ends(sp)) {
+                sp.to_bezpath_into(&mut open);
+            }
+            if edges_along(open.segments(), plot).meet(unwanted) {
+                return true;
+            }
+        }
+        stack.extend(n.children().into_iter().flatten().map(|c| &**c));
+    }
+    false
 }
 
 /// The rows a graph keeps for axis lines stroked with `paint`, `width` points wide, and not filled.
@@ -975,6 +1024,11 @@ fn draws_axes(art: &Node, plot: Rect, needed: Edges) -> bool {
 /// straight line along.
 pub(crate) fn edges_drawn(p: &Node, plot: Rect) -> Edges {
     let NodeKind::Path { path, .. } = &p.kind else { return Edges::default() };
+    edges_along(path.to_bezpath().segments(), plot)
+}
+
+/// The edges of `plot` that `segments` draw as straight lines from corner to corner.
+fn edges_along(segments: impl Iterator<Item = PathSeg>, plot: Rect) -> Edges {
     let near = |a: Point, b: Point| (a - b).hypot() <= EDGE;
     let on = |s: &PathSeg, a: Point, b: Point| match s {
         PathSeg::Line(l) => (near(l.p0, a) && near(l.p1, b)) || (near(l.p0, b) && near(l.p1, a)),
@@ -982,7 +1036,7 @@ pub(crate) fn edges_drawn(p: &Node, plot: Rect) -> Edges {
     };
     let (top_left, top_right) = (Point::new(plot.x0, plot.y0), Point::new(plot.x1, plot.y0));
     let (bottom_left, bottom_right) = (Point::new(plot.x0, plot.y1), Point::new(plot.x1, plot.y1));
-    path.to_bezpath().segments().fold(Edges::default(), |edges, s| {
+    segments.fold(Edges::default(), |edges, s| {
         edges.with(Edges { left: on(&s, top_left, bottom_left), right: on(&s, top_right, bottom_right), bottom: on(&s, bottom_left, bottom_right) })
     })
 }
@@ -1307,6 +1361,17 @@ pub(crate) mod sample {
                 designed(GraphKind::Column, &|g| g.series_columns = vec![Some(column(ColumnType::Repeating, 0.0)); 2], &star),
             ),
             ("copies past the limit", designed(GraphKind::Column, &|g| g.series_columns = vec![Some(column(ColumnType::Repeating, 1e-6)); 2], &star)),
+            (
+                "copies past the limit from the lowest of the axis' set values",
+                designed(
+                    GraphKind::Column,
+                    &|g| {
+                        g.series_columns = vec![Some(column(ColumnType::Repeating, 1.0)); 2];
+                        (g.ticks, g.axis_min, g.axis_max) = (4, Some(10_000.0), Some(20_000.0));
+                    },
+                    &star,
+                ),
+            ),
             ("plain columns in a series with a design", squares),
         ]
     }
@@ -1527,7 +1592,11 @@ pub(crate) mod sample {
                 (5, Some(1.0), Some(6.0), TickLength::None, 2);
             (g.prefix, g.suffix, g.right_prefix, g.right_suffix) = ("$".into(), " k".into(), "+".into(), "%".into());
         };
+        // Its lines on both sides of the plot are the left value axis and the last category's tick mark.
+        let mut ticked = of(GraphKind::Column, &|g| g.value_axis = ValueAxisSide::Both);
+        edit_graphs(&mut ticked, &|g| (g.value_axis, g.category_tick_length) = (ValueAxisSide::Left, TickLength::Full));
         vec![
+            ("a full-length category tick mark on the plot's right edge", ticked),
             ("a line in a column graph", of(GraphKind::Column, &|g| g.series_kinds = vec![None, Some(GraphKind::Line)])),
             (
                 "stacked columns and an area in a line graph",
@@ -1600,6 +1669,12 @@ pub(crate) mod sample {
             edit_graphs(&mut doc, &|g| g.value_axis = side);
             doc
         };
+        // Drawn with its value axis on both sides.
+        let on_both = |side: ValueAxisSide| {
+            let mut doc = of(&|g| g.value_axis = ValueAxisSide::Both);
+            edit_graphs(&mut doc, &|g| g.value_axis = side);
+            doc
+        };
         // The graph keeps a paint its axis lines aren't drawn with.
         let mut black = document(spec(GraphKind::Column));
         edit_graphs(&mut black, &|g| g.label_styles.axis_rows = Some(painted_axes()));
@@ -1629,6 +1704,8 @@ pub(crate) mod sample {
             ("a graph turned by half with its value axis on both sides", of(&|g| (g.value_axis, g.angle) = (ValueAxisSide::Both, 180.0))),
             ("a value axis on the right that isn't drawn", undrawn(ValueAxisSide::Right)),
             ("a value axis on both sides, the right one not drawn", undrawn(ValueAxisSide::Both)),
+            ("a value axis on the right, drawn on both sides", on_both(ValueAxisSide::Right)),
+            ("a value axis on the left, drawn on both sides", on_both(ValueAxisSide::Left)),
             (
                 "a series the table doesn't have on the right axis",
                 of(&|g| (g.value_axis, g.separate_scales, g.right_series) = (ValueAxisSide::Both, true, vec![1, 2])),
