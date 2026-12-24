@@ -223,8 +223,9 @@ fn export_presets_save_use_and_delete() {
     }
 }
 
-/// `take_deleted_export_presets` lists a deleted preset once, also one saved again by a later step of the same batch
-/// or script. A refused delete, and one in a script that fails, list nothing.
+/// `take_deleted_export_presets` lists a deleted preset once, also one saved again by a later step of the same batch.
+/// A refused delete lists nothing, a script's included (scripts cannot delete a preset), and neither does one that is
+/// taken back.
 #[test]
 fn deleted_export_presets_are_listed_until_taken() {
     let mut s = session(1);
@@ -237,36 +238,16 @@ fn deleted_export_presets_are_listed_until_taken() {
     s.execute("command.batch", &json!({ "commands": steps })).unwrap();
     assert!(s.take_deleted_export_presets().iter().eq(["Pack"]), "a batch that saves the name again");
     assert!(s.take_deleted_export_presets().is_empty(), "taking clears the list");
-    let source = format!("vc.run('document.exportPresets.delete', {{name: 'Pack'}}); vc.run('document.exportPresets.save', {pack});");
-    s.execute("script.run", &json!({ "source": source })).unwrap();
-    assert!(s.take_deleted_export_presets().iter().eq(["Pack"]), "a script that saves the name again");
-    let failing = "vc.run('document.exportPresets.delete', {name: 'Pack'}); throw new Error('stop');";
-    assert!(s.execute("script.run", &json!({ "source": failing })).is_err());
-    assert_eq!(s.prefs.screen_export_presets.len(), 1, "the failed script's delete is put back");
-    assert!(s.take_deleted_export_presets().is_empty(), "a script that fails");
-}
-
-/// A preset saved while a script waits is not listed when the script deletes its own preset of the same name: the
-/// session keeps the one saved outside the script.
-#[test]
-fn a_scripts_own_deleted_preset_does_not_list_one_saved_while_it_ran() {
-    use crate::script::TEST_ELAPSED;
-    use std::time::Duration;
-    let mut s = session(1);
-    s.script_frames = true;
-    TEST_ELAPSED.set(Some(Duration::ZERO));
-    let source = "vc.run('document.exportPresets.save', {name: 'Temp', settings: {formats: [{format: 'svg'}]}}); \
-        vc.run('document.exportPresets.delete', {name: 'Temp'}); $.sleep(250);";
-    s.execute("script.run", &json!({ "source": source })).unwrap();
-    assert!(s.script_pump().is_none(), "the script waits");
-    let saved = ScreenExportPreset { name: "Temp".into(), settings: Default::default() };
-    s.prefs.screen_export_presets.push(saved.clone());
-    TEST_ELAPSED.set(Some(Duration::from_millis(250)));
-    let done = s.script_pump();
-    TEST_ELAPSED.set(None);
-    done.expect("the script ends").unwrap();
-    assert_eq!(s.prefs.screen_export_presets, [saved]);
-    assert!(s.take_deleted_export_presets().is_empty());
+    let source = "vc.run('document.exportPresets.delete', {name: 'Pack'});";
+    let refused = s.execute("script.run", &json!({ "source": source })).unwrap_err().to_string();
+    assert!(refused.contains("a script cannot run `document.exportPresets.delete`"), "{refused}");
+    assert_eq!(s.prefs.screen_export_presets.len(), 1, "the script deleted nothing");
+    assert!(s.take_deleted_export_presets().is_empty(), "a script's refused delete");
+    // A preview replayed only for the files it wrote puts the preset back, so its delete is not listed.
+    let steps = json!([{"command": "document.exportPresets.delete", "params": {"name": "Pack"}}]);
+    s.replay("command.batch", &json!({"commands": steps, "discardedPreview": true, "previewOutputOnly": true})).unwrap();
+    assert_eq!(s.prefs.screen_export_presets.len(), 1, "the replay puts the preset back");
+    assert!(s.take_deleted_export_presets().is_empty(), "a delete that the replay takes back");
 }
 
 /// Export presets go to a file and come back from one: a name in use gets a number unless

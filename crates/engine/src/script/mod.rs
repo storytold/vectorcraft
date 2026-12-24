@@ -493,8 +493,6 @@ fn engine_heap() -> usize {
 /// The state a script changes that a rollback puts back.
 struct World {
     swatch_renames: crate::swatch_state::Notifications,
-    /// The export presets the run deleted.
-    deleted_export_presets: std::collections::BTreeSet<String>,
     docs: Vec<DocState>,
     active: Option<usize>,
     paint: PaintDefaults,
@@ -648,7 +646,6 @@ impl World {
         }
         Self {
             swatch_renames: s.swatch_renames.working(),
-            deleted_export_presets: Default::default(),
             docs,
             active: s.active,
             paint: s.paint.clone(),
@@ -678,7 +675,6 @@ impl World {
     fn swap(&mut self, s: &mut Session) {
         use std::mem::swap;
         swap(&mut self.swatch_renames, &mut s.swatch_renames);
-        swap(&mut self.deleted_export_presets, &mut s.deleted_export_presets);
         swap(&mut self.docs, &mut s.docs);
         swap(&mut self.active, &mut s.active);
         swap(&mut self.paint, &mut s.paint);
@@ -732,7 +728,6 @@ struct SavedDoc {
 /// command can reach.
 pub(crate) struct Savepoint {
     swatch_renames: crate::swatch_state::Notifications,
-    deleted_export_presets: std::collections::BTreeSet<String>,
     docs: Vec<SavedDoc>,
     active: Option<usize>,
     paint: PaintDefaults,
@@ -774,7 +769,6 @@ impl Savepoint {
             .collect();
         Self {
             swatch_renames: s.swatch_renames.clone(),
-            deleted_export_presets: s.deleted_export_presets.clone(),
             docs,
             active: s.active,
             paint: s.paint.clone(),
@@ -831,7 +825,6 @@ impl Savepoint {
             docs.push(state);
         }
         s.swatch_renames = self.swatch_renames;
-        s.deleted_export_presets = self.deleted_export_presets;
         s.docs = docs;
         s.active = self.active;
         s.paint = self.paint;
@@ -2882,12 +2875,6 @@ impl Session {
         }
         // The working copy goes into the session; `job.world` holds the state before the run.
         job.world.swap(self);
-        // A preset the run both made and deleted is not listed when the run leaves the export presets as they were: the
-        // session's own presets stay then, one saved under that name while the run went on included.
-        let before = &job.world.start_prefs.screen_export_presets;
-        if *before == self.prefs.screen_export_presets {
-            self.deleted_export_presets.retain(|name| before.iter().any(|p| p.name == *name));
-        }
         self.prefs = merged_prefs(&job.world.start_prefs, &self.prefs, &job.world.choices.prefs);
         // The Caps Lock state takes the run's value only when the run changed it.
         if self.caps_lock == job.world.start_caps_lock {
@@ -2911,7 +2898,6 @@ impl Session {
         }
         let notifications = std::mem::replace(&mut self.swatch_renames, std::mem::take(&mut job.world.swatch_renames));
         self.swatch_renames.append(notifications);
-        self.deleted_export_presets.append(&mut job.world.deleted_export_presets);
         let mut changed_names = Vec::new();
         for st in &mut self.docs {
             let Some(b) = start.iter_mut().find(|b| b.uid == st.uid) else {
