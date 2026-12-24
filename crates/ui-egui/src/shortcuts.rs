@@ -247,7 +247,12 @@ pub(crate) fn canvas_zoom_reachable(ctx: &egui::Context) -> bool {
 /// item's action, which says why it can't run or does nothing; nothing while a dialog or a text field has the keys or the
 /// gate holds the commands (a file dialog, a shortcut being recorded, Presentation Mode). A focused control that types
 /// no text (a document tab, a button) and an icon column's flyout leave the key to the window, as nothing focused does.
+/// The key of a framework component's own command, such as the raw develop dialog's rating keys 0 to 5, does nothing
+/// while that component is not shown or can't take it.
 pub(crate) fn run_dimmed(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    if app.menus.states.get(&fired.command).is_none() && engine_id(&fired.command.id).is_none() {
+        return;
+    }
     if !app.dialog_has_keys() && !text_has_keys(app, ctx) && crate::menus::model::gate_lets(app, &fired.command) {
         run_fired(app, ctx, fired);
     }
