@@ -4,7 +4,7 @@ use super::{
     MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj, Paint, PatternDef, Point,
     PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between, ps_err,
 };
-use vectorcraft_doc::image_quad::max_stretch;
+use vectorcraft_doc::stroke_geometry::stretched::shown_scale;
 
 #[cfg(test)]
 thread_local! {
@@ -226,10 +226,8 @@ impl Interp<'_> {
         let proc = get("PaintProc").ok_or(PsError::Ps("undefined", "PaintProc".into()))?;
         let key = proc.items().cloned().ok_or(PsError::Ps("typecheck", "PaintProc".into()))?;
         let hash = tiling_hash(&key, tile, under.as_ref());
-        // How much larger than the cell it is shown, up to the next power of two: patterns of
-        // nearly one size share a swatch.
         let enlarged = self.out.enlarged;
-        let shown = Some(enlarged * max_stretch(m)).filter(|s| s.is_finite()).map_or(enlarged, |s| s.max(1.0).log2().ceil().exp2());
+        let shown = shown_scale(enlarged, m);
         let made = self.out.tilings.get(&hash).and_then(|list| {
             list.iter().find(|(p, t, u, size, _)| {
                 #[cfg(test)]

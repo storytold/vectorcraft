@@ -12,6 +12,8 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::clipnest::{Clip, Drawn, MAX_NEST, deep_clips};
 use vectorcraft_doc::pattern::PatternDef;
+pub(super) use vectorcraft_doc::stroke_geometry::stretched::{HAIRLINE, LINE_OUTLINE, STROKED_FILL};
+use vectorcraft_doc::stroke_geometry::stretched::{MAX_OUTLINED, MEAN_WEIGHTS};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeLayer};
 
 use super::interp::{Interp, MAX_GSAVE, matrix_obj};
@@ -34,17 +36,8 @@ const MAX_NODES: usize = 1 << 20;
 /// Objects reaching further than this from the page (points) come from damaged coordinates and
 /// are left out.
 const LIMIT: f64 = 1e6;
-/// Width of a zero-width line (the thinnest a device draws), points.
-pub(super) const HAIRLINE: f64 = 0.25;
-/// Name of a path that is the outline of a line, where the transform stretches the line and no
-/// stroke of one weight draws it.
-pub(super) const LINE_OUTLINE: &str = "<Stroke Outline>";
-/// Name of a filled path that is stroked too, its stroke the [`LINE_OUTLINE`] right after it.
-pub(super) const STROKED_FILL: &str = "<Stroked Fill>";
 /// Most inks a `DeviceN` space has (PostScript's own limit).
 const MAX_INKS: usize = 32;
-/// Most dashes the outline of a line has (one with more is outlined undashed).
-const MAX_DASHES: f64 = 1e5;
 /// Most entries a dash pattern has: the most elements an array has in a typical PostScript
 /// implementation (PLRM 3rd ed., Table B.1).
 const MAX_DASH_ENTRIES: usize = 65_535;
@@ -52,14 +45,9 @@ const MAX_DASH_ENTRIES: usize = 65_535;
 const MAX_HIVAL: usize = 4095;
 /// Most elements the current path may have.
 pub(crate) const MAX_PATH: usize = 1 << 20;
-/// Most path elements drawn in all (each object's clips and groups counting as elements too).
+/// Most path elements drawn in all (each object's clips and groups counting as elements too, and
+/// the outlines of lines, of which there are at most a quarter as many: [`MAX_OUTLINED`]).
 const MAX_DRAWN: usize = 1 << 24;
-/// Most path elements of the outlines that `stroke` makes of lines (a quarter of [`MAX_DRAWN`],
-/// which they count toward): past it, lines are drawn as strokes of their mean weight.
-const MAX_OUTLINED: usize = 1 << 22;
-/// Most curves (with the dashes along them) of a line that `stroke` outlines: the outline of a
-/// curve can have hundreds of pieces, and its size is known only once it is made.
-const MAX_OUTLINED_CURVES: usize = 1 << 14;
 /// Samples taken of a shading function that isn't a plain interpolation.
 const SHADING_SAMPLES: usize = 32;
 /// Most bounds of a stitched linear function that become a gradient's stops (two where the pieces
@@ -79,7 +67,6 @@ const FUNCTION_OPS: u64 = 8;
 
 pub(super) const FAR_AWAY: &str = "objects far outside the page were left out";
 pub(super) const TOO_MUCH: &str = "the file draws more than VectorCraft reads: the rest was left out";
-const MEAN_WEIGHTS: &str = "some lines wider in one direction than in another have one weight: their outlines have too many points";
 const NESTED_PATTERNS: &str = "patterns nested too deeply are filled with mid-grey";
 /// Deepest patterns and glyph procedures drawn inside each other's art.
 pub(crate) const MAX_APART: u32 = 8;

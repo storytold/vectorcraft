@@ -166,8 +166,8 @@ pub(super) struct ActualGlyph<'a> {
     /// Its paint and stroke when it is kept as an outline, as for [`Builder::keep_glyph`].
     /// `None` for an invisible glyph, which does not take part in replacement matching.
     pub(super) drawn: Option<(Paint, Option<StrokeProps>)>,
-    /// The stroke scale, as for [`Builder::keep_glyph`].
-    pub(super) scale: f64,
+    /// The matrix its stroke is drawn under, as for [`Builder::keep_glyph`].
+    pub(super) ctm: Affine,
     /// Whether it overprints, as for [`Builder::keep_glyph`].
     pub(super) overprint: bool,
     /// Whether the file places the glyph upright in a vertical column.
@@ -177,7 +177,7 @@ pub(super) struct ActualGlyph<'a> {
 impl Builder<'_> {
     /// The authored path never enters ordinary visual glyph reordering. The font was matched
     /// against the glyph's original Unicode (`own`), not against this replacement's characters.
-    /// Like any other glyph, it is kept as the outline its line may come in as (`drawn`, `scale`
+    /// Like any other glyph, it is kept as the outline its line may come in as (`drawn`, `ctm`
     /// and `overprint` as for [`Builder::keep_glyph`]). A painted glyph goes into a font kept with
     /// the document under `own` if it names one character, even when the replacement names another.
     /// Only painted glyphs with ink take part in matching the replacement. A mismatch makes the
@@ -193,7 +193,7 @@ impl Builder<'_> {
         opacity: f32,
         glyph: ActualGlyph<'_>,
     ) -> bool {
-        let ActualGlyph { own, drawn, scale, overprint, upright } = glyph;
+        let ActualGlyph { own, drawn, ctm, overprint, upright } = glyph;
         let key = o.font_cache_key();
         let width = o.advance_width().filter(|w| w.is_finite());
         let vx = upright.then(|| self.fonts.get(&key).and_then(|f| f.vertical.as_ref()).map_or(500.0, |v| v.centre(o.glyph_id().to_u32())));
@@ -211,7 +211,7 @@ impl Builder<'_> {
                 text: String::new(),
                 stroke: stroke.clone(),
                 overprint: look.overprint_stroke,
-                glyph: glyph_run(o, m, drawn.clone(), opacity, scale, overprint),
+                glyph: glyph_run(o, m, drawn.clone(), opacity, ctm, overprint),
                 actual: true,
                 first: (0, 0),
             };
@@ -301,7 +301,7 @@ impl Builder<'_> {
             }
         }
         let painted = drawn.is_some();
-        self.keep_glyph(o, m, drawn, opacity, scale, overprint);
+        self.keep_glyph(o, m, drawn, opacity, ctm, overprint);
         let mut ink = outline;
         if let Some(line) = &mut self.text
             && !ink.elements().is_empty()

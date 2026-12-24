@@ -4,11 +4,11 @@ use vectorcraft_doc::cancel;
 use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
-use super::state::{Builder, touches};
+use super::state::{Builder, OutlinedLines, touches};
 use super::{
-    Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
-    ImportReport, InterpreterCache, InterpreterSettings, InterpreterWarning, LayerColor, MAX_NESTING, Mutex, Node, NodeKind, Ocgs, Ordering, Paint,
-    PdfError, Rect, Shape, Swatch, all_on, contains, reopen_changes_visibility, scan_page, white_cover,
+    Affine, Appearance, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet,
+    ImportOptions, ImportReport, InterpreterCache, InterpreterSettings, InterpreterWarning, LayerColor, MAX_NESTING, Mutex, Node, NodeKind, Ocgs,
+    Ordering, Paint, PathData, PdfError, Rect, Shape, Swatch, all_on, contains, reopen_changes_visibility, scan_page, white_cover,
 };
 use crate::import_text::keep_file_fonts;
 
@@ -20,6 +20,9 @@ pub(super) const INTENT_KEY: u128 = 0x1e7e_0c3c_0b5a;
 
 /// The name of the paths text imports as.
 pub(super) const TEXT_OUTLINES: &str = "<Text Outlines>";
+
+/// The name of the paths the lines round text import as, where no stroke of one weight draws them.
+pub(super) const TEXT_LINE_OUTLINES: &str = "<Text Stroke Outlines>";
 
 /// A page whose overprint (ISO 32000-1 §8.6.7) is left out rather than given to the wrong objects.
 pub(super) const OVERPRINT_UNREAD: &str = "the overprint of a page's objects couldn't be read: they knock out";
@@ -293,9 +296,16 @@ pub fn is_inks_note(note: &str) -> bool {
     note == MIXED_INKS_NOTE || note == STOP_INKS_NOTE
 }
 
-/// Is `n` glyphs kept as outlines (a path the import names `<Text Outlines>`)?
+/// Is `n` glyphs kept as outlines (a path the import names `<Text Outlines>`), or the outline of
+/// their line ([`is_glyph_line_outlines`])?
 pub fn is_glyph_outlines(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Path { .. }) && n.name.as_deref() == Some(TEXT_OUTLINES)
+    matches!(n.kind, NodeKind::Path { .. }) && (n.name.as_deref() == Some(TEXT_OUTLINES) || is_glyph_line_outlines(n))
+}
+
+/// Is `n` the outline of the line round glyphs kept as outlines, filled in place of a stroke (a path
+/// the import names `<Text Stroke Outlines>`)?
+pub fn is_glyph_line_outlines(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. }) && n.name.as_deref() == Some(TEXT_LINE_OUTLINES)
 }
 
 /// Does `doc` hold glyphs kept as outlines ([`is_glyph_outlines`])?
@@ -454,6 +464,7 @@ fn read_opened(
     // show or print on its page's layer.
     b.unsure = route && ocgs.list.iter().any(|g| (all_on && !g.on) || !g.print);
     b.warnings = notes;
+    b.line_outlines = opts.line_outlines;
     b.intent_cmyk = crate::import_image::output_intent_cmyk(pdf);
     b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && picked.iter().filter_map(|&n| pages.get(n)).any(crate::pages::has_private_data);
     let cache = InterpreterCache::new();
@@ -576,7 +587,11 @@ fn read_opened(
         let mut right = ab.x1;
         // A clip group with an empty box shows none of its art.
         let empty = |n: &Node| matches!(n.kind, NodeKind::Group { clip: true, .. }) && n.geometric_bounds().is_some_and(|b| b.area() <= 0.0);
-        let shown = || children.iter().filter(|n| !empty(n)).cloned().collect::<Vec<_>>();
+        let shown = || {
+            let mut art: Vec<_> = children.iter().filter(|n| !empty(n)).cloned().collect();
+            measure_lines_by_path(&mut art, &b.outlined_lines);
+            art
+        };
         if opts.crop == CropTo::Bounding
             && let Some(art) = vectorcraft_doc::live::nodes_bounds(&shown())
         {
@@ -653,7 +668,7 @@ fn read_opened(
         };
         if let Some(art) = layer.children_mut() {
             keep_file_fonts(art, &b.lines, &kept, &b.images);
-            crate::import_lines::rebuild(art, &b.lines);
+            crate::import_lines::rebuild(art, &b.lines, &b.outlined_lines);
         }
         doc.layers.push(Arc::new(layer));
     }
@@ -747,7 +762,7 @@ fn is_only_text(nodes: &[Arc<Node>]) -> bool {
     fn walk(nodes: &[Arc<Node>], text: &mut bool) -> bool {
         nodes.iter().all(|n| match &n.kind {
             NodeKind::Path { clipping: true, .. } => true,
-            NodeKind::Path { .. } if n.name.as_deref() == Some(TEXT_OUTLINES) => {
+            NodeKind::Path { .. } if is_glyph_outlines(n) => {
                 *text = true;
                 true
             }
@@ -851,13 +866,30 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
         }
         // What the page's lines of type were is told where their glyphs are (the outlines
         // stroked on them are looked for there), so that moves with them.
-        for facts in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id).map(|(_, facts)| facts) {
-            for ink in &mut facts.ink {
-                *ink = *ink + kurbo::Vec2::new(dx, 0.0);
-            }
+        let inks = b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id).flat_map(|(_, facts)| &mut facts.ink);
+        let strokes = b.outlined_lines.iter_mut().filter(|(id, _)| id.0 >= first_id).map(|(_, (along, _))| along);
+        for at in inks.chain(strokes) {
+            *at = *at + kurbo::Vec2::new(dx, 0.0);
         }
     }
     dx
+}
+
+/// Puts the box of the path a line goes along in place of each outline of a line (`outlined`) among
+/// `art` and in its groups: the bounds of art are those of its paths, without the weight of strokes.
+fn measure_lines_by_path(art: &mut [Arc<Node>], outlined: &OutlinedLines) {
+    if outlined.is_empty() {
+        return;
+    }
+    for n in art {
+        if let Some((along, _)) = outlined.get(&n.id) {
+            *n = Arc::new(Node::path(n.id, PathData::from_bezpath(&along.to_path(0.1)), Appearance::default()));
+        } else if n.children().is_some_and(|c| !c.is_empty())
+            && let Some(children) = Arc::make_mut(n).children_mut()
+        {
+            measure_lines_by_path(children, outlined);
+        }
+    }
 }
 
 /// Clips each object reaching past `page_box` to `shown`. Tells whether any did.

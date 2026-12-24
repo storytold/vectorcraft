@@ -84,6 +84,11 @@ fn page(content: &str) -> Vec<u8> {
 
 /// The outline of glyph `c` drawn at 24 pt from (x, y), in PDF operators (y up), stroked.
 fn outline(c: char, x: f64, y: f64) -> String {
+    outline_under(c, x, y, 1.0)
+}
+
+/// [`outline`] to be drawn under a matrix that stretches `wide` times across.
+fn outline_under(c: char, x: f64, y: f64, wide: f64) -> String {
     let opts = ImportOptions { text_as: TextAs::Outlines, ..Default::default() };
     let d = import_with_report(&page(&format!("BT /F1 24 Tf {x} {y} Td ({c}) Tj ET")), &opts).unwrap().document;
     let mut p: Option<BezPath> = None;
@@ -92,7 +97,7 @@ fn outline(c: char, x: f64, y: f64) -> String {
             p = Some(path.to_bezpath());
         }
     });
-    let pt = |q: Point| format!("{:.3} {:.3}", q.x, 100.0 - q.y);
+    let pt = |q: Point| format!("{:.3} {:.3}", q.x / wide, 100.0 - q.y);
     let ops: String = p
         .unwrap()
         .elements()
@@ -151,6 +156,77 @@ fn a_stroke_on_the_type_of_a_moved_ai_page_is_still_the_types_stroke() {
     let art = d.layers[1].children().unwrap();
     assert_eq!(art.len(), 2, "the note and the type: {art:?}");
     assert!(matches!(art[1].appearance.items.as_slice(), [AppearanceItem::Stroke(_)]), "{:?}", art[1].appearance);
+}
+
+/// So does type whose glyphs are stroked under a matrix that stretches: it takes the stroke of the
+/// mean weight, on a page that stays where it is and on one that moves right.
+#[test]
+fn a_stretched_stroke_on_the_types_glyphs_is_the_types_stroke() {
+    let strokes = outline_under('H', 10.0, 50.0, 2.25) + &outline_under('i', 10.0 + 0.722 * 24.0, 50.0, 2.25);
+    let content = format!("BT 1 0 0 rg /F1 24 Tf 10 50 Td (Hi) Tj ET q 2.25 0 0 1 0 0 cm 0 0 1 RG 0.5 w {strokes}Q");
+    let types_stroke = |art: &Node| {
+        assert!(matches!(&art.kind, NodeKind::Text(t) if t.plain_text() == "Hi"), "{art:?}");
+        let [AppearanceItem::Stroke(st)] = art.appearance.items.as_slice() else { panic!("{:?}", art.appearance) };
+        assert!(st.paint.color() == Some(Color::rgb(0.0, 0.0, 1.0)) && (st.width - 0.75).abs() < 1e-6, "{st:?}");
+    };
+    let d = import(&page(&content)).unwrap();
+    let art = d.layers[0].children().unwrap();
+    assert_eq!(art.len(), 1, "one object: {art:?}");
+    types_stroke(&art[0]);
+    let ai = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>";
+    let pages = ["0 g 10 10 20 20 re f".to_string(), format!("0 g -70 10 80 20 re f {content}")].map(|c| PdfPage {
+        entries: ai.into(),
+        resources: HELVETICA.into(),
+        ..PdfPage::new(100.0, 100.0, &c)
+    });
+    let d = import(&vectorcraft_testkit::pdf::pdf(&pages, None)).unwrap();
+    assert!(d.artboards[1].rect.x0 > d.artboards[0].rect.x1 + 36.0 + 1.0, "page 2 moved: {:?}", d.artboards);
+    let art = d.layers[1].children().unwrap();
+    assert_eq!(art.len(), 2, "the note and the type: {art:?}");
+    types_stroke(&art[1]);
+}
+
+/// The gradient of such a stroke moves with the page the type is on.
+#[test]
+fn the_gradient_of_a_stretched_stroke_on_type_moves_with_its_page() {
+    let ai = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>";
+    let shading = "/Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [10 0 90 0] /Extend [true true] \
+                   /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >>";
+    let line = outline_under('H', 10.0, 50.0, 2.25);
+    let content = format!("BT 1 0 0 rg /F1 24 Tf 10 50 Td (H) Tj ET q /Pattern CS /P0 SCN 2.25 0 0 1 0 0 cm 0.5 w {line}Q");
+    // Where the gradient starts on page 2, from the left of its artboard, and how far right of
+    // page 1 the artboard is.
+    let start = |before: &str| {
+        let pages = ["0 g 10 10 20 20 re f".to_string(), format!("{before}{content}")].map(|c| PdfPage {
+            entries: ai.into(),
+            resources: format!("{HELVETICA} {shading}"),
+            ..PdfPage::new(100.0, 100.0, &c)
+        });
+        let d = import(&vectorcraft_testkit::pdf::pdf(&pages, None)).unwrap();
+        let text = d.layers[1].children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap();
+        let [AppearanceItem::Stroke(st)] = text.appearance.items.as_slice() else { panic!("{:?}", text.appearance) };
+        let Paint::Gradient(g) = &st.paint else { panic!("{:?}", st.paint) };
+        let left = d.artboards[1].rect.x0;
+        (g.geom.unwrap().start.x - left, left)
+    };
+    let ((there, kept), (moved, right)) = (start(""), start("0 g -70 10 80 20 re f "));
+    assert!(right > kept + 1.0, "page 2 moved: {kept} {right}");
+    assert!((there - moved).abs() < 1e-3, "{there} {moved}");
+}
+
+/// The stretched stroke of type past the edge of a page keeps the part that reaches the page, which
+/// the type's stroke of the mean weight would lose.
+#[test]
+fn a_stretched_stroke_that_reaches_the_page_from_the_type_past_it_stays_as_drawn() {
+    let content = format!("BT 1 0 0 rg /F1 24 Tf -17 50 Td (H) Tj ET q 4 0 0 1 -27 0 cm 0 0 1 RG 2 w {}Q", outline_under('H', 10.0, 50.0, 4.0));
+    let ai = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>";
+    let page = PdfPage { entries: ai.into(), resources: HELVETICA.into(), ..PdfPage::new(100.0, 100.0, &content) };
+    let d = import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap();
+    let art = d.layers[0].children().unwrap();
+    let [text, line] = &art[..] else { panic!("the type and the line: {art:?}") };
+    let NodeKind::Text(t) = &text.kind else { panic!("{text:?}") };
+    assert!(t.plain_text() == "H" && text.appearance.items.is_empty(), "{text:?}");
+    assert!(line.appearance.stroke().is_none() && line.geometric_bounds().unwrap().x1 > 1.0, "{line:?}");
 }
 
 #[test]

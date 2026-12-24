@@ -12,12 +12,14 @@
 //! - [`for_writer`] and [`outline_region`]: strokes for the SVG/PDF writers and Outline Stroke.
 //!   An Outline Stroke body that exceeds the union limit retries with its lobes, with a
 //!   fallback report for commands that bake the outline;
-//! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke.
+//! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke;
+//! - [`stretched`]: lines a file draws under a transform, as strokes or as their outlines.
 
 mod dash;
 mod expand;
 mod gradient;
 mod outline;
+pub mod stretched;
 mod width;
 
 use std::borrow::Cow;
@@ -680,5 +682,7 @@ mod tests_fit;
 mod tests_gradient;
 #[cfg(test)]
 mod tests_reach;
+#[cfg(test)]
+mod tests_stretched;
 #[cfg(test)]
 mod tests_union;

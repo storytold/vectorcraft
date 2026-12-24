@@ -86,7 +86,7 @@ pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, 
 pub use import::{
     CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAGE_EDGE_TOLERANCE, PAGE_STEP,
     PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened,
-    import_with_report, is_glyph_outlines, is_inks_note, is_outlines_note, page_step,
+    import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_outlines_note, page_step,
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use import::{form_content_of, function_evaluations_of, imports_of};
@@ -177,6 +177,10 @@ pub struct ImportOptions {
     /// file's own, kept with the document (default); off, it is set in the fallback font, with the
     /// missing-font warning, as before.
     pub embedded_fonts: bool,
+    /// A stroke that the file draws wider in one direction than in another, as no stroke of one
+    /// weight is, becomes a filled path of its outline (default); off, it is a stroke of its mean
+    /// weight, so the bounds of the art are those of its paths.
+    pub line_outlines: bool,
 }
 
 impl Default for ImportOptions {
@@ -191,6 +195,7 @@ impl Default for ImportOptions {
             layers: true,
             uncalibrated_rgb: false,
             embedded_fonts: true,
+            line_outlines: true,
         }
     }
 }

@@ -22,10 +22,12 @@ use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, FileFont, FileFonts, Justify, LineJoin, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
+use crate::import::OutlinedLines;
 use crate::import_text::{LineFacts, median};
 
 /// Rebuild the type among `nodes` (and in their groups) from what its lines tell (`lines`).
-pub(crate) fn rebuild(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>) {
+/// `outlined`: the paths that are outlines of strokes.
+pub(crate) fn rebuild(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, outlined: &OutlinedLines) {
     if lines.is_empty() {
         return;
     }
@@ -33,34 +35,52 @@ pub(crate) fn rebuild(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFa
         if n.children().is_some_and(|c| !c.is_empty())
             && let Some(children) = Arc::make_mut(n).children_mut()
         {
-            rebuild(children, lines);
+            rebuild(children, lines, outlined);
         }
     }
-    join_strokes(nodes, lines);
+    join_strokes(nodes, lines, outlined);
     join_paragraphs(nodes, lines);
 }
 
 /// The stroke paths `nodes` draw when they are the outlines of the glyphs whose ink boxes are
-/// `ink`, stroked one by one alike (no fill, mask or blending, fully opaque).
-fn outline_stroke(nodes: &[Arc<Node>], ink: &[Rect]) -> Option<AppearanceItem> {
+/// `ink`, stroked one by one alike (no fill, mask or blending, fully opaque). Type has a stroke of
+/// one weight: a stroke drawn as its own outline (`outlined`) is the one of its mean weight.
+fn outline_stroke(nodes: &[Arc<Node>], ink: &[Rect], outlined: &OutlinedLines) -> Option<AppearanceItem> {
     let first = nodes.first()?;
-    let [stroke @ AppearanceItem::Stroke(_)] = first.appearance.items.as_slice() else { return None };
+    let of_line = outlined.get(&first.id);
+    let stroke = match (of_line, first.appearance.items.as_slice()) {
+        (Some((_, st)), items) => {
+            let mut st = st.clone();
+            // The paint is where the outline is now: a page moved after it was read takes its
+            // gradients along.
+            if let [AppearanceItem::Fill(f)] = items {
+                st.paint = f.paint.clone();
+            }
+            AppearanceItem::Stroke(st)
+        }
+        (None, [stroke @ AppearanceItem::Stroke(_)]) => stroke.clone(),
+        _ => return None,
+    };
     let on_glyph = |n: &Node, r: &Rect| {
         let tol = 0.01 * (r.width() + r.height()) + 0.01;
         let NodeKind::Path { path, clipping: false, guide: false, live: None, .. } = &n.kind else { return false };
-        let b = path.to_bezpath().bounding_box();
-        n.appearance == first.appearance
+        let (b, stroked_alike) = match (outlined.get(&n.id), of_line) {
+            (Some((along, st)), Some((_, first))) => (*along, st == first),
+            (line, _) => (path.to_bezpath().bounding_box(), line.is_none() && of_line.is_none()),
+        };
+        stroked_alike
+            && n.appearance == first.appearance
             && n.extras().mask.is_none()
             && n.opacity >= 0.999
             && n.blend == BlendMode::Normal
             && [(b.x0, r.x0), (b.y0, r.y0), (b.x1, r.x1), (b.y1, r.y1)].iter().all(|(a, b)| (a - b).abs() <= tol)
     };
-    (nodes.len() == ink.len() && nodes.iter().zip(ink).all(|(n, r)| on_glyph(n, r))).then(|| stroke.clone())
+    (nodes.len() == ink.len() && nodes.iter().zip(ink).all(|(n, r)| on_glyph(n, r))).then_some(stroke)
 }
 
 /// Each type object among `nodes` whose glyphs' outlines are stroked by the paths right after it
 /// (or right before it) takes that stroke above (or below) its characters, and the paths go.
-fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>) {
+fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, outlined: &OutlinedLines) {
     let mut i = 0;
     while i < nodes.len() {
         let ink = nodes
@@ -70,12 +90,13 @@ fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>) 
             .map_or(&[][..], |f| f.ink.as_slice());
         let k = ink.len();
         if k > 0 {
-            if let Some(stroke) = nodes.get(i + 1..i + 1 + k).and_then(|after| outline_stroke(after, ink)) {
+            if let Some(stroke) = nodes.get(i + 1..i + 1 + k).and_then(|after| outline_stroke(after, ink, outlined)) {
                 nodes.drain(i + 1..i + 1 + k);
                 if let Some(t) = nodes.get_mut(i) {
                     Arc::make_mut(t).appearance.items.push(stroke);
                 }
-            } else if let Some(stroke) = i.checked_sub(k).and_then(|from| nodes.get(from..i)).and_then(|before| outline_stroke(before, ink)) {
+            } else if let Some(stroke) = i.checked_sub(k).and_then(|from| nodes.get(from..i)).and_then(|before| outline_stroke(before, ink, outlined))
+            {
                 nodes.drain(i - k..i);
                 i -= k;
                 if let Some(t) = nodes.get_mut(i) {

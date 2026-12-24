@@ -168,10 +168,11 @@ fn drop_look_type_slots(nodes: &mut Vec<Arc<Node>>) {
 pub(super) const OUTLINE_REACH: f64 = 6.0;
 
 /// Does `n` look like part of a text object's outline: a path with a stroke, or the outline of one
-/// ([`LINE_OUTLINE`]), inside `around`?
+/// ([`LINE_OUTLINE`], or that of glyphs the page kept as outlines), inside `around`?
 fn outlines(n: &Node, around: Rect) -> bool {
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && (n.name.as_deref() == Some(LINE_OUTLINE)
+            || vectorcraft_pdf::is_glyph_line_outlines(n)
             || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0)))
         && n.visual_bounds().is_some_and(|b| {
             let a = around.inflate(OUTLINE_REACH, OUTLINE_REACH);
@@ -1031,6 +1032,25 @@ mod tests {
         // On a hidden layer, none of them shows.
         assert_eq!(found(false, [true, true, false, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
         assert_eq!(found(false, [false, true, true, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
+    }
+
+    /// The outline of a line round glyphs the page kept as outlines is part of the text object, as a
+    /// stroke is. Those glyphs' own fill is not.
+    #[test]
+    fn the_outlined_stroke_of_glyphs_kept_as_outlines_is_part_of_the_text_object() {
+        use vectorcraft_doc::{Appearance, TextObject};
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Sale", Default::default()))));
+        let found = |name: &str| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(14.0, 42.0, 20.0, 48.0));
+            let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+            let mut glyphs = Node::path(NodeId(2), shape, look);
+            glyphs.name = Some(name.into());
+            let (mut shown, mut hidden) = (vec![], vec![]);
+            text_objects(&[text.clone(), glyphs].map(Arc::new), true, &mut shown, &mut hidden);
+            shown.iter().map(Vec::len).collect::<Vec<_>>()
+        };
+        assert_eq!(found("<Text Stroke Outlines>"), [2]);
+        assert_eq!(found("<Text Outlines>"), [1]);
     }
 
     /// Past the limits, the slots of type that looks draw go, in groups too, and other slots stay.

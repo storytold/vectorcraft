@@ -6,6 +6,7 @@ use super::{
 use crate::import_fonts::FileFontGlyphs;
 use crate::import_scan::ImageScope;
 use vectorcraft_doc::MAX_COORD;
+use vectorcraft_doc::stroke_geometry::stretched::HAIRLINE;
 
 /// Decoded RGBA pixels, width, height and hayro's scale factors.
 pub(super) type Decoded = (Vec<u8>, u32, u32, (f32, f32));
@@ -60,7 +61,8 @@ pub(super) struct GlyphRun {
     pub(super) paint: Paint,
     pub(super) opacity: f32,
     pub(super) stroke: Option<StrokeProps>,
-    pub(super) scale: f64,
+    /// The matrix the glyphs are drawn under, which applies to their stroke's line.
+    pub(super) ctm: Affine,
     pub(super) overprint: bool,
 }
 
@@ -82,9 +84,22 @@ pub(super) struct HeldStroke {
     pub(super) first: (usize, usize),
 }
 
-/// How often a tiling pattern was read, and the art (as its paints) each reading drew with the
-/// swatch made for it.
-pub(super) type PatternReadings = (u32, Vec<(Vec<Paint>, String)>);
+/// A swatch made for a tiling pattern: the art its reading drew (as its paints), its name, and the
+/// [`Builder::enlarged`] the art was drawn for when that shaped it.
+pub(super) struct PatternReading {
+    pub(super) paints: Vec<Paint>,
+    pub(super) name: String,
+    pub(super) size: Option<f64>,
+    /// How often the pattern was read and drew this art.
+    pub(super) times: u32,
+}
+
+impl PatternReading {
+    /// Is its art as it would be drawn for a pattern shown `enlarged` times larger?
+    pub(super) fn fits(&self, enlarged: f64) -> bool {
+        self.size.is_none_or(|s| s == enlarged)
+    }
+}
 
 /// A run of Type 3 glyph graphics preserved inside a named group.
 #[derive(Clone, Debug)]
@@ -201,10 +216,11 @@ pub(super) struct Builder<'p> {
     /// The soft mask of the graphics state, the art drawn through it so far, and the masks read.
     pub(super) mask: Option<Arc<MaskSpec>>,
     pub(super) masked: Vec<Arc<Node>>,
-    pub(super) masks: HashMap<u128, Arc<MaskSpec>>,
+    /// (Each with the [`enlarged`](Self::enlarged) its art was drawn for when that shaped it.)
+    pub(super) masks: HashMap<u128, (Arc<MaskSpec>, Option<f64>)>,
     /// Pattern swatches made, and per (pattern, stroke) the art signatures read and their names.
     pub(super) patterns: Vec<PatternDef>,
-    pub(super) pattern_keys: HashMap<(u128, bool), PatternReadings>,
+    pub(super) pattern_keys: HashMap<(u128, bool), Vec<PatternReading>>,
     /// Per function-based shading (and the inks it paints with): what it comes in as, read once.
     pub(super) function_paints: HashMap<(u128, Option<Vec<String>>), Paint>,
     /// What is left of the import's function evaluations for those shadings.
@@ -236,7 +252,23 @@ pub(super) struct Builder<'p> {
     pub(super) last_fill: Option<(NodeId, BezPath)>,
     /// What each line of type made tells beyond its text object ([`crate::import_lines`]).
     pub(super) lines: HashMap<NodeId, LineFacts>,
+    /// Lines wider in one direction than in another are drawn as their outlines
+    /// ([`crate::ImportOptions::line_outlines`]).
+    pub(super) line_outlines: bool,
+    /// The path elements of the outlines made of lines so far.
+    pub(super) outlined: usize,
+    /// How many times larger than drawn the art read now is shown: more than 1 in the cell of a
+    /// tiling pattern that is placed enlarged.
+    pub(super) enlarged: f64,
+    /// Whether the art read now depends on [`enlarged`](Self::enlarged).
+    pub(super) sized: bool,
+    /// Each path that is the outline of a line, as the line it is of.
+    pub(super) outlined_lines: OutlinedLines,
 }
+
+/// The bounds of the path a line goes along, and its stroke of the mean weight, by the path made of
+/// the line's outline.
+pub(crate) type OutlinedLines = HashMap<NodeId, (Rect, StrokeLayer)>;
 
 pub(super) fn blend(b: craft::pdf::interpret::BlendMode) -> BlendMode {
     use craft::pdf::interpret::BlendMode as H;
@@ -294,11 +326,8 @@ pub(super) fn mean_scale(a: Affine) -> f64 {
     a.determinant().abs().sqrt()
 }
 
-/// Width a PDF line width of 0 imports as, points: a print hairline. In PDF `0 w` is the thinnest
-/// line the device can draw (ISO 32000-1, 8.4.3.2), not no line.
-const HAIRLINE: f64 = 0.25;
-
-/// Document width of the stroke `p` drawn at `scale`: `0 w` becomes a [`HAIRLINE`].
+/// Document width of the stroke `p` drawn at `scale`: `0 w` becomes a [`HAIRLINE`]. In PDF it is the
+/// thinnest line the device can draw (ISO 32000-1, 8.4.3.2), not no line.
 pub(super) fn line_width(p: &StrokeProps, scale: f64) -> f64 {
     if p.line_width == 0.0 { HAIRLINE } else { p.line_width as f64 * scale }
 }
@@ -320,14 +349,20 @@ pub(super) fn same_stroke(a: Option<&StrokeProps>, b: Option<&StrokeProps>) -> b
     }
 }
 
-pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scale: f64) -> StrokeLayer {
-    let mut st = StrokeLayer::new(paint, line_width(p, scale));
-    st.opacity = opacity;
-    st.cap = match p.line_cap {
+pub(super) fn line_cap(cap: kurbo::Cap) -> LineCap {
+    match cap {
         kurbo::Cap::Butt => LineCap::Butt,
         kurbo::Cap::Round => LineCap::Round,
         kurbo::Cap::Square => LineCap::Square,
-    };
+    }
+}
+
+/// The stroke `p`, its weight and its dashes each so many times larger (`scales`).
+pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scales: (f64, f64)) -> StrokeLayer {
+    let (weight, scale) = scales;
+    let mut st = StrokeLayer::new(paint, line_width(p, weight));
+    st.opacity = opacity;
+    st.cap = line_cap(p.line_cap);
     st.join = match p.line_join {
         kurbo::Join::Miter => LineJoin::Miter,
         kurbo::Join::Round => LineJoin::Round,
@@ -377,10 +412,12 @@ fn dash_in_range(dash: Dash) -> Option<Dash> {
     in_range(&offset).then_some(Dash { pattern, offset, ..dash })
 }
 
-/// The stroke `p` draws type with in `paint` at `scale`: width, cap, join, miter limit and dashes
-/// as [`stroke_layer`] takes them (#7741).
-pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, scale: f64) -> TypeStroke {
-    let st = stroke_layer(paint, 1.0, p, scale);
+/// The stroke `p` draws type with in `paint` under the matrix `ctm`: width, cap, join, miter limit
+/// and dashes as [`stroke_layer`] takes them (#7741). Type has a stroke of one weight, the mean one
+/// under a matrix that stretches.
+pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, ctm: Affine) -> TypeStroke {
+    let scale = mean_scale(ctm);
+    let st = stroke_layer(paint, 1.0, p, (scale, scale));
     TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash }
 }
 
