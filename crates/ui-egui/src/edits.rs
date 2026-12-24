@@ -20,8 +20,8 @@ pub(crate) struct OpenScope {
     /// The journal's length and [`vectorcraft_engine::Journal::rewrites`] after the gesture's last
     /// run, or when the scope began.
     journaled: (usize, u64),
-    /// The document and its selection as the gesture's last run, or the scope's start, left them.
-    seen: Option<(Arc<Document>, Selection)>,
+    /// What the scope puts back, as the gesture's last run, or the scope's start, left it.
+    seen: Option<ScopeState>,
     /// The commands other callers ran in the scope that changed its document or selection, in order.
     others: Vec<OtherEdit>,
     /// Whether a change landed in the scope that cannot run again. That is the case for:
@@ -95,10 +95,14 @@ fn journal_mark(app: &VectorcraftApp) -> (usize, u64) {
     (app.session.journal.len(), app.session.journal.rewrites())
 }
 
-/// The document with [`vectorcraft_engine::DocState::uid`] `uid` and its selection, as they are now.
-fn doc_state(app: &VectorcraftApp, uid: Option<u64>) -> Option<(Arc<Document>, Selection)> {
+/// A document, its selection and its character settings for new type, without a preview of others
+/// ([`vectorcraft_engine::DocState::chosen_new_type_attrs`]): what canceling an undo scope puts back.
+type ScopeState = (Arc<Document>, Selection, Arc<serde_json::Map<String, serde_json::Value>>);
+
+/// The [`ScopeState`] of the document with [`vectorcraft_engine::DocState::uid`] `uid`, as it is now.
+fn doc_state(app: &VectorcraftApp, uid: Option<u64>) -> Option<ScopeState> {
     let st = app.session.documents().iter().find(|st| Some(st.uid) == uid)?;
-    Some((st.doc.clone(), st.selection.clone()))
+    Some((st.doc.clone(), st.selection.clone(), st.chosen_new_type_attrs().clone()))
 }
 
 /// Whether ending a scope may run journal entry `command` again: a paint or stroke command, whose
@@ -122,10 +126,10 @@ fn replayable_entry((command, _): &JournalEntry) -> bool {
 }
 
 /// Notes in the scope of gesture `id` the command another caller ran since the gesture's last run
-/// when it changed the scope's document or selection, and any change that cannot run again
-/// ([`OpenScope::unplayable`]). A command that left the document and its selection as they were
-/// keeps its effect when the scope ends and is not run again; when it is not one [`replayable_entry`]
-/// lists and an earlier command is to run again, the scope keeps every edit.
+/// when it changed the scope's [`ScopeState`], and any change that cannot run again
+/// ([`OpenScope::unplayable`]). A command that left that state as it was keeps its effect when the
+/// scope ends and is not run again; when it is not one [`replayable_entry`] lists and an earlier
+/// command is to run again, the scope keeps every edit.
 fn note_other_edits(app: &mut VectorcraftApp, id: &GestureId) {
     let Some((uid, (len, rewrites))) = app.edit_scopes.get(id).map(|open| (open.uid, open.journaled)) else { return };
     let (now_len, now_rewrites) = journal_mark(app);
@@ -134,7 +138,7 @@ fn note_other_edits(app: &mut VectorcraftApp, id: &GestureId) {
     let now = doc_state(app, uid);
     let Some(open) = app.edit_scopes.get_mut(id) else { return };
     let changed = match (&open.seen, &now) {
-        (Some((a, sa)), Some((b, sb))) => !(Arc::ptr_eq(a, b) || **a == **b) || sa != sb,
+        (Some((a, sa, ta)), Some((b, sb, tb))) => !(Arc::ptr_eq(a, b) || **a == **b) || sa != sb || ta != tb,
         (None, None) => false,
         _ => true,
     };
@@ -143,14 +147,14 @@ fn note_other_edits(app: &mut VectorcraftApp, id: &GestureId) {
     let unlisted = entries.iter().any(|entry| !replayable_entry(entry));
     if rewritten || (unlisted && (changed || !open.others.is_empty())) || (changed && (ran != 1 || elsewhere)) {
         open.unplayable = true;
-    } else if changed && let (Some((before, _)), Some((after, _))) = (&open.seen, &now) {
+    } else if changed && let (Some((before, ..)), Some((after, ..))) = (&open.seen, &now) {
         open.others.push(OtherEdit { entry: entries[0].clone(), before: before.clone(), after: after.clone() });
     }
     open.journaled = (now_len, now_rewrites);
     open.seen = now;
 }
 
-/// Records in the scope of gesture `id` what the journal, the document and its selection are now.
+/// Records in the scope of gesture `id` what the journal and the scope's [`ScopeState`] are now.
 fn note_own_edit(app: &mut VectorcraftApp, id: &GestureId) {
     let Some(uid) = app.edit_scopes.get(id).map(|open| open.uid) else { return };
     let mark = journal_mark(app);
@@ -1233,6 +1237,41 @@ mod tests {
         feed_stroke(&mut a, &[escape()]);
         assert_eq!(stroke_and_fill(&a, uid, id).0, stroked, "the stroke stays");
         assert_eq!(steps(&a), base + 1);
+    }
+
+    /// Character settings for new type that another caller chose during a scope gesture stay when the
+    /// gesture is canceled. Those the gesture chose go back.
+    #[test]
+    fn a_canceled_scope_keeps_new_type_settings_chosen_meanwhile() {
+        for meanwhile in [false, true] {
+            let mut a = app();
+            let scrub = |app: &mut VectorcraftApp, v: &f64, _: Live| {
+                app.run("text.newTypeStyle", json!({"tracking": v})).unwrap();
+            };
+            for event in [begin(1), update(1, 50.0)] {
+                apply_event(&mut a, &event, &EditPath::Scope, &mut { scrub });
+            }
+            if meanwhile {
+                a.run("text.newTypeStyle", json!({"size": 30})).unwrap();
+            }
+            apply_event(&mut a, &escape(), &EditPath::Scope, &mut { scrub });
+            let expected = if meanwhile { json!({"size": 30.0, "tracking": 50.0}) } else { json!({}) };
+            assert_eq!(a.run("text.newTypeStyle", json!({})).unwrap()["attrs"], expected);
+            assert_eq!(a.session.journal.iter().filter(|(id, _)| id == "text.newTypeStyle").count(), if meanwhile { 2 } else { 0 });
+        }
+    }
+
+    /// A dialog's preview of settings for new type is no choice of another caller's, so the canceled
+    /// gesture still goes back.
+    #[test]
+    fn a_canceled_scope_goes_back_under_a_preview_of_new_type_settings() {
+        let (mut a, uid, id) = rectangle_app();
+        let original = stroke_and_fill(&a, uid, id);
+        feed_stroke(&mut a, &[begin(1), update(1, 4.0)]);
+        a.session.begin_interaction("Warichu").unwrap();
+        a.session.preview("text.newTypeStyle", &json!({"tracking": 50})).unwrap();
+        feed_stroke(&mut a, &[escape()]);
+        assert_eq!(stroke_and_fill(&a, uid, id), original);
     }
 
     /// A command another caller ran in another document stays as it is through a canceled scope
