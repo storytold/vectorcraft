@@ -739,9 +739,9 @@ impl<'a> Reader<'a> {
         let clip = self.legacy_clip;
         // The drawn steps of a blend that waits for its type take the blend's state.
         let waits = self.last_object().map(|n| n.id).is_some_and(|id| self.waits_as_blend(id));
-        if let Some(n) =
-            self.last_object().filter(|n| (mesh_ended && matches!(n.kind, NodeKind::Mesh(_))) || matches!(n.kind, NodeKind::Blend { .. }) || waits)
-        {
+        // A mesh whose patches don't make one grid is a group of them.
+        let mesh = |n: &Node| mesh_ended && matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Group { .. });
+        if let Some(n) = self.last_object().filter(|n| mesh(n) || matches!(n.kind, NodeKind::Blend { .. }) || waits) {
             // The mesh's or blend's, or the layer's when it is the layer's last object: kept for either.
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
