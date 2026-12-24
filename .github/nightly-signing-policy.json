@@ -33,42 +33,42 @@
             "applicability": "required"
           },
           {
-            "name": "gate / build (ubuntu-24.04)",
+            "name": "gate / build (artcraft-k8s-main)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / lint (ubuntu-24.04)",
+            "name": "gate / lint (artcraft-k8s-main)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / test 1/5 (ubuntu-24.04)",
+            "name": "gate / test 1/5 (artcraft-k8s-main)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / test 2/5 (ubuntu-24.04)",
+            "name": "gate / test 2/5 (artcraft-k8s-main)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / test 3/5 (ubuntu-24.04)",
+            "name": "gate / test 3/5 (artcraft-k8s-main)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / test 4/5 (ubuntu-24.04)",
+            "name": "gate / test 4/5 (artcraft-k8s-main)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / test 5/5 (ubuntu-24.04)",
+            "name": "gate / test 5/5 (artcraft-k8s-main)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
-            "name": "gate / gate (ubuntu-24.04)",
+            "name": "gate / gate (artcraft-k8s-main)",
             "app_id": 15368,
             "applicability": "required"
           }
