@@ -1108,9 +1108,9 @@ impl<'a> Writer<'a> {
 
     /// The document that the art of `symbol`, placed by `xf` at the scale of the art being written, is
     /// taken from and the transform that places it there. True with them for art with blends, 9-slice
-    /// guides or unlinked opacity masks, placed at the document's own size, where its blends make the
-    /// steps and its corners have the size that the canvas draws, and scaled when it is written
-    /// ([`Self::places_at_full_size`]).
+    /// guides, unlinked opacity masks or envelopes that bend pattern tiles, placed at the document's
+    /// own size, where its blends make the steps and its corners have the size that the canvas draws,
+    /// and scaled when it is written ([`Self::places_at_full_size`]).
     fn symbol_placement(&self, symbol: &str, xf: Affine) -> (&'a Document, Affine, bool) {
         if self.places_at_full_size(symbol) { (self.symbol_doc, Affine::scale(self.canvas_scale) * xf, true) } else { (self.doc, xf, false) }
     }
@@ -1187,8 +1187,8 @@ impl<'a> Writer<'a> {
         // image, which hold nothing: they are written at any depth.
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
-            // Art whose blends would make other steps at the canvas's scale is drawn at its own size
-            // and then scaled, an object at a time.
+            // Art that would come out different at the canvas's scale, such as blends with other
+            // steps, is drawn at its own size and then scaled, an object at a time.
             let full = self.at_full_size(n);
             let (g, copies) = match &full {
                 Some(full) => vectorcraft_effects::expand_with_undistorted_copies(self.symbol_doc, full, written),

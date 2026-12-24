@@ -17318,6 +17318,81 @@ fn a_large_canvas_repeat_and_placed_document_keep_their_unlinked_masks() {
     }
 }
 
+/// On a large canvas, the pattern tiles that an envelope with Distort Pattern Fills bends are written
+/// as on a plain canvas: an opacity mask that isn't linked to its object at its size, a blend with as
+/// many steps, and an instance with 9-slice guides with corners of the same size. The envelope is on
+/// a layer, in a repeat or in the art of a symbol.
+#[test]
+fn a_large_canvas_envelope_keeps_the_masks_blends_and_corners_of_its_pattern_tiles() {
+    use vectorcraft_doc::live::EnvelopeOptions;
+    for tile in ["unlinked mask", "blend", "9-slice instance"] {
+        for holder in ["layer", "repeat", "symbol"] {
+            let what = format!("{tile}, {holder}");
+            let mut doc = Document::new(400.0, 100.0);
+            // The tile's art, its side, and the paths that one tile draws at least.
+            let (art, side, drawn) = match tile {
+                "unlinked mask" => {
+                    let mut masked = square(&mut doc, Rect::new(2.0, 2.0, 28.0, 28.0), Color::BLACK);
+                    let id = doc.alloc_id().0;
+                    let mask = rect_mask(id, Rect::new(5.0, 5.0, 25.0, 25.0), solid(Color::WHITE), true, false, false);
+                    masked.extras_mut().mask = Some(Box::new(mask));
+                    (masked, 30.0, 2)
+                }
+                "blend" => {
+                    let blend = blend_across(&mut doc, 24.0, BlendSpacing::Distance(5.0));
+                    let own = laid_out_by(&blend, Affine::IDENTITY);
+                    (blend, 30.0, own)
+                }
+                _ => {
+                    let frame = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 40.0), LEAF);
+                    let corner = square(&mut doc, Rect::new(0.0, 0.0, 8.0, 8.0), Color::BLACK);
+                    let art = group(&mut doc, vec![frame, corner], false);
+                    doc.symbols.push(Symbol { name: "Framed".into(), art: Arc::new(art), dynamic: false });
+                    doc.set_symbol_nine_slice("Framed", Some(vectorcraft_doc::SymbolNineSlice::default()));
+                    (instance(&mut doc, "Framed", Affine::scale(1.5)), 60.0, 2)
+                }
+            };
+            let mut def = vectorcraft_doc::PatternDef::new("Tiled", vec![Arc::new(art)]);
+            def.tile = Rect::new(0.0, 0.0, side, side);
+            doc.patterns.push(def);
+            let mut filled = square(&mut doc, Rect::new(30.0, 0.0, 150.0, 60.0), Color::BLACK);
+            filled.appearance = Appearance::basic(patterned("Tiled", Affine::IDENTITY), Paint::None, 0.0).into();
+            let (_, kind) = live_envelope_kinds().remove(0);
+            // At this Fidelity the envelope is written as the art it draws.
+            let mut n = envelope_node(&mut doc, kind, 50.5, false, EnvelopeOptions { distort_pattern_fills: true, ..EnvelopeOptions::NEW });
+            let NodeKind::Envelope { content, .. } = &mut n.kind else { unreachable_envelope() };
+            *content = vec![Arc::new(filled)];
+            if holder == "repeat" {
+                n = Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 8.0, 12.0)));
+            }
+            // A plain canvas writes an instance as one: the same art on its layer is what it draws.
+            let mut large = on_large_canvas(doc.clone());
+            if holder == "symbol" {
+                large.symbols.push(Symbol { name: "Bent".into(), art: Arc::new(n.clone()), dynamic: false });
+                let bent = instance(&mut large, "Bent", Affine::IDENTITY);
+                put(&mut large, bent);
+            } else {
+                put(&mut large, n.clone());
+            }
+            put(&mut doc, n);
+            let back = read_back(&doc);
+            let plain = paths_drawn(&back.layers);
+            let paths = plain.iter().filter(|(what, _)| *what == "bounds").count();
+            assert!(paths >= 2 * drawn, "{what}: {paths} paths for tiles of {drawn}");
+            if tile == "unlinked mask" {
+                let mut masks = 0;
+                back.layers[0].walk(&mut |n| masks += usize::from(n.extras().mask.is_some()));
+                assert!(masks > 1, "{what}: the tiles' masks: {plain:?}");
+            }
+            if tile == "9-slice instance" {
+                doc.set_symbol_nine_slice("Framed", None);
+                assert_ne!(paths_drawn(&read_back(&doc).layers), plain, "{what}: the guides shape the corners");
+            }
+            assert_drawn(&paths_drawn(&read_back(&large).layers), &plain, &what);
+        }
+    }
+}
+
 /// On a large canvas, the art a brush draws along a stroke is written as it is drawn at the
 /// document's own size: a blend in it with the steps it makes on a plain canvas, and its strokes as
 /// wide.

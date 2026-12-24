@@ -460,8 +460,9 @@ pub(in crate::ai_editing) type FullSize = HashMap<NodeId, Option<Arc<Node>>>;
 /// an opacity mask too), whose art is drawn with those of the blends in them, an instance or inline
 /// graphic of one of `symbols` ([`symbols_at_full_size`]), or an opacity mask that isn't linked to its
 /// object, whose art stays at its own size until the mask is written ([`Writer::mask_art_in_layer`])
-/// while a repeat or a placed document moves it with the art. (No blend with such a mask, repeat or
-/// symbol in it is written live: [`plain_key`].) `files`: the answers for the placed files.
+/// while a repeat or a placed document moves it with the art. An envelope that bends pattern tiles
+/// ([`bends_tiles`]), and what holds one, is among them too. (No blend with such a mask, repeat,
+/// envelope or symbol in it is written live: [`plain_key`].) `files`: the answers for the placed files.
 pub(in crate::ai_editing) fn counted_at_full_size(
     doc: &Document,
     art: &[Arc<Node>],
@@ -469,7 +470,7 @@ pub(in crate::ai_editing) fn counted_at_full_size(
     files: &mut FileBlends,
     k: f64,
 ) -> FullSize {
-    /// Does `n` hold a blend or an unlinked mask, or is it a blend?
+    /// Does an object that holds `n` draw it at the document's own size?
     fn walk(n: &Arc<Node>, doc: &Document, symbols: &HashSet<String>, files: &mut FileBlends, k: f64, out: &mut FullSize) -> bool {
         let mut holds = false;
         for c in n.children().into_iter().flatten() {
@@ -479,7 +480,8 @@ pub(in crate::ai_editing) fn counted_at_full_size(
         let masked = n.extras().mask.as_ref().is_some_and(|mask| walk(&mask.art, doc, symbols, files, k, out) || !mask.linked);
         let full = match &n.kind {
             NodeKind::Blend { .. } => holds || !same_steps_scaled(&n.kind, k),
-            NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => holds,
+            NodeKind::Envelope { .. } => holds || bends_tiles(n),
+            NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => holds,
             NodeKind::PlacedDocument(p) => files.may_hold(doc, p),
             _ => false,
         };
@@ -493,6 +495,14 @@ pub(in crate::ai_editing) fn counted_at_full_size(
         walk(n, doc, symbols, files, k, &mut out);
     }
     out
+}
+
+/// Is `n` an envelope with Distort Pattern Fills? It draws the tiles of the patterns in its contents
+/// as art, and a tile can hold blends, instances through 9-slice guides and unlinked opacity masks.
+/// Such an envelope is drawn at the document's own size whatever its tiles hold: they aren't looked
+/// into.
+fn bends_tiles(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Envelope { options, .. } if options.patterns())
 }
 
 /// The symbols that object `n` draws the art of: an instance's, and those of type's inline graphics.
@@ -528,21 +538,23 @@ impl FileBlends {
 
 /// Does `n`, of a placed file's art, hold an opacity mask that isn't linked to its object, which the
 /// file's placement moves with the art, or can it draw a blend: does it hold one, in its opacity
-/// masks too, or a symbol's art ([`symbols_shown`]) or another placed document, which aren't looked
-/// into? Looks no further than the first of these.
+/// masks too, or a symbol's art ([`symbols_shown`]), another placed document or an envelope's pattern
+/// tiles ([`bends_tiles`]), which aren't looked into? Looks no further than the first of these.
 fn needs_full_size(n: &Node) -> bool {
     #[cfg(test)]
     FILE_OBJECTS_LOOKED_AT.with(|c| c.set(c.get() + 1));
     matches!(n.kind, NodeKind::Blend { .. } | NodeKind::PlacedDocument(_))
+        || bends_tiles(n)
         || symbols_shown(n).next().is_some()
         || n.extras().mask.as_ref().is_some_and(|mask| !mask.linked || needs_full_size(&mask.art))
         || n.children().into_iter().flatten().any(|c| needs_full_size(c))
 }
 
 /// The names of the symbols of `doc` with 9-slice guides, whose corners keep the size of the art, and
-/// of those whose art draws a blend or has an opacity mask that isn't linked to its object: in the art
-/// itself, its opacity masks' art, a file it places (`files`), or the art of a symbol that one of
-/// these shows, at any depth. A symbol whose art shows one with guides is among them too.
+/// of those whose art draws a blend, has an opacity mask that isn't linked to its object, or has an
+/// envelope that bends pattern tiles ([`bends_tiles`]): in the art itself, its opacity masks' art, a
+/// file it places (`files`), or the art of a symbol that one of these shows, at any depth. A symbol
+/// whose art shows one with guides is among them too.
 pub(in crate::ai_editing) fn symbols_at_full_size(doc: &Document, files: &mut FileBlends) -> HashSet<String> {
     // The symbols whose art shows each symbol.
     let mut shown_by: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -553,7 +565,7 @@ pub(in crate::ai_editing) fn symbols_at_full_size(doc: &Document, files: &mut Fi
             holds |= match &n.kind {
                 NodeKind::Blend { .. } => true,
                 NodeKind::PlacedDocument(p) => files.may_hold(doc, p),
-                _ => false,
+                _ => bends_tiles(n),
             };
             holds |= n.extras().mask.as_ref().is_some_and(|mask| !mask.linked);
             for symbol in symbols_shown(n) {
@@ -719,10 +731,47 @@ fn plain_key(k: &Node) -> bool {
 #[cfg(test)]
 mod tests {
     use craft_geom::{Affine, Point, Rect, shapes};
-    use vectorcraft_doc::{Appearance, CharStyle, InlineArt, MAX_SYMBOL_NODES, OpacityMask, Symbol, TextRun};
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET};
+    use vectorcraft_doc::{Appearance, CharStyle, InlineArt, MAX_SYMBOL_NODES, OpacityMask, RepeatSpec, Symbol, TextRun};
 
     use super::super::SYMBOL_LIMIT;
     use super::*;
+
+    /// An envelope of one square, and a repeat of it, are drawn at the document's own size when the
+    /// envelope bends pattern tiles: with Distort Appearance and Distort Pattern Fills. The symbol
+    /// that has the envelope in its art is placed at its own size then too, and so is a placed file.
+    #[test]
+    fn envelopes_that_bend_pattern_tiles_are_drawn_at_full_size() {
+        let new = EnvelopeOptions::NEW;
+        let cases = [
+            ("both", EnvelopeOptions { distort_pattern_fills: true, ..new }, true),
+            ("Distort Pattern Fills off", new, false),
+            ("Distort Appearance off", EnvelopeOptions { distort_appearance: false, distort_pattern_fills: true, ..new }, false),
+        ];
+        for (what, options, full) in cases {
+            let mut doc = Document::new(100.0, 100.0);
+            let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            let square = Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+            let kind = NodeKind::Envelope {
+                content: vec![Arc::new(square)],
+                kind: Box::new(arc),
+                fidelity: 50.0,
+                editing: false,
+                options,
+                frame: Box::default(),
+            };
+            let envelope = Arc::new(Node::new(doc.alloc_id(), kind));
+            let repeat = Arc::new(Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![envelope.clone()], 8.0, 12.0))));
+            doc.symbols.push(Symbol { name: "Bent".into(), art: envelope.clone(), dynamic: false });
+            let mut files = FileBlends::default();
+            let symbols = symbols_at_full_size(&doc, &mut files);
+            assert_eq!(symbols.contains("Bent"), full, "{what}");
+            let counted = counted_at_full_size(&doc, std::slice::from_ref(&repeat), &symbols, &mut files, 0.1);
+            assert_eq!([repeat.id, envelope.id].map(|id| counted.contains_key(&id)), [full; 2], "{what}");
+            assert_eq!(needs_full_size(&repeat), full, "{what}");
+        }
+    }
 
     /// On a large canvas, the art of a symbol whose opacity mask holds a blend counts against the
     /// limit on symbol art with the mask's objects, for an instance and for an inline graphic: a
