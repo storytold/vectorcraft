@@ -565,3 +565,23 @@ fn an_open_clipping_path_still_clips() {
     set(&mut s, true);
     assert_eq!(probes.map(|p| shows(&picture(&s), p)), before);
 }
+
+/// Art flattened over an open clipping path takes the color of the path's fill only while it shows.
+#[test]
+fn flattened_art_has_no_color_of_an_unfilled_clipping_path() {
+    for on in [false, true] {
+        let mut s = session();
+        set(&mut s, on);
+        let rect = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100}))["id"].clone();
+        run(&mut s, "paint.setFill", json!({"color": "#0000ff", "ids": [rect]}));
+        run(&mut s, "paint.setStroke", json!({"none": true, "ids": [rect]}));
+        run(&mut s, "transparency.set", json!({"ids": [rect], "opacity": 50}));
+        let clip = filled(&mut s, BENT);
+        run(&mut s, "object.clippingMask.make", json!({"ids": [rect, clip.0]}));
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [clip.0]}));
+        run(&mut s, "object.flattenTransparency", json!({"ids": [rect]}));
+        let [red, green, blue, _] = picture(&s).pixel(INSIDE.x as u32, INSIDE.y as u32);
+        assert!(blue > green, "the blue art shows: {red} {green} {blue}");
+        assert_eq!(red > green.saturating_add(20), !on, "{red} {green} {blue}");
+    }
+}

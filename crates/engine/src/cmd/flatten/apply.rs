@@ -907,6 +907,20 @@ fn groups(
 /// The clipping paths around the objects of one plan, each evaluated once ([`clip_outline_path`]).
 type ClipOutlines = HashMap<NodeId, std::result::Result<Option<Arc<Node>>, TooManyLiveObjects>>;
 
+/// The fill that clipping path `clip` of `src` paints behind the art it clips
+/// ([`Node::clip_paint`]), as the canvas shows it: none for an open path that Don't Fill Open Paths
+/// draws without its fill.
+fn shown_clip_fill(src: &Document, clip: &Arc<Node>) -> Option<Node> {
+    let fill = clip.clip_paint().fill?;
+    // The setting treats a clipping path by its place, first in what clips.
+    let mut around = Node::group(clip.id, vec![clip.clone()]);
+    around.set_clips(true);
+    match src.with_open_fills_hidden_in(&around) {
+        std::borrow::Cow::Borrowed(_) => Some(fill),
+        std::borrow::Cow::Owned(drawn) => drawn.children()?.first()?.clip_paint().fill,
+    }
+}
+
 /// `plain` (object `id` of `src` as plain art) inside a clip group for each clip group and
 /// clipping layer around `id`, innermost first, each clipped by that group's or layer's clipping
 /// path. `plain` itself when nothing around it clips. With `fills` (clipping paths, and an area),
@@ -952,7 +966,7 @@ fn clipped_by_ancestors(
         // The renderer paints the fill behind the clipped art.
         if let Some((seen, r)) = fills.as_mut()
             && !seen.contains(&clip.id)
-            && let Some(fill) = clip.clip_paint().fill
+            && let Some(fill) = shown_clip_fill(src, clip)
         {
             let r = *r;
             seen.push(clip.id);
