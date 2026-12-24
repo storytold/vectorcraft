@@ -1022,6 +1022,24 @@ fn an_opaque_colorized_image_writes_paper_for_its_white_pixels() {
     }
 }
 
+/// Rich black in an sRGB print job leaves the pixels of a colorized image alone, as it does other
+/// images: its full black would be darker than the tints beside it.
+#[test]
+fn rich_black_leaves_a_colorized_image_in_an_srgb_print_alone() {
+    let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
+    let Some(id) = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id) else { panic!("the image") };
+    for opaque in [false, true] {
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = opaque;
+        let samples = |rich_black| {
+            let opts = PrintOptions { colors: DocumentColors::Srgb, rich_black, created: Some(0), ..Default::default() };
+            image_samples(&print(&d, &opts).unwrap().bytes)
+        };
+        let plain = samples(false);
+        assert!(plain.len() == 1 && plain[0].0 == "DeviceRGB" && plain[0].1[0] > 10, "the profile's black: {plain:?}");
+        assert_eq!(samples(true), plain, "opaque: {opaque}");
+    }
+}
+
 /// An opaque colorized image whose own pixels have alpha (a color mask's, say) keeps that alpha as
 /// its soft mask: a clear white pixel stays clear instead of painting paper.
 #[test]

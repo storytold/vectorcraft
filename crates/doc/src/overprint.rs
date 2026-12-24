@@ -391,6 +391,14 @@ impl Document {
         self.swatches_iter().filter(|s| s.spot).map(|s| s.name.clone()).collect()
     }
 
+    /// Whether any fill, stroke, character or image color of the layers, symbols and patterns is
+    /// set to overprint, whether or not it is drawn. The art of brushes isn't looked at.
+    pub fn has_overprint(&self) -> bool {
+        let symbols = self.symbols.iter().map(|s| &s.art);
+        let mut art = self.layers.iter().chain(symbols).chain(self.patterns.iter().flat_map(|p| p.art.iter()));
+        art.any(|n| overprints_anywhere(n, true, true) || n.has_overprint())
+    }
+
     /// Files from before per-fill/stroke overprint listed the objects marked Overprint Black
     /// under [`LEGACY_OVERPRINT_KEY`]: their 100% black fills and strokes overprint now.
     pub fn migrate_overprint_black(&mut self) {

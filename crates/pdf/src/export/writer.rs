@@ -234,9 +234,9 @@ impl Writer {
             let shown = sheet.view.inverse().transform_rect_bbox(paper);
             let shown = sheet.window.map_or(shown, |r| r.intersect(shown));
             let knockout = std::mem::replace(&mut ex.knockout, false);
-            // Marks keep their inks: they aren't converted to the destination. The page
-            // information is drawn as glyph shapes, like the other marks, not as text.
-            let convert = std::mem::replace(&mut ex.convert, false);
+            // Marks keep their inks: they aren't converted to the destination, except in a plain RGB
+            // file. The page information is drawn as glyph shapes, like the other marks, not as text.
+            let convert = std::mem::replace(&mut ex.convert, ex.plain_rgb);
             let outline = std::mem::replace(&mut ex.outline_text, true);
             // Nor is it in the structure tree: printer's marks are artifacts.
             let tagging = std::mem::take(&mut ex.tagging);
@@ -282,7 +282,10 @@ impl Writer {
                 self.warnings.push(w);
             }
         }
-        self.rgb_in_cmyk.merge(ex.rgb_in_cmyk);
+        // A plain RGB file writes no CMYK for the warning to name.
+        if !ex.plain_rgb {
+            self.rgb_in_cmyk.merge(ex.rgb_in_cmyk);
+        }
         for spot in ex.lab_spots {
             if !self.lab_spots.iter().any(|(n, _)| *n == spot.0) {
                 self.lab_spots.push(spot);

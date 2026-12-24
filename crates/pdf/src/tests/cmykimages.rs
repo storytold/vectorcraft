@@ -715,6 +715,29 @@ fn the_output_settings_convert_cmyk_images_and_compression_recompresses_them_in_
     assert_eq!(blob.cmyk().unwrap().data, flat(ink, 16));
 }
 
+/// A CMYK image prints like the solid colors of its document: with its own numbers, tagged with the
+/// document's CMYK profile or untagged, or in sRGB.
+#[test]
+fn a_cmyk_image_prints_as_document_colors_says() {
+    let ink = [74u8, 255, 250, 102];
+    let d = image_doc(ImageBlob::cmyk_tiff(&Inks::new(4, 4, flat(ink, 16)).unwrap()).unwrap(), 4, 4);
+    let printed = |colors| {
+        let bytes = print(&d, &PrintOptions { created: Some(1_700_000_000), colors, ..Default::default() }).unwrap().bytes;
+        let mut w = written(&bytes);
+        assert_eq!(w.len(), 1, "{colors:?}");
+        (w.remove(0), all_images(&import(&bytes).unwrap())[0].clone())
+    };
+    let (tagged, blob) = printed(DocumentColors::Profile);
+    assert_eq!((tagged.space.as_str(), tagged.icc_n), ("ICCBased", Some(4)));
+    assert_eq!(blob.cmyk().unwrap().data, flat(ink, 16));
+    let (device, blob) = printed(DocumentColors::Device);
+    assert_eq!(device.space, "DeviceCMYK");
+    assert_eq!(blob.cmyk().unwrap().data, flat(ink, 16));
+    let (srgb, blob) = printed(DocumentColors::Srgb);
+    assert_eq!(srgb.space, "DeviceRGB");
+    assert!(!blob.is_cmyk());
+}
+
 /// A version 2.1 output profile of CMYK colors with a one-tag table (`cprt`), its header and table
 /// consistent with its size; `edit` changes it after it is made.
 fn cmyk_profile(edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
@@ -1361,7 +1384,7 @@ fn a_kept_cmyk_jpeg_declaring_too_many_pixels_is_left_out() {
 /// A CMYK JPEG whose inks can't be read (it declares more pixels than CMYK images are decoded
 /// with, though fewer than the writer embeds) is written with its own numbers only when they are
 /// kept: when the Output settings convert its colors it is left out with a warning, in every
-/// standard.
+/// standard. A print job in sRGB prints it as it is, with a warning.
 #[test]
 fn a_cmyk_jpeg_whose_inks_cant_be_read_is_left_out_when_its_colors_are_converted() {
     let mut jpg = cmyk_jpeg(&flat([0, 102, 255, 0], 4), 2, 2);
@@ -1388,6 +1411,10 @@ fn a_cmyk_jpeg_whose_inks_cant_be_read_is_left_out_when_its_colors_are_converted
         let other = out.warnings.iter().any(|w| w.contains("couldn't be decoded") || w.contains("written as it is"));
         assert!(!other, "{s}: {:?}", out.warnings);
     }
+    let job = print(&d, &PrintOptions { created: Some(1_700_000_000), colors: DocumentColors::Srgb, ..Default::default() }).unwrap();
+    let kept = written(&job.bytes);
+    assert!(kept.len() == 1 && kept[0].space == "DeviceCMYK", "printed as it is: {kept:?}");
+    assert_eq!(job.warnings, ["an image couldn't be converted to sRGB: it prints in its own colors"]);
 }
 
 /// The profile each transparency group of written PDF `bytes` blends in: its ICC-based space's

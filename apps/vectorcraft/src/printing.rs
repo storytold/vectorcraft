@@ -200,6 +200,10 @@ impl PrintService for SystemPrint {
     fn makes_copies(&self) -> bool {
         true
     }
+    fn draws_in_srgb(&self) -> bool {
+        // Windows draws the pages through Direct2D, whose colors are RGB.
+        cfg!(windows)
+    }
     fn has_setup(&self) -> bool {
         true
     }
