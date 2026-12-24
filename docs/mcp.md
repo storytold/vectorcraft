@@ -8596,6 +8596,12 @@ already walks Image Trace. Short agent entry points:
   Remove Brush Stroke and Expand Brush Strokes inspect all resolved targets and stroke rows, including
   rows below a plain top stroke. Layer targeting uses selected visible, unlocked objects for these actions and
   Brush Options and Options of Selected Object. Remove also accepts hidden brush rows; Expand requires a visible brush row.
+  When `brush.remove` takes the current brush off a stroke, that brush stops being current in the same undo step, so the
+  Paintbrush no longer takes it as the current brush. `brush.remove` does not change the Paintbrush's own `brush` option,
+  which it uses before the current brush. A new stroke can also get a brush from the look of new art (`appearance.newArt`),
+  for example from a graphic style applied with nothing selected. Removing another brush leaves the current one.
+  A `brush.remove` of strokes without a brush leaves them and the current brush as they are and records no undo step of
+  its own. Typing in progress is kept first, as its own undo step, even when there is no brush to remove.
   `brush.freehand` draws the plain path when `brush` is left out or null. It refuses a
   `brush` that is not a string with "`brush` must be a string", a name that no brush in the document has (an empty
   name included) with "no brush named `<name>`", a `style` other than "pencil" or "brush", a `brush` for a path
