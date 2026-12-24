@@ -2,13 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::repeater::MAX_REPEATER_CELLS;
 use crate::repeater_path::STEP_SLACK;
-use crate::{Node, NodeKind};
+use crate::{Node, NodeKind, RepeatKind, RepeatSpec};
 
 /// A named object overrides the name of its symbol definition.
 pub fn template_name(node: &Node) -> Option<&str> {
@@ -66,6 +67,41 @@ impl RepeaterTemplate {
             area.bounds = transform.transform_rect_bbox(area.bounds);
         }
     }
+}
+
+impl RepeatSpec {
+    /// Would the areas of this Repeater's template take other art when symbol `from` is renamed to
+    /// `to`? They would when an instance without a name of its own matches an area named `from`, or
+    /// comes to match one named `to` that another object matches already.
+    pub fn symbol_rename_moves_template_art(&self, from: &str, to: &str) -> bool {
+        let RepeatKind::Repeater(grid) = &self.kind else { return false };
+        let (Some(template), art) = (grid.template.as_deref(), self.repeated()) else { return false };
+        let taken = |name: &str| template.areas.iter().any(|area| area.name == name) && art.iter().any(|node| template_name(node) == Some(name));
+        art.iter().any(|node| unnamed_instance_of(node, from)) && (taken(from) || taken(to))
+    }
+
+    /// Keeps the art that the areas of this Repeater's template take when symbol `from` is renamed to
+    /// `to`: the areas named `from` take the new name, or, when that would mix up the art of other
+    /// objects, the instances of the symbol without a name of their own take the name `from`.
+    pub fn keep_template_art(&mut self, from: &str, to: &str) {
+        let count = self.repeated().len();
+        let others = |node: &Arc<Node>| template_name(node).is_some_and(|name| name == to || (name == from && !unnamed_instance_of(node, from)));
+        let RepeatKind::Repeater(grid) = &mut self.kind else { return };
+        let Some(template) = &mut grid.template else { return };
+        if template.areas.iter().any(|area| area.name == to) || self.source.iter().take(count).any(others) {
+            for node in self.source.iter_mut().take(count).filter(|node| unnamed_instance_of(node, from)) {
+                Arc::make_mut(node).name = Some(from.to_string());
+            }
+        } else {
+            for area in template.areas.iter_mut().filter(|area| area.name == from) {
+                area.name = to.to_string();
+            }
+        }
+    }
+}
+
+fn unnamed_instance_of(node: &Node, symbol: &str) -> bool {
+    node.name.as_deref().is_none_or(str::is_empty) && matches!(&node.kind, NodeKind::SymbolInstance { symbol: shown, .. } if shown == symbol)
 }
 
 #[derive(Clone, Copy)]
