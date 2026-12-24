@@ -2648,6 +2648,7 @@ fn dashed_stroke_opacity_folds_into_its_colour() {
     let layered = render(&doc(1.0, 0.6));
     assert_ne!(folded.pixel(20, 40), [255, 255, 255, 255], "the stroke is drawn");
     for (a, b) in folded.pixels.chunks(4).zip(layered.pixels.chunks(4)) {
+        // test-lint: allow all-unguarded a pixel is always four channels
         assert!(a.iter().zip(b).all(|(x, y)| (*x as i32 - *y as i32).abs() <= 1), "folded {a:?} vs layered {b:?}");
     }
 }
