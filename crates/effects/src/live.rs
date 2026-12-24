@@ -79,7 +79,10 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     };
     let tiles = |name: &str, xf: Affine, region: Rect| {
         let doc = doc?;
-        crate::placed::with_sliced_tile(doc, doc.pattern(name)?, xf).instances_in_for_warp(xf, region)
+        let def = doc.pattern(name)?;
+        let slices = crate::placed::TileSlices::new(doc, def, xf, origin);
+        let tiles = def.instances_in_for_warp(xf, region)?;
+        Some(tiles.into_iter().map(|t| slices.cut(&t).unwrap_or(t)).collect())
     };
     let appearance = |n: &Node| bake_appearance(doc, n);
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);

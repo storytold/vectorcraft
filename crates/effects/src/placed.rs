@@ -2,7 +2,6 @@
 //! their symbols is stored: its strokes, effects, pattern tiles and unlinked opacity masks take the
 //! placement's scale with the rest of the art, as when the file's art is drawn under the placement.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -74,7 +73,8 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
     if around != Later::NONE {
         // The art of these symbols counts as that of the others does.
         if nodes.left() > 0 {
-            let live = LiveInstances { doc: &host, symbols: placed_symbols(file, true), nodes: SymbolNodes::default(), leave_reshaped: true };
+            let live =
+                LiveInstances { doc: &host, symbols: placed_symbols(file, true), nodes: SymbolNodes::default(), leave_reshaped: true, tile: None };
             live.nodes.restart_with(nodes.left());
             live.outline_in(&mut art, &mut shown.to_vec(), 0);
             nodes.restart_with(live.nodes.left());
@@ -113,7 +113,8 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
         // The file's art can itself be an instance.
         let mut root = Node::group(NodeId(0), vec![Arc::new(art)]);
         let host = file.resources(doc);
-        LiveInstances { doc: &host, symbols, nodes: SymbolNodes::default(), leave_reshaped: false }.outline_in(&mut root, &mut vec![], 0);
+        let live = LiveInstances { doc: &host, symbols, nodes: SymbolNodes::default(), leave_reshaped: false, tile: None };
+        live.outline_in(&mut root, &mut vec![], 0);
         root.children_mut()?.pop().map(Arc::unwrap_or_clone)?
     } else {
         art
@@ -203,6 +204,8 @@ struct LiveInstances<'a> {
     /// Whether instances with geometry effects stay, and those in a group or layer with some: the
     /// effects are applied next, and they leave the instances' art as the canvas draws it.
     leave_reshaped: bool,
+    /// The art is a placed tile of a pattern: its instances are cut before the tile is placed.
+    tile: Option<Tile>,
 }
 
 impl LiveInstances<'_> {
@@ -216,6 +219,16 @@ impl LiveInstances<'_> {
             return;
         }
         let stays = self.leave_reshaped && reshaped(n);
+        // The art within an instance is in the pattern's space until the instance is placed again.
+        let tile = self.tile.filter(|_| shown.is_empty());
+        let outlined = |n: &Node| match tile {
+            Some(tile) => {
+                let mut n = n.clone();
+                vectorcraft_doc::pattern::place_art(&mut n, tile.inverse, false);
+                crate::live::outline_object(Some(self.doc), &n)
+            }
+            None => crate::live::outline_object(Some(self.doc), n),
+        };
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
             && !stays
             && self.symbols.contains(symbol)
@@ -224,11 +237,15 @@ impl LiveInstances<'_> {
             && self.nodes.left() > 0
             && n.projection().is_none()
             && !n.appearance.items.iter().any(|i| !i.effects().is_empty() || !i.is_fill() && crate::paints(i))
-            && let Some(mut art) = crate::live::outline_object(Some(self.doc), n).filter(|art| self.nodes.charge_with_masks(art))
+            && let Some(mut art) = outlined(n).filter(|art| self.nodes.charge_with_masks(art))
         {
             shown.push(symbol.clone());
             self.outline_in(&mut art, shown, depth + 1);
             shown.pop();
+            if let Some(tile) = tile {
+                vectorcraft_doc::pattern::place_art(&mut art, tile.xf, false);
+                vectorcraft_doc::placed_document::rebase_materialized_art(&mut art, tile.origin);
+            }
             art = crate::reshape::dressed(art, n);
             art.extras_mut().instance_art = true;
             art.appearance.effects = n.appearance.effects.clone();
@@ -249,23 +266,45 @@ impl LiveInstances<'_> {
     }
 }
 
-/// Pattern `def` of `doc` for tiles that are written or reshaped as objects placed by `xf`
-/// ([`PatternDef::instances_in`]). When `xf` scales the tile, the symbol instances in its art that
-/// 9-slice guides cut are given as their art, cut at the size they have in the pattern, as the
-/// canvas draws them: the guides would otherwise cut the scale of the pattern too. The instances
-/// that [`LiveInstances`] leaves alone and the inline symbols of type stay as they are.
-pub fn with_sliced_tile<'d>(doc: &Document, def: &'d PatternDef, xf: Affine) -> Cow<'d, PatternDef> {
-    if vectorcraft_doc::keeps_slices(xf) || !def.art.iter().any(|a| holds_instance(a)) {
-        return Cow::Borrowed(def);
+/// Where the tiles of a pattern are placed.
+#[derive(Clone, Copy)]
+struct Tile {
+    xf: Affine,
+    inverse: Affine,
+    /// The origin that a mounted placement is rebased to
+    /// ([`vectorcraft_doc::placed_document::rebase_materialized_art`]).
+    origin: Vec2,
+}
+
+/// Cuts the symbol instances in a pattern's tiles that are written or reshaped as objects
+/// ([`PatternDef::instances_in`]) at the size they have in the pattern, as the canvas draws them.
+/// The 9-slice guides of their symbols would otherwise cut the scale of the pattern too.
+pub struct TileSlices<'d>(Option<LiveInstances<'d>>);
+
+impl<'d> TileSlices<'d> {
+    /// For the tiles of pattern `def` of `doc` placed by `xf`, drawn by a writer that rebases
+    /// mounted placements to `origin`.
+    pub fn new(doc: &'d Document, def: &PatternDef, xf: Affine, origin: Vec2) -> Self {
+        let inverse = xf.inverse();
+        let placed_alike = vectorcraft_doc::keeps_slices(xf) || !inverse.as_coeffs().iter().all(|c| c.is_finite());
+        if placed_alike || !def.art.iter().any(|a| holds_instance(a)) {
+            return Self(None);
+        }
+        let symbols: HashSet<String> = doc.symbols_with_slices().into_iter().map(str::to_owned).collect();
+        let tile = Some(Tile { xf, inverse, origin });
+        Self((!symbols.is_empty()).then(|| LiveInstances { doc, symbols, nodes: SymbolNodes::default(), leave_reshaped: false, tile }))
     }
-    let symbols: HashSet<String> = doc.symbols_with_slices().into_iter().map(str::to_owned).collect();
-    if symbols.is_empty() {
-        return Cow::Borrowed(def);
+
+    /// Placed tile art `n` with the instances that 9-slice guides cut given as their art. The
+    /// instances that [`LiveInstances`] leaves alone and the inline symbols of type stay as they
+    /// are. `None` when `n` draws right as it is.
+    pub fn cut(&self, n: &Node) -> Option<Node> {
+        let live = self.0.as_ref().filter(|_| holds_instance(n))?;
+        live.nodes.restart_with(crate::SYMBOL_ART_MAX_NODES);
+        let mut n = n.clone();
+        live.outline_in(&mut n, &mut vec![], 0);
+        Some(n)
     }
-    let mut tile = Node::group(NodeId(0), def.art.clone());
-    LiveInstances { doc, symbols, nodes: SymbolNodes::default(), leave_reshaped: false }.outline_in(&mut tile, &mut vec![], 0);
-    let Some(art) = tile.children_mut().map(std::mem::take) else { return Cow::Borrowed(def) };
-    Cow::Owned(PatternDef { art, ..def.clone() })
 }
 
 /// Whether `n` is a compound shape or has geometry effects of its own.
@@ -934,6 +973,45 @@ mod mask_tests {
             Arc::new(n)
         };
         Node::group(NodeId(1), vec![member(2), member(3), member(4)])
+    }
+
+    /// An instance in a tile that a pattern scales is cut at its size in the pattern, so its corner
+    /// scales with the tile, and the pattern paints of its art follow the origin of a mounted
+    /// placement as those of other symbol art do.
+    #[test]
+    fn a_tile_cuts_its_symbols_at_the_size_in_the_pattern() {
+        let mut doc = Document::new(100.0, 100.0);
+        let path = |side: f64, fill| {
+            let shape = shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+            Arc::new(Node::path(NodeId(20), shape, Appearance::basic(fill, Paint::None, 0.0)))
+        };
+        let dots = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        let art = Node::group(NodeId(21), vec![path(100.0, Paint::None), path(10.0, dots)]);
+        doc.symbols.push(Symbol { name: "Panel".into(), art: Arc::new(art), dynamic: false });
+        doc.set_symbol_nine_slice("Panel", Some(Default::default()));
+        let instance = Node::new(NodeId(22), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::IDENTITY });
+        let mut def = PatternDef::new("Panels", vec![Arc::new(instance.clone())]);
+        def.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let xf = Affine::scale(2.0);
+        let mut placed = instance;
+        vectorcraft_doc::pattern::place_art(&mut placed, xf, false);
+        // The width and the pattern transform of the corner.
+        let corner = |origin: Vec2| {
+            let cut = TileSlices::new(&doc, &def, xf, origin).cut(&placed).unwrap();
+            let mut found = vec![];
+            cut.walk(&mut |n| {
+                if let (Some(path), Some(Paint::Pattern { xf, .. })) = (n.path_data(), n.appearance.fill().map(|f| &f.paint)) {
+                    found.push((path.bounds().unwrap().width(), *xf));
+                }
+            });
+            assert_eq!(found.len(), 1, "{found:?}");
+            found[0]
+        };
+
+        let (width, at) = corner(Vec2::ZERO);
+        assert!((width - 20.0).abs() < 1e-9, "{width}");
+        assert_eq!(corner(Vec2::new(5.0, 0.0)), (width, Affine::translate((-5.0, 0.0)) * at));
+        assert!(TileSlices::new(&doc, &def, Affine::translate((3.0, 4.0)), Vec2::ZERO).cut(&placed).is_none(), "a tile that only moves");
     }
 
     /// Masks that each fit the symbol art limit are drawn when together they are past it, as long as

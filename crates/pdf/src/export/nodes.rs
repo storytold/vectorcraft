@@ -1257,8 +1257,19 @@ impl Exporter<'_> {
         if let Some(def) = doc.pattern(name) {
             self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
             let tagging = std::mem::take(&mut self.tagging);
-            for inst in vectorcraft_effects::with_sliced_tile(doc, def, at).instances_in(at, area) {
-                self.node(s, &inst, area, true);
+            let slices = vectorcraft_effects::TileSlices::new(doc, def, at, self.mounted_origin);
+            // The art of cut instances counts toward the symbol objects, as `symbol_art` counts it.
+            // Past the limit the instances stay, and `symbol_art` leaves out those that don't fit.
+            let mut fits = true;
+            for inst in def.instances_in(at, area) {
+                let cut = if fits { slices.cut(&inst) } else { None };
+                let nodes = self.symbol_nodes.saturating_add(cut.as_ref().map_or(0, |cut| cut.count_with_masks() as u64));
+                fits &= cut.is_none() || nodes <= self.symbol_limit;
+                let cut = cut.filter(|_| fits);
+                if cut.is_some() {
+                    self.symbol_nodes = nodes;
+                }
+                self.node(s, cut.as_ref().unwrap_or(&inst), area, true);
             }
             self.tagging = tagging;
             self.tagging.spell_out();
