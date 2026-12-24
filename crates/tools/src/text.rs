@@ -1238,15 +1238,12 @@ impl TypeTool {
         let ty = self.typing.get_or_insert_with(|| Typing::new(t, vec![]));
         let mut after = t.clone();
         ty.apply_to(&mut after);
-        // Delete from the end so earlier offsets stay valid; each call floors to a char boundary
-        // and the one Preview below still makes the whole session one undo step.
-        let mut len = len;
-        let styles = TypeStyles::of(cx.doc);
-        for &(a, b) in sorted.iter().rev() {
+        // The one Preview below still makes the whole session one undo step.
+        for &(a, b) in &sorted {
             ty.touch(a, b, len);
-            len -= b - a;
-            edit::replace_plain(&mut after, a, b, "", &styles);
         }
+        let edits: Vec<_> = sorted.iter().map(|&(a, b)| (a, b, "")).collect();
+        edit::replace_plain_each(&mut after, &edits, &TypeStyles::of(cx.doc));
         ty.keep(&after);
         // One preview for the whole session, exactly as `replace` does.
         let (params, before, now) = ty.preview(id, &after);

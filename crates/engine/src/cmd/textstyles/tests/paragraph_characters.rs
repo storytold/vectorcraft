@@ -193,6 +193,41 @@ fn split_and_joined_paragraphs_follow_their_paragraph_style() {
     assert_eq!(names, [None, Some("Body".to_string()), Some("Body".to_string())]);
 }
 
+/// Several paragraphs joined by one command go straight to the style of the first: an override in the
+/// last one stays, though a paragraph style between them has the same value. Joined from the last
+/// break back, "Three" would follow Body and end at 12 pt.
+#[test]
+fn an_override_stays_when_one_command_joins_several_paragraphs() {
+    let commands = [("addon.cleanup.removeBreaks", json!({"kind": "paragraph"})), ("edit.findReplace", json!({"find": "\n", "replace": " "}))];
+    for (command, mut p) in commands {
+        let (mut s, id) = session_with_text("One\nTwo\nThree");
+        for (name, size, start, end) in [("Body", 24.0, 4, 7), ("Big", 36.0, 8, 13)] {
+            s.execute("paraStyle.new", &json!({"name": name, "attrs": {}, "charAttrs": {"size": size}})).unwrap();
+            s.execute("paraStyle.apply", &json!({"name": name, "id": id, "start": start, "end": end})).unwrap();
+        }
+        s.execute("text.setRangeStyle", &json!({"id": id, "start": 8, "end": 13, "size": 24.0})).unwrap();
+        assert_eq!(looks(&s, id), look(&[("One\n", 12.0, 0.0), ("Two\nThree", 24.0, 0.0)]));
+        p["ids"] = json!([id]);
+        s.execute(command, &p).unwrap();
+        assert_eq!(looks(&s, id), look(&[("One Two ", 12.0, 0.0), ("Three", 24.0, 0.0)]), "{command}");
+    }
+}
+
+/// Replace All that puts a break in for each break it takes out gives a paragraph the style of the one
+/// before it. Replaced from the first match on, all three paragraphs would end in Head.
+#[test]
+fn replacing_breaks_with_breaks_keeps_the_first_style_from_spreading() {
+    let (mut s, id) = session_with_text("A\n\nB\n\nC");
+    for (name, start, end) in [("Head", 0, 1), ("Body", 2, 7)] {
+        s.execute("paraStyle.new", &json!({"name": name, "attrs": {}, "charAttrs": {"size": 12.0}})).unwrap();
+        s.execute("paraStyle.apply", &json!({"name": name, "id": id, "start": start, "end": end})).unwrap();
+    }
+    s.execute("edit.findReplace", &json!({"find": "\n\n", "replace": "\n", "ids": [id]})).unwrap();
+    assert_eq!(looks(&s, id), look(&[("A\nB\nC", 12.0, 0.0)]));
+    let names: Vec<_> = paras(&s, id).into_iter().map(|p| p.style_name.unwrap()).collect();
+    assert_eq!(names, ["Head", "Head", "Body"]);
+}
+
 /// Type whose text is all taken out while its paragraph goes to another style is typed again in the
 /// look of that style.
 #[test]

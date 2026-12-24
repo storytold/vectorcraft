@@ -22386,7 +22386,9 @@ and these fields:
 
 A field left as it was keeps the attribute as the style has it, and an empty field leaves its attribute unset; an
 empty Hyphenation or Justification field takes its default while another field of that section is set. Attributes
-the dialog does not show stay as they are.
+the dialog does not show stay as they are, with two exceptions: changing the font removes `font_version`,
+`font_postscript` and `fontAxes`, and Reset Panel in OpenType Features removes every feature tag. Reset Panel in Basic
+Character Formats clears the font too, with those three.
 `paraStyle.new`, `paraStyle.setAttrs` and `paraStyle.edit` reject a changed indent, space before or space after outside
 -1296 to 1296 pt, Words Longer Than outside 1 to 25, After First or Before Last outside 1 to 15, Hyphen Limit outside
 0 to 25, Hyphenation Zone outside 0 to 1296 pt, Word Spacing outside 0 to 1000%, Letter Spacing outside -100 to 500%,
