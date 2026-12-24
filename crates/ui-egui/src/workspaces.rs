@@ -1388,7 +1388,7 @@ mod tests {
     fn all_requested_workspaces_exist() {
         let ui = UiState::default();
         for n in ["Essentials", "Essentials Classic", "Painting", "Typography", "Layout", "Tracing", "Web", "Automation", TOUCH] {
-            assert!(find(&ui, n).is_some(), "{n}");
+            assert_eq!(find(&ui, n).map(|w| w.name.as_str()), Some(n));
         }
     }
 

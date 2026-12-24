@@ -319,6 +319,7 @@ fn character_attributes_paint_only_their_own_characters() {
     assert_eq!(b.1, Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
     assert_eq!(b.2, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
     assert!(b.3 > 1.0);
+    assert_eq!(runs.iter().filter(|r| r.0 != "b").count(), 2);
     assert!(runs.iter().filter(|r| r.0 != "b").all(|r| r.1 != b.1 && r.2 == Paint::None), "{runs:?}");
     assert!(undo_steps(&s) > before);
 
@@ -326,6 +327,7 @@ fn character_attributes_paint_only_their_own_characters() {
     log(&mut s, "var b = app.activeDocument.textFrames[0].textRange.characters[1]; b.fillColor = b.fillColor; b.strokeWeight = b.strokeWeight;");
     assert_eq!(undo_steps(&s), steps, "setting the paint a range has records no undo step");
     log(&mut s, "app.activeDocument.textFrames[0].textRange.characters[1].strokeColor = new NoColor();");
+    assert_eq!(paints(&s, id).len(), 3);
     assert!(paints(&s, id).iter().all(|r| r.2 == Paint::None), "a NoColor takes the stroke away");
 }
 
@@ -359,6 +361,7 @@ fn an_rgb_paint_on_text_in_a_background_rgb_document_is_kept_as_rgb() {
     assert_eq!(out[0], json!("RGBColor"), "the RGB document keeps the RGB color it is given: {out:?}");
     let rgb = s.documents().iter().find(|d| d.doc.color_mode == vectorcraft_doc::ColorMode::Rgb).expect("the RGB document");
     let NodeKind::Text(t) = &rgb.doc.node(id).expect("the RGB document's text").kind else { panic!("not text") };
+    assert_eq!(t.runs.len(), 1);
     assert!(t.runs.iter().all(|r| r.style.fill == Paint::solid(Color::rgb(1.0, 0.0, 0.0))), "{:?}", t.runs);
 }
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use craft_geom::{Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask};
-use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
 
 use crate::*;
 
@@ -233,6 +233,131 @@ fn an_alpha_soft_mask_becomes_an_opacity_mask_of_its_shape() {
     let f = m.art.appearance.fill().unwrap();
     assert_eq!(f.paint.color().map(|c| c.to_rgb()), Some([1.0, 1.0, 1.0]));
     assert!((f.opacity * m.art.opacity - 0.5).abs() < 0.01);
+}
+
+/// The bounds and luminance of each fill of mask art `n`, bottom first.
+fn mask_fills(n: &Node) -> Vec<(Rect, f32)> {
+    let mut out = vec![];
+    n.walk(&mut |n| out.extend(n.geometric_bounds().zip(fill_color(n).as_ref().map(crate::import_mask::luminance))));
+    out
+}
+
+/// A gray background of a luminosity mask, a rectangle in its art or its backdrop color, is a gray
+/// rectangle at the bottom of the mask art, also after a round trip. Black and white ones are the
+/// Clip option, and an alpha mask has no backdrop (#14498).
+#[test]
+fn a_gray_background_of_a_soft_mask_stays_in_its_art() {
+    let square = "1 1 1 rg 40 40 20 20 re f";
+    let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+    for v in [0.0, 0.2, 0.4, 0.6, 0.8, 1.0] {
+        let filled = masked("/S /Luminosity", &format!("{v} {v} {v} rg 0 0 100 100 re f {square}"));
+        let backdrop = masked(&format!("/S /Luminosity /BC [{v} {v} {v}]"), square);
+        for (kind, bytes) in [("rectangle", filled), ("backdrop", backdrop)] {
+            let d = open(&bytes);
+            for d in [roundtrip(&d), d] {
+                let (_, m) = the_mask(&d);
+                let mut fills = mask_fills(&m.art);
+                let (at, lum) = fills.pop().unwrap();
+                assert!(near(at, Rect::new(40.0, 40.0, 60.0, 60.0)) && lum > 0.99, "{kind} {v}: {at:?} {lum}");
+                if v == 0.0 || v == 1.0 {
+                    assert!(fills.is_empty() && m.clip == (v == 0.0), "{kind} {v}: {fills:?}");
+                } else {
+                    let [(at, lum)] = fills[..] else { panic!("{kind} {v}: {fills:?}") };
+                    assert!(near(at, page) && (lum - v).abs() < 0.01, "{kind} {v}: {at:?} {lum}");
+                }
+            }
+        }
+        let (_, m) = the_mask(&open(&masked(&format!("/S /Alpha /BC [{v} {v} {v}]"), square)));
+        assert!(m.clip && mask_fills(&m.art).len() == 1, "alpha {v}");
+    }
+}
+
+/// A background of full black ink is black, whatever the profile of its space makes of it. A gray
+/// one brings that profile.
+#[test]
+fn a_black_ink_background_of_a_soft_mask_is_the_clip_option() {
+    let g = first_extra(1);
+    let profile = cmyk_profile_object(&made_up_cmyk_profile("Mask Test"));
+    let group = |cs: &str, content: &str| {
+        stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS {cs} >>"), content)
+    };
+    let square = "0 0 0 0 k 40 40 20 20 re f";
+    let icc = group(&format!("[/ICCBased {} 0 R]", g + 1), square);
+    let filled = group("/DeviceCMYK", &format!("0 0 0 1 k 0 0 100 100 re f {square}"));
+    let covered = group(&format!("[/ICCBased {} 0 R]", g + 1), &format!("0 0 0 0.3 k 0 0 100 100 re f {square}"));
+    // The fills of the mask's art, and whether the document takes the profile: a gray backdrop
+    // counts under a fill that hides it too.
+    for (group, backdrop, fills, tagged) in [
+        (&icc, "/S /Luminosity /BC [0 0 0 1]", 1, false),
+        (&icc, "/S /Luminosity /BC [0 0 0 0]", 1, false),
+        (&icc, "/S /Luminosity /BC [0 0 0 0.6]", 2, true),
+        (&covered, "/S /Luminosity /BC [0 0 0 0.6]", 2, true),
+        (&icc, "/S /Alpha /BC [0 0 0 0.6]", 1, false),
+        (&filled, "/S /Luminosity", 1, false),
+    ] {
+        let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask {backdrop} /G {g} 0 R >> >> >>");
+        let file = one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &[group, &profile]);
+        let d = open(&file);
+        let (_, m) = the_mask(&d);
+        assert!(fills > 1 || m.clip != backdrop.ends_with("[0 0 0 0]"), "{backdrop}");
+        let imported = d.color_profiles.cmyk;
+        assert_eq!(imported.is_some(), tagged, "{backdrop}: the gray shows through its profile");
+        let (mut other, mut notes) = (Document::new(1.0, 1.0), vec![]);
+        open_pdf(&file, None).unwrap().adopt_cmyk_profile(&mut other, &mut notes);
+        assert_eq!(other.color_profiles.cmyk, imported, "{backdrop}: {notes:?}");
+        assert_eq!(mask_fills(&m.art).len(), fills, "{backdrop}");
+    }
+}
+
+/// Blending in the art of a mask doesn't reach its gray backdrop, and a backdrop hidden by the art
+/// is left out of it.
+#[test]
+fn a_gray_backdrop_of_a_soft_mask_is_apart_from_its_art() {
+    let g = first_extra(1);
+    let blended = |mode: &str| {
+        let group = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >> \
+                 /Resources << /ExtGState << /B << /BM /{mode} >> >> >>"
+            ),
+            "/B gs 0.5 0.5 0.5 rg 40 40 20 20 re f",
+        );
+        one_page(
+            "/GS0 gs 1 0 0 rg 0 0 100 100 re f",
+            &format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /BC [0.4 0.4 0.4] /G {g} 0 R >> >> >>"),
+            &[&group],
+        )
+    };
+    for mode in ["Normal", "Multiply", "Screen"] {
+        let (_, m) = the_mask(&open(&blended(mode)));
+        let art = m.art.children().expect("the backdrop and the art");
+        assert_eq!(art.len(), 2, "{mode}");
+        assert_eq!(art[1].isolate, mode != "Normal", "{mode}");
+    }
+    let hidden = masked("/S /Luminosity /BC [0.4 0.4 0.4]", "0.7 0.7 0.7 rg 0 0 100 100 re f 1 1 1 rg 40 40 20 20 re f");
+    assert_eq!(mask_fills(&the_mask(&open(&hidden)).1.art).len(), 2);
+}
+
+/// A gray backdrop reaches as far as what is masked shows: past an artboard on the trim box, and
+/// over the whole cell of a pattern.
+#[test]
+fn a_gray_backdrop_of_a_soft_mask_covers_all_that_shows() {
+    let g = first_extra(1);
+    let group = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", "1 g 40 40 20 20 re f");
+    let mask = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /BC [0.4] /G {g} 0 R >> >> >>");
+    let art = "/GS0 gs 1 0 0 rg 0 0 100 100 re f";
+    let page = PdfPage { resources: mask.clone(), trim: Some([30.0, 30.0, 70.0, 70.0]), ..PdfPage::new(100.0, 100.0, art) };
+    let d = open_with(&pdf_with(&[page], &[&group], None), |o| o.crop = CropTo::Trim).document;
+    let (masked, m) = the_mask(&d);
+    let (shown, backdrop) = (masked.geometric_bounds().unwrap(), mask_fills(&m.art)[0].0);
+    assert!(shown.width() > d.artboards[0].rect.width());
+    assert_eq!(backdrop.union(shown), backdrop, "{backdrop:?} {shown:?}");
+    let cell = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 300 300] /XStep 300 /YStep 300";
+    let cell = stream(&format!("{cell} /Resources << {mask} >>"), "/GS0 gs 1 0 0 rg 0 0 300 300 re f");
+    let d = open(&one_page("/Pattern cs /P0 scn 0 0 100 100 re f", &format!("/Pattern << /P0 {} 0 R >>", g + 1), &[&group, &cell]));
+    let masks: Vec<Rect> =
+        d.patterns.iter().flat_map(|p| &p.art).filter_map(|n| n.extras().mask.as_deref().map(|m| mask_fills(&m.art)[0].0)).collect();
+    assert_eq!(masks, [Rect::new(0.0, 0.0, 300.0, 300.0)]);
 }
 
 #[test]
@@ -1202,7 +1327,7 @@ fn gradient_stop_opacity_round_trips() {
     add(&mut d, n);
     let back = roundtrip(&d);
     let nodes = all(&back);
-    assert!(nodes.iter().all(|n| n.extras().mask.is_none()), "the opacity is in the stops, not a mask");
+    assert!(!nodes.is_empty() && nodes.iter().all(|n| n.extras().mask.is_none()), "the opacity is in the stops, not a mask");
     let g = nodes.iter().find_map(|n| match n.appearance.fill().map(|f| &f.paint) {
         Some(Paint::Gradient(g)) => Some(g.gradient.clone()),
         _ => None,
