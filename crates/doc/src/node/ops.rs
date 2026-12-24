@@ -305,6 +305,45 @@ impl Node {
         }
     }
 
+    /// How many anchors this object itself stores, without those of its members, Intertwine areas and
+    /// opacity mask: a path's with its uncut outline, the frame or path of type with the outlines it
+    /// wraps around, a blend's spine, the outline or points of an envelope, the points of a gradient
+    /// mesh, and the reshaped outline a Repeater keeps of its boundary.
+    pub(crate) fn own_anchors(&self) -> usize {
+        use crate::live::EnvelopeKind;
+
+        match &self.kind {
+            NodeKind::Path { path, live, .. } => {
+                let uncut = match live.as_deref() {
+                    Some(LiveShape::Path { base, .. }) => base.anchor_count(),
+                    _ => 0,
+                };
+                path.anchor_count().saturating_add(uncut)
+            }
+            NodeKind::Text(t) => {
+                let own = match &t.kind {
+                    crate::TextKind::Point => 0,
+                    crate::TextKind::Area { frame: path } | crate::TextKind::OnPath { path, .. } => path.anchor_count(),
+                };
+                t.wrap.iter().map(|w| w.path.anchor_count()).fold(own, usize::saturating_add)
+            }
+            NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, |p| p.anchor_count()),
+            NodeKind::Mesh(m) => m.points.len(),
+            NodeKind::Envelope { kind, .. } => match &**kind {
+                EnvelopeKind::Mesh { points, handles, .. } => points.len().saturating_add(handles.len()),
+                EnvelopeKind::TopObject { path, .. } => path.anchor_count(),
+                EnvelopeKind::Warp { .. } => 0,
+            },
+            NodeKind::Repeat(r) => match &r.kind {
+                crate::RepeatKind::Repeater(g) => {
+                    g.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()).map_or(0, |(path, _)| path.anchor_count())
+                }
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
     /// The path whose anchors the anchor tools edit, in document space: a path's, or the path of
     /// type on a path outside perspective (Add, Delete and Anchor Point tools, Pen + Alt).
     pub fn anchor_path(&self) -> Option<std::borrow::Cow<'_, PathData>> {

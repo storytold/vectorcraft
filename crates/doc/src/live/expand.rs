@@ -1304,15 +1304,14 @@ pub(crate) fn placement_counts_anchors() -> bool {
 }
 
 /// What a copy of `n` takes from the placement budget: its objects with those of its opacity masks,
-/// and the anchors of its paths, Intertwine areas and masks' art where the budget counts them
-/// ([`placement_counts_anchors`]).
+/// and the anchors of its objects ([`Node::own_anchors`]), Intertwine areas and masks' art where the
+/// budget counts them ([`placement_counts_anchors`]).
 pub(crate) fn placement_size(n: &Node) -> usize {
     fn held_anchors(n: &Node) -> usize {
         let mut anchors = 0usize;
         n.walk(&mut |c| {
-            let path = c.path_data().map_or(0, |p| p.anchor_count());
             let mask = c.extras().mask.as_ref().map_or(0, |m| held_anchors(&m.art));
-            anchors = [path, crate::intertwine::area_anchors(c), mask].into_iter().fold(anchors, usize::saturating_add);
+            anchors = [c.own_anchors(), crate::intertwine::area_anchors(c), mask].into_iter().fold(anchors, usize::saturating_add);
         });
         anchors
     }

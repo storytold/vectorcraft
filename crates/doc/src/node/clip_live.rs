@@ -8,7 +8,6 @@ use std::rc::Rc;
 use super::kind::NodeKind;
 use super::{Affine, Arc, Node, Rect, shapes};
 use crate::hit::{LIVE_KEPT_SIZE, art_size};
-use crate::live::EnvelopeKind;
 
 /// The shapes a live object clips by ([`Node::evaluated_clip`]).
 pub(crate) struct EvaluatedShapes {
@@ -161,24 +160,13 @@ impl Node {
 }
 
 /// The size of `n` as [`Node::evaluated_clip`] keeps it: its [`art_size`] with the anchors of its
-/// Intertwine areas, blend spines and envelope outlines, the points of its meshes, and the same of
-/// the art of its opacity masks.
+/// Intertwine areas, and the same of the art of its opacity masks.
 fn held_size(n: &Node) -> usize {
     let mut size = 0usize;
     n.walk(&mut |c| {
-        let kind = match &c.kind {
-            NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, |p| p.anchor_count()),
-            NodeKind::Mesh(m) => m.points.len(),
-            NodeKind::Envelope { kind, .. } => match &**kind {
-                EnvelopeKind::Mesh { points, handles, .. } => points.len().saturating_add(handles.len()),
-                EnvelopeKind::TopObject { path, .. } => path.anchor_count(),
-                EnvelopeKind::Warp { .. } => 0,
-            },
-            _ => c.path_data().map_or(0, |p| p.anchor_count()),
-        };
         let areas = crate::intertwine::tier_areas(c).fold(0, |total: usize, (_, area)| total.saturating_add(area.anchor_count()));
         let mask = c.extras().mask.as_ref().map_or(0, |m| held_size(&m.art));
-        size = [1, kind, areas, mask].into_iter().fold(size, usize::saturating_add);
+        size = [1, c.own_anchors(), areas, mask].into_iter().fold(size, usize::saturating_add);
     });
     size
 }
@@ -232,8 +220,8 @@ mod tests {
     use craft_geom::kurbo::Shape as _;
 
     use super::*;
-    use crate::live::{BlendSpacing, BlendSpec};
-    use crate::{Document, NodeId, OpacityMask, RepeatKind, RepeatSpec, TextObject};
+    use crate::live::{BlendSpacing, BlendSpec, EnvelopeKind};
+    use crate::{Document, NodeId, OpacityMask, RepeatKind, RepeatSpec, TextKind, TextObject};
 
     fn square(id: u64, x: f64, y: f64, side: f64) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, y, x + side, y + side)), Default::default()))
@@ -473,6 +461,89 @@ mod tests {
         let evaluated = CLIPS_EVALUATED.with(std::cell::Cell::get);
         assert_eq!(clip(&large).geometric_bounds(), large.geometric_bounds());
         assert_eq!(CLIPS_EVALUATED.with(std::cell::Cell::get), evaluated);
+    }
+
+    /// Type whose frame or path has `anchors` anchors.
+    fn dense_type(id: u64, on_path: bool, anchors: usize) -> Arc<Node> {
+        let path = dense(id, anchors).path_data().cloned().unwrap();
+        let mut text = TextObject::point(Point::ZERO, "Hi", Default::default());
+        text.kind = if on_path { TextKind::OnPath { path, start: 0.0, end: None } } else { TextKind::Area { frame: path } };
+        Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(text))))
+    }
+
+    /// The size an object is kept under counts the frames and paths of its type and the reshaped
+    /// outline a Repeater keeps of its boundary. An object that holds more than the limit in one of
+    /// them is not evaluated.
+    #[test]
+    fn the_kept_size_counts_type_frames_and_reshaped_boundaries() {
+        let repeater = |anchors: usize| {
+            let mut spec = RepeatSpec::repeater(vec![square(1, 0.0, 0.0, 20.0), instance(2, 40.0)], square(5, 0.0, 0.0, 300.0));
+            let RepeatKind::Repeater(options) = &mut spec.kind else { panic!("a Repeater") };
+            options.clipped = false;
+            let outline = dense(9, anchors).path_data().cloned().unwrap();
+            let distortion = crate::repeater::BoundaryDistortion { outline: Some((outline, craft_geom::FillRule::NonZero)), effects: vec![] };
+            options.boundary_distortion = Some(Box::new(distortion));
+            Node::new(NodeId(50), NodeKind::Repeat(spec))
+        };
+        let typed = |on_path: bool, anchors: usize| envelope(vec![dense_type(1, on_path, anchors), instance(2, 300.0)]);
+        // The other objects and their anchors: the envelope, the type and the instance, or the
+        // Repeater, the instance and two squares.
+        for (what, [small, large], others) in [
+            ("area type", [2_000, LIVE_KEPT_SIZE].map(|anchors| typed(false, anchors)), 3),
+            ("type on a path", [2_000, LIVE_KEPT_SIZE].map(|anchors| typed(true, anchors)), 3),
+            ("a Repeater", [2_000, LIVE_KEPT_SIZE].map(repeater), 4 + 8),
+        ] {
+            assert_eq!(held_size(&small), others + 2_000, "{what}");
+            let evaluated = CLIPS_EVALUATED.with(std::cell::Cell::get);
+            assert!(large.clips_in_part() && large.evaluated_clip().is_none(), "{what}");
+            assert_eq!(CLIPS_EVALUATED.with(std::cell::Cell::get), evaluated, "{what}");
+        }
+    }
+
+    /// The copies of dense type frames in a Repeat and in the steps of a blend are taken from the limit
+    /// of the evaluation, and count in the size of its art.
+    #[test]
+    fn the_limit_counts_the_anchors_of_copied_type_frames() {
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(7), ..Default::default() };
+        let mut second = dense_type(2, false, 1_000);
+        Arc::make_mut(&mut second).transform(Affine::translate((0.0, 50.0)), false);
+        let children = vec![dense_type(1, false, 1_000), second];
+        let blend = Node::new(NodeId(50), NodeKind::Blend { children, spec: Box::new(spec) });
+        for (what, mask) in [("a Repeat", grid(vec![dense_type(1, false, 1_000)])), ("a blend", blend)] {
+            assert!(crate::live::expanded_for_measuring(&mask, None, 9_000).is_none(), "{what}");
+            let art = crate::live::expanded_for_measuring(&mask, None, 9_100).unwrap();
+            assert!(art_size(&[art]) > 9_000, "{what}");
+        }
+    }
+
+    /// What an object stores beside its members counts in the size of each copy: the outlines that
+    /// type wraps around, the uncut outline of a path with live corners, a blend's spine and the
+    /// outline of an envelope.
+    #[test]
+    fn the_size_of_a_copy_counts_all_the_outlines_it_stores() {
+        let outline = |anchors: usize| dense(9, anchors).path_data().cloned().unwrap();
+        let mut wrapped = (*dense_type(1, false, 100)).clone();
+        if let NodeKind::Text(t) = &mut wrapped.kind {
+            t.wrap = vec![crate::WrapShape { path: outline(700), member_ends: vec![], wrap: Default::default() }];
+        }
+        let mut cut = (*dense(2, 100)).clone();
+        if let NodeKind::Path { live, .. } = &mut cut.kind {
+            let base = outline(700);
+            *live = Some(Box::new(crate::LiveShape::Path { base, radii: vec![], kinds: vec![], radii_relative: false }));
+        }
+        let spec = BlendSpec { spine: Some(outline(792)), ..Default::default() };
+        let blend =
+            Node::new(NodeId(3), NodeKind::Blend { children: vec![square(4, 0.0, 0.0, 20.0), square(5, 50.0, 0.0, 20.0)], spec: Box::new(spec) });
+        let mut bent = envelope(vec![square(6, 0.0, 0.0, 20.0)]);
+        if let NodeKind::Envelope { kind, .. } = &mut bent.kind {
+            **kind = EnvelopeKind::TopObject { path: outline(796), corners: None };
+        }
+        for (what, n, objects) in [("type", wrapped, 1), ("a path", cut, 1), ("a blend", blend, 3), ("an envelope", bent, 2)] {
+            assert_eq!(held_size(&n), 800 + objects, "{what}");
+            // Copies in the evaluation take the same from its limit.
+            let copies = grid(vec![Arc::new(n)]);
+            assert!(crate::live::expanded_for_measuring(&copies, None, 9 * 800).is_none(), "{what}");
+        }
     }
 
     /// A Repeat whose source has an opacity mask of 250,000 instances keeps one of its own. Its box is
