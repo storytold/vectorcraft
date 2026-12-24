@@ -437,6 +437,10 @@ pub enum SvgError {
     /// Its elements nest (references followed) deeper than the reader goes.
     #[error("the SVG's elements are nested more than {0} deep")]
     TooDeep(usize),
+    /// What it draws uses a pattern, mask, clip path or filter that uses itself through others, or
+    /// markers that use each other and nest too deep.
+    #[error("the SVG's patterns, masks, clip paths, filters or markers use each other in a circle")]
+    EndlessLinks,
     /// SVGZ data unpacks to more than the reader takes (a guard against decompression bombs).
     #[error("SVG parse error: {0}")]
     TooBig(String),

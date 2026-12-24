@@ -895,6 +895,43 @@ fn a_use_chain_past_the_elements_usvg_reads_is_refused() {
     assert!(past_the_element_limit(&err), "{err:?}");
 }
 
+/// Patterns `p0` to `p2`, each filling its rectangle with the next and the last with `last`, and a
+/// rectangle filled with the first.
+fn pattern_ring(last: &str) -> String {
+    let patterns: String = ["url(#p1)", "url(#p2)", last]
+        .iter()
+        .enumerate()
+        .map(|(i, fill)| {
+            format!(r#"<pattern id="p{i}" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="{fill}"/></pattern>"#)
+        })
+        .collect();
+    svg(&format!(r##"<defs>{patterns}</defs><rect width="60" height="60" fill="url(#p0)"/>"##))
+}
+
+/// An SVG whose patterns paint with each other in a circle is refused, and an SVG image with one is
+/// left out with a warning. Without the circle both are read.
+#[test]
+fn a_circle_of_patterns_is_refused_and_left_out_of_images() {
+    let ring = pattern_ring("url(#p0)");
+    let err = import_with(&ring, &ImportOptions::default()).unwrap_err();
+    assert!(matches!(err, SvgError::EndlessLinks), "{err:?}");
+    assert_eq!(err.to_string(), "the SVG's patterns, masks, clip paths, filters or markers use each other in a circle");
+    let (d, _) = import_with(&pattern_ring("red"), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), 1);
+
+    let showing = |image: &str| {
+        let body = format!(r#"<rect width="9" height="9"/>{}"#, image_of("image/svg+xml", image));
+        import_with_report(&svg(&body)).unwrap()
+    };
+    let warning = "SVG images were left out: their patterns, masks, clip paths, filters or markers use each other in a circle";
+    let (d, w) = showing(&ring);
+    assert!(w.iter().any(|w| w == warning), "{w:?}");
+    assert_eq!(rects(&d), 1);
+    let (d, w) = showing(&pattern_ring("red"));
+    assert!(!w.iter().any(|w| w == warning), "{w:?}");
+    assert_eq!(rects(&d), 2);
+}
+
 /// An SVG image whose styles expand past the limit refuses the SVG showing it, and the SVG images
 /// share the limit with the SVG showing them.
 #[test]

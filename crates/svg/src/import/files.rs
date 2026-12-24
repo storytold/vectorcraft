@@ -27,7 +27,7 @@ use usvg::{ImageHrefResolver, ImageKind, roxmltree};
 use vectorcraft_doc::LinkInfo;
 use vectorcraft_doc::links::missing_placeholder;
 
-use super::{Edits, budget, depth, href, variables};
+use super::{Edits, budget, circles, depth, href, variables};
 use crate::{ImportOptions, MAX_ELEMENT_DEPTH, MAX_SVGZ, SvgError};
 
 /// Most nested SVG images an imported SVG may decode (#3564).
@@ -69,6 +69,8 @@ pub(in crate::import) struct Files {
     unpacked: AtomicU64,
     /// An SVG image was left out for nesting too deep in the SVGs around it.
     too_deep: AtomicBool,
+    /// An SVG image was left out for a circle of patterns, masks, clip paths, filters or markers.
+    endless: AtomicBool,
     /// An SVGZ image was left out for unpacking past what the SVGZ images may.
     too_big: AtomicBool,
     /// How many nested SVG images were decoded so far.
@@ -570,6 +572,9 @@ impl Files {
         if self.too_deep.load(Ordering::Relaxed) {
             notes.push(format!("SVG images were left out: with the SVGs around them, their elements nest more than {MAX_ELEMENT_DEPTH} deep"));
         }
+        if self.endless.load(Ordering::Relaxed) {
+            notes.push("SVG images were left out: their patterns, masks, clip paths, filters or markers use each other in a circle".into());
+        }
         if self.too_big.load(Ordering::Relaxed) {
             notes.push(format!("SVGZ images were left out: together they unpack to more than {} MB", MAX_SVGZ >> 20));
         }
@@ -851,6 +856,9 @@ impl Files {
         let Some(height) = depth::height(&xml, left) else { return leave_out(&self.too_deep, true) };
         // usvg's parser would overflow on it, as on the SVG holding it (`import`).
         super::convolve_matrices_ok(&xml).ok()?;
+        if circles::endless(&xml) {
+            return leave_out(&self.endless, true);
+        }
         self.set_spent(spent.add(cost));
         let mut edits = Edits::default();
         self.take_data_urls(&xml, &mut edits);
