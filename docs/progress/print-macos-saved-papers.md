@@ -1,0 +1,1 @@
+On macOS, File › Print › Size also lists the paper sizes saved under Manage Custom Sizes in the system print dialog, by name, after the chosen printer's own, and the job asks the print queue for the one chosen at its size (`media=Custom.144x216`).

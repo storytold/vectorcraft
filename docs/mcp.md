@@ -19898,7 +19898,8 @@ In the app, `file.print` with no params opens the Print dialog, and with params 
 (`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
 `media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
-not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. A printer whose PPD is not on this machine (a driverless or
+not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. On macOS, Size also lists
+the paper sizes saved under Manage Custom Sizes, by name, and the dialog sends the one chosen as CUPS's custom size (`Custom.144x216`, in points). A printer whose PPD is not on this machine (a driverless or
 remote queue), or any printer when `CUPS_SERVER` or `ServerName` names a scheduler other than CUPS's own domain socket, a socket a `Listen` line of `/etc/cups/cupsd.conf` names (or a link to either),
 `localhost`, `127.0.0.1` or `[::1]` (each with no port or port 631), or when no scheduler is named, CUPS has no domain
 socket and `IPP_PORT` sets a port other than 631, lists the paper sizes `lpoptions -l` reports for it, and when its server has no PPD either, the sizes

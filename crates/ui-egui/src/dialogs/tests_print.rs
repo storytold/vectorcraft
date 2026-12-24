@@ -915,6 +915,83 @@ fn a_ppd_lists_its_paper_dimensions_by_name() {
     );
 }
 
+/// Two printers on a Mac with paper sizes saved under Manage Custom Sizes: Office's driver lists no papers, and Card's
+/// lists US Letter. Each job's paper is recorded.
+struct SavedPaperPrint(Rc<RefCell<Vec<Option<String>>>>);
+
+impl PrintService for SavedPaperPrint {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Office").is_default(true), Printer::new("Card")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        self.0.borrow_mut().push(job.paper.map(str::to_owned));
+        Ok("Sent".into())
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        let mut papers = match printer {
+            "Card" => crate::print::ppd_papers("*PaperDimension Letter/US Letter: \"612 792\"\n"),
+            _ => vec![],
+        };
+        let saved = [("Jar", 144.5, 72.0), ("Lid", 144.5, 72.0), ("My Letter", 612.0, 792.0), ("Flyer", 792.0, 612.0), ("Dot", 2.0, 2.0)];
+        crate::print::add_saved_papers(&mut papers, saved.map(|(name, w, h)| (name.to_string(), w, h)));
+        Papers::Ready(papers)
+    }
+}
+
+#[test]
+fn sizes_saved_in_macos_are_listed_by_name_and_print_at_their_size() {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let services = Services { print: Some(Box::new(SavedPaperPrint(sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 60})).unwrap();
+    // The saved size, the printer and the paper its job asks for.
+    let cases = [
+        // On a driver without papers of its own, the dialog's own papers stay too.
+        ("Office", "printer:Custom.144.5x72\tJar", (144.5, 72.0), Some("Custom.144.5x72")),
+        ("Card", "printer:Custom.144.5x72\tLid", (144.5, 72.0), Some("Custom.144.5x72")),
+        // Sizes of a paper the dialog or the driver has keep their names, and that paper stays `letter`.
+        ("Card", "printer:Custom.612x792\tMy Letter", (612.0, 792.0), Some("Custom.612x792")),
+        ("Card", "printer:Custom.792x612\tFlyer", (792.0, 612.0), Some("Custom.792x612")),
+        ("Card", "letter", (612.0, 792.0), Some("Letter")),
+        ("Office", "a4", (595.28, 841.89), None),
+    ];
+    for (printer, media, (width, height), paper) in cases {
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "printer", json!(printer));
+        pump(&mut app);
+        assert!(try_set(&mut app, "media", json!("printer:Custom.2x2\tDot")).is_err(), "2 pt is under the smallest paper");
+        set(&mut app, "media", json!(media));
+        pump(&mut app);
+        if media.starts_with("printer:") {
+            let f = fields(&app);
+            assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(width), Some(height)), "{media}: {f}");
+        }
+        confirm(&mut app);
+        assert!(!is_open(&app), "{media}");
+        assert_eq!(sent.borrow_mut().pop(), Some(paper.map(str::to_owned)), "{printer}, {media}");
+    }
+}
+
+#[test]
+fn a_size_saved_in_macos_stays_chosen_on_another_printer() {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let services = Services { print: Some(Box::new(SavedPaperPrint(sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 60})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Custom.144.5x72\tLid"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Card"));
+    pump(&mut app);
+    assert_eq!(fields(&app)["media"], "printer:Custom.144.5x72\tLid");
+    confirm(&mut app);
+    assert_eq!(*sent.borrow(), [Some("Custom.144.5x72".to_string())]);
+}
+
 #[test]
 fn windows_paper_sizes_are_read_in_hundredths_of_an_inch() {
     let out = "1\tLetter\t850\t1100\r\n\

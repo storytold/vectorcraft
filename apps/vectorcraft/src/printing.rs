@@ -332,12 +332,15 @@ impl<T: Send + 'static> CatalogLookup<T> {
     }
 }
 
-/// Look up only an installed printer's own name.
+/// Look up only an installed printer's own name. The sizes the user saved in macOS (Manage Custom Sizes) follow the
+/// driver's; there are none on other systems.
 fn installed_papers(printer: &str) -> Vec<Paper> {
     if printer.is_empty() || !system::printers().iter().any(|p| p.name == printer) {
         return Vec::new();
     }
-    system::papers(printer)
+    let mut papers = system::papers(printer);
+    vectorcraft_ui_egui::print::add_saved_papers(&mut papers, craft::print::mac_custom_papers().into_iter().map(|p| (p.name, p.width, p.height)));
+    papers
 }
 
 /// The status after the job `title` went to `printer` (the default one without a name), with the

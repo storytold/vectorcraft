@@ -226,10 +226,11 @@ pub enum PrinterLookup<T> {
     Pending,
 }
 
-/// A paper size a printer's driver offers.
+/// A paper size a printer's driver offers, or one the user saved in macOS ([`add_saved_papers`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Paper {
-    /// The driver's keyword for it (`Letter`, `CR80`), or its form name on Windows (the number when unnamed).
+    /// The driver's keyword for it (`Letter`, `CR80`), or its form name on Windows (the number when unnamed). A saved
+    /// size's is CUPS's custom size and its name, tab-separated ([`Paper::saved_keyword`]).
     pub key: String,
     /// What the driver calls it (`US Letter`); the keyword when it gives no name.
     pub label: String,
@@ -237,6 +238,14 @@ pub struct Paper {
     pub width: f64,
     /// Height in points.
     pub height: f64,
+}
+
+impl Paper {
+    /// CUPS's keyword (`Custom.144x216`) for a size the user saved in macOS; `None` for a driver's paper.
+    pub fn saved_keyword(&self) -> Option<&str> {
+        let (keyword, _) = self.key.split_once('\t')?;
+        (keyword.starts_with("Custom.") && is_paper_keyword(keyword)).then_some(keyword)
+    }
 }
 
 /// Most sizes kept from one driver; a PPD is a text file from the printer vendor.
@@ -251,6 +260,15 @@ fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
     let fits = PAPER_SIDE.contains(&paper.width) && PAPER_SIDE.contains(&paper.height);
     if fits && papers.len() < MAX_PAPERS && papers.iter().all(|p| p.key != paper.key) {
         papers.push(Paper { label: paper.label.chars().take(MAX_PAPER_LABEL).collect(), ..paper });
+    }
+}
+
+/// Add the sizes the user `saved` in macOS under Manage Custom Sizes, as (name, width, height) in points, after the
+/// driver's `papers`. The same limits as [`ppd_papers`] apply. The name is in the key too, so sizes saved under two
+/// names stay two choices.
+pub fn add_saved_papers(papers: &mut Vec<Paper>, saved: impl IntoIterator<Item = (String, f64, f64)>) {
+    for (label, width, height) in saved {
+        push_paper(papers, Paper { key: format!("Custom.{width}x{height}\t{label}"), label, width, height });
     }
 }
 
