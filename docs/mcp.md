@@ -17722,17 +17722,18 @@ Besides SVG, Copy offers other apps PNG and PDF of the copied objects, and their
 Windows app it also offers an enhanced metafile (EMF), the format Windows office and drawing apps paste as vector art.
 On Windows, Copy and Cut put the SVG, PDF, EMF and PNG on the clipboard in that order and the text last, after
 VectorCraft's own copy and the Craft apps' objects. A program that pastes the first format it knows finds the EMF
-before the bitmap. The EMF writes transparent solid fills and strokes opaque and leaves out blending modes and opacity
-masks, which the PNG keeps. When the EMF can't show the copied art as it looks for one of these reasons or another the
-status bar notes, such as gradients written as one color, the PNG goes before it. Type written as outlines and patterns
-written as their tiles are noted too, but look the same, so the EMF stays first.
+before the bitmap. The EMF writes partly transparent solid fills and strokes opaque and leaves out blending modes and
+opacity masks, which the PNG keeps; fills and strokes at 0% opacity are left out of both. When the EMF can't show the
+copied art as it looks for one of these reasons or another the status bar notes, such as inline graphics left out of
+type, the PNG goes before it. Type written as outlines and patterns written as their tiles are noted too, but look the
+same, so the EMF stays first.
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
 preferences: `text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it
 embeds total at most 1 MiB, so a paste never reads a photo back as text, #2213), `image/svg+xml`
 (`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default), `image/emf` (where the system clipboard carries enhanced
-metafiles: the Windows app; after `image/png` when it can't show the art as it looks) and `image/png` (always; PDF, EMF and PNG need objects with an area). For a caller with
-read roots, the list leaves out `image/svg+xml`, and the SVG markup as `text/plain`, when
-`clipboard.exportSvg` would refuse the SVG. The source document determines the SVG's `width` and `height` units.
+metafiles: the Windows app; after `image/png` when it can't show the art as it looks) and `image/png` (always; PDF, EMF
+and PNG need objects with an area). For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG
+markup as `text/plain`, when `clipboard.exportSvg` would refuse the SVG. The source document determines the SVG's `width` and `height` units.
 Millimeters, centimeters, inches, picas and points use `mm`, `cm`, `in`, `pc` and `pt`, respectively. Feet,
 feet and inches, and yards use `in`. Meters use `cm`. Q and Ha use `mm`. Pixel documents use unitless lengths.
 Each one but the EMF has a query command:

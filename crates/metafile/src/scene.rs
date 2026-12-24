@@ -13,7 +13,9 @@ use kurbo::PathEl;
 use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::{BlendMode, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
-use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{
+    AppearanceItem, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes,
+};
 use vectorcraft_effects::stroke;
 
 use craft_metafile::write::Image;
@@ -45,6 +47,13 @@ const TOO_MANY_GRADIENT_PIXELS: &str = "gradients past 64,000,000 pixels in all 
 const TEXT_OUTLINES: &str = "type is written as outlines: it can't be searched, selected or read aloud as text";
 const PATTERN_TILES: &str = "pattern fills are written as their tiles, one shape each";
 const PATTERN_SHAPES: &str = "pattern fills are written as their tiles, one shape for each part of the tile";
+const INLINE_GRAPHICS: &str = "inline graphics in type are left out";
+const COLORED_IMAGES: &str = "images colored with a fill are written in their own colors";
+const OVERLAPPING_IMAGES: &str = "the opacity of an object with overlapping images or gradients is applied to each of them";
+const KNOCKOUT: &str = "knockout groups are written without their knockout";
+const NESTED: &str = "symbols nested more than 8 deep are left out, and brush strokes that deep are written plain";
+/// Most images compared with one another for [`OVERLAPPING_IMAGES`]; more count as overlapping.
+pub(crate) const MAX_COMPARED_IMAGES: usize = 1_000;
 /// A stroke whose outline could not be filled was drawn with the original pen settings.
 const STROKE_PEN: &str = "a stroke whose outline could not be filled was written with a plain pen";
 /// How far (points) art may lie past a convex clip, or a pattern's art past its tile, and still
@@ -53,8 +62,8 @@ const INSIDE_TOL: f64 = 1e-6;
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
-/// The warning about how distorted images are written.
-pub(crate) const DISTORTED_IMAGES_NOTE: &str = DISTORTED_IMAGES;
+/// The warnings about how images are written, which don't apply where images are left out.
+pub(crate) const IMAGE_NOTES: [&str; 2] = [DISTORTED_IMAGES, COLORED_IMAGES];
 
 /// Whether a picture written with `warning` shows the art as it looks: type written as outlines and
 /// patterns written as their tiles are drawn the same. Any other warning counts as a difference that
@@ -110,6 +119,27 @@ pub(crate) enum Op {
 
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// Whether two images of `ops` may cover the same place, by their boxes (clips not considered).
+/// More than [`MAX_COMPARED_IMAGES`] count as overlapping.
+pub(crate) fn images_overlap(ops: &[Op]) -> bool {
+    let mut boxes: Vec<Rect> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Image { image, xf, .. } => Some(xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(image.width), f64::from(image.height)))),
+            _ => None,
+        })
+        .take(MAX_COMPARED_IMAGES + 1)
+        .collect();
+    if boxes.len() > MAX_COMPARED_IMAGES {
+        return true;
+    }
+    boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    boxes.iter().enumerate().any(|(i, a)| {
+        let mut beside = boxes.iter().skip(i + 1).take_while(|b| b.x0 + INSIDE_TOL < a.x1);
+        beside.any(|b| a.y0 + INSIDE_TOL < b.y1 && b.y0 + INSIDE_TOL < a.y1)
+    })
 }
 
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
@@ -297,7 +327,7 @@ impl<'a> Scene<'a> {
             return;
         }
         stroke::note_baked_lobe_fallback(n);
-        let (painted, cropped) = (self.painted, self.cropped);
+        let (first, painted, cropped) = (self.ops.len(), self.painted, self.cropped);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         let raster = self.raster;
@@ -319,7 +349,10 @@ impl<'a> Scene<'a> {
                 }
                 self.shape(n, &bp, *rule);
             }
-            NodeKind::Text(_) => {
+            NodeKind::Text(t) => {
+                if t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|a| self.symbols.symbol(&a.symbol).is_some()) {
+                    self.warn(INLINE_GRAPHICS);
+                }
                 if let Some(o) = vectorcraft_effects::outline_text(n) {
                     self.node(&o, true);
                     if self.painted > painted {
@@ -345,9 +378,13 @@ impl<'a> Scene<'a> {
                 }
                 None => self.image(&self.doc.shown_image(n, im)),
             },
+            NodeKind::SymbolInstance { symbol, .. } if self.nest >= MAX_NEST => {
+                if self.symbols.symbol(symbol).is_some() {
+                    self.warn(NESTED);
+                }
+            }
             NodeKind::SymbolInstance { symbol, xf } => {
                 if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
-                    && self.nest < MAX_NEST
                     && let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n)
                     && let Some(art) =
                         if self.clips { self.doc.place_symbol_art(symbol, &art, *xf) } else { self.doc.place_symbol_art_unclipped(symbol, &art, *xf) }
@@ -380,6 +417,29 @@ impl<'a> Scene<'a> {
         self.opacity = opacity;
         self.raster = raster;
         self.note_losses(n, self.painted > painted, self.cropped > cropped);
+        self.note_group_losses(n, first, self.painted - painted);
+    }
+
+    /// Warn when the writer draws the parts of `n`, `painted` of them from operation `first` on,
+    /// one over another where the renderer first makes one picture of them: a see-through object
+    /// whose images show through one another, and a knockout group.
+    fn note_group_losses(&mut self, n: &Node, first: usize, painted: usize) {
+        if painted < 2 {
+            return;
+        }
+        // The pieces of one distorted image lie side by side. Paths are written opaque, with their
+        // own warning, and a format without clips writes images opaque too.
+        if self.clips
+            && n.opacity < OPAQUE
+            && !matches!(n.kind, NodeKind::Image(_))
+            && !self.warned(OVERLAPPING_IMAGES)
+            && self.ops.get(first..).is_some_and(images_overlap)
+        {
+            self.warn(OVERLAPPING_IMAGES);
+        }
+        if n.knockout == Knockout::On && vectorcraft_doc::blend::knockout_shows(n) {
+            self.warn(KNOCKOUT);
+        }
     }
 
     /// A container's children. A clipping container's first child clips the rest (its fill paints
@@ -435,6 +495,14 @@ impl<'a> Scene<'a> {
         }
         if painted && n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(MASKS);
+        }
+        // An image colorized while its pixels take the paint (`colorize`); a preview may not.
+        if painted
+            && let NodeKind::Image(im) = &n.kind
+            && n.extras().colorize.as_deref().is_some_and(|p| p.color().is_some())
+            && self.doc.image_blob(&self.doc.shown_image(n, im)).is_none_or(ImageBlob::takes_colorize)
+        {
+            self.warn(COLORED_IMAGES);
         }
         // Asked until the first warning: it can take the art of brushes.
         if !self.warned(RASTER_FX) {
@@ -657,6 +725,9 @@ impl<'a> Scene<'a> {
             self.nest -= 1;
             self.opacity = opacity;
             return;
+        }
+        if self.nest >= MAX_NEST && self.brush(st).is_some() {
+            self.warn(NESTED);
         }
         // A pen paints one colour along the path itself: anything else is the stroke's outline,
         // filled.

@@ -852,6 +852,109 @@ fn a_metafile_says_whether_it_changes_the_look_of_the_art() {
     assert!(out.changes_look, "an image left out: {:?}", out.warnings);
 }
 
+/// An inline graphic of a symbol the document has is reported, as a visible difference; one whose
+/// symbol is missing draws nothing anywhere and is not.
+#[test]
+fn inline_graphics_left_out_of_type_change_its_look() {
+    for symbol in ["Dot", "Missing"] {
+        let style = CharStyle { fill: red(), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(10.0, 50.0), "Hi", style.clone());
+        t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(symbol), style));
+        let mut d = doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]);
+        let dot = path(shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), blue(), Paint::None, 0.0);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+        let out = emf(&d);
+        let left_out = symbol == "Dot";
+        assert_eq!(out.warnings.iter().any(|w| w.contains("inline graphics")), left_out, "{symbol}: {:?}", out.warnings);
+        assert_eq!(out.changes_look, left_out, "{symbol}: {:?}", out.warnings);
+    }
+}
+
+/// An image colored with a fill is written in its own colors, which is reported where the image is
+/// written and not for the shapes of a CMX file, which leave images out.
+#[test]
+fn an_image_colored_with_a_fill_changes_its_look() {
+    for colored in [false, true] {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let mut image = image_node(&mut d, png(4, 4, [90, 90, 90, 255]), 4, 4, Affine::translate((20.0, 20.0)));
+        if colored {
+            image.extras_mut().colorize = Some(Box::new(red()));
+        }
+        add(&mut d, image);
+        let out = emf(&d);
+        assert_eq!(out.changes_look, colored, "{:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w.contains("colored with a fill")), colored, "{:?}", out.warnings);
+        let shapes = painted_layers(&d, d.artboards[0].rect).unwrap();
+        assert!(shapes.images && shapes.warnings.is_empty(), "{:?}", shapes.warnings);
+    }
+}
+
+/// The images of a see-through group show through one another only in the metafile, and only where
+/// they overlap. A knockout group with a see-through image differs as well.
+#[test]
+fn overlapping_images_of_a_group_drawn_as_one_picture_change_its_look() {
+    for (what, at, opacity, knockout, warning) in [
+        ("opaque", 10.0, 1.0, false, None),
+        ("see-through", 10.0, 0.5, false, Some("overlapping images")),
+        ("see-through, side by side", 40.0, 0.5, false, None),
+        ("knockout", 10.0, 1.0, true, Some("knockout")),
+    ] {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let below = image_node(&mut d, png(20, 20, [255, 0, 0, 255]), 20, 20, Affine::IDENTITY);
+        let mut above = image_node(&mut d, png(20, 20, [0, 0, 255, 255]), 20, 20, Affine::translate((at, 0.0)));
+        if knockout {
+            above.opacity = 0.5;
+        }
+        let mut group = Node::group(NodeId(0), vec![Arc::new(below), Arc::new(above)]);
+        group.opacity = opacity;
+        group.knockout = if knockout { vectorcraft_doc::Knockout::On } else { vectorcraft_doc::Knockout::Neutral };
+        add(&mut d, group);
+        let out = emf(&d);
+        assert_eq!(out.changes_look, warning.is_some(), "{what}: {:?}", out.warnings);
+        assert!(warning.is_none_or(|warning| out.warnings.iter().any(|w| w.contains(warning))), "{what}: {:?}", out.warnings);
+    }
+}
+
+/// Past the number of images compared with one another, images count as overlapping.
+#[test]
+fn many_images_count_as_overlapping_without_comparing_them() {
+    use crate::scene::{MAX_COMPARED_IMAGES, Op, images_overlap};
+    let image = Arc::new(craft_metafile::write::Image { width: 1, height: 1, rgba: vec![0, 0, 0, 255] });
+    let apart = |n: usize| -> Vec<Op> {
+        (0..n).map(|i| Op::Image { image: image.clone(), xf: Affine::translate((2.0 * i as f64, 0.0)), opacity: 0.5 }).collect()
+    };
+    assert!(!images_overlap(&apart(MAX_COMPARED_IMAGES)));
+    assert!(images_overlap(&apart(MAX_COMPARED_IMAGES + 1)));
+}
+
+/// Art in symbols nested past the writer's limit is left out, and a brush stroke at the limit is
+/// written plain: both are reported as visible differences. One level less is written whole.
+#[test]
+fn symbols_and_brushes_nested_past_the_limit_change_the_look() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let square = || path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), red(), Paint::None, 0.0);
+    let mut brushed = path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), Paint::None, red(), 1.0);
+    brushed.appearance.stroke_mut().unwrap().brush = Some("Dots".into());
+    // How many symbols deep the art is, the most the writer holds first.
+    for (what, art, deepest) in [("a fill", square(), 8), ("a brush stroke", brushed, 7)] {
+        for depth in [deepest, deepest + 1] {
+            let instance = |i: usize| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: format!("S{i}"), xf: Affine::IDENTITY });
+            let mut d = doc_with(100.0, 100.0, vec![]);
+            let dot = path(shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), blue(), Paint::None, 0.0);
+            store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art: dot, ..Default::default() }) }]);
+            for i in 1..=depth {
+                let art = if i == 1 { art.clone() } else { instance(i - 1) };
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: format!("S{i}"), art: Arc::new(art) });
+            }
+            add(&mut d, instance(depth));
+            let out = emf(&d);
+            let past = depth > deepest;
+            assert_eq!(out.warnings.iter().any(|w| w.contains("nested more than 8 deep")), past, "{what}, {depth} deep: {:?}", out.warnings);
+            assert_eq!(out.changes_look, past, "{what}, {depth} deep: {:?}", out.warnings);
+        }
+    }
+}
+
 /// A Zig Zag effect with its default settings.
 fn zig_zag() -> vectorcraft_doc::Effect {
     vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: Default::default(), visible: true }
