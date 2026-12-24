@@ -2,9 +2,7 @@ use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
     comparison_samples, non_printing_in, on_page, pixels_compared,
 };
-use super::plan::{
-    FlowedPathMatches, StoryReads, made_only, make_slots, only_empty_points_missing, plan, readable_all, same_page_characters, spelling,
-};
+use super::plan::{FlowedPathMatches, StoryReads, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
     TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
@@ -58,6 +56,7 @@ pub(super) const PAGE_MOVE: Scaling = Scaling {
     pattern_frame: None,
     keep_fit_when_flat: false,
     repeater_extent: false,
+    keep_box_angle: false,
 };
 
 /// The page (`visible`, the file read as its page) and the place of its area in the layers'
@@ -765,7 +764,7 @@ pub(super) fn build_weighing(
     }
     match frame {
         Some(frame) => {
-            let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths);
+            let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths).with_reflow(reflow);
             view.restyled(&restyled, frame.rect);
             // The placed files' other placement starts from the layers as read: which text the page
             // doesn't draw is weighed again with the images there, since an image that covered a
@@ -775,13 +774,15 @@ pub(super) fn build_weighing(
             let unseen_note = |n: usize| (n > 0).then(|| format!("{n} {UNSEEN_TEXT}"));
             match compare(&frame, &mut view, &doc, reflow) {
                 // Placed files at the other point their data gives, where that draws closer to the
-                // page: a small image in the wrong place differs too little to fail.
+                // page: a small image in the wrong place differs too little to fail. Each is weighed in
+                // the colors that it passes the page check in.
                 Ok(note) => {
                     let closer = other.and_then(|mut other| {
                         let unseen = prune_unseen(&frame, &mut view, &mut other, reflow);
+                        let note = compare(&frame, &mut view, &other, reflow).ok()?;
                         let closer = view.difference_on_every_page(&other, frame.rect, reflow).any
                             < view.difference_on_every_page(&doc, frame.rect, reflow).any;
-                        closer.then(|| compare(&frame, &mut view, &other, reflow).ok()).flatten().map(|note| (other, unseen, note))
+                        closer.then_some((other, unseen, note))
                     });
                     match closer {
                         Some((other, unseen, note)) => {
@@ -1949,8 +1950,11 @@ fn reid_page_art_masks(doc: &mut Document, source: &Node) -> Node {
 
 /// What goes into each of `infos`' slots, and whether the type is all made from the file's text
 /// document. When the text document makes the type of every text object that shows and outlines
-/// aren't requested, each slot takes its own made type. The comparison uses `own` to get the
-/// shown page text outside placed files and visible symbol instances' type. Type laid out again
+/// aren't requested, each slot takes its own made type. A shown text object of a blank story has no
+/// type to make, so it doesn't stop that: it takes only page type that no made type takes
+/// ([`made_only`]). When there are blank stories, the type isn't all made if a blank story's slot
+/// takes page type or no made type has words. The comparison uses `own` to get the shown page text
+/// outside placed files and visible symbol instances' type. Type laid out again
 /// may differ from the page's, including when the file's font isn't installed. Otherwise see
 /// [`plan`], which matches slots by position using the supplied shown and hidden page lists.
 /// Returns an error before matching if the plan needs the shown list and it still contains type
@@ -1965,24 +1969,14 @@ fn slot_content(
     made: Vec<Option<super::plan::Made>>,
 ) -> Result<(Vec<Content>, bool, FlowedPathMatches), String> {
     instances.check_hidden(infos, &made, pages[1])?;
-    let all = readable_all(infos, &made);
-    if let Some(own) = own.filter(|_| all || only_empty_points_missing(infos, stories, &made)) {
+    if let Some(own) = own.filter(|_| made_or_blank(infos, stories, &made)) {
         let own = own()?;
-        if all {
-            let (mut content, flowed) = made_only(infos, stories, made, [&own, pages[1]], notes);
-            settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
-            return Ok((content, true, flowed));
-        }
-        // A blank point can take otherwise unclaimed page type. Only leave it empty
-        // when the made type accounts for the page both in spelling and in position.
-        if !own.is_empty() && infos.len().saturating_mul(own.len()) <= MAX_PAIRS && same_page_characters(infos, &made, &own) {
-            let mut checks = Vec::new();
-            let (mut content, flowed) = made_only(infos, stories, made.clone(), [&own, pages[1]], &mut checks);
-            if checks.is_empty() {
-                settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
-                return Ok((content, true, flowed));
-            }
-        }
+        let (all, words) = (readable_all(infos, &made), shows_made_words(infos, &made));
+        let (mut content, flowed) = made_only(infos, stories, made, [&own, pages[1]], notes);
+        let from_page = |(i, c): (&SlotInfo, &Content)| i.shown && i.look.is_none() && matches!(c, Content::Page(parts) if !parts.is_empty());
+        let all_made = all || (words && !infos.iter().zip(&content).any(from_page));
+        settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
+        return Ok((content, all_made, flowed));
     }
     // The page's type is matched with every text object whose type isn't made, and weighed against
     // where every made one draws: that has its limits (the slots of type that looks draw are within
@@ -3545,6 +3539,47 @@ mod candidate_tests {
         assert_eq!(super::super::compare::take_reference_page_draws(), 1);
         let shown = page_boards(&doc, &page, first, &pages).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
         assert_eq!(shown, Some(vec![0.0, 150.0]));
+    }
+
+    /// A page in CMYK shows the artboard of an RGB document whose art draws like it blended in inks:
+    /// a green screened over a gray of black ink leaves no ink there, and is a light green in screen
+    /// colors, in which another artboard, with a smaller white square, draws more like the page. The
+    /// first page and a later one each find it.
+    #[test]
+    fn a_cmyk_page_shows_the_artboard_that_draws_like_it_blended_in_inks() {
+        use vectorcraft_color::{BlendMode, Color};
+        use vectorcraft_doc::ColorMode;
+        let gray = Color::cmyk(0.0, 0.0, 0.0, 0.6);
+        let (green, white) = (Color::cmyk(1.0, 0.0, 1.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        // The gray artboard at `x`, with a square of `color` `inset` points inside it.
+        let art = |doc: &mut Document, x: f64, inset: f64, color: Color, blend: BlendMode| {
+            let layer = doc.layers[0].id;
+            for (inset, color, blend) in [(0.0, gray, BlendMode::Normal), (inset, color, blend)] {
+                let square = Rect::new(x, 0.0, x + 100.0, 100.0).inset(-inset);
+                let paint = vectorcraft_color::Paint::solid(color);
+                let look = vectorcraft_doc::Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0);
+                let mut node = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(square), look);
+                node.blend = blend;
+                doc.insert(Some(layer), usize::MAX, node).unwrap();
+            }
+        };
+        let board = |doc: &Document, x0: f64| vectorcraft_doc::Artboard { rect: Rect::new(x0, 0.0, x0 + 100.0, 100.0), ..doc.artboards[0].clone() };
+        let mut doc = Document::new(100.0, 100.0);
+        doc.artboards = [0.0, 150.0, 300.0].map(|x| board(&doc, x)).to_vec();
+        art(&mut doc, 150.0, 30.0, white, BlendMode::Normal);
+        art(&mut doc, 300.0, 20.0, green, BlendMode::Screen);
+        // One page, the middle of its gray without ink.
+        let mut page = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        art(&mut page, 0.0, 20.0, white, BlendMode::Normal);
+        let rect = page.artboards[0].rect;
+        assert_eq!(shown_artboard(&doc, &page, Page::Artboard, rect, |r| (r.width() - 100.0).abs() <= 0.5), 2);
+        // The same page after an empty one.
+        let mut pages = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        pages.artboards = [0.0, 120.0].map(|x| board(&pages, x)).to_vec();
+        art(&mut pages, 120.0, 20.0, white, BlendMode::Normal);
+        let rects: Vec<Rect> = pages.artboards.iter().map(|a| a.rect).collect();
+        let shown = page_boards(&doc, &pages, 0, &rects).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
+        assert_eq!(shown, Some(vec![0.0, 300.0]));
     }
 
     /// A linked image showing a placeholder (`XF`) waits on the page, whose PDF part draws its

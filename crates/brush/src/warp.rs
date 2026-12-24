@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point, Rect, SubPath, Vec2};
 use kurbo::ParamCurveNearest;
+use vectorcraft_doc::overprint::reshapes_only;
 use vectorcraft_doc::pattern::MaskScope;
-use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, ArrowAlign, Effect, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, WidthProfile};
 
 use crate::track::{Rng, Track, normal, tracks, tracks_at};
 use crate::{ArtBrush, ArtScale, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
@@ -55,6 +56,9 @@ struct Warp<'a> {
     /// The bounds that the owners of the art's masks had before their strokes were outlined, when
     /// they were ([`outline_profile_art`]).
     owners: Option<&'a MaskOwners>,
+    /// The width factor at a point of the art, for the strokes that follow it along their path
+    /// ([`tapers`]).
+    taper: Option<&'a dyn Fn(Point) -> f64>,
 }
 
 /// The bounds of the object that an opacity mask is on, by where the art of the mask is.
@@ -66,7 +70,8 @@ type MaskOwners = std::collections::HashMap<*const Node, Rect>;
 /// chords would take, the path is flattened with `flat_tol` (art space) and subdivided so no chord
 /// is longer than `max_du` along x, as it always was. Both routes also split the art where it
 /// crosses each of `breaks` (art x, in order), so a turn of the map there is not stepped over.
-/// Stroke widths scale by `width_scale`. Text, images and symbol instances can't bend and are
+/// Stroke widths scale by `width_scale`, and the strokes that taper take a width profile from
+/// `taper` ([`taper_rows`]). Text, images and symbol instances can't bend and are
 /// dropped. The art of a linked opacity mask, and of any mask of a design's copy in a graph
 /// ([`MaskScope`]), bends with the object it masks. An image, type or other object in it that can't
 /// bend moves, turns and scales as the bend does at its center ([`affine_at`]), as without it the
@@ -82,13 +87,17 @@ fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Nod
         warp.scope.transform(&mut out, a, false);
         return Some(out);
     }
-    let warp = Warp { scope: warp.scope.at(n), ..warp };
+    let taper = warp.taper.filter(|_| !redraws(&n.appearance.effects));
+    let warp = Warp { scope: warp.scope.at(n), taper, ..warp };
     let mut out = n.clone();
     out.appearance.scale_strokes(warp.width_scale);
     // Non-affine warps leave positioned gradients in source space. Move them into the
     // writer's coordinates. Affine placement already moves its gradients with the geometry.
     if warp.source_origin != Vec2::ZERO {
         out.appearance.transform_gradients(Affine::translate(-warp.source_origin));
+    }
+    if let Some(taper) = taper {
+        taper_rows(n, &mut out.appearance, f, taper, warp);
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
@@ -643,6 +652,7 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
             scope: MaskScope::default(),
             masks: None,
             owners: None,
+            taper: None,
         },
     )
 }
@@ -670,20 +680,20 @@ impl WidthVariation<'_> {
     }
 }
 
-/// Sample authored knots explicitly, including both limits of steps and the closed profile seam.
-fn profile_marks(stroke: &StrokeLayer, t: &Track, profile: &vectorcraft_doc::WidthProfile) -> Vec<f64> {
-    let l = t.len();
+/// Sample authored knots explicitly, including both limits of steps and the closed profile seam, on
+/// a subpath `l` long.
+fn profile_marks(stroke: &StrokeLayer, (l, closed): (f64, bool), profile: &WidthProfile) -> Vec<f64> {
     let mut marks = Vec::new();
     let mut add = |p: f64| {
         let s = p * l;
         marks.push(s);
-        if t.closed {
+        if closed {
             marks.extend([s - l, s + l]);
         }
     };
     let mut points = profile.points.iter().peekable();
     while let Some(&(p, _, _)) = points.next() {
-        let at = stroke.path_t(p, t.closed);
+        let at = stroke.path_t(p, closed);
         if points.peek().is_some_and(|next| (next.0 - p).abs() <= 1e-7) {
             add(at - 1e-6);
             add(at + 1e-6);
@@ -691,7 +701,7 @@ fn profile_marks(stroke: &StrokeLayer, t: &Track, profile: &vectorcraft_doc::Wid
             add(at);
         }
     }
-    if t.closed {
+    if closed {
         let seam = stroke.profile_start_norm();
         add(seam - 1e-6);
         add(seam + 1e-6);
@@ -701,19 +711,222 @@ fn profile_marks(stroke: &StrokeLayer, t: &Track, profile: &vectorcraft_doc::Wid
     marks
 }
 
-fn active_profile(stroke: &StrokeLayer) -> Option<&vectorcraft_doc::WidthProfile> {
+fn active_profile(stroke: &StrokeLayer) -> Option<&WidthProfile> {
     stroke.profile.as_ref().filter(|_| stroke.brush_uses_width_profile)
 }
 
-fn profile_sides(stroke: &StrokeLayer, t: &Track, profile: &vectorcraft_doc::WidthProfile, s: f64) -> (f64, f64) {
-    let fraction = s / t.len();
-    let at = if t.closed { fraction.rem_euclid(1.0) } else { fraction.clamp(0.0, 1.0) };
-    if t.closed && (at - stroke.profile_start_norm()).abs() <= 1e-12 {
+/// The width factors of `profile` at the share `fraction` of a subpath's length.
+fn profile_sides(stroke: &StrokeLayer, closed: bool, profile: &WidthProfile, fraction: f64) -> (f64, f64) {
+    let at = if closed { fraction.rem_euclid(1.0) } else { fraction.clamp(0.0, 1.0) };
+    if closed && (at - stroke.profile_start_norm()).abs() <= 1e-12 {
         let (before, after) = profile.seam_limits();
         if fraction > 0.0 && at <= 1e-12 { before } else { after }
     } else {
-        profile.at(stroke.profile_t(at, t.closed))
+        profile.at(stroke.profile_t(at, closed))
     }
+}
+
+/// How far the profile of a stroke that tapers may be from the width it follows, as a share of its
+/// widest.
+const TAPER_TOL: f64 = 0.01;
+/// How far inside its ends a piece of the art reads the width there, as a share of the track's
+/// length. A width that steps right at an end is then the one on the piece's own side.
+const TAPER_INSET: f64 = 1e-6;
+/// Even steps along a stroke with a width profile of its own at which that profile is read.
+const TAPER_STEPS: usize = 32;
+/// Rounds of points added to the profile of a stroke that tapers.
+const TAPER_ROUNDS: u32 = 16;
+
+/// The subpath of `n` that its strokes can follow the brush stroke's width along. A path with several
+/// has none, since each of them reads a stroke's width profile from its own start.
+fn taper_path(n: &Node) -> Option<&SubPath> {
+    match &n.kind {
+        NodeKind::Path { path, .. } => match path.subpaths.as_slice() {
+            [one] => Some(one),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Can `row`, a stroke that is not outlined, taper along [`taper_path`]? One with a brush takes its
+/// size from that brush, and one with an effect that redraws its path would taper round the new one.
+/// Neither does one whose line ends where its arrowheads put it by its width: with
+/// [`ArrowAlign::Tip`], or with a cap that reaches past its end.
+fn tapers(row: &StrokeLayer) -> bool {
+    let plain_ends = (row.start_arrow.is_none() && row.end_arrow.is_none()) || (row.arrow_align == ArrowAlign::Extend && row.cap == LineCap::Butt);
+    row.visible && row.width.is_finite() && row.width > 0.0 && !row.paint.is_none() && row.brush.is_none() && plain_ends && !redraws(&row.effects)
+}
+
+/// Does a visible effect of `effects` replace the path it is on with another, as Offset Path and the
+/// Pathfinder effects do? Distortions and warps move the path's own points. What a plug-in draws is
+/// not known here.
+fn redraws(effects: &[Effect]) -> bool {
+    let has = |id: &str, prefixes: &[&str]| prefixes.iter().any(|p| id.starts_with(p));
+    effects
+        .iter()
+        .filter(|e| e.visible)
+        .any(|e| has(&e.id, &["pathfinder.", "plugin."]) || (reshapes_only(&e.id) && !has(&e.id, &["distort.", "warp."])))
+}
+
+/// Scale by `k` the strokes in `out`, but with `taper` not those that [`tapers`] holds for.
+fn scale_rows(out: &mut Appearance, k: f64, taper: bool) {
+    for item in &mut out.items {
+        if let AppearanceItem::Stroke(st) = item
+            && !(taper && tapers(st))
+        {
+            st.width *= k;
+            if let Some(dash) = &mut st.dash {
+                dash.scale(k);
+            }
+        }
+    }
+}
+
+/// Give the strokes in `out`, the appearance of `n`, that taper a width profile that follows `taper`
+/// where `f` puts their path, times the profile they have. The arrowheads follow the width at their
+/// ends.
+fn taper_rows(n: &Node, out: &mut Appearance, f: &dyn Fn(Point) -> Point, taper: &dyn Fn(Point) -> f64, warp: Warp<'_>) {
+    let Some(path) = taper_path(n) else { return };
+    let mut rows: Vec<&mut StrokeLayer> = out
+        .items
+        .iter_mut()
+        .filter_map(|item| match item {
+            AppearanceItem::Stroke(st) if tapers(st) => Some(st),
+            _ => None,
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    let Some(line) = TaperLine::new(path, f, taper, warp) else { return };
+    for st in &mut rows {
+        line.widen(st, taper);
+    }
+}
+
+/// One subpath of the art as a stroke that tapers reads it: points along it, closed back to the
+/// start, each with its share of the subpath's length where the bend puts it and the width factor
+/// there.
+struct TaperLine {
+    points: Vec<TaperPoint>,
+    closed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TaperPoint {
+    p: Point,
+    placed: f64,
+    factor: f64,
+}
+
+impl TaperLine {
+    /// `None` where [`warp_path`] would leave the subpath out.
+    fn new(sp: &SubPath, f: &dyn Fn(Point) -> Point, taper: &dyn Fn(Point) -> f64, warp: Warp<'_>) -> Option<Self> {
+        let mut art = densified(sp, warp.flat_tol, warp.max_du, warp.breaks)?;
+        if sp.closed {
+            art.push(*art.first()?);
+        }
+        let mut points: Vec<TaperPoint> = vec![];
+        let mut last: Option<Point> = None;
+        let mut placed = 0.0;
+        for p in art {
+            let (q, factor) = (f(p), taper(p));
+            if !(q.is_finite() && factor.is_finite()) {
+                continue;
+            }
+            placed += last.map_or(0.0, |before| q.distance(before));
+            last = Some(q);
+            points.push(TaperPoint { p, placed, factor: factor.max(0.0) });
+        }
+        if points.len() < 2 {
+            return None;
+        }
+        // A subpath of no length is a dot, drawn at the width where it starts.
+        for point in &mut points {
+            point.placed = if placed > 1e-12 { point.placed / placed } else { 0.0 };
+        }
+        Some(Self { points, closed: sp.closed })
+    }
+
+    /// The point at the share `placed` of the subpath's length where the bend puts it.
+    fn at(&self, placed: f64, taper: &dyn Fn(Point) -> f64) -> Option<TaperPoint> {
+        let i = self.points.partition_point(|q| q.placed < placed);
+        let (a, b) = (self.points.get(i.checked_sub(1)?)?, self.points.get(i)?);
+        let p = a.p.lerp(b.p, (placed - a.placed) / (b.placed - a.placed));
+        let factor = taper(p).max(0.0);
+        factor.is_finite().then_some(TaperPoint { p, placed, factor })
+    }
+
+    /// Make `st` as wide as `taper` along this subpath. A width profile that `st` has is read along
+    /// the bent path, as it is on a stroke that does not taper.
+    fn widen(&self, st: &mut StrokeLayer, taper: &dyn Fn(Point) -> f64) {
+        let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else { return };
+        let widest = self.points.iter().map(|q| q.factor).fold(0.0, f64::max);
+        let mut points = self.points.clone();
+        if let Some(own) = &st.profile {
+            let even = (1..TAPER_STEPS).map(|i| i as f64 / TAPER_STEPS as f64);
+            let marks = profile_marks(st, (1.0, self.closed), own).into_iter().chain(even).filter(|u| *u > 0.0 && *u < 1.0);
+            points.extend(marks.filter_map(|u| self.at(u, taper)));
+            points.sort_by(|a, b| a.placed.total_cmp(&b.placed));
+        }
+        // Each point with the factors of the stroke's own profile there.
+        let points: Vec<(TaperPoint, (f64, f64))> =
+            points.into_iter().map(|q| (q, st.profile.as_ref().map_or((1.0, 1.0), |own| profile_sides(st, self.closed, own, q.placed)))).collect();
+        // The dashes scale by the mean width over the area painted, so stretches that paint little or
+        // nothing hardly count. Between two points the taper and the own width run straight.
+        let (mut area, mut square) = (0.0, 0.0);
+        for w in points.windows(2) {
+            let [(q0, own0), (q1, own1)] = w else { continue };
+            let (run, a, b) = (q1.placed - q0.placed, q0.factor, q1.factor);
+            let (u, v) = ((own0.0 + own0.1).max(0.0) / 2.0, (own1.0 + own1.1).max(0.0) / 2.0);
+            area += run * (a * (2.0 * u + v) + b * (u + 2.0 * v)) / 6.0;
+            square += run * (u * (3.0 * a * a + 2.0 * a * b + b * b) + v * (a * a + 2.0 * a * b + 3.0 * b * b)) / 12.0;
+        }
+        if let Some(dash) = &mut st.dash {
+            dash.scale(if area > 0.0 { square / area } else { widest });
+        }
+        // The profile is a share of the widest width, as what paints the stroke takes its box from
+        // the stroke's own width.
+        st.width *= widest;
+        if self.points.iter().all(|q| (q.factor - first.factor).abs() <= 1e-9 * widest) {
+            return;
+        }
+        let samples: Vec<(f64, f64, f64)> =
+            points.iter().map(|(q, (left, right))| (q.placed, left * q.factor / widest, right * q.factor / widest)).collect();
+        st.profile = Some(profile_through(&samples));
+        st.profile_start = 0.0;
+        st.arrow_scale = (st.arrow_scale.0 * first.factor / widest, st.arrow_scale.1 * last.factor / widest);
+    }
+}
+
+/// A width profile through `samples` (position, left, right, in order), with as few of them as keep
+/// its curve within [`TAPER_TOL`] of the others, at most [`MAX_WIDTH_BREAKS`].
+fn profile_through(samples: &[(f64, f64, f64)]) -> WidthProfile {
+    let tol = TAPER_TOL * samples.iter().map(|&(_, left, right)| left.max(right)).fold(0.0, f64::max);
+    let mut keep = vec![0, samples.len().saturating_sub(1)];
+    keep.dedup();
+    let through = |keep: &[usize]| WidthProfile { points: keep.iter().filter_map(|&i| samples.get(i)).copied().collect() };
+    for _ in 0..TAPER_ROUNDS {
+        let profile = through(&keep);
+        let off = |i: usize| {
+            samples.get(i).map_or(0.0, |&(t, left, right)| {
+                let (l, r) = profile.at(t);
+                (left - l).abs().max((right - r).abs())
+            })
+        };
+        // The sample farthest from the curve in each span between the kept ones.
+        let farthest = |w: &[usize]| (w[0] + 1..w[1]).map(|i| (off(i), i)).max_by(|a, b| a.0.total_cmp(&b.0));
+        let mut add: Vec<(f64, usize)> = keep.windows(2).filter_map(farthest).filter(|&(d, _)| d > tol).collect();
+        add.sort_by(|a, b| b.0.total_cmp(&a.0));
+        add.truncate(MAX_WIDTH_BREAKS.saturating_sub(keep.len()));
+        if add.is_empty() {
+            break;
+        }
+        keep.extend(add.into_iter().map(|(_, i)| i));
+        keep.sort_unstable();
+    }
+    through(&keep)
 }
 
 /// The cross-track extent used by explicit profiles. Flat artwork takes its span from
@@ -752,11 +965,11 @@ fn needs_stroke_line(row: &StrokeLayer) -> bool {
 }
 
 /// Prepare supported source stroke rows before warping. Keep the source node's compositing
-/// properties on the wrapper; the children paint in the original appearance order. Other strokes
-/// scale by `fallback` at the box of their object, those of clipping paths among them, which keep
-/// their shape. The bounds of `node` and of what it holds, where they have masks that move, are added
-/// to `owners`: the outlines change them. `outer` and `masked` are the scope and the masked object's
-/// bounds, as in [`widen_strokes`].
+/// properties on the wrapper; the children paint in the original appearance order. Other strokes,
+/// those of clipping paths among them, which keep their shape, taper as [`taper_rows`] has it, and
+/// those that can't scale by `fallback` at the box of their object. The bounds of `node` and of what
+/// it holds, where they have masks that move, are added to `owners`: the outlines change them.
+/// `outer` and `masked` are the scope and the masked object's bounds, as in [`widen_strokes`].
 fn outline_profile_art(
     node: &Node,
     fallback: &dyn Fn(Rect) -> f64,
@@ -765,7 +978,7 @@ fn outline_profile_art(
     outer: MaskScope,
     masked: Option<Rect>,
 ) -> Node {
-    let widened = || widen_strokes(node, fallback, outer, masked);
+    let widened = || widen_strokes(node, fallback, outer, masked, true);
     // Splitting an appearance into child paths can change object effects and knockout coverage.
     if !node.appearance.effects.is_empty() || node.knockout != vectorcraft_doc::Knockout::Neutral || node.knockout_shape {
         return widened();
@@ -787,7 +1000,7 @@ fn outline_profile_art(
         let clipped = *clip;
         for child in children.iter_mut() {
             *child = Arc::new(if clipped && child.is_clipping_path() {
-                widen_strokes(child, fallback, scope, masked)
+                widen_strokes(child, fallback, scope, masked, true)
             } else {
                 outline_profile_art(child, fallback, cache, owners, scope, masked)
             });
@@ -850,12 +1063,13 @@ fn outline_profile_art(
             };
             Node::path(NodeId(0), region, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() })
         } else {
-            let mut appearance = Appearance { items: vec![item.clone()], ..Appearance::default() };
-            appearance.scale_strokes(factor());
+            let appearance = Appearance { items: vec![item.clone()], ..Appearance::default() };
             let mut n = Node::path(NodeId(0), path.clone(), appearance);
             if let NodeKind::Path { rule: r, .. } = &mut n.kind {
                 *r = rule;
             }
+            let taper = taper_path(&n).is_some();
+            scale_rows(&mut n.appearance, factor(), taper);
             n
         };
         children.push(Arc::new(child));
@@ -900,7 +1114,18 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
     let mut owners = MaskOwners::default();
     let art = match width.outlines {
         Some(cache) => outline_profile_art(art, &factor, cache, &mut owners, scope, None),
-        None => widen_strokes(art, &factor, scope, None),
+        None => widen_strokes(art, &factor, scope, None, false),
+    };
+    let inset = (TAPER_INSET * t.len()).min((span.1 - span.0) / 2.0);
+    let taper = |p: Point| {
+        let s = along.at(p.x - x0);
+        width.mean(if (s - span.0).abs() < inset {
+            span.0 + inset
+        } else if (s - span.1).abs() < inset {
+            span.1 - inset
+        } else {
+            s
+        })
     };
     let scale = along.max_scale().max(cross.abs()).max(1e-6);
     let flat_tol = tolerance(b.height().max(b.width()) * scale) / scale;
@@ -927,6 +1152,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             scope,
             masks: None,
             owners: Some(&owners),
+            taper: width.outlines.is_some().then_some(&taper),
         },
     )
 }
@@ -973,8 +1199,9 @@ fn pen_breaks(marks: &[f64], (s0, s1): (f64, f64), widen: &dyn Fn(f64) -> f64, t
 /// `n` with the strokes of it and of everything inside it scaled by `factor` at the box of the
 /// object they belong to. An object that can't bend ([`keeps_kind`]) takes one factor for all it
 /// holds, at the box [`warp_node`] moves it by ([`placed_box`]). `outer` is the scope around `n`,
-/// and `masked` the bounds of the object an opacity mask is on, for the mask's art.
-fn widen_strokes(n: &Node, factor: &dyn Fn(Rect) -> f64, outer: MaskScope, masked: Option<Rect>) -> Node {
+/// and `masked` the bounds of the object an opacity mask is on, for the mask's art. With `taper`,
+/// the strokes that [`warp_node`] gives a width profile keep their width here ([`tapers`]).
+fn widen_strokes(n: &Node, factor: &dyn Fn(Rect) -> f64, outer: MaskScope, masked: Option<Rect>, taper: bool) -> Node {
     let k = placed_box(n).or(masked).map_or(1.0, factor);
     let mut out = n.clone();
     if keeps_kind(n) {
@@ -982,13 +1209,14 @@ fn widen_strokes(n: &Node, factor: &dyn Fn(Rect) -> f64, outer: MaskScope, maske
         return out;
     }
     let scope = outer.at(n);
-    out.appearance.scale_strokes(k);
+    let taper = taper && !redraws(&n.appearance.effects);
+    scale_rows(&mut out.appearance, k, taper && taper_path(n).is_some());
     if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } = &mut out.kind {
-        *children = children.iter().map(|c| Arc::new(widen_strokes(c, factor, scope, masked))).collect();
+        *children = children.iter().map(|c| Arc::new(widen_strokes(c, factor, scope, masked, taper))).collect();
     }
     map_mask(&mut out, scope, |art, scope| {
         let masked = Some(n.geometric_bounds().unwrap_or_default());
-        Some(widen_strokes(art, factor, scope, masked))
+        Some(widen_strokes(art, factor, scope, masked, taper))
     });
     out
 }
@@ -1058,7 +1286,7 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
         }
         let sides = |s: f64| {
             if let Some(p) = profile {
-                return profile_sides(stroke, &t, p, s);
+                return profile_sides(stroke, t.closed, p, s / l);
             }
             if light == heavy || width <= 0.0 {
                 return (1.0, 1.0);
@@ -1070,7 +1298,7 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
             (factor, factor)
         };
         let marks = match (profile, a.width_mode) {
-            (Some(p), _) => profile_marks(stroke, &t, p),
+            (Some(p), _) => profile_marks(stroke, (l, t.closed), p),
             (None, Some(m)) if light != heavy && width > 0.0 => pen_marks(stroke, m, l),
             _ => vec![],
         };
@@ -1591,7 +1819,9 @@ fn auto_corner(
     let diag = move |d: Vec2, y: f64| -y * normal(d).dot(bt) / d.dot(bt);
     // `u` along `d` from the corner and `y` across, moved from the straight line onto the path as
     // `u` goes from `from` to `far` (signed: negative before the corner; `from` is the corner or
-    // a point between it and `far`).
+    // a point between it and `far`), and the width factor there, read on the corner's side of `u`.
+    let inset = TAPER_INSET * t.len();
+    let mean_at = |u: f64| width.map_or(1.0, |w| w.mean(sc + u - u.signum() * inset.min(u.abs())));
     let on_path = move |d: Vec2, u: f64, y: f64, from: f64, far: f64| {
         let span = far - from;
         let w = if span.abs() > 1e-9 { ((u - from) / span).clamp(0.0, 1.0) } else { 0.0 };
@@ -1599,7 +1829,8 @@ fn auto_corner(
         let on_track = cross_at(sc + u, y);
         let across = at_corner + (on_track - at_corner) * w;
         let straight = p + d * u + normal(d) * across;
-        if w > 0.0 { straight.lerp(t.map(sc + u, across), w) } else { straight }
+        let placed = if w > 0.0 { straight.lerp(t.map(sc + u, across), w) } else { straight };
+        (placed, mean + (mean_at(u) - mean) * w)
     };
     // The most the diagonal is ahead of the corner, along either direction, within the band. Each
     // source stretches the side tile along to `len` where the band is too tall for the tile to
@@ -1638,7 +1869,7 @@ fn auto_corner(
     let stroke_scale = if outlined.is_some() { k } else { k * mean };
     // The diagonal moves each transverse slice by a different amount. Track the width breaks
     // at the source centerline and both edges, and let adaptive fitting follow the rest.
-    let warp = |f: &dyn Fn(Point) -> Point, track_span: (f64, f64), split: Option<f64>| {
+    let warp = |f: &dyn Fn(Point) -> (Point, f64), track_span: (f64, f64), split: Option<f64>| {
         let mut breaks = Vec::new();
         if let Some(width) = width.filter(|w| w.profile) {
             let (from, to) = track_span;
@@ -1671,9 +1902,10 @@ fn auto_corner(
             breaks.sort_by(f64::total_cmp);
             breaks.dedup();
         }
+        let taper = |q: Point| f(q).1;
         warp_node(
             corner_art,
-            f,
+            &|q| f(q).0,
             Warp {
                 flat_tol,
                 max_du,
@@ -1684,6 +1916,7 @@ fn auto_corner(
                 scope,
                 masks: None,
                 owners: Some(&owners),
+                taper: outlined.is_some().then_some(&taper),
             },
         )
     };
@@ -1732,18 +1965,20 @@ fn auto_corner(
             // Auto-Sliced masks each tile by the part of the outline of the box round its art
             // (strokes included), placed as the tile is, on its own side of the diagonal. A tile
             // squeezed along keeps its stroke width, so the box's margins at its ends grow by as
-            // much as the tile is squeezed.
+            // much as the tile is squeezed. A stroke that tapers is as wide at the far end as the path
+            // is there, so the margin at that end grows with it.
             let vb = art.visual_bounds().unwrap_or(*b);
             let grow = 1.0 / s.min(1.0);
-            let (x0, x1) = (b.x0 - (b.x0 - vb.x0).max(0.0) * grow, b.x1 + (vb.x1 - b.x1).max(0.0) * grow);
-            let corners = [(x0, vb.y0), (x1, vb.y0), (x1, vb.y1), (x0, vb.y1), (x0, vb.y0)].map(|(x, y)| Point::new(x, y));
-            let outline = |f: &dyn Fn(Point) -> Point| -> Vec<Point> {
+            let wider = |u: f64| if mean > 1e-9 { (mean_at(u) / mean).max(1.0) } else { 1.0 };
+            let outline = |f: &dyn Fn(Point) -> (Point, f64), (first, last): (f64, f64)| -> Vec<Point> {
+                let (x0, x1) = (b.x0 - (b.x0 - vb.x0).max(0.0) * grow * first, b.x1 + (vb.x1 - b.x1).max(0.0) * grow * last);
+                let corners = [(x0, vb.y0), (x1, vb.y0), (x1, vb.y1), (x0, vb.y1), (x0, vb.y0)].map(|(x, y)| Point::new(x, y));
                 let steps = (0..MASK_STEPS).map(|j| j as f64 / MASK_STEPS as f64);
-                corners.windows(2).flat_map(|w| steps.clone().map(move |s| w[0].lerp(w[1], s))).map(f).collect()
+                corners.windows(2).flat_map(|w| steps.clone().map(move |s| w[0].lerp(w[1], s))).map(|q| f(q).0).collect()
             };
-            let pieces =
-                first.and_then(|n| masked(n, &outline(&before), p, bt)).into_iter().chain(second.and_then(|n| masked(n, &outline(&after), p, -bt)));
-            (pieces.collect(), far)
+            let first = first.and_then(|n| masked(n, &outline(&before, (wider(-far), 1.0)), p, bt));
+            let second = second.and_then(|n| masked(n, &outline(&after, (1.0, wider(far))), p, -bt));
+            (first.into_iter().chain(second).collect(), far)
         }
     }
 }
@@ -1904,8 +2139,8 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             scale_at(pb.scale_mode.and_then(|m| PenAt::of(stroke, at / l).control(m)).unwrap_or(0.5))
         };
         let marks = pb.scale_mode.filter(|_| varies).map(|m| pen_marks(stroke, m, l));
-        let profile_marks = profile.map(|p| profile_marks(stroke, &t, p));
-        let sides = |s| profile.map_or((1.0, 1.0), |p| profile_sides(stroke, &t, p, s));
+        let profile_marks = profile.map(|p| profile_marks(stroke, (l, t.closed), p));
+        let sides = |s: f64| profile.map_or((1.0, 1.0), |p| profile_sides(stroke, t.closed, p, s / l));
         let profile_width = profile_marks.as_ref().map(|marks| WidthVariation {
             sides: &sides,
             outlines: outlines.as_ref(),
@@ -2276,6 +2511,7 @@ mod tests {
                     scope: MaskScope::default(),
                     masks: None,
                     owners: None,
+                    taper: None,
                 },
             );
             assert!(calls.get() <= allowed, "map {i} was called {} times, {allowed} allowed", calls.get());
@@ -2416,6 +2652,7 @@ mod tests {
                 scope: MaskScope::default(),
                 masks: None,
                 owners: None,
+                taper: None,
             };
             let out = warp_node(&n, f, warp).expect("the art is drawn");
             (*out.extras().mask.as_deref().expect("the mask is kept").art).clone()

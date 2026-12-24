@@ -1,4 +1,4 @@
-use super::{Edits, XNode, css_transform, roxmltree};
+use super::{Edits, UNCLIPPED, XNode, css_transform, roxmltree};
 use crate::SvgError;
 
 struct Element<'a, 'input>(XNode<'a, 'input>);
@@ -91,19 +91,23 @@ fn preserve_with_limit(
     }
     for node in xml.descendants().filter(XNode::is_element) {
         let mut declarations = String::new();
+        // The clip path that marks a group takes the place of its own: `none`, which may be `!important`.
+        let is_marked = edits.styles.get(&node.id()).is_some_and(|(_, _, written)| written.contains(UNCLIPPED));
+        let is_kept = |declaration: &simplecss::Declaration<'_>| !is_marked || declaration.name != "clip-path";
+        let style = node.attribute("style").unwrap_or_default();
         for rule in sheet.rules.iter().filter(|r| r.selector.matches(&Element(node))) {
-            for declaration in &rule.declarations {
+            for declaration in rule.declarations.iter().filter(|d| is_kept(d)) {
                 append(&mut declarations, declaration, &mut remaining)?;
             }
         }
-        if declarations.is_empty() {
+        if declarations.is_empty() && !(is_marked && style.contains("important")) {
             continue;
         }
-        for declaration in simplecss::DeclarationTokenizer::from(node.attribute("style").unwrap_or_default()) {
+        for declaration in simplecss::DeclarationTokenizer::from(style).filter(is_kept) {
             append(&mut declarations, &declaration, &mut remaining)?;
         }
         if let Some((_, _, previous)) = edits.styles.remove(&node.id()) {
-            declarations.push_str(&previous);
+            declarations.push_str(previous.strip_prefix(';').unwrap_or(&previous));
         }
         if let Some(attribute) = node.attributes().find(|a| a.name() == "style" && a.namespace().is_none()) {
             edits.list.push((attribute.range_value(), declarations));

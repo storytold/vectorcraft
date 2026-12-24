@@ -287,20 +287,20 @@ fn the_distribute_buttons_follow_align_to_artboard() {
         .map(|(x, w)| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": w, "height": 10})).unwrap()["id"].clone())
         .collect();
     app.run("select.set", json!({"ids": ids})).unwrap();
-    let lefts = |app: &VectorcraftApp| ids.iter().map(|id| left_edge(app, id)).collect::<Vec<_>>();
+    let lefts = |panel: &Panel| ids.iter().map(|id| left_edge(&panel.app(), id)).collect::<Vec<_>>();
     let mut panel = Panel::new(app, show);
     panel.click("Horizontal Distribute Left");
-    assert_eq!(lefts(&panel.app()), [10.0, 65.0, 120.0], "Align to Selection: {}", panel.app().ui.status);
+    assert_eq!(lefts(&panel), [10.0, 65.0, 120.0], "Align to Selection: {}", panel.app().ui.status);
     panel.app().run("edit.undo", json!({})).unwrap();
     // The objects are on artboard 0, and artboard 1 is the active one.
     panel.app().ui.align_to = AlignTo::Artboard;
     panel.app().view_mut().unwrap().artboard = 1;
     let (x0, x1) = (boards[1].x0, boards[1].x1);
     panel.click("Horizontal Distribute Left");
-    assert_eq!(lefts(&panel.app()), [x0, x0 + 90.0, x1 - 20.0], "the active artboard's edges: {}", panel.app().ui.status);
+    assert_eq!(lefts(&panel), [x0, x0 + 90.0, x1 - 20.0], "the active artboard's edges: {}", panel.app().ui.status);
     panel.app().run("edit.undo", json!({})).unwrap();
     panel.click("Horizontal Distribute Space");
-    assert_eq!(lefts(&panel.app()), [x0, x0 + 80.0, x1 - 20.0], "60 pt gaps: {}", panel.app().ui.status);
+    assert_eq!(lefts(&panel), [x0, x0 + 80.0, x1 - 20.0], "60 pt gaps: {}", panel.app().ui.status);
 }
 
 /// With a key object, the Align panel's Distribute Objects buttons send the Distribute Spacing
@@ -316,7 +316,7 @@ fn the_distribute_objects_buttons_send_the_spacing_with_a_key_object() {
         .map(|(x, w)| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": w, "height": 10})).unwrap()["id"].clone())
         .collect();
     app.run("select.set", json!({"ids": ids})).unwrap();
-    let lefts = |app: &VectorcraftApp| ids.iter().map(|id| left_edge(app, id)).collect::<Vec<_>>();
+    let lefts = |panel: &Panel| ids.iter().map(|id| left_edge(&panel.app(), id)).collect::<Vec<_>>();
     // The command and its `to` and `spacing` params (the app adds the active artboard).
     let sent = |app: &VectorcraftApp| {
         let (id, p) = app.session.journal.last().unwrap();
@@ -325,16 +325,16 @@ fn the_distribute_objects_buttons_send_the_spacing_with_a_key_object() {
     let mut panel = Panel::new(app, show);
     panel.click("Horizontal Distribute Left");
     assert_eq!(sent(&panel.app()), ("object.distribute".to_string(), json!("selection"), None), "no key object");
-    assert_eq!(lefts(&panel.app()), [10.0, 65.0, 120.0], "{}", panel.app().ui.status);
+    assert_eq!(lefts(&panel), [10.0, 65.0, 120.0], "{}", panel.app().ui.status);
     panel.app().run("edit.undo", json!({})).unwrap();
     panel.app().run("select.key", json!({"id": ids[1]})).unwrap();
     panel.click("Horizontal Distribute Left");
     assert_eq!(sent(&panel.app()), ("object.distribute".to_string(), json!("key"), Some(json!(0.0))));
-    assert_eq!(lefts(&panel.app()), [50.0; 3], "on the key's left edge: {}", panel.app().ui.status);
+    assert_eq!(lefts(&panel), [50.0; 3], "on the key's left edge: {}", panel.app().ui.status);
     panel.app().run("edit.undo", json!({})).unwrap();
     panel.app().ui.align_spacing = 15.0;
     panel.click("Horizontal Distribute Left");
-    assert_eq!(lefts(&panel.app()), [35.0, 50.0, 65.0], "15 pt apart: {}", panel.app().ui.status);
+    assert_eq!(lefts(&panel), [35.0, 50.0, 65.0], "15 pt apart: {}", panel.app().ui.status);
 }
 
 /// #2143: with a key guide, the Distribute Objects and Distribute Spacing buttons send the
@@ -351,7 +351,7 @@ fn the_distribute_buttons_send_the_spacing_with_a_key_guide() {
     app.run("select.set", json!({"ids": ids})).unwrap();
     app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
     app.run("select.key", json!({"guide": 0})).unwrap();
-    let lefts = |app: &VectorcraftApp| ids.iter().map(|id| left_edge(app, id)).collect::<Vec<_>>();
+    let lefts = |panel: &Panel| ids.iter().map(|id| left_edge(&panel.app(), id)).collect::<Vec<_>>();
     let sent = |app: &VectorcraftApp| {
         let (id, p) = app.session.journal.last().unwrap();
         (id.clone(), p["to"].clone(), p.get("spacing").cloned())
@@ -359,17 +359,17 @@ fn the_distribute_buttons_send_the_spacing_with_a_key_guide() {
     let mut panel = Panel::new(app, show);
     panel.click("Horizontal Distribute Left");
     assert_eq!(sent(&panel.app()), ("object.distribute".to_string(), json!("key"), Some(json!(0.0))));
-    assert_eq!(lefts(&panel.app()), [100.0; 3], "on the guide: {}", panel.app().ui.status);
+    assert_eq!(lefts(&panel), [100.0; 3], "on the guide: {}", panel.app().ui.status);
     panel.app().run("edit.undo", json!({})).unwrap();
     panel.app().ui.align_spacing = 15.0;
     panel.click("Horizontal Distribute Left");
-    assert_eq!(lefts(&panel.app()), [70.0, 85.0, 115.0], "15 pt apart, outward from the guide: {}", panel.app().ui.status);
+    assert_eq!(lefts(&panel), [70.0, 85.0, 115.0], "15 pt apart, outward from the guide: {}", panel.app().ui.status);
     assert_eq!(panel.app().session.active().unwrap().doc.ruler_guides()[0].pos, 100.0, "the guide stays put");
     // Horizontal Distribute Space with 15: the object before the guide ends 15 pt before it,
     // the one after it starts 15 pt after it.
     panel.click("Horizontal Distribute Space");
     assert_eq!(sent(&panel.app()), ("object.distributeSpacing".to_string(), json!("key"), Some(json!(15.0))));
-    assert_eq!(lefts(&panel.app()), [10.0, 45.0, 115.0], "{}", panel.app().ui.status);
+    assert_eq!(lefts(&panel), [10.0, 45.0, 115.0], "{}", panel.app().ui.status);
     assert_eq!(panel.app().session.active().unwrap().doc.ruler_guides()[0].pos, 100.0, "the guide stays put");
 }
 
@@ -387,8 +387,8 @@ fn the_align_buttons_align_guides_selected_alone_to_artboard() {
     let mut panel = Panel::new(app, show);
     assert!(panel.enabled("Horizontal Align Left"), "Horizontal Align Left is enabled");
     panel.click("Horizontal Align Left");
-    let pos = |app: &VectorcraftApp| app.session.active().unwrap().doc.ruler_guides().iter().map(|g| g.pos).collect::<Vec<_>>();
-    assert_eq!(pos(&panel.app()), [0.0, 0.0, 0.0], "{}", panel.app().ui.status);
+    let pos = |panel: &Panel| panel.app().session.active().unwrap().doc.ruler_guides().iter().map(|g| g.pos).collect::<Vec<_>>();
+    assert_eq!(pos(&panel), [0.0, 0.0, 0.0], "{}", panel.app().ui.status);
 }
 
 /// Three vertical ruler guides selected without objects: the Distribute buttons are on, and
@@ -405,14 +405,14 @@ fn the_distribute_buttons_space_guides_selected_alone() {
     app.run("guide.select", json!({"indexes": [0, 1, 2]})).unwrap();
     let mut panel = Panel::new(app, show);
     panel.click("Horizontal Distribute Center");
-    let pos = |app: &VectorcraftApp| app.session.active().unwrap().doc.ruler_guides().iter().map(|g| g.pos).collect::<Vec<_>>();
-    assert_eq!(pos(&panel.app()), [20.0, 100.0, 180.0], "{}", panel.app().ui.status);
+    let pos = |panel: &Panel| panel.app().session.active().unwrap().doc.ruler_guides().iter().map(|g| g.pos).collect::<Vec<_>>();
+    assert_eq!(pos(&panel), [20.0, 100.0, 180.0], "{}", panel.app().ui.status);
     panel.app().run("edit.undo", json!({})).unwrap();
-    assert_eq!(pos(&panel.app()), [20.0, 50.0, 180.0], "one undo step");
+    assert_eq!(pos(&panel), [20.0, 50.0, 180.0], "one undo step");
     // With Align to Artboard, the outermost guides go to its edges: equal columns across it.
     panel.app().ui.align_to = AlignTo::Artboard;
     panel.click("Horizontal Distribute Center");
-    assert_eq!(pos(&panel.app()), [0.0, 100.0, 200.0], "{}", panel.app().ui.status);
+    assert_eq!(pos(&panel), [0.0, 100.0, 200.0], "{}", panel.app().ui.status);
 }
 
 /// Runs the Object → Align item `label` as a click on it does.
@@ -598,19 +598,20 @@ fn anchor_points_of_one_path_align_to_each_other() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     let id = app.run("path.create", json!({"d": "M100 40 L200 60 L150 160 Z"})).unwrap()["id"].as_u64().unwrap();
-    let xs = |app: &VectorcraftApp| -> Vec<f64> {
+    let xs = |panel: &Panel| -> Vec<f64> {
+        let app = panel.app();
         let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
         node.path_data().unwrap().anchors().map(|(_, _, a)| a.p.x).collect()
     };
     app.run("select.anchors", json!({"id": id, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
     let mut panel = Panel::new(app, show);
     panel.click("Horizontal Align Left");
-    assert_eq!(xs(&panel.app()), [100.0, 100.0, 150.0], "to the points' left edge: {}", panel.app().ui.status);
+    assert_eq!(xs(&panel), [100.0, 100.0, 150.0], "to the points' left edge: {}", panel.app().ui.status);
     assert_eq!(align_to_checks(&panel.app()), [Some(true), Some(false), Some(false)], "the stored choice");
     panel.app().run("edit.undo", json!({})).unwrap();
     panel.click("Align to Artboard");
     panel.click("Horizontal Align Left");
-    assert_eq!(xs(&panel.app()), [0.0, 0.0, 150.0], "to the artboard's left edge: {}", panel.app().ui.status);
+    assert_eq!(xs(&panel), [0.0, 0.0, 150.0], "to the artboard's left edge: {}", panel.app().ui.status);
 }
 
 /// #1636: with a key anchor, the Align panel shows the key choice chosen and named Align to Key
@@ -621,7 +622,8 @@ fn a_key_anchor_is_chosen_named_and_aligned_to() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     let id = app.run("path.create", json!({"d": "M100 40 L200 60 L150 160 Z"})).unwrap()["id"].as_u64().unwrap();
-    let xs = |app: &VectorcraftApp| -> Vec<f64> {
+    let xs = |panel: &Panel| -> Vec<f64> {
+        let app = panel.app();
         let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
         node.path_data().unwrap().anchors().map(|(_, _, a)| a.p.x).collect()
     };
@@ -639,7 +641,7 @@ fn a_key_anchor_is_chosen_named_and_aligned_to() {
     );
     assert!(panel.shows("Align to Key Anchor"));
     panel.click("Horizontal Align Left");
-    assert_eq!(xs(&panel.app()), [150.0, 200.0, 150.0], "to the key anchor's x: {}", panel.app().ui.status);
+    assert_eq!(xs(&panel), [150.0, 200.0, 150.0], "to the key anchor's x: {}", panel.app().ui.status);
     panel.click("Align to Selection");
     assert!(!has_key(&panel.app()), "Align to Selection lets go of the key anchor");
     assert_eq!(panel.app().ui.align_to, AlignTo::Selection);
@@ -677,6 +679,11 @@ fn artboard_corners(app: &VectorcraftApp) -> Vec<(f64, f64)> {
     app.session.active().unwrap().doc.artboards.iter().map(|a| (a.rect.x0, a.rect.y0)).collect()
 }
 
+/// [`artboard_corners`] of the app in the panel.
+fn panel_corners(panel: &Panel) -> Vec<(f64, f64)> {
+    artboard_corners(&panel.app())
+}
+
 /// The command the app ran last, with its `to` and `spacing`.
 fn last_sent(app: &VectorcraftApp) -> (String, Value, Option<Value>) {
     let (id, p) = app.session.journal.last().unwrap();
@@ -692,7 +699,7 @@ fn the_align_buttons_align_the_selected_artboards() {
     let steps = app.session.active().unwrap().history.undo.len();
     let mut panel = Panel::new(app, show);
     panel.click("Horizontal Align Left");
-    assert_eq!(artboard_corners(&panel.app()), [(0.0, 0.0), (0.0, 40.0), (0.0, 10.0)], "{}", panel.app().ui.status);
+    assert_eq!(panel_corners(&panel), [(0.0, 0.0), (0.0, 40.0), (0.0, 10.0)], "{}", panel.app().ui.status);
     assert_eq!(last_sent(&panel.app()), ("artboard.align".to_string(), json!("selection"), None));
     assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1, "one undo step");
     panel.app().run("edit.undo", json!({})).unwrap();
@@ -707,7 +714,7 @@ fn the_align_buttons_align_the_selected_artboards() {
     panel.click("Align to Artboard");
     assert_eq!(panel.app().ui.align_to, AlignTo::Artboard);
     panel.click("Horizontal Align Left");
-    assert_eq!(artboard_corners(&panel.app()), [(150.0, 0.0), (150.0, 40.0), (150.0, 10.0)], "artboard 1 stays: {}", panel.app().ui.status);
+    assert_eq!(panel_corners(&panel), [(150.0, 0.0), (150.0, 40.0), (150.0, 10.0)], "artboard 1 stays: {}", panel.app().ui.status);
     assert_eq!(last_sent(&panel.app()), ("artboard.align".to_string(), json!("artboard"), None));
 }
 
@@ -719,20 +726,20 @@ fn the_distribute_buttons_space_the_selected_artboards() {
     let app = selected_artboards();
     let mut panel = Panel::new(app, show);
     panel.click("Horizontal Distribute Left");
-    assert_eq!(artboard_corners(&panel.app()), [(0.0, 0.0), (200.0, 40.0), (400.0, 10.0)], "{}", panel.app().ui.status);
+    assert_eq!(panel_corners(&panel), [(0.0, 0.0), (200.0, 40.0), (400.0, 10.0)], "{}", panel.app().ui.status);
     assert_eq!(last_sent(&panel.app()), ("artboard.distribute".to_string(), json!("selection"), None));
     panel.app().run("edit.undo", json!({})).unwrap();
     panel.click("Horizontal Distribute Space");
-    assert_eq!(artboard_corners(&panel.app()), [(0.0, 0.0), (220.0, 40.0), (400.0, 10.0)], "gaps of 120: {}", panel.app().ui.status);
+    assert_eq!(panel_corners(&panel), [(0.0, 0.0), (220.0, 40.0), (400.0, 10.0)], "gaps of 120: {}", panel.app().ui.status);
     panel.app().run("edit.undo", json!({})).unwrap();
     panel.app().ui.align_to = AlignTo::Artboard;
     panel.app().ui.align_spacing = 20.0;
     panel.click("Horizontal Distribute Space");
-    assert_eq!(artboard_corners(&panel.app()), [(30.0, 0.0), (150.0, 40.0), (230.0, 10.0)], "gaps of 20: {}", panel.app().ui.status);
+    assert_eq!(panel_corners(&panel), [(30.0, 0.0), (150.0, 40.0), (230.0, 10.0)], "gaps of 20: {}", panel.app().ui.status);
     assert_eq!(last_sent(&panel.app()), ("artboard.distributeSpacing".to_string(), json!("artboard"), Some(json!(20.0))));
     panel.app().run("edit.undo", json!({})).unwrap();
     panel.click("Horizontal Distribute Left");
-    assert_eq!(artboard_corners(&panel.app()), [(130.0, 0.0), (150.0, 40.0), (170.0, 10.0)], "left edges 20 apart: {}", panel.app().ui.status);
+    assert_eq!(panel_corners(&panel), [(130.0, 0.0), (150.0, 40.0), (170.0, 10.0)], "left edges 20 apart: {}", panel.app().ui.status);
     panel.app().run("edit.undo", json!({})).unwrap();
     panel.app().session.set_tool_option("selected", &json!([1]));
     panel.frame();
@@ -759,7 +766,7 @@ fn the_distribute_buttons_need_three_artboards_without_a_spacing() {
     assert_eq!(on(&panel), [true, true], "Align to Artboard: on for two artboards");
     panel.app().ui.align_spacing = 20.0;
     panel.click("Horizontal Distribute Space");
-    assert_eq!(artboard_corners(&panel.app()), [(0.0, 0.0), (150.0, 40.0), (230.0, 10.0)], "a gap of 20: {}", panel.app().ui.status);
+    assert_eq!(panel_corners(&panel), [(0.0, 0.0), (150.0, 40.0), (230.0, 10.0)], "a gap of 20: {}", panel.app().ui.status);
 }
 
 /// With Align to Artboard chosen, the spacing is measured from the active artboard, which is
@@ -775,7 +782,7 @@ fn the_artboard_spacing_is_measured_from_a_selected_artboard() {
     let mut panel = Panel::new(app, show);
     panel.click("Horizontal Distribute Space");
     assert_eq!(last_sent(&panel.app()), ("artboard.distributeSpacing".to_string(), json!("artboard"), Some(json!(20.0))));
-    assert_eq!(artboard_corners(&panel.app()), [(0.0, 0.0), (150.0, 40.0), (120.0, 10.0)], "a gap of 20 after artboard 0: {}", panel.app().ui.status);
+    assert_eq!(panel_corners(&panel), [(0.0, 0.0), (150.0, 40.0), (120.0, 10.0)], "a gap of 20 after artboard 0: {}", panel.app().ui.status);
 }
 
 /// With the Artboard tool chosen, the Distribute Spacing value can be negative, as

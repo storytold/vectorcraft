@@ -487,6 +487,9 @@ fn export_drawings_with(
     if drawings.is_empty() {
         return Ok(vec![]);
     }
+    // Where every stroke is a line, the two strokes a blend step can draw for one would be the same
+    // line twice, which a machine would cut twice.
+    let _single = vectorcraft_doc::blend::SingleStrokes::set(opts.preserve == Preserve::Editability && !opts.alter_paths);
     let baked = with_baked_lobe_fallbacks(|| bake(doc));
     let doc = baked.as_ref().unwrap_or(doc);
     Ok(drawings

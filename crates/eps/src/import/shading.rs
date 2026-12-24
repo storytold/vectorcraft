@@ -115,6 +115,15 @@ impl Interp<'_> {
     /// Paint shading `sh` (types 1, 4–7) as gradient meshes, `m` mapping shading space onto the
     /// document, under the current clip.
     pub fn mesh_fill(&mut self, sh: &DictRef, m: Affine) -> Res {
+        if let Some(node) = self.mesh_art(sh, m)? {
+            let clips = self.g.clips.clone();
+            self.out.push(node, &clips);
+        }
+        Ok(())
+    }
+
+    /// The object [`Self::mesh_fill`] adds; `None` when the shading has no mesh to draw.
+    pub fn mesh_art(&mut self, sh: &DictRef, m: Affine) -> Res<Option<Node>> {
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let kind = get("ShadingType").and_then(|o| o.as_num()).unwrap_or(0.0);
         let space = self.space_of(&get("ColorSpace").ok_or(PsError::Ps("undefined", "ColorSpace".into()))?, 0)?;
@@ -122,12 +131,12 @@ impl Interp<'_> {
         let meshes = if kind == 1.0 { self.function_mesh(sh, &space, m)? } else { self.patch_mesh(sh, kind, &space, function.as_ref(), m)? };
         let Some(meshes) = meshes else {
             self.out.warn(TOO_MANY_PATCHES);
-            return Ok(());
+            return Ok(None);
         };
         let mut nodes: Vec<Node> = meshes.into_iter().map(|g| Node::new(NodeId(0), NodeKind::Mesh(g))).collect();
-        let node = match nodes.len() {
-            0 => return Ok(()),
-            1 => nodes.swap_remove(0),
+        Ok(match nodes.len() {
+            0 => None,
+            1 => Some(nodes.swap_remove(0)),
             _ => {
                 let children = nodes
                     .into_iter()
@@ -136,12 +145,9 @@ impl Interp<'_> {
                         Arc::new(n)
                     })
                     .collect();
-                Node::group(NodeId(0), children)
+                Some(Node::group(NodeId(0), children))
             }
-        };
-        let clips = self.g.clips.clone();
-        self.out.push(node, &clips);
-        Ok(())
+        })
     }
 
     /// The colour of a vertex's values `v`: through the shading's function when it has one.

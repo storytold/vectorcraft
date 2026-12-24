@@ -64,6 +64,25 @@ impl ColorKey {
         };
         Some(Self::of(&c))
     }
+
+    /// Whether the two keys name the same color but for rounding: the same model, with every
+    /// component at most one step apart. Two values of one color that were computed in different
+    /// ways can round to neighboring steps.
+    pub fn near(&self, other: &Self) -> bool {
+        self.model == other.model && self.v.iter().zip(other.v).all(|(a, b)| a.abs_diff(b) <= 1)
+    }
+}
+
+/// Whether `a` and `b` are one color to Recolor Artwork: the same [`ColorKey`].
+pub fn same_color(a: Color, b: Color) -> bool {
+    ColorKey::of(&a) == ColorKey::of(&b)
+}
+
+/// The color a swatch of color `own` is rewritten with when `new` is asked for: `own`, unrounded,
+/// when `new` is the color its [`ColorKey`] names, else `new`.
+pub fn unrounded(new: Color, own: Color) -> Color {
+    let key = ColorKey::of(&own);
+    if ColorKey::of(&new) == key && new == key.color() { own } else { new }
 }
 
 impl fmt::Display for ColorKey {
@@ -160,7 +179,8 @@ pub enum Method {
     /// as it is.
     ScaleTints,
     /// The colour of average lightness becomes the new colour; lighter and darker ones become tints
-    /// and shades of it.
+    /// and shades of it. While the new color is the row's key color, that color's lightness is
+    /// measured from in place of the average.
     TintsShades,
     /// The row's most saturated colour becomes the new colour; the others turn by the same hue and
     /// keep their saturation and brightness.
@@ -294,12 +314,20 @@ impl GlobalAdjust {
         self.amounts().iter().all(|v| *v == 0.0)
     }
 
-    /// `c` with the adjustment, in `c`'s model; `c` itself when [`GlobalAdjust::is_identity`].
+    /// `c` with the adjustment, in `c`'s model; `c` itself when [`GlobalAdjust::is_identity`] or
+    /// when the result is the same color as `c` but for rounding (as [`ColorKey`]s), such as a color
+    /// at full brightness made brighter.
     pub fn apply(&self, c: Color) -> Color {
-        let [sat, bri, temp, lum] = self.amounts();
-        if [sat, bri, temp, lum].iter().all(|v| *v == 0.0) {
+        if self.is_identity() {
             return c;
         }
+        let new = self.adjusted(c);
+        if same_color(new, c) && clamped(c) == c { c } else { new }
+    }
+
+    /// `c` after the four steps, which convert it to HSB, display RGB or Lab and back.
+    fn adjusted(&self, c: Color) -> Color {
+        let [sat, bri, temp, lum] = self.amounts();
         // `v` moved the share `a` of the way to `top` (a > 0) or to 0 (a < 0).
         let toward = |v: f32, a: f32, top: f32| if a >= 0.0 { v + (top - v) * a } else { v * (1.0 + a) };
         // The display color through the first three steps, which is converted once, at the end.
@@ -331,12 +359,21 @@ fn clamped(c: Color) -> Color {
     }
 }
 
+/// How far (in Lab L) a color can be from the lightness Tints and Shades measures from and still
+/// count as having it:
+/// a color and its [`ColorKey`], which rounds, differ by less.
+const MEAN_L_SLACK: f32 = 0.05;
+
 /// One row of Recolor Artwork prepared for mapping: its current colours take `to` by `method`.
+/// While the new color is the row's key color, that color keeps its color key, and its tints
+/// (Preserve Tints and Scale Tints) and its other hues (Hue Shift) stay exactly as they are.
 #[derive(Clone, Copy, Debug)]
 pub struct RowMap {
     method: Method,
     to: Color,
     key: Color,
+    /// The Lab L that Tints and Shades measures from: the row's average, or the key color's while
+    /// that is the new color, which leaves the key color as it is.
     mean_l: f32,
     /// Hue turn from the key colour to the new colour (Hue Shift).
     turn: f32,
@@ -349,10 +386,12 @@ impl RowMap {
     pub fn new(method: Method, row: &[Color], to: Color) -> Self {
         let key = method.key_color(row).unwrap_or(to);
         let mean_l = match method {
+            Method::TintsShades if same_color(key, to) => key.to_lab().l,
             Method::TintsShades => mean_l(&row.iter().map(|c| (*c, c.to_lab())).collect::<Vec<_>>()),
             _ => 0.0,
         };
-        Self { method, to, key, mean_l, turn: to.to_hsb()[0] - key.to_hsb()[0], own_model: false }
+        let turn = if same_color(key, to) { 0.0 } else { to.to_hsb()[0] - key.to_hsb()[0] };
+        Self { method, to, key, mean_l, turn, own_model: false }
     }
 
     /// With `own`, current colours take the new colour in the new colour's model (an RGB colour
@@ -368,6 +407,11 @@ impl RowMap {
         !self.own_model && c.model() != self.to.model()
     }
 
+    /// Whether every current color takes the new color in full (Exact), whatever tint it was.
+    pub fn in_full(&self) -> bool {
+        self.method == Method::Exact
+    }
+
     /// The colour of the row the new colour stands for.
     pub fn key(&self) -> Color {
         self.key
@@ -379,15 +423,33 @@ impl RowMap {
     pub fn tint(&self, c: Color) -> Option<f32> {
         match self.method {
             Method::Exact => Some(1.0),
-            Method::PreserveTints if is_tint(c, self.key) => Some(tint_of(c, self.key)),
+            Method::PreserveTints if is_tint(c, self.key) => Some(self.share(c)),
             Method::PreserveTints => Some(1.0),
-            Method::ScaleTints => Some(tint_of(c, self.key)),
+            Method::ScaleTints => Some(self.share(c)),
             Method::TintsShades => {
-                let d = c.to_lab().l - self.mean_l;
+                let d = self.lighter(c);
                 (d >= 0.0).then(|| 1.0 - d / (100.0 - self.mean_l).max(1e-3))
             }
-            Method::HueShift => (c == self.key).then_some(1.0),
+            Method::HueShift => same_color(c, self.key).then_some(1.0),
         }
+    }
+
+    /// The tint of the key color `c` is: all of it for the key color itself, which `c` can hold
+    /// unrounded.
+    fn share(&self, c: Color) -> f32 {
+        if same_color(c, self.key) { 1.0 } else { tint_of(c, self.key) }
+    }
+
+    /// How much lighter (in Lab L) `c` is than the lightness Tints and Shades measures from, below 0
+    /// when it is darker.
+    fn lighter(&self, c: Color) -> f32 {
+        let d = c.to_lab().l - self.mean_l;
+        if d.abs() <= MEAN_L_SLACK { 0.0 } else { d }
+    }
+
+    /// `c` as it is, in the new color's model when the row's colors take that.
+    fn kept(&self, c: Color) -> Color {
+        if self.own_model { c.in_model(self.to.model()) } else { c }
     }
 
     /// The new colour of current colour `c`, in `c`'s model.
@@ -395,18 +457,27 @@ impl RowMap {
         let to = if self.own_model { self.to } else { keep_model(c, self.to) };
         match self.method {
             Method::Exact => to,
-            Method::PreserveTints if is_tint(c, self.key) => to.tinted(tint_of(c, self.key)),
+            // The key color stays, and so does a tint of it: measured from the key color, which is
+            // rounded, the tint is off by a step of a color key at most. A color further off becomes
+            // the tint.
+            Method::PreserveTints | Method::ScaleTints
+                if same_color(self.key, self.to) && ColorKey::of(&to.tinted(self.share(c))).near(&ColorKey::of(&c)) =>
+            {
+                c
+            }
+            Method::PreserveTints if is_tint(c, self.key) => to.tinted(self.share(c)),
             Method::PreserveTints => to,
-            Method::ScaleTints => to.tinted(tint_of(c, self.key)),
+            Method::ScaleTints => to.tinted(self.share(c)),
             Method::TintsShades => {
-                let d = c.to_lab().l - self.mean_l;
+                let d = self.lighter(c);
                 if d >= 0.0 { to.tinted(1.0 - d / (100.0 - self.mean_l).max(1e-3)) } else { shaded(to, -d / self.mean_l.max(1e-3)) }
             }
-            Method::HueShift if c == self.key => to,
+            Method::HueShift if same_color(c, self.key) => to,
             Method::HueShift => {
                 let [h, s, v] = c.to_hsb();
-                if s <= 0.0 {
-                    if self.own_model { c.in_model(self.to.model()) } else { c }
+                // With no turn, a trip through the display color would only lose the inks.
+                if s <= 0.0 || self.turn == 0.0 {
+                    self.kept(c)
                 } else {
                     let model = if self.own_model { self.to.model() } else { c.model() };
                     Color::from_display_rgb_in(hsb_to_rgb([h + self.turn, s, v]), model)
@@ -910,6 +981,73 @@ mod tests {
         assert!(p[1].to_hsb()[0] > 180.0 && p[2].to_hsb()[0] < 90.0, "then the blues, then the reds and oranges: {p:?}");
     }
 
+    /// A row whose new color is its key color leaves that color, its tints and its other hues as
+    /// they are, also when they are finer than color keys.
+    #[test]
+    fn a_row_mapped_to_its_own_key_color_keeps_its_colors() {
+        let ink = Color::cmyk(0.270_04, 0.59, 0.9, 0.140_03);
+        let key = ColorKey::of(&ink).color();
+        assert_ne!(key, ink, "the key rounds the ink");
+        for method in Method::ALL {
+            let m = RowMap::new(method, &[key], key);
+            assert!(same_color(m.map(ink), ink), "{}: {:?}", method.label(), m.map(ink));
+            assert_eq!(m.tint(ink), Some(1.0), "{}", method.label());
+        }
+        // 12.5% puts components half way between two steps of a key.
+        let tint = ink.tinted(0.125);
+        let row = [key, ColorKey::of(&tint).color()];
+        for method in [Method::PreserveTints, Method::ScaleTints] {
+            assert_eq!(RowMap::new(method, &row, key).map(tint), tint, "{}", method.label());
+        }
+        let other = Color::cmyk(0.1, 0.2, 0.5, 0.3);
+        assert_eq!(RowMap::new(Method::HueShift, &[key, other], key).map(other), other, "another hue keeps its inks");
+        // A color that is only close to the key color becomes its tint, so near duplicates merge.
+        let (red, close_by) = (Color::cmyk(0.0, 1.0, 1.0, 0.0), Color::cmyk(0.008, 1.0, 1.0, 0.0));
+        for method in [Method::PreserveTints, Method::ScaleTints] {
+            assert!(same_color(RowMap::new(method, &[red, close_by], red).map(close_by), red), "{}", method.label());
+        }
+        // Tints and Shades measures from the key color's lightness, not from the row's average.
+        let (mid, light) = (Color::lab(60.0, 0.0, 0.0), Color::lab(60.6, 0.0, 0.0));
+        let m = RowMap::new(Method::TintsShades, &[mid, light], mid);
+        assert_eq!((m.map(mid), m.tint(mid)), (mid, Some(1.0)), "the key color is not shaded");
+        assert!(m.map(light).to_lab().l > 60.0, "the lighter color still becomes a tint: {:?}", m.map(light));
+        // A color close to the key color stays close to it, however far off the average is.
+        let grays = [20.0, 20.2, 80.0].map(|l| Color::lab(l, 0.0, 0.0));
+        let m = RowMap::new(Method::TintsShades, &grays, grays[1]);
+        assert_eq!(m.key(), grays[1]);
+        for c in grays {
+            assert!((m.map(c).to_lab().l - c.to_lab().l).abs() < 0.05, "{c:?} keeps its lightness: {:?}", m.map(c));
+        }
+        // With another new color, the average is measured from again.
+        let darker = RowMap::new(Method::TintsShades, &[mid, light], Color::lab(40.0, 0.0, 0.0));
+        assert!(darker.map(mid).to_lab().l < 40.0, "a new color is still shaded for the key color: {:?}", darker.map(mid));
+        // The model the row asks for still applies.
+        let rgb = Color::rgb(0.8, 0.8, 0.8);
+        let own = RowMap::new(Method::HueShift, &[key, rgb], key).with_own_model(true);
+        assert_eq!(own.map(rgb).model(), key.model());
+        // There a tint in another model becomes that tint of the new color, not its own conversion.
+        let shown = keep_model(Color::WHITE, red);
+        let own = RowMap::new(Method::ScaleTints, &[red, shown], red).with_own_model(true);
+        assert!(close(own.map(shown), red.tinted(tint_of(shown, red))), "{:?}", own.map(shown));
+        // A new color still changes them, in full for the unrounded key color.
+        let to = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let m = RowMap::new(Method::ScaleTints, &row, to);
+        assert_eq!(m.map(ink), to);
+        assert!(close(m.map(tint), to.tinted(0.125)), "{:?}", m.map(tint));
+    }
+
+    #[test]
+    fn neighboring_keys_are_near_and_unrounded_keeps_a_swatch_its_color() {
+        let key = |c: Color| ColorKey::of(&c);
+        assert!(key(Color::gray(0.4)).near(&key(Color::gray(0.4001))));
+        assert!(!key(Color::gray(0.4)).near(&key(Color::gray(0.4002))));
+        assert!(!key(Color::gray(0.0)).near(&key(Color::cmyk(0.0, 0.0, 0.0, 0.0))), "another model");
+        let own = Color::gray(0.400_03);
+        assert_eq!(unrounded(Color::gray(0.4), own), own);
+        assert_eq!(unrounded(Color::gray(0.41), own), Color::gray(0.41));
+        assert_eq!(unrounded(Color::gray(0.400_01), own), Color::gray(0.400_01), "a finer color is asked for as it is");
+    }
+
     #[test]
     fn hue_shift_with_own_model_puts_every_colour_of_the_row_in_the_new_model() {
         let to = Color::cmyk(0.0, 1.0, 1.0, 0.0);
@@ -933,6 +1071,11 @@ mod tests {
             assert_eq!(zero.apply(c), c);
         }
         assert!(!adjust(0.0, 0.0, 0.0, 0.01).is_identity());
+        // At full brightness already: the way through HSB and back only rounds it.
+        let bright = Color::rgb(1.0, 65.0 / 255.0, 35.0 / 255.0);
+        assert_eq!(adjust(0.0, 0.5, 0.0, 0.0).apply(bright), bright);
+        // A component out of range has the color key of its clamped value, and is still clamped.
+        assert_eq!(adjust(0.0, 0.5, 0.0, 0.0).apply(Color::rgb(1.2, 0.0, 0.0)), Color::rgb(1.0, 0.0, 0.0));
     }
 
     #[test]

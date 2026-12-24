@@ -51,7 +51,8 @@ fn tray(s: &mut Session) -> (u64, Vec<u64>) {
 /// its outline's points (absolute moves and lines only) is above the base.
 fn top_wall(p: &Value) -> bool {
     let d = p["outline"].as_str().unwrap();
-    let n: Vec<f64> = d.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).filter_map(|t| t.parse().ok()).collect();
+    let parts = d.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'));
+    let n: Vec<f64> = parts.filter(|t| !t.is_empty()).map(|t| t.parse().unwrap()).collect();
     let ys = n.iter().skip(1).step_by(2).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &t| (lo.min(t), hi.max(t)));
     (ys.0 + ys.1) / 2.0 < 140.0
 }

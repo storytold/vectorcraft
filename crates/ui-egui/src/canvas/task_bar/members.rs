@@ -19,11 +19,11 @@ use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::NodeKind;
 
-use super::{Chip, Offer, TASK_BAR_FIDELITY, icon_only};
+use super::{Chip, Offer, TASK_BAR_CONSTRAIN, TASK_BAR_DIMENSION_TYPE, TASK_BAR_FIDELITY, TASK_BAR_TRANSFORM_MODE, icon_only};
 use crate::dock::inputs::generation;
 use crate::panels::properties::{focus_off_canvas, previewing_type};
 use crate::panels::{character, color, color_key, paint_chip_for, stroke, task_bar_paint_popover_open};
-use crate::{VectorcraftApp, font_menu};
+use crate::{VectorcraftApp, font_menu, free_transform};
 
 /// What a click or an edit in the bar asks for.
 pub(super) enum Picked {
@@ -68,7 +68,8 @@ impl Shown {
         let lock = (name, crate::menus::enabled(app, "object.lock"));
         let join = offer.actions.iter().any(|(_, _, cmd, _)| *cmd == "path.join") && crate::menus::enabled(app, "path.join");
         let type_shown = if offer.fonts { type_shown(app, ctx) } else { None };
-        let offered = (offer.actions.clone(), offer.chips.clone(), offer.fidelity, offer.shape.is_some());
+        let tool = (offer.fidelity, offer.transform.clone(), offer.dimension.clone());
+        let offered = (offer.actions.clone(), offer.chips.clone(), tool, offer.shape.is_some());
         // Only a chip that shows pictures its paint. The color conversions in use change how it does.
         let pictured = |chip, paint, mixed| {
             let digest = || stroke::paint_digest(&color::indicator_paint(app, paint));
@@ -228,6 +229,20 @@ fn row(p: &mut MembersProps<'_>, ui: &mut Ui) -> bool {
                     p.picked.send(Picked::Run("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": x}}), false));
                 }
             }
+        } else if *cmd == TASK_BAR_CONSTRAIN {
+            if let Some((mode, on)) = &offer.transform
+                && let Some(on) = free_transform::constrain_toggle(ui, *on, mode)
+            {
+                p.picked.send(Picked::Run("tool.setOption", json!({"tool": "freeTransform", "values": {"constrain": on}}), false));
+            }
+        } else if *cmd == TASK_BAR_TRANSFORM_MODE {
+            if let Some((mode, _)) = &offer.transform
+                && let Some(picked) = free_transform::mode_buttons(ui, mode)
+            {
+                p.picked.send(Picked::Run("tool.setOption", json!({"tool": "freeTransform", "values": {"mode": picked}}), false));
+            }
+        } else if *cmd == TASK_BAR_DIMENSION_TYPE {
+            crate::dialogs::dimension::mode_control(app, ui);
         } else if icon_only(cmd) {
             // Convert to Corner and to Smooth show their icon alone, named by their label, as production's did.
             if IconButton::new(IconSpec::svg(IconId::new(icon))).label(*label).show(ui).clicked() {
