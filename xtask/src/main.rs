@@ -1240,7 +1240,8 @@ mod tests {
     fn compiled_and_fresh(stdout: &str) -> (Vec<String>, Vec<String>) {
         let (fresh, compiled): (Vec<_>, Vec<_>) = stdout
             .lines()
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|l| l.starts_with('{'))
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
             .filter(|m| m["reason"] == "compiler-artifact")
             .partition(|m| m["fresh"] == true);
         let names = |ms: Vec<serde_json::Value>| ms.iter().map(|m| m["target"]["name"].as_str().unwrap().to_owned()).collect();
