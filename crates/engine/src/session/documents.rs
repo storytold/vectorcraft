@@ -236,6 +236,7 @@ impl Session {
             sampled_preview: None,
             tool_drag: None,
             ended_gesture: false,
+            press_drag: None,
             press_options: None,
             press_options_stored: false,
             press_type_selection: None,

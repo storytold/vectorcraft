@@ -123,6 +123,32 @@ fn set_overprint_is_one_undo_step_and_reports_through_attributes_info() {
     assert!(s.execute("object.setOverprint", &json!({"fill": "yes", "ids": [a.0]})).is_err());
 }
 
+/// The Attributes panel's values tell objects whose overprint settings differ from targets with nothing to overprint:
+/// no selection, or an object without a stroke.
+#[test]
+fn attributes_info_tells_differing_overprint_from_nothing_to_overprint() {
+    let mut s = session();
+    let a = rect(&mut s, [0.0, 0.0, 10.0, 10.0], cyan_ink(), Some(black_ink()), 1.0);
+    let b = rect(&mut s, [20.0, 0.0, 10.0, 10.0], cyan_ink(), Some(black_ink()), 1.0);
+    s.execute("object.setOverprint", &json!({"fill": true, "stroke": true, "ids": [a.0]})).unwrap();
+    let values = |s: &Session| {
+        let i = s.attributes_info();
+        [(i.overprint_fill, i.overprint_fill_differs), (i.overprint_stroke, i.overprint_stroke_differs)]
+    };
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    assert_eq!(values(&s), [(None, true); 2], "one overprints and the other does not");
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    assert_eq!(values(&s), [(None, false); 2], "nothing is selected");
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    assert_eq!(values(&s), [(Some(true), false); 2], "one object has one value");
+    let stroke = node(&s, a).appearance.items.iter().position(|i| !i.is_fill()).unwrap();
+    s.execute("appearance.removeItem", &json!({"index": stroke, "ids": [a.0]})).unwrap();
+    assert_eq!(values(&s), [(Some(true), false), (None, false)], "no stroke is left to overprint");
+    // The stroke of the other object is the only one there is, so nothing differs from it.
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    assert_eq!(values(&s), [(None, true), (Some(false), false)]);
+}
+
 #[test]
 fn set_overprint_reaches_groups_items_and_type() {
     let mut s = session();
