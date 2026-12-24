@@ -5781,10 +5781,11 @@ through `$`:
   range the place is inside takes it in, so a range duplicated to a place inside itself then holds the copy too. The
   paragraph after the place, and the one after the text a move takes away, keep their own attributes. When an edit
   makes text flow into or out of a threaded frame, the ranges made of that frame before throw `Stale text range`.
-  Moving a range to its own start or end changes nothing, and moving it to a place inside itself throws. Each call that
-  changes the text is one step for `app.undo()`. A call that leaves the text as it is, such as duplicating or moving an
-  empty range or moving a range to its own start or end, makes no step, and one that throws changes nothing. Members
-  the help pages list that are not here, such as `TextFrame.lines` and
+  Moving a range to its own start or end changes nothing, and moving it to a place inside itself throws. A
+  `duplicate` or `move` of an empty range and a `move` of a range to its own start or end make no step for
+  `app.undo()`. Any other `duplicate` or `move` is one step, also when the text then reads the same, as when the first
+  character of `aa` moves to the end, and so is a `changeCaseTo` that changes the text. A call that throws changes
+  nothing. Members the help pages list that are not here, such as `TextFrame.lines` and
   `TextFrame.textPath`, throw an error that says they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
 - Selected text: `TextRange.select(addToDocument?)` selects the range's text and `TextRange.deSelect()` takes the
@@ -5812,8 +5813,9 @@ through `$`:
   When a change moves text that was selected through its story, such as a word of `story.words`, into another text
   frame, that frame is selected in place of the one that selecting the text selected, and other selected objects stay
   selected. The steps of one `command.batch` act on the objects that were selected before the text moved. When the
-  frame cannot be selected, neither the text nor the frame it was in is selected any more. The current layer and the
-  default fill and stroke stay as they are. Selecting text changes no document and adds no undo step. When the run
+  frame cannot be selected, neither the text nor the frame it was in is selected any more, also when the frame it was
+  in was selected as an object before the text. The current layer and the default fill and stroke stay as they are.
+  Selecting text changes no document and adds no undo step. When the run
   ends without an error and the document with the selected text is the active one, the text is selected in the current
   tool, or in the tool `app.selectTool` chose, when that is a type tool or the Eyedropper Tool, and otherwise in the
   Type Tool. A run that fails selects no text, and text selected before the run is not selected in the script. Commands

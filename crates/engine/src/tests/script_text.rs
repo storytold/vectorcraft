@@ -813,6 +813,13 @@ fn move_puts_the_text_at_the_relative_object_in_one_step() {
     let e = failure(&mut s, "var w = app.activeDocument.textFrames[0].textRange.words[1]; w.move(w.characters[0]);");
     assert!(e.contains("cannot move into its own text"), "{e}");
     assert_eq!((plain(&s, id), undo_steps(&s)), ("one two three".to_string(), before));
+    // A move that leaves the text reading the same is a step too.
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0]; t.contents = 'aa'; t.textRange.characters[0].move(t); vc.log(t.contents);\
+         app.undo(); vc.log(t.contents); app.undo(); vc.log(t.contents);",
+    );
+    assert_eq!(out, [json!("aa"), json!("aa"), json!("one two three")]);
 }
 
 /// Text put next to a range does not join it, so one relative object serves several moves.
