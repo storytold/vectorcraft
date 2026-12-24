@@ -277,6 +277,7 @@ pub(crate) fn import_finding(
         ellipses: found.ellipses,
         mixing: found.mixing,
         clip_paths: clip_path_ids(&xml),
+        unpainted: found.unpainted,
         blending: HashMap::new(),
         screen: k,
         converted_nodes: 1,
@@ -527,6 +528,8 @@ struct Importer {
     mixing: HashSet<String>,
     /// The ids of the file's own clip paths ([`Importer::isolates`]).
     clip_paths: HashSet<String>,
+    /// Ids of the open paths our export marked as unpainted ([`prepass`]).
+    unpainted: HashSet<String>,
     /// Whether something in a group blends with the art below the group, unless it is isolated, by
     /// address in the usvg tree ([`Importer::blends`]).
     blending: HashMap<usize, bool>,
