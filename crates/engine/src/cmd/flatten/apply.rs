@@ -1899,16 +1899,17 @@ fn draws_bitmap_itself(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(|ap| draws_transparent_bitmap(&ap.effects) || draws(ap)))
 }
 
-/// The resources whose art [`uses_transparent_bitmap`] has already walked.
+/// The resources whose art [`reaches_transparent_bitmap`] has already walked, and what their brushes
+/// can paint.
 #[derive(Default)]
 struct BitmapReach {
+    /// One of the brushes can paint see-through art ([`can_paint_see_through`]).
+    see_through_brush: bool,
     all_resources: bool,
     patterns: HashSet<String>,
     symbols: HashSet<String>,
     brushes: HashSet<(Option<Arc<str>>, String)>,
     placements: HashSet<String>,
-    /// One of the brushes can paint see-through art ([`can_paint_see_through`]).
-    see_through_brush: bool,
 }
 
 /// Whether a live effect can introduce resource references in its painted output.
@@ -1945,9 +1946,16 @@ fn bitmap_appearance_resources<'a>(
     }
 }
 
-/// Whether `art` of `doc` draws a transparent Bitmap, in itself or in the pattern tiles, symbols,
-/// brushes and placed documents it uses, each followed through its own art. A painted plug-in can
-/// reference any resource in its document.
+/// Whether only the renderer can draw the coverage of `art` of `doc`: the art draws a transparent
+/// Bitmap ([`reaches_transparent_bitmap`]), or a stroke in it names a brush that can paint
+/// see-through art, which [`opaque`] does not reach.
+fn needs_rendered_coverage(doc: &Document, art: &[Node]) -> bool {
+    let mut seen = BitmapReach::default();
+    reaches_transparent_bitmap(doc, doc, "", art.iter(), &mut seen, &BrushLookup::default()) || seen.see_through_brush
+}
+
+/// [`reaches_transparent_bitmap`] for `art` of `doc`.
+#[cfg(test)]
 fn uses_transparent_bitmap(doc: &Document, art: &[Node]) -> bool {
     reaches_transparent_bitmap(doc, doc, "", art.iter(), &mut BitmapReach::default(), &BrushLookup::default())
 }
@@ -2043,8 +2051,11 @@ fn walk_bitmap_nodes<'a>(
     false
 }
 
-/// [`uses_transparent_bitmap`] for `roots`, art of `doc`. `top` holds the files of placed documents,
-/// with their local placement keys qualified by `namespace`.
+/// Whether `roots`, art of `doc`, draws a transparent Bitmap, in itself or in the pattern tiles,
+/// symbols, brushes and placed documents it uses, each followed through its own art. A painted
+/// plug-in can reference any resource in its document. `top` holds the files of placed documents,
+/// with their local placement keys qualified by `namespace`. When it returns `false`, `seen` tells
+/// whether any of those brushes can paint see-through art.
 fn reaches_transparent_bitmap<'a>(
     top: &Document,
     doc: &'a Document,
@@ -2083,7 +2094,7 @@ fn reaches_transparent_bitmap<'a>(
 
 /// The document for the coverage draw and whether opacity is normalized while rendering it.
 fn coverage_document(doc: &Document, art: &[Node]) -> (Document, bool) {
-    if uses_transparent_bitmap(doc, art) {
+    if needs_rendered_coverage(doc, art) {
         return (isolated_doc(doc, art.to_vec()), true);
     }
     let mut coverage_doc = doc.clone();
@@ -2114,10 +2125,8 @@ fn coverage_document(doc: &Document, art: &[Node]) -> (Document, bool) {
         }
         coverage_doc = sc.doc;
     }
-    // Expanded placements can expose effects in art that belongs to another document. Strokes that
-    // stay strokes, as under live objects, draw see-through brush art that `opaque` does not reach.
-    let mut seen = BitmapReach::default();
-    if reaches_transparent_bitmap(&coverage_doc, &coverage_doc, "", cover.iter(), &mut seen, &BrushLookup::default()) || seen.see_through_brush {
+    // Expanded placements can expose effects and brushes in art that belongs to another document.
+    if needs_rendered_coverage(&coverage_doc, &cover) {
         return (isolated_doc(doc, art.to_vec()), true);
     }
     // A tile can paint both the drawing and its opacity masks. The renderer normalizes
@@ -4999,6 +5008,81 @@ mod tests {
             let png = flatten_coverage_png(&doc, std::slice::from_ref(&outside), region);
             assert_eq!(png.get_pixel(14, 4).0[3], 0, "{ppi} ppi: the Bitmap in the brush tip clears its mark");
             brush.art_mut()[0].appearance.effects.clear();
+        }
+    }
+
+    /// See-through brush art covers its area fully in an image without alpha, and counts as covered
+    /// where hard edges keep or drop whole pixels: on a plain stroke, and on one in an envelope that
+    /// is drawn by itself, by a symbol, by a pattern tile or by a placed document.
+    #[test]
+    fn flatten_coverage_normalizes_see_through_brush_art() {
+        use crate::tests_links::{Folder, session, write};
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+        use vectorcraft_doc::live::EnvelopeKind;
+
+        let dir = Folder::new("flatten-coverage-brush-art");
+        let region = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let plain = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        for holder in ["stroke", "envelope", "symbol", "pattern", "placed document"] {
+            let mut doc = Document::new(region.width(), region.height());
+            let mut tip = Node::path(doc.alloc_id(), shapes::rectangle(region), plain.clone());
+            tip.opacity = 0.4;
+            let kind = BrushKind::Art(ArtBrush { art: tip, colorization: Colorization::None, ..Default::default() });
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Pale".into(), kind }]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("Pale".into());
+            let mut art = Node::path(doc.alloc_id(), shapes::line((0.0, 20.0).into(), (100.0, 30.0).into()), look);
+            if holder != "stroke" {
+                let kind = EnvelopeKind::Warp { style: "arch".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+                let envelope = NodeKind::Envelope {
+                    content: vec![Arc::new(art)],
+                    kind: Box::new(kind),
+                    fidelity: 50.0,
+                    editing: false,
+                    options: Default::default(),
+                    frame: Box::default(),
+                };
+                art = Node::new(doc.alloc_id(), envelope);
+            }
+            if holder == "symbol" {
+                doc.symbols.push(Symbol { name: "Line".into(), art: Arc::new(art), dynamic: false });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Default::default() });
+            } else if holder == "pattern" {
+                let mut tile = PatternDef::new("Tile", vec![Arc::new(art)]);
+                tile.tile = region;
+                doc.patterns.push(tile);
+                let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+                art = Node::path(doc.alloc_id(), shapes::rectangle(region), Appearance::basic(paint, Paint::None, 0.0));
+            } else if holder == "placed document" {
+                let path = dir.file("line.vectorcraft");
+                doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+                write(&path, &vectorcraft_format::save_file(&doc));
+                let mut s = session();
+                let placed = s.execute("file.place", &json!({"path": path, "at": [50, 25]})).unwrap();
+                doc = s.doc().unwrap().doc.with_placed_art().into_owned();
+                art = doc.node(NodeId(placed["ids"][0].as_u64().unwrap())).unwrap().clone();
+            }
+            // In the brush art, clear of the 1 pt line that the stroke draws without its brush.
+            let pixel = |options: &FlattenOptions| coverage_png(&doc, std::slice::from_ref(&art), region, options).get_pixel(51, 13).0;
+            let flat = pixel(&FlattenOptions { preserve_alpha: false, anti_alias: true, ..Default::default() });
+            assert!(flat[3] == 255 && flat[0].abs_diff(153) <= 2, "{holder}: the brush art flattens opaque over white, got {flat:?}");
+            let kept = pixel(&FlattenOptions { preserve_alpha: true, anti_alias: false, ..Default::default() });
+            assert!(kept[3].abs_diff(102) <= 2 && kept[0] <= 2, "{holder}: hard edges keep the alpha of the brush art, got {kept:?}");
+        }
+    }
+
+    /// The strands of a Bristle brush have opacities of their own; a Calligraphic brush paints opaque marks.
+    #[test]
+    fn flatten_coverage_is_rendered_for_bristle_brushes() {
+        use vectorcraft_brush::{Brush, BrushKind};
+
+        for (kind, rendered) in [(BrushKind::Bristle(Default::default()), true), (BrushKind::Calligraphic(Default::default()), false)] {
+            let mut doc = Document::new(100.0, 50.0);
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Tip".into(), kind }]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("Tip".into());
+            let line = Node::path(doc.alloc_id(), shapes::line((10.0, 25.0).into(), (90.0, 25.0).into()), look);
+            assert_eq!(coverage_document(&doc, &[line]).1, rendered, "the renderer normalizes the brush's opacity: {rendered}");
         }
     }
 
