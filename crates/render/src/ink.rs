@@ -1094,7 +1094,7 @@ mod tests {
         use crate::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
         let data = [0, 255, 0, 0].repeat(16 * 16);
         let image = Image { width: 16, height: 16, data: &data, photometric: Photometric::Separated, samples: 4, bits: 8, alpha: false };
-        let bytes = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc })?;
+        let bytes = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc, xmp: None })?;
         Ok(ImageBlob::new("image/tiff", bytes))
     }
 
@@ -1105,7 +1105,8 @@ mod tests {
         for associated in [false, true] {
             let data = [255, 0, 0, 0, 9, 0, 0, 0, 0, 128, 9, 128, 0, 0, 0, 255, 9, 255];
             let image = Image { width: 3, height: 1, data: &data, photometric: Photometric::Separated, samples: 6, bits: 8, alpha: true };
-            let mut bytes = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None }).unwrap();
+            let mut bytes =
+                write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
             // An unused extra sample followed by named alpha, matching native retained inks.
             let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
             let count = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;

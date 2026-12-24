@@ -544,8 +544,13 @@ impl Rendered {
             bits: 1,
             alpha: false,
         };
-        let layout =
-            encode::tiff::Layout { byte_order: encode::tiff::ByteOrder::Little, compression: encode::tiff::Compression::PackBits, ppi, icc: None };
+        let layout = encode::tiff::Layout {
+            byte_order: encode::tiff::ByteOrder::Little,
+            compression: encode::tiff::Compression::PackBits,
+            ppi,
+            icc: None,
+            xmp: None,
+        };
         Ok(("image/tiff", encode::tiff::write(&image, &layout)?))
     }
     /// Encode as JPEG (flattened on white) at `quality` 1..=100.
@@ -554,7 +559,7 @@ impl Rendered {
     }
     /// Encode as lossless WebP.
     pub fn to_webp(&self) -> Result<Vec<u8>, String> {
-        encode::webp(self, None, false)
+        encode::webp(self, None, false, None)
     }
     /// Straight-alpha RGBA at (x, y).
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {

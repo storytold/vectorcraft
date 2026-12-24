@@ -18,6 +18,7 @@ use vectorcraft_render::encode::quantize::{Dither, PaletteOptions, Reduction};
 use vectorcraft_render::encode::tiff::{ByteOrder, TiffOptions};
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat, bmp, psd, tga};
 
+use super::super::fileinfo::{JPEG_PACKET_TOO_LONG, fits_jpeg, xmp_packet};
 use super::super::links::LinkBase;
 use super::super::{EngineError, Result, bad, color_value, parse_range};
 use super::Format;
@@ -435,6 +436,7 @@ impl RasterOptions {
                 embed_icc,
             },
             rich_black: self.rich_black.unwrap_or(false),
+            xmp: None,
         })
     }
 }
@@ -1379,6 +1381,14 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             let filled = super::export::with_artboard_fills(doc, p, chosen.iter().copied()).map_err(|e| bad(C, e))?;
             let doc = &*filled;
             let mut enc = Encoded::default();
+            // File Info as an XMP packet (PNG and PNG-8 take text chunks instead, below).
+            if matches!(format, RasterFormat::Jpeg | RasterFormat::Tiff | RasterFormat::WebP) {
+                settings.xmp = xmp_packet(doc.info_title(), &doc.metadata);
+                if format == RasterFormat::Jpeg && settings.xmp.as_deref().is_some_and(|xmp| !fits_jpeg(xmp)) {
+                    settings.xmp = None;
+                    enc.warnings.push(JPEG_PACKET_TOO_LONG.into());
+                }
+            }
             let mut renderer = vectorcraft_render::Renderer::new();
             // The objects whose blending with the art below the PSD layers don't keep, once each.
             let (mut lost_blends, mut seen_blends) = (vec![], HashSet::new());

@@ -1,6 +1,6 @@
 //! File → File Info: the document's descriptive metadata (author, description, keywords, rating,
 //! copyright) and its created and modified dates, which the SVG, PDF and PNG writers carry. The
-//! document title is [`Document::title`], the name it shows in its tab and offers Save As when it
+//! JPEG, TIFF and WebP writers carry all but the dates. The document title is [`Document::title`], the name it shows in its tab and offers Save As when it
 //! has no file; a title the file it was opened from gave itself is [`DocMetadata::title`], and
 //! [`Document::info_title`] is the title File Info shows and exports write. Every field is
 //! defaulted, so documents saved before File Info existed load unchanged.
@@ -95,8 +95,8 @@ impl DocMetadata {
 }
 
 impl Document {
-    /// The title File Info shows and the files an export writes carry (PDF `Title` and XMP
-    /// `dc:title`, SVG `<title>`, PNG `Title`): the title the file this document was opened from
+    /// The title File Info shows and the files an export writes carry (PDF `Title`, the XMP
+    /// `dc:title` of PDF, JPEG, TIFF and WebP, SVG `<title>`, PNG `Title`): the title the file this document was opened from
     /// gave itself ([`DocMetadata::title`]), else [`Document::title`]. The display name (the tab, the
     /// default file name) is always [`Document::title`].
     pub fn info_title(&self) -> &str {

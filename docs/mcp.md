@@ -17469,8 +17469,15 @@ The title a file gave is File Info's alone: the document's name, which is what i
 what Save As and the default export names start from, stays the file's name with its extension (`box.svg`), or the
 title a native file holds. File Info's `title` is the one the file gave, else the document's name. It is saved with the
 document (a native file, and the editing data of an SVG, PDF, `.ai` or EPS that carries it), and the files an export
-writes carry it (PDF `Title` and XMP `dc:title`, SVG `<title>` and Dublin Core, PNG text, EPS and `.ai` `%%Title`),
-where the document has one. Changing the `title` with `file.info` sets the document's name, as it always did, and drops
+writes carry it (PDF `Title`, the XMP `dc:title` of PDF, JPEG, TIFF and WebP, SVG `<title>` and Dublin Core, PNG text,
+EPS and `.ai` `%%Title`), where the document has one.
+JPEG, TIFF and WebP exports store File Info as an XMP packet: the title, author, author title, description, keywords,
+rating, and copyright status, notice and URL, each where it is set. The packet has no dates, and a blank or
+`Untitled-N` title is left out of it. `document.export` gives a document that has a file and only such a title the
+file's name without its extension as its title, so the packet holds that name unless it is an `Untitled-N` name too. An
+export with none of these fields gives a file without a packet. A JPEG has room for a packet of 65,504 bytes: a longer
+one is left out, and the reply's `warnings` say it was.
+Changing the `title` with `file.info` sets the document's name, as it always did, and drops
 the title the file gave.
 `document.inspect` (`inspect_document`) and the `document.open` (`open_file`) reply report the File Info title as
 `fileInfoTitle`. Their `title` is the document's tab name, which comes from the file name once the document is saved
@@ -19434,7 +19441,9 @@ File → Export → Save for Web (Legacy) writes optimised web images: `document
 `dither`, `ditherAmount`, `transparency`, `transparencyDither`, `transparencyDitherAmount`, `matte`, `interlaced`,
 `webSnap`, `lossy` (GIF) and `colorTable {locked, transparent, webShift, sort, deleted, customPalette, shifted}`; for JPEG `quality`, `progressive`, `optimized`, `embedProfile` and `matte`; for PNG-24
 `transparency`, `matte` and `interlaced`. `metadata` (none, copyright, contact, all) writes File Info as PNG text or a
-GIF/JPEG comment; `convertToSrgb` marks PNGs as sRGB. `<stem>` is the name of `path` without its extension, or
+GIF/JPEG comment, and in a JPEG also as an XMP packet, which `copyright` gives the copyright status, notice and URL,
+`contact` the author too, and `all` also the title (unless it is an `Untitled-N` name), author title, description,
+keywords and rating, but not the created and modified dates (a packet over 65,504 bytes is left out with a warning); `convertToSrgb` marks PNGs as sRGB. `<stem>` is the name of `path` without its extension, or
 without `path` the document's title with the characters Windows does not allow in a file name as `-` and a `-` after
 a Windows device name. With slices (`slice.list`) each image slice becomes `images/<slice name>.<ext>`, with a `-`
 after a Windows device name such as `aux` (`slices: selected` writes the selected ones, `none` one image);

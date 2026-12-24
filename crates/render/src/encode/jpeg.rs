@@ -165,6 +165,37 @@ pub fn encode(px: &[u8], width: u32, height: u32, quality: u8, ppi: Option<f64>,
     Ok(buf)
 }
 
+/// What an APP1 segment holding an XMP packet starts with (ISO 16684-3).
+const XMP_HEADER: &[u8] = b"http://ns.adobe.com/xap/1.0/\0"; // brand-ok: the identifier the format uses
+
+/// The longest XMP packet [`with_xmp`] writes, in bytes: what an APP1 segment has left after its
+/// length and [`XMP_HEADER`].
+pub const MAX_XMP: usize = u16::MAX as usize - 2 - XMP_HEADER.len();
+
+/// The JPEG file `jpeg` with the XMP packet `xmp` in an APP1 segment, after the JFIF or EXIF
+/// segments it starts with. A packet longer than [`MAX_XMP`] is an error.
+pub fn with_xmp(mut jpeg: Vec<u8>, xmp: &str) -> Result<Vec<u8>, String> {
+    if xmp.len() > MAX_XMP {
+        return Err(format!("the XMP packet is too long for JPEG (at most {MAX_XMP} bytes)"));
+    }
+    if !jpeg.starts_with(&[0xFF, 0xD8]) {
+        return Err("the XMP packet needs a JPEG file".into());
+    }
+    let mut at = 2;
+    while let Some(&[0xFF, marker, hi, lo]) = jpeg.get(at..at + 4) {
+        let end = at + 2 + usize::from(u16::from_be_bytes([hi, lo]));
+        let exif = marker == 0xE1 && jpeg.get(at + 4..).is_some_and(|b| b.starts_with(b"Exif\0\0"));
+        if !(marker == 0xE0 || exif) || end > jpeg.len() {
+            break;
+        }
+        at = end;
+    }
+    let len = (2 + XMP_HEADER.len() + xmp.len()) as u16;
+    let segment = [&[0xFF, 0xE1], &len.to_be_bytes()[..], XMP_HEADER, xmp.as_bytes()].concat();
+    jpeg.splice(at..at, segment);
+    Ok(jpeg)
+}
+
 /// Replace the leading APP0/JFIF segment, which the encoder always writes, with an EXIF segment
 /// carrying the same resolution (TIFF `XResolution`, `YResolution` and `ResolutionUnit`, which is
 /// where a reader looks when there is no JFIF). Without a resolution the segment is simply
