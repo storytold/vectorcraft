@@ -294,8 +294,10 @@ fn half_widths(c: char) -> usize {
 /// Type set all in one direction keeps it. With both directions the type opens vertical and its
 /// horizontal characters are marked Tate-chu-yoko: §15.3.4 gives a Kumi block of vertical type and
 /// type set with `0 TV` the same orientation. A horizontal block ends at a vertical character, a
-/// tab or a paragraph's end, and the spaces around it stay in the column. A Kumi block it touches
-/// is part of it, since the layout sets the two as one block, and one across a space is not.
+/// tab, a forced line break (U+2028) or a paragraph's end, and the spaces around it stay in the
+/// column. Another control character draws nothing and ends no block, whatever its direction. A Kumi
+/// block that a horizontal block touches is part of it, since the layout sets the two as one block,
+/// and one across a space or a control character is not.
 ///
 /// Horizontal type, in a Kumi block or not, whose only vertical characters are in Kumi blocks has no
 /// column, and stays horizontal.
@@ -382,6 +384,7 @@ fn horizontal_blocks(runs: &[TextRun], directions: &[(bool, usize)]) -> Directio
             }
             continue;
         }
+        // A control character counts as one: the layout draws nothing for it but keeps its advance.
         width += half_widths(c);
         if shows(c) {
             out.first_shown.get_or_insert(vertical);
@@ -389,7 +392,7 @@ fn horizontal_blocks(runs: &[TextRun], directions: &[(bool, usize)]) -> Directio
             in_column |= vertical;
             out.any_column |= vertical && !kumi;
         }
-        if (vertical && !kumi) || matches!(c, '\n' | '\t') {
+        if matches!(c, '\n' | '\t' | '\u{2028}') || (vertical && !kumi && !c.is_control()) {
             open = false;
         } else if !shows(c) {
             gap |= !kumi;
