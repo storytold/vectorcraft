@@ -721,19 +721,26 @@ fn transform_step(e: &Effect) -> Option<Affine> {
     (copies == 0 && !flag(&p, "random", false)).then(|| map.with_translation(Vec2::ZERO))
 }
 
+/// Most places the Transform effects after a Rasterize effect put its image in, the original's
+/// included ([`rasterize_stage`]): as many as one Transform effect asks for at most. Transform
+/// effects that each make copies multiply them (two of 1000 copies ask for a million), and each
+/// place is drawn, and exported as an image object, on its own.
+const MAX_IMAGE_PLACES: usize = 1001;
+
 /// The Transform effects of `effects` that move the image of its last visible Rasterize effect
 /// instead of the art it is made from: the indices of the visible Transform effects listed after
 /// it that move or copy the art, when from the first visible Transform effect after it on every
-/// visible effect is a Transform effect that does not move at random, and at most one of them makes
-/// copies. Effects apply in the order they are listed, so the image is made of the art before those
-/// Transform effects and moves with them, its pixel grid and room around the art included; each copy
-/// carries the same image ([`stage_maps`]). `None` when there is no such Transform effect, or the
-/// effects after the Rasterize effect hold anything else from there on.
+/// visible effect is a Transform effect that does not move at random, and together they ask for no
+/// more than [`MAX_IMAGE_PLACES`]. Effects apply in the order they are listed, so the image is made
+/// of the art before those Transform effects and moves with them, its pixel grid and room around the
+/// art included; each copy, and each copy of a copy, carries the same image ([`stage_maps`]). `None`
+/// when there is no such Transform effect, when the effects after the Rasterize effect hold anything
+/// else from there on, or when their copies pass that limit.
 pub fn rasterize_stage(effects: &[Effect]) -> Option<Vec<usize>> {
     let r = effects.iter().rposition(|e| e.visible && e.id == RASTERIZE)?;
     let first = r + 1 + effects.get(r + 1..)?.iter().position(|e| e.visible && e.id == "distort.transform")?;
     let mut at = vec![];
-    let mut copying = false;
+    let mut places = 1usize;
     for (i, e) in effects.iter().enumerate().skip(first).filter(|(_, e)| e.visible) {
         if e.id != "distort.transform" {
             return None;
@@ -746,11 +753,9 @@ pub fn rasterize_stage(effects: &[Effect]) -> Option<Vec<usize>> {
             return None;
         }
         let (map, copies) = crate::distort::transform_map(Rect::ZERO, &p, 0);
-        if copies > 0 {
-            if copying {
-                return None;
-            }
-            copying = true;
+        places = places.saturating_mul(copies + 1);
+        if places > MAX_IMAGE_PLACES {
+            return None;
         }
         if copies > 0 || map != Affine::IDENTITY {
             at.push(i);
@@ -775,9 +780,12 @@ pub fn staged_effects(effects: &[Effect], at: &[usize]) -> Vec<Effect> {
 /// image by, for `staged`, the geometry the effects before them make: each one's map about its
 /// reference point on the bounds of the geometry it takes, as the geometry pass applies it, the
 /// last one outermost. A Transform effect with copies places the image once more for each copy
-/// the geometry pass makes, copy `k` through its map `k` times. The maps come in the order the
-/// images paint, the lowest first: the last copy lowest and the original on top, as copied objects
-/// stack. `None` when `staged` is empty or a map is not a number.
+/// the geometry pass makes, copy `k` through its map `k` times, and one after another with copies
+/// repeats every place the earlier one made. The maps come in the order the images paint, the lowest
+/// first: the last copy lowest and the original on top, as copied objects stack. Fewer copies than
+/// an effect asks for fail an evaluation that requires whole effects
+/// ([`crate::try_whole_effects`]), as in the geometry pass. `None` when
+/// `staged` is empty or a map is not a number.
 pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathData) -> Option<Vec<Affine>> {
     let mut cur = staged.clone();
     let mut b = staged.bounds()?;
@@ -794,6 +802,9 @@ pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathDat
             // As many copies as the geometry pass makes: it stops early past its limits.
             let next = crate::distort::transform(&cur, b, &p, 0);
             let made = (next.anchor_count() / cur.anchor_count().max(1)).saturating_sub(1);
+            if made < copies {
+                crate::note_incomplete_effect();
+            }
             let placed = maps.clone();
             let mut xf = Affine::IDENTITY;
             for _ in 0..made {
