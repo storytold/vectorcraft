@@ -23,6 +23,15 @@ fn unicode_range(chars: &BTreeSet<char>) -> String {
 /// A font type names: its family, style, version and Variable Font settings, their values as bits.
 pub(super) type FaceKey = (String, String, Option<String>, Vec<(String, u64)>);
 
+/// Why the fonts embedded in a file don't hold one its type uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftOut {
+    /// The font's license doesn't allow embedding.
+    License,
+    /// The font can only be embedded whole, and [`crate::ExportOptions::may_embed_whole`] refuses it.
+    Refused,
+}
+
 /// The characters type uses from one face, under one `@font-face` description: the first family
 /// the type names ([`css::FaceNames::first`]) and the weight, italic and width its style asks for.
 pub(super) struct FontUse {
@@ -218,9 +227,10 @@ impl Writer<'_> {
     /// The warning for type `t`, laid out as `lay`, that must be written as outlines because it is
     /// drawn in a font only the document carries ([`vectorcraft_doc::FileFonts`]), which a reader
     /// can't find by its name. `None` when no glyph comes from such a font, or when the file embeds
-    /// it with every one of those glyphs: the font's license allows embedding, no glyph has color
-    /// art, and none stands for several characters in a font embedded as a subset (subsets hold no
-    /// ligatures or other layout features; a font embedded whole keeps them).
+    /// it with every one of those glyphs: the font's license allows embedding, its whole file may go
+    /// into the SVG where it has to ([`Self::whole_font_refused`]), no glyph has color art, and none
+    /// stands for several characters in a font embedded as a subset (subsets hold no ligatures or
+    /// other layout features; a font embedded whole keeps them).
     fn carried_font_outlines(&self, db: &FontDb, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<&'static str> {
         use vectorcraft_text::embed::Embedding;
         t.file_fonts.as_ref()?;
@@ -231,6 +241,11 @@ impl Writer<'_> {
         }
         if self.tiny() {
             return Some("type in a font only the document carries is exported as outlines: SVG Tiny 1.2 has no web fonts");
+        }
+        if self.left_out_font(db, lay, |g| db.is_file_font(g.font_id)) == Some(LeftOut::Refused) {
+            return Some(
+                "type in a font only the document carries is exported as outlines: the font can only be embedded whole, and its file is outside the allowed read scope",
+            );
         }
         let plain = t.plain_text();
         // The license of each font once: neighboring glyphs mostly share one.
@@ -254,6 +269,30 @@ impl Writer<'_> {
             }
         }
         None
+    }
+
+    /// Whether [`crate::ExportOptions::may_embed_whole`] refuses the whole file of `face`.
+    fn whole_font_refused(&self, face: &FontFace) -> bool {
+        self.opts.may_embed_whole.is_some_and(|check| !(check.0)(face))
+    }
+
+    /// Why [`Self::font_faces`] leaves the font of a glyph of `lay` that `of` picks out of the file,
+    /// by the font's license. Color glyphs are never drawn from an embedded font, so theirs don't
+    /// count.
+    fn left_out_font(
+        &self,
+        db: &FontDb,
+        lay: &vectorcraft_text::TextLayout,
+        of: impl Fn(&vectorcraft_text::PositionedGlyph) -> bool,
+    ) -> Option<LeftOut> {
+        use vectorcraft_text::embed::Embedding;
+        let drawn = lay.glyphs.iter().filter(|g| g.image.is_none() && g.colour.is_none() && of(g));
+        let ids: BTreeSet<u32> = drawn.map(|g| g.font_id).collect();
+        ids.into_iter().filter_map(|id| db.face_by_id(id)).find_map(|face| match face.embedding() {
+            Embedding::Forbidden => Some(LeftOut::License),
+            Embedding::Whole if self.whole_font_refused(&face) => Some(LeftOut::Refused),
+            Embedding::Whole | Embedding::Subset => None,
+        })
     }
 
     /// Text as glyph outlines: one compound path per run, painted like the run (gradients span
@@ -365,6 +404,15 @@ impl Writer<'_> {
             };
             if let Some(why) = self.carried_font_outlines(FontDb::global(), t, lay) {
                 self.warn(why);
+                return self.text_outlines(n, t, lay);
+            }
+            if let Some(why) = embedded.then(|| self.left_out_font(FontDb::global(), lay, |_| true)).flatten() {
+                self.warn(match why {
+                    LeftOut::License => "bidirectional text is exported as outlines: its font's license doesn't allow embedding",
+                    LeftOut::Refused => {
+                        "bidirectional text is exported as outlines: its font can only be embedded whole, and its file is outside the allowed read scope"
+                    }
+                });
                 return self.text_outlines(n, t, lay);
             }
             return self.bidi_text(n, t, lay, rtl, &lines);
@@ -799,7 +847,7 @@ impl Writer<'_> {
                 continue;
             };
             if !font.subset {
-                if self.opts.may_embed_whole.is_some_and(|check| !(check.0)(&u.face)) {
+                if self.whole_font_refused(&u.face) {
                     self.warn(&format!(
                         "the font {name} can only be embedded whole, and its file is outside the allowed read scope: viewers show its type in their own fonts"
                     ));
@@ -1446,7 +1494,7 @@ fn bidi_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<(boo
 /// Line `line` of the layout `lay` of `t`, whose text is `plain` and whose runs start at the bytes
 /// `starts`. `None` when its glyphs don't share a baseline, or one stands for no character of the
 /// text (a hyphen the layout adds) or takes room for a character SVG text can't hold, or when the
-/// line wraps between two letters that may join ([`wraps_inside_joined_word`]).
+/// line wraps or changes its run between two letters that may join ([`splits_joined_word`]).
 fn bidi_source(
     t: &TextObject,
     lay: &vectorcraft_text::TextLayout,
@@ -1454,7 +1502,7 @@ fn bidi_source(
     starts: &[usize],
     line: &vectorcraft_text::LineInfo,
 ) -> Option<BidiSource> {
-    if wraps_inside_joined_word(plain, line) {
+    if splits_joined_word(plain, line, starts) {
         return None;
     }
     let text = written_text(plain, line)?;
@@ -1641,12 +1689,22 @@ fn embedded_fonts_draw_bidi(t: &TextObject, lay: &vectorcraft_text::TextLayout) 
     })
 }
 
-/// Whether line `line` of a layout of `plain` wraps between two letters of a right-to-left script
-/// whose letters may join: any but Hebrew. The layout keeps their joined forms on both lines, and a
-/// reader, which has nothing beside them there, draws their final and initial forms.
-fn wraps_inside_joined_word(plain: &str, line: &vectorcraft_text::LineInfo) -> bool {
+/// Whether line `line` of a layout of `plain`, whose runs start at the bytes `starts`, wraps or goes
+/// from one run to the next between two letters that may join ([`inside_joined_word`]). The layout
+/// keeps their joined forms, and some readers draw the final and initial forms on the two sides of a
+/// line end or of a `<tspan>`.
+fn splits_joined_word(plain: &str, line: &vectorcraft_text::LineInfo, starts: &[usize]) -> bool {
+    let runs = starts.iter().copied().filter(|&at| line.start < at && at < line.end).map(|at| (at, line.end));
+    runs.chain([(line.end, plain.len())]).any(|(at, end)| match (plain.get(line.start..at), plain.get(at..end)) {
+        (Some(before), Some(after)) => inside_joined_word(before, after),
+        _ => false,
+    })
+}
+
+/// Whether two letters of a right-to-left script whose letters may join, any but Hebrew, stand on
+/// both sides of the place between `before` and `after`.
+fn inside_joined_word(before: &str, after: &str) -> bool {
     use unicode_bidi::{BidiClass, bidi_class};
-    let (Some(before), Some(after)) = (plain.get(line.start..line.end), plain.get(line.end..)) else { return false };
     let joins = |c: char| {
         c.is_alphabetic() && matches!(bidi_class(c), BidiClass::R | BidiClass::AL) && !matches!(c, '\u{590}'..='\u{5FF}' | '\u{FB1D}'..='\u{FB4F}')
     };

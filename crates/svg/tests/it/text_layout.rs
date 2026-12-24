@@ -844,6 +844,22 @@ fn an_arabic_word_wrapped_between_its_letters_is_outlined() {
     }
 }
 
+/// An Arabic word with a style change between two of its letters keeps its look as outlines: some
+/// readers don't join letters across a `<tspan>`. A change at a space or between Hebrew letters stays
+/// live.
+#[test]
+fn an_arabic_word_with_a_style_change_between_its_letters_is_outlined() {
+    let underlined = || CharStyle { underline: true, ..style(12.0) };
+    for (first, second, live) in
+        [("\u{628}\u{628}", "\u{628}\u{628}", false), ("\u{628}\u{628} ", "\u{628}\u{628}", true), ("\u{5D0}\u{5D1}", "\u{5D2}\u{5D3}", true)]
+    {
+        let d = bidi_doc("", |t| t.runs = vec![run(first, style(12.0)), run(second, underlined())]);
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        assert_eq!(out.svg.contains("<text"), live, "{first} {second}: {:?}: {}", out.warnings, out.svg);
+        assert_ne!(live, out.warnings.iter().any(|w| w.contains("bidirectional")), "{first} {second}: {:?}", out.warnings);
+    }
+}
+
 /// An embedded subset holds no mirrored forms and no kerning: a bracket drawn right to left, and a
 /// left-to-right pair the font kerns (A followed by V), keep their look as outlines when fonts are
 /// embedded, and are live text when they are not. A full stop is its own mirror image and stays live.

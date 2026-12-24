@@ -2636,7 +2636,7 @@ with a warning. A font used from a document's own Fonts folder that can only be 
 warning when its file is outside the automation read roots. Type drawn in a font only the document carries (kept from an opened file and not installed) is
 written as outlines with a warning, since viewers can't find that font by name. With `embedFonts: true` it is
 written as type in an installed font is, with its font embedded, unless the font's license forbids embedding, the
-type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
+font can only be embedded whole and its file is outside the automation read roots, the type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
 `tiny12`; the warning then names the reason. Some right-to-left and mixed-direction type is written as outlines with
 `embedFonts: true` only (Character Direction, below, lists it). Type that is written as outlines anyway (vertical type, small caps,
 `outlineText`) gives no warning about the font. Type names its faces by numeric `font-weight` (600 for Semibold and for a Japanese face's W6, 300 for
@@ -22146,12 +22146,13 @@ direction is unchanged. Live SVG text writes `direction` (`ltr` or `rtl`) and `u
 direction, and `direction="rtl"` on the `<text>` of right-to-left type. SVG export writes bidirectional type as outlines,
 with a warning, when it is on a path, justified, holds a tab, an inline graphic, a list marker, a repeat mark drawn as the
 character it repeats, or Japanese letters or punctuation, has letter spacing or manual kerning on right-to-left characters,
-has Character Rotation, Tsume, Insert Aki or kerning before the first character of a line, has different Horizontal and
+has Character Rotation, Tsume, Insert Aki or a run with `kerningBefore`, has different Horizontal and
 Vertical Scales, has a Desired word spacing, letter spacing or glyph scaling that is not the default, is kerned optically,
-advances by whole points (Fractional Widths off, System Layout), uses a Standard composer, has a line that wraps between two
-letters of a word in Arabic or another right-to-left script other than Hebrew, or has lines that no single base
-direction puts in order. With `embedFonts`, this type is outlined too
-when one of its lines with right-to-left characters or several style runs has characters that the font draws joined,
+advances by whole points (Fractional Widths off, System Layout), uses a Standard composer, has a line that wraps, or a run that ends, between two
+letters of a word in Arabic or another right-to-left script other than Hebrew, has a line that ends with a hyphen the
+layout adds, or has lines that no single base direction puts in order. With `embedFonts`, this type is outlined too when
+it uses a font that is left out of the SVG (its license forbids embedding, or it can only be embedded whole and its file is
+outside the automation read roots), and when one of its lines with right-to-left characters or several style runs has characters that the font draws joined,
 combined, mirrored, as ligatures, with its own kerning or as marks placed on their letters, or has no glyph for, and the
 font is embedded without its layout features (a subset, or an instance of a variable font). A left-to-right line of one
 style run stays live, as left-to-right type does: a viewer draws it without the font's own kerning, so characters inside
