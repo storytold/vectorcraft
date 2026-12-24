@@ -152,13 +152,15 @@ rustPlatform.buildRustPackage {
     libxrandr
   ];
 
-  env = lib.optionalAttrs (craft-fonts != null) {
-    CRAFT_FONTS_DIR = toString craft-fonts;
-    # A malformed font input must fail the build rather than silently ship without glyphs.
-    CRAFT_FONTS_REQUIRED = "1";
+  env = {
     # Compile the fonts into the binaries (as `cargo install` does) instead of reading them from a
     # share/vectorcraft/fonts folder, which this package does not install.
     VECTORCRAFT_EMBED_FONTS = "1";
+  }
+  // lib.optionalAttrs (craft-fonts != null) {
+    CRAFT_FONTS_DIR = toString craft-fonts;
+    # A malformed font input must fail the build rather than silently ship without glyphs.
+    CRAFT_FONTS_REQUIRED = "1";
   };
 
   postInstall = ''
