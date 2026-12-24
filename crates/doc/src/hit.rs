@@ -13,7 +13,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, PathSeg, Point, Rect};
 use vectorcraft_color::BlendMode;
 
 use crate::coverage::{mesh_shows_below, paint_shows_below};
-use crate::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
+use crate::{Appearance, AppearanceItem, Document, FillLayer, InlinePlacement, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
 mod drawn;
 pub use drawn::{HeldKeys, drawn_document, drawn_object, drawn_transforms, placed_within};
@@ -169,8 +169,8 @@ pub fn set_image_paint(f: ImagePaint) {
     let _ = IMAGE_PAINT.set(f);
 }
 
-/// Places the art of an inline graphic's symbol by a transform. `None` leaves the graphic out.
-pub type PlaceInline<'a> = &'a dyn Fn(&Node, Affine) -> Option<Arc<Node>>;
+/// Places the art of an inline graphic's symbol. `None` leaves the graphic out.
+pub type PlaceInline<'a> = &'a dyn Fn(&Node, InlinePlacement) -> Option<Arc<Node>>;
 
 /// Converts text into its painted glyph paths, with the inline graphics that [`PlaceInline`] places.
 /// Text shaping and outlining are supplied by the effects crate.
@@ -1132,6 +1132,8 @@ pub fn still_hides(doc: &Document, id: NodeId, hidden: NodeId, p: Point, opt: Hi
     if opt.outline {
         return false;
     }
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let (Some(nodes), Some(shown)) = (lineage(doc, id), drawn_object(doc, id)) else { return false };
     let symbols = doc.kept_symbol_boxes();
     let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
@@ -1233,6 +1235,8 @@ pub fn hit_test_visible_skipping(doc: &Document, p: Point, opt: HitOptions, skip
 /// ([`click_reaches_clipped`]).
 pub fn selected_hidden_at(doc: &Document, p: Point, opt: HitOptions, selected: &[NodeId]) -> Option<NodeId> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // The locks first: they copy the kept art boxes that `symbols` takes, and `symbols` keeps theirs.
     let locks = doc.locked_artboards_kept();
     let symbols = doc.kept_symbol_boxes().keeping(&locks.symbols);
@@ -1310,6 +1314,8 @@ thread_local! {
 /// first: what clicks there select, one below the other (Cmd/Ctrl-click selects behind).
 pub fn objects_at(doc: &Document, p: Point, opt: HitOptions, scope: Option<NodeId>) -> Vec<NodeId> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let opt = HitOptions { scope: scope.or(opt.scope), ..opt };
     // Normally one hit test per *object* suffices: layers and sublayers aren't selectable,
     // while a group (including a clipping group) is selected as one object. Repeatedly
@@ -1446,6 +1452,8 @@ pub const MAX_LEAVES_AT: usize = 256;
 /// inside the isolated group or object.
 pub fn leaves_at(doc: &Document, p: Point, opt: HitOptions) -> Vec<Hit> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // A clipping mask, or a group drawn with its own geometry effects, hits by rules the single
     // traversal leaves to the hit test: the repeated hit test finds the rest, after the hits found
     // above them, which the art walked for them already counted against.
@@ -1613,6 +1621,8 @@ pub const MAX_LOCKED_AT: usize = 20;
 /// (`opt.scope`) only what is inside the isolated group or object.
 pub fn locked_objects_at(doc: &Document, p: Point, opt: HitOptions) -> Vec<NodeId> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let symbols = doc.kept_symbol_boxes();
     let mut out = Vec::new();
     if let Some(scope) = opt.scope
@@ -1973,6 +1983,8 @@ fn hit_test_skipping_with_unfilled_interior_origin(
     skip: &dyn Fn(NodeId) -> bool,
     editable_only: bool,
 ) -> (Option<Hit>, bool) {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let (painted, passed_interior) = hit_test_walk_noting_interiors(doc, p, opt, skip, editable_only);
     if !passed_interior {
         return (painted, false);
@@ -2001,6 +2013,8 @@ fn hit_test_walk_noting_interiors(
 /// One walk of [`hit_test_skipping`], with `opt` as given.
 fn hit_test_walk(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool, editable_only: bool) -> Option<Hit> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let finish = |mut h: Hit| {
         h.contents_of = h.ancestry.iter().rev().copied().find(|a| doc.node(*a).is_some_and(edits_contents));
         h.layers = h.ancestry.iter().take_while(|a| doc.node(**a).is_some_and(Node::is_layer)).count();
@@ -3532,16 +3546,19 @@ fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &Sy
         return hit_outlined_type(n, p, opt, symbols, true);
     }
     if !n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
-        // In a symbol's art, the character strokes can paint beyond the text's box.
-        // Test the painted glyph paths there rather than accepting the whole reach box.
+        // In a symbol's art, the character strokes and the strokes in inline graphics can paint
+        // beyond the text's box. Test what is painted there rather than accepting the whole reach
+        // box.
         if ArtOnly::on()
             && !opt.outline
             && !opt.fill_only
             && n.projection().is_none()
             && let NodeKind::Text(t) = &n.kind
-            && t.char_stroke_reach() > 0.0
         {
-            return hit_outlined_type(n, p, opt, symbols, false);
+            let inlines = symbols.inline_outset(t) > 0.0;
+            if inlines || t.char_stroke_reach() > 0.0 {
+                return hit_outlined_type(n, p, opt, symbols, inlines);
+            }
         }
         return None;
     }
@@ -3560,33 +3577,34 @@ fn hit_outlined_type(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes,
     let outline = TEXT_OUTLINE.get()?;
     let depth = InlineDepth::enter();
     let inlines = inlines && depth.around < crate::MAX_INLINE_DEPTH;
-    let place = |art: &Node, xf| {
-        if !inlines || ArtWalk::used_up() || !placed_may_reach(art, xf, p, opt, symbols) || !ArtWalk::take(walk_size(art)) {
+    let place = |art: &Node, placement: InlinePlacement| {
+        if !inlines || ArtWalk::used_up() || !placed_may_reach(art, placement, p, opt, symbols) || !ArtWalk::take(walk_size(art)) {
             return None;
         }
         let mut placed = art.clone();
         placed.visible = true;
-        placed.transform(xf, true);
+        placement.place(&mut placed);
         Some(Arc::new(placed))
     };
     let art = outline(symbols, n, &|count| ArtWalk::take(count as u64), &place)?;
     hit_any(&art, p, HitOptions { unfilled_interiors: false, ..opt }, symbols)
 }
 
-/// Can a click at `p` hit symbol art `art` placed by `xf` with its strokes scaled? The box of its
-/// reach is grown by the farthest its strokes and effects go past its own geometry once placed: a
-/// transform that stretches one axis more than the other scales strokes by neither axis alone, and
-/// one that shrinks the art keeps the distances of its effects. That box does not hold the copies of
-/// a Repeat that `xf` lays out again ([`SymbolBoxes::lays_out_repeats_again`]) or of one in an inline
-/// graphic of the art's own type ([`SymbolBoxes::shows_turned_repeats_inline`]), which is taken to
-/// reach any point.
-fn placed_may_reach(art: &Node, xf: Affine, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+/// Can a click at `p` hit symbol art `art` that an inline graphic places? The box of its reach is
+/// grown by the farthest its strokes and effects go past its own geometry once placed: strokes scale
+/// by [`InlinePlacement::stroke_scale`], whatever the transform stretches the art by, and a
+/// transform that shrinks the art keeps the distances of its effects. That box does not hold the
+/// copies of a Repeat that the transform lays out again ([`SymbolBoxes::lays_out_repeats_again`]) or
+/// of one in an inline graphic of the art's own type ([`SymbolBoxes::shows_turned_repeats_inline`]),
+/// which is taken to reach any point.
+fn placed_may_reach(art: &Node, placement: InlinePlacement, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+    let InlinePlacement { xf, stroke_scale } = placement;
     let Some(reach) = click_reach(art, symbols, opt) else { return true };
     let past = art.geometric_bounds_with(symbols).map_or(reach.width().max(reach.height()), |b| {
         [b.x0 - reach.x0, b.y0 - reach.y0, reach.x1 - b.x1, reach.y1 - b.y1].into_iter().fold(0.0, f64::max)
     });
     let [a, b, c, d, ..] = xf.as_coeffs();
-    let grow = past * a.hypot(b).hypot(c.hypot(d)).max(1.0) + opt.tol;
+    let grow = past * a.hypot(b).hypot(c.hypot(d)).max(stroke_scale).max(1.0) + opt.tol;
     xf.transform_rect_bbox(reach).inflate(grow, grow).contains(p)
         || symbols.lays_out_repeats_again(art, xf)
         || symbols.shows_turned_repeats_inline(art, xf)
@@ -3965,6 +3983,8 @@ fn moved(n: &Node, xf: craft_geom::Affine) -> Node {
 /// symbol instance or no editable object of its art is under `p`.
 pub fn symbol_part_at(doc: &Document, inst: &Node, p: Point, opt: HitOptions) -> Option<Vec<u32>> {
     let walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let outline = opt.outline || below_preview_off(doc, inst, opt.scope);
     let art = InstanceArt::drawn(doc, inst, outline)?;
     let symbols = doc.kept_symbol_boxes();
@@ -5414,6 +5434,8 @@ fn previews_off(n: &Node) -> bool {
 
 fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: bool, rules: Rules, outline: bool) -> Vec<NodeId> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let mut out = Vec::new();
     // The locks first: they copy the kept art boxes that `symbols` takes, and `symbols` keeps theirs.
     let locks = doc.locked_artboards_kept();
