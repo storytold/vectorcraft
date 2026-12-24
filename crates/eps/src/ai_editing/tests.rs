@@ -16949,6 +16949,38 @@ fn warped_images_past_the_readers_checks_are_written_as_their_drawn_look() {
     assert!(!notes.iter().any(|n| n.contains("drawn look") || n == crate::import::ENVELOPE_DRAWN), "{notes:?}");
 }
 
+/// Art that is taken out again gives back the check that an image with a Warp in it took: with one
+/// check left, an image after an opacity mask that doesn't fit in the object limit keeps its Warp.
+#[test]
+fn a_warped_image_in_art_taken_out_gives_its_check_back() {
+    // GUARDS: the image in the mask kept its check, and the image after it lost its Warp.
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let mut doc = one_swatch_document(200.0, 100.0);
+    for _ in 0..crate::import::ENVELOPE_CHECKS - 1 {
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+        let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        put(&mut doc, envelope);
+    }
+    let arc = || vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    // The mask takes more objects than the image after it, which then has room without the mask.
+    let mut art = vec![warped_photo(&mut doc, arc())];
+    art.extend((0..3).map(|i| square(&mut doc, Rect::new(f64::from(i) * 10.0, 10.0, f64::from(i) * 10.0 + 8.0, 40.0), LEAF)));
+    let art = group(&mut doc, art, false);
+    let mut masked = square(&mut doc, Rect::new(10.0, 10.0, 110.0, 90.0), LEAF);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    put(&mut doc, masked);
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let photo = warped_photo(&mut doc, arc());
+    put(&mut doc, photo);
+    let out = export_within(&doc, &opts(), read - 1).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{:?}", out.warnings);
+    // With the mask written, the image after it is past the checks.
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(all.warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{:?}", all.warnings);
+}
+
 /// An image with a Warp whose pixels can't be read is written as its gray outline, which the reader
 /// doesn't check: it leaves its check to the objects after it.
 #[test]

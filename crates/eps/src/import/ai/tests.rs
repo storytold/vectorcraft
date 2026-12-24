@@ -9819,6 +9819,25 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     assert_eq!(live, 0, "{:#?}", outer.art);
 }
 
+/// Objects read with their art style in a hidden layer leave nothing out of the comparison with the
+/// page, which doesn't draw them.
+#[test]
+fn styled_objects_in_a_hidden_layer_leave_no_area_out() {
+    // GUARDS: an instance or a path in a hidden layer left its box out of the comparison.
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let art_of = styled_instance("Shadow", true) + &styled_square("Shadow");
+    let shown = layer(&art_of);
+    let hidden = shown.replacen("\n1 1 1 1 0 0 1", "\n0 1 1 1 0 0 1", 1);
+    assert_ne!(shown, hidden);
+    for (layer, visible, left_out) in [(shown, true, (1, 2)), (hidden, false, (0, 0))] {
+        let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer));
+        assert_eq!(r.doc.layers[0].visible, visible);
+        let effects: Vec<usize> = art(&r.doc).iter().map(|n| n.appearance.effects.len()).collect();
+        assert_eq!(effects, [1, 1], "visible: {visible}");
+        assert_eq!((r.restyled_instances.len(), r.restyled.len()), left_out, "visible: {visible}");
+    }
+}
+
 #[test]
 fn an_object_whose_transparency_differs_from_its_listed_style_is_not_linked() {
     let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
