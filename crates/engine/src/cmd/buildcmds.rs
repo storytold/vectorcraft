@@ -332,6 +332,7 @@ fn marquee_param(p: &Value, cmd: &str) -> Result<Option<(Point, Point)>> {
 fn replace_roots(d: &mut Document, roots: &[NodeId], nodes: Vec<Node>) -> Result<Vec<NodeId>> {
     let Some((&top, rest)) = roots.split_last() else { return Err(EngineError::Other("nothing selected".into())) };
     let ids = nodes.iter().map(|n| n.id).collect();
+    let recorded = d.clipping_replacements.len();
     let mut replaced = Beside::replacing(d, roots);
     for r in rest {
         if d.node(*r).is_some() {
@@ -340,6 +341,10 @@ fn replace_roots(d: &mut Document, roots: &[NodeId], nodes: Vec<Node>) -> Result
     }
     replaced.put(d, top, nodes)?;
     replaced.finish(d)?;
+    // What a clipping path and other roots make is art, not the clipping path's replacement.
+    if !rest.is_empty() {
+        d.clipping_replacements.truncate(recorded);
+    }
     Ok(ids)
 }
 

@@ -1728,6 +1728,39 @@ fn check_mask_conversion(command: &str, params: Value) {
     }
 }
 
+/// One object made of the clipping path and art it clips is art, as a group of them is: the clip is
+/// released, so the rest of its art still shows.
+#[test]
+fn an_object_made_of_the_clipping_path_and_clipped_art_releases_the_clip() {
+    for (command, params) in [
+        ("object.rasterize", json!({"ppi": 72, "background": "white", "padding": 0})),
+        ("object.pathfinder.unite", json!({})),
+        ("object.compoundPath.make", json!({})),
+        ("livePaint.make", json!({})),
+        ("object.path.splitIntoGrid", json!({"rows": 2, "columns": 2, "gutter": 4})),
+    ] {
+        let mut s = session();
+        let (art, mask) = art_and_donut(&mut s);
+        let top = id_of(&s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap());
+        select(&mut s, &[mask]);
+        s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+        select(&mut s, &[art, top, mask]);
+        let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+        assert!(!opaque(&render(&s), 3, 3), "{command}: the art is clipped at first");
+        select(&mut s, &[top, mask]);
+        s.execute(command, &params).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let members = d.node(group).unwrap().children().unwrap();
+        assert!(d.node(mask).is_none_or(|mask| d.parent_of(mask.id) != Some(group)), "{command} takes the clipping path");
+        assert_eq!(members[0].id, art, "{command}");
+        assert!(!d.node(group).unwrap().clips(), "{command} releases the clip");
+        assert!(members.iter().all(|n| !n.is_clipping_path()), "{command} leaves no clipping path");
+        assert!(opaque(&render(&s), 3, 3), "{command}: the other art shows whole");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, group), Some(mask), "undo {command}");
+    }
+}
+
 #[test]
 fn pathfinder_unite_preserves_the_replaced_mask() {
     check_mask_conversion("object.pathfinder.unite", json!({}));

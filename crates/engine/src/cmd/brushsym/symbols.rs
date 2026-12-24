@@ -292,16 +292,16 @@ pub(crate) fn set_symbol(d: &mut Document, name: &str, art: &Node) -> std::resul
 }
 
 /// Replace the root nodes `ids` with one instance of `name` (art already stored). Returns the id.
+/// Fails when a clipping path is among them: an instance has no clipping outline
+/// ([`Node::clip_shapes`]), so the clip would hide all of its art or show art it hid.
 fn replace_with_instance(d: &mut Document, ids: &[NodeId], name: &str, xf: Affine) -> Result<NodeId> {
     let top = *ids.last().ok_or_else(|| EngineError::Other("nothing selected".into()))?;
-    let id = d.alloc_id();
-    let mut node = Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf });
-    crate::cmd::object::mark_replacement(d, ids, &mut node);
-    // Symbol instances have no clipping outline (Node::clip_shapes). Keep the source intact
-    // rather than replacing its mask by an instance that would hide all the clipped art.
-    if node.is_clipping_path() {
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
+    if ids.iter().any(|id| d.parent_of(*id).and_then(|parent| clips.get(d, parent)) == Some(*id)) {
         return Err(EngineError::Other("A clipping path cannot be replaced with a symbol instance; keep the original art instead".into()));
     }
+    let id = d.alloc_id();
+    let node = Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf });
     if separate(d, ids) {
         return Ok(d.wrap(ids, |_| node)?);
     }

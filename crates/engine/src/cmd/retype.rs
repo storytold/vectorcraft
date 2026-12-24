@@ -2412,9 +2412,9 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
             // The glyphs' own transparency (the group's, kept, still applies over it).
             node.opacity = l.opacity;
             node.blend = l.blend;
-            // Type made of a clipping path clips in its place.
+            // Type made of a clipping path alone clips in its place.
             if l.image.is_none() {
-                super::object::mark_replacement(d, &[*first], &mut node);
+                super::object::mark_replacement(d, &l.pieces, &mut node);
             }
             d.insert(par, idx, node)?;
             ids.push(id);

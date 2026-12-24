@@ -10,11 +10,12 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use super::compound::release_clip;
 
 /// Before `replacement` takes the place of the objects `roots`, give it their clip's clipping path
-/// role when one of them has it, recording that it replaces that path. Only the clipping path of
-/// the clip the last root is in counts: a clip group in `roots` does not make its result one.
+/// role when that path is all they are, recording that it replaces that path. One made of the
+/// clipping path and other art is art, as a group of them is, and the clip is released
+/// ([`refresh`]). A clip group in `roots` does not make its result a clipping path.
 pub(crate) fn mark_replacement(doc: &mut Document, roots: &[NodeId], replacement: &mut Node) {
     let mask = roots.last().and_then(|id| doc.parent_of(*id)).and_then(|id| doc.node(id)).and_then(Node::clipping_path);
-    let source = mask.filter(|mask| roots.contains(&mask.id)).map(|mask| mask.id);
+    let source = mask.filter(|mask| roots.iter().all(|id| *id == mask.id)).map(|mask| mask.id);
     replacement.set_clipping_path(source.is_some());
     if let Some(source) = source {
         doc.clipping_replacements.push((source, replacement.id));
@@ -34,16 +35,20 @@ impl Replacements {
         Self(by_source)
     }
 
-    fn result(&self, mut source: NodeId) -> NodeId {
+    /// `source` and each object that took its place in turn, the last one last.
+    fn chain(&self, source: NodeId) -> Vec<NodeId> {
+        let mut chain = vec![source];
+        let mut last = source;
         let mut after = None;
-        while let Some(entries) = self.0.get(&source) {
+        while let Some(entries) = self.0.get(&last) {
             let next = after.map_or(0, |after| entries.partition_point(|(order, _)| *order <= after));
             let Some(&(order, result)) = entries.get(next) else { break };
             // Orders increase even for self-transfers and cycles, so a query always terminates.
             after = Some(order);
-            source = result;
+            last = result;
+            chain.push(result);
         }
-        source
+        chain
     }
 }
 
@@ -74,12 +79,12 @@ struct Changes {
 
 /// After any edit ([`crate::Session::edit`]), for each layer and group the edit changed:
 /// - A clip group or clipping layer whose clipping path is still one of its members, with no other
-///   member recorded as its replacement, keeps it, wherever it now is among them: reordering them, or putting art below the clipping path,
-///   changes nothing that shows. The clipping path is marked ([`Node::set_clipping_path`]) when its
+///   member recorded as its replacement, keeps it, wherever it now is among them: reordering them,
+///   or putting art below the clipping path, changes nothing that shows. The clipping path is marked ([`Node::set_clipping_path`]) when its
 ///   place no longer makes it the one the clip finds ([`Node::clipping_path_index`]), and any other
 ///   member marked as one (a copy of it) loses the mark.
 /// - One whose clipping path the edit deleted, or moved out (into another layer or group, or into
-///   a group made of it and art inside the clip), is released as Release Clipping Mask releases it
+///   a group or another object made of it and art inside the clip), is released as Release Clipping Mask releases it
 ///   ([`release_clip`]), so no other member becomes its clipping path. The clipping path the edit
 ///   moved loses the mark, unless it is the clipping path of the clip it went into.
 /// - When a conversion explicitly records the identity of the art it made of the clipping path
@@ -213,10 +218,12 @@ fn outcome(was: Option<&Node>, now: &Node, (old, doc): (&Document, &Document), r
     // A clip made in this edit: as it was made.
     let Some(path) = before else { return now.clipping_path_index().map(Outcome::Keep) };
     // A conversion may retain its source, elsewhere (Stencil Bridges' hidden originals) or in this
-    // clip (a patch that gives it another clipping path). Its explicitly recorded replacement in
-    // this parent takes precedence over the source.
-    let replacement = replacements.result(path);
-    if let Some(i) = [replacement, path].iter().find_map(|id| children.iter().position(|c| c.id == *id)) {
+    // clip (a patch that gives it another clipping path). Its last recorded replacement in this
+    // parent takes precedence over the source. Later ones elsewhere are another clip's: a patch can
+    // take the clipping path of a clip inside this one for it, and give that clip another.
+    let chain = replacements.chain(path);
+    let in_chain = |(i, c): (usize, &Arc<Node>)| chain.iter().rposition(|id| *id == c.id).map(|at| (at, i));
+    if let Some((_, i)) = children.iter().enumerate().filter_map(in_chain).max() {
         return Some(Outcome::Keep(i));
     }
     // A conversion that marks the art it makes of the clipping path says as much without a record. A
@@ -250,11 +257,11 @@ mod tests {
     fn replacement_index_follows_ordered_chains_without_accepting_later_alternatives() {
         let (a, b, c, other) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
         let index = Replacements::new(&[(a, b), (b, c), (a, other), (c, c)]);
-        assert_eq!(index.result(a), c, "the original transfer follows its intermediate result");
-        assert_eq!(index.result(other), other, "unrecorded art has no replacement");
-        assert_eq!(Replacements::new(&[]).result(a), a);
+        assert_eq!(index.chain(a), [a, b, c, c], "the original transfer follows its intermediate result");
+        assert_eq!(index.chain(other), [other], "unrecorded art has no replacement");
+        assert_eq!(Replacements::new(&[]).chain(a), [a]);
         let cycle = Replacements::new(&[(a, b), (b, a)]);
-        assert_eq!(cycle.result(a), a, "only later transfers may be followed, even in a cycle");
-        assert_eq!(cycle.result(b), a);
+        assert_eq!(cycle.chain(a), [a, b, a], "only later transfers may be followed, even in a cycle");
+        assert_eq!(cycle.chain(b), [b, a]);
     }
 }

@@ -303,7 +303,7 @@ fn slot(value: &Value, inserts: usize, what: &str) -> Result<Slot> {
 
 /// Applies `ops` to `doc`. Returns the new ids of the inserts.
 fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
-    let locked = (!ops.edit_locked).then(|| Locked::of(doc));
+    let locked = (!ops.edit_locked).then(|| Locked::of(doc, !ops.symbols.is_empty()));
     // Tags from the client get ids of their own, as a file's do:
     let sent = ops.inserts.iter_mut().map(|(_, _, node)| node).chain(ops.replaces.iter_mut().map(|(node, _)| node));
     let sent = sent.chain(ops.symbols.iter_mut().map(|(_, art)| art)).chain(ops.patterns.iter_mut().flat_map(|p| p.art.iter_mut().flatten()));
@@ -417,13 +417,16 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
 struct Locked {
     /// The outermost locked objects, under their parents (`None`: the layer list).
     roots: Vec<(Option<NodeId>, Arc<Node>)>,
+    /// For a patch with symbols, `roots` with their overrides in file order ([`in_file_order`]).
+    listed: Option<Vec<Arc<Node>>>,
     /// The ids of the locked objects and all they hold.
     ids: HashSet<NodeId>,
     threads: HashSet<Vec<NodeId>>,
 }
 
 impl Locked {
-    fn of(doc: &Document) -> Self {
+    /// `symbols`: whether the patch sends art for symbols.
+    fn of(doc: &Document, symbols: bool) -> Self {
         fn collect(doc: &Document, parent: Option<NodeId>, roots: &mut Vec<(Option<NodeId>, Arc<Node>)>) {
             for child in doc.children(parent).into_iter().flatten() {
                 if child.locked {
@@ -442,7 +445,8 @@ impl Locked {
             });
         }
         let threads = Self::threads(doc, &ids);
-        Locked { roots, ids, threads }
+        let listed = symbols.then(|| in_file_order(doc, roots.iter().map(|(_, root)| root.clone()).collect()));
+        Locked { roots, listed, ids, threads }
     }
 
     /// The threads through any of `ids`, without the frames that are gone, which the document still
@@ -462,11 +466,23 @@ impl Locked {
             node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
             node
         };
-        for (parent, was) in &self.roots {
-            let kept =
-                doc.node(was.id).is_some_and(|now| doc.parent_of(was.id) == *parent && (std::ptr::eq(now, &**was) || placed(now) == placed(was)));
-            if !kept {
-                return Err(bad(CMD, format!("object {} is locked", was.id.0)));
+        let locked = |id: NodeId| bad(CMD, format!("object {} is locked", id.0));
+        // The locked objects that are not the same nodes as before: before and now.
+        let (mut before, mut now) = (vec![], vec![]);
+        for (k, (parent, was)) in self.roots.iter().enumerate() {
+            let there = doc.node(was.id).filter(|_| doc.parent_of(was.id) == *parent).ok_or_else(|| locked(was.id))?;
+            if !std::ptr::eq(there, &**was) {
+                before.push(self.listed.as_ref().and_then(|listed| listed.get(k)).unwrap_or(was));
+                now.push(Arc::new(there.clone()));
+            }
+        }
+        // An override goes on naming its object where the symbol's new art moved its clipping path.
+        if self.listed.is_some() {
+            now = in_file_order(doc, now);
+        }
+        for (was, now) in before.into_iter().zip(&now) {
+            if placed(now) != placed(was) {
+                return Err(locked(was.id));
             }
         }
         if Self::threads(doc, &self.ids) != self.threads {
@@ -474,6 +490,14 @@ impl Locked {
         }
         Ok(())
     }
+}
+
+/// `nodes`, art of `doc`, with the overrides of the dynamic symbol instances in them in file order
+/// ([`Document::overrides_to_file_order`]). The art of each symbol is read once for all of them.
+fn in_file_order(doc: &Document, nodes: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+    let mut all = Node::group(NodeId(0), nodes);
+    doc.overrides_to_file_order(&mut all);
+    all.children_mut().map(std::mem::take).unwrap_or_default()
 }
 
 /// `node` with its own and its contents' Lock and Show flags set aside.

@@ -7310,7 +7310,8 @@ or moving it out (into another layer or group, or into a group made of it and ar
 as `object.clippingMask.release` does; the object moved out is plain art and stays so if it goes back. A copy of a
 clipping path alone (pasted or duplicated) is a plain object too. A release that would change an ordinary image
 group into a tracing is refused without changing the document; rename the group first. Grouping the mask alone
-transfers its role to the new group. Ungrouping a group mask releases its outer clip. Release Compound Path
+transfers its role to the new group. One object made of the mask alone (Rasterize, Pathfinder, Make Compound Path, Live
+Paint, Split Into Grid) takes its role; one made of the mask and other art is plain art, and the clip is released. Ungrouping a group mask releases its outer clip. Release Compound Path
 explicitly transfers the role to the first released path. A bitmap used as a mask keeps that role when traced;
 expanding or releasing the tracing keeps the role on the result.
 
