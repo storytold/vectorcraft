@@ -345,7 +345,7 @@ impl Interp<'_> {
     pub(super) fn user_path(&mut self, up: Obj) -> Res {
         let items = up.items().cloned().ok_or(PsError::Ps("typecheck", "a user path".into()))?;
         let encoded = match (items.get(0), items.get(1), items.len()) {
-            (Some(nums @ (Obj::Array { .. } | Obj::Str(_))), Some(Obj::Str(ops)), 2) => Some((nums, ops.to_vec())),
+            (Some(nums @ (Obj::Array { .. } | Obj::Str(_))), Some(Obj::Str(ops)), 2) => Some((nums, ops)),
             _ => None,
         };
         let Some((nums, ops)) = encoded else { return self.call(Obj::Array { items, exec: true }) };
@@ -375,7 +375,7 @@ impl Interp<'_> {
         };
         let mut next = nums.into_iter();
         let mut repeat = 1usize;
-        for code in ops {
+        for code in ops.to_vec() {
             if code >= 32 {
                 repeat = usize::from(code - 32);
                 continue;
@@ -437,6 +437,7 @@ impl Interp<'_> {
     /// `execform`: the form's `PaintProc` run with its matrix, clipped to its box.
     pub(super) fn exec_form(&mut self) -> Res {
         let d = self.pop_dict()?;
+        self.spend_numbers(&d)?;
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
         let m = get("Matrix").and_then(|o| o.items().and_then(|i| crate::import::interp::matrix_of(&i.borrow()))).unwrap_or(Affine::IDENTITY);
         let bbox: Vec<f64> = get("BBox").and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();

@@ -105,6 +105,7 @@ pub(super) struct Pixels {
     pub(super) mask_interpolate: Option<bool>,
 }
 
+/// The data source `o` is. A string is copied: the caller counts its bytes first.
 pub(super) fn source(o: &Obj) -> Res<Source> {
     Ok(match o {
         Obj::File { stream: f, .. } => Source::File(f.clone()),

@@ -106,6 +106,10 @@ const MAX_MEMORY: usize = 1 << 30;
 /// About how many bytes a name takes besides its text.
 const NAME_BYTES: usize = 32;
 
+/// The entries of shading, function, pattern, form and image dictionaries that hold an array of
+/// numbers (see [`Interp::spend_numbers`]).
+const NUMBER_ARRAYS: [&str; 12] = ["Domain", "Range", "Size", "Encode", "Decode", "Bounds", "C0", "C1", "Coords", "Extend", "BBox", "MaskColor"];
+
 pub(crate) struct Interp<'a> {
     /// The list of the arrays and dictionaries made since this started ([`super::obj::track`]).
     made: u64,
@@ -499,13 +503,69 @@ impl<'a> Interp<'a> {
     // ---------- names and running ----------
 
     /// The value of name `name` on the dictionary stack.
-    pub fn lookup(&self, name: &Rc<str>) -> Option<Obj> {
+    fn lookup(&mut self, name: &Rc<str>) -> Res<Option<Obj>> {
         self.lookup_key(&Key::Name(name.clone()))
     }
 
     /// The value of any key (`load` takes numbers too) on the dictionary stack.
-    fn lookup_key(&self, key: &Key) -> Option<Obj> {
-        self.dicts.iter().rev().find_map(|d| d.borrow().get(key).cloned())
+    fn lookup_key(&mut self, key: &Key) -> Res<Option<Obj>> {
+        self.spend_lookup(key)?;
+        Ok(self.dicts.iter().rev().find_map(|d| d.borrow().get(key).cloned()))
+    }
+
+    /// Count looking `key` up on the dictionary stack: one operation for each 16 dictionaries, and
+    /// each of them reads a name whole, one operation for each 256 bytes of it.
+    fn spend_lookup(&mut self, key: &Key) -> Res {
+        let name = if let Key::Name(name) = key { name.len() } else { 0 };
+        let dicts = self.dicts.len();
+        self.spend((dicts / 16 + dicts.saturating_mul(name / 256)) as u64)
+    }
+
+    /// The key `o` is in a dictionary (`None` when it can't be one). A string is copied into its
+    /// key, and a dictionary reads all of it: counted first, so a loop of long ones runs out of
+    /// the operation budget. Whatever keeps the key calls [`Self::keep_key`] too.
+    pub fn key_of(&mut self, o: &Obj) -> Res<Option<Key>> {
+        self.spend_bytes(o.text_len())?;
+        Ok(o.key())
+    }
+
+    /// Count `key`, which [`Self::key_of`] made of `o`, against [`MAX_MEMORY`] when it is a copy of
+    /// a string. Only for a key that is kept: a dictionary that has the key already keeps its own.
+    pub fn keep_key(&mut self, o: &Obj, key: &Key) -> Res {
+        match (o, key) {
+            (Obj::Str(_) | Obj::ExecStr(_), Key::Name(copy)) => self.alloc(copy.len()),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::keep_key`] for a key that [`Self::insert`] puts a value under in `d`: `d` keeps a new
+    /// key, and while a `save` is open the journal keeps every one.
+    fn keep_key_in(&mut self, d: &DictRef, o: &Obj, key: &Key) -> Res {
+        let kept = !self.saves.is_empty() || !d.borrow().contains_key(key);
+        if kept { self.keep_key(o, key) } else { Ok(()) }
+    }
+
+    /// `known`: a key may be any object but null (PLRM 3rd ed., §3.3.9, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>),
+    /// and one that can't be a key here (an array, a dictionary, a real with a fraction) is in no
+    /// dictionary, since `put` here refuses it.
+    fn known(&mut self, d: &DictRef, k: &Obj) -> Res<bool> {
+        match self.key_of(k)? {
+            Some(key) => Ok(d.borrow().contains_key(&key)),
+            None if matches!(k, Obj::Null) => ps_err("typecheck", "known"),
+            None => Ok(false),
+        }
+    }
+
+    /// The number `cvi` and `cvr` convert: a number, or what a string says ([`string_number`],
+    /// which may copy it).
+    fn pop_converted(&mut self) -> Res<f64> {
+        match self.pop()? {
+            Obj::Str(s) => {
+                self.spend_bytes(s.len())?;
+                string_number(&s.borrow())
+            }
+            o => o.as_num().ok_or(PsError::Ps("typecheck", String::new())),
+        }
     }
 
     /// Count `bytes` the program makes against [`MAX_MEMORY`]. Bytes refused are not counted: the
@@ -592,12 +652,38 @@ impl<'a> Interp<'a> {
     /// The text of name or string `o` ([`Obj::text`]), its bytes charged first: a string's text is
     /// copied, and a name's when an error or a list keeps it.
     pub fn text_of(&mut self, o: &Obj) -> Res<Option<Rc<str>>> {
-        self.spend_bytes(match o {
-            Obj::Name(n) | Obj::Exec(n) => n.len(),
-            Obj::Str(s) | Obj::ExecStr(s) => s.len(),
-            _ => 0,
-        })?;
+        self.spend_bytes(o.text_len())?;
         Ok(o.text())
+    }
+
+    /// Count comparing `a` with `b`: the bytes of the names and strings among them.
+    fn spend_compared(&mut self, a: &Obj, b: &Obj) -> Res {
+        self.spend_bytes(a.text_len().saturating_add(b.text_len()))
+    }
+
+    /// Count copying dictionary `d`, or going through its entries: one operation for each, and its
+    /// free room by [`Self::spend_bytes`], since that is gone through with them.
+    pub fn spend_entries(&mut self, d: &DictRef) -> Res {
+        let (entries, room) = (d.borrow().len(), d.borrow().capacity());
+        self.spend(entries as u64)?;
+        self.spend_bytes(room)
+    }
+
+    /// Count reading the number arrays of shading, function, pattern, form or image dictionary `d`
+    /// ([`NUMBER_ARRAYS`]), which the program may give any length.
+    pub fn spend_numbers(&mut self, d: &DictRef) -> Res {
+        let n: usize = {
+            let d = d.borrow();
+            NUMBER_ARRAYS.iter().filter_map(|k| d.get(&Key::name(k))?.items()).map(Shared::len).sum()
+        };
+        self.spend_items(n)
+    }
+
+    /// Count reading `n` elements of an array in place: one operation for each 16. A gradient
+    /// stitched from a thousand pieces reads their bounds for each of its stops, millions of
+    /// numbers, and may be painted many times.
+    pub fn spend_items(&mut self, n: usize) -> Res {
+        self.spend((n / 16) as u64)
     }
 
     /// The operations left in the budget ([`Self::limits`]).
@@ -651,7 +737,7 @@ impl<'a> Interp<'a> {
         self.tick()?;
         match o {
             Obj::Exec(name) => {
-                let Some(v) = self.lookup(&name) else {
+                let Some(v) = self.lookup(&name)? else {
                     self.fault.get_or_insert_default();
                     return ps_err("undefined", &name);
                 };
@@ -679,7 +765,15 @@ impl<'a> Interp<'a> {
         match v {
             Obj::Array { items, exec: true } => self.run_proc(&items),
             Obj::File { stream, exec: true } => self.run_file(&stream),
-            Obj::ExecStr(s) => self.run_program(&s.to_vec()),
+            Obj::ExecStr(s) => {
+                // It runs from a copy, held until it ends.
+                let held = s.len();
+                self.spend_bytes(held)?;
+                self.alloc(held)?;
+                let r = self.run_program(&s.to_vec());
+                self.unalloc(held);
+                r
+            }
             // Through the depth guard: `stopped` and the like call back into here.
             Obj::Op(op) => {
                 self.enter()?;
@@ -690,8 +784,9 @@ impl<'a> Interp<'a> {
             Obj::Exec(name) => {
                 self.enter()?;
                 let r = match self.lookup(&name) {
-                    Some(v) => self.call(v),
-                    None => ps_err("undefined", &name),
+                    Ok(Some(v)) => self.call(v),
+                    Ok(None) => ps_err("undefined", &name),
+                    Err(e) => Err(e),
                 };
                 self.depth -= 1;
                 r
@@ -793,7 +888,7 @@ impl<'a> Interp<'a> {
     }
 
     /// Count the storage of the string or procedure the scanner just made against [`MAX_MEMORY`],
-    /// and the time to build it.
+    /// and the time to build it. Names count by [`Self::count_name`].
     fn charge_scanned(&mut self, o: &Obj, depth: usize) -> Res {
         match o {
             Obj::Str(s) => {
@@ -809,11 +904,11 @@ impl<'a> Interp<'a> {
         }
     }
 
-    fn resolve(&self, o: Obj, depth: usize) -> Res<Obj> {
+    fn resolve(&mut self, o: Obj, depth: usize) -> Res<Obj> {
         match o {
             Obj::Exec(n) if n.starts_with(IMMEDIATE) => {
                 let name = n.get(IMMEDIATE.len()..).unwrap_or_default();
-                self.lookup(&Rc::from(name)).ok_or_else(|| PsError::Ps("undefined", name.to_string()))
+                self.lookup(&Rc::from(name))?.ok_or_else(|| PsError::Ps("undefined", name.to_string()))
             }
             Obj::Array { items, exec: true } if depth < MAX_DEPTH as usize => {
                 for i in 0..items.len() {
@@ -1052,7 +1147,11 @@ impl<'a> Interp<'a> {
                 let mut d = Dict::new();
                 for pair in items.chunks(2) {
                     let [k, v] = pair else { return ps_err("rangecheck", ">>") };
-                    d.insert(k.key().ok_or(PsError::Ps("typecheck", ">>".into()))?, v.clone());
+                    let key = self.key_of(k)?.ok_or(PsError::Ps("typecheck", ">>".into()))?;
+                    if !d.contains_key(&key) {
+                        self.keep_key(k, &key)?;
+                    }
+                    d.insert(key, v.clone());
                 }
                 self.push(Obj::dict(d))?;
             }
@@ -1094,20 +1193,14 @@ impl<'a> Interp<'a> {
                 _ => return ps_err("typecheck", ""),
             },
             Cvi => {
-                let v = match self.pop()? {
-                    Obj::Str(s) => string_number(&s.borrow())?,
-                    o => o.as_num().ok_or(PsError::Ps("typecheck", String::new()))?,
-                };
+                let v = self.pop_converted()?;
                 if !(v.is_finite() && v.abs() < 9e15) {
                     return ps_err("rangecheck", "");
                 }
                 self.push(Obj::Int(v.trunc() as i64))?;
             }
             Cvr => {
-                let v = match self.pop()? {
-                    Obj::Str(s) => string_number(&s.borrow())?,
-                    o => o.as_num().ok_or(PsError::Ps("typecheck", String::new()))?,
-                };
+                let v = self.pop_converted()?;
                 self.push_num(v)?;
             }
             Rand => {
@@ -1119,11 +1212,13 @@ impl<'a> Interp<'a> {
             Rrand => self.push(Obj::Int(i64::from(self.seed)))?,
             Eq | Ne => {
                 let (b, a) = (self.pop()?, self.pop()?);
+                self.spend_compared(&a, &b)?;
                 let same = equal(&a, &b);
                 self.push(Obj::Bool(same == (op == Eq)))?;
             }
             Gt | Ge | Lt | Le => {
                 let (b, a) = (self.pop()?, self.pop()?);
+                self.spend_compared(&a, &b)?;
                 let ord = match (&a, &b) {
                     (Obj::Str(x), Obj::Str(y)) => x.borrow().partial_cmp(&*y.borrow()),
                     _ => a.as_num().zip(b.as_num()).and_then(|(x, y)| x.partial_cmp(&y)),
@@ -1250,7 +1345,9 @@ impl<'a> Interp<'a> {
                     }
                     radix_text(v as i64, radix as u32)
                 } else {
-                    show_text(&self.pop()?)
+                    let o = self.pop()?;
+                    self.spend_bytes(o.text_len())?;
+                    show_text(&o)
                 };
                 if !s.write(0, text.as_bytes()) {
                     return ps_err("rangecheck", "");
@@ -1303,7 +1400,7 @@ impl<'a> Interp<'a> {
                     Obj::Array { items, .. } => items.get(index(&k)?).ok_or(PsError::Ps("rangecheck", String::new()))?,
                     Obj::Str(s) | Obj::ExecStr(s) => Obj::Int(i64::from(s.get(index(&k)?).ok_or(PsError::Ps("rangecheck", String::new()))?)),
                     Obj::Dict(d) => {
-                        let key = k.key().ok_or(PsError::Ps("typecheck", String::new()))?;
+                        let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
                         let v = d.borrow().get(&key).cloned();
                         v.ok_or_else(|| PsError::Ps("undefined", show_text(&k)))?
                     }
@@ -1320,7 +1417,8 @@ impl<'a> Interp<'a> {
                         s.write(index(&k)?, &[b as i64 as u8])
                     }
                     Obj::Dict(d) => {
-                        let key = k.key().ok_or(PsError::Ps("typecheck", String::new()))?;
+                        let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+                        self.keep_key_in(&d, &k, &key)?;
                         self.insert(&d, key, Some(v))?;
                         true
                     }
@@ -1341,7 +1439,8 @@ impl<'a> Interp<'a> {
                 let at = self.pop_count()?;
                 let written = match (self.pop()?, src) {
                     (Obj::Array { items, .. }, Obj::Array { items: from, .. }) => {
-                        self.spend_bytes(from.len())?;
+                        // Its elements are copied, as `copy` copies an array's.
+                        self.spend(from.len() as u64)?;
                         items.write(at, &from.to_vec())
                     }
                     (Obj::Str(s), Obj::Str(from)) => {
@@ -1356,6 +1455,7 @@ impl<'a> Interp<'a> {
             }
             Aload => {
                 let items = self.pop_array()?;
+                self.spend(items.len() as u64)?;
                 for o in items.to_vec() {
                     self.push(o)?;
                 }
@@ -1391,31 +1491,38 @@ impl<'a> Interp<'a> {
             }
             Def => {
                 let v = self.pop()?;
-                let k = self.pop()?.key().ok_or(PsError::Ps("typecheck", String::new()))?;
+                let k = self.pop()?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
                 let d = self.dicts.last().cloned().ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
-                self.insert(&d, k, Some(v))?;
+                self.keep_key_in(&d, &k, &key)?;
+                self.insert(&d, key, Some(v))?;
             }
             Load => {
                 let k = self.pop()?;
-                let key = k.key().ok_or(PsError::Ps("typecheck", String::new()))?;
-                let v = self.lookup_key(&key).ok_or_else(|| PsError::Ps("undefined", show_text(&k)))?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+                let v = self.lookup_key(&key)?.ok_or_else(|| PsError::Ps("undefined", show_text(&k)))?;
                 self.push(v)?;
             }
             Store => {
                 let v = self.pop()?;
-                let k = self.pop()?.key().ok_or(PsError::Ps("typecheck", String::new()))?;
-                let d = self.dicts.iter().rev().find(|d| d.borrow().contains_key(&k)).or(self.dicts.last()).cloned();
+                let k = self.pop()?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+                self.spend_lookup(&key)?;
+                let d = self.dicts.iter().rev().find(|d| d.borrow().contains_key(&key)).or(self.dicts.last()).cloned();
                 let d = d.ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
-                self.insert(&d, k, Some(v))?;
+                self.keep_key_in(&d, &k, &key)?;
+                self.insert(&d, key, Some(v))?;
             }
             Known => {
                 let k = self.pop()?;
                 let d = self.pop_dict()?;
-                let found = known(&d, &k)?;
+                let found = self.known(&d, &k)?;
                 self.push(Obj::Bool(found))?;
             }
             Where => {
-                let k = self.pop()?.key().ok_or(PsError::Ps("typecheck", String::new()))?;
+                let k = self.pop()?;
+                let k = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+                self.spend_lookup(&k)?;
                 match self.dicts.iter().rev().find(|d| d.borrow().contains_key(&k)).cloned() {
                     Some(d) => {
                         self.push(Obj::Dict(d))?;
@@ -1425,9 +1532,14 @@ impl<'a> Interp<'a> {
                 }
             }
             Undef => {
-                let k = self.pop()?.key().ok_or(PsError::Ps("typecheck", String::new()))?;
+                let k = self.pop()?;
+                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
                 let d = self.pop_dict()?;
-                self.insert(&d, k, None)?;
+                // Only the journal of an open `save` keeps the key of an entry removed.
+                if !self.saves.is_empty() {
+                    self.keep_key(&k, &key)?;
+                }
+                self.insert(&d, key, None)?;
             }
             CurrentDict => {
                 let d = self.dicts.last().cloned().ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
@@ -1437,6 +1549,7 @@ impl<'a> Interp<'a> {
             DictStack => {
                 // The dictionary stack, bottom first, stored into the array's start.
                 let items = self.pop_array()?;
+                self.spend(self.dicts.len() as u64)?;
                 let dicts: Vec<Obj> = self.dicts.iter().map(|d| Obj::Dict(d.clone())).collect();
                 let part = items.sub(0, dicts.len()).filter(|p| p.write(0, &dicts)).ok_or(PsError::Ps("rangecheck", String::new()))?;
                 self.push(Obj::Array { items: part, exec: false })?;
@@ -1588,15 +1701,18 @@ impl<'a> Interp<'a> {
                 self.push_interval(Obj::Array { items, exec }, 0, from.len())?;
             }
             Obj::Str(s) => {
-                let from = self.pop_str()?.to_vec();
+                let from = self.pop_str()?;
                 self.spend_bytes(from.len())?;
+                let from = from.to_vec();
                 if !s.write(0, &from) {
                     return ps_err("rangecheck", "copy");
                 }
                 self.push_interval(Obj::Str(s), 0, from.len())?;
             }
             Obj::Dict(d) => {
-                let from = self.pop_dict()?.borrow().clone();
+                let from = self.pop_dict()?;
+                self.spend_entries(&from)?;
+                let from = from.borrow().clone();
                 for (k, v) in from {
                     self.insert(&d, k, Some(v))?;
                 }
@@ -1633,7 +1749,10 @@ impl<'a> Interp<'a> {
                 }
             }
             Obj::Str(s) | Obj::ExecStr(s) => {
-                for b in s.to_vec() {
+                // Read in place, as an array is.
+                let mut i = 0;
+                while let Some(b) = s.get(i) {
+                    i += 1;
                     self.push(Obj::Int(i64::from(b)))?;
                     if !self.body(&p)? {
                         break;
@@ -1641,16 +1760,28 @@ impl<'a> Interp<'a> {
                 }
             }
             Obj::Dict(d) => {
+                // The entries are copied and held while the procedure runs.
+                self.spend_entries(&d)?;
+                let held = d.borrow().len().saturating_mul(std::mem::size_of::<(Key, Obj)>());
+                self.alloc(held)?;
                 let pairs: Vec<(Key, Obj)> = d.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                for (k, v) in pairs {
-                    self.push(k.obj())?;
-                    self.push(v)?;
-                    if !self.body(&p)? {
-                        break;
-                    }
-                }
+                let r = self.each_entry(pairs, &p);
+                self.unalloc(held);
+                r?;
             }
             _ => return ps_err("typecheck", "forall"),
+        }
+        Ok(())
+    }
+
+    /// `forall`'s loop over the entries of a dictionary.
+    fn each_entry(&mut self, pairs: Vec<(Key, Obj)>, p: &Obj) -> Res {
+        for (k, v) in pairs {
+            self.push(k.obj())?;
+            self.push(v)?;
+            if !self.body(p)? {
+                break;
+            }
         }
         Ok(())
     }
@@ -1666,7 +1797,7 @@ impl<'a> Interp<'a> {
             self.tick()?;
             match items.get(i) {
                 Some(Obj::Exec(name)) => {
-                    if let Some(o @ Obj::Op(_)) = self.lookup(&name) {
+                    if let Some(o @ Obj::Op(_)) = self.lookup(&name)? {
                         // `i` is in range and nothing is reading the procedure: the write can't fail.
                         items.write(i, &[o]);
                     }
@@ -1725,9 +1856,12 @@ impl<'a> Interp<'a> {
 
     // ---------- resources ----------
 
-    /// The resources of `category`.
+    /// The resources of `category`, an empty dictionary the first time it is named.
     pub fn category(&mut self, category: &Obj) -> Res<DictRef> {
-        let k = category.key().ok_or(PsError::Ps("typecheck", String::new()))?;
+        let k = self.key_of(category)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+        if !self.resources.borrow().contains_key(&k) {
+            self.keep_key(category, &k)?;
+        }
         let mut all = self.resources.borrow_mut();
         Ok(all.entry(k).or_insert_with(|| Obj::Dict(new_dict())).clone()).and_then(|o| match o {
             Obj::Dict(d) => Ok(d),
@@ -1752,7 +1886,7 @@ impl<'a> Interp<'a> {
 
     /// The instances of `category`: `FontDirectory` for fonts.
     pub fn instances(&mut self, category: &Obj) -> Res<DictRef> {
-        if category.text().as_deref() == Some("Font") { Ok(self.fonts.clone()) } else { self.category(category) }
+        if category.is("Font") { Ok(self.fonts.clone()) } else { self.category(category) }
     }
 
     /// `template proc scratch category resourceforall`: `proc` run on each instance name that
@@ -1761,18 +1895,33 @@ impl<'a> Interp<'a> {
         let category = self.pop()?;
         let scratch = self.pop_str()?;
         let p = self.pop_proc()?;
-        let template = self.pop_str()?.to_vec();
-        let mut names: Vec<Vec<u8>> = self.instances(&category)?.borrow().keys().map(|k| show_text(&k.obj()).into_bytes()).collect();
+        let template = self.pop_str()?;
+        let found = self.instances(&category)?;
+        self.spend_entries(&found)?;
+        // The template and the names are copied and held while `proc` runs.
+        let names: usize = found.borrow().keys().map(|k| std::mem::size_of::<Vec<u8>>() + k.obj().text_len()).sum();
+        let held = names.saturating_add(template.len());
+        self.spend_bytes(held)?;
+        self.alloc(held)?;
+        let mut names: Vec<Vec<u8>> = found.borrow().keys().map(|k| show_text(&k.obj()).into_bytes()).collect();
         names.sort();
+        let r = self.each_instance(names, &template.to_vec(), &scratch, &p);
+        self.unalloc(held);
+        r
+    }
+
+    /// `resourceforall`'s loop: `p` run on each of `names` that matches `template`, copied into
+    /// `scratch`.
+    fn each_instance(&mut self, names: Vec<Vec<u8>>, template: &[u8], scratch: &Shared<u8>, p: &Obj) -> Res {
         for name in names {
-            if !self.matches(&template, &name)? {
+            if !self.matches(template, &name)? {
                 continue;
             }
             if !scratch.write(0, &name) {
                 return ps_err("rangecheck", "resourceforall");
             }
             self.push_interval(Obj::Str(scratch.clone()), 0, name.len())?;
-            if !self.body(&p)? {
+            if !self.body(p)? {
                 break;
             }
         }
@@ -1788,7 +1937,9 @@ impl<'a> Interp<'a> {
         loop {
             self.tick()?;
             if n == name.len() {
-                return Ok(template.get(t..).unwrap_or_default().iter().all(|b| *b == b'*'));
+                let rest = template.get(t..).unwrap_or_default();
+                self.spend_bytes(rest.len())?;
+                return Ok(rest.iter().all(|b| *b == b'*'));
             }
             let (want, width) = match template.get(t) {
                 Some(b'*') => {
@@ -1831,18 +1982,8 @@ fn index(k: &Obj) -> Res<usize> {
     }
 }
 
-/// `known`: a key may be any object but null (PLRM 3rd ed., §3.3.9, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>),
-/// and one that can't be a key here (an array, a dictionary, a real with a fraction) is in no
-/// dictionary, since `put` here refuses it.
-fn known(d: &DictRef, k: &Obj) -> Res<bool> {
-    match k.key() {
-        Some(key) => Ok(d.borrow().contains_key(&key)),
-        None if matches!(k, Obj::Null) => ps_err("typecheck", "known"),
-        None => Ok(false),
-    }
-}
-
-/// `eq`: numbers by value, strings and names by text, composites by identity.
+/// `eq`: numbers by value, strings and names by text, composites by identity. Two strings are equal
+/// when their bytes are (PLRM 3rd ed., `eq` in chapter 8); both are read in place.
 fn equal(a: &Obj, b: &Obj) -> bool {
     match (a, b) {
         (Obj::Null, Obj::Null) | (Obj::Mark, Obj::Mark) => true,
@@ -1850,10 +1991,13 @@ fn equal(a: &Obj, b: &Obj) -> bool {
         (Obj::Array { items: x, .. }, Obj::Array { items: y, .. }) => x.same(y),
         (Obj::Dict(x), Obj::Dict(y)) => Rc::ptr_eq(x, y),
         (Obj::Op(x), Obj::Op(y)) => x == y,
-        _ => match (a.as_num(), b.as_num()) {
-            (Some(x), Some(y)) => x == y,
-            _ => matches!((a.text(), b.text()), (Some(x), Some(y)) if x == y),
-        },
+        (Obj::Name(x) | Obj::Exec(x), Obj::Name(y) | Obj::Exec(y)) => x == y,
+        (Obj::Str(x) | Obj::ExecStr(x), Obj::Str(y) | Obj::ExecStr(y)) => *x.borrow() == *y.borrow(),
+        (Obj::Name(n) | Obj::Exec(n), Obj::Str(s) | Obj::ExecStr(s)) | (Obj::Str(s) | Obj::ExecStr(s), Obj::Name(n) | Obj::Exec(n)) => {
+            // A name holds a string's bytes with the invalid ones replaced, as `cvn` makes it.
+            String::from_utf8_lossy(&s.borrow()) == **n
+        }
+        _ => matches!((a.as_num(), b.as_num()), (Some(x), Some(y)) if x == y),
     }
 }
 

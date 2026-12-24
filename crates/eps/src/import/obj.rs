@@ -404,7 +404,28 @@ impl Obj {
         }
     }
 
-    /// The key this is in a dictionary.
+    /// How many bytes the text of a name or a string has (0 for any other object): what
+    /// [`Self::text`] and [`Self::key`] read, and copy from a string.
+    pub fn text_len(&self) -> usize {
+        match self {
+            Self::Name(n) | Self::Exec(n) => n.len(),
+            Self::Str(s) | Self::ExecStr(s) => s.len(),
+            _ => 0,
+        }
+    }
+
+    /// Is this the name or the string `name`? Its text is read in place, and only when it is as
+    /// long as `name`.
+    pub fn is(&self, name: &str) -> bool {
+        match self {
+            Self::Name(n) | Self::Exec(n) => **n == *name,
+            Self::Str(s) | Self::ExecStr(s) => *s.borrow() == *name.as_bytes(),
+            _ => false,
+        }
+    }
+
+    /// The key this is in a dictionary. Not counted against the budgets: the operators take it from
+    /// `Interp::key_of`, and count a key that is kept with `Interp::keep_key`.
     pub fn key(&self) -> Option<Key> {
         match self {
             Self::Int(i) => Some(Key::Int(*i)),
