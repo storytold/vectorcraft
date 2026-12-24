@@ -14,7 +14,8 @@
 //!   except in a Mac Roman document, where it is Mac Roman, and `\fcharset2` (a symbol font) is
 //!   Windows-1252 for the text set in it. A code page VectorCraft has no table for counts as not
 //!   named. In the East Asian code pages (932, 936, 949, 950) a lead byte and its trail byte are
-//!   one character, across two `\'hh` too; a lead byte without its trail byte is U+FFFD.
+//!   one character, across two `\'hh` too; a lead byte without its trail byte is U+FFFD in the
+//!   formatting the lead byte has.
 //! - Character formatting, reset by `\plain`: the font table's font (`\f`, else `\deff`), the size
 //!   (`\fs`), bold, italic, underline (every underline style), strikethrough, all caps, small caps,
 //!   superscript and subscript, baseline shift (`\up`, `\dn`) and the color table's color (`\cf`).
@@ -328,6 +329,9 @@ struct Reader {
     decoder: TextDecoder,
     /// The characters `decoder` gives for a byte (empty between bytes).
     decoded: String,
+    /// The code page and the character formatting of the last byte read.
+    byte_page: u16,
+    byte_chars: Chars,
     default_font: i32,
     fonts: HashMap<i32, String>,
     font_sets: HashMap<i32, FontSet>,
@@ -441,19 +445,36 @@ impl Reader {
             return;
         }
         let page = self.code_page();
-        self.decode(|decoder, out| decoder.byte(b, page, out));
+        if page != self.byte_page {
+            self.finish_bytes();
+        }
+        self.byte_page = page;
+        let lead = std::mem::replace(&mut self.byte_chars, self.group.chars);
+        self.decode(lead, |decoder, out| decoder.byte(b, page, out));
     }
 
-    /// Ends the bytes read so far: a lead byte still waiting for its trail byte is U+FFFD.
+    /// Ends the bytes read so far: a lead byte still waiting for its trail byte is U+FFFD, in the
+    /// character formatting the lead byte was read in.
     fn finish_bytes(&mut self) {
-        self.decode(TextDecoder::finish);
+        let chars = std::mem::replace(&mut self.group.chars, self.byte_chars);
+        self.decode(self.byte_chars, TextDecoder::finish);
+        self.group.chars = chars;
     }
 
-    /// Adds the characters `read` takes from the decoder to the current destination.
-    fn decode(&mut self, read: impl FnOnce(&mut TextDecoder, &mut String)) {
+    /// Adds the characters `read` takes from the decoder to the current destination. When a byte
+    /// is not the trail byte of the lead byte before it, U+FFFD comes before the byte's own
+    /// character, in the lead byte's formatting `lead`.
+    fn decode(&mut self, lead: Chars, read: impl FnOnce(&mut TextDecoder, &mut String)) {
         let mut decoded = std::mem::take(&mut self.decoded);
         read(&mut self.decoder, &mut decoded);
-        for c in decoded.chars() {
+        let mut own = decoded.as_str();
+        if let Some(rest) = own.strip_prefix(char::REPLACEMENT_CHARACTER).filter(|rest| !rest.is_empty()) {
+            let chars = std::mem::replace(&mut self.group.chars, lead);
+            self.character(char::REPLACEMENT_CHARACTER);
+            self.group.chars = chars;
+            own = rest;
+        }
+        for c in own.chars() {
             self.character(c);
         }
         decoded.clear();
@@ -887,6 +908,33 @@ mod tests {
         // Bytes written as they are, without escapes.
         let raw = import(b"{\\rtf1\\ansicpg932 \x93\xFA\x96\\'7b}", "file.place").unwrap();
         assert_eq!(text_of(&raw), "日本");
+    }
+
+    #[test]
+    fn a_cut_off_lead_byte_keeps_its_formatting() {
+        // Fonts J and K are Japanese, W is Western.
+        for (body, runs) in [
+            (r"\'93\f1 A", &[("\u{FFFD}", "J"), ("A", "W")][..]),
+            (r"\'93\f1\'e9", &[("\u{FFFD}", "J"), ("é", "W")]),
+            (r"\'93\f1\par A", &[("\u{FFFD}", "J"), ("\nA", "W")]),
+            (r"{\'93\f1}\f1 A", &[("\u{FFFD}", "J"), ("A", "W")]),
+            (r"\'93\f1", &[("\u{FFFD}", "J")]),
+            // A byte of the same code page that is not a trail byte.
+            (r"\'93\f2 !", &[("\u{FFFD}", "J"), ("!", "K")]),
+            (r"\deff1\f0\'93\plain A", &[("\u{FFFD}", "J"), ("A", "W")]),
+            // The default font is the whole document's.
+            (r"\'93\deff1 A", &[("\u{FFFD}A", "W")]),
+            // A font in the same code page, or none of its bytes, does not cut a lead byte off.
+            (r"\'93\f2\'fa", &[("日", "K")]),
+            (r"\'93\f1\f0\'fa", &[("日", "J")]),
+        ] {
+            let s = read(&format!(r"{{\rtf1\ansi\deff0{{\fonttbl{{\f0\cpg932 J;}}{{\f1\cpg1252 W;}}{{\f2\cpg932 K;}}}}{body}}}"));
+            let read: Vec<_> = s.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str())).collect();
+            assert_eq!(read, runs, "{body}");
+        }
+        let s = read(r"{\rtf1\ansi\ansicpg932 \'93\b\par A}");
+        let read: Vec<_> = s.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str())).collect();
+        assert_eq!(read, [("\u{FFFD}", "Regular"), ("\nA", "Bold")]);
     }
 
     #[test]
