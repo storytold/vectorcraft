@@ -10,8 +10,10 @@ use std::sync::{Arc, OnceLock};
 use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::kurbo::{Line, ParamCurve, ParamCurveNearest, PathEl, Shape};
 use craft_geom::{Affine, BezPath, FillRule, PathData, PathSeg, Point, Rect};
+use vectorcraft_color::BlendMode;
 
-use crate::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
+use crate::coverage::{mesh_shows_below, paint_shows_below};
+use crate::{Appearance, AppearanceItem, Document, FillLayer, InlinePlacement, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
 mod drawn;
 pub use drawn::{HeldKeys, drawn_document, drawn_object, drawn_transforms, placed_within};
@@ -75,6 +77,11 @@ pub struct HitOptions {
     /// For [`hit_test_covering_art`], skip zero-opacity objects and fill rows. Include image
     /// frames by their geometry.
     pub painted_coverage: bool,
+    /// For [`hit_test_hiding_art`], with [`Self::fill_only`]: also find type and placed documents by
+    /// their boxes, and pass over objects and fill rows that show what lies below them: an opacity
+    /// below 100% or a blend mode other than Normal. Fills with a gradient and gradient meshes that
+    /// have a stop or a point below 100% opacity are passed over too.
+    pub hides_below: bool,
     /// Omit template layers from the point hit walk when the view hides them.
     pub hide_templates: bool,
     /// "Type Object Selection by Path Only" preference: type is picked on its type path only
@@ -112,6 +119,7 @@ impl Default for HitOptions {
             painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
+            hides_below: false,
             hide_templates: false,
             type_path_only: false,
             skip_guides: false,
@@ -126,15 +134,23 @@ impl Default for HitOptions {
 
 impl HitOptions {
     fn reaches_visible(self, n: &Node, editable_only: bool) -> bool {
-        n.visible
-            && (!self.painted_coverage || n.opacity > 0.0)
-            && !(editable_only && n.locked)
-            && !((editable_only || self.hide_templates) && n.is_template())
+        let paints =
+            if self.hides_below { paints_over(n.opacity, n.blend) || AroundHidden::counts(n.id) } else { !self.painted_coverage || n.opacity > 0.0 };
+        n.visible && paints && !(editable_only && n.locked) && !((editable_only || self.hide_templates) && n.is_template())
     }
 
     fn hits_fill(self, appearance: &crate::Appearance) -> bool {
+        if self.hides_below {
+            let solid = |f: &FillLayer| f.visible && !f.paint.is_none() && paints_over(f.opacity, f.blend);
+            return appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if solid(f) && !paint_shows_below(&f.paint)));
+        }
         if self.painted_coverage { appearance.has_drawn_fill() } else { appearance.has_visible_fill() }
     }
+}
+
+/// Does an object or a fill with this opacity and blend mode hide what lies below it?
+fn paints_over(opacity: f32, blend: BlendMode) -> bool {
+    opacity >= 1.0 && blend == BlendMode::Normal
 }
 
 /// The shapes that an image's own fills and strokes paint, or the fills and strokes of the art of a
@@ -153,8 +169,8 @@ pub fn set_image_paint(f: ImagePaint) {
     let _ = IMAGE_PAINT.set(f);
 }
 
-/// Places the art of an inline graphic's symbol by a transform. `None` leaves the graphic out.
-pub type PlaceInline<'a> = &'a dyn Fn(&Node, Affine) -> Option<Arc<Node>>;
+/// Places the art of an inline graphic's symbol. `None` leaves the graphic out.
+pub type PlaceInline<'a> = &'a dyn Fn(&Node, InlinePlacement) -> Option<Arc<Node>>;
 
 /// Converts text into its painted glyph paths, with the inline graphics that [`PlaceInline`] places.
 /// Text shaping and outlining are supplied by the effects crate.
@@ -1088,6 +1104,134 @@ pub fn hit_test_covering_art(doc: &Document, p: Point, opt: HitOptions) -> Optio
     hit_test_visible(doc, p, opt)
 }
 
+/// Topmost visible art at `p` that would hide object `hidden` below it there, passing over the nodes
+/// `skip` names (and their contents): as [`hit_test_covering_art`], and type and placed documents by
+/// their boxes, type also by the boxes of the letters that stand out of its frame or away from its
+/// path. Locked artwork participates. An image counts by its frame, whatever the alpha of its
+/// pixels. A gradient fill with a stop or a point below 100% opacity does not count anywhere, and
+/// neither does a gradient mesh with such a point. Nor does other art that shows what is below it: an object, a
+/// container or a fill with an opacity below 100% or a blend mode other than Normal. The opacity and
+/// blend mode of a container that holds `hidden` too do not count, since the two fade together, nor
+/// do those of an element that knocks `hidden` out of a knockout group. An image that its layer dims
+/// participates: it is drawn under white, which hides as much. So does a template layer, unless
+/// [`HitOptions::hide_templates`] is set. `None` in outline, which hides nothing.
+pub fn hit_test_hiding_art(doc: &Document, hidden: NodeId, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool) -> Option<Hit> {
+    if opt.outline {
+        return None;
+    }
+    let _around = AroundHidden::of(doc, hidden, None);
+    hit_test_visible_skipping(doc, p, hiding(opt), skip)
+}
+
+/// `opt` for finding the art that hides what lies below it.
+fn hiding(opt: HitOptions) -> HitOptions {
+    HitOptions {
+        // Art near a point does not cover it.
+        tol: 0.0,
+        path_only: false,
+        type_path_only: false,
+        fill_only: true,
+        painted_coverage: true,
+        hides_below: true,
+        clip_outlines: false,
+        unfilled_interiors: false,
+        ..opt
+    }
+}
+
+/// Does `id`, a leaf that [`hit_test_hiding_art`] found at another point or for another object, hide
+/// object `hidden` below it at `p` too, by the same rules? Looks at that leaf and the containers that
+/// hold it only. False also where one of them draws its art reshaped, which takes
+/// [`hit_test_hiding_art`] to tell.
+pub fn still_hides(doc: &Document, id: NodeId, hidden: NodeId, p: Point, opt: HitOptions) -> bool {
+    if opt.outline {
+        return false;
+    }
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
+    let (Some(nodes), Some(shown)) = (lineage(doc, id), drawn_object(doc, id)) else { return false };
+    let symbols = doc.kept_symbol_boxes();
+    let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
+    if holders.iter().any(|n| n.is_compound_shape() || drawn_art(&symbols, n, false).is_some()) {
+        return false;
+    }
+    let _around = AroundHidden::of(doc, hidden, Some(&nodes));
+    if nodes.iter().any(|n| !hiding(opt).reaches_visible(n, false)) {
+        return false;
+    }
+    let _walk = ArtWalk::open();
+    hit_leaf(&shown, p, hiding(opt), &symbols).is_some() && ancestor_clips_contain(doc, id, p, opt)
+}
+
+thread_local! {
+    /// The objects whose own opacity and blend mode do not count ([`AroundHidden`]).
+    static AROUND_HIDDEN: RefCell<HashSet<NodeId>> = RefCell::default();
+}
+
+/// While a guard lives, these count as hiding one object whatever their own opacity and blend mode
+/// ([`HitOptions::hides_below`]):
+/// - the containers that hold the object: art in them that covers it is drawn over it before they
+///   fade or blend the two together;
+/// - the elements of each knockout group that holds the object ([`Node::knockout_elements`]), and of
+///   a knockout page: each erases what the elements below it drew before it is drawn itself. An
+///   element whose opacity and mask define its knockout shape erases only as far as these show it.
+struct AroundHidden {
+    was: HashSet<NodeId>,
+}
+
+impl AroundHidden {
+    /// The guard for `hidden`, looking for its cover among all art, or among `only`: one object with
+    /// the containers that hold it, outermost first.
+    fn of(doc: &Document, hidden: NodeId, only: Option<&[&Node]>) -> Self {
+        let mut ids = HashSet::new();
+        // `depth`: how many containers hold `children`.
+        let mut knock_out = |children: &[Arc<Node>], depth: usize| {
+            let erases = |c: &Node| !c.knockout_shape || c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled);
+            match only {
+                Some(chain) => ids.extend(chain.iter().skip(depth).find(|c| !c.passes_knockout_through()).filter(|c| erases(c)).map(|c| c.id)),
+                None => ids.extend(Node::knockout_elements(children).into_iter().filter(|c| erases(c)).map(|c| c.id)),
+            }
+        };
+        let nodes = lineage(doc, hidden).unwrap_or_default();
+        let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
+        // A pattern being edited is drawn without the page, and the art of an opacity mask being
+        // edited apart from it.
+        let in_mask = doc.mask_edit.is_some_and(|m| holders.first().is_some_and(|n| n.id == m.layer));
+        let mut knockout = doc.page_knockout && doc.pattern_edit.is_none() && !in_mask;
+        if knockout {
+            knock_out(&doc.layers, 0);
+        }
+        for (i, n) in holders.iter().enumerate() {
+            if only.is_some_and(|chain| chain.get(i).is_none_or(|c| c.id != n.id)) {
+                break;
+            }
+            knockout = n.knocks_out(knockout);
+            if knockout && let Some(children) = n.children() {
+                knock_out(children, i + 1);
+            }
+        }
+        ids.extend(holders.iter().map(|n| n.id));
+        Self { was: AROUND_HIDDEN.replace(ids) }
+    }
+
+    fn counts(id: NodeId) -> bool {
+        AROUND_HIDDEN.with_borrow(|ids| ids.contains(&id))
+    }
+}
+
+impl Drop for AroundHidden {
+    fn drop(&mut self) {
+        AROUND_HIDDEN.replace(std::mem::take(&mut self.was));
+    }
+}
+
+/// Would a click at `p` hit path or compound path `id` if no other object lay above it? What
+/// [`hit_test`] finds passing over every object but `id` and the containers that hold it.
+pub fn click_reaches(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> bool {
+    let Some(chain) = doc.ancestry(id) else { return false };
+    hit_test_skipping(doc, p, opt, &|other| !chain.contains(&other), true).is_some_and(|h| h.leaf == id)
+}
+
 /// [`hit_test_visible`] passing over the nodes `skip` names (and their contents): what lies below
 /// them at `p`. A skipped clipping path still clips.
 pub fn hit_test_visible_skipping(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool) -> Option<Hit> {
@@ -1106,6 +1250,8 @@ pub fn hit_test_visible_skipping(doc: &Document, p: Point, opt: HitOptions, skip
 /// ([`click_reaches_clipped`]).
 pub fn selected_hidden_at(doc: &Document, p: Point, opt: HitOptions, selected: &[NodeId]) -> Option<NodeId> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // The locks first: they copy the kept art boxes that `symbols` takes, and `symbols` keeps theirs.
     let locks = doc.locked_artboards_kept();
     let symbols = doc.kept_symbol_boxes().keeping(&locks.symbols);
@@ -1183,6 +1329,8 @@ thread_local! {
 /// first: what clicks there select, one below the other (Cmd/Ctrl-click selects behind).
 pub fn objects_at(doc: &Document, p: Point, opt: HitOptions, scope: Option<NodeId>) -> Vec<NodeId> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let opt = HitOptions { scope: scope.or(opt.scope), ..opt };
     // Normally one hit test per *object* suffices: layers and sublayers aren't selectable,
     // while a group (including a clipping group) is selected as one object. Repeatedly
@@ -1319,6 +1467,8 @@ pub const MAX_LEAVES_AT: usize = 256;
 /// inside the isolated group or object.
 pub fn leaves_at(doc: &Document, p: Point, opt: HitOptions) -> Vec<Hit> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // A clipping mask, or a group drawn with its own geometry effects, hits by rules the single
     // traversal leaves to the hit test: the repeated hit test finds the rest, after the hits found
     // above them, which the art walked for them already counted against.
@@ -1486,6 +1636,8 @@ pub const MAX_LOCKED_AT: usize = 20;
 /// (`opt.scope`) only what is inside the isolated group or object.
 pub fn locked_objects_at(doc: &Document, p: Point, opt: HitOptions) -> Vec<NodeId> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let symbols = doc.kept_symbol_boxes();
     let mut out = Vec::new();
     if let Some(scope) = opt.scope
@@ -1846,6 +1998,8 @@ fn hit_test_skipping_with_unfilled_interior_origin(
     skip: &dyn Fn(NodeId) -> bool,
     editable_only: bool,
 ) -> (Option<Hit>, bool) {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let (painted, passed_interior) = hit_test_walk_noting_interiors(doc, p, opt, skip, editable_only);
     if !passed_interior {
         return (painted, false);
@@ -1874,6 +2028,8 @@ fn hit_test_walk_noting_interiors(
 /// One walk of [`hit_test_skipping`], with `opt` as given.
 fn hit_test_walk(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool, editable_only: bool) -> Option<Hit> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let finish = |mut h: Hit| {
         h.contents_of = h.ancestry.iter().rev().copied().find(|a| doc.node(*a).is_some_and(edits_contents));
         h.layers = h.ancestry.iter().take_while(|a| doc.node(**a).is_some_and(Node::is_layer)).count();
@@ -2229,6 +2385,18 @@ impl AncestorClips {
 
 /// Whether the clipping ancestors of `id` permit a point in document coordinates.
 pub fn ancestor_clips_contain(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> bool {
+    ancestor_clips_pass(doc, id, opt, |clips| clips.contains(p))
+}
+
+/// Whether the clipping ancestors of `id` show an anchor of it drawn at `p`, one on the edge of a
+/// mask included ([`AncestorClips::contains_inclusive`]).
+pub fn ancestor_clips_show_anchor(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> bool {
+    ancestor_clips_pass(doc, id, opt, |clips| clips.contains_inclusive(p))
+}
+
+/// Does `test` hold for the clipping ancestors of `id`, each where the blends around it draw it?
+/// True when none clips.
+fn ancestor_clips_pass(doc: &Document, id: NodeId, opt: HitOptions, test: impl Fn(&AncestorClips) -> bool) -> bool {
     let Some(nodes) = lineage(doc, id) else { return true };
     let Some((_, holders)) = nodes.split_last() else { return true };
     if holders.iter().all(|n| !n.clips()) {
@@ -2237,9 +2405,9 @@ pub fn ancestor_clips_contain(doc: &Document, id: NodeId, p: Point, opt: HitOpti
     if holders.iter().any(|n| places_keys(n)) {
         let placed = placed_chain(&nodes);
         let shown: Vec<_> = placed.iter().map(|(node, _)| node.as_ref()).collect();
-        AncestorClips::of_lineage(&shown, opt).contains(p)
+        test(&AncestorClips::of_lineage(&shown, opt))
     } else {
-        AncestorClips::of_lineage(&nodes, opt).contains(p)
+        test(&AncestorClips::of_lineage(&nodes, opt))
     }
 }
 
@@ -2821,7 +2989,12 @@ fn clip_outline_hit(parent: &Node, clip: &Node, p: Point, opt: HitOptions, symbo
 
 /// Frame paint is outside its own glyph clip, but remains inside ancestor clips.
 fn clip_background_hit(clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editable_only: bool) -> Option<HitKind> {
-    if opt.fill_only || opt.outline || opt.type_path_only || !matches!(clip.kind, NodeKind::Text(_)) || clip_contains(clip, p, false) {
+    if opt.fill_only && !opt.hides_below
+        || opt.outline
+        || opt.type_path_only
+        || !matches!(clip.kind, NodeKind::Text(_))
+        || clip_contains(clip, p, false)
+    {
         return None;
     }
     let background = clip.clip_paint().background?;
@@ -3179,7 +3352,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
     if opt.fill_only && (opt.path_only || opt.outline || n.is_guide()) {
         return None;
     }
-    hit_leaf_at(n, p, opt, symbols).filter(|kind| !opt.fill_only || *kind == HitKind::Fill)
+    hit_leaf_at(n, p, opt, symbols).filter(|kind| !opt.fill_only || *kind == HitKind::Fill || opt.hides_below && *kind == HitKind::Bounds)
 }
 
 /// Whether `p` hits the trimmed outline of `s` on `path`, for a stroke whose whole outline `p` hits.
@@ -3355,6 +3528,7 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
         }
         NodeKind::Repeat(_) if opt.outline => hit_live_art(n, &live_art(symbols.document(), n, true), p, opt, symbols),
         NodeKind::Repeat(r) => hit_live_art(n, &r.expand(Some(symbols.document())), p, opt, symbols),
+        NodeKind::Mesh(m) if opt.hides_below && mesh_shows_below(m) => None,
         NodeKind::Mesh(m) => {
             let bp = m.outline().to_bezpath();
             if !opt.fill_only && stroke_contains(&bp, 0.0, opt.tol, p) {
@@ -3389,24 +3563,32 @@ fn hit_type_or_placed_document(n: &Node, p: Point, opt: HitOptions, symbols: &Sy
     }
     if !n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
         let NodeKind::Text(t) = &n.kind else { return None };
-        // In a symbol's art, the characters and their strokes can paint beyond the text's box.
-        // Test the painted glyph paths there rather than accepting the whole reach box.
-        if ArtOnly::on() {
-            let outlined =
-                !opt.outline && !opt.fill_only && n.projection().is_none() && (t.char_stroke_reach() > 0.0 || on_letters(n, t, p, opt.tol));
-            return if outlined { hit_outlined_type(n, p, opt, symbols, false) } else { None };
+        // In a symbol's art, the characters, their strokes and the strokes in inline graphics can
+        // paint beyond the text's box. Test what is painted there rather than accepting the whole
+        // reach box.
+        // Where type counts by its boxes ([`HitOptions::hides_below`]), its letters do so there too.
+        if ArtOnly::on() && !opt.hides_below {
+            if opt.outline || opt.fill_only || n.projection().is_some() {
+                return None;
+            }
+            let inlines = symbols.inline_outset(t) > 0.0;
+            let outlined = inlines || t.char_stroke_reach() > 0.0 || on_letters(n, t, p, opt.tol);
+            return if outlined { hit_outlined_type(n, p, opt, symbols, inlines) } else { None };
         }
         return (on_letters(n, t, p, opt.tol) || on_letter_spike(n, t, p, opt, symbols)).then_some(HitKind::Bounds);
     }
     match &n.kind {
         NodeKind::Text(t) if matches!(t.kind, crate::TextKind::Point) => within_point_type(n, t, p, opt.tol).then_some(HitKind::Bounds),
         NodeKind::Text(t) if !opt.area_type_interior => {
-            if in_area_type_art(n, t, p, opt.tol).unwrap_or(true) || on_letter_spike(n, t, p, opt, symbols) {
+            if in_area_type_art(n, t, p, opt.tol).unwrap_or(true)
+                || on_letter_spike(n, t, p, opt, symbols)
+                || opt.hides_below && on_letters(n, t, p, opt.tol)
+            {
                 return Some(HitKind::Bounds);
             }
             // In a symbol's art, the ink past the laid-out lines is hit where it paints, as above.
             (ArtOnly::on() && !opt.outline && !opt.fill_only && on_letters(n, t, p, opt.tol))
-                .then(|| hit_outlined_type(n, p, opt, symbols, false))
+                .then(|| hit_outlined_type(n, p, opt, symbols, symbols.inline_outset(t) > 0.0))
                 .flatten()
         }
         _ => Some(HitKind::Bounds),
@@ -3421,33 +3603,34 @@ fn hit_outlined_type(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes,
     let outline = TEXT_OUTLINE.get()?;
     let depth = InlineDepth::enter();
     let inlines = inlines && depth.around < crate::MAX_INLINE_DEPTH;
-    let place = |art: &Node, xf| {
-        if !inlines || ArtWalk::used_up() || !placed_may_reach(art, xf, p, opt, symbols) || !ArtWalk::take(walk_size(art)) {
+    let place = |art: &Node, placement: InlinePlacement| {
+        if !inlines || ArtWalk::used_up() || !placed_may_reach(art, placement, p, opt, symbols) || !ArtWalk::take(walk_size(art)) {
             return None;
         }
         let mut placed = art.clone();
         placed.visible = true;
-        placed.transform(xf, true);
+        placement.place(&mut placed);
         Some(Arc::new(placed))
     };
     let art = outline(symbols, n, &|count| ArtWalk::take(count as u64), &place)?;
     hit_any(&art, p, HitOptions { unfilled_interiors: false, ..opt }, symbols)
 }
 
-/// Can a click at `p` hit symbol art `art` placed by `xf` with its strokes scaled? The box of its
-/// reach is grown by the farthest its strokes and effects go past its own geometry once placed: a
-/// transform that stretches one axis more than the other scales strokes by neither axis alone, and
-/// one that shrinks the art keeps the distances of its effects. That box does not hold the copies of
-/// a Repeat that `xf` lays out again ([`SymbolBoxes::lays_out_repeats_again`]) or of one in an inline
-/// graphic of the art's own type ([`SymbolBoxes::shows_turned_repeats_inline`]), which is taken to
-/// reach any point.
-fn placed_may_reach(art: &Node, xf: Affine, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+/// Can a click at `p` hit symbol art `art` that an inline graphic places? The box of its reach is
+/// grown by the farthest its strokes and effects go past its own geometry once placed: strokes scale
+/// by [`InlinePlacement::stroke_scale`], whatever the transform stretches the art by, and a
+/// transform that shrinks the art keeps the distances of its effects. That box does not hold the
+/// copies of a Repeat that the transform lays out again ([`SymbolBoxes::lays_out_repeats_again`]) or
+/// of one in an inline graphic of the art's own type ([`SymbolBoxes::shows_turned_repeats_inline`]),
+/// which is taken to reach any point.
+fn placed_may_reach(art: &Node, placement: InlinePlacement, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+    let InlinePlacement { xf, stroke_scale } = placement;
     let Some(reach) = click_reach(art, symbols, opt) else { return true };
     let past = art.geometric_bounds_with(symbols).map_or(reach.width().max(reach.height()), |b| {
         [b.x0 - reach.x0, b.y0 - reach.y0, reach.x1 - b.x1, reach.y1 - b.y1].into_iter().fold(0.0, f64::max)
     });
     let [a, b, c, d, ..] = xf.as_coeffs();
-    let grow = past * a.hypot(b).hypot(c.hypot(d)).max(1.0) + opt.tol;
+    let grow = past * a.hypot(b).hypot(c.hypot(d)).max(stroke_scale).max(1.0) + opt.tol;
     xf.transform_rect_bbox(reach).inflate(grow, grow).contains(p)
         || symbols.lays_out_repeats_again(art, xf)
         || symbols.shows_turned_repeats_inline(art, xf)
@@ -3524,7 +3707,9 @@ fn painted_hit(painted: &Painted, p: Point, opt: HitOptions) -> Option<HitKind> 
     painted.iter().rev().find_map(|(bp, rule, item)| match item {
         AppearanceItem::Stroke(s) => (!opt.fill_only && painted_stroke_hit(s, bp, *rule, p, opt.tol)).then_some(HitKind::Stroke),
         AppearanceItem::Fill(f) => {
-            (!opt.path_only && (!opt.painted_coverage || f.opacity > 0.0) && fill_contains(bp, *rule, p)).then_some(HitKind::Fill)
+            let paints = (!opt.painted_coverage || f.opacity > 0.0) && (!opt.hides_below || paints_over(f.opacity, f.blend));
+            let shows_below = opt.hides_below && paint_shows_below(&f.paint);
+            (!opt.path_only && paints && !shows_below && fill_contains(bp, *rule, p)).then_some(HitKind::Fill)
         }
     })
 }
@@ -3937,6 +4122,8 @@ fn moved(n: &Node, xf: craft_geom::Affine) -> Node {
 /// symbol instance or no editable object of its art is under `p`.
 pub fn symbol_part_at(doc: &Document, inst: &Node, p: Point, opt: HitOptions) -> Option<Vec<u32>> {
     let walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let outline = opt.outline || below_preview_off(doc, inst, opt.scope);
     let art = InstanceArt::drawn(doc, inst, outline)?;
     let symbols = doc.kept_symbol_boxes();
@@ -4106,13 +4293,14 @@ fn instance_art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) 
 /// leaves live objects in the art without the instance's fill and stroke effects, so the shapes
 /// [`image_paint`] draws are tested next. Those shapes carry neither visibility nor object
 /// opacity, so a hit on them counts only when no object in the art, or in the art of a symbol it
-/// places, is hidden or has zero opacity ([`instance_hides_art`]).
+/// places, is hidden, has zero opacity or, with [`HitOptions::hides_below`], shows what is below it
+/// ([`instance_hides_art`]).
 fn hit_instance_coverage(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     let walked = if reshapes_instance_art(n, opt.outline) { drawn_instance_hit(n, p, opt, symbols) } else { instance_art_hit(n, p, opt, symbols) };
     walked.or_else(|| {
         let kind = if opt.outline { None } else { hit_painted(n, p, opt, symbols) }?;
         let mut left = COVERAGE_SCAN_LIMIT;
-        (!instance_hides_art(n, symbols, &mut Vec::new(), &mut left)).then_some(kind)
+        (!instance_hides_art(n, opt, symbols, &mut Vec::new(), &mut left)).then_some(kind)
     })
 }
 
@@ -4121,11 +4309,12 @@ fn hit_instance_coverage(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBo
 const COVERAGE_SCAN_LIMIT: usize = 4096;
 
 /// Does the art symbol instance `n` shows, with `n`'s overrides, hold a hidden or fully
-/// transparent object, at any depth of the symbols placed in it? `branch` holds the symbols of the
+/// transparent object, at any depth of the symbols placed in it, or with
+/// [`HitOptions::hides_below`] one that shows what is below it? `branch` holds the symbols of the
 /// instances around `n`, so a symbol that places itself is not looked into again. Each object
 /// looked at takes one of `left`; once none are left, the answer is yes. A missing symbol holds
 /// none.
-fn instance_hides_art(n: &Node, symbols: &SymbolBoxes, branch: &mut Vec<String>, left: &mut usize) -> bool {
+fn instance_hides_art(n: &Node, opt: HitOptions, symbols: &SymbolBoxes, branch: &mut Vec<String>, left: &mut usize) -> bool {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
     if branch.contains(symbol) {
         return false;
@@ -4137,7 +4326,8 @@ fn instance_hides_art(n: &Node, symbols: &SymbolBoxes, branch: &mut Vec<String>,
         .try_walk(&mut |c| {
             let Some(rest) = left.checked_sub(1) else { return ControlFlow::Break(()) };
             *left = rest;
-            if !c.visible || c.opacity <= 0.0 || instance_hides_art(c, symbols, branch, left) {
+            let shows_below = opt.hides_below && !opt.reaches_visible(c, false);
+            if !c.visible || c.opacity <= 0.0 || shows_below || instance_hides_art(c, opt, symbols, branch, left) {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -5382,6 +5572,8 @@ fn previews_off(n: &Node) -> bool {
 
 fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: bool, rules: Rules, outline: bool) -> Vec<NodeId> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let mut out = Vec::new();
     // The locks first: they copy the kept art boxes that `symbols` takes, and `symbols` keeps theirs.
     let locks = doc.locked_artboards_kept();

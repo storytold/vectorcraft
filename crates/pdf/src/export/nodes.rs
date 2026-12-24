@@ -110,8 +110,9 @@ pub(super) struct DrawnMask {
     stream: Option<krilla::stream::Stream>,
 }
 
-/// Box `b` grown by `reach`, the room brush art can paint past it; `b` itself when `reach` is 0.
-fn brushed(b: Option<Rect>, reach: f64) -> Option<Rect> {
+/// Box `b` grown by `reach`, the room brush art or type can paint past it; `b` itself when `reach`
+/// is 0.
+fn grown(b: Option<Rect>, reach: f64) -> Option<Rect> {
     if reach > 0.0 { b.map(|b| b.inflate(reach, reach)) } else { b }
 }
 
@@ -596,15 +597,17 @@ impl Exporter<'_> {
 
     /// The box of `n`, and of the members of a plain group or layer. A box grows by the room brush
     /// art can paint past the brushed strokes of `n` and of the objects in it
-    /// ([`vectorcraft_brush::reach_within`]), as the renderer culls it.
+    /// ([`vectorcraft_brush::reach_within`]), and by how far the type in it can paint past it
+    /// ([`vectorcraft_effects::type_reach_within`]), as the renderer culls it.
     fn measure(&self, n: &Node) -> Measured {
         if !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
             #[cfg(test)]
             MEASURES.with(|m| m.set(m.get() + 1));
-            return Measured { bounds: brushed(n.visual_bounds_with(&self.symbols), vectorcraft_brush::reach_within(n)), members: vec![] };
+            let reach = vectorcraft_brush::reach_within(n).max(vectorcraft_effects::type_reach_within(&self.symbols, n));
+            return Measured { bounds: grown(n.visual_bounds_with(&self.symbols), reach), members: vec![] };
         }
         let members: Vec<_> = n.editing_children().iter().map(|c| self.measure(c)).collect();
-        Measured { bounds: brushed(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(n)), members }
+        Measured { bounds: grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(n)), members }
     }
 
     /// The box `n` paints in, as the walk measures it.
@@ -660,7 +663,7 @@ impl Exporter<'_> {
         if fill.is_none() && self.clipped_in_parts(s, &outline, rest, page) {
             return Some((false, (stroke, shared, None)));
         }
-        s.push_clip_path(&p, &rule(outline.1));
+        self.push_clip(s, (&outline.0, &p), rule(outline.1), page);
         let mut stroke_tagging = None;
         if let Some(fill) = &fill {
             let nested = |tagging: &Tagging| if let Tagging::Inside(shown) = tagging { shown.nested.len() } else { 0 };
@@ -709,8 +712,10 @@ impl Exporter<'_> {
         // Whether this container's children knock each other out (a knockout group is written as a group).
         let knockout = n.knocks_out(self.knockout);
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
-        let (mut pushes, isolated_children) = transparency(s, n, page, container, knockout);
-        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
+        // A reader can leave out a transparency group in which nothing is painted.
+        let unpainted = self.doc.hides_open_fills() && vectorcraft_doc::open_fills::holds_only_outlines(n);
+        let (mut pushes, isolated_children) = if unpainted { (0, false) } else { transparency(s, n, page, container, knockout) };
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
         let masked = match (&n.kind, mask) {
             // The mask's image shares the pixel grid only when it has the same corners (or none).
             (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => Some(self.image_with_mask(n, im, m)),
@@ -1075,6 +1080,9 @@ impl Exporter<'_> {
     /// Paint the shape's fill and stroke rows. Callers handle object-level effects and compositing.
     pub(super) fn shape(&mut self, s: &mut Surface, n: &Node, bp: &BezPath, r: FillRule, page: Rect) {
         let Some(path) = to_path(s, bp) else { return };
+        if n.appearance.keeps_outline() && !self.in_knockout_mask {
+            unpainted_path(s, bp, r);
+        }
         let bounds = bp.bounding_box();
         let source = n.extras().mounted_stroke_path.as_deref().filter(|(_, rebased)| rebased.elements() == bp.elements()).map(|(source, _)| source);
         for item in &n.appearance.items {
@@ -1086,7 +1094,7 @@ impl Exporter<'_> {
                     self.warn_raster(&fl.effects, || "fills".into());
                     let overprint = PaintOverprint::Object(fl.overprint);
                     overprint.draw_non_contour(self, s, &fl.paint, |ex, s| {
-                        if ex.area(s, (&path, bp), rule(r), &fl.paint, (fl.opacity, fl.blend, overprint), bounds, bounds, true) {
+                        if ex.area(s, (&path, bp), rule(r), &fl.paint, (fl.opacity, fl.blend, overprint), bounds, bounds, true, page) {
                             ex.warn_mesh_ink_loss(n);
                             return;
                         }
@@ -1095,9 +1103,8 @@ impl Exporter<'_> {
                         if bl {
                             s.push_blend_mode(blend(fl.blend));
                         }
-                        s.set_stroke(None);
-                        s.set_fill(Some(Fill { paint, opacity: norm(fl.opacity), rule: rule(r) }));
-                        s.draw_path(&path);
+                        let fill = Fill { paint, opacity: norm(fl.opacity), rule: rule(r) };
+                        ex.fill_path(s, (bp, &path), fill, opaque_paint(&fl.paint), page);
                         ex.warn_mesh_ink_loss(n);
                         if bl {
                             s.pop();
@@ -1189,8 +1196,8 @@ impl Exporter<'_> {
     /// pattern's [tiling pattern](Self::tiling) (else its tile instances covering it), a diamond
     /// gradient's four linear gradients, a repeating or reflecting linear or radial gradient's
     /// stops repeated over `area`, or an image of a gradient drawn as pixels, placed on
-    /// `bounds` (the painted object's box, as on the canvas), clipped to it. False (nothing drawn)
-    /// for other paints.
+    /// `bounds` (the painted object's box, as on the canvas), clipped to it. `page` is what shows of
+    /// the drawing space. False (nothing drawn) for other paints.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn area(
         &mut self,
@@ -1202,6 +1209,7 @@ impl Exporter<'_> {
         bounds: Rect,
         area: Rect,
         fill: bool,
+        page: Rect,
     ) -> bool {
         if !self.area_paint(p, fill) {
             return false;
@@ -1209,15 +1217,15 @@ impl Exporter<'_> {
         if let Paint::Gradient(g) = p
             && g.contour().is_some()
         {
-            self.contour_image(s, p, (clip, geometry), rule, fill, style);
+            self.contour_image(s, p, (clip, geometry), rule, fill, style, page);
             return true;
         }
         let (opacity, mode, _) = style;
         if let Paint::Pattern { pattern, xf } = p {
-            self.pattern_area(s, (clip, rule), (pattern.as_str(), *xf), (opacity, mode), area);
+            self.pattern_area(s, ((geometry, clip), rule), (pattern.as_str(), *xf), (opacity, mode), area, page);
             return true;
         }
-        let pushes = clip_area(s, (clip, rule), (opacity, mode));
+        let pushes = self.clip_area(s, ((geometry, clip), rule), (opacity, mode), page);
         if let Paint::Gradient(g) = p {
             self.gradient_area(s, g, bounds, area, fill);
         }
@@ -1244,15 +1252,16 @@ impl Exporter<'_> {
     fn pattern_area(
         &mut self,
         s: &mut Surface,
-        (clip, rule): (&Path, krilla::paint::FillRule),
+        clip: ((&BezPath, &Path), krilla::paint::FillRule),
         (name, at): (&str, Affine),
         (opacity, mode): (f32, BlendMode),
         area: Rect,
+        page: Rect,
     ) {
-        if self.pattern_fill(s, (clip, rule), (name, at), (opacity, mode)) {
+        if self.pattern_fill(s, clip, (name, at), (opacity, mode), page) {
             return;
         }
-        let pushes = clip_area(s, (clip, rule), (opacity, mode));
+        let pushes = self.clip_area(s, clip, (opacity, mode), page);
         let doc = self.doc;
         if let Some(def) = doc.pattern(name) {
             self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
@@ -1274,17 +1283,17 @@ impl Exporter<'_> {
     fn pattern_fill(
         &mut self,
         s: &mut Surface,
-        (clip, rule): (&Path, krilla::paint::FillRule),
+        (clip, rule): ((&BezPath, &Path), krilla::paint::FillRule),
         (name, at): (&str, Affine),
         (opacity, mode): (f32, BlendMode),
+        page: Rect,
     ) -> bool {
         let Some(paint) = self.tiling(s, name, at) else { return false };
         if mode != BlendMode::Normal {
             s.push_blend_mode(blend(mode));
         }
-        s.set_stroke(None);
-        s.set_fill(Some(Fill { paint, opacity: norm(opacity), rule }));
-        s.draw_path(clip);
+        // Pattern art can be see-through.
+        self.fill_path(s, clip, Fill { paint, opacity: norm(opacity), rule }, false, page);
         s.set_fill(None);
         if mode != BlendMode::Normal {
             s.pop();
@@ -1310,11 +1319,16 @@ impl Exporter<'_> {
         if !stroke::is_plain(st) && self.brush_art(s, (bp, source), st, page, overprint, transform) {
             return;
         }
+        // What the page shows, in the space of the path. A transform that draws nothing has none.
+        let page = transform
+            .map(|t| crate::surface::affine(*t))
+            .filter(|t| t.determinant().abs() > 0.0)
+            .map_or(page, |t| t.inverse().transform_rect_bbox(page));
         overprint.draw_non_contour(self, s, &st.paint, |ex, s| {
             if let Some(transform) = transform {
                 s.push_transform(transform);
             }
-            ex.stroke_path(s, (bp, path), r, st, bounds, overprint);
+            ex.stroke_path(s, (bp, path), r, st, bounds, overprint, page);
             if transform.is_some() {
                 s.pop();
             }
@@ -1330,7 +1344,8 @@ impl Exporter<'_> {
         }
     }
 
-    fn stroke_area(&mut self, s: &mut Surface, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect, overprint: PaintOverprint) {
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_area(&mut self, s: &mut Surface, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect, overprint: PaintOverprint, page: Rect) {
         // The area the stroke paints (dashes, caps, joins, profile, arrowheads, alignment), as
         // Outline Stroke makes it, painted with the pattern's tiles or the gradient's image (a
         // gradient along or across the stroke is written as slices below).
@@ -1371,12 +1386,14 @@ impl Exporter<'_> {
                 st.paint_bounds(bounds),
                 area,
                 false,
+                page,
             );
         } else if contour {
             self.contour_stroke_left_out();
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stroke_path(
         &mut self,
         s: &mut Surface,
@@ -1385,9 +1402,10 @@ impl Exporter<'_> {
         st: &StrokeLayer,
         bounds: Rect,
         overprint: PaintOverprint,
+        page: Rect,
     ) {
         if self.area_paint(&st.paint, false) && st.path_gradient().is_none() {
-            self.stroke_area(s, bp, r, st, bounds, overprint);
+            self.stroke_area(s, bp, r, st, bounds, overprint, page);
             return;
         }
         let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };
@@ -1403,7 +1421,7 @@ impl Exporter<'_> {
         }
         match w.side {
             Some(StrokeAlign::Inside) => {
-                s.push_clip_path(path, &rule(r));
+                self.push_clip(s, (bp, path), rule(r), page);
                 pushes += 1;
             }
             Some(StrokeAlign::Outside) => {
@@ -1412,7 +1430,7 @@ impl Exporter<'_> {
                 let mut outside = w.reach(st, bounds).inflate(1.0, 1.0).to_path(0.1);
                 outside.extend(bp.iter());
                 if let Some(p) = to_path(s, &outside) {
-                    s.push_clip_path(&p, &krilla::paint::FillRule::EvenOdd);
+                    self.push_clip(s, (&outside, &p), krilla::paint::FillRule::EvenOdd, page);
                     pushes += 1;
                 }
             }
@@ -1431,8 +1449,7 @@ impl Exporter<'_> {
                     let offset = if in_range(&[d.offset]) { d.offset } else { d.offset.rem_euclid(period) };
                     StrokeDash { array: pat, offset: if offset.is_finite() { offset as f32 } else { 0.0 } }
                 });
-                s.set_fill(None);
-                s.set_stroke(Some(Stroke {
+                let written = Stroke {
                     paint,
                     width: *width as f32,
                     miter_limit: st.miter_limit.max(1.0) as f32,
@@ -1448,9 +1465,8 @@ impl Exporter<'_> {
                     },
                     opacity: norm(st.opacity),
                     dash,
-                }));
-                s.draw_path(path);
-                s.set_stroke(None);
+                };
+                self.draw_stroke(s, (bp, path), written, opaque_paint(&st.paint), page);
             }
             WrittenShape::Fill(outlines) if st.path_gradient().is_some() => {
                 // A gradient along or across the stroke: slices clipped to its outlines, under
@@ -1463,13 +1479,12 @@ impl Exporter<'_> {
                         s.push_opacity(norm(st.opacity));
                         pushes += 1;
                     }
-                    s.push_clip_path(&clip, &krilla::paint::FillRule::NonZero);
-                    s.set_stroke(None);
-                    for (shape, paint) in &ws.slices {
+                    self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
+                    for (shape, slice) in &ws.slices {
                         let b = shape.bounding_box();
-                        if let (Some(paint), Some(p)) = (self.paint(s, paint, b), to_path(s, shape)) {
-                            s.set_fill(Some(Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
-                            s.draw_path(&p);
+                        if let (Some(paint), Some(p)) = (self.paint(s, slice, b), to_path(s, shape)) {
+                            let fill = Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero };
+                            self.fill_path(s, (shape, &p), fill, opaque_paint(slice), page);
                         }
                     }
                     s.set_fill(None);
@@ -1484,11 +1499,10 @@ impl Exporter<'_> {
                     pushes += 1;
                 }
                 let opacity = if grouped { NormalizedF32::ONE } else { norm(st.opacity) };
-                s.set_stroke(None);
-                s.set_fill(Some(Fill { paint, opacity, rule: krilla::paint::FillRule::NonZero }));
+                let fill = Fill { paint, opacity, rule: krilla::paint::FillRule::NonZero };
                 for outline in outlines {
                     if let Some(p) = to_path(s, outline) {
-                        s.draw_path(&p);
+                        self.fill_path(s, (outline, &p), fill.clone(), opaque_paint(&st.paint), page);
                     }
                 }
                 s.set_fill(None);
@@ -1548,23 +1562,29 @@ impl Exporter<'_> {
         });
         true
     }
-}
 
-/// Open blend mode `mode`, a clip to the area `clip` and opacity `opacity` for what is drawn next.
-/// Returns how many were opened.
-#[inline(never)]
-fn clip_area(s: &mut Surface, (clip, rule): (&Path, krilla::paint::FillRule), (opacity, mode): (f32, BlendMode)) -> usize {
-    let mut pushes = 1;
-    if mode != BlendMode::Normal {
-        s.push_blend_mode(blend(mode));
-        pushes += 1;
+    /// Open blend mode `mode`, a clip to the area `clip` and opacity `opacity` for what is drawn next.
+    /// Returns how many were opened.
+    #[inline(never)]
+    fn clip_area(
+        &mut self,
+        s: &mut Surface,
+        (clip, rule): ((&BezPath, &Path), krilla::paint::FillRule),
+        (opacity, mode): (f32, BlendMode),
+        page: Rect,
+    ) -> usize {
+        let mut pushes = 1;
+        if mode != BlendMode::Normal {
+            s.push_blend_mode(blend(mode));
+            pushes += 1;
+        }
+        self.push_clip(s, clip, rule, page);
+        if opacity < 1.0 {
+            s.push_opacity(norm(opacity));
+            pushes += 1;
+        }
+        pushes
     }
-    s.push_clip_path(clip, &rule);
-    if opacity < 1.0 {
-        s.push_opacity(norm(opacity));
-        pushes += 1;
-    }
-    pushes
 }
 
 /// Opens the blend mode and the transparency group `n` is drawn with (`container` when it is a
@@ -1600,6 +1620,15 @@ fn transparency(s: &mut Surface, n: &Node, page: Rect, container: bool, knockout
         }
     }
     (pushes, isolated_children)
+}
+
+/// Write `path`, filled under `r`, without painting it ([`crate::unpainted`]).
+fn unpainted_path(s: &mut Surface, path: &BezPath, r: FillRule) {
+    let Some(clip) = to_path(s, &crate::unpainted::written(path)) else { return };
+    s.push_clip_path(&clip, &rule(r));
+    s.push_clip_path(&clip, &rule(r));
+    s.pop();
+    s.pop();
 }
 
 /// The warning for a knockout group whose elements are too many to draw through soft masks: it is
@@ -1981,18 +2010,22 @@ fn shape_is_coverage(c: &Node) -> bool {
     own && paints_opaque(c)
 }
 
+/// Whether `p` is a solid color, a gradient with opaque stops, or no paint.
+pub(super) fn opaque_paint(p: &Paint) -> bool {
+    match p {
+        Paint::None | Paint::Solid { .. } => true,
+        Paint::Gradient(g) => g.gradient.stops.iter().all(|s| s.opacity >= 1.0),
+        _ => false,
+    }
+}
+
 /// Whether what `n` paints is opaque wherever it paints, at its own opacity and mask: its visible
 /// fills and strokes are solid colors or gradients with opaque stops, without effects or brushes,
 /// and so are the members of a group or compound path, at full opacity without an opacity mask.
 fn paints_opaque(n: &Node) -> bool {
-    let paint = |p: &Paint| match p {
-        Paint::None | Paint::Solid { .. } => true,
-        Paint::Gradient(g) => g.gradient.stops.iter().all(|s| s.opacity >= 1.0),
-        _ => false,
-    };
     let items = n.appearance.items.iter().all(|i| {
         let brush = matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
-        !i.visible() || (i.opacity() >= 1.0 && i.effects().is_empty() && !brush && paint(i.paint()))
+        !i.visible() || (i.opacity() >= 1.0 && i.effects().is_empty() && !brush && opaque_paint(i.paint()))
     });
     let member =
         |c: &std::sync::Arc<Node>| !c.visible || (c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled) && paints_opaque(c));

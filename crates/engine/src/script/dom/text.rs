@@ -389,7 +389,7 @@ fn edit_text(h: &Host, item: Item, id: &str, params: &Value) -> std::result::Res
 
 /// Throws `Cannot edit` for the `class` object of `item` when it or a layer or group it is in is
 /// hidden or locked, or it is on a locked artboard.
-fn refuse_protected(h: &Host, item: Item, class: &str) -> std::result::Result<(), HostError> {
+pub(super) fn refuse_protected(h: &Host, item: Item, class: &str) -> std::result::Result<(), HostError> {
     let (ok, on_locked) = with_doc(h, item.doc, |_, st| (editable(&st.doc, item.id), super::on_locked_artboard(h, st, item.id)));
     if !ok {
         return Err(HostError::Error(format!("Cannot edit {class} {}: it, or a layer or group it is in, is hidden or locked", item.id.0)));
@@ -1036,14 +1036,8 @@ fn attr_value(h: &Host, attr: Attr, t: &TextObject, s: &CharStyle, para: usize) 
         Attr::TextFont => font_ref(h, &s.font_family, &s.font_style),
         Attr::FillColor => colors::of_paint(&s.fill),
         Attr::StrokeColor => colors::of_paint(&s.stroke),
-        Attr::StrokeWeight => num(s.stroke_width * stroke_scale(t)),
+        Attr::StrokeWeight => num(s.stroke_width * crate::inspect::char_stroke_scale(t)),
     }
-}
-
-/// Document points per text-space point of a character stroke, as `text.setRangeStyle` scales a
-/// `strokeWidth` it is given.
-fn stroke_scale(t: &TextObject) -> f64 {
-    vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0)
 }
 
 /// The `text.setRangeStyle` parameter for `attr` set to `v`, and the value it reads as after in
