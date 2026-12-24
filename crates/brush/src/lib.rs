@@ -1548,16 +1548,21 @@ impl PieceRoom {
 /// [`stroke_pieces_within`] for a caller that limits the objects drawn apart from the work of making
 /// them. The brush's art comes off `left` before each piece is made of it, and what the piece draws
 /// after. The last piece can hold more than was left. None is made of a brush whose art is left out
-/// whole.
-pub fn stroke_pieces_within_objects(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut PieceRoom) -> Vec<Node> {
-    let mut known = Known::new();
-    if brush.has_art() && brush.art().into_iter().all(|art| kept_objects(doc, art, &mut known) == 0) {
+/// whole. `known` holds what [`draws_brushed`] found of `doc` for earlier strokes.
+pub fn stroke_pieces_within_objects(
+    doc: &Document,
+    brush: &Brush,
+    bp: &BezPath,
+    stroke: &StrokeLayer,
+    left: &mut PieceRoom,
+    known: &mut Known,
+) -> Vec<Node> {
+    if brush.has_art() && brush.art().into_iter().all(|art| instance_draws_brushed(doc, art, known)) {
         return vec![];
     }
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
-    let mut kept = |n: &Node| kept_objects(doc, n, &mut known);
-    let mut room = warp::Room::Objects(left, &mut kept);
+    let mut room = warp::Room::Objects { left, doc, known };
     stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
 }
 
@@ -1666,7 +1671,10 @@ fn stroke_pieces_at(
             colorize::jitter_brightnesses(&mut out, s.brightness_jitter, scatter_seed());
         }
     }
-    leave_out_brushed(doc, &mut out, &mut Known::new());
+    match room {
+        warp::Room::Objects { known, .. } => leave_out_brushed(doc, &mut out, known),
+        warp::Room::All | warp::Room::Size(_) => leave_out_brushed(doc, &mut out, &mut Known::new()),
+    }
     let overprints = stroke.overprint && stroke.blend == BlendMode::Normal;
     if let Some(plate) = plate.filter(|plate| overprints && plate.has_source_symbols()) {
         vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {
@@ -1924,10 +1932,15 @@ pub fn draws_brushed(doc: &Document, def: (bool, &str), known: &mut Known) -> bo
     answer
 }
 
+/// Whether `n` is an instance that [`leave_out_brushed`] leaves out.
+fn instance_draws_brushed(doc: &Document, n: &Node, known: &mut Known) -> bool {
+    matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if draws_brushed(doc, (false, symbol.as_str()), known))
+}
+
 /// How many objects [`leave_out_brushed`] keeps of the piece `n`, counted as
 /// [`Node::count_with_masks`] counts them.
 fn kept_objects(doc: &Document, n: &Node, known: &mut Known) -> usize {
-    if matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if draws_brushed(doc, (false, symbol.as_str()), known)) {
+    if instance_draws_brushed(doc, n, known) {
         return 0;
     }
     let own = usize::from(!n.is_ruler_guide());

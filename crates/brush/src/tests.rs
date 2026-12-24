@@ -4564,7 +4564,7 @@ fn pieces_within_a_number_of_objects_stop_there() {
         assert!(all >= 5, "{name}: {all} pieces");
         let within = |objects: usize| {
             let mut left = PieceRoom { objects, ..AMPLE };
-            let made = stroke_pieces_within_objects(&doc, &brush, &bp, &stroke(1.0), &mut left);
+            let made = stroke_pieces_within_objects(&doc, &brush, &bp, &stroke(1.0), &mut left, &mut Known::new());
             (made.len(), made.iter().map(Node::count_with_masks).sum::<usize>(), left.objects, AMPLE.copied - left.copied)
         };
         assert_eq!(within(0), (0, 0, 0, 0), "{name}");
@@ -4590,7 +4590,7 @@ fn copies_of_brush_art_stop_at_their_own_limit() {
     let bp = five_lines();
     let within = |brush: &Brush, copied: usize| {
         let mut left = PieceRoom { copied, ..AMPLE };
-        let made = stroke_pieces_within_objects(&doc, brush, &bp, &stroke(1.0), &mut left);
+        let made = stroke_pieces_within_objects(&doc, brush, &bp, &stroke(1.0), &mut left, &mut Known::new());
         (made.len(), AMPLE.objects - left.objects, left.copied)
     };
     // Eleven objects, of which a piece keeps the group and the square.
@@ -4606,7 +4606,7 @@ fn copies_of_brush_art_stop_at_their_own_limit() {
     members.extend(std::iter::repeat_n(instance("Brushed"), 10_001));
     let [_, (_, many), _] = brushes_of(&Node::group(NodeId(0), members));
     let mut left = AMPLE;
-    let made = stroke_pieces_within_objects(&doc, &many, &line(0.0, 0.0, 100.0, 0.0), &stroke(1.0), &mut left);
+    let made = stroke_pieces_within_objects(&doc, &many, &line(0.0, 0.0, 100.0, 0.0), &stroke(1.0), &mut left, &mut Known::new());
     assert_eq!((made.len(), left), (1, PieceRoom { objects: AMPLE.objects - 2, copied: AMPLE.copied - 10_003, points: AMPLE.points - 4 }));
     // Instances don't bend, so these brushes make no piece. Each try still copies the art.
     for (name, brush) in brushes_of(&Node::group(NodeId(0), vec![instance("Plain")])).into_iter().filter(|(name, _)| *name != "scatter") {
@@ -4622,7 +4622,7 @@ fn points_of_brush_pieces_stop_at_their_own_limit() {
     let bp = five_lines();
     let within = |brush: &Brush, points: usize| {
         let mut left = PieceRoom { points, ..AMPLE };
-        (stroke_pieces_within_objects(&doc, brush, &bp, &stroke(1.0), &mut left).len(), left.points)
+        (stroke_pieces_within_objects(&doc, brush, &bp, &stroke(1.0), &mut left, &mut Known::new()).len(), left.points)
     };
     for (name, brush) in brushes_of(&rect_art(10.0, 4.0)) {
         let all = stroke_pieces(&doc, &brush, &bp, &stroke(1.0));
@@ -4670,8 +4670,17 @@ fn left_out_art_of_pieces_takes_no_objects() {
     let bp = line(0.0, 0.0, 1000.0, 0.0);
     assert!(scatter_places_copy(&brush, 200.0, &bp, &stroke(1.0)));
     let mut left = AMPLE;
-    let made = stroke_pieces_within_objects(&doc, &brush, &bp, &stroke(1.0), &mut left);
+    let mut known = Known::new();
+    let made = stroke_pieces_within_objects(&doc, &brush, &bp, &stroke(1.0), &mut left, &mut known);
     assert_eq!((made.len(), left), (0, AMPLE));
+
+    // The answer for the symbol is kept for the next stroke, and is the one every step goes by.
+    let symbol = (false, "Brushed".to_string());
+    assert_eq!(known.get(&symbol), Some(&true));
+    known.insert(symbol, false);
+    let made = stroke_pieces_within_objects(&doc, &brush, &bp, &stroke(1.0), &mut left, &mut known);
+    assert!(!made.is_empty());
+    assert_eq!((AMPLE.objects - left.objects, AMPLE.copied - left.copied), (made.len(), made.len()));
 }
 
 #[test]

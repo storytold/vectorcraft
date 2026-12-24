@@ -12,7 +12,8 @@ use kurbo::ParamCurveNearest;
 use vectorcraft_doc::overprint::reshapes_only;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ArrowAlign, Effect, EnvelopeKind, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, TextKind, WidthProfile,
+    Appearance, AppearanceItem, ArrowAlign, Document, Effect, EnvelopeKind, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, TextKind,
+    WidthProfile,
 };
 
 use crate::track::{Rng, Track, normal, tracks, tracks_at};
@@ -1486,8 +1487,8 @@ pub(crate) enum Room<'a> {
     All,
     /// Pieces of this many objects, their anchors and the size of their type ([`crate::type_size`]).
     Size(&'a mut usize),
-    /// Pieces within this room, and how many objects are kept of a piece.
-    Objects(&'a mut crate::PieceRoom, &'a mut dyn FnMut(&Node) -> usize),
+    /// Pieces of strokes in `doc` within `left`, with what [`crate::draws_brushed`] found of `doc`.
+    Objects { left: &'a mut crate::PieceRoom, doc: &'a Document, known: &'a mut crate::Known },
 }
 
 impl Room<'_> {
@@ -1495,14 +1496,14 @@ impl Room<'_> {
         match self {
             Room::All => false,
             Room::Size(left) => **left == 0,
-            Room::Objects(left, _) => left.spent(),
+            Room::Objects { left, .. } => left.spent(),
         }
     }
 
     /// Take a copy of `art` off what is left before a piece is made of it, whatever the piece keeps
     /// of the art. False when nothing is left for the piece.
     fn start(&mut self, art: &Node) -> bool {
-        if let Room::Objects(left, _) = self
+        if let Room::Objects { left, .. } = self
             && !left.spent()
         {
             vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
@@ -1526,14 +1527,14 @@ impl Room<'_> {
                 });
                 **left = left.saturating_sub(size);
             }
-            Room::Objects(left, kept) => {
+            Room::Objects { left, doc, known } => {
                 // Every anchor of a piece of any size, where [`anchors_of`] gives up past [`MAX_WALK`] nodes.
                 vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
                     if let NodeKind::Path { path, .. } = &n.kind {
                         left.points = left.points.saturating_sub(path_anchors(path));
                     }
                 });
-                left.objects = left.objects.saturating_sub(kept(n));
+                left.objects = left.objects.saturating_sub(crate::kept_objects(doc, n, known));
             }
         }
     }

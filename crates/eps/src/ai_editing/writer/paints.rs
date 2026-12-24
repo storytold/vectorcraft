@@ -1,7 +1,7 @@
 //! Gradients and patterns: their definitions in the setup, gradient instances on paths and the
 //! pattern operators (see [`crate::ai_editing`] for the form).
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -1012,7 +1012,14 @@ fn tile_holds_art(def: &PatternDef, doc: &Document) -> bool {
     }
     let symbols = doc.symbol_boxes();
     let symbol_brushes = doc.symbol_boxes().with_brush_art();
-    let check = TileCheck { doc, symbols: &symbols, symbol_brushes: &symbol_brushes, room: t.inflate(1e-6, 1e-6), brushes: OnceCell::new() };
+    let check = TileCheck {
+        doc,
+        symbols: &symbols,
+        symbol_brushes: &symbol_brushes,
+        room: t.inflate(1e-6, 1e-6),
+        brushes: OnceCell::new(),
+        known: RefCell::default(),
+    };
     let mut left = tile_check_room();
     def.art.iter().any(|n| n.visual_bounds_with(&symbols).is_some()) && def.art.iter().all(|n| check.holds(n, &mut left, 0))
 }
@@ -1025,6 +1032,8 @@ struct TileCheck<'a, 'b> {
     symbol_brushes: &'b SymbolBoxes<'a>,
     room: Rect,
     brushes: OnceCell<Vec<vectorcraft_brush::Brush>>,
+    /// Which symbols and patterns draw brushed strokes, so that a check looks at each once.
+    known: RefCell<vectorcraft_brush::Known>,
 }
 
 impl TileCheck<'_, '_> {
@@ -1070,7 +1079,7 @@ impl TileCheck<'_, '_> {
                     let Some(brush) = brushes.iter().find(|b| b.name == name) else { return true };
                     // One object more than fits tells pieces that just fit from those that don't.
                     let mut room = PieceRoom { objects: left.objects.saturating_add(1), ..*left };
-                    let pieces = vectorcraft_brush::stroke_pieces_within_objects(self.doc, brush, &bp, st, &mut room);
+                    let pieces = vectorcraft_brush::stroke_pieces_within_objects(self.doc, brush, &bp, st, &mut room, &mut self.known.borrow_mut());
                     #[cfg(test)]
                     PIECES_CHECKED.with(|c| c.set(c.get() + pieces.len()));
                     if room.spent() {
