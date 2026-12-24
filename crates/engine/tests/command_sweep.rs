@@ -408,6 +408,7 @@ const NOT_LOCATIONS: &[&str] = &[
     "requireSavePath",
     "linksFolder",
     "typePath",
+    "typePaths",
     "alongPath",
     "offsetPath",
     "rotateByPath",
