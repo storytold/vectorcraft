@@ -258,10 +258,12 @@ fn members_cut(n: &Node) -> Option<Node> {
     let mut m = n.clone();
     m.appearance.effects.retain(|e| e.id != crate::TRAP);
     // A Shaper group's first member holds its original shapes, which are not drawn.
-    if m.extras().shaper.is_some()
-        && let Some(ch) = m.children_mut().filter(|ch| !ch.is_empty())
-    {
-        ch.remove(0);
+    if m.extras().shaper.is_some() {
+        if let Some(ch) = m.children_mut().filter(|ch| !ch.is_empty()) {
+            ch.remove(0);
+        }
+        // What is left are its drawn members, the first one included.
+        m.extras_mut().shaper = None;
     }
     clear_paint_beside_glyphs(&mut m);
     if let Some(framed) = m.with_placed_frames(Some(&glyph_runs)) {
@@ -276,7 +278,7 @@ fn members_cut(n: &Node) -> Option<Node> {
     *members = shapes;
     m.appearance.effects.retain(|e| !crate::is_pathfinder(&e.id));
     let mut extras = m.extras_mut();
-    (extras.compound_shape, extras.clip_intersect, extras.shaper) = (false, false, None);
+    (extras.compound_shape, extras.clip_intersect) = (false, false);
     drop(extras);
     Some(m)
 }
