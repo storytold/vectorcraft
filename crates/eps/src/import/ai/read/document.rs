@@ -1831,7 +1831,8 @@ impl<'a> Reader<'a> {
         self.order_symbols();
         self.unclip_deep_linked_type();
         self.name_legacy_assets();
-        drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
+        let keys = self.typed_blends.iter().flat_map(|b| &b.slots).copied().collect();
+        drop_commented_copies(&mut self.doc.layers, &self.hidden_ids, &keys);
         self.paint_slot_frames();
         self.paint_symbol_frames();
         self.name_ungrouped_type();
@@ -2043,7 +2044,7 @@ impl<'a> Reader<'a> {
             artboard,
             template: self.template,
             hidden_unread: self.hidden_unread,
-            unread: self.unread,
+            unread: self.unread.into_marks(),
             unread_elsewhere: self.unread_elsewhere,
             slot_names: self.slot_names,
             slot_frames: self.slot_frames,
@@ -2065,6 +2066,7 @@ impl<'a> Reader<'a> {
                 alone: None,
                 type_clips: self.type_clips,
             },
+            typed_blends: super::super::blend::TypedBlends { blends: self.typed_blends, budget: self.blend_budget },
             styles_read,
             text_paints,
             page_widths: Default::default(),

@@ -720,7 +720,8 @@ impl<'a> Reader<'a> {
         let Some(frame) = sub.frames.pop().filter(|_| measured) else { return };
         // Of type written twice, the copy on `%_` lines goes, as it does on the layers.
         let mut kids: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
-        drop_commented_copies(&mut kids, &sub.hidden_ids);
+        // No blend in a symbol waits for its type.
+        drop_commented_copies(&mut kids, &sub.hidden_ids, &Default::default());
         sub.keep_symbol_frames(&kids, head.pattern_space);
         let mut kids: Vec<Node> = kids.into_iter().map(Arc::unwrap_or_clone).collect();
         // Unmarked foreign symbols do not declare the coordinate convention of their patterns.

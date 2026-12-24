@@ -4280,8 +4280,9 @@ fn member_pairing(a: &Node, b: &Node) -> Option<(bool, MemberPairs)> {
     }
 }
 
-/// The member pairs of two keys as nodes, or `None` when they do not pair member by member.
-pub(crate) fn member_pairs_of<'a>(a: &'a Node, b: &'a Node) -> Option<Vec<(Option<&'a Node>, Option<&'a Node>)>> {
+/// The member pairs of two keys as nodes, or `None` when they do not pair member by member. Each
+/// step between the keys draws one member for each pair.
+pub fn member_pairs_of<'a>(a: &'a Node, b: &'a Node) -> Option<Vec<(Option<&'a Node>, Option<&'a Node>)>> {
     let (_, pairs) = member_pairing(a, b)?;
     Some(pairs.into_iter().map(|(i, j)| (i.and_then(|i| member_node(a, i)), j.and_then(|j| member_node(b, j)))).collect())
 }

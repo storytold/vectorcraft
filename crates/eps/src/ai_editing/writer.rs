@@ -301,6 +301,9 @@ pub(super) struct Writer<'a> {
     /// The envelope contents currently being written ([`Self::envelope`]). Its level allows text
     /// objects to keep their type, and only the direct member can keep a text-variable binding.
     contents_level: Option<EnvelopeContents>,
+    /// The `hidden` and `nest` values at which a live blend's key objects are written
+    /// ([`Self::blend`]): text objects there keep their type.
+    blend_level: Option<(u32, u32)>,
     /// How many text objects were written as their outlines ([`Self::text`]).
     outlined: usize,
     /// The image just written was written as a placed file.
@@ -446,6 +449,17 @@ pub(super) struct Writer<'a> {
     pub(super) blends_live: bool,
     /// How many more objects the reader's blends may lay out ([`crate::import::BLEND_BUDGET`]).
     blend_budget: usize,
+    /// How many blends with type in their key objects were written live, and how many text objects
+    /// those key objects hold: the reader makes so many of each live
+    /// ([`crate::import::MAX_TYPED_BLENDS`], [`crate::import::MAX_KEY_SLOTS`]).
+    typed_blends: (usize, usize),
+    /// Has an object of the document text wrap options? Looked for with the first blend of area type.
+    has_text_wrap: Option<bool>,
+    /// The blends that area type wraps around. Looked for with the first blend of type.
+    wrapped_blends: Option<HashSet<NodeId>>,
+    /// The place in the document's text threads of the thread each threaded frame is in
+    /// ([`Self::thread_of`]). Collected with the first text object looked for.
+    threaded_frames: Option<HashMap<NodeId, usize>>,
     /// The entries naming a blend's key object in its dictionary, and the key's id.
     blend_role: Option<(NodeId, String)>,
     /// The visibility variables that the dictionary of the object of this id is written with: of an
@@ -490,6 +504,7 @@ impl<'a> Writer<'a> {
             hidden: 0,
             mask_level: None,
             contents_level: None,
+            blend_level: None,
             outlined: 0,
             placed: false,
             other_rgb: false,
@@ -571,6 +586,10 @@ impl<'a> Writer<'a> {
             graph_tags: vec![],
             blends_live: true,
             blend_budget: crate::import::BLEND_BUDGET,
+            typed_blends: (0, 0),
+            has_text_wrap: None,
+            wrapped_blends: None,
+            threaded_frames: None,
             blend_role: None,
             lent_bound: None,
             unbaked_blends: HashSet::new(),
@@ -1936,6 +1955,21 @@ impl<'a> Writer<'a> {
 
     // ---------- type ----------
 
+    /// The thread that text frame `id` is in (its frames in order), if it is in one.
+    fn thread_of(&mut self, id: NodeId) -> Option<&'a Vec<NodeId>> {
+        let threads = &self.doc.text_threads;
+        let frames = self.threaded_frames.get_or_insert_with(|| {
+            let mut frames = HashMap::new();
+            for (i, thread) in threads.iter().enumerate() {
+                for id in thread {
+                    frames.entry(*id).or_insert(i);
+                }
+            }
+            frames
+        });
+        threads.get(*frames.get(&id)?)
+    }
+
     /// Reports the attributes the stories lose to make room for one another
     /// ([`texts::TextDoc::options_dropped`]), once all the type is written.
     pub(super) fn lost_type_options(&mut self) {
@@ -1945,11 +1979,11 @@ impl<'a> Writer<'a> {
     }
 
     /// Type `n`: a text object stub naming its story in the text document ([`texts`]) when the
-    /// text document can hold it, on the layers or in an envelope's contents, outside opacity
-    /// masks, pattern tiles, envelopes in symbols' art and art cut to a clipping object; else its outlines
-    /// ([`Self::outlined_text`]). A frame of threaded area type names the story of its thread,
-    /// which its first frame holds. In a drawn look, type is its outlines: the type itself follows
-    /// the look ([`Self::styled_object`]).
+    /// text document can hold it, on the layers, in an envelope's contents or in a live blend's key
+    /// objects, outside opacity masks, pattern tiles, envelopes in symbols' art and art cut to a
+    /// clipping object; else its outlines ([`Self::outlined_text`]). A frame of threaded area type
+    /// names the story of its thread, which its first frame holds. In a drawn look, type is its
+    /// outlines: the type itself follows the look ([`Self::styled_object`]).
     fn text(&mut self, n: &Node, xy: Xy) {
         let NodeKind::Text(t) = &n.kind else { return };
         if self.in_look {
@@ -1961,12 +1995,13 @@ impl<'a> Writer<'a> {
         let t = fitted.as_deref().unwrap_or(&**t);
         let doc = self.doc;
         // A symbol definition is read as self-contained, single-frame stories.
-        let thread = (!self.in_symbol).then(|| doc.text_threads.iter().find(|th| th.contains(&n.id))).flatten();
+        let thread = if self.in_symbol { None } else { self.thread_of(n.id) };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
         // Type that can't be a stub is written as its outlines, which count their own objects. The
         // reader doesn't open a symbol whose art holds an envelope of type: such type is written as
         // its outlines, which writes the envelope as its art.
-        if (self.hidden > 0 && contents.is_none())
+        let blend_key = self.blend_level == Some((self.hidden, self.nest));
+        if (self.hidden > 0 && contents.is_none() && !blend_key)
             || self.clip.is_some()
             || (self.in_symbol && (!self.symbols_live || contents.is_some()))
             || (thread.is_none() && !texts::holds(n, t, self.wraps_held.contains(&n.id)))

@@ -21289,6 +21289,199 @@ fn blends_are_read_back_live() {
     assert_eq!((art[1].opacity, matches!(art[1].kind, NodeKind::Path { .. })), (0.8, true), "the path after the blend keeps its own opacity");
 }
 
+/// Type `t` as a blend's key, measured as the canvas measures type.
+fn type_key(doc: &mut Document, mut t: vectorcraft_doc::TextObject) -> Arc<Node> {
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    Arc::new(text_node(doc, t))
+}
+
+/// Area type "Some words" in a 90 × 40 frame, or type on a flat curve, moved by `by` and colored `c`.
+fn framed_type(on_path: bool, by: (f64, f64), c: Color) -> vectorcraft_doc::TextObject {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "Some words", style(12.0, c));
+    t.kind = if on_path {
+        let mut path = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+            kurbo::PathEl::MoveTo((20.0, 60.0).into()),
+            kurbo::PathEl::CurveTo((50.0, 30.0).into(), (90.0, 30.0).into(), (120.0, 60.0).into()),
+        ]));
+        path.subpaths.iter_mut().for_each(|sp| sp.closed = false);
+        TextKind::OnPath { path, start: 0.0, end: None }
+    } else {
+        TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 110.0, 60.0)) }
+    };
+    t.xf = Affine::translate(by);
+    t
+}
+
+/// Pairs of keys with type: point type of another size, place and color; the same point type at
+/// twice the scale; area type and type on a path moved; indented area type, both at twice the scale;
+/// point type and a square; and type in a group beside a square.
+fn type_key_pairs(doc: &mut Document) -> Vec<(&'static str, Vec<Arc<Node>>)> {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let point = |x: f64, y: f64, size: f64, c: Color| vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, y), "Word", style(size, c));
+    let mut larger = point(200.0, 120.0, 12.0, blue);
+    larger.xf *= Affine::scale(2.0);
+    let mut grouped = |x: f64, c: Color| {
+        let members = vec![key_square(doc, x, 100.0, 20.0, c), type_key(doc, point(x, 90.0, 16.0, c))];
+        Arc::new(Node::group(doc.alloc_id(), members))
+    };
+    let groups = vec![grouped(20.0, red), grouped(200.0, blue)];
+    let scaled = [((0.0, 0.0), red), ((160.0, 60.0), blue)].map(|(by, c)| {
+        let mut t = framed_type(false, by, c);
+        t.xf *= Affine::scale(2.0);
+        t.para.left_indent = 5.0;
+        type_key(doc, t)
+    });
+    let scaled = scaled.to_vec();
+    vec![
+        ("point type", vec![type_key(doc, point(20.0, 60.0, 24.0, red)), type_key(doc, point(200.0, 120.0, 36.0, blue))]),
+        ("scaled point type", vec![type_key(doc, point(20.0, 60.0, 12.0, red)), type_key(doc, larger)]),
+        ("area type", vec![type_key(doc, framed_type(false, (0.0, 0.0), red)), type_key(doc, framed_type(false, (160.0, 80.0), blue))]),
+        ("scaled area type", scaled),
+        ("type on a path", vec![type_key(doc, framed_type(true, (0.0, 0.0), red)), type_key(doc, framed_type(true, (160.0, 80.0), blue))]),
+        ("point type and a square", vec![type_key(doc, point(20.0, 60.0, 24.0, red)), key_square(doc, 200.0, 100.0, 20.0, blue)]),
+        ("groups with type", groups),
+    ]
+}
+
+/// A blend whose keys are type comes back as one live blend with its type as type: its keys show the
+/// same characters, its steps lie where they lay, nothing of its own art is left beside it, and it
+/// is live again when saved as it opened. From the editing data alone and beside the page.
+#[test]
+fn blends_of_type_are_read_back_live() {
+    let mut doc = Document::new(400.0, 200.0);
+    let pairs = type_key_pairs(&mut doc);
+    assert_eq!(pairs.len(), 7);
+    for (what, keys) in pairs {
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() };
+        let mut blend = blend_of(&mut doc, keys, spec);
+        (blend.name, blend.opacity) = (Some("Words".into()), 0.5);
+        let NodeKind::Blend { children: first, spec } = blend.kind.clone() else { panic!("{what}: a blend") };
+        let laid = vectorcraft_doc::blend::blend_expand(&first, &spec);
+        for round in ["saved", "saved again"] {
+            let what = format!("{what}, {round}");
+            let mut doc = Document::new(400.0, 200.0);
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, blend.clone()).unwrap();
+            let (paged, warnings, page_notes) = read_with_page(&doc);
+            assert!(!warnings.iter().any(|w| w == writer::BLENDS || w == writer::TYPE), "{what}: {warnings:?}");
+            let alone = read_back(&doc);
+            for (route, top, notes) in
+                [("alone", alone.layers[0].children().cloned().unwrap_or_default(), vec![]), ("beside its page", paged, page_notes)]
+            {
+                let what = format!("{what}, {route}");
+                let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+                let NodeKind::Blend { children, spec: got } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
+                assert_eq!((back.name.as_deref(), back.opacity), (Some("Words"), 0.5), "{what}");
+                assert_eq!((got.spacing, got.orientation, &got.spine), (spec.spacing, spec.orientation, &None), "{what}");
+                assert_eq!(type_in(children), type_in(&first), "{what}: {notes:?}");
+                let steps = vectorcraft_doc::blend::blend_expand(children, got);
+                assert_eq!(steps.len(), laid.len(), "{what}");
+                for (i, (g, w)) in steps.iter().zip(&laid).enumerate() {
+                    let center = |n: &Node| n.geometric_bounds().map(|b| b.center()).unwrap();
+                    assert!((center(g) - center(w)).hypot() <= 0.5, "{what}, step {i}: {:?} for {:?}", center(g), center(w));
+                }
+                blend = (**back).clone();
+            }
+        }
+    }
+}
+
+/// A blend whose key or step can't be type in the editing data is written as its steps and leaves
+/// no story behind: area type blended to a square, whose steps are the area type stretched, which
+/// the text document can't hold.
+#[test]
+fn a_blend_of_type_written_as_its_steps_leaves_no_story_of_its_keys() {
+    let mut doc = Document::new(400.0, 200.0);
+    let layer = doc.layers[0].id;
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let keys = vec![type_key(&mut doc, framed_type(false, (0.0, 0.0), red)), key_square(&mut doc, 200.0, 100.0, 20.0, blue)];
+    let blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+    doc.insert(Some(layer), usize::MAX, blend).unwrap();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::BLENDS), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert!(!text.contains("ShapeBlendPathType"), "{text}");
+    // The first step alone is type as the text document holds it: one story, the first.
+    let stories: Vec<&str> = text.lines().filter(|l| l.ends_with("/StoryIndex ,")).collect();
+    assert_eq!(stories, ["0 /StoryIndex ,"], "{text}");
+}
+
+/// A blend of type in a graph written with its records is written as its steps, with the warning: the
+/// reader doesn't wait for its type there. A blend of paths beside it stays live.
+#[test]
+fn a_blend_of_type_in_a_graph_is_written_as_its_steps() {
+    use crate::ai_graph::sample;
+    for typed in [true, false] {
+        let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+        let keys = [130.0, 200.0].map(|x| {
+            let word = vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, 130.0), "Word", style(12.0, Color::BLACK));
+            if typed { type_key(&mut doc, word) } else { key_square(&mut doc, x, 120.0, 10.0, Color::BLACK) }
+        });
+        let blend = blend_of(&mut doc, keys.to_vec(), BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+        let graph = Arc::make_mut(&mut doc.layers[0]).children_mut().and_then(|c| c.first_mut()).expect("the graph");
+        Arc::make_mut(graph).children_mut().expect("its members").push(Arc::new(blend));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), typed, "{:?}", out.warnings);
+        let text = program(&doc);
+        assert_eq!(text.matches("%_Gs\n").count(), 1, "typed {typed}: {text}");
+        assert_eq!(text.contains("ShapeBlendPathType"), !typed, "{text}");
+    }
+}
+
+/// A blend of area type is written as its steps in a document with a wrap object, which the reader
+/// wraps the type of the steps around; point type, which never wraps, stays live there.
+#[test]
+fn a_blend_of_area_type_beside_a_wrap_object_is_written_as_its_steps() {
+    for area in [true, false] {
+        let mut doc = Document::new(400.0, 200.0);
+        let layer = doc.layers[0].id;
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let mut key = |by: (f64, f64), c: Color| {
+            let t = if area {
+                framed_type(false, by, c)
+            } else {
+                vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0 + by.0, 60.0 + by.1), "Word", style(12.0, c))
+            };
+            type_key(&mut doc, t)
+        };
+        let keys = vec![key((0.0, 0.0), red), key((160.0, 80.0), blue)];
+        let blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+        doc.insert(Some(layer), usize::MAX, blend).unwrap();
+        let mut wrap = (*key_square(&mut doc, 350.0, 150.0, 20.0, red)).clone();
+        wrap.extras_mut().wrap = Some(Default::default());
+        doc.insert(Some(layer), usize::MAX, wrap).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), area, "{:?}", out.warnings);
+        assert_eq!(program(&doc).contains("ShapeBlendPathType"), !area, "area type {area}");
+    }
+}
+
+/// A blend of point type with text wrap options, or in a group that has them, is written as its steps
+/// in a document with area type, which the reader wraps around each step; without area type it is
+/// written live.
+#[test]
+fn a_blend_of_type_that_area_type_wraps_around_is_written_as_its_steps() {
+    for (area, in_group) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut doc = Document::new(400.0, 200.0);
+        let layer = doc.layers[0].id;
+        let mut key =
+            |x: f64, y: f64, c: Color| type_key(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, y), "Word", style(12.0, c)));
+        let keys = vec![key(20.0, 60.0, Color::rgb(1.0, 0.0, 0.0)), key(180.0, 140.0, Color::rgb(0.0, 0.0, 1.0))];
+        if area {
+            let below = type_key(&mut doc, framed_type(false, (0.0, 0.0), Color::BLACK));
+            doc.insert(Some(layer), usize::MAX, (*below).clone()).unwrap();
+        }
+        let blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+        let art = if in_group { Node::group(doc.alloc_id(), vec![Arc::new(blend)]) } else { blend };
+        doc.insert(Some(layer), usize::MAX, wrapped(art, 4.0, false)).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let what = format!("area type {area}, in a group {in_group}");
+        assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), area, "{what}: {:?}", out.warnings);
+        assert_eq!(program(&doc).contains("ShapeBlendPathType"), !area, "{what}");
+    }
+}
+
 /// The record names the keys in their order with the anchors they sit on and the steps before each,
 /// the spacing and distance, and the orientation (8 and the spine's starting angle for Align to
 /// Path); a key's dictionary names it a key and its id, the spine's names it the spine, and a blend
@@ -21553,7 +21746,8 @@ fn blends_write_the_same_bytes_again() {
 /// many as the PDF part draws, each where it draws it. Each is changed from a blend that comes back
 /// live by one thing: easing, a color shift, Fill to Stroke as Rings, Blend Stroke Edges, start points, a kept contour
 /// start other than the one the keys match best (a kept start that is the best one comes back live), an opacity mask, an
-/// effect or a fill of its own; more objects than the reader lays out for one blend (5,006); a key that is type; a key
+/// effect or a fill of its own; more objects than the reader lays out for one blend (5,006); a key that is type stretched to twice its width, or
+/// type whose underline the text document leaves out; a key
 /// with a width profile, two fills, a hidden stroke or a gradient stroke, a drop shadow, a Lab
 /// color, an opacity mask, a fill at half opacity or in Multiply, or a stroke under its fill (which
 /// the editing copy writes otherwise); a key with Offset Path or Roughen, a group key with a fill of its own, or a
@@ -21627,11 +21821,19 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
             }),
         ),
         (
-            "type key",
+            "stretched type key",
             Box::new(with_keys(|doc| {
-                let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(150.0, 40.0), "A", vectorcraft_doc::CharStyle::default());
-                let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
-                vec![key_square(doc, 20.0, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0)), Arc::new(text)]
+                let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(150.0, 40.0), "A", vectorcraft_doc::CharStyle::default());
+                t.xf *= Affine::scale_non_uniform(2.0, 1.0);
+                vec![key_square(doc, 20.0, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0)), type_key(doc, t)]
+            })),
+        ),
+        (
+            "underlined type key",
+            Box::new(with_keys(|doc| {
+                let underlined = vectorcraft_doc::CharStyle { underline: true, ..vectorcraft_doc::CharStyle::default() };
+                let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(150.0, 40.0), "A", underlined);
+                vec![key_square(doc, 20.0, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0)), type_key(doc, t)]
             })),
         ),
         (
@@ -21964,6 +22166,36 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
         .map(|(what, _)| what)
         .collect();
     assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+/// A blend of type filled or stroked with a pattern is written as its steps with a warning, without
+/// laying it out as the reader would; the steps are type painted with the pattern. The same blend
+/// in black is laid out and written live.
+#[test]
+fn a_blend_of_type_painted_with_a_pattern_is_written_as_its_steps() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let dots = || patterned("Dots", Affine::IDENTITY);
+    let filled = CharStyle { fill: dots(), ..style(24.0, Color::BLACK) };
+    let stroked = CharStyle { stroke: dots(), stroke_width: 1.0, ..style(24.0, Color::BLACK) };
+    for (what, look, pattern) in [("fill", filled, Some(0)), ("stroke", stroked, Some(1)), ("black", style(24.0, Color::BLACK), None)] {
+        let mut doc = named_patterns(&["Dots"], vec![]);
+        let keys = [20.0, 220.0].map(|x| type_key(&mut doc, TextObject::point(craft_geom::Point::new(x, 120.0), "A", look.clone())));
+        let n = blend_of(&mut doc, keys.to_vec(), BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+        put(&mut doc, n);
+        let (laid, _) = crate::import::blend_work();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let laid = crate::import::blend_work().0 - laid;
+        assert_eq!(laid == 0, pattern.is_some(), "{what}: {laid} objects laid out");
+        assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), pattern.is_some(), "{what}: {:?}", out.warnings);
+        assert_eq!(program(&doc).contains("ShapeBlendPathType"), pattern.is_none(), "{what}");
+        if let Some(place) = pattern {
+            let letters = patterned_letters(&read_back(&doc));
+            assert_eq!(letters.len(), 3, "{what}: {letters:?}");
+            for (_, paints) in &letters {
+                assert_eq!(paints[place].as_ref().map(|(name, _)| name.as_str()), Some("Dots"), "{what}: {letters:?}");
+            }
+        }
+    }
 }
 
 /// The blend `make` makes, alone on a layer: written live when `what` is "live", else written as its
