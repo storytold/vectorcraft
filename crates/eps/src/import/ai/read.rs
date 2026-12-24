@@ -259,6 +259,9 @@ pub struct Structure {
     pub warped_type: super::envelope::WarpedType,
     /// The blends whose key objects hold type, made live once their type is in its slots.
     pub typed_blends: super::blend::TypedBlends,
+    /// The text frames (story and frame) that the key objects of blends held which came in as their
+    /// drawn steps before their type was read.
+    pub frames_of_left_keys: Vec<(u32, usize)>,
     /// The document's graphic styles are those of the file's style list, in place of the defaults.
     pub styles_read: bool,
     /// The paints the text document's characters take in place of their own colors, by the name
