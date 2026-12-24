@@ -165,7 +165,7 @@ impl<'d> PlacedSymbols<'d> {
     /// paths name them, count as both: a copy scaled along the stroke is written as the symbol's art. A
     /// stroke without paint counts, as a dynamic symbol's instance can paint it. A document placed in
     /// `art` is looked through as the art it shows.
-    pub(super) fn of(art: &'d Node, asks: &dyn Fn(&Node, &str, Affine) -> bool, resources: &ResourceSymbols<'d>) -> Self {
+    pub(super) fn of(art: &'d Node, asks: &dyn Fn(&Node, &str) -> bool, resources: &ResourceSymbols<'d>) -> Self {
         let (mut asked, mut drawn) = (vec![], vec![]);
         let (mut seen_asked, mut seen_drawn) = (HashSet::new(), HashSet::new());
         vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
@@ -185,8 +185,8 @@ impl<'d> PlacedSymbols<'d> {
                 }
             }
             match &n.kind {
-                NodeKind::SymbolInstance { symbol, xf } => {
-                    let (seen, names) = if asks(n, symbol, *xf) { (&mut seen_asked, &mut asked) } else { (&mut seen_drawn, &mut drawn) };
+                NodeKind::SymbolInstance { symbol, .. } => {
+                    let (seen, names) = if asks(n, symbol) { (&mut seen_asked, &mut asked) } else { (&mut seen_drawn, &mut drawn) };
                     if seen.insert(symbol.as_str()) {
                         names.push(symbol.as_str());
                     }
@@ -218,7 +218,7 @@ impl<'d> PlacedSymbols<'d> {
 pub(super) fn asked_symbols<'a: 'd, 'd>(
     doc: &'a Document,
     art: &'d Node,
-    asks: &dyn Fn(&Node, &str, Affine) -> bool,
+    asks: &dyn Fn(&Node, &str) -> bool,
     resources: &ResourceSymbols<'a>,
     known: &mut HashMap<&'a str, PlacedSymbols<'a>>,
 ) -> Vec<&'d str> {
@@ -274,21 +274,25 @@ impl Writer<'_> {
     }
 
     /// Whether instance `n` of symbol `symbol`, placed by `xf`, asks for the symbol's definition where
-    /// instances are written live ([`Self::live_instance`]): its own state, the symbol's lack of
-    /// 9-slice guides and its matrix allow an instance.
-    pub(super) fn needs_definition(&self, n: &Node, symbol: &str, xf: Affine) -> bool {
+    /// instances are written live ([`Self::live_instance`]): its own state and the symbol's
+    /// ([`Self::may_need_definition`]) and its matrix allow an instance.
+    fn needs_definition(&self, n: &Node, symbol: &str, xf: Affine) -> bool {
+        // The matrix as written (to ten decimals) must still keep the art's area.
+        let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));
+        self.may_need_definition(n, symbol) && m.as_coeffs().iter().all(|v| v.is_finite()) && m.determinant().abs() >= 1e-12
+    }
+
+    /// Whether instance `n` of symbol `symbol` asks for the symbol's definition by some matrix: its own
+    /// state and the symbol's lack of 9-slice guides allow an instance. An instance in art written in
+    /// place of another instance takes that one's matrix too.
+    pub(super) fn may_need_definition(&self, n: &Node, symbol: &str) -> bool {
         let dynamic = self.symbol_doc.symbols.iter().find(|s| s.name == symbol).is_some_and(|s| s.dynamic);
         let own = vectorcraft_brush::stain(n).is_some()
             || n.extras().repeater_color.is_some()
             || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
             || (!dynamic && !n.extras().symbol_overrides.is_empty());
         let group_state = n.isolate || n.knockout != Knockout::Neutral || n.knockout_shape;
-        // The matrix as written (to ten decimals) must still keep the art's area.
-        let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));
-        !own && !group_state
-            && self.doc.symbol_nine_slice(symbol).is_none()
-            && m.as_coeffs().iter().all(|v| v.is_finite())
-            && m.determinant().abs() >= 1e-12
+        !own && !group_state && self.doc.symbol_nine_slice(symbol).is_none()
     }
 
     /// Whether instance matrix `xf` places symbol `symbol`'s definition as the canvas draws the
