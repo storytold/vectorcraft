@@ -702,7 +702,7 @@ struct Style {
     fill: Option<Color>,
     stroke: Option<Color>,
     /// The paint of the fill or the stroke in place of its colour: the one the art style named by
-    /// key 5 of its paint gives ([`Texts::with_paints`]), a pattern placed in the document or a
+    /// key 5 of its paint gives ([`Texts::with_paints`]), a pattern placed in art space or a
     /// colour linked to its swatch. `None` for any other paint, which keeps its colour.
     fill_paint: Option<Paint>,
     stroke_paint: Option<Paint>,
@@ -951,7 +951,7 @@ impl Texts {
     }
 
     /// The text document with its characters painted by `paints`: the paints of the editing data's
-    /// art styles that are one paint, a pattern placed in the document or a colour linked to its
+    /// art styles that are one paint, a pattern placed in art space or a colour linked to its
     /// swatch, by the style's name. A run's fill or stroke (key 53 or 54) is a paint whose key 0
     /// is a colour (grey, RGB or CMYK) and whose key 5 names the art style that paints it. In
     /// users' files (used locally, never committed), such a style is one paint, always its fill's,
@@ -962,7 +962,8 @@ impl Texts {
     ///   the style, so the type keeps its ink only when it takes the style's paint;
     /// - a pattern, whose key 0 is black (`/0 0 /1 [ 1 0 ]`). Its matrix is in art space, as a
     ///   path's pattern fill has it: the files' own pages tile the type with the matrix a path's
-    ///   fill would get there.
+    ///   fill would get there. In a symbol's art, art space is the one the type's own place, the
+    ///   gradients and the images of the art are written in, y up about the symbol's own axes.
     pub(super) fn with_paints(self, paints: HashMap<String, Paint>) -> Texts {
         Texts { paints, ..self }
     }
@@ -2395,10 +2396,11 @@ impl Story {
         // The text document measures in the art's units too: the document's scale carries its
         // sizes and spacings onto the page (a Large Canvas copy is written at 1:10; #2031).
         let scale = scale * art_scale(to_doc);
-        // Patterns stay where the document has them, wherever the type's text space is (`xf`'s
-        // determinant is 1, or -1 when it mirrors, so it can be inverted; a pattern that still doesn't map to finite
+        // Patterns, placed in art space, go where the type's own place goes, onto the document or
+        // into a symbol's space (`to_doc`), wherever the type's text space is (`xf`'s determinant is
+        // 1, or -1 when it mirrors, so it can be inverted; a pattern that still doesn't map to finite
         // numbers keeps its colour, see `char_style`).
-        let to_text = xf.inverse();
+        let to_text = xf.inverse() * to_doc;
         let chars: Vec<char> = text.chars().collect();
         let mut runs = vec![];
         let mut kerns = Kerns::new(&self.kerns);
@@ -2702,8 +2704,7 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
 /// The character style of character attributes `s`: its font from the fonts the app has (the
 /// installed copy its font record names, [`DocFont::font`]), its lengths (size, leading, baseline
 /// shift, stroke width) scaled by `scale`, its patterns placed in the type's text space by
-/// `to_text` (the document → its text space), where they stay as the document has them, and its
-/// swatch colours linked to their swatches.
+/// `to_text` (art space → its text space), and its swatch colours linked to their swatches.
 fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
     let (family, style, version, postscript) =
         s.font.clone().unwrap_or_else(|| (CharStyle::default().font_family, "Regular".to_string(), None, None));
@@ -3583,7 +3584,7 @@ mod tests {
     }
 
     /// Texts whose characters may name the art style "Anon 1", which paints with "Dots" at (10, 20)
-    /// in the document, and "Solid", which isn't a pattern.
+    /// in art space, and "Solid", which isn't a pattern.
     fn patterned_texts() -> Texts {
         let patterns = HashMap::from([("Anon 1".to_string(), dots_at((10.0, 20.0))), ("Solid".to_string(), Paint::solid(Color::WHITE))]);
         Texts {
@@ -3606,7 +3607,7 @@ mod tests {
 
     /// Key 5 of a run's fill or stroke names the art style that paints it: one that paints with a
     /// pattern gives the run that pattern in place of the colour of key 0 (black), placed in the
-    /// type's text space where the document has it. A fill or stroke that is off stays off, and a
+    /// type's text space where art space has it. A fill or stroke that is off stays off, and a
     /// key 5 that isn't the name of such a style, or isn't a name at all, keeps the colour.
     #[test]
     fn a_run_painted_by_a_patterns_art_style_takes_the_pattern() {
@@ -3657,16 +3658,23 @@ mod tests {
         assert_eq!(paints(&format!("/6 << /56 false /53 {} /54 {} >>", red("/5 (Anon 1)"), red("/5 (Anon 1)"))), (Paint::None, Paint::None));
     }
 
-    /// A run's pattern stays where the document has it whatever the type's own text space: turned
-    /// and moved point type, and area type, whose text space is the document's.
+    /// A run's pattern goes from art space where the type's own place goes, onto a document, one at
+    /// ten times the art's size and a symbol's space (whose art has its own axes), whatever the
+    /// type's own text space: turned and moved point type, and area type, whose text space is the
+    /// document's.
     #[test]
-    fn a_runs_pattern_stays_where_the_document_has_it() {
-        let to_doc = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
-        for frame in [
+    fn a_runs_pattern_goes_where_the_types_place_goes() {
+        let frames = [
             FrameKind::Point([0.0, 1.0, -1.0, 0.0, 30.0, 40.0]),
             FrameKind::Point([2.0, 0.0, 0.0, 2.0, -7.0, 3.0]),
             FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX),
-        ] {
+        ];
+        let maps = [
+            Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]),
+            Affine::new([10.0, 0.0, 0.0, -10.0, 0.0, 1000.0]),
+            Affine::new([1.0, 0.0, 0.0, -1.0, 8141.5, 8241.5]),
+        ];
+        for (to_doc, frame) in maps.iter().flat_map(|m| frames.iter().map(move |f| (*m, f))) {
             let mut st = story("type", &[0.0], &Para::default());
             st.frames = vec![frame.clone()];
             st.runs[0].1.fill_paint = Some(dots_at((10.0, 20.0)));
@@ -3677,8 +3685,8 @@ mod tests {
             for (paint, at) in [(&t.runs[0].style.fill, Point::new(10.0, 20.0)), (&t.runs[0].style.stroke, Point::new(-3.0, 8.0))] {
                 let Paint::Pattern { pattern, xf } = paint else { panic!("{paint:?}") };
                 assert_eq!(pattern, "Dots");
-                let corner = t.xf * *xf * Point::ZERO;
-                assert!((corner - at).hypot() < 1e-9, "{frame:?}: {corner:?}");
+                let (corner, at) = (t.xf * *xf * Point::ZERO, to_doc * at);
+                assert!((corner - at).hypot() < 1e-6, "{to_doc:?}, {frame:?}: {corner:?} for {at:?}");
             }
         }
     }

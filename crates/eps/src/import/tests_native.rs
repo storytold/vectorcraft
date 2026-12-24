@@ -5375,6 +5375,51 @@ fn type_painted_with_a_pattern_takes_it_from_the_art_style_its_paint_names() {
     assert_eq!(r.document.pattern("Dots").map(|p| p.tile.height()), Some(4.0));
 }
 
+/// The art style that type's paint names places its pattern in art space, and the pattern goes where
+/// the type's own place goes: in a symbol's art to the symbol's space, about the canvas point of art
+/// space's origin, (8141.5, 8241.5), and on a layer to the document.
+#[test]
+fn type_painted_with_a_pattern_in_a_symbol_has_it_in_the_symbols_space() {
+    use craft_geom::Point;
+    use vectorcraft_color::Paint;
+    let dots = "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 4 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
+    // The tile's lower left at (-8136.5, 8225.5) in art space and its top left 4 above it.
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Anon 1) /Name ,\n/SimpleStyle :\n0 O\n\
+        (Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 -8136.5 8225.5] p\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n";
+    let black = "<< /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >>";
+    let style = format!("/1 8.0 /53 {black} /57 true /54 {black} /63 1.0");
+    let frame = |x: f64, y: f64| format!("<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 {x} {y} ] >> >> >>");
+    let stories = [story("Tag\\r", &[0], "/0 0", &style), story("Notes\\r", &[1], "/0 0", &style)];
+    let doc = document_of(&[frame(5.0, 12.0), frame(8200.0, 8180.0)], &stories);
+    let tag = symbol_square(-2.0, -2.0, 2.0, 2.0) + &text_object(0);
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Tag", &tag, 5));
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(1));
+    let art = native_with_text(&format!("{dots}{styles}{defs}{layers}"), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert_eq!(symbol_names(&r.document), ["Tag"], "{:?}", r.warnings);
+    // Where the tile's top left corner is, for the fill and the stroke of each run.
+    let corners = |t: &vectorcraft_doc::TextObject| -> Vec<Point> {
+        let corner = |p: &Paint| match p {
+            Paint::Pattern { pattern, xf } if pattern == "Dots" => t.xf * *xf * Point::ZERO,
+            other => panic!("not the pattern: {other:?}"),
+        };
+        t.runs.iter().flat_map(|r| [corner(&r.style.fill), corner(&r.style.stroke)]).collect()
+    };
+    let near = |got: Vec<Point>, want: Point| {
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.iter().all(|p| (*p - want).hypot() < 1e-6), "{got:?} for {want:?}");
+    };
+    let mut tags = vec![];
+    symbol_texts(&r.document.symbols[0].art, &mut tags);
+    assert_eq!(tags.iter().map(vectorcraft_doc::TextObject::plain_text).collect::<Vec<_>>(), ["Tag"]);
+    // At the type's own place in the symbol.
+    near(corners(&tags[0]), Point::new(5.0, 12.0));
+    let notes = text_of(&r.document.layers[1]);
+    assert_eq!(notes.len(), 1, "{:?}", r.warnings);
+    near(corners(notes[0]), Point::new(-8136.5, 100.0 - 8229.5));
+}
+
 #[test]
 fn type_set_in_a_spot_ink_takes_it_from_the_art_style_its_paint_names() {
     // GUARDS: type set in a spot ink or a global process colour came in as a process colour, so it
