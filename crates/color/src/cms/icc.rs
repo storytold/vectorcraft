@@ -705,11 +705,13 @@ impl IccProfile {
         let linear = linear_rgb(&rgb_space(super::PROPHOTO_RGB)?)?;
         let into = transform(&self.profile, &linear, intent)?;
         let out_of = transform(&linear, &dest.profile, intent)?;
-        let black = if bpc { self.model_black_points(dest, &linear, into.as_ref(), intent) } else { Some([0.0; 2]) };
+        let black = if bpc { self.model_black_points(dest, &linear, [into.as_ref(), out_of.as_ref()], intent) } else { Some([0.0; 2]) };
         Some(SameModel { into, out_of, black })
     }
 
-    fn model_black_points(&self, dest: &IccProfile, linear: &Profile, into: &Transform, intent: Intent) -> Option<[f32; 2]> {
+    /// The black-point luminances of this profile and of `dest` for `intent`, measured with the
+    /// transforms into the `linear` space and out of it.
+    fn model_black_points(&self, dest: &IccProfile, linear: &Profile, [into, out_of]: [&Transform; 2], intent: Intent) -> Option<[f32; 2]> {
         let source_black = self.source_black_luminance(linear, into)?;
         if self.kind != ProfileKind::Cmyk
             && dest.kind == ProfileKind::Cmyk
@@ -719,9 +721,41 @@ impl IccProfile {
             // The generated table expects zero at the source endpoint. Keep the source normalization.
             return Some([source_black, 0.0]);
         }
+        if matches!(intent, Intent::Perceptual | Intent::Saturation) && dest.profile.b2a.iter().any(Option::is_some) {
+            // Two version 4 presses share the reference medium's black, whatever they print.
+            let press = self.kind == ProfileKind::Cmyk && self.profile.version.0 >= 4 && self.profile.a2b.iter().any(Option::is_some);
+            let source_black = if press { REFERENCE_MEDIUM_BLACK } else { source_black };
+            return Some([source_black, dest.table_black_luminance(linear, out_of)?]);
+        }
         let dest_black = dest.black_device()?;
         let back = transform(&dest.profile, linear, intent)?;
         Some([source_black, black_luminance(&dest_black, linear, back.as_ref())?])
+    }
+
+    /// The luminance of the black that this profile's perceptual or saturation table, which `out_of`
+    /// the `linear` space separates with, is made for. A version 4 table is taken to have the black
+    /// of the ICC specification's reference medium, for saturation as well, as LittleCMS does. For
+    /// an earlier one a ramp of grays goes through the table and is read back colorimetrically, and
+    /// [`shadow_start`] is where its lightness starts to rise. The darkest ink is no measure of it,
+    /// as a table may compress the shadows down to L* 0 into the inks it has. `None` when a table
+    /// gives no number or no rising ramp.
+    fn table_black_luminance(&self, linear: &Profile, out_of: &Transform) -> Option<f32> {
+        if self.profile.version.0 >= 4 {
+            return Some(REFERENCE_MEDIUM_BLACK);
+        }
+        let back = transform(&self.profile, linear, Intent::RelativeColorimetric)?;
+        let mut inks = vec![0.0f32; self.channels()];
+        let mut shown = [0.0f32; RAMP];
+        for (i, shown) in shown.iter_mut().enumerate() {
+            let [_, y, _] = lab::lab_to_xyz(lab::Lab::new(ramp_lightness(i), 0.0, 0.0));
+            eval(out_of, &[y; 3], &mut inks)?;
+            if !inks.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            *shown = lab::xyz_to_lab([0.0, luminance(&inks, linear, &back)?, 0.0]).l;
+        }
+        let [_, black, _] = lab::lab_to_xyz(lab::Lab::new(shadow_start(shown)?, 0.0, 0.0));
+        Some(black)
     }
 
     fn source_black_luminance(&self, linear: &Profile, into: &Transform) -> Option<f32> {
@@ -754,12 +788,104 @@ impl IccProfile {
     }
 }
 
-fn black_luminance(values: &[f32], linear: &Profile, xf: &Transform) -> Option<f32> {
+/// The luminance of the device `values` that `xf` takes into the `linear` space, when it is a number.
+fn luminance(values: &[f32], linear: &Profile, xf: &Transform) -> Option<f32> {
     let mut lin = [0.0f32; 3];
     eval(xf, values, &mut lin)?;
     let [_, [r, g, b], _] = linear.matrix?.map(|row| row.map(|v| v as f32));
-    let lum = lin[0] * r + lin[1] * g + lin[2] * b;
-    lum.is_finite().then(|| lum.clamp(0.0, 0.5))
+    Some(lin[0] * r + lin[1] * g + lin[2] * b).filter(|lum| lum.is_finite())
+}
+
+fn black_luminance(values: &[f32], linear: &Profile, xf: &Transform) -> Option<f32> {
+    luminance(values, linear, xf).map(|lum| lum.clamp(0.0, 0.5))
+}
+
+/// The luminance of black on the reference medium of the perceptual intent of ICC version 4
+/// profiles (ICC.1:2010, 6.3.4.4).
+const REFERENCE_MEDIUM_BLACK: f32 = 0.003_473_1;
+
+/// How many grays the ramp of [`IccProfile::table_black_luminance`] has.
+const RAMP: usize = 256;
+
+/// The L* of gray `i` of the ramp, from 0 to 100.
+fn ramp_lightness(i: usize) -> f32 {
+    i as f32 * 100.0 / (RAMP - 1) as f32
+}
+
+/// The L*, from 0 to 50, at which a ramp of grays leaves its darkest lightness, when the gray of
+/// [`ramp_lightness`] `i` is printed at L* `shown[i]`: where a quadratic curve fitted to the ramp
+/// from 3% to 25% of its range starts, so that noise and a rounded corner at black do not count.
+/// `None` when the ramp does not rise, or has too few grays there to fit a curve to.
+fn shadow_start(mut shown: [f32; RAMP]) -> Option<f32> {
+    // A gray printed lighter than a lighter gray is noise.
+    let mut lightest = f32::INFINITY;
+    for l in shown.iter_mut().skip(1).rev() {
+        lightest = lightest.min(*l);
+        *l = lightest;
+    }
+    let [darkest, .., white] = shown;
+    if darkest >= white {
+        return None;
+    }
+    // Sums of x^n and of x^n·y over the shadows, for the normal equations of y = c + b·x + a·x².
+    // L* counts from 0 to 1 here.
+    let (mut points, mut x_sums, mut y_sums) = (0, [0.0f64; 5], [0.0f64; 3]);
+    for (i, l) in shown.into_iter().enumerate() {
+        let (x, y) = (f64::from(ramp_lightness(i)) / 100.0, f64::from((l - darkest) / (white - darkest)));
+        if (0.03..0.25).contains(&y) {
+            points += 1;
+            let powers = [1.0, x, x * x, x * x * x, x * x * x * x];
+            x_sums.iter_mut().zip(powers).for_each(|(sum, power)| *sum += power);
+            y_sums.iter_mut().zip(powers).for_each(|(sum, power)| *sum += power * y);
+        }
+    }
+    if points < 4 {
+        return None;
+    }
+    let [s0, s1, s2, s3, s4] = x_sums;
+    let columns = [[s0, s1, s2], [s1, s2, s3], [s2, s3, s4]];
+    let determinant =
+        |[p, q, r]: [[f64; 3]; 3]| p[0] * (q[1] * r[2] - q[2] * r[1]) - p[1] * (q[0] * r[2] - q[2] * r[0]) + p[2] * (q[0] * r[1] - q[1] * r[0]);
+    let [k0, k1, k2] = columns;
+    let whole = determinant(columns);
+    let [c, b, a] = [[y_sums, k1, k2], [k0, y_sums, k2], [k0, k1, y_sums]].map(|m| determinant(m) / whole);
+    // The rising side of the curve crosses 0 at the start. A curve that only comes near 0, as one
+    // fitted to shadows that rise slowly at first may, starts at its lowest point: the root is 0.
+    let root = (b * b - 4.0 * a * c).max(0.0).sqrt();
+    // Both forms are the same number: each is exact where the other subtracts nearly equal ones,
+    // and the first holds for a straight line too.
+    let start = if b >= 0.0 { -2.0 * c / (b + root) } else { (root - b) / (2.0 * a) };
+    Some(start).filter(|start| start.is_finite()).map(|start| (start * 100.0).clamp(0.0, 50.0) as f32)
+}
+
+/// Ramps whose lightness starts to rise at a known gray.
+#[test]
+fn a_ramp_starts_where_its_lightness_starts_to_rise() {
+    let measured = |shown: &dyn Fn(f32) -> f32| shadow_start(std::array::from_fn(|i| shown(ramp_lightness(i))));
+    let ramp = |shown: &dyn Fn(f32) -> f32| measured(shown).unwrap();
+    let line = |l: f32| 10.0 + 90.0 * ((l - 16.0) / 84.0).max(0.0);
+    assert!((ramp(&line) - 16.0).abs() < 0.01, "{}", ramp(&line));
+    // Curves whose other end is at L* -20, 5 and 16: from steep at black to flat there.
+    for end in [-20.0f32, 5.0, 16.0] {
+        let curve = |l: f32| if l < 16.0 { 10.0 } else { 10.0 + 90.0 * (l - 16.0) * (l - end) / (84.0 * (100.0 - end)) };
+        assert!((ramp(&curve) - 16.0).abs() < 0.1, "{}", ramp(&curve));
+    }
+    // A rounded corner at black does not move the start.
+    let rounded = |l: f32| if l < 18.0 { 10.0 + 2.0 * (l / 18.0).powi(8) } else { line(l) };
+    assert!((ramp(&rounded) - 16.0).abs() < 0.3, "{}", ramp(&rounded));
+    // Shadows that rise too slowly for the fitted curve to reach 0 start after the first ones do,
+    // not at L* 0.
+    let slow = ramp(&|l| 10.0 + 90.0 * ((l - 16.0) / 84.0).max(0.0).powi(3));
+    assert!(slow > 16.0 && slow < 50.0, "{slow}");
+    // The shadows of the whole ramp are compressed: it rises from the first gray on.
+    assert!(ramp(&|l| 15.0 + 0.85 * l) < 0.01);
+    // No ramp to measure.
+    assert_eq!(measured(&|_| 40.0), None);
+    assert_eq!(measured(&|l| 100.0 - l), None);
+    // One step from black to white leaves no shadows to fit.
+    assert_eq!(measured(&|l| if l < 60.0 { 0.0 } else { 100.0 }), None);
+    // Printed white from L* 90 on, but light grays only from L* 70: no black is lighter than L* 50.
+    assert_eq!(ramp(&|l| ((l - 70.0) * 5.0).clamp(0.0, 100.0)), 50.0);
 }
 
 /// The colorants of RGB profile `p` with linear tone curves; `None` when colors don't convert into
