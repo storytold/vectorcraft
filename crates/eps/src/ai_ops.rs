@@ -189,6 +189,14 @@ pub(crate) fn dash_pattern(pattern: &[f64]) -> Option<&[f64]> {
         .map(|n| &pattern[..n])
 }
 
+/// The dash list `dash` is written as. Dashes aligned to corners fit a whole number of the list
+/// between them, so a shorter list that repeats alike would draw otherwise: theirs is held as it is
+/// or not at all.
+pub(crate) fn written_dashes(dash: &vectorcraft_doc::Dash) -> Option<&[f64]> {
+    let count = dash.pattern.len();
+    if dash.align_corners { matches!(count, 1..=4 | 6).then_some(&dash.pattern[..]) } else { dash_pattern(&dash.pattern) }
+}
+
 /// Invalid or empty dashes already draw solid; valid dashes need an exact short representation.
 pub(crate) fn dash_fits(st: &StrokeLayer) -> bool {
     st.dash.as_ref().filter(|d| d.is_dashed()).is_none_or(|d| dash_pattern(&d.pattern).is_some())
@@ -200,7 +208,8 @@ pub(crate) fn plain_stroke(st: &StrokeLayer) -> bool {
 }
 
 /// The stroke's width, cap, join, miter limit and dashes: `w J j M d`. Callers check
-/// [`dash_fits`] first; irreducible longer patterns belong in their outline fallback.
+/// [`dash_fits`] first; irreducible longer patterns belong in their outline fallback. Where the
+/// alignment to corners isn't written, a list too long for it is written shortened.
 pub(crate) fn line_style(s: &mut String, st: &StrokeLayer) {
     let cap = match st.cap {
         LineCap::Butt => ps::LineCap::Butt,
@@ -212,6 +221,36 @@ pub(crate) fn line_style(s: &mut String, st: &StrokeLayer) {
         LineJoin::Round => ps::LineJoin::Round,
         LineJoin::Bevel => ps::LineJoin::Bevel,
     };
-    let dash = st.dash.as_ref().filter(|d| d.is_dashed()).and_then(|d| dash_pattern(&d.pattern).map(|p| (p, d.offset)));
+    let list = |d| written_dashes(d).or_else(|| dash_pattern(&d.pattern));
+    let dash = st.dash.as_ref().filter(|d| d.is_dashed()).and_then(|d| list(d).map(|p| (p, d.offset)));
     ps::push_line_style(s, st.width, cap, join, st.miter_limit, dash);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::Dash;
+
+    /// A list aligned to corners is held at its own length, up to six entries, and a longer one that
+    /// repeats still fits a line style that has no alignment. Other lists are shortened.
+    #[test]
+    fn aligned_dash_lists_keep_their_length() {
+        let twice = [3.0, 2.0, 3.0, 2.0];
+        let dash = |pattern: &[f64], align_corners| Dash { pattern: pattern.to_vec(), offset: 0.0, align_corners };
+        assert_eq!(written_dashes(&dash(&twice, true)), Some(&twice[..]));
+        assert_eq!(written_dashes(&dash(&twice, false)), Some(&twice[..2]));
+        assert_eq!(written_dashes(&dash(&twice.repeat(2), false)), Some(&twice[..2]));
+        assert_eq!(written_dashes(&dash(&twice.repeat(2), true)), None);
+        assert_eq!(written_dashes(&dash(&[1.0, 2.0, 3.0, 4.0, 5.0], true)), None);
+
+        let solid = vectorcraft_color::Paint::solid(Color::BLACK);
+        let stroke = |align| StrokeLayer { dash: Some(dash(&twice.repeat(2), align)), ..StrokeLayer::new(solid.clone(), 1.0) };
+        assert!(dash_fits(&stroke(true)));
+        let line = |align| {
+            let mut s = String::new();
+            line_style(&mut s, &stroke(align));
+            s
+        };
+        assert_eq!(line(true), line(false));
+    }
 }

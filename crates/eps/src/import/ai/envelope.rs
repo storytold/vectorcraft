@@ -741,6 +741,45 @@ fn dashed_stroke(text: &Node, appearance: &Appearance) -> Option<WeighedStroke> 
     WeighedStroke::new(text, appearance, at, effects, width.min(shortest_dash(s)))
 }
 
+/// Does `appearance` have a stroke with a paint, shown or hidden, whose dashes are aligned to corners
+/// and path ends? A file holds no stroke without a paint, so one of those takes no check.
+pub(crate) fn aligns_dashes(appearance: &Appearance) -> bool {
+    let aligned = |s: &StrokeLayer| !s.paint.is_none() && s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed());
+    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if aligned(s)))
+}
+
+/// Would type `text` of `doc`, outside threads, with a stroke that has dashes aligned to corners and
+/// path ends, open with its appearance when a file has `look` as its drawn look: its outlines as its
+/// geometry effects leave them, with its strokes as the file has them? This is the comparison
+/// [`WarpedType::settle_dashed`] makes when that file is opened, without the effects that a drawn look
+/// is written without. `None`, comparing nothing, where the reader would compare nothing either
+/// ([`dashed_stroke`], before `look` is made) and leave the look, and without a look.
+pub(crate) fn dashed_type_opens_live(doc: &Document, text: &Node, look: impl FnOnce() -> Option<Node>) -> Option<bool> {
+    let stroke = dashed_stroke(text, &text.appearance)?;
+    let (mut live, mut drawn) = (text.clone(), look()?);
+    strip_effects(&mut drawn);
+    for n in [&mut live, &mut drawn] {
+        (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
+        // The file writes the opacity mask on the type, not on its look.
+        if n.extras().mask.is_some() {
+            n.extras_mut().mask = None;
+        }
+    }
+    let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+    Some(warped_alike(&live, &drawn, Some(&stroke), NodeId(u64::MAX), &shared, &[], &mut Spent::default()))
+}
+
+/// Take the effects off `n`, off its fills and strokes and off what is in it.
+fn strip_effects(n: &mut Node) {
+    if !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty()) {
+        n.appearance.effects.clear();
+        n.appearance.items.iter_mut().for_each(|i| i.effects_mut().clear());
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        strip_effects(Arc::make_mut(c));
+    }
+}
+
 /// How much the Transforms among `effects`, in order, scale a stroke's width and dashes: the mean
 /// scale of each with Scale Strokes & Effects on and, once an Outline Stroke has made them a shape,
 /// the smaller scale of each with Transform Objects on. Of the copies one makes, the smallest counts.

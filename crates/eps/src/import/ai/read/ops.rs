@@ -10,7 +10,7 @@ use super::{
     HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
     obj, paint,
 };
-use crate::import::ai::envelope::WeighedStroke;
+use crate::import::ai::envelope::{WeighedStroke, aligns_dashes};
 use craft_geom::PathData;
 use vectorcraft_doc::{ArrowAlign, Arrowhead};
 
@@ -1522,11 +1522,6 @@ fn look_alike(
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
     crate::import::ai::envelope::warped_alike(&live, &plain, varied, layer, shared, pages, spent)
-}
-
-/// Does `appearance` stroke with dashes aligned to corners and path ends?
-fn aligns_dashes(appearance: &Appearance) -> bool {
-    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())))
 }
 
 /// Does style `st` on `object`, other than type, have a stroke with one centered width array, and

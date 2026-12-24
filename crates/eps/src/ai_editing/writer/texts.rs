@@ -532,6 +532,11 @@ fn end_read_as_none(t: &TextObject) -> bool {
 /// and where the path is straight or bends both ways between the brackets, as the
 /// number would space each bend by another share of it ([`crate::import::spacing_share`]).
 fn spacing_number(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<i64> {
+    spacing_held(t, scale, canvas_scale).map(|(number, _)| number)
+}
+
+/// [`spacing_number`], with the share of it that the reader spaces the type by.
+fn spacing_held(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<(i64, f64)> {
     /// The furthest a whole number may move the spacing, in document points: the most rounding moves
     /// it off a large canvas, where it opens the glyphs up.
     const MAX_MOVE: f64 = 0.25;
@@ -539,7 +544,7 @@ fn spacing_number(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<i64> 
     // Below what makes a whole number (an imported file's spacing is measured to a few hundredths),
     // and what the layout takes as none.
     if !spacing.is_finite() || (spacing * canvas_scale / crate::import::spacing_share(true)).abs() < 0.5 {
-        return Some(0);
+        return Some((0, 0.0));
     }
     let shown = match t.path_align {
         PathAlign::Baseline => spacing > 0.0,
@@ -560,7 +565,7 @@ fn spacing_number(t: &TextObject, scale: f64, canvas_scale: f64) -> Option<i64> 
     if (number * share - spacing).abs() * canvas_scale > MAX_MOVE + 1e-9 {
         return None;
     }
-    (1.0..=crate::import::MAX_SPACING_NUMBER).contains(&number.abs()).then_some(number as i64)
+    (1.0..=crate::import::MAX_SPACING_NUMBER).contains(&number.abs()).then_some((number as i64, share))
 }
 
 /// Does `path` bend both ways between `from` and `to` (as [`TextKind::path_span`] gives them): one
@@ -1144,6 +1149,19 @@ impl TextDoc {
     /// Has type `t` attributes the text document leaves out ([`loses`])?
     pub(in crate::ai_editing) fn loses(&mut self, t: &TextObject) -> bool {
         loses(t, &mut self.resolved, &self.links, self.scripts, self.canvas_scale)
+    }
+
+    /// Type `t` as the reader spaces it on its path: by the whole number the text document holds for
+    /// its spacing ([`spacing_number`]). Other type, and type whose spacing isn't held, as it is.
+    pub(in crate::ai_editing) fn spaced_as_read(&self, t: &TextObject) -> TextObject {
+        let mut read = t.clone();
+        if matches!(t.kind, TextKind::OnPath { .. }) {
+            let scale = story_scale(t);
+            if let Some((number, share)) = spacing_held(t, scale, self.canvas_scale) {
+                read.path_spacing = number as f64 * share * scale;
+            }
+        }
+        read
     }
 
     /// The paints of type whose art styles are still to be looked at: the fills and strokes of
@@ -1850,6 +1868,53 @@ mod tests {
         doc.set_link(&dots, Some("Style".into()));
         assert!(unlooked(&doc).is_empty());
         assert!(doc.patterns_held(&[&t]));
+    }
+
+    /// [`TextDoc::spaced_as_read`] spaces type on a path as the reader does once the file holds its
+    /// spacing as a whole number, at the type's own scale. With dashes aligned to corners, which the
+    /// writer compares at that spacing, the type opens as type wherever it is saved without the warning
+    /// that it is written as its outlines.
+    #[test]
+    fn type_on_a_path_is_compared_at_the_spacing_it_is_read_with() {
+        use vectorcraft_doc::{Appearance, AppearanceItem, Dash, StrokeLayer};
+        let curve = |radius: f64| {
+            let (left, right, top) = (150.0 - radius, 150.0 + radius, 150.0 - radius);
+            PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+                kurbo::PathEl::MoveTo((left, 150.0).into()),
+                kurbo::PathEl::CurveTo((left, top).into(), (right, top).into(), (right, 150.0).into()),
+            ]))
+        };
+        let saved = |t: &TextObject, appearance: Appearance| {
+            let mut doc = Document::new(300.0, 200.0);
+            let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+            n.appearance = appearance.into();
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, n).unwrap();
+            let out = crate::ai_editing::export_ai_editing(&doc, &Default::default()).unwrap();
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            let read = back.layers[0].children().unwrap().iter().find_map(|n| match &n.kind {
+                NodeKind::Text(t) => Some((**t).clone()),
+                _ => None,
+            });
+            (read, out.warnings.iter().any(|w| w == super::super::TYPE))
+        };
+        let dash = Some(Dash { pattern: vec![3.0, 2.0], offset: 0.0, align_corners: true });
+        let stroke = StrokeLayer { dash, ..StrokeLayer::new(Paint::solid(Color::rgb(0.9, 0.2, 0.1)), 1.5) };
+        let dashed = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        for (radius, spacing, scale) in [(100.0, 5.25, 1.0), (100.0, 5.3, 1.0), (45.0, 5.25, 1.0), (45.0, 5.3, 1.0), (100.0, 5.25, 0.5)] {
+            let what = format!("{spacing} on a curve {radius} wide at {scale}");
+            let mut t = TextObject::point(Point::ZERO, "Round and", CharStyle { size: 12.0, ..CharStyle::default() });
+            t.kind = TextKind::OnPath { path: curve(radius), start: 0.1, end: Some(0.9) };
+            (t.path_spacing, t.xf) = (spacing, Affine::scale(scale));
+            let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t).path_spacing;
+            assert!((held - spacing).abs() > 0.01, "{what}: a whole number moves it: {held}");
+            let (read, _) = saved(&t, Appearance::default());
+            let read = read.unwrap_or_else(|| panic!("{what}: type"));
+            let read = read.path_spacing * read.xf.determinant().abs().sqrt();
+            assert!((read - held * scale).abs() < 1e-3, "{what}: {read} for {held}");
+            let (read, outlined) = saved(&t, dashed.clone());
+            assert_eq!(read.is_some(), !outlined, "{what}");
+        }
     }
 
     /// A style's font resolved through [`ResolvedFonts`], the first time and again, is the font

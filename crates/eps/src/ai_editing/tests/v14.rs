@@ -133,6 +133,20 @@ fn type_with_a_calligraphic_brush_stays_type() {
     assert_eq!(vectorcraft_brush::library(&back), nibs());
 }
 
+/// Version 14 data is older than dashes aligned to corners: type with them is written as its outlines,
+/// with a warning.
+#[test]
+fn type_with_dashes_aligned_to_corners_is_written_as_its_outlines() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut n = label(&mut doc, 20.0, 60.0, "Dashed");
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(corner_dashes(1.5, &[3.0, 2.0]))], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let (program, back, warnings) = written(&doc);
+    assert!(warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+    assert!(!program.contains("BSDashAdj") && !program.contains("/AI11Text :"), "{program}");
+    assert!(!any(&back.layers, &|n| matches!(n.kind, NodeKind::Text(_))), "{program}");
+}
+
 /// An envelope's grid is a mesh without opacities, in the dictionary or before it, and the envelope
 /// comes back live with its shape.
 #[test]
