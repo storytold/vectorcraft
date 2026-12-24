@@ -649,6 +649,29 @@ fn what_a_straight_clipping_path_clips_is_left_out() {
     }
 }
 
+/// A clipping path of two alike rectangles on the region clips a rectangle. By the even-odd rule the
+/// two cancel one another, and the rectangle is left out, with clips and without, as is the note
+/// about clipping masks. By the nonzero rule it is written.
+#[test]
+fn what_contours_that_cancel_one_another_clip_is_left_out() {
+    use craft_geom::FillRule::{EvenOdd, NonZero};
+    for (fill_rule, written) in [(NonZero, true), (EvenOdd, false)] {
+        let rectangle = shapes::rectangle(Rect::new(10.0, 40.0, 90.0, 60.0)).subpaths;
+        let mut clip = path(PathData::new([rectangle.clone(), rectangle].concat()), Paint::None, Paint::None, 0.0);
+        let NodeKind::Path { rule, .. } = &mut clip.kind else { panic!("a path") };
+        *rule = fill_rule;
+        let member = path(shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red(), Paint::None, 0.0);
+        let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        let d = doc_with(200.0, 100.0, vec![group]);
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let case = format!("{fill_rule:?}, clipping={clipping}");
+            assert_eq!(!fills(&ops).is_empty(), written, "{case}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), written && !clipping, "{case}: {warnings:?}");
+        }
+    }
+}
+
 /// A blue path on the region, with a fill and a stroke, clips a red rectangle. The path is written
 /// either way. Without clips, the note about clipping masks is given only when the rectangle is
 /// written too.

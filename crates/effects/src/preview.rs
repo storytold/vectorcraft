@@ -45,7 +45,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, FillRule, Line, PathData, PathEl, Point, Rect, Shape, Vec2, union_opt};
+use craft_geom::{Affine, BezPath, FillRule, Line, ParamCurve, PathData, PathEl, PathSeg, Point, Rect, Shape, Vec2, union_opt};
 use vectorcraft_doc::appearance::FillLayer;
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::hit::placed_within;
@@ -447,7 +447,7 @@ fn needs_raster_page(fx: &[RasterFx], a: Affine, clipped: bool) -> bool {
 fn outline_bounds(g: &BezPath, a: Affine, with_page: bool) -> RasterBounds {
     let mut outline = g.clone();
     outline.apply_affine(a);
-    RasterBounds { frame: outline.bounding_box(), page: with_page.then(|| g.bounding_box()), extent: None, empty: !encloses_area(g) }
+    RasterBounds { frame: outline.bounding_box(), page: with_page.then(|| g.bounding_box()), extent: None, empty: !bends(g) }
 }
 
 /// The part of `r` inside `clip`, `None` when they do not overlap.
@@ -455,9 +455,55 @@ fn overlap(r: Rect, clip: Rect) -> Option<Rect> {
     (r.x0 <= clip.x1 && clip.x0 <= r.x1 && r.y0 <= clip.y1 && clip.y0 <= r.y1).then(|| r.intersect(clip))
 }
 
-/// Whether filling `g` covers any area: some subpath has a point off the line through the others.
-/// A straight open path fills nothing.
-pub fn encloses_area(g: &BezPath) -> bool {
+/// Whether filling `g` by `rule` covers any area, with its open subpaths closed. A straight path
+/// covers none, and neither do contours that cancel one another, such as two alike by the even-odd
+/// rule. Bent contours that the path operations refuse count as covering an area.
+pub fn encloses_area(g: &BezPath, rule: FillRule) -> bool {
+    if !bends(g) {
+        return false;
+    }
+    if fills_beside_an_edge(g, rule) {
+        return true;
+    }
+    // Leaves out the slivers between curves that lie on one another.
+    craft_pathops::try_normalize(&PathData::from_bezpath(g), rule).map_or(true, |area| !area.is_empty())
+}
+
+/// Whether filling `g` by `rule` covers a point beside one of its edges near the middle, the longest
+/// first and then the others, up to a limit on the work. Few outlines that cover an area fail the
+/// first test, and none of the tests takes path operations.
+fn fills_beside_an_edge(g: &BezPath, rule: FillRule) -> bool {
+    /// Most edges walked to test points of one outline, each of which walks all of its edges.
+    const EDGE_TESTS: usize = 1 << 20;
+    let mut closed = BezPath::new();
+    for el in g.elements() {
+        if matches!(el, PathEl::MoveTo(_)) && !closed.elements().is_empty() {
+            closed.close_path();
+        }
+        closed.push(*el);
+    }
+    closed.close_path();
+    let along = |edge: &PathSeg| edge.end() - edge.start();
+    let filled_beside = |edge: PathSeg| {
+        // Off the exact middle, which can be level with a point of the outline, where rounding can
+        // miscount the winding.
+        let (along, middle) = (along(&edge), edge.eval(0.4871));
+        let len = along.hypot();
+        if !len.is_normal() {
+            return false;
+        }
+        let aside = Vec2::new(-along.y, along.x) * ((1e-3 * len).min(1e-3) / len);
+        [middle + aside, middle - aside].into_iter().any(|p| match rule {
+            FillRule::NonZero => closed.winding(p) != 0,
+            FillRule::EvenOdd => closed.winding(p) % 2 != 0,
+        })
+    };
+    let longest = closed.segments().max_by(|a, b| along(a).hypot2().total_cmp(&along(b).hypot2()));
+    longest.is_some_and(filled_beside) || closed.segments().take(EDGE_TESTS / closed.elements().len()).any(filled_beside)
+}
+
+/// Whether some subpath of `g` has a point off the line through the others.
+fn bends(g: &BezPath) -> bool {
     let mut subpath: Vec<Point> = Vec::new();
     for el in g.elements().iter().chain([&PathEl::MoveTo(Point::ZERO)]) {
         match *el {
@@ -507,7 +553,7 @@ impl ClipRegion {
 
     /// The area `outline` fills by `rule` in the frame `a`, `None` when it fills nothing.
     fn new(outline: &BezPath, rule: FillRule, a: Affine) -> Option<Self> {
-        if !encloses_area(outline) {
+        if !encloses_area(outline, rule) {
             return None;
         }
         let mut outline = outline.clone();
@@ -1853,7 +1899,7 @@ mod tests {
     fn a_thin_rectangle_encloses_an_area_as_long_as_the_infinite_canvas() {
         for (x, rounded) in [(50.0, false), (2e6, true), (vectorcraft_doc::MAX_COORD_INFINITE, true)] {
             let rectangle = craft_geom::shapes::rectangle(Rect::new(-x, 10.0, x, 10.5)).to_bezpath();
-            assert!(encloses_area(&rectangle), "a rectangle from {} to {x}", -x);
+            assert!(encloses_area(&rectangle, FillRule::EvenOdd), "a rectangle from {} to {x}", -x);
             let (start, end) = (Point::new(-x, -0.6 * x), Point::new(x, 0.7 * x));
             let third = start.lerp(end, 1.0 / 3.0);
             let decimals = Point::new((third.x * 1e3).round() / 1e3, (third.y * 1e3).round() / 1e3);
@@ -1861,8 +1907,51 @@ mod tests {
             line.move_to(start);
             line.line_to(if rounded { decimals } else { third });
             line.line_to(end);
-            assert!(!encloses_area(&line), "a line from {start:?} to {end:?}");
+            assert!(!encloses_area(&line, FillRule::NonZero), "a line from {start:?} to {end:?}");
         }
+    }
+
+    /// Contours that cancel one another by the fill rule enclose no area and give a clip group no
+    /// region, and one that is left over does, though the longest edges cancel.
+    #[test]
+    fn contours_that_cancel_by_the_fill_rule_enclose_no_area() {
+        let contour = |points: &[(f64, f64)]| {
+            let mut path = BezPath::new();
+            path.move_to(points[0]);
+            points[1..].iter().for_each(|p| path.line_to(*p));
+            path.close_path();
+            path
+        };
+        let square = contour(&[(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)]);
+        let reversed = contour(&[(0.0, 0.0), (0.0, 40.0), (40.0, 40.0), (40.0, 0.0)]);
+        let hole = contour(&[(10.0, 10.0), (30.0, 10.0), (30.0, 30.0), (10.0, 30.0)]);
+        let circle = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 40.0, 40.0)).to_bezpath();
+        // The middle of its upright edge is level with the point to its left.
+        let triangle = contour(&[(175.74, 7.58), (224.04, -33.57), (224.04, 48.73)]);
+        let turned = contour(&[(175.74, 7.58), (224.04, 48.73), (224.04, -33.57)]);
+        let cases = [
+            ("a square with a hole", vec![&square, &hole], true, true),
+            ("a square twice", vec![&square, &square], true, false),
+            ("a square and its reverse", vec![&square, &reversed], false, false),
+            ("a square, its reverse and a smaller square", vec![&square, &reversed, &hole], true, true),
+            ("a circle twice", vec![&circle, &circle], true, false),
+            ("a triangle and its reverse", vec![&triangle, &turned], false, false),
+        ];
+        for (name, contours, nonzero, evenodd) in cases {
+            let outline: BezPath = contours.into_iter().flat_map(|c| c.elements().iter().copied()).collect();
+            for (rule, encloses) in [(FillRule::NonZero, nonzero), (FillRule::EvenOdd, evenodd)] {
+                assert_eq!(encloses_area(&outline, rule), encloses, "{name}, {rule:?}");
+                assert_eq!(ClipRegion::new(&outline, rule, Affine::IDENTITY).is_some(), encloses, "the region of {name}, {rule:?}");
+            }
+        }
+        // A small square is left over beside large ones that cancel.
+        let large = contour(&[(0.0, 0.0), (1e6, 0.0), (1e6, 1e6), (0.0, 1e6)]);
+        let small = contour(&[(10.0, 10.0), (14.0, 10.0), (14.0, 14.0), (10.0, 14.0)]);
+        let outline: BezPath = [&large, &large, &small].into_iter().flat_map(|c| c.elements().iter().copied()).collect();
+        assert!(encloses_area(&outline, FillRule::EvenOdd));
+        // A bent line traced back to its start.
+        let back = contour(&[(0.0, 0.0), (30.0, 10.0), (40.0, 40.0), (30.0, 10.0)]);
+        assert!(!encloses_area(&back, FillRule::NonZero));
     }
 
     /// Thin curves keep their usual bounds, and wide curves in symbols still leave area text measured by its frame.

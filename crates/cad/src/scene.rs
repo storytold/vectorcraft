@@ -12,6 +12,7 @@ use kurbo::PathEl;
 use vectorcraft_color::{GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit};
+use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::stroke;
 
 use crate::aci::nearest_aci;
@@ -524,7 +525,8 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 /// clips, in `region` when one is given? Without an outline that encloses an area it clips to
 /// nothing. Making the outline here reports no stroke lobes, as nothing is written from it.
 fn clip_shows(region: Option<Rect>, outline: impl FnOnce() -> Option<(BezPath, FillRule)>) -> bool {
-    stroke::without_lobe_fallback(outline).is_some_and(|(path, _)| vectorcraft_effects::preview::encloses_area(&path) && region.is_none_or(|r| overlaps(path.bounding_box(), r)))
+    let shows = |path: &BezPath, rule| region.is_none_or(|r| overlaps(path.bounding_box(), r)) && encloses_area(path, rule);
+    stroke::without_lobe_fallback(outline).is_some_and(|(path, rule)| shows(&path, rule))
 }
 
 /// The layer flags art inherits from the layers around it.

@@ -14,6 +14,7 @@ use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::{BlendMode, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::stroke;
 
 use craft_metafile::write::Image;
@@ -111,8 +112,8 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 /// and so does an outline that encloses no area.
 fn shown_clip(region: Option<Rect>, outline: impl FnOnce() -> Option<(BezPath, FillRule)>) -> (Option<(BezPath, FillRule)>, bool) {
     let (outline, lobes) = stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(outline));
-    let shows = |path: &BezPath| vectorcraft_effects::preview::encloses_area(path) && region.is_none_or(|r| overlaps(path.bounding_box(), r));
-    (outline.filter(|(path, _)| shows(path)), lobes)
+    let shows = |path: &BezPath, rule| region.is_none_or(|r| overlaps(path.bounding_box(), r)) && encloses_area(path, rule);
+    (outline.filter(|(path, rule)| shows(path, *rule)), lobes)
 }
 
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
