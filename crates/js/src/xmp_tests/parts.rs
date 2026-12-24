@@ -471,6 +471,9 @@ fn long_names_take_fuel() {
         "XMPMeta.getNamespacePrefix(name)",
         "XMPMeta.getNamespaceURI(name)",
         "XMPMeta.registerNamespace(name, 'x')",
+        "m.getStructField(NS, 'thing', NS, name)",
+        "m.doesStructFieldExist(NS, 'thing', name, 'a')",
+        "m.getQualifier(NS, 'thing', NS, name)",
     ] {
         let ten = |name: &str| format!("name = {name}; for (var n = 0; n < 10; n++) {{ try {{ {call}; }} catch (e) {{}} }} 0");
         realm.set_limits(Limits { fuel: 10_000, ..Limits::default() });

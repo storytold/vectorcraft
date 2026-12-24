@@ -5,10 +5,10 @@
 //! as built-ins ([`crate::Realm::define_external_object`]). The metadata itself is
 //! [`crate::xmp`].
 //!
-//! `new ExternalObject("lib:AdobeXMPScript")` defines the globals `XMPMeta`, `XMPFile` and
-//! `XMPConst` and gives a handle whose `terminate()` releases it; the globals and the objects made
-//! with them stay. Any other library name throws an `Error`, and no native code is loaded.
-//! `ExternalObject.search(name)` is true for that name alone.
+//! `new ExternalObject("lib:AdobeXMPScript")` defines the globals `XMPMeta`, `XMPFile`,
+//! `XMPDateTime` ([`mod@date`]) and `XMPConst` and gives a handle whose `terminate()` releases it; the
+//! globals and the objects made with them stay. Any other library name throws an `Error`, and no
+//! native code is loaded. `ExternalObject.search(name)` is true for that name alone.
 //!
 //! `XMPMeta` holds its metadata in its object. Its namespace prefixes are the realm's: those a
 //! packet declares are registered when it is read, and `XMPMeta.registerNamespace` adds others.
@@ -55,6 +55,7 @@ use crate::xmp::write::{self, Layout, Padding};
 use crate::xmp::{self, Form, Item, Meta, Registry, Step, XmpError, walk};
 
 mod aliases;
+mod date;
 mod iterate;
 mod nodes;
 
@@ -159,6 +160,8 @@ struct Ids {
     property_proto: ObjId,
     iterator_proto: ObjId,
     alias_proto: ObjId,
+    date: ObjId,
+    date_proto: ObjId,
 }
 
 impl Classes {
@@ -167,9 +170,21 @@ impl Classes {
     }
 
     /// The objects a collection keeps.
-    pub(crate) fn objects(&self) -> [ObjId; 9] {
+    pub(crate) fn objects(&self) -> [ObjId; 11] {
         let i = self.ids;
-        [i.external_proto, i.meta, i.meta_proto, i.file, i.file_proto, i.constants, i.property_proto, i.iterator_proto, i.alias_proto]
+        [
+            i.external_proto,
+            i.meta,
+            i.meta_proto,
+            i.file,
+            i.file_proto,
+            i.constants,
+            i.property_proto,
+            i.iterator_proto,
+            i.alias_proto,
+            i.date,
+            i.date_proto,
+        ]
     }
 }
 
@@ -396,7 +411,7 @@ fn external_ctor(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<
     i.rooted(&[Value::Object(o)], |i| {
         let library = string(i, LIBRARY)?;
         data(i, o, LIBRARY_SLOT, library, 0)?;
-        let members = [("XMPMeta", ids.meta), ("XMPFile", ids.file), ("XMPConst", ids.constants)];
+        let members = [("XMPMeta", ids.meta), ("XMPFile", ids.file), ("XMPDateTime", ids.date), ("XMPConst", ids.constants)];
         let mut added = 0;
         for (name, _) in members {
             if i.get_own_property(global, &key(name))?.is_none() {
@@ -681,10 +696,20 @@ fn get_property(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResul
     let what = "XMPMeta.getProperty";
     let o = this_meta(i, &this, what)?;
     let t = target(i, o, args, 0, what)?;
-    if !matches!(arg(args, 2), Value::Undefined) {
-        let v = text(i, &arg(args, 2))?;
+    let value_type = arg(args, 2);
+    if date::is_value_type(&value_type) {
+        let found = property_of(i, o, t, what)?;
+        return date::with_date(i, found, what);
+    }
+    if !matches!(value_type, Value::Undefined) {
+        let v = text(i, &value_type)?;
         return Err(not_handled(i, what, &v));
     }
+    property_of(i, o, t, what)
+}
+
+/// The `XMPProperty` of what `t` names, `undefined` when it is not there.
+fn property_of(i: &mut Interp, o: ObjId, t: Target, what: &str) -> JsResult<Value> {
     let Some(step) = direct(i, o, &t)? else { return nodes::node_property(i, o, &t, what) };
     let Target { ns, name, given, path, .. } = t;
     let found = {
@@ -713,10 +738,18 @@ fn set_property(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResul
     let what = "XMPMeta.setProperty";
     let o = this_meta(i, &this, what)?;
     let t = target(i, o, args, 0, what)?;
-    let options = flags(i, &arg(args, 3), what)?;
+    // The reference's example leaves the options out and gives the value type in their place.
+    let (options, value_type) = match (arg(args, 3), arg(args, 4)) {
+        (v, Value::Undefined) if date::is_value_type(&v) => (Value::Undefined, v),
+        both => both,
+    };
+    let options = flags(i, &options, what)?;
     only(i, options, nodes::NEW_VALUE, what)?;
-    if !matches!(arg(args, 4), Value::Undefined) {
-        let v = text(i, &arg(args, 4))?;
+    let dated = date::is_value_type(&value_type);
+    if dated {
+        only(i, options, 0, what)?;
+    } else if !matches!(value_type, Value::Undefined) {
+        let v = text(i, &value_type)?;
         return Err(not_handled(i, what, &v));
     }
     let value = arg(args, 2);
@@ -725,7 +758,13 @@ fn set_property(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResul
         only(i, options, 0, what)?;
     }
     // Text that is not given is "undefined" or "null" here, and empty in the other members.
-    let new = if options == 0 { New::Text(xml_text(i, &value, what)?) } else { nodes::new_value(i, &value, options, what)? };
+    let new = if dated {
+        New::Text(date::value_text(i, &value, what)?)
+    } else if options == 0 {
+        New::Text(xml_text(i, &value, what)?)
+    } else {
+        nodes::new_value(i, &value, options, what)?
+    };
     let v = match (direct(i, o, &t)?, new) {
         (Some(Direct::Item(index)), New::Text(v)) if t.form == AliasForm::Simple => return set_item(i, o, &t.ns, &t.name, index, v, false, what),
         (Some(Direct::Whole), New::Text(v)) if is_plain(i, o, &t)? => v,
@@ -1609,6 +1648,21 @@ fn method(i: &mut Interp, on: ObjId, name: &'static str, f: crate::heap::NativeF
     })
 }
 
+/// The enumerable property `name` of `on`, which `get` reads and `set` sets.
+fn accessor(i: &mut Interp, on: ObjId, name: &'static str, get: crate::heap::NativeFn, set: crate::heap::NativeFn) -> JsResult<()> {
+    let function = OBJECT_BYTES + PROP_BYTES + string_bytes("length".len());
+    i.rooted(&[Value::Object(on)], |i| {
+        i.reserve_heap(function)?;
+        let get = crate::builtins::accessor_native(i, "get ", name, get, 0)?;
+        i.rooted(&[Value::Object(get)], |i| {
+            i.reserve_heap(function)?;
+            let set = crate::builtins::accessor_native(i, "set ", name, set, 1)?;
+            i.rooted(&[Value::Object(set)], |i| i.reserve_heap(PROP_BYTES + string_bytes(name.len())))?;
+            i.define(on, key(name), Prop::Accessor { get: Some(get), set: Some(set), flags: ENUMERABLE })
+        })
+    })
+}
+
 /// A data property of `XMPConst`: read-only, enumerable.
 fn constant(i: &mut Interp, on: ObjId, name: &str, value: Value) -> JsResult<()> {
     data(i, on, name, value, ENUMERABLE)
@@ -1631,6 +1685,8 @@ fn constants(i: &mut Interp) -> JsResult<ObjId> {
             let value = string(i, uri)?;
             constant(i, o, name, value)?;
         }
+        let date_type = string(i, date::VALUE_TYPE)?;
+        constant(i, o, "XMPDATE", date_type)?;
         let numbers: [(&str, f64); 13] = [
             ("FILE_UNKNOWN", f64::from(FILE_UNKNOWN)),
             ("FILE_TEXT", f64::from(FILE_TEXT)),
@@ -1719,34 +1775,50 @@ fn link(i: &mut Interp, ctor: ObjId, proto: ObjId) -> JsResult<()> {
     data(i, proto, "constructor", Value::Object(ctor), HIDDEN)
 }
 
-/// Adds the global `ExternalObject`, which defines `XMPMeta`, `XMPFile` and `XMPConst` when a
-/// script loads the XMP library ([`crate::Realm::define_external_object`]). A call after a
-/// successful installation is refused and preserves registered namespaces. A failed installation can be retried.
+/// Adds the global `ExternalObject`, which defines `XMPMeta`, `XMPFile`, `XMPDateTime` and
+/// `XMPConst` when a script loads the XMP library ([`crate::Realm::define_external_object`]). A call
+/// after a successful installation is refused and preserves registered namespaces. A failed
+/// installation can be retried.
 pub(crate) fn install(i: &mut Interp) -> JsResult<()> {
     if i.xmp.is_some() {
         return Err(Abrupt::Internal("ExternalObject is already added".into()));
     }
     let object_proto = i.intrinsics.object_proto;
-    i.reserve_heap(6 * OBJECT_BYTES)?;
-    let protos: [ObjId; 6] = std::array::from_fn(|_| i.heap.alloc_object(Object::new(Class::Ordinary, Some(object_proto))));
-    let [external_proto, meta_proto, file_proto, property_proto, iterator_proto, alias_proto] = protos;
+    i.reserve_heap(7 * OBJECT_BYTES)?;
+    let protos: [ObjId; 7] = std::array::from_fn(|_| i.heap.alloc_object(Object::new(Class::Ordinary, Some(object_proto))));
+    let [external_proto, meta_proto, file_proto, property_proto, iterator_proto, alias_proto, date_proto] = protos;
     let keep = protos.map(Value::Object);
     let installed = i.rooted(&keep, |i| {
-        let meta = native(i, "XMPMeta", meta_ctor, 1, NativeKind::Plain, true)?;
-        i.rooted(&[Value::Object(meta)], |i| {
+        let date = native(i, "XMPDateTime", date::ctor, 1, NativeKind::Plain, true)?;
+        let meta = i.rooted(&[Value::Object(date)], |i| native(i, "XMPMeta", meta_ctor, 1, NativeKind::Plain, true))?;
+        i.rooted(&[Value::Object(date), Value::Object(meta)], |i| {
             let file = native(i, "XMPFile", file_ctor, 3, NativeKind::Plain, true)?;
             i.rooted(&[Value::Object(file)], |i| {
                 let constants = constants(i)?;
                 let registry = Registry::default();
                 i.rooted(&[Value::Object(constants)], |i| i.reserve_heap(registry.bytes()))?;
                 i.heap.bytes = i.heap.bytes.saturating_add(registry.bytes());
-                let ids = Ids { external_proto, meta, meta_proto, file, file_proto, constants, property_proto, iterator_proto, alias_proto };
+                let ids = Ids {
+                    external_proto,
+                    meta,
+                    meta_proto,
+                    file,
+                    file_proto,
+                    constants,
+                    property_proto,
+                    iterator_proto,
+                    alias_proto,
+                    date,
+                    date_proto,
+                };
                 i.xmp = Some(Classes { ids, registry, aliases: Aliases::default() });
                 link(i, meta, meta_proto)?;
                 link(i, file, file_proto)?;
                 meta_members(i, meta, meta_proto)?;
                 file_members(i, file, file_proto)?;
                 iterate::members(i, iterator_proto)?;
+                link(i, date, date_proto)?;
+                date::members(i, date_proto)?;
                 method(i, property_proto, "toString", property_to_string, 0)?;
                 let external = native(i, "ExternalObject", external_ctor, 1, NativeKind::Plain, true)?;
                 i.rooted(&[Value::Object(external)], |i| {
@@ -1992,7 +2064,7 @@ mod namespace_heap_tests {
             let result = external_ctor(&mut interp, Value::Undefined, &[Value::str(LIBRARY)], true);
             if result.is_err() {
                 failures += 1;
-                for name in ["XMPMeta", "XMPFile", "XMPConst"] {
+                for name in ["XMPMeta", "XMPFile", "XMPDateTime", "XMPConst"] {
                     assert!(interp.get_own_property(interp.global, &key(name)).unwrap().is_none(), "partial global {name}, room={room}");
                 }
             } else if let Ok(value) = result {

@@ -4606,10 +4606,10 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
 
 - `needs` lists what the script needs from the app that runs it: `language` (the script language's own objects,
   syntax and directives, such as `$`, `alert`, `UnitValue`, `reflect`, the XML object and E4X, `#target` and
-  `#targetengine`, and `XMPMeta`, `XMPConst` and `new ExternalObject('lib:AdobeXMPScript')`, which loads them),
+  `#targetengine`, and `XMPMeta`, `XMPDateTime`, `XMPConst` and `new ExternalObject('lib:AdobeXMPScript')`, which loads them),
   `dom` (the reference app's document model, `app.selectTool` included), `files` (`XMPFile` included),
   `menuCommands`, `dialogs` (dialogs and palettes), and `hostOnly` (features only the reference app has: BridgeTalk,
-  sockets, native code, `XMPUtils`, `XMPDateTime`, operator overloading and actions). Any other use of
+  sockets, native code, `XMPUtils`, operator overloading and actions). Any other use of
   `ExternalObject` (another library, a name that isn't a string literal, the object itself passed on, or the members
   every function inherits (`call`, `apply`, `bind`, `prototype`, `valueOf`, `constructor` and the other
   `Object.prototype` members)) counts as native code; reading another of its members by name, such as
@@ -7058,7 +7058,7 @@ VectorCraft writes files by these rules of its own:
   `Script file dialogs need a person to answer them`, and takes no kept grant. In the app, a file dialog inside a
   built-in's callback, a getter, a conversion or a file `$.evalFile` runs throws an error.
 
-`new ExternalObject("lib:AdobeXMPScript")` defines the globals `XMPMeta`, `XMPFile` and `XMPConst`
+`new ExternalObject("lib:AdobeXMPScript")` defines the globals `XMPMeta`, `XMPFile`, `XMPDateTime` and `XMPConst`
 ([the help page](https://extendscript.docsforadobe.dev/scripting-xmp/xmpscript-object-reference/)); any other library
 name throws `ExternalObject: the library … is not available`, and no native library is loaded. VectorCraft's own
 rules for these objects:
@@ -7099,6 +7099,27 @@ rules for these objects:
   time by position or language, unless the array itself has a qualifier such as `xml:lang`, or a packet gives the array or one of its items in the `rdf:value` form. The `options` of a value describe the value and not its items: an unordered array of
   structures gives 0x200. The bits 0x10 and 0x40 say that the value itself has qualifiers and an `xml:lang`. A value in an RDF form without
   parts, such as `rdf:parseType="Literal"`, throws `… is not available yet` when a path goes into it.
+- `new XMPDateTime()` is a zero date, `new XMPDateTime(date)` takes a script's `Date` in local time or
+  copies another `XMPDateTime`, and `new XMPDateTime(text)` reads `YYYY`, `YYYY-MM`, `YYYY-MM-DD` or a day with
+  `Thh:mm`, `Thh:mm:ss` or `Thh:mm:ss.s` and an optional `Z`, `+hh:mm` or `-hh:mm`, the
+  [forms XMP uses](https://developer.adobe.com/xmp/docs/xmp-namespaces/xmp-data-types/). `toString()` writes the parts the
+  value has, always with the seconds of a time. A text over 64 characters, a text in another form and a day the month
+  does not have throw, and digits of a second past the ninth are left out.
+- The fields `year`, `month`, `day`, `hour`, `minute`, `second`, `nanosecond`, `tzSign`, `tzHour` and `tzMinute` of an
+  `XMPDateTime` can be read and set. A number out of range is set to the nearest end of the range; the hour, the minute, the
+  second and the offset start at 0. A value that is not a number or not whole throws. A part that is missing reads as
+  0. Setting one adds the larger parts it needs, so setting `hour` on a year alone gives it January 1. `tzSign` 0 is
+  UTC and clears the offset. A day that the month does not have, or an offset with a `tzSign` of 0, throws when the
+  value is used.
+- `convertToLocalTime()`, `convertToUTCTime()` and `setLocalTimeZone()` change an `XMPDateTime` in place. The first two keep
+  the instant, and the third keeps the other fields. `getDate()` gives a `Date`, to the millisecond, and `compareTo(other)`
+  gives -1, 0 or 1. Local time is the one the script's `Date` uses, which is UTC. A value without a time zone counts as local time,
+  except that two such values are compared by their fields. A conversion to a year outside 0 to 9999 throws and leaves the
+  value as it was.
+- `getProperty(ns, path, XMPConst.XMPDATE)` gives an `XMPProperty` whose `value` is an `XMPDateTime`, and throws when the
+  property is not a date. `setProperty(ns, path, value, 0, XMPConst.XMPDATE)` stores an `XMPDateTime`, a `Date` or the text of a
+  date, and throws for anything else; the value type can also be the fourth argument. A member that takes a value also
+  takes an `XMPDateTime` as its text. The other value types throw `… is not available yet`.
 - `iterator(options, schemaNS, propName)` walks a copy of the metadata, so later changes do not affect it. `next()` gives an
   `XMPProperty` for each property, then for its qualifiers, its items or fields, and `null` at the end. The properties
   are grouped by namespace, and each `path` starts with a prefix and can be given to `getProperty` with the

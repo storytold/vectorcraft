@@ -13,10 +13,10 @@
 //! written back with the namespace declarations it uses; a value with qualifiers in the `rdf:value`
 //! form gives the text and the options of its `rdf:value`. [`tree`] reads and changes the parts of a
 //! value, [`path`] names them, [`alias`] holds the names that stand for a property in another
-//! place, and [`mod@write`] writes a packet. The namespaces of the property, element and
-//! attribute names under `rdf:Description` are added to the realm's [`Registry`] with the prefix the
-//! packet gives them, or a new prefix when that one is taken; a namespace the packet declares and no
-//! such name uses is not added.
+//! place, [`date`] reads and writes the text of a date, and [`mod@write`] writes a packet. The
+//! namespaces of the property, element and attribute names under `rdf:Description` are added to the
+//! realm's [`Registry`] with the prefix the packet gives them, or a new prefix when that one is taken;
+//! a namespace the packet declares and no such name uses is not added.
 //!
 //! VectorCraft's own rules: a packet or a written packet holds at most [`MAX_BYTES`] bytes and
 //! 1,048,576 elements and stretches of text, elements nest at most 64 deep, and each holds at most 1,024 attributes and has at most 1,024
@@ -36,6 +36,7 @@ use std::rc::Rc;
 use craft_xml::{Doctype, El, Limits, Names, Node, Options, UnknownEntity, XML_NS};
 
 pub(crate) mod alias;
+pub(crate) mod date;
 pub(crate) mod path;
 pub(crate) mod tree;
 pub(crate) mod walk;

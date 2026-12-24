@@ -3,6 +3,7 @@ use proptest::prelude::*;
 use crate::xmp::{self, Form, Registry, XmpError};
 use crate::{JsValue, LimitKind, Limits, Realm, RunErrorKind};
 
+mod date;
 mod layout;
 mod parts;
 
