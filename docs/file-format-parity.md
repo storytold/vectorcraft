@@ -233,7 +233,7 @@ private editing data. VectorCraft:
   brushes. Blends are written live: their key objects, their spine when they have one of their own, their steps
   drawn, and their spacing (Smooth Color, Specified Steps, Specified Distance) and orientation (Align to Page, Align to
   Path); a replaced spine is written with an anchor where each key object sits, so it opens with those anchors and
-  lays out the same steps. Blends with easing, a color shift, start points, or Fill to Stroke as Rings,
+  lays out the same steps. Blends with easing, a color shift, start points, Fill to Stroke as Rings, or Blend Stroke Edges,
   with effects, an appearance or an opacity mask of their own, of objects other than paths, compound paths and
   groups, of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key
   objects, with a hidden key object, holding another blend, of key

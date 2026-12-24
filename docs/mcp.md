@@ -24024,7 +24024,21 @@ amount of work, and the extra contours left after that follow the largest shared
 go from the fill's to the stroke's, and a gradient follows the gradient rules below, including the pairs of gradient
 kinds that switch halfway. Smooth Color compares the fill's
 color and opacity with the stroke's when counting ring steps. This rule is VectorCraft's own; other pairs of keys, and members of
-groups that do not meet it, keep the rules above. When the keys' fills and strokes do not line up row by row, only
+groups that do not meet it, keep the rules above. A stroke's alignment switches halfway through the color transition,
+unless Blend Stroke Edges is on (`strokeEdges: true` in `object.blend.make` or `object.blend.options`, off by default).
+With it, the inner and outer edges of the stroke each go evenly from one key's to the other's on the steps between two
+closed paths or compound paths whose strokes have different alignments: halfway between a 4 pt inside stroke and an
+8 pt outside one, the stroke reaches 2 pt inside the path and 4 pt outside. A step draws such a stroke as an inside or
+outside stroke for the farther reach and, right above it, a centered stroke for the nearer one. A stroke that is not
+opaque and in Normal mode, or has a pattern, is drawn as an inside and an outside stroke that meet at the path. Expand
+gives those strokes. Dashes and width profiles interpolate as on other steps. Both strokes need a paint, and neither can
+have a brush, a contour gradient or a gradient along or across the path. Beside a gradient other than a freeform one, a solid stroke counts as
+laid along or across the path when that is the gradient setting it keeps. Neither key can have effects, and the
+strokes' width profiles cannot give a step more than about 1,000 points. Other pairs, and paths with an open subpath, switch halfway. An
+effect on the blend itself or on a group that holds it, when it reads an object's stroke as Outline Stroke does, reads
+the top one of a step's strokes. Two strokes that meet at the path can show a faint line there where the path crosses
+pixels. A DXF export that writes every stroke as a line leaves the option out, so it adds no second line.
+This option is VectorCraft's own. When the keys' fills and strokes do not line up row by row, only
 each key's top fill and top stroke follow
 these rules; the steps take their other rows from the back key until halfway through the color transition and from
 the front key after it, so a lower stroke switches there. With a `colorShift` other than 0, that point is not the middle of the
@@ -24142,12 +24156,12 @@ anchors; a click on a key's anchor and then on another object adds that object t
 `value`, `steps` or `distance` keeps the count of a blend already in that mode, and a blend in another mode takes 5 steps or 10 pt. A hidden or locked `id`, an `id` that is not a blend, a
 value out of range, a `spacing` that is not a string, an `orientation` other than `page` or `path`, and `value`
 without `spacing` are errors that change
-nothing, and so is a `rings` that is not a boolean. A call that changes no blend records no undo step. With no blend
-selected and no `id`, the call sets the spacing, orientation and `rings` new blends start with; `defaults: true` sets them while blends are selected too, and leaves
+nothing, and so is a `rings` or `strokeEdges` that is not a boolean. A call that changes no blend records no undo step. With no blend
+selected and no `id`, the call sets the spacing, orientation, `rings` and `strokeEdges` new blends start with; `defaults: true` sets them while blends are selected too, and leaves
 those blends unchanged (`defaults` that is not a boolean, or `defaults: true` with an `id`, is an error). OK in Object ›
 Blend › Make… runs it that way after it makes the blend. The Blend panel's Ramp and Shift sliders run it on the selected blends:
-a drag previews and its release records one undo step. Its Fill to Stroke as Rings check box runs it with `rings`,
-and `object.blend.info` reports `rings`. Blend Options sends only the spacing or orientation set in the dialog.
+a drag previews and its release records one undo step. Its Fill to Stroke as Rings check box runs it with `rings`
+and its Blend Stroke Edges check box with `strokeEdges`, and `object.blend.info` reports both. Blend Options sends only the spacing or orientation set in the dialog.
 While Blend Options previews a selected blend, the canvas of the current window is not dimmed under the dialog, and the
 wheel over it still scrolls the view. Other dialogs that preview on the canvas (envelope, path, Flare Tool,
 Justification, Proof Setup, Swatch Options, Effect Gallery, Bullets and Numbering, add-on and

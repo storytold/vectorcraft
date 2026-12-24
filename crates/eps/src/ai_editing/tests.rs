@@ -18753,7 +18753,7 @@ fn blends_write_the_same_bytes_again() {
 
 /// Blends the reader wouldn't read back as they are are written as their steps with a warning, as
 /// many as the PDF part draws, each where it draws it. Each is changed from a blend that comes back
-/// live by one thing: easing, a color shift, Fill to Stroke as Rings, start points, a kept contour
+/// live by one thing: easing, a color shift, Fill to Stroke as Rings, Blend Stroke Edges, start points, a kept contour
 /// start other than the one the keys match best (a kept start that is the best one comes back live), an opacity mask, an
 /// effect or a fill of its own; more objects than the reader lays out for one blend (5,006); a key that is type; a key
 /// with a width profile, two fills, a hidden stroke or a gradient stroke, a drop shadow, a Lab
@@ -18815,6 +18815,7 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
         ("easing", Box::new(with_spec(|s| s.ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 }))),
         ("color shift", Box::new(with_spec(|s| s.color_shift = 30.0))),
         ("Fill to Stroke as Rings", Box::new(with_spec(|s| s.rings = true))),
+        ("Blend Stroke Edges", Box::new(with_spec(|s| s.stroke_edges = true))),
         ("start points", Box::new(with_spec(|s| s.starts = vec![Some(1), None]))),
         ("a kept contour start other than the best one", Box::new(with_spec(|s| s.matches = stored_start(1)))),
         ("live", Box::new(with_spec(|s| s.matches = stored_start(0)))),
