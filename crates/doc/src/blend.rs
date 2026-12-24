@@ -2441,7 +2441,7 @@ fn miter_ratios(sp: &SubPath) -> Vec<Option<f64>> {
         let (back, ahead) = (back?, ahead?);
         // The sine of half the angle between the two sides.
         let sine = ((1.0 - back.dot(ahead) / (back.hypot() * ahead.hypot())) / 2.0).max(0.0).sqrt();
-        (sine > 1e-9).then(|| 1.0 / sine)
+        (sine > 1e-9).then_some(1.0 / sine)
     };
     back.into_iter().zip(ahead).map(ratio).collect()
 }
