@@ -18,7 +18,8 @@
 //!   text may use `\r`, `\n` or `\r\n` for a paragraph break.
 //! - A word is a run of characters that are not white space. A paragraph ends after its break, and
 //!   a range's `words` and `paragraphs` are the whole words and paragraphs it touches. [`lists`]
-//!   has the rules of its lines, insertion points and text ranges.
+//!   has the rules of its lines, insertion points and text ranges, and [`mod@words`] those of
+//!   `words.removeAll()`.
 //! - A range keeps its place while the script edits the frame through the object model: an edit
 //!   before it moves it, an edit over one of its ends takes that end to the edge of the edit's new
 //!   text, so a range the edit covers holds the new text, and an insertion at one of its ends joins
@@ -27,8 +28,9 @@
 //!   `Stale text range`; a change reversed before that read leaves the ranges as they were. After
 //!   File › Revert every range made before is stale, even when the file read back holds the same
 //!   text.
-//! - The model keeps the frame's last [`MAX_EDITS`] edits; a range made before an edit that is no
-//!   longer kept is stale.
+//! - The model keeps the frame's last [`MAX_EDITS`] edits, and fewer when their `words.removeAll()`
+//!   deleted more than [`MAX_EDITS`] words in all; a range made before an edit that is no longer
+//!   kept is stale.
 //! - Setting a range's `length` moves its end and leaves the text as it is; each read of a member
 //!   that gives a range gives a new object.
 //! - `add` on `characters`, `words` or `paragraphs` inserts after the collection's last item, and
@@ -61,11 +63,13 @@ use crate::{DocState, Document, NodeId, NodeKind};
 mod lists;
 pub(super) mod styles;
 pub(super) mod threads;
+mod words;
 
 /// The error of a text range, or of a collection of one, whose frame's text changed other than
 /// through the object model.
 pub const STALE_RANGE: &str = "Stale text range";
-/// The most edits a frame keeps for moving its ranges; a range made before the oldest kept edit
+/// The most edits a frame keeps for moving its ranges, and the most words that the edits it keeps
+/// deleted with `words.removeAll()`, the last edit's aside; a range made before the oldest kept edit
 /// is stale.
 const MAX_EDITS: usize = 100_000;
 /// The most bytes the offset tables of the frames' indexes hold in a run. Past it the tables of
@@ -178,12 +182,15 @@ fn touched(spans: &[(usize, usize)], s: usize, e: usize) -> std::ops::Range<usiz
     a..b.max(a)
 }
 
-#[derive(Clone, Copy)]
 struct Edit {
     stamp: u64,
     at: usize,
     removed: usize,
     inserted: usize,
+    /// The words the edit took out of the replaced text, when the rest of it stays.
+    gaps: Option<Rc<words::Gaps>>,
+    /// The number of words this edit and the ones before it took out that way.
+    words: usize,
 }
 
 /// What the object model knows of one frame's text: the document it was read from and its revert
@@ -199,14 +206,17 @@ struct Log {
 }
 
 impl Log {
-    /// Records an edit the model made: `removed` units at `at` replaced by `inserted` units. Past
-    /// [`MAX_EDITS`] the oldest edit is dropped, and ranges made before it go stale.
-    fn push(&mut self, at: usize, removed: usize, inserted: usize) {
+    /// Records an edit the model made: `removed` units at `at` replaced by `inserted` units, or, with
+    /// `gaps`, only those stretches of them taken out. Past [`MAX_EDITS`] edits, or as many words
+    /// taken out, the oldest edits are dropped, and ranges made before them go stale.
+    fn push(&mut self, at: usize, removed: usize, inserted: usize, gaps: Option<Rc<words::Gaps>>) {
         self.stamp += 1;
-        self.edits.push_back(Edit { stamp: self.stamp, at, removed, inserted });
-        if self.edits.len() > MAX_EDITS
-            && let Some(dropped) = self.edits.pop_front()
-        {
+        let count = |e: &Edit| e.gaps.as_ref().map_or(0, |g| g.count());
+        let before = self.edits.back().map_or(0, |e| e.words);
+        let words = before + gaps.as_ref().map_or(0, |g| g.count());
+        self.edits.push_back(Edit { stamp: self.stamp, at, removed, inserted, gaps, words });
+        while self.edits.len() > MAX_EDITS || (self.edits.len() > 1 && self.edits.front().is_some_and(|e| words - e.words + count(e) > MAX_EDITS)) {
+            let Some(dropped) = self.edits.pop_front() else { break };
             self.floor = dropped.stamp;
         }
     }
@@ -361,6 +371,10 @@ fn resolve(h: &Host, r: Span) -> std::result::Result<(Rc<Index>, usize, usize, u
         let (mut s, mut e) = (r.start, r.end);
         let from = l.edits.partition_point(|x| x.stamp <= r.stamp);
         for x in l.edits.range(from..) {
+            if let Some(gaps) = &x.gaps {
+                (s, e) = (gaps.moved(s), gaps.moved(e));
+                continue;
+            }
             let moved = |v: usize| v - x.removed + x.inserted;
             s = if s <= x.at {
                 s
@@ -405,9 +419,18 @@ pub(super) fn refuse_protected(h: &Host, item: Item, class: &str) -> std::result
     Ok(())
 }
 
-/// Records an edit the model made to the frame: `removed` units at `at` replaced by `inserted`.
-/// When the text is not what that edit gives, every earlier range goes stale.
-fn record(h: &Host, item: Item, before: &Index, at: usize, removed: usize, inserted: &str) -> std::result::Result<(), HostError> {
+/// Records an edit the model made to the frame: `removed` units at `at` replaced by `inserted`,
+/// which with `gaps` is what stays of them. When the text is not what that edit gives, every earlier
+/// range goes stale.
+fn record(
+    h: &Host,
+    item: Item,
+    before: &Index,
+    at: usize,
+    removed: usize,
+    inserted: &str,
+    gaps: Option<&Rc<words::Gaps>>,
+) -> std::result::Result<(), HostError> {
     with_doc(h, item.doc, |_, st| {
         let t = text_of(st, item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
         let now = t.plain_text();
@@ -419,7 +442,7 @@ fn record(h: &Host, item: Item, before: &Index, at: usize, removed: usize, inser
         let mut frames = h.dom.text.frames.borrow_mut();
         let l = frames.get_mut(&(st.uid, item.id.0)).ok_or_else(|| HostError::Error(STALE_RANGE.into()))?;
         if expected && l.reverts == st.reverts {
-            l.push(at, removed, inserted.encode_utf16().count());
+            l.push(at, removed, inserted.encode_utf16().count(), gaps.cloned());
         } else {
             l.stamp += 1;
             l.floor = l.stamp;
@@ -556,7 +579,7 @@ fn write_contents(h: &Host, r: Span, value: &Data) -> Answer {
     }
     let (s, e) = (index.text[..a].encode_utf16().count(), index.text[..b].encode_utf16().count());
     edit_text(h, r.item, "text.editRange", &json!({"id": r.item.id.0, "start": a, "end": b, "insert": insert}))?;
-    record(h, r.item, &index, s, e - s, &insert)?;
+    record(h, r.item, &index, s, e - s, &insert, None)?;
     Ok(Data::Undefined)
 }
 
@@ -821,6 +844,9 @@ fn part_index(h: &Host, a: &[Data]) -> Answer {
 /// `removeAll()`: deletes the text of every item, as one edit.
 fn part_remove_all(h: &Host, a: &[Data]) -> Answer {
     let (r, part) = this_part(h, a)?;
+    if part == Part::Words {
+        return words::remove_all(h, r);
+    }
     let (index, s, e, stamp) = resolve(h, r)?;
     let (items, list) = lists::items(&index, part, s, e, || lists::frame_lines(h, r, &index))?;
     match lists::removed(&index, &items, &list) {
@@ -905,7 +931,7 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
     let (lead, trail) = kept_apart(part, &index.text, b, &contents);
     let insert = format!("{lead}{contents}{trail}");
     edit_text(h, r.item, "text.editRange", &json!({"id": r.item.id.0, "start": b, "end": b, "insert": insert}))?;
-    record(h, r.item, &index, at, 0, &insert)?;
+    record(h, r.item, &index, at, 0, &insert, None)?;
     let (_, stamp) = with_doc(h, r.item.doc, |_, st| observe(h, st, r.item.id))?;
     let start = at + lead.encode_utf16().count();
     Ok(range_ref(h, r.item, start, start + contents.encode_utf16().count(), stamp, "TextRange"))
@@ -1949,18 +1975,16 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         .into_iter()
         .map(|m| super::later(l, "TextRange", m)),
     );
-    let part = |name: &'static str, remove_all: bool| {
-        let mut members = named(vec![
+    let part = |name: &'static str| {
+        let members = named(vec![
             ("typename", get(l, part_typename), typed("string")),
             ("length", get(l, part_length), typed("number")),
             ("parent", get(l, part_parent), typed("TextRange")),
             ("index", method(l, part_index), returns("TextRange", &[("itemKey", "*")])),
             ("add", method(l, part_add_after), returns("TextRange", &[("contents", "string"), ("relativeObject", "TextRange")])),
             ("addBefore", method(l, part_add_before), returns("TextRange", &[("contents", "string")])),
+            ("removeAll", method(l, part_remove_all), returns("undefined", &[])),
         ]);
-        if remove_all {
-            members.extend(named(vec![("removeAll", method(l, part_remove_all), returns("undefined", &[]))]));
-        }
         class(name, None, members, Some(function(l, part_at)))
     };
     let mut chars = named(vec![("typename", get(l, char_attrs_typename), typed("string"))]);
@@ -1971,9 +1995,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     let mut out = vec![
         class("TextFrame", Some("PageItem"), frame, None),
         class("TextRange", None, range, None),
-        part("Characters", true),
-        part("Words", false),
-        part("Paragraphs", true),
+        part("Characters"),
+        part("Words"),
+        part("Paragraphs"),
         class("CharacterAttributes", None, chars, None),
         class("ParagraphAttributes", None, paras, None),
         class(
@@ -2053,10 +2077,10 @@ mod tests {
     fn the_edit_log_keeps_the_last_edits_and_drops_only_older_ones() {
         let mut l = Log { doc: Weak::new(), reverts: 0, index: Rc::new(Index::new(String::new())), stamp: 0, floor: 0, edits: VecDeque::new() };
         for _ in 0..MAX_EDITS {
-            l.push(0, 0, 1);
+            l.push(0, 0, 1, None);
         }
         assert_eq!((l.edits.len(), l.floor), (MAX_EDITS, 0));
-        l.push(0, 0, 1);
+        l.push(0, 0, 1, None);
         // Only the first edit is dropped: a range made after it still moves through every later edit.
         assert_eq!((l.edits.len(), l.floor), (MAX_EDITS, 1));
         assert_eq!(l.edits.front().map(|x| x.stamp), Some(2));

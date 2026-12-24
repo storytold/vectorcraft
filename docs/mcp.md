@@ -6041,7 +6041,7 @@ through `$`:
   end and leaves the text as it is. The `characters`, `words` and `paragraphs` collections
   (https://ai-scripting.docsforadobe.dev/jsobjref/Words/) have `length`, `parent`, `[i]`, `index(key)`,
   `add(contents, relativeObject?, insertionLocation?)` and `addBefore(contents)`, which insert the text and give its
-  range, as one `text.editRange`, and `characters` and `paragraphs` have `removeAll()`; the lists paragraph below
+  range, as one `text.editRange`, and `removeAll()`; the lists paragraph below
   describes `index` and `removeAll`, and `lines`, `insertionPoints` and `textRanges`. Character attributes are
   `size` (0.1 to 1296 pt), `leading` (0.1 to
   5000 pt), `autoLeading`, `tracking` (-1000 to 10000), `baselineShift` (-1296 to 1296 pt), `horizontalScale` and
@@ -6069,7 +6069,8 @@ through `$`:
   it, a range made before throws `Stale text range`, and so does its `typename`; a change that was reversed before
   that read leaves the text as the range knew it, and the range keeps working. After `file.revert`, a range made
   before throws `Stale text range` even when the file read back holds the same text. These objects keep a record of the
-  frame's last 100,000 edits, and a range made before an edit that is no longer in that record throws
+  frame's last 100,000 edits, or fewer when the `words.removeAll()` calls among them deleted more than 100,000 words
+  in all, and a range made before an edit that is no longer in that record throws
   `Stale text range` too. A character attribute
   read on characters that differ gives the first one's value, and set on an empty range it changes nothing. Setting
   `autoLeading` to false gives each character with auto leading the leading it is set with at that moment, from its
@@ -6175,7 +6176,13 @@ through `$`:
   end or a string it throws `Not found`. `removeAll()` on `characters`, `paragraphs`, `lines` or `textRanges` deletes
   the text from the start of the first item to the end of the last one inside the run's one undo step, with any text
   between two lines of a story that does not fit its frame; for `lines`, the break after the last line goes too when
-  the first one follows a break or starts the text. A run lays a frame out again for `lines` only after the frame, the
+  the first one follows a break or starts the text. `removeAll()` on `words` deletes the words alone, also inside
+  the run's one undo step: the spaces, tabs, forced line breaks and paragraph breaks between them stay, with their own
+  character and paragraph attributes, and `one two` keeps one space. A range of a deleted word is then empty where
+  the word was, and ranges of the white space still hold it. Ruby goes with the words it is over, and stays when some
+  of them stay. Each frame that holds some of the words is edited with one `text.editRange`, and when one of them is
+  hidden or locked, in a hidden or locked layer or group, or on a locked artboard, the call throws `Cannot edit` with
+  nothing changed. A run lays a frame out again for `lines` only after the frame, the
   fonts or the hyphenation exceptions changed, or when the lines it keeps would hold more than 64 MB, which gives
   up all but those of the text read last, whatever their size; it lays a threaded frame out once for its own lines and
   once for its story's. Each byte laid out counts as 64 bytes of the data the run passes.

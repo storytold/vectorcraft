@@ -20,7 +20,7 @@
 //! - `removeAll` deletes the text from the start of the first item to the end of the last one, as
 //!   one edit; text between two lines of a story that does not fit its frame goes with them. For
 //!   `lines`, the break after the last line goes too when the first one follows a break or starts
-//!   the text.
+//!   the text. On `words` it deletes the words alone ([`mod@super::words`]).
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -98,8 +98,9 @@ pub(super) fn edge(index: &Index, items: &Range<usize>, list: &List<'_>, (s, e):
     }
 }
 
-/// The text `removeAll` deletes: from the start of the first item to the end of the last one, and
-/// for whole lines the break after them. `None` for an empty collection.
+/// The text `removeAll` deletes from a collection other than words: from the start of the first item
+/// to the end of the last one, and for whole lines the break after them. `None` for an empty
+/// collection.
 pub(super) fn removed(index: &Index, items: &Range<usize>, list: &List<'_>) -> Option<(usize, usize)> {
     let last = items.end.checked_sub(1).filter(|k| *k >= items.start)?;
     let (from, _) = list.span(index, items.start)?;
