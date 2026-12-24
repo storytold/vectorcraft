@@ -37,7 +37,8 @@
 //! steps in the same way, with the characters, font, size and paint of its type ([`same_type`]) and
 //! the place, outline, transparency, fills and strokes of each part of a step ([`same_parts`]) compared too. It
 //! is only live where its steps also have the sizes and turns drawn, and keeps its steps where one has
-//! paint the check can't compare (a gradient, a pattern).
+//! paint the check can't compare (a gradient, a pattern) or holds an object it can't (a placed document,
+//! an envelope, a repeat).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -46,9 +47,9 @@ use std::sync::Arc;
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{blend_expand, blend_steps, member_pairs_of};
-use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
+use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, GradientMesh};
 use vectorcraft_doc::{
-    AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, Node, NodeId, NodeKind, ParaStyle, PathEffect, TextKind, TextObject,
+    AppearanceItem, AreaOptions, CharStyle, Dash, Document, Effect, Knockout, Node, NodeId, NodeKind, ParaStyle, PathEffect, TextKind, TextObject,
 };
 
 /// The plugin that writes blends.
@@ -1116,10 +1117,10 @@ fn parts_of(n: &Node) -> Vec<Part<'_>> {
 }
 
 /// The parts ([`parts_of`]) of each of `steps`, with the work of comparing them: that of each part and
-/// of all the anchors of its paths.
+/// of all the anchors of its paths and the points of its meshes.
 fn parts_of_each<'a>(steps: &[Drawn<'a>]) -> Vec<(Vec<Part<'a>>, usize)> {
     let work = |p: &Part| match p {
-        Part::Leaf(n, ..) if is_shape(n) => object_work(n),
+        Part::Leaf(n, ..) if is_shape(n) || matches!(n.kind, NodeKind::Mesh(_)) => object_work(n),
         _ => MEMBER_WORK,
     };
     steps
@@ -1169,14 +1170,18 @@ fn max_anchor_pairs(steps: usize) -> usize {
 /// filled or clipped by one rule ([`area_rule`]) where the rule can tell? It can't for one convex
 /// subpath ([`is_convex`]). Every anchor is compared, however many there are. Subpaths of no extent
 /// don't count where one of the two has more subpaths than the other. `pairs` is how many more pairs of
-/// anchors the check may go through.
-fn same_shape(a: &Node, b: &Node, pairs: &Cell<usize>) -> bool {
+/// anchors the check may go through. With `as_drawn`, for a look that shows it ([`start_shows`]), the
+/// subpaths must be as many, in one order, each with the same segments ([`same_segments`]).
+fn same_shape(a: &Node, b: &Node, as_drawn: bool, pairs: &Cell<usize>) -> bool {
     let rule = area_rule(a);
     let [mut s, mut t] = [a, b].map(|n| {
         let mut subpaths = vec![];
         subpaths_in(n, &mut subpaths);
         subpaths
     });
+    if as_drawn && (s.len() != t.len() || !s.iter().zip(&t).all(|(s, t)| same_segments(s, t))) {
+        return false;
+    }
     if s.len() != t.len() {
         let has_extent = |s: &&SubPath| {
             let first = s.anchors.first().map(|a| a.p);
@@ -1239,19 +1244,39 @@ fn is_convex(s: &SubPath) -> bool {
     one_way && (turns.iter().sum::<f64>().abs() - std::f64::consts::TAU).abs() < 0.1
 }
 
-/// Do two subpaths draw the same line within twice [`PLACE_TOLERANCE`], in either direction: segment by
-/// segment, or, where their anchors differ, by their outline ([`same_outline`]) within `pairs`?
-fn same_subpath(a: &SubPath, b: &SubPath, pairs: &Cell<usize>) -> bool {
+/// Does `n` have a look that can show where each subpath starts, which way it runs or which one is the
+/// first: a stroke with dashes, an arrowhead, a width profile or a brush, or any visible effect (which
+/// of them follow the path isn't looked at)? Dashes fitted to corners show it too, on a closed subpath
+/// without corners and by a pattern that isn't the same both ways.
+fn start_shows(n: &Node) -> bool {
+    let placed_along = |i: &AppearanceItem| {
+        matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(Dash::is_dashed)
+            || s.start_arrow.is_some() || s.end_arrow.is_some() || s.profile.is_some() || s.brush.is_some())
+    };
+    let changed = |effects: &[Effect]| effects.iter().any(|e| e.visible);
+    let drawn = |i: &AppearanceItem| i.visible() && !i.paint().is_none();
+    changed(&n.appearance.effects) || n.appearance.items.iter().any(|i| drawn(i) && (changed(i.effects()) || placed_along(i)))
+}
+
+/// Do two subpaths have the same segments within twice [`PLACE_TOLERANCE`], from the same start and in
+/// the same direction?
+fn same_segments(a: &SubPath, b: &SubPath) -> bool {
     let near = |x: Point, y: Point| (x - y).hypot() <= 2.0 * PLACE_TOLERANCE;
     let first = |s: &SubPath| s.anchors.first().map(|a| a.p);
-    let alike = a.closed == b.closed
+    a.closed == b.closed
         && a.anchors.len() == b.anchors.len()
         && first(a).zip(first(b)).is_some_and(|(x, y)| near(x, y))
         && (0..a.segment_count()).all(|i| {
             let (x, y) = (a.segment(i), b.segment(i));
             near(x.p0, y.p0) && near(x.p1, y.p1) && near(x.p2, y.p2) && near(x.p3, y.p3)
-        });
-    alike
+        })
+}
+
+/// Do two subpaths draw the same line within twice [`PLACE_TOLERANCE`], in either direction: segment by
+/// segment ([`same_segments`]), or, where their anchors differ, by their outline ([`same_outline`])
+/// within `pairs`?
+fn same_subpath(a: &SubPath, b: &SubPath, pairs: &Cell<usize>) -> bool {
+    same_segments(a, b)
         || (spend(pairs, a.anchors.len().saturating_mul(b.anchors.len()))
             && same_outline(&[(Fill::None, a.clone())], &[(Fill::None, b.clone())], 2.0 * PLACE_TOLERANCE))
 }
@@ -1278,9 +1303,54 @@ fn same_state(a: &Node, b: &Node) -> bool {
                 && same_items(&a.appearance.items, &b.appearance.items)))
 }
 
+/// Do two meshes have the same points within twice [`PLACE_TOLERANCE`], each of the same color and
+/// opacity?
+fn same_mesh(a: &GradientMesh, b: &GradientMesh) -> bool {
+    let near = |v: kurbo::Vec2| v.hypot() <= 2.0 * PLACE_TOLERANCE;
+    (a.rows, a.cols, a.points.len()) == (b.rows, b.cols, b.points.len())
+        && a.points.iter().zip(&b.points).all(|(x, y)| {
+            near(x.p - y.p)
+                && x.handles.iter().zip(&y.handles).all(|(x, y)| near(*x - *y))
+                && same_fill(Fill::Solid(x.color.to_rgb()), Fill::Solid(y.color.to_rgb()))
+                && (x.opacity - y.opacity).abs() <= OPACITY_TOLERANCE
+        })
+}
+
+/// Do two objects that are no groups hold the same: paths of one outline ([`same_shape`]), images of
+/// the same pixels with their corners in the same places, instances of one symbol placed alike, or
+/// meshes of the same points ([`same_mesh`])? Type is compared by [`same_type`]. An object of any other
+/// kind (a placed document, an envelope, a repeat) is the same as no other.
+fn same_content(a: &Node, b: &Node, as_drawn: bool, pairs: &Cell<usize>) -> bool {
+    let near = |x: Point, y: Point| (x - y).hypot() <= 2.0 * PLACE_TOLERANCE;
+    match (&a.kind, &b.kind) {
+        (NodeKind::Text(_), NodeKind::Text(_)) => true,
+        // A path of several subpaths is read back as a compound path.
+        _ if is_shape(a) && is_shape(b) => same_shape(a, b, as_drawn || start_shows(a), pairs),
+        // An image's key is made from its bytes, and a linked one's from its path too.
+        (NodeKind::Image(x), NodeKind::Image(y)) => {
+            let (e, f) = (a.extras(), b.extras());
+            let color = match (e.colorize.as_deref(), f.colorize.as_deref()) {
+                (Some(p), Some(q)) => same_fill(paint(p), paint(q)),
+                (p, q) => p.is_none() && q.is_none(),
+            };
+            x.key == y.key
+                && a.image_corners().zip(b.image_corners()).is_some_and(|(p, q)| p.into_iter().zip(q).all(|(p, q)| near(p, q)))
+                && color
+                && (e.colorize_overprint, e.colorize_opaque) == (f.colorize_overprint, f.colorize_opaque)
+        }
+        // The art of a symbol isn't at hand: a square of 200 pt round its origin stands for it.
+        (NodeKind::SymbolInstance { symbol: x, xf: p }, NodeKind::SymbolInstance { symbol: y, xf: q }) => {
+            let corners = [(-100.0, -100.0), (100.0, -100.0), (100.0, 100.0)].map(Point::from);
+            x == y && corners.into_iter().all(|c| near(*p * c, *q * c)) && a.extras().symbol_overrides == b.extras().symbol_overrides
+        }
+        (NodeKind::Mesh(x), NodeKind::Mesh(y)) => same_mesh(x, y),
+        _ => false,
+    }
+}
+
 /// Are the parts of two steps ([`parts_of`]) as many, each in its place in the page within twice the
 /// tolerance, with the same transparency, fills and strokes, those that aren't type of one size, and
-/// paths of one outline ([`same_shape`], within `pairs`)? What type says and how it is set is compared
+/// holding the same ([`same_content`], within `pairs`)? What type says and how it is set is compared
 /// by [`same_type`].
 fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
     let near = |x: Point, y: Point| (x.x - y.x).abs() <= 2.0 * PLACE_TOLERANCE && (x.y - y.y).abs() <= 2.0 * PLACE_TOLERANCE;
@@ -1288,18 +1358,24 @@ fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
         (Some(x), Some(y)) => near(x, y),
         (x, y) => x.is_none() && y.is_none(),
     };
-    // A path of several subpaths is read back as a compound path.
-    let kind = |a: &Node, b: &Node| (is_shape(a) && is_shape(b)) || std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind);
+    // Whether the look of each object that is open, or of one round it, shows where the paths in it
+    // start: a group's strokes go along those paths.
+    let mut open: Vec<bool> = vec![];
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| match (x, y) {
-            (Part::Open(x), Part::Open(y)) => same_state(x, y),
-            (Part::Shut, Part::Shut) => true,
+            (Part::Open(x), Part::Open(y)) => {
+                open.push(open.last().is_some_and(|shows| *shows) || start_shows(x));
+                same_state(x, y)
+            }
+            (Part::Shut, Part::Shut) => {
+                open.pop();
+                true
+            }
             (Part::Leaf(x, at, size), Part::Leaf(y, other_at, other_size)) => {
-                kind(x, y)
-                    && place(*at, *other_at)
+                place(*at, *other_at)
                     && (matches!(x.kind, NodeKind::Text(_)) || near(*size, *other_size))
                     && same_items(&x.appearance.items, &y.appearance.items)
-                    && (!is_shape(x) || same_shape(x, y, pairs))
+                    && same_content(x, y, open.last().is_some_and(|shows| *shows), pairs)
             }
             _ => false,
         })
@@ -2199,6 +2275,130 @@ mod tests {
             let one = [(10.0, false, 0)];
             assert!(drawn_alike(&[ring(nonzero, false, &one)], &[ring(even_odd, compound, &one)]), "a square, compound {compound}");
         }
+    }
+
+    /// In a blend with type, a path whose stroke shows where it starts and which way it runs (its own
+    /// stroke, or that of a group round it) isn't the step laid out when it starts at another anchor,
+    /// runs the other way or has its subpaths in another order. With a plain stroke it is, beside a
+    /// dashed group too.
+    #[test]
+    fn steps_of_a_blend_with_type_are_compared_by_where_their_dashes_start() {
+        type Change = fn(&mut vectorcraft_doc::StrokeLayer);
+        // Squares side by side, 20 pt wide, each from the corner `from` and the other way with `reversed`.
+        let squares = |change: Change, grouped: bool, order: [f64; 2], from: usize, reversed: bool| {
+            let square = |x: f64| {
+                let mut corners =
+                    [(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)].map(|(dx, dy)| Point::new(1_000.0 + x + dx, 50.0 + dy));
+                corners.rotate_left(from);
+                if reversed {
+                    corners.reverse();
+                }
+                SubPath::polyline(&corners, true)
+            };
+            let mut look = vectorcraft_doc::Appearance::default_art();
+            change(look.stroke_mut().expect("a stroke"));
+            let path = PathData::new(order.map(square).to_vec());
+            if !grouped {
+                return Node::path(NodeId(100), path, look);
+            }
+            let mut group = Node::group(NodeId(100), vec![Arc::new(Node::path(NodeId(101), path, Default::default()))]);
+            group.appearance = look.into();
+            group
+        };
+        let looks: [(&str, bool, Change); 6] = [
+            ("plain", false, |_| {}),
+            ("dashed", true, |s| s.dash = dash(7.0)),
+            ("dashed to corners", true, |s| s.dash = dash(7.0).map(|d| Dash { align_corners: true, ..d })),
+            ("tapered", true, |s| s.profile = Some(vectorcraft_doc::WidthProfile::taper_end())),
+            ("with a brush", true, |s| s.brush = Some("Brush".into())),
+            ("with a rough stroke", true, |s| {
+                s.effects = vec![Effect { id: "distort.roughen".into(), params: Default::default(), visible: true }];
+            }),
+        ];
+        let order = [0.0, 40.0];
+        for (what, shows, change) in looks {
+            for grouped in [false, true] {
+                let laid = [squares(change, grouped, order, 0, false)];
+                assert!(drawn_alike(&laid, &laid), "{what}, grouped {grouped}");
+                for (how, drawn) in [
+                    ("from another corner", squares(change, grouped, order, 1, false)),
+                    ("the other way", squares(change, grouped, order, 0, true)),
+                    ("in the other order", squares(change, grouped, [40.0, 0.0], 0, false)),
+                ] {
+                    assert_eq!(drawn_alike(&laid, &[drawn]), !shows, "{what}, {how}, grouped {grouped}");
+                }
+            }
+        }
+        // A plain path beside a dashed group, before it or after it, can still start elsewhere.
+        for first in [false, true] {
+            let step = |from: usize| {
+                let mut parts = vec![squares(|s| s.dash = dash(7.0), true, order, 0, false), squares(|_| {}, false, order, from, false)];
+                if first {
+                    parts.reverse();
+                }
+                [Node::group(NodeId(99), parts.into_iter().map(Arc::new).collect())]
+            };
+            assert!(drawn_alike(&step(0), &step(1)), "the plain path first: {first}");
+        }
+    }
+
+    /// In a blend with type, a step that holds an image of other pixels, or turned over in its place,
+    /// another symbol's instance or a mesh of other colors isn't the step laid out, though its box is the
+    /// same. An object whose art the check can't compare is the same as no other.
+    #[test]
+    fn steps_of_a_blend_with_type_are_compared_by_what_they_hold() {
+        use kurbo::{Affine, Vec2};
+        let image = |key: &str, xf: Affine| {
+            let im = vectorcraft_doc::ImageObject {
+                key: key.into(),
+                width: 20,
+                height: 20,
+                xf: Affine::translate((1_000.0, 50.0)) * xf,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            Node::new(NodeId(100), NodeKind::Image(Box::new(im)))
+        };
+        let colored = |c: Color| {
+            let mut n = image("a", Affine::IDENTITY);
+            n.extras_mut().colorize = Some(Box::new(Paint::solid(c)));
+            n
+        };
+        let instance = |symbol: &str, turn: f64| {
+            let xf = Affine::translate((1_000.0, 50.0)) * Affine::rotate(turn);
+            Node::new(NodeId(100), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+        };
+        let mesh = |c: Color| {
+            let at = [(0.0, 0.0), (20.0, 0.0), (0.0, 20.0), (20.0, 20.0)].map(|(x, y)| Point::new(1_000.0 + x, 50.0 + y));
+            let points = at.map(|p| vectorcraft_doc::live::MeshPoint::new(p, c, 1.0, [Vec2::ZERO; 4])).to_vec();
+            Node::new(NodeId(100), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points }))
+        };
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let over = Affine::new([-1.0, 0.0, 0.0, 1.0, 20.0, 0.0]);
+        for (what, laid, drawn) in [
+            ("an image of other pixels", image("a", Affine::IDENTITY), image("b", Affine::IDENTITY)),
+            ("an image turned over", image("a", Affine::IDENTITY), image("a", over)),
+            ("an image in another color", colored(red), colored(blue)),
+            ("another symbol", instance("A", 0.0), instance("B", 0.0)),
+            ("a symbol turned round", instance("A", 0.0), instance("A", std::f64::consts::PI)),
+            ("a mesh of other colors", mesh(red), mesh(blue)),
+        ] {
+            assert!(drawn_alike(std::slice::from_ref(&laid), std::slice::from_ref(&laid)), "{what}: the same step");
+            let boxes = [&laid, &drawn].map(|n| n.geometric_bounds().expect("a box"));
+            assert!(
+                (boxes[0].center() - boxes[1].center()).hypot() < 1e-6 && (boxes[0].width() - boxes[1].width()).abs() < 1e-6,
+                "{what}: {boxes:?}"
+            );
+            assert!(!drawn_alike(&[laid], &[drawn]), "{what}");
+        }
+        let square = |x: f64| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(1_000.0 + x, 50.0, 1_020.0 + x, 70.0));
+            Arc::new(Node::path(NodeId(101 + x as u64), path, vectorcraft_doc::Appearance::default_art()))
+        };
+        let blend = Node::new(NodeId(100), NodeKind::Blend { children: vec![square(0.0), square(60.0)], spec: Default::default() });
+        let blend = std::slice::from_ref(&blend);
+        assert!(!drawn_alike(blend, blend), "a live object in a step");
     }
 
     /// Only a subpath that turns one way and round once is convex.
