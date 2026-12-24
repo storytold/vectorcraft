@@ -487,6 +487,8 @@ mod tests {
 
             ok(&mut app, &ctx);
             assert!(app.session.doc().unwrap().doc.swatch("Sky").is_none(), "{replace}");
+            let left = if matches!(replace, "deleted" | "named like its id") { 1 } else { 2 };
+            assert_eq!(app.session.libraries.all().len(), left, "{replace}");
             assert!(app.session.libraries.all().iter().all(|(_, l)| l.items().next().is_none()), "{replace}");
             let state = app.dialogs().unwrap().with(|h| h.held_state(dialog));
             assert!(matches!(state, Some(craft::ui::dialog::HeldOk::Refused(_))), "{replace}");
