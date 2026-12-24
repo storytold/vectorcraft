@@ -194,6 +194,23 @@ fn strokes_on_type_are_its_stroke_across_the_limit_on_outlines() {
     assert!(stroke(&o[0]).is_some_and(|st| (st.width - 0.75).abs() < 1e-6), "{o:?}");
 }
 
+/// The stroke that type takes from outlined lines overprints as they do: not on a page whose
+/// overprint can't be read (its first shading is none the interpreter draws).
+#[test]
+fn strokes_on_type_overprint_as_their_outlines_do() {
+    let on = |c: char, x: f64| format!("q 2.25 0 0 1 0 0 cm 0 0 1 RG 0.5 w {}Q ", outline_under(c, x, 50.0, 2.25));
+    let strokes = format!("{}{}", on('H', 10.0), on('i', 10.0 + 0.722 * 24.0));
+    let resources = format!("{HELVETICA} /ExtGState << /On << /OP true /op true /OPM 1 >> >> /Shading << /Sh0 << /ShadingType 99 >> >>");
+    for (first, overprints) in [("", true), ("/Sh0 sh ", false)] {
+        let content = format!("{first}BT 1 0 0 rg /F1 24 Tf 10 50 Td (Hi) Tj ET /On gs {strokes}");
+        let r = import_with_report(&page(&content, &resources, &[]), &ImportOptions::default()).unwrap();
+        assert_eq!(r.warnings.iter().any(|w| w.contains("overprint")), !overprints, "{first}: {:?}", r.warnings);
+        let o = objects(&r.document);
+        assert!(o.len() == 1 && matches!(o[0].kind, NodeKind::Text(_)), "{first}: {o:?}");
+        assert_eq!(stroke(&o[0]).map(|st| st.overprint), Some(overprints), "{first}: {o:?}");
+    }
+}
+
 /// The matrix a line is drawn under includes that of the form it is in, a soft mask applies to the
 /// outline, and a gradient that ends inside the line's outline is cut off there.
 #[test]
@@ -247,6 +264,26 @@ fn a_line_in_an_enlarged_pattern_is_judged_by_the_size_it_is_shown_at() {
     assert!(stroke(at_1).is_some(), "0.2 pt at its widest: {at_1:?}");
     assert!(is_outline(at_100), "{at_100:?}");
     assert_eq!(swatches("0 g 0 0 0.5 0.5 re f", &format!("{small} {large}")).len(), 1, "a fill is drawn alike at any size");
+}
+
+/// A stroked glyph is judged by its own size, not by that of the pattern the next glyph is filled
+/// with.
+#[test]
+fn a_stroked_glyph_before_one_filled_with_an_enlarged_pattern_keeps_its_weight() {
+    let pattern = stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Matrix [100 0 0 100 0 0] /Resources << >>",
+        "0 g 0 0 0.5 0.5 re f",
+    );
+    let resources = format!("{HELVETICA} /Pattern << /P0 {} 0 R >>", first_extra(1));
+    // 0.8 pt wide in one direction and 0.2 pt in the other: too thin to outline.
+    let content = "q 4 0 0 1 0 0 cm 0 0 1 RG 0.2 w BT /F1 24 Tf 1 Tr 2 40 Td (I) Tj ET Q \
+                   BT /Pattern cs /P0 scn /F1 24 Tf 60 40 Td (I) Tj ET";
+    let bytes = page(content, &resources, &[&pattern]);
+    let d = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap().document;
+    let o = objects(&d);
+    let [stroked, filled] = &o[..] else { panic!("two glyphs: {o:?}") };
+    assert!(stroke(stroked).is_some_and(|st| (st.width - 0.4).abs() < 1e-6), "{stroked:?}");
+    assert!(matches!(filled.appearance.fill().unwrap().paint, Paint::Pattern { .. }), "{filled:?}");
 }
 
 /// `subpaths` short lines, each in the first gap of a dash pattern of 100 entries: outlined, they

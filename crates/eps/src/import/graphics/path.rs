@@ -305,7 +305,11 @@ impl Interp<'_> {
         let line = self.line();
         let k = line.outline_scale();
         let st = self.stroke_layer(k, k)?;
-        let Some((outline, elements)) = line.outline(bp, st, within_limits) else { return Ok(None) };
+        let Some((outline, elements)) = line.outline(bp, st, within_limits) else {
+            // The path was copied and measured to tell, and a program can stroke it again and again.
+            self.spend_elements(bp.elements().len())?;
+            return Ok(None);
+        };
         self.spend_elements(elements)?;
         Ok(Some(outline))
     }

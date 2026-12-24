@@ -174,16 +174,31 @@ fn outlines(n: &Node, around: Rect) -> bool {
         && (n.name.as_deref() == Some(LINE_OUTLINE)
             || vectorcraft_pdf::is_glyph_line_outlines(n)
             || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0)))
-        && n.visual_bounds().is_some_and(|b| {
-            let a = around.inflate(OUTLINE_REACH, OUTLINE_REACH);
-            b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1
-        })
+        && in_reach(n, around)
+}
+
+/// Is `n` inside `around`, or no further out than the strokes drawn around text reach?
+fn in_reach(n: &Node, around: Rect) -> bool {
+    n.visual_bounds().is_some_and(|b| {
+        let a = around.inflate(OUTLINE_REACH, OUTLINE_REACH);
+        b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1
+    })
 }
 
 /// Is `n` the fill ([`STROKED_FILL`]) of a text object's outline whose stroke is `line`, the node
-/// after it, inside `around`?
+/// after it, both inside `around`? The line of a large shape can be small: a short dash.
 fn fills_outline(n: &Node, line: Option<&Arc<Node>>, around: Rect) -> bool {
-    n.name.as_deref() == Some(STROKED_FILL) && line.is_some_and(|line| line.name.as_deref() == Some(LINE_OUTLINE) && outlines(line, around))
+    n.name.as_deref() == Some(STROKED_FILL)
+        && in_reach(n, around)
+        && line.is_some_and(|line| line.name.as_deref() == Some(LINE_OUTLINE) && outlines(line, around))
+}
+
+/// Is `line` the outlined line of a filled shape, `before` right before it, that reaches out of
+/// `around`? Then neither is part of a text object.
+fn lines_larger_fill(line: &Node, before: Option<&Arc<Node>>, around: Rect) -> bool {
+    line.name.as_deref() == Some(LINE_OUTLINE)
+        && before
+            .is_some_and(|fill| fill.name.as_deref() == Some(STROKED_FILL) && !in_reach(fill, around.union(line.visual_bounds().unwrap_or(around))))
 }
 
 /// How far apart (points) the baselines of two text nodes may be for them to be on one line.
@@ -220,6 +235,7 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
             && let Some(p) = nodes.get(start - 1)
             && shows(p) == shows(n)
             && (outlines(p, bounds) || (start < i && fills_outline(p, nodes.get(start), bounds)))
+            && !lines_larger_fill(p, start.checked_sub(2).and_then(|k| nodes.get(k)), bounds)
         {
             start -= 1;
             bounds = bounds.union(p.visual_bounds().unwrap_or_default());
@@ -1051,6 +1067,32 @@ mod tests {
         };
         assert_eq!(found("<Text Stroke Outlines>"), [2]);
         assert_eq!(found("<Text Outlines>"), [1]);
+    }
+
+    /// The fill of a shape whose line is outlined is part of a text object it is inside of. That of
+    /// a larger shape is not, nor is the one dash its line shows by the text.
+    #[test]
+    fn a_large_fill_with_a_short_outlined_dash_is_no_part_of_a_text_object() {
+        use vectorcraft_doc::{Appearance, TextObject};
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Sale", Default::default()))));
+        let filled = |id: u64, name: &str, shape: Rect| {
+            let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+            let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(shape), look);
+            n.name = Some(name.into());
+            n
+        };
+        let line = filled(3, LINE_OUTLINE, Rect::new(14.0, 47.0, 15.0, 49.0));
+        // The ids of the nodes of the text object, with the shape drawn after the text and before it.
+        let found = |shape: Rect| {
+            let fill = filled(2, STROKED_FILL, shape);
+            [[text.clone(), fill.clone(), line.clone()], [fill, line.clone(), text.clone()]].map(|nodes| {
+                let (mut shown, mut hidden) = (vec![], vec![]);
+                text_objects(&nodes.map(Arc::new), true, &mut shown, &mut hidden);
+                shown.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(found(Rect::new(14.0, 42.0, 20.0, 48.0)), [vec![vec![1, 2, 3]], vec![vec![2, 3, 1]]]);
+        assert_eq!(found(Rect::new(14.0, -200.0, 300.0, 48.0)), [vec![vec![1]], vec![vec![1]]]);
     }
 
     /// Past the limits, the slots of type that looks draw go, in groups too, and other slots stay.

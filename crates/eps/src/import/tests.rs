@@ -498,6 +498,11 @@ fn strokepath_and_the_budget_follow_a_stretch() {
     // One line of 4,950 dashes, far outside the page: a few operations and an outline of more
     // than 40,000 elements.
     with_ops_limit(30_000, || runs_out_of_budget("4 1 scale 1 setlinecap [1] 0 setdash 1e7 0 moveto 9900 0 rlineto stroke"));
+    // A path of 1,000 curves too far away to outline, stroked 100 times: about 9,000 operations
+    // besides the path elements read each time.
+    with_ops_limit(30_000, || {
+        runs_out_of_budget("4 1 scale 2 setlinewidth 1e7 0 moveto 1000 { 0 10 10 10 10 0 rcurveto } repeat 100 { gsave stroke grestore } repeat");
+    });
 }
 
 /// A line all of which falls in a gap of its dashes paints nothing, and a line that goes on after

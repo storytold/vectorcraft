@@ -30,8 +30,12 @@ fn straight_lines_of_one_weight_are_strokes_and_others_are_not() {
     let close = |got: Option<(f64, f64)>, want: (f64, f64)| got.is_some_and(|(w, d)| (w - want.0).abs() < 1e-9 && (d - want.1).abs() < 1e-9);
     assert!(close(wide.one_weight(&path("M0 0V10M20 0V10")), (4.0, 1.0)), "upright lines");
     assert!(close(wide.one_weight(&path("M0 0H10")), (1.0, 4.0)), "a level line");
-    // Lines of two weights, a slanted one, a corner and a curve.
-    for svg in ["M0 0V10M0 0H10", "M0 0L10 10", "M0 0V10H10", "M0 0Q0 10 10 10"] {
+    // Points along a line, two of them in one place, leave it one straight line.
+    for svg in ["M0 0L0 10L0 20", "M0 0L0 0L0 10L0 10L0 20", "M0 0L0 10L0 20M20 20L20 10L20 0"] {
+        assert!(close(wide.one_weight(&path(svg)), (4.0, 1.0)), "{svg}");
+    }
+    // Lines of two weights, a slanted one, a corner, a turn back and a curve.
+    for svg in ["M0 0V10M0 0H10", "M0 0L10 10", "M0 0V10H10", "M0 0V10V5", "M0 0Q0 10 10 10"] {
         assert_eq!(wide.one_weight(&path(svg)), None, "{svg}");
     }
     // Caps and dashes end with the line only when it is a butt one, or too thin for its cap to show.

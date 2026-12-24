@@ -62,8 +62,10 @@ fn line_of(n: &Node, outlined: &OutlinedLines) -> Option<(Rect, StrokeLayer)> {
     }
     match (outlined.get(&n.id), n.appearance.items.as_slice()) {
         // The paint is where the outline is now: a page moved after it was read takes its
-        // gradients along.
-        (Some((along, st)), [AppearanceItem::Fill(f)]) => Some((*along, StrokeLayer { paint: f.paint.clone(), ..st.clone() })),
+        // gradients along. So is its overprint, which goes where the page's can't be read.
+        (Some((along, st)), [AppearanceItem::Fill(f)]) => {
+            Some((*along, StrokeLayer { paint: f.paint.clone(), overprint: f.overprint, ..st.clone() }))
+        }
         (None, [AppearanceItem::Stroke(st)]) => Some((path.to_bezpath().bounding_box(), st.clone())),
         _ => None,
     }

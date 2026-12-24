@@ -116,19 +116,26 @@ impl FileLine {
     /// [`Self::one_weight`] for straight lines along a direction that the transform, which
     /// stretches `most` at most, keeps square to the one across it: each is as wide as the
     /// transform stretches what is across it, and its dashes as long as it stretches what is along
-    /// it. `None` for any other path, or lines whose weights differ.
+    /// it. A line may have points along it where it goes straight on. `None` for any other path, or
+    /// lines whose weights differ.
     fn straight_scales(&self, bp: &BezPath, most: f64) -> Option<(f64, f64)> {
         let [a, b, c, d, ..] = self.xf.as_coeffs();
         let xf = Affine::new([a, b, c, d, 0.0, 0.0]);
         let inv = xf.inverse();
         let (mut scales, mut from): (Option<(f64, f64)>, Option<Point>) = (None, None);
+        // Where the subpath goes so far: a corner or a turn back has a join.
+        let mut before: Option<Vec2> = None;
         for el in bp.elements() {
             match *el {
-                PathEl::MoveTo(p) => from = Some(p),
+                PathEl::MoveTo(p) => (from, before) = (Some(p), None),
                 PathEl::LineTo(p) => {
-                    let along = p - from.take()?;
+                    let along = p - from.replace(p)?;
                     if along == Vec2::ZERO {
                         continue;
+                    }
+                    let straight_on = |b: Vec2| b.dot(along) > 0.0 && b.cross(along).abs() <= 1e-6 * b.hypot() * along.hypot();
+                    if !before.replace(along).is_none_or(straight_on) {
+                        return None;
                     }
                     let user = (inv * along.to_point()).to_vec2();
                     let across = (xf * Point::new(-user.y, user.x)).to_vec2();

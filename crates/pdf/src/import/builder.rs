@@ -1210,10 +1210,14 @@ impl<'p> Builder<'p> {
             return s.clone();
         }
         let page = self.page;
-        let sized_around = std::mem::take(&mut self.sized);
+        let mut sized_around = false;
         let saved = std::mem::replace(&mut self.white_images, m.mask_type() == MaskType::Alpha);
         let scope = (m.mask_type() == MaskType::Luminosity).then(|| crate::import_scan::ImageScope::Mask(m.id()));
-        let art = self.nested(page, BlendMode::Normal, scope, |b| m.interpret(b));
+        let art = self.nested(page, BlendMode::Normal, scope, |b| {
+            // The lines drawn before the mask, finished by now, are none of its art.
+            sized_around = std::mem::take(&mut b.sized);
+            m.interpret(b);
+        });
         self.white_images = saved;
         let mut transfer = None;
         let spec = match art {
@@ -1327,10 +1331,12 @@ impl<'p> Builder<'p> {
         // A swatch is shared with uses outside an alpha mask, and pattern paints keep their
         // colours there: its images are read as they are.
         let white = std::mem::take(&mut self.white_images);
-        self.enlarged = shown;
-        let sized_around = std::mem::take(&mut self.sized);
+        let mut sized_around = false;
         let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
         let art = self.nested(Rect::ZERO, BlendMode::Normal, Some(scope), |b| {
+            // What was drawn before the pattern is finished by now, for its own size.
+            b.enlarged = shown;
+            sized_around = std::mem::take(&mut b.sized);
             // A cell whose content can't be decoded is empty.
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
