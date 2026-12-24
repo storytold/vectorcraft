@@ -3492,7 +3492,8 @@ fn a_tiled_image_draws_what_the_whole_image_draws() {
     for (i, got) in drawn.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (x0 as usize + i % 300, i / 300);
         let want = &whole[(y * w as usize + x) * 4..][..4];
-        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= 1), "pixel ({x}, {y}): {got:?}, whole {want:?}");
+        let off = got.iter().zip(want).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off.is_some_and(|off| off <= 1), "pixel ({x}, {y}): {got:?}, whole {want:?}");
     }
 }
 
