@@ -1077,7 +1077,9 @@ pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect) -> Option<BezPath> 
     // Neither circle holds the other: they lie on a cone, which bounds the paint even when the
     // shading extends at both ends (a background colors the rest, so that one isn't bounded).
     let apart = (end.center - start.center).hypot();
-    let cone = !axial && (end.radius - start.radius).abs() < apart * CONE_MAX;
+    let past_larger = if start.radius > end.radius { extend[0] } else { extend[1] };
+    let limit = if past_larger { WIDE_CONE_MAX } else { CONE_MAX };
+    let cone = !axial && (end.radius - start.radius).abs() < apart * limit;
     if extend[0] && extend[1] && (!cone || sp.shading.background.is_some()) {
         return None;
     }
@@ -1133,9 +1135,15 @@ pub(crate) fn extend_clip(sp: &ShadingPattern, bounds: Rect) -> Option<BezPath> 
 }
 
 /// The most the radii of two circles may differ, as a part of the distance between their centers,
-/// for them to lie on a cone. Past it the smaller circle is inside the larger one but for a tip of
-/// about a fiftieth of that one's radius at most, and counts as inside.
+/// for a shading that doesn't extend past the larger one to keep to their cone. Past it the smaller
+/// circle is inside the larger one but for a tip of about a fiftieth of that one's radius at most,
+/// which the radial gradient would give the larger circle's color, and counts as inside.
 const CONE_MAX: f64 = 0.98;
+
+/// [`CONE_MAX`] for a shading that extends past the larger circle: the cone then bounds it far
+/// from the circles. Past this one its sides are almost one straight line, and the circles count
+/// as touching from inside.
+const WIDE_CONE_MAX: f64 = 0.9999;
 
 /// Where a radial shading between circles `inner` and `outer` (no larger one first), neither of
 /// which holds the other, paints within `area`, as an even-odd path: every circle between them lies
