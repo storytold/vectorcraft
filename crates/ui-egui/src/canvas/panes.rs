@@ -8,8 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft::behavior::kurbo::Vec2;
-use craft::behavior::{CanvasView, ZoomScheme};
+use craft::behavior::CanvasView;
 use craft::ui::canvas::{CanvasSpace, SplitAt, SplitLayout, SplitViews};
 use craft::ui::contract::{Bind, ShowContainer as _};
 use craft::ui::primitives::textures::{LoadedPicture, Priority, Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
@@ -24,14 +23,10 @@ use super::raster::{
     backdrop, cache_key, font_key, frame_options, frame_ppp, frame_view, pixel_region, placed_key, plugin_key, smooth_images, snapped_rect,
 };
 use crate::doc_windows::Win;
-use crate::state::View;
 use crate::{CacheKey, VectorcraftApp};
 
 /// Whose render a pane draws: its document's uid and its view's number.
 type Slot = (u64, u32);
-
-/// The margin, in points, a pane's fit leaves around the artboard.
-const FIT_MARGIN: f64 = 30.0;
 
 /// The key of a pane's picture in the [`Thumbnails`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -435,7 +430,7 @@ fn art_area(app: &VectorcraftApp, w: Win, cell: egui::Rect) -> egui::Rect {
 /// Whether window `w`'s view is still where a pane fit left it, in a pane of `size`.
 pub(crate) fn follows_fit(app: &VectorcraftApp, w: Win, size: Option<egui::Vec2>) -> bool {
     let fit = slot(app, w).and_then(|s| app.canvas.panes.fits.get(&s).copied());
-    crate::doc_windows::view(app, w).is_some_and(|v| v.fitted && fit.is_some_and(|(s, z, c)| Some(s) == size && z == v.zoom && c == v.center))
+    crate::doc_windows::view(app, w).is_some_and(|v| v.fitted && fit.is_some_and(|(s, z, c)| Some(s) == size && v.has_zoom(z) && c == v.center))
 }
 
 /// Records window `w`'s view as fitted to a pane of `size` at its zoom and center now, as
@@ -473,7 +468,7 @@ pub(crate) fn refit_resized(app: &mut VectorcraftApp, areas: &[(Win, egui::Rect)
             let Some(v) = crate::doc_windows::view_mut(app, *w) else { return false };
             if let Some((size, zoom, center)) = fit
                 && size != area.size()
-                && zoom == v.zoom
+                && v.has_zoom(zoom)
                 && center == v.center
             {
                 v.fitted = false;
@@ -493,40 +488,9 @@ pub(crate) fn note_fits(app: &mut VectorcraftApp, areas: &[(Win, egui::Rect)], u
     }
 }
 
-/// Fit `v` to show its artboard (the first if it has gone) in `area`, with the interface zoomed by
-/// `ui_zoom` on a screen of `pixels_per_point`, as Fit Artboard in Window does.
-fn fit_pane(v: &mut View, doc: &vectorcraft_doc::Document, area: egui::Rect, (ui_zoom, pixels_per_point): (f32, f32), scheme: &ZoomScheme) {
-    if let Some(target) = doc.artboards.get(v.artboard).or(doc.artboards.first()).map(|a| a.rect) {
-        let mut view = v.canvas(ui_zoom, area);
-        craft::behavior::canvas::zoom::fit_rect(&mut view, target, target.size(), pixels_per_point, Vec2::new(FIT_MARGIN, FIT_MARGIN), scheme);
-        v.set_canvas(&view, ui_zoom);
-        v.fitted = true;
-        v.fit_zoom = Some(v.zoom);
-    }
-}
-
-/// Fit window `w`'s view to its pane when it is unfitted, with the zoom stops of the display that
-/// shows the pane (Display Print Size at 100% Zoom).
-fn fit_window(app: &mut VectorcraftApp, ui: &Ui, w: Win, cell: egui::Rect) {
-    if !crate::doc_windows::view(app, w).is_some_and(|v| !v.fitted) {
-        return;
-    }
-    let area = art_area(app, w, cell);
-    let Some(doc) = app.session.documents().get(w.0).map(|st| st.doc.clone()) else { return };
-    // The fit is made for the display the pane is on.
-    app.settle_window_ppi(w, false);
-    let ctx = ui.ctx();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(w)), ctx.pixels_per_point() / ctx.zoom_factor(), doc.canvas);
-    let scaling = (app.ui_scaling(), ctx.pixels_per_point());
-    if let Some(v) = crate::doc_windows::view_mut(app, w) {
-        fit_pane(v, &doc, area, scaling, &scheme);
-    }
-}
-
-/// Window `w`'s document body of `kind` in `cell`, its view fitted first. True when a press in its
-/// canvas background asks for its window to become the current one.
+/// Window `w`'s document body of `kind` in `cell`. Its canvas fits an unfitted view to the area it shows the art in
+/// this frame. True when a press in its canvas background asks for its window to become the current one.
 fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, w: Win, cell: egui::Rect, kind: BodyKind) -> bool {
-    fit_window(app, ui, w, cell);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell));
     super::show_document(app, &mut child, w, kind)
 }

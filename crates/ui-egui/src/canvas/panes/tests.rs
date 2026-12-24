@@ -95,7 +95,8 @@ fn pane_view(app: &VectorcraftApp, w: Win) -> CanvasView {
 fn fits(app: &VectorcraftApp, w: Win) -> bool {
     let Some(v) = crate::doc_windows::view(app, w) else { return false };
     let extent = pane_view(app, w).extent(Rect::new(0.0, 0.0, 400.0, 300.0));
-    let margin = 2.0 * FIT_MARGIN as f32;
+    // Fit Artboard leaves 30 points on every side.
+    let margin = 60.0;
     let room = v.rect.size() - vec2(margin, margin);
     v.fitted
         && extent.x <= v.rect.width() + 0.01
@@ -943,6 +944,44 @@ fn a_resized_window_fits_the_tiled_documents_again_unless_one_was_zoomed() {
         assert!(fits(&app, (i, 1)), "document {i} fits its smaller pane: {:?}", app.views[i]);
     }
     assert_eq!(app.views[1].zoom, zoomed.zoom, "the zoomed document keeps its zoom");
+}
+
+/// Actual Size asked for in the frame that also fits the view keeps the artboard in the middle of the pane.
+#[test]
+fn a_zoom_asked_for_before_a_panes_fit_is_centered_on_the_artboard() {
+    let mut app = app_with(2);
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    app.views[1].center = Point::new(3000.0, 2000.0);
+    app.run("window.arrange.tile", json!({})).unwrap();
+    app.run("view.actualSize", json!({})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    let v = app.views[1];
+    assert!(v.center.distance(Point::new(200.0, 150.0)) < 1.0, "the 400 × 300 artboard's center: {:?}", v.center);
+    assert!(v.fit_zoom.is_none(), "Actual Size ran, not a fit");
+}
+
+/// The canvas shows a view's zoom divided by UI Scaling and hands it back multiplied again, which can round its last
+/// digits. The view still follows its fit then; a view zoomed by any step does not.
+#[test]
+fn a_view_follows_its_fit_through_the_rounding_of_a_ui_scaling() {
+    let mut app = app_with(1);
+    let (win, size) = ((0, 1), vec2(500.0, 400.0));
+    let area = egui::Rect::from_min_size(Pos2::ZERO, size);
+    let smaller = egui::Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+    let fitted_at = 1.51;
+    app.views[0].zoom = fitted_at;
+    app.views[0].fitted = true;
+    note_fit(&mut app, win, size);
+    let shown = app.views[0].canvas(1.5, area);
+    app.views[0].set_canvas(&shown, 1.5);
+    assert_ne!(app.views[0].zoom, fitted_at, "the zoom is rounded");
+    assert!(follows_fit(&app, win, Some(size)));
+    assert_eq!(refit_resized(&mut app, &[(win, smaller)]), [true], "it fits its smaller area again");
+    app.views[0].fitted = true;
+    app.views[0].zoom = fitted_at * 1.001;
+    assert!(!follows_fit(&app, win, Some(size)));
+    assert_eq!(refit_resized(&mut app, &[(win, smaller)]), [false], "a zoomed view keeps its zoom");
 }
 
 #[test]

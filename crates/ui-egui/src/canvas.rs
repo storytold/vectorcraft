@@ -241,6 +241,10 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // A view the app asks for this pass (a fit, a zoom command) keeps its exact center.
     let requested = !queued.is_empty();
     let mut cv = view.canvas(scaling, area);
+    // A zoom or turn asked for before the fit is made starts from the fitted view.
+    if refit && queued.first().is_some_and(|r| crate::app::view::fits_window(r.command()) != Some(true)) {
+        ViewCommands::FitArtboard.apply(&mut cv, &target, None, ppp, &scheme);
+    }
     let given = cv;
     // A zoom percentage (Actual Size) counts from the density of the display that shows this
     // window: it runs here with that display's zoom stops, which the canvas's own may not be.
