@@ -5232,10 +5232,10 @@ through `$`:
   another workspace's id, or the workspace to delete is built in or current. When the person changes the workspaces
   while the script runs, the first change that can no longer be made, or that would act on another workspace than the
   one the script changed, is left out with the ones after it; the status bar and `workspaceError` in the run's report
-  say why. Names are read in
-  any case and without the spaces around them, and saving under a saved workspace's name replaces it. A name that is not
-  a string throws a `TypeError`, an empty one an error, and one of more than 4,096 bytes a `RangeError`, as does the
-  101st call of these methods in a run. A run outside the app, or inside `command.batch`, throws `Workspaces are not
+  say why. A workspace the person saved again under its name counts as the same one. Names are read in any case and
+  without the spaces around them, and saving under a saved workspace's name replaces it. A name that is not a string
+  throws a `TypeError`, an empty one an error, and one of more than 4,096 bytes a `RangeError`, as does the 101st call
+  of these methods in a run. In a run outside the app, or inside `command.batch`, the methods throw `Workspaces are not
   available here`.
 - `object.newGroup {parent?, index?, compound?}` adds an empty group to a shown, unlocked layer or group (`parent`;
   default: the current layer), on top of its contents or at `index` (0 is the bottom; in a clipping layer or group,
