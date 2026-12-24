@@ -3,7 +3,7 @@
 //! panel's styles in `%AI9_BeginArtStyles`, and the panel's order in `%AI9_BeginArtStyleList` (see
 //! [`crate::ai_editing`] for the form). Each style is read back before it is written
 //! ([`crate::import::read_parsed_style`]: the `.ai` reader's style parser and its reading of a graphic
-//! style, with the object's own gradient): one that reads back differently is not written, and the
+//! style, with the object's own gradients): one that reads back differently is not written, and the
 //! object is written as its drawn look alone. Style texts are kept parsed for the save, up to a
 //! limit ([`Parsed`]).
 
@@ -20,6 +20,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextObject,
 };
 
+use super::paints::keeps_its_place;
 use super::{Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
@@ -261,18 +262,19 @@ fn brushed(n: &Node) -> bool {
 /// Are the fills and strokes of path or compound path `n` a stack that an art style holds and the
 /// reader reads placed on the outline ([`crate::import::read_parsed_style`]'s `stacked`), with or
 /// without live effects on the object: several fills or strokes, or some with an opacity or a
-/// blending mode of their own, all solid colors but for one gradient fill at most, without brushes
-/// or effects of their own? The gradient fill is shown, as the reader places it where the drawn look
-/// has it.
+/// blending mode of their own, all solid colors or gradient fills, without brushes or effects of
+/// their own? Each gradient fill is shown, as the reader places it where the drawn look has the
+/// gradient of its name. Two fills whose gradients share a definition, and so a name, are refused
+/// when their style is read back.
 fn paint_stack(n: &Node) -> bool {
     if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return false;
     }
-    let (mut fills, mut strokes, mut gradients, mut own) = (0usize, 0usize, 0usize, false);
+    let (mut fills, mut strokes, mut own) = (0usize, 0usize, false);
     for i in n.appearance.items.iter().filter(|i| !i.paint().is_none()) {
         match i.paint() {
             Paint::Solid { .. } => {}
-            Paint::Gradient(_) if i.is_fill() && i.visible() => gradients += 1,
+            Paint::Gradient(_) if i.is_fill() && i.visible() => {}
             Paint::Gradient(_) | Paint::Pattern { .. } | Paint::None => return false,
         }
         if !i.effects().is_empty() || matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()) {
@@ -285,7 +287,7 @@ fn paint_stack(n: &Node) -> bool {
             strokes += 1;
         }
     }
-    gradients <= 1 && (own || fills > 1 || strokes > 1)
+    own || fills > 1 || strokes > 1
 }
 
 /// Has `n`, one of the [`styled_objects`], an art style only for its fills and strokes
@@ -981,10 +983,10 @@ impl Writer<'_> {
     /// to when it has that style's appearance and transparency, the panel's style is written and
     /// the object isn't filled by the even-odd rule (a panel's style fills by the non-zero rule),
     /// else a style of its own; `None` when the reader wouldn't read the object as it is with
-    /// either. A gradient fill is placed on `n`'s outline, as the object draws it; one in a stack
-    /// ([`paint_stack`]) on an outline that the object's effects leave empty has no place in the
-    /// drawn look for the reader to take. A style of its own that isn't written leaves no gradient
-    /// definition or warning behind.
+    /// either. Gradient fills are placed on `n`'s outline, as the object draws them; those in a stack
+    /// ([`paint_stack`]) on an outline that the object's effects leave empty, or too small there
+    /// for the written decimals ([`keeps_its_place`]), have no place in the drawn look for the reader
+    /// to take. A style of its own that isn't written leaves no gradient definition or warning behind.
     pub(super) fn object_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
         if let NodeKind::Group { children, .. } = &orig.kind
             && bakes_members(orig)
@@ -1011,13 +1013,18 @@ impl Writer<'_> {
             return None;
         }
         let gradients = || orig.appearance.items.iter().filter(|i| matches!(i.paint(), Paint::Gradient(_)));
-        // One gradient fill is read as the object's own; several aren't read.
-        if gradients().filter(|i| i.is_fill()).count() > 1 {
+        // One gradient fill is read as the object's own, and several only in a paint stack.
+        if !paint_stack(orig) && gradients().filter(|i| i.is_fill()).count() > 1 {
             return None;
         }
         let graded = gradients().next().is_some();
         let path = drawn_outline(n, orig);
-        if graded && paint_stack(orig) && path.as_ref().is_none_or(BezPath::is_empty) {
+        // Is each of the stack's gradients large enough on the outline to be read back?
+        let placeable = |p: &BezPath| {
+            let bounds = p.bounding_box();
+            gradients().all(|i| !matches!(i.paint(), Paint::Gradient(g) if !keeps_its_place(g, bounds)))
+        };
+        if graded && paint_stack(orig) && !path.as_ref().is_some_and(|p| !p.is_empty() && placeable(p)) {
             return None;
         }
         let saved = (graded.then(|| self.gradient_mark()), self.warnings.len());
@@ -1257,7 +1264,8 @@ impl Writer<'_> {
     }
 
     /// A styled path's or compound path's points: painted with nothing, or with its gradient fill
-    /// (which its style's gradient fill is), placed on `fit` (the outline's bounds when `None`).
+    /// (which its style's one gradient fill is; the bottom one of a stack of several), placed on
+    /// `fit` (the outline's bounds when `None`).
     fn styled_outline(&mut self, orig: &Node, path: &craft_geom::PathData, rule: craft_geom::FillRule, fit: Option<Rect>, xy: Xy) {
         let bounds = fit.unwrap_or_else(|| path.to_bezpath().bounding_box());
         let gradient = orig.appearance.items.iter().find_map(|i| match i {
@@ -1360,7 +1368,7 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
     if g.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && !s.paint.is_none())) {
         return false;
     }
-    let Some(read) = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, None)) else { return false };
+    let Some(read) = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, &[])) else { return false };
     // The opacity within the written number's precision.
     read.transparency.is_some_and(|t| (t.0 - g.opacity).abs() <= 1e-4 && (t.1, t.2, t.3) == (g.blend, g.isolate, g.knockout))
         && same_appearance(&read.appearance, &g.appearance)
@@ -1402,9 +1410,11 @@ fn may_lose_strokes(n: &Node) -> bool {
 /// with its characters where the style has them. `parsed` holds the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let Some(st) = parsed.get(text) else { return false };
-    // The object is painted with its gradient fill, wherever in the stack it is ([`Writer::styled_outline`]).
-    let own = n.appearance.items.iter().filter(|i| i.is_fill()).map(AppearanceItem::paint).find(|p| matches!(p, Paint::Gradient(_)));
-    let Some(mut read) = crate::import::read_parsed_style(st, own) else { return false };
+    // The object is painted with its gradient fill, wherever in the stack it is
+    // ([`Writer::styled_outline`]), and its drawn look with each of several.
+    let own: Vec<&Paint> =
+        n.appearance.items.iter().filter(|i| i.is_fill()).map(AppearanceItem::paint).filter(|p| matches!(p, Paint::Gradient(_))).collect();
+    let Some(mut read) = crate::import::read_parsed_style(st, &own) else { return false };
     if matches!(n.kind, NodeKind::Text(_)) {
         // The reader leaves the style, and its link, off type when it reads nothing in it.
         let empty = read.appearance.items.is_empty() && read.appearance.effects.is_empty();

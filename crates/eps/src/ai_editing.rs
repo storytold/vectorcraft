@@ -153,10 +153,11 @@
 //!   group with live effects or linked to a graphic style is written as its drawn look (`u`, its
 //!   vector art as its geometry effects leave it, without shadows, glows or feathers, `U`, its
 //!   transparency, `0 0 Xd`, `6 () XW`), then the object itself on `%_` lines (its points painted
-//!   with nothing, or with its gradient fill; a group with its members) with its name and opacity
+//!   with nothing, or with its bottom gradient fill; a group with its members) with its name and opacity
 //!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
 //!   or strokes, or a fill or stroke with an opacity or a blending mode of its own (in its filter's
-//!   blend filter), when their paint is solid colors and at most one gradient fill, which is shown.
+//!   blend filter), when their paint is solid colors and shown gradient fills, each of a gradient of
+//!   its own: the reader places each where the look has the gradient of its name.
 //!   Type on the layers with fills, strokes or live effects of its own, or linked to a graphic
 //!   style, is written the same way: its outlines as the drawn look, then its text object on `%_`
 //!   lines. The styles are written in a non-printing block after the symbols

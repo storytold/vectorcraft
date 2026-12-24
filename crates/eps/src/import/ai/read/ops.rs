@@ -1945,7 +1945,7 @@ fn named_gradient(name: &str, angle: f64, gradients: &HashMap<String, Gradient>)
 /// and its end), for writers that check a style before they write it.
 #[derive(Clone, Debug)]
 pub(crate) struct StyleRead {
-    /// The style's appearance: a gradient fill is the object's own gradient.
+    /// The style's appearance: its gradient fills are the object's own gradients.
     pub appearance: Appearance,
     /// An object other than type is read with it ([`crate::import::ai::style::ArtStyle::simple`]).
     pub simple: bool,
@@ -1997,22 +1997,26 @@ pub(crate) fn parsed_type_pattern(parsed: &ParsedStyle) -> Option<&str> {
     (xf.determinant().abs() >= 1e-12).then_some(name.as_str())
 }
 
-/// Art style `parsed` as the reader reads it ([`StyleRead`]): [`appearance_from_art_style`], with a
-/// style's one gradient fill as `own_gradient`, the object's own gradient, as [`styled`] reads it on
-/// objects other than type. A stroke that names a brush is read with that brush's name, as [`styled`]
-/// reads it on a path or compound path when the Brushes panel keeps that brush at those settings,
-/// which [`crate::import::ai::brush::BrushesRead::style_reads`] checks. `None` when the reader doesn't
-/// read it, or it paints with a pattern or a gradient that isn't the object's own. `parsed` is left as
-/// it is, for the next object.
-pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradient: Option<&Paint>) -> Option<StyleRead> {
+/// Art style `parsed` as the reader reads it ([`StyleRead`]): [`appearance_from_art_style`], with the
+/// style's gradient fills as `own_gradients`, those of the object's fills, bottom first, as [`styled`]
+/// reads them on objects other than type: the only one as the object's, and each of several where the
+/// drawn look places the gradient of its name. A stroke that names a brush is read with that brush's
+/// name, as [`styled`] reads it on a path or compound path when the Brushes panel keeps that brush at
+/// those settings, which [`crate::import::ai::brush::BrushesRead::style_reads`] checks. `None` when the
+/// reader doesn't read it, or it paints with a pattern, with more gradients than `own_gradients`, or
+/// with several of which one has no name or the name of another. `parsed` is left as it is, for the
+/// next object.
+pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradients: &[&Paint]) -> Option<StyleRead> {
     use crate::import::ai::style::StyleItem;
     let mut st = parsed.style.clone();
-    if st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count() == 1 {
-        let own = own_gradient?;
-        for item in &mut st.items {
-            if matches!(item, StyleItem::Gradient { .. }) {
-                *item = StyleItem::Fill(own.clone());
+    let several = st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count() > 1;
+    let (mut own, mut names) = (own_gradients.iter(), HashSet::new());
+    for item in &mut st.items {
+        if let StyleItem::Gradient { name, .. } = item {
+            if several && !names.insert(name.take()?) {
+                return None;
             }
+            *item = StyleItem::Fill(Paint::clone(own.next()?));
         }
     }
     // The brush names, by item; `appearance_from_art_style` reads a style's items in order.

@@ -3399,7 +3399,8 @@ fn clear_stroke(paint: Paint, opacity: f32, blend: BlendMode) -> AppearanceItem 
 /// A path and a compound path reopen as one object whose fills and strokes have their own opacity
 /// and blending mode, with the object's own transparency and effects: a single fill, a single
 /// stroke, a fill and a stroke of which one or both are translucent, two fills, a hidden translucent
-/// fill, a gradient fill with a stroke over it and under other fills, and a fill under a drop shadow.
+/// fill, a gradient fill with a stroke over it and under other fills, two gradient fills, and a fill
+/// under a drop shadow.
 #[test]
 fn fills_and_strokes_keep_their_opacity_and_blending_mode() {
     let red = || solid(Color::rgb(1.0, 0.0, 0.0));
@@ -3421,6 +3422,10 @@ fn fills_and_strokes_keep_their_opacity_and_blending_mode() {
         ("a gradient fill under a solid fill", with(vec![graded(), clear_fill(red(), 0.5, BlendMode::Normal)])),
         ("a gradient fill under a hidden solid fill", with(vec![graded(), hidden()])),
         ("a gradient fill under an empty fill", with(vec![graded(), clear_fill(Paint::None, 1.0, BlendMode::Normal)])),
+        (
+            "a gradient fill over another",
+            with(vec![graded(), clear_fill(gradient_paint(two_stops(Color::WHITE), None, None), 0.25, BlendMode::Screen), opaque_stroke()]),
+        ),
         ("a fill under a shadow", Appearance { effects: vec![drop_shadow()], ..with(vec![clear_fill(red(), 0.5, BlendMode::Multiply)]) }),
     ];
     for (what, ap) in cases {
@@ -3446,13 +3451,23 @@ fn fills_and_strokes_keep_their_opacity_and_blending_mode() {
     }
 }
 
-/// Stacks of opaque fills and strokes, solid colors and at most one shown gradient fill, with and
-/// without live effects.
+/// A linear gradient from `c` to black.
+fn two_stops(c: Color) -> Gradient {
+    ramp(GradientKind::Linear, &[(0.0, c, 1.0, 0.5), (1.0, Color::BLACK, 1.0, 0.5)])
+}
+
+/// Stacks of opaque fills and strokes, solid colors and shown gradient fills, with and without live
+/// effects.
 fn opaque_stacks() -> Vec<(&'static str, Appearance)> {
     let red = || clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), 1.0, BlendMode::Normal);
     let blue = || clear_fill(solid(Color::rgb(0.0, 0.0, 1.0)), 1.0, BlendMode::Normal);
     let hidden = || AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(solid(Color::rgb(0.0, 1.0, 0.0))) });
     let graded = || clear_fill(gradient_paint(sunset(), None, None), 1.0, BlendMode::Normal);
+    let pale = || clear_fill(gradient_paint(two_stops(Color::WHITE), None, None), 1.0, BlendMode::Normal);
+    let glow = || {
+        let g = ramp(GradientKind::Radial, &[(0.0, Color::rgb(1.0, 1.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)]);
+        clear_fill(gradient_paint(g, None, None), 1.0, BlendMode::Normal)
+    };
     let wide = || AppearanceItem::Stroke(StrokeLayer::new(solid(Color::BLACK), 6.0));
     let thin = || clear_stroke(solid(Color::WHITE), 1.0, BlendMode::Normal);
     let round = || fx("stylize.roundCorners", serde_json::json!({"radius": 5.0}));
@@ -3468,6 +3483,11 @@ fn opaque_stacks() -> Vec<(&'static str, Appearance)> {
         ("a gradient fill under a fill, with a shadow", with(vec![graded(), blue()], vec![drop_shadow()])),
         ("a gradient fill over a fill, offset", with(vec![red(), graded()], vec![offset()])),
         ("a gradient fill and two strokes with two effects", with(vec![graded(), wide(), thin()], vec![round(), drop_shadow()])),
+        ("two gradient fills", with(vec![graded(), pale()], vec![])),
+        ("two gradient fills with a shadow", with(vec![pale(), graded()], vec![drop_shadow()])),
+        ("three gradient fills under a stroke, with two effects", with(vec![graded(), glow(), pale(), thin()], vec![round(), drop_shadow()])),
+        ("a gradient fill over a solid one over another gradient", with(vec![graded(), red(), glow()], vec![])),
+        ("two gradient fills, offset", with(vec![pale(), graded()], vec![offset()])),
     ]
 }
 
@@ -3532,28 +3552,32 @@ fn an_opaque_stack_with_effects_keeps_its_graphic_style() {
 }
 
 /// A stack of opaque fills and strokes that the reader doesn't read placed on the outline is its
-/// drawn look, without its drop shadow and with the warning: two gradient fills, a hidden gradient
-/// fill, a pattern fill, a gradient stroke, a fill with an effect of its own, a warp and more fills
-/// than the reader reads in a style.
+/// drawn look, without its drop shadow and with the warning: two fills of one gradient, which share
+/// its name, a hidden gradient fill, a pattern fill, a gradient stroke, a gradient fill with an effect
+/// of its own over another gradient fill, a solid one with an effect, a warp and more fills than the
+/// reader reads in a style.
 #[test]
 fn opaque_stacks_no_art_style_holds_are_their_drawn_look() {
     let red = || clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), 1.0, BlendMode::Normal);
     let graded = || gradient_paint(sunset(), None, None);
-    let other = ramp(GradientKind::Linear, &[(0.0, Color::WHITE, 1.0, 0.5), (1.0, Color::BLACK, 1.0, 0.5)]);
-    let feather = fx("stylize.feather", serde_json::json!({"radius": 2.0}));
+    let other = || gradient_paint(two_stops(Color::WHITE), None, None);
+    let feather = || vec![fx("stylize.feather", serde_json::json!({"radius": 2.0}))];
     let squares = Paint::Pattern { pattern: "Squares".into(), xf: Affine::IDENTITY };
     let warp = fx("warp.arc", serde_json::json!({"bend": 30.0}));
     let fill = |p: Paint| AppearanceItem::Fill(FillLayer::new(p));
     let cases = [
-        ("two gradient fills", vec![fill(graded()), fill(gradient_paint(other, None, None))], None),
+        ("two fills of one gradient", vec![fill(graded()), fill(graded())], None),
+        ("two fills of one gradient around another", vec![fill(graded()), fill(other()), fill(graded())], None),
+        (
+            "a gradient fill with an effect over another",
+            vec![fill(graded()), AppearanceItem::Fill(FillLayer { effects: feather(), ..FillLayer::new(other()) })],
+            None,
+        ),
+        ("two gradient fills and a gradient stroke", vec![fill(graded()), fill(other()), clear_stroke(graded(), 1.0, BlendMode::Normal)], None),
         ("a hidden gradient fill", vec![AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(graded()) }), red()], None),
         ("a pattern fill", vec![red(), fill(squares)], None),
         ("a gradient stroke", vec![red(), red(), AppearanceItem::Stroke(StrokeLayer::new(graded(), 2.0))], None),
-        (
-            "a fill with an effect",
-            vec![red(), AppearanceItem::Fill(FillLayer { effects: vec![feather], ..FillLayer::new(solid(Color::WHITE)) })],
-            None,
-        ),
+        ("a fill with an effect", vec![red(), AppearanceItem::Fill(FillLayer { effects: feather(), ..FillLayer::new(solid(Color::WHITE)) })], None),
         ("a warp", vec![red(), red()], Some(warp)),
         ("4,200 fills", vec![red(); 4200], None),
     ];
@@ -3573,6 +3597,81 @@ fn opaque_stacks_no_art_style_holds_are_their_drawn_look() {
         assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
         assert_eq!(n.appearance.effects.len(), 0, "{what}: {:?}", n.appearance);
     }
+}
+
+/// The gradient fills of a stack are read back each at its own position, in the stack's order, on a
+/// path and a compound path.
+#[test]
+fn stacked_gradient_fills_keep_their_own_positions() {
+    use vectorcraft_color::gradient::GradientGeom;
+    let line = |x0: f64, y0: f64, x1: f64, y1: f64| GradientGeom { start: (x0, y0).into(), end: (x1, y1).into(), aspect: 1.0, focal: None };
+    let gradients = [sunset(), two_stops(Color::WHITE), two_stops(Color::rgb(1.0, 0.0, 0.0))];
+    for (compound, x) in [(false, 0.0), (true, 60.0)] {
+        let geoms = [line(x + 15.0, 12.0, x + 45.0, 30.0), line(x + 20.0, 38.0, x + 20.0, 14.0), line(x + 48.0, 20.0, x + 12.0, 20.0)];
+        let items: Vec<AppearanceItem> =
+            gradients.iter().zip(geoms).map(|(g, geom)| clear_fill(gradient_paint(g.clone(), Some(geom), None), 0.5, BlendMode::Normal)).collect();
+        let ap = Appearance { items, ..Appearance::default() };
+        let (n, warnings, _) = read_one(|doc| {
+            if compound {
+                ring(doc, ap.clone())
+            } else {
+                Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap.clone())
+            }
+        });
+        assert_eq!(warnings, Vec::<String>::new(), "compound: {compound}");
+        assert!(writer::same_appearance(&unplaced(&n.appearance), &unplaced(&ap)), "compound: {compound}: {:?}", n.appearance);
+        assert_eq!(n.appearance.items.len(), geoms.len());
+        for (i, (item, want)) in n.appearance.items.iter().zip(geoms).enumerate() {
+            let Paint::Gradient(got) = item.paint() else { panic!("fill {i}: {item:?}") };
+            let got = got.geom.expect("a placed gradient");
+            let near = |a: craft_geom::Point, b: craft_geom::Point| (a - b).hypot() < 1e-2;
+            assert!(near(got.start, want.start) && near(got.end, want.end), "compound: {compound}, fill {i}: {got:?} for {want:?}");
+        }
+    }
+}
+
+/// A stack with a gradient too short, or a radial one too flat, for the written decimals to hold its
+/// place is its drawn look, with the warning that its drop shadow is left out; one large enough keeps
+/// its style. A linear gradient's aspect ratio doesn't count.
+#[test]
+fn a_stack_with_a_gradient_too_small_to_place_is_its_drawn_look() {
+    use vectorcraft_color::gradient::GradientGeom;
+    let cases = [
+        (GradientKind::Linear, 0.00002, 1.0, false),
+        (GradientKind::Linear, 0.01, 1.0, true),
+        (GradientKind::Linear, 10.0, 0.000004, true),
+        (GradientKind::Radial, 10.0, 0.000004, false),
+        (GradientKind::Radial, 10.0, 0.5, true),
+    ];
+    for (kind, length, aspect, held) in cases {
+        let geom = GradientGeom { start: (20.0, 20.0).into(), end: (20.0 + length, 20.0).into(), aspect, focal: None };
+        let small = ramp(kind, &[(0.0, Color::WHITE, 1.0, 0.5), (1.0, Color::BLACK, 1.0, 0.5)]);
+        let what = format!("{kind:?}, {length} by {aspect}");
+        let mut doc = Document::new(200.0, 100.0);
+        let fills = [(sunset(), None), (small, Some(geom))].map(|(g, geom)| AppearanceItem::Fill(FillLayer::new(gradient_paint(g, geom, None))));
+        let mut n = painted(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), fills.to_vec());
+        n.appearance.effects = vec![drop_shadow()];
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(shown(&out.program).contains("\n1 (Anon 1) XW\n"), held, "{what}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), !held, "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_eq!(back.layers[0].children().unwrap()[0].appearance.effects.len(), usize::from(held), "{what}");
+    }
+}
+
+/// On a large canvas a stack of two gradient fills with a drop shadow has no art style: it is its
+/// drawn look, with the warning.
+#[test]
+fn stacked_gradient_fills_on_a_large_canvas_are_their_drawn_look() {
+    let mut doc = Document::new(20000.0, 100.0);
+    let fills = [sunset(), two_stops(Color::WHITE)].map(|g| AppearanceItem::Fill(FillLayer::new(gradient_paint(g, None, None))));
+    let mut n = painted(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), fills.to_vec());
+    n.appearance.effects = vec![drop_shadow()];
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), "{:?}", out.warnings);
+    assert!(!shown(&out.program).contains("ArtStyle"));
 }
 
 /// A stack with a gradient fill whose effects leave no outline has no art style, as its drawn look
@@ -3626,24 +3725,24 @@ fn a_stack_reads_its_outline_once() {
 }
 
 /// A graded stack whose style isn't written puts back the gradient definitions that the style used and
-/// no others, however many the document has; the drawn look then uses its gradient's definition. The
-/// style is refused at the overprinting stroke, which is under the gradient fill and so is written
-/// after it.
+/// no others, however many the document has; the drawn look then uses its gradients' definitions. The
+/// style is refused at the overprinting stroke, which is under the gradient fills and so is written
+/// after them.
 #[test]
-fn a_graded_stack_that_isnt_written_puts_back_only_its_own_gradient() {
-    let two = |a: Color| ramp(GradientKind::Linear, &[(0.0, a, 1.0, 0.5), (1.0, Color::BLACK, 1.0, 0.5)]);
-    let undone = |others: u8| {
+fn a_graded_stack_that_isnt_written_puts_back_only_its_own_gradients() {
+    let two = two_stops;
+    let undone = |others: u8, own: &[Color]| {
         let mut doc = Document::new(200.0, 100.0);
         for i in 0..others {
             let paint = gradient_paint(two(Color::gray(f32::from(i) / 255.0)), None, None);
             let n = painted(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), vec![AppearanceItem::Fill(FillLayer::new(paint))]);
             put(&mut doc, n);
         }
-        let items = vec![
+        let mut items = vec![
             AppearanceItem::Stroke(StrokeLayer { overprint: true, ..StrokeLayer::new(solid(Color::BLACK), 6.0) }),
             clear_stroke(solid(Color::WHITE), 1.0, BlendMode::Normal),
-            AppearanceItem::Fill(FillLayer::new(gradient_paint(two(Color::rgb(1.0, 0.0, 0.0)), None, None))),
         ];
+        items.extend(own.iter().map(|c| AppearanceItem::Fill(FillLayer::new(gradient_paint(two(*c), None, None)))));
         let n = ring(&mut doc, Appearance { items, effects: vec![drop_shadow()], contents_index: None });
         put(&mut doc, n);
         writer::GRADIENTS_UNDONE.set(0);
@@ -3651,9 +3750,32 @@ fn a_graded_stack_that_isnt_written_puts_back_only_its_own_gradient() {
         assert!(!text.contains("1 (Anon"), "{others}");
         (writer::GRADIENTS_UNDONE.get(), text.lines().filter(|l| l.starts_with("%AI5_BeginGradient: ")).count())
     };
-    let ((few_undone, few), (many_undone, many)) = (undone(2), undone(200));
-    assert_eq!((few_undone, many_undone), (1, 1));
-    assert_eq!((many - few, few > 2), (198, true), "{few} and {many} definitions");
+    let own = [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)];
+    for own in [&own[..1], &own[..]] {
+        let ((few_undone, few), (many_undone, many)) = (undone(2, own), undone(200, own));
+        assert_eq!((few_undone, many_undone), (own.len(), own.len()));
+        assert_eq!((many - few, few > 2), (198, true), "{few} and {many} definitions");
+    }
+}
+
+/// The style of a stack is checked with one parse, however many gradient fills it has.
+#[test]
+fn a_stack_of_gradient_fills_is_checked_with_one_parse() {
+    let parses = |gradients: u8| {
+        let fills =
+            (0..gradients).map(|i| AppearanceItem::Fill(FillLayer::new(gradient_paint(two_stops(Color::gray(f32::from(i) / 255.0)), None, None))));
+        let items = fills.chain([clear_fill(solid(Color::WHITE), 0.5, BlendMode::Normal)]).collect();
+        let mut doc = Document::new(200.0, 100.0);
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), items);
+        put(&mut doc, n);
+        crate::import::ART_STYLE_PARSES.set(0);
+        let p = shown(&export_ai_editing(&doc, &opts()).unwrap().program);
+        assert!(p.contains("\n1 (Anon 1) XW\n"), "{gradients}: {p}");
+        crate::import::ART_STYLE_PARSES.get()
+    };
+    let one = parses(1);
+    assert!(one > 0);
+    assert_eq!(parses(60), one);
 }
 
 /// Objects with the same opaque stack share one art style, whose text a save parses once.
@@ -11359,14 +11481,14 @@ fn appearances_the_reader_wouldnt_read_are_their_drawn_look() {
     let mut doc = Document::new(200.0, 100.0);
     let layer = doc.layers[0].id;
     let shadow = fx("stylize.dropShadow", serde_json::json!({}));
-    // Two gradient fills and an effect: the check reads an object's one gradient fill.
+    // Two fills of one gradient and an effect: the reader can't tell which is which by name.
     let shades = |c: Color| {
         let stops = vec![GradientStop::new(0.0, c), GradientStop::new(1.0, Color::BLACK)];
         Paint::Gradient(Box::new(GradientPaint::new(Gradient { stops, ..Gradient::default() })))
     };
     let mut two = styled_rect(&mut doc, "Two fills", Rect::new(10.0, 10.0, 40.0, 40.0), shades(Color::WHITE), Paint::None, vec![shadow.clone()]);
     let mut ap = (*two.appearance).clone();
-    ap.items.push(AppearanceItem::Fill(FillLayer::new(shades(Color::rgb(1.0, 0.0, 0.0)))));
+    ap.items.push(AppearanceItem::Fill(FillLayer::new(shades(Color::WHITE))));
     two.appearance = ap.into();
     doc.insert(Some(layer), usize::MAX, two).unwrap();
     // A warp on a path: the reader keeps a path's drawn look for it.
@@ -18717,6 +18839,7 @@ fn a_graph_with_a_translucent_or_stacked_legend_swatch_opens_live() {
         (vec![half(), clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal)], 0.5),
         (vec![full(solid(LEAF)), full(solid(Color::WHITE))], 1.0),
         (vec![full(gradient_paint(sunset(), None, None)), full(solid(Color::WHITE))], 1.0),
+        (vec![full(gradient_paint(sunset(), None, None)), full(gradient_paint(two_stops(Color::WHITE), None, None))], 1.0),
     ] {
         let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
         let swatch = {

@@ -1468,12 +1468,39 @@ fn warp_numbers_are_the_dialogs_order() {
     assert_eq!((warp_style(0), warp_style(16), warp_number("arcs"), warp_number("")), (None, None, None, None));
 }
 
+/// Several gradient fills of a style as a writer checks them: the object's own gradients, bottom
+/// first, among its other fills, when each has a name of its own; nothing when two share a name,
+/// when one has no name or when the object has fewer.
+#[test]
+fn a_style_of_several_gradients_is_read_as_a_writer_checks_it() {
+    let read = |rows: &[&str], own: &[&Paint]| {
+        let rows: Vec<String> = rows.iter().map(|r| fill(r)).collect();
+        let data = format!(
+            "/KnownStyle :\n(Odd) /Name ,\n/ActiveStyle :\n{}",
+            compound("Chain Style Filter", &[compound("Stack Style Filter", &rows), blend(0, 1.0)])
+        );
+        crate::import::parse_art_style(data.as_bytes(), "Odd").and_then(|st| crate::import::read_parsed_style(&st, own))
+    };
+    let (g, h) = ("Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB", "Bb\n1 (H) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");
+    let (white, black) = (Paint::solid(vectorcraft_color::Color::WHITE), Paint::solid(vectorcraft_color::Color::BLACK));
+    // The rows of a style are written top first.
+    let got = read(&[h, "0 1 1 0 k", g], &[&white, &black]).expect("two names");
+    assert!(got.stacked && !got.simple);
+    assert_eq!(got.appearance.items.len(), 3);
+    assert_eq!((got.appearance.items[0].paint(), got.appearance.items[2].paint()), (&white, &black));
+    assert!(read(&[g, h, g], &[&white, &black, &white]).is_none());
+    assert!(read(&[g, g], &[&white, &black]).is_none());
+    assert!(read(&[g, h], &[&white]).is_none());
+    assert!(read(&[g, h], &[]).is_none());
+    assert!(read(&[g, "Bb\n1 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB"], &[&white, &black]).is_none());
+}
+
 /// A style as a writer checks it: the reader's appearance, with a gradient fill as the object's own,
 /// and nothing for styles it doesn't read.
 #[test]
 fn a_style_is_read_as_a_writer_checks_it() {
     let parse = |data: &str, name: &str| crate::import::parse_art_style(data.as_bytes(), name);
-    let read = |data: &str, own: Option<&Paint>| parse(data, "Odd").and_then(|st| crate::import::read_parsed_style(&st, own));
+    let read = |data: &str, own: Option<&Paint>| parse(data, "Odd").and_then(|st| crate::import::read_parsed_style(&st, own.as_slice()));
     let style = |kids: &[String]| format!("/KnownStyle :\n(Odd) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", kids));
     let gradient = fill("Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB");
     let stack = compound("Stack Style Filter", std::slice::from_ref(&gradient));
@@ -1487,11 +1514,11 @@ fn a_style_is_read_as_a_writer_checks_it() {
     // One parse read on two objects: each takes its own gradient, and the parse is left as it was.
     let parsed = parse(&data, "Odd").unwrap();
     let black = Paint::solid(vectorcraft_color::Color::BLACK);
-    let first = crate::import::read_parsed_style(&parsed, Some(&own)).unwrap();
-    let second = crate::import::read_parsed_style(&parsed, Some(&black)).unwrap();
+    let first = crate::import::read_parsed_style(&parsed, &[&own]).unwrap();
+    let second = crate::import::read_parsed_style(&parsed, &[&black]).unwrap();
     assert_eq!((first.appearance.items[0].paint(), second.appearance.items[0].paint()), (&own, &black));
     assert_eq!(parsed.style, parse(&data, "Odd").unwrap().style);
-    // A gradient that isn't the object's own, a pattern, another name, two gradients: nothing.
+    // A gradient that isn't the object's own, a pattern, another name, one gradient twice: nothing.
     assert!(read(&data, None).is_none());
     let pattern = style(&[compound("Stack Style Filter", &[fill("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p")])]);
     assert!(read(&pattern, None).is_none());

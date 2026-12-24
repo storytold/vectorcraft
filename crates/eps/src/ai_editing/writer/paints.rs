@@ -270,6 +270,17 @@ fn written_radial(kind: GradientKind) -> bool {
     matches!(kind, GradientKind::Radial | GradientKind::Diamond)
 }
 
+/// The size in points under which the 4 decimals a gradient's place is written with can lose it.
+const SMALLEST_PLACE: f64 = 1e-3;
+
+/// Is gradient `g`, placed on `bounds`, long enough, and one written as a radial gradient also wide
+/// enough across its vector, for the reader to place it as it is written?
+pub(super) fn keeps_its_place(g: &GradientPaint, bounds: Rect) -> bool {
+    let geom = g.resolve(bounds);
+    let length = geom.length();
+    length >= SMALLEST_PLACE && (!written_radial(g.gradient.kind) || length * geom.aspect >= SMALLEST_PLACE)
+}
+
 /// The first name of `Gradient`, `Gradient 2`, `Gradient 3`, … numbered `next` or higher for
 /// which `taken` returns false (`Gradient` is number 1); `next` is set past it.
 pub(in crate::ai_editing) fn free_gradient_name(next: &mut u64, mut taken: impl FnMut(&str) -> bool) -> String {

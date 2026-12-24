@@ -201,7 +201,7 @@ private editing data. VectorCraft:
   stroke changes to type, which the copy holds as outlines, are not reproduced (opacity and blend changes are), and
   when the copy leaves out an earlier part, such as an empty path, a change applies to a different part or to none. When an instance's
   changes together take more than 1 MiB, none of them is written, without a warning. Paths, compound paths and groups with live effects keep them as art styles: the drawn look, the object
-  itself and the style it names, for fills and strokes in solid colors and at most one gradient fill (a stroke
+  itself and the style it names, for fills and strokes in solid colors and gradient fills of different gradients (a stroke
   with its variable-width profile), filled by the non-zero or the even-odd rule, with Drop Shadow, Inner Glow, Outer Glow, Feather,
   Round Corners, Scribble, Convert to Shape, Offset Path, Outline Object or Outline Stroke, and groups with a
   [Pathfinder effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)
@@ -299,7 +299,7 @@ private editing data. VectorCraft:
   move, turn or scale their pattern, and the effects of objects written without an art style, other than geometry
   effects, are left out. A path or compound path keeps several fills or strokes, opaque or not, and the opacity and
   blending mode of each of its fills and strokes, in
-  an art style when they are solid colors, or solid colors and one gradient fill that is shown, without brushes or
+  an art style when they are solid colors or shown gradient fills of different gradients, without brushes or
   effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
   stack with a gradient fill also needs an outline that the object's effects don't leave empty. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
