@@ -2881,6 +2881,23 @@ fn turned_jpeg(jpeg: &[u8]) -> Vec<u8> {
     [&jpeg[..2], &[0xff, 0xe1], &len, &exif, &jpeg[2..]].concat()
 }
 
+/// Little-endian TIFF `tiff`, which names no orientation, with one that turns it a quarter: its
+/// directory written again at the end with the Orientation entry in its place.
+#[allow(clippy::unwrap_used, reason = "a test helper: a TIFF without a directory fails the test")]
+fn turned_tiff(tiff: &[u8]) -> Vec<u8> {
+    let at = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(tiff[at..at + 2].try_into().unwrap());
+    let entries = &tiff[at + 2..at + 2 + usize::from(count) * 12];
+    let before = entries.as_chunks::<12>().0.iter().take_while(|e| u16::from_le_bytes([e[0], e[1]]) < 0x112).count() * 12;
+    let mut out = tiff.to_vec();
+    out.resize(out.len().next_multiple_of(2), 0);
+    let directory = u32::try_from(out.len()).unwrap().to_le_bytes();
+    out[4..8].copy_from_slice(&directory);
+    out.extend((count + 1).to_le_bytes());
+    out.extend([&entries[..before], &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &entries[before..], &[0; 4]].concat());
+    out
+}
+
 /// The file `name` of `bytes` opened with Color Settings' both policies `policy` → the session and
 /// the reply's warnings.
 #[allow(clippy::unwrap_used, reason = "a test helper: a reply without warnings fails the test")]
@@ -3042,6 +3059,7 @@ fn opening_an_image_with_an_unusable_profile_warns_and_keeps_its_colors() {
         ("turned.jpg", turned_jpeg(&green_jpeg(&[7; 200])), "RGB"),
         ("inks.tif", green_tiff(&cmyk), "RGB"),
         ("other.tif", magenta_cmyk_tiff(Some(&srgb)), "CMYK"),
+        ("turned.tif", turned_tiff(&magenta_cmyk_tiff(Some(&srgb))), "CMYK"),
     ] {
         for policy in ["preserveEmbedded", "off", "convert"] {
             let (s, warnings) = open_image(name, &bytes, policy);
@@ -3064,20 +3082,24 @@ fn opening_an_image_with_an_unusable_profile_warns_and_keeps_its_colors() {
     }
 }
 
-/// Placing an RGB TIFF whose profile is damaged says so when the policy converts colors.
+/// Placing an RGB TIFF whose profile is damaged, or a turned CMYK one that embeds an RGB profile, says
+/// so when the policy for its colors converts, and not when only the other policy does.
 #[test]
 fn placing_a_tiff_with_an_unusable_profile_warns() {
     let _g = settings();
     let _reset = ColorSettingsReset { profile: None, paths: vec![] };
-    let tiff = green_tiff(&[7; 200]);
-    for (policy, count) in [("off", 0), ("convert", 1)] {
-        let mut s = session();
-        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy}));
-        let r = exec(&mut s, "file.place", json!({"name": "damaged.tif", "dataBase64": b64(&tiff)}));
-        let warnings = r["warnings"].as_array().unwrap();
-        assert_eq!(warnings.len(), count, "{policy}: {warnings:?}");
-        for warning in warnings {
-            assert!(warning.as_str().unwrap().contains("isn't a profile of RGB colors"), "{warnings:?}");
+    let turned = turned_tiff(&magenta_cmyk_tiff(Some(&cms::icc_bytes(cms::SRGB).unwrap())));
+    for (tiff, model) in [(green_tiff(&[7; 200]), "RGB"), (turned, "CMYK")] {
+        for (rgb, cmyk) in [("off", "off"), ("convert", "off"), ("off", "convert")] {
+            let mut s = session();
+            exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": rgb, "cmykPolicy": cmyk}));
+            let r = exec(&mut s, "file.place", json!({"name": "damaged.tif", "dataBase64": b64(&tiff)}));
+            let warnings = r["warnings"].as_array().unwrap();
+            let converts = if model == "CMYK" { cmyk } else { rgb } == "convert";
+            assert_eq!(warnings.len(), usize::from(converts), "{model}, {rgb}, {cmyk}: {warnings:?}");
+            for warning in warnings {
+                assert!(warning.as_str().unwrap().contains(&format!("isn't a profile of {model} colors")), "{warnings:?}");
+            }
         }
     }
 }
