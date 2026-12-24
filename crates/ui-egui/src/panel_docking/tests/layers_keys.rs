@@ -231,6 +231,47 @@ fn the_last_click_in_the_panel_decides_what_delete_deletes() {
     }
 }
 
+/// A click on the target circle of a locked row, or with Ctrl/Cmd on its selection square, selects nothing, so Delete
+/// stays with the row clicked before it and leaves the art selected elsewhere.
+#[test]
+fn a_click_that_finds_no_art_leaves_delete_where_it_was() {
+    for on in [false, true] {
+        for (cell, mods) in [("Target A", Modifiers::NONE), ("Select art of A", Modifiers::COMMAND)] {
+            let (mut h, art) = scene(on);
+            h.app.run("layer.setProps", json!({"ids": [art.a.0], "locked": true})).unwrap();
+            select(&mut h, &[art.c]);
+            click_name(&mut h, "B", Modifiers::NONE);
+            click_cell(&mut h, cell, mods);
+            assert_eq!(selected(&h), [art.c], "on: {on}, {cell} selects nothing");
+            h.press(Key::Delete, Modifiers::NONE);
+            h.frames(2);
+            assert_eq!([art.a, art.b, art.c].map(|id| there(&h, id)), [true, false, true], "on: {on}, {cell}: B goes");
+        }
+    }
+}
+
+/// With the preference on, Delete after a click on a name leaves a highlighted row the panel does not list (here in a
+/// closed layer), and a second Delete with no chosen row left deletes neither the current layer nor the selected art.
+#[test]
+fn delete_after_a_click_on_a_name_deletes_listed_rows_only() {
+    let (mut h, art) = scene(true);
+    select(&mut h, &[art.a]);
+    let upper = h.app.session.active().unwrap().doc.parent_of(art.c).expect("C is on Upper");
+    h.app.run("layer.highlight", json!({"ids": [art.c.0], "mode": "set"})).unwrap();
+    h.app.session.active_mut().unwrap().layers_open.set(upper, false);
+    h.frames(6);
+    click_name(&mut h, "B", Modifiers::COMMAND);
+    assert!(highlighted(&h).contains(&art.b) && highlighted(&h).contains(&art.c), "B joins C: {:?}", highlighted(&h));
+    let layers = h.app.session.active().unwrap().doc.layers.len();
+    for times in ["once", "twice"] {
+        h.press(Key::Delete, Modifiers::NONE);
+        h.frames(2);
+        assert_eq!([art.a, art.b, art.c].map(|id| there(&h, id)), [true, false, true], "Delete {times}");
+        assert!(!h.app.any_dialog_open(), "Delete {times} asks nothing");
+        assert_eq!(h.app.session.active().unwrap().doc.layers.len(), layers, "Delete {times} keeps the layers");
+    }
+}
+
 /// With the preference on, a click outside the panel ends what a click on a name gave Delete: it deletes the art
 /// selected since.
 #[test]

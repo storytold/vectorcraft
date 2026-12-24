@@ -315,13 +315,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A control with key focus, such as Search All, keeps the keys unless the pointer acted.
     let pointer = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
     let unfocused = !output.focused && (pointer || ctx.memory(|m| m.focused()).is_none());
-    let click = hand_over::click(&tree, &output.events, art_click.or(target_click), app.ui.layers_ui.handed.is_some(), names_too, unfocused);
     // A Shift-click starts at the last circle clicked in this document, else at the targeted row.
     let anchor = app.ui.layers_ui.target_anchor.filter(|(doc, _)| *doc == uid).map(|(_, id)| id);
     let target = target_click.map(|(id, by)| (id, rows::target_click(&tree, &filter, anchor, id, by.mods)));
     // A Shift-click on a selection square starts at the last square clicked in this document.
     let art_anchor = app.ui.layers_ui.art_anchors.get(&uid).copied();
     let art = art_click.map(|(id, by)| (id, rows::art_click(&tree, &filter, art_anchor, id, by.mods)));
+    // A range takes the rows in it that give art; a click on one row counts only when that row does.
+    let range = art.iter().chain(&target).any(|(_, ((_, params), _))| params.get("range").is_some());
+    let cell = art_click.or(target_click).map(|(id, by)| (id, by, range));
+    let click = hand_over::click(&tree, &output.events, cell, app.ui.layers_ui.handed.is_some(), names_too, unfocused);
     app.ui.layers_ui.filter = filter;
     if let Some((id, (_, true))) = &target {
         app.ui.layers_ui.target_anchor = Some((uid, *id));
@@ -335,10 +338,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     app.ui.layers_ui.focused = output.focused;
     let rect = output.response.rect;
-    if let Some(click) = click {
-        hand_over::hand(app, ctx, ui.layer_id(), rect, click);
-    } else if let Some(handed) = &mut app.ui.layers_ui.handed {
+    if let Some(handed) = &mut app.ui.layers_ui.handed {
         handed.rect = rect;
+    }
+    // A click on a circle or a square counts once its command has run: one refused (a locked row) selects nothing.
+    let (row_click, cell_click) = if target.is_some() || art.is_some() { (None, click) } else { (click, None) };
+    if let Some(click) = row_click {
+        hand_over::hand(app, ctx, ui.layer_id(), rect, click);
     }
     let pending = request.filter(|_| !output.requests_taken);
     if !output.requests_taken {
@@ -349,8 +355,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     rows::apply(app, output.events);
     let clicks = art.into_iter().chain(target).map(|(_, (command, _))| command);
-    for (c, p) in footer.into_iter().chain(picks).chain(clicks) {
+    for (c, p) in footer.into_iter().chain(picks) {
         app.run(&c, p).ok();
+    }
+    let mut selected = false;
+    for (c, p) in clicks {
+        selected |= app.run(&c, p).is_ok();
+    }
+    if let Some(click) = cell_click.filter(|_| selected) {
+        hand_over::hand(app, ctx, ui.layer_id(), rect, click);
     }
     // The panel's own commands reveal nothing for the selection they made: Locate Selected Objects
     // follows selections made on the canvas or by a command.

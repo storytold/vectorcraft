@@ -221,18 +221,21 @@ fn listed_range(tree: &DocLayers<'_>, filter: &LayerFilter, start: NodeId, end: 
     Some(order.get(i.min(j)..=i.max(j)).unwrap_or_default().iter().map(|r| r.0).collect())
 }
 
-/// The layer, group and object rows the panel over `tree` lists under `filter`, top-down: the children of open rows,
-/// and while the filter is on every row it keeps and every row holding one, open or not.
+/// The layer, group and object rows among [`listed_rows`].
 fn listed_nodes(tree: &DocLayers<'_>, filter: &LayerFilter) -> Vec<NodeId> {
-    fn walk(tree: &DocLayers<'_>, filter: &LayerFilter, parent: Option<&RowId>, out: &mut Vec<NodeId>) -> bool {
+    listed_rows(tree, filter).into_iter().filter_map(|row| if let RowId::Node(id) = row { Some(id) } else { None }).collect()
+}
+
+/// The rows the panel over `tree` lists under `filter`, top-down: the children of open rows, and while the filter is
+/// on every row it keeps and every row holding one, open or not.
+pub(super) fn listed_rows(tree: &DocLayers<'_>, filter: &LayerFilter) -> Vec<RowId> {
+    fn walk(tree: &DocLayers<'_>, filter: &LayerFilter, parent: Option<&RowId>, out: &mut Vec<RowId>) -> bool {
         use craft::layers::ui::tree::LayerTree as _;
         let filtered = filter.active();
         let mut any = false;
         for row in tree.children(parent) {
             let at = out.len();
-            if let RowId::Node(id) = &row {
-                out.push(*id);
-            }
+            out.push(row);
             let inner = if filtered || tree.is_open(&row) { walk(tree, filter, Some(&row), out) } else { false };
             let keep = !filtered || inner || tree.listed(&row, filter);
             if !keep {
@@ -367,6 +370,13 @@ pub(super) fn row_there(st: &DocState, row: &RowId) -> bool {
         RowId::Node(id) | RowId::Spine(id) => st.doc.node(id).is_some(),
         RowId::Guide(i) => i < st.doc.ruler_guides().len(),
     }
+}
+
+/// Whether the selection square of row `id` has art to select: the row is visible and unlocked, a layer holds visible,
+/// unlocked art, and a group or object is not the isolated one itself.
+pub(super) fn gives_art(st: &DocState, id: NodeId) -> bool {
+    st.doc.is_editable(id)
+        && st.doc.node(id).is_some_and(|n| if n.is_layer() { !n.layer_art(true).is_empty() } else { !n.is_ruler_guide() && st.isolation != Some(id) })
 }
 
 /// Whether `select` also selects the art of its row: an Alt-click on a layer's or sublayer's row.

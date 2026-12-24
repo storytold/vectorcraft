@@ -12,8 +12,14 @@
 //! this module holds the two keys, so the canvas never gets a press the rows acted on. Enter opens the options of the
 //! row clicked and F2 its name field, as they do in the rows. Every other key is the canvas's.
 //!
-//! This lasts until a press outside the panel, until a control takes key focus (Tab into the rows included), or until
-//! the document changes or the panel is put away. A menu, a dialog, text being typed on the canvas and an open value
+//! A click on the circle or the square of a row with no art to select (a locked or hidden row, an empty layer) changes
+//! none of this, and with Alt on such a layer's name it is a click on the name.
+//!
+//! As while the rows have the keys, art selected since by a command or a key (Select All, Paste) does not change what
+//! Delete deletes.
+//!
+//! This lasts until a press outside the panel, until a control takes key focus (Tab into the rows and a name field
+//! included, and the rows have the keys once a name is entered), or until the document changes or the panel is put away. A menu, a dialog, text being typed on the canvas and an open value
 //! box have the keys while they last.
 
 use craft::behavior::{EditEvent, SelectionChange};
@@ -53,28 +59,33 @@ pub(super) struct Click {
     selects_art: bool,
 }
 
-/// The click of this pass that leaves the keys with the canvas: one of a target circle or a selection square (`cell`),
-/// else one the rows reported in `events`. A cell activated by a screen reader counts only while a click before it left
+/// The click of this pass that leaves the keys with the canvas: one of a target circle or a selection square (`cell`,
+/// with whether it takes a range of rows) whose row gives art to select, else one the rows reported in `events`. A cell activated by a screen reader counts only while a click before it left
 /// the keys with the canvas (`handed`). A click that selects no art counts with `names_too`, the preference, and so
 /// does any other act on the rows (a right-click, an eye, a triangle, a drag) while the rows do not have the keys
 /// themselves (`unfocused`).
 pub(super) fn click(
     tree: &DocLayers<'_>,
     events: &[LayersEvent<RowId>],
-    cell: Option<(NodeId, Activation)>,
+    cell: Option<(NodeId, Activation, bool)>,
     handed: bool,
     names_too: bool,
     unfocused: bool,
 ) -> Option<Click> {
-    if let Some((id, activation)) = cell {
-        return (handed || !activation.by_key).then_some(Click { row: RowId::Node(id), selects_art: true });
+    if let Some((id, activation, range)) = cell {
+        let counts = (handed || !activation.by_key) && (range || rows::gives_art(tree.state(), id));
+        return counts.then_some(Click { row: RowId::Node(id), selects_art: true });
     }
     events.iter().rev().find_map(|event| match event {
         LayersEvent::Select(select) => {
-            let selects_art = select.click && rows::selects_art(tree.state(), select);
+            let st = tree.state();
+            let gives_art = || matches!(clicked_row(select), Some(RowId::Node(id)) if rows::gives_art(st, id));
+            let selects_art = select.click && rows::selects_art(st, select) && gives_art();
             let counts = selects_art || (names_too && (select.click || unfocused));
             clicked_row(select).filter(|_| counts).map(|row| Click { row, selects_art })
         }
+        // A click on the row that is already the only highlighted one is reported too (`reselect_on_click`); a
+        // right-click on a highlighted row changes nothing and is not.
         // An eye, a lock, a triangle and a drop pick no row: the keys act on the rows already chosen.
         LayersEvent::Toggle(_)
         | LayersEvent::Open(_)
@@ -138,7 +149,7 @@ pub(crate) fn end_on_press(app: &mut VectorcraftApp, ctx: &Context) {
 pub(crate) fn keys(app: &mut VectorcraftApp, ctx: &Context) {
     let Some(handed) = app.ui.layers_ui.handed else { return };
     let document = app.session.active().map(|st| (st.uid, st.reverts));
-    if document != Some(handed.document) || !crate::panel_docking::visible(app, "layers") {
+    if document != Some(handed.document) || !crate::panel_docking::panel_body_shown(app, "layers") {
         app.ui.layers_ui.handed = None;
         return;
     }
@@ -208,9 +219,14 @@ pub(crate) fn keys(app: &mut VectorcraftApp, ctx: &Context) {
     }
 }
 
-/// Deletes the rows the panel shows as chosen, as Delete does while the rows have the keys.
+/// Deletes the rows the panel shows as chosen, through the command of Delete in the rows. A chosen row that the filter
+/// or a closed row keeps out of the list stays, and with no chosen row in the list nothing is deleted.
 fn delete_chosen(app: &mut VectorcraftApp) {
     let Some(st) = app.session.active() else { return };
-    let chosen: Vec<_> = DocLayers::new(app, st).selection().layers.into_iter().map(LayerRowKey::Layer).collect();
-    rows::apply(app, vec![LayersEvent::Delete(chosen)]);
+    let tree = DocLayers::new(app, st);
+    let listed = rows::listed_rows(&tree, &app.ui.layers_ui.filter);
+    let chosen: Vec<_> = tree.chosen().into_iter().filter(|row| listed.contains(row)).map(LayerRowKey::Layer).collect();
+    if !chosen.is_empty() {
+        rows::apply(app, vec![LayersEvent::Delete(chosen)]);
+    }
 }
