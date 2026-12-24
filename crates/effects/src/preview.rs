@@ -2469,10 +2469,10 @@ mod tests {
         ]
     }
 
-    /// The paint of [`three_fills`] in the places of a [`turned_image`], and how many subpaths Offset
-    /// Path was applied to for it, when `kept` bytes are held before it.
-    fn fills_in_places(clipped: bool, copies: u32, kept: usize) -> (Rect, usize) {
-        let (doc, ids) = painted_square(three_fills(clipped), &turned_image(copies), false);
+    /// The paint of `fills` in the places of a [`turned_image`], and how many subpaths Offset Path was
+    /// applied to for it, when `kept` bytes are held before it.
+    fn fills_in_places(fills: Vec<AppearanceItem>, copies: u32, kept: usize) -> (Rect, usize) {
+        let (doc, ids) = painted_square(fills, &turned_image(copies), false);
         let symbols = doc.symbol_boxes();
         let drawn = Drawn::new(&symbols);
         drawn.kept.set(kept);
@@ -2490,10 +2490,25 @@ mod tests {
     fn the_places_of_an_image_share_the_art_of_each_fill() {
         for (clipped, each) in [(false, 1), (true, 2)] {
             for copies in [1, 10] {
-                let (_, offsets) = fills_in_places(clipped, copies, 0);
+                let (_, offsets) = fills_in_places(three_fills(clipped), copies, 0);
                 // The three fills together, then each by itself.
                 assert_eq!(offsets, 3 + 3 * each, "clipped: {clipped}, {copies} copies");
             }
+        }
+    }
+
+    /// The paint without a fill at 0% opacity is made once for all the places of an image.
+    #[test]
+    fn the_places_of_an_image_share_the_paint_without_a_fill_at_0_percent() {
+        use serde_json::json;
+
+        let fill = |offset: i32, opacity: f32| FillLayer { opacity, ..filled(&[("path.offsetPath", json!({"offset": offset}))]) };
+        for copies in [1, 10] {
+            let fills = vec![AppearanceItem::Fill(fill(9, 0.0)), AppearanceItem::Fill(fill(2, 1.0))];
+            let (_, offsets) = fills_in_places(fills, copies, 0);
+            // The two fills together, the shown one for the paint, then each by itself for the area of
+            // the image.
+            assert_eq!(offsets, 2 + 1 + 2, "{copies} copies");
         }
     }
 
@@ -2506,13 +2521,16 @@ mod tests {
             let symbols = doc.symbol_boxes();
             let stage = Drawn::new(&symbols).raster_stage(doc.node(ids[0]).unwrap()).unwrap();
             let copy = with_item_alone(&stage.node, &stage.node.appearance.items[0]).held_bytes();
-            let (bounds, all) = fills_in_places(clipped, 10, 0);
+            let (bounds, all) = fills_in_places(three_fills(clipped), 10, 0);
             // Room for the copy of one fill without its art, and for nothing.
-            let (one_bounds, one) = fills_in_places(clipped, 10, MAX_KEPT_BYTES - copy);
-            let (none_bounds, none) = fills_in_places(clipped, 10, MAX_KEPT_BYTES);
+            let (one_bounds, one) = fills_in_places(three_fills(clipped), 10, MAX_KEPT_BYTES - copy);
+            let (none_bounds, none) = fills_in_places(three_fills(clipped), 10, MAX_KEPT_BYTES);
             assert_eq!([one_bounds, none_bounds], [bounds; 2], "clipped: {clipped}");
-            assert!(all < one && one <= none, "clipped: {clipped}: {all}, {one}, {none}");
-            // Each of the 11 places makes the art of each fill at least once.
+            // The kept copy keeps its box on the page, which each of the 11 places takes for a fill on
+            // white, so there only the box in the place makes the art again.
+            let shared = if clipped { 0 } else { 11 };
+            assert!(all < one && one + shared <= none, "clipped: {clipped}: {all}, {one}, {none}");
+            // Each of the places makes the art of each fill at least once.
             assert!(none >= 3 + 3 * 11, "clipped: {clipped}: {none}");
         }
     }
