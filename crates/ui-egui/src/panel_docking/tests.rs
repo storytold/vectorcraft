@@ -2464,6 +2464,9 @@ fn a_panel_picked_from_more_tabs_takes_the_strips_keyboard_focus() {
 #[test]
 fn a_key_a_panel_control_takes_rebuilds_the_menus() {
     let mut h = Harness::new();
+    // The end of the installed-font scan would build the menus again without the key.
+    vectorcraft_text::FontDb::global().family_list();
+    h.frames(2);
     let strip = h.named("Panels", egui::accesskit::Role::TabList).expect("a group's tab strip");
     h.click(h.empty_body_point(strip));
     assert!(h.strip_has_focus(), "a press in the group focuses its strip");
