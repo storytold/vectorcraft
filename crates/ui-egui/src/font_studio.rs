@@ -162,6 +162,15 @@ enum Results {
     SpacingProof,
 }
 
+/// The message below the settings to scroll into view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Message {
+    Error,
+    SpecimenSizes,
+    Suggestion,
+    Warnings,
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct Studio {
@@ -219,6 +228,9 @@ pub(crate) struct Studio {
     /// Which result the next frame scrolls into view.
     #[serde(skip)]
     show_results: Option<Results>,
+    /// Which new message below the settings still has to scroll into view.
+    #[serde(skip)]
+    show_message: Option<Message>,
     #[serde(skip)]
     spacing: Option<Vec<vectorcraft_engine::font_export::SpacingGlyph>>,
     #[serde(skip)]
@@ -358,7 +370,7 @@ fn variation_sequences_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcr
                     rules.sort_by_key(|rule| (rule.base, rule.selector));
                     changed = true;
                 }
-                Err(error) => studio.error = error,
+                Err(error) => studio.fail(error),
             }
         }
         let mut remove = None;
@@ -877,9 +889,16 @@ impl Studio {
             "check" => self.check(app),
             _ => self.build(app, action),
         };
+        self.show_message = self.suggestion.is_some().then_some(Message::Suggestion);
         if let Err(error) = result {
-            self.error = error;
+            self.fail(error);
         }
+    }
+
+    /// Shows `error` below the settings and scrolls it into view.
+    fn fail(&mut self, error: String) {
+        self.error = error;
+        self.show_message = Some(Message::Error);
     }
 
     fn metric_link_params(&self, features: &Features) -> serde_json::Value {
@@ -1356,12 +1375,19 @@ fn panel_error_text(lang: crate::i18n::Lang, export: Option<&str>, error: &str) 
     }
 }
 
+/// The Create Font settings of the drawing `uid`: those in the window, or its draft while another drawing is active.
+fn studio_of(app: &mut VectorcraftApp, uid: Option<u64>) -> Option<&mut Studio> {
+    app.ui.font_studio.as_mut().filter(|s| s.uid == uid).or_else(|| uid.and_then(|uid| app.ui.font_drafts.get_mut(&uid)))
+}
+
 /// Shows the `sizes` that specimen export number `export` used, unless a later export or a settings change in the window
 /// dropped that export.
 fn record_specimen_sizes(app: &mut VectorcraftApp, uid: Option<u64>, export: Option<u64>, sizes: Vec<f64>) {
-    let studio = app.ui.font_studio.as_mut().filter(|s| s.uid == uid).or_else(|| uid.and_then(|uid| app.ui.font_drafts.get_mut(&uid)));
-    if let Some(studio) = studio.filter(|studio| studio.specimen_export == export) {
+    if let Some(studio) = studio_of(app, uid).filter(|studio| studio.specimen_export == export) {
         studio.specimen_sizes = (sizes.len() < DEFAULT_SIZES.len()).then_some(sizes);
+        if studio.specimen_sizes.is_some() {
+            studio.show_message = Some(Message::SpecimenSizes);
+        }
     }
 }
 
@@ -1400,6 +1426,9 @@ fn show_export_warnings<'a>(app: &mut VectorcraftApp, uid: Option<u64>, warnings
         app.ui.font_export_warnings.remove(&uid);
     } else {
         app.ui.font_export_warnings.insert(uid, warnings.into_iter().map(str::to_owned).collect());
+        if let Some(studio) = studio_of(app, Some(uid)) {
+            studio.show_message = Some(Message::Warnings);
+        }
     }
 }
 
@@ -2317,6 +2346,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         active_board,
         lang,
         manual_preview,
+        revealed: false,
         asked: window::Asked::default(),
     };
     // The settings scroll inside the dialog, so a control that takes the focus scrolls into view.
@@ -2383,7 +2413,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 }
             }
             Err(error) => {
-                s.error = error.strip_prefix("invalid parameters for `document.assignFontGlyphs`: ").unwrap_or(&error).to_owned();
+                s.fail(error.strip_prefix("invalid parameters for `document.assignFontGlyphs`: ").unwrap_or(&error).to_owned());
             }
         }
         ctx.request_repaint();
@@ -2391,7 +2421,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if let Some(ch) = add {
         match add_glyph_artboard(app, ch, s.auto_space) {
             Ok(index) => jump = Some(index),
-            Err(error) => s.error = error,
+            Err(error) => s.fail(error),
         }
     }
     if std::mem::take(&mut s.add_all_missing) {
@@ -2400,7 +2430,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         let required = if s.coverage.is_empty() { &s.sample } else { &s.coverage };
         match add_glyph_artboards(app, required, s.auto_space) {
             Ok(first) => jump = first,
-            Err(error) => s.error = error,
+            Err(error) => s.fail(error),
         }
     }
     if let Some(index) = jump {
@@ -2409,7 +2439,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 s.opened_glyph = app.session.active().and_then(|state| state.doc.artboards.get(index)).map(|board| board.id);
                 ctx.request_repaint();
             }
-            Err(error) => s.error = error,
+            Err(error) => s.fail(error),
         }
     }
     if let Some(ext) = action {

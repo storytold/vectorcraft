@@ -164,9 +164,7 @@ pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::
 /// and its revision and settings still match.
 fn finish(app: &mut VectorcraftApp, uid: u64, ticket: &Arc<()>, drawn: Result<(Picture, String), String>) {
     let revision = app.session.active().filter(|state| state.uid == uid).map(|state| state.revision);
-    let Some(studio) = app.ui.font_studio.as_mut().filter(|studio| studio.uid == Some(uid)).or_else(|| app.ui.font_drafts.get_mut(&uid)) else {
-        return;
-    };
+    let Some(studio) = super::studio_of(app, Some(uid)) else { return };
     let Some(running) = studio.live.running.take_if(|running| Arc::ptr_eq(&running.ticket, ticket)) else { return };
     // Results arrive before the window's next frame, so it may not have seen the drawing's last change.
     if running.stale || revision != Some(running.revision) {
