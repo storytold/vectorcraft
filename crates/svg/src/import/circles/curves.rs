@@ -2,6 +2,9 @@
 //! about 15 for a radius of a million, and millions for the largest radii an SVG can give. A few
 //! bytes of path data can hold such an arc, so the curves are counted here from the radii.
 
+use std::f64::consts::PI;
+
+use kurbo::{Arc, Point, SvgArc, Vec2};
 use svgtypes::{LengthUnit, PathSegment};
 
 use super::searches::Held;
@@ -13,6 +16,10 @@ const COUNTED: u64 = 64;
 /// What a curve counts as made: usvg keeps 25 bytes for each in the path, and up to 64 while it
 /// reads the path data.
 const CURVE: u64 = SHARES * 64 / ELEMENT_BYTES;
+
+/// How far off a sum or product may be, for each unit of its size: a few times what one rounding
+/// takes.
+const ROUNDED: f64 = 1e-15;
 
 /// What usvg makes of the arcs in a shape with more than [`COUNTED`] curves.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -69,26 +76,45 @@ fn part_of_arc(radius: f64, part: f64) -> u64 {
     ((1.1163 * radius / 0.1).powf(1.0 / 6.0).max(4.0) * part).ceil() as u64
 }
 
-/// At most how many curves usvg makes of an arc between two ends that are `dx` and `dy` apart, of
-/// the radii `rx` and `ry`, turned by `turned` degrees; `large` is for the longer way around.
-fn curves_between([dx, dy]: [f64; 2], [rx, ry]: [f64; 2], turned: f64, large: bool) -> u64 {
+/// At most how many curves usvg makes of `arc`, and how far from its end the last one may stop.
+/// `off` is how far from `arc.from` the arc may start.
+fn curves_of(arc: &SvgArc, off: f64) -> (u64, f64) {
+    let (rx, ry) = (arc.radii.x.abs(), arc.radii.y.abs());
+    let (dx, dy) = (arc.to.x - arc.from.x, arc.to.y - arc.from.y);
     // An arc without a radius is a line, one as small as kurbo takes for none included. Between
     // equal ends there is nothing.
-    if rx.min(ry) <= 1e-5 || (dx == 0.0 && dy == 0.0) {
-        return 0;
+    if rx.min(ry) <= 1e-5 || (dx == 0.0 && dy == 0.0 && off == 0.0) {
+        return (0, 0.0);
     }
-    let (sin, cos) = turned.to_radians().sin_cos();
+    // kurbo finds the arc turned by the rest of whole turns, and places its curves turned by the
+    // angle as given: rounding sets the two apart when the angle is large.
+    let ((sin, cos), (sin_given, cos_given)) = ((arc.x_rotation % (2.0 * PI)).sin_cos(), arc.x_rotation.sin_cos());
+    let apart = (sin - sin_given).hypot(cos - cos_given);
     // Half the way between the ends, on a circle of the radius 1.
     let half = ((cos * dx + sin * dy) / 2.0 / rx).hypot((cos * dy - sin * dx) / 2.0 / ry);
     // Ends past the largest number have no distance.
     let half = if half.is_finite() { half } else { f64::INFINITY };
+    let off = off / rx.min(ry);
+    let (least, most) = ((half - off).max(0.0), half + off);
     // Radii too small for the ends are made larger.
-    let radius = rx.max(ry) * half.max(1.0);
-    // Ends so near one another for the radii, or numbers so large, may come out as anything.
-    let exact = half >= 1e-13 && radius <= 1e70;
-    let short = half.min(1.0).asin() / std::f64::consts::PI;
-    let part = if large { 1.0 - short } else { short };
-    part_of_arc(radius, if exact { part } else { 1.0 }).saturating_add(1)
+    let radius = rx.max(ry) * most.max(1.0);
+    let short = |half: f64| half.min(1.0).asin() / PI;
+    let part = if radius > 1e70 || !radius.is_finite() {
+        // Numbers so large may come out as anything.
+        1.0
+    } else if least >= 1e-13 {
+        if arc.large_arc { 1.0 - short(least) } else { short(most) }
+    } else if arc.large_arc || off > 0.0 || dx.hypot(dy) < 1e-100 {
+        1.0
+    } else {
+        // Of ends so near one another for the radii, rounding may make the whole ellipse, or
+        // nothing: what kurbo gives usvg tells.
+        Arc::from_svg_arc(arc).map_or(0.0, |arc| arc.sweep_angle.abs() / (2.0 * PI))
+    };
+    let curves = part_of_arc(radius, part).saturating_add(1);
+    // The curves are placed from the center, each after the one before.
+    let ends = [arc.from.x, arc.from.y, arc.to.x, arc.to.y].iter().fold(radius, |sum, v| sum + v.abs());
+    (curves, ends * curves as f64 * ROUNDED + 2.0 * radius * apart)
 }
 
 /// Of path data `d`, read up to its first fault as usvg reads it.
@@ -100,6 +126,8 @@ fn path(d: &str) -> Curves {
     // Where the path is, and where the shape it is in started. Each segment may have two vertices:
     // one after a closed shape starts with a move of its own.
     let (mut from, mut start) = ([0.0f64; 2], [0.0f64; 2]);
+    // How far from there usvg may be, after arcs: it goes on from the end of the last curve of one.
+    let (mut off, mut start_off) = (0.0f64, 0.0f64);
     let (mut vertices, mut large) = (0u64, false);
     for segment in svgtypes::PathParser::from(d).map_while(Result::ok) {
         let to = |abs: bool, x: f64, y: f64| if abs { [x, y] } else { [from[0] + x, from[1] + y] };
@@ -118,11 +146,45 @@ fn path(d: &str) -> Curves {
             PathSegment::VerticalLineTo { abs, y } => [from[0], to(abs, 0.0, y)[1]],
             PathSegment::ClosePath { .. } => start,
         };
-        let way = [end[0] - from[0], end[1] - from[1]];
-        from = end;
+        // Coordinates from here are off by as much, and by what adding to them rounds.
+        let added = if off > 0.0 { (end[0].abs() + end[1].abs() + off) * ROUNDED } else { 0.0 };
+        let moved_off = off + added;
+        let end_off = match segment {
+            PathSegment::MoveTo { abs, .. } => {
+                start_off = if abs { 0.0 } else { moved_off };
+                start_off
+            }
+            PathSegment::ClosePath { .. } => start_off,
+            // They keep the other coordinate.
+            PathSegment::HorizontalLineTo { .. } | PathSegment::VerticalLineTo { .. } => moved_off,
+            PathSegment::LineTo { abs, .. }
+            | PathSegment::CurveTo { abs, .. }
+            | PathSegment::SmoothCurveTo { abs, .. }
+            | PathSegment::Quadratic { abs, .. }
+            | PathSegment::SmoothQuadratic { abs, .. }
+            | PathSegment::EllipticalArc { abs, .. } => {
+                if abs {
+                    0.0
+                } else {
+                    moved_off
+                }
+            }
+        };
+        let (at, at_off) = (from, off);
+        (from, off) = (end, end_off);
         vertices = vertices.saturating_add(2);
-        let PathSegment::EllipticalArc { rx, ry, x_axis_rotation, large_arc, .. } = segment else { continue };
-        let curves = curves_between(way, [rx.abs(), ry.abs()], x_axis_rotation, large_arc);
+        let PathSegment::EllipticalArc { abs, rx, ry, x_axis_rotation, large_arc, sweep, .. } = segment else { continue };
+        let arc = SvgArc {
+            from: Point::new(at[0], at[1]),
+            to: Point::new(end[0], end[1]),
+            radii: Vec2::new(rx, ry),
+            x_rotation: x_axis_rotation.to_radians(),
+            large_arc,
+            sweep,
+        };
+        // Both ends of a relative arc are off alike.
+        let (curves, last_off) = curves_of(&arc, if abs { at_off } else { added });
+        off += last_off;
         vertices = vertices.saturating_add(curves);
         if curves > COUNTED {
             large = true;

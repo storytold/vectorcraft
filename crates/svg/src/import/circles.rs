@@ -425,18 +425,19 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
     let measure = Measure::new(xml);
     // Without a resource, usvg makes each element once, but may copy its long values, make many
     // curves of it, or make a clip path or filter for it.
+    let has_filter = |n: XNode| attribute(n, "filter").is_some() || attribute(n, "style").is_some_and(|style| style.contains("filter"));
     let counts = |n: &XNode| match svg_name(*n) {
         Some("pattern" | "mask" | "clipPath" | "filter" | "marker" | "linearGradient" | "radialGradient") => true,
         Some("use" | "svg" | "textPath") => true,
         Some(name) => {
-            let filters = attribute(*n, "filter").is_some() || attribute(*n, "style").is_some_and(|style| style.contains("filter"));
             // With any relative radius as large as it can be.
-            filters || (name == "image" && is_cut_off(*n)) || (is_shape(name) && Curves::of(*n, curves::Base::MOST) != Curves::default())
+            has_filter(*n) || (name == "image" && is_cut_off(*n)) || (is_shape(name) && Curves::of(*n, curves::Base::MOST) != Curves::default())
         }
         None => false,
     };
     let filters = measure.rules().iter().flat_map(|rule| &rule.declarations).any(|d| d.name == "filter");
-    if !filters && !elements.iter().skip(1).any(counts) {
+    // The `<svg>` itself only counts for its filter.
+    if !filters && !has_filter(xml.root_element()) && !elements.iter().skip(1).any(counts) {
         return Some(Reuse::default());
     }
     let held = Held::new(&measure, xml.root_element());
@@ -887,8 +888,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                 let shows = svg_name(step.node) == Some("use");
                 let marked = takes.iter().any(|(prop, giver)| *prop >= PAINTS && self.may_mark(at, *prop, *giver));
                 for (prop, giver) in takes {
-                    let mut taking =
-                        if shows { Times { looked_up: times, level: height, ..Times::default() } } else { Times::used(times, height) };
+                    let mut taking = if shows { Times { looked_up: times, level: height, ..Times::default() } } else { Times::used(times, height) };
                     taking.lent = shows || marked;
                     if prop == MARKER_MID {
                         taking.used = times.saturating_mul(self.drawn_mid(step.node));
@@ -2452,6 +2452,20 @@ mod tests {
         assert_eq!(compared(format!("{marker}{path}{nested}")), 8000 * 2001 / 4096);
     }
 
+    /// The filters of the `<svg>` itself count, also when nothing in it has any.
+    #[test]
+    fn the_filters_of_the_svg_itself_count() {
+        let functions = "blur(1) ".repeat(4000);
+        let compared = |given: &str| {
+            let text = format!("<svg xmlns='http://www.w3.org/2000/svg' width='2' height='2' {given}><rect/></svg>");
+            measure(&roxmltree::Document::parse(&text).unwrap()).unwrap().listed.compared()
+        };
+        assert_eq!(compared(""), 0);
+        for given in [format!("filter='{functions}'"), format!("style='filter:{functions}'")] {
+            assert_eq!(compared(&given), 4000 * 4000 / 4096);
+        }
+    }
+
     #[test]
     fn the_dashes_of_a_shape_count_for_each_marker() {
         let marked = |dashes: usize| {
@@ -2551,6 +2565,15 @@ mod tests {
         // It makes as many as the part of the ellipse between the ends takes.
         assert_eq!(counted("<path d='M0 0A1e12 1e12 0 0 0 100 0'/>"), (0, 0));
         assert!((900..1000).contains(&made("<path d='M0 0A1e30 1e30 0 1 0 1e30 0'/>")));
+        // Also between ends that nearly meet for the radii, by the shorter way and by the longer one.
+        for sweep in [0, 1] {
+            assert_eq!(counted(&format!("<path d='M0 0A1e30 1e30 0 0 {sweep} 100 0'/>")), (0, 0), "{sweep}");
+            assert!(made(&format!("<path d='M0 0A1e30 1e30 0 1 {sweep} 100 0'/>")) > 1000, "{sweep}");
+        }
+        // The whole turns of a very large rotation are taken off as kurbo does.
+        assert!(made("<path d='M0 0A1e4 1e42 3128693878300103104 0 1 2e4 0'/>") > 1000);
+        // The curves of a large arc stop near its end, so one back to that end may go all around.
+        assert!(made("<path d='M0 0A1e22 1e22 0 0 0 1e22 0A1e30 1e30 0 1 0 1e22 0'/>") > 1000);
         assert_eq!(counted("<path d='M0 0A1e6 1e6 0 0 0 1e6 0 M9 9a5 5 0 1 0 -5 5 a0 1e30 0 0 0 1 1'/>"), (0, 0));
         for shape in ["circle r='1e30'", "ellipse rx='1' ry='1e30'", "rect width='1e38' height='1e38' rx='1e30'"] {
             assert!((1000..1200).contains(&made(&format!("<{shape}/>"))), "{shape}");
