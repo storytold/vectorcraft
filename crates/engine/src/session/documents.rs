@@ -15,6 +15,16 @@ pub(super) struct HistoryFontPoll {
     range: (NodeId, usize, usize),
 }
 
+/// An open document replaced by a copy laid out in the fonts now ([`Session::lend_layout`]).
+pub(super) struct LentLayout {
+    /// Its uid.
+    document: u64,
+    /// The document as it was.
+    kept: Arc<Document>,
+    /// The copy in its place.
+    lent: Arc<Document>,
+}
+
 impl Session {
     /// A session with no document open, the default preferences and the Selection tool. It also
     /// installs the hooks the document and effects crates call back into: the loader and file reader
@@ -512,16 +522,59 @@ impl Session {
         format!("Untitled-{}", self.untitled_counter)
     }
 
-    /// Look up the font names that `doc`, a copy about to be written, still has as its file gave them
-    /// ([`Document::unresolved_fonts`]), and measure its type in those fonts. The open document and
-    /// its interaction stay as they are. A save has waited for the installed fonts by now
+    /// Lay out `doc`, a copy about to be written, in the fonts now, as [`Session::poll_fonts`] does an
+    /// open document: its type when it was measured before the fonts last changed, and the font names
+    /// it still has as its file gave them ([`Document::unresolved_fonts`]). The open document and its
+    /// interaction stay as they are. A save has waited for the installed fonts by now
     /// ([`Session::finish_fonts`]); a recovery copy made without them, as the app closes, keeps the
     /// names the file gave, and its details list them.
-    pub(crate) fn resolve_fonts_to_write(doc: &mut Arc<Document>) {
-        if !doc.unresolved_fonts.is_empty() && Self::resolve_fonts_if_read(Arc::make_mut(doc)) {
-            for note in Self::refresh_text_bounds_after_font_load(Arc::make_mut(doc), true) {
-                log::warn!("{note}");
-            }
+    pub(crate) fn lay_out_to_write(doc: &mut Arc<Document>) {
+        let fonts = vectorcraft_text::FontDb::global();
+        let unresolved = !doc.unresolved_fonts.is_empty() && !fonts.answers_without_installed();
+        if !unresolved && doc.type_measured.get() == cmd::fonts::generation() {
+            return;
+        }
+        let kept = doc.clone();
+        // It can be a document in the back, which has composite fonts of its own.
+        let _lent = fonts.lend_document_composite_fonts(&kept.composite_fonts);
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(kept.coord_limit());
+        let laid_out = crate::guard::catch_panic(|| {
+            measure_type(doc);
+            sample_repeaters(doc, &mut Default::default(), &mut None, cmd::repeater::RenderInputs::Fonts)
+        });
+        match laid_out {
+            Ok(Ok(Some(sampled))) => *doc = sampled,
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => log::warn!("Repeater backdrops are written with their previous samples: {e}"),
+            // A panic (a bug) leaves the copy as it was.
+            Err(_) => *doc = kept.clone(),
+        }
+        // The open document may still be `kept`: it is marked when it is laid out itself.
+        if !Arc::ptr_eq(doc, &kept) {
+            doc.type_measured.set(cmd::fonts::generation());
+        }
+    }
+
+    /// While something under way keeps the active document from being laid out in the fonts now
+    /// ([`Session::poll_fonts`]), put a copy laid out in them in its place for a query to read. `None`
+    /// when it is laid out in them already; else [`Session::return_layout`] puts the document back.
+    pub(super) fn lend_layout(&mut self) -> Option<LentLayout> {
+        let st = self.active_mut()?;
+        let mut lent = st.doc.clone();
+        Self::lay_out_to_write(&mut lent);
+        if Arc::ptr_eq(&lent, &st.doc) {
+            return None;
+        }
+        let kept = std::mem::replace(&mut st.doc, lent.clone());
+        Some(LentLayout { document: st.uid, kept, lent })
+    }
+
+    /// Put back the document that [`Session::lend_layout`] replaced.
+    pub(super) fn return_layout(&mut self, layout: LentLayout) {
+        if let Some(st) = self.document_mut(layout.document)
+            && Arc::ptr_eq(&st.doc, &layout.lent)
+        {
+            st.doc = layout.kept;
         }
     }
 
@@ -1073,12 +1126,28 @@ fn sets_in_any(t: &TextObject, names: &HashSet<String>) -> bool {
 fn measure_document(st: &mut DocState, now: u64) -> bool {
     // Outside a command, or for a document in the back, the limit set is not this document's.
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
-    let resolves = !st.doc.unresolved_fonts.is_empty() && !vectorcraft_text::FontDb::global().answers_without_installed();
+    // The canvas redraws type in the fonts now either way: a face may draw differently in the
+    // same measurements.
+    st.revision += 1;
+    let mut changed = false;
+    st.change_unsaved(|doc| changed = measure_type(doc));
+    let sampled_changed = refresh_repeaters(st, cmd::repeater::RenderInputs::Fonts).unwrap_or_else(|e| {
+        log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
+        false
+    });
+    st.doc.type_measured.set(now);
+    changed || sampled_changed
+}
+
+/// Measure the type of `doc` in the fonts now, with the font names it still has as its file gave them
+/// looked up first ([`Document::unresolved_fonts`]) → whether it changed ([`measure_document`]).
+fn measure_type(doc: &mut Arc<Document>) -> bool {
+    let resolves = !doc.unresolved_fonts.is_empty() && !vectorcraft_text::FontDb::global().answers_without_installed();
     if resolves {
-        st.change_unsaved(|doc| resolve_fonts(Arc::make_mut(doc)));
+        resolve_fonts(Arc::make_mut(doc));
     }
     let mut trees = vec![];
-    for (i, tree) in text_trees(&st.doc).enumerate() {
+    for (i, tree) in text_trees(doc).enumerate() {
         let mut tree = tree.clone();
         if remeasure_tree(&mut tree) {
             trees.push((i, tree));
@@ -1086,80 +1155,69 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     }
     // Cancel in pattern editing mode puts back the pattern's art from before editing.
     let mut original = vec![];
-    for (i, art) in st.doc.pattern_edit.iter().filter_map(|e| e.original.as_ref()).flat_map(|p| p.art.iter()).enumerate() {
+    for (i, art) in doc.pattern_edit.iter().filter_map(|e| e.original.as_ref()).flat_map(|p| p.art.iter()).enumerate() {
         let mut art = art.clone();
         if remeasure_tree(&mut art) {
             original.push((i, art));
         }
     }
-    // The canvas redraws type in the fonts now either way: a face may draw differently in the
-    // same measurements.
-    st.revision += 1;
-    let changed = !(trees.is_empty() && original.is_empty());
-    let before = st.doc.clone();
-    st.change_unsaved(|doc| {
-        if !changed {
-            return;
+    if trees.is_empty() && original.is_empty() {
+        return resolves;
+    }
+    let before = doc.clone();
+    let d = Arc::make_mut(doc);
+    let mut trees = trees.into_iter().peekable();
+    for (i, tree) in text_trees_mut(d).enumerate() {
+        if let Some((_, measured)) = trees.next_if(|(j, _)| *j == i) {
+            *tree = measured;
         }
-        let d = Arc::make_mut(doc);
-        let mut trees = trees.into_iter().peekable();
-        for (i, tree) in text_trees_mut(d).enumerate() {
-            if let Some((_, measured)) = trees.next_if(|(j, _)| *j == i) {
-                *tree = measured;
+    }
+    if let Some(p) = d.pattern_edit.as_mut().and_then(|e| e.original.as_mut()) {
+        for (i, art) in original {
+            if let Some(slot) = p.art.get_mut(i) {
+                *slot = art;
             }
         }
-        if let Some(p) = d.pattern_edit.as_mut().and_then(|e| e.original.as_mut()) {
-            for (i, art) in original {
-                if let Some(slot) = p.art.get_mut(i) {
-                    *slot = art;
-                }
-            }
+    }
+    // Inline graphics take their size from their symbols' art, measured above.
+    d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+    // As after an edit: area type follows its wrap objects, threads with a frame that changed
+    // flow again, and the symbol or opacity mask being edited takes what its editing layer
+    // has now.
+    cmd::textwrap::refresh(&before, d);
+    if !d.text_threads.is_empty() {
+        cmd::fileio::reflow_threads_keeping_file_fonts(&before, d);
+    }
+    // Measuring is not an edit of the symbol: leaving with no edit still takes the entering
+    // step back.
+    let edited = d.symbol_edit.as_ref().map(|e| e.changed);
+    let symbol_art = |d: &Document| d.symbol_edit.as_ref().and_then(|e| d.symbols.iter().find(|x| x.name == e.symbol)).map(|x| x.art.clone());
+    let old_art = symbol_art(d);
+    if d.symbol_edit.is_some() {
+        let mut staged = d.clone();
+        match cmd::symboledit::sync(&before, &mut staged, &mut cmd::textwrap::WrapRefreshBudget::new()) {
+            Ok(_) => *d = staged,
+            Err(e) => log::warn!("the symbol being edited keeps its type as measured before: {e}"),
         }
-        // Inline graphics take their size from their symbols' art, measured above.
+    }
+    // When that changes the symbol (its area type took new wrap shapes), its inline graphics
+    // follow it and the threads they are in flow again, as after an edit.
+    if let (Some(old), Some(new)) = (&old_art, &symbol_art(d))
+        && !Arc::ptr_eq(old, new)
+    {
+        let synced = d.clone();
         d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
-        // As after an edit: area type follows its wrap objects, threads with a frame that changed
-        // flow again, and the symbol or opacity mask being edited takes what its editing layer
-        // has now.
-        cmd::textwrap::refresh(&before, d);
         if !d.text_threads.is_empty() {
-            cmd::fileio::reflow_threads_keeping_file_fonts(&before, d);
+            cmd::fileio::reflow_threads_keeping_file_fonts(&synced, d);
         }
-        // Measuring is not an edit of the symbol: leaving with no edit still takes the entering
-        // step back.
-        let edited = d.symbol_edit.as_ref().map(|e| e.changed);
-        let symbol_art = |d: &Document| d.symbol_edit.as_ref().and_then(|e| d.symbols.iter().find(|x| x.name == e.symbol)).map(|x| x.art.clone());
-        let old_art = symbol_art(d);
-        if d.symbol_edit.is_some() {
-            let mut staged = d.clone();
-            match cmd::symboledit::sync(&before, &mut staged, &mut cmd::textwrap::WrapRefreshBudget::new()) {
-                Ok(_) => *d = staged,
-                Err(e) => log::warn!("the symbol being edited keeps its type as measured before: {e}"),
-            }
-        }
-        // When that changes the symbol (its area type took new wrap shapes), its inline graphics
-        // follow it and the threads they are in flow again, as after an edit.
-        if let (Some(old), Some(new)) = (&old_art, &symbol_art(d))
-            && !Arc::ptr_eq(old, new)
-        {
-            let synced = d.clone();
-            d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
-            if !d.text_threads.is_empty() {
-                cmd::fileio::reflow_threads_keeping_file_fonts(&synced, d);
-            }
-        }
-        if let (Some(e), Some(edited)) = (d.symbol_edit.as_mut(), edited) {
-            e.changed = edited;
-        }
-        if d.mask_edit.is_some() {
-            cmd::maskedit::sync(d);
-        }
-    });
-    let sampled_changed = refresh_repeaters(st, cmd::repeater::RenderInputs::Fonts).unwrap_or_else(|e| {
-        log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
-        false
-    });
-    st.doc.type_measured.set(now);
-    resolves || changed || sampled_changed
+    }
+    if let (Some(e), Some(edited)) = (d.symbol_edit.as_mut(), edited) {
+        e.changed = edited;
+    }
+    if d.mask_edit.is_some() {
+        cmd::maskedit::sync(d);
+    }
+    true
 }
 
 impl DocState {
@@ -1235,31 +1293,36 @@ fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
 }
 
 /// Refresh what the Repeaters of `st`'s document store of their boundaries after `inputs` changed →
-/// whether the document changed. Stage sampling and everything it invalidates together, outside
-/// edit history.
+/// whether the document changed, outside edit history.
 pub(super) fn refresh_repeaters(st: &mut DocState, inputs: cmd::repeater::RenderInputs) -> Result<bool> {
-    let mut sampled = st.doc.clone();
     let mut selection = st.selection.clone();
     let mut inline = st.inline_resolved.clone();
-    super::edit::refresh_repeater_dependents(
-        &mut sampled,
-        &mut selection,
-        &mut inline,
-        &st.doc,
-        &HashSet::new(),
-        &mut cmd::textwrap::WrapRefreshBudget::new(),
-        Some(inputs),
-    )?;
-    if Arc::ptr_eq(&sampled, &st.doc) {
-        return Ok(false);
-    }
-    if let (Some(before), Some(after)) = (&st.doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
-        after.changed = before.changed;
-    }
+    let Some(sampled) = sample_repeaters(&st.doc, &mut selection, &mut inline, inputs)? else { return Ok(false) };
     st.change_unsaved(|doc| *doc = sampled);
     st.selection = selection;
     st.inline_resolved = inline;
     Ok(true)
+}
+
+/// `doc` with what its Repeaters store of their boundaries refreshed after `inputs` changed, `None`
+/// when that is as it was. Stage sampling and everything it invalidates together. `selection` and
+/// `inline` are what the document's state holds of it ([`DocState::selection`]).
+fn sample_repeaters(
+    doc: &Arc<Document>,
+    selection: &mut crate::Selection,
+    inline: &mut Option<cmd::inline::Resolved>,
+    inputs: cmd::repeater::RenderInputs,
+) -> Result<Option<Arc<Document>>> {
+    let mut sampled = doc.clone();
+    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
+    super::edit::refresh_repeater_dependents(&mut sampled, selection, inline, doc, &HashSet::new(), &mut wrap, Some(inputs))?;
+    if Arc::ptr_eq(&sampled, doc) {
+        return Ok(None);
+    }
+    if let (Some(before), Some(after)) = (&doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
+        after.changed = before.changed;
+    }
+    Ok(Some(sampled))
 }
 
 /// Measure the type in tree `n` (opacity mask art included) in the fonts now → whether any of it

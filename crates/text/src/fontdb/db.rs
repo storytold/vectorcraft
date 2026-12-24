@@ -82,6 +82,8 @@ impl FontDb {
             catalog: Arc::new(catalog),
             no_installed: std::sync::OnceLock::new(),
             stood_in: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            scan_asked: Default::default(),
             documents: RwLock::new(Vec::new()),
             file_faces: RwLock::new(super::FileFaces::default()),
             canonical_cache: Mutex::new(CanonicalNames::new()),
@@ -581,12 +583,11 @@ impl FontDb {
     }
 
     /// Catalog the installed fonts on a background thread, so the first lookup by family name
-    /// (opening a file, the font menus) doesn't wait for the scan. A no-op once they are
-    /// cataloged, and on wasm.
+    /// (opening a file, the font menus) doesn't wait for the scan. A no-op once this or a lookup
+    /// that doesn't wait has started it, and on wasm.
     pub fn scan_in_background(&'static self) {
-        // A failed spawn leaves the scan to the first lookup that needs it.
-        #[cfg(not(target_arch = "wasm32"))]
-        self.catalog().scan_in_background();
+        // A failed spawn leaves the scan to the first lookup that waits for it.
+        self.start_first_scan();
     }
 
     /// Scan the font folders again (fonts installed or removed since), cataloging the faces

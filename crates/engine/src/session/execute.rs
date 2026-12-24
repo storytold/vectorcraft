@@ -237,10 +237,16 @@ impl Session {
         let restoration = self.replaying && params[cmd::fileio::RESTORED_SELECTION] == true && cmd::fileio::restores_selection(id);
         let was_restoring = self.restoring_selection;
         self.restoring_selection |= restoration;
+        // A query that writes the document as it looks reads it laid out in the fonts now, also
+        // while an interaction keeps the document on show from being.
+        let layout = if crate::command_sets::reads_layout(id) { self.lend_layout() } else { None };
         let r = self.revealing(|s| {
             let saved = s.replaying;
             cmd::reading_saved_step(saved, || s.execute_unwatched(id, params, run_spec, preview))
         });
+        if let Some(layout) = layout {
+            self.return_layout(layout);
+        }
         self.restoring_selection = was_restoring;
         if r.is_err()
             && let Some(poll) = history_font_poll

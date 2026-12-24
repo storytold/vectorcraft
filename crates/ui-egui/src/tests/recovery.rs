@@ -740,6 +740,35 @@ fn a_copy_found_gone_while_copies_wait_is_written_again_afterward() {
     vectorcraft_plugins::registry::remove(FILTER);
 }
 
+/// A copy found gone while its document is still being written is written again once that ends, not
+/// left to the next round.
+#[test]
+fn a_copy_found_gone_while_its_document_is_written_is_written_again_afterward() {
+    let store = Arc::new(MemoryStore::without_locks());
+    let mut app = app_with(&store, on_the_worker());
+    app.session.prefs.autosave_recovery = false;
+    app.run("file.recovery.save", json!({})).unwrap();
+    background::wait_all(&mut app);
+    assert_eq!(copies(&store), 1);
+    recovery::frame(&mut app, 0.0);
+    store.set_now(1_000_000 + 400);
+    let mut other = VectorcraftApp::new(Session::new(), Services { recovery_store: Some(store.clone()), ..Default::default() });
+    other.run("file.recovery.discard", json!({})).unwrap();
+    store.set_now(1_000_000 + 410);
+    let uid = app.session.active().unwrap().uid;
+    let (release, wait) = std::sync::mpsc::channel();
+    let work = move |_: background::Writer| wait.recv().map_err(|e| e.to_string());
+    background::run(&mut app, true, String::new(), Some(uid), work, |_, r| r).unwrap();
+    recovery::frame(&mut app, 410.0);
+    assert_eq!(app.background.jobs.len(), 1, "the document is still being written");
+    release.send(json!(null)).unwrap();
+    background::wait_all(&mut app);
+    assert_eq!(copies(&store), 0);
+    recovery::frame(&mut app, 411.0);
+    background::wait_all(&mut app);
+    assert_eq!(copies(&store), 1, "the copy found gone is written once the document can be");
+}
+
 /// Exercise the real startup caller and the dialog host, with timed saves off. A copy-only
 /// draft is not a destructive choice, including for automation and in a mixed recovery queue.
 #[test]

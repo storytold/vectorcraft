@@ -273,6 +273,24 @@ pub fn writes_artwork(id: &str) -> bool {
     WRITES_ARTWORK.iter().any(|start| id.starts_with(start)) && !id.starts_with("document.exportPresets") && id != "document.exportSettings"
 }
 
+/// Queries, beside [`writes_artwork`]'s, whose reply holds or draws the document as it is laid out.
+const READS_LAYOUT: &[&str] = &[
+    "cut.dryRun",
+    "cut.preview",
+    "document.compare",
+    "document.json",
+    "document.preflight",
+    "document.serialize",
+    "print.preview",
+    "webExport.optimizeToFileSize",
+];
+
+/// Is engine command `id` a query that writes out, holds or draws the document as it is laid out? It
+/// changes nothing in the document, so it can read a copy laid out in the fonts now.
+pub(crate) fn reads_layout(id: &str) -> bool {
+    READS_LAYOUT.contains(&id) || (writes_artwork(id) && find_command(id).is_some_and(|spec| !spec.journal))
+}
+
 /// Does engine command `id` wait for the installed fonts' first scan when type has been laid out
 /// without them ([`crate::Session::awaits_fonts`])? Every command that can edit, save, export or
 /// print does; queries that only read, selecting, and opening and closing documents do not.

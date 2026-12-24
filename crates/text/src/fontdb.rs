@@ -127,6 +127,9 @@ pub struct FontDb {
     no_installed: std::sync::OnceLock<Arc<Catalog>>,
     /// Whether a lookup was answered without the installed fonts ([`FontDb::answers_without_installed`]).
     stood_in: std::sync::atomic::AtomicBool,
+    /// Whether the first scan was started in the background ([`FontDb::scan_in_background`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    scan_asked: std::sync::atomic::AtomicBool,
     /// The faces open documents use from font files where they are ([`FontDb::use_document_fonts`]).
     documents: RwLock<Vec<document::DocumentFace>>,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,

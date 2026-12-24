@@ -82,8 +82,11 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     }
     if !(app.recovery.lost.is_empty() && app.recovery.left_out.is_empty()) && !app.session.plugin_calls_open() {
         let waiting = waiting_for_fonts(app);
-        let mut ready: Vec<u64> = app.recovery.lost.extract_if(.., |uid| !waiting.contains(uid)).collect();
-        ready.extend(app.recovery.left_out.extract_if(.., |uid| !waiting.contains(uid)));
+        // One whose save or last copy is still being written stays listed until that ends: [`write`]
+        // starts no copy of it meanwhile.
+        let writable = |uid: &mut u64| !waiting.contains(uid) && !app.background.running_for(*uid);
+        let mut ready: Vec<u64> = app.recovery.lost.extract_if(.., writable).collect();
+        ready.extend(app.recovery.left_out.extract_if(.., writable));
         if !ready.is_empty()
             && let Some(store) = recovery::store(&app.session)
         {

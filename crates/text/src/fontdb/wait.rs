@@ -98,15 +98,25 @@ impl Drop for Loading {
 impl FontDb {
     /// Whether lookups on this thread answer without the installed fonts now: the thread does not
     /// wait for their first scan ([`FontWait::not_waiting`]), which has not ended. What is made from
-    /// such an answer is out of date once the scan ends ([`FontDb::generation`] changes then).
+    /// such an answer is out of date once the scan ends ([`FontDb::generation`] changes then). The
+    /// first one starts the scan unless it was started before; a scan that failed is not started
+    /// again here, whoever wants the fonts then asks the catalog.
     pub fn answers_without_installed(&self) -> bool {
         if self.installed_fonts_ready() || !CURRENT.try_with(|c| c.borrow().skips).unwrap_or(false) {
             return false;
         }
         self.stood_in.store(true, Ordering::Release);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.catalog().scan_in_background();
+        self.start_first_scan();
         true
+    }
+
+    /// Start the installed fonts' first scan on a background thread, unless this did before. Does
+    /// nothing on wasm.
+    pub(super) fn start_first_scan(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.scan_asked.swap(true, Ordering::AcqRel) {
+            self.catalog().scan_in_background();
+        }
     }
 
     /// Whether some lookup was answered without the installed fonts
@@ -189,6 +199,35 @@ mod tests {
             assert_eq!(canonical(&db), (FAMILY.to_string(), "Regular".to_string()));
             assert_eq!(db.face(FAMILY, "Regular").unwrap().family, FAMILY);
         });
+    }
+
+    /// Drawing type looks fonts up all the time: that must not run a scan that keeps failing over and
+    /// over.
+    #[test]
+    fn lookups_that_do_not_wait_leave_a_failed_scan_alone() {
+        let (_release, held) = std::sync::mpsc::channel::<()>();
+        let (first, held) = (AtomicBool::new(true), std::sync::Mutex::new(held));
+        let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs_and_lister(
+            Vec::new(),
+            Arc::new(move || {
+                // A second scan stays under way until the test ends.
+                if !first.swap(false, Ordering::AcqRel) {
+                    let _ = held.lock().unwrap().recv();
+                }
+                panic!("this scan fails, as the test wants")
+            }),
+        )));
+        let look_up = move || FontWait::default().not_waiting().run(|| db.answers_without_installed());
+        // Each scan under way holds the catalog, from before its thread starts.
+        let holders = Arc::strong_count(db.catalog());
+        let (tell, told) = std::sync::mpsc::channel();
+        db.catalog().notify_scan_failure(move || {
+            // The scan that failed holds the catalog here, and another could start.
+            let answers = look_up() && look_up();
+            let _ = tell.send((answers, Arc::strong_count(db.catalog())));
+        });
+        assert!(look_up(), "the first lookup starts the scan");
+        assert_eq!(told.recv(), Ok((true, holders + 1)), "a lookup started another scan");
     }
 
     /// A font a document uses from a file of its own is there whether or not the installed ones are.

@@ -42,7 +42,7 @@ use super::{
 mod commands;
 mod control;
 mod files;
-mod fonts;
+pub(crate) mod fonts;
 mod frame;
 mod input;
 mod links;
@@ -285,6 +285,8 @@ impl VectorcraftApp {
             screen_pick: craft::color_ui::ui::ScreenPick::new(),
             font_watch: None,
             fonts_changed: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            scan_retry: Default::default(),
             font_preview_owner: None,
             background: Default::default(),
             opening: Default::default(),
@@ -749,6 +751,7 @@ impl VectorcraftApp {
         if self.font_watch.is_none() {
             self.watch_fonts(ctx);
         }
+        self.retry_font_scan(ctx, now);
         self.follow_fonts();
         file_asks::poll(self);
         io::save::pump(self, ctx);
