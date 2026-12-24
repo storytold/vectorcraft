@@ -7,20 +7,30 @@
 use super::document::slot_of;
 use super::ops::appearance_from_art_style;
 use super::types::{INSTANCE_CHANGES_LEFT_OUT, MAX_NODES, line_width};
-use super::{Appearance, AppearanceItem, Arc, BlendMode, CustomArrowhead, HashMap, Knockout, Node, NodeId, NodeKind, Obj, Paint, Reader, V};
+use super::{Appearance, AppearanceItem, Arc, BlendMode, CustomArrowhead, HashMap, HashSet, Knockout, Node, NodeId, NodeKind, Obj, Paint, Reader, V};
 use crate::import::ai::style::{ArtStyle, StyleItem};
 use vectorcraft_doc::{MAX_DEPTH, SymbolOverride, symbol_overrides};
 
 const DYNAMIC: &str = "AI19SymbolAppearanceOverride";
 const PART_ID: &str = "AI19SymbolIDKey";
 /// An instance's changes to its symbol's parts.
-pub(super) const CHANGES: &str = "AI19SymbolAppearanceMap";
+const CHANGES: &str = "AI19SymbolAppearanceMap";
 /// Symbols that stand in for the ones nested in the art, for one instance.
 const REPLACED: &str = "AI19SymbolOverriddenSymbolMap";
 
 /// The objects of a symbol's art by their ids in the file: each one's path, as
 /// [`SymbolOverride::path`] gives it (`None` for an id that several objects have).
 pub(super) type Parts = HashMap<String, Option<Vec<u32>>>;
+
+/// The changes of one instance, as [`Reader::overrides_of`] reads them.
+#[derive(Default)]
+struct Changes {
+    list: Vec<SymbolOverride>,
+    /// The paths of the parts the file gives a style there, read or not.
+    named: HashSet<Vec<u32>>,
+    /// `list` is all of the changes.
+    whole: bool,
+}
 
 /// The paths in symbol art `art` of the objects `ids` names. An object no path reaches is left out,
 /// and so is one after type in its group or after the type in a group round it: the import takes a
@@ -30,7 +40,7 @@ pub(super) fn part_paths(art: &Node, ids: Vec<(NodeId, String)>) -> Parts {
     /// Whether the groups of `n` stay as they are nested.
     fn walk(n: &Node, path: &mut Vec<u32>, ids: &HashMap<NodeId, String>, out: &mut Parts) -> bool {
         if let Some(id) = ids.get(&n.id) {
-            out.entry(id.clone()).and_modify(|p| *p = None).or_insert_with(|| Some(path.clone()));
+            out.insert(id.clone(), Some(path.clone()));
         }
         if !matches!(n.kind, NodeKind::Group { .. }) {
             return true;
@@ -51,8 +61,28 @@ pub(super) fn part_paths(art: &Node, ids: Vec<(NodeId, String)>) -> Parts {
         }
         true
     }
+    let ids: HashMap<NodeId, String> = ids.into_iter().collect();
     let mut out = Parts::new();
-    if walk(art, &mut vec![], &ids.into_iter().collect(), &mut out) { out } else { Parts::new() }
+    if !walk(art, &mut vec![], &ids, &mut out) {
+        return Parts::new();
+    }
+    // An object without a path (after type, in a compound path or an opacity mask) counts as one
+    // that has the id too.
+    let mut owners: HashMap<&str, usize> = HashMap::new();
+    let mut todo = vec![art];
+    while let Some(n) = todo.pop() {
+        if let Some(id) = ids.get(&n.id) {
+            *owners.entry(id.as_str()).or_default() += 1;
+        }
+        todo.extend(n.children().into_iter().flatten().map(Arc::as_ref));
+        todo.extend(n.extras().mask.as_ref().map(|m| m.art.as_ref()));
+    }
+    for (id, path) in &mut out {
+        if owners.get(id.as_str()).is_some_and(|n| *n > 1) {
+            *path = None;
+        }
+    }
+    out
 }
 
 /// Does dictionary `o` hold something under `key`, other than an empty dictionary?
@@ -75,7 +105,9 @@ impl Reader<'_> {
     }
 
     /// The changes that dictionary `o` gives the symbol instance just read. The instance leaves out
-    /// a change that isn't read, with a note ([`INSTANCE_CHANGES_LEFT_OUT`]).
+    /// a change that isn't read, with a note ([`INSTANCE_CHANGES_LEFT_OUT`]). A change it already has
+    /// from the entry VectorCraft writes goes only when `o` is known to give its part a style: it
+    /// stays when `o` can't be read or gives a style to an id whose part isn't known.
     pub(super) fn instance_changes(&mut self, o: &Obj) {
         let (changed, replaced) = (holds(o, CHANGES), holds(o, REPLACED));
         if !changed && !replaced {
@@ -88,10 +120,12 @@ impl Reader<'_> {
             // The symbols are all read once the layers start, so an instance in a symbol's art
             // can't be matched to its symbol's parts yet.
             let read = o.obj(CHANGES).filter(|_| self.symbol.is_none()).and_then(|map| self.overrides_of(map, &symbol, k));
-            let (list, whole) = read.unwrap_or_default();
+            let Changes { list, named, whole } = read.unwrap_or_default();
             all &= whole;
-            if let Some(n) = self.last_object().filter(|_| !list.is_empty()) {
-                n.extras_mut().symbol_overrides = list;
+            if let Some(n) = self.last_object().filter(|n| !list.is_empty() || !n.extras().symbol_overrides.is_empty()) {
+                let kept = &mut n.extras_mut().symbol_overrides;
+                kept.retain(|c| !named.contains(&c.path));
+                kept.extend(list);
             }
         }
         if !all {
@@ -99,33 +133,31 @@ impl Reader<'_> {
         }
     }
 
-    /// The overrides that `map` ([`CHANGES`]) gives an instance of `symbol` scaled `k` times, and
-    /// whether they are all the changes in it. `None` when none of it is read.
-    fn overrides_of(&self, map: &Obj, symbol: &str, k: f64) -> Option<(Vec<SymbolOverride>, bool)> {
+    /// The overrides that `map` ([`CHANGES`]) gives an instance of `symbol` scaled `k` times.
+    /// `None` when none of it is read.
+    fn overrides_of(&self, map: &Obj, symbol: &str, k: f64) -> Option<Changes> {
         if !k.is_finite() || k <= 0.0 {
             return None;
         }
         let art = &self.doc.symbols.iter().find(|s| s.name == symbol).filter(|s| s.dynamic)?.art;
         let parts = self.symbol_parts.get(symbol)?;
-        let read = |key: &str, value: &[V]| {
-            let path = parts.get(key)?.as_ref()?;
+        let read = |path: &Vec<u32>, value: &[V]| {
             let [V::Obj(style)] = value else { return None };
             let name = style.get("ArtStyle")?.iter().find_map(|v| if let V::Str(s) = v { Some(self.names.quiet(s)) } else { None })?;
             let change = part_change(symbol_overrides::part(art, path)?, self.styles.get(&name)?, &self.arrowheads, k)?;
             Some(SymbolOverride { path: path.clone(), ..change })
         };
-        let mut list = Vec::new();
-        let mut whole = map.content.is_empty();
-        let mut seen = std::collections::HashSet::new();
+        let mut out = Changes { whole: map.content.is_empty(), ..Changes::default() };
         for (key, value) in &map.entries {
             // The first entry of a part listed again stays.
-            match key.as_deref().filter(|key| seen.insert(*key)).and_then(|key| read(key, value)) {
+            let path = key.as_deref().and_then(|key| parts.get(key)?.as_ref()).filter(|path| out.named.insert(path.to_vec()));
+            match path.and_then(|path| read(path, value)) {
                 Some(change) if change.is_empty() => {}
-                Some(change) => list.push(change),
-                None => whole = false,
+                Some(change) => out.list.push(change),
+                None => out.whole = false,
             }
         }
-        Some((list, whole))
+        Some(out)
     }
 }
 
@@ -163,9 +195,11 @@ fn part_change(part: &Node, st: &ArtStyle, arrowheads: &HashMap<String, Option<A
             s.width = line_width(*width);
         }
     }
-    let (opacity, blend, isolate, knockout) = st.transparency.unwrap_or((1.0, BlendMode::Normal, false, Knockout::Off));
-    // The reader keeps these two on groups only: they don't change how one path paints.
-    if matches!(part.kind, NodeKind::Group { .. }) && (isolate != part.isolate || (knockout == Knockout::On) != (part.knockout == Knockout::On)) {
+    let (opacity, blend, isolate, _) = st.transparency.unwrap_or((1.0, BlendMode::Normal, false, Knockout::Off));
+    // The reader keeps these two on groups only: they don't change how one path paints. A style
+    // without transparency doesn't tell a group's Off from its Neutral.
+    let knockout = st.transparency.map_or(part.knockout != Knockout::On, |(.., knockout)| knockout == part.knockout);
+    if matches!(part.kind, NodeKind::Group { .. }) && (isolate != part.isolate || !knockout) {
         return None;
     }
     let paints = |ap: &Appearance| {
@@ -228,11 +262,15 @@ mod tests {
         };
         let inner = Node::group(NodeId(10), vec![node(1, None), node(2, Some(TEXT_SLOT)), node(3, None)]);
         let art = Node::group(NodeId(20), vec![Arc::new(inner), node(4, None)]);
-        let ids = [(1, "before"), (3, "after"), (4, "outside")].map(|(id, key)| (NodeId(id), key.to_string()));
-        let parts = part_paths(&art, ids.into());
+        let named = |ids: &[(u64, &str)]| ids.iter().map(|(id, key)| (NodeId(*id), (*key).to_string())).collect();
+        let parts = part_paths(&art, named(&[(1, "before"), (3, "after"), (4, "outside")]));
         assert_eq!(parts.get("before"), Some(&Some(vec![0, 0])));
         assert_eq!(parts.get("after"), None);
         assert_eq!(parts.get("outside"), Some(&Some(vec![1])), "its own group holds no type");
+        // An object without a path has its id all the same.
+        let parts = part_paths(&art, named(&[(1, "twice"), (3, "twice"), (4, "outside")]));
+        assert_eq!(parts.get("twice"), Some(&None), "one id before and after type");
+        assert_eq!(parts.get("outside"), Some(&Some(vec![1])));
     }
 
     /// The import merges the groups past the deepest level it keeps, which moves the objects in them.

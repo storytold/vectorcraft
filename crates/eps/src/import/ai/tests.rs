@@ -7995,15 +7995,68 @@ fn a_dynamic_symbols_instance_keeps_its_changes() {
     // The one group a symbol's art is in stays, when it has an id: here its opacity changes.
     let group = art_dictionary("(G) /String (AI19SymbolIDKey) ,");
     let grouped = dynamic_symbol("One", &format!("u\n{RED}{}f\nU\n{group}", rect_path(-2.0, -2.0, 2.0, 2.0)));
-    let half = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", anon_style(1, "0 0.5 0 0 0 Xy\n0 0 Xd\n"));
+    let half = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", anon_style(1, "0 0.5 0 2 0 Xy\n0 0 Xd\n"));
     let placed = instance("One", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[("G", 1)]);
     let r = read_ok(&format!("{}{half}{}", symbols(&grouped), layer(&placed)));
     let one = art(&r.doc)[0].extras().symbol_overrides.clone();
     assert_eq!((one.len(), one[0].path.len(), one[0].opacity), (1, 0, Some(0.5)));
-    // They take the place of the changes VectorCraft wrote before (none: `[]`).
-    let both = instance_changes(&[("A", 1)]).replace("%_;\n%_\n", "%_(5b5d) /String (VectorCraftSymbolOverrides) ,\n%_;\n%_\n");
-    let r = changed_pair(&[format!("{GREEN}0 1 Xd\n")], 1.0, &both);
-    assert_eq!(art(&r.doc)[0].extras().symbol_overrides.len(), 1);
+}
+
+/// Changes VectorCraft wrote stay on the parts that another app's changes to the same instance
+/// don't name, and go from those they name.
+#[test]
+fn changes_vectorcraft_wrote_stay_on_the_parts_another_app_leaves() {
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let own: String = br#"[{"path":[0],"opacity":0.25},{"path":[1,0],"opacity":0.5}]"#.iter().map(|b| format!("{b:02x}")).collect();
+    let read = |style: &str, changes: &[(&str, u32)]| {
+        let both = instance_changes(changes).replace("%_;\n%_\n", &format!("%_({own}) /String (VectorCraftSymbolOverrides) ,\n%_;\n%_\n"));
+        let r = changed_pair(&[format!("{style}0 1 Xd\n")], 1.0, &both);
+        let list = art(&r.doc)[0].extras().symbol_overrides.iter().map(|c| (c.path.clone(), c.fill.clone(), c.opacity)).collect::<Vec<_>>();
+        (list, r.warnings)
+    };
+    let (a, b) = ((vec![0], None, Some(0.25)), (vec![1, 0], None, Some(0.5)));
+    assert_eq!(read(GREEN, &[]), (vec![a, b.clone()], vec![]), "no changes by another app");
+    assert_eq!(read(GREEN, &[("A", 1)]), (vec![b.clone(), (vec![0], Some(green), None)], vec![]), "a changed part");
+    assert_eq!(read(RED, &[("A", 1)]), (vec![b.clone()], vec![]), "a part put back as the symbol has it");
+    let gradient = "0 Bb\n1 (Fade) 0 0 0 1 1 0 0 1 0 0 Bg\n0 BB\n";
+    assert_eq!(read(gradient, &[("A", 1)]), (vec![b], vec![INSTANCE_CHANGES_LEFT_OUT.to_string()]), "a change that isn't read");
+}
+
+/// Off and Neutral are two settings of Knockout Group: in a group that knocks out they draw
+/// differently, so a change from one to the other is one an instance can't hold.
+#[test]
+fn a_changed_groups_knockout_setting_has_to_be_its_symbols() {
+    let id = art_dictionary("(G) /String (AI19SymbolIDKey) ,");
+    let placed = instance("One", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[("G", 1)]);
+    let off = "0 1 0 0 0 Xy\n0 0 Xd\n";
+    for (what, state, style, kept) in [
+        ("Neutral in both", "", 2, 1),
+        ("Neutral to Off", "", 0, 0),
+        ("Neutral to On", "", 1, 0),
+        ("Off in both", off, 0, 1),
+        ("Off to Neutral", off, 2, 0),
+    ] {
+        let grouped = dynamic_symbol("One", &format!("u\n{RED}{}f\nU\n{id}{state}", rect_path(-2.0, -2.0, 2.0, 2.0)));
+        let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", anon_style(1, &format!("0 0.5 0 {style} 0 Xy\n0 0 Xd\n")));
+        let r = read_ok(&format!("{}{styles}{}", symbols(&grouped), layer(&placed)));
+        if kept == 0 {
+            assert_left_out(&r, 0, what);
+        } else {
+            assert_eq!((art(&r.doc)[0].extras().symbol_overrides.len(), r.warnings.as_slice()), (kept, [].as_slice()), "{what}");
+        }
+    }
+}
+
+/// The note that a change was left out, which saving over the file asks about, comes after any
+/// number of others.
+#[test]
+fn an_unread_instance_change_is_noted_after_the_warning_limit() {
+    let rect = rect_path(10.0, 10.0, 30.0, 30.0);
+    let others: String = (0..65).map(|i| format!("{rect}Bb\n1 (Missing {i}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\nf\n")).collect();
+    let placed = instance("Pair", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[("A", 9)]);
+    let r = read_ok(&format!("{}{}", symbols(&dynamic_symbol("Pair", &two_parts())), layer(&(others + &placed))));
+    assert_eq!(r.warnings.iter().filter(|w| w.contains("isn't defined in the file")).count(), 64, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w == INSTANCE_CHANGES_LEFT_OUT), "{:?}", r.warnings);
 }
 
 /// The strokes of an instance's art styles are at the instance's scale, as its symbol's are drawn.
@@ -8033,6 +8086,7 @@ fn assert_left_out(r: &Structure, kept: usize, what: &str) {
 #[test]
 fn an_instance_stays_live_without_a_change_that_isnt_read() {
     assert!(crate::is_loss(INSTANCE_CHANGES_LEFT_OUT), "writing over the file would lose them");
+    assert!(crate::is_loss(&format!("a placed EPS file: {INSTANCE_CHANGES_LEFT_OUT}")), "in an EPS file it places too");
     let green = format!("{GREEN}0 1 Xd\n");
     let overprint = format!("{GREEN}1 O\n0 1 Xd\n");
     let shape = format!("{RED}0 1 0 0 1 Xy\n0 1 Xd\n");

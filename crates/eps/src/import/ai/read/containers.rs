@@ -846,7 +846,6 @@ impl<'a> Reader<'a> {
             "ArtDictionary" => {
                 let envelope = o.get("AIDeformOptionsKey").is_some();
                 self.dynamic_entries(&o);
-                self.instance_changes(&o);
                 self.art_dictionary(&o);
                 let before = self.envelope_art.take();
                 if envelope {
