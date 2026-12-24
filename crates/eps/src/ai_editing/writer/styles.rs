@@ -15,11 +15,13 @@ use std::sync::Arc;
 use craft_geom::bez::subpaths;
 use craft_geom::{BezPath, FillRule, Rect, Shape};
 use serde_json::Value;
-use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_color::{BlendMode, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextObject,
+    Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject,
+    TextRun,
 };
 
+use super::paints::written_radial;
 use super::{Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
@@ -326,8 +328,8 @@ pub(in crate::ai_editing) struct Styles {
     next_anon: u64,
     /// How many objects were written with the graphic style they are linked to.
     pub(super) links_written: usize,
-    /// The styles that only hold type's paints, its colors' swatch links and its patterns
-    /// ([`Writer::type_paint_style`]): written only when the text document names them.
+    /// The styles that only hold type's paints, its colors' swatch links, its patterns and its
+    /// gradients ([`Writer::type_paint_style`]): written only when the text document names them.
     type_paints: HashSet<String>,
     /// The style texts checked so far, as the reader parses them.
     pub(super) parsed: Parsed,
@@ -432,6 +434,10 @@ fn xy_line(s: &mut String, xy: Xy) {
 /// The line style of a paint style that isn't a stroke's.
 const NO_LINE: &str = "0 J 0 j 1 w 10 M []0 d\n";
 
+/// The bytes counted for the name a gradient of type is defined under, past its swatch's: the reader
+/// gives the type that name (`Gradient 12`).
+const GRADIENT_NAME: usize = 32;
+
 /// A basic filter's start: its name and kind numbers (`1 0` for an effect, `0 0` for the
 /// style's own filters), `/Visible` and the dictionary's start.
 pub(super) fn basic(s: &mut String, name: &str, effect: bool, visible: bool) {
@@ -497,29 +503,83 @@ impl Writer<'_> {
         std::mem::replace(&mut self.body, saved)
     }
 
-    /// Look at the swatch links of the colors of type `texts` and at its patterns
-    /// ([`super::texts::TextDoc::set_link`]): each is held by an art style of one paint, its color
-    /// with its swatch at its tint or its pattern as placed in the document, which key 5 of a run's
-    /// paint names ([`Self::type_paint_style`]), or by none.
-    pub(super) fn link_type_paints(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
+    /// Look at the swatch links of the colors of type `texts` and at its patterns and placed
+    /// gradients ([`super::texts::TextDoc::set_link`]): each is held by an art style of one paint, its
+    /// color with its swatch at its tint or its pattern or gradient as placed in the document, which
+    /// key 5 of a run's paint names ([`Self::type_paint_style`]), or by none.
+    pub(super) fn link_type_paints(&mut self, texts: &[&TextObject]) {
         for p in self.texts.unlooked_links(texts) {
             let style = self.type_paint_style(&p);
             self.texts.set_link(&p, style);
         }
     }
 
-    /// The name of the art style that holds the swatch link of type colored `p`, or the pattern `p`
-    /// placed in the document: a style of one paint, its fill alone on (`0 1 Xd`), whose paint is `p`
-    /// as a path's fill writes it (a spot or global process color by its name and tint, Registration,
-    /// a pattern by its name and matrix). The reader gives type whose paint names that style the
-    /// style's color at its tint, linked to its swatch ([`crate::import::parsed_type_color`]), or its
-    /// pattern ([`crate::import::parsed_type_pattern`]); `None`, and no style, when it wouldn't give
-    /// the same swatch and tint (a swatch that is neither spot nor global, for one) or the same
-    /// pattern (one that can't be defined, [`Self::pattern_writable`]).
+    /// Type `t` with each gradient its characters are painted with placed in the type's own space as
+    /// it is drawn there: one without a place is fitted to the box of the type's layout, a stroke's
+    /// to that box with its weight around it, and the stops of one that repeats or reflects are
+    /// repeated over what it paints ([`Self::placed_over`]). `None` when one can't be written as a
+    /// gradient, with the warning, and when the gradients of all the type take more than the reader
+    /// reads ([`Self::type_paint_room`]).
+    pub(super) fn type_with_placed_gradients<'t>(&mut self, t: &'t TextObject) -> Option<Cow<'t, TextObject>> {
+        // The names of its patterns and swatches count too, but never make it outlines.
+        for p in t.runs.iter().filter(|r| !r.text.is_empty()).flat_map(|r| [&r.style.fill, &r.style.stroke]) {
+            if let Paint::Pattern { pattern: name, .. } | Paint::Solid { swatch: Some(name), .. } = p {
+                self.type_paint_room = self.type_paint_room.saturating_sub(name.len());
+            }
+        }
+        let graded = |r: &TextRun| !r.text.is_empty() && [&r.style.fill, &r.style.stroke].into_iter().any(|p| matches!(p, Paint::Gradient(_)));
+        if !t.runs.iter().any(graded) {
+            return Some(Cow::Borrowed(t));
+        }
+        let (layout, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
+        // Type that draws nothing (only a paragraph break in a thread's frame, or no room for its first
+        // line) can have a box without extent: its gradients fit its frame or path.
+        let shape = match &t.kind {
+            TextKind::Area { frame } => frame.bounds(),
+            TextKind::OnPath { path, .. } => path.bounds(),
+            TextKind::Point => None,
+        };
+        let bounds = if ink.is_none() {
+            // A straight path across or down the page, and characters without a width, give a box
+            // that a gradient can't be fitted to: a point is enough where nothing is painted.
+            let on = shape.unwrap_or(layout.bounds);
+            Rect::from_center_size(on.center(), (on.width().max(1.0), on.height().max(1.0)))
+        } else {
+            layout.bounds
+        };
+        let area = ink.map_or(bounds, |i| i.union(bounds));
+        let mut placed = t.clone();
+        for r in placed.runs.iter_mut().filter(|r| graded(r)) {
+            let st = &mut r.style;
+            // How far the stroke can reach past the glyphs, a miter join's spikes included.
+            let stroke = st.stroke_layer();
+            let (reach, stroke_box) = (stroke.reach(), stroke.paint_bounds(bounds));
+            for (p, bounds, area) in [(&mut st.fill, bounds, area), (&mut st.stroke, stroke_box, area.inflate(reach, reach))] {
+                if matches!(p, Paint::Gradient(_)) {
+                    *p = self.placed_over(p, bounds, area);
+                    let Paint::Gradient(g) = &*p else { return None };
+                    self.type_paint_room = self.type_paint_room.checked_sub(crate::import::gradient_size(g).saturating_add(GRADIENT_NAME))?;
+                }
+            }
+        }
+        Some(Cow::Owned(placed))
+    }
+
+    /// The name of the art style that holds the swatch link of type colored `p`, or the pattern or
+    /// gradient `p` placed in the document: a style of one paint, its fill alone on (`0 1 Xd`), whose
+    /// paint is `p` as a path's fill writes it (a spot or global process color by its name and tint,
+    /// Registration, a pattern by its name and matrix, a gradient as its instance,
+    /// [`Self::instance`]). The reader gives type whose paint names that style the style's color at
+    /// its tint, linked to its swatch ([`crate::import::parsed_type_color`]), its pattern
+    /// ([`crate::import::parsed_type_pattern`]) or its gradient
+    /// ([`crate::import::parsed_type_gradient`]); `None`, and no style, when it wouldn't give the same
+    /// swatch and tint (a swatch that is neither spot nor global, for one), the same pattern (one that
+    /// can't be defined, [`Self::pattern_writable`]) or a gradient.
     fn type_paint_style(&mut self, p: &Paint) -> Option<String> {
         match p {
             Paint::Solid { swatch: Some(_), .. } => {}
             Paint::Pattern { pattern, .. } if self.pattern_writable(pattern) => {}
+            Paint::Gradient(g) => return self.type_gradient_style(g),
             _ => return None,
         }
         let ops = self.color_ops(p, false);
@@ -537,6 +597,35 @@ impl Writer<'_> {
             _ => false,
         };
         let name = same.then(|| self.styles.object_style(text))?;
+        self.styles.type_paints.insert(name.clone());
+        Some(name)
+    }
+
+    /// [`Self::type_paint_style`] for gradient `g` placed in the document: its instance after the
+    /// style's `0 1 Xd`, as in a fill's basic filter ([`Self::fill_filter`]), with the matrices that
+    /// place it in art space. Its `Bg` numbers are its place in its own square. `None` too for a
+    /// radial gradient whose ellipse the written numbers don't keep ([`same_ellipse`]).
+    fn type_gradient_style(&mut self, g: &GradientPaint) -> Option<String> {
+        let geom = g.geom?;
+        let mark = self.gradient_mark();
+        let r = geom.length();
+        let square = Rect::from_center_size(geom.start, (2.0 * r, 2.0 * r)).to_path(0.1);
+        let saved = std::mem::take(&mut self.body);
+        self.instance(g, false, false, &square);
+        let instance = std::mem::replace(&mut self.body, saved);
+        let text = format!("/SimpleStyle :\n0 O\n0 1 0 0 0 Xy\n{NO_LINE}0 XR\n0 1 Xd\n{instance}0 BB\n/Paint ;\n /Def ;\n");
+        // The gradient as the reader reads its definition: linear or radial.
+        let defined = self.define_gradient(&g.gradient, g.swatch.as_deref());
+        let kind = if written_radial(g.gradient.kind) { GradientKind::Radial } else { GradientKind::Linear };
+        let defs = HashMap::from([(defined, Gradient { kind, ..g.gradient.clone() })]);
+        let to_doc = self.grad_space.inverse();
+        let read = self.styles.parsed.get(&text).and_then(|st| crate::import::parsed_type_gradient(st, &defs, to_doc));
+        let kept = matches!(&read, Some(Paint::Gradient(back)) if back.geom.is_some_and(|b| kind != GradientKind::Radial || same_ellipse(&b, &geom)));
+        if !kept {
+            self.gradient_rollback(mark);
+            return None;
+        }
+        let name = self.styles.object_style(text);
         self.styles.type_paints.insert(name.clone());
         Some(name)
     }
@@ -1070,7 +1159,8 @@ impl Writer<'_> {
     /// one that the reader reads as its appearance ([`Self::object_style`]). False, writing nothing,
     /// when there isn't. Type is written so on the layers only, outside symbols' art, opacity masks
     /// and the art of a graph written as a graph, and only when the text document holds its story
-    /// ([`Self::styled_type`]), which is taken out again when it isn't written with a style. A style
+    /// ([`Self::styled_type`]), which is taken out again, with the room its paints took, when it isn't
+    /// written with a style. A style
     /// is looked for once: the outlines the type is written as without one have its id. Type that
     /// baking made into its outlines warns here when it is written as them. Other objects of a graph
     /// written as a graph have no style either, outside its opacity masks' art.
@@ -1089,7 +1179,7 @@ impl Writer<'_> {
         if on_layers && type_style_reads(orig) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
-            let before = self.texts.written();
+            let before = self.texts_written();
             let typed = self.styled_type(orig.id, t);
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
             let written = match (&name, &typed) {
@@ -1097,7 +1187,7 @@ impl Writer<'_> {
                 _ => false,
             };
             if !written {
-                self.texts.take_back(before);
+                self.take_texts_back(before);
             }
         }
         if name.is_none() && !holds_type(n) {
@@ -1109,7 +1199,8 @@ impl Writer<'_> {
 
     /// The story of type `t` of object `id`, added to the text document for the type to be written
     /// with an art style: type that isn't in a thread, which the text document holds
-    /// ([`texts::holds_type`]) with all its characters' patterns ([`Self::link_type_paints`]) and all
+    /// ([`texts::holds_type`]) with all its characters' patterns and gradients
+    /// ([`Self::type_with_placed_gradients`], [`Self::link_type_paints`]) and all
     /// its attributes ([`texts::TYPE_ATTRIBUTES`]): those left out (an underline, a painted frame)
     /// show in the drawn look, which the reader replaces with the type. Dynamic Text is written as the sizes its layout draws the type at.
     fn styled_type<'t>(&mut self, id: NodeId, t: &'t TextObject) -> Option<StyledType<'t>> {
@@ -1120,8 +1211,13 @@ impl Writer<'_> {
         if !texts::holds_type(&text, self.wraps_held.contains(&id)) {
             return None;
         }
+        let placed = match self.type_with_placed_gradients(&text)? {
+            Cow::Owned(t) => Some(t),
+            Cow::Borrowed(_) => None,
+        };
+        let text = placed.map_or(text, Cow::Owned);
         self.link_type_paints(&[&*text]);
-        if !self.texts.patterns_held(&[&*text]) {
+        if !self.texts.places_held(&[&*text]) {
             return None;
         }
         let story = self.texts.add(&text, self.canvas)?;
@@ -1573,6 +1669,18 @@ fn normalized_params(e: &Effect) -> Value {
 /// How far apart two numbers may read in [`near`]: a number written to 4 decimals, then converted
 /// from a fraction to a percentage (`5e-3`) or from radians to degrees (`3e-3`).
 const NEAR: f64 = 6e-3;
+
+/// Are the ellipses of radial gradients placed at `a` and `b` as long and as wide, but for the
+/// written numbers' precision? The reader names the longer axis first, the document either.
+fn same_ellipse(a: &GradientGeom, b: &GradientGeom) -> bool {
+    let radii = |g: &GradientGeom| {
+        let (along, across) = (g.length(), g.length() * g.aspect.abs());
+        (along.max(across), along.min(across))
+    };
+    let ((long_a, short_a), (long_b, short_b)) = (radii(a), radii(b));
+    let within = NEAR + 1e-6 * long_b;
+    (long_a - long_b).abs() <= within && (short_a - short_b).abs() <= within.min(0.1 * short_b)
+}
 
 /// JSON values equal but for numbers within the written numbers' precision.
 pub(super) fn near(a: &Value, b: &Value) -> bool {

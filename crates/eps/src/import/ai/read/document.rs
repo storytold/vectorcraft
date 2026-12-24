@@ -5,8 +5,8 @@ use super::legacy_object::{is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
 use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
 use super::{
-    Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
-    Structure, Swatch, Unit, V, obj,
+    Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point,
+    Reader, Rect, Structure, Swatch, TypePaint, Unit, V, obj,
 };
 use crate::import::ai::NameEncoding;
 use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
@@ -1781,7 +1781,7 @@ impl<'a> Reader<'a> {
         // The patterns of the styles that are one paint, which the text document's characters
         // name for their fills and strokes: those that place in the document. With them, those
         // styles' swatch colors.
-        let text_paints = self
+        let type_paints: Vec<(String, Paint)> = self
             .styles
             .iter()
             .filter_map(|(style, st)| {
@@ -1791,6 +1791,10 @@ impl<'a> Reader<'a> {
             })
             .chain(type_colors)
             .collect();
+        // With them, those styles' gradients, each read only for characters that name its style.
+        let file = Arc::new(FilePaints::new(self.gradients, self.global_names, renamed, to_doc));
+        let type_gradients = self.styles.into_iter().filter_map(|(style, st)| Some((style, TypePaint::gradient(st.simple_gradient?, &file))));
+        let text_paints = type_paints.into_iter().map(|(style, paint)| (style, TypePaint::read(paint, &file))).chain(type_gradients).collect();
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
         Ok(Structure {
             doc,

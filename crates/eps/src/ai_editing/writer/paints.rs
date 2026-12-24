@@ -266,7 +266,7 @@ fn curve_as_stops(g: &Gradient) -> std::borrow::Cow<'_, Gradient> {
 
 /// Is a gradient of `kind` written as a radial one: a radial gradient, or a diamond (the ellipse
 /// through its square's corners, [`DIAMOND`])?
-fn written_radial(kind: GradientKind) -> bool {
+pub(super) fn written_radial(kind: GradientKind) -> bool {
     matches!(kind, GradientKind::Radial | GradientKind::Diamond)
 }
 
@@ -322,7 +322,7 @@ impl Writer<'_> {
     /// of the same gradient, else a definition of the same gradient that no swatch names, else a
     /// new one ([`free_gradient_name`]: `Gradient`, numbered when taken by another definition, a
     /// swatch, a pattern or the name a pattern definition is written under).
-    fn define_gradient(&mut self, g: &Gradient, swatch: Option<&str>) -> String {
+    pub(super) fn define_gradient(&mut self, g: &Gradient, swatch: Option<&str>) -> String {
         let used = !self.in_palette;
         let found = self.gradients.find(g, swatch);
         if let Some(name) = found.and_then(|i| self.gradients.name_at(i, used)) {
@@ -356,7 +356,7 @@ impl Writer<'_> {
 
     /// [`Self::placed`] for paint that reaches `area`: a gradient that repeats or reflects is
     /// written with its stops repeated over `area`.
-    fn placed_over(&mut self, p: &Paint, bounds: Rect, area: Rect) -> Paint {
+    pub(super) fn placed_over(&mut self, p: &Paint, bounds: Rect, area: Rect) -> Paint {
         let Paint::Gradient(g) = p else { return p.clone() };
         let mut geom = g.resolve(bounds);
         // The data has no spread: a gradient that repeats or reflects is written with its stops
@@ -531,7 +531,7 @@ impl Writer<'_> {
     /// unit vector onto its whole ramp), its cap before the first stop `… Bc`, a `… Bm` for each pair
     /// of stops next to each other (the unit vector onto the part between them) and its cap past the
     /// last stop; a radial one's `… Bm` (the unit circle onto its extent ellipse).
-    fn instance(&mut self, g: &GradientPaint, stroke: bool, clip: bool, path: &BezPath) {
+    pub(super) fn instance(&mut self, g: &GradientPaint, stroke: bool, clip: bool, path: &BezPath) {
         let Some(geom) = g.geom else { return };
         self.line(if stroke { "1 Bb" } else { "Bb" });
         self.instance_head(g, clip, path);

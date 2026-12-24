@@ -135,7 +135,11 @@ private editing data. VectorCraft:
   and the paragraph's hyphenation options and tab stops. Stroked type keeps its stroke's cap, join and miter limit. Type filled or
   stroked with a pattern keeps its pattern, placed in the document as a path's pattern fill would be: a character's paint names
   an art style of one paint, and the pattern is in that style (its colour in the text document is black). A pattern the file
-  doesn't define, or a style that isn't a pattern, keeps the colour as before. Type set in a spot ink or a global process
+  doesn't define, or a style that isn't a pattern, keeps the colour as before. Type filled or stroked with a linear or
+  radial gradient opens the same way: the style holds the gradient as a path's fill would, with the matrix that places it
+  in the document, and type in a symbol, or whose style names a gradient the file doesn't define, keeps the color. The paints that styles give a file's type take up to
+  67,108,864 bytes in all, each text run's copy counted; type past that keeps the color, with a warning. When a thread's
+  frames are turned differently, its patterns and gradients keep their place in the document in each frame the story flows into. Type set in a spot ink or a global process
   colour keeps it, at its tint: that style holds the ink's name and tint (the text document keeps only its process values), and
   the type is linked to the document's swatch of that name, the one art in the same ink is linked to. Type keeps its manual kerning (key 8 of a story's text, thousandths of an em after a character). Characters without a manual value take their style's automatic kerning (key 11 of a character style): 0 opens with a Kerning of 0, 2 with Optical kerning, and 1, 3, no key or any other value with the font's own (the [scripting reference](https://web.archive.org/web/20170621180804/https://wwwimages.adobe.com/content/dam/Adobe/en/devnet/illustrator/sdk/CC2015_3/Illustrator%20VBScript%20Reference.pdf), page 255, numbers the methods 0 none, 1 automatic, 2 optical and 3 metrics for Roman type only, which VectorCraft doesn't have). Its font is an installed face of the PostScript name its font record gives: one of exactly that name, case and punctuation included (`SampleSans` isn't the face named `SAMPLESANS`, nor `SampleSerif-Bold` the one named `SampleSerifBold`), when one is installed, else one whose name differs only in them. The type takes that face's own family and style, not another family spelled alike (`SAMPLE INK` beside `Sample/Ink`, whose PostScript name is `SampleInk`). Among those faces the record's version (key 5, name ID 5) picks the one in that version when it is installed; a version that isn't installed gives the first, without a note. A record that keeps no version, in a `.ai` with a PDF part, takes among those faces the first that sets the characters the PDF part draws in that font (the first 512 in code-point order) each within 1/1000 em of the width the PDF part gives it (its `Widths` or `W`, each code's character from the font's `ToUnicode` map or, for a simple font without one, `WinAnsiEncoding`): two copies can share a name, family and style and set the type at other widths (two releases of one font). Without such widths, or with no face that sets them all, it takes the first, as before. The type names the face's version when its family and style alone resolve to another installed copy. Copies that share their family, style and version (an OpenType and a TrueType build of one release) can't be told apart: only the first of them loads. Type that a PostScript program sets, and legacy `.ai` type, take the face of their font's name the same way, with no version to read. Area type of one
   frame whose last lines the file sets but which don't fit here (the fallback font, or a descent
@@ -267,14 +271,15 @@ private editing data. VectorCraft:
   Point type, area type (with its rows, columns,
   gutters and first baseline, threaded frames included) and type on a path are written as text: a text object for
   each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
-  kerning turned off (0) or optical, scales, solid and pattern fills and strokes, capitals and paragraph alignment, indents, spacing and direction, and
+  kerning turned off (0) or optical, scales, solid, pattern and gradient fills and strokes, capitals and paragraph alignment, indents, spacing and direction, and
   type on a path with its effect, Align to Path and spacing (as a whole number, so it may move by up to a quarter of a
   point; only in horizontal Rainbow type spaced above 0 at Baseline or below 0 at Ascender alignment, where its path
   bends one way and the number is at most 1000, and on a large canvas, where one of the number is ten points, only
   where it moves the spacing no further than that quarter: other spacing is left out with a warning); other character
-  and paragraph attributes are left out with a warning. A pattern fill or stroke of type is written as black in the
-  text document and names an art style of one paint, which holds the pattern and its place on the page, in the form the
-  reader above reads. A font of the text document's font set that is a variable font
+  and paragraph attributes are left out with a warning. A pattern or gradient fill or stroke of type is written as black in the
+  text document and names an art style of one paint, which holds the pattern or gradient and its place on the page, in the
+  form the reader above reads. A gradient that fits the type is placed where it is drawn, on the box of the type's layout (a
+  stroke's on that box with its weight around it), each threaded frame's on its own type. A font of the text document's font set that is a variable font
   also names where in its design space the type is set (each `fvar` axis in the font's order, as 16.16 fixed: the named
   instance's setting, or the run's own Variable Font setting) and its version string, so the type doesn't open at the
   font's default instance (#6388); two settings of one font are two fonts of the set. A static font names no design space, and names its version when its PostScript name alone would give the reader another installed copy (another version, or a copy of that name in another family), so the type opens in its own copy again; two such copies are two fonts of the set. When an installed variable font has a named instance of a static font's PostScript name and the type doesn't choose the static font's version, the static font names that instance's setting and the variable font's version (#6756). VectorCraft reopens such type in the variable font, so the save reports it as losing attributes. A version longer than the reader takes (256 bytes) can't pick a copy: type in a copy its name alone doesn't give back is then reported as losing attributes. Each run's baseline direction is written in the form the reader
@@ -284,9 +289,10 @@ private editing data. VectorCraft:
   envelope of type in a symbol's art is written as its art, with a warning. Type in opacity masks, pattern tiles, the symbols of a large canvas and art cut to a
   clipping object, mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
   type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths or groups, type of only white space, threads of
-  type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
-  type with inline graphics, ruby or gradient paint or an opacity mask of its own, pattern-painted type in a
-  symbol's definition or an envelope's contents or with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
+  type on a path, threads whose frames differ in orientation, type, stories and gradients of type past the sizes VectorCraft's reader reads, and
+  type with inline graphics, ruby or an opacity mask of its own, pattern-painted and gradient-painted type in a
+  symbol's definition or an envelope's contents, type with a pattern that isn't written as a pattern or a gradient that isn't
+  written as a gradient (a freeform one, for example, or a radial one so narrow that the numbers written, to four decimals, don't keep its width), type with fills, strokes or effects of its own that
   is in perspective, a thread, a graph, an envelope, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
   brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), other patterns, other clipping objects and other live

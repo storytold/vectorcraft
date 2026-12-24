@@ -36,6 +36,8 @@ use vectorcraft_doc::{
     TextStyleDef,
 };
 
+use super::ai::TypePaint;
+
 mod names;
 
 /// Unique sheet names. The first sheet is the built-in Normal.
@@ -641,8 +643,17 @@ const MAX_STORY_TABS: usize = 1 << 20;
 /// The warning when [`MAX_STORY_TABS`] leaves tab stops out.
 pub(crate) const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
 
+/// How [`Story::made_node`] makes a text object.
+#[derive(Clone, Copy)]
+struct Making {
+    /// A blank story in an area frame or on a path is made too.
+    blank_frame: bool,
+    /// Its characters take their gradients.
+    gradients: bool,
+}
+
 /// The text of one story, in the units of the text document.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Story {
     /// The characters, with `\r` ending paragraphs and `\x03` ending lines.
     text: String,
@@ -702,10 +713,10 @@ struct Style {
     fill: Option<Color>,
     stroke: Option<Color>,
     /// The paint of the fill or the stroke in place of its colour: the one the art style named by
-    /// key 5 of its paint gives ([`Texts::with_paints`]), a pattern placed in the document or a
-    /// colour linked to its swatch. `None` for any other paint, which keeps its colour.
-    fill_paint: Option<Paint>,
-    stroke_paint: Option<Paint>,
+    /// key 5 of its paint gives ([`Texts::with_paints`]), a pattern or gradient placed in the
+    /// document or a colour linked to its swatch. `None` for any other paint, which keeps its colour.
+    fill_paint: Option<Arc<TypePaint>>,
+    stroke_paint: Option<Arc<TypePaint>>,
     stroke_width: f64,
     /// Key 61, the stroke's cap: 0 butt, 1 round, 2 projecting (square).
     stroke_cap: LineCap,
@@ -886,8 +897,8 @@ pub(super) struct Texts {
     para_style_names: Vec<Option<String>>,
     frames: Vec<Val>,
     /// The paints characters take in place of their colours, by the name of the art style that
-    /// gives each ([`Self::with_paints`]).
-    paints: HashMap<String, Paint>,
+    /// gives each ([`Self::with_paints`]). The characters that name a style share its paint.
+    paints: HashMap<String, Arc<TypePaint>>,
     /// The document's Kinsoku sets (key 4 of its resources), in order, each by its name (key 0):
     /// Hard or Soft, `None` for any other set.
     kinsoku_sets: Vec<Option<Kinsoku>>,
@@ -951,10 +962,10 @@ impl Texts {
     }
 
     /// The text document with its characters painted by `paints`: the paints of the editing data's
-    /// art styles that are one paint, a pattern placed in the document or a colour linked to its
-    /// swatch, by the style's name. A run's fill or stroke (key 53 or 54) is a paint whose key 0
-    /// is a colour (grey, RGB or CMYK) and whose key 5 names the art style that paints it. In
-    /// users' files (used locally, never committed), such a style is one paint, always its fill's,
+    /// art styles that are one paint, a pattern or gradient placed in the document or a colour
+    /// linked to its swatch, by the style's name. A run's fill or stroke (key 53 or 54) is a paint
+    /// whose key 0 is a colour (grey, RGB or CMYK) and whose key 5 names the art style that paints
+    /// it. In users' files (used locally, never committed), such a style is one paint, always its fill's,
     /// for a run's stroke too:
     /// - a process colour, which key 0 already has;
     /// - a spot ink or a global process colour at a tint (`c m y k (name) tint x`, `Xx`, `Xk`),
@@ -963,8 +974,23 @@ impl Texts {
     /// - a pattern, whose key 0 is black (`/0 0 /1 [ 1 0 ]`). Its matrix is in art space, as a
     ///   path's pattern fill has it: the files' own pages tile the type with the matrix a path's
     ///   fill would get there.
-    pub(super) fn with_paints(self, paints: HashMap<String, Paint>) -> Texts {
+    ///
+    /// A gradient whose instance in the style has a matrix of its own (`Xm`, `Bm`) is placed by it
+    /// in art space the same way, as a path's gradient fill is.
+    ///
+    /// The paints share the room the file has for the copies its text objects' runs keep
+    /// ([`TypePaint::copy`]).
+    pub(super) fn with_paints(self, paints: HashMap<String, Arc<TypePaint>>) -> Texts {
         Texts { paints, ..self }
+    }
+
+    /// Adds the warning to `notes`, once, when a run or a named character style of the file has gone
+    /// without the paint of its art style for want of room (so far: making either takes it).
+    pub(super) fn note_paints_left_out(&self, notes: &mut Vec<String>) {
+        let note = super::ai::TYPE_PAINTS_LEFT_OUT;
+        if self.paints.values().any(|p| p.left_out()) && !notes.iter().any(|n| n == note) {
+            notes.push(note.into());
+        }
     }
 
     /// The text document with the widths `page` (the file's page, [`vectorcraft_pdf::PageWidths`])
@@ -978,6 +1004,13 @@ impl Texts {
         self
     }
 
+    /// The attributes (key 6) that character sheet `sheet` sets, then those of the sheets it is based
+    /// on (key 5), [`MAX_SHEETS_BASED_ON`] sheets at most.
+    fn set_features<'a>(&'a self, sheet: &'a Val) -> impl Iterator<Item = &'a Val> {
+        let based_on = |entry: &&'a Val| sheet_index(entry.get("5"), &self.char_sheets).and_then(|i| self.char_sheets.get(i));
+        std::iter::successors(Some(sheet), based_on).take(MAX_SHEETS_BASED_ON).filter_map(|entry| entry.get("6"))
+    }
+
     /// The named character sheets with core formatting and inherited values.
     /// Other attributes remain on the effective runs.
     pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>) -> Vec<TextStyleDef> {
@@ -986,37 +1019,39 @@ impl Texts {
             .zip(&self.char_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
-                let c = char_style(
-                    &self.character_style(Some(sheet), MAX_SHEETS_BASED_ON),
-                    scale * own_scales.get(name).copied().unwrap_or(1.0),
-                    Affine::IDENTITY,
-                );
+                let mut style = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON);
+                // The definition holds what the style and the ones it is based on set. A paint that only
+                // the defaults give isn't in it, so it takes none of the file's room for paints.
+                let sets = |keys: [&str; 2]| self.set_features(sheet).any(|f| keys.iter().any(|k| f.get(k).is_some()));
+                if !sets(["53", "56"]) {
+                    style.fill_paint = None;
+                }
+                if !sets(["54", "57"]) {
+                    style.stroke_paint = None;
+                }
+                // A run places the source pattern or gradient in its own text frame.
+                // A reusable style has no source frame of its own.
+                let placed = |on: bool, paint: &Option<Arc<TypePaint>>| on && paint.as_ref().is_some_and(|p| p.is_placed());
+                let placed_fill = placed(style.fill.is_some(), &style.fill_paint);
+                let placed_stroke = placed(style.stroke.is_some(), &style.stroke_paint);
+                let c = char_style(&style, scale * own_scales.get(name).copied().unwrap_or(1.0), Affine::IDENTITY, |p| !p.is_placed());
                 let values = serde_json::to_value(&c).ok()?;
                 let mut attrs = serde_json::Map::new();
-                let mut at = Some(sheet);
-                for _ in 0..MAX_SHEETS_BASED_ON {
-                    let Some(entry) = at else { break };
-                    if let Some(features) = entry.get("6") {
-                        for (keys, fields) in CHAR_STYLE_ATTRS {
-                            if keys.iter().any(|key| features.get(key).is_some()) {
-                                for field in *fields {
-                                    // A run places the source pattern in its own text frame.
-                                    // A reusable style has no source frame of its own.
-                                    if matches!(*field, "fill" if matches!(c.fill, Paint::Pattern { .. }))
-                                        || matches!(*field, "stroke" if matches!(c.stroke, Paint::Pattern { .. }))
-                                    {
-                                        continue;
-                                    }
-                                    let value = values
-                                        .get(field)
-                                        .cloned()
-                                        .unwrap_or_else(|| if *field == "fontAxes" { serde_json::json!({}) } else { serde_json::Value::Null });
-                                    attrs.insert((*field).into(), value);
+                for features in self.set_features(sheet) {
+                    for (keys, fields) in CHAR_STYLE_ATTRS {
+                        if keys.iter().any(|key| features.get(key).is_some()) {
+                            for field in *fields {
+                                if (placed_fill && *field == "fill") || (placed_stroke && *field == "stroke") {
+                                    continue;
                                 }
+                                let value = values
+                                    .get(field)
+                                    .cloned()
+                                    .unwrap_or_else(|| if *field == "fontAxes" { serde_json::json!({}) } else { serde_json::Value::Null });
+                                attrs.insert((*field).into(), value);
                             }
                         }
                     }
-                    at = sheet_index(entry.get("5"), &self.char_sheets).and_then(|i| self.char_sheets.get(i));
                 }
                 (!attrs.is_empty() || name != NORMAL_CHAR_STYLE).then(|| TextStyleDef { name: name.clone(), attrs })
             })
@@ -1426,7 +1461,7 @@ impl Texts {
         let language =
             chain.iter().copied().chain([&self.defaults]).find_map(|style| style.get("38").and_then(Val::num).and_then(dictionary_language));
         // Key 5 of a paint names the art style that paints it ([`Self::with_paints`]).
-        let styled = |k: &str| pick(k).and_then(|p| p.get("5")).and_then(Val::str).and_then(|name| self.paints.get(name)).cloned();
+        let styled = |k: &str| pick(k).and_then(|p| p.get("5")).and_then(Val::str).and_then(|name| self.paints.get(name)).map(Arc::clone);
         let style_name = entry
             .and_then(|r| sheet_index(r.get("5"), &self.char_sheets))
             .and_then(|i| self.char_style_names.get(i))
@@ -2316,15 +2351,28 @@ impl Story {
     /// document), or `None` for a story of only spaces and line ends, or a frame [`frame_turn`]
     /// refuses. The first frame of threaded type holds the whole story, and the others no text.
     pub(super) fn node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine) -> Option<Node> {
-        self.made_node(id, frame, template, to_doc, false)
+        self.made_node(id, frame, template, to_doc, Making { blank_frame: false, gradients: true })
+    }
+
+    /// [`Self::node`] for type in a symbol, with its gradients' characters in the colours key 0 of
+    /// their paints keeps. Gradients are placed in the document ([`Texts::with_paints`]), which type
+    /// in a symbol's space isn't drawn in.
+    pub(super) fn symbol_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_symbol: Affine) -> Option<Node> {
+        self.made_node(id, frame, template, to_symbol, Making { blank_frame: false, gradients: false })
     }
 
     /// For a blank story (nothing but spaces and line ends) in an area frame or on a path, an empty
-    /// text object with that frame or path, as [`Self::node`] would make it, as VectorCraft's Type
-    /// tool keeps such an empty frame (#85, #154). Its text is the story's, spaces kept. `None` for
-    /// any other story or frame.
-    pub(super) fn blank_frame_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine) -> Option<Node> {
-        self.is_blank().then(|| self.made_node(id, frame, template, to_doc, true)).flatten()
+    /// text object with that frame or path, as [`Self::node`] would make it, or [`Self::symbol_node`]
+    /// with `in_symbol`, as VectorCraft's Type tool keeps such an empty frame (#85, #154). Its text is
+    /// the story's, spaces kept. `None` for any other story or frame.
+    pub(super) fn blank_frame_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine, in_symbol: bool) -> Option<Node> {
+        self.is_blank().then(|| self.made_node(id, frame, template, to_doc, Making { blank_frame: true, gradients: !in_symbol })).flatten()
+    }
+
+    /// Has a run of the file gone without the paint of its art style for want of room (so far:
+    /// making text objects takes it)?
+    pub(super) fn paints_left_out(&self) -> bool {
+        self.runs.iter().any(|(_, s)| [&s.fill_paint, &s.stroke_paint].into_iter().flatten().any(|p| p.left_out()))
     }
 
     /// Is the story's text nothing but spaces and line ends (`\r`, and `\x03`, a line break)?
@@ -2339,8 +2387,8 @@ impl Story {
         frame_turn(self.frames.get(frame)?, frame > 0).map(|(scale, _)| scale)
     }
 
-    /// [`Self::node`]; with `blank_frame`, a blank story in an area frame or on a path is made too.
-    fn made_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine, blank_frame: bool) -> Option<Node> {
+    /// [`Self::node`], made as `making` says.
+    fn made_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine, making: Making) -> Option<Node> {
         let kind = self.frames.get(frame)?;
         let threaded = frame > 0;
         let (scale, turn) = frame_turn(kind, threaded)?;
@@ -2389,31 +2437,38 @@ impl Story {
         };
         // A blank story isn't made here: the page may still have type for its object. What is left
         // of one, an area frame or a path, is made by [`Self::blank_frame_node`].
-        if text.trim().is_empty() && !threaded && !(blank_frame && !matches!(kind, TextKind::Point)) {
+        if text.trim().is_empty() && !threaded && !(making.blank_frame && !matches!(kind, TextKind::Point)) {
             return None;
         }
         // The text document measures in the art's units too: the document's scale carries its
         // sizes and spacings onto the page (a Large Canvas copy is written at 1:10; #2031).
         let scale = scale * art_scale(to_doc);
-        // Patterns stay where the document has them, wherever the type's text space is (`xf`'s
-        // determinant is 1, or -1 when it mirrors, so it can be inverted; a pattern that still doesn't map to finite
-        // numbers keeps its colour, see `char_style`).
+        // Patterns and gradients stay where the document has them, wherever the type's text space is
+        // (`xf`'s determinant is 1, or -1 when it mirrors, so it can be inverted; one that still
+        // doesn't map to finite numbers keeps its colour, see `char_style`).
         let to_text = xf.inverse();
         let chars: Vec<char> = text.chars().collect();
         let mut runs = vec![];
         let mut kerns = Kerns::new(&self.kerns);
         let mut from = 0usize;
+        // A style is made for each text run it goes into, no other: its paints take room. The empty run
+        // of a thread's later frame paints nothing and takes the style of the text that flows into it, so
+        // it leaves the room for paints to others. A blank story's frame can be left alone in the
+        // document, so it keeps its pattern and swatch, whose copies are only names.
+        let flows = threaded && !self.is_blank();
+        let gradients = making.gradients && !threaded;
+        let style = |st: &Style| char_style(st, scale, to_text, |p| !flows && (gradients || !p.is_gradient()));
         for (n, st) in &self.runs {
             let to = from.saturating_add(*n).min(chars.len());
-            kerns.split(&chars, from, to, &char_style(st, scale, to_text), &mut runs);
+            kerns.split(&chars, from, to, || style(st), &mut runs);
             from = to;
         }
         if from < chars.len() {
             let last = self.runs.last().map(|r| &r.1)?;
-            kerns.split(&chars, from, chars.len(), &char_style(last, scale, to_text), &mut runs);
+            kerns.split(&chars, from, chars.len(), || style(last), &mut runs);
         }
-        let first = self.runs.first().map(|r| char_style(&r.1, scale, to_text))?;
-        let mut t = TextObject::point(Point::ZERO, "", first);
+        let first = self.runs.first().map(|r| &r.1)?;
+        let mut t = TextObject::point(Point::ZERO, "", if runs.is_empty() { style(first) } else { CharStyle::default() });
         if !runs.is_empty() {
             t.runs = runs;
         }
@@ -2624,9 +2679,9 @@ impl<'a> Kerns<'a> {
     }
 
     /// Push the characters `from..to` of `chars` (`from` no earlier than any before) onto `out`,
-    /// in style `style`, as a text run for each manual kerning they have. Characters without one
-    /// keep the style's own kerning.
-    fn split(&mut self, chars: &[char], from: usize, to: usize, style: &CharStyle, out: &mut Vec<TextRun>) {
+    /// each in a style `style` makes, as a text run for each manual kerning they have. Characters
+    /// without one keep the style's own kerning.
+    fn split(&mut self, chars: &[char], from: usize, to: usize, style: impl Fn() -> CharStyle, out: &mut Vec<TextRun>) {
         let mut at = from;
         while at < to {
             while let Some((n, _)) = self.runs.get(self.at)
@@ -2641,7 +2696,8 @@ impl<'a> Kerns<'a> {
             };
             let piece: String = chars.get(at..end).unwrap_or_default().iter().collect();
             if !piece.is_empty() {
-                out.push(TextRun::new(piece, CharStyle { kerning: kerning.or(style.kerning), ..style.clone() }));
+                let style = style();
+                out.push(TextRun::new(piece, CharStyle { kerning: kerning.or(style.kerning), ..style }));
             }
             at = end;
         }
@@ -2702,20 +2758,19 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
 
 /// The character style of character attributes `s`: its font from the fonts the app has (the
 /// installed copy its font record names, [`DocFont::font`]), its lengths (size, leading, baseline
-/// shift, stroke width) scaled by `scale`, its patterns placed in the type's text space by
-/// `to_text` (the document → its text space), where they stay as the document has them, and its
-/// swatch colours linked to their swatches.
-fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
+/// shift, stroke width) scaled by `scale`, its patterns and gradients placed in the type's text
+/// space by `to_text` (the document → its text space), where they stay as the document has them,
+/// and its swatch colours linked to their swatches. A paint of an art style that `takes` turns down
+/// isn't copied, and one the file has no more room for doesn't paint ([`TypePaint::copy`]): the
+/// colour of key 0 does.
+fn char_style(s: &Style, scale: f64, to_text: Affine, takes: impl Fn(&TypePaint) -> bool) -> CharStyle {
     let (family, style, version, postscript) =
         s.font.clone().unwrap_or_else(|| (CharStyle::default().font_family, "Regular".to_string(), None, None));
     // A fill or stroke that is on takes its style's paint in place of its colour.
-    let paint = |color: Option<Color>, styled: &Option<Paint>| match (color, styled) {
-        // A pattern that can't be placed (the type's text space out of range) keeps the colour.
-        (Some(_), Some(Paint::Pattern { pattern, xf })) if (to_text * *xf).is_finite() => {
-            Paint::Pattern { pattern: pattern.clone(), xf: to_text * *xf }
-        }
-        (Some(_), Some(linked @ Paint::Solid { swatch: Some(_), .. })) => linked.clone(),
-        (color, _) => color.map_or(Paint::None, Paint::solid),
+    let paint = |color: Option<Color>, styled: &Option<Arc<TypePaint>>| {
+        let Some(color) = color else { return Paint::None };
+        let styled = styled.as_ref().filter(|p| takes(p));
+        styled.and_then(|p| p.copy(to_text)).unwrap_or_else(|| Paint::solid(color))
     };
     // Type without a stroke keeps the stroke's defaults, as its weight is 0.
     let (stroke_cap, stroke_join, stroke_miter_limit) =
@@ -3586,7 +3641,7 @@ mod tests {
     /// Texts whose characters may name the art style "Anon 1", which paints with "Dots" at (10, 20)
     /// in the document, and "Solid", which isn't a pattern.
     fn patterned_texts() -> Texts {
-        let patterns = HashMap::from([("Anon 1".to_string(), dots_at((10.0, 20.0))), ("Solid".to_string(), Paint::solid(Color::WHITE))]);
+        let patterns = [("Anon 1", dots_at((10.0, 20.0))), ("Solid", Paint::solid(Color::WHITE))];
         Texts {
             stories: vec![],
             fonts: vec![],
@@ -3602,7 +3657,17 @@ mod tests {
             mojikumi_sets: vec![],
             scripts: Scripts::default(),
         }
-        .with_paints(patterns)
+        .with_paints(patterns.map(|(name, p)| (name.to_string(), type_paint(p))).into())
+    }
+
+    /// `paint` as an art style gives it to type, with all of a file's room for copies.
+    fn type_paint(paint: Paint) -> Arc<TypePaint> {
+        TypePaint::of(paint, crate::import::ai::MAX_TYPE_PAINT)
+    }
+
+    /// The character style of `s` with its gradients.
+    fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
+        super::char_style(s, scale, to_text, |_| true)
     }
 
     /// Key 5 of a run's fill or stroke names the art style that paints it: one that paints with a
@@ -3646,7 +3711,7 @@ mod tests {
     fn a_run_painted_by_a_swatch_colours_art_style_takes_the_swatch() {
         // GUARDS: type in a spot ink came in as the process colour key 0 keeps for it.
         let ink = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0).tinted(0.5), swatch: Some("Red Ink".into()), tint: 0.5 };
-        let texts = patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), ink.clone())]));
+        let texts = patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), type_paint(ink.clone()))]));
         let paints = |run: &str| {
             let s = char_style(&texts.style(Some(&read(run.as_bytes()).unwrap())), 1.0, Affine::IDENTITY);
             (s.fill, s.stroke)
@@ -3670,9 +3735,9 @@ mod tests {
         ] {
             let mut st = story("type", &[0.0], &Para::default());
             st.frames = vec![frame.clone()];
-            st.runs[0].1.fill_paint = Some(dots_at((10.0, 20.0)));
+            st.runs[0].1.fill_paint = Some(type_paint(dots_at((10.0, 20.0))));
             st.runs[0].1.stroke = Some(Color::BLACK);
-            st.runs[0].1.stroke_paint = Some(dots_at((-3.0, 8.0)));
+            st.runs[0].1.stroke_paint = Some(type_paint(dots_at((-3.0, 8.0))));
             let node = st.node(NodeId(1), 0, (0.0, 0.0), to_doc).unwrap();
             let NodeKind::Text(t) = node.kind else { panic!("not type") };
             for (paint, at) in [(&t.runs[0].style.fill, Point::new(10.0, 20.0)), (&t.runs[0].style.stroke, Point::new(-3.0, 8.0))] {
@@ -3682,6 +3747,208 @@ mod tests {
                 assert!((corner - at).hypot() < 1e-9, "{frame:?}: {corner:?}");
             }
         }
+    }
+
+    /// A run's gradient, named by key 5 of its paint, stays where the document has it whatever the
+    /// type's own text space, as [`a_runs_pattern_stays_where_the_document_has_it`] checks for a
+    /// pattern; a text space it can't be placed in keeps the colour of key 0.
+    #[test]
+    fn a_runs_gradient_stays_where_the_document_has_it() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let (from, to) = (Point::new(10.0, 20.0), Point::new(40.0, 60.0));
+        let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+        let geom = GradientGeom { start: from, end: to, aspect: 1.0, focal: None };
+        let graded = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Linear, stops)) }));
+        let texts = patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), type_paint(graded))]));
+        let run = read(b"/6 << /53 << /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >> >>").unwrap();
+        let to_doc = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
+        for frame in [
+            FrameKind::Point([0.0, 1.0, -1.0, 0.0, 30.0, 40.0]),
+            FrameKind::Point([2.0, 0.0, 0.0, 2.0, -7.0, 3.0]),
+            FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX),
+        ] {
+            let mut st = story("type", &[0.0], &Para::default());
+            st.frames = vec![frame.clone()];
+            st.runs[0].1 = texts.style(Some(&run));
+            let node = st.node(NodeId(1), 0, (0.0, 0.0), to_doc).unwrap();
+            let NodeKind::Text(t) = node.kind else { panic!("not type") };
+            let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("{:?}", t.runs[0].style.fill) };
+            let placed = g.geom.unwrap();
+            for (at, want) in [(placed.start, from), (placed.end, to)] {
+                assert!((t.xf * at - want).hypot() < 1e-9, "{frame:?}: {at:?}");
+            }
+        }
+        // Type in a symbol's space takes the colour of key 0, and its other paints as they are.
+        let mut st = story("type", &[0.0], &Para::default());
+        let stroke_paint = Some(type_paint(dots_at((1.0, 2.0))));
+        st.runs[0].1 = Style { stroke: Some(Color::BLACK), stroke_paint, ..texts.style(Some(&run)) };
+        let mut blank = story("   ", &[0.0], &Para::default());
+        blank.frames = vec![FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX)];
+        blank.runs[0].1 = st.runs[0].1.clone();
+        let made =
+            [st.symbol_node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY), blank.blank_frame_node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY, true)];
+        for node in made {
+            let Some(NodeKind::Text(t)) = node.map(|n| n.kind) else { panic!("not type") };
+            assert_eq!(t.runs[0].style.fill, Paint::solid(Color::gray(1.0)));
+            assert!(matches!(&t.runs[0].style.stroke, Paint::Pattern { pattern, .. } if pattern == "Dots"), "{:?}", t.runs[0].style.stroke);
+        }
+        let unplaceable = Affine::new([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(char_style(&texts.style(Some(&run)), 1.0, unplaceable).fill, Paint::solid(Color::gray(1.0)));
+    }
+
+    /// A named character style leaves out a fill or stroke that is a pattern or gradient, whose place
+    /// only a run has, and asks for no copy of a gradient. It keeps a swatch's color, and a fill that
+    /// is off stays off.
+    #[test]
+    fn a_named_character_style_leaves_out_patterns_and_gradients() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+        let geom = GradientGeom { start: Point::ZERO, end: Point::new(40.0, 0.0), aspect: 1.0, focal: None };
+        let graded = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Linear, stops)) }));
+        let ink = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Red Ink".into()), tint: 1.0 };
+        let graded = TypePaint::of(graded, 0);
+        let paints = [("Dots", type_paint(dots_at((1.0, 2.0)))), ("Ramp", graded.clone()), ("Ink", type_paint(ink.clone()))];
+        let texts = patterned_texts().with_paints(paints.map(|(name, p)| (name.to_string(), p)).into());
+        let black = |style: &str| format!("<< /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 ({style}) >>");
+        let attrs = |features: &str| {
+            let char_sheets = vec![read(b"/0 (Normal)").unwrap(), read(format!("/0 (Title) /5 0 /6 << {features} >>").as_bytes()).unwrap()];
+            let char_style_names = style_names(&char_sheets, NORMAL_CHAR_STYLE);
+            let defs =
+                Texts { char_sheets, char_style_names, paints: texts.paints.clone(), ..patterned_texts() }.character_style_defs(1.0, &HashMap::new());
+            assert_eq!(defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Title"]);
+            (defs[0].attrs.get("fill").cloned(), defs[0].attrs.get("stroke").cloned())
+        };
+        for name in ["Dots", "Ramp"] {
+            assert_eq!(attrs(&format!("/53 {} /57 true /54 {}", black(name), black("Ink"))), (None, Some(serde_json::json!(ink))), "{name}");
+            assert_eq!(attrs(&format!("/53 {} /57 true /54 {}", black("Ink"), black(name))), (Some(serde_json::json!(ink)), None), "{name}");
+            assert_eq!(attrs(&format!("/56 false /53 {}", black(name))).0, Some(serde_json::json!(Paint::None)), "{name}");
+        }
+        assert!(!graded.left_out(), "a style asks for no copy of a gradient");
+        let dots = TypePaint::of(dots_at((1.0, 2.0)), 0);
+        let paints = HashMap::from([("Dots".to_string(), dots.clone())]);
+        let char_sheets = vec![read(format!("/0 (Title) /6 << /53 {} >>", black("Dots")).as_bytes()).unwrap()];
+        let char_style_names = style_names(&char_sheets, NORMAL_CHAR_STYLE);
+        let defs = Texts { char_sheets, char_style_names, paints, ..patterned_texts() }.character_style_defs(1.0, &HashMap::new());
+        assert_eq!(defs.len(), 1);
+        assert!(!dots.left_out(), "nor of a pattern");
+    }
+
+    /// A named character style asks for a copy of a swatch link that it, or a style it is based on,
+    /// sets, and for none that it only has from the defaults and so leaves out of its definition.
+    #[test]
+    fn a_named_character_style_takes_no_room_for_paints_it_doesnt_set() {
+        let ink = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Red Ink".into()), tint: 1.0 };
+        let red = "<< /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Ink) >>";
+        // The styles Plain, Inked and one based on Inked; the first sheet has the link on both paints.
+        let sheets = [
+            format!("/0 (Normal) /6 << /53 {red} /57 true /54 {red} >>"),
+            "/0 (Plain) /6 << /1 18 >>".to_string(),
+            format!("/0 (Inked) /6 << /53 {red} >>"),
+            "/0 (Based) /5 2 /6 << /1 18 >>".to_string(),
+        ];
+        let left_out = |style: usize| {
+            let paint = TypePaint::of(ink.clone(), 0);
+            let char_sheets: Vec<Val> = sheets.iter().map(|s| read(s.as_bytes()).unwrap()).collect();
+            // Only the style asked about has a name, so only it is defined.
+            let char_style_names = (0..sheets.len()).map(|i| (i == style).then(|| "Style".to_string())).collect();
+            let texts = Texts { char_sheets, char_style_names, ..patterned_texts() }.with_paints(HashMap::from([("Ink".to_string(), paint)]));
+            let defs = texts.character_style_defs(1.0, &HashMap::new());
+            assert_eq!(defs.len(), 1);
+            let mut notes = vec![];
+            texts.note_paints_left_out(&mut notes);
+            texts.note_paints_left_out(&mut notes);
+            (defs[0].attrs.contains_key("fill"), notes.len())
+        };
+        assert_eq!([1, 2, 3].map(left_out), [(false, 0), (true, 1), (true, 1)]);
+    }
+
+    /// The later frames of a thread hold no text, so making them takes no copy of a pattern or of a
+    /// swatch's name from the file's room: with room for one copy, the frame that holds the story
+    /// gets the paint after ten others were made.
+    #[test]
+    fn the_later_frames_of_a_thread_take_no_room_for_their_paints() {
+        let ink = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink!".into()), tint: 1.0 };
+        for paint in [dots_at((10.0, 20.0)), ink] {
+            let one = TypePaint::of(paint.clone(), 4);
+            let mut st = story("type", &[0.0], &Para::default());
+            st.frames = vec![FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX); 11];
+            st.runs[0].1.fill_paint = Some(one.clone());
+            let fill = |frame: usize| {
+                let Some(NodeKind::Text(t)) = st.node(NodeId(1), frame, (0.0, 0.0), Affine::IDENTITY).map(|n| n.kind) else {
+                    panic!("frame {frame}")
+                };
+                t.runs[0].style.fill.clone()
+            };
+            for frame in 1..11 {
+                assert!(matches!(fill(frame), Paint::Solid { swatch: None, .. }), "frame {frame} of {paint:?}");
+            }
+            assert_eq!(fill(0), paint);
+            assert!(!one.left_out(), "{paint:?}");
+            // A blank story's later frame, which can be left alone in the document, keeps its paint.
+            let mut blank = story("   ", &[0.0], &Para::default());
+            blank.frames = st.frames.clone();
+            blank.runs[0].1.fill_paint = Some(type_paint(paint.clone()));
+            let Some(NodeKind::Text(t)) = blank.blank_frame_node(NodeId(1), 1, (0.0, 0.0), Affine::IDENTITY, false).map(|n| n.kind) else {
+                panic!("a blank frame")
+            };
+            assert_eq!(t.runs[0].style.fill, paint);
+        }
+    }
+
+    /// The runs read from a file share the paint of the style they name, and the text objects made
+    /// from all its stories take no more room for their copies than the file has: past it, the runs
+    /// keep the colour of key 0, which the stories say. A run that isn't in a text object, a kerned
+    /// piece of a run and a fill that is off count for what they take: nothing, a copy and nothing.
+    #[test]
+    fn copies_of_a_gradient_for_many_runs_are_held_to_the_files_room() {
+        // GUARDS: a small file can name one gradient of many stops from many runs, and a copy for
+        // each run takes memory by the product of the two.
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let stops = (0..256u16).map(|i| GradientStop::new(f32::from(i) / 255.0, Color::gray(f32::from(i % 2)))).collect();
+        let geom = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None };
+        let graded = GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Linear, stops)) };
+        let size = crate::import::ai::gradient_size(&graded);
+        assert!(size >= 256 * size_of::<GradientStop>(), "each stop counts: {size}");
+        let paint = TypePaint::of(Paint::Gradient(Box::new(graded)), 5 * size + size / 2);
+        let texts = patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), paint.clone())]));
+        let run = |more: &str| read(format!("/6 << /53 << /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >> {more} >>").as_bytes()).unwrap();
+        let (named, off) = (run(""), run("/56 false"));
+        let mut st = story(&"a".repeat(100), &[0.0], &Para::default());
+        st.runs = (0..200).map(|k| (1, texts.style(Some(if k == 0 { &off } else { &named })))).collect();
+        let shared = st.runs.iter().filter(|(_, s)| s.fill_paint.as_ref().is_some_and(|p| Arc::ptr_eq(p, &paint))).count();
+        assert_eq!(shared, 200, "every run shares the paint");
+        let fills = |st: &Story| -> Vec<bool> {
+            let Some(NodeKind::Text(t)) = st.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).map(|n| n.kind) else { panic!("not type") };
+            let graded = |f: &Paint| match f {
+                Paint::Gradient(g) => {
+                    assert_eq!(g.gradient.stops.len(), 256);
+                    true
+                }
+                Paint::Solid { color, .. } => {
+                    assert_eq!(*color, Color::gray(1.0));
+                    false
+                }
+                other => panic!("{other:?}"),
+            };
+            t.runs.iter().filter(|r| r.style.fill != Paint::None).map(|r| graded(&r.style.fill)).collect()
+        };
+        // A run of two characters kerned apart is two text runs.
+        let mut kerned = story("ab", &[0.0], &Para::default());
+        kerned.runs = vec![(2, texts.style(Some(&named)))];
+        kerned.kerns = vec![(1, Some(50.0)), (1, None)];
+        // The later frames of its thread, which hold no text, count for nothing.
+        kerned.frames = vec![FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX); 10];
+        for frame in 1..10 {
+            assert!(kerned.node(NodeId(1), frame, (0.0, 0.0), Affine::IDENTITY).is_some(), "frame {frame}");
+        }
+        assert_eq!(fills(&kerned), [true; 2]);
+        assert!(!kerned.paints_left_out());
+        let many = fills(&st);
+        assert_eq!(many.len(), 99);
+        assert_eq!(many.iter().filter(|g| **g).count(), 3, "what the other story left of the room");
+        assert_eq!(many[..3], [true; 3]);
+        assert!(st.paints_left_out() && kerned.paints_left_out());
+        assert_eq!(fills(&kerned), [false; 2]);
     }
 
     /// Key 8 of a story's text is its manual kerning: runs of characters (key 1), each with its

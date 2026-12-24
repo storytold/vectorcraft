@@ -259,6 +259,7 @@ fn symbol_content(
         return Err(SYMBOL_TYPE_UNREAD);
     }
     for info in &mut infos {
+        info.in_symbol = true;
         info.art_path = frames.get(&info.id).and_then(Option::as_ref).map(PathData::from_bezpath);
     }
     let to = to_symbol(template);

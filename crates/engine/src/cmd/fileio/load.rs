@@ -457,7 +457,9 @@ pub(super) fn outlined_if_asked(mut doc: Document, mut warnings: Vec<String>, op
         return (doc, warnings);
     }
     if !doc.text_threads.is_empty() {
+        let moved = crate::cmd::threads::frames_in_other_spaces(&doc);
         crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut doc);
+        crate::cmd::threads::keep_paint_places(&mut doc, &moved);
     }
     let threaded = crate::cmd::threads::frames(&doc);
     let mut texts = Vec::new();
@@ -521,7 +523,9 @@ pub(super) fn initialize_file_threads(doc: &mut Document, restored: bool, import
         // A continued paragraph starts without the first-line indent or list marker.
         crate::cmd::threads::mark_continued(doc);
     } else {
+        let moved = if imported { crate::cmd::threads::frames_in_other_spaces(doc) } else { vec![] };
         reflow_in_file_fonts(&Document::new(1.0, 1.0), doc, imported, |_, _, _| true);
+        crate::cmd::threads::keep_paint_places(doc, &moved);
     }
 }
 

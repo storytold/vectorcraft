@@ -1,5 +1,6 @@
 //! The program's art and swatches (see [`super`] for the form).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -10,7 +11,9 @@ use craft_pathops::BoolOp;
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextWrap};
+use vectorcraft_doc::{
+    AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextObject, TextWrap,
+};
 use vectorcraft_effects::stroke;
 
 use crate::ai_ops::{self, unit};
@@ -69,7 +72,7 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 /// [`vectorcraft_doc::MAX_DEPTH`].
 pub(super) const MAX_NEST: u32 = 8;
 
-pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted type in a symbol's definition or an envelope's contents or with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint or an opacity mask, and type with fills, strokes or effects of the object's own that is in perspective, a thread, a graph, an envelope, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), gradients of type past what the reader reads (67,108,864 bytes in all, each run's counted), pattern-painted and gradient-painted type in a symbol's definition or an envelope's contents, type with a pattern that can't be written as a pattern or a gradient that can't be written as a gradient (a freeform or contour one, for example), type with inline graphics, ruby or an opacity mask, and type with fills, strokes or effects of the object's own that is in perspective, a thread, a graph, an envelope, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERNS: &str = "pattern fills whose tiles aren't a grid or whose art reaches past the tile, pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills nested more than 8 deep are written as their tiles cut to the shape in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
@@ -292,6 +295,9 @@ pub(super) struct Writer<'a> {
     contents_level: Option<EnvelopeContents>,
     /// How many text objects were written as their outlines ([`Self::text`]).
     outlined: usize,
+    /// The bytes left for the paints of type that its art styles hold, each run's counted, which the
+    /// reader reads up to ([`crate::import::type_paint_limit`]).
+    type_paint_room: usize,
     /// The image just written was written as a placed file.
     placed: bool,
     /// RGB samples were written as numbers of another space than the working RGB space
@@ -464,6 +470,7 @@ impl<'a> Writer<'a> {
             mask_level: None,
             contents_level: None,
             outlined: 0,
+            type_paint_room: crate::import::type_paint_limit(),
             placed: false,
             other_rgb: false,
             styled_copy: false,
@@ -591,6 +598,20 @@ impl<'a> Writer<'a> {
         self.objects -= 1;
         self.painted -= 1;
         false
+    }
+
+    /// Where the text document written so far ends and the room left for the paints of type, for
+    /// [`Self::take_texts_back`].
+    fn texts_written(&self) -> (texts::TextMark, usize) {
+        (self.texts.written(), self.type_paint_room)
+    }
+
+    /// Take the stories added since [`Self::texts_written`] out again ([`texts::TextDoc::take_back`]),
+    /// and give back the room their paints took. Stories that stay keep theirs.
+    fn take_texts_back(&mut self, (mark, room): (texts::TextMark, usize)) {
+        if self.texts.take_back(mark) {
+            self.type_paint_room = room;
+        }
     }
 
     /// What has been charged so far, for [`Self::keep_since`] and [`Self::give_back`].
@@ -1912,28 +1933,39 @@ impl<'a> Writer<'a> {
         if !self.take_objects(stub) {
             return;
         }
-        // The art styles that hold the swatch links of its colors and its patterns, those of a whole
-        // thread with the first of its frames written. A pattern's style places it in the document,
-        // which a symbol's definition and an envelope's contents aren't drawn in: patterned type there is
-        // written as its outlines, as is type with a pattern that no style holds.
+        // The art styles that hold the swatch links of its colors, its patterns and its gradients,
+        // those of a whole thread with the first of its frames written. A pattern's or gradient's style
+        // places it in the document, which a symbol's definition and an envelope's contents aren't drawn
+        // in: type painted with one there is written as its outlines, as is type with one that no style
+        // holds.
+        let mut own = Cow::Borrowed(t);
+        let type_paint_room = self.type_paint_room;
         let held = thread.and_then(|thread| self.texts.thread_held(thread)).unwrap_or_else(|| {
-            let members: Vec<&vectorcraft_doc::TextObject> = match thread {
+            let members: Vec<(NodeId, &TextObject)> = match thread {
                 Some(thread) => thread
                     .iter()
                     .filter_map(|id| match &doc.node(*id)?.kind {
-                        NodeKind::Text(t) => Some(t.as_ref()),
+                        NodeKind::Text(t) => Some((*id, t.as_ref())),
                         _ => None,
                     })
                     .collect(),
-                None => vec![t],
+                None => vec![(n.id, t)],
             };
             let in_document = !self.in_symbol && contents.is_none();
-            let held = (in_document || !members.iter().any(|t| texts::patterned(t))) && {
+            let members: Option<Vec<(NodeId, Cow<TextObject>)>> = (in_document || !members.iter().any(|(_, t)| texts::placed_paints(t)))
+                .then(|| members.into_iter().map(|(id, t)| Some((id, self.type_with_placed_gradients(t)?))).collect())
+                .flatten();
+            let held = members.as_ref().is_some_and(|members| {
+                let members: Vec<&TextObject> = members.iter().map(|(_, t)| t.as_ref()).collect();
                 self.link_type_paints(&members);
-                self.texts.patterns_held(&members)
-            };
+                self.texts.places_held(&members)
+            });
             if let Some(thread) = thread {
                 self.texts.set_thread_held(thread, held);
+                let placed = |(id, t)| if let Cow::Owned(t) = t { Some((id, t)) } else { None };
+                self.texts.set_placed_frames(members.into_iter().flatten().filter_map(placed).collect());
+            } else if let Some((_, placed)) = members.into_iter().flatten().next() {
+                own = placed;
             }
             held
         });
@@ -1944,10 +1976,12 @@ impl<'a> Writer<'a> {
             let placed = self.texts.thread(doc, thread, n.id, self.canvas, &|id| !cut_to_clipping_object(doc, id), &self.wraps_held);
             placed.map(|p| (p, self.texts.take_lost()))
         } else {
-            self.texts.add(t, self.canvas).map(|story| ((story, 0), self.texts.loses(t)))
+            self.texts.add(&own, self.canvas).map(|story| ((story, 0), self.texts.loses(&own)))
         };
         let Some(((story, frame), lost)) = placed else {
-            // The text document can't hold it: the outlines count their own objects.
+            // The text document can't hold it: the outlines count their own objects, and leave the
+            // room for the paints of type to other type.
+            self.type_paint_room = type_paint_room;
             self.objects -= stub;
             self.painted -= stub;
             self.outlined += 1;

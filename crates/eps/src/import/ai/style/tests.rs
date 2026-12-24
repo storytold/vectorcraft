@@ -1618,6 +1618,52 @@ fn only_a_style_of_one_swatch_colour_holds_it_for_type() {
     assert!(color(&simple(&format!("{dots}\n{ink}"))).is_some());
 }
 
+/// A style that is one paint holds a gradient for type when its paint is a fill's gradient instance
+/// that names its gradient and has a matrix of its own. A stroke's instance, one without a matrix or
+/// a name, a paint after it, a stroke's colour before it, a fill that is off, or filters beside it
+/// give none.
+#[test]
+fn only_a_style_of_one_gradient_paint_holds_a_gradient_for_type() {
+    let painted = |paint: &str, xd: &str| format!("/SimpleStyle :\n0 O\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n{xd}{paint}\n/Paint ;\n");
+    let simple = |paint: &str| painted(paint, "0 1 Xd\n");
+    let active = "/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+        /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n1 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
+        /FillStyle : 0 O\n1 0 0 0 k\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
+    let gradient = |body: &str| {
+        let styles = art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default());
+        styles.get("S").and_then(|s| s.simple_gradient.clone())
+    };
+    let linear = "Bb\n2 (Rainbow) 0 0 0 100 1 0 0 1 0 0 1 Bg\n100 0 0 100 0 0 Xm\n0 BB";
+    let radial = "Bb\n0 0 0 0 Bh\n2 (Rainbow) 0 0 0 100 1 0 0 1 0 0 1 Bg\n100 0 0 100 0 0 Bm\n0 BB";
+    for paint in [linear, radial] {
+        let i = gradient(&simple(paint)).unwrap_or_else(|| panic!("no gradient: {paint}"));
+        assert_eq!((i.name.as_deref(), i.stroke, i.has_matrix()), (Some("Rainbow"), false, true), "{paint}");
+    }
+    let dots = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p";
+    // A fill's colour or pattern before the gradient is replaced, and an instance with nothing in it
+    // replaces nothing.
+    assert!(gradient(&simple(&format!("0 0 0 1 k\n{dots}\n{linear}"))).is_some());
+    assert!(gradient(&simple(&format!("{linear}\nBb\n0 BB"))).is_some());
+    for body in [
+        simple(&linear.replacen("Bb", "1 Bb", 1)),
+        simple(&linear.replacen("100 0 0 100 0 0 Xm\n", "", 1)),
+        simple("Bb\n100 0 0 100 0 0 Xm\n0 BB"),
+        simple(&format!("{linear}\n0 0 0 1 k")),
+        simple(&format!("{linear}\n{dots}")),
+        simple(&format!("{linear}\n0 0 0 1 K")),
+        simple(&format!("0 0 0 1 K\n{linear}")),
+        // The fill is off, both are off, the stroke is on too, or nothing says which is on.
+        painted(linear, "1 0 Xd\n"),
+        painted(linear, "0 0 Xd\n"),
+        painted(linear, "1 1 Xd\n"),
+        painted(linear, ""),
+        format!("{}{active}", simple(linear)),
+        format!("{active}{}", simple(linear)),
+    ] {
+        assert_eq!(gradient(&body), None, "{body}");
+    }
+}
+
 fn simple_style_paint(paint: &str) -> Option<Result<Vec<StyleItem>, ()>> {
     let data = format!("/KnownStyle :\n(S) /Name ,\n/SimpleStyle :\n{paint}/Paint ;\n/Def ;\n");
     art_styles_in(data.as_bytes(), &mut Names::default()).remove("S").and_then(|s| s.one_paint)

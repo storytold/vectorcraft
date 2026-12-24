@@ -2461,6 +2461,56 @@ fn outlined_clipping_type_of_the_editing_data_keeps_its_region_and_paint() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Threaded type of the editing data whose first frame is turned a quarter turn and whose second
+/// isn't: the pattern and the gradient of the story, which the first frame holds in its own space,
+/// stay where the document has them in the type that flows into the second frame.
+#[test]
+fn a_threads_pattern_and_gradient_keep_their_places_in_a_frame_turned_otherwise() {
+    use craft_geom::{Affine, Point};
+    use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let story = "The quick brown fox jumps over the lazy dog and keeps running far beyond the first frame. ".repeat(4);
+    let a = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "x", "area": {"width": 150, "height": 60}})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let mut doc = s.doc().unwrap().doc.as_ref().clone();
+    let (a, b) = (NodeId(a), NodeId(b));
+
+    // Where the document has the pattern's tile and the gradient's ends.
+    let tile = Affine::translate((40.0, 70.0));
+    let (from, to) = (Point::new(20.0, 30.0), Point::new(320.0, 90.0));
+    let turn = Affine::translate((90.0, 20.0)) * Affine::rotate(std::f64::consts::FRAC_PI_2);
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.xf = turn;
+    let to_text = turn.inverse();
+    let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+    let geom = GradientGeom { start: to_text * from, end: to_text * to, aspect: 1.0, focal: None };
+    let mut style = t.runs[0].style.clone();
+    style.fill = Paint::Pattern { pattern: "Dots".into(), xf: to_text * tile };
+    style.stroke = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Linear, stops)) }));
+    style.stroke_width = 1.0;
+    t.runs = vec![vectorcraft_doc::TextRun::new(story.clone(), style)];
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let (first, second) = (imported_frame(&doc, a), imported_frame(&doc, b));
+    assert_eq!(format!("{}{}", first.plain_text(), second.plain_text()), story);
+    assert!(!first.plain_text().is_empty() && !second.plain_text().is_empty(), "both frames hold text");
+    assert_ne!(first.xf, second.xf);
+    for (name, t) in [("first", first), ("second", second)] {
+        for r in &t.runs {
+            let Paint::Pattern { xf, .. } = &r.style.fill else { panic!("{name}: {:?}", r.style.fill) };
+            for corner in [Point::ZERO, Point::new(10.0, 0.0), Point::new(0.0, 10.0)] {
+                assert!((t.xf * *xf * corner - tile * corner).hypot() < 1e-6, "{name}: the tile is placed by {:?}", t.xf * *xf);
+            }
+            let Paint::Gradient(g) = &r.style.stroke else { panic!("{name}: {:?}", r.style.stroke) };
+            let geom = g.geom.unwrap();
+            assert!((t.xf * geom.start - from).hypot() < 1e-6 && (t.xf * geom.end - to).hypot() < 1e-6, "{name}: the gradient is placed by {geom:?}");
+        }
+    }
+}
+
 /// Threaded type of the editing data, its story all in its first frame as the editing data gives
 /// it, outlined: each frame's outlines show the text that flows into it.
 #[test]

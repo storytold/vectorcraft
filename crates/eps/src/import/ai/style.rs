@@ -34,7 +34,8 @@
 //!
 //! A style with no filters is one paint (`/SimpleStyle :` … `/Paint ;` in place of `/ActiveStyle`):
 //! the fill's and stroke's colors and the stroke's style as an object's own paint operators write
-//! them, `stroke fill Xd` turning each on, and an `Xy` for its transparency.
+//! them, `stroke fill Xd` turning each on, and an `Xy` for its transparency. A gradient is a
+//! gradient instance as on an object: `Bb` … `flag (name) x y angle length … Bg` … `Xm` … `Bm` … `BB`.
 //!
 //! A stroke with a Calligraphic or Art brush is its own basic filter, `(Adobe Calligraphic Brush
 //! Tool)` or `(Adobe ArtOnPath Brush Tool)`, with its stroke's style and the brush's settings for
@@ -239,6 +240,12 @@ pub(super) struct ArtStyle {
     /// document's characters name such styles for their fills and strokes (`ate`), and keep only
     /// the colour's process values themselves. `None` for any other paint or style.
     pub simple_color: Option<(Paint, Option<paint::Named>)>,
+    /// A style that is one paint, when that paint is a fill's gradient instance (`Bb` … `BB`) with a
+    /// matrix of its own (`Xm` or `Bm`), which places it in art space: the instance. Only when the
+    /// style's fill alone is on and it sets no stroke colour or pattern, as for
+    /// [`Self::simple_color`]. A text document's characters name such styles for their fills and
+    /// strokes (`ate`). `None` for any other paint or style.
+    pub simple_gradient: Option<paint::Instance>,
     /// A style that is one paint: its fill and stroke, bottom first, each there when its
     /// `stroke fill Xd` turns it on (none when neither is on). `Err` when it turns on a fill or
     /// stroke whose paint isn't read here (a gradient that names no swatch or isn't in a gradient
@@ -519,14 +526,15 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
     let mut one_paint: Option<OnePaint> = None;
     let mut finish = |name: Option<String>, filters: &mut Vec<Filter>, simple: SimplePaint, one_paint: Option<OnePaint>| {
         if let Some(name) = name {
-            // Only a style that is one paint holds a pattern or a swatch colour for type: one with
-            // filters as well paints with more than that.
-            let SimplePaint { pattern, color, stroke_painted } = if filters.is_empty() { simple } else { SimplePaint::default() };
-            // The colour is the style's one paint: only its fill is on (`0 1 Xd`) and nothing sets a
-            // stroke's colour or pattern.
+            // Only a style that is one paint holds a pattern, a gradient or a swatch colour for
+            // type: one with filters as well paints with more than that.
+            let SimplePaint { pattern, color, gradient, stroke_painted, .. } = if filters.is_empty() { simple } else { SimplePaint::default() };
+            // The colour or gradient is the style's one paint: only its fill is on (`0 1 Xd`) and
+            // nothing sets a stroke's colour or pattern.
             let filled = one_paint.as_ref().is_some_and(|one| one.xd && one.paint.paints == (false, true));
             let color = color.filter(|_| filled && !stroke_painted);
-            let mut st = ArtStyle { simple_pattern: pattern, simple_color: color, ..style(filters) };
+            let gradient = gradient.filter(|i| filled && !stroke_painted && !i.stroke && i.has_matrix());
+            let mut st = ArtStyle { simple_pattern: pattern, simple_color: color, simple_gradient: gradient, ..style(filters) };
             if let Some(one) = one_paint.filter(|_| filters.is_empty()) {
                 if let Some((mode, opacity)) = one.paint.xy {
                     let (isolate, knockout) = one.paint.xy_group.unwrap_or((false, Knockout::Off));
@@ -999,34 +1007,59 @@ impl OnePaint {
 }
 
 /// What type takes from a style that is one paint ([`ArtStyle::simple_pattern`],
-/// [`ArtStyle::simple_color`]): one of them at most.
+/// [`ArtStyle::simple_color`], [`ArtStyle::simple_gradient`]): one of them at most.
 #[derive(Default)]
 struct SimplePaint {
     pattern: Option<StyleItem>,
     color: Option<(Paint, Option<paint::Named>)>,
+    gradient: Option<paint::Instance>,
+    /// The gradient instance being read (`Bb` … `BB`).
+    instance: Option<paint::Instance>,
     /// A stroke's colour or pattern was set, before or after the fill's: the style isn't one
-    /// colour, so it holds none for type (its pattern is kept as before).
+    /// colour or gradient, so it holds neither for type (its pattern is kept as before).
     stroke_painted: bool,
 }
 
 /// A paint operator of a style that is one paint: a pattern (`p`) is kept as its
-/// [`StyleItem::Pattern`] and a fill colour that has a swatch as its paint and named colour. Any
-/// other paint after one of them (a colour, a stroke's colour or pattern, a gradient) leaves the
-/// style without it, and a stroke's colour or pattern anywhere is remembered
-/// ([`SimplePaint::stroke_painted`]).
+/// [`StyleItem::Pattern`], a fill colour that has a swatch as its paint and named colour, and a
+/// gradient instance that names its gradient (`Bb` … `Bg` … `BB`) as itself. Any other paint after
+/// one of them (a colour, a stroke's colour or pattern, another gradient) leaves the style without
+/// it, and a stroke's colour or pattern anywhere is remembered ([`SimplePaint::stroke_painted`]).
 fn simple_paint_op(simple: &mut SimplePaint, op: &str, vals: &[V], names: &mut Names) {
     let stroke_painted = simple.stroke_painted;
     match op {
         "p" => {
             let pattern = pattern_operands(vals, names).map(|(name, matrix, controls)| StyleItem::Pattern { name, matrix, controls });
-            *simple = SimplePaint { pattern, color: None, stroke_painted };
+            *simple = SimplePaint { pattern, stroke_painted, ..SimplePaint::default() };
         }
         "Xa" | "k" | "g" | "x" | "Xx" | "Xk" | "Xs" | "Xz" | "xa" | "xx" | "xk" | "xs" | "xz" => {
             let color = paint::color_op_in(op, vals, names).filter(|(p, _)| matches!(p, Paint::Solid { swatch: Some(_), .. }));
-            *simple = SimplePaint { pattern: None, color, stroke_painted };
+            *simple = SimplePaint { color, stroke_painted, ..SimplePaint::default() };
         }
         "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" | "P" => *simple = SimplePaint { stroke_painted: true, ..SimplePaint::default() },
-        "Bg" => *simple = SimplePaint { stroke_painted, ..SimplePaint::default() },
+        "Bb" => simple.instance = Some(paint::Instance::begin(vals)),
+        "Bg" => {
+            let mut instance = simple.instance.take();
+            if let Some(i) = &mut instance {
+                i.bg(vals, names);
+            }
+            *simple = SimplePaint { instance, stroke_painted, ..SimplePaint::default() };
+        }
+        "Bh" | "Bm" | "Xm" => {
+            if let Some(i) = &mut simple.instance {
+                match op {
+                    "Bh" => i.bh(vals),
+                    "Bm" => i.bm(vals),
+                    _ => i.xm(vals),
+                }
+            }
+        }
+        // One without a `Bg` paints nothing, so it leaves the paint before it.
+        "BB" => {
+            if let Some(i) = simple.instance.take().filter(|i| i.name.is_some()) {
+                simple.gradient = Some(i);
+            }
+        }
         _ => {}
     }
 }

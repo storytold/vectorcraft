@@ -183,13 +183,17 @@ pub(super) fn make_slots(
     mut bind_fonts: impl FnMut(&mut vectorcraft_doc::TextObject) -> bool,
 ) -> Vec<Option<Made>> {
     let (mut taller, mut deeper, mut tabs_left_out, mut kinsoku_left_out, mut mojikumi_left_out) = (0, 0, false, false, false);
+    let mut paints_left_out = false;
     let made = infos
         .iter()
         .enumerate()
         .map(|(k, info)| {
             let t = template?;
             let story = stories.get(k)?.as_ref()?;
-            let mut node = story.node(NodeId(0), info.frame, t, to_doc)?;
+            let id = NodeId(0);
+            let node = if info.in_symbol { story.symbol_node(id, info.frame, t, to_doc) } else { story.node(id, info.frame, t, to_doc) };
+            paints_left_out |= story.paints_left_out();
+            let mut node = node?;
             let bound = match &mut node.kind {
                 NodeKind::Text(text) => bind_fonts(text),
                 _ => false,
@@ -227,6 +231,10 @@ pub(super) fn make_slots(
     if mojikumi_left_out {
         warn.push(crate::import::ate::MOJIKUMI_SETS_LEFT_OUT.into());
     }
+    // The symbols and the layers share the room, so the file has the warning once.
+    if paints_left_out && !warn.iter().any(|w| w == super::ai::TYPE_PAINTS_LEFT_OUT) {
+        warn.push(super::ai::TYPE_PAINTS_LEFT_OUT.into());
+    }
     made
 }
 
@@ -234,7 +242,7 @@ pub(super) fn make_slots(
 /// as [`make_slots`] places made type: its frame or path, the object's own where it has one
 /// ([`Story::blank_frame_node`]). `None` for any other slot.
 pub(super) fn blank_frame(info: &SlotInfo, story: &Story, template: (f64, f64), to_doc: Affine) -> Option<Made> {
-    let node = story.blank_frame_node(NodeId(0), info.frame, template, to_doc)?;
+    let node = story.blank_frame_node(NodeId(0), info.frame, template, to_doc, info.in_symbol)?;
     let (node, region) = placed(info, story, node, template, to_doc);
     Some((Box::new(node), region))
 }
@@ -3948,7 +3956,7 @@ mod tests {
 
     /// The shown slot of `frame` of `story`, with no look, group or path of its own.
     fn slot_info(story: Option<u32>, frame: usize) -> SlotInfo {
-        SlotInfo { id: NodeId(0), story, frame, shown: true, art_path: None, look: None, group: None }
+        SlotInfo { id: NodeId(0), story, frame, shown: true, art_path: None, look: None, group: None, in_symbol: false }
     }
 
     /// The page's type is searched for in every made text object that draws where it lies, word by
@@ -6045,7 +6053,7 @@ mod tests {
         t.xf = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
         t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
         let on_page = craft_geom::shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 220.0));
-        let info = SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None };
+        let info = SlotInfo { id: NodeId(1), art_path: Some(on_page.clone()), ..slot_info(Some(0), 0) };
         let mut region = None;
         frame_text_from_art(&info, &mut node, &mut region);
         let NodeKind::Text(t) = &node.kind else { panic!("type") };
@@ -6483,7 +6491,7 @@ mod tests {
             |x0: f64, x1: f64| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(x0, 20.0), Point::new(x1, 60.0)], false));
         t.kind = TextKind::OnPath { path: line(0.0, 10.0), start: 0.0, end: None };
         let on_page = line(50.0, 150.0);
-        let info = SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None };
+        let info = SlotInfo { id: NodeId(1), art_path: Some(on_page.clone()), ..slot_info(Some(0), 0) };
         let mut region = None;
         frame_text_from_art(&info, &mut node, &mut region);
         let NodeKind::Text(t) = &node.kind else { panic!("type") };

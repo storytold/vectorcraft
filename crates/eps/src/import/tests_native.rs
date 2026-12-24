@@ -4509,6 +4509,33 @@ fn editing_data_keeps_named_character_styles_and_local_overrides() {
     assert!(text[1].runs[0].style.style_name.is_none());
 }
 
+/// A named character style whose fill is linked to a swatch keeps the link. Without room for it the
+/// style has the plain color, and the file has the warning once even when all its runs have their
+/// paints.
+#[test]
+fn a_named_character_style_without_room_for_its_swatch_link_gets_the_warning() {
+    use vectorcraft_color::Paint;
+    let ink = "<< /99 /CAITextPaint /5 (Anon 1) /0 << /0 2 /1 [ 1.0 0.0 1.0 1.0 0.0 ] >> >>";
+    let doc = text_document(&[("Plain\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]).replacen(
+        "/0 << /1 ",
+        &format!("/0 << /5 << /0 [ << /0 << /0 (Normal) /6 << /8 21 >> >> >> << /0 << /0 (Title) /5 0 /6 << /53 {ink} >> >> >> ] >> /1 "),
+        1,
+    );
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Anon 1) /Name ,\n/SimpleStyle :\n0 O\n0 1 1 0 (Red Ink) 0 x\n0 1 0 0 0 Xy\n\
+        0 J 0 j 1 w 10 M []0 d\n0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n";
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0));
+    let art = native_with_text(&format!("{styles}{layers}"), &doc);
+    for (room, linked) in [(1000, true), (0, false)] {
+        let (d, notes) = crate::import::with_type_paint_limit(room, || crate::ai_alone(&private(&art))).unwrap();
+        let title = d.char_styles.iter().find(|s| s.name == "Title").unwrap();
+        let fill: Paint = serde_json::from_value(title.attrs["fill"].clone()).unwrap();
+        let Paint::Solid { swatch, .. } = &fill else { panic!("{fill:?}") };
+        assert_eq!(swatch.as_deref(), linked.then_some("Red Ink"), "{room}");
+        let warned = notes.iter().filter(|n| *n == crate::import::TYPE_PAINTS_LEFT_OUT).count();
+        assert_eq!(warned, usize::from(!linked), "{room}: {notes:?}");
+    }
+}
+
 #[test]
 fn editing_data_rejects_fractional_character_style_references() {
     let stories = [("Child\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Invalid\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
