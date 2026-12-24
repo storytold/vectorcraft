@@ -2849,7 +2849,11 @@ Export As goes through `options` too: for PNG, JPEG and WebP `useArtboards: true
 or `range`), named `<file>-<artboard>.<ext>`, and returns `{path, files}` (a PDF keeps them as pages of one file; an
 SVG writes one file per artboard of a `range`); `useArtboards: false` exports the bounds of the visible art with what
 its effects and the brush art of its brushed strokes paint, the effects of groups, type and images included.
-`artboard.fitToArt` measures the art the same way, except that it measures a brushed stroke by the stroke's width.
+`artboard.fitToArt` measures only the objects whose bounds overlap the artboard, each of them whole: an object entirely
+beside the artboard makes the page of such an export larger, and not the fitted artboard. It measures their strokes and
+effects as the export does, but not the fills, strokes and effects of a layer itself, unless the layer clips or has a
+Pathfinder effect. It measures brushed strokes as HP-GL, DXF and DWG do (below), and also leaves room for the brush art
+in a group that has a fill, a stroke or an effect of its own.
 `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
@@ -2864,7 +2868,8 @@ A document whose only visible art is left out is refused, and Export As refuses 
 dialog. An HP-GL plot follows the paths of brushed strokes. DXF and DWG use the region to set the drawing's origin.
 With `useArtboards: true` each drawing leaves out the objects whose bounds, with the type and brush art that paint past
 them, do not overlap its artboard; a single drawing keeps every object. All three measure the art or selection with its
-strokes and effects, and a brushed stroke by the stroke's width.
+strokes and effects, and a brushed stroke by the stroke's width. In a blend, envelope or repeat, and on the path of
+type, they also leave room for the brush art, so the page or crop can be larger than the strokes there.
 A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
 is in VectorCraft Default), the export comes back with a warning that says so. A `.ai` export with
 `useArtboards: false` writes that one page too, without the native document and without the editing copy for other
@@ -15061,8 +15066,10 @@ Fit to Artwork Bounds and the crop of Export Selection and exported assets measu
 inner lobes, so a crop can have empty space where a lobe was left out. The crop of an export also holds the brush art
 of a brushed stroke, except in HP-GL, DXF and DWG. One measurement evaluates the brush art of up to 4,096 symbol
 instances, inline graphics, placed files, blends, envelopes and repeats. It estimates the brush art of the rest from
-their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds measures a
-brushed stroke by its width.
+their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds and
+the crops of HP-GL, DXF and DWG measure a brushed stroke by its width. In a blend, envelope or repeat, and on the path
+of type, they also leave room for its brush art. Fit to Artwork Bounds does so in a group that has a fill, a stroke or
+an effect of its own too.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 

@@ -530,14 +530,16 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     bounds_without(doc, format, &|n| format == "hpgl" && vectorcraft_cad::hpgl::write::plots_nothing(doc, n))
 }
 
-/// Whether the page of a format is measured with strokes and effects but without brush art. HP-GL
-/// plots the paths of brushed strokes; DXF and DWG use the region to set the drawing's origin.
+/// Whether the page of a format is measured with strokes and effects, and a brushed stroke by its
+/// width. In a blend, envelope or repeat, and on the path of type, that measure also leaves room for
+/// brush art ([`vectorcraft_render::effect_bounds`]). HP-GL plots the paths of brushed strokes; DXF
+/// and DWG use the region to set the drawing's origin.
 pub(super) fn page_uses_paths(format: &str) -> bool {
     matches!(format, "hpgl" | "dxf" | "dwg")
 }
 
-/// The bounds of the art of `doc` as it is held for a `format` file, including brush art unless the
-/// page uses paths.
+/// The bounds of the art of `doc` as it is held for a `format` file, including all brush art unless
+/// [`page_uses_paths`].
 fn page_bounds(doc: &Document, format: &str) -> Option<Rect> {
     if page_uses_paths(format) { vectorcraft_render::encode::art_bounds_as_held(doc) } else { vectorcraft_render::encode::output_bounds_as_held(doc) }
 }

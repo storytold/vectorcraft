@@ -741,8 +741,8 @@ fn source<'a>(s: &'a Session, f: &Format, p: &Value, cmd: &str) -> Result<(Cow<'
 /// Returns the selected artwork in its original layers and groups (see [`isolated`]) with one
 /// artboard sized to its crop. Objects on template layers are not selected artwork. For `format`
 /// `txt`, the output holds the selected objects on one layer and omits enclosing clipping paths.
-/// HP-GL, DXF and DWG measure the selection with its strokes and effects, without brush art
-/// ([`page_uses_paths`]).
+/// HP-GL, DXF and DWG measure the selection as they measure their pages ([`page_uses_paths`]):
+/// with its strokes and effects, and most brushed strokes by their width.
 /// `cmd` names the command in the error when the selection contains no exportable artwork.
 pub fn selection_doc(st: &DocState, cmd: &str, format: &str) -> Result<(Document, craft_geom::Rect)> {
     let ids = artwork_of(st);
