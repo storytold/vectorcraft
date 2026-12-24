@@ -56,6 +56,20 @@ pub(crate) fn measured() -> u64 {
     MEASURED.get()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The last split of interleaved image data on this thread (see [`last_split`]).
+    static SPLIT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The last split of an ImageType 3's interleaved data on this thread since the last call: how
+/// many bytes the two images' samples took, and how many bytes the program had been counted for
+/// while they were made.
+#[cfg(test)]
+pub(crate) fn last_split() -> Option<(usize, usize)> {
+    SPLIT.take()
+}
+
 /// Most data sources one image may name (a DeviceN space has up to 32 components).
 const MAX_SOURCES: usize = 32;
 /// The longest chain of filters over one pending file (real programs stack two or three).
@@ -63,6 +77,8 @@ const MAX_FILTER_CHAIN: usize = 64;
 
 /// Most pixels an image may have.
 const MAX_PIXELS: usize = 1 << 26;
+/// The bits a sample may have (`BitsPerComponent`).
+const DEPTHS: [u8; 6] = [1, 2, 4, 8, 12, 16];
 
 /// Why an image is missing.
 const TOO_LARGE: &str = "images too large to read were left out";
@@ -852,32 +868,45 @@ impl Interp<'_> {
         stencil.space = Space::Gray;
         let n = image.space.n();
         // Interleaved data is read into this decoder's own buffers, split into the two images'
-        // samples: those stop counting once both are decoded (their pixels still count).
-        let mut charged = 0;
+        // samples: each one's stop counting once it is decoded (its pixels still count).
+        let mut charged = (0, 0);
         if interleave != 3.0 {
             let src = image.sources.first().cloned().ok_or(PsError::Ps("undefined", "DataSource".into()))?;
             let (pixels, samples) = if interleave == 2.0 {
                 let (mrow, drow) = (stencil.row_bytes(1), image.row_bytes(n));
-                let total = mrow.saturating_mul(stencil.h).saturating_add(drow.saturating_mul(image.h));
+                let (masks, samples) = (mrow.saturating_mul(stencil.h), drow.saturating_mul(image.h));
+                let total = masks.saturating_add(samples);
+                if self.leave_out_interleaved(&image, &src, samples, total)? {
+                    return Ok(None);
+                }
                 // What is read: an image past the pixel cap is reduced from the samples read.
-                charged = total.min(max_data());
-                self.alloc(charged)?;
-                let raw = self.source_bytes(&src, charged)?;
-                by_rows(&raw, (mrow, stencil.h), (drow, image.h))
+                let read = total.min(max_data());
+                self.alloc(read)?;
+                let raw = self.source_bytes(&src, read)?;
+                charged = (masks.min(read), samples.min(read));
+                self.split(raw, charged, |raw| by_rows(raw, (mrow, stencil.h), (drow, image.h)))?
             } else {
                 // Each sample: the mask's value, then the colour's, as many bits each.
                 stencil.bpc = image.bpc;
                 (stencil.w, stencil.h) = (image.w, image.h);
                 let row = (image.w * (n + 1) * usize::from(image.bpc)).div_ceil(8);
-                charged = row.saturating_mul(image.h).min(max_data());
-                self.alloc(charged)?;
-                let raw = self.source_bytes(&src, charged)?;
-                by_samples(&raw, image.w, image.h, n, image.bpc)
+                let total = row.saturating_mul(image.h);
+                let (masks, samples) = (stencil.row_bytes(1).saturating_mul(image.h), image.row_bytes(n).saturating_mul(image.h));
+                if self.leave_out_interleaved(&image, &src, samples, total)? {
+                    return Ok(None);
+                }
+                let read = total.min(max_data());
+                self.alloc(read)?;
+                let raw = self.source_bytes(&src, read)?;
+                charged = (masks, samples);
+                self.split(raw, charged, |raw| by_samples(raw, image.w, image.h, n, image.bpc))?
             };
             stencil.sources = vec![Source::Str(pixels)];
             image.sources = vec![Source::Str(samples)];
         }
-        let decoded = match self.decode_image(image) {
+        let decoded = self.decode_image(image);
+        self.unalloc(charged.1);
+        let decoded = match decoded {
             Ok(Some(img)) => self.decode_image(stencil).map(|m| Some((img, m))),
             Ok(None) => {
                 // The mask's own data (`InterleaveType` 3) is skipped with the image's.
@@ -886,7 +915,7 @@ impl Interp<'_> {
             }
             Err(e) => Err(e),
         };
-        self.unalloc(charged);
+        self.unalloc(charged.0);
         let Some((mut img, m)) = decoded? else { return Ok(None) };
         let Some(m) = m else { return Ok(Some(img)) };
         let (w, h, mw, mh) = (img.w as usize, img.h as usize, m.w as usize, m.h as usize);
@@ -901,6 +930,38 @@ impl Interp<'_> {
             }
         }
         Ok(Some(img))
+    }
+
+    /// Whether `image`, whose data `src` interleaves with its mask's, is left out before any of it
+    /// is read: its own `samples` bytes are more than the reader holds, which
+    /// [`Self::decode_image`] would refuse once they were split. An image over the pixel cap is
+    /// left out, the `total` bytes of its data and the mask's skipped; within the cap the read
+    /// stops with the limit. A bit depth no image has is refused here too, before its size counts.
+    fn leave_out_interleaved(&mut self, image: &Spec, src: &Source, samples: usize, total: usize) -> Res<bool> {
+        if !DEPTHS.contains(&image.bpc) {
+            return ps_err("rangecheck", "BitsPerComponent");
+        }
+        if samples <= max_data() {
+            return Ok(false);
+        }
+        if reduction(image.w, image.h) == 1 {
+            return Err(PsError::Limit("decoded data is too large"));
+        }
+        self.out.warn(TOO_LARGE);
+        self.skip_data(src, total);
+        Ok(true)
+    }
+
+    /// Split the interleaved data `raw`, already counted, into the mask's samples and the image's,
+    /// which take up to `masks` and `samples` bytes. They are counted before they are made, and
+    /// `raw` stops counting once it is split.
+    fn split(&mut self, raw: Vec<u8>, (masks, samples): (usize, usize), by: impl FnOnce(&[u8]) -> (Vec<u8>, Vec<u8>)) -> Res<(Vec<u8>, Vec<u8>)> {
+        self.alloc(masks.saturating_add(samples))?;
+        let parts = by(&raw);
+        #[cfg(test)]
+        SPLIT.set(Some((parts.0.len() + parts.1.len(), self.allocated())));
+        self.unalloc(raw.len());
+        Ok(parts)
     }
 
     /// The dictionary form of `image` and `imagemask`.
@@ -989,7 +1050,7 @@ impl Interp<'_> {
     /// The image's pixels, straight RGBA, rows from the first one read, and a CMYK image's ink
     /// amounts.
     fn decode_image(&mut self, s: Spec) -> Res<Option<Pixels>> {
-        if !matches!(s.bpc, 1 | 2 | 4 | 8 | 12 | 16) {
+        if !DEPTHS.contains(&s.bpc) {
             return ps_err("rangecheck", "BitsPerComponent");
         }
         // An image of more pixels than the cap is read at a lower resolution: every `step`th

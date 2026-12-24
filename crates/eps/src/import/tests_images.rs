@@ -792,6 +792,70 @@ fn the_mask_data_of_an_image_left_out_is_skipped() {
     }
 }
 
+/// An ImageType 3 of `w` × `h` RGB pixels with `bpc`-bit samples, its mask of the same size
+/// interleaved with them as `InterleaveType` `interleave` says, read from `source`.
+fn interleaved(interleave: u8, (w, h): (u32, u32), bpc: u8, source: &str) -> String {
+    let size = format!("/ImageType 1 /Width {w} /Height {h} /BitsPerComponent {bpc} /ImageMatrix [{w} 0 0 {h} 0 0]");
+    format!(
+        "/DeviceRGB setcolorspace << /ImageType 3 /InterleaveType {interleave} \
+         /DataDict << {size} /Decode [0 1 0 1 0 1] /DataSource {source} >> /MaskDict << {size} /Decode [0 1] >> >> image"
+    )
+}
+
+/// An image whose mask is interleaved with it, by sample (`InterleaveType` 1) or by row (2), and
+/// whose samples are more than the reader holds is refused before its data is read and split:
+/// left out with its data skipped when it is over the pixel cap, so that the art after it is
+/// read, else the read stops with the limit. The reader holds 1 MiB here.
+#[test]
+fn interleaved_data_too_large_to_hold_is_refused_before_it_is_split() {
+    use crate::import::data::{last_split, with_data_limit};
+    const LIMIT: usize = 1 << 20;
+    last_split();
+    for interleave in [1, 2] {
+        // Over the pixel cap: 37.5 MB of 1-bit samples and 12.5 MB of mask.
+        let left_out = format!(
+            "{}\n0a1b 2c3d 4e5f>\n0 0 1 setrgbcolor 10 10 80 80 rectfill",
+            interleaved(interleave, (10000, 10000), 1, "currentfile /ASCIIHexDecode filter")
+        );
+        let r = with_data_limit(LIMIT, || read(&left_out));
+        assert_eq!(last_split(), None, "InterleaveType {interleave}: no samples are made for an image left out");
+        assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "InterleaveType {interleave}: {:?}", r.warnings);
+        let o = super::tests::objects(&r.document);
+        assert_eq!(o.len(), 1, "InterleaveType {interleave}: {:?}", r.warnings);
+        let blue = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+        assert_eq!(super::tests::fill(&o[0]), Some(&blue), "InterleaveType {interleave}");
+        // Within it: 3 MiB of 8-bit samples and 1 MiB of mask.
+        let stops = eps(&interleaved(interleave, (1024, 1024), 8, "(x)"));
+        let e = with_data_limit(LIMIT, || import(&stops)).unwrap_err();
+        assert_eq!(last_split(), None, "InterleaveType {interleave}: no samples are made for an image refused");
+        assert!(e.contains("too large"), "InterleaveType {interleave}: {e}");
+        // A bit depth no image has is an error the program can catch, whatever size it would give.
+        let caught = format!("{{ {} }} stopped pop 0 0 1 setrgbcolor 10 10 80 80 rectfill", interleaved(interleave, (1024, 1024), 32, "(x)"));
+        let r = with_data_limit(LIMIT, || read(&caught));
+        assert_eq!(last_split(), None, "InterleaveType {interleave}: no samples are made at a wrong bit depth");
+        let o = super::tests::objects(&r.document);
+        assert_eq!(o.len(), 1, "InterleaveType {interleave}: {:?}", r.warnings);
+        assert_eq!(super::tests::fill(&o[0]), Some(&blue), "InterleaveType {interleave}");
+    }
+}
+
+/// The samples made from interleaved data count against the memory budget besides the data they
+/// are split from, while both are held.
+#[test]
+fn samples_split_from_interleaved_data_count_against_the_memory_budget() {
+    // 256 × 256 pixels of three 8-bit samples and a mask's.
+    const SAMPLES: usize = 256 * 256 * 4;
+    for interleave in [1, 2] {
+        let r = read(&interleaved(interleave, (256, 256), 8, "(x)"));
+        let (held, counted) = crate::import::data::last_split().expect("interleaved data is split");
+        assert_eq!(held, SAMPLES, "InterleaveType {interleave}");
+        assert!((2 * SAMPLES..3 * SAMPLES).contains(&counted), "InterleaveType {interleave}: {counted} bytes counted");
+        // Every sample is an `x` (120), the mask's too, which paints below one half.
+        assert!(r.warnings.is_empty(), "InterleaveType {interleave}: {:?}", r.warnings);
+        assert_eq!(pixel(&r.document, 255, 255), [120, 120, 120, 255], "InterleaveType {interleave}");
+    }
+}
+
 /// A JPEG whose header claims far more pixels than an image may have is refused before the decoder
 /// allocates for them.
 #[test]
