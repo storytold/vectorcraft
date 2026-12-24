@@ -3545,8 +3545,9 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
     let wholes = HashMap::new();
     let strict = crate::requires_whole_effects();
     for (i, e) in fx.iter().enumerate() {
-        let Some(bounds) = WarpedImages::new().bounds(&drawn).or_else(|| WarpedImages::new().bounds(art)) else { break };
-        let params = merged_params(&e.id, &e.params);
+        let measure = |n: &Node| WarpedImages::new().bounds(n);
+        let Some((measured, bounds)) = measure(&drawn).map(|b| (&drawn, b)).or_else(|| Some((&*art, measure(art)?))) else { break };
+        let params = params_on(e, measured, measure);
         let effect = owner.iter().position(|x| std::ptr::eq(x, *e));
         let step = Step { e, params: &params, bounds, seed: art.id.0, effect, apart: false, rows: false, doc, wholes: &wholes, held: false, strict };
         if !step.run(art, max, &mut used, copy_whole, None, false, 0).complete() && strict {
