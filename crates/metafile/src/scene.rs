@@ -674,6 +674,15 @@ impl<'a> Scene<'a> {
         if !(width.max(height) > 1e-9 && area.is_finite() && width.is_finite() && height.is_finite()) {
             return true;
         }
+        // The gradient of a tiny tile is sampled enlarged: one this short counts as having no length.
+        let side = area.width().max(area.height());
+        let up = if side < 1e-6 { side.recip() } else { 1.0 };
+        let enlarged = |p: Point| (p.to_vec2() * up).to_point();
+        let large = |r: Rect| Rect::from_points(enlarged(r.origin()), enlarged(Point::new(r.x1, r.y1)));
+        let painted = painted_box(large(bounds));
+        if painted.is_none() && g.gradient.kind == GradientKind::Freeform {
+            return true;
+        }
         let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_GRADIENT_PX / width.max(height));
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
         let (cols, rows) = (along(width), along(height));
@@ -683,15 +692,14 @@ impl<'a> Scene<'a> {
             return false;
         }
         self.gradient_px_left -= px;
-        let pixels: Vec<u8> = if g.gradient.kind == GradientKind::Freeform {
-            let Some(b) = painted_box(bounds) else { return true };
-            let field = g.freeform_on(b).model_field(spread_scale(b));
-            field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
+        let pixels: Vec<u8> = if let Some(b) = painted.filter(|_| g.gradient.kind == GradientKind::Freeform) {
+            let mut placed = g.freeform_on(b);
+            if up != 1.0 && g.has_freeform_points() {
+                placed.to_mut().transform(Affine::scale(up));
+            }
+            let field = placed.model_field(spread_scale(b));
+            field.display_grid(large(area), cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
         } else {
-            // The gradient of a tiny tile is sampled enlarged: one this short counts as having no length.
-            let side = area.width().max(area.height());
-            let up = if side < 1e-6 { side.recip() } else { 1.0 };
-            let enlarged = |p: Point| (p.to_vec2() * up).to_point();
             let geom = g.resolve(bounds);
             let geom = vectorcraft_color::GradientGeom {
                 start: enlarged(geom.start),

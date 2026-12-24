@@ -2094,11 +2094,12 @@ fn shape_is_coverage(c: &Node) -> bool {
     own && paints_opaque(c)
 }
 
-/// Whether `p` is a solid color, a gradient with opaque stops, or no paint.
+/// Whether `p` is a solid color, a gradient with opaque stops (opaque points, for a freeform one that
+/// has its own), or no paint.
 pub(super) fn opaque_paint(p: &Paint) -> bool {
     match p {
         Paint::None | Paint::Solid { .. } => true,
-        Paint::Gradient(g) => g.gradient.stops.iter().all(|s| s.opacity >= 1.0),
+        Paint::Gradient(_) => !vectorcraft_doc::coverage::paint_shows_below(p),
         _ => false,
     }
 }

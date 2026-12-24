@@ -530,8 +530,9 @@ impl StandInSearch<'_> {
         }
         // Effects can move the art they draw, and give it another shape.
         let outer = self.reshaped;
-        self.reshaped |= !n.appearance.effects.is_empty();
-        let found = self.inside(n, clip.filter(|_| n.appearance.effects.is_empty()));
+        let changed = any_shown(&n.appearance.effects);
+        self.reshaped |= changed;
+        let found = self.inside(n, clip.filter(|_| !changed));
         self.reshaped = outer;
         let mut found = found?;
         if mask.is_some() {
@@ -556,14 +557,7 @@ impl StandInSearch<'_> {
             self.other = true;
             return None;
         }
-        let empty = |path: &craft_geom::PathData| path.subpaths.iter().all(|s| s.anchors.is_empty());
-        let drawn = match &n.kind {
-            NodeKind::Path { path, .. } => !empty(path),
-            NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(|p| !empty(p)),
-            // The rows of a group paint the shapes in it.
-            NodeKind::Group { .. } | NodeKind::Layer { .. } => n.geometric_bounds().is_some(),
-            _ => true,
-        };
+        let drawn = Self::shaped(n, false, self.reshaped);
         let reaches = clip.is_none_or(|c| {
             let in_clip = |b: Rect| b.x0 < c.x1 && c.x0 < b.x1 && b.y0 < c.y1 && c.y0 < b.y1;
             !Self::boxed(n) || n.visual_bounds().is_none_or(in_clip)
@@ -575,12 +569,14 @@ impl StandInSearch<'_> {
     /// Whether the boxes of `n` hold all that it draws. Those of type, symbols and live art are
     /// estimates, and effects and brushes draw past them.
     fn boxed(n: &Node) -> bool {
-        let plain = |i: &AppearanceItem| i.effects().is_empty() && !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+        let plain = |i: &AppearanceItem| !any_shown(i.effects()) && !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
         let kind = matches!(
             n.kind,
             NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Group { .. } | NodeKind::Layer { .. }
         );
-        kind && n.appearance.effects.is_empty() && n.appearance.items.iter().all(plain) && n.children().into_iter().flatten().all(|c| Self::boxed(c))
+        kind && !any_shown(&n.appearance.effects)
+            && n.appearance.items.iter().all(plain)
+            && n.children().into_iter().flatten().all(|c| Self::boxed(c))
     }
 
     /// Whether the clipping path `path`, which has no effects, clips to no area at all.
@@ -589,17 +585,30 @@ impl StandInSearch<'_> {
         parts.is_empty() || parts.iter().any(|shapes| !shapes.iter().any(|(shape, _)| has_area(shape)))
     }
 
-    /// Whether a fill of `n` can cover an area. A path or compound path of straight lines covers none
-    /// until an effect changes it, nor does a group of such paths.
-    fn fills(n: &Node) -> bool {
-        let changed = |c: &Node| c.appearance.items.iter().any(|i| !i.effects().is_empty());
+    /// Whether `n` has a shape for its fills and strokes to paint, and one that covers an area when
+    /// `area`, as fills need. Straight lines cover none until an effect changes them. A group paints
+    /// the shapes of its visible members, or the region it clips to. Images and symbols among them
+    /// have none unless they are `outlined`, as in a compound shape and under an effect.
+    fn shaped(n: &Node, area: bool, outlined: bool) -> bool {
+        let changed = any_shown(&n.appearance.effects);
+        let (area, outlined) = (area && !changed, outlined || changed || n.is_compound_shape());
+        let has = |p: &craft_geom::PathData| {
+            if area { has_area(&p.to_bezpath()) } else { p.subpaths.iter().any(|s| !s.anchors.is_empty()) }
+        };
         match &n.kind {
-            _ if !n.appearance.effects.is_empty() => true,
-            NodeKind::Path { path, .. } => has_area(&path.to_bezpath()),
-            NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(|p| has_area(&p.to_bezpath())),
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.clips() => {
-                children.iter().any(|c| changed(c) || Self::fills(c))
+            NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => false,
+            NodeKind::Path { path, .. } => has(path),
+            NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(has),
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
+                children.first().is_some_and(|c| c.has_clip_shapes() && !(area && Self::boxed(c) && Self::clips_all(c)))
             }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().filter(|c| c.visible).any(|c| {
+                let changed = c.appearance.items.iter().any(|i| any_shown(i.effects()));
+                match &c.kind {
+                    NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => outlined || changed || any_shown(&c.appearance.effects),
+                    _ => Self::shaped(c, area && !changed, outlined),
+                }
+            }),
             _ => true,
         }
     }
@@ -629,7 +638,7 @@ impl StandInSearch<'_> {
                 && i.opacity() > 0.0
                 && drawn
                 && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
-                && (!i.is_fill() || reshaped || !i.effects().is_empty() || Self::fills(n))
+                && (!i.is_fill() || reshaped || any_shown(i.effects()) || Self::shaped(n, true, false))
                 && (!image || i.effects().iter().any(crate::Effect::gives_image_shape))
         };
         for i in items.iter().filter(shows) {
@@ -697,6 +706,11 @@ impl StandInSearch<'_> {
             }
         }
     }
+}
+
+/// Whether any of `effects` is on.
+fn any_shown(effects: &[crate::Effect]) -> bool {
+    effects.iter().any(|e| e.visible)
 }
 
 /// Whether a fill of `path` can cover an area: whether the points of one of its contours do not all
@@ -5771,15 +5785,40 @@ mod tests {
         assert_eq!(stand_in(compound), red, "a compound path of lines");
         let own = Node { appearance: line().appearance.clone(), ..Node::group(NodeId(3), vec![line()]) };
         assert_eq!(stand_in(own), red, "the fill of a group of lines");
+        // A group fills the shapes it shows.
+        let square = |visible: bool| Arc::new(Node { visible, ..path("M0 0H10V10H0Z", &Paint::None, &Paint::None) });
+        for (members, want, name) in [
+            (vec![square(false)], &red, "a hidden square"),
+            (vec![square(false), line()], &red, "a hidden square and a line"),
+            (vec![Arc::new(Node::group(NodeId(4), vec![square(false)]))], &red, "a group of a hidden square"),
+            (vec![square(false), square(true)], &blue, "a hidden square and one that shows"),
+        ] {
+            let filled = Node { appearance: line().appearance.clone(), ..Node::group(NodeId(3), members) };
+            assert_eq!(&stand_in(filled), want, "the fill of a group of {name}");
+        }
+        // Symbols and images give it a shape in a compound shape or under an effect.
+        let symbol = Arc::new(Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY }));
+        let inner = Arc::new(Node::group(NodeId(4), vec![symbol]));
+        let mut outer = Node { appearance: line().appearance.clone(), ..Node::group(NodeId(3), vec![inner]) };
+        assert_eq!(stand_in(outer.clone()), red, "the fill of a group of a symbol");
+        outer.appearance.effects.push(crate::Effect { id: "pathfinder.add".into(), params: Default::default(), visible: true });
+        assert_eq!(stand_in(outer.clone()), blue, "the fill of a group of a symbol under an effect");
+        outer.appearance.effects.clear();
+        outer.extras_mut().compound_shape = true;
+        assert_eq!(stand_in(outer), blue, "the fill of a compound shape of a symbol");
 
         // Effects can give a line an area: those of the fill, of the line or of a group around it.
         let effect = crate::Effect { id: "convertToShape.rectangle".into(), params: Default::default(), visible: true };
         let mut shaped = blue_fill("M0 5L10 5");
         shaped.appearance.fill_mut().unwrap().effects.push(effect.clone());
-        assert_eq!(stand_in(shaped), blue, "an effect of the fill");
+        assert_eq!(stand_in(shaped.clone()), blue, "an effect of the fill");
+        shaped.appearance.fill_mut().unwrap().effects[0].visible = false;
+        assert_eq!(stand_in(shaped), red, "an effect of the fill that is off");
         let mut shaped = blue_fill("M0 5L10 5");
         shaped.appearance.effects.push(effect.clone());
-        assert_eq!(stand_in(shaped), blue, "an effect of the line");
+        assert_eq!(stand_in(shaped.clone()), blue, "an effect of the line");
+        shaped.appearance.effects[0].visible = false;
+        assert_eq!(stand_in(shaped), red, "an effect of the line that is off");
         let mut group = Node::group(NodeId(3), vec![line()]);
         group.appearance.effects.push(effect);
         assert_eq!(stand_in(group), blue, "an effect of its group");
