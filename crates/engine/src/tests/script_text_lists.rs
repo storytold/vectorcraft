@@ -2,7 +2,8 @@
 //! script object model.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Justify, TextObject};
+use vectorcraft_doc::text::{NumberStyle, ParaList};
+use vectorcraft_doc::{Justify, RubySpan, TextObject};
 use vectorcraft_text::FontDb;
 use vectorcraft_text::test_fonts::{layouts_on_this_thread, steady_fonts};
 
@@ -309,6 +310,141 @@ fn remove_all_deletes_the_items_in_one_edit() {
     let id = area(&mut s, 10.0, 28.0, 200.0, "one two\nsix");
     run(&mut s, &format!("{HELPERS} f.words[1].lines.removeAll();")).unwrap();
     assert_eq!(plain(&s, id), "one \nsix");
+}
+
+/// The words go and the white space around them stays, in one undo step. A list with no words
+/// changes nothing.
+#[test]
+fn removing_all_words_keeps_the_white_space() {
+    let cases = [
+        ("one two\nsix", "f.words.removeAll();", " \n", 1),
+        ("one\ttwo\u{2028}six", "f.textRange.words.removeAll();", "\t\u{2028}", 1),
+        ("  one  two  ", "f.words.removeAll();", "      ", 1),
+        ("one two six", "f.words[1].words.removeAll();", "one  six", 1),
+        ("one two\nsix", "f.paragraphs[0].words.removeAll();", " \nsix", 1),
+        ("a\u{1F600} b c", "f.words[0].words.removeAll();", " b c", 1),
+        // A word is deleted whole when the range has some of it, and when an empty range is in it.
+        ("one two six", "var r = f.textRange; r.length = 5; r.words.removeAll();", "  six", 1),
+        ("one two", "f.insertionPoints[1].words.removeAll();", " two", 1),
+        ("one two", "f.characters[3].words.removeAll();", "one two", 0),
+        ("  \n ", "f.words.removeAll();", "  \n ", 0),
+    ];
+    for (text, source, want, steps) in cases {
+        let (mut s, id) = doc_with(text);
+        let before = undo_steps(&s);
+        run(&mut s, &format!("{HELPERS} {source}")).unwrap();
+        assert_eq!((plain(&s, id).as_str(), undo_steps(&s) - before), (want, steps), "{text:?} {source}");
+    }
+}
+
+/// Changes the type object `id` with `f`, outside the undo history.
+fn change_type(s: &mut Session, id: NodeId, f: impl FnOnce(&mut TextObject)) {
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
+    f(t);
+}
+
+fn type_object(s: &Session, id: NodeId) -> TextObject {
+    let NodeKind::Text(t) = &s.active().unwrap().doc.node(id).unwrap().kind else { panic!("not text") };
+    (**t).clone()
+}
+
+#[test]
+fn removing_all_words_keeps_the_attributes_of_the_white_space() {
+    let (mut s, id) = doc_with("one two six");
+    run(&mut s, &format!("{HELPERS} f.characters[3].size = 30; f.words.removeAll();")).unwrap();
+    let runs: Vec<(String, f64)> = type_object(&s, id).runs.into_iter().map(|r| (r.text, r.style.size)).collect();
+    assert_eq!(runs, [(" ".into(), 30.0), (" ".into(), 12.0)]);
+
+    // Each paragraph keeps its own attributes, and the number its list gives it.
+    let numbered = Some(ParaList { number: Some(NumberStyle::Arabic), start: Some(3), ..ParaList::default() });
+    for alike in [false, true] {
+        let (mut s, id) = doc_with("one two\nsix\nten");
+        change_type(&mut s, id, |t| {
+            t.para.list = numbered;
+            if !alike {
+                let mut paras = vec![t.para.clone(); 3];
+                (paras[1].list, paras[1].justify) = (None, Justify::Center);
+                (paras[2].list, paras[2].justify) = (None, Justify::Right);
+                t.set_paragraph_styles(paras);
+            }
+        });
+        let before = type_object(&s, id).paragraph_styles();
+        assert_eq!((before.len(), before[2].list == numbered), (3, alike));
+        run(&mut s, &format!("{HELPERS} f.words.removeAll();")).unwrap();
+        let after = type_object(&s, id);
+        assert_eq!((after.plain_text().as_str(), after.paragraph_styles()), (" \n\n", before), "alike: {alike}");
+    }
+}
+
+/// Ruby stays over the words that are left, and goes with the last word it is over.
+#[test]
+fn removing_all_words_moves_the_ruby_of_the_words_that_stay() {
+    let (mut s, id) = doc_with("one two six ten");
+    change_type(&mut s, id, |t| t.ruby = vec![RubySpan::new(0, 3, "a"), RubySpan::new(4, 11, "b"), RubySpan::new(12, 15, "c")]);
+    let ruby = |s: &Session| type_object(s, id).ruby.into_iter().map(|r| (r.start, r.end, r.text)).collect::<Vec<_>>();
+    run(&mut s, &format!("{HELPERS} var r = f.textRange; r.length = 7; r.words.removeAll();")).unwrap();
+    assert_eq!(plain(&s, id), "  six ten");
+    assert_eq!(ruby(&s), [(1, 5, "b".into()), (6, 9, "c".into())]);
+    run(&mut s, &format!("{HELPERS} f.words.removeAll();")).unwrap();
+    assert_eq!((plain(&s, id), ruby(&s)), ("   ".into(), vec![]));
+}
+
+/// A range made before is empty where its word was, and one of the white space still holds it. A
+/// change made outside the model then makes them stale.
+#[test]
+fn ranges_keep_their_place_when_all_words_are_removed() {
+    let (mut s, id) = doc_with("one two six");
+    let ranges = "var two = f.words[1], gap = f.characters[7], six = f.words[2], whole = f.textRange, list = f.words;";
+    let out = log(
+        &mut s,
+        &format!(
+            "{HELPERS} {ranges} list.removeAll();\
+             vc.log([two.start, two.length, gap.start, gap.contents, six.start, six.length, whole.length, list.length]);\
+             two.contents = 'new'; vc.log([whole.contents, two.contents, six.start]);"
+        ),
+    );
+    assert_eq!(out, [json!([1, 0, 1, " ", 2, 0, 2, 0]), json!([" new ", "new", 5])]);
+    assert_eq!(plain(&s, id), " new ");
+    let (mut s, id) = doc_with("one two six");
+    let outside = format!("vc.run('text.editRange', {{id: {}, start: 0, end: 0, insert: 'z'}});", id.0);
+    let e = failure(&mut s, &format!("{HELPERS} {ranges} list.removeAll(); {outside} gap.contents;"));
+    assert!(e.contains("Stale text range"), "{e}");
+}
+
+#[test]
+fn a_protected_frame_keeps_its_words() {
+    for protect in ["f.locked = true;", "f.hidden = true;"] {
+        let (mut s, id) = doc_with("one two");
+        run(&mut s, &format!("{HELPERS} {protect}")).unwrap();
+        let before = undo_steps(&s);
+        let e = failure(&mut s, &format!("{HELPERS} f.words.removeAll();"));
+        assert!(e.contains("Cannot edit TextFrame"), "{protect}: {e}");
+        assert_eq!((plain(&s, id).as_str(), undo_steps(&s)), ("one two", before), "{protect}");
+    }
+}
+
+/// How often the run of `source` ran `text.editRange`.
+fn text_edits(s: &mut Session, source: &str) -> u64 {
+    let r = run(s, source).unwrap();
+    let rows = r["slowestCommands"].as_array().unwrap();
+    rows.iter().filter(|c| c["id"] == "text.editRange").map(|c| c["calls"].as_u64().unwrap()).sum()
+}
+
+/// A frame is edited once and a story of two frames twice, for a few words and for many.
+#[test]
+fn removing_all_words_edits_each_frame_once() {
+    for words in [3, 300] {
+        let text = vec!["one"; words].join(" ");
+        let gaps = " ".repeat(words - 1);
+        let (mut s, id) = doc_with(&text);
+        assert_eq!(text_edits(&mut s, &format!("{HELPERS} f.words.removeAll();")), 1, "{words} words");
+        assert_eq!(plain(&s, id), gaps);
+        let (mut s, a, b) = threaded(&text);
+        assert!(!plain(&s, a).trim().is_empty() && !plain(&s, b).trim().is_empty(), "both frames hold words");
+        assert_eq!(text_edits(&mut s, &format!("{HELPERS} f.story.words.removeAll();")), 2, "{words} words");
+        assert_eq!(plain(&s, a) + &plain(&s, b), gaps);
+    }
 }
 
 #[test]
@@ -679,7 +815,13 @@ fn a_storys_remove_all_edits_every_frame_in_one_undo_step() {
 #[test]
 fn a_story_edit_that_reaches_a_protected_frame_is_refused() {
     for protect in ["st.textFrames[1].locked = true;", "st.textFrames[1].hidden = true;"] {
-        for edit in ["st.lines.removeAll()", "st.textRange.textRanges.removeAll()", "st.textRange.remove()", "st.words[1].contents = 'x'"] {
+        for edit in [
+            "st.lines.removeAll()",
+            "st.words.removeAll()",
+            "st.textRange.textRanges.removeAll()",
+            "st.textRange.remove()",
+            "st.words[1].contents = 'x'",
+        ] {
             let (mut s, a, b) = threaded("one two six\nten");
             let out = log(&mut s, &format!("{HELPERS} var st = f.story; {protect} vc.log(thrown(function () {{ {edit}; }}));"));
             assert!(out[0].as_str().is_some_and(|m| m.contains("Cannot edit TextFrame")), "{protect} {edit}: {out:?}");
@@ -710,6 +852,44 @@ fn a_story_edit_passes_a_locked_frame_that_holds_no_text() {
     thread_as_they_are(&mut s, &ids);
     run(&mut s, &format!("{HELPERS} f.story.lines.removeAll();")).unwrap();
     assert_eq!(ids.map(|id| plain(&s, id)), ["", "", ""]);
+}
+
+/// The words of every frame of the story go in one undo step, and the story's ranges keep their
+/// place.
+#[test]
+fn a_storys_words_are_removed_from_every_frame_in_one_undo_step() {
+    let (mut s, a, b) = threaded("one two six\nten");
+    assert!(plain(&s, a).contains("one") && plain(&s, b).contains("ten"), "both frames hold words");
+    let before = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &format!(
+            "{HELPERS} var st = f.story, six = st.words[2], end = st.characters[11], whole = st.textRange; st.words.removeAll();\
+             vc.log([six.start, six.length, end.start, end.contents, whole.length, st.words.length]);"
+        ),
+    );
+    assert_eq!(out, [json!([2, 0, 2, "\r", 3, 0])]);
+    assert_eq!((plain(&s, a) + &plain(&s, b), undo_steps(&s)), ("  \n".into(), before + 1));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(plain(&s, a) + &plain(&s, b), "one two six\nten");
+}
+
+/// A word with its start in one frame and its end in the next goes from both, and a locked frame
+/// with white space alone does not stop the removal.
+#[test]
+fn a_storys_words_are_removed_across_frames_and_past_a_locked_one_without_words() {
+    for (texts, locked, want) in [(["on", "e two", " six"], false, "  "), (["one ", " ", "two"], true, "  ")] {
+        let mut s = new_doc();
+        let places = [10.0, 150.0, 300.0];
+        let ids = std::array::from_fn::<_, 3, _>(|i| area(&mut s, places[i], 28.0, 18.0, texts[i]));
+        if locked {
+            run(&mut s, "app.activeDocument.textFrames[1].locked = true;").unwrap();
+            assert!(s.active().unwrap().doc.node(ids[1]).unwrap().locked);
+        }
+        thread_as_they_are(&mut s, &ids);
+        run(&mut s, &format!("{HELPERS} f.story.words.removeAll();")).unwrap();
+        assert_eq!(ids.map(|id| plain(&s, id)).concat(), want, "{texts:?}");
+    }
 }
 
 /// Text that does not fit a frame before the story's last one is in no line.

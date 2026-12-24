@@ -39,7 +39,7 @@ use super::super::{
 };
 use super::{
     ATTRS, Index, Log, PARTS, Part, STALE_RANGE, frame_ids, from_script, lists, range_ref, read_only, refuse_protected, text_of, this_frame,
-    to_script, touched, usize_of, whole_span,
+    to_script, touched, usize_of, whole_span, words,
 };
 use crate::cmd::threads::story_of;
 use crate::{DocState, Document, NodeId};
@@ -392,6 +392,10 @@ pub(super) fn resolve(h: &Host, r: StorySpan) -> std::result::Result<(Rc<Index>,
         let (mut s, mut e) = (r.start, r.end);
         let from = l.edits.partition_point(|x| x.stamp <= r.stamp);
         for x in l.edits.range(from..) {
+            if let Some(gaps) = &x.gaps {
+                (s, e) = (gaps.moved(s), gaps.moved(e));
+                continue;
+            }
             let moved = |v: usize| v - x.removed + x.inserted;
             s = if s <= x.at {
                 s
@@ -414,10 +418,19 @@ pub(super) fn resolve(h: &Host, r: StorySpan) -> std::result::Result<(Rc<Index>,
     })
 }
 
-/// Records an edit the model made to the story: `removed` units at `at` replaced by `inserted`.
-/// When the text is not what that edit gives, every earlier range goes stale. The ranges of the
-/// same story read from its other frames record the edit too, when they knew the text before it.
-fn record(h: &Host, story: Item, before: &Index, at: usize, removed: usize, inserted: &str) -> std::result::Result<(), HostError> {
+/// Records an edit the model made to the story: `removed` units at `at` replaced by `inserted`,
+/// which with `gaps` is what stays of them. When the text is not what that edit gives, every earlier
+/// range goes stale. The ranges of the same story read from its other frames record the edit too,
+/// when they knew the text before it.
+pub(super) fn record(
+    h: &Host,
+    story: Item,
+    before: &Index,
+    at: usize,
+    removed: usize,
+    inserted: &str,
+    gaps: Option<&Rc<words::Gaps>>,
+) -> std::result::Result<(), HostError> {
     with_doc(h, story.doc, |_, st| {
         if text_of(st, story.id).is_none() {
             return Err(HostError::Error(STALE_STORY.into()));
@@ -448,7 +461,7 @@ fn record(h: &Host, story: Item, before: &Index, at: usize, removed: usize, inse
             }
             found |= own;
             if expected && current {
-                l.push(at, removed, inserted);
+                l.push(at, removed, inserted, gaps.cloned());
             } else {
                 l.stamp += 1;
                 l.floor = l.stamp;
@@ -459,6 +472,25 @@ fn record(h: &Host, story: Item, before: &Index, at: usize, removed: usize, inse
             l.reverts = st.reverts;
         }
         if found { Ok(()) } else { Err(HostError::Error(STALE_RANGE.into())) }
+    })
+}
+
+/// The frames of the story in thread order, each with the bytes of the story's text it holds.
+pub(super) fn frame_spans(h: &Host, story: Item) -> std::result::Result<Vec<(NodeId, usize, usize)>, HostError> {
+    with_doc(h, story.doc, |_, st| {
+        if text_of(st, story.id).is_none() {
+            return Err(HostError::Error(STALE_STORY.into()));
+        }
+        let mut at = 0;
+        let spans = charged_frames(h, st, story.id)?
+            .into_iter()
+            .map(|f| {
+                let n: usize = text_of(st, f).map_or(0, |t| t.runs.iter().map(|r| r.text.len()).sum());
+                at += n;
+                (f, at - n, at)
+            })
+            .collect();
+        Ok(spans)
     })
 }
 
@@ -496,21 +528,7 @@ fn replace(h: &Host, story: Item, a: usize, mut b: usize, insert: &str) -> std::
     let protected = |id: NodeId| refuse_protected(h, Item { doc: story.doc, id }, "TextFrame").is_err();
     let mut checked = false;
     loop {
-        let spans: Vec<(NodeId, usize, usize)> = with_doc(h, story.doc, |_, st| {
-            if text_of(st, story.id).is_none() {
-                return Err(HostError::Error(STALE_STORY.into()));
-            }
-            let mut at = 0;
-            let spans = charged_frames(h, st, story.id)?
-                .into_iter()
-                .map(|f| {
-                    let n: usize = text_of(st, f).map_or(0, |t| t.runs.iter().map(|r| r.text.len()).sum());
-                    at += n;
-                    (f, at - n, at)
-                })
-                .collect();
-            Ok(spans)
-        })?;
+        let spans = frame_spans(h, story)?;
         // The style of the character before new text that goes into the frame after it.
         let mut style = None;
         let target = if b > a {
@@ -568,7 +586,7 @@ fn write_contents(h: &Host, r: StorySpan, value: &Data) -> Answer {
     }
     let (s, e) = (index.text[..a].encode_utf16().count(), index.text[..b].encode_utf16().count());
     replace(h, r.story, a, b, &insert)?;
-    record(h, r.story, &index, s, e - s, &insert)?;
+    record(h, r.story, &index, s, e - s, &insert, None)?;
     Ok(Data::Undefined)
 }
 
@@ -685,6 +703,9 @@ pub(super) fn part_index(h: &Host, a: &[Data]) -> Answer {
 /// `removeAll()`: deletes the text of every item.
 pub(super) fn part_remove_all(h: &Host, a: &[Data]) -> Answer {
     let (r, part) = this_part(h, a)?;
+    if part == Part::Words {
+        return words::remove_all_of_story(h, r);
+    }
     let (index, s, e, stamp) = resolve(h, r)?;
     let (items, list) = lists::items(&index, part, s, e, || lists::story_lines(h, r, &index))?;
     match lists::removed(&index, &items, &list) {
@@ -745,7 +766,7 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
         let (lead, trail) = super::kept_apart(part, &index.text, b, &contents);
         let insert = format!("{lead}{contents}{trail}");
         replace(h, r.story, b, b, &insert)?;
-        record(h, r.story, &index, at, 0, &insert)?;
+        record(h, r.story, &index, at, 0, &insert, None)?;
         start += lead.encode_utf16().count();
     }
     let (_, stamp) = with_doc(h, r.story.doc, |_, st| observe(h, st, r.story.id))?;
@@ -943,26 +964,24 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         .chain(ATTRS.iter().map(|(n, _)| *n))
         .map(|m| range_later(l, m)),
     );
-    let part = |name: &'static str, remove_all: bool| {
-        let mut members = named(vec![
+    let part = |name: &'static str| {
+        let members = named(vec![
             ("typename", get(l, part_typename), typed("string")),
             ("length", get(l, part_length), typed("number")),
             ("parent", get(l, part_parent), typed("StoryRange")),
             ("index", method(l, part_index), returns("StoryRange", &[("itemKey", "*")])),
             ("add", method(l, part_add_after), returns("StoryRange", &[("contents", "string"), ("relativeObject", "*")])),
             ("addBefore", method(l, part_add_before), returns("StoryRange", &[("contents", "string")])),
+            ("removeAll", method(l, part_remove_all), returns("undefined", &[])),
         ]);
-        if remove_all {
-            members.extend(named(vec![("removeAll", method(l, part_remove_all), returns("undefined", &[]))]));
-        }
         class(name, None, members, Some(function(l, part_at)))
     };
     vec![
         class("Story", None, story, None),
         class("StoryRange", None, range, None),
-        part("StoryCharacters", true),
-        part("StoryWords", false),
-        part("StoryParagraphs", true),
+        part("StoryCharacters"),
+        part("StoryWords"),
+        part("StoryParagraphs"),
         class(
             "Stories",
             None,
