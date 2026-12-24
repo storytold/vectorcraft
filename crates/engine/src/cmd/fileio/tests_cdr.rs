@@ -572,11 +572,15 @@ fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
 #[test]
 fn text_opens_as_point_and_area_type() {
     use synth::{TxPara, TxText};
+    let family = "Beside CDR Test Sans";
+    let dir = vectorcraft_testkit::TempDir::new("cdr-font-notes");
+    std::fs::create_dir(dir.join("Fonts")).unwrap();
+    std::fs::write(dir.join("Fonts").join("broken.ttf"), b"not a font").unwrap();
     for version in [800, 1300] {
         let v = V(version);
         let settings = vec![
             synth::mcfg(v, 612.0, 792.0),
-            list(b"fntt", vec![synth::font_record(v, 2, 0, "Serif A")]),
+            list(b"fntt", vec![synth::font_record(v, 2, 0, family)]),
             list(b"filt", vec![chunk(b"fild", v.fill(7, &synth::color(5, [0, 0, 255, 0])))]),
             synth::stlt_text(
                 v,
@@ -607,11 +611,18 @@ fn text_opens_as_point_and_area_type() {
         let frame = flowed.area_frame().and_then(|f| f.bounds()).unwrap_or_else(|| panic!("{version}: {:?}", flowed.kind));
         assert!((frame.width() - 200.0).abs() < 0.01 && (frame.height() - 100.0).abs() < 0.01, "{version}: {frame:?}");
         let style = &artistic.runs[0].style;
-        assert_eq!((style.font_family.as_str(), (style.size * 100.0).round() / 100.0), ("Serif A", 18.0), "{version}");
+        assert_eq!((style.font_family.as_str(), (style.size * 100.0).round() / 100.0), (family, 18.0), "{version}");
         assert_eq!(artistic.para.justify, vectorcraft_doc::Justify::Center, "{version}");
         let vectorcraft_color::Paint::Solid { color, .. } = &style.fill else { panic!("{version}: {:?}", style.fill) };
         let [r, _, b] = color.to_rgb();
         assert!(r > 0.99 && b < 0.01, "{version}: {color:?}");
+
+        let path = dir.join(format!("drawing-{version}.cdr"));
+        std::fs::write(&path, &bytes).unwrap();
+        let mut s = Session::new();
+        let opened = s.execute("document.open", &json!({"path": path, "loadDocumentFonts": true})).unwrap();
+        assert!(opened["warnings"].to_string().contains("broken.ttf wasn't loaded"), "{version}: {opened}");
+        assert!(s.doc().unwrap().import_losses.is_empty(), "{version}: {opened}");
     }
 }
 
@@ -800,6 +811,22 @@ fn transparency_winding_and_flags_open_on_the_art() {
     assert!(matches!(n.kind, NodeKind::Path { rule: vectorcraft_doc::geom::FillRule::NonZero, .. }), "{:?}", n.kind);
     assert!((n.opacity - 0.6).abs() < 1e-6 && n.blend == vectorcraft_color::BlendMode::Overlay, "{} {:?}", n.opacity, n.blend);
     assert!(n.locked && n.visible);
+}
+
+/// A uniform transparency of a drawing of versions 7 to 12, whose record has a layout of its own,
+/// opens as the object's opacity and blend mode, without a warning.
+#[test]
+fn transparency_of_drawings_before_version_13_opens_on_the_art() {
+    for version in [700, 1200] {
+        let v = V(version);
+        let args = vec![(30, v.rect(10.0, 10.0, 0.0)), synth::transparency_of(v, 40.0, 29, 0)];
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![synth::object(v, 1, &args, None)])]);
+        let (doc, warnings) = super::cdr::import(&synth::file_of(version, vec![page])).unwrap();
+        assert!(warnings.is_empty(), "{version}: {warnings:?}");
+        let art = doc.layers[0].children().unwrap();
+        let [n] = art.as_slice() else { panic!("{version}: {art:?}") };
+        assert!((n.opacity - 0.6).abs() < 1e-6 && n.blend == vectorcraft_color::BlendMode::Overlay, "{version}: {} {:?}", n.opacity, n.blend);
+    }
 }
 
 /// A drawing whose open left things out is not written over unasked: the file stays as it was
