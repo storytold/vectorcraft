@@ -712,7 +712,7 @@ fn flattening_bakes_the_live_masks_of_objects_and_not_those_of_symbols() {
     add(&mut d, instance);
     let mut art = (*square).clone();
     art.id = d.alloc_id();
-    d.symbols.push(Symbol::new("S", art));
+    d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
     let flat = crate::flatten_raster_effects(&d).unwrap();
     let live = |host: &Node| {
         let art = &host.extras().mask.as_ref().unwrap().art;
