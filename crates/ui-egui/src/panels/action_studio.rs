@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, EditEvent, IconId, ItemSource, Selection};
 use craft::keymap::CommandRef;
+use craft::theme::variant::Tone;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Props as _, ReorderRule, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, ToggleColumn,
@@ -20,6 +21,7 @@ use craft::ui::display::{Icon, Picture};
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, ThumbAspect};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
+use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::Label;
@@ -634,9 +636,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             .show_footer_leading(ui, |ui, _| {
                 if let Some((text, alpha)) = notice_display.as_ref() {
                     let color = ui.visuals().text_color().gamma_multiply(*alpha);
-                    ui.add(egui::Label::new(egui::RichText::new(text).color(color)).selectable(false))
-                } else {
-                    ui.label("")
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let galley = ui.painter().layout_no_wrap(text.clone(), font, color);
+                    let (_, rect) = ui.allocate_space(galley.size());
+                    if !ui.is_sizing_pass() {
+                        ui.painter().galley(rect.min, galley, color);
+                    }
                 }
             });
             if !ui.is_sizing_pass() {
@@ -645,10 +650,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         })
         .show(ui, |ui, _| {
             if rows.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(8.0);
-                    ui.label(tl!("Action Studio records your actions. You can play, group, save and assign key to them.\nPress Record icon to start recording your actions.\nWarning!\nThis is an experimental tool. Save all your files before using it!"));
-                });
+                Notice::new(
+                    Tone::Neutral,
+                    tl!("Action Studio records your actions. You can play, group, save and assign key to them.\nPress Record icon to start recording your actions."),
+                )
+                .lines([tl!("Warning! This is an experimental tool. Save all your files before using it!")])
+                .layout(NoticeLayout::Centred)
+                .show(ui);
             }
             let columns =
                 vec![ColumnSpec::toggle(PAUSE, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
