@@ -824,7 +824,7 @@ These rules are VectorCraft's own:
   and Inflate drop the graphics on Extrude & Bevel's side; on Revolve the front's graphics go on its side, and on
   Inflate the front's and back's go on the puffed faces.
 - `effect.apply` and `effect.setParams` refuse a graphic that names a symbol the document does not have, unless
-  the effect already holds a graphic of that symbol. A graphic whose symbol is deleted is no longer drawn. Renaming a symbol renames it in the graphics that use it,
+  the effect already holds a graphic of that symbol. A graphic whose symbol is deleted is no longer drawn. Renaming a symbol renames it in the graphics that use it, a type path's included,
   in the layers, in the art of symbols, patterns, graph designs, brushes and opacity masks, and in graphic
   styles, and Select All Unused in the Symbols panel counts a symbol a graphic uses as used, a graphic in a graphic style included.
 

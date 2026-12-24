@@ -34,7 +34,7 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-pub(crate) use nodes::{MASK_FLAGS, Reuse};
+pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse};
 use nodes::{MaskLog, SharedMasks, SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
@@ -43,11 +43,10 @@ use text::{FaceKey, FontUse};
 /// The space in which a stroke's weight and turns are measured.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum StrokeSpace {
-    /// Ordinary instances keep the stroke weight.
+    /// Instances keep the stroke weight. The art of an inline graphic is placed, with its strokes
+    /// scaled, before it is written.
     #[default]
     Placed,
-    /// Inline graphics scale the stroke with the placement.
-    Inline,
     /// Character strokes follow their glyph outlines in text space.
     Text,
 }
@@ -89,6 +88,8 @@ fn export_scoped(
     native: Option<&[u8]>,
     observe: Option<&ImageSourceObserver<'_>>,
 ) -> (Output, HashMap<NodeId, String>) {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
@@ -187,6 +188,7 @@ fn write(
         filter_context: FilterContext::default(),
         brushes: None,
         knockout: doc.page_knockout,
+        knockout_levels: 0,
         anonymous: false,
         suppress_identity: false,
         knockout_filters: HashMap::new(),
@@ -207,7 +209,7 @@ fn write(
         symbol_lookup: doc.symbol_boxes(),
         symbol_nest: 0,
         symbol_nodes: 0,
-        inline_graphic: false,
+        inline_graphic: None,
         fonts: Vec::new(),
         face_names: HashMap::new(),
         images: ImageLog::default(),
@@ -426,12 +428,15 @@ struct Writer<'a> {
     filter_context: FilterContext,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
+    /// The masks around the lower elements of knockout groups that hold what is being written.
+    /// Symbol definitions, opacity masks and pattern tiles are pictures of their own and start at 0.
+    knockout_levels: usize,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
     suppress_identity: bool,
-    /// The filters that paint art black keeping its alpha (knockout masks), by the region
-    /// attributes they were defined with.
+    /// The filters that paint knockout shapes black (knockout masks), by the region attributes
+    /// they were defined with and the opacity they were made for.
     knockout_filters: HashMap<String, String>,
     /// The masks written with the picture being written, which knockout shapes use again.
     masks: MaskLog,
@@ -456,7 +461,8 @@ struct Writer<'a> {
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them, in symbol defs and in pattern tiles).
     instance_xf: Affine,
-    /// The full instance placement, including inline graphics, relative to the current definition.
+    /// The placement of the instances written out as their own art around the current art, relative
+    /// to the current definition. Art placed before it is written starts again from identity.
     stroke_instance_xf: Affine,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
@@ -473,9 +479,10 @@ struct Writer<'a> {
     /// The objects in the placed art of the 9-slice instances written so far (see
     /// [`vectorcraft_doc::charge_symbol_art`]).
     symbol_nodes: u64,
-    /// An inline graphic in type is being written: its symbol's 9-slice guides do not apply, as
-    /// on the canvas.
-    inline_graphic: bool,
+    /// An inline graphic in type is being written, and its type scales the strokes in its art by
+    /// this ([`vectorcraft_doc::InlinePlacement::stroke_scale`]). Its symbol's 9-slice guides do not
+    /// apply, as on the canvas.
+    inline_graphic: Option<f64>,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
     /// How each font that type names is written ([`Writer::face_names`]).

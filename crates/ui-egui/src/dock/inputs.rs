@@ -238,6 +238,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     prefs.override_char_color,
                     prefs.fade_region_outside_artboard,
                     prefs.artboard_update_while_dragging,
+                    prefs.convert_to_artboards_offset,
                     (session.tool_id() == "eyedropper").then_some(prefs.eyedropper),
                 ),
                 (character(app, ctx), stroke_profiles(app, ctx), length_format(app)),
@@ -302,7 +303,8 @@ fn character(app: &VectorcraftApp, ctx: &Context) -> impl PartialEq + Send + Syn
         (prefs.show_east_asian_options, prefs.show_indic_options, prefs.glyph_snap, app.session.east_asian_type_unit()),
         crate::font_menu::picker_settings(app),
         (ui.font_filters.clone(), crate::font_menu::recently_added_recheck(app)),
-        text_context(app, ctx),
+        // With no type selected the panel shows the settings chosen for new type, which are no part of the document.
+        (text_context(app, ctx), app.session.active().map(|st| st.new_type_attrs.clone())),
     )
 }
 
