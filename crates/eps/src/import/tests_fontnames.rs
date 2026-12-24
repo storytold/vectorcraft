@@ -112,19 +112,13 @@ fn faces_shown(fonts: &[&str]) -> Vec<(String, String)> {
 fn fonts_only_named_say_where_their_underline_is() {
     use super::tests::{check, read};
     let font = vectorcraft_text::test_fonts::named_copy(false, ("Underlined Sans", "Bold", "Version 1.000", "UnderlinedSans-Bold")).unwrap();
-    let post = {
-        use skrifa::MetadataProvider;
-        let font = skrifa::FontRef::new(&font).unwrap();
-        let m = font.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
-        let (line, em) = (m.underline.unwrap(), f64::from(m.units_per_em) / 1000.0);
-        (f64::from(line.offset) / em, f64::from(line.thickness) / em)
-    };
     assert_eq!(FontDb::global().add_font(font), 1);
     let info = |cond: &str| check(&format!("/UnderlinedSans-Bold findfont /FontInfo get {cond}"));
-    info(&format!("/UnderlineThickness get {} sub abs 0.01 lt", post.1));
-    // The middle of the line, where a stroke draws it.
-    info(&format!("/UnderlinePosition get {} sub abs 0.01 lt", post.0 - post.1 / 2.0));
+    // The font's `post` table: a line 50 units thick whose top is 50 under the baseline, of 1000 an
+    // em. PostScript gives its middle, where a stroke draws it.
+    info("dup /UnderlineThickness get 50 sub abs 0.01 lt exch /UnderlinePosition get 75 add abs 0.01 lt and");
     info("dup /FamilyName get (Underlined Sans) eq exch /FullName get (Underlined Sans Bold) eq and");
+    info("/Weight get (Bold) eq");
     // Also in a font that isn't installed, and after `scalefont`.
     check("/NowhereSans-Bold findfont 12 scalefont /FontInfo get dup /UnderlinePosition get 0 lt exch /FamilyName get (Nowhere Sans) eq and");
 
