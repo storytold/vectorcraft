@@ -159,12 +159,18 @@ impl RasterExportOptions {
 }
 
 impl Renderer {
+    /// [`Self::export_region`] as PSD, with the art its layers hold and the objects whose blending
+    /// with the layers below them the PSD layers don't keep.
+    pub fn export_psd(&mut self, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, psd::LayerReport), String> {
+        psd::export(self, doc, region, opts)
+    }
+
     /// Render `region` of `doc` (an artboard or any rect) as exported and encode it as `format`.
     /// Callers check the size first ([`crate::raster_size`]). A CMYK JPEG or TIFF is drawn as ink
-    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`psd::export`]).
+    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`Self::export_psd`]).
     pub fn export_region(&mut self, doc: &Document, region: Rect, format: RasterFormat, opts: &RasterExportOptions) -> Result<Vec<u8>, String> {
         if format == RasterFormat::Psd {
-            return psd::export(self, doc, region, opts);
+            return self.export_psd(doc, region, opts).map(|(file, _)| file);
         }
         if opts.cmyk(format) {
             let (w, h) = crate::region_pixels(region, opts.scale());
@@ -260,8 +266,9 @@ pub fn art_bounds(doc: &Document) -> Option<Rect> {
 /// [`art_bounds`] of `doc` with the art of its template sublayers, which the effects of the layers
 /// that hold them read: what a file that writes template layers draws.
 pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes();
-    doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
+    let drawn = doc.with_open_fills_hidden();
+    let symbols = drawn.symbol_boxes();
+    drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
 }
 
 /// The first artboard (else the art, [`art_bounds`]) rendered with a transparent background, its
@@ -314,6 +321,8 @@ impl crate::Renderer {
 }
 
 fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // Art flush with an edge from outside can overlap it by a rounding error (#1295).
     let rect = rect.inflate(-1e-6, -1e-6);
     fn is_placement(n: &Node, parent: vectorcraft_doc::NodeId) -> bool {

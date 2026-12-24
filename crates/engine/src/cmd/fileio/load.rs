@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_render::effects::pixel::LoadedTexture;
-use vectorcraft_text::{FontDb, FontFace, FontMatch, cased_chars, shaped_texts};
+use vectorcraft_text::{FontDb, FontFace, cased_chars, shaped_texts};
 
 use super::super::fileinfo::imported_title;
 use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_param};
@@ -182,6 +182,9 @@ fn detect_with(name: &str, bytes: &[u8], drawing: fn(&[u8]) -> bool) -> Option<&
     }
     if super::heifread::is_heif(bytes) {
         return format("heif");
+    }
+    if super::avifread::is_avif(bytes) {
+        return format("avif");
     }
     if let Some(f) = craft_image_codecs::detect(bytes).and_then(image_format) {
         return Some(f);
@@ -448,8 +451,8 @@ fn is_page_note(w: &str) -> bool {
 /// them (`textAs: outlines`): the page that would have them has none to give. Threaded type first
 /// flows through its frames (the editing data gives a story in its first frame), and the outlined
 /// frames leave their threads. Each outline group keeps its type's transparency, opacity mask and
-/// effects.
-pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
+/// effects. Type in a live clipping object that makes too many objects stays type, with a warning.
+pub(super) fn outlined_if_asked(mut doc: Document, mut warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
     if opts.text_as != vectorcraft_pdf::TextAs::Outlines {
         return (doc, warnings);
     }
@@ -463,8 +466,12 @@ pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: 
             texts.push(n.id);
         }
     });
+    let (mut kept, mut live_clips) = (false, crate::cmd::flatten::LiveClipWork::default());
     for t in texts {
-        crate::cmd::flatten::outline_text_in_place(&mut doc, t, &|_| {});
+        kept |= crate::cmd::flatten::outline_text_in_place(&mut doc, t, &mut live_clips, &|_| {}).is_err();
+    }
+    if kept {
+        warnings.push("type in a clipping path that makes too many objects was not converted to outlines".into());
     }
     crate::cmd::threads::leave_threads(&mut doc, &threaded);
     (doc, warnings)
@@ -614,7 +621,7 @@ fn thread_file_fonts(doc: &Document, thread: &[NodeId]) -> Vec<ThreadFont> {
         for reference in t.file_fonts_in_use() {
             let Some(face) = doc.images.get(&reference.key).and_then(|blob| db.keep_file_font(blob)) else { continue };
             if seen.insert((reference.family.clone(), reference.style.clone(), face.id())) {
-                let available = db.resolve(&reference.family, &reference.style).is_some_and(|(_, m)| m == FontMatch::Exact);
+                let available = db.overrides_file_font(&reference.family, &reference.style);
                 fonts.push(ThreadFont { reference: reference.clone(), face, available, measure: None });
             }
         }
@@ -1349,6 +1356,11 @@ pub struct ReadFile {
     /// Update Links and the low-resolution EPS proxy setting, while the linked files and the type
     /// are left to do after the answer ([`ReadFile::finish_read`]).
     links_left: Option<(bool, bool)>,
+    /// Whether the type is left to do once the linked files are read: stays set when the search for
+    /// the document's fonts is canceled.
+    type_left: bool,
+    /// The loaded fonts and search notes, held until the document opens.
+    document_fonts: Option<crate::cmd::documentfonts::Loaded>,
 }
 
 /// The captured input for a second read if the user chooses editable layers.
@@ -1487,6 +1499,8 @@ pub fn read_for_open_asking(
         answered: None,
         asked: None,
         links_left: None,
+        type_left: false,
+        document_fonts: None,
     };
     if file.has_editable_alternative() || (ask && file.choice.is_none() && file.ask().is_some()) {
         return Ok(file);
@@ -1569,7 +1583,7 @@ impl ReadFile {
     /// file that stopped for its profile question, or the linked files and the type of an answered
     /// one?
     pub fn read_left(&self) -> bool {
-        self.rest.is_some() || self.links_left.is_some()
+        self.rest.is_some() || self.links_left.is_some() || self.type_left
     }
 
     /// The rest of [`read_for_open_asking`], once: the color management policies with the profile
@@ -1578,12 +1592,23 @@ impl ReadFile {
     pub fn finish_read(&mut self) -> Result<()> {
         self.apply_answer()?;
         self.finish_links();
+        self.finish_type()?;
         vectorcraft_doc::cancel::check()?;
         Ok(())
     }
 
-    /// Read the linked files and lay out the type of a file whose profile answer is applied
-    /// ([`Self::answer`]), once. A file still waiting for its answer is left as it is.
+    /// Lay out the type, once, after the linked files are read. A cancellation during the search for
+    /// the document's fonts leaves it to do.
+    fn finish_type(&mut self) -> Result<()> {
+        if self.type_left {
+            self.document_fonts = finish_type(&mut self.loaded, self.path.as_deref(), self.opts.load_document_fonts)?;
+            self.type_left = false;
+        }
+        Ok(())
+    }
+
+    /// Read the linked files of a file whose profile answer is applied ([`Self::answer`]), once. A
+    /// file still waiting for its answer is left as it is.
     fn finish_links(&mut self) {
         let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
@@ -1599,11 +1624,7 @@ impl ReadFile {
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
-        for note in Session::refresh_text_bounds(&mut self.loaded.doc) {
-            if !self.loaded.warnings.contains(&note) {
-                self.loaded.warnings.push(note);
-            }
-        }
+        self.type_left = true;
     }
 
     /// The policies with the profile answer and the color mode `colorMode` asks for, once; the
@@ -1700,10 +1721,50 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     file.finish_read()?;
     let answered = file.answered.take();
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, false, file.policy_changed)?;
+    attach_document_fonts(s, &mut r, file.document_fonts)?;
     if let Some(a) = answered {
         r["profileChoice"] = a;
     }
     Ok(r)
+}
+
+/// Load fonts next to the file when enabled and measure its type in the available fonts, leaving out
+/// the composite fonts it can't use. A cancellation during the font search leaves the type and the
+/// warnings of `loaded` unchanged.
+fn finish_type(loaded: &mut Loaded, path: Option<&str>, use_fonts: bool) -> Result<Option<crate::cmd::documentfonts::Loaded>> {
+    let db = FontDb::global();
+    // The composite fonts the document opens with, not those of the document still in front, which can
+    // be named like this one's fonts.
+    crate::cmd::compositefonts::filter_loaded(&mut loaded.doc);
+    let _composites = db.lend_document_composite_fonts(&loaded.doc.composite_fonts);
+    let fonts = use_fonts.then(|| crate::cmd::documentfonts::load(&loaded.doc, path)).flatten();
+    vectorcraft_doc::cancel::check()?;
+    let fonts_loaded = fonts.as_ref().is_some_and(|(held, _, _)| held.is_some());
+    if fonts_loaded {
+        db.refresh_unavailable_notes(&mut loaded.warnings, &loaded.doc);
+    }
+    for note in Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded) {
+        if !loaded.warnings.contains(&note) {
+            loaded.warnings.push(note);
+        }
+    }
+    Ok(fonts)
+}
+
+/// Keep the fonts with the opened document and report the search in the reply.
+fn attach_document_fonts(s: &mut Session, reply: &mut Value, fonts: Option<crate::cmd::documentfonts::Loaded>) -> Result<()> {
+    if let Some((held, looked, notes)) = fonts {
+        if let Some(warnings) = reply["warnings"].as_array_mut() {
+            warnings.extend(notes.into_iter().map(Value::String));
+        }
+        let st = s.doc_mut()?;
+        st.looked_for_document_fonts = looked;
+        st.document_fonts = held;
+        if st.document_fonts.is_some() {
+            reply["documentFonts"] = json!(crate::cmd::documentfonts::rows(st.document_fonts.as_ref()));
+        }
+    }
+    Ok(())
 }
 
 /// File → New from Template: any readable file (at `path`, if it is one: its links are looked for
@@ -1725,9 +1786,12 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
     clear_resolved_link_warnings(&mut loaded);
-    let opened = open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)?;
+    let fonts = if s.prefs.load_document_fonts { finish_type(&mut loaded, path, true)? } else { None };
+    vectorcraft_doc::cancel::check()?;
+    let mut reply = open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)?;
+    attach_document_fonts(s, &mut reply, fonts)?;
     crate::cmd::newart::reset(s);
-    Ok(opened)
+    Ok(reply)
 }
 
 /// Make a loaded file the new active document; `links` is what became of its linked files, `opts`
@@ -1959,6 +2023,7 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
         || jxlread::is_jxl(bytes)
         || super::jp2read::is_jpeg2000(bytes)
         || super::heifread::is_heif(bytes)
+        || super::avifread::is_avif(bytes)
         || super::pxrread::is_pxr(bytes)
         || craft_image_codecs::detect(bytes).is_some()
         || super::tgaread::is_targa(bytes)
@@ -1983,6 +2048,8 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// [`super::pxrread::decode`], which does the same.
 /// A HEIC or HEIF file is recognized by its `ftyp` brands ([`super::heifread::is_heif`]) and read
 /// by [`super::heifread::decode`], which does the same.
+/// An AVIF file is recognized by its `ftyp` brands ([`super::avifread::is_avif`]) and read by
+/// [`super::avifread::decode`], which does the same; its EXIF resolution sizes it.
 /// A Targa file, which starts with no signature, is recognized by its header
 /// ([`super::tgaread::is_targa`]) and becomes RGBA with the transparency it stores
 /// ([`super::tgaread::fix_alpha`]). An image stored as PNG whose decoded samples, or whose pixels
@@ -2037,6 +2104,11 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
         // The EXIF resolution describes the stored pixels; a quarter turn swaps its axes.
         let ppi = ppi.map(|(x, y)| if super::heifread::quarter_turned(bytes) { (y, x) } else { (x, y) });
         return as_png(super::heifread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?, None, ppi);
+    }
+    if super::avifread::is_avif(bytes) {
+        // The resolution is read from the EXIF item the decoder finds, with the container's turn.
+        let (img, avif_ppi) = super::avifread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+        return as_png(img, None, avif_ppi);
     }
     if super::pxrread::is_pxr(bytes) {
         return as_png(super::pxrread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?, None, ppi);
@@ -2570,4 +2642,113 @@ fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
 /// Are the existing files `a` and `b` one file under two names (hard links)?
 fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
     matches!((file_id(a), file_id(b)), (Some(a), Some(b)) if a == b)
+}
+
+#[cfg(test)]
+mod document_font_tests {
+    use super::*;
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    #[test]
+    fn a_canceled_font_search_is_retried_without_reading_the_links_again() {
+        use vectorcraft_doc::cancel::{CancelToken, scope};
+
+        let dir = vectorcraft_testkit::TempDir::new("beside-canceled-search");
+        std::fs::create_dir(dir.join("Fonts")).unwrap();
+        let family = "Beside Canceled Sans";
+        let text = format!(r#"<text x="10" y="130" font-family="{family}">Type</text>"#);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">{text}</svg>"#);
+        let path = dir.join("art.svg").to_string_lossy().into_owned();
+        let mut file = read_for_open("art.svg", svg.as_bytes(), Some(path), &json!({"loadDocumentFonts": true}), true, false).unwrap();
+        assert!(!file.read_left());
+        // The state the linked files leave when the cancellation comes during the font search.
+        file.document_fonts = None;
+        file.type_left = true;
+        let font = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", "BesideCanceledSans-Regular")).unwrap();
+        std::fs::write(dir.join("Fonts").join("Canceled.ttf"), font).unwrap();
+
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(matches!(scope(&token, None, || file.finish_read()), Err(crate::EngineError::Cancelled)));
+        assert!(file.read_left() && file.links_left.is_none(), "only the type is left");
+        assert!(file.document_fonts.is_none());
+        file.finish_read().unwrap();
+        assert!(!file.read_left());
+        assert!(file.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()), "the fonts were looked for again");
+    }
+
+    /// Once the fonts next to a file load, the note on its missing fonts still names one that only the
+    /// document in front has, as a composite font.
+    #[test]
+    fn a_composite_font_of_the_document_in_front_is_still_missing_in_the_file_read() {
+        use vectorcraft_text::MISSING_FONTS_NOTE;
+
+        let dir = vectorcraft_testkit::TempDir::new("beside-composite-note");
+        std::fs::create_dir(dir.join("Fonts")).unwrap();
+        let (beside, composite) = ("Beside Noted Sans", "Beside Noted Composite");
+        let font = vectorcraft_text::test_fonts::named_copy(true, (beside, "Regular", "Version 1.000", "BesideNotedSans-Regular")).unwrap();
+        std::fs::write(dir.join("Fonts").join("Noted.ttf"), font).unwrap();
+        let mut front = Session::new();
+        front.execute("file.new", &json!({})).unwrap();
+        let fonts = json!([{"name": composite, "parts": {"kanji": {"font": "Source Sans 3"}}}]);
+        front.execute("type.compositeFonts.set", &json!({"fonts": fonts})).unwrap();
+        assert!(FontDb::global().composite_font(composite).is_some(), "CONTROL: the composite font is in use");
+
+        let text = |y, family| format!(r#"<text x="10" y="{y}" font-family="{family}">Type</text>"#);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">{}{}</svg>"#, text(50, beside), text(90, composite));
+        let path = dir.join("art.svg").to_string_lossy().into_owned();
+        let mut file = read_for_open("art.svg", svg.as_bytes(), Some(path), &json!({"loadDocumentFonts": false}), true, false).unwrap();
+        // An importer's note, from before the fonts next to the file load.
+        file.loaded.warnings = vec![format!("{MISSING_FONTS_NOTE}: {beside}, {composite}")];
+        file.opts.load_document_fonts = true;
+        file.type_left = true;
+        file.finish_read().unwrap();
+        assert!(file.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()), "the font next to the file loaded");
+        assert_eq!(file.loaded.warnings, [format!("{MISSING_FONTS_NOTE}: {composite}")]);
+    }
+
+    #[test]
+    fn reading_a_pdf_remeasures_cached_type_when_document_fonts_load() {
+        let dir = vectorcraft_testkit::TempDir::new("beside-pdf-measurement");
+        let folder = dir.join("Fonts");
+        std::fs::create_dir(&folder).unwrap();
+        let family = "Beside Measured Pdf";
+        let name = "Beside-Measured-Pdf-Regular";
+        let font = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", name)).unwrap();
+        std::fs::write(folder.join("Measured.ttf"), font).unwrap();
+        let page = PdfPage {
+            resources: format!(
+                "/Font << /F << /Type /Font /Subtype /TrueType /BaseFont /{name} /Encoding /WinAnsiEncoding \
+                 /FirstChar 109 /LastChar 109 /Widths [500] >> >>"
+            ),
+            ..PdfPage::new(300.0, 200.0, "BT /F 24 Tf 20 50 Td (mmmmmmm) Tj ET")
+        };
+        let bytes = pdf_with(&[page], &[], None);
+        let path = dir.join("measurement.pdf").to_string_lossy().into_owned();
+        let read = |use_fonts| {
+            read_for_open("measurement.pdf", &bytes, Some(path.clone()), &json!({"textAs": "text", "loadDocumentFonts": use_fonts}), false, false)
+                .unwrap()
+        };
+        let before = read(false);
+        let after = read(true);
+        assert!(after.document_fonts.as_ref().is_some_and(|(held, _, _)| held.is_some()));
+        let first_text = |d: &Document| {
+            let mut text = None;
+            d.walk(|n| {
+                if let NodeKind::Text(t) = &n.kind
+                    && text.is_none()
+                {
+                    text = Some((**t).clone());
+                }
+            });
+            text.unwrap()
+        };
+        let before = first_text(before.document());
+        let after = first_text(after.document());
+        let mut measured = before.clone();
+        crate::cmd::typecmd::refresh_bounds_for_first_frame(&mut measured);
+        assert!(before.cached_bounds.is_some());
+        assert_ne!(before.cached_bounds, measured.cached_bounds, "the font changes the bounds");
+        assert_eq!(after.cached_bounds, measured.cached_bounds);
+    }
 }

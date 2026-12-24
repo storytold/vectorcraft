@@ -132,15 +132,66 @@ fn outlines(d: &Document) -> usize {
 }
 
 /// The file draws ककि as it is set: Ka, then the vowel sign before the Ka it follows in reading
-/// order. Read glyph by glyph that is Ka, the sign, Ka, which reads किक: set as type, the sign
-/// would move in front of the first Ka. The file's three glyphs stay as they are drawn.
+/// order (Unicode Standard, section 12.1, rule R15). Read glyph by glyph that is किक, which type
+/// would draw with the sign in front of the first Ka. In reading order it draws the file's glyphs.
 #[test]
-fn a_syllable_drawn_out_of_reading_order_keeps_the_files_glyphs() {
+fn a_syllable_drawn_out_of_reading_order_is_read_in_it() {
     let report = open(&page(&[KA, SIGN_I, KA], None));
+    assert_eq!(texts(&report.document), [format!("{KA}{KA}{SIGN_I}")]);
+    assert_eq!(outlines(&report.document), 0);
+    assert!(!report.warnings.iter().any(|w| is_outlines_note(w)), "{:?}", report.warnings);
+}
+
+/// A syllable put in reading order keeps the place the file gives it, on a line whose syllables the
+/// file sets 4 pt and then 6 pt apart: its glyphs share one tracking, and stay together.
+#[test]
+fn a_syllable_read_in_order_keeps_its_place() {
+    let drawn = |id: &dyn Fn(char) -> String| format!("[{} -100 {}{} -150 {}] TJ", id(KA), id(SIGN_I), id(KA), id(KA));
+    let report = open(&page_with(drawn, "", &[], None));
+    assert_eq!(texts(&report.document), [format!("{KA}{KA}{SIGN_I}{KA}")]);
+    assert_eq!(outlines(&report.document), 0);
+    let mut lefts = vec![];
+    report.document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            lefts.extend(vectorcraft_text::layout(FontDb::global(), t).glyphs.iter().map(|g| (t.xf * g.origin).x));
+        }
+    });
+    assert_eq!(lefts.len(), 4, "{lefts:?}");
+    let font = TestFont::matra();
+    let (ka, sign) = (font.glyph(KA).1 * 0.04, font.glyph(SIGN_I).1 * 0.04);
+    let first = lefts[0];
+    for (left, along) in lefts.iter().zip([0.0, ka + 4.0, ka + 4.0 + sign, 2.0 * ka + 10.0 + sign]) {
+        assert!((left - first - along).abs() < 0.8, "{along} in {lefts:?}");
+    }
+}
+
+/// A line keeps the file's glyphs, with the note, when the order of its characters is not certain:
+/// a vowel sign drawn after the last consonant, with none after it to belong to, or one drawn in
+/// the color of the consonant before it and not of its own, which type can't draw as one syllable.
+#[test]
+fn a_line_whose_order_is_not_certain_keeps_the_files_glyphs() {
+    let no_consonant = page(&[KA, KA, SIGN_I], None);
+    let two_colors = page_with(|id| format!("0 g {} Tj {} Tj 1 0 0 rg {} Tj", id(KA), id(SIGN_I), id(KA)), "", &[], None);
+    for (bytes, paths) in [(no_consonant, 1), (two_colors, 2)] {
+        let report = open(&bytes);
+        assert_eq!(texts(&report.document), [""; 0], "no type that draws something else");
+        assert_eq!(outlines(&report.document), paths);
+        assert!(report.warnings.iter().any(|w| w == RESHAPED_TEXT_NOTE), "{:?}", report.warnings);
+        assert!(report.warnings.iter().all(|w| !is_outlines_note(w) || w == RESHAPED_TEXT_NOTE), "{:?}", report.warnings);
+    }
+}
+
+/// A line whose reading order is certain keeps the file's glyphs, with the note, when type in that
+/// order would draw them in other places: here the file sets the Ka after its vowel sign more than
+/// 10 pt further on than the font does, and the type of one syllable keeps the two together.
+#[test]
+fn a_syllable_its_type_would_draw_elsewhere_keeps_the_files_glyphs() {
+    let report = open(&page(&[KA, SIGN_I, KA], Some(600.0)));
+    let sign = TestFont::matra().glyph(SIGN_I).1;
+    assert!((600.0 - sign) * 0.04 > 10.0, "the font's own advance is {sign}");
     assert_eq!(texts(&report.document), [""; 0], "no type that draws something else");
-    assert_eq!(outlines(&report.document), 1, "the glyphs, as one path");
+    assert_eq!(outlines(&report.document), 1);
     assert!(report.warnings.iter().any(|w| w == RESHAPED_TEXT_NOTE), "{:?}", report.warnings);
-    assert!(report.warnings.iter().all(|w| !is_outlines_note(w) || w == RESHAPED_TEXT_NOTE), "{:?}", report.warnings);
 }
 
 /// Letters the file draws in reading order make type that draws the same: they stay type.
@@ -187,14 +238,34 @@ fn a_mark_without_an_advance_stays_with_its_line() {
     assert_eq!(outlines(&report.document), 1, "both glyphs, as one path");
 }
 
+/// Dashed glyphs drawn out of reading order are read in it as any others are, and every character
+/// of the type keeps the dashes.
+#[test]
+fn dashed_glyphs_drawn_out_of_reading_order_keep_their_dashes() {
+    let bytes = page_with(|id| format!("1 Tr 2 w [3 2] 0 d {} Tj {} Tj {} Tj", id(KA), id(SIGN_I), id(KA)), "", &[], None);
+    let report = open(&bytes);
+    assert_eq!(texts(&report.document), [format!("{KA}{KA}{SIGN_I}")]);
+    assert_eq!(outlines(&report.document), 0);
+    assert!(!report.warnings.iter().any(|w| is_outlines_note(w)), "{:?}", report.warnings);
+    let mut dashed = String::new();
+    report.document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let runs = t.runs.iter().filter(|r| r.style.stroke_dash.as_ref().is_some_and(|d| d.pattern == [3.0, 2.0] && d.offset == 0.0));
+            dashed.extend(runs.map(|r| r.text.as_str()));
+        }
+    });
+    assert_eq!(dashed, format!("{KA}{KA}{SIGN_I}"), "the type stroked with the file's dashes");
+}
+
 /// The file's glyphs are outlines of one path when drawn alike, and a path each when a stroke
 /// property other than the width (here the dash) differs between them: the first glyph's would
 /// otherwise be drawn on all.
 #[test]
 fn outlined_glyphs_stroked_differently_stay_apart() {
-    // Stroked (`1 Tr`) at the same width: a Ka and its sign solid, a Ka dashed and a Ka solid.
-    let alike = page_with(|id| format!("1 Tr 2 w {} Tj {} Tj {} Tj {} Tj", id(KA), id(SIGN_I), id(KA), id(KA)), "", &[], None);
-    let apart = page_with(|id| format!("1 Tr 2 w {} Tj {} Tj [3 2] 0 d {} Tj [] 0 d {} Tj", id(KA), id(SIGN_I), id(KA), id(KA)), "", &[], None);
+    // Stroked (`1 Tr`) at the same width: a Ka solid, a Ka dashed, and a solid Ka with a sign after
+    // it, which has no consonant to belong to.
+    let alike = page_with(|id| format!("1 Tr 2 w {} Tj {} Tj {} Tj {} Tj", id(KA), id(KA), id(KA), id(SIGN_I)), "", &[], None);
+    let apart = page_with(|id| format!("1 Tr 2 w {} Tj [3 2] 0 d {} Tj [] 0 d {} Tj {} Tj", id(KA), id(KA), id(KA), id(SIGN_I)), "", &[], None);
     assert_eq!(outlines(&open(&alike).document), 1, "drawn alike: one path");
     assert_eq!(outlines(&open(&apart).document), 3, "solid, dashed, solid: a path each");
 }
@@ -218,7 +289,7 @@ fn a_sign_dashed_apart_from_its_letters_stays_type() {
 /// their joined outlines does not do: each keeps a path of its own.
 #[test]
 fn outlined_translucent_glyphs_stay_apart() {
-    let bytes = page_with(|id| format!("/G gs {} Tj {} Tj {} Tj", id(KA), id(SIGN_I), id(KA)), "/ExtGState << /G << /ca 0.5 >> >>", &[], None);
+    let bytes = page_with(|id| format!("/G gs {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I)), "/ExtGState << /G << /ca 0.5 >> >>", &[], None);
     let report = open(&bytes);
     assert_eq!(texts(&report.document), [""; 0]);
     assert_eq!(outlines(&report.document), 3, "a path each");
@@ -231,7 +302,7 @@ fn outlined_glyphs_under_a_soft_mask_stay_apart() {
     // A luminosity mask (object `first_extra(1) + 4`) of mid gray over the page.
     let group = stream("/Type /XObject /Subtype /Form /BBox [0 0 300 200] /Group << /S /Transparency /CS /DeviceGray >>", "0.5 g 0 0 300 200 re f");
     let mask = format!("/ExtGState << /M << /SMask << /S /Luminosity /G {} 0 R >> >> >>", first_extra(1) + 4);
-    let bytes = page_with(|id| format!("/M gs {} Tj {} Tj {} Tj", id(KA), id(SIGN_I), id(KA)), &mask, &[group], None);
+    let bytes = page_with(|id| format!("/M gs {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I)), &mask, &[group], None);
     let report = open(&bytes);
     assert_eq!(texts(&report.document), [""; 0]);
     assert_eq!(outlines(&report.document), 3, "a path each");
@@ -257,7 +328,7 @@ fn outline_geometry(d: &Document) -> (usize, Rect) {
 /// outlines: none dropped or moved.
 #[test]
 fn kept_glyphs_are_where_the_file_draws_them() {
-    for (drawn, sign_width) in [(vec![KA, SIGN_I, KA], None), (vec![KA, SIGN_I], Some(0.0))] {
+    for (drawn, sign_width) in [(vec![KA, KA, SIGN_I], None), (vec![KA, SIGN_I], Some(0.0))] {
         let bytes = page(&drawn, sign_width);
         let kept = open(&bytes);
         let all = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
@@ -288,7 +359,7 @@ fn outlined_glyphs_under_a_varying_soft_mask_are_masked_one_by_one() {
         "0.2 g 0 0 150 200 re f 0.9 g 150 0 150 200 re f",
     );
     let mask = format!("/ExtGState << /M << /SMask << /S /Luminosity /G {} 0 R >> >> >>", first_extra(1) + 4);
-    let bytes = page_with(|id| format!("/M gs {} Tj {} Tj {} Tj", id(KA), id(SIGN_I), id(KA)), &mask, &[group], None);
+    let bytes = page_with(|id| format!("/M gs {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I)), &mask, &[group], None);
     let report = open(&bytes);
     assert_eq!(texts(&report.document), [""; 0]);
     assert_eq!(outlines(&report.document), 3, "a path each");

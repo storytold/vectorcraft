@@ -1,7 +1,8 @@
+use super::paint::{polygon, shading_extent};
 use super::state::{ccw_turn, turn};
 use super::{
-    Affine, BezPath, Dash, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_PATH, Obj, Op, PathEl, Point, PsError, Rect, Res, Shape,
-    StrokeLayer, Vec2, deep_clips, ps_err,
+    Affine, Appearance, AppearanceItem, BezPath, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_PATH, Node, NodeId, Obj,
+    Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Vec2, deep_clips, ps_err,
 };
 
 impl Interp<'_> {
@@ -213,6 +214,35 @@ impl Interp<'_> {
         Ok(())
     }
 
+    /// Fill `area` with `paint`, a pattern paint (the mesh of a mesh pattern in its place), seen
+    /// through `mask`: an image mask painted with a pattern.
+    pub(in super::super) fn fill_area(&mut self, paint: Paint, area: BezPath, mask: Option<OpacityMask>) -> Res {
+        let clips = self.g.clips.clone();
+        if let Some((sh, m)) = self.g.mesh.clone() {
+            let Some(node) = self.mesh_art(&sh, m)? else { return Ok(()) };
+            // The opacity mask hides what lies past the image.
+            if mask.is_none() {
+                self.clip_with(area, FillRule::NonZero);
+            }
+            let inside = std::mem::replace(&mut self.g.clips, clips);
+            self.out.push(node.with_mask(mask.map(Box::new)), &inside);
+            return Ok(());
+        }
+        // Not extended, a gradient paints only between its ends.
+        let extent = self.g.shading.as_ref().and_then(|(sh, m)| shading_extent(sh, *m, area.bounding_box()));
+        if extent.as_ref().is_some_and(|pts| pts.len() < 3) {
+            return Ok(());
+        }
+        if let Some(pts) = extent {
+            self.clip_with(polygon(&pts), FillRule::NonZero);
+        }
+        let item = AppearanceItem::Fill(FillLayer { overprint: self.g.overprint, ..FillLayer::new(paint) });
+        let node = Node::path(NodeId(0), PathData::from_bezpath(&area), Appearance { items: vec![item], ..Appearance::default() });
+        let inside = std::mem::replace(&mut self.g.clips, clips);
+        self.out.push(node.with_mask(mask.map(Box::new)), &inside);
+        Ok(())
+    }
+
     pub(super) fn stroke_path(&mut self, bp: BezPath) -> Res {
         if bp.elements().is_empty() || self.g.paint.is_none() || self.g.null {
             return Ok(());
@@ -412,12 +442,17 @@ impl Interp<'_> {
     }
 
     pub(super) fn clip_with(&mut self, path: BezPath, rule: FillRule) {
-        let Some(c) = self.out.clip(path, rule) else { return };
-        if self.g.clips.len() < MAX_NEST {
-            self.g.clips.push(c);
-        } else {
-            self.out.warn(&deep_clips());
+        if self.out.repeats_clip(&path, rule, self.saved.len(), &self.g.clips) {
+            return;
         }
+        if let Some(c) = self.out.clip(path, rule) {
+            if self.g.clips.len() < MAX_NEST {
+                self.g.clips.push(c);
+            } else {
+                self.out.warn(&deep_clips());
+            }
+        }
+        self.out.clipped(&self.g.clips);
     }
 
     /// The area the clip leaves, in document space (the page without a clip). The clip path read

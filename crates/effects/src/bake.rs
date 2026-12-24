@@ -30,7 +30,7 @@ use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
 
 use crate::distort::{transform_move, transform_offsets};
-use crate::group::{has_own_paint, paints};
+use crate::group::{has_own_paint, makes_piece, paints};
 use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
     outline_nested_text, paint_type_clip, reshape_leaves,
@@ -48,10 +48,12 @@ pub(crate) fn item_effects(item: &AppearanceItem) -> &[vectorcraft_doc::Effect] 
     }
 }
 
-pub(crate) fn clear_item_effects(item: &mut AppearanceItem) {
+/// Leave `item`, a fill or stroke of the object `seed` names whose geometry effects are applied, its
+/// other effects ([`crate::without_geometry`]).
+pub(crate) fn clear_item_effects(item: &mut AppearanceItem, seed: u64) {
     match item {
-        AppearanceItem::Fill(f) => f.effects = crate::raster::without_geometry(&f.effects),
-        AppearanceItem::Stroke(s) => s.effects = crate::raster::without_geometry(&s.effects),
+        AppearanceItem::Fill(f) => f.effects = crate::raster::without_geometry(&f.effects, seed),
+        AppearanceItem::Stroke(s) => s.effects = crate::raster::without_geometry(&s.effects, seed),
     }
 }
 
@@ -1264,7 +1266,7 @@ fn moved_type_group(n: &Node) -> Option<Node> {
     if n.extras().graph_design_art {
         g.extras_mut().graph_design_art = true;
     }
-    g.appearance.effects = crate::raster::without_geometry(&n.appearance.effects);
+    g.appearance.effects = crate::raster::without_geometry(&n.appearance.effects, n.id.0);
     Some(g)
 }
 
@@ -1288,6 +1290,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
             let clipping = clipping || (clips && i == 0);
             if !matches!(c.kind, NodeKind::Text(_)) {
                 if has_pathfinder(c) || has_own_paint(c) || !geometry_effects(c).is_empty() {
+                    let _later = crate::reshape::later_effects_of(c);
                     outline_nested_text(Some(d), Arc::make_mut(c), clipping);
                 } else if c.children().is_some() {
                     keep(d, Arc::make_mut(c), moves, clipping, kept);
@@ -1326,6 +1329,8 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     if !text {
         return None;
     }
+    // The members' raster effects then follow the Transform effects of `n` as well.
+    let later = crate::raster::LaterGroups::enter(n);
     let mut m = crate::reshape::evaluated(Some(d), n);
     let mut kept = false;
     keep(d, &mut m, &moves, false, &mut kept);
@@ -1334,8 +1339,9 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     }
     // The members' own effects run first, as on the canvas.
     crate::group::members_as_drawn(Some(d), &mut m);
+    drop(later);
     reshape_leaves(&mut m, &fx, &n.appearance.effects, Some(d));
-    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects);
+    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     m.appearance.items.clear();
     m.appearance.contents_index = None;
@@ -1382,7 +1388,7 @@ pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>
     carry.hide_skipped(&mut m.appearance.effects);
     // The raster effects of its fills and strokes follow its Transform effects, as on the canvas.
     crate::raster::follow_items(&mut m);
-    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects);
+    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     Some((g, rule, ctx, m))
 }
 
@@ -1405,7 +1411,7 @@ fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
         .zip(&m.appearance.items)
         .map(|(item, carried)| {
             let ((ig, mut it), item_fallback) = capture_baked_lobes(|| apply_item(item, carried, &g, &ctx));
-            clear_item_effects(&mut it);
+            clear_item_effects(&mut it, ctx.seed);
             let mut art = piece(d, n, ig, rule, it);
             if object_fallback || item_fallback {
                 art.extras_mut().baked_stroke_lobes = true;
@@ -1432,18 +1438,20 @@ pub type StrokeArt<'a> = &'a mut dyn FnMut(&mut Document, &PathData, FillRule, &
 /// outer glows), in paint order, as the members of a group that keeps `n`'s id, name,
 /// transparency, opacity mask and remaining (raster) effects. A single piece
 /// without transparency or effects of its own takes `n`'s place itself. Hidden fills, strokes and
-/// effects are dropped. `None` for other kinds of objects.
+/// effects are dropped, and so are Pathfinder effects, which do nothing on a path.
+/// `None` for other kinds of objects.
 pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<Node> {
     if let Some(m) = crate::revolve::expand_revolve_art_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n)) {
         let m = evaluate_container(Some(d), &m).unwrap_or(m);
         return Some(bake_pieces(d, m));
     }
     let (g, rule, ctx, mut m) = leaf_base(n)?;
-    m.appearance.effects.retain(|e| e.visible);
+    // A Pathfinder effect does nothing on a path, but would combine the pieces in their group.
+    m.appearance.effects.retain(|e| e.visible && !is_pathfinder(&e.id));
     let mut pieces = vec![];
-    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| paints(i)) {
+    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| makes_piece(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
-        clear_item_effects(&mut it);
+        clear_item_effects(&mut it, ctx.seed);
         it.effects_mut().retain(|e| e.visible);
         let p = match &it {
             AppearanceItem::Stroke(st) if st.brush.is_some() => stroke_art(d, &ig, rule, st),
@@ -1550,12 +1558,23 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
 /// requires complete outlines ([`try_live_outlines`](crate::try_live_outlines)), a stroke too
 /// complex to outline completely is reported as that evaluation's failure.
 pub fn bake_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(crate::geometry::live_outline_region(path, rule, st)))).ok().flatten()
+    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(Some(crate::geometry::live_outline_region(path, rule, st)))), false).ok().flatten()
+}
+
+/// [`bake_appearance`] for art that effects then reshape, move or copy: a stroke with a gradient
+/// along or across it stays a stroke, as effects do not reshape the gradient meshes that
+/// [`bake_appearance`] makes of it, and so does one at 0% opacity, which does not draw.
+pub(crate) fn bake_appearance_for_effects(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let outline: OutlineStroke = |path, rule, st| {
+        let keep = st.path_gradient().is_some() || st.opacity <= 0.0;
+        Ok((!keep).then(|| crate::geometry::live_outline_region(path, rule, st)))
+    };
+    bake_appearance_as(doc, n, Some(outline), false).ok().flatten()
 }
 
 /// [`bake_appearance`] with an error if a stroke it outlines is too complex to outline completely.
 pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<Node>, TooComplex> {
-    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(try_outline_region)))?
+    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(|path, rule, st| try_outline_region(path, rule, st).map(Some)), false))?
 }
 
 /// [`bake_appearance`] for the glyph outlines of type in an envelope with Distort Appearance:
@@ -1565,19 +1584,25 @@ pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<No
 /// at its own weight, as `.ai` files draw the strokes of type in an envelope (#6644). `None` when
 /// it has no geometry effect, so bending first changes nothing.
 pub fn bake_type_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, None).ok().flatten()
+    bake_appearance_as(doc, n, None, false).ok().flatten()
+}
+
+/// [`bake_type_appearance`] that also keeps each stroke of no weight whose effects can draw
+/// ([`crate::draws_effects`]), on a piece of its own.
+pub fn bake_whole_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    bake_appearance_as(doc, n, None, true).ok().flatten()
 }
 
 /// [`bake_appearance`] for group or layer `n` in an envelope with Distort Appearance, such as the
 /// group an envelope makes of type, a symbol instance, a live object or a placed document, which has
 /// that object's effects: its Pathfinder and geometry effects and its own fills and strokes made
-/// into art ([`evaluate_container`]) before the envelope bends it. The live objects among its
-/// members keep the effects of their own. The strokes in that art stay strokes, and
-/// [`bake_appearance`] then bakes them path by path. `None` for other objects, for a group or
-/// layer with none of these, and for the group of a distorted Repeater's copies in art marked for
-/// a writer that leaves the boundary's effects out ([`expand_with_undistorted_copies`]). With
-/// `visible_only`, the live objects in hidden members and disabled opacity masks, which do not
-/// draw, are left out of that, so a stroke in them that is too complex to outline is no failure.
+/// into art ([`evaluate_container`]) before the envelope bends it. The strokes of the paths in that
+/// art stay strokes, and [`bake_appearance`] then bakes them path by path. `None` for other objects,
+/// for a group or layer with none of these, and for the group of a distorted Repeater's copies in
+/// art marked for a writer that leaves the boundary's effects out
+/// ([`expand_with_undistorted_copies`]). Hidden live objects among the members keep the effects of
+/// their own ([`crate::reshape::hidden_members_as_art`]), except with `visible_only`, for art that is
+/// only drawn.
 pub fn bake_container_appearance(doc: Option<&Document>, n: &Node, visible_only: bool) -> Option<Node> {
     use vectorcraft_doc::live::reserve_placement_work;
 
@@ -1589,84 +1614,19 @@ pub fn bake_container_appearance(doc: Option<&Document>, n: &Node, visible_only:
     if !reshaped && !has_pathfinder(n) && !has_own_paint(n) {
         return None;
     }
-    // `evaluate_container` evaluates live members without the Distort Appearance and Distort
-    // Pattern Fills of the envelopes among them, and, for the geometry effects of `n`, without the
-    // members' own effects. Such members become groups of the art they draw that carry those effects.
-    // Without geometry effects of `n`, gradient meshes and distorted images stay as they are and
-    // the envelope bends them itself.
-    let mut expands = false;
-    n.walk(&mut |c| expands |= matches!(c.kind, NodeKind::Envelope { .. }) || (reshaped && is_live_with_effects(c)));
-    let mut drawn = expands.then(|| crate::live::expand_live_deep_with_effects(doc, n, !reshaped, visible_only));
-    // The geometry effects of `n` move the linked opacity masks with their objects.
-    if reshaped && moves_live_masks(drawn.as_ref().unwrap_or(n), visible_only) {
-        expand_linked_masks(doc, drawn.get_or_insert_with(|| n.clone()), visible_only);
-    }
-    evaluate_container(doc, drawn.as_ref().unwrap_or(n)).filter(|_| reserve_placement_work(|| 0))
+    // The geometry effects of `n` reshape its hidden live members too, which then can't keep effects
+    // of their own as live objects.
+    let with_hidden = if reshaped && !visible_only { crate::reshape::hidden_members_as_art(doc, n) } else { None };
+    evaluate_container(doc, with_hidden.as_ref().unwrap_or(n)).filter(|_| reserve_placement_work(|| 0))
 }
 
-/// Whether `n` is a live object with effects of its own.
-fn is_live_with_effects(n: &Node) -> bool {
-    vectorcraft_doc::live::is_live(n) && !n.appearance.effects.is_empty()
-}
-
-/// Whether [`expand_linked_masks`] with `visible_only` leaves the masks in `n` as they are because
-/// `n` does not draw.
-fn hides_masks(n: &Node, visible_only: bool) -> bool {
-    visible_only && (!n.visible || n.is_template())
-}
-
-/// Whether [`expand_linked_masks`] evaluates the art of `m`: with `visible_only`, a disabled mask,
-/// whose art does not show, stays as it is.
-fn evaluates_mask(m: &vectorcraft_doc::OpacityMask, visible_only: bool) -> bool {
-    m.linked && !(visible_only && m.disabled)
-}
-
-/// Whether the art of a linked opacity mask in `n`, its own included, holds an envelope or a live
-/// object with effects of its own that [`expand_linked_masks`] evaluates.
-fn moves_live_masks(n: &Node, visible_only: bool) -> bool {
-    let live = |art: &Node| {
-        let mut found = false;
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |c| found |= matches!(c.kind, NodeKind::Envelope { .. }) || is_live_with_effects(c));
-        found
-    };
-    !hides_masks(n, visible_only)
-        && (n.extras().mask.as_ref().is_some_and(|m| evaluates_mask(m, visible_only) && live(&m.art))
-            || n.children().into_iter().flatten().any(|c| moves_live_masks(c, visible_only)))
-}
-
-/// Make the live objects in the linked opacity masks of `n` groups of the art they draw that carry
-/// their own effects, as [`bake_container_appearance`] makes those among the members. The geometry
-/// effects of the objects in those masks are then applied ([`crate::group::members_as_drawn`]),
-/// before those of the groups around the masks reshape them. Their raster effects stay.
-fn expand_linked_masks(doc: Option<&Document>, n: &mut Node, visible_only: bool) {
-    if hides_masks(n, visible_only) {
-        return;
-    }
-    if n.extras().mask.as_ref().is_some_and(|m| evaluates_mask(m, visible_only))
-        && let Some(mask) = &mut n.extras_mut().mask
-    {
-        let mut art = crate::live::expand_live_deep_with_effects(doc, &mask.art, false, visible_only);
-        expand_linked_masks(doc, &mut art, visible_only);
-        let mut holder = Node::group(art.id, vec![Arc::new(art)]);
-        crate::group::members_as_drawn(doc, &mut holder);
-        if let Some(art) = holder.children_mut().and_then(Vec::pop) {
-            mask.art = art;
-        }
-    }
-    // The raster effects in the members' masks also follow the Transform effects of `n`.
-    let _later = crate::raster::LaterGroups::enter(&n.appearance.effects);
-    for c in n.children_mut().into_iter().flatten() {
-        if moves_live_masks(c, visible_only) {
-            expand_linked_masks(doc, Arc::make_mut(c), visible_only);
-        }
-    }
-}
-
-type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<PathData, TooComplex>;
+/// The filled outline of a stroke along a path; `None` for a stroke that stays a stroke.
+type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<Option<PathData>, TooComplex>;
 
 /// Bake path appearance using `outline` for unbrushed strokes, or preserve the strokes if it is `None`.
+/// With `weightless`, the strokes of no weight whose effects can draw stay ([`crate::draws_effects`]).
 /// `Ok(None)` as well when the placement work limit refuses the art.
-fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineStroke>) -> Result<Option<Node>, TooComplex> {
+fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineStroke>, weightless: bool) -> Result<Option<Node>, TooComplex> {
     use vectorcraft_doc::live::reserve_placement_work;
 
     if !reserve_placement_work(|| 0) {
@@ -1687,7 +1647,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         if !reserve_placement_work(|| 0) {
             return Ok(None);
         }
-        bake_appearance_pieces(doc, &mut m, outline)?;
+        bake_appearance_pieces(doc, &mut m, outline, weightless)?;
         return Ok(reserve_placement_work(|| 0).then_some(m));
     }
     let outlined = |i: &AppearanceItem| outline.is_some() && paints(i) && matches!(i, AppearanceItem::Stroke(s) if s.brush.is_none());
@@ -1695,7 +1655,8 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
     if !geometric && !n.appearance.items.iter().any(outlined) {
         return Ok(None);
     }
-    if !reserve_placement_work(|| n.appearance.items.iter().filter(|item| paints(item)).count().saturating_add(1)) {
+    let kept = |i: &AppearanceItem| makes_piece(i) || (weightless && crate::draws_effects(n, i) && !item_effects(i).is_empty());
+    if !reserve_placement_work(|| n.appearance.items.iter().filter(|item| kept(item)).count().saturating_add(1)) {
         return Ok(None);
     }
     let Some((g, rule, ctx, mut m)) = leaf_base(n) else { return Ok(None) };
@@ -1707,12 +1668,15 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         Arc::new(p)
     };
     let mut pieces = vec![];
-    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| paints(i)) {
+    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| kept(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
-        clear_item_effects(&mut it);
+        clear_item_effects(&mut it, ctx.seed);
         pieces.push(match (&it, outline) {
             (AppearanceItem::Stroke(st), Some(outline)) if st.brush.is_none() => {
-                let outline = outline(&ig, rule, st)?;
+                let Some(outline) = outline(&ig, rule, st)? else {
+                    pieces.push(piece(ig, rule, it));
+                    continue;
+                };
                 match st.path_gradient() {
                     // A gradient along or across the stroke: its gradient meshes clipped to the outline.
                     Some(g) => match bake_gradient_stroke(n.id, &ig, rule, st, &g.gradient, outline) {
@@ -1729,7 +1693,11 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
                             effects,
                             ..FillLayer::new(st.paint.stroke_as_fill())
                         };
-                        piece(outline, FillRule::NonZero, AppearanceItem::Fill(fill))
+                        let mut stroke = piece(outline, FillRule::NonZero, AppearanceItem::Fill(fill));
+                        if crate::reshape::marks_strokes() {
+                            Arc::make_mut(&mut stroke).extras_mut().outlined_text_stroke = true;
+                        }
+                        stroke
                     }
                 }
             }
@@ -1774,9 +1742,9 @@ fn bake_gradient_stroke(
 
 /// [`bake_appearance_as`] every path and compound path in `n` that it changes, in place.
 /// On error, members baked before the error stay baked. The caller drops `n`.
-fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<OutlineStroke>) -> Result<(), TooComplex> {
+fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<OutlineStroke>, weightless: bool) -> Result<(), TooComplex> {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-        if let Some(m) = bake_appearance_as(doc, n, outline)? {
+        if let Some(m) = bake_appearance_as(doc, n, outline, weightless)? {
             *n = m;
         }
         return Ok(());
@@ -1785,7 +1753,7 @@ fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline: Option<
         if !vectorcraft_doc::live::reserve_placement_work(|| 0) {
             break;
         }
-        bake_appearance_pieces(doc, Arc::make_mut(c), outline)?;
+        bake_appearance_pieces(doc, Arc::make_mut(c), outline, weightless)?;
     }
     Ok(())
 }

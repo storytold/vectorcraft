@@ -92,6 +92,8 @@ thread_local! {
     pub(in crate::ai_editing) static SCANNED_DEFINITIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many times [`GradientDefs::find`] has compared two gradients on this thread.
     pub(in crate::ai_editing) static GRADIENT_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many definitions [`GradientDefs::truncate`] has marked unused on this thread.
+    pub(in crate::ai_editing) static GRADIENTS_UNDONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Are gradients `a` and `b` the same?
@@ -111,6 +113,17 @@ pub(super) struct GradientDefs {
     /// The places in `list` of the definitions no swatch names, in order, by their gradient's key
     /// ([`gradient_key`]).
     ramps: HashMap<u64, Vec<usize>>,
+    /// The places in `list` of the definitions the art uses, each once, in the order they were
+    /// first used.
+    used: Vec<usize>,
+}
+
+/// The state of the gradient definitions that [`Writer::gradient_rollback`] goes back to: how many
+/// there are, how many of them the art uses, and the next name's number.
+pub(super) struct GradientMark {
+    defs: usize,
+    used: usize,
+    next: u64,
 }
 
 impl GradientDefs {
@@ -145,11 +158,32 @@ impl GradientDefs {
             self.ramps.entry(gradient_key(&d.gradient)).or_default().push(i);
         }
         self.names.insert(d.name.clone(), i);
+        if d.used {
+            self.used.push(i);
+        }
         self.list.push(d);
     }
 
-    /// Keep the first `len` definitions; the names of those removed are free again.
-    fn truncate(&mut self, len: usize) {
+    /// The name of the definition at place `i`, which the art uses when `used`.
+    fn name_at(&mut self, i: usize, used: bool) -> Option<String> {
+        let d = self.list.get_mut(i)?;
+        if used && !d.used {
+            d.used = true;
+            self.used.push(i);
+        }
+        Some(d.name.clone())
+    }
+
+    /// Keep the first `len` definitions, the first `used` of those the art uses as used; the names of
+    /// those removed are free again. Only the definitions used or added since are visited.
+    fn truncate(&mut self, len: usize, used: usize) {
+        for i in self.used.drain(used.min(self.used.len())..) {
+            #[cfg(test)]
+            GRADIENTS_UNDONE.with(|c| c.set(c.get() + 1));
+            if let Some(d) = self.list.get_mut(i) {
+                d.used = false;
+            }
+        }
         while self.list.len() > len {
             let Some(d) = self.list.pop() else { break };
             self.names.remove(&d.name);
@@ -212,7 +246,7 @@ pub(in crate::ai_editing) const SPREAD: &str = "gradients that repeat or reflect
 /// Can `g` be written as a gradient (a linear, radial, conic or diamond one with stops, no more
 /// than the `.ai` reader reads; a conic is written linear, [`CONIC`], and a diamond radial,
 /// [`DIAMOND`])?
-fn writable_gradient(g: &Gradient) -> bool {
+pub(super) fn writable_gradient(g: &Gradient) -> bool {
     !matches!(g.kind, GradientKind::Freeform | GradientKind::Contour) && !g.stops.is_empty() && g.stops.len() <= crate::import::MAX_GRADIENT_STOPS
 }
 
@@ -291,9 +325,8 @@ impl Writer<'_> {
     fn define_gradient(&mut self, g: &Gradient, swatch: Option<&str>) -> String {
         let used = !self.in_palette;
         let found = self.gradients.find(g, swatch);
-        if let Some(d) = found.and_then(|i| self.gradients.list.get_mut(i)) {
-            d.used |= used;
-            return d.name.clone();
+        if let Some(name) = found.and_then(|i| self.gradients.name_at(i, used)) {
+            return name;
         }
         let (doc, gradients, patterns) = (self.doc, &self.gradients, &self.patterns);
         let name = free_gradient_name(&mut self.next_gradient, |name| {
@@ -303,20 +336,15 @@ impl Writer<'_> {
         name
     }
 
-    /// The gradient definitions' state, for [`Self::gradient_rollback`]: their count, which ones the
-    /// art uses, and the next name's number.
-    pub(super) fn gradient_mark(&self) -> (usize, Vec<bool>, u64) {
-        (self.gradients.list.len(), self.gradients.list.iter().map(|d| d.used).collect(), self.next_gradient)
+    /// The gradient definitions' state, for [`Self::gradient_rollback`].
+    pub(super) fn gradient_mark(&self) -> GradientMark {
+        GradientMark { defs: self.gradients.list.len(), used: self.gradients.used.len(), next: self.next_gradient }
     }
 
     /// The gradient definitions as they were at `mark` ([`Self::gradient_mark`]).
-    pub(super) fn gradient_rollback(&mut self, mark: (usize, Vec<bool>, u64)) {
-        let (len, used, next) = mark;
-        self.gradients.truncate(len);
-        for (d, u) in self.gradients.list.iter_mut().zip(used) {
-            d.used = u;
-        }
-        self.next_gradient = next;
+    pub(super) fn gradient_rollback(&mut self, mark: GradientMark) {
+        self.gradients.truncate(mark.defs, mark.used);
+        self.next_gradient = mark.next;
     }
 
     /// `p` as the paint of a fill or stroke whose gradient is placed on `bounds`: a gradient is
@@ -433,14 +461,25 @@ impl Writer<'_> {
         isometry && self.direct(&s.paint) && crate::ai_ops::plain_stroke(s)
     }
 
-    /// `n`'s paint `items` as one path object paints: no paint, a fill, a plain line, or both, the
-    /// line over the fill; `None` when it has other paint.
-    pub(super) fn plain_paint<'i>(&self, items: &'i [AppearanceItem]) -> Option<(Option<&'i FillLayer>, Option<&'i StrokeLayer>)> {
+    /// The paint `items` of an object of transparency `xy` as one path object paints: no paint, a
+    /// fill, a plain line, or both, the line over the fill, and the path object's transparency, which
+    /// is a single item's own on an object without any. `None` when the object has other paint, or a
+    /// fill or stroke whose opacity or blending mode the path object can't have.
+    pub(super) fn plain_paint<'i>(
+        &self,
+        items: &'i [AppearanceItem],
+        xy: super::Xy,
+    ) -> Option<(Option<&'i FillLayer>, Option<&'i StrokeLayer>, super::Xy)> {
+        let xy = match items {
+            [one] if super::translucent(one) && xy.draws_plain() => super::Xy::of_item(one),
+            _ if items.iter().any(super::translucent) => return None,
+            _ => xy,
+        };
         match items {
-            [] => Some((None, None)),
-            [AppearanceItem::Fill(f)] if self.direct(&f.paint) => Some((Some(f), None)),
-            [AppearanceItem::Stroke(s)] if self.direct_stroke(s) => Some((None, Some(s))),
-            [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] if self.direct(&f.paint) && self.direct_stroke(s) => Some((Some(f), Some(s))),
+            [] => Some((None, None, xy)),
+            [AppearanceItem::Fill(f)] if self.direct(&f.paint) => Some((Some(f), None, xy)),
+            [AppearanceItem::Stroke(s)] if self.direct_stroke(s) => Some((None, Some(s), xy)),
+            [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] if self.direct(&f.paint) && self.direct_stroke(s) => Some((Some(f), Some(s), xy)),
             _ => None,
         }
     }
@@ -1091,7 +1130,7 @@ mod tests {
         defs.push(def("Gradient", black.clone(), false));
         defs.push(def("Gradient 2", white.clone(), false));
         defs.push(def("Gradient 3", black.clone(), false));
-        defs.truncate(2);
+        defs.truncate(2, 0);
         assert!(defs.has_name("Ramp") && defs.has_name("Gradient"));
         assert!(!defs.has_name("Gradient 2") && !defs.has_name("Gradient 3"));
         assert_eq!(defs.find(&black, None), Some(1));
@@ -1099,8 +1138,30 @@ mod tests {
         assert_eq!(defs.ramps.values().map(Vec::len).sum::<usize>(), 1);
         defs.push(def("Gradient 2", white.clone(), false));
         assert_eq!(defs.find(&white, None), Some(2));
-        defs.truncate(0);
+        defs.truncate(0, 0);
         assert!(defs.list.is_empty() && defs.names.is_empty() && defs.ramps.is_empty());
+    }
+
+    /// Going back to a mark, the definitions first used since are unused again, and those used before
+    /// it stay used when they are used again after it.
+    #[test]
+    fn definitions_used_since_a_mark_are_unused_again() {
+        let mut defs = GradientDefs::default();
+        for name in ["Ramp", "Sky", "Sea"] {
+            defs.push(GradientDef { used: false, ..def(name, two(0.0, Color::BLACK), true) });
+        }
+        let uses = |defs: &GradientDefs| defs.list.iter().map(|d| d.used).collect::<Vec<_>>();
+        assert_eq!(defs.name_at(1, true).as_deref(), Some("Sky"));
+        assert_eq!(defs.name_at(0, false).as_deref(), Some("Ramp"));
+        let (len, used) = (defs.list.len(), defs.used.len());
+        for i in [1, 2, 2] {
+            defs.name_at(i, true);
+        }
+        defs.push(GradientDef { used: true, ..def("Gradient", two(0.0, Color::WHITE), false) });
+        assert_eq!(uses(&defs), [false, true, true, true]);
+        defs.truncate(len, used);
+        assert_eq!(uses(&defs), [false, true, false]);
+        assert_eq!(defs.name_at(3, true), None);
     }
 
     /// A pattern's definition is found by its name.

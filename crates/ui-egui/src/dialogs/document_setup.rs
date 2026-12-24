@@ -322,6 +322,7 @@ fn general() -> Vec<PropertyRow> {
         choice("canvas", tl!("Canvas:"), canvases),
         check("outlineImages", tl!("Show Images in Outline Mode")),
         check("highlightSubstitutedGlyphs", tl!("Highlight Substituted Glyphs")),
+        check("dontFillOpenPaths", tl!("Don't Fill Open Paths")),
     ]
 }
 
@@ -718,6 +719,18 @@ mod tests {
         set(&panel.app(), panel.ctx(), "bleed", json!([10, 10, 10, 10]));
         panel.frame();
         assert!(panel.shows_value("3.5278 mm"), "{:?}", panel.values());
+    }
+
+    #[test]
+    fn dont_fill_open_paths_follows_the_document_and_ok_sets_it() {
+        let (mut app, ctx) = setup_open();
+        assert_eq!(super::json_map(&fields(&app))["dontFillOpenPaths"], json!(false));
+        set(&app, &ctx, "dontFillOpenPaths", json!(true));
+        settle(&app, &ctx);
+        let steps = undo_steps(&app);
+        assert!(press_ok(&mut app, &ctx));
+        assert!(app.session.active().unwrap().doc.setup.dont_fill_open_paths);
+        assert_eq!(undo_steps(&app), steps + 1);
     }
 
     /// In a translated interface the Units, Grid Size, Grid Colors, flattener Preset and Color Mode menus show their

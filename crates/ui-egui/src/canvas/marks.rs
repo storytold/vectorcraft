@@ -269,8 +269,13 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
             .nth(1)
             .is_some()
             .then(|| st.selection.slices.iter().chain(&st.selection.objects).copied().collect::<HashSet<_>>());
-        let is_selected =
-            |id| selected.as_ref().map_or_else(|| st.selection.slices.contains(&id) || st.selection.objects.contains(&id), |ids| ids.contains(&id));
+        // A targeted layer's slice is selected alone, not the slices of the art its target selects.
+        let targeted = app.session.targeted_layer_slice();
+        let is_selected = |id| match (targeted, &selected) {
+            (Some(layer), _) => id == layer,
+            (None, Some(ids)) => ids.contains(&id),
+            (None, None) => st.selection.slices.contains(&id) || st.selection.objects.contains(&id),
+        };
         let prefs = &app.session.prefs;
         m.slice_color = Some(Srgba::from(pref_color(&prefs.slice_line_color, Color32::from_rgb(0xff, 0x3f, 0x3f))));
         m.slice_numbers = prefs.show_slice_numbers;

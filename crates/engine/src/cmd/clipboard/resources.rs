@@ -520,7 +520,8 @@ pub struct ArtResources {
 /// ([`Used`]): images, symbols (their 9-slice guides and natural size too), patterns (tile type,
 /// overlap and spacing too), swatches (linked colours, tints, gradient swatches; colour groups'
 /// included), character and paragraph styles,
-/// brushes, graph designs and graphic styles, and the document's Spot Colors option. Art and image bytes count
+/// brushes, graph designs and graphic styles, and the document's Spot Colors and Don't Fill Open
+/// Paths options. Art and image bytes count
 /// by identity, the other definitions by their saved form: working the key out walks `art` and
 /// the definitions it leads to, and reads separated image directories for their spot swatch dependencies.
 pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a Node>) -> ArtResources {
@@ -586,6 +587,8 @@ pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a No
     if used.names.contains_key(&Res::Swatch) {
         doc.spot_use_lab.hash(&mut h);
     }
+    // Decides whether the art's open paths show their fills.
+    doc.setup.dont_fill_open_paths.hash(&mut h);
     ArtResources { key: h.finish(), _kept: kept }
 }
 
@@ -1461,6 +1464,7 @@ impl Clipboard {
             graph_designs: src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect(),
             set_densities: src.set_densities_of(&nodes),
             units: src.units,
+            dont_fill_open_paths: src.setup.dont_fill_open_paths,
             text_threads: src.text_threads.iter().filter(|thread| thread.len() > 1 && thread.iter().all(|id| frames.contains(id))).cloned().collect(),
             nodes,
             ..Default::default()
@@ -1606,8 +1610,8 @@ impl Clipboard {
         let mut fresh = false;
         // The names in the document of the loop being placed, when it has them all at once.
         let mut matched: BTreeMap<(Res, String), String> = BTreeMap::new();
-        // The document's brush library, read the first time a brush is placed and stored again
-        // after each brush added; nothing else in the loop changes it.
+        // The document's brush library, read the first time a brush is placed. Each brush added goes
+        // into the stored one too; nothing else in the loop changes it.
         let mut library: Option<Vec<Brush>> = None;
         for (def, looped, starts) in steps {
             fresh &= looped;
@@ -1728,7 +1732,8 @@ impl Clipboard {
                     let r = &out.relink;
                     let p = place(lib, b, same_doc, |ours, theirs| !fresh && same_brush(r, ours, theirs));
                     if let Some(name) = p.new_name(&b.name) {
-                        vectorcraft_brush::store(d, lib);
+                        // `place` put the brush at the end of `lib`.
+                        vectorcraft_brush::append(d, lib.last().map_or(&[], std::slice::from_ref));
                         added_brushes.insert(name);
                     }
                     out.placed(Res::Brush, &b.name, &p);
@@ -1753,12 +1758,17 @@ impl Clipboard {
                 out.relink.node(Arc::make_mut(a));
             }
         }
-        if !added_brushes.is_empty() {
-            let mut lib = vectorcraft_brush::library(d);
-            for b in lib.iter_mut().filter(|b| added_brushes.contains(&b.name)) {
+        // Only the entries the paste added are written again.
+        if !added_brushes.is_empty()
+            && let Some(stored) = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut)
+        {
+            for raw in stored.iter_mut().filter(|raw| raw.get("name").and_then(Value::as_str).is_some_and(|name| added_brushes.contains(name))) {
+                let Ok(mut b) = Brush::from_json(raw.clone()) else { continue };
                 b.art_mut().into_iter().for_each(|a| out.relink.node(a));
+                if let Ok(v) = serde_json::to_value(&b) {
+                    *raw = v;
+                }
             }
-            vectorcraft_brush::store(d, &lib);
         }
         out.relinks = !(out.relink.renames.is_empty()
             && out.relink.filters.is_empty()
