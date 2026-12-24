@@ -85,6 +85,29 @@ fn placed_paints_are_enlarged_with_the_stroke() {
     assert_eq!(distance(0.0, 100.0), 0.0, "one that paints no contour still paints none");
 }
 
+/// A contour gradient's colors run over its distance, which a writer gets enlarged with the stroke,
+/// also when the gradient stores no settings.
+#[test]
+fn a_writer_gets_the_contour_distance_enlarged() {
+    let square = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1);
+    let enlarged = |contour, stretch| {
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Default::default() });
+        g.contour = contour;
+        let st = StrokeLayer::new(Paint::Gradient(Box::new(g)), 2.0);
+        let (enlarged, area) = enlarged_for_writer(&square, FillRule::NonZero, &st, Affine::scale(stretch), true).unwrap();
+        assert!(area.is_some_and(|area| !area.is_empty()));
+        let Paint::Gradient(g) = enlarged.stroke.paint else { panic!("a gradient stays one") };
+        (enlarged.scale, g.contour().unwrap())
+    };
+    let default = ContourGradient::default();
+    let shown = (10.0, ContourGradient { distance: 10.0 * default.distance, ..default });
+    assert_eq!(enlarged(None, 10.0), shown, "a gradient that stores no settings has the default distance");
+    assert_eq!(enlarged(Some(default), 10.0), shown);
+    let far = ContourGradient { distance: 5000.0, ..default };
+    let largest = ContourGradient { distance: ContourGradient::MAX_DISTANCE, ..default };
+    assert_eq!(enlarged(Some(far), 1000.0), (1000.0, largest), "a long distance does not make the outline coarser");
+}
+
 /// The canvas decides at a stroke's own size which inner lobes to trim, where one of a tiny arc is
 /// too short to trim.
 #[test]

@@ -26,7 +26,9 @@ pub struct EnlargedStroke {
 }
 
 impl EnlargedStroke {
-    /// Stroke `st` of constant width along `bp`, enlarged by `scale`.
+    /// Stroke `st` of constant width along `bp`, enlarged by `scale`. The distance of a contour
+    /// gradient stops at [`ContourGradient::MAX_DISTANCE`]: a stroke shows only the very start of a
+    /// ramp that long.
     pub fn new(bp: &BezPath, st: &StrokeLayer, scale: f64) -> Self {
         let xf = Affine::scale(scale);
         let mut stroke = st.clone();
@@ -38,9 +40,11 @@ impl EnlargedStroke {
         match &mut stroke.paint {
             Paint::Gradient(g) => {
                 g.transform(xf);
-                // The distance of a contour gradient is a length of the space it is drawn in.
-                if let Some(contour) = g.contour.as_mut().filter(|c| c.valid()) {
+                // The distance of a contour gradient is a length of the space it is drawn in, also the
+                // default one of a gradient that stores none.
+                if let Some(mut contour) = g.contour().filter(|c| c.valid()) {
                     contour.distance = (contour.distance * scale).min(ContourGradient::MAX_DISTANCE);
+                    g.contour = Some(contour);
                 }
             }
             Paint::Pattern { xf: placed, .. } => *placed = xf * *placed,
