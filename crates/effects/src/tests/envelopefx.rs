@@ -312,20 +312,75 @@ fn placed(key: &str, file: Document, art: Node) -> Node {
 }
 
 /// The stroke of glyph outlines that a placed document already holds is plain art and bends, also
-/// when type in the document that shows it has the id those outlines have in their own file.
+/// when type in the document that shows it has the id those outlines have in their own file, in the
+/// steps of a blend, and in the opacity mask of the placed document.
 #[test]
 fn an_effect_on_a_group_bends_the_stroke_of_stored_outlines_in_a_placed_document() {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
     let doc = Document::new(400.0, 400.0);
-    let mut outlines = Node::group(NodeId(130), vec![Arc::new(stroked())]);
-    outlines.extras_mut().type_outlines = true;
-    let placed = placed("envelope-stored-outlines", doc.clone(), outlines);
+    let outlines = |id| {
+        let mut outlines = Node::group(NodeId(id), vec![Arc::new(stroked())]);
+        outlines.extras_mut().type_outlines = true;
+        outlines
+    };
+    let placed = placed("envelope-stored-outlines", doc.clone(), outlines(130));
     let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(200.0, 100.0), "I", Default::default());
     let text = Node::new(NodeId(130), NodeKind::Text(Box::new(text)));
-    for (what, members) in [("alone", vec![placed.clone()]), ("beside type of the same id", vec![placed, text])] {
-        let rows = painted(&bent_in(&doc, &effected_group(103, members)));
-        assert!(rows.len() >= 2, "{what}: the fill and the outlined stroke");
-        assert_eq!(rows.iter().filter(|(_, stroke)| *stroke).count(), 0, "{what}: the stroke bends as its outline");
+    let mut key = Node { id: NodeId(121), ..placed.clone() };
+    key.transform(Affine::translate((60.0, 0.0)), false);
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(NodeId(122), NodeKind::Blend { children: vec![Arc::new(placed.clone()), Arc::new(key)], spec });
+    let masked = placed.clone().with_mask(Some(Box::new(OpacityMask::new(outlines(140), true))));
+    for (what, pieces, members) in [
+        ("alone", 1, vec![placed.clone()]),
+        ("beside type of the same id", 1, vec![placed, text]),
+        ("in a blend with a step", 3, vec![blend]),
+        ("with stored outlines in its mask", 2, vec![masked]),
+    ] {
+        let (mut fills, mut strokes) = (0, 0);
+        vectorcraft_doc::swatches::walk_with_masks(&bent_in(&doc, &effected_group(103, members)), &mut |n| {
+            for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
+                match item {
+                    AppearanceItem::Fill(_) => fills += 1,
+                    AppearanceItem::Stroke(_) => strokes += 1,
+                }
+            }
+        });
+        assert!(fills >= 2 * pieces, "{what}: the fill and the outlined stroke of each, {fills} fills");
+        assert_eq!(strokes, 0, "{what}: the stroke bends as its outline");
     }
+}
+
+/// The strokes in an envelope in a group with a fill of its own bend in a repeat in a group with an
+/// effect.
+#[test]
+fn an_effect_on_a_group_bends_strokes_in_a_filled_group_in_a_repeat() {
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let mut filled = Node::group(NodeId(105), vec![Arc::new(squeezed(stroked(), bending()))]);
+    filled.appearance.items.push(AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(green)));
+    let rows = painted(&bent_in(&Document::new(400.0, 400.0), &effected_group(103, vec![repeated(filled)])));
+    assert!(rows.len() >= 3, "the group's fill, the fill and the outlined stroke: {rows:?}");
+    assert!(rows.iter().all(|(_, stroke)| !stroke), "the stroke bends as its outline: {rows:?}");
+}
+
+/// A symbol in an envelope in a distorted Repeater with an effect of its own becomes art that the
+/// envelope bends, in a repeat in a group with an effect.
+#[test]
+fn an_effect_on_a_group_bends_a_symbol_in_a_distorted_repeater_with_an_effect() {
+    let boundary = Arc::new(Node { id: NodeId(114), ..stroked() });
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(squeezed(instance(), bending()))], boundary);
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects: vec![moved(20.0)] }));
+    let mut repeater = Node::new(NodeId(113), NodeKind::Repeat(spec));
+    repeater.appearance.effects.push(moved(10.0));
+    let doc = doc_with_square();
+    let art = crate::bake_container_appearance(Some(&doc), &effected_group(103, vec![repeated(repeater)]), true).unwrap();
+    let mut instances = 0;
+    vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert!(!painted(&art).is_empty(), "the copies draw");
+    assert_eq!(instances, 0, "the instance became art that the envelope bends");
 }
 
 /// Flatten Transparency requires complete outlines. A stroke too complex to outline in an envelope

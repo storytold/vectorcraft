@@ -622,6 +622,14 @@ pub(crate) fn enter_member(n: &Node) -> Option<Box<dyn std::any::Any>> {
     (later.is_some() || shapes.is_some()).then(|| Box::new((later, shapes)) as Box<dyn std::any::Any>)
 }
 
+/// [`enter_member`] while a live member of a group or layer is evaluated to be drawn
+/// ([`crate::live::expand_live_deep_showing`]). Under a group or layer whose own fills and strokes
+/// alone take the shapes of its members, envelopes still bend what they draw.
+pub(crate) fn enter_shown_member(n: &Node) -> Option<Box<dyn std::any::Any>> {
+    let (later, shapes) = (later_effects_of(n), crate::group::has_pathfinder(n).then(PathShapes::enter));
+    (later.is_some() || shapes.is_some()).then(|| Box::new((later, shapes)) as Box<dyn std::any::Any>)
+}
+
 /// While the live objects in `n`, a group, layer or live object, are evaluated, the Transform
 /// effects of `n` count among those their raster effects still go through
 /// ([`crate::raster::LaterGroups`]). `None` for an Intertwine, which takes no geometry effects, for
@@ -2291,14 +2299,19 @@ fn places_itself(doc: &Document, n: &Node, open: &mut Vec<String>, done: &mut Ha
 
 /// The art that `n`, a live object in a group or layer whose effects reshape its members, draws with
 /// the effects of its own, its envelopes bending what they bend and draw
-/// ([`crate::live::expand_live_deep_showing`]). A distorted Repeater is evaluated without that, as
-/// its boundary's effects are part of its own art.
+/// ([`crate::live::expand_live_deep_showing`]). A distorted Repeater is evaluated in one step with its
+/// boundary's effects, which are part of its own art, and the symbols in it become their art
+/// ([`crate::live::outline_showing`]).
 pub(crate) fn bent_member_art(doc: Option<&Document>, n: &Node, visible_only: bool, nodes: &SymbolNodes) -> Option<Node> {
     let distorted = matches!(&n.kind, NodeKind::Repeat(r) if r.distorted());
-    let drawn = (!distorted).then(|| {
+    if distorted {
+        let outline = |c: &Node| crate::live::outline_showing(doc, c);
+        return art_with_own_effects(doc, doc, n, None, &outline, (nodes, &[], None));
+    }
+    let drawn = {
         let _entered = enter_member(n);
-        crate::live::expand_live_deep_showing(doc, n, visible_only, nodes)
-    });
+        Some(crate::live::expand_live_deep_showing(doc, n, visible_only, nodes))
+    };
     art_with_own_effects(doc, doc, n, drawn.as_ref(), &outline_text, (nodes, &[], None))
 }
 

@@ -86,6 +86,18 @@ fn outline_rebased(doc: Option<&Document>, n: &Node, origin: Vec2) -> Option<Nod
     Some(placed)
 }
 
+/// [`outline_object`] for a live member of a group or layer being baked, with the art of a symbol
+/// instance rebased to the origin in force ([`Mounted`]). In a group or layer that takes the shapes
+/// of its members ([`crate::reshape::PathShapes`]), that art is marked for the group's own fills and
+/// strokes ([`vectorcraft_doc::NodeExtras::symbol_art`]).
+pub(crate) fn outline_showing(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let mut art = outline_rebased(doc, n, ORIGIN.get())?;
+    if crate::reshape::PathShapes::on() && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        art.extras_mut().symbol_art = true;
+    }
+    Some(art)
+}
+
 thread_local! {
     /// The origin that the art of symbol instances is rebased to while the appearance of a group or
     /// layer is baked ([`Mounted`]).
@@ -268,8 +280,7 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
 /// ([`crate::HiddenArt`]). A visible live object inside `n` with effects of its own becomes the art
 /// it draws with them ([`crate::reshape::bent_member_art`], which `nodes` limits). In a group or
 /// layer that takes the shapes of its members ([`crate::reshape::PathShapes`]), strokes stay strokes
-/// on the bent paths, and the art of a symbol instance is marked for the group's own fills and
-/// strokes ([`vectorcraft_doc::NodeExtras::symbol_art`]).
+/// on the bent paths.
 pub(crate) fn expand_live_deep_showing(doc: Option<&Document>, n: &Node, visible_only: bool, nodes: &crate::reshape::SymbolNodes) -> Node {
     let open = || !crate::reshape::PathShapes::on();
     let bake = |bake: &dyn Fn() -> Option<Node>| open().then(|| crate::HiddenArt::bake(bake)).flatten();
@@ -279,13 +290,7 @@ pub(crate) fn expand_live_deep_showing(doc: Option<&Document>, n: &Node, visible
     let clip_appearance = |n: &Node| bake(&|| bake_clip_appearance(n));
     let separate_clip_paint = |n: &Node| bake(&|| crate::reshape::separate_clip(n));
     let origin = ORIGIN.get();
-    let outline = |n: &Node| {
-        let mut art = outline_rebased(doc, n, origin)?;
-        if !open() && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-            art.extras_mut().symbol_art = true;
-        }
-        Some(art)
-    };
+    let outline = |n: &Node| outline_showing(doc, n);
     let live_member = |m: &Node, _: usize| {
         let has_effects = m.appearance.effects.iter().any(|e| e.visible);
         has_effects.then(|| crate::reshape::bent_member_art(doc, m, visible_only, nodes)).flatten()
@@ -300,7 +305,7 @@ pub(crate) fn expand_live_deep_showing(doc: Option<&Document>, n: &Node, visible
             separate_clip_paint: Some(&separate_clip_paint),
             pattern: Some(&tiles),
             live_member: Some(&live_member),
-            enter_member: Some(&crate::reshape::enter_member),
+            enter_member: Some(&crate::reshape::enter_shown_member),
             enter_hidden: Some(&|| Box::new(crate::HiddenArt::enter())),
             ..h
         };

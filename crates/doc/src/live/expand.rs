@@ -344,6 +344,9 @@ struct OutlineMarks {
     live: HashSet<NodeId>,
     /// The marks in the art of each placed document, by the id of the object that places it.
     placed: HashMap<NodeId, Rc<OutlineMarks>>,
+    /// All of these together, when there are placed documents, for the art of an object without an
+    /// id, such as a step of a blend: nothing tells which document it came from.
+    generated: Option<Rc<OutlineMarks>>,
 }
 
 /// A placed document, under the key it has in the document that shows it, and its file's resources.
@@ -356,6 +359,19 @@ impl OutlineMarks {
         let mut marks = Self::default();
         marks.add(n, doc, within, &mut HashSet::new(), files);
         marks.stored.retain(|id| !marks.live.contains(id));
+        if !marks.placed.is_empty() {
+            let mut all = Self { stored: marks.stored.clone(), placed: marks.placed.clone(), ..Self::default() };
+            for file in marks.placed.values() {
+                all.stored.extend(&file.stored);
+                for (id, inner) in &file.placed {
+                    all.placed.entry(*id).or_insert_with(|| Rc::clone(inner));
+                }
+            }
+            // An id that is type's in one of them keeps the mark, so that its strokes keep their weight.
+            let typed = |id: &NodeId| marks.live.contains(id) || marks.placed.values().any(|file| file.live.contains(id));
+            all.stored.retain(|id| !typed(id));
+            marks.generated = Some(Rc::new(all));
+        }
         marks
     }
 
@@ -399,14 +415,15 @@ impl OutlineMarks {
                     marks
                 }
             };
-            if !marks.is_empty() {
+            if !(marks.is_empty() && marks.live.is_empty()) {
                 self.placed.insert(id, marks);
             }
         }
     }
 
+    /// Are there no marked outlines?
     fn is_empty(&self) -> bool {
-        self.stored.is_empty() && self.placed.is_empty()
+        self.stored.is_empty() && self.placed.values().all(|file| file.is_empty())
     }
 
     /// Take the marks off the groups in `art` that had them. `placed` is the id of the object whose
@@ -415,13 +432,14 @@ impl OutlineMarks {
     fn remove_from(&self, art: &mut Node, placed: Option<NodeId>) {
         let (marks, placed) = match self.placed.get(&art.id) {
             Some(file) if placed != Some(art.id) => (&**file, Some(art.id)),
-            _ => (self, None),
+            _ => (self.generated.as_deref().filter(|_| art.id == NodeId(0)).unwrap_or(self), None),
         };
         if art.extras().type_outlines && marks.stored.contains(&art.id) {
             art.extras_mut().type_outlines = false;
         }
         if let Some(mask) = art.extras_if_any().and_then(|e| e.mask.as_mut()) {
-            marks.remove_from(Arc::make_mut(&mut mask.art), None);
+            // The mask of a placed document is art of the document that places it.
+            self.remove_from(Arc::make_mut(&mut mask.art), None);
         }
         for c in art.children_mut().into_iter().flatten() {
             marks.remove_from(Arc::make_mut(c), placed);

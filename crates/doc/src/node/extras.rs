@@ -249,8 +249,8 @@ pub struct NodeExtras {
     pub repeater_copies: bool,
     /// The group holds the art of a symbol instance that an envelope bends in a group or layer whose
     /// own fills and strokes paint the shapes of its members: they paint nothing for it, as for the
-    /// instance. Only art that live evaluation makes for effects has the mark; documents do not save
-    /// it.
+    /// instance. Only art that live evaluation makes for effects is marked; documents do not save the
+    /// mark.
     pub symbol_art: bool,
     /// The box that a path stands for where the box that 9-slice guides cut is measured, when it is
     /// not the box of the path: the guide path that [`crate::Document::without_template_sublayers`]
