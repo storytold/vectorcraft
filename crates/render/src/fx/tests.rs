@@ -1051,6 +1051,7 @@ fn a_coarser_glow_kept_whole_draws_after_a_pan_as_made_again() {
         r.render(&d, size.0, size.1, base, &opts);
         let image = |r: &Renderer| r.shadows.values().map(|e| std::sync::Arc::as_ptr(&e.image)).collect::<Vec<_>>();
         let kept = image(&r);
+        assert_eq!(r.shadows.len(), 1, "blur {blur}: one glow");
         assert!(r.shadows.values().all(|e| e.scale == scale && e.view.is_none()), "blur {blur}: coarser, over the whole reach");
         for pan in [(37.0, -21.0), (1.0, 0.0), (-3.0, 5.0), (0.5, 0.0), (37.3, -21.6)] {
             let xf = Affine::translate(pan) * base;

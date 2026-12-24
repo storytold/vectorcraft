@@ -1876,6 +1876,7 @@ mod tests {
         assert_eq!(a.opacity, 0.6);
         let surface = &a.children().unwrap()[0];
         assert_eq!(surface.opacity, 0.4);
+        assert!(!surface.children().unwrap().is_empty());
         assert!(surface.children().unwrap().iter().all(|c| c.opacity == 1.0 && !has_revolve(c)));
     }
     #[test]
@@ -2060,6 +2061,7 @@ mod tests {
             Arc::new(n)
         };
         let art = revolve_art(&group_with(json!({"segments":16}), vec![faded(1, 0.0), faded(2, 200.0)])).unwrap();
+        assert!(!faces_in_order(&art).is_empty());
         assert!(faces_in_order(&art).iter().all(|(_, s)| s == &[(0.5, Default::default())]));
         assert_eq!(groups(&art), 2, "one group for each ring");
         // A tall cylinder inside both that paints nothing splits neither.
@@ -2458,6 +2460,7 @@ mod tests {
             assert!(runs.len() >= 2, "{opacity}: {} runs", runs.len());
             for run in &runs {
                 let ys: Vec<f64> = run.iter().filter_map(|f| f.visual_bounds()).map(|b| b.center().y).collect();
+                assert!(!ys.is_empty(), "{opacity}: a run holds faces");
                 assert!(ys.iter().all(|y| *y < 100.0) || ys.iter().all(|y| *y > 100.0), "{opacity}: a run holds one ring's faces: {ys:?}");
             }
             // Each ring's opacity applies once, to its faces and their underlays; inside, only a
@@ -2633,6 +2636,7 @@ mod tests {
                         surface(None, &g, &s.path, b, options, &fx, paint, opacity, blend, false, &mut Copies::default(), cast, false).unwrap().2
                     })
                     .collect();
+                assert_eq!(kept.len(), 2, "{id} {params}");
                 assert!(kept.iter().all(Option::is_some), "{id} {params}");
                 let drawn = group_shadow(g.id, &fx, &shapes, b, options, kept).unwrap();
                 let alone = group_shadow(g.id, &fx, &shapes, b, options, vec![]).unwrap();

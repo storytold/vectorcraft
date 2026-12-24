@@ -139,6 +139,7 @@ fn built_in_views_apply_by_name_or_type() {
     assert_eq!(&names[..3], ["[1P-Normal View]", "[1P-Low View]", "[1P-High View]"]);
     assert!(names.contains(&"[3P-Normal View]".to_string()));
     let r = run(&mut s, "perspective.presets.list", json!({}));
+    assert_eq!(r["presets"].as_array().unwrap().len(), 8);
     assert!(r["presets"].as_array().unwrap().iter().all(|p| p["builtIn"] == json!(true)));
     run(&mut s, "perspective.grid.preset", json!({"name": "[2P-low view]"}));
     let low = grid(&s);

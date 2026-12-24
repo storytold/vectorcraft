@@ -71,7 +71,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"name":"craft-print", "version":"0.1.0", "source":"git+https://github.com/storytold/craft-libs?rev=d991bf6792f8ade99c51358bf3c1d902c8cd96b5#d991bf6792f8ade99c51358bf3c1d902c8cd96b5"}));
-        assert!(validate(&m).is_ok());
+        assert_eq!(validate(&m), Ok(()));
     }
 
     #[test]

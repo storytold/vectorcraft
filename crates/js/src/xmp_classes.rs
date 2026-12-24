@@ -1652,7 +1652,8 @@ mod namespace_heap_tests {
         interp
             .rooted(&[value], |interp| {
                 interp.fuel = 10_000;
-                assert!(serialized(interp, object, &Value::Undefined, "serialize").is_ok());
+                let packet = serialized(interp, object, &Value::Undefined, "serialize").unwrap();
+                assert!(packet.contains("<x:xmpmeta") && !packet.contains("urn:unused"), "{packet}");
                 Ok(())
             })
             .unwrap();
