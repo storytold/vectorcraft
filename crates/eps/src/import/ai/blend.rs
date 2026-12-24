@@ -384,21 +384,28 @@ impl DrawnSteps {
 
     /// The blends of `art` that would make another number of steps when it is drawn `k` times as
     /// large ([`same_steps_scaled`]) are their drawn steps again, under their ids; to be called
-    /// before it is drawn so. Is there one? The steps are as the file nests them: the caller holds
-    /// the document to its caps after.
-    pub(crate) fn put_back<'a>(&self, art: impl IntoIterator<Item = &'a mut Arc<Node>>, k: f64) -> bool {
-        fn walk(n: &mut Arc<Node>, steps: &HashMap<NodeId, Vec<Arc<Node>>>, k: f64) -> bool {
+    /// before it is drawn so. With `own_size` (data VectorCraft wrote), the art of a mask that doesn't
+    /// move with its object is at its size already, unless it is marked as compact. Is there one? The
+    /// steps are as the file nests them: the caller holds the document to its caps after.
+    pub(crate) fn put_back<'a>(&self, art: impl IntoIterator<Item = &'a mut Arc<Node>>, k: f64, own_size: bool) -> bool {
+        // `at`: how many times as large `n` is drawn; `k`: the layers and the masks that scale.
+        fn walk(n: &mut Arc<Node>, steps: &HashMap<NodeId, Vec<Arc<Node>>>, at: f64, (k, own_size): (f64, bool)) -> bool {
             let n = Arc::make_mut(n);
-            let drawn = steps.get(&n.id).filter(|_| !same_steps_scaled(&n.kind, k));
+            let drawn = steps.get(&n.id).filter(|_| !same_steps_scaled(&n.kind, at));
             let mut back = drawn.is_some();
             if let Some(children) = drawn {
                 n.kind = NodeKind::Group { children: children.clone(), clip: false };
             }
             if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                back |= walk(&mut mask.art, steps, k);
+                let at = match mask.linked {
+                    true => at,
+                    false if own_size && !mask.art.extras().compact_unlinked_mask => 1.0,
+                    false => k,
+                };
+                back |= walk(&mut mask.art, steps, at, (k, own_size));
             }
             for c in n.children_mut().into_iter().flatten() {
-                back |= walk(c, steps, k);
+                back |= walk(c, steps, at, (k, own_size));
             }
             back
         }
@@ -407,7 +414,7 @@ impl DrawnSteps {
         }
         let mut back = false;
         for n in art {
-            back |= walk(n, &self.0, k);
+            back |= walk(n, &self.0, k, (k, own_size));
         }
         back
     }

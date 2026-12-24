@@ -135,7 +135,7 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
     if let Some(k) = scale {
         let s = &mut *structure;
-        ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, k, &mut s.warnings);
+        ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, k, own_size, &mut s.warnings);
     }
     let (mut doc, mut notes) =
         build_weighing(structure, data, None, None, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false, &mut false)?;
@@ -172,7 +172,7 @@ pub(super) fn build_without_page(
     };
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
     let s = &mut *structure;
-    ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, scale, &mut s.warnings);
+    ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, scale, own_size, &mut s.warnings);
     let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, text, &mut false, &mut false).map(
         |(mut doc, mut notes)| {
             if scale != 1.0 {
@@ -534,7 +534,7 @@ pub(super) fn build_weighing(
         scale_document(&mut v, 1.0 / unit, false);
         v
     });
-    ready_blends(&mut doc, &mut typed_blends, &drawn_steps, small.as_ref().map_or(1.0, |_| unit), &mut warnings);
+    ready_blends(&mut doc, &mut typed_blends, &drawn_steps, small.as_ref().map_or(1.0, |_| unit), symbols_own_size, &mut warnings);
     let visible = small.as_deref().or(visible);
     let (mut shown, mut hidden) = (vec![], vec![]);
     // The glyphs the page kept as outlines that no text object of it takes in, one by one.
@@ -917,13 +917,13 @@ pub(super) fn build_weighing(
 /// The reader brings a document with symbols within the depth caps before it is compared with the
 /// page, and steps that come back can nest deeper than the key objects they replace and hold
 /// instances those don't, so such a document is brought within them again
-/// ([`Document::limit_depth_noting`]).
-pub(crate) fn ready_blends(doc: &mut Document, typed: &mut ai::TypedBlends, drawn: &ai::DrawnSteps, k: f64, notes: &mut Vec<String>) {
+/// ([`Document::limit_depth_noting`]). `own_size` is as in [`scale_read_document`].
+pub(crate) fn ready_blends(doc: &mut Document, typed: &mut ai::TypedBlends, drawn: &ai::DrawnSteps, k: f64, own_size: bool, notes: &mut Vec<String>) {
     if k == 1.0 {
         return;
     }
     typed.drawn_at(k);
-    if !drawn.put_back(&mut doc.layers, k) {
+    if !drawn.put_back(&mut doc.layers, k, own_size) {
         return;
     }
     doc.drop_lookup_cache();

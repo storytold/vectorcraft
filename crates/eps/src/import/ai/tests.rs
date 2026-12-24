@@ -13378,7 +13378,7 @@ fn a_blend_on_a_large_canvas_is_live_where_its_steps_stay_as_many() {
         assert_eq!(vectorcraft_doc::blend::blend_steps(children, spec), [3], "{at_full_size}");
     }
     let mut s = structure(&large(&spaced), false);
-    assert!(!s.drawn_steps.put_back(&mut s.doc.layers, 10.0), "as many steps at ten times the size");
+    assert!(!s.drawn_steps.put_back(&mut s.doc.layers, 10.0, false), "as many steps at ten times the size");
     let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
     let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
     let drawn = |n: &Node, what: &str| {
@@ -13391,8 +13391,24 @@ fn a_blend_on_a_large_canvas_is_live_where_its_steps_stay_as_many() {
     let mut s = structure(&large(&near), false);
     let blend = art(&s.doc).into_iter().next().expect("an object");
     assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{:?} {:?}", blend.kind, s.warnings);
-    assert!(!s.drawn_steps.put_back(&mut s.doc.layers, 1.0), "at the size it was read at");
-    assert!(s.drawn_steps.put_back(&mut s.doc.layers, 10.0));
+    // In an opacity mask it is held to the size that mask is drawn at: in data VectorCraft wrote, one
+    // that doesn't move with its object is at its own size, unless it is marked as compact.
+    for (own_size, linked, compact, back) in
+        [(false, true, false, true), (false, false, false, true), (true, true, false, true), (true, false, false, false), (true, false, true, true)]
+    {
+        let mut mask = vectorcraft_doc::OpacityMask::new(Node::clone(&blend), true);
+        mask.linked = linked;
+        Arc::make_mut(&mut mask.art).extras_mut().compact_unlinked_mask = compact;
+        let mut masked = Node::group(s.doc.alloc_id(), vec![]);
+        masked.extras_mut().mask = Some(Box::new(mask));
+        let what = format!("own size {own_size}, linked {linked}, compact {compact}");
+        let mut masked = Arc::new(masked);
+        assert_eq!(s.drawn_steps.put_back([&mut masked], 10.0, own_size), back, "{what}");
+        let kept = matches!(masked.extras().mask.as_ref().expect("a mask").art.kind, NodeKind::Blend { .. });
+        assert_eq!(kept, !back, "{what}");
+    }
+    assert!(!s.drawn_steps.put_back(&mut s.doc.layers, 1.0, false), "at the size it was read at");
+    assert!(s.drawn_steps.put_back(&mut s.doc.layers, 10.0, false));
     let back = art(&s.doc).into_iter().next().expect("an object");
     drawn(&back, "put back");
     assert_eq!(back.id, blend.id);
@@ -13416,7 +13432,7 @@ fn drawn_steps_put_back_keep_their_links() {
     let mut s = read_ok(&format!("{gradient}{palette}{styles}{}{}", asset_record(&[("1", "Step", &[2])]), layer(&near)));
     let blend = art(&s.doc).into_iter().next().expect("an object");
     assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{:?} {:?}", blend.kind, s.warnings);
-    assert!(s.drawn_steps.put_back(&mut s.doc.layers, 10.0));
+    assert!(s.drawn_steps.put_back(&mut s.doc.layers, 10.0, false));
     let back = art(&s.doc).into_iter().next().expect("an object");
     let steps = back.children().expect("the drawn steps");
     let (first, last) = (steps.first().expect("the first step"), steps.last().expect("the last step"));
@@ -13468,15 +13484,15 @@ fn drawn_steps_put_back_are_held_to_the_depth_cap() {
     assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{:?} {:?}", blend.kind, s.warnings);
     assert!(!s.doc.too_deep(None), "the live blend's key objects aren't nested");
     let mut unlimited = s.doc.clone();
-    assert!(s.drawn_steps.put_back(&mut unlimited.layers, 10.0));
+    assert!(s.drawn_steps.put_back(&mut unlimited.layers, 10.0, false));
     assert!(unlimited.too_deep(None), "the steps are as the file nests them");
 
     // A document that already has the note for merged groups has it once.
     let mut noted = vec![vectorcraft_doc::depth::merged_note()];
-    crate::import::native::ready_blends(&mut s.doc.clone(), &mut s.typed_blends, &s.drawn_steps, 10.0, &mut noted);
+    crate::import::native::ready_blends(&mut s.doc.clone(), &mut s.typed_blends, &s.drawn_steps, 10.0, false, &mut noted);
     assert_eq!(noted, [vectorcraft_doc::depth::merged_note(), super::blend::DRAWN.to_string()]);
 
-    crate::import::native::ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, 10.0, &mut s.warnings);
+    crate::import::native::ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, 10.0, false, &mut s.warnings);
     assert!(!s.doc.too_deep(None), "{:?}", s.warnings);
     let back = art(&s.doc).into_iter().next().expect("an object");
     let steps = back.children().expect("the drawn steps");
