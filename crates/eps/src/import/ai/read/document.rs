@@ -142,9 +142,9 @@ pub(super) fn crops_are_artboards(creator: &[u8]) -> bool {
 /// The `AI Auto Rasterize` dictionary of the `/Document` (Document Raster Effects Settings) into
 /// `doc`: `dpi.` the resolution (`/Int`, 1 to 2400), `mask`, `alis` and `spot` the clipping mask,
 /// anti-aliasing and Preserve Spot Colors (`/Bool`), `padd` the room added around the object
-/// (`/Real`, points), and `colr` the color model and background (`/Int`: 0 the document's model on
-/// white, 4 the document's model, transparent, 6 grayscale, transparent). A value of another type,
-/// out of range or not one of these leaves the setting as it is.
+/// (`/Real`, points), and `colr` the color model and background (`/Int`: 0 RGB or 1 CMYK on white, 4
+/// RGB or 5 CMYK, transparent, all four read as the document's model, and 6 grayscale, transparent).
+/// A value of another type, out of range or not one of these leaves the setting as it is.
 fn raster_settings(r: &Obj, doc: &mut Document) {
     use vectorcraft_doc::rastersettings::{MAX_ADD_AROUND, RasterColorModel};
     use vectorcraft_doc::setup::Background;
@@ -165,8 +165,8 @@ fn raster_settings(r: &Obj, doc: &mut Document) {
         s.add_around = pad;
     }
     let model = match typed(r, "colr", "Int") {
-        Some(0.0) => Some((RasterColorModel::Document, Background::White)),
-        Some(4.0) => Some((RasterColorModel::Document, Background::Transparent)),
+        Some(0.0 | 1.0) => Some((RasterColorModel::Document, Background::White)),
+        Some(4.0 | 5.0) => Some((RasterColorModel::Document, Background::Transparent)),
         Some(6.0) => Some((RasterColorModel::Grayscale, Background::Transparent)),
         _ => None,
     };
