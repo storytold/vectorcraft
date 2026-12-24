@@ -207,7 +207,8 @@ impl Warper<'_> {
 }
 
 /// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, visibility,
-/// transparency, opacity mask, mark of a graph's copy of a design and effects.
+/// transparency, opacity mask, marks of a graph's copy of a design and of a clipping path, and
+/// effects.
 fn carry_look(from: &Node, mut to: Node) -> Node {
     to.name = from.name.clone();
     to.visible = from.visible;
@@ -220,6 +221,9 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to.extras_mut().design_mask_link = from.extras().design_mask_link;
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
+    }
+    if from.is_clipping_path() {
+        to.set_clipping_path(true);
     }
     to.appearance.effects = from.appearance.effects.clone();
     to
@@ -886,8 +890,8 @@ fn expanded_group_from(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Node {
 
 /// `n` evaluated into a group of `expanded`, with `n`'s id, name, visibility, lock, transparency
 /// and opacity mask, marked as a graph's copy of a design
-/// ([`crate::NodeExtras::graph_design_art`]) when `n` is one. Its effects and other extras are left
-/// to the caller. A Repeater that expands
+/// ([`crate::NodeExtras::graph_design_art`]) and as a clipping path when `n` is one. Its effects and
+/// other extras are left to the caller. A Repeater that expands
 /// to one group ([`crate::RepeatSpec`]'s clip or distortion group) becomes that group, which keeps
 /// the boundary's distortion effects it carries.
 pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
@@ -915,6 +919,9 @@ pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
     g.extras_mut().design_mask_link = n.extras().design_mask_link;
     if n.extras().graph_design_art {
         g.extras_mut().graph_design_art = true;
+    }
+    if n.is_clipping_path() {
+        g.set_clipping_path(true);
     }
     g
 }
@@ -952,7 +959,9 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     let mut out = if is_drawn_live(n) {
         let g = expanded_group_hooks(n, hooks);
         if !Generating::charge(g.count()) {
-            return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
+            let mut empty = Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
+            empty.extras_mut().clipping = n.is_clipping_path();
+            return empty;
         }
         g
     } else {
