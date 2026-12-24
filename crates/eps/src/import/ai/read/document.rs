@@ -1715,6 +1715,10 @@ impl<'a> Reader<'a> {
                     link_styles(&mut pattern.art, &links, &styles, 0);
                 }
             }
+            self.dashed_type.iter_mut().for_each(|d| {
+                let links = ids.get(&d.style).map(|id| (d.slot, *id)).into_iter().collect();
+                link_styles(std::slice::from_mut(&mut d.styled), &links, &styles, 0);
+            });
             doc.graphic_styles = styles.into();
         } else if self.style_list_filled == Some(true) && !self.warnings.iter().any(|w| w == STYLES_UNREAD) {
             self.warnings.push(STYLES_UNREAD.to_string());
@@ -1730,8 +1734,9 @@ impl<'a> Reader<'a> {
             for a in brushes.iter_mut().flat_map(|(lib, _)| lib.iter_mut().flat_map(|b| b.art_mut())) {
                 vectorcraft_doc::swatches::map_node_solid_paints(a, &mut follow);
             }
-            for w in &mut self.warped_type {
-                vectorcraft_doc::swatches::map_node_solid_paints(&mut w.look, &mut follow);
+            let dashed = self.dashed_type.iter_mut().map(|d| Arc::make_mut(&mut d.styled));
+            for look in self.warped_type.iter_mut().map(|w| &mut w.look).chain(dashed) {
+                vectorcraft_doc::swatches::map_node_solid_paints(look, &mut follow);
             }
             for e in &mut self.typed_envelopes {
                 for n in e.before.iter_mut().chain(e.inner.iter_mut()) {
@@ -1799,6 +1804,8 @@ impl<'a> Reader<'a> {
             envelopes_drawn: self.envelopes_drawn,
             warped_type: super::super::envelope::WarpedType {
                 looks: self.warped_type,
+                dashed: self.dashed_type,
+                dash_checks: self.dash_checks,
                 envelopes: self.typed_envelopes,
                 checks: self.envelope_checks,
                 spent: self.envelope_spent,

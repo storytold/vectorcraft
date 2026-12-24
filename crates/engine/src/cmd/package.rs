@@ -568,11 +568,15 @@ pub struct Package {
     doc_path: String,
     /// The file the document's links' stored relative paths are taken from.
     links_from: String,
+    /// The document's file when `doc` was taken: links are looked for by name beside it.
+    links_beside: String,
     /// The file the document was read from, when reading it left things out: never written over.
     lossy_source: Option<String>,
     stem: String,
     name: String,
     root: Option<PathBuf>,
+    /// The document's name in `info`.
+    title: String,
     info: Option<String>,
     doc: std::sync::Arc<Document>,
     /// The read roots in force where the package was prepared: [`Package::write`] collects under
@@ -628,10 +632,26 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
     let links_from = s.doc()?.links_from.clone().unwrap_or_else(|| doc_path.clone());
     let lossy_source = super::fileio::lossy_source(s.doc()?, &Value::Null).map(|(source, _)| source);
     let scope = crate::file_access::ScopeHandle::capture();
-    Ok(Package { o, doc_path, links_from, lossy_source, stem, name, root, info, doc, scope, replace_check: None })
+    let (title, links_beside) = (s.doc()?.title(), doc_path.clone());
+    Ok(Package { o, doc_path, links_from, links_beside, lossy_source, stem, name, root, title, info, doc, scope, replace_check: None })
 }
 
 impl Package {
+    /// The package with the artwork, the places its links are looked for in and the report's Document Info
+    /// text of the one prepared `earlier`. Its names and folders stay, as a save that ended in between left
+    /// them, and the text names the document as it is named now.
+    pub fn holding(self, earlier: Self) -> Self {
+        let renamed = |text: String| {
+            ["Document Info: ", "\nName: "].iter().fold(text, |text, label| {
+                let (was, now) = (format!("{label}{}\n", earlier.title), format!("{label}{}\n", self.title));
+                text.replacen(&was, &now, 1)
+            })
+        };
+        let Self { info, doc, links_from, links_beside, lossy_source, .. } = earlier;
+        let lossy_source = self.lossy_source.or(lossy_source);
+        Self { info: info.map(renamed), doc, links_from, links_beside, lossy_source, ..self }
+    }
+
     /// The package, whose [`Package::write`] writes nothing into a folder and replies
     /// `{replaces: [path…]}` when `check` holds for files it would write there.
     pub fn asking(self, check: Option<ReplaceCheck>) -> Self {
@@ -662,13 +682,14 @@ fn collect_and_write(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<()>,
     destinations: &mut Option<PackageDestinations>,
 ) -> Result<Value> {
-    let Package { o, doc_path, links_from, lossy_source, stem, name, root, info, doc: original, scope: _, replace_check } = package;
+    let Package { o, doc_path, links_from, links_beside, lossy_source, stem, name, root, title: _, info, doc: original, scope: _, replace_check } =
+        package;
     let mut doc = (*original).clone();
     let doc_name = format!("{stem}.{}", vectorcraft_format::EXTENSION);
-    let base = LinkBase { doc: Some(&doc_path), relative: Some(&links_from), alternate: None };
+    let base = LinkBase { doc: Some(&links_beside), relative: Some(&links_from), alternate: None };
     // After a save in another folder, links found away from their paths take the paths where they
     // were found, as a copy of the document has them.
-    let found = (links_from != doc_path).then(|| {
+    let found = (links_from != doc_path || links_beside != doc_path).then(|| {
         super::links::with_found_paths(&mut doc, base);
         doc.clone()
     });
