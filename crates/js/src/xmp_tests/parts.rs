@@ -213,24 +213,36 @@ fn a_selector_takes_fuel_for_the_names_it_compares() {
     );
     let meta = xmp::parse(&packet, &mut Registry::default()).unwrap();
     let prop = &meta.props[0];
-    let step = |ns: &str| [Step::WhereQual { ns: ns.into(), name: "q".into(), text: "none".into() }];
     let plain = Tree::cost(&prop.value).unwrap().lookups;
     assert_eq!(Tree::cost_to(&prop.value, &[]).unwrap().lookups, plain);
-    let names = Tree::cost_to(&prop.value, &step(&long)).unwrap().lookups - plain;
-    assert!(names >= 10_000 * 1000, "{names}");
-    // Fuel for reading the value and for half of the names.
-    let fuel = (prop.heap_bytes() as u64 * 64 + plain + names / 2) / 256;
+    let names = |step: Step| Tree::cost_to(&prop.value, &[step]).unwrap().lookups - plain;
+    let (ns, name, text) = (long, "q".to_string(), "none".to_string());
+    let selected = names(Step::WhereQual { ns: ns.clone(), name: name.clone(), text: text.clone() });
+    assert!(selected >= 10_000 * 1000, "{selected}");
+    // Each kind of step that compares a name takes the same, and the others take nothing.
+    assert_eq!(names(Step::Where { ns: ns.clone(), name: name.clone(), text }), selected);
+    assert_eq!(names(Step::Field { ns: ns.clone(), name: name.clone() }), selected);
+    assert_eq!(names(Step::Qual { ns, name }), selected);
+    assert_eq!(names(Step::Item(1)), 0);
+    assert_eq!(names(Step::Lang("fr".into())), 0);
+    // Fuel for reading the value, for the copy an iterator makes of it and for half of the names.
+    let fuel = (prop.heap_bytes() as u64 * (64 + 2) + plain + selected / 2) / 256;
     let mut realm = realm();
     realm.run(&format!("new ExternalObject('lib:AdobeXMPScript'); {SETUP} m = new XMPMeta({packet:?}); 0")).unwrap();
     realm.set_limits(Limits { fuel, ..Limits::default() });
     let reads = || crate::xmp::tree::VALUE_READS.with(std::cell::Cell::get);
-    let before = reads();
-    assert_eq!(realm.run(r#"m.getProperty(NS, 'list[?ex:q="none"]') === undefined"#).unwrap(), JsValue::Bool(true));
-    assert_eq!(reads() - before, 1);
-    let before = reads();
-    let result = realm.run(r#"m.getProperty(NS, 'list[?w:q="none"]')"#);
-    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Fuel)), "{result:?}");
-    assert_eq!(reads() - before, 0, "the value was read");
+    for (short, long) in [
+        (r#"m.getProperty(NS, 'list[?ex:q="none"]') === undefined"#, r#"m.getProperty(NS, 'list[?w:q="none"]') === undefined"#),
+        (r#"m.iterator(0, NS, 'list[?ex:q="none"]').next() === null"#, r#"m.iterator(0, NS, 'list[?w:q="none"]').next() === null"#),
+    ] {
+        let before = reads();
+        assert_eq!(realm.run(short).unwrap(), JsValue::Bool(true), "{short}");
+        assert_eq!(reads() - before, 1, "{short}");
+        let before = reads();
+        let result = realm.run(long);
+        assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Fuel)), "{long}: {result:?}");
+        assert_eq!(reads() - before, 0, "{long}: the value was read");
+    }
 }
 
 #[test]
@@ -256,6 +268,14 @@ fn a_change_that_throws_leaves_the_metadata_as_it_was() {
         ("m.setProperty(NS, 'new[?ex:q=\"none\"]', 'x')", "Error: XMPMeta.setProperty: new[?ex:q=\"none\"] does not exist"),
         ("m.setStructField(NS, 'list[?ex:q=\"none\"]', NS, 'a', '1')", "Error: XMPMeta.setStructField: list[?ex:q=\"none\"]/ex:a does not exist"),
         ("m.setQualifier(NS, 'list[?ex:q=\"none\"]', NS, 'r', '1')", "Error: XMPMeta.setQualifier: list[?ex:q=\"none\"]/?ex:r does not exist"),
+        (
+            "m.appendArrayItem(NS, 'list[?ex:q=\"none\"]', 0, 'y', XMPConst.PROP_IS_ARRAY)",
+            "Error: XMPMeta.appendArrayItem: list[?ex:q=\"none\"] does not exist",
+        ),
+        ("m.appendArrayItem(NS, 'list[?ex:q=\"none\"]', 'y')", "Error: XMPMeta.appendArrayItem: list[?ex:q=\"none\"] is not an array"),
+        ("m.insertArrayItem(NS, 'list[?ex:q=\"none\"]', 1, 'y')", "Error: XMPMeta.insertArrayItem: list[?ex:q=\"none\"] is not an array"),
+        ("m.setArrayItem(NS, 'list[?ex:q=\"none\"]', 1, 'y')", "Error: XMPMeta.setArrayItem: list[?ex:q=\"none\"] is not an array"),
+        ("m.deleteArrayItem(NS, 'list[?ex:q=\"none\"]', 1)", "RangeError: XMPMeta.deleteArrayItem: the array index 1 is out of range"),
         ("m.setProperty(NS, 's[?ex:q=\"w\"]', 'x')", "Error: XMPMeta.setProperty: s[?ex:q=\"w\"] is not an array"),
     ] {
         let got = text(&format!(

@@ -6825,9 +6825,12 @@ rules for these objects:
   A selector with a text gives the first item that has that text in its language, qualifier or field. Case counts, except
   in a language. The text goes in double or single quotes, and a quote of the same kind inside it is written twice. `@` and
   `?` mean the same. When no item matches, `getProperty` gives `undefined`, `deleteProperty` does nothing, and
-  `setProperty`, `setStructField` and `setQualifier` throw `… does not exist`, since a selector makes no item. A selector in
-  any other form throws `… is not a valid property name`, and so does one with a prefix that is not registered or a name in
-  the RDF or XML namespace other than the qualifier `xml:lang`. `insertArrayItem` with
+  `setProperty`, `setStructField` and `setQualifier` throw `… does not exist`, since a selector makes no item. When no item
+  of an existing array matches, `countArrayItems` gives 0, `insertArrayItem` and `setArrayItem` throw `… is not an array`,
+  `deleteArrayItem` throws that the index is out of range, and `appendArrayItem` throws `… does not exist` with array options
+  and `… is not an array` without them. A selector in any other form throws `… is not a valid property name`, and
+  so does one with a prefix that is not registered or a name in the RDF or XML namespace other than the qualifier
+  `xml:lang`. `insertArrayItem` with
   `XMPConst.ARRAY_LAST_ITEM` inserts before the last existing item and rejects an empty array. `insertArrayItem`
   and `setArrayItem` store `null` as an empty item value. An array item can be a structure or an array
   (`appendArrayItem(ns, name, XMPConst.PROP_IS_STRUCT, null, XMPConst.PROP_IS_ARRAY)`). A structure
