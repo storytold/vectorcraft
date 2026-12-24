@@ -34,6 +34,10 @@ pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 pub struct Hooks<'a> {
     /// Type as its glyph outlines, a symbol instance as its art (see [`Outliner`]).
     pub outline: Outliner<'a>,
+    /// Type in a clipping path as its glyph outlines alone, without shapes for its painted frame or
+    /// path or for its strokes, which are no part of the region (without this hook, `outline`
+    /// gives them).
+    pub outline_clip: Outliner<'a>,
     /// Outline the node at its drawing depth when evaluating print artwork.
     pub outline_at_depth: Option<DepthOutliner<'a>>,
     /// The art being evaluated supplies clipping geometry, where symbol instances add nothing.
@@ -70,7 +74,8 @@ pub struct Hooks<'a> {
     /// Charge generated nodes, or check cancellation with zero. After refusal, keep returning false.
     pub reserve: Option<&'a dyn Fn(usize) -> bool>,
     /// A clip group whose clipping path is type, as its glyph clip with the type's paint as
-    /// separate art, before an envelope maps it (`None` when it has no such clip).
+    /// separate art, before an envelope maps it (`None` to map the group as it is). Not called in
+    /// a clipping path, where the group gives only its region.
     pub separate_clip: Outliner<'a>,
     /// Distort Appearance and Distort Pattern Fills: a clip group with its clipping path as the
     /// region it clips to and what that path paints as separate art, which then bends as other art
@@ -124,7 +129,10 @@ impl Hooks<'_> {
     fn outline_node(self, n: &Node) -> Option<Node> {
         match self.outline_at_depth {
             Some(o) => (o.outline)(n, o.level, o.clipping),
-            None => self.outline.and_then(|h| h(n)),
+            None => {
+                let clip = self.outline_clip.filter(|_| self.clipping && matches!(n.kind, NodeKind::Text(_)));
+                clip.or(self.outline).and_then(|h| h(n))
+            }
         }
     }
 }
@@ -294,12 +302,14 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         w
     };
     // The clip outline would replace clipping type with its unpainted glyphs, so its fills,
-    // strokes, frame and inline art are kept apart from the region first.
-    if n.clips()
+    // strokes, frame and inline art are kept apart from the region first. A clip group in a
+    // clipping path gives only its region, which the separate art would widen.
+    if !w.hooks.clipping
+        && n.clips()
         && n.children().and_then(|c| c.first()).is_some_and(|first| first.visible && matches!(first.kind, NodeKind::Text(_)))
         && let Some(separated) = w.hooks.separate_clip.and_then(|h| h(n))
     {
-        return map_node(&separated, w);
+        return w.map_separated(n, &separated);
     }
     // A bent stroke outline or pattern tile in the clipping path itself would change its region.
     if w.clip_paint_bends(n)
@@ -891,6 +901,21 @@ pub fn expanded_repeat_group_charged(n: &Node, doc: &crate::Document, left: &mut
     })
 }
 
+/// [`expanded_repeat_group_charged`] with each copy drawing `drawn` in place of the repeated art:
+/// one node for each repeated source ([`crate::RepeatSpec::repeated`]), in the same order. The
+/// copies go where the repeated art places them. `None` for another number of nodes too.
+pub fn expanded_repeat_group_drawing(n: &Node, doc: &crate::Document, drawn: Vec<Arc<Node>>, left: &mut usize) -> Option<(Node, usize)> {
+    let NodeKind::Repeat(repeat) = &n.kind else { return None };
+    if drawn.len() != repeat.repeated().len() {
+        return None;
+    }
+    with_placement_work(left, || {
+        let group = expanded_group_from(n, || repeat.expand_drawing_bounded(Some(doc), drawn, PlacementBudget::reserve).unwrap_or_default());
+        let used = group.count_with_masks();
+        (group, used)
+    })
+}
+
 /// Evaluate placed art with a work limit. Charge the greater of the work reserved by hooks
 /// and the caller's count of newly constructed nodes, even when placement is refused.
 pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
@@ -904,6 +929,44 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
     }
     *left -= reserved.max(used).min(limit);
     (used <= limit).then_some((art, used))
+}
+
+/// [`with_placement_work`] inside a placement limit that may already be running: `build` gets no
+/// more than either limit has left, and its work comes out of both. The running limit refuses art
+/// from then on only when it was the smaller of the two. It limits the work ([`counts_work`]), what
+/// `build` counts in art that is refused included.
+pub fn with_inner_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
+    let outer = PLACEMENT_BUDGET.get();
+    let limit = outer.map_or(*left, |work| if work.refused { 0 } else { work.left.min(*left) });
+    let mut room = limit;
+    let made = with_placement_work(&mut room, || {
+        PlacementBudget::count_work();
+        let (art, used) = build();
+        PlacementBudget::charge_generated(used.saturating_sub(limit - PlacementBudget::left()));
+        (art, used)
+    });
+    let spent = limit - room;
+    if outer.is_some() {
+        PlacementBudget::reserve(spent);
+        if made.is_none() && limit < *left {
+            PlacementBudget::refuse();
+        }
+    }
+    *left -= spent;
+    made
+}
+
+/// What `build` makes. Inside a placement limit, the objects that `count` finds in it are charged
+/// as far as `build` did not reserve them, and the result is `None` once the limit refuses. They are
+/// made by then: those that do not fit take all that the limit has left.
+pub fn charging_unreserved<T>(build: impl FnOnce() -> T, count: impl FnOnce(&T) -> usize) -> Option<T> {
+    let before = PlacementBudget::left();
+    let made = build();
+    if !PlacementBudget::active() {
+        return Some(made);
+    }
+    let reserved = before.saturating_sub(PlacementBudget::left());
+    PlacementBudget::charge_generated(count(&made).saturating_sub(reserved)).then_some(made)
 }
 
 /// [`expanded_group`] with [`Hooks`].
@@ -1086,13 +1149,21 @@ std::thread_local! {
 struct PlacementWork {
     left: usize,
     refused: bool,
+    /// Whether it limits the work ([`counts_work`]) and not only the objects of the result.
+    work: bool,
 }
 
 struct PlacementBudget(Option<PlacementWork>);
 
 impl PlacementBudget {
     fn enter(limit: usize) -> Self {
-        Self(PLACEMENT_BUDGET.replace(Some(PlacementWork { left: limit, refused: false })))
+        Self(PLACEMENT_BUDGET.replace(Some(PlacementWork { left: limit, refused: false, work: false })))
+    }
+
+    fn count_work() {
+        if let Some(limit) = PLACEMENT_BUDGET.get() {
+            PLACEMENT_BUDGET.set(Some(PlacementWork { work: true, ..limit }));
+        }
     }
 
     fn active() -> bool {
@@ -1145,6 +1216,19 @@ impl Drop for PlacementBudget {
 /// The estimate runs only during bounded placement.
 pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
     !PlacementBudget::active() || (!PlacementBudget::refused() && PlacementBudget::reserve(count()))
+}
+
+/// Does the placement limit running here, one of [`with_inner_placement_work`], take all the objects
+/// that effects make on the way, those that a later effect takes away again included? The others
+/// take the objects of the result.
+pub fn counts_work() -> bool {
+    PLACEMENT_BUDGET.get().is_some_and(|limit| limit.work)
+}
+
+/// Reserve `subpaths` for one more copy that an effect makes of a path in the path itself, when the
+/// placement limit running here limits the work ([`counts_work`]).
+pub fn reserve_copy_work(subpaths: usize) -> bool {
+    !counts_work() || PlacementBudget::reserve(subpaths)
 }
 
 /// The outermost live evaluation on this thread: it starts [`GENERATED_LEFT`] and ends it.
@@ -1295,6 +1379,64 @@ mod placement_tests {
                 editing: false,
             },
         )
+    }
+
+    #[test]
+    fn inner_placement_work_comes_out_of_both_limits() {
+        // The inner and the outer allowance, what the work reserves, and what each has left.
+        let cases = [(5, 10, 3, Some(2), Some(7)), (5, 10, 6, None, Some(10)), (10, 5, 6, None, None)];
+        for (inner, outer, work, inner_left, outer_left) in cases {
+            let (mut left, mut around) = (inner, outer);
+            let mut fits = false;
+            let whole = with_placement_work(&mut around, || {
+                fits = with_inner_placement_work(&mut left, || (reserve_placement_work(|| work), 0)).is_some();
+                ((), 0)
+            });
+            assert_eq!(fits.then_some(left), inner_left, "{work} objects with {inner} left inside {outer}");
+            assert_eq!(whole.is_some().then_some(around), outer_left, "{work} objects with {inner} left inside {outer}: the outer limit");
+        }
+    }
+
+    #[test]
+    fn unreserved_work_is_charged_once() {
+        let mut left = 10;
+        let made = with_placement_work(&mut left, || (charging_unreserved(|| reserve_placement_work(|| 3), |_| 5), 0));
+        assert_eq!((made, left), (Some((Some(true), 0)), 5), "the two objects past the three reserved are charged");
+        let mut left = 4;
+        assert!(with_placement_work(&mut left, || (charging_unreserved(|| (), |()| 5), 0)).is_none(), "five objects do not fit in four");
+    }
+
+    #[test]
+    fn refused_work_that_was_done_comes_out_of_both_limits() {
+        // Six objects made without a reservation, past an inner allowance of five.
+        let unreserved = || {
+            assert!(charging_unreserved(|| (), |()| 6).is_none());
+            0
+        };
+        // The art of two objects that `build` counts, after a reservation that is refused.
+        let counted = || {
+            assert!(!reserve_placement_work(|| 6));
+            2
+        };
+        let cases: [(&str, &dyn Fn() -> usize, usize, usize); 2] = [("unreserved", &unreserved, 0, 5), ("counted", &counted, 3, 8)];
+        for (what, build, inner_left, outer_left) in cases {
+            let (mut left, mut around) = (5, 10);
+            let whole = with_placement_work(&mut around, || {
+                assert!(with_inner_placement_work(&mut left, || ((), build())).is_none(), "{what}: refused");
+                ((), 0)
+            });
+            assert!(whole.is_some(), "{what}: the outer limit goes on");
+            assert_eq!((left, around), (inner_left, outer_left), "{what}: what the inner and the outer limit have left");
+        }
+    }
+
+    #[test]
+    fn only_inner_placement_work_counts_copies_in_a_path() {
+        let mut left = 10;
+        assert!(with_placement_work(&mut left, || (reserve_copy_work(4), 0)).is_some());
+        assert_eq!(left, 10, "a limit on the objects of the result");
+        assert!(with_inner_placement_work(&mut left, || (reserve_copy_work(4), 0)).is_some());
+        assert_eq!(left, 6, "a limit on the work");
     }
 
     #[test]
@@ -1503,6 +1645,27 @@ mod tests {
         let ordinary = expand_live(&envelope);
         let actual = expand_live_hooks(&envelope, Hooks { reserve: Some(&|_| true), ..Default::default() });
         assert_eq!(actual, ordinary[1..]);
+    }
+
+    /// The nodes to draw go where the repeated art is placed, within the limit, and only one for each repeated source.
+    #[test]
+    fn a_repeat_draws_other_nodes_where_its_art_is_placed() {
+        let square =
+            |side| Arc::new(Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art()));
+        let doc = crate::Document::new(100.0, 100.0);
+        let repeat = Node::new(NodeId(3), NodeKind::Repeat(crate::RepeatSpec::grid(vec![square(10.0)], 2.0, 2.0)));
+        let drawing = |drawn, mut left| expanded_repeat_group_drawing(&repeat, &doc, drawn, &mut left);
+        let corners = |group: &Node| -> Vec<_> {
+            let copies = group.children().into_iter().flatten().flat_map(|copy| copy.children().into_iter().flatten());
+            copies.filter_map(|art| art.geometric_bounds()).map(|b| (b.x0, b.y0)).collect()
+        };
+        let (plain, _) = expanded_repeat_group_charged(&repeat, &doc, &mut MAX_GENERATED.clone()).unwrap();
+        let (drawn, used) = drawing(vec![square(4.0)], MAX_GENERATED).unwrap();
+        assert!(corners(&plain).len() > 1);
+        assert_eq!(corners(&drawn), corners(&plain), "a smaller square is not packed closer");
+        assert!(drawing(vec![square(4.0)], used - 2).is_none(), "past the limit");
+        assert!(drawing(vec![], MAX_GENERATED).is_none(), "no node for the source");
+        assert!(drawing(vec![square(4.0), square(4.0)], MAX_GENERATED).is_none(), "two nodes for one source");
     }
 
     /// An envelope bends the unlinked opacity mask of a graph's copy of a design with the copy, also

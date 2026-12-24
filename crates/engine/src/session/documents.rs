@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, TextObject};
 use vectorcraft_render::effects::stroke;
 
@@ -234,6 +234,7 @@ impl Session {
             sampled_preview: None,
             tool_drag: None,
             ended_gesture: false,
+            press_drag: None,
             press_options: None,
             press_options_stored: false,
             press_type_selection: None,
@@ -293,6 +294,29 @@ impl Session {
 
     pub fn active_index(&self) -> Option<usize> {
         self.active
+    }
+
+    /// The index of the open document whose own file ([`DocState::path`]) `is_file` accepts: the
+    /// active document when it is one of them, else the first.
+    pub fn index_of_file(&self, is_file: impl Fn(&str) -> bool) -> Option<usize> {
+        let from_file = |st: &DocState| st.path.as_deref().is_some_and(&is_file);
+        self.active.filter(|&i| self.docs.get(i).is_some_and(from_file)).or_else(|| self.docs.iter().position(from_file))
+    }
+
+    /// What opening a file answers when it brings the open document `index` to the front instead
+    /// of reading the file: `activated: true` with the keys of `document.open`'s result that
+    /// describe the document. `restored` and the link reports belong to a read, so they are left
+    /// out. `None`: no such document.
+    pub fn activated_reply(&self, index: usize) -> Option<Value> {
+        let st = self.docs.get(index)?;
+        Some(json!({
+            "index": index,
+            "title": st.title(),
+            "fileInfoTitle": st.doc.info_title(),
+            "format": st.format,
+            "warnings": [],
+            "activated": true,
+        }))
     }
 
     pub fn active(&self) -> Option<&DocState> {
@@ -495,8 +519,19 @@ impl Session {
     pub(crate) fn refresh_text_bounds(doc: &mut Document) -> Vec<String> {
         // The document is not open yet: the limit set is another document's.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
+        let mut warnings = Self::refresh_text_bounds_keeping_wrap(doc);
+        if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
+            warnings.push(warning.into());
+        }
+        warnings
+    }
+
+    /// [`Session::refresh_text_bounds`] with area type left in the wrap shapes it is stored with.
+    pub(crate) fn refresh_text_bounds_keeping_wrap(doc: &mut Document) -> Vec<String> {
+        // The document is not open yet: the limit set is another document's.
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
         // The fonts files carried for their type draw it ([`vectorcraft_doc::FileFonts`]).
-        let mut warnings = vectorcraft_text::FontDb::global().bind_document_file_fonts(doc);
+        let warnings = vectorcraft_text::FontDb::global().bind_document_file_fonts(doc);
         // Inline graphics in text take their size from their symbols' art (not saved either).
         doc.resolve_inline_art();
         let mut uncached = |t: &TextObject| t.cached_bounds.is_none();
@@ -506,9 +541,6 @@ impl Session {
         // The symbols' type is measured now: the inline graphics showing those symbols take their
         // art's measured size, a symbol's type before the type that shows that symbol inline.
         doc.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
-        if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
-            warnings.push(warning.into());
-        }
         warnings
     }
 
@@ -541,10 +573,10 @@ impl Session {
         }
     }
 
-    /// Lays out again the type of each open document measured before the fonts last changed
-    /// (Refresh Font List, in this session or another of the process) → whether some document
-    /// still waits, so the app looks again. As [`Session::poll_language_packs`], it is a change
-    /// that is not an edit: no undo step, and a saved document stays saved. Only what measuring
+    /// Lays out again the type of each open document, and of the clipboard, measured before the
+    /// fonts last changed (Refresh Font List, in this session or another of the process) → whether
+    /// some of it still waits, so the app looks again. As [`Session::poll_language_packs`], it is a
+    /// change that is not an edit: no undo step, and a saved document stays saved. Only what measuring
     /// changes is replaced, and live Repeater backdrops that may draw text are sampled again.
     /// Only threads with a frame that changed flow again and only area type on a layer that
     /// changed takes new wrap shapes, as after an edit. A document with an interaction open (a
@@ -633,7 +665,7 @@ impl Session {
 
     fn poll_fonts_inner(&mut self, notify: bool, remap_selection: bool) -> (bool, bool, bool) {
         let now = cmd::fonts::generation();
-        if self.docs.iter().all(|st| st.doc.type_measured.get() == now) {
+        if self.docs.iter().all(|st| st.doc.type_measured.get() == now) && type_is_measured(&self.clipboard, now) {
             return (false, false, false);
         }
         if self.depth > 0 || self.holds_interaction() || self.script_running() || self.plugin_calls_open() || self.tool_busy() {
@@ -658,7 +690,8 @@ impl Session {
     /// (whether the type of the active document changed, whether some document waits). Refresh Font
     /// List measures every document at once, the one a command's interaction holds (a step of
     /// `command.batch`) included: only the document on show is measured, and the one the
-    /// interaction goes back to is measured once it comes back.
+    /// interaction goes back to is measured once it comes back. The clipboard's type is measured
+    /// with them.
     pub(crate) fn measure_type_in_fonts_now(&mut self, wait_for_interactions: bool) -> (bool, bool) {
         let (mut active_changed, mut waits) = (false, false);
         for index in 0..self.docs.len() {
@@ -690,7 +723,23 @@ impl Session {
             }
             drop(lent);
         }
+        self.measure_clipboard_type();
         (active_changed, waits)
+    }
+
+    /// Measure the clipboard's type measured before the fonts last changed, in the fonts now, so
+    /// it pastes with the bounds the same type of an open document has. When a panic (a bug)
+    /// stops that, the clipboard stays as it was, counted as measured.
+    fn measure_clipboard_type(&mut self) {
+        // Read before measuring: a change made meanwhile is measured by the next call.
+        let now = cmd::fonts::generation();
+        if type_is_measured(&self.clipboard, now) {
+            return;
+        }
+        if let Ok(Some(measured)) = crate::guard::catch_panic(|| clipboard_in_fonts_now(&self.clipboard)) {
+            self.clipboard = measured;
+        }
+        self.clipboard.type_measured.set(now);
     }
 
     /// Register the composite fonts of open document `index`, which is in front, and measure its
@@ -743,7 +792,8 @@ impl Session {
     }
 
     /// Replace the document in tab `index` (File → Revert): new content, cleared history and
-    /// selection, saved state. The tab keeps its place, path, format and view.
+    /// selection, saved state. The tab keeps its place, path, format, view and character settings for
+    /// new type.
     /// Replacing the current document ends Draw Inside.
     pub fn replace_document(&mut self, index: usize, mut doc: Document) -> bool {
         if index >= self.docs.len() {
@@ -802,6 +852,7 @@ impl Session {
         st.imported_from = old.imported_from.clone();
         st.import_losses = old.import_losses.clone();
         st.view = old.view.clone();
+        st.new_type_attrs.clone_from(old.chosen_new_type_attrs());
         st.layers_open = old.layers_open.clone();
         let old = std::mem::replace(&mut self.docs[index], st);
         if let Some(stash) = &mut self.batch_stash {
@@ -1026,6 +1077,41 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     });
     st.doc.type_measured.set(now);
     changed || sampled_changed
+}
+
+/// Whether `clip` holds no type measured before the fonts changed to those of count `now`
+/// ([`cmd::fonts::generation`]).
+fn type_is_measured(clip: &Clipboard, now: u64) -> bool {
+    clip.is_empty() || clip.type_measured.get() == now
+}
+
+/// `clip` with its type measured in the fonts now, in the clipboard's own composite fonts, as
+/// [`measure_document`] measures a document's: inline graphics, text wrap and complete threads
+/// follow. `None` when none of its type has been measured yet: pasting measures that.
+fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
+    let before = clip.to_document();
+    if !text_trees(&before).any(|n| has_text_where(n, &mut |t| t.cached_bounds.is_some())) {
+        return None;
+    }
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit().max(clip.source_canvas.coord_limit()));
+    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&before.composite_fonts);
+    let mut d = before.clone();
+    for tree in text_trees_mut(&mut d) {
+        remeasure_tree(tree);
+    }
+    d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+    // Area type copied with its wrap objects follows the type in them. The clipboard holds objects
+    // of several layers in one, where type can lie under wrap objects of another layer: then it
+    // keeps its shapes until it is pasted.
+    if cmd::textwrap::wrapped_as_stored(&before)
+        && let Some(warning) = cmd::textwrap::refresh_after_measurement(&mut d)
+    {
+        log::warn!("{warning}");
+    }
+    if !d.text_threads.is_empty() {
+        cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut d);
+    }
+    Some(clip.with_type_of(d))
 }
 
 /// Refresh what the Repeaters of `st`'s document store of their boundaries after `inputs` changed →

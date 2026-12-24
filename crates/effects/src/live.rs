@@ -13,7 +13,7 @@ use vectorcraft_doc::live::{self, Hooks, Outliner};
 use vectorcraft_doc::placed_document::rebase_materialized_art;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use crate::{bake_appearance, bake_type_appearance, outline_text};
+use crate::{bake_appearance, bake_type_appearance, clipping_text_runs, outline_text, separate_clipping_text_paint};
 
 /// The text outliner live evaluation uses: type as its glyph outlines, one path per run in the
 /// run's paint ([`outline_text`]).
@@ -39,15 +39,11 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
                 return None;
             }
             let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
-            let mut art = doc.place_symbol_art_reserving(symbol, &art, *xf, |most| {
+            let mut art = doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, |most| {
                 live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize)
             })?;
             // The instance draws the definition's root even when the definition is hidden.
             art.visible = true;
-            let turn = vectorcraft_doc::orient::placed_turn(n.bbox_angle, *xf);
-            if turn != 0.0 {
-                art.turn_boxes(turn);
-            }
             let mut out = Node::group(n.id, vec![Arc::new(art)]);
             out.bbox_angle = n.bbox_angle;
             Some(out)
@@ -63,6 +59,13 @@ pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => crate::clip::with_clip_effects_applied(n),
         _ => None,
     }
+}
+
+/// Clip group or clipping layer `n` with what its clipping type paints as art of its own, before an
+/// envelope bends it ([`Hooks::separate_clip`]). The type stays type, so its effects reshape the
+/// region and the paint alike.
+pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
+    separate_clipping_text_paint(n, true)
 }
 
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
@@ -82,9 +85,11 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);
     f(Hooks {
         outline: Some(&outline),
+        outline_clip: Some(&clipping_text_runs),
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&bake_clip_appearance),
+        separate_clip: Some(&separate_type_paint),
         separate_clip_paint: Some(&crate::reshape::separate_clip),
         pattern: Some(&tiles),
         symbols: doc,
@@ -165,10 +170,10 @@ pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2) -> Node 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::shapes;
+    use craft_geom::{Point, shapes};
     use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
-    use vectorcraft_doc::{Appearance, ImageObject, NodeId, PatternDef, Symbol};
+    use vectorcraft_doc::{Appearance, CharStyle, ImageObject, NodeId, PatternDef, Symbol, TextKind, TextObject};
 
     /// `n` bent by an arc envelope whose contents span the same box whatever `n` is.
     fn bent(doc: &Document, n: Node, options: EnvelopeOptions) -> Node {
@@ -190,6 +195,23 @@ mod tests {
                 editing: false,
             },
         )
+    }
+
+    /// Area type "H" with a red fill, a black stroke and a yellow frame.
+    fn painted_type() -> Node {
+        let solid = |r, g, b| Paint::solid(Color::rgb(r, g, b));
+        let mut text = TextObject::point(Point::ZERO, "H", CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(2.0, 2.0, 38.0, 38.0)) };
+        let style = &mut text.runs[0].style;
+        style.fill = solid(1.0, 0.0, 0.0);
+        (style.stroke, style.stroke_width) = (solid(0.0, 0.0, 0.0), 1.0);
+        text.type_path_paint = Some(Box::new(Appearance::basic(solid(1.0, 1.0, 0.0), Paint::None, 0.0)));
+        Node::new(NodeId(10), NodeKind::Text(Box::new(text)))
+    }
+
+    fn unpainted(mut text: Node) -> Node {
+        crate::reshape::clear_clipping_text_paint(&mut text);
+        text
     }
 
     fn square(id: u64, look: Appearance) -> Node {
@@ -483,6 +505,74 @@ mod tests {
         for doc in [&hidden, &visible] {
             let art = expand_live_deep(Some(doc), &off);
             assert_eq!(drawn(&art), drawn(&expand_live_deep(Some(doc), &alone)), "{art:?}");
+        }
+    }
+
+    #[test]
+    fn envelopes_charge_the_masks_of_separated_clipping_type() {
+        let doc = Document::new(100.0, 100.0);
+        let clip = painted_type();
+        assert_nested_masks_are_charged(&clip, &|n| expanded_live_group(Some(&doc), n));
+        // The evaluation for effects on an envelope takes the paint apart too.
+        assert_nested_masks_are_charged(&clip, &|n| crate::reshape::evaluated(Some(&doc), n));
+        let one = nested_through_masks(&clip, 1);
+        let (art, _) = expanded_live_group_bounded(Some(&doc), &one, 1000).unwrap();
+        assert_eq!(art, expanded_live_group(Some(&doc), &one));
+    }
+
+    #[test]
+    fn envelopes_keep_what_clipping_type_paints() {
+        let doc = Document::new(100.0, 100.0);
+        let mut moved = painted_type();
+        moved.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 6.0}), visible: true });
+        for text in [painted_type(), moved] {
+            for distort_appearance in [false, true] {
+                let options = EnvelopeOptions { distort_appearance, ..Default::default() };
+                let paint = text.clip_paint();
+                let [frame, fill, stroke] = [paint.background, paint.fill, paint.stroke].map(|part| bent(&doc, part.unwrap(), options));
+                let region = crate::clip_outline(&bent(&doc, unpainted(text.clone()), options)).unwrap();
+
+                let art = bent(&doc, clipping(text.clone()), options);
+                assert!(!art.clips(), "the frame and the stroke paint outside the clip");
+                let [behind, inner, over] = art.children().unwrap().as_slice() else { panic!("the frame, the clip group and the stroke: {art:?}") };
+                let [clip, filled, _shown] = inner.children().unwrap().as_slice() else { panic!("the letters, their fill and the art: {inner:?}") };
+                assert!(inner.clips() && !crate::clip_paints(clip));
+                assert_eq!(crate::clip_outline(clip).unwrap(), region, "the letters clip without the frame");
+                assert_eq!(paths(filled), paths(clip), "the fill covers what the letters clip to");
+                assert_eq!(filled.appearance.effects, clip.appearance.effects);
+                assert_eq!((paths(behind), paths(filled), paths(over)), (paths(&frame), paths(&fill), paths(&stroke)));
+                assert!(unbent_paint(over).1, "the stroke paints along the bent letters");
+
+                // The art that an effect on the envelope reshapes has the same paint.
+                let evaluated = crate::reshape::evaluated(Some(&doc), &enveloped(clipping(text.clone()), options));
+                let art = &evaluated.children().unwrap()[1];
+                assert!(!art.clips() && art.children().unwrap().len() == 3, "{art:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn envelopes_give_type_in_a_nested_or_hidden_clipping_path_as_its_letters() {
+        let doc = Document::new(100.0, 100.0);
+        let options = EnvelopeOptions::default();
+        // The strokes of type scaled unevenly are outlined to shapes of their own.
+        let mut uneven = painted_type();
+        if let NodeKind::Text(t) = &mut uneven.kind {
+            t.xf = Affine::scale_non_uniform(1.0, 1.5);
+        }
+        for text in [painted_type(), uneven] {
+            let region = crate::clip_outline(&bent(&doc, unpainted(text.clone()), options)).unwrap();
+            let mut hidden = text.clone();
+            hidden.visible = false;
+            for clip in [clipping(text.clone()), Node::group(NodeId(30), vec![Arc::new(text)]), hidden] {
+                let source = enveloped(clipping(clip), options);
+                for art in [expanded_live_group(Some(&doc), &source), crate::reshape::evaluated(Some(&doc), &source)] {
+                    let art = &art.children().unwrap()[1];
+                    assert!(art.clips() && art.children().unwrap().len() == 2, "nothing is taken out: {art:?}");
+                    let clipped = crate::clip_outline(&art.children().unwrap()[0]).unwrap();
+                    assert_eq!(clipped, region, "the frame and the strokes are no part of the region");
+                }
+            }
         }
     }
 
