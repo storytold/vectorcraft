@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swatch Conflicts",
             [],
             None,
-            "{profileMismatch?: as edit.paste, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind)} → {swatches: [{name, document, clipboard, spot}]} the global or spot swatches the copied objects use whose name the active document gives another colour (`document`/`clipboard`: #rrggbb, the pasted colour as the paste brings it, converted when profileMismatch or the policy converts it): Paste asks Merge or Add for each (pass the answer as edit.paste* {swatchConflict}). Pasting back into the document the objects came from raises none, unless the paste converts its colours",
+            "{profileMismatch?: as edit.paste, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind), into?: {id, start, end, clear?} (as text.paste: for the characters copied last from type, as they paste there; an error when the clipboard holds none)} → {swatches: [{name, document, clipboard, spot}]} the global or spot swatches the copied objects (with into: the copied characters) use whose name the active document gives another colour (`document`/`clipboard`: #rrggbb, the pasted colour as the paste brings it, converted when profileMismatch or the policy converts it): Paste asks Merge or Add for each (pass the answer as edit.paste* or text.paste {swatchConflict}). Pasting back into the document the objects came from raises none, unless the paste converts its colours",
             has_doc,
             conflicts
         ),
@@ -70,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Profile Mismatch",
             [],
             None,
-            "{sourceDocument?, ids?: as edit.dropSelection, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind)} → {mismatches: [{model: \"rgb\"|\"cmyk\", clipboard, document, default: \"preserveNumbers\"|\"convert\", convertible}]} the color models whose colors the copied objects (with sourceDocument and ids: the objects edit.dropSelection drops) use and whose profile in the document they were copied from (its assigned profile, else the working space then; an assigned profile removed since: the working space) is not the active document's: Paste keeps their numbers or converts them into the document's profile as edit.paste* and edit.dropSelection {profileMismatch} say, else as the model's policy of edit.colorSettings does (convert: converts; the others: keeps the numbers). convertible: false when either profile is not available (removed with color.removeProfile): the colors then keep their numbers whatever the choice, and default is preserveNumbers. With askMismatchPaste on, the desktop app asks first. Objects from outside an open document have none",
+            "{sourceDocument?, ids?: as edit.dropSelection, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind), into?: as clipboard.conflicts (not with sourceDocument and ids)} → {mismatches: [{model: \"rgb\"|\"cmyk\", clipboard, document, default: \"preserveNumbers\"|\"convert\", convertible}]} the color models whose colors the copied objects (with sourceDocument and ids: the objects edit.dropSelection drops; with into: the copied characters) use and whose profile in the document they were copied from (its assigned profile, else the working space then; an assigned profile removed since: the working space) is not the active document's: Paste keeps their numbers or converts them into the document's profile as edit.paste*, text.paste and edit.dropSelection {profileMismatch} say, else as the model's policy of edit.colorSettings does (convert: converts; the others: keeps the numbers). convertible: false when either profile is not available (removed with color.removeProfile): the colors then keep their numbers whatever the choice, and default is preserveNumbers. With askMismatchPaste on, the desktop app asks first. Objects from outside an open document have none",
             has_doc,
             profile_mismatch
         ),
@@ -664,6 +664,18 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "count": s.load_clipboard(clip, p)? }))
 }
 
+/// The characters copied last from type as `text.paste` pastes them into `into` (`{id, start, end,
+/// clear?}`) of `p`, the params of paste query `cmd`; `None` without it.
+fn typed_into(s: &Session, p: &Value, cmd: &str) -> Result<Option<Clipboard>> {
+    const KEYS: [&str; 4] = ["into.id", "into.start", "into.end", "into.clear"];
+    let Some(into) = super::given(p, "into") else { return Ok(None) };
+    let Some(given) = into.as_object() else { return Err(bad(cmd, "`into` must be {id, start, end, clear?}")) };
+    if let Some(key) = given.keys().map(|k| format!("into.{k}")).find(|k| !KEYS.contains(&k.as_str())) {
+        return Err(super::params::unknown(cmd, &key, &KEYS));
+    }
+    Ok(Some(super::textedit::type_paste(s, into, cmd)?.clip))
+}
+
 fn conflicts(s: &mut Session, p: &Value) -> Result<Value> {
     let hex = |w: &Swatch| w.paint.color().map(|c| c.to_hex());
     // The swatches as the paste brings them: converted from another profile when it converts.
@@ -671,12 +683,14 @@ fn conflicts(s: &mut Session, p: &Value) -> Result<Value> {
     let profile = super::colormgmt::PasteProfile::param(p, CMD)?;
     // Paste on All Artboards leaves the copied artboards, and so their backgrounds, behind.
     let all_artboards = super::switch_or(p, "allArtboards", false, CMD)?;
+    let typed = typed_into(s, p, CMD)?;
+    let clip = typed.as_ref().unwrap_or(&s.clipboard);
     let st = s.doc()?;
-    let same_doc = s.clipboard.source_doc == Some(st.uid);
-    let (converted, _) = super::colormgmt::paste_profiles(&s.clipboard, &st.doc, profile, !all_artboards, same_doc);
+    let same_doc = clip.source_doc == Some(st.uid);
+    let (converted, _) = super::colormgmt::paste_profiles(clip, &st.doc, profile, !all_artboards, same_doc);
     let list: Vec<Value> = converted
         .as_ref()
-        .unwrap_or(&s.clipboard)
+        .unwrap_or(clip)
         .swatch_conflicts(st)
         .into_iter()
         .map(|(c, t)| json!({"name": c.name, "document": hex(t), "clipboard": hex(c), "spot": c.spot}))
@@ -686,8 +700,14 @@ fn conflicts(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn profile_mismatch(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "clipboard.profileMismatch";
-    // With `sourceDocument` and `ids`, the objects a drop brings, else the clipboard's.
-    let dropped = if p.get("sourceDocument").is_some() || p.get("ids").is_some() { Some(super::edit::drop_clip(s, p, CMD)?) } else { None };
+    // With `sourceDocument` and `ids`, the objects a drop brings, with `into` the copied characters,
+    // else the clipboard's objects.
+    let typed = typed_into(s, p, CMD)?;
+    let drops = p.get("sourceDocument").is_some() || p.get("ids").is_some();
+    if drops && typed.is_some() {
+        return Err(bad(CMD, "give `into`, or `sourceDocument` and `ids`, not both"));
+    }
+    let dropped = if drops { Some(super::edit::drop_clip(s, p, CMD)?) } else { typed };
     let clip = dropped.as_ref().unwrap_or(&s.clipboard);
     // Paste on All Artboards leaves the copied artboards, and so their backgrounds, behind.
     let all_artboards = super::switch_or(p, "allArtboards", false, CMD)?;

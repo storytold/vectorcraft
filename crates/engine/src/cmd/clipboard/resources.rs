@@ -1473,6 +1473,20 @@ impl Clipboard {
         Used::of(&self.defs(&designs), &nodes)
     }
 
+    /// This clipboard without the definitions that can hold colors and that its objects do not use.
+    pub(super) fn only_used(mut self) -> Self {
+        let used = Used::of(&self.defs(&self.graph_designs), &self.nodes);
+        self.symbols.retain(|s| used.has(Res::Symbol, &s.name));
+        self.patterns.retain(|p| used.has(Res::Pattern, &p.name));
+        self.swatches.retain(|w| used.carries(w));
+        self.graphic_styles.retain(|g| used.styles.contains(&g.id));
+        self.char_styles.retain(|s| used.has(Res::CharStyle, &s.name));
+        self.para_styles.retain(|s| used.has(Res::ParaStyle, &s.name));
+        self.brushes.retain(|b| used.has(Res::Brush, &b.name));
+        self.graph_designs.retain(|g| used.has(Res::GraphDesign, &g.name));
+        self
+    }
+
     /// The clipboard's definitions, with graph designs `designs`.
     fn defs<'a>(&'a self, designs: &'a [GraphDesign]) -> Defs<'a> {
         Defs {

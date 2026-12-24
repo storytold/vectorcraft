@@ -28,6 +28,7 @@ use vectorcraft_engine::cmd::fileio::{self, ReadFile};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::VectorcraftApp;
+use crate::panels::character::{TYPE_PASTE, type_paste_into};
 use crate::placing::Taken;
 
 /// The key of the question opening asks (the `dialog` an open answers with).
@@ -313,12 +314,14 @@ fn open_paste(app: &mut VectorcraftApp, command: &str, params: &Value, mismatche
 }
 
 /// The models whose profiles differ for paste `command` with `params` (`clipboard.profileMismatch`):
-/// a drop brings the objects it names, a paste the clipboard's, and Paste on All Artboards leaves the
-/// backgrounds of copied artboards behind. `None` when they can't be listed.
+/// a drop brings the objects it names, a paste the clipboard's, Paste on All Artboards leaves the
+/// backgrounds of copied artboards behind, and a paste into type brings the copied characters. `None`
+/// when they can't be listed.
 fn paste_mismatches(app: &mut VectorcraftApp, command: &str, params: &Value) -> Option<Vec<Value>> {
     let query = match command {
         DROP => json!({ "sourceDocument": params.get("sourceDocument"), "ids": params.get("ids") }),
         ALL_ARTBOARDS => json!({ "allArtboards": true }),
+        TYPE_PASTE => json!({ "into": type_paste_into(params) }),
         _ => json!({}),
     };
     let found = app.session.execute("clipboard.profileMismatch", &query).ok()?;

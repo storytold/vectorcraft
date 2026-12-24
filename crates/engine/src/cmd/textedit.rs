@@ -366,21 +366,35 @@ fn clear_text(d: &mut vectorcraft_doc::Document, clear: &[NodeId]) -> Result<()>
     Ok(())
 }
 
-/// `text.paste`: the characters the clipboard holds, in place of a range of a type object's text,
-/// with the resources they use. A paste that leaves the document as it is makes no undo step.
-fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "text.paste";
-    let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
+/// The characters the clipboard holds on their way into a type object ([`type_paste`]).
+pub(crate) struct TypePaste {
+    id: NodeId,
+    /// The bytes of the object's text they replace.
+    range: std::ops::Range<usize>,
+    /// The other type objects whose text goes with it.
+    clear: Vec<NodeId>,
+    /// The object's first paragraph starts in an earlier frame of its story, once `clear`'s text is out.
+    first_continues: bool,
+    /// The object's last paragraph goes on in a later frame of its story, once `clear`'s text is out.
+    continues: bool,
+    /// For each pasted paragraph, whether it joins text of the paragraph it is pasted into.
+    joined: Vec<bool>,
+    copied: std::sync::Arc<vectorcraft_doc::TypeFragment>,
+    /// The characters as an object, with the resources they use there.
+    pub clip: super::clipboard::Clipboard,
+}
+
+/// What `text.paste {id, start, end, clear?}` with the params `p` pastes, and where, for command
+/// `cmd`. An error when the clipboard holds no characters copied from type.
+pub(crate) fn type_paste(s: &Session, p: &Value, cmd: &str) -> Result<TypePaste> {
+    let id = object_param(p, "id", cmd)?.ok_or_else(|| bad(cmd, "missing `id`"))?;
     let mut t = text_ref(s, id)?;
-    let (a, b) = range_of(p, edit::runs_len(&t.runs), C)?;
+    let (a, b) = range_of(p, edit::runs_len(&t.runs), cmd)?;
     let plain = t.plain_text();
     let (a, b) = (edit::floor_char(&plain, a), edit::floor_char(&plain, b));
-    let clear = clear_param(s, p, id, C)?;
-    let choices = super::clipboard::resources::SwatchChoices::parse(C, p)?;
-    let profile = super::colormgmt::PasteProfile::param(p, C)?;
-    let copied = s.clipboard.type_range.clone().ok_or_else(|| bad(C, "the clipboard holds no characters copied from type"))?;
+    let clear = clear_param(s, p, id, cmd)?;
+    let copied = s.clipboard.type_range.clone().ok_or_else(|| bad(cmd, "the clipboard holds no characters copied from type"))?;
     let st = s.doc()?;
-    let same_doc = s.clipboard.source_doc == Some(st.uid);
     // The first paragraph starts in an earlier frame of the story, and the last one goes on in a
     // later frame, unless `clear` takes the text of those frames out.
     let (first_continues, continues) = {
@@ -402,6 +416,19 @@ fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
     t.first_para_continues = first_continues;
     let joined = edit::joined_paragraphs(&t, a, b, &copied.text(), continues);
     let clip = s.clipboard.for_type(&copied, &joined);
+    Ok(TypePaste { id, range: a..b, clear, first_continues, continues, joined, copied, clip })
+}
+
+/// `text.paste`: the characters the clipboard holds, in place of a range of a type object's text,
+/// with the resources they use. A paste that leaves the document as it is makes no undo step.
+fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "text.paste";
+    let choices = super::clipboard::resources::SwatchChoices::parse(C, p)?;
+    let profile = super::colormgmt::PasteProfile::param(p, C)?;
+    let TypePaste { id, range, clear, first_continues, continues, joined, copied, clip } = type_paste(s, p, C)?;
+    let (a, b) = (range.start, range.end);
+    let st = s.doc()?;
+    let same_doc = s.clipboard.source_doc == Some(st.uid);
     // Colors from another document take its profiles and color mode, as `edit.paste`'s do.
     let (converted, report) = super::colormgmt::paste_profiles(&clip, &st.doc, profile, true, same_doc);
     let clip = converted.unwrap_or(clip);

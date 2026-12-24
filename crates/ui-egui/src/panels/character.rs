@@ -30,7 +30,7 @@ use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::text::{NumberField, NumberPick};
 use egui::Ui;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use vectorcraft_doc::setup::{LANGUAGES, char_language_name};
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, Selection, SymbolPart, TextKind};
@@ -1370,9 +1370,115 @@ pub(crate) fn text_key_result(app: &mut VectorcraftApp, k: ToolKey, m: Mods) -> 
     })
 }
 
+/// The command the Type tool pastes characters of another document with. Paste Profile Mismatch and Swatch Conflict
+/// ask about it with the params of [`type_paste_params`].
+pub(crate) const TYPE_PASTE: &str = "text.paste";
+
+/// The keys of a paste command that answer its questions.
+const PASTE_ANSWERS: [&str; 2] = ["swatchConflict", "profileMismatch"];
+
+/// The values `keys` have in `params`, those it leaves out left out.
+fn picked_keys(params: &Value, keys: &[&str]) -> Map<String, Value> {
+    keys.iter().filter_map(|k| Some(((*k).to_owned(), params.get(*k)?.clone()))).collect()
+}
+
+/// Where the paste with `params` ([`type_paste_params`]) puts its characters, as the `into` of `clipboard.conflicts`
+/// and `clipboard.profileMismatch` takes it.
+pub(crate) fn type_paste_into(params: &Value) -> Value {
+    Value::Object(picked_keys(params, &["id", "start", "end", "clear"]))
+}
+
+/// The params of a paste over the Type tool's selection: those of `text.paste` with `answers`, and `asked`, what its
+/// question was asked about: the tool's selection and the text of the type it changes. `None` with no type being
+/// edited.
+fn type_paste_params(app: &VectorcraftApp, answers: &Map<String, Value>) -> Option<Value> {
+    let (id, start, end) = text_editing_shown(app)?;
+    let selection = picked_keys(&app.session.tool_options(), &TYPE_SELECTION);
+    let mut params = json!({"id": id.0, "start": start, "end": end, "clear": [], "asked": {"selection": selection}});
+    // After Select All in threaded text, the other frames' text goes too.
+    let doc = &app.session.active()?.doc;
+    let NodeKind::Text(edited) = &doc.node(id)?.kind else { return None };
+    if start == 0 && end == vectorcraft_text::edit::runs_len(&edited.runs) {
+        let others = text_story(app).into_iter().flatten().filter(|f| *f != id).map(|f| f.0);
+        params["clear"] = json!(others.collect::<Vec<_>>());
+    }
+    params["asked"]["texts"] = type_paste_texts(doc, &params);
+    params.as_object_mut()?.extend(answers.clone());
+    Some(params)
+}
+
+/// The tool options that hold the Type tool's selection, as its `textSelection` option takes them.
+const TYPE_SELECTION: [&str; 4] = ["editing", "anchor", "caret", "story"];
+
+/// The plain text of each type object of `doc` that the paste with `params` changes; null for one that is gone.
+fn type_paste_texts(doc: &Document, params: &Value) -> Value {
+    let text = |id: &Value| match &doc.node(NodeId(id.as_u64()?))?.kind {
+        NodeKind::Text(t) => Some(t.plain_text()),
+        _ => None,
+    };
+    let cleared = params["clear"].as_array().into_iter().flatten();
+    json!(std::iter::once(&params["id"]).chain(cleared).map(text).collect::<Vec<_>>())
+}
+
+/// Runs the paste into type whose Paste Profile Mismatch or Swatch Conflict question was answered, with the answers in
+/// `params` ([`type_paste_params`]), over the selection it was asked for. What the clipboard holds now is pasted, and
+/// a question about it that `params` don't answer is asked. Pastes nothing, with a message, when that type is no
+/// longer being edited or its text has changed.
+pub(crate) fn answered_type_paste(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
+    try_end_typing(app)?;
+    let selection = &params["asked"]["selection"];
+    let options = app.session.tool_options();
+    if !app.session.tool_wants_text() || options["editing"] != selection["editing"] {
+        return Err("Couldn't paste: the type it was pasted in is no longer being edited".into());
+    }
+    let changed = || "Couldn't paste: the text it was pasted in has changed".to_owned();
+    if app.session.active().is_none_or(|st| type_paste_texts(&st.doc, params) != params["asked"]["texts"]) {
+        return Err(changed());
+    }
+    if Value::Object(picked_keys(&options, &TYPE_SELECTION)) != *selection {
+        app.session.set_tool_option("textSelection", selection);
+    }
+    let answers = picked_keys(params, &PASTE_ANSWERS);
+    // A frame threaded into the story or out of it since would lose or keep its text unasked.
+    if type_paste_params(app, &answers).is_none_or(|now| type_paste_into(&now) != type_paste_into(params)) {
+        return Err(changed());
+    }
+    let result = text_paste_answered(app, None, false, &answers);
+    app.sync_views();
+    result
+}
+
 /// Pastes `s`, or with `None` the clipboard's text, into the type being edited. While another app holds the clipboard
-/// open, or when the edit is refused, pastes nothing and returns the message the status bar shows.
-pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: bool) -> Result<(), String> {
+/// open, or when the edit is refused, pastes nothing and returns the message the status bar shows. Characters copied
+/// from another document whose colors or swatches raise a question open it instead, and the result is `{dialog}`.
+pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: bool) -> Result<Value, String> {
+    text_paste_answered(app, s, plain, &Map::new())
+}
+
+/// Before the Type tool pastes the characters copied last over its selection: when they come from another document,
+/// opens the question Paste asks about their color profiles, then about their swatches, unless `answers` hold its
+/// answer. `None` when the paste goes on.
+fn ask_type_paste(app: &mut VectorcraftApp, answers: &Map<String, Value>) -> Option<Result<Value, String>> {
+    let from = app.session.clipboard.source_doc;
+    // Marked text of an IME takes pasted text plain, as the preference does.
+    if app.session.active().is_none_or(|st| Some(st.uid) == from)
+        || app.session.prefs.paste_text_formatting == "plain"
+        || app.session.tool_composing()
+    {
+        return None;
+    }
+    // The paste ends the typing in progress: the questions are about the text it leaves.
+    if let Err(e) = try_end_typing(app) {
+        return Some(Err(e));
+    }
+    let params = type_paste_params(app, answers)?;
+    crate::dialogs::profile_mismatch::ask_paste(app, TYPE_PASTE, &params)
+        .or_else(|| crate::dialogs::swatch_conflict::ask(app, TYPE_PASTE, &params))
+        .map(|asked| asked.inspect_err(|e| app.status(e.clone())))
+}
+
+/// [`text_paste`] with `answers` to the questions it asks (`swatchConflict`, `profileMismatch`).
+fn text_paste_answered(app: &mut VectorcraftApp, s: Option<String>, plain: bool, answers: &Map<String, Value>) -> Result<Value, String> {
     check_panel_preview_text_range(app)?;
     let s = match s {
         Some(text) => text,
@@ -1388,6 +1494,10 @@ pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: boo
         // The native menu can't read the system clipboard.
         None => app.session.clipboard.text().unwrap_or_default(),
     };
+    // The clipboard can lose its text while a question about it is open.
+    if s.is_empty() && !answers.is_empty() {
+        return Err("Couldn't paste: the clipboard no longer holds text".into());
+    }
     // A paste owns the fragment for this input only, including an empty clipboard.
     app.session.set_tool_option("copy", &json!([]));
     if !s.is_empty() {
@@ -1398,7 +1508,10 @@ pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: boo
             let mut copy = json!(*f);
             // The document gets the resources of the copied characters with them.
             if app.session.active().is_some_and(|st| app.session.clipboard.type_brings_resources(st)) {
-                copy["clipboard"] = json!(true);
+                if let Some(asked) = ask_type_paste(app, answers) {
+                    return asked;
+                }
+                copy["clipboard"] = Value::Object(answers.clone());
             }
             app.session.set_tool_option("copy", &copy);
         }
@@ -1416,7 +1529,20 @@ pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: boo
             }
         }
     }
-    Ok(())
+    Ok(Value::Null)
+}
+
+/// `edit.paste` and `edit.pasteWithoutFormatting` with `params` while the Type tool edits text paste into the text: the
+/// answers in `params` (`swatchConflict`, `profileMismatch`) go with the characters. `None` = not intercepted.
+pub(crate) fn intercept_text_paste(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
+    if !matches!(id, "edit.paste" | "edit.pasteWithoutFormatting") || !app.session.tool_wants_text() {
+        return None;
+    }
+    let result = text_paste_answered(app, None, id == "edit.pasteWithoutFormatting", &picked_keys(params, &PASTE_ANSWERS));
+    if result.is_ok() {
+        app.sync_views();
+    }
+    Some(result)
 }
 
 /// Edit-menu commands while the Type tool edits text act on the text (Cut/Copy/Paste/Clear;
@@ -1434,11 +1560,7 @@ pub(crate) fn intercept_text_command(app: &mut VectorcraftApp, id: &str) -> Opti
                 return Some(Err(e));
             }
         }
-        "edit.paste" | "edit.pasteWithoutFormatting" => {
-            if let Err(e) = text_paste(app, None, id == "edit.pasteWithoutFormatting") {
-                return Some(Err(e));
-            }
-        }
+        "edit.paste" | "edit.pasteWithoutFormatting" => return intercept_text_paste(app, id, &Value::Null),
         "edit.clear" => {
             if let Err(e) = text_key_result(app, ToolKey::Delete, Mods::default()) {
                 return Some(Err(e));

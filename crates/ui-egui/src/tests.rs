@@ -75,6 +75,7 @@ pub(crate) mod taskbar;
 mod toolescape;
 mod trace_runs;
 mod type_keys;
+mod type_paste_asks;
 
 /// Installed plug-ins are process-wide. Tests that install filter plug-ins under a name another
 /// test also installs, or that check how plug-ins sharing a name are told apart, hold this lock

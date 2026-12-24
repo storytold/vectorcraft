@@ -1164,6 +1164,14 @@ fn rechecked(app: &mut VectorcraftApp, id: &str, mut params: Value, recheck: Opt
     params
 }
 
+/// Runs paste `id` with the answered `params`: a paste into type goes on in the Type tool.
+fn run_confirmed(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
+    if id == crate::panels::character::TYPE_PASTE {
+        return crate::panels::character::answered_type_paste(app, &params);
+    }
+    app.run(id, params)
+}
+
 /// Run the command confirmed by the deferred paste's Swatch Conflict or Paste Profile Mismatch
 /// dialog, asking again first when `recheck` finds that the question has changed.
 pub(crate) fn confirm_swatch_paste(
@@ -1179,7 +1187,7 @@ pub(crate) fn confirm_swatch_paste(
             return Err("the deferred paste is no longer available".into());
         }
         let params = rechecked(app, id, params, recheck);
-        return app.run(id, params);
+        return run_confirmed(app, id, params);
     }
     let Some(waiting) = app.placing.swatch_paste.take() else { return app.run(id, params) };
     let Some(index) = app.session.documents().iter().position(|st| st.uid == waiting.doc) else {
@@ -1210,7 +1218,7 @@ pub(crate) fn confirm_swatch_paste(
     // The question checked again with the clipboard and document the paste runs with.
     let params = rechecked(app, id, params, recheck);
     app.placing.adopted = true;
-    let result = app.run(id, params);
+    let result = run_confirmed(app, id, params);
     app.placing.adopted = false;
     // The paste asked again (Swatch Conflict after Paste Profile Mismatch, or the same question
     // about what changed): it stays deferred, in the context it was given in.

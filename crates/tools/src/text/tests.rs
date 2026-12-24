@@ -909,6 +909,25 @@ fn a_paste_that_brings_resources_moves_the_caret_once_it_has_run() {
     assert_eq!((tool.anchor, tool.caret), (4, 4));
 }
 
+/// The answers beside the copied type go to `text.paste` with the characters, and keys that answer nothing are refused.
+#[test]
+fn a_paste_that_brings_resources_passes_the_answers_on() {
+    let (d, id, mut tool) = editing("abc");
+    tool.caret = 2;
+    tool.anchor = 1;
+    let (sel, p) = (Selection::default(), paint());
+    let copy = |clipboard: Value| json!({"runs": [TextRun::new("xyz", CharStyle::default())], "clipboard": clipboard});
+    let answers = json!({"swatchConflict": {"Brand": "add"}, "profileMismatch": "convert"});
+    assert_eq!(tool.check_option("copy", &copy(answers.clone())), Ok(()));
+    assert!(tool.check_option("copy", &copy(json!({"end": 0}))).unwrap_err().contains("swatchConflict?, profileMismatch?"));
+    tool.set_option("copy", &copy(answers));
+    let acts = tool.text_input(&cx(&d, &sel, &p), "xyz");
+    let [Action::Exec(cmd, params), Action::Notify(_)] = &acts[..] else { panic!("{acts:?}") };
+    assert_eq!(cmd, "text.paste");
+    let expected = json!({"id": id.0, "start": 1, "end": 2, "clear": [], "swatchConflict": {"Brand": "add"}, "profileMismatch": "convert"});
+    assert_eq!(params, &expected);
+}
+
 #[test]
 fn insert_font_applies_only_to_the_next_text_input() {
     let (mut d, id, mut tool) = editing("abc");

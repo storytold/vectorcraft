@@ -3268,6 +3268,46 @@ fn canceling_a_paste_behind_a_swatch_question_leaves_its_chain() {
     assert!(app.placing.chains.is_empty() && app.placing.latest_chain.is_empty(), "no paste of the chain waits");
 }
 
+/// A paste that was queued before its document's type was being edited pastes its characters into that type once Swatch
+/// Conflict is answered, over the selection the question was asked for.
+#[test]
+fn a_queued_paste_of_characters_goes_into_the_type_being_edited() {
+    let (mut app, _) = pasting_app(true, None, None, true);
+    let brand = |app: &mut VectorcraftApp, color: &str| {
+        app.run("swatch.new", json!({"name": "Brand", "color": color, "global": true})).unwrap();
+    };
+    let type_of = |app: &mut VectorcraftApp, text: &str| app.run("text.create", json!({"x": 20, "y": 200, "text": text})).unwrap()["id"].clone();
+    let edit = |app: &mut VectorcraftApp, id: &Value, start: usize, end: usize| {
+        let view = app.view_info();
+        app.session.select_tool("type", view).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"id": id, "start": start, "end": end}));
+    };
+    brand(&mut app, "#ff0000");
+    let source = type_of(&mut app, "Hi");
+    app.run("paint.setFill", json!({"ids": [source], "swatch": "Brand"})).unwrap();
+    edit(&mut app, &source, 0, 2);
+    app.run("edit.copy", json!({})).unwrap();
+    crate::background::wait_until(&mut app, |app| !app.clipboard_publishing.is_pending());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    brand(&mut app, "#0000ff");
+    let into = type_of(&mut app, "abcd");
+    let view = app.view_info();
+    app.session.select_tool("selection", view).unwrap();
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1, "the paste is queued");
+    // The Type tool takes what was copied last, without a clipboard of the system's to read.
+    no_system_clipboard(&mut app);
+    edit(&mut app, &into, 1, 3);
+    placed(&mut app);
+    assert!(swatches_asked(&app) && app.placing.swatch_paste.is_some());
+    answer_swatches(&mut app, true);
+    let node = app.session.doc().unwrap().doc.node(NodeId(into.as_u64().unwrap())).unwrap();
+    let vectorcraft_doc::NodeKind::Text(t) = &node.kind else { panic!("not type") };
+    assert_eq!(t.plain_text(), "aHid", "{}", app.ui.status);
+    assert!(app.session.doc().unwrap().doc.swatch("Brand 2").is_some(), "Add brings the copied color");
+    assert!(app.placing.chains.is_empty() && app.placing.swatch_paste.is_none(), "no paste waits");
+}
+
 /// The selection a failed Replace gives back, after the object it swaps was selected in its place.
 fn swapped_out(app: &mut VectorcraftApp, other: NodeId) -> Reselect {
     let user = app.session.doc().unwrap().selection.clone();

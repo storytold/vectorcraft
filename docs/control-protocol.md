@@ -855,7 +855,9 @@ spot}]`, every conflict in the order they are asked about), `choice` (`merge` or
 conflict, `applyToAll`. `ui.dialog.confirm` records the answer and asks about the next conflict (with `applyToAll`, answers the rest
 the same); the last one runs the paste with `swatchConflict`. A confirm that asks about the next conflict replies `null`
 and the dialog stays open with nothing pasted, so keep answering until it closes. The app refuses the
-confirm while a dialog opened from Swatch Conflict is open over it. `ui.dialog.cancel` pastes nothing.
+confirm while a dialog opened from Swatch Conflict is open over it. `ui.dialog.cancel` pastes nothing. While the Type
+tool edits type, `edit.paste` asks the same way about characters copied from another document, and `swatchConflict` and
+`profileMismatch` in its params answer for them.
 
 Paste placement: through the app, `edit.paste` and `edit.pasteWithoutFormatting` without `center`, `dx` or `dy`
 paste at the centre of the view. The Paste menu items are enabled while the system clipboard holds something to

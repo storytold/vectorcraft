@@ -297,8 +297,9 @@ pub struct TypeTool {
     /// option).
     clipboard: TypeFragment,
     /// The copied type is the clipboard's and uses resources the document may lack (`clipboard` in
-    /// the `copy` option): `text.paste` pastes it, which adds them.
-    from_clipboard: bool,
+    /// the `copy` option): `text.paste` pastes it, which adds them. It holds the params that answer
+    /// the paste's questions (`swatchConflict`, `profileMismatch`), empty when none was asked.
+    from_clipboard: Option<serde_json::Map<String, Value>>,
     /// The `text.paste` the tool asked for, until it has run ([`Tool::notify`]).
     pasting: Option<Pasting>,
     /// Where the edit was before the `text.paste` that just ran, until the tool has been told where
@@ -679,7 +680,11 @@ impl TypeTool {
         let clear: Vec<u64> = self.story_others(cx).iter().map(|f| f.0).collect();
         let mut out = self.commit();
         self.pasting = Some(Pasting { id, caret: start + self.clipboard.text().len(), text, end });
-        out.push(Action::Exec(PASTE.into(), json!({"id": id.0, "start": start, "end": end, "clear": clear})));
+        let mut params = json!({"id": id.0, "start": start, "end": end, "clear": clear});
+        if let (Some(params), Some(answers)) = (params.as_object_mut(), &self.from_clipboard) {
+            params.extend(answers.clone());
+        }
+        out.push(Action::Exec(PASTE.into(), params));
         out.push(Action::Notify(PASTE.into()));
         out
     }

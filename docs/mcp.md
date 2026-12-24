@@ -3681,7 +3681,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   with one for each; `null` is the same as leaving it out), else as the model's policy does (`convert` converts, the
   others keep the numbers). Colors whose source or destination profile is not available keep their numbers, also
   with `convert`. `clipboard.profileMismatch` lists the models that differ, only those whose colors the copied
-  objects use (with `sourceDocument` and `ids`, the objects a drop brings; with `allArtboards: true`, without the
+  objects use (with `sourceDocument` and `ids`, the objects a drop brings; with `into`, the copied characters where
+  `text.paste` puts them; with `allArtboards: true`, without the
   background colors of copied artboards, which Paste on All Artboards leaves behind), and gives `convertible: false`
   for a model whose colors can't convert. With `askMismatchPaste` on, the desktop app asks first on Paste and on a
   drag between documents, and offers only Preserve Numbers for a model that can't convert. A question about both
@@ -16499,7 +16500,8 @@ color first.
 
 A global or spot swatch whose name the document gives another colour is a conflict: `clipboard.conflicts` lists
 them (with `allArtboards: true`, the colors as Paste on All Artboards brings them, without the background colors of
-copied artboards), and `swatchConflict` answers: `"merge"` (the default: the objects take the document's swatch), `"add"` (the
+copied artboards; with `into: {id, start, end, clear?}`, those of the characters copied last from type, as `text.paste`
+puts them there), and `swatchConflict` answers: `"merge"` (the default: the objects take the document's swatch), `"add"` (the
 pasted swatch comes in renamed) or one answer per name. When paste renames a spot swatch, it also renames the
 corresponding plate of a separated image. When a merged swatch turns a pie's wedge from light to dark
 or back, the legend labels in that pie's wedges take the contrast a redraw gives them (white on a dark wedge, black on
@@ -19719,7 +19721,12 @@ Characters copied from another document and pasted into type bring what they use
 graphics, patterns, global and spot swatches, gradient swatches, character and paragraph styles, composite fonts and
 Kinsoku sets. They come in by the rules of `edit.paste`: one of the same name that differs comes in renamed, and the
 text is linked to the new name, while a global or spot color whose name the document gives another color takes the
-document's color. Colors from another profile follow the policies in Color Settings. The app does not ask about either.
+document's color. Colors from another profile follow the policies in Color Settings. In the app, Paste in the Type tool
+asks about both first, as Paste on the canvas does: Paste Profile Mismatch when `askMismatchPaste` is on, then Swatch
+Conflict, each only about the characters as they paste there. OK pastes what the clipboard
+holds then at the selection the question was asked for, or pastes nothing, with a message, when the clipboard has no
+text any more, that type is no longer being edited or its text has changed. Cancel pastes nothing. `text.paste`
+and a script's `app.paste()` do not ask.
 The style of a paragraph that joins the paragraph it is pasted into is not used and does not come in. The text and its
 resources are one undo step, which typing does not join. In threaded text, the Type tool goes on after the pasted text
 in the frame that text ends in, and Undo puts it back where the paste was made. Pasted into the document they were

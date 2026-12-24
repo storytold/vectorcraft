@@ -6,9 +6,10 @@ use super::{
 };
 
 /// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`], with
-/// `clipboard: true` beside its keys when `text.paste` is to paste it ([`TypeTool::from_clipboard`]).
+/// `clipboard` beside its keys when `text.paste` is to paste it ([`from_clipboard`]).
 fn copy_option(v: &Value) -> Option<TypeFragment> {
-    if v.get("clipboard").is_some_and(|c| !c.is_boolean()) {
+    let answers = |c: &Value| c.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "swatchConflict" | "profileMismatch")));
+    if v.get("clipboard").is_some_and(|c| !c.is_boolean() && !answers(c)) {
         return None;
     }
     if v.is_array() {
@@ -16,6 +17,16 @@ fn copy_option(v: &Value) -> Option<TypeFragment> {
         return Some(TypeFragment { runs, ..Default::default() });
     }
     serde_json::from_value(v.clone()).ok()
+}
+
+/// The `clipboard` key of a `copy` option as [`TypeTool::from_clipboard`] keeps it: `true`, or the
+/// answers `{swatchConflict?, profileMismatch?}` that `text.paste` takes.
+fn from_clipboard(v: &Value) -> Option<serde_json::Map<String, Value>> {
+    match v.get("clipboard")? {
+        Value::Bool(true) => Some(serde_json::Map::new()),
+        Value::Object(answers) => Some(answers.clone()),
+        _ => None,
+    }
 }
 
 impl Tool for TypeTool {
@@ -181,7 +192,7 @@ impl Tool for TypeTool {
         }
         // Pasting what we copied keeps its formatting (unless pasted text is kept plain).
         if !committing && !s.is_empty() && s == self.clipboard.text() && !cx.paste_plain_text {
-            if self.from_clipboard {
+            if self.from_clipboard.is_some() {
                 return self.paste_with_resources(cx);
             }
             let copied = self.copied_type(cx);
@@ -598,7 +609,7 @@ impl Tool for TypeTool {
             "copy" => {
                 if let Some(copied) = copy_option(v) {
                     self.clipboard = copied;
-                    self.from_clipboard = v.get("clipboard") == Some(&Value::Bool(true));
+                    self.from_clipboard = from_clipboard(v);
                     self.pasting = None;
                 }
             }
@@ -635,7 +646,7 @@ impl Tool for TypeTool {
             "textSelection" => "{editing, anchor, caret} with whole numbers",
             "select" => "{start, end} with whole numbers",
             "missingFontEdit" => "{token, ok} with a whole number and true or false",
-            _ => "a list of text runs, or {runs, paras, ruby, clipboard?} with `clipboard` true or false",
+            _ => "a list of text runs, or {runs, paras, ruby, clipboard?} with `clipboard` true, false or {swatchConflict?, profileMismatch?}",
         };
         if ok { Ok(()) } else { Err(format!("`{key}` must be {shape}")) }
     }
