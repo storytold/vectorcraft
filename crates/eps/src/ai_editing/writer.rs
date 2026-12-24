@@ -282,9 +282,9 @@ pub(super) struct Writer<'a> {
     styled_copy: bool,
     /// The type just written was written as type, not as its outlines.
     typed: bool,
-    /// The type of the document's own tree whose dictionary is being written on `%_` lines, after
-    /// its art style's drawn look ([`Self::styled_object`]).
-    bound_type: Option<NodeId>,
+    /// The `%_` lines and nesting ([`Self::hidden`], [`Self::nest`]) at which an object of the
+    /// document's own tree is being written after its art style's drawn look ([`Self::styled_object`]).
+    own_level: Option<(u32, u32)>,
     /// The objects bound to variables so far, in the order they are written: each one's id, its XML
     /// id and the variables it is bound to ([`Self::bound_variables`]).
     bound: Vec<(vectorcraft_doc::NodeId, String, Vec<String>)>,
@@ -443,7 +443,7 @@ impl<'a> Writer<'a> {
             placed: false,
             styled_copy: false,
             typed: false,
-            bound_type: None,
+            own_level: None,
             bound: vec![],
             asset_ids: assets::art_ids(doc),
             asset_written: HashSet::new(),
@@ -861,11 +861,12 @@ impl<'a> Writer<'a> {
         }
         // On the layers or in an opacity mask's art (a symbol's and a pattern tile's included),
         // outside art cut to a clipping object: with its art style, when it has one (type on the
-        // layers only).
+        // layers only). A clipping group or symbol instance in a graph is written without one.
         if !self.in_look
             && ((self.hidden == 0 && self.nest == 0 && !self.in_symbol) || self.mask_level == Some((self.hidden, self.nest)))
             && self.clip.is_none()
             && let Some(orig) = self.styled.get(&n.id).cloned()
+            && !(self.in_graph && self.mask_level.is_none() && styles::plain_in_graphs(&orig))
             && self.check_left(&orig)
             && self.with_style(n, &orig)
         {
@@ -1043,11 +1044,12 @@ impl<'a> Writer<'a> {
 
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
     /// layers, outside art cut to a clipping object, symbols' art, live objects' art and another
-    /// graph, and without an art style anywhere in it but on type, which is written without one there
-    /// ([`Self::with_style`]). `None` when it is written as its art.
+    /// graph, and without an art style anywhere in it but on type, clipping groups and symbol
+    /// instances, which are written without one there ([`Self::with_style`],
+    /// [`styles::plain_in_graphs`]). `None` when it is written as its art.
     fn graph_records(&self, n: &Node) -> Option<crate::ai_graph::Records> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
-            styled.get(&n.id).is_some_and(|orig| !matches!(orig.kind, NodeKind::Text(_)))
+            styled.get(&n.id).is_some_and(|orig| !matches!(orig.kind, NodeKind::Text(_)) && !styles::plain_in_graphs(orig))
                 || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
         }
         let placed = self.hidden == 0 && self.nest == 0 && self.drawn == 0 && self.clip.is_none() && !self.in_symbol && !self.in_graph;

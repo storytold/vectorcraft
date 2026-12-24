@@ -203,14 +203,18 @@ private editing data. VectorCraft:
   stroke and no fill, whose Trim, Merge or Crop has a shown member with a stroke, or where one of these five follows an
   Outline. Groups keep them when their members are paths, compound paths or such groups, without effects of their own; when the
   group's effects change its members' outlines, a member's strokes are plain lines, and its fills are not pattern
-  fills written as tiles or gradients that fit their object. The look holds the object's vector art, without the shadow, glow or feather.
+  fills written as tiles or gradients that fit their object. Clipping groups clipped by a path or compound path keep them
+  as groups do when no member has a brush, several fills or strokes, or a link to a graphic style, and so do symbol instances
+  outside symbols' art that are otherwise written as instances, both outside graphs and without Pathfinder effects, Transform,
+  Twist or Free Distort. An instance's effects that change its art's outlines ask of that art what a group's ask of its members. A group or symbol instance that passes the most objects VectorCraft's reader reads only
+  when it is written with its style is written without it, with a warning. The look holds the object's vector art, without the shadow, glow or feather.
   This holds for objects on the layers and in opacity masks' art, the masks' art in a symbol's art and in a pattern's tile
   included; a symbol's or a pattern's other objects are written as described next. Type on the layers with fills, strokes
   or live effects of its own, above or below its characters, is written the same way and stays type: its outlines are the drawn look, and its text
   object names the style, which holds solid fills and strokes with their opacity, blending mode and effects, and the effects
   above and Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur. Other objects with
   live effects are written as their vector art with their geometry effects applied, and their other effects, such as
-  Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group or type object linked to a graphic style names it when it has the style's
+  Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group, symbol instance or type object linked to a graphic style names it when it has the style's
   appearance and the style is written; other links to graphic styles, those on a styled group's members and those of
   paths filled by the even-odd rule included, are left out with a warning. The Graphic Styles panel's styles are written in its order, with their fills, strokes, transparency and effects (Warp,
   Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur too). Styles with gradient or pattern fills,

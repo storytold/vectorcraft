@@ -149,11 +149,12 @@
 //!   a gradient's take the art to the canvas's space turned y up about art space's origin there,
 //!   and a gradient mesh's corners are in that space; an envelope's contents in its dictionary are
 //!   in the canvas's space with y down.
-//! - Art styles, as the reader reads them (`style.rs`, `read/ops.rs`): a path, compound path or
-//!   group with live effects or linked to a graphic style is written as its drawn look (`u`, its
+//! - Art styles, as the reader reads them (`style.rs`, `read/ops.rs`): a path, compound path,
+//!   group, clipping group or symbol instance (not in a graph, nor in a symbol's art when it is an
+//!   instance) with live effects or linked to a graphic style is written as its drawn look (`u`, its
 //!   vector art as its geometry effects leave it, without shadows, glows or feathers, `U`, its
 //!   transparency, `0 0 Xd`, `6 () XW`), then the object itself on `%_` lines (its points painted
-//!   with nothing, or with its gradient fill; a group with its members) with its name and opacity
+//!   with nothing, or with its gradient fill; a group with its members; an instance's record) with its name and opacity
 //!   mask, then `1 (style) XW`. Type on the layers with fills, strokes or live effects of its own, or
 //!   linked to a graphic style, is written the same way: its outlines as the drawn look, then its
 //!   text object on `%_` lines. The styles are written in a non-printing block after the symbols
