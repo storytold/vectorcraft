@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use craft_geom::{Rect, union_opt};
 
 use crate::symbols::{KeptKey, Reads};
-use crate::{Document, Node, NodeId, SYMBOL_SIZES, SymbolBoxes};
+use crate::{Document, Node, NodeId, SymbolBoxes};
 
 /// A group or layer that holds fewer objects than this, at any depth, keeps its own box alone: when
 /// something in it changes, all of it is measured again.
@@ -53,30 +53,6 @@ impl Measured {
     }
 }
 
-/// What the boxes of symbol instances depend on in a document: the symbols' names and art, their
-/// 9-slice guides and their natural sizes.
-struct SymbolsKey {
-    symbols: KeptKey,
-    sizes: Option<serde_json::Value>,
-    placed_sizes: Arc<std::collections::BTreeMap<String, serde_json::Value>>,
-}
-
-impl SymbolsKey {
-    fn of(doc: &Document, regions: (u64, bool)) -> Self {
-        Self {
-            symbols: KeptKey::of(doc, regions),
-            sizes: doc.unknown.get(SYMBOL_SIZES).cloned(),
-            placed_sizes: doc.placed_reads.symbol_sizes.clone(),
-        }
-    }
-
-    fn is_of(&self, doc: &Document, regions: (u64, bool)) -> bool {
-        self.symbols.is_of(doc, regions)
-            && self.sizes.as_ref() == doc.unknown.get(SYMBOL_SIZES)
-            && (Arc::ptr_eq(&self.placed_sizes, &doc.placed_reads.symbol_sizes) || self.placed_sizes == doc.placed_reads.symbol_sizes)
-    }
-}
-
 /// What boxes depend on outside the document: the caller's font number, the inputs of the regions
 /// that clipping paths with live effects or member overlap clip to, and the number that changes
 /// with what envelopes measure type by.
@@ -87,7 +63,7 @@ type Outside = (u64, (u64, bool), Option<u64>);
 #[derive(Default)]
 pub struct KeptArtBounds {
     outside: Option<Outside>,
-    symbols: Option<SymbolsKey>,
+    symbols: Option<KeptKey>,
     layers: Vec<Measured>,
 }
 
@@ -106,7 +82,7 @@ impl KeptArtBounds {
         }
         let same_symbols = self.symbols.as_ref().is_some_and(|s| s.is_of(doc, regions));
         if !same_symbols {
-            self.symbols = Some(SymbolsKey::of(doc, regions));
+            self.symbols = Some(KeptKey::of(doc, regions));
         }
         let symbols = doc.symbol_boxes();
         Walk { symbols: &symbols, same_symbols }.update(&mut self.layers, &doc.layers);
