@@ -73,7 +73,7 @@ fn codes_of_symbol_and_dingbats_read_by_their_own_encodings() {
     };
     let set = "findfont 12 scalefont setfont 10 60 moveto";
     for font in ["Symbol", "SymbolMT", "ABCDEF+Symbol"] {
-        assert_eq!(shown(&format!("/{font} {set} (abgS\\245 1\\346) show")), ["αβγΣ∞ 1⎛"], "{font}");
+        assert_eq!(shown(&format!("/{font} {set} (abgS\\245 1\\360\\346) show")), ["αβγΣ∞ 1⎛"], "{font}");
     }
     // Fonts whose names only start or end alike are Latin.
     assert_eq!(shown(&format!("/Symbolia {set} (ab) show /MySymbol {set} (ab) show")), ["ab", "ab"]);

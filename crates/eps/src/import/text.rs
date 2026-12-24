@@ -790,6 +790,9 @@ impl Interp<'_> {
         let Some(font) = self.g.font.clone() else { return s.iter().map(|b| char::from(*b)).collect() };
         let f = font.borrow();
         let standard = f.get(&Key::name("Encoding")).and_then(|e| self.standard_encoding(e));
+        // Symbol and ITC Zapf Dingbats show nothing for the codes their encoding leaves out.
+        let own = &*glyph_name(&f, b'a') != ".notdef"
+            && f.get(&Key::name("FontName")).and_then(Obj::text).is_some_and(|font| super::symbol::has_encoding(&font));
         s.iter()
             .map(|&code| {
                 let mut name = glyph_name(&f, code);
@@ -799,6 +802,7 @@ impl Interp<'_> {
                     name = Rc::from(standard_name(code, iso));
                 }
                 match &*name {
+                    ".notdef" if own => '\0',
                     ".notdef" => char::from(code),
                     n => named_char(code, n).or_else(|| super::symbol::char_named(n)).unwrap_or(char::from(code)),
                 }
