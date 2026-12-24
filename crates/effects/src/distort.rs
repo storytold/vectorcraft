@@ -404,10 +404,11 @@ fn pinned_reference(p: &Value) -> Option<Point> {
 
 /// Prepares the stored params `cur` of effect `id` for the values `new`: another reference point for
 /// a Transform effect is one of the nine on the object's own bounds, so the map that a placement
-/// gave the effect ([`REFERENCE_MAP`]) goes, unless `new` gives another map.
+/// gave the effect ([`REFERENCE_MAP`]) goes, unless `new` gives another map. Two numbers that draw
+/// about the same point ([`reference`]) are one point here too.
 pub fn pick_reference(id: &str, cur: &mut Map<String, Value>, new: &mut Map<String, Value>) {
-    let at = |p: &Map<String, Value>| p.get("reference").and_then(Value::as_f64);
-    if id == "distort.transform" && at(new).is_some_and(|at_new| at_new != at(cur).unwrap_or(4.0)) {
+    let at = |p: &Map<String, Value>| reference(&serde_json::json!({ "reference": p.get("reference") }));
+    if id == "distort.transform" && new.contains_key("reference") && at(new) != at(cur) {
         if new.get(REFERENCE_MAP) == cur.get(REFERENCE_MAP) {
             new.remove(REFERENCE_MAP);
         }
