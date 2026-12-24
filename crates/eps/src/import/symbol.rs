@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use vectorcraft_text::{FontDb, FontFace, FontMatch};
 
-use super::obj::Obj;
+use super::obj::{Dict, Key, Obj};
 use super::text::{bare_name, document_font_kept, split_name};
 
 /// Symbol's codes from 32 on, each a glyph name and its character, or `-` for a code without a glyph.
@@ -61,6 +61,27 @@ fn table(font: &str) -> Option<&'static str> {
         return Some(ZAPF_DINGBATS);
     }
     split_name(name).0.eq_ignore_ascii_case("Symbol").then_some(SYMBOL)
+}
+
+/// The key a font with an encoding from here keeps its PostScript name under, for [`left_out`]. A
+/// program's copy of the font has it too, whatever name and encoding the program gives the copy.
+pub(super) const BUILT_IN: &str = ".BuiltInEncoding";
+
+/// The codes that the built-in encoding of font `font` has no glyph for. Only these: a code that it
+/// has a glyph for and that has none in a copy's encoding reads as in other fonts, since the standard
+/// encodings a program puts together its own from are nameless here.
+pub(super) fn left_out(font: &Dict) -> Option<&'static [bool; 256]> {
+    fn gaps(table: &'static str) -> [bool; 256] {
+        let mut out = [true; 256];
+        for (gap, code) in out.iter_mut().skip(32).zip(codes(table)) {
+            *gap = code.is_none();
+        }
+        out
+    }
+    static GAPS: [LazyLock<[bool; 256]>; 2] = [LazyLock::new(|| gaps(SYMBOL)), LazyLock::new(|| gaps(ZAPF_DINGBATS))];
+    let [symbol, dingbats] = &GAPS;
+    let table = table(&font.get(&Key::name(BUILT_IN))?.text()?)?;
+    Some(&**if table == SYMBOL { symbol } else { dingbats })
 }
 
 /// Has the font of PostScript name `font` an encoding here?

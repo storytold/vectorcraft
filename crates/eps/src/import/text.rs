@@ -718,7 +718,9 @@ impl Interp<'_> {
             self.alloc(256 * 64)?;
         }
         if let Some(encoding) = super::symbol::encoding(&text) {
-            font.borrow_mut().insert(Key::name("Encoding"), encoding);
+            let mut font = font.borrow_mut();
+            font.insert(Key::name("Encoding"), encoding);
+            font.insert(Key::name(super::symbol::BUILT_IN), Obj::name(&text));
         }
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
         Ok(font)
@@ -791,8 +793,7 @@ impl Interp<'_> {
         let f = font.borrow();
         let standard = f.get(&Key::name("Encoding")).and_then(|e| self.standard_encoding(e));
         // Symbol and ITC Zapf Dingbats show nothing for the codes their encoding leaves out.
-        let at_a = glyph_name(&f, b'a');
-        let own = named_char(b'a', &at_a).is_none() && super::symbol::char_named(&at_a).is_some();
+        let left_out = super::symbol::left_out(&f);
         s.iter()
             .map(|&code| {
                 let mut name = glyph_name(&f, code);
@@ -802,7 +803,7 @@ impl Interp<'_> {
                     name = Rc::from(standard_name(code, iso));
                 }
                 match &*name {
-                    ".notdef" if own => '\0',
+                    ".notdef" if left_out.is_some_and(|gaps| gaps[usize::from(code)]) => '\0',
                     ".notdef" => char::from(code),
                     n => named_char(code, n).or_else(|| super::symbol::char_named(n)).unwrap_or(char::from(code)),
                 }
@@ -1736,7 +1737,7 @@ impl Interp<'_> {
                 kerned.push(before..self.out.drawn.len());
             }
             // A CID stands for no character (its code is only the CID's low byte).
-            let c = if g.cid.is_some() { '\u{2022}' } else { g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code), glyph_char) };
+            let c = if g.cid.is_some() { '\u{2022}' } else { g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code).unwrap_or('\u{2022}'), glyph_char) };
             if c != '\u{2022}' {
                 text.push(c);
             }
@@ -2050,10 +2051,10 @@ const MAX_TYPE42: usize = 16;
 
 /// The character code `code` of font `f` stands for: its glyph name's, or the code read as
 /// Latin-1 when the font names no glyph for it (a font found by name, whose program isn't run).
-fn code_char(f: &Dict, code: u8) -> char {
+fn code_char(f: &Dict, code: u8) -> Option<char> {
     match &*glyph_name(f, code) {
-        ".notdef" => char::from(code),
-        name => named_char(code, name).or_else(|| super::symbol::char_named(name)).unwrap_or('\u{2022}'),
+        ".notdef" => super::symbol::left_out(f).is_none_or(|gaps| !gaps[usize::from(code)]).then_some(char::from(code)),
+        name => named_char(code, name).or_else(|| super::symbol::char_named(name)),
     }
 }
 

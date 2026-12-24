@@ -86,12 +86,19 @@ fn codes_of_symbol_and_dingbats_read_by_their_own_encodings() {
     };
     assert_eq!(shown(&format!("{} (ab\\001) show", copy("/Encoding Encoding 256 array copy dup 1 /gamma put dup 98 /b put def"))), ["αbγ"]);
 
+    // The codes Symbol leaves out show nothing in a copy, also with a Latin name at 97, and a copy
+    // built from a standard encoding reads as Latin text.
+    assert_eq!(shown(&format!("{} (ab\\360) show", copy("/Encoding Encoding 256 array copy dup 97 /a put def"))), ["aβ"]);
+    assert_eq!(shown(&format!("{} (ab) show", copy("/Encoding StandardEncoding 256 array copy def"))), ["ab"]);
+    // Symbol's names in a copy of another font leave its other codes as they are.
+    let latin = copy("/Encoding Encoding 256 array copy dup 97 /alpha put def").replacen("/Symbol", "/SourceSans3-Regular", 1);
+    assert_eq!(shown(&format!("{latin} (Hia) show")), ["Hiα"]);
     assert_eq!(shown(&format!("{} (abgp\\360S) show", copy("/FontName /Renamed def"))), ["αβγπΣ"]);
 
     // As a descendant of a composite font.
     let composite = format!(
         "/C 5 dict dup begin /FontType 0 def /FMapType 2 def /FontMatrix [1 0 0 1 0 0] def /Encoding [0] def \
-         /FDepVector [/Symbol findfont] def end definefont pop /C {set} (\\000a\\000b) show"
+         /FDepVector [/Symbol findfont] def end definefont pop /C {set} (\\000a\\000\\360\\000b) show"
     );
     assert_eq!(shown(&composite), ["α", "β"]);
     // Its characters are one group named by them.
