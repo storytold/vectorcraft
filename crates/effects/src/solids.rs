@@ -3516,7 +3516,11 @@ fn split_graphics(
     let view = view_options(p);
     let with_graphics = |mesh: Mesh, face: PlanarFace, center: Point, art: Vec<Point>| {
         let unrolled = face == PlanarFace::Side;
-        let graphics = MeshGraphics { face, graphics: list.clone(), map: None, center, unrolled, art, opacity, object: 1.0 };
+        // The canvas draws a cap's graphics over the solid at the fill's or stroke's opacity
+        // ([`placed_graphics`]), and the side's within the solid's surface, which takes the opacity
+        // as one ([`surface_with_parts`]).
+        let (opacity, object) = if unrolled { (1.0, opacity.clamp(0.0, 1.0)) } else { (opacity, 1.0) };
+        let graphics = MeshGraphics { face, graphics: list.clone(), map: None, center, unrolled, art, opacity, object };
         SolidMesh { graphics: Some(graphics), ..SolidMesh::plain(mesh, color) }
     };
     let mut rest = mesh;

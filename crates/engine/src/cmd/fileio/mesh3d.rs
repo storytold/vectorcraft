@@ -30,11 +30,11 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, PathData, Rect, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::freeform::spread_scale;
 use vectorcraft_doc::color::{Color, GradientKind, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, NodeId};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};
 use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, MeshPaint, SolidMesh, SurfaceMap, SymbolArt};
 
 mod library_materials;
@@ -562,12 +562,29 @@ fn usda(stem: &str, scene: &Scene) -> String {
     u
 }
 
-/// Do the bounds of any path of `art`, a group of paths
+/// Does the filled area of any path of `art`, a group of filled paths
 /// ([`vectorcraft_render::effects::mesh_graphics_art`]), overlap `face`?
 fn reaches(art: &Node, face: Rect) -> bool {
-    art.children().into_iter().flatten().filter_map(|n| n.path_data()?.bounds()).any(|b| {
-        let both = b.intersect(face);
-        both.width() > 0.0 && both.height() > 0.0
+    // An area that only touches the edge of `face` does not overlap it.
+    let inner = face.inflate(-1e-6 * face.width(), -1e-6 * face.height());
+    art.children().into_iter().flatten().any(|n| {
+        let NodeKind::Path { path, rule, .. } = &n.kind else { return false };
+        let overlaps = path.bounds().is_some_and(|b| {
+            let both = b.intersect(face);
+            both.width() > 0.0 && both.height() > 0.0
+        });
+        // An open path is filled up to the straight line back to its start.
+        let closing = || {
+            path.subpaths.iter().filter(|sp| !sp.closed).filter_map(|sp| sp.anchors.first().zip(sp.anchors.last())).any(|(a, b)| {
+                let line = PathData::single(SubPath::polyline(&[b.p, a.p], false));
+                craft_geom::hit::intersects_rect(&line, inner)
+            })
+        };
+        // Without an edge of the area in it, `face` lies wholly inside or outside.
+        overlaps
+            && (craft_geom::hit::intersects_rect(path, inner)
+                || closing()
+                || craft_geom::hit::fill_contains(&path.to_bezpath(), *rule, inner.center()))
     })
 }
 

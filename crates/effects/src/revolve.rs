@@ -927,11 +927,10 @@ enum SideArt<'a> {
 /// triangles are a mesh of their own with the point of the unrolled side surface each corner shows
 /// ([`crate::MeshGraphics`]), the points the canvas places the graphics by
 /// ([`crate::solids::graphics::surface_parts`]), after a mesh of the rest (the end caps and the cut
-/// sides). As on the canvas, the graphics take the item's opacity, and `member` applies to the side
-/// and its graphics together; both apply to the side and its Map Art together. With Invisible
-/// Geometry only a side with a map is given. Otherwise the surface is one mesh. Every mesh carries
-/// the item's blending mode, and each without a library surface its gradient or pattern
-/// ([`crate::MeshPaint`]), which Invisible Geometry leaves out.
+/// sides). As on the canvas, the item's opacity and `member` apply to the side and its graphics or
+/// Map Art together. With Invisible Geometry only a side with a map is given. Otherwise the surface
+/// is one mesh. Every mesh carries the item's blending mode, and each without a library surface its
+/// gradient or pattern ([`crate::MeshPaint`]), which Invisible Geometry leaves out.
 fn surface_meshes(
     path: &PathData,
     rule: FillRule,
@@ -1036,8 +1035,8 @@ fn surface_meshes_of(
             center: Point::ZERO,
             unrolled: true,
             art,
-            opacity,
-            object: member.clamp(0.0, 1.0),
+            opacity: 1.0,
+            object: (opacity * member).clamp(0.0, 1.0),
         };
         out.push(crate::SolidMesh { graphics: Some(graphics), ..crate::SolidMesh::plain(side, color) });
     }
