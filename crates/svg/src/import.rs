@@ -63,6 +63,7 @@ mod linear_rgb;
 mod symbol_units;
 mod text;
 mod unused_symbols;
+mod variables;
 mod vector_effect;
 
 /// The XML of `svg`.
@@ -72,6 +73,45 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, SvgError> {
     }
     roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() })
         .map_err(|e| SvgError::Parse(e.to_string()))
+}
+
+/// An SVG's text, with what one pass over it finds, its XML, what usvg would make of it, and the
+/// warnings about what it couldn't keep so far.
+struct Source<'t> {
+    svg: &'t str,
+    scan: depth::Prescan<'t>,
+    xml: roxmltree::Document<'t>,
+    spent: budget::Cost,
+    warnings: Vec<String>,
+    /// The XML as it was written, when its custom properties were worked out.
+    written: Option<roxmltree::Document<'t>>,
+}
+
+impl<'t> Source<'t> {
+    /// `svg` as it is written. One nested too deep is refused before the XML reader, which recurses,
+    /// and one past [`budget`]'s limits before any style cascade.
+    fn of(svg: &'t str) -> Result<Self, SvgError> {
+        let scan = depth::prescan(svg);
+        if scan.too_deep {
+            return Err(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH));
+        }
+        let xml = parse(svg)?;
+        let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
+        Ok(Source { svg, scan, xml, spent, warnings: vec![], written: None })
+    }
+
+    /// `svg` with its custom properties worked out ([`variables`]), its text then in `resolved`.
+    fn read(svg: &'t str, resolved: &'t mut Option<variables::Resolved>) -> Result<Self, SvgError> {
+        let source = Source::of(svg)?;
+        *resolved = variables::resolve(svg, &source.scan.markers, &source.xml);
+        match resolved {
+            Some(variables::Resolved { svg, warnings }) => Ok(match Source::of(svg) {
+                Ok(resolved) => Source { warnings: std::mem::take(warnings), written: Some(source.xml), ..resolved },
+                Err(_) => Source { warnings: vec![variables::UNRESOLVED.into()], ..source },
+            }),
+            None => Ok(source),
+        }
+    }
 }
 
 /// Whether the root width establishes point-sized SVG export provenance.
@@ -121,15 +161,10 @@ fn convolve_matrices_ok(xml: &roxmltree::Document) -> Result<(), SvgError> {
 /// the limits on depth and entities that [`import`] reads documents with: up to `room`, leaving
 /// out the names `taken` says.
 pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
-    let too_deep = || SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH);
-    if depth::prescan(svg).too_deep {
-        return Err(too_deep());
-    }
-    let xml = parse(svg)?;
-    // Before the style cascade of `depth::height`, as `import` measures it.
-    budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
+    let mut resolved = None;
+    let Source { svg, xml, .. } = Source::read(svg, &mut resolved)?;
     if depth::height(&xml, depth::MAX_ELEMENT_DEPTH).is_none() {
-        return Err(too_deep());
+        return Err(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH));
     }
     Ok(vectorcraft_effects::svg_filter::filters_of(&xml, svg, room, taken))
 }
@@ -151,20 +186,17 @@ pub(crate) fn import_finding(
     // Before anything reads the tree: the XML reader, usvg, and what is made of its tree, all by
     // recursion.
     let too_deep = || SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH);
-    let scan = depth::prescan(svg);
-    if scan.too_deep {
-        return Err(too_deep());
-    }
-    let xml = parse(svg)?;
     // Before the style cascade of `depth::height` and the prepass, which keeps the declarations of
     // each element it reads; measured again below on the text usvg reads when that differs.
-    let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
+    let mut resolved = None;
+    let Source { svg, scan, xml, spent, mut warnings, written } = Source::read(svg, &mut resolved)?;
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
     let (svg, found) = prepass(svg, &scan.markers, &xml, opts)?;
-    // In the XML as written: the prepass's edits show the undisplayed objects.
-    let foreign = foreign_object::note(&xml);
+    // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
+    // with a custom property.
+    let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
     let rewritten = matches!(svg, Cow::Owned(_));
     // The prepass's edits are in the text: the XML is read again only when it made any.
     let xml = match &svg {
@@ -177,7 +209,7 @@ pub(crate) fn import_finding(
     let svg = svg.as_ref();
     let units = RootUnits::of(xml.root_element(), sizing);
     let root_name = root_layer_name(xml.root_element());
-    let mut warnings = found.warnings;
+    warnings.extend(found.warnings);
     warnings.extend(foreign);
     let text_xml = found.text_source.as_deref().map(parse).transpose()?;
     let (src, slots) = text::prepare(svg, &xml, text_xml.as_ref(), units.dpi, &mut warnings);

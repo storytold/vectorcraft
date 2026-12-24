@@ -367,6 +367,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-contour.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a solid rounded square inside four corner arcs, its offset outline); not derived from any other application's icon | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-control-bar.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Control, on a custom toolbar |
 | `assets/icons/dc-convert-parametric.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Convert to Parametric Shape, on a custom toolbar |
+| `assets/icons/dc-convert-to-cmy.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Edit Colors › Convert to CMY, on a custom toolbar |
 | `assets/icons/dc-convert-to-cmyk.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Edit Colors › Convert to CMYK, on a custom toolbar |
 | `assets/icons/dc-convert-to-grayscale.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Edit Colors › Convert to Grayscale, on a custom toolbar |
 | `assets/icons/dc-convert-to-indexed.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Edit Colors › Convert to Indexed Color… from the Command Palette, on a custom toolbar |

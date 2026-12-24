@@ -187,6 +187,8 @@ impl FontDb {
                 if let Some(held) = documents.iter_mut().find(|held| same_face(&held.face, &face)) {
                     held.users.insert(user, file);
                 } else {
+                    // Drawn from its stored points, as a font embedded in a document is. Nothing has drawn the face yet.
+                    let _ = face.programs.set(craft::font_instructions::FontPrograms::default());
                     documents.push(DocumentFace { face, users: BTreeMap::from([(user, file)]) });
                     added = true;
                 }

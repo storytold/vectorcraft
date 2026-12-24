@@ -861,13 +861,13 @@ fn painted_text(h: &Harness, matches: impl Fn(&str) -> bool) -> Option<(Rect, Re
     })
 }
 
-/// The Tabs, Character, Paragraph and Links flyouts are tall enough for their empty states. In German, whose messages
+/// The Tabs, Paragraph and Links flyouts are tall enough for their empty states. In German, whose messages
 /// wrap onto more lines than the English ones, at the default flyout width and at a narrow one, every line of the
 /// message shows inside the flyout, and the Links message ends above the Link Information section.
 #[test]
 fn an_empty_state_flyout_shows_its_whole_message() {
     for width in [None, Some(259.0)] {
-        for (panel, needle) in [("tabs", "Tabstopps"), ("character", "Zeichenattribute"), ("paragraph", "Absatzattribute"), ("links", "Platzieren")] {
+        for (panel, needle) in [("tabs", "Tabstopps"), ("paragraph", "Absatzattribute"), ("links", "Platzieren")] {
             let mut h = Harness::new();
             h.app.session.prefs.interface_language = "de".into();
             let mut layout = h.layout();
@@ -1710,8 +1710,10 @@ fn cycle_options_uses_rendered_panel_flags() {
     }
 }
 
+/// With no text selected Paragraph has nothing to lay out, so its size stays, while Character sets
+/// new type and changes size. With text selected both do.
 #[test]
-fn empty_text_panels_do_not_cycle_display_sizes() {
+fn text_panels_cycle_display_sizes_only_with_text_to_set() {
     use egui::accesskit::Role;
 
     for (panel, title) in [("character", "Character"), ("paragraph", "Paragraph")] {
@@ -1737,13 +1739,21 @@ fn empty_text_panels_do_not_cycle_display_sizes() {
                 .expect("the active panel has a display-size button")
         };
         let (disabled, point) = button(&h);
-        assert!(disabled, "{panel} cannot change size without selected text");
-        h.click(point);
-        assert!(!hidden(&h.app), "clicking the disabled button keeps the panel's saved size");
-        assert!(h.app.run("window.panel.cycleOptions", params.clone()).is_err(), "{panel} has no text to lay out");
-        assert!(!hidden(&h.app), "{panel} did not change its saved size");
-        let (_, tooltip) = sizes::button(&h.app, panel).unwrap();
-        assert_eq!(tooltip.disabled_text.unwrap().as_str(), "Select text to change this panel's size");
+        if panel == "character" {
+            assert!(!disabled, "the panel shows new type's settings");
+            h.click(point);
+            assert!(hidden(&h.app));
+            h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
+            assert!(!hidden(&h.app));
+        } else {
+            assert!(disabled, "{panel} cannot change size without selected text");
+            h.click(point);
+            assert!(!hidden(&h.app), "clicking the disabled button keeps the panel's saved size");
+            assert!(h.app.run("window.panel.cycleOptions", params.clone()).is_err(), "{panel} has no text to lay out");
+            assert!(!hidden(&h.app), "{panel} did not change its saved size");
+            let (_, tooltip) = sizes::button(&h.app, panel).unwrap();
+            assert_eq!(tooltip.disabled_text.unwrap().as_str(), "Select text to change this panel's size");
+        }
         let id = h.app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX"})).unwrap()["id"].clone();
         h.app.run("select.set", json!({"ids": [id]})).unwrap();
         h.frames(3);
@@ -1782,9 +1792,11 @@ fn text_panel_sizes_accept_caret_and_group_text_contexts() {
         h.app.run("window.panel.cycleOptions", params.clone()).unwrap();
         assert!(!hidden(&h.app));
         h.app.run("select.none", json!({})).unwrap();
-        assert!(!sizes::button(&h.app, panel).unwrap().0);
-        assert!(h.app.run("window.panel.cycleOptions", params).is_err());
-        assert!(!hidden(&h.app));
+        // Character sets new type then.
+        let new_type = panel == "character";
+        assert_eq!(sizes::button(&h.app, panel).unwrap().0, new_type);
+        assert_eq!(h.app.run("window.panel.cycleOptions", params).is_ok(), new_type);
+        assert_eq!(hidden(&h.app), new_type);
     }
 }
 
@@ -2452,6 +2464,9 @@ fn a_panel_picked_from_more_tabs_takes_the_strips_keyboard_focus() {
 #[test]
 fn a_key_a_panel_control_takes_rebuilds_the_menus() {
     let mut h = Harness::new();
+    // The end of the installed-font scan would build the menus again without the key.
+    vectorcraft_text::FontDb::global().family_list();
+    h.frames(2);
     let strip = h.named("Panels", egui::accesskit::Role::TabList).expect("a group's tab strip");
     h.click(h.empty_body_point(strip));
     assert!(h.strip_has_focus(), "a press in the group focuses its strip");

@@ -276,6 +276,10 @@ pub struct FontFace {
     /// The real path of the open file the bytes were read from ([`FontDb::read_opened_file`]), when
     /// the system named it; `None` for a face read by its path.
     pub(super) real_path: Option<std::path::PathBuf>,
+    /// The TrueType programs of a font whose glyphs need them, read once ([`FontDb::outline`]). A face that a document
+    /// carries ([`FontDb::keep_file_font`]) or uses from a file of its own ([`FontDb::use_document_fonts`]) has none and
+    /// draws its stored points: the instructions of a hostile font can take seconds for each glyph.
+    pub(super) programs: std::sync::OnceLock<craft::font_instructions::FontPrograms>,
     pub(crate) upem: f64,
     /// Ascender in font units (positive = up).
     pub(crate) ascent: f64,

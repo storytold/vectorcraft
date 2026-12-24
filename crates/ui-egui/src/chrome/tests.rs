@@ -3903,6 +3903,23 @@ fn a_selected_path_keeps_the_inline_fields_after_its_detail_and_opacity() {
     }
 }
 
+/// With no type selected, the Control bar shows the Character group, for new type, while a Type tool is the tool in
+/// use and the group is on, and the Paragraph group stays off.
+#[test]
+fn the_control_bar_shows_the_character_group_for_new_type_with_a_type_tool() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let mut bar = control_shown(app);
+    for (tool, on, shown) in [("selection", true, false), ("type", true, true), ("verticalAreaType", true, true), ("type", false, false)] {
+        bar.app().select_tool(tool);
+        bar.app().run("window.control.options", json!({"group": "character", "visible": on})).unwrap();
+        bar.settle();
+        assert_eq!(bar.find("Character:").is_some(), shown, "{tool}, group on: {on}");
+        assert!(bar.find("Paragraph:").is_none(), "{tool}: no paragraph to set");
+    }
+}
+
 /// With type selected, the Character and Paragraph groups leave the Control bar before Opacity and the Style group: at
 /// every width that shows the Character group, Opacity, Recolor Artwork and the Style chip show too, the Paragraph
 /// group leaves before the Character group, the Align buttons leave before the Paragraph group, and some width shows
