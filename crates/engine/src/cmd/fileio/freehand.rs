@@ -190,11 +190,13 @@ impl Builder {
             Ok(r)
         });
         let used = match (&read, known) {
+            // A picture this large is refused before it is decoded.
+            (Err(_), Some(bytes)) if bytes > vectorcraft_doc::MAX_RASTER_ALLOC => 0,
             (_, Some(bytes)) => bytes,
             (Ok(r), None) => rgba(r.width, r.height),
-            // A file whose size cannot be read is refused before it is decoded, except in the
-            // formats read by other decoders, which do not say how far they got.
-            (Err(_), None) if is_raster_image(file) && craft_image_codecs::detect(file).is_none() => IMAGE_BYTES / 64,
+            // How far the decoder got is not known. A small share stops a drawing full of such
+            // files and leaves room for the good ones.
+            (Err(_), None) if is_raster_image(file) => IMAGE_BYTES / 64,
             (Err(_), None) => 0,
         };
         self.image_bytes = self.image_bytes.saturating_sub(used);
@@ -461,10 +463,17 @@ mod tests {
         assert!(builder.image(&placed(&whole[..whole.len() / 2])).is_none());
         assert_eq!(builder.warnings, ["a placed image that is damaged or in a format that could not be read was left out"]);
         assert!(builder.doc.images.is_empty());
-        // Files cut off before their size are not decoded, so they leave the allowance alone.
+        // A file cut off before its size takes a small share of the allowance, and one with too
+        // large a size, which is not decoded, takes none.
         let left = builder.image_bytes;
         assert!(builder.image(&placed(&[0xff, 0xd8, 0xff, 0xe0])).is_none());
-        assert_eq!(builder.image_bytes, left);
+        assert_eq!(builder.image_bytes, left - IMAGE_BYTES / 64);
+        let mut huge = craft_image_codecs::encode_bmp_indexed(4, 2, &[0; 8], &[[0; 3]]).unwrap();
+        let side = if cfg!(target_arch = "wasm32") { 13_000i32 } else { 26_000 };
+        huge[18..22].copy_from_slice(&side.to_le_bytes());
+        huge[22..26].copy_from_slice(&side.to_le_bytes());
+        assert!(builder.image(&placed(&huge)).is_none());
+        assert_eq!(builder.image_bytes, left - IMAGE_BYTES / 64);
         assert!(builder.image(&placed(&whole)).is_some());
     }
 
