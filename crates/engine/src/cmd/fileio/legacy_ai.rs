@@ -446,9 +446,14 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId], h
             groups.next().filter(|_| was_clipping && groups.next().is_none()).map(|(i, _)| i)
         };
         let clipped = if rest.is_none() { clipped() } else { None };
-        // The image made of a container holds no hidden art, but copies do.
+        // An image that expanding made holds no hidden art, unless it was made of an image, but copies
+        // do. The pixels of such an image are new in the document.
+        let made = |n: &Node| {
+            matches!(&n.kind, NodeKind::Image(im) if d.images.contains_key(&im.key) && !held.images.contains_key(&im.key))
+                && !held.node(n.id).is_some_and(|was| matches!(was.kind, NodeKind::Image(_)))
+        };
         let mut expanded = children.iter().enumerate().filter(|(i, c)| rest.is_none_or(|r| r == *i) && !put.contains(&c.id));
-        let shows_hidden = hidden == HiddenObjects::Visible && expanded.any(|(_, c)| holds_hidden(c, &up));
+        let shows_hidden = hidden == HiddenObjects::Visible && expanded.any(|(_, c)| holds_hidden(c, &made));
         // In each container whose members became one with the art around the template.
         let on_top = around.iter().zip(up.iter().skip(1)).enumerate().skip(at + usize::from(rest.is_some())).all(|(i, (container, inside))| {
             let Some(n) = held.node(*container) else { return true };
@@ -510,9 +515,11 @@ fn adds_nothing(n: &Node, painted: bool, shows_hidden: bool) -> bool {
 }
 
 /// Whether the fill or stroke `item` can draw: one with paint that has a width and opacity and is not
-/// a gradient with only clear stops, or a visible effect.
+/// a gradient with only clear stops, or a visible effect. A brush can draw art in colors of its own
+/// over such a gradient.
 fn draws(item: &AppearanceItem) -> bool {
-    let clear = matches!(item.paint(), Paint::Gradient(g) if !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g));
+    let brushed = matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+    let clear = !brushed && matches!(item.paint(), Paint::Gradient(g) if !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g));
     let shows = item.opacity() > 0.0 && !clear && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
     item.visible() && !item.paint().is_none() && (shows || item.effects().iter().any(|e| e.visible))
 }
@@ -528,12 +535,11 @@ fn holds_shape(n: &Node) -> bool {
     n.clips() || n.children().into_iter().flatten().any(|c| c.visible && !c.is_template() && !c.is_guide() && shape(c))
 }
 
-/// Whether `n` is a hidden object or holds one, leaving out template layers and clipping paths.
-/// The objects `around` the template, and the images made of them, may be hidden themselves: only what
-/// they hold counts.
-fn holds_hidden(n: &Node, around: &[NodeId]) -> bool {
+/// Whether `n` is a hidden object or holds one, leaving out template layers, clipping paths and the
+/// images made of containers (`made`), which hold no hidden art of their own.
+fn holds_hidden(n: &Node, made: &dyn Fn(&Node) -> bool) -> bool {
     let mut members = n.children().into_iter().flatten().skip(usize::from(n.clips()));
-    !n.is_template() && ((!n.visible && !around.contains(&n.id)) || members.any(|c| holds_hidden(c, around)))
+    !n.is_template() && ((!n.visible && !made(n)) || members.any(|c| holds_hidden(c, made)))
 }
 
 /// A clipping group that expanding a clipping path with a stroke or a background makes in the

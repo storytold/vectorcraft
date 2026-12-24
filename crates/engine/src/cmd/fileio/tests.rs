@@ -1495,6 +1495,60 @@ fn a_legacy_file_keeps_template_sublayers_under_hidden_art_in_copies() {
     }
 }
 
+/// A brush can draw art in its own colors on a stroke whose gradient has only clear stops, so a
+/// template sublayer stays below a brushed path.
+#[test]
+fn a_legacy_file_keeps_template_sublayers_under_a_brush_on_a_clear_gradient() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use vectorcraft_doc::{Appearance, Effect, Node};
+
+    let clear = [0.0, 1.0].map(|at| GradientStop { opacity: 0.0, ..GradientStop::new(at, Color::BLACK) });
+    let clear = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, clear.to_vec()))));
+    for brushed in [false, true] {
+        let (mut doc, layer, blue) = dressed_layer("fill", Sublayer::Template);
+        let mut look = Appearance::basic(Paint::None, clear.clone(), 2.0);
+        look.stroke_mut().unwrap().brush = brushed.then(|| "3 pt. Round".into());
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(60.0, 40.0, 70.0, 50.0));
+        let path = Node::path(doc.alloc_id(), square, look);
+        let art = doc.node_mut(layer).unwrap();
+        art.appearance = Default::default();
+        art.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+        art.children_mut().unwrap().push(std::sync::Arc::new(path));
+        super::legacy_ai::expand_appearances(&mut doc, Default::default());
+
+        let members = doc.node(layer).unwrap().children().unwrap();
+        let notes = doc.ancestry(blue).unwrap()[1];
+        let at = members.iter().position(|c| c.id == notes).unwrap();
+        assert_eq!((members.len(), at), (2, usize::from(!brushed)), "brushed: {brushed}");
+    }
+}
+
+/// The image that an effect makes of a hidden group in copies holds none of the group's hidden art,
+/// so the template sublayer that was under that art goes above the copies.
+#[test]
+fn a_legacy_file_keeps_template_sublayers_above_the_images_of_hidden_groups() {
+    use vectorcraft_doc::{Effect, Node};
+    use vectorcraft_eps::HiddenObjects;
+
+    let (mut doc, layer, blue) = dressed_layer("distort.transform", Sublayer::Template);
+    let mut hidden = doc.reid(&doc.node(layer).unwrap().children().unwrap()[0].clone());
+    hidden.visible = false;
+    let id = doc.alloc_id();
+    let art = doc.node_mut(layer).unwrap();
+    art.appearance.effects[0].params = json!({"moveH": 5, "copies": 1});
+    let children = art.children_mut().unwrap();
+    let mut group = Node::group(id, std::mem::take(children));
+    group.children_mut().unwrap().push(std::sync::Arc::new(hidden));
+    group.visible = false;
+    group.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+    children.push(std::sync::Arc::new(group));
+    super::legacy_ai::expand_appearances(&mut doc, HiddenObjects::Visible);
+
+    let members = doc.node(layer).unwrap().children().unwrap();
+    let notes = doc.ancestry(blue).unwrap()[1];
+    assert_eq!(members.iter().position(|c| c.id == notes), Some(members.len() - 1));
+}
+
 /// A template sublayer stays between the art around it, under the stroke of a clipping path whose
 /// own effect expands, also when an effect of the layer moves the clip.
 #[test]
