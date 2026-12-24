@@ -144,10 +144,14 @@ impl Lists {
     }
 
     /// Counts a paragraph at level `index` of list instance `num`, and its number. The instances of
-    /// one definition count on from each other, except that one which gives the level a start takes
-    /// it at its first paragraph there. A level before this one that no paragraph has counted is at
-    /// its start, and the next paragraph there counts on from it. The levels after this one start
-    /// again, unless their `w:lvlRestart` says otherwise.
+    /// one definition count on from each other, except that one which gives the level a
+    /// `w:startOverride` takes it at its first paragraph there. The `w:start` of a level that an
+    /// instance replaces is only for a level that hasn't started or starts again, as in a `.doc`
+    /// document, whose list takes a new start only from an override flagged as one
+    /// (<https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/361e48e1-ae56-4b62-a950-01664b2cc006>).
+    /// A level before this one that no paragraph has counted is at its start, and the next
+    /// paragraph there counts on from it. The levels after this one start again, unless their
+    /// `w:lvlRestart` says otherwise.
     fn count(&mut self, num: usize, index: usize) -> Option<u32> {
         let start = self.start(num, index);
         let level_starts: [u32; LIST_LEVELS] = std::array::from_fn(|l| self.start(num, l));

@@ -48,12 +48,14 @@
 //! [`MAX_FILES`] files, an XML part that unpacks to more than [`MAX_PART`] bytes or nests elements
 //! more than [`MAX_NESTING`] deep, and a document with more than [`MAX_BOXES`] text boxes, or whose
 //! main text, text boxes and notes together have more than [`MAX_PARAGRAPHS`] paragraphs,
-//! [`MAX_RUNS`] runs of one formatting or [`text::MAX_TEXT`] bytes of text (list markers and note
-//! marks included) are refused; a document whose numbering part or notes parts can't be read, or
-//! whose notes parts unpack to more than [`MAX_PART`] bytes with the main part, is placed without
-//! them, with a warning. So is one whose package lacks the numbering, styles or theme part that a
-//! relationship names, without what that part holds. Tables, content controls and other containers
-//! nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
+//! [`MAX_RUNS`] runs of one formatting or [`text::MAX_TEXT`] bytes of text (list markers placed as
+//! text and note marks included; a marker that a list draws is not text) are refused; a document
+//! whose numbering part or notes parts can't be read is placed without them, with a warning. The
+//! main part and then the footnotes and endnotes parts share [`MAX_PART`] bytes unpacked, and a
+//! notes part that doesn't fit in what the ones before it leave can't be read. A document whose
+//! package lacks the numbering, styles or theme part that a relationship names is placed without
+//! what that part holds, with a warning. Tables, content controls and other containers nested more
+//! than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
 
 use std::collections::HashMap;
 
