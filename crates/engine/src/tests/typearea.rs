@@ -249,6 +249,39 @@ fn direct_selection_marquee_selects_frame_anchors() {
     assert!(!s.tool_claims_key(ToolKey::Left, v));
 }
 
+/// A frame corner Shift-clicked beside a selected ruler guide moves with the guide, in one step, by
+/// the arrow keys and by a drag, as a path's anchors do; without `guides` the guide stays.
+#[test]
+fn a_frame_corner_picked_beside_a_guide_moves_with_the_guide() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 120.0, 40.0, STORY);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 500})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let guide = |s: &Session| s.doc().unwrap().doc.ruler_guides()[0].pos;
+    let v = ViewInfo::default();
+    s.select_tool("directSelection", v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 160.0, 80.0).with_mods(Mods { shift: true, ..Mods::default() }), v).unwrap();
+    }
+    assert_eq!((s.doc().unwrap().selection.objects.as_slice(), super::selected_guides(&s)), ([id].as_slice(), vec![0]));
+    let n = undo_len(&s);
+    s.tool_key(ToolKey::Right, Mods::default(), v).unwrap();
+    assert_eq!((undo_len(&s), last_step(&s).as_str()), (n + 1, "Reshape Type Area"));
+    let moved = |x: f64, y: f64| vec![Point::ZERO, Point::new(120.0, 0.0), Point::new(x, y), Point::new(0.0, 40.0)];
+    assert_eq!((corners(&s, id), guide(&s)), (moved(121.0, 40.0), 501.0));
+    drag(&mut s, "directSelection", Point::new(161.0, 80.0), Point::new(181.0, 100.0));
+    assert_eq!(undo_len(&s), n + 2, "one step");
+    assert_eq!((corners(&s, id), guide(&s)), (moved(141.0, 60.0), 521.0));
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 2]], "dx": 4, "dy": 0})).unwrap();
+    assert_eq!((corners(&s, id), guide(&s)), (moved(145.0, 60.0), 521.0));
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 2]], "dx": 4, "dy": 0, "guides": "yes"})).unwrap_err();
+    assert_eq!((corners(&s, id), guide(&s)), (moved(145.0, 60.0), 521.0));
+    for _ in 0..3 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!((corners(&s, id), guide(&s)), (moved(120.0, 40.0), 500.0));
+}
+
 /// `text.reshapeArea` with `items` moves several frames' anchors in one step, and fails whole.
 #[test]
 fn reshape_area_moves_the_anchors_of_several_frames() {
