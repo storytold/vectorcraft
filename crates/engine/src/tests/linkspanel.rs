@@ -185,6 +185,34 @@ fn unembed_writes_the_bytes_and_links_to_them() {
     assert!(s.execute("links.unembed", &json!({"id": id.0, "path": dir.file("photo.psd")})).is_err(), "not a format it writes");
 }
 
+/// A CMYK image unembedded to a format without inks has the colors it had on the canvas, there and
+/// in the document that links to the file; a TIFF keeps the inks.
+#[test]
+fn unembed_of_a_cmyk_image_keeps_its_colors_in_another_format() {
+    let dir = Folder::new("unembed-cmyk");
+    let inks = vectorcraft_doc::cmyk::Inks::new(8, 8, [255, 0, 0, 0].repeat(64)).unwrap();
+    let pic = dir.file("cyan.tif");
+    write(&pic, &vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap().bytes);
+    let mut s = session();
+    let id = place_embedded(&mut s, &pic);
+    let blob = |s: &Session| {
+        let key = image(s, id).key;
+        s.doc().unwrap().doc.images[&key].clone()
+    };
+    let (_, _, shown) = vectorcraft_render::cmyk_rgba(&blob(&s), false).unwrap();
+    for (ext, tolerance) in [("png", 0), ("webp", 0), ("bmp", 0), ("jpg", 4)] {
+        run(&mut s, "links.unembed", json!({"id": id.0, "path": dir.file(&format!("out.{ext}"))}));
+        let written = blob(&s);
+        assert!(!written.is_cmyk(), "{ext}");
+        let (.., got) = written.rgba().unwrap();
+        assert_eq!(got.len(), shown.len(), "{ext}");
+        assert!((0..4).all(|i| got[i].abs_diff(shown[i]) <= tolerance), "{ext}: {:?}, not {:?}", &got[..4], &shown[..4]);
+        run(&mut s, "edit.undo", json!({}));
+    }
+    run(&mut s, "links.unembed", json!({"id": id.0, "path": dir.file("copy.tif")}));
+    assert_eq!(blob(&s).cmyk().map(|inks| inks.data[..4].to_vec()), Some(vec![255, 0, 0, 0]));
+}
+
 /// An embedded image whose pixels can't be read (a document stores its bytes without decoding
 /// them) is not unembedded, and no file is written.
 #[test]

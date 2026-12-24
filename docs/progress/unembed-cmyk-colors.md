@@ -1,0 +1,1 @@
+Unembed to a file in another format (PNG, JPEG, WebP, BMP, GIF) now gives a CMYK image the colors the canvas shows. It converted the inks without a profile, so the file was much brighter, and so was the document that then links to it. A TIFF keeps the inks as before. Test: `unembed_of_a_cmyk_image_keeps_its_colors_in_another_format` in `vectorcraft-engine`.
