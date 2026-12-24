@@ -487,6 +487,89 @@ fn a_fading_image_over_art_painted_by_its_layer_keeps_that_art() {
     assert!(off <= 6, "the file prints colors {off}/255 off at {at:?}");
 }
 
+/// Art that only the fill of its layer paints stays under a half-opaque object of the same layer or
+/// of the layer above, and shows through it.
+#[test]
+fn a_half_opaque_object_over_art_painted_by_its_layer_keeps_that_art() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for layer_above in [false, true] {
+        let mut s = session(400.0, 200.0, 1);
+        unpainted_rect(&mut s, [20.0, 20.0, 60.0, 120.0]);
+        filled_rect(&mut s, [40.0, 40.0, 120.0, 60.0], "#dc1428");
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut above = vectorcraft_doc::Node::layer(doc.alloc_id(), "Above", vectorcraft_doc::LayerColor::Preset(1));
+        let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+        let yellow = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 221, 0));
+        let mut fill = vectorcraft_doc::Appearance::basic(yellow, vectorcraft_color::Paint::None, 0.0);
+        fill.set_contents_at(1);
+        layer.appearance = fill.into();
+        let members = layer.children_mut().unwrap();
+        std::sync::Arc::make_mut(members.last_mut().unwrap()).opacity = 0.5;
+        if layer_above {
+            *above.children_mut().unwrap() = vec![members.pop().unwrap()];
+            doc.layers.push(std::sync::Arc::new(above));
+        }
+        let (bytes, _, w) = flat_eps(&mut s, "medium");
+        assert!(image_notes(&w).0, "layer above {layer_above}: {w:?}");
+        for area in [[22.0, 22.0, 38.0, 138.0], [44.0, 44.0, 76.0, 96.0]] {
+            let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(area[0], area[1], area[2], area[3]), |_, _| false);
+            assert!(off <= 6, "layer above {layer_above}: the file prints colors {off}/255 off at {at:?}");
+        }
+    }
+}
+
+/// The flattener preset of a PostScript job flattens an image with see-through pixels with the art
+/// under it, one with only clear pixels at Level 2 alone. A PDF job keeps both images.
+#[test]
+fn postscript_printing_flattens_a_see_through_image_over_art() {
+    use crate::cmd::printadvanced::{PreparedNotes, prepare_noting};
+    use vectorcraft_eps::Level;
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fading = red_png(120, 60, fade);
+    let clear = red_png(120, 60, |x| if x < 60 { 255 } else { 0 });
+    for (name, png, level, flattened) in [
+        ("fading", &fading, Some(Level::Three), true),
+        ("fading", &fading, Some(Level::Two), true),
+        ("fading", &fading, None, false),
+        ("clear", &clear, Some(Level::Three), false),
+        ("clear", &clear, Some(Level::Two), true),
+        ("clear", &clear, None, false),
+    ] {
+        let mut s = session(400.0, 200.0, 1);
+        let image = image_over_yellow(&mut s, png, [20.0, 20.0, 200.0, 120.0]);
+        let doc = &s.doc().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Image(placed) = &doc.node(vectorcraft_doc::NodeId(image)).unwrap().kind else { panic!("the placed image") };
+        let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+        let mut notes = PreparedNotes::default();
+        let prepared = prepare_noting("file.print", doc, &set, &[], false, level, &mut notes).unwrap().unwrap();
+        let kept = prepared.any_node(|n| matches!(&n.kind, vectorcraft_doc::NodeKind::Image(im) if im.key == placed.key));
+        assert_eq!((kept, notes.images_flattened), (!flattened, flattened), "{name}, {level:?}");
+    }
+}
+
+/// `file.print` to PostScript takes the language level into account and says when an image was
+/// flattened. An image over bare paper is written over white with its own pixels.
+#[test]
+fn a_postscript_job_says_when_a_see_through_image_is_flattened() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fading = red_png(120, 60, fade);
+    let clear = red_png(120, 60, |x| if x < 60 { 255 } else { 0 });
+    let over = [20.0, 20.0, 200.0, 120.0];
+    let beside = [220.0, 20.0, 40.0, 40.0];
+    for (png, under, level, expected) in [
+        (&fading, over, 3, (true, false)),
+        (&fading, over, 2, (true, false)),
+        (&fading, beside, 3, (false, true)),
+        (&clear, over, 3, (false, false)),
+        (&clear, over, 2, (true, false)),
+    ] {
+        let mut s = session(400.0, 200.0, 1);
+        image_over_yellow(&mut s, png, under);
+        let r = s.execute("file.print", &json!({"format": "postscript", "level": level})).unwrap();
+        assert_eq!(image_notes(&warnings(&r)), expected, "level {level}, {under:?}: {r}");
+    }
+}
+
 /// Where a fading image reaches past the art under it, it fades into the white paper, also with a
 /// preset that has Anti-alias off.
 #[test]

@@ -3149,7 +3149,9 @@ fn flatten_expanded_with(
     Ok(Some(d))
 }
 
-/// Move layer clipping paint or container transparency that needs flattening into groups.
+/// Move layer clipping paint or container transparency that needs flattening into groups, and the
+/// art of each visible layer with fills or strokes of its own into groups that they paint
+/// ([`painted_apart`]).
 fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
     let brushes = BrushLookup::default();
     let mut changed = false;
@@ -3223,6 +3225,32 @@ fn baked_art_shows_transparency(d: &Document, n: &Node, o: &FlattenOptions) -> b
     effects::bake_document(&isolated_doc(d, vec![n.clone()])).is_none_or(|baked| baked.layers.iter().any(|l| o.shows_transparency(&baked, l)))
 }
 
+/// `art`, the members of layer `n` of `d`, in the sets that the fills and strokes of `n` can paint one
+/// by one with the same look: objects that they paint over each other are in one set, each set in
+/// paint order. A see-through object then flattens only its own set. All of `art` in one set when
+/// `n` clips or has transparency or effects, paints more than flat colors, or holds a visible object
+/// whose reach is not known.
+fn painted_apart(d: &Document, n: &Node, art: Vec<Arc<Node>>) -> Vec<Vec<Arc<Node>>> {
+    let flat = |i: &AppearanceItem| !effects::paints(i) || matches!(i.paint(), Paint::Solid { .. });
+    if art.len() < 2 || n.clips() || !n.has_default_transparency() || n.shows_own_transparency() || !n.appearance.items.iter().all(flat) {
+        return vec![art];
+    }
+    let symbols = d.symbol_boxes();
+    let mut boxes = Vec::with_capacity(art.len());
+    for c in &art {
+        let mut painted = Node::group(n.id, vec![c.clone()]);
+        painted.appearance = n.appearance.clone();
+        let b = vectorcraft_render::painted_bounds_with(&symbols, &painted).filter(finite).map(|b| b.inflate(1.0, 1.0));
+        if b.is_none() && c.visible && !c.is_guide() {
+            return vec![art];
+        }
+        boxes.push(b);
+    }
+    // Only cancelling fails, which stops the plan that follows as well.
+    let Ok(sets) = overlapping(&boxes) else { return vec![art] };
+    sets.iter().map(|set| set.iter().map(|&i| art[i].clone()).collect()).collect()
+}
+
 fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
     let mut changed = false;
     let is_layer = n.is_layer();
@@ -3244,36 +3272,50 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
         && n.children().and_then(|children| children.first()).is_some_and(|clip| clip.visible && clip_paint_may_flatten(d, clip, o, brushes));
     let has_transparency = o.no_transparency.is_some() && (!n.has_default_transparency() || n.shows_own_transparency());
 
-    // So do the fills and strokes of a layer that holds an image flattened for its see-through pixels.
-    let paints_around_image =
-        o.over_white.is_some() && n.visible && !n.is_template() && n.appearance.items.iter().any(effects::paints) && o.draws_see_through_image(n);
+    // So do the fills and strokes of a layer: art that only they paint can lie under a see-through
+    // object of the layer or of one above it, and flat regions hold only what is flattened.
+    let paints_its_art = n.visible && !n.is_template() && n.appearance.items.iter().any(effects::paints);
 
-    if is_layer && (has_transparency || clips_with_paint || paints_around_image) {
+    if is_layer && (has_transparency || clips_with_paint || paints_its_art) {
         let children = n.children().map_or(&[][..], Vec::as_slice);
-        let (guides, art): (Vec<_>, Vec<_>) = children.iter().cloned().partition(|c| c.is_ruler_guide());
+        // The box of a layer leaves out hidden objects and that of a group does not, so they stay beside
+        // the groups: gradients and effects then keep the box they had.
+        let (art, beside): (Vec<_>, Vec<_>) =
+            children.iter().enumerate().partition(|(i, c)| !c.is_ruler_guide() && (c.visible || (clips && *i == 0)));
+        let owned = |members: Vec<(usize, &Arc<Node>)>| members.into_iter().map(|(_, c)| c.clone()).collect::<Vec<_>>();
+        let (art, beside) = (owned(art), owned(beside));
 
         if art.is_empty() {
             clear_transparency(n);
             n.set_clips(false);
             changed |= has_transparency;
         } else {
-            let mut g = Node::group(d.alloc_id(), art);
-            if clips {
-                g.set_clips(true);
+            let sets = painted_apart(d, n, art);
+            let mask = n.extras_mut().mask.take();
+            // A random effect takes its seed from the id of what it is on. Art with effects is one set.
+            let seeded = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(effects::is_id_seeded);
+            let mut new_children = Vec::with_capacity(sets.len() + beside.len());
+            for art in sets {
+                let fresh = d.alloc_id();
+                let id = if seeded { std::mem::replace(&mut n.id, fresh) } else { fresh };
+                let mut g = Node::group(id, art);
+                if clips {
+                    g.set_clips(true);
+                }
+                g.opacity = n.opacity;
+                g.blend = n.blend;
+                g.isolate = n.isolate;
+                g.knockout = n.knockout;
+                g.knockout_shape = n.knockout_shape;
+                g.appearance = n.appearance.clone();
+                g.extras_mut().mask = mask.clone();
+                new_children.push(Arc::new(g));
             }
-            g.opacity = n.opacity;
-            g.blend = n.blend;
-            g.isolate = n.isolate;
-            g.knockout = n.knockout;
-            g.knockout_shape = n.knockout_shape;
-            g.appearance = n.appearance.clone();
-            g.extras_mut().mask = n.extras_mut().mask.take();
 
             n.set_clips(false);
             clear_transparency(n);
 
-            let mut new_children = vec![Arc::new(g)];
-            new_children.extend(guides);
+            new_children.extend(beside);
             if let Some(ch) = n.children_mut() {
                 *ch = new_children;
             }
@@ -3500,10 +3542,19 @@ fn take_unflattened(d: &mut Document, layer: &mut Node, painted: bool) -> Vec<Ar
     unflattened
 }
 
+/// Remove the transparency that the groups and layers in `n`, itself included, still have after
+/// flattening. The fills and strokes of a visible one stay when they show none.
 fn sanitize_container_transparency(n: &mut Node) {
     // Compound paths own their paint, even though they have children.
     if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        let appearance = n.visible.then(|| n.appearance.clone());
         clear_transparency(n);
+        if let Some(appearance) = appearance {
+            n.appearance = appearance;
+            if n.shows_own_transparency() {
+                n.appearance = Appearance::default().into();
+            }
+        }
     }
     for c in n.children_mut().into_iter().flatten() {
         sanitize_container_transparency(Arc::make_mut(c));

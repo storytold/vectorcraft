@@ -1302,7 +1302,7 @@ fn printing_to_an_rgb_profile_rasterizes_a_process_colorized_image_under_other_a
             &set,
             &saved,
             false,
-            postscript,
+            postscript.then_some(vectorcraft_eps::Level::Three),
             &mut crate::cmd::printadvanced::PreparedNotes::default(),
         )
         .unwrap()

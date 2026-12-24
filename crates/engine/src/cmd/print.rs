@@ -21,9 +21,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallba
 
 use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_or_return};
-use super::flatten::{
-    FlattenOptions, brush_art_shows_transparency, has_transparent_tile_images, placed_art_shows_transparency, symbol_art_shows_transparency,
-};
+use super::flatten::{FlattenOptions, brush_art_shows_transparency, placed_art_shows_transparency, symbol_art_shows_transparency};
 use super::fonts::PrintedImage;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, bristle_strokes, cmd, has_doc, str_param, switch_or, u64_req};
 
@@ -887,9 +885,6 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let lost = LostImages { any: vectorcraft_render::decode_failures() > undecoded, by_object: notes.lost, staged_images: notes.staged_images };
     let flattened = vectorcraft_render::rasterize_band_fallbacks();
     let doc = flat.as_ref().unwrap_or(warning_art);
-    // The flattener expands pattern fills whose tile images need flattening, in the layers that print.
-    let tile_images =
-        postscript && !bitmap && flattener.as_ref().is_some_and(|o| has_transparent_tile_images(&vectorcraft_pdf::printed_document(doc, &set), o));
     // Print as Bitmap and the flattener preset (Advanced) render and flatten it first.
     let mut prepared_notes = super::printadvanced::PreparedNotes::default();
     let prepared = super::printadvanced::prepare_noting(
@@ -898,10 +893,10 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         &set,
         &s.prefs.flattener_presets,
         s.prefs.black_output == "rich",
-        postscript,
+        postscript.then_some(level),
         &mut prepared_notes,
     )?;
-    let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: mut prepared_losses } = prepared_notes;
+    let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: mut prepared_losses, images_flattened } = prepared_notes;
     let path = str_param(p, "path");
     // The type is read before raster effects and Print as Bitmap turn it into images.
     if !postscript {
@@ -960,7 +955,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     });
     let transparency_warning = if !bitmap {
         let selected = select_print_layers(doc, set.print_layers);
-        let transparent = tile_images
+        let transparent = images_flattened
             || selected.layers.iter().any(|l| l.shows_transparency())
             || placed_art_shows_transparency(&selected, &FlattenOptions::default())
             || symbol_art_shows_transparency(&selected, &FlattenOptions::default())

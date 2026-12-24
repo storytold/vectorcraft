@@ -19,12 +19,16 @@ use vectorcraft_doc::{
     CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes,
     TextObject, live,
 };
+use vectorcraft_eps::Level;
 use vectorcraft_pdf::{OutputMode, PrintOverprints, PrintSettings};
 use vectorcraft_render::{AntiAlias, RenderOptions, effects};
 use vectorcraft_text::{FontDb, decorations, layout};
 
 use super::fileio::pdf::pdf_error;
-use super::flatten::{FlattenOptions, FlattenerPreset, flatten_document_noting_undecoded, mask_drops_on};
+use super::flatten::{
+    FlattenOptions, FlattenerPreset, OverWhite, brush_art_shows_transparency, flatten_document_noting_undecoded, has_transparent_tile_images,
+    mask_drops_on, placed_art_shows_transparency, symbol_art_shows_transparency,
+};
 use super::menucmds::{MAX_PIXELS, unique_key};
 use super::{EngineError, Result, bad};
 
@@ -45,7 +49,7 @@ pub(crate) fn flattener(cmd: &str, set: &PrintSettings, saved: &[FlattenerPreset
 /// `rich_black`: Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black.
 #[cfg(test)]
 pub(crate) fn prepare(cmd: &str, doc: &Document, set: &PrintSettings, saved: &[FlattenerPreset], rich_black: bool) -> Result<Option<Document>> {
-    prepare_noting(cmd, doc, set, saved, rich_black, false, &mut PreparedNotes::default())
+    prepare_noting(cmd, doc, set, saved, rich_black, None, &mut PreparedNotes::default())
 }
 
 /// What [`prepare_noting`] reports about the art it prepares for printing.
@@ -56,6 +60,9 @@ pub(crate) struct PreparedNotes {
     /// What the printed art loses, such as an image that couldn't be decoded or a Repeater's
     /// distortion, which the job that prints the art cannot find in it.
     pub(crate) losses: Vec<String>,
+    /// PostScript only: pattern fills were expanded for the images in their tiles, or images with
+    /// see-through pixels were flattened with the art under them.
+    pub(crate) images_flattened: bool,
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
@@ -63,15 +70,16 @@ pub(crate) struct PreparedNotes {
 /// ([`vectorcraft_pdf::printed_document_noting`]), and the note on an image that couldn't be
 /// decoded and is missing from an image Print as Bitmap or the flattener makes where it shows on
 /// the printed sheets. When the sheets can't be laid out, a decode failure anywhere counts.
-/// `postscript`: the job prints PostScript, which prints the document's colors without the printer
-/// profile.
+/// `postscript`: the language level of a job that prints PostScript, which prints the document's
+/// colors without the printer profile and see-through image pixels over white
+/// ([`FlattenOptions::over_white`]).
 pub(crate) fn prepare_noting(
     cmd: &str,
     doc: &Document,
     set: &PrintSettings,
     saved: &[FlattenerPreset],
     rich_black: bool,
-    postscript: bool,
+    postscript: Option<Level>,
     output: &mut PreparedNotes,
 ) -> Result<Option<Document>> {
     let composite = set.output.mode == OutputMode::Composite;
@@ -106,12 +114,22 @@ pub(crate) fn prepare_noting(
     }
     // Composite overprints that were discarded or simulated aren't preserved either.
     o.preserve_overprints &= !composite || set.advanced.overprints == PrintOverprints::Preserve;
-    o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, postscript);
+    o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, postscript.is_some());
     o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set);
+    // Level 3 masks fully clear pixels out; Level 2 writes them white too.
+    o.over_white = postscript.map(|level| OverWhite::of(&printed, level == Level::Three));
     // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
     // bounds, which flattening can change: a damaged image is then checked again on the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
     let (flat, output_notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
+    // See-through images over bare paper are not flattened.
+    output.images_flattened = postscript.is_some()
+        && (has_transparent_tile_images(&printed, &o)
+            || (output_notes.flattened
+                && (printed.layers.iter().any(|l| o.draws_see_through_image(l))
+                    || placed_art_shows_transparency(&printed, &o)
+                    || symbol_art_shows_transparency(&printed, &o)
+                    || brush_art_shows_transparency(&printed, &o))));
     let undecoded = if matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) {
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
         match (pages.as_deref(), after.as_deref()) {
