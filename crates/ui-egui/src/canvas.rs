@@ -203,7 +203,9 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     // Each window zooms by its own document's canvas and display, whichever window is current: the
     // root's zoom scheme is the current window's.
     let native_ppp = ui.ctx().pixels_per_point() / ui.ctx().zoom_factor();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, app.canvas_of(Some(win)), false);
+    let canvas_kind = app.canvas_of(Some(win));
+    let large = !canvas_kind.is_infinite() && app.session.documents().get(win.0).is_some_and(|st| st.doc.is_large_canvas());
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas_kind, large);
     let pressed = with_env(ui, |o| _ = o.values.set(scheme), |ui| show_document_body(app, ui, win, kind));
     let ctx = ui.ctx();
     app.spans.add_canvas(ctx.viewport_id(), ctx.cumulative_pass_nr(), craft::platform::clock::monotonic_ms() - t0);

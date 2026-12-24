@@ -412,7 +412,8 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         // A saved view: its zoom, centre and rotation, in the current window.
         id if saved_view_slot(id).is_some() => {
             let canvas = app.canvas_of(None);
-            let saved = saved_view(app, id).and_then(|sv| crate::state::View::saved(sv, canvas).map(|to| (sv.name.clone(), to)));
+            let large = !canvas.is_infinite() && app.session.active().is_some_and(|d| d.doc.is_large_canvas());
+            let saved = saved_view(app, id).and_then(|sv| crate::state::View::saved_for(sv, canvas, large).map(|to| (sv.name.clone(), to)));
             match (saved, app.view_mut()) {
                 (Some((name, to)), Some(v)) => {
                     (v.center, v.zoom, v.rotation) = (to.center, to.zoom, to.rotation);

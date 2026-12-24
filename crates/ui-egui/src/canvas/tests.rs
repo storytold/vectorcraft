@@ -12091,3 +12091,29 @@ fn fit_on_screen_respects_queue_order_and_unconsumed_fallback() {
     assert!(!handled && !ease);
     assert_eq!(queued, vec![ViewRequest::Command(ViewCommands::FitOnScreen)], "unhandled FitOnScreen stays in the queue");
 }
+
+#[test]
+fn wheel_zooms_a_large_document_below_standard_floor() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("prefs.set", &json!({"key": "zoomWithMouseWheel", "value": true})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
+    app.session.execute("file.new", &json!({"width": 30_000, "height": 20_000})).unwrap();
+    assert!(app.session.active().unwrap().doc.is_large_canvas());
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    app.run("view.setZoom", json!({"zoom": 3.13})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let center = app.canvas_view().unwrap().rect.center();
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -5.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::default(),
+        source: egui::MouseWheelSource::Unknown,
+    };
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(center), wheel]);
+    let pct = crate::state::zoom_display_percent(app.view().unwrap().zoom, app.print_ppi());
+    assert!(pct < 3.13 && pct >= 0.31, "wheel zoom on large canvas must go below 3.13%: {pct}%");
+}

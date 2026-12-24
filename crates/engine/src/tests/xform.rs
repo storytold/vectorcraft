@@ -3446,7 +3446,7 @@ fn rearrange_artboards_rejects_moving_off_drawing_area() {
     s.execute("file.new", &json!({"width": 600, "height": 400, "artboards": 2})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let err = s.execute("artboard.rearrange", &json!({"layout": "row", "spacing": 20_000.0, "moveArtwork": false})).unwrap_err().to_string();
-    assert!(err.contains(crate::OFF_DRAWING_AREA_ERR), "{err}");
+    assert!(err.contains(crate::ARTBOARD_OFF_DRAWING_AREA_ERR), "{err}");
     assert_eq!(s.doc().unwrap().doc, before);
 }
 
@@ -3483,7 +3483,10 @@ fn script_view_set_zoom_uses_large_canvas_range() {
         },
     )];
     let run = s
-        .execute("script.run", &json!({"source": "app.activeDocument.views[0].zoom = 0.01; vc.log(app.activeDocument.views[0].zoom);", "name": "t.js"}))
+        .execute(
+            "script.run",
+            &json!({"source": "app.activeDocument.views[0].zoom = 0.01; vc.log(app.activeDocument.views[0].zoom);", "name": "t.js"}),
+        )
         .unwrap();
     let got = run["log"][0].as_f64().unwrap_or(0.0);
     assert!((got - 0.01).abs() < 1e-6, "got {run:?}");

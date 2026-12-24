@@ -2294,7 +2294,7 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
             for (a, dl) in d.artboards.iter().zip(&deltas) {
                 let next = a.rect + *dl;
                 if d.artboard_fits_drawing_area(a.rect) && !d.artboard_fits_drawing_area(next) {
-                    return Err(EngineError::Other(crate::OFF_DRAWING_AREA_ERR.into()));
+                    return Err(EngineError::Other(crate::ARTBOARD_OFF_DRAWING_AREA_ERR.into()));
                 }
             }
         }
