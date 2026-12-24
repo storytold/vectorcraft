@@ -21,7 +21,7 @@
 //! and Send to Back where three or more objects overlap:
 //! <https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/create-intertwined-objects.html>).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Point, SubPath};
@@ -200,38 +200,94 @@ fn holder(d: &Document, id: NodeId) -> Option<NodeId> {
     d.ancestry(d.parent_of(id)?)?.into_iter().find(|a| d.node(*a).is_some_and(is_intertwine))
 }
 
-/// What the Intertwine groups around and under `roots` hold in `roots` that they can't take
-/// ([`refused_kind`]): each group with each kind of object.
-pub(crate) fn refused_under(d: &Document, roots: &[NodeId]) -> BTreeSet<(NodeId, &'static str)> {
-    fn collect(n: &Node, group: Option<NodeId>, found: &mut BTreeSet<(NodeId, &'static str)>) {
-        found.extend(group.zip(refused_kind(n)));
+/// An Intertwine group and a kind of object in it that it can't take ([`refused_kind`]).
+type Refusal = (NodeId, &'static str);
+
+/// What the Intertwine groups around and under `roots` hold in `roots` that they can't take, by the
+/// id of the object.
+pub(crate) fn refused_under(d: &Document, roots: &[NodeId]) -> BTreeMap<NodeId, Refusal> {
+    fn collect(n: &Node, group: Option<NodeId>, found: &mut BTreeMap<NodeId, Refusal>) {
+        found.extend(group.zip(refused_kind(n)).map(|refusal| (n.id, refusal)));
         let group = group.or_else(|| is_intertwine(n).then_some(n.id));
         for c in n.children().into_iter().flatten() {
             collect(c, group, found);
         }
     }
-    let mut found = BTreeSet::new();
+    let mut found = BTreeMap::new();
     for n in roots.iter().filter_map(|id| d.node(*id)) {
         collect(n, holder(d, n.id), &mut found);
     }
     found
 }
 
-/// An error of command `cmd` when an Intertwine group holds a kind of object in `roots` that it can't
-/// take and that is not in `before` ([`refused_under`] before the command).
-pub(crate) fn check_refused_under(d: &Document, roots: &[NodeId], before: &BTreeSet<(NodeId, &'static str)>, cmd: &str) -> Result<()> {
-    match refused_under(d, roots).difference(before).next() {
-        Some((_, what)) => Err(bad(cmd, format!("{what} can't be intertwined"))),
+/// What a step that copies nothing put under `roots` that the Intertwine groups can't take: the
+/// refusals of the objects that are not in `before` ([`refused_under`] before the step).
+pub(crate) fn refused_since(d: &Document, roots: &[NodeId], before: &BTreeMap<NodeId, Refusal>) -> BTreeSet<Refusal> {
+    refused_under(d, roots).into_iter().filter(|(id, _)| !before.contains_key(id)).map(|(_, refusal)| refusal).collect()
+}
+
+/// The symbol instances under `roots` in an Intertwine group whose art holds objects that the group
+/// can't take: each instance with each of those refusals. A step that bakes one brings them in.
+pub(crate) fn refused_instances(d: &Document, roots: &[NodeId]) -> Vec<(NodeId, Refusal)> {
+    fn collect<'a>(n: &'a Node, group: Option<NodeId>, found: &mut Vec<(NodeId, NodeId, &'a str)>) {
+        if let (Some(group), NodeKind::SymbolInstance { symbol, .. }) = (group, &n.kind) {
+            found.push((n.id, group, symbol));
+        }
+        let group = group.or_else(|| is_intertwine(n).then_some(n.id));
+        for c in n.children().into_iter().flatten() {
+            collect(c, group, found);
+        }
+    }
+    let mut instances = vec![];
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        collect(n, holder(d, n.id), &mut instances);
+    }
+    let mut kinds: HashMap<&str, BTreeSet<&'static str>> = HashMap::new();
+    let mut out = vec![];
+    for (id, group, symbol) in instances {
+        let kinds = kinds.entry(symbol).or_insert_with(|| {
+            let mut kinds = BTreeSet::new();
+            if let Some(s) = d.symbols.iter().find(|s| s.name == symbol) {
+                s.art.walk(&mut |c| kinds.extend(refused_kind(c)));
+            }
+            kinds
+        });
+        out.extend(kinds.iter().map(|kind| (id, (group, *kind))));
+    }
+    out
+}
+
+/// An error of command `cmd` when an Intertwine group holds an object in `roots` that it can't take
+/// and that the command brought in. Objects in `before` ([`refused_under`] before the command) stay,
+/// and so do new objects of a kind that their group had before, which are copies of those, unless
+/// that kind is in `brought` ([`refused_since`], [`refused_instances`]): a copy doesn't tell which
+/// object it was made from.
+pub(crate) fn check_refused_under(
+    d: &Document,
+    roots: &[NodeId],
+    before: &BTreeMap<NodeId, Refusal>,
+    brought: &BTreeSet<Refusal>,
+    cmd: &str,
+) -> Result<()> {
+    let had: BTreeSet<Refusal> = before.values().copied().collect();
+    let mut now = refused_under(d, roots).into_iter();
+    match now.find(|(id, refusal)| before.get(id) != Some(refusal) && (brought.contains(refusal) || !had.contains(refusal))) {
+        Some((_, (_, what))) => Err(bad(cmd, format!("{what} can't be intertwined"))),
         None => Ok(()),
     }
 }
 
-/// The objects among `ids` that would join the Intertwine group around the last of them, where a
-/// command that puts `ids` in one group puts it ([`Document::wrap`]). The command collects them first,
-/// for [`check_placed`] to check: objects already in that group stay as they were.
-pub(crate) fn joining(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
-    let Some(group) = ids.last().and_then(|id| holder(d, *id)) else { return vec![] };
-    ids.iter().copied().filter(|id| holder(d, *id) != Some(group)).collect()
+/// An error of command `cmd` when it would bring an object among `ids` that can't be intertwined into
+/// the Intertwine group around the last of them, where a command that puts `ids` in one group puts it
+/// ([`Document::wrap`]). Objects already in that Intertwine group stay as they were. The command checks
+/// before it moves them: Make Blend takes the keys out of a blend among them, whose id is then gone.
+pub(crate) fn check_joining(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
+    let Some(group) = ids.last().and_then(|id| holder(d, *id)) else { return Ok(()) };
+    let mut joining = ids.iter().filter(|id| holder(d, **id) != Some(group));
+    match joining.find_map(|id| d.node(*id).and_then(refused_member)) {
+        Some(what) => Err(bad(cmd, format!("{what} can't be intertwined"))),
+        None => Ok(()),
+    }
 }
 
 /// [`refused_in`] for objects that command `cmd` has put in place: an error when one of `ids` is in an

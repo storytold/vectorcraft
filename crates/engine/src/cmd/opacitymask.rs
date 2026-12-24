@@ -296,7 +296,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let taken: Vec<NodeId> = art.iter().copied().chain(mask_id).collect();
     let (id, layer) = s.edit("Make Opacity Mask", |d, sel| {
         // Several objects go into one group, where the topmost of them is.
-        let joining = if art.len() > 1 { super::intertwine::joining(d, art) } else { vec![] };
+        super::intertwine::check_joining(d, art, C)?;
         // The mask object leaves its place too, so it counts as a source a Template Repeater loses.
         let (mask_art, target) = d.keep_template_sources(&taken, |d| -> Result<_> {
             let mask_art = match mask_id {
@@ -321,7 +321,6 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
             };
             Ok((mask_art, target))
         })?;
-        super::intertwine::check_placed(d, &joining, C)?;
         let n = d.node_mut(target).ok_or(EngineError::NoNode(target))?;
         if n.extras().mask.is_some() {
             return Err(EngineError::Other("the object already has an opacity mask".into()));

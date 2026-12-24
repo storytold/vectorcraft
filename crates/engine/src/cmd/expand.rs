@@ -482,6 +482,8 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
             e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
         }
     }
+    // Before the steps below copy what the groups hold, copies whose ids are new too.
+    let mut brought = super::intertwine::refused_since(&s.doc()?.doc, &selected_roots(s)?, &refused_before);
     // Intertwine groups before what they hold: their objects, and the copies of the parts drawn
     // over the others, expand below.
     if object && e.intertwines {
@@ -506,7 +508,14 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     if object && e.effects {
         // Outline projected type with its own geometry effects before unchecked appearance baking.
         super::typecmd::outline_plane_effects(s)?;
+        // The step makes art of the instances with effects, or in perspective, that are left.
+        let instances = super::intertwine::refused_instances(&s.doc()?.doc, &selected_roots(s)?);
         appearance = AppearanceExpansion::run(s, &mut linked)?;
+        // The art has the instance's id, and holds none of the symbol's objects when it is an image.
+        // Copies of it that an effect of a group around it makes have new ids.
+        let d = &s.doc()?.doc;
+        let came = |id, refusal| d.node(id).is_none() || super::intertwine::refused_under(d, &[id]).values().any(|r| *r == refusal);
+        brought.extend(instances.into_iter().filter(|(id, refusal)| came(*id, *refusal)).map(|(_, refusal)| refusal));
         // What is left to expand is in the baked art: Expand Appearance leaves strokes strokes
         // (#3089), a group's own as stroked paths among its members, which Stroke outlines below.
         e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
@@ -583,7 +592,9 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "Contour gradients cannot be expanded to vector objects or gradient meshes. Use Rasterize to bake their appearance."));
         }
         let _ = expand_gradient_fills(s, to, &mut fills_left);
+        let held = super::intertwine::refused_under(&s.doc()?.doc, &selected_roots(s)?);
         let _ = expand_pattern_fills(s, &mut fills_left);
+        brought.extend(super::intertwine::refused_since(&s.doc()?.doc, &selected_roots(s)?, &held));
     }
     if s.doc()?.revision == rev0 {
         return Err(appearance.no_change_error(fills_left));
@@ -613,7 +624,7 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Checked last: the Repeats and Intertwine groups in the art of placed documents and instances are
     // plain groups by now.
-    super::intertwine::check_refused_under(&s.doc()?.doc, &selected_roots(s)?, &refused_before, C)?;
+    super::intertwine::check_refused_under(&s.doc()?.doc, &selected_roots(s)?, &refused_before, &brought, C)?;
     squash(s, from, "Expand");
     let state = s.doc()?;
     let mut reply = json!({ "ids": state.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() });

@@ -700,6 +700,24 @@ fn wrapping_a_member_with_an_object_its_intertwine_group_cannot_hold_is_refused(
     refused(&mut s, "transparency.makeOpacityMask", json!({}), "a Repeat");
 }
 
+/// Make Blend takes the keys of a blend among the objects as its own. A Repeat among those keys goes
+/// in the Intertwine group with them.
+#[test]
+fn a_blend_with_a_key_an_intertwine_group_cannot_hold_is_not_taken_into_a_members_blend() {
+    let mut s = session();
+    let repeat = repeat_at(&mut s, 0.0);
+    let square = id_of(&s.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 4, "height": 4})).unwrap());
+    let blend = id_of(&s.execute("object.blend.make", &json!({"ids": [repeat.0, square.0]})).unwrap());
+    let squares = [40, 60].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 4, "height": 4})).unwrap()));
+    let plain = id_of(&s.execute("object.blend.make", &json!({"ids": [squares[0].0, squares[1].0]})).unwrap());
+    let (g, a, b) = intertwined(&mut s);
+    refused(&mut s, "object.blend.make", json!({"ids": [blend.0, b.0]}), "a Repeat");
+    // A blend whose keys can be intertwined goes in.
+    let made = id_of(&s.execute("object.blend.make", &json!({"ids": [plain.0, b.0]})).unwrap());
+    assert_eq!(kids(&s, made), [squares[0], squares[1], b]);
+    assert_eq!(kids(&s, g), [a, made]);
+}
+
 /// A file can hold an Intertwine group with a Repeat in it. Its members can still be grouped, and a
 /// plain opacity mask on the Repeat released, since neither brings a refused object in.
 #[test]
@@ -748,15 +766,57 @@ fn expand_beside_a_graph_already_in_an_intertwine_group_is_not_refused() {
     let square = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 8, "height": 8})).unwrap());
     let instance = id_of(&s.execute("symbol.new", &json!({"ids": [square.0], "name": "Dot"})).unwrap());
     let (g, _, _) = intertwined(&mut s);
-    let mut d = (*s.doc().unwrap().doc).clone();
-    for id in [graph, instance] {
-        d.move_node(id, Some(g), usize::MAX).unwrap();
-    }
-    s.doc_mut().unwrap().doc = std::sync::Arc::new(d);
+    put_in(&mut s, g, &[graph, instance]);
     select(&mut s, &[graph, instance]);
     s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
     let kept = s.doc().unwrap().doc.node(g).unwrap();
     assert!(!kept.children().unwrap().iter().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })), "the instance is art");
+}
+
+/// Moves `ids` into Intertwine group `g`, as a file can hold them there.
+fn put_in(s: &mut Session, g: NodeId, ids: &[NodeId]) {
+    let mut d = (*s.doc().unwrap().doc).clone();
+    for id in ids {
+        d.move_node(*id, Some(g), usize::MAX).unwrap();
+    }
+    s.doc_mut().unwrap().doc = std::sync::Arc::new(d);
+}
+
+/// A graph or Repeat that a file already holds in an Intertwine group doesn't let Expand bring
+/// another one in, from a symbol instance (a graph, and copies of one in a Repeat), an instance with
+/// an effect or a pattern fill.
+#[test]
+fn expand_refuses_new_art_of_a_kind_its_intertwine_group_already_holds() {
+    let mut s = session();
+    let graph_at =
+        |s: &mut Session, x: i32| id_of(&s.execute("graph.create", &json!({"type": "column", "x": x, "y": 10, "width": 50, "height": 50})).unwrap());
+    let kept = graph_at(&mut s, 10);
+    let graph = graph_at(&mut s, 80);
+    let single = id_of(&s.execute("symbol.new", &json!({"ids": [graph.0], "name": "Chart"})).unwrap());
+    let graph = graph_at(&mut s, 150);
+    let repeat = id_of(&s.execute("object.repeat.grid", &json!({"ids": [graph.0], "rows": 2, "cols": 1})).unwrap());
+    let several = id_of(&s.execute("symbol.new", &json!({"ids": [repeat.0], "name": "Charts"})).unwrap());
+    let (g, _, _) = intertwined(&mut s);
+    put_in(&mut s, g, &[kept, single, several]);
+    for instance in [single, several] {
+        select(&mut s, &[kept, instance]);
+        refused(&mut s, "object.expand", json!({"fill": false, "stroke": false}), "a graph");
+    }
+    // With an effect, the instance becomes art when Expand bakes the effect.
+    select(&mut s, &[single]);
+    s.execute("effect.apply", &json!({"effect": "distort.roughen"})).unwrap();
+    select(&mut s, &[kept, single]);
+    refused(&mut s, "object.expand", json!({"fill": false, "stroke": false}), "a graph");
+
+    let mut s = session();
+    let repeat = repeat_at(&mut s, 0.0);
+    s.execute("object.pattern.make", &json!({"ids": [repeat.0], "name": "Tiles", "edit": false})).unwrap();
+    let kept = repeat_at(&mut s, 20.0);
+    let (g, _, b) = intertwined(&mut s);
+    s.execute("paint.setFill", &json!({"ids": [b.0], "swatch": "Tiles"})).unwrap();
+    put_in(&mut s, g, &[kept]);
+    select(&mut s, &[kept, b]);
+    refused(&mut s, "object.expand", json!({"object": false, "stroke": false}), "a Repeat");
 }
 
 /// The art of a symbol instance or of an opacity mask stays out of the Intertwine group that holds

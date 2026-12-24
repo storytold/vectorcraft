@@ -102,10 +102,9 @@ pub(super) fn wrap(
     if roots.is_empty() {
         return Err(EngineError::Other("nothing to wrap".into()));
     }
+    crate::cmd::intertwine::check_joining(d, roots, cmd)?;
     let id = d.alloc_id();
-    let joining = crate::cmd::intertwine::joining(d, roots);
     d.wrap(roots, |nodes| make(id, nodes))?;
-    crate::cmd::intertwine::check_placed(d, &joining, cmd)?;
     sel.set([id]);
     Ok(id)
 }

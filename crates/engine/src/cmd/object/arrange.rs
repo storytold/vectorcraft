@@ -108,10 +108,9 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
 pub(super) fn group(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
     let gid = s.edit("Group", |d, sel| {
-        let joining = crate::cmd::intertwine::joining(d, &ids);
-        let gid = group_nodes(d, &ids)?;
         // The group goes where the topmost object was, which can be in an Intertwine group.
-        crate::cmd::intertwine::check_placed(d, &joining, "object.group")?;
+        crate::cmd::intertwine::check_joining(d, &ids, "object.group")?;
+        let gid = group_nodes(d, &ids)?;
         sel.set([gid]);
         Ok(gid)
     })?;
