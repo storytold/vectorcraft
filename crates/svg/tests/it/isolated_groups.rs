@@ -98,6 +98,29 @@ fn an_svg_image_is_isolated() {
     assert_eq!(pens, 1);
 }
 
+/// The properties may come from a CSS variable, in an SVG image too.
+#[test]
+fn a_variable_that_isolates_a_group_or_blends_its_art_counts() {
+    let cyan = r#"<rect width="40" height="40" fill="cyan" style="mix-blend-mode:var(--blend)"/>"#;
+    let sheet = "<style>:root{--blend:multiply;--opacity:.999;--isolation:isolate}</style>";
+    let image = |body: &str| {
+        let inner = svg(&format!("{sheet}{body}"));
+        format!(r#"<image width="40" height="40" href="data:image/svg+xml;base64,{}"/>"#, base64_encode(inner.as_bytes()))
+    };
+    // The last group is marked as not isolated, and has no id.
+    for (group, blends) in [
+        ("", true),
+        (r#"style="isolation:var(--isolation)""#, false),
+        (r#"opacity="var(--opacity)""#, false),
+        (r#"style="opacity:var(--none, .999)""#, false),
+        (r#"style="opacity:var(--opacity)" data-vc-blend-through="true""#, true),
+    ] {
+        let body = format!("<g {group}>{cyan}</g>");
+        assert_eq!(mixes(&format!("{sheet}{body}")), blends, "{group}");
+        assert_eq!(mixes(&image(&body)), blends, "in an image: {group}");
+    }
+}
+
 /// A plain or moved group, and the viewport of an `<svg>` or a symbol, which cuts its art as a clip
 /// path does.
 #[test]
