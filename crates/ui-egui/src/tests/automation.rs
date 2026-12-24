@@ -166,10 +166,18 @@ fn the_steps_of_an_action_stay_inside_the_roots_after_the_request() {
     // A request that lets a person's action play on, at a step's dialog or at a stop, confines the steps after it.
     app.run(PLAY_AT, play(0)).unwrap();
     assert_eq!(request(&mut app, &tx, "ui.dialog.confirm", json!({}))["ok"], true);
+    // The window's next pass closes the dialog whose OK the app accepted. Until then no other dialog of a playback opens.
+    let accepted = open_dialogs(&app).pop().expect("the accepted dialog, which the next pass closes").id;
+    answer_dialog(&mut app, accepted, &[], true);
+    assert!(open_dialogs(&app).is_empty(), "the accepted dialog closed");
     play_on(&mut app);
     app.run(PLAY_AT, play(3)).unwrap();
     let r = request(&mut app, &tx, "engine.execute", json!({"command": CONTINUE_PLAYBACK, "params": {}}));
     assert_eq!(r["result"]["pending"], 1, "{r}");
+    play_on(&mut app);
+    // Continue in the stop's message box, as a request presses it, does the same.
+    app.run(PLAY_AT, play(3)).unwrap();
+    assert_eq!(request(&mut app, &tx, "ui.dialog.confirm", json!({"choice": "proceed"}))["ok"], true);
     play_on(&mut app);
 
     app.ui.action_playback = PlaybackOptions::default();
