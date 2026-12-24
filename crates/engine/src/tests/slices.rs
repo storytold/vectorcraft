@@ -70,6 +70,267 @@ fn an_object_slice_follows_its_object_and_releases_back_to_it() {
     assert!(s.doc().unwrap().doc.node(NodeId(a)).unwrap().extras().slice.is_some());
 }
 
+fn sliced(s: &Session, id: u64) -> bool {
+    s.doc().unwrap().doc.node(NodeId(id)).unwrap().extras().slice.is_some()
+}
+
+fn undo_steps(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+/// Object › Slice › Make on a targeted layer slices the layer, and the Slice commands act on that
+/// slice while the layer is the target.
+#[test]
+fn a_targeted_layer_is_sliced_itself_and_releases_back_to_its_target() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 20.0, 20.0);
+    run(&mut s, "object.slice.make", json!({}));
+    let b = rect(&mut s, 150.0, 120.0, 30.0, 40.0);
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "layer.target", json!({"id": layer}));
+    // Without a slice of its own, a targeted layer stands for the slices of its art.
+    assert_eq!(s.selected_slice_ids(), [NodeId(a)]);
+    let steps = undo_steps(&s);
+    assert_eq!(run(&mut s, "object.slice.make", json!({}))["ids"], json!([layer]));
+    assert_eq!(undo_steps(&s), steps + 1);
+    assert!(!sliced(&s, b), "the art itself is not sliced");
+    assert_eq!(rect_of(&mut s, layer), [100.0, 100.0, 80.0, 60.0]);
+    assert_eq!(s.selected_slice_ids(), [NodeId(layer)]);
+    run(&mut s, "object.slice.options", json!({"name": "page"}));
+    let options = |s: &Session, id: u64| s.doc().unwrap().doc.slice_options(NodeId(id)).unwrap().name.clone();
+    assert_eq!((options(&s, layer), options(&s, a)), ("page".to_string(), String::new()));
+    // The slice follows the art, and the saved file keeps it.
+    run(&mut s, "object.move", json!({"dx": 10, "dy": 0}));
+    assert_eq!(rect_of(&mut s, layer), [110.0, 100.0, 80.0, 60.0]);
+    let doc = s.doc().unwrap().doc.clone();
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&doc, false)).unwrap();
+    assert_eq!(back.slice_options(NodeId(layer)).unwrap().name, "page");
+    assert_eq!(back.slice_bounds(NodeId(layer)), doc.slice_bounds(NodeId(layer)));
+    // Make again changes nothing, and Release leaves the layer targeted.
+    let steps = undo_steps(&s);
+    assert_eq!(run(&mut s, "object.slice.make", json!({}))["ids"], json!([]));
+    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(run(&mut s, "object.slice.release", json!({}))["ids"], json!([layer]));
+    assert_eq!((sliced(&s, layer), sliced(&s, a)), (false, true));
+    let sel = &s.doc().unwrap().selection;
+    assert_eq!((sel.target, sel.objects.clone()), (Some(NodeId(layer)), vec![NodeId(a), NodeId(b)]));
+}
+
+#[test]
+fn slice_make_takes_layers_by_id_and_layers_selected_as_objects() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let first = s.doc().unwrap().doc.layers[0].id.0;
+    let second = run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.none", json!({}));
+    // An object in a listed layer is left out, and an id listed twice counts once. An empty layer
+    // is sliced and has no slice area.
+    assert_eq!(run(&mut s, "object.slice.make", json!({"ids": [a, first, second, first]}))["ids"], json!([first, second]));
+    assert!(!sliced(&s, a));
+    let ids: Vec<Value> = slices(&mut s).into_iter().map(|v| v["id"].clone()).filter(|v| !v.is_null()).collect();
+    assert_eq!(ids, [json!(first)]);
+    run(&mut s, "object.slice.deleteAll", json!({}));
+    assert_eq!((sliced(&s, first), sliced(&s, second)), (false, false));
+    run(&mut s, "select.set", json!({"ids": [first, a]}));
+    assert_eq!(run(&mut s, "object.slice.make", json!({}))["ids"], json!([first]));
+}
+
+/// The slice of a layer that shows no art has no area to copy or divide: the commands say so, keep
+/// the slice and record nothing.
+#[test]
+fn a_layer_slice_without_an_area_is_not_duplicated_or_divided() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "object.slice.make", json!({"ids": [layer]}));
+    run(&mut s, "object.setProps", json!({"ids": [a], "visible": false}));
+    run(&mut s, "layer.target", json!({"id": layer}));
+    assert_eq!(s.selected_slice_ids(), [NodeId(layer)]);
+    let steps = undo_steps(&s);
+    for (id, params) in [("object.slice.duplicate", json!({})), ("object.slice.divide", json!({"rows": 2}))] {
+        let e = s.execute(id, &params).unwrap_err().to_string();
+        assert!(e.contains("have no bounds"), "{id}: {e}");
+    }
+    assert_eq!((undo_steps(&s), user_count(&s), sliced(&s, layer)), (steps, 0, true));
+}
+
+/// Moving a layer's slice moves the art that moving the targeted layer moves, and each object once.
+#[test]
+fn moving_a_layer_slice_moves_its_editable_art_once() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let kept = rect(&mut s, 50.0, 50.0, 20.0, 20.0);
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "object.slice.make", json!({"ids": [a]}));
+    run(&mut s, "object.slice.make", json!({"ids": [layer]}));
+    run(&mut s, "object.setProps", json!({"ids": [kept], "locked": true}));
+    let left = |s: &Session, id: u64| s.doc().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap().x0;
+    run(&mut s, "object.slice.move", json!({"slices": [layer, a], "dx": 5, "dy": 0}));
+    assert_eq!((left(&s, a), left(&s, kept)), (15.0, 50.0));
+    // Nothing in a locked layer moves, and nothing is recorded.
+    run(&mut s, "layer.setProps", json!({"ids": [layer], "locked": true}));
+    let steps = undo_steps(&s);
+    run(&mut s, "object.slice.move", json!({"slices": [layer], "dx": 5, "dy": 0}));
+    assert_eq!((left(&s, a), undo_steps(&s)), (15.0, steps));
+}
+
+/// With Lock Guides on, a layer that holds a path made into a guide can be targeted and sliced, and
+/// moving its slice leaves the guide where it is.
+#[test]
+fn a_layer_with_a_locked_guide_is_sliced_and_its_guide_stays_put() {
+    let mut s = session();
+    let guide = rect(&mut s, 10.0, 200.0, 20.0, 20.0);
+    run(&mut s, "view.guides.make", json!({}));
+    run(&mut s, "view.guides.lock", json!({"locked": true}));
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "layer.target", json!({"id": layer}));
+    let sel = &s.doc().unwrap().selection;
+    assert_eq!((sel.target, sel.objects.clone()), (Some(NodeId(layer)), vec![NodeId(a)]));
+    assert_eq!(run(&mut s, "object.slice.make", json!({}))["ids"], json!([layer]));
+    assert_eq!(rect_of(&mut s, layer), [10.0, 10.0, 20.0, 20.0]);
+    run(&mut s, "object.slice.move", json!({"slices": [layer], "dx": 5, "dy": 0}));
+    let left = |s: &Session, id: u64| s.doc().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap().x0;
+    assert_eq!((left(&s, a), left(&s, guide)), (15.0, 10.0));
+}
+
+/// With Lock Guides on, a group moves whole with the layer's slice, the paths made into guides in it
+/// too, as `object.move` moves the group.
+#[test]
+fn moving_a_layer_slice_moves_a_group_with_the_guide_in_it() {
+    let mut s = session();
+    let guide = rect(&mut s, 10.0, 200.0, 20.0, 20.0);
+    run(&mut s, "view.guides.make", json!({}));
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    run(&mut s, "select.set", json!({"ids": [guide, a]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "view.guides.lock", json!({"locked": true}));
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "object.slice.make", json!({"ids": [layer]}));
+    let left = |s: &Session, id: u64| s.doc().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap().x0;
+    run(&mut s, "object.slice.move", json!({"slices": [layer], "dx": 5, "dy": 0}));
+    assert_eq!((left(&s, a), left(&s, guide)), (15.0, 15.0));
+    run(&mut s, "select.set", json!({"ids": [group]}));
+    run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+    assert_eq!((left(&s, a), left(&s, guide)), (20.0, 20.0));
+}
+
+/// Make acts on a targeted layer whose art is all locked, though its target selects no object.
+#[test]
+fn a_targeted_layer_with_only_locked_art_can_be_sliced() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "object.setProps", json!({"ids": [a], "locked": true}));
+    run(&mut s, "select.none", json!({}));
+    assert!(s.execute("object.slice.make", &json!({})).is_err(), "nothing is selected or targeted");
+    run(&mut s, "layer.target", json!({"id": layer}));
+    assert_eq!(s.doc().unwrap().selection.objects.len(), 0);
+    assert_eq!(run(&mut s, "object.slice.make", json!({}))["ids"], json!([layer]));
+    assert_eq!(rect_of(&mut s, layer), [10.0, 10.0, 20.0, 20.0]);
+}
+
+/// Releasing the slice of a layer while a group in it is isolated selects no art outside the group.
+#[test]
+fn releasing_a_layer_slice_keeps_the_selection_inside_the_isolated_group() {
+    let mut s = session();
+    rect(&mut s, 100.0, 100.0, 20.0, 20.0);
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 50.0, 10.0, 20.0, 20.0));
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "object.slice.make", json!({"ids": [layer]}));
+    run(&mut s, "select.set", json!({"ids": [a, b]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "object.isolate", json!({"id": group}));
+    assert_eq!(s.doc().unwrap().isolation, Some(NodeId(group)));
+    run(&mut s, "object.slice.select", json!({"slices": [layer]}));
+    assert_eq!(run(&mut s, "object.slice.release", json!({}))["ids"], json!([layer]));
+    assert!(!sliced(&s, layer));
+    let sel = &s.doc().unwrap().selection;
+    assert_eq!((sel.target, sel.objects.len()), (None, 0));
+}
+
+/// Combine Slices leaves the slice of a hidden layer alone, and needs two slices with an area.
+#[test]
+fn combining_keeps_a_hidden_layers_slice() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "object.slice.make", json!({"ids": [layer]}));
+    let one = user_slice(&mut s, [100.0, 100.0, 20.0, 20.0]);
+    let two = user_slice(&mut s, [150.0, 100.0, 20.0, 20.0]);
+    run(&mut s, "layer.setProps", json!({"ids": [layer], "visible": false}));
+    run(&mut s, "object.slice.select", json!({"slices": [layer, one]}));
+    let steps = undo_steps(&s);
+    let e = s.execute("object.slice.combine", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("two or more slices"), "{e}");
+    assert_eq!(undo_steps(&s), steps);
+    run(&mut s, "object.slice.select", json!({"slices": [layer, one, two]}));
+    let made = run(&mut s, "object.slice.combine", json!({}))["id"].as_u64().unwrap();
+    assert_eq!((user_count(&s), sliced(&s, layer)), (1, true));
+    assert_eq!(rect_of(&mut s, made), [100.0, 100.0, 70.0, 20.0]);
+}
+
+#[test]
+fn moving_an_object_slice_off_the_canvas_is_refused() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "object.slice.make", json!({"ids": [a]}));
+    run(&mut s, "object.slice.make", json!({"ids": [layer]}));
+    run(&mut s, "select.none", json!({}));
+    let steps = undo_steps(&s);
+    for id in [a, layer] {
+        let e = s.execute("object.slice.move", &json!({"slices": [id], "dx": 1e9, "dy": 0})).unwrap_err().to_string();
+        assert!(e.contains("would leave the canvas"), "{e}");
+    }
+    assert_eq!((rect_of(&mut s, a), undo_steps(&s)), ([10.0, 10.0, 20.0, 20.0], steps));
+}
+
+/// A clipping group measures as its clipping path. A slice move that would put the art it clips off
+/// the canvas is refused too, for a slice of the group and for one of its layer.
+#[test]
+fn moving_the_clipped_art_of_a_slice_off_the_canvas_is_refused() {
+    let mut s = session();
+    let far = rect(&mut s, vectorcraft_doc::MAX_COORD - 40.0, 10.0, 20.0, 20.0);
+    let near = rect(&mut s, vectorcraft_doc::MAX_COORD - 60.0, 10.0, 20.0, 20.0);
+    let mask = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    run(&mut s, "select.set", json!({"ids": [far, near, mask]}));
+    let group = run(&mut s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "object.slice.make", json!({"ids": [group]}));
+    run(&mut s, "object.slice.make", json!({"ids": [layer]}));
+    run(&mut s, "select.none", json!({}));
+    let lefts = |s: &Session| [far, near, mask].map(|id| s.doc().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap().x0);
+    let (before, steps) = (lefts(&s), undo_steps(&s));
+    for id in [group, layer] {
+        let e = s.execute("object.slice.move", &json!({"slices": [id], "dx": 30, "dy": 0})).unwrap_err().to_string();
+        assert!(e.contains("would leave the canvas"), "{e}");
+        assert_eq!((lefts(&s), undo_steps(&s)), (before, steps));
+    }
+    // A move that keeps the clipped art on the canvas is taken.
+    for id in [group, layer] {
+        run(&mut s, "object.slice.move", json!({"slices": [id], "dx": 5, "dy": 0}));
+    }
+    assert_eq!(lefts(&s), before.map(|x| x + 10.0));
+    // Clipped art that is off the canvas already does not keep the slice from moving.
+    s.edit("Move", |d, _| {
+        d.node_mut(NodeId(far)).unwrap().transform(craft_geom::Affine::translate((60.0, 0.0)), vectorcraft_doc::Scaling::default());
+        Ok(())
+    })
+    .unwrap();
+    for id in [group, layer] {
+        run(&mut s, "object.slice.move", json!({"slices": [id], "dx": -5, "dy": 0}));
+    }
+    let now = [before[0] + 60.0, before[1], before[2]];
+    assert_eq!(lefts(&s), now);
+    // The other clipped object is still kept on the canvas.
+    for id in [group, layer] {
+        let e = s.execute("object.slice.move", &json!({"slices": [id], "dx": 50, "dy": 0})).unwrap_err().to_string();
+        assert!(e.contains("would leave the canvas"), "{e}");
+        assert_eq!(lefts(&s), now);
+    }
+}
+
 #[test]
 fn releasing_a_user_slice_leaves_an_unpainted_rectangle() {
     let mut s = session();

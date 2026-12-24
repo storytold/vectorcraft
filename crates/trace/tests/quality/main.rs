@@ -337,7 +337,7 @@ fn report() -> String {
     let sizes: Vec<u32> = std::env::var("TRACE_QUALITY_MP")
         .unwrap_or_else(|_| "1,4,16".into())
         .split(',')
-        .filter_map(|s| s.trim().parse::<f64>().ok())
+        .map(|s| s.trim().parse::<f64>().expect("TRACE_QUALITY_MP holds numbers"))
         .map(|mp| (mp.sqrt() * 1024.0).round() as u32)
         .collect();
     let (photo, badge) = (inputs.iter().find(|i| i.name == "photo-like").unwrap(), inputs.iter().find(|i| i.name == "four-colour badge").unwrap());

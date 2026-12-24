@@ -124,6 +124,45 @@ fn only_fonts_referenced_by_active_runs_consume_allowance() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn a_document_folder_face_does_not_override_an_embedded_face() {
+    let family = "Embedded Folder Precedence Fixture";
+    let db = FontDb::with_font_dirs(vec![]);
+    let dir = std::env::temp_dir().join(format!("vc-file-font-{}-document-precedence", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Folder.ttf");
+    std::fs::write(&path, family_blob(family, 800.0).bytes.as_slice()).unwrap();
+    assert!(db.use_document_fonts(1, db.read_unloaded_file(&path, u64::MAX).faces));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (folder, matched) = db.resolve(family, "Regular").unwrap();
+    assert_eq!(matched, FontMatch::Exact);
+    assert!(db.is_document_face(folder.id()));
+
+    let mut t = TextObject::point(Point::ZERO, "x", CharStyle { font_family: family.into(), ..Default::default() });
+    t.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: family.into(), style: "Regular".into(), key: "carried".into() }], "x")));
+    let mut doc = Document::new(100.0, 100.0);
+    doc.images.insert("carried".into(), family_blob(family, 200.0));
+    doc.layers.push(Arc::new(Node::new(NodeId(100), NodeKind::Text(Box::new(t)))));
+    assert!(db.bind_document_file_fonts(&mut doc).is_empty());
+
+    let drawn = layout(&db, first_text(&doc)).glyphs[0].font_id;
+    assert!(db.is_file_font(drawn));
+    assert_eq!(db.unavailable_fonts(&doc).carried, [family]);
+
+    let mut missing = doc.clone();
+    missing.images.clear();
+    let warnings = db.bind_document_file_fonts(&mut missing);
+    assert!(warnings.iter().any(|w| w.contains(family) && w.contains("substitute")));
+
+    assert_eq!(db.add_font(family_blob(family, 500.0).bytes.to_vec()), 1);
+    assert!(db.bind_document_file_fonts(&mut missing).is_empty());
+    let drawn = layout(&db, first_text(&doc)).glyphs[0].font_id;
+    assert_eq!(drawn, db.resolve(family, "Regular").unwrap().0.id());
+    assert_ne!(drawn, folder.id());
+    assert!(db.unavailable_fonts(&doc).carried.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn removing_an_installed_exact_face_uses_the_owned_snapshot_fallback() {
     let dir = std::env::temp_dir().join(format!("vc-file-font-{}-installed-fallback", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -254,4 +293,68 @@ fn file_font_height_references_measure_the_owned_face() {
     em.runs[0].style.size /= height;
     assert!((layout(&db, &t).bounds.width() - layout(&db, &em).bounds.width()).abs() < 1e-6);
     assert_eq!(t.runs[0].style.file_font_id, None, "internal layout ids never enter source runs");
+}
+
+/// A TrueType font named as one whose instructions move strokes into place. Glyph 1 is a square of 100 units, and glyph
+/// 2 is two of them in one place, the second of which the glyph's program moves right by 300 units.
+fn instructed_font() -> Vec<u8> {
+    let words = |values: &[u16]| values.iter().flat_map(|value| value.to_be_bytes()).collect::<Vec<u8>>();
+    // The outline's four points on the curve, each a two-byte step from the one before.
+    let square = [words(&[1, 0, 0, 100, 100, 3, 0]), vec![1; 4], words(&[0, 100, 0, 100u16.wrapping_neg(), 0, 0, 100, 0])].concat();
+    let [high, low] = (300i16 * 64).to_be_bytes();
+    // SVTCA[x], PUSHB[0] 4, SLOOP, PUSHB[3] 4 5 6 7, PUSHW[0] 300 pixels in 1/64 pixel, SHPIX.
+    let program = [0x01, 0xB0, 4, 0x17, 0xB3, 4, 5, 6, 7, 0xB8, high, low, 0x38];
+    // Two parts at the origin, then the length of the program.
+    let moved = [words(&[1u16.wrapping_neg(), 0, 0, 100, 100, 0x0123, 1, 0, 0, 0x0103, 1, 0, 0, program.len() as u16]), program.to_vec()].concat();
+    let (mut glyf, mut loca) = (Vec::new(), vec![0; 4]);
+    for glyph in [vec![], square, moved] {
+        glyf.extend(glyph);
+        glyf.resize(glyf.len().next_multiple_of(4), 0);
+        loca.extend((glyf.len() as u32).to_be_bytes());
+    }
+    let mut head = vec![0; 54];
+    // 1,000 units an em, and long `loca` offsets.
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[51] = 1;
+    let mut hhea = vec![0; 36];
+    hhea[35] = 3;
+    let mut maxp = vec![0; 32];
+    (maxp[1], maxp[5]) = (1, 3);
+    let name = crate::test_fonts::name_table(&[(1, "DFKai-SB"), (2, "Regular")]).unwrap();
+    let mut font = write_fonts::FontBuilder::new();
+    let tables =
+        [(b"head", head), (b"hhea", hhea), (b"hmtx", words(&[500, 0]).repeat(3)), (b"maxp", maxp), (b"glyf", glyf), (b"loca", loca), (b"name", name)];
+    for (tag, data) in tables {
+        font.add_raw(write_fonts::types::Tag::new(tag), data);
+    }
+    font.build()
+}
+
+/// An installed font of this kind is drawn with its instructions; one a document carries is drawn from its stored
+/// points, so a crafted document can't make its type take minutes to draw.
+#[test]
+fn a_font_a_document_carries_runs_no_instructions() {
+    let bytes = instructed_font();
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(bytes.clone()), 1);
+    let (installed, _) = db.resolve("DFKai-SB", "Regular").unwrap();
+    let carried = db.keep_file_font(&ImageBlob::new(FILE_FONT_MIME, bytes)).unwrap();
+    let width = |face: &FontFace| db.outline(face, 2).bounding_box().width();
+    assert_eq!([width(&installed), width(&carried)], [400.0, 100.0]);
+}
+
+/// A font next to a document comes with it too, so its instructions do not run either.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_font_next_to_a_document_runs_no_instructions() {
+    let dir = std::env::temp_dir().join(format!("vc-file-font-{}-document-instructions", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Instructed.ttf");
+    std::fs::write(&path, instructed_font()).unwrap();
+    let db = FontDb::with_font_dirs(vec![]);
+    assert!(db.use_document_fonts(1, db.read_unloaded_file(&path, u64::MAX).faces));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (face, _) = db.resolve("DFKai-SB", "Regular").unwrap();
+    assert!(db.is_document_face(face.id()));
+    assert_eq!(db.outline(&face, 2).bounding_box().width(), 100.0);
 }
