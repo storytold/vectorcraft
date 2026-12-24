@@ -1746,7 +1746,7 @@ fn a_weightless_stroke_with_a_random_transform_keeps_its_background_beside_an_ex
         let what = format!("pattern {pattern}, between fills {between}");
         let mut kept = vec![];
         selected(&s).walk(&mut |n| {
-            let strokes = n.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Stroke(st) if st.width == 0.0));
+            let strokes = n.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Stroke(st) if st.width == 0.0 && !st.paint.is_none()));
             kept.extend(strokes.map(|i| i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
             assert!(!n.knocks_out(false), "{what}: the path's pieces do not knock each other out");
         });

@@ -2678,7 +2678,14 @@ fn copies_of_area_type_in_perspective_leave_its_frame_out() {
             t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
         }
         let drawn = crate::reshape(None, &in_perspective(n), None).unwrap();
-        (paths_in(&drawn), shadows_in(&drawn).len())
+        // The letters of a copy that carries a shadow are one path, so their outlines are counted.
+        let mut outlines = 0;
+        drawn.walk(&mut |m| {
+            if let vectorcraft_doc::NodeKind::Path { path, .. } = &m.kind {
+                outlines += path.subpaths.len();
+            }
+        });
+        (outlines, shadows_in(&drawn).len())
     };
     let copies = || transform(json!({"moveH": 100, "copies": 1}));
     let (plain, _) = painted(vec![copies()]);
