@@ -186,7 +186,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Split Into Grid…",
             ["Object", "Path"],
             None,
-            "{rows?: 2, columns?: 2, gutter?: pt (12; rowGutter?, columnGutter?: one of the two), totalHeight?, totalWidth?: pt (the grid's size; the selected paths' when left out), height?, width?: pt (each row's and column's size, which then sets the total), addGuides?: false (ruler guides along the row and column edges)} one grid of rectangles over the selected paths replaces them, painted as the topmost one → {ids, guides: count}",
+            "{rows?: 2, columns?: 2, gutter?: pt (12), rowGutter?, columnGutter?: pt (one of the two; `gutter` when left out), totalHeight?, totalWidth?: pt (the grid's size; the selected paths' when left out), height?, width?: pt (each row's and column's size, which then sets the total), addGuides?: false (ruler guides along the row and column edges)} one grid of rectangles over the selected paths replaces them, painted as the topmost one → {ids, guides: count}",
             has_selected_path,
             split_into_grid
         ),
@@ -2024,6 +2024,42 @@ fn cuts_members(n: &Node) -> bool {
     n.is_compound_shape() || (vectorcraft_render::effects::has_pathfinder(n) && n.appearance.effects.iter().any(cuts))
 }
 
+/// Where an object is among the groups that Pathfinder operations take the paths of.
+#[derive(Clone, Copy, Default)]
+struct PathfinderPlace {
+    /// Is it in a group that [`cuts_members`]?
+    taken: bool,
+    /// Is it in the art of a symbol instance that is in such a group? The operation draws the paths
+    /// of that art with the looks of the groups in it. An operation in the art, with none around the
+    /// art, takes the paths of its members without them.
+    in_instance_art: bool,
+    /// Is it in a group with geometry effects (such as Transform) that is in such a group? The
+    /// Pathfinder operations in that group then run first, on their own.
+    reshaped: bool,
+}
+
+impl PathfinderPlace {
+    /// The place of the members of group `g`, which is at this place.
+    fn inside(self, g: &Node) -> Self {
+        let cuts = cuts_members(g);
+        if cuts && self.reshaped {
+            return PathfinderPlace { taken: true, ..Self::default() };
+        }
+        let art = g.extras().instance_art && !g.is_compound_shape();
+        PathfinderPlace {
+            taken: self.taken || cuts,
+            in_instance_art: self.in_instance_art || (self.taken && art),
+            reshaped: self.reshaped || (self.taken && vectorcraft_render::effects::has_geometry(&g.appearance.effects)),
+        }
+    }
+
+    /// The place of object `id` of `d`.
+    fn of(d: &Document, id: NodeId) -> Self {
+        let up = d.ancestry(id).unwrap_or_default();
+        up.iter().filter(|g| **g != id).filter_map(|g| d.node(*g)).fold(Self::default(), Self::inside)
+    }
+}
+
 /// A path to offset: its outline and fill rule, and whether it is a compound path.
 type OffsetSource = (PathData, FillRule, bool);
 
@@ -2071,22 +2107,29 @@ struct OffsetGroup {
     clip: Option<Arc<Node>>,
     /// Whether the group it stands for is a compound shape.
     compound_shape: bool,
+    /// Whether the group it stands for holds the art of a symbol instance
+    /// ([`vectorcraft_doc::NodeExtras::instance_art`]).
+    instance_art: bool,
 }
 
 impl OffsetPlan {
     /// The plan for `n`, whose paths go to `sources`; `None` when it has none to offset. The
     /// members of a group in it that draws them as they are ([`changes_members_look`]) go with
-    /// those of the group around it. `whole` is as in [`has_path_to_offset`].
-    fn of(n: &Node, whole: bool, sources: &mut Vec<OffsetSource>) -> Option<Self> {
+    /// those of the group around it, but the art of a symbol instance stays a group where the looks
+    /// of the groups in it can count ([`Self::into_shapes`]). `whole` is as in
+    /// [`has_path_to_offset`], and `place` is the place of `n`.
+    fn of(n: &Node, whole: bool, place: PathfinderPlace, sources: &mut Vec<OffsetSource>) -> Option<Self> {
         let NodeKind::Group { children, .. } = &n.kind else {
             let (path, rule) = node_path(n).filter(|_| offset_leaf(n))?;
             sources.push((path, rule, matches!(n.kind, NodeKind::Compound { .. })));
             return Some(OffsetPlan::Path(Style::of(n), OffsetTransparency::of(n)));
         };
         let whole = whole || offsets_stay_outside(n);
+        let inside = place.inside(n);
         let mut members = vec![];
         for (_, c) in children.iter().enumerate().filter(|(i, c)| takes_offsets(n, *i, c, whole)) {
-            match OffsetPlan::of(c, whole, sources) {
+            match OffsetPlan::of(c, whole, inside, sources) {
+                Some(plan) if whole && c.extras().instance_art => members.push(plan),
                 // Knockout off matters inside a knockout group, which can be further out.
                 Some(OffsetPlan::Group(_, inner)) if !changes_members_look(c) && c.knockout == Knockout::Neutral => members.extend(inner),
                 Some(plan) => members.push(plan),
@@ -2099,9 +2142,10 @@ impl OffsetPlan {
             transparency: OffsetTransparency::of(n),
             clip: children.first().filter(|_| n.clips()).cloned(),
             compound_shape: n.is_compound_shape(),
+            instance_art: n.extras().instance_art,
         };
         if cuts_members(n) {
-            members = members.into_iter().flat_map(OffsetPlan::into_shapes).collect();
+            members = members.into_iter().flat_map(|m| m.into_shapes(inside.in_instance_art)).collect();
             members.iter_mut().for_each(OffsetPlan::clear_transparency);
         }
         if n.is_compound_shape() {
@@ -2110,23 +2154,52 @@ impl OffsetPlan {
         (!members.is_empty()).then_some(OffsetPlan::Group(group, members))
     }
 
-    /// The paths and compound shapes in the plan, in order, out of their groups.
-    fn into_shapes(self) -> Vec<Self> {
+    /// The paths and compound shapes in the plan, in order, out of their groups. A Pathfinder
+    /// operation draws the paths of a symbol instance's art with the opacity and blend mode of that
+    /// art's group and of the groups in it, so the shapes from there take them. `in_instance_art`
+    /// is as in [`PathfinderPlace`].
+    fn into_shapes(self, in_instance_art: bool) -> Vec<Self> {
         match self {
-            OffsetPlan::Group(group, members) if !group.compound_shape => members.into_iter().flat_map(OffsetPlan::into_shapes).collect(),
+            OffsetPlan::Group(group, members) if !group.compound_shape => {
+                let in_instance_art = in_instance_art || group.instance_art;
+                let mut shapes: Vec<_> = members.into_iter().flat_map(|m| m.into_shapes(in_instance_art)).collect();
+                if in_instance_art {
+                    shapes.iter_mut().for_each(|s| s.draw_in(group.opacity, group.blend));
+                }
+                shapes
+            }
             shape => vec![shape],
         }
     }
 
     /// The plan for an object that a Pathfinder operation around it takes the paths of
     /// ([`cuts_members`]): a group has no copy of a clipping path, which would be one of those paths.
-    fn without_clips(self) -> Self {
+    /// The new group is not marked as a symbol instance's art, so where it stands for one, its
+    /// members take its opacity and blend mode. `in_instance_art` is as in [`Self::into_shapes`].
+    fn without_clips(self, in_instance_art: bool) -> Self {
         match self {
-            OffsetPlan::Group(group, members) if !group.compound_shape => {
-                let members = members.into_iter().flat_map(OffsetPlan::into_shapes).collect();
-                OffsetPlan::Group(OffsetGroup { clip: None, ..group }, members)
+            OffsetPlan::Group(mut group, members) if !group.compound_shape => {
+                let inside = in_instance_art || group.instance_art;
+                let mut members: Vec<_> = members.into_iter().flat_map(|m| m.into_shapes(inside)).collect();
+                if group.instance_art {
+                    members.iter_mut().for_each(|m| m.draw_in(group.opacity, group.blend));
+                    (group.opacity, group.blend) = (1.0, BlendMode::Normal);
+                }
+                group.clip = None;
+                OffsetPlan::Group(group, members)
             }
             shape => shape,
+        }
+    }
+
+    /// Draws the object as in a group of `opacity` and `blend`: with its opacity multiplied by
+    /// `opacity`, and with `blend` when it is not Normal.
+    fn draw_in(&mut self, opacity: f32, blend: BlendMode) {
+        let (OffsetPlan::Path(Style { opacity: own, blend: mode, .. }, _) | OffsetPlan::Group(OffsetGroup { opacity: own, blend: mode, .. }, _)) =
+            self;
+        *own *= opacity;
+        if blend != BlendMode::Normal {
+            *mode = blend;
         }
     }
 
@@ -2262,13 +2335,11 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let OffsetTargets { targets, clip_paint_holders } = found;
         let mut sources = vec![];
-        let in_cut = |n: &Node| {
-            let up = d.ancestry(n.id).unwrap_or_default();
-            up.iter().any(|id| *id != n.id && d.node(*id).is_some_and(cuts_members))
-        };
         let plan_for = |(n, whole): (&Node, bool)| {
-            let plan = OffsetPlan::of(n, whole, &mut sources)?;
-            Some((n.id, if whole && in_cut(n) { plan.without_clips() } else { plan }))
+            let place = PathfinderPlace::of(d, n.id);
+            let plan = OffsetPlan::of(n, whole, place, &mut sources)?;
+            let plan = if whole && place.taken { plan.without_clips(place.in_instance_art) } else { plan };
+            Some((n.id, plan))
         };
         let plans: Vec<_> = targets.into_iter().filter_map(plan_for).collect();
         let paths = !sources.is_empty();
@@ -2510,6 +2581,22 @@ pub(super) fn without_transparent_strokes(n: &Node) -> std::borrow::Cow<'_, Node
     std::borrow::Cow::Owned(filtered)
 }
 
+/// The brush of stroke `st` of art in `d`: the brush of that name in `brushes`, or in the library of
+/// the placed file whose art holds the stroke ([`StrokeLayer::brush_placement`]). `None` when the
+/// stroke has no brush or its library has none of that name.
+pub(super) fn stroke_brush<'a>(
+    d: &Document,
+    brushes: &'a [vectorcraft_brush::Brush],
+    st: &StrokeLayer,
+) -> Option<std::borrow::Cow<'a, vectorcraft_brush::Brush>> {
+    use std::borrow::Cow;
+    let name = st.brush.as_deref()?;
+    match &st.brush_placement {
+        Some(key) => vectorcraft_brush::mounted_brush(d, key, name).map(Cow::Owned),
+        None => brushes.iter().find(|b| b.name == name).map(Cow::Borrowed),
+    }
+}
+
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
 /// stroke's opacity, blend mode and raster effects), or the outline of the stroke (as on the canvas)
 /// filled with the stroke's paint, opacity, blend mode and effects (a gradient along or across the stroke: gradient meshes in a clip group shaped
@@ -2521,8 +2608,8 @@ pub(crate) fn outlined_stroke(
     rule: FillRule,
     st: &StrokeLayer,
 ) -> Result<Option<Node>> {
-    if let Some(b) = st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) {
-        let mut pieces = vectorcraft_brush::stroke_pieces(d, b, &path.to_bezpath(), st);
+    if let Some(b) = stroke_brush(d, brushes, st) {
+        let mut pieces = vectorcraft_brush::stroke_pieces(d, &b, &path.to_bezpath(), st);
         let art = match pieces.len() {
             0 => return Ok(None),
             1 => pieces.remove(0),
@@ -2530,12 +2617,11 @@ pub(crate) fn outlined_stroke(
         };
         let art = d.reid(&art);
         let mut art = with_transparency(d, art, st.opacity, st.blend);
-        let raster = vectorcraft_render::effects::without_geometry(&st.effects);
-        if !raster.is_empty() {
+        if !st.effects.is_empty() {
             if !art.appearance.effects.is_empty() {
                 art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
             }
-            art.appearance.effects = raster;
+            art.appearance.effects = st.effects.clone();
         }
         return Ok(Some(art));
     }
@@ -2630,7 +2716,7 @@ fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sourc
                     parts.push(styled_copy(d, l, std::mem::take(&mut fills)));
                 }
                 let mut plain = moved;
-                *plain.effects_mut() = without_geometry(plain.effects());
+                *plain.effects_mut() = without_geometry(plain.effects(), l.id.0);
                 parts.push(styled_copy(d, &shape, vec![plain]));
             }
             AppearanceItem::Stroke(st) if outlinable(st) => {
@@ -2648,7 +2734,7 @@ fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sourc
                     }
                     _ => path.clone(),
                 };
-                plain.effects = without_geometry(&plain.effects);
+                plain.effects = without_geometry(&plain.effects, l.id.0);
                 parts.extend(outlined_stroke(d, brushes, &stroked, rule, &plain)?);
             }
             _ => {}

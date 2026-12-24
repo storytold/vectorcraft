@@ -49,7 +49,7 @@ pub use plates::{InklessImages, document_inks, print_inks};
 pub use settings::*;
 pub use tiling::{TilingPage, tiling};
 
-use crate::export::{Exporter, Sheet, Writer, leaving_out_undecodable};
+use crate::export::{Exporter, Sheet, Writer, grouping_masked_pages, leaving_out_undecodable};
 use crate::marks::PageBoxes;
 use crate::{AdvancedSettings, ColorConversion, CompressionSettings, OutputSettings, Overprint, PdfError, PdfSettings};
 use depth::PlacementDepth;
@@ -240,7 +240,7 @@ impl SeparationLosses {
 fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, SeparationLosses) {
     // The layers that do not print are left out first, so the art placed for symbols is only
     // the art that prints; the layers kept are shown.
-    let mut kept = doc.clone();
+    let mut kept = doc.with_open_fills_hidden().into_owned();
     keep_layers(&mut kept.layers, set.print_layers);
     vectorcraft_brush::scope_placed_brushes(&mut kept);
     let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
@@ -1156,7 +1156,11 @@ pub fn print(doc: &Document, opts: &PrintOptions) -> Result<PrintReport, PdfErro
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let (report, fallback) = crate::output::in_document_spaces(doc, || {
-        with_lobe_fallback(|| craft::pdf::write::guard(|| leaving_out_undecodable(doc, |left_out| print_inner(doc, opts, left_out))))
+        with_lobe_fallback(|| {
+            craft::pdf::write::guard(|| {
+                leaving_out_undecodable(doc, |left_out| grouping_masked_pages(|masked| print_inner(doc, opts, left_out, masked)))
+            })
+        })
     });
     let mut report = report?;
     if fallback {
@@ -1165,7 +1169,12 @@ pub fn print(doc: &Document, opts: &PrintOptions) -> Result<PrintReport, PdfErro
     Ok(report)
 }
 
-fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<String>) -> Result<PrintReport, PdfError> {
+fn print_inner(
+    doc: &Document,
+    opts: &PrintOptions,
+    left_out: &mut HashSet<String>,
+    masked: &mut HashSet<usize>,
+) -> Result<Option<PrintReport>, PdfError> {
     let plan = plan(doc, opts)?;
     let doc = &*plan.doc;
     let separations = opts.settings.output.mode == OutputMode::Separations;
@@ -1174,6 +1183,7 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
     let compression = CompressionSettings { compress_text: !opts.uncompressed, ..Default::default() };
     let pdf = PdfSettings { compression, output, advanced, ..Default::default() };
     let mut w = Writer::new(doc, &pdf, &plan.title, plan.created, !separations && doc.color_mode == ColorMode::Cmyk)?;
+    w.masked_pages = masked.clone();
     // One exporter per ink (one for composite), each drawing its own document.
     let mut exporters: Vec<Exporter> =
         if separations { plan.plates.iter().map(|d| Exporter::new(d, &pdf)).collect() } else { vec![Exporter::new(doc, &pdf)] };
@@ -1187,6 +1197,8 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         // Draw overprinting characters with the same blend as their appearance rows.
         ex.darken_overprints = separations || opts.settings.advanced.overprints == PrintOverprints::Simulate;
         ex.left_out = left_out.clone();
+        // With a flattener preset, `doc` was flattened for the job before it came here.
+        ex.flattened = !opts.settings.advanced.flattener_preset.trim().is_empty();
     }
     for &i in &plan.order {
         vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
@@ -1195,6 +1207,10 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         w.page(ex, &s.sheet())?;
     }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
+    if w.masked_pages.len() > masked.len() {
+        *masked = w.masked_pages;
+        return Ok(None);
+    }
     let overprinted = exporters.iter().any(|ex| ex.overprinted);
     let invisible = exporters.iter().any(|ex| ex.invisible);
     for ex in exporters {
@@ -1215,7 +1231,7 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
             setting_notes.push(m);
         }
     }
-    Ok(PrintReport { bytes, pages: plan.order.len(), warnings, setting_notes })
+    Ok(Some(PrintReport { bytes, pages: plan.order.len(), warnings, setting_notes }))
 }
 
 /// The printer's marks of page `l` (`None` without marks), with its page information: the
