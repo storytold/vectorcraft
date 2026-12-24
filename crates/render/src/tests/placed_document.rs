@@ -22,7 +22,6 @@ use crate::*;
 /// artboard, and one whose bytes start with `bad` can't be read.
 /// A file starting with `cmyk-gray` reads as CMYK Gray art, translucent with `-half`;
 /// `cmyk-inks` reads as a CMYK fill whose display conversion depends on the working space.
-/// A file starting with `far-brush` also shows a thin stroke with an art brush far below the artboard.
 /// A file starting with `torn` reads as a 400×300 page with a Torn Edges rectangle.
 /// A file starting with `nested-extent` places a tall file under a prepared resource key;
 /// the `symbol` suffix wraps it in a symbol and the `bad` suffix makes the inner file unreadable.
@@ -101,11 +100,6 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
             pixels: None,
         };
         children.push(Arc::new(Node::new(NodeId(3), NodeKind::Image(Box::new(im)))));
-    }
-    if bytes.starts_with(b"far-brush") {
-        let mut far = super::widenedcull::far_brushed_corner(&mut d);
-        far.id = NodeId(11);
-        children.push(Arc::new(far));
     }
     if bytes.starts_with(b"pict") {
         let raw = [255u8, 0, 0, 255].repeat(16);
@@ -231,6 +225,9 @@ fn gated_blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, 
         while *shut {
             shut = GATE_OPENED.wait(shut).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+    }
+    if bytes.starts_with(super::widenedcull::FAR_BRUSH) {
+        return Some(super::widenedcull::far_brushed_file());
     }
     blue_page(p, bytes)
 }

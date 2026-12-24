@@ -593,13 +593,29 @@ fn an_instance_out_of_view_follows_the_guides_and_natural_size_of_its_symbol() {
 }
 
 /// The corner with a brushed stroke, far below the page. Its brush is in `d`.
-pub(super) fn far_brushed_corner(d: &mut Document) -> Node {
+fn far_brushed_corner(d: &mut Document) -> Node {
     let art = corner(d, 100.0);
     vectorcraft_brush::store(d, &[Brush { name: "Hairline".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
     let mut n = corner(d, 100.0);
     n.appearance.stroke_mut().unwrap().brush = Some("Hairline".into());
     n.transform(Affine::translate((0.0, 1_000.0)), false);
     n
+}
+
+/// The first bytes of a placed file that reads as [`far_brushed_file`].
+pub(super) const FAR_BRUSH: &[u8] = b"far-brush";
+
+/// A placed file with a 40×20 artboard: a blue rectangle that fills it, and [`far_brushed_corner`]
+/// far below it.
+pub(super) fn far_brushed_file() -> (Document, Node, Rect) {
+    let mut d = Document::new(40.0, 20.0);
+    d.layers.clear();
+    let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+    let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let filled = Node::path(d.alloc_id(), shapes::rectangle(frame), blue);
+    let far = far_brushed_corner(&mut d);
+    let art = Node::group(d.alloc_id(), vec![Arc::new(filled), Arc::new(far)]);
+    (d, art, frame)
 }
 
 /// The brush library that what a renderer measured depends on is that of the document it draws. That
@@ -615,7 +631,7 @@ fn a_placed_files_brushes_are_not_the_documents_brush_library() {
         r.brush_library.is_some()
     };
     assert!(measured(&page(far_brushed_corner)), "the document's own brush");
-    assert!(!measured(&super::placed_document::doc_with("widened-far-brush", b"far-brush")), "a placed file's brush");
+    assert!(!measured(&super::placed_document::doc_with("widened-far-brush", FAR_BRUSH)), "a placed file's brush");
 }
 
 /// The Split view of an Image Trace object draws the miter of a traced shape on the side that shows
