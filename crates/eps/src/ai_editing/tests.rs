@@ -12333,13 +12333,19 @@ fn every_effect_a_graphic_style_holds_is_read_back() {
         (vec![slant(1), corner()], false),
         (vec![bloat(50.0), slant(0)], false),
     ] {
-        let what = format!("{effects:?}");
-        let mut doc = Document::new(200.0, 100.0);
-        let ap = Appearance { effects, ..Appearance::basic(black_fill(), Paint::None, 0.0) };
-        *doc.graphic_styles = vec![vectorcraft_doc::GraphicStyle::new("Two", ap)];
-        let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{what}: {:?}", out.warnings);
-        assert_eq!(out.warnings.iter().any(|w| w == writer::PANEL_DISTORTS), apart, "{what}: {:?}", out.warnings);
+        // A fill's own effects are drawn after the whole style's, so a style warns alike with its
+        // last effect on the fill.
+        let (last, first) = effects.split_last().unwrap();
+        for (whole, own) in [(effects.clone(), vec![]), (first.to_vec(), vec![last.clone()])] {
+            let what = format!("{whole:?}, on the fill {own:?}");
+            let mut doc = Document::new(200.0, 100.0);
+            let fill = AppearanceItem::Fill(FillLayer { effects: own, ..FillLayer::new(black_fill()) });
+            let ap = Appearance { items: vec![fill], effects: whole, ..Appearance::default() };
+            *doc.graphic_styles = vec![vectorcraft_doc::GraphicStyle::new("Two", ap)];
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{what}: {:?}", out.warnings);
+            assert_eq!(out.warnings.iter().any(|w| w == writer::PANEL_DISTORTS), apart, "{what}: {:?}", out.warnings);
+        }
     }
     // A Zig Zag with its 0 to 1 settings written under the size's own key, and a turn in radians.
     let mut doc = Document::new(200.0, 100.0);

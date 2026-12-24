@@ -23878,13 +23878,15 @@ a side without handles stays straight. With 0, or none, as `effect.apply` leaves
 bends. Both draw the same when the corners make a parallelogram. A Free Distort opened from an `.ai` file has `version`
 1, and an edit of its corners keeps it. Saved to `.ai`, a path, compound path or group linked to a graphic style whose
 Free Distort has `version` 0 and doesn't make a parallelogram is written as its drawn look, without its link. Type
-with such a Free Distort stays type with the effect, and with its link when it has one, and warns that it draws with
-`version` 1 once opened again. When the `.ai` file's editing data can hold the graphic style, the style is written with
+with such a Free Distort that the editing data can hold as type stays type with the effect, and warns that it draws with
+`version` 1 once opened again; it keeps its link when its graphic style is written too. Type with an opacity mask, for
+example, is written as its outlines instead. When the `.ai` file's editing data can hold the graphic style, the style is written with
 the effect, with a warning that it draws with `version` 1 once opened again. Otherwise, as when it has a gradient or
 pattern fill, the style is left out with a warning. A style whose `version` 0 Free Distort makes a parallelogram warns too when Pucker & Bloat, Zig Zag,
 Round Corners or another Free Distort to no parallelogram follows it, but not for a Pucker & Bloat or Round Corners
-at 0. Hidden effects count. A style with Roughen or Tweak is left out with a warning. A Free Distort on a fill or stroke
-that paints nothing is left out with that fill or stroke, without a warning. The two maps are VectorCraft's own rules.
+at 0. Hidden effects count, and a fill's or stroke's own effects follow the whole object's. A style with Roughen or Tweak is
+left out with a warning. A Free Distort on a fill or stroke whose paint is None is left out with that fill or stroke,
+without a warning; one on a hidden fill or stroke with a paint is kept. The two maps are VectorCraft's own rules.
 `object.envelope.info` reads the selected envelope's settings (`type`, the warp's or mesh's values, `fidelity` and
 the options, `editing`), or with no envelope selected the options new envelopes get. With an envelope selected,
 `object.envelope.resetWithWarp` and `object.envelope.resetWithMesh` (`rows`, `cols`, `maintainShape`: true keeps
