@@ -256,9 +256,11 @@ private editing data. VectorCraft:
   drawn look with a warning. A mesh of the document counts as one of the 4,000,000 objects the data holds. In each
   copy of it (in the art written for a symbol instance or a live object, or made by a Transform effect), each patch
   counts as one, as does each patch of the meshes that stand for a gradient along or across a stroke in distorted art.
-  A mesh in art cut to a clipping object is written whole, in a clipping group of the region it is cut to (without the
-  parts of the region away from the mesh; a mesh away from all of it is left out), and a mesh on a large canvas at the
-  canvas's scale; it opens at its size. In a symbol's art, an envelope's contents are written in the canvas's space
+  A mesh in art cut to a clipping object that isn't a path is written whole, in a clipping group of the region it is cut
+  to. The group leaves out the parts of the region whose boxes don't meet the mesh's box grown by its own width and
+  height on every side, and parts with more than 1,000 anchors in all are cut to that grown box. A mesh with no part of
+  the region left, or in two such clipping objects that don't overlap, is left out. A mesh on a large canvas is written at
+  the canvas's scale; it opens at its size. In a symbol's art, an envelope's contents are written in the canvas's space
   with y down.
   Point type, area type (with its rows, columns,
   gutters and first baseline, threaded frames included) and type on a path are written as text: a text object for
