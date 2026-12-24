@@ -444,11 +444,13 @@ impl Files {
             return None;
         }
         match self.source(bytes, link) {
-            Some(Source::Svg(svg)) => {
+            Ok(Some(Source::Svg(svg))) => {
                 let inside = *inside.get_or_insert_with(|| depth::height(xml, MAX_ELEMENT_DEPTH).unwrap_or(MAX_ELEMENT_DEPTH));
                 Some(self.svg_file(svg, file, inside, counted, reading))
             }
-            source => Some(source.map_or_else(|| Outcome::not_read("is not an image VectorCraft reads"), Outcome::shown)),
+            Ok(Some(source)) => Some(Outcome::shown(source)),
+            Ok(None) => Some(Outcome::not_read("is not an image VectorCraft reads")),
+            Err(TooLarge) => Some(Outcome::not_read("is too large for the available memory")),
         }
     }
 
@@ -507,19 +509,21 @@ impl Files {
 
     /// What usvg gets for a file read (`bytes`, linked by `link`): a raster as [`shown`] gives it
     /// (formats usvg doesn't read are stored as PNG) or an SVG, its own links not read yet; `None`
-    /// for anything else.
-    fn source(&mut self, bytes: Vec<u8>, link: LinkInfo) -> Option<Source> {
+    /// for anything else, and an error for an image there isn't enough memory for.
+    fn source(&mut self, bytes: Vec<u8>, link: LinkInfo) -> Result<Option<Source>, TooLarge> {
         let Ok(format) = image::guess_format(&bytes) else {
             // Unpacked once, here, within what the SVGZ images may unpack to.
-            let text = crate::text_within(&bytes, &self.unpacked).ok()?;
-            return text.contains("<svg").then(|| Source::Svg(Arc::new(SvgFile { text: Arc::from(text.as_ref()), sources: HashMap::new() })));
+            let Ok(text) = crate::text_within(&bytes, &self.unpacked) else { return Ok(None) };
+            let svg = || Source::Svg(Arc::new(SvgFile { text: Arc::from(text.as_ref()), sources: HashMap::new() }));
+            return Ok(text.contains("<svg").then(svg));
         };
-        let (kind, bytes) = self.keep(self.shown(Arc::new(bytes), format)?);
+        let Some(shown) = shown(Arc::new(bytes), format)? else { return Ok(None) };
+        let (kind, bytes) = self.keep(shown);
         self.links.insert(key(&bytes), Linked { link, missing: false });
-        Some(Source::Raster(kind, bytes))
+        Ok(Some(Source::Raster(kind, bytes)))
     }
 
-    /// [`shown`], with an image there isn't enough memory for left out, noted.
+    /// [`shown`] for a data URL's image, one there isn't enough memory for left out, noted.
     fn shown(&self, bytes: Bytes, format: image::ImageFormat) -> Option<Shown> {
         shown(bytes, format).unwrap_or_else(|TooLarge| {
             self.no_memory.store(true, Ordering::Relaxed);
@@ -927,7 +931,8 @@ fn raster(format: image::ImageFormat) -> Option<RasterKind> {
 /// or TIFF that is turned keeps them turned ([`vectorcraft_doc::cmyk::turned_cmyk`]). `None` when
 /// the pixels can't be read, and for a TIFF with more strips or tiles than the decoder can count
 /// ([`vectorcraft_doc::cmyk::oversized_tiff`]), before any decoder opens it. An error when there
-/// isn't enough memory for the samples of a CMYK image or of a TIFF with extra samples.
+/// isn't enough memory for the samples of a CMYK image, of a TIFF with extra samples or of a TIFF
+/// compressed with CCITT Group 3.
 fn shown(bytes: Arc<Vec<u8>>, format: image::ImageFormat) -> Result<Option<Shown>, TooLarge> {
     use image::ImageFormat as F;
     if vectorcraft_doc::cmyk::oversized_tiff(&bytes).is_some() {
@@ -1013,15 +1018,21 @@ fn decoded(bytes: &[u8], format: image::ImageFormat) -> Option<Pixels> {
 /// that stores one plane per ink with its inks written together first
 /// ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]). Pixels the image decoder reads come with the
 /// TIFF's ICC profile; the other readers give sRGB pixels, without one. `None` when they can't be
-/// read, and an error when there isn't enough memory for extra samples or inks.
+/// read, and an error when there isn't enough memory for extra samples, inks or a Group 3 image's
+/// pixels.
 fn tiff_pixels(bytes: &[u8]) -> Result<Option<Pixels>, TooLarge> {
     use image::DynamicImage::ImageRgba8;
+    use vectorcraft_doc::cmyk::Group3Error;
     let cms = vectorcraft_color::cms::active();
     if let Some(img) = vectorcraft_doc::cmyk::extra_samples_tiff_rgba(bytes, |c| cms.cmyk_to_srgb(c, false))? {
         return Ok(Some((ImageRgba8(img), None)));
     }
     if let Some(read) = vectorcraft_doc::cmyk::group3_tiff_rgba(bytes) {
-        return Ok(read.ok().map(|img| (ImageRgba8(img), None)));
+        return match read {
+            Ok(img) => Ok(Some((ImageRgba8(img), None))),
+            Err(Group3Error::TooLarge { .. }) => Err(TooLarge),
+            Err(Group3Error::Damaged(_)) => Ok(None),
+        };
     }
     if let Some(read) = decoded(bytes, image::ImageFormat::Tiff) {
         return Ok(Some(read));
@@ -1156,7 +1167,7 @@ mod tests {
     fn a_linked_svgz_file_unpacks_once() {
         let inner = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="1" height="1"/></svg>"#;
         let mut files = Files::default();
-        let source = files.source(crate::compress(inner), LinkInfo::new("a.svgz")).unwrap();
+        let source = files.source(crate::compress(inner), LinkInfo::new("a.svgz")).unwrap().unwrap();
         files.sources.insert("a.svgz".into(), source);
         assert_eq!(files.unpacked.load(Ordering::Relaxed), inner.len() as u64);
         let resolver = files.resolver(2);
@@ -1164,7 +1175,7 @@ mod tests {
         assert_eq!(files.unpacked.load(Ordering::Relaxed), inner.len() as u64);
         drop(resolver);
         files.unpacked.store(MAX_SVGZ, Ordering::Relaxed);
-        assert!(files.source(crate::compress(inner), LinkInfo::new("b.svgz")).is_none(), "past the cap");
+        assert!(files.source(crate::compress(inner), LinkInfo::new("b.svgz")).unwrap().is_none(), "past the cap");
     }
 
     /// An SVG image gets what the SVGs around it leave of the depth cap.
