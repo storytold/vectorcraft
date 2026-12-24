@@ -91,6 +91,24 @@ fn in_rip_separations_write_one_page_that_the_device_separates() {
 }
 
 #[test]
+fn the_inks_of_refused_settings_are_still_listed() {
+    use crate::cmd::print::{PreviewArtCache, document_inks, preview_with_art};
+
+    let s = session(1);
+    let mut cache = PreviewArtCache::default();
+    for mode in ["separations", "inRipSeparations"] {
+        let bad = json!({"settings": {"output": {"mode": mode, "inks": [{"name": "Cyan", "print": false, "frequency": 0}]}}});
+        assert!(preview_with_art(&s, &bad, &mut cache).unwrap_err().to_string().contains("output.inks[Cyan].frequency"), "{mode}");
+        let inks = document_inks(&s, &bad, &mut cache).unwrap();
+        let names: Vec<_> = inks.as_array().unwrap().iter().map(|ink| ink["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Cyan", "Magenta", "Yellow", "Black"], "{mode}");
+        assert_eq!((inks[0]["print"].clone(), inks[0]["frequency"].clone()), (json!(false), json!(0.0)), "{mode}");
+    }
+    let composite = json!({"settings": {"output": {"mode": "composite"}}});
+    assert_eq!(document_inks(&s, &composite, &mut cache).unwrap(), Value::Null);
+}
+
+#[test]
 fn a_ps_path_prints_postscript_and_pdf_stays_the_default() {
     let mut s = session(1);
     let v = s.execute("file.print", &json!({})).unwrap();

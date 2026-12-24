@@ -1218,6 +1218,9 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         ex.darken_overprints =
             separations || (opts.settings.output.mode == OutputMode::Composite && opts.settings.advanced.overprints == PrintOverprints::Simulate);
         ex.left_out = left_out.clone();
+        if opts.settings.output.mode == OutputMode::InRip {
+            ex.brush_colors = doc.brush_plate.as_ref();
+        }
     }
     for &i in &plan.order {
         vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;

@@ -80,14 +80,15 @@ pub struct DeviceInk {
 impl DeviceInk {
     /// The PostScript name of the ink's colorant in the pages of `doc`.
     fn colorant(&self, doc: &Document) -> String {
-        if self.spot { format!("{} cvn", ps::string(&colorant_name(doc, &self.name))) } else { format!("/{}", self.name) }
+        if self.spot { format!("{} cvn", ps::string(&colorant_name(doc, &self.name, true))) } else { format!("/{}", self.name) }
     }
 }
 
 /// A round halftone dot.
 const SPOT_FUNCTION: &str = "{dup mul exch dup mul add 1 exch sub}";
-/// The keys of a type 5 halftone dictionary that name no colorant's screen.
-const HALFTONE_KEYS: [&str; 3] = ["Default", "HalftoneType", "HalftoneName"];
+/// The keys of a type 5 halftone dictionary that name no colorant's screen: a spot ink with one of
+/// these names is written under another ([`colorant_name`]).
+pub(crate) const HALFTONE_KEYS: [&str; 3] = ["Default", "HalftoneType", "HalftoneName"];
 
 /// The page device entries that ask the output device to separate a page of `doc` into `inks`
 /// (PostScript Language Reference, third edition, 6.2.5): a CMYK device with separations, the spot
@@ -121,7 +122,7 @@ fn halftone(doc: &Document, inks: &[DeviceInk], negative: bool) -> String {
         format!("<< /HalftoneType 1 /Frequency {} /Angle {} /SpotFunction {SPOT_FUNCTION}{transfer} >>", ps::num(i.frequency), ps::num(i.angle))
     };
     let mut s = String::from("<< /HalftoneType 5\n");
-    for i in inks.iter().filter(|i| !HALFTONE_KEYS.contains(&i.name.as_str())) {
+    for i in inks {
         let _ = writeln!(s, "{} {}", i.colorant(doc), screen(i, i.spot));
     }
     if let Some(i) = inks.iter().find(|i| i.name == "Black").or(inks.first()) {
@@ -222,6 +223,8 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     let shown = moves.iter().map(|m| shown - *m).reduce(|a, b| a.union(b)).unwrap_or(shown);
     let marks_opts = opts(shown);
     let marks = p.marks.map(|m| Scene::new(p.doc, &marks_opts).in_rip(in_rip).with_fonts(fonts).run_node(m));
+    // A canceled read of an image's plates leaves the art unfinished.
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let mut page_fonts = String::new();
     if let Some(f) = fonts.filter(|f| f.borrow().mode != PrintFonts::Complete) {
         let used = used_glyphs(std::iter::once(&art).chain(marks.as_ref()));

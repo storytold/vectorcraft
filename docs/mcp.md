@@ -18241,14 +18241,17 @@ documents every field:
   the spot inks and lists the inks to make plates of (`Separations`, `ProcessColorModel`, `SeparationColorNames` and
   `SeparationOrder` in the
   [PostScript Language Reference](https://web.archive.org/web/20161222092741/http://www.adobe.com/products/postscript/pdfs/PLRM.pdf),
-  section 6.2.5), and sets each ink's `frequency` and `angle` in one halftone dictionary (section 7.4.6). Overprints are
-  always kept, so an overprinting process color is painted only in the inks it uses; white set to overprint puts no ink
+  section 6.2.5), and sets each ink's `frequency` and `angle` in one halftone dictionary (section 7.4.6), under the names
+  in `SeparationColorNames`. A spot ink named `Default`, `HalftoneType` or `HalftoneName`, which are keys of that
+  dictionary, is written as `Default Spot`, `HalftoneType Spot` or `HalftoneName Spot`, as one named `All` or `None` is
+  written as `All Spot` or `None Spot`, with a number after it when a spot swatch has that name. Overprints are always
+  kept, so an overprinting process color is painted only in the inks it uses; white set to overprint puts no ink
   down, or knocks out with Document Setup's Discard White Overprint. The rest is VectorCraft's own rule. The
   request's entries other than `Separations` are from LanguageLevel 3 and a Level 2 device can lack them, so at Level 2 a
   note says that the device might separate the inks set not to print too. PDF output has no such request: it prints the
-  composite page, with a note. A freeform or contour gradient set to overprint knocks out the process inks below it, and
-  the spot plates of a placed DCS file print in process colors, each with a warning. `print.preview` and `file.print`
-  count one page a sheet.
+  composite page, with a note, and converts brush art as it does the other art. A freeform or contour gradient set to
+  overprint knocks out the process inks below it, and the spot plates of a placed DCS file print in process colors, each
+  with a warning. `print.preview` and `file.print` count one page a sheet.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,
   and its color prints on the Cyan, Magenta, Yellow and Black plates, while other spot inks keep their plates. The
   Print dialog's Document Ink Options list shows an icon before each spot ink's name, and a click on it switches that

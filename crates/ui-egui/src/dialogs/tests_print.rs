@@ -2035,6 +2035,30 @@ fn a_spot_inks_icon_converts_it_to_process_and_back() {
     assert_eq!(inks(&app), json!([{"name": "Gold", "print": true, "convertToProcess": false}]));
 }
 
+/// With every ink off the preview is refused, and the inks are still listed: one of them can be turned on again.
+#[test]
+fn the_inks_stay_listed_when_none_is_set_to_print() {
+    for mode in ["separations", "inRipSeparations"] {
+        let (mut app, _) = app();
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "section", json!("Output"));
+        set(&mut app, "output.mode", json!(mode));
+        pump(&mut app);
+        for ink in ["Cyan", "Magenta", "Yellow", "Black"] {
+            press_control(&mut app, json!({"name": ink, "role": "CheckBox"}));
+        }
+        let printed = |app: &VectorcraftApp| {
+            let inks = fields(app)["output"]["inks"].as_array().cloned().unwrap_or_default();
+            inks.iter().map(|ink| (ink["name"].as_str().unwrap().to_string(), ink["print"] == true)).collect::<Vec<_>>()
+        };
+        let off = ["Cyan", "Magenta", "Yellow", "Black"].map(|ink| (ink.to_string(), false));
+        assert_eq!(printed(&app), off, "{mode}");
+        press_control(&mut app, json!({"name": "Black", "role": "CheckBox"}));
+        assert_eq!(printed(&app)[3], ("Black".to_string(), true), "{mode}");
+    }
+}
+
 /// Mode › In-RIP Separations lists the document's inks as Separations does, prints one page a sheet and dims Print as
 /// Bitmap.
 #[test]

@@ -431,6 +431,24 @@ pub fn preview_with_art(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> 
     preview
 }
 
+/// The preview's `documentInks` for settings `p` that [`preview_with_art`] refuses, such as ones
+/// with no ink set to print or with a frequency out of range: the inks with those options, so that
+/// they can be changed. `Null` for composite output.
+pub fn document_inks(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Result<Value> {
+    let state = s.doc()?;
+    let mut settings = saved(&state.doc);
+    if let Some(over @ Value::Object(_)) = p.get("settings") {
+        merge(&mut settings, over);
+    }
+    let set = PrintSettings::deserialize(&settings).map_err(|e| bad("print.preview", format!("print settings: {e}")))?;
+    if !set.output.mode.separates() {
+        return Ok(Value::Null);
+    }
+    // Baking the art for printing keeps its swatches, which the inks come from, so the cached art is enough.
+    let (inks, _) = vectorcraft_pdf::document_inks(&cache.art(state, set.print_layers, &BTreeSet::new()), &set);
+    serde_json::to_value(inks).map_err(|e| EngineError::Other(e.to_string()))
+}
+
 fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<PreviewArtwork> {
     let (result, fallback) = with_lobe_fallback(|| preview_job(s, p, cache));
     let (mut preview, art) = result?;

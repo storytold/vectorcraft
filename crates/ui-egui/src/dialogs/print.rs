@@ -46,7 +46,7 @@ use craft_geom::{Affine, Rect as DRect, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
 use vectorcraft_doc::Unit;
-use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER, PreviewArtCache, preview_with_art};
+use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER, PreviewArtCache, document_inks, preview_with_art};
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
 use vectorcraft_pdf::{
     Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PostScriptLevel, PrintArtboards, PrintDataFormat, PrintImage,
@@ -145,6 +145,8 @@ struct Open {
     image_warning: bool,
     /// The sheet layout and shared artwork for these settings and document.
     preview: Option<(Stamp, ShownPreview)>,
+    /// The document's inks while the preview is refused (`Null`: none to list).
+    refused_inks: Value,
     preview_art: PreviewArtCache,
     links_checked: Option<crate::print::PpdInstant>,
     submission: Option<SubmissionCheck>,
@@ -659,6 +661,7 @@ fn start(
         marks_warning: false,
         image_warning: false,
         preview: None,
+        refused_inks: Value::Null,
         preview_art: Default::default(),
         links_checked: None,
         submission: None,
@@ -1182,7 +1185,7 @@ fn write_summary(
         // The dialog was drawn before this pass, so the next frame shows the new text.
         ctx.request_repaint();
     }
-    let inks = pv.ok().and_then(|v| v.get("documentInks")).cloned().unwrap_or(Value::Null);
+    let inks = pv.map_or(&open.refused_inks, |v| &v["documentInks"]).clone();
     let [pages, options, warnings] = summary_texts(pv, settings, has_doc, open.unit);
     on(dialogs, |p| {
         p.set_field("__summary.pages", pages.into());
@@ -1409,6 +1412,11 @@ fn load_preview(
         if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
             clear_preview_textures(open);
         }
+        open.refused_inks = if result.is_err() {
+            with_trim_inner_lobes(trim & 1 != 0, || document_inks(&app.session, &params, &mut open.preview_art)).unwrap_or_default()
+        } else {
+            Value::Null
+        };
         open.preview_failed = (has_ppd && result.is_err()).then_some(now);
         open.preview = Some((stamp, Arc::new(result)));
     }
@@ -2313,8 +2321,9 @@ fn marks_and_bleed(units: LengthUnits, step: f64) -> Vec<Param> {
     ]
 }
 
-/// The Document Ink table: every ink of the document (the pump writes them into `__inks` from the preview), the spot
-/// inks printing as process included. Nothing but a note unless the output separates into inks and there are some.
+/// The Document Ink table: every ink of the document (the pump writes them into `__inks`, also while the preview is
+/// refused), the spot inks printing as process included. Nothing but a note unless the output separates into inks and
+/// there are some.
 fn ink_table(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut craft::ui::patterns::form_dialogs::CustomContext) -> egui::Response {
     let inks = match fields.get("__inks") {
         Some(FieldValue::Json(v)) => v.as_array().cloned().unwrap_or_default(),

@@ -1045,6 +1045,40 @@ fn in_rip_separations_keep_the_colors_of_a_symbol_that_an_opacity_mask_uses() {
 }
 
 #[test]
+fn an_in_rip_pdf_page_converts_brush_art_with_the_other_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+
+    let green = Paint::solid(Color::cmyk(0.6, 0.0, 0.8, 0.1));
+    let mut d = doc(200.0, 100.0, &[(Rect::new(10.0, 10.0, 190.0, 30.0), green.clone())]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let tip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 8.0)), Appearance::basic(green.clone(), Paint::None, 0.0));
+    let ribbon = BrushKind::Art(ArtBrush { art: tip, colorization: Colorization::None, ..Default::default() });
+    let brushes = [Brush { name: "Ribbon".into(), kind: ribbon }, vectorcraft_brush::find(&d, "3 pt. Round").unwrap()];
+    vectorcraft_brush::store(&mut d, &brushes);
+    for (brush, y) in brushes.iter().zip([50.0, 80.0]) {
+        let mut look = Appearance::basic(Paint::None, green.clone(), 1.0);
+        look.stroke_mut().unwrap().brush = Some(brush.name.clone());
+        let line = Node::path(d.alloc_id(), shapes::line((20.0, y).into(), (180.0, y).into()), look);
+        d.insert(d.default_layer(), 0, line).unwrap();
+    }
+    // Colors of the fill, the brush's own art and the brush that paints with the stroke's color.
+    let painted = |preserve: bool| {
+        let color = json!({"profile": vectorcraft_color::cms::FOGRA51_CMYK, "preserveNumbers": preserve});
+        let report = job(&d, json!({"color": color, "output": {"mode": "inRipSeparations"}}));
+        let page = pages(&report.bytes).remove(0).1;
+        [20.0, 50.0, 80.0].map(|y| {
+            let (_, paint) = page.iter().find(|(r, _)| r.y0 <= y && y <= r.y1).unwrap_or_else(|| panic!("no art at {y}: {page:?}"));
+            paint.color().unwrap()
+        })
+    };
+    let [fill, art, nib] = painted(true);
+    assert_eq!((art, nib), (fill, fill), "every number is kept");
+    let [converted, art, nib] = painted(false);
+    assert_ne!(converted, fill, "the profile converts the fill");
+    assert_eq!((art, nib), (converted, converted), "brush art converts as the fill does");
+}
+
+#[test]
 fn in_rip_separations_need_an_ink_and_only_postscript_asks_for_them() {
     let d = doc(200.0, 100.0, &[(Rect::new(10.0, 10.0, 30.0, 30.0), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)))]);
     let report = job(&d, json!({"output": {"mode": "inRipSeparations"}}));

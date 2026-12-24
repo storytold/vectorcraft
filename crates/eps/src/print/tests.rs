@@ -1171,7 +1171,7 @@ fn over_cyan(fill: Paint) -> Document {
 
 #[test]
 fn an_in_rip_page_asks_the_device_for_its_plates_and_screens() {
-    let d = over(None, &[]);
+    let d = over(Some(Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0))), &[]);
     let output = serde_json::json!({"inks": [{"name": "Magenta", "print": false}, {"name": "Ink", "frequency": 120.0, "angle": 30.0}]});
     let out = in_rip(&d, output.clone(), Level::Three);
     let ps = text(&out);
@@ -1183,6 +1183,8 @@ fn an_in_rip_page_asks_the_device_for_its_plates_and_screens() {
     let default = format!("/Default << /HalftoneType 1 /Frequency 60 /Angle 45 /SpotFunction {SPOT_FUNCTION} /TransferFunction {{}} >>\n");
     assert!(ps.contains(&spot) && ps.contains(&format!("{default}>> sethalftone\n")), "{ps}");
     assert!(!ps.contains("%%PlateColor") && !ps.contains("setscreen"), "one composite page: {ps}");
+    let written = ["\n%%Page: ", "\nshowpage\n", "\n0.5 0 0 0 k\n"].map(|part| ps.matches(part).count());
+    assert_eq!(written, [1, 1, 1], "one page paints the art once: {ps}");
     assert!(out.setting_notes.is_empty(), "{:?}", out.setting_notes);
     // A Level 2 device can lack the list of the plates to make.
     let notes = in_rip(&d, output, Level::Two).setting_notes;
@@ -1199,6 +1201,67 @@ fn a_spot_ink_named_all_has_a_name_of_its_own_in_an_in_rip_request() {
     d.swatches.push(Swatch { name: "All".into(), paint: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), global: true, spot: true });
     let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
     assert!(ps.contains("/SeparationColorNames [(All Spot) cvn]") && ps.contains("\n(All Spot) cvn << /HalftoneType 1"), "{ps}");
+}
+
+#[test]
+fn spot_inks_named_like_halftone_keys_keep_their_screens_on_an_in_rip_page() {
+    let paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let named = |name: &str| Swatch { name: name.into(), paint: paint.clone(), global: true, spot: true };
+    let fill = Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 1.0), swatch: Some("Default".into()), tint: 1.0 };
+    let mut d = over(Some(fill), &[]);
+    d.swatches.clear();
+    d.swatches.extend(["Default", "HalftoneType", "HalftoneName", "HalftoneName Spot"].map(named));
+    let output = serde_json::json!({"inks": [{"name": "Default", "frequency": 120.0, "angle": 30.0}]});
+    let ps = text(&in_rip(&d, output, Level::Three));
+    let names = "/SeparationColorNames [(Default Spot) cvn\n(HalftoneType Spot) cvn\n(HalftoneName Spot 2) cvn\n(HalftoneName Spot) cvn]";
+    assert!(ps.contains(names), "{ps}");
+    let screens = [("Default Spot", 120, 30), ("HalftoneType Spot", 60, 45), ("HalftoneName Spot 2", 60, 45)];
+    for (name, frequency, angle) in screens {
+        assert!(ps.contains(&format!("\n({name}) cvn << /HalftoneType 1 /Frequency {frequency} /Angle {angle} ")), "{name}: {ps}");
+    }
+    assert!(ps.contains("[/Separation (Default Spot) cvn"), "the art is in the ink the request names: {ps}");
+    // A composite page has no halftone dictionary, so the ink keeps its name.
+    let plain = text(&print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap());
+    assert!(plain.contains("[/Separation (Default) cvn"), "{plain}");
+}
+
+#[test]
+fn a_canceled_in_rip_page_stops_between_the_plates_of_its_images() {
+    use std::{cell::RefCell, rc::Rc};
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+
+    let mut d = over(None, &[]);
+    for (key, amount) in [("first", 11), ("second", 97)] {
+        let plate = |name: &str, cmyk| InkPlate { name: name.into(), cmyk, data: vec![amount, 192] };
+        let plates = vec![plate("Cyan", [1.0, 0.0, 0.0, 0.0]), plate("Black", [0.0, 0.0, 0.0, 1.0])];
+        d.images.insert(key.into(), ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap());
+        let im = ImageObject {
+            key: key.into(),
+            width: 2,
+            height: 1,
+            xf: Affine::translate((10.0, 10.0)) * Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        d.insert(d.default_layer(), 0, n).unwrap();
+    }
+    let black = DeviceInk { name: "Black".into(), spot: false, print: true, frequency: 60.0, angle: 45.0 };
+    let job = PrintJob { device_inks: vec![black], ..PrintJob::default() };
+    let (token, steps) = (CancelToken::new(), Rc::new(RefCell::new(Vec::new())));
+    let sink: ProgressSink = {
+        let (token, steps) = (token.clone(), steps.clone());
+        Rc::new(move |_, _, what| {
+            steps.borrow_mut().push(what.to_string());
+            token.cancel();
+        })
+    };
+    let out = scope(&token, Some(sink), || print(&[page(&d, None)], &[0], &job));
+    assert!(out.is_err(), "a canceled job writes no file");
+    assert_eq!(*steps.borrow(), ["Reading image plates"], "no plate is read after the first");
 }
 
 #[test]

@@ -17,6 +17,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
 
+use crate::print::HALFTONE_KEYS;
 use crate::print::fonts::{FontJob, UsedGlyphs, font_name};
 use crate::ps::{self, clip_op, fill_op, push_nums, push_path};
 use crate::{EpsOptions, Level, Overprint};
@@ -265,9 +266,10 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 
 /// The colorant name spot swatch `name` of `doc` is written under: its own name, except that `All`
 /// (every plate in PostScript) and `None` (no plate) become `All Spot` and `None Spot`, numbered
-/// `All Spot 2`, `All Spot 3`, … past the names of the document's spot swatches.
-pub(crate) fn colorant_name(doc: &Document, name: &str) -> String {
-    if name != "All" && name != "None" {
+/// `All Spot 2`, `All Spot 3`, … past the names of the document's spot swatches. On a page that the
+/// output device separates (`in_rip`) the names in [`HALFTONE_KEYS`] change the same way.
+pub(crate) fn colorant_name(doc: &Document, name: &str, in_rip: bool) -> String {
+    if name != "All" && name != "None" && !(in_rip && HALFTONE_KEYS.contains(&name)) {
         return name.to_string();
     }
     let taken = |c: &str| doc.swatches_iter().any(|s| s.spot && s.name == c);
@@ -344,6 +346,9 @@ pub(crate) struct Scene<'a> {
     plate: bool,
     /// The output device separates the page into inks ([`Self::in_rip`]).
     in_rip: bool,
+    /// The job was canceled while the plates of an image were read: nothing more is drawn, and
+    /// [`crate::print::print`] discards the page.
+    canceled: bool,
     /// The gradient being painted overprints on a plate, or in one ink of a page that the output
     /// device separates: where it is paper white it puts none of the plate's ink down, and the
     /// plate below it is left as it is ([`Self::inked_spans`]).
@@ -396,6 +401,7 @@ impl<'a> Scene<'a> {
             undistorted_groups: false,
             plate: false,
             in_rip: false,
+            canceled: false,
             keep_below: false,
             overprinting: false,
             brush_overprints: false,
@@ -574,7 +580,7 @@ impl<'a> Scene<'a> {
             self.setup.push_str("/All /DeviceCMYK {dup dup dup}");
             "All".to_string()
         } else {
-            let colorant = colorant_name(self.doc, name);
+            let colorant = colorant_name(self.doc, name, self.in_rip);
             let [c, m, y, k] = cmyk.map(|v| ps::num(f64::from(v)));
             let _ = write!(self.setup, "{} cvn /DeviceCMYK {{dup {c} mul exch dup {m} mul exch dup {y} mul exch {k} mul}}", ps::string(&colorant));
             colorant
@@ -677,7 +683,7 @@ impl<'a> Scene<'a> {
     // ---------- objects ----------
 
     fn node(&mut self, n: &Node, force: bool) {
-        if !force && !n.visible {
+        if self.canceled || (!force && !n.visible) {
             return;
         }
         // An object at opacity 0 draws nothing; EPS has no opacity, so writing it would paint it.
@@ -1505,7 +1511,7 @@ impl<'a> Scene<'a> {
         }
         let mut colorants: Vec<String> = process.iter().map(|&i| PROCESS[i].to_string()).collect();
         let mut weights: Vec<[f32; 4]> = process.iter().map(|&i| [0, 1, 2, 3].map(|j| if i == j { 1.0 } else { 0.0 })).collect();
-        let spots: Vec<String> = names.iter().map(|n| colorant_name(self.doc, n)).collect();
+        let spots: Vec<String> = names.iter().map(|n| colorant_name(self.doc, n, self.in_rip)).collect();
         for (i, name) in spots.iter().enumerate() {
             if PROCESS.contains(&name.as_str()) || name == "All" || name == "None" || spots[..i].contains(name) {
                 return None;
@@ -2288,7 +2294,11 @@ impl<'a> Scene<'a> {
                 if self.in_rip && blob.is_some_and(|b| !b.spot_plates().is_empty()) {
                     self.warn(DCS_SPOTS);
                 }
-                let code = match blob.filter(|_| self.in_rip).and_then(ImageBlob::separated) {
+                let Ok(plates) = blob.filter(|_| self.in_rip).map_or(Ok(None), ImageBlob::separated_cancellable) else {
+                    self.canceled = true;
+                    return;
+                };
+                let code = match plates {
                     Some(plates) => self.encode_plates(&plates),
                     None => self.decode_image(blob).and_then(|img| self.encode_image(img.as_raw(), img.width(), img.height())),
                 };
