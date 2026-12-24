@@ -323,6 +323,92 @@ fn tiny_art_in_an_enlarged_tile_keeps_its_place_on_the_page() {
     }
 }
 
+/// Type, images and a freeform gradient whose own scale is too small to see are drawn in a tile that
+/// enlarges them, and not on the page.
+#[test]
+fn art_at_a_very_small_scale_is_written_in_an_enlarged_tile() {
+    type Kind = (&'static str, fn(&mut Document) -> Node, &'static str);
+    let kinds: [Kind; 4] = [
+        (
+            "type",
+            |_| {
+                let style = vectorcraft_doc::CharStyle { size: 8.0, fill: red(), ..Default::default() };
+                let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "I", style);
+                t.xf = Affine::translate((2e-7, 9e-7)) * Affine::scale(1.234_5e-7);
+                Node::new(NodeId(0), NodeKind::Text(Box::new(t)))
+            },
+            "[0.00000012345 0 0 0.00000012345 ",
+        ),
+        ("an image", |d| pic_node(d, Pic::Placed, 0.0, 0.0, 1e-7), "[0.0000008 0 0 0.0000008 0 0] cm\n"),
+        ("a colorized image", |d| pic_node(d, Pic::Colorized, 0.0, 0.0, 1.25e-7), "[0.000000375 0 0 0.000000125 0 0] cm\n"),
+        (
+            "a freeform gradient",
+            |d| freeform_square(d, 0.0, 0.0, 9e-7, Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255)),
+            "[0.0000009 0 0 0.0000009 0 0] cm\n",
+        ),
+    ];
+    for (name, art, matrix) in kinds {
+        // On the page the art is too small to see: the page's own matrix is the only one.
+        let mut d = image_doc_with(|d| vec![art(d)]);
+        assert_eq!(page_of(&d, &opts(&d)).matches(" cm\n").count(), 1, "{name} on the page");
+        let art = art(&mut d);
+        let mut def = PatternDef::new("Tile", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 1e-6, 1e-6);
+        d.patterns.push(def);
+        let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(1e8) };
+        let square = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), paint, Paint::None, 0.0);
+        d.insert(Some(d.layers[0].id), usize::MAX, square).unwrap();
+        let page = page_of(&d, &opts(&d));
+        assert!(page.contains(matrix), "{name}: {page}");
+    }
+}
+
+/// A scale too small for four decimals is written with its digits also where the art is not enlarged
+/// enough for more decimals, so no matrix is flat.
+#[test]
+fn a_small_scale_in_a_slightly_enlarged_tile_is_not_written_as_zero() {
+    let mut d = image_doc_with(|_| vec![]);
+    let art = pic_node(&mut d, Pic::Placed, 0.0, 0.0, 6.25e-8);
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(art)]));
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(5.0) };
+    let square = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 1e-3, 1e-3)), paint, Paint::None, 0.0);
+    d.insert(Some(d.layers[0].id), usize::MAX, square).unwrap();
+    let page = page_of(&d, &opts(&d));
+    assert!(page.contains("[0.0000005 0 0 0.0000005 0 0] cm\n"), "{page}");
+}
+
+/// Dashes too short to draw at their own size leave a line solid, as on the canvas.
+#[test]
+fn dashes_too_short_to_draw_are_left_out_of_an_enlarged_tile() {
+    // The tile's line 2 pt wide on the page, and one drawn a million times as large as it is stored.
+    for (scale, length, dashes) in [(1.0, 1e-6, " M [] 0 d\n"), (1e6, 1e-6, " M [] 0 d\n"), (1e6, 2e-6, " M [0.000002 0.000002 ] 0 d\n")] {
+        let mut d = tiled(stroked, Affine::scale(scale));
+        let mut line = stroked(&mut d);
+        line.transform(Affine::scale(1.0 / scale), true);
+        let stroke = line.appearance.stroke_mut().unwrap();
+        (stroke.width, stroke.dash) = (2.0 / scale, Some(Dash { pattern: vec![length; 2], ..Default::default() }));
+        d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap().art = vec![Arc::new(line)];
+        let page = page_of(&d, &opts(&d));
+        assert!(page.contains(dashes), "dashes of {length} pt at {scale}: {page}");
+    }
+}
+
+/// A legacy file writes such type at its size on the page.
+#[test]
+fn a_legacy_file_keeps_type_at_a_very_small_scale_in_an_enlarged_tile() {
+    let art = |_: &mut Document| {
+        let style = vectorcraft_doc::CharStyle { size: 40.0, fill: red(), ..Default::default() };
+        let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "I", style);
+        t.xf = Affine::translate((3e-7, 9e-7)) * Affine::scale(1e-7 / 4.0);
+        Node::new(NodeId(0), NodeKind::Text(Box::new(t)))
+    };
+    let mut d = tiled(art, Affine::scale(4e7));
+    d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap().tile = Rect::new(0.0, 0.0, 1e-6, 1e-6);
+    let image = render_artboard(&legacy(&d));
+    let red = (0..80 * 80).filter(|at| matches!(image.over_white(at % 80, at / 80), [230..=255, 0..=25, 0..=25])).count();
+    assert!(red > 0, "the type shows");
+}
+
 /// A tile of 100,000,000 pt drawn at a very small scale is as large on the page as any other.
 #[test]
 fn a_huge_tile_at_a_very_small_scale_is_written() {

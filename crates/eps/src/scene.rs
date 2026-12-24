@@ -652,12 +652,24 @@ impl<'a> Scene<'a> {
         ps::push_nums_places(&mut self.body, vs, places);
     }
 
-    /// Append the operator that draws what follows through `a` ([`Self::places`]).
+    /// Append the operator that draws what follows through `a` ([`Self::places`]). A small scale keeps
+    /// its digits, and so does any scale in enlarged art.
     fn push_matrix(&mut self, a: Affine) {
+        if self.places() > ps::PLACES || a.determinant().abs() < 1e-6 {
+            ps::push_placement(&mut self.body, a);
+            self.line(" cm");
+            return;
+        }
         self.body.push('[');
         self.push_nums(&a.as_coeffs());
         self.body.pop();
         self.line("] cm");
+    }
+
+    /// Can art be drawn through `a` here? A map too small for that ([`invertible`]) is drawn in a tile
+    /// whose placement enlarges it.
+    fn draws_through(&self, a: Affine) -> bool {
+        invertible(a) || (a.inverse().is_finite() && invertible(self.placed * a))
     }
 
     // ---------- colour ----------
@@ -1351,7 +1363,9 @@ impl<'a> Scene<'a> {
         let _ = write!(s, " w {cap} J {join} j ");
         ps::push_num(s, if st.miter_limit.is_finite() { st.miter_limit.max(1.0) } else { 10.0 });
         s.push_str(" M [");
-        let dash = st.dash.as_ref().filter(|d| d.is_dashed());
+        // Dashes that would all be written as 0 are no dash array: the line is solid.
+        let least = 0.5 * 10f64.powi(-(places as i32));
+        let dash = st.dash.as_ref().filter(|d| d.is_drawn() && d.pattern.iter().any(|v| *v > least));
         if let Some(d) = dash {
             ps::push_nums_places(s, &d.pattern, places);
         }
@@ -1389,7 +1403,7 @@ impl<'a> Scene<'a> {
     /// Type as glyph outlines with their underline and strikethrough bars: the object's own fills
     /// and strokes below and above the characters, each run's fill and stroke in text space.
     fn text(&mut self, n: &Node, t: &TextObject) {
-        if !invertible(t.xf) {
+        if !self.draws_through(t.xf) {
             return;
         }
         // The type path's own fills and strokes paint behind the characters.
@@ -2218,7 +2232,7 @@ impl<'a> Scene<'a> {
         }
         let b = raster.bounds;
         let place = Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(b.width(), b.height());
-        if !invertible(place) {
+        if !self.draws_through(place) {
             return None;
         }
         let image = self.encode_image(&raster.rgba, raster.width.into(), raster.height.into())?;
@@ -2266,7 +2280,7 @@ impl<'a> Scene<'a> {
             return;
         }
         let place = Affine::translate(area.origin().to_vec2()) * Affine::scale_non_uniform(area.width(), area.height());
-        if !invertible(place) {
+        if !self.draws_through(place) {
             return;
         }
         if self.size().saturating_add(64) > self.max_body {
@@ -2426,7 +2440,7 @@ impl<'a> Scene<'a> {
     /// by `xf` (each image file encoded once).
     fn image(&mut self, key: &str, blob: Option<&ImageBlob>, width: u32, height: u32, xf: Affine) {
         let place = xf * Affine::scale_non_uniform(f64::from(width.max(1)), f64::from(height.max(1)));
-        if !invertible(place) {
+        if !self.draws_through(place) {
             return;
         }
         let encoded = match self.images.get(key) {
@@ -2483,7 +2497,7 @@ impl<'a> Scene<'a> {
     /// make it clear.
     fn colorized_image(&mut self, im: &vectorcraft_doc::ImageObject, blob: Option<&ImageBlob>, paint: &Paint, overprint: bool, opaque: bool) {
         let place = im.xf * Affine::scale_non_uniform(f64::from(im.width.max(1)), f64::from(im.height.max(1)));
-        if !invertible(place) {
+        if !self.draws_through(place) {
             return;
         }
         match overprint.then(|| self.overprint_passes(paint)).flatten() {
@@ -2776,7 +2790,7 @@ impl<'a> Scene<'a> {
     /// Draw the image of `codes[i]` on the unit square mapped by `place`. Its operators go in when
     /// the page is finished ([`Self::page`]), once it is known how many placements draw it.
     fn place_image(&mut self, i: usize, place: Affine) -> bool {
-        if !invertible(place) {
+        if !self.draws_through(place) {
             return false;
         }
         let Some(code) = self.codes.get(i) else { return false };

@@ -579,10 +579,11 @@ impl StandInSearch<'_> {
             && n.children().into_iter().flatten().all(|c| Self::boxed(c))
     }
 
-    /// Whether the clipping path `path`, which has no effects, clips to no area at all.
-    fn clips_all(path: &Node) -> bool {
+    /// Whether the clipping path `path`, which has no effects, has a part with no shape as large as
+    /// `extent`. One without an area hides all that it clips.
+    fn clips_below(path: &Node, extent: Extent) -> bool {
         let parts = path.clip_parts(None);
-        parts.is_empty() || parts.iter().any(|shapes| !shapes.iter().any(|(shape, _)| has_area(shape)))
+        parts.is_empty() || parts.iter().any(|shapes| !shapes.iter().any(|(shape, _)| extent.fits(shape)))
     }
 
     /// Whether `n` has a shape for its fills and strokes to paint, at least as large as `extent`. A
@@ -595,15 +596,14 @@ impl StandInSearch<'_> {
         let outlined = outlined || changed || n.is_compound_shape();
         let has = |p: &craft_geom::PathData| match extent {
             Extent::Point => p.subpaths.iter().any(|s| !s.anchors.is_empty()),
-            Extent::Line => has_length(&p.to_bezpath()),
-            Extent::Area => has_area(&p.to_bezpath()),
+            _ => extent.fits(&p.to_bezpath()),
         };
         match &n.kind {
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => false,
             NodeKind::Path { path, .. } => has(path),
             NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(has),
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
-                children.first().is_some_and(|c| c.has_clip_shapes() && !(extent == Extent::Area && Self::boxed(c) && Self::clips_all(c)))
+                children.first().is_some_and(|c| c.has_clip_shapes() && !(extent != Extent::Point && Self::boxed(c) && Self::clips_below(c, extent)))
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().filter(|c| c.visible).any(|c| {
                 let changed = c.appearance.items.iter().any(|i| any_shown(i.effects()));
@@ -636,12 +636,13 @@ impl StandInSearch<'_> {
         // A row on an image draws only with a shape of its own ([`crate::overprint::image_row_draws`]).
         let image = matches!(n.kind, NodeKind::Image(_));
         let reshaped = self.reshaped;
+        // A stroke whose brush the document doesn't have is drawn plain.
+        let brushed = self.brushed;
+        let brushed = |s: &StrokeLayer| s.brush.is_some() && brushed(s);
         // How large a shape row `i` needs to paint. A plain stroke draws a dot at a point, with a
         // butt cap none.
         let extent = |i: &AppearanceItem| match i {
-            AppearanceItem::Stroke(s) if s.cap == LineCap::Butt && s.brush.is_none() && s.start_arrow.is_none() && s.end_arrow.is_none() => {
-                Extent::Line
-            }
+            AppearanceItem::Stroke(s) if s.cap == LineCap::Butt && !brushed(s) && s.start_arrow.is_none() && s.end_arrow.is_none() => Extent::Line,
             i if i.is_fill() => Extent::Area,
             _ => Extent::Point,
         };
@@ -650,7 +651,7 @@ impl StandInSearch<'_> {
                 && i.opacity() > 0.0
                 && drawn
                 && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
-                && (reshaped || any_shown(i.effects()) || Self::shaped(n, extent(i), true))
+                && (reshaped || any_shown(i.effects()) || Self::shaped(n, extent(i), false))
                 && (!image || i.effects().iter().any(crate::Effect::gives_image_shape))
         };
         for i in items.iter().filter(shows) {
@@ -659,7 +660,7 @@ impl StandInSearch<'_> {
             match i.paint() {
                 Paint::None if self.plate && i.overprint() => return shown(Paint::None, 1.0),
                 Paint::None => {}
-                _ if matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && (self.brushed)(s)) => self.other = true,
+                _ if matches!(i, AppearanceItem::Stroke(s) if brushed(s)) => self.other = true,
                 p @ Paint::Solid { .. } => return shown(p.clone(), 1.0),
                 // A freeform gradient with points of its own is drawn from them, not from its stops.
                 Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && g.has_freeform_points() => {
@@ -697,7 +698,7 @@ impl StandInSearch<'_> {
                     return None;
                 }
                 // So does a clipping path without an area, whose stroke still shows.
-                if !self.reshaped && Self::boxed(path) && Self::clips_all(path) {
+                if !self.reshaped && Self::boxed(path) && Self::clips_below(path, Extent::Area) {
                     return paint.stroke.and_then(|s| self.object(&s, clip));
                 }
                 let area = match (path.clip_shapes_box(&|n| n.geometric_bounds()).filter(|_| Self::boxed(path)), clip) {
@@ -731,6 +732,17 @@ enum Extent {
     Point,
     Line,
     Area,
+}
+
+impl Extent {
+    /// Whether `path` is at least this large.
+    fn fits(self, path: &BezPath) -> bool {
+        match self {
+            Self::Point => !path.elements().is_empty(),
+            Self::Line => has_length(path),
+            Self::Area => has_area(path),
+        }
+    }
 }
 
 /// Whether one of the contours of `path` leaves the point it starts at.
@@ -5843,7 +5855,20 @@ mod tests {
         for (cap, want) in [(LineCap::Butt, &red), (LineCap::Round, &blue), (LineCap::Square, &blue)] {
             let mut dot = path("M5 5L5 5M8 5L8 5", &Paint::None, &blue);
             dot.appearance.stroke_mut().unwrap().cap = cap;
-            assert_eq!(&stand_in(dot), want, "the stroke of points with the cap {cap:?}");
+            // So does one whose brush the document doesn't have, which is drawn plain.
+            let mut unbrushed = dot.clone();
+            unbrushed.appearance.stroke_mut().unwrap().brush = Some("Missing".into());
+            for dot in [dot, unbrushed] {
+                assert_eq!(&stand_in(dot), want, "the stroke of points with the cap {cap:?}");
+            }
+        }
+        // The stroke of a clip group runs along its clipping path, which needs a length for a butt cap.
+        for (frame, cap, want) in [("M5 5L5 5", LineCap::Butt, &red), ("M5 5L5 5", LineCap::Round, &blue), ("M0 5L10 5", LineCap::Butt, &blue)] {
+            let children = vec![Arc::new(path(frame, &Paint::None, &Paint::None)), Arc::new(path("M0 0H10V10H0Z", &blue, &Paint::None))];
+            let mut group = Node::new(NodeId(2), NodeKind::Group { children, clip: true });
+            group.appearance = Appearance::basic(Paint::None, blue.clone(), 1.0).into();
+            group.appearance.stroke_mut().unwrap().cap = cap;
+            assert_eq!(&stand_in(group), want, "the stroke of a group clipped by {frame} with the cap {cap:?}");
         }
         // A template layer is not drawn.
         let mut layer = Node::layer(NodeId(6), "Template", crate::LayerColor::Preset(0));
@@ -5874,6 +5899,10 @@ mod tests {
         }
         // Symbols and images give it a shape in a compound shape or under an effect.
         let symbol = Arc::new(Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY }));
+        // Beside a line in a plain group they add nothing for its fill to paint.
+        let unpainted = Arc::new(path("M0 0L10 0", &Paint::None, &Paint::None));
+        let beside = Node { appearance: line().appearance.clone(), ..Node::group(NodeId(3), vec![unpainted, symbol.clone()]) };
+        assert_eq!(stand_in(beside), red, "the fill of a group of a line and a symbol");
         let inner = Arc::new(Node::group(NodeId(4), vec![symbol]));
         let mut outer = Node { appearance: line().appearance.clone(), ..Node::group(NodeId(3), vec![inner]) };
         assert_eq!(stand_in(outer.clone()), red, "the fill of a group of a symbol");
