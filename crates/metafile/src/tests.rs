@@ -649,6 +649,26 @@ fn what_a_straight_clipping_path_clips_is_left_out() {
     }
 }
 
+/// A blue path on the region, with a fill and a stroke, clips a red rectangle. The path is written
+/// either way. Without clips, the note about clipping masks is given only when the rectangle is
+/// written too.
+#[test]
+fn a_painted_clip_on_the_region_gives_the_clipping_note_only_with_clipped_art() {
+    for (left, written) in [(30.0, true), (220.0, false)] {
+        let clip = path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), blue(), blue(), 2.0);
+        let member = path(shapes::rectangle(Rect::new(left, 10.0, left + 60.0, 60.0)), red(), Paint::None, 0.0);
+        let d = doc_with(200.0, 100.0, vec![Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]);
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let fills = fills(&ops);
+            assert!(fills.iter().any(|(_, rgb)| *rgb == [0, 0, 255]), "the clipping path's fill, from {left}, clipping={clipping}: {ops:?}");
+            assert_eq!(fills.iter().any(|(_, rgb)| *rgb == [255, 0, 0]), written, "from {left}, clipping={clipping}: {ops:?}");
+            let noted = warnings.iter().any(|w| w.contains("clipping masks"));
+            assert_eq!(noted, written && !clipping, "from {left}, clipping={clipping}: {warnings:?}");
+        }
+    }
+}
+
 /// EMF reports the stroke lobes baked into the clipping path of a clip group only when it writes art
 /// inside that path. Unpainted area type whose frame is off the region and whose glyphs reach onto it
 /// clips a rectangle on the region, or one off it. A brushed path off the region, whose nib stops
@@ -838,6 +858,28 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
             // No clipped art is written, so nothing is written unclipped.
             assert!(!warnings.iter().any(|w| w.contains("clipping masks")), "{what}, clipping={clipping}: {warnings:?}");
         }
+    }
+}
+
+/// Type in a clip group whose clipping path is off the region shows nothing on it, so a format
+/// without clipping leaves it out too, even when a miter spike would reach the region without the clip.
+#[test]
+fn clipped_type_whose_clip_is_off_the_region_is_not_written() {
+    for (clip, symbol) in [(false, false), (true, false), (false, true), (true, true)] {
+        let style = CharStyle { fill: red(), stroke: blue(), stroke_width: 8.0, stroke_miter_limit: 10.0, ..CharStyle::default() };
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        let square = path(shapes::rectangle(Rect::new(-90.0, 0.0, -20.0, 90.0)), Paint::None, Paint::None, 0.0);
+        let children = vec![Arc::new(square), Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t))))];
+        let mut n = Node::new(NodeId(0), NodeKind::Group { children, clip });
+        let mut d = Document::new(100.0, 100.0);
+        if symbol {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(n) });
+            n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+        }
+        add(&mut d, n);
+        let art = painted_layers(&d, d.artboards[0].rect).unwrap();
+        let written = art.layers.iter().any(|(_, painted)| !painted.is_empty());
+        assert_eq!(written, !clip, "clip: {clip}, symbol: {symbol}: {:?}", art.layers);
     }
 }
 

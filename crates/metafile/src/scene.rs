@@ -105,6 +105,16 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
+/// The `outline` of a clipping path ([`vectorcraft_effects::clip_outline_for_output`]) if it shows
+/// the art it clips, in `region` when one is given, and whether making it kept a stroke's inner
+/// lobes, which is not reported here. Nothing to clip by hides the clipped art (as on the canvas),
+/// and so does an outline that encloses no area.
+fn shown_clip(region: Option<Rect>, outline: impl FnOnce() -> Option<(BezPath, FillRule)>) -> (Option<(BezPath, FillRule)>, bool) {
+    let (outline, lobes) = stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(outline));
+    let shows = |path: &BezPath| vectorcraft_effects::preview::encloses_area(path) && region.is_none_or(|r| overlaps(path.bounding_box(), r));
+    (outline.filter(|(path, _)| shows(path)), lobes)
+}
+
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
     let [r, g, b, _] = c.to_rgba8(1.0);
     [r, g, b]
@@ -425,12 +435,9 @@ impl<'a> Scene<'a> {
             self.node(background, false);
         }
         // The stroke lobes baked into the outline are reported once art is written inside it.
-        let (outline, lobes) = stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(|| vectorcraft_effects::clip_outline_for_output(first)));
-        // Nothing to clip by hides the clipped art (as on the canvas), and so does an outline that encloses no
-        // area or is off the region.
-        let shows =
-            |path: &BezPath| vectorcraft_effects::preview::encloses_area(path) && (self.whole_tiles || overlaps(path.bounding_box(), self.region));
-        if let Some((path, rule)) = outline.filter(|(path, _)| shows(path)) {
+        let region = (!self.whole_tiles).then_some(self.region);
+        let (outline, lobes) = shown_clip(region, || vectorcraft_effects::clip_outline_for_output(first));
+        if let Some((path, rule)) = outline {
             let start = self.painted;
             let outer_crop = self.crop;
             if self.clips {
@@ -497,9 +504,9 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// A path's fills and strokes, in paint order. `off`: the path's visual box, which holds all of
-    /// them but brush art, is off the region, so only brush art is written. One
-    /// without a paint draws nothing, not even its brush art, and gives no warning.
+    /// A path's fills and strokes, in paint order. One without a paint draws nothing, not even its
+    /// brush art, and gives no warning. `off`: the path's visual box, which holds all of them but
+    /// brush art, is off the region, so only brush art is written.
     fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule, off: bool) {
         if bp.elements().is_empty() {
             return;
@@ -989,6 +996,24 @@ mod merge_tests {
         two.extend(poly(&[(5.0, 5.0), (6.0, 5.0), (6.0, 6.0)]));
         assert!(convex_polygon(&two).is_none(), "two figures");
         assert!(convex_polygon(&poly(&[(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)])).is_none(), "a line");
+    }
+
+    /// Testing whether a clipping outline reaches the region reports no kept stroke lobes, whether
+    /// it does or not.
+    #[test]
+    fn testing_a_clip_against_the_region_reports_no_lobes() {
+        let region = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for (x, reaches) in [(50.0, true), (150.0, false)] {
+            let ((shown, lobes), reported) = stroke::with_lobe_fallback(|| {
+                shown_clip(Some(region), || {
+                    stroke::note_lobe_fallback();
+                    Some((poly(&[(x, 10.0), (x + 40.0, 10.0), (x + 40.0, 40.0)]), FillRule::NonZero))
+                })
+            });
+            assert_eq!(shown.is_some(), reaches, "x={x}");
+            assert!(lobes, "x={x}");
+            assert!(!reported, "x={x}");
+        }
     }
 
     /// A tile whose fill reaches past its clip keeps the clip, so the tiles aren't merged.

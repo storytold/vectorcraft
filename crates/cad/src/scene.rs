@@ -520,11 +520,11 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
-/// Does the clipping path `clip` show the art it clips, in `region` when one is given? Without an
-/// outline that encloses an area it clips to nothing.
-fn clip_shows(clip: &Node, region: Option<Rect>) -> bool {
-    let outline = stroke::without_lobe_fallback(|| vectorcraft_effects::clip_outline(clip));
-    outline.is_some_and(|(path, _)| vectorcraft_effects::preview::encloses_area(&path) && region.is_none_or(|r| overlaps(path.bounding_box(), r)))
+/// Does a clipping path with this `outline` ([`vectorcraft_effects::clip_outline`]) show the art it
+/// clips, in `region` when one is given? Without an outline that encloses an area it clips to
+/// nothing. Making the outline here reports no stroke lobes, as nothing is written from it.
+fn clip_shows(region: Option<Rect>, outline: impl FnOnce() -> Option<(BezPath, FillRule)>) -> bool {
+    stroke::without_lobe_fallback(outline).is_some_and(|(path, _)| vectorcraft_effects::preview::encloses_area(&path) && region.is_none_or(|r| overlaps(path.bounding_box(), r)))
 }
 
 /// The layer flags art inherits from the layers around it.
@@ -910,7 +910,7 @@ impl<'a> Scene<'a> {
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
-        if clip_shows(first, self.o.crop.then_some(self.o.region)) {
+        if clip_shows(self.o.crop.then_some(self.o.region), || vectorcraft_effects::clip_outline(first)) {
             if let Some(f) = &paint.fill {
                 self.node(f, false);
             }
@@ -1114,9 +1114,9 @@ impl<'a> Scene<'a> {
         name
     }
 
-    /// A path's fills and strokes, in paint order. `off`: the path's visual box, which holds all of
-    /// them but brush art, is off the region, so only brush art is written. One
-    /// without a paint draws nothing, not even its brush art.
+    /// A path's fills and strokes, in paint order. One without a paint draws nothing, not even its
+    /// brush art. `off`: the path's visual box, which holds all of them but brush art, is off the
+    /// region, so only brush art is written.
     fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule, off: bool) {
         if bp.elements().is_empty() {
             return;
@@ -1795,6 +1795,24 @@ fn failed_trimmed_stroke_outline_writes_a_line_and_warning() {
         assert!(lines.as_chunks::<2>().0.iter().any(|[code, value]| code.trim() == "0" && *value == entity));
         assert!(out.warnings.iter().any(|w| w == STROKE_TRIMMED_LOBES_FALLBACK));
         assert_eq!(out.warnings.iter().any(|w| w == STROKE_TRIMMED_LOBES), paints_lobes, "{version:?}");
+    }
+}
+
+/// Testing whether a clipping outline reaches the region reports no kept stroke lobes, whether it
+/// does or not.
+#[cfg(test)]
+#[test]
+fn testing_a_clip_against_the_region_reports_no_lobes() {
+    let region = Rect::new(0.0, 0.0, 100.0, 100.0);
+    for (x, reaches) in [(50.0, true), (150.0, false)] {
+        let (reached, reported) = stroke::with_lobe_fallback(|| {
+            clip_shows(Some(region), || {
+                stroke::note_lobe_fallback();
+                Some((Rect::new(x, 10.0, x + 40.0, 40.0).to_path(0.1), FillRule::NonZero))
+            })
+        });
+        assert_eq!(reached, reaches, "x={x}");
+        assert!(!reported, "x={x}");
     }
 }
 

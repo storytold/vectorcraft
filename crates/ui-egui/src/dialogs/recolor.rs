@@ -154,7 +154,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Model;
 use vectorcraft_color::harmony::{self, Harmony, move_on_wheel};
-use vectorcraft_color::recolor::{ColorKey, GlobalAdjust, Method};
+use vectorcraft_color::recolor::{ColorKey, GlobalAdjust, Method, unrounded};
 use vectorcraft_color::{Color, hsb_to_rgb, keep_model};
 use vectorcraft_doc::Selection as ArtworkSelection;
 use vectorcraft_engine::cmd::color_value;
@@ -2939,7 +2939,8 @@ fn link_rewritten(app: &VectorcraftApp, links: &RowLinks, w: &vectorcraft_color:
 /// The names of the color group's global swatches that OK's rewrite (`groupColors` of
 /// [`apply_params`]) gives a color other than their own, as `recolor.apply` reads it: each color
 /// takes the Global Adjust and, with Limit to Library, the library's nearest color (`palette`);
-/// `"keep"` and a removed color give none. Art whose row picked such a swatch links nothing.
+/// `"keep"`, the key of the swatch's own color and a removed color give none. Art whose row picked
+/// such a swatch links nothing.
 fn rewritten_to_another(app: &VectorcraftApp, d: &Fields, palette: Option<&vectorcraft_color::recolor::Palette>) -> Vec<String> {
     let p = apply_params(d);
     let (Some(group), Some(colors)) = (p["group"].as_str(), p["groupColors"].as_array()) else { return Vec::new() };
@@ -2952,7 +2953,7 @@ fn rewritten_to_another(app: &VectorcraftApp, d: &Fields, palette: Option<&vecto
         .zip(colors)
         .filter(|((w, own), v)| {
             let new = color_value(v).filter(|_| v.as_str() != Some("keep")).map(|c| adjust.apply(c));
-            let new = new.map(|c| palette.map_or(c, |pl| pl.nearest(c)));
+            let new = new.map(|c| unrounded(palette.map_or(c, |pl| pl.nearest(c)), *own));
             w.global && !w.is_reserved() && new.is_some_and(|c| doc.linked_color(c, w.spot) != doc.linked_color(*own, w.spot))
         })
         .map(|((w, _), _)| w.name.clone())
