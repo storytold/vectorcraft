@@ -316,7 +316,7 @@ impl WrittenStep {
     /// journaled, and while an action records the status bar says why. The recording's limits are
     /// checked as for a dialog's commit ([`after_journaled_edit`]).
     pub(crate) fn journal(self, app: &mut VectorcraftApp) {
-        if recording_id(app) != self.recording {
+        if recording_id(app) != self.recording || app.background.unrecorded {
             return;
         }
         let changed = self.made_at.is_some_and(|snapshot| snapshot.changed(app));

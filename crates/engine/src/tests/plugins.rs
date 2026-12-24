@@ -977,7 +977,7 @@ fn a_piece_s_own_stroke_counts_in_the_bounds_of_what_is_drawn() {
     assert!(bounds(&s, id).x1 >= 50.0, "{:?}", bounds(&s, id));
 
     let blurred = rect(&mut s, -300.0, "#ff0000");
-    run(&mut s, "paint.setStroke", json!({"ids": [blurred.0], "color": "#0000ff", "width": 1}));
+    run(&mut s, "paint.setStroke", json!({"ids": [blurred.0], "color": "#0000ff"}));
     let stroke = node(&s, blurred).appearance.items.iter().position(|i| !i.is_fill()).unwrap();
     run(&mut s, "effect.apply", json!({"ids": [blurred.0], "effect": "plugin.test.engine.widestroke", "item": stroke}));
     run(&mut s, "effect.apply", json!({"ids": [blurred.0], "effect": "blur.gaussian", "params": {"radius": 10}, "item": stroke}));
