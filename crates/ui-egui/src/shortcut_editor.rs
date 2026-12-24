@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::file_asks::{self, Owner};
 use crate::i18n::LangExt as _;
-use crate::keymap::{command_of, entry_key, read_entries, stored, stored_key};
+use crate::keymap::{command_of, entry_key, in_known_scope, read_entries, stored, stored_key};
 use crate::menus::Node;
 use crate::shortcut_sheet::PageSize;
 use crate::type_editing::{TypeEditorCommand, copied_command};
@@ -1766,9 +1766,9 @@ fn restore_defaults(overrides: &mut Overrides, emptied: &[String], p: craft::key
 
 /// Moves the entries of a set for the Type tool's copies of app commands ([`copied_command`]), which
 /// Keyboard Shortcuts of an earlier version could save, to their app commands on platform `p`. A copy
-/// whose app command has an entry of its own only loses its entry, and a hold shortcut, or a shortcut
-/// that another command has, is left out. Only the entries the keymap reads count, and every spelling
-/// of a copy goes. Returns whether there were any.
+/// whose app command has an entry of its own only loses its entry, and a hold shortcut, a shortcut in
+/// a scope the keymap does not know, or a shortcut that another command has, is left out. Only the
+/// entries the keymap reads count, and every spelling of a copy goes. Returns whether there were any.
 pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Platform) -> bool {
     let copies: Vec<(&str, Vec<String>)> =
         read_entries(overrides).filter_map(|(command, texts)| Some((copied_command(&command)?, texts.to_vec()))).collect();
@@ -1792,7 +1792,8 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
         if given.contains(*id) {
             continue;
         }
-        let mut triggers: Vec<Trigger> = texts.iter().filter_map(|text| Binding::parse(text).ok()).map(|b| b.trigger).collect();
+        let usable = texts.iter().filter_map(|text| Binding::parse(text).ok()).filter(in_known_scope);
+        let mut triggers: Vec<Trigger> = usable.map(|b| b.trigger).collect();
         triggers.retain(|t| !t.is_hold() && !t.is_click() && seen.insert(t.effective(p)));
         if triggers.iter().any(|t| !is_default(id, t)) {
             moved.insert(*id, triggers);
@@ -2633,6 +2634,23 @@ mod tests {
         assert_eq!(set.iter().collect::<Vec<_>>(), [("type.underline", &[spelled(f10)][..])]);
         let set = moved(&[("edit.undo", &["Cmd+Z"]), ("edit.undo {}", &[f10]), ("typeEditor.underline", &[f10])]);
         assert_eq!(set.get("type.underline"), Some(&[spelled(f10)][..]));
+    }
+
+    /// A shortcut of a copy in a scope the app does not have, which the keymap drops, does not go to the copy's command.
+    /// One in a scope it has does.
+    #[test]
+    fn a_type_tool_copy_leaves_a_shortcut_in_an_unknown_scope_behind() {
+        let chord = spelled("Cmd+Alt+Shift+F10");
+        let scoped = |scope: &str| {
+            let mut set = Overrides::new();
+            assert!(set.insert("typeEditor.underline", vec![format!("{scope}: {chord}")]));
+            assert!(move_type_copies(&mut set, crate::keymap::platform()));
+            set.get("type.underline").map(<[String]>::to_vec)
+        };
+        assert_eq!(scoped("No Such Panel"), None);
+        for scope in ["Application", "typeEditor", "canvasView"] {
+            assert_eq!(scoped(scope), Some(vec![chord.clone()]), "{scope}");
+        }
     }
 
     /// A hold shortcut given to Underline leaves the shortcut of the Type tool's own command that has Underline's chord.

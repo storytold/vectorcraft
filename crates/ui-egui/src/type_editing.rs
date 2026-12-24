@@ -220,12 +220,18 @@ pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'sta
     };
     let platform = crate::keymap::platform();
     let own = own_keys(overrides);
+    // A default in a scope makes the keymap know that scope, so a binding in an unknown one stays out of the defaults.
+    let given = |texts: &[String]| -> Vec<Binding> {
+        texts.iter().filter_map(|text| Binding::parse(text).ok()).filter(crate::keymap::in_known_scope).map(without_app).collect()
+    };
+    let defaults = |id: &str| defs.iter().find(|def| def.command.key_text() == id).map(|def| def.defaults.clone()).unwrap_or_default();
     APP_COMMANDS
         .iter()
         .map(|(command, id)| {
-            let mut keys: Vec<Binding> = match overrides.get(id).or_else(|| respelled(id)) {
-                Some(texts) => texts.iter().filter_map(|text| Binding::parse(text).ok()).map(without_app).collect(),
-                None => defs.iter().find(|def| def.command.key_text() == *id).map(|def| def.defaults.clone()).unwrap_or_default(),
+            // The keymap keeps a command's defaults when it can use none of its entry's texts, and an empty entry clears them.
+            let mut keys = match overrides.get(id).or_else(|| respelled(id)) {
+                Some(texts) => Some(given(texts)).filter(|keys| !keys.is_empty() || texts.is_empty()).unwrap_or_else(|| defaults(id)),
+                None => defaults(id),
             };
             keys.retain(|binding| !own.contains(&binding.trigger.effective(platform)));
             (command.id(), keys)
@@ -247,9 +253,9 @@ pub(crate) fn own_keys(overrides: &Overrides) -> HashSet<Trigger> {
         let has_defaults = !no_default.contains(&(def.command.id.as_str(), platform));
         let is_default = |trigger: &Trigger| has_defaults && def.defaults.iter().any(|default| default.trigger.effective(platform) == *trigger);
         let bindings = texts.iter().filter_map(|text| Binding::parse(text).ok()).filter(|binding| !binding.trigger.is_hold());
-        let given: Vec<Trigger> = bindings.filter(while_typing).map(|binding| binding.trigger.effective(platform)).collect();
+        let given: HashSet<Trigger> = bindings.filter(while_typing).map(|binding| binding.trigger.effective(platform)).collect();
         // An entry of several shortcuts lists the defaults the command kept too, which the user did not choose over an app
-        // command. The only shortcut of an entry is the user's choice.
+        // command. The only shortcut of an entry, also when the entry lists it twice, is the user's choice.
         let only = given.len() == 1;
         own.extend(given.into_iter().filter(|trigger| only || !is_default(trigger)));
     }

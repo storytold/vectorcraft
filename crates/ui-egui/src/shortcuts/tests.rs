@@ -1658,16 +1658,30 @@ fn a_type_tool_command_given_its_default_back_runs_on_it_while_typing() {
 }
 
 /// The shortcuts a set gives to the Type tool's own commands are read whichever way the set spells a command. A default
-/// with only a hold shortcut beside it is the user's choice; one beside another shortcut (Alt+Down) is left from before.
+/// with only a hold shortcut beside it, or listed twice (Alt+Left), is the user's choice; one beside another shortcut
+/// (Alt+Down) is left from before.
 #[test]
 fn a_sets_shortcuts_of_the_type_tools_commands_are_its_own_keys() {
     let mut set = craft::keymap::Overrides::new();
     assert!(set.insert("typeEditor.stepRight {}", vec!["Cmd+Shift+O".to_string()]));
     assert!(set.insert("typeEditor.stepUp", vec!["Alt+Up".to_string(), "Hold P".to_string()]));
     assert!(set.insert("typeEditor.stepDown", vec!["Alt+Down".to_string(), "F9".to_string()]));
+    assert!(set.insert("typeEditor.stepLeft", vec!["Alt+Left".to_string(), "Alt+Left".to_string()]));
     let platform = crate::keymap::platform();
     let keys = |texts: &[&str]| texts.iter().map(|text| craft::keymap::Binding::parse(text).unwrap().trigger.effective(platform)).collect();
-    assert_eq!(crate::type_editing::own_keys(&set), keys(&["Cmd+Shift+O", "Alt+Up", "F9"]));
+    assert_eq!(crate::type_editing::own_keys(&set), keys(&["Cmd+Shift+O", "Alt+Up", "F9", "Alt+Left"]));
+}
+
+/// A set can give Underline a shortcut in a scope the app does not have, which the keymap drops: Underline keeps its own
+/// chord, also while the tool types, and the window's keymap does not take the scope from it.
+#[test]
+fn a_shortcut_in_an_unknown_scope_leaves_a_type_command_its_own_while_typing() {
+    let (mut app, ctx, id) = typing_with(&[("type.underline", "No Such Panel: Cmd+Alt+Shift+F10")]);
+    key_frame(&mut app, &ctx, vec![]);
+    let keymap = craft::ui::runtime::commands::keymap(&ctx).expect("a frame ran");
+    assert!(!keymap.knows_scope(&craft::keymap::Scope::new("No Such Panel").unwrap()));
+    key_frame(&mut app, &ctx, tap(Key::U, cmd() | Modifiers::SHIFT));
+    assert_eq!(last_style(&mut app, id, "underline"), json!(true), "{}", app.ui.status);
 }
 
 /// A second spelling of a Type tool command in a set, which the keymap does not read, takes no shortcut from an app
