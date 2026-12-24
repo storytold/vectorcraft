@@ -44,6 +44,11 @@ const MAX_HELD: usize = 4096;
 /// the stroke before it goes over.
 const MAX_REPLAY_WORK: usize = 1 << 20;
 
+/// The most objects that the masks in a mask's own art hold for the mask to be copied for each element
+/// of a knockout group ([`Builder::knockout_elements`]). The art of such masks is shared, so in a
+/// hostile file it can be read as many more objects than were made, a multiple at every level.
+const MAX_MASKS_IN_MASK: usize = 4096;
+
 fn is_colour_face(face: &vectorcraft_text::FontFace) -> bool {
     use skrifa::Tag;
     use skrifa::raw::TableProvider;
@@ -672,12 +677,18 @@ impl<'p> Builder<'p> {
             let differ = art.first().is_some_and(|a| art.iter().any(|c| c.opacity != a.opacity));
             let free =
                 |c: &Arc<Node>| (n.blend == BlendMode::Normal || c.blend == BlendMode::Normal) && (mask.is_none() || c.extras().mask.is_none());
-            // Each element takes a copy of the mask, whose objects count as the import's do.
-            let fits = || mask.is_none_or(|m| m.art.count().saturating_mul(art.len()) <= self.objects_left);
-            if !differ || !art.iter().all(free) || !fits() {
+            if !differ || !art.iter().all(free) {
                 out.push(n);
                 continue;
             }
+            // Each element takes a copy of the mask, whose objects count as the import's do, and so
+            // do those of the masks in its art.
+            let nested = mask.map_or(Some(0), |m| objects_of_masks_in(&m.art));
+            let copy = |nested: usize| mask.map_or(0, |m| m.art.count()).saturating_add(nested);
+            let Some(nested) = nested.filter(|n| copy(*n).saturating_mul(art.len()) <= self.objects_left) else {
+                out.push(n);
+                continue;
+            };
             for c in art {
                 let mut c = Node::clone(c);
                 c.opacity *= n.opacity;
@@ -686,6 +697,7 @@ impl<'p> Builder<'p> {
                 }
                 if let Some(m) = mask {
                     c.extras_mut().mask = Some(Box::new(self.fresh_mask(m.clone())));
+                    self.objects_left = self.objects_left.saturating_sub(nested);
                 }
                 out.push(Arc::new(c));
             }
@@ -2108,6 +2120,25 @@ fn trim_cover(n: &mut Arc<Node>, clip: &BezPath) {
     }
 }
 
+/// How many objects the masks in the art `art` of a mask hold, with the masks in theirs. `None`: more
+/// than [`MAX_MASKS_IN_MASK`], where counting stops.
+fn objects_of_masks_in(art: &Node) -> Option<usize> {
+    let mut masks = 0usize;
+    // Each object still to be looked at, and whether it is of a mask in `art`.
+    let mut left = vec![(art, false)];
+    while let Some((n, inside)) = left.pop() {
+        let mask = n.extras().mask.as_deref().map(|m| &*m.art);
+        let children = n.children().map_or(&[][..], Vec::as_slice);
+        masks = masks.saturating_add(usize::from(mask.is_some())).saturating_add(if inside { children.len() } else { 0 });
+        if masks > MAX_MASKS_IN_MASK {
+            return None;
+        }
+        left.extend(mask.map(|m| (m, true)));
+        left.extend(children.iter().map(|c| (&**c, inside)));
+    }
+    Some(masks)
+}
+
 /// The opacity all of `runs` are drawn at. `None`: they differ.
 fn shared_opacity(runs: &[GlyphRun]) -> Option<f32> {
     runs.first().map(|r| r.opacity).filter(|o| runs.iter().all(|r| r.opacity == *o))
@@ -2256,6 +2287,38 @@ mod tests {
             b.flush();
             assert_eq!(state(b), (vec![], 3, true));
         });
+    }
+
+    /// The fills and strokes of a masked group that become elements of the file's knockout group each
+    /// take a copy of the mask, and the objects of the masks in its own art count with each copy.
+    /// Without room for the copies, or with too many such objects, the group keeps its one mask.
+    #[test]
+    fn the_copies_of_a_mask_count_the_masks_in_its_art() {
+        // `nested`: how many objects the mask of the mask's art holds.
+        let elements = |nested: usize, objects: usize| {
+            with_builder(objects, usize::MAX, |b| {
+                let mut square = |opacity: f32| {
+                    let mut n = Node::path(b.id(), PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1)), Appearance::default());
+                    n.opacity = opacity;
+                    n
+                };
+                let (fill, stroke, mut outer) = (square(0.5), square(0.25), square(1.0));
+                let inner: Vec<_> = (1..nested).map(|_| Arc::new(square(1.0))).collect();
+                if nested > 0 {
+                    outer.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(b.id(), inner), true)));
+                }
+                let mut group = Node::group(b.id(), vec![Arc::new(fill), Arc::new(stroke)]);
+                group.knockout = Knockout::On;
+                group.extras_mut().mask = Some(Box::new(OpacityMask::new(outer, true)));
+                (b.knockout_elements(vec![Arc::new(group)]).len(), b.objects_left)
+            })
+        };
+        assert_eq!(elements(0, 2), (2, 0), "two copies of one object");
+        assert_eq!(elements(0, 1), (1, 1), "no room for the second");
+        assert_eq!(elements(3, 8), (2, 0), "two copies of one object and the three of its mask");
+        assert_eq!(elements(3, 7), (1, 7), "no room for the second");
+        assert_eq!(elements(MAX_MASKS_IN_MASK, 10_000), (2, 10_000 - 2 * (1 + MAX_MASKS_IN_MASK)));
+        assert_eq!(elements(MAX_MASKS_IN_MASK + 1, 10_000), (1, 10_000), "too many in the mask's mask");
     }
 
     /// Glyphs drawn alike share a path only up to the length of outlines kept: past it they go on in

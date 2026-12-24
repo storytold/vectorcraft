@@ -382,7 +382,9 @@ fn outlined_translucent_lines_filled_and_stroked_by_one_operator_are_one_group()
 }
 
 /// Text stroked over the same text filled in another text object composites with it: the two are not
-/// one element, with other text filled and stroked after them (`Tr` 2) or not.
+/// one element. With text filled and stroked by one operator (`Tr` 2) after them and no path painted
+/// between, the import can't tell which stroke is of an operator that filled too, so none is taken as
+/// one: that text composites as well.
 #[test]
 fn outlined_translucent_text_stroked_in_another_text_object_composites() {
     let text = |id: &dyn Fn(char) -> String| format!("[{}{}{}] TJ", id(KA), id(KA), id(SIGN_I));
@@ -457,6 +459,28 @@ fn text_knockout_that_changes_between_two_paths_is_on_with_a_warning() {
         let report = open(&page_with(ops, &state, &[], None));
         assert_eq!(outlines(&report.document), paths, "{tk}");
         assert_eq!(warned(&report), tk == "false", "{tk}: {:?}", report.warnings);
+    }
+}
+
+/// Text operators that show no glyph draw nothing, so neither their text knockout nor their text
+/// object counts for the glyphs before them.
+#[test]
+fn text_operators_without_glyphs_leave_the_text_knockout_of_the_glyphs() {
+    let state = "/ExtGState << /G << /ca 0.5 >> /A << /ca 0.5 /TK false >> /K << /ca 0.5 /TK true >> >>";
+    for empty in ["() Tj", "[] TJ", "[-250] TJ", "() '", "0 0 () \""] {
+        // Knockout off stays off, with no warning that it can't be told.
+        let ops = |id: &dyn Fn(char) -> String| {
+            let (ka, sign) = (id(KA), id(SIGN_I));
+            format!("ET 1 0 0 rg /A gs {BEGIN} {ka} Tj 0 0 1 rg [300 {ka}] TJ {ka} Tj {sign} Tj ET /K gs BT /F1 40 Tf {empty}")
+        };
+        let report = open(&page_with(ops, state, &[], None));
+        assert_eq!((outlines(&report.document), knockout_groups(&report.document)), (4, vec![]), "{empty}");
+        assert!(!report.warnings.iter().any(|w| w.contains("text knockout")), "{empty}: {:?}", report.warnings);
+        // Glyphs in two colors are still of one text object.
+        let ops =
+            |id: &dyn Fn(char) -> String| format!("ET 1 0 0 rg /G gs {BEGIN} {} Tj 8 0 Td 0 0 1 rg {} Tj ET BT /F1 40 Tf {empty}", id(KA), id(KA));
+        let [_, d] = both_ways(&page_with(ops, state, &[], None));
+        assert_eq!((outlines(&d), knockout_groups(&d)), (2, vec![(BlendMode::Normal, false, 2)]), "{empty}");
     }
 }
 

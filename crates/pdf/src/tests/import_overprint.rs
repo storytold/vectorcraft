@@ -100,6 +100,15 @@ fn text_of_two_overprint_states_between_two_paths_knocks_out_with_a_warning() {
     assert_eq!(about_overprint(&r).len(), 1, "{:?}", r.warnings);
 }
 
+/// An operator that shows no glyph paints in no overprint state.
+#[test]
+fn text_overprints_with_an_empty_operator_of_another_state_after_it() {
+    let r = open("0 0 1 rg BT /F1 36 Tf 40 200 Td /On gs (Ink) Tj /Off gs () Tj ET", FONT, &[]);
+    let fills: Vec<_> = overprints(&r.document).iter().map(|o| o.0).collect();
+    assert_eq!(fills, [Some(true)], "{:?}", r.warnings);
+    assert!(about_overprint(&r).is_empty(), "{:?}", r.warnings);
+}
+
 #[test]
 fn a_page_whose_paths_cant_be_counted_knocks_out_with_a_warning() {
     // A shading the interpreter can't read draws nothing: the paths after it would take the

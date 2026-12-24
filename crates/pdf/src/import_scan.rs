@@ -1673,11 +1673,14 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
-    /// The interpreter shows text.
+    /// The interpreter shows text. An operator without a glyph (`() Tj`) draws nothing: its graphics
+    /// state counts for none of the text around it.
     fn shown(&mut self, op: &TypedInstruction<'_, '_>, res: &Resources<'p>, depth: u32, text_clip: &mut TextClip) {
+        if !shows_glyphs(op) {
+            return;
+        }
         if self.check_reopen
             && self.reopen_level().0
-            && shows_glyphs(op)
             && let Some(state) = self.states.last()
         {
             let mode = state.images.text_mode;
