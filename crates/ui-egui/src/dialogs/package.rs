@@ -23,7 +23,7 @@ use vectorcraft_engine::EngineError;
 use vectorcraft_engine::cmd::package::Package;
 
 use super::confirm::{ask, ask_in_document};
-use crate::background::{self, Writer};
+use crate::background::{self, Waits, Writer};
 use crate::{VectorcraftApp, file_asks, io};
 
 /// The key of the Package dialog on the host.
@@ -120,7 +120,8 @@ fn require_package_document(app: &VectorcraftApp, (document, reverts): (u64, u64
 }
 
 /// What OK does: save a dirty document, then write the package (on the worker with Background Export on) or
-/// download it. `Err` refuses the OK and keeps the dialog open; the reply says whether the package is in the background.
+/// download it. While earlier jobs run, the save and the package are queued behind the ones they have to follow.
+/// `Err` refuses the OK and keeps the dialog open; the reply says whether the package is in the background.
 pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result<Value, String> {
     let document = app.package_document.ok_or("no Package dialog open")?;
     require_package_document(app, document)?;
@@ -137,6 +138,34 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
     } else if text("folder").trim().is_empty() {
         return Err("choose a location for the package".into());
     }
+    let job = PackageJob { document, params, label: format!("Packaging {}", text("name")), later: Rc::new(Cell::new(false)) };
+    // A modified document's save follows the jobs that read it. The package holds the document as it is now.
+    if app.session.active().is_some_and(|st| st.is_dirty()) && background::queues(app, Waits::Document) {
+        let task = prepare(app, &job)?;
+        job.later.set(true);
+        let start = move |app: &mut VectorcraftApp| save_and_package(app, job, Some(task));
+        return background::queue(app, Waits::Document, background::Kind::Export, format!("Packaging {}", text("name")), start);
+    }
+    save_and_package(app, job, None)
+}
+
+/// A package OK asked for.
+struct PackageJob {
+    /// The document's uid and revert count when the dialog opened.
+    document: (u64, u64),
+    /// `file.package`'s params.
+    params: Value,
+    /// What the status bar shows while it runs.
+    label: String,
+    /// The reply comes after the dialog closed.
+    later: Rc<Cell<bool>>,
+}
+
+/// Save the document when it is dirty, then write the package, with the artwork of the one prepared at
+/// OK (`task`) when it waited since.
+fn save_and_package(app: &mut VectorcraftApp, job: PackageJob, task: Option<Arc<Mutex<PackageWork>>>) -> Result<Value, String> {
+    let document = job.document;
+    require_package_document(app, document)?;
     let asking = io::ReplaceAsk::new(app, "");
     // The package holds the document as saved: when the save fails, or asks a question and writes
     // nothing yet, no package is written.
@@ -153,46 +182,71 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
         }
     }
     // Background Export (Preferences › File Handling): the linked files and fonts are collected
-    // and the package is written from the document as it is now, while editing goes on. The jobs
+    // and the package is written from the document as it was at OK, while editing goes on. The jobs
     // started before it (an earlier package to the same folder) are written first: the worker
-    // runs its jobs in order, and a package made at once waits for them.
-    let enabled = app.session.prefs.background_export;
-    if !enabled {
+    // runs its jobs in order. A package made at once is prepared at OK too and written once they
+    // are done; a control client waits for its document's save before the package is prepared.
+    if let Some(id) = saving.filter(|_| !app.session.prefs.background_export && background::answers_client(app)) {
         let outcome: Rc<RefCell<Option<Result<Value, String>>>> = Rc::default();
-        if let Some(id) = saving {
-            let applied = outcome.clone();
-            background::after(app, id, move |_, r| *applied.borrow_mut() = Some(r.clone()));
-        }
+        let applied = outcome.clone();
+        background::after(app, id, move |_, r| *applied.borrow_mut() = Some(r.clone()));
         background::wait_all(app);
         if let Some(r) = outcome.take().filter(|r| !saved(r)) {
             return r;
         }
+        saving = None;
     }
+    // A Save As it waited for gave the document another file, which the package is named and checked by.
+    let now = prepare(app, &job)?;
+    let task = task.unwrap_or_else(|| now.clone());
+    if !Arc::ptr_eq(&task, &now) {
+        let named = now.lock().unwrap_or_else(PoisonError::into_inner).package.take();
+        let mut work = task.lock().unwrap_or_else(PoisonError::into_inner);
+        work.package = named.zip(work.package.take()).map(|(named, earlier)| named.holding(earlier));
+    }
+    write_after(app, job, task, saving, asking)
+}
+
+/// Prepare the package from the document as it is now, to be collected and written by [`write_package`].
+fn prepare(app: &mut VectorcraftApp, job: &PackageJob) -> Result<Arc<Mutex<PackageWork>>, String> {
     // A completed background job may have changed the active document or its loaded contents while Package waited.
-    require_package_document(app, document)?;
+    require_package_document(app, job.document)?;
     let at = app.session.journal.len();
-    let package = app.session.prepare_package(&params).map_err(|e| e.to_string()).inspect_err(|e| app.ui.status = e.clone())?;
+    let package = app.session.prepare_package(&job.params).map_err(|e| e.to_string()).inspect_err(|e| app.ui.status = e.clone())?;
     let step = io::export::take_back_step(app, at, "file.package", None)
         .map(|(id, params, snapshot)| crate::panels::actions::WrittenStep::new(app, &id, params, snapshot))
         .transpose()?;
-    let task = Arc::new(Mutex::new(PackageWork { package: Some(package), batch: io::export::OutputBatch::default(), step, destinations: None }));
-    let label = format!("Packaging {}", text("name"));
-    let later = Rc::new(Cell::new(false));
-    let in_background = later.clone();
+    Ok(Arc::new(Mutex::new(PackageWork { package: Some(package), batch: io::export::OutputBatch::default(), step, destinations: None })))
+}
+
+/// Write the package `task` after the save `saving` when there is one: on the worker with Background
+/// Export on, else at once, after the jobs started before it.
+fn write_after(
+    app: &mut VectorcraftApp,
+    job: PackageJob,
+    task: Arc<Mutex<PackageWork>>,
+    saving: Option<u64>,
+    asking: io::ReplaceAsk,
+) -> Result<Value, String> {
+    let PackageJob { document, label, later, .. } = job;
+    let enabled = app.session.prefs.background_export;
+    let (in_background, queued_label) = (later.clone(), label.clone());
     let start = move |app: &mut VectorcraftApp| write_package(app, task, label, enabled, in_background, asking);
-    // Both in the background: the package, collected from the document as it is now, starts once
-    // the save is written, with the automation roots in force at OK.
-    if let Some(id) = saving.filter(|_| enabled) {
+    // The package starts once the save is written, and not at all when the save fails or is canceled.
+    // It waits in the queue, where Cancel Export reaches it.
+    if let Some(id) = saving {
         later.set(true);
-        let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
-        background::after(app, id, move |app, r| {
-            if saved(r)
-                && let Err(e) = scope.run(|| start(app))
-            {
-                app.status(e);
-            }
-        });
+        let written = Rc::new(Cell::new(false));
+        let result = written.clone();
+        background::after(app, id, move |_, r| result.set(saved(r)));
+        let start = move |app: &mut VectorcraftApp| if written.get() { start(app) } else { Ok(Value::Null) };
+        let waits = if enabled { Waits::Document } else { Waits::All };
+        background::queue_for(app, document.0, waits, background::Kind::Export, queued_label, start);
         return Ok(json!({ "background": true }));
+    }
+    if !enabled && !downloads(app) && background::queues(app, Waits::All) {
+        later.set(true);
+        return background::queue(app, Waits::All, background::Kind::Export, queued_label, start);
     }
     let r = start(app)?;
     if r["background"] == true {
@@ -222,8 +276,11 @@ fn write_package(
     let prepared = task.clone();
     let (rules, create) = (asking.rules(), app.services.write_new.clone());
     let work = move |write: Writer| {
+        // Drop the font holder after releasing the staging lock.
+        let _document_fonts;
         let mut work = prepared.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(package) = work.package.take() {
+            _document_fonts = package.document_fonts();
             let (reply, destinations) = package
                 .asking(None)
                 .write_with_destinations(&mut |path, bytes| work.batch.push(path, bytes).map_err(EngineError::Other))

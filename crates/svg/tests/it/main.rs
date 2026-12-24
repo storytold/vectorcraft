@@ -32,6 +32,7 @@ mod import_live;
 mod import_text;
 mod import_units;
 mod interactivity;
+mod isolated_groups;
 mod mask_options;
 mod mesh_export;
 mod non_scaling_stroke;
