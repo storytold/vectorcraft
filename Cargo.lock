@@ -1749,7 +1749,7 @@ dependencies = [
 [[package]]
 name = "craft-font-marks"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=0b7026e9672bbad2d3af5b10591b78fe47958862#0b7026e9672bbad2d3af5b10591b78fe47958862"
+source = "git+https://github.com/storytold/craft-libs?rev=f7d3221383a91460ab7d91bdcd5ca6fe3b6411f0#f7d3221383a91460ab7d91bdcd5ca6fe3b6411f0"
 dependencies = [
  "craft-font-catalog",
  "craft-settings",
