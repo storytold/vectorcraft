@@ -626,6 +626,7 @@ const DIALOGS: &[Dialog] = &[
             "Video Ruler Pixel Aspect Ratio:",
             "Fade Region Outside Artboard",
             "Update While Dragging",
+            "Convert to Artboards Offset:",
             "Background Color:",
             "Guide Label:",
         ],

@@ -884,12 +884,14 @@ fn named_artboards_exist(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Re
     Ok(())
 }
 
-/// The `.ai` option `editingData`: whether the file also carries the editing copy of the art that
-/// other apps read (default on).
+/// The `.ai` options `editingData`, whether the file also carries the editing copy of the art that
+/// other apps read, and `embedProfiles`, whether that copy (as the native document) carries the
+/// document's assigned profile (both default on).
 #[derive(Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct AiEditingData {
     editing_data: Option<bool>,
+    embed_profiles: Option<bool>,
 }
 
 /// Why a `.ai` file of the art's bounds (`useArtboards: false`) carries no editing data.
@@ -957,9 +959,9 @@ fn ai_pdf_params(p: &Value, editing: bool) -> Value {
 }
 
 /// The options of a `.ai` file that isn't a legacy one: those of its native document, and the form
-/// of its editing copy for other apps (`None` without one). A file without PDF content and one of
-/// version 14, which only that copy holds, need every artboard.
-fn ai_page_options(cmd: &str, f: &Format, doc: &Document, params: &Value) -> Result<(vectorcraft_format::SaveOptions, Option<AiVersion>)> {
+/// of its editing copy for other apps with its `embedProfiles` option (`None` without a copy). A
+/// file without PDF content and one of version 14, which only that copy holds, need every artboard.
+fn ai_page_options(cmd: &str, f: &Format, doc: &Document, params: &Value) -> Result<(vectorcraft_format::SaveOptions, Option<(AiVersion, bool)>)> {
     let version = super::legacy_ai::editing_version(cmd, f, params)?;
     version.check_artboards(doc).map_err(|e| bad(cmd, e))?;
     let pdf_compatible = bool_or(params, "pdfCompatible", true);
@@ -982,7 +984,7 @@ fn ai_page_options(cmd: &str, f: &Format, doc: &Document, params: &Value) -> Res
     if !editing && version == AiVersion::V14 {
         return Err(bad(cmd, "aiVersion 14 is the form of the editing data: editingData can't be false"));
     }
-    Ok((native_options, editing.then_some(version)))
+    Ok((native_options, editing.then_some((version, other_apps.embed_profiles.unwrap_or(true)))))
 }
 
 /// [`encode_ai`] of a `.ai` file with or without PDF content, carrying the native document and
@@ -990,7 +992,7 @@ fn ai_page_options(cmd: &str, f: &Format, doc: &Document, params: &Value) -> Res
 fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bool) -> Result<Encoded> {
     let params = ai_pdf_params(p, editing);
     let pdf_compatible = bool_or(&params, "pdfCompatible", true);
-    let (native_options, editing_version) = ai_page_options(cmd, f, doc, &params)?;
+    let (native_options, editing_copy) = ai_page_options(cmd, f, doc, &params)?;
     let edited = doc.without_edit_modes();
     // Resolve placed files only for the drawn pages. Missing files become preview images there;
     // the native attachment keeps the original placed objects and their relinkable metadata.
@@ -1003,7 +1005,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
     let native = || super::native::ai_native(cmd, doc, &native_options);
     let carries_editing = std::cell::Cell::new(false);
     let private = || {
-        let Some(version) = editing_version else { return Ok(None) };
+        let Some((version, embed_profiles)) = editing_copy else { return Ok(None) };
         // The art with placed files resolved as the pages draw them, also when the pages are blank.
         let resolved;
         let (art, mut resolved_warnings): (&Document, Vec<String>) = if pdf_compatible {
@@ -1016,7 +1018,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, editing: bo
         let _reads = art.use_prepared_placed_reads();
         // With the artboards' background colors, as the pages draw them.
         let art = super::export::with_artboard_fills(art, &params, 0..art.artboards.len()).map_err(|e| bad(cmd, e))?;
-        let (data, lost) = super::pdf::editor_data(cmd, &art, version)?;
+        let (data, lost) = super::pdf::editor_data(cmd, &art, version, embed_profiles)?;
         // Placed files that weren't found are written as their previews here too.
         resolved_warnings.extend(lost);
         carries_editing.set(true);
@@ -1299,7 +1301,7 @@ impl SaveJob {
         crate::cancel::check()?;
         let extra = json!({ "format": plan.format.id, "warnings": enc.notes() });
         let Some(path) = &plan.path else {
-            let mut out = write_encoded(None, &plan.name, doc, &enc, extra)?;
+            let mut out = write_encoded(None, &plan.name, doc, &enc, extra, None)?;
             out["name"] = json!(plan.name);
             if let Some(folder) = &plan.folder {
                 out["folder"] = json!(folder);
@@ -1308,7 +1310,10 @@ impl SaveJob {
         };
         let files = enc.named(doc, path);
         if let Some(source) = &plan.lossy_source {
-            super::check_files_not_lossy_overwrite(source, files.iter().map(|(p, _)| p.as_str()), plan.mode.command())?;
+            for (p, _) in &files {
+                super::check_files_not_lossy_overwrite(source, [p.as_str()], plan.mode.command())
+                    .map_err(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })?;
+            }
         }
         // The SVG encoder lists generated images after the main files. Placed links are
         // references to existing paths.
@@ -1319,20 +1324,18 @@ impl SaveJob {
         }
         // A generated image is named after its bytes: a file by its name that holds them already is
         // left as it is.
-        let writes: Vec<_> = files
-            .iter()
-            .enumerate()
-            .filter(|(i, (p, bytes))| !(content_named.contains(i) && super::export_names::holds_bytes(p, bytes)))
-            .map(|(_, f)| f)
-            .collect();
+        let writes: Vec<_> =
+            files.iter().enumerate().filter(|(i, (p, bytes))| !(content_named.contains(i) && super::export_names::holds_bytes(p, bytes))).collect();
         // Every path is checked against the file access in force, and as a write target, before
         // the first file is written. A refused file, or a folder at a file's path, is not handed to
         // `write`, so a writer that does not check the file access writes none of the files; the
         // error is the file access's own refusal, as the writers that check it give.
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
-            if let Some(refused) = writes.iter().find_map(|(p, _)| {
-                super::access::may_write_file(p).err().map(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })
+            if let Some(refused) = writes.iter().find_map(|(i, (p, bytes))| {
+                let check = || super::access::may_write_file(p);
+                let result = if content_named.contains(i) { super::export_names::write_image_again(p, bytes, check) } else { check() };
+                result.err().map(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })
             }) {
                 return Err(refused);
             }
@@ -1343,19 +1346,27 @@ impl SaveJob {
         // An existing destination that is a read-only file is refused before any file is written too.
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
-            for (p, _) in &writes {
+            for (_, (p, _)) in &writes {
                 if std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
                     let refused = super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied));
                     return Err(if self.redact_paths { super::access::naming_in_error(refused, p) } else { refused });
                 }
             }
         }
-        for (i, (p, bytes)) in writes.into_iter().enumerate() {
-            if i == 0 {
-                write(p, bytes)?;
+        for (n, (i, (p, bytes))) in writes.into_iter().enumerate() {
+            let mut write_one = || {
+                if n == 0 {
+                    write(p, bytes)
+                } else {
+                    // Once a file is in place, a Cancel no longer stops the save: the set is written whole.
+                    crate::cancel::scope(&crate::cancel::CancelToken::new(), None, || write(p, bytes))
+                }
+            };
+            if content_named.contains(&i) {
+                super::export_names::write_image_again(p, bytes, write_one)?;
+                super::export_names::note_image(p, bytes);
             } else {
-                // Once a file is in place, a Cancel no longer stops the save: the set is written whole.
-                crate::cancel::scope(&crate::cancel::CancelToken::new(), None, || write(p, bytes))?;
+                write_one()?;
             }
         }
         let bytes = files.first().map_or(0, |f| f.1.len());
