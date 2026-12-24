@@ -1025,6 +1025,63 @@ fn a_legacy_file_of_the_arts_bounds_leaves_out_template_art_off_its_page() {
     }
 }
 
+/// A legacy version 7 `.ai` file of the art's bounds holds the art that a Transform effect of its
+/// own or of its layer moves onto the page, with and without art in a template sublayer.
+#[test]
+fn a_legacy_file_of_the_arts_bounds_holds_art_that_an_effect_moves_onto_its_page() {
+    for on_layer in [true, false] {
+        for sublayer in [Sublayer::Template, Sublayer::EmptyTemplate] {
+            let (mut doc, layer, _) = dressed_layer("distort.transform", sublayer);
+            let art = doc.node_mut(layer).unwrap();
+            let mut effect = art.appearance.effects.pop().unwrap();
+            effect.params = json!({"moveH": 100});
+            let green = art.children().unwrap()[0].id;
+            let moved = if on_layer { layer } else { green };
+            doc.node_mut(moved).unwrap().appearance.effects.push(effect);
+            let options = json!({"format": "ai", "aiVersion": "7", "useArtboards": false});
+            let paths = file_paths(&b64(&session_of(&doc).execute("document.export", &options).unwrap())).0;
+            let [path] = paths.as_slice() else { panic!("layer {on_layer}: one path: {paths:?}") };
+            assert!(!is_blue(path), "layer {on_layer}: the green square");
+            assert!((path.1.width() - 20.0).abs() < 0.01 && (path.1.height() - 20.0).abs() < 0.01, "layer {on_layer}: {:?}", path.1);
+        }
+    }
+}
+
+/// A legacy version 7 `.ai` file of the art's bounds holds a group that its Transform effect moves
+/// onto the page, where the effect puts it without the art of the template sublayer in the group.
+#[test]
+fn a_legacy_file_of_the_arts_bounds_holds_a_moved_group_with_a_template_sublayer() {
+    let (mut doc, layer, _) = dressed_layer("distort.transform", Sublayer::Template);
+    let art = doc.node_mut(layer).unwrap();
+    let mut effect = art.appearance.effects.pop().unwrap();
+    // About the center of the green square alone it lands left of where both squares put it.
+    effect.params = json!({"scaleH": 50, "scaleV": 50, "moveH": 200});
+    let children = std::mem::take(art.children_mut().unwrap());
+    let mut group = vectorcraft_doc::Node::group(doc.alloc_id(), children);
+    group.appearance.effects.push(effect);
+    doc.node_mut(layer).unwrap().children_mut().unwrap().push(std::sync::Arc::new(group));
+    let options = json!({"format": "ai", "aiVersion": "7", "useArtboards": false});
+    let paths = file_paths(&b64(&session_of(&doc).execute("document.export", &options).unwrap())).0;
+    let green: Vec<_> = paths.iter().filter(|p| !is_blue(p)).collect();
+    let [path] = green.as_slice() else { panic!("one green square: {paths:?}") };
+    assert!((path.1.width() - 10.0).abs() < 0.01 && (path.1.height() - 10.0).abs() < 0.01, "{:?}", path.1);
+}
+
+/// A legacy version 7 `.ai` file leaves out the art of a template sublayer that the sublayer's own
+/// Transform effect moves off the page, and holds it where the effect leaves it on the page.
+#[test]
+fn a_legacy_file_leaves_out_template_art_that_its_own_effect_moves_off_the_page() {
+    for (dx, held) in [(5, true), (100, false)] {
+        let (mut doc, _, blue) = dressed_layer("fill", Sublayer::Template);
+        let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": dx}), visible: true };
+        let template = doc.parent_of(blue).unwrap();
+        doc.node_mut(template).unwrap().appearance.effects.push(effect);
+        let paths = legacy_paths(&doc);
+        assert_eq!(paths.iter().any(is_blue), held, "moved by {dx}: {paths:?}");
+        assert!(!paths.iter().all(is_blue), "moved by {dx}: the art of the layer");
+    }
+}
+
 /// How the layer of [`dressed_layer`] is held in a document.
 #[derive(Clone, Copy, Debug)]
 enum Held {
@@ -1664,6 +1721,75 @@ fn a_legacy_file_keeps_the_transparency_of_a_group_around_template_sublayers() {
         let kept = doc.node(template).unwrap();
         assert_eq!(kept.opacity, opacity);
         assert!(kept.extras().mask.is_some(), "opacity {opacity}");
+    }
+}
+
+/// A template sublayer keeps the blending mode and opacity mask of each of the two groups around it
+/// when an effect of the layer around them makes an image of both.
+#[test]
+fn a_legacy_file_keeps_the_blending_modes_and_masks_of_nested_groups_around_template_sublayers() {
+    use std::sync::Arc;
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::{Effect, Node, OpacityMask};
+
+    for masked in [false, true] {
+        let (mut doc, layer, blue) = dressed_layer("fill", Sublayer::Template);
+        let green = doc.node(layer).unwrap().children().unwrap()[0].clone();
+        let mut held = doc.node_mut(layer).unwrap().children_mut().unwrap().pop().unwrap();
+        for blend in [BlendMode::Multiply, BlendMode::Screen] {
+            let mut group = Node::group(doc.alloc_id(), vec![held]);
+            if masked {
+                group.extras_mut().mask = Some(Box::new(OpacityMask::new(doc.reid(&green), blend == BlendMode::Screen)));
+            } else {
+                group.blend = blend;
+            }
+            held = Arc::new(group);
+        }
+        let art = doc.node_mut(layer).unwrap();
+        art.appearance = Default::default();
+        art.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+        art.children_mut().unwrap().push(held);
+        super::legacy_ai::expand_appearances(&mut doc, Default::default());
+
+        let around: Vec<_> = doc.ancestry(blue).unwrap().into_iter().filter(|id| *id != blue).map(|id| doc.node(id).unwrap()).collect();
+        let blends: Vec<_> = around.iter().map(|n| n.blend).filter(|b| *b != BlendMode::Normal).collect();
+        assert_eq!(blends, if masked { vec![] } else { vec![BlendMode::Screen, BlendMode::Multiply] });
+        let clips: Vec<_> = around.iter().filter_map(|n| n.extras().mask.as_ref().map(|m| m.clip)).collect();
+        assert_eq!(clips, if masked { vec![true, false] } else { vec![] });
+    }
+}
+
+/// A path without opacity still shapes the fill of the group around it: a template sublayer below
+/// that group goes below the image made of them, and above it when the group has no fill.
+#[test]
+fn a_legacy_file_keeps_template_sublayers_under_a_fill_shaped_by_a_path_without_opacity() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Effect, Node};
+
+    for filled in [false, true] {
+        let (mut doc, layer, blue) = dressed_layer("fill", Sublayer::Template);
+        let art = doc.node_mut(layer).unwrap();
+        let appearance = std::mem::take(&mut art.appearance);
+        art.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+        let mut clear = doc.reid(&doc.node(layer).unwrap().children().unwrap()[0].clone());
+        clear.opacity = 0.0;
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clear)]);
+        if filled {
+            group.appearance = appearance;
+        }
+        doc.node_mut(layer).unwrap().children_mut().unwrap().push(Arc::new(group));
+        super::legacy_ai::expand_appearances(&mut doc, Default::default());
+
+        let (mut order, mut images) = (vec![], vec![]);
+        doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                images.push(order.len());
+            }
+            order.push(n.id);
+        });
+        let [image] = images.as_slice() else { panic!("one image: {images:?}") };
+        let at = order.iter().position(|id| *id == blue).unwrap();
+        assert_eq!(at < *image, filled, "filled {filled}");
     }
 }
 

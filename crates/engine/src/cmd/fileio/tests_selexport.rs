@@ -293,7 +293,8 @@ fn a_file_for_one_artboard_keeps_an_instance_whose_stroke_reaches_it() {
         run(s, "paint.setStroke", json!({"color": "#000000"}));
         run(s, "stroke.set", json!({"weight": 10}));
         run(s, "symbol.new", json!({"name": format!("Box {x}")}));
-        let d = super::save::artboard_doc(&s.doc().unwrap().doc, 0);
+        let doc = s.doc().unwrap().doc.clone();
+        let d = super::save::artboard_doc(&doc, 0, &super::save::DrawnBoxes::of(&doc));
         run(s, "edit.clear", json!({}));
         d.layers.iter().filter_map(|l| l.children()).map(|c| c.len()).sum::<usize>()
     };

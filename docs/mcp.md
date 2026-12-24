@@ -3417,10 +3417,11 @@ its color with its white pixels clear),
 effects are written without the art of the template sublayers inside it, and that art is written on its own. The
 effects of a symbol instance are written without the template sublayers of its symbol, which are left out there. With
 `transparentImages: "flatten"`, the visible see-through images of template layers are left out; hidden ones are
-written as `hiddenObjects` says. Each file holds the objects that touch its page. The page of the art's bounds
-(`useArtboards: false`, and Full Document in `document.exportForScreens`) is measured without template layers, so
-template objects outside those bounds are left out of the file unless they are in a group that touches them. Objects
-without measurable bounds, such as type in a font that isn't installed, stay in the file wherever they are.
+written as `hiddenObjects` says. Each file holds the objects that touch its page after their effects are expanded. The
+page of the art's bounds (`useArtboards: false`, and Full Document in `document.exportForScreens`) is measured without
+template layers, so template objects outside those bounds are left out of the file unless they are in a group that
+touches them. Objects without measurable bounds, such as type in a font that isn't installed, stay in the file wherever
+they are, unless a group with measurable bounds that holds them is off the page.
 Horizontal Japanese type stays text: it is
 written in the `83pv-RKSJ-H` encoding, under the font's PostScript name with `-83pv-RKSJ-H` after it, and a character
 that only Windows-1252 has (é, €) is set in the font's plain name inside it. An installed font must have kana and the
@@ -18893,8 +18894,9 @@ copies. Without a folder or browser storage the commands are disabled and say ho
 or in `options` (`file.formatOptions {format}` lists them with their values):
 
 - `separateArtboards: true` also writes each artboard of `range` (`"1-3, 5"`, default `"all"`) to
-  `<name>-<artboard>.<ext>` beside the file: that artboard and the art touching it. The result's `files` lists every
-  file written, the master file first (without a path: `files: [{name, dataBase64}]`). 3 artboards give 4 files.
+  `<name>-<artboard>.<ext>` beside the file: that artboard and the art touching it, also where geometry effects such as
+  Transform draw it. A layer whose own geometry effects draw on the artboard is kept whole. The result's `files` lists
+  every file written, the master file first (without a path: `files: [{name, dataBase64}]`). 3 artboards give 4 files.
   The save checks every destination before writing. If any destination is a directory, an existing read-only file, or
   one the file-access policy refuses, it leaves every file unwritten. The same check applies to EPS saves that write
   multiple files. A write that the operating system refuses later can still leave some of the files written.

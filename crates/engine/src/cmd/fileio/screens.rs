@@ -9,7 +9,7 @@
 //! by item, or by item and format (`folders`).
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
@@ -414,6 +414,8 @@ struct Item {
     every_artboard: Option<Arc<Document>>,
     /// Does `doc` hold the art of an asset, a layer or the selection alone ([`isolated`])?
     alone: bool,
+    /// Where the effects in `doc` draw, shared by its artboards ([`board_document`]).
+    drawn: Arc<OnceLock<super::save::DrawnBoxes>>,
 }
 
 impl ScreenParams {
@@ -1238,7 +1240,7 @@ fn board_document(item: &Item, grown: bool) -> Document {
     if item.alone || item.every_artboard.is_some() {
         (d.last_view, d.layers_open) = (None, None);
     } else {
-        super::save::keep_art_on(&mut d, item.region);
+        super::save::keep_art_on(&mut d, item.region, item.drawn.get_or_init(|| super::save::DrawnBoxes::of(&item.doc)));
     }
     if grown && item.every_artboard.is_none() {
         d.setup.bleed = [0.0; 4];
@@ -1431,6 +1433,7 @@ impl<'a> FileNamer<'a> {
             region: item.region,
             every_artboard: None,
             alone: item.alone,
+            drawn: Default::default(),
         });
         let (sub, file) = naming.file(document.as_ref().unwrap_or(item), index, self.files, r);
         let name = sub.map_or_else(|| file.clone(), |d| format!("{d}/{file}"));
@@ -1785,6 +1788,7 @@ pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String
         region: item.region,
         every_artboard: None,
         alone: item.alone,
+        drawn: Default::default(),
     });
     let (sub, file) = naming.file(document.as_ref().unwrap_or(item), 0, 0, r);
     Ok(sub.map_or_else(|| file.clone(), |d| format!("{d}/{file}")))
@@ -1856,7 +1860,10 @@ fn items(
         pieces
             .into_iter()
             .zip(stems)
-            .map(|((name, doc, artboard, region), stem)| Item { name, stem, doc, artboard, region, every_artboard: None, alone: true })
+            .map(|((name, doc, artboard, region), stem)| {
+                let drawn = Default::default();
+                Item { name, stem, doc, artboard, region, every_artboard: None, alone: true, drawn }
+            })
             .collect()
     };
     if o.full_document {
@@ -1872,7 +1879,8 @@ fn items(
         };
         let name = filename.to_string();
         let stem = safe_file_name(&name);
-        return Ok(vec![Item { name, stem, doc: whole, artboard: Some(0), region, every_artboard: Some(doc.clone()), alone: false }]);
+        let drawn = Default::default();
+        return Ok(vec![Item { name, stem, doc: whole, artboard: Some(0), region, every_artboard: Some(doc.clone()), alone: false, drawn }]);
     }
     if let Some(ids) = &o.assets {
         let mut pieces = vec![];
@@ -1930,13 +1938,15 @@ fn items(
         return Err(bad(C, "the document has no artboard"));
     }
     let stems = safe(artboard_file_names_keeping_dots(doc, &boards));
+    let drawn = Arc::<OnceLock<_>>::default();
     Ok(boards
         .into_iter()
         .zip(stems)
         .map(|(b, stem)| {
             let a = doc.artboards.get(b);
             let name = a.map(|a| a.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| stem.clone());
-            Item { name, stem, doc: doc.clone(), artboard: Some(b), region: a.map_or(Rect::ZERO, |a| a.rect), every_artboard: None, alone: false }
+            let (region, drawn) = (a.map_or(Rect::ZERO, |a| a.rect), drawn.clone());
+            Item { name, stem, doc: doc.clone(), artboard: Some(b), region, every_artboard: None, alone: false, drawn }
         })
         .collect())
 }

@@ -188,9 +188,10 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let mut uncut = None;
+    let drawn = super::save::DrawnBoxes::of(doc);
     for b in boards {
         let uncut_before = uncut_strokes();
-        let one = super::save::artboard_doc(doc, b);
+        let one = super::save::artboard_doc(doc, b, &drawn);
         // Before its appearances are expanded: an open path without a fill is written without one.
         let one = one.with_open_fills_hidden();
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
@@ -198,6 +199,11 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         let source = full.into_owned();
         let mut d = source.clone();
         let (raster, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d, hidden));
+        // The expanded art is where the effects drew it.
+        if let Some(page) = d.artboards.first().map(|a| a.rect) {
+            let drawn = super::save::DrawnBoxes::of(&d);
+            super::save::keep_art_on(&mut d, page, &drawn);
+        }
         if raster.left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::RASTER_EFFECTS_LEFT);
         }
@@ -422,8 +428,8 @@ fn expand_around_templates(
 /// art when nothing is painted above the template in `held`, by other art or by the layers and
 /// groups around it, and below it otherwise. Hidden art in copies counts when `hidden` shows it. The
 /// stroke of an expanded clipping path stays above both. The template retains the visibility,
-/// locking, opacity, blending mode and opacity mask of its missing containers and the clipping
-/// regions of containers that no longer clip it.
+/// locking, opacity, blending modes and opacity masks of its missing containers, in groups around it
+/// where one object can't hold them all, and the clipping regions of containers that no longer clip it.
 fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId], hidden: HiddenObjects) {
     let mut places = HashSet::new();
     let mut released = HashSet::new();
@@ -525,16 +531,23 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId], h
         for (i, container) in around.iter().enumerate().rev() {
             let Some(n) = held.node(*container) else { continue };
             if i > at {
+                let masked = |n: &Node| n.extras().mask.as_ref().is_some_and(|m| !m.disabled);
+                let blends = |n: &Node| n.blend != BlendMode::Normal;
+                // An object holds one blending mode and one mask: a second one goes on a group around it.
+                if (blends(n) && blends(&art)) || (masked(n) && masked(&art)) {
+                    let visible = art.visible;
+                    art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+                    art.visible = visible;
+                }
                 art.visible &= n.visible;
                 art.locked |= n.locked;
                 // Images are checked for the transparency of the containers around them, and art without
                 // opacity is not written, unlike hidden art (`hiddenObjects`).
                 art.opacity *= n.opacity;
-                if art.blend == BlendMode::Normal {
+                if blends(n) {
                     art.blend = n.blend;
                 }
-                let enabled = |n: &Node| n.extras().mask.as_ref().is_some_and(|m| !m.disabled);
-                if enabled(n) && !enabled(&art) {
+                if masked(n) {
                     art.extras_mut().mask = n.extras().mask.clone();
                 }
             }
@@ -555,7 +568,12 @@ fn adds_nothing(n: &Node, painted: bool, shows_hidden: bool) -> bool {
     if (!n.visible && !shows_hidden) || n.opacity <= 0.0 || n.is_template() || n.is_guide() {
         return true;
     }
-    let painted = painted || n.appearance.items.iter().any(draws) || n.appearance.effects.iter().any(|e| e.visible);
+    let paints = n.appearance.items.iter().any(draws);
+    // The fills and strokes of a group or layer also paint the shapes of members without opacity.
+    if paints && holds_shape(n) {
+        return false;
+    }
+    let painted = painted || paints || n.appearance.effects.iter().any(|e| e.visible);
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().all(|c| adds_nothing(c, painted, shows_hidden)),
         NodeKind::Path { .. } | NodeKind::Compound { .. } => !painted,

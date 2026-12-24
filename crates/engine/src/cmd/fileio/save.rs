@@ -6,15 +6,19 @@
 //! the caller's writer (the file system here; a save panel or a browser download in the apps) and
 //! makes the file the document's own (path, format, options, saved state) for Save and Save As.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, Node, NodeId};
 use vectorcraft_eps::AiVersion;
-use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
+use vectorcraft_render::effects::stroke::{
+    STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes, without_lobe_fallback,
+};
 
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param};
 use super::{
@@ -787,39 +791,116 @@ fn separate_boards(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<V
 }
 
 /// `doc` reduced to artboard `i` and the art on it (Save each artboard to a separate file):
-/// objects whose bounds touch the artboard, in their layers; resources are kept.
-pub(super) fn artboard_doc(doc: &Document, i: usize) -> Document {
+/// objects that touch the artboard ([`keep_on`]), in their layers; resources are kept. `drawn` is
+/// measured from `doc`.
+pub(super) fn artboard_doc(doc: &Document, i: usize, drawn: &DrawnBoxes) -> Document {
     let mut d = doc.clone();
     let Some(a) = doc.artboards.get(i) else { return d };
     d.artboards = vec![a.clone()];
-    keep_art_on(&mut d, a.rect);
+    keep_art_on(&mut d, a.rect, drawn);
     d
 }
 
+/// Where a document's objects with geometry effects, and its layers with ones of their own, are
+/// drawn: measured once for all the artboards whose art [`keep_art_on`] keeps.
+#[derive(Default)]
+pub(super) struct DrawnBoxes(HashMap<NodeId, Vec<craft_geom::Rect>>);
+
+impl DrawnBoxes {
+    pub(super) fn of(doc: &Document) -> Self {
+        let mut boxes = Self::default();
+        // Measuring draws nothing in a file, so it leaves no warning about a stroke's outline.
+        without_lobe_fallback(|| {
+            boxes.measure_layers(doc);
+            // The canvas draws the effects with the template sublayers, and exports without them.
+            if let Cow::Owned(exported) = doc.without_template_sublayers() {
+                boxes.measure_layers(&exported);
+            }
+        });
+        boxes
+    }
+
+    fn measure_layers(&mut self, doc: &Document) {
+        let symbols = doc.symbol_boxes();
+        for layer in &doc.layers {
+            self.measure(layer, &symbols);
+        }
+    }
+
+    fn measure(&mut self, n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) {
+        let moves = if n.is_layer() { has_own_geometry(n) } else { holds_geometry(n, symbols) };
+        if moves && let Some(b) = vectorcraft_render::effect_bounds(symbols, n) {
+            self.0.entry(n.id).or_default().push(b);
+        }
+        for c in n.children().into_iter().flatten().filter(|_| n.is_layer()) {
+            self.measure(c, symbols);
+        }
+    }
+
+    fn any(&self, id: NodeId, touches: impl Fn(craft_geom::Rect) -> bool) -> bool {
+        self.0.get(&id).is_some_and(|boxes| boxes.iter().any(|b| touches(*b)))
+    }
+}
+
 /// Reduce `d` to the objects touching `r`, in their layers (resources are kept), opening
-/// fitted to its artboard rather than at the master file's view.
-pub(super) fn keep_art_on(d: &mut Document, r: craft_geom::Rect) {
+/// fitted to its artboard rather than at the master file's view. `drawn` is measured from the art
+/// that `d` holds.
+pub(super) fn keep_art_on(d: &mut Document, r: craft_geom::Rect, drawn: &DrawnBoxes) {
     d.last_view = None;
     d.layers_open = None;
     let mut layers = std::mem::take(&mut d.layers);
     let symbols = d.symbol_boxes();
     for layer in &mut layers {
-        keep_on(layer, &symbols, r);
+        keep_on(layer, &symbols, r, drawn);
     }
     drop(symbols);
     d.layers = layers;
 }
 
-/// Keep in layer `n` (and its sublayers) only the objects touching `r`, and those without bounds.
-fn keep_on(n: &mut Arc<vectorcraft_doc::Node>, symbols: &vectorcraft_doc::SymbolBoxes, r: craft_geom::Rect) {
+/// Keep in layer `n` (and its sublayers) only the objects touching `r`, where they are or where their
+/// geometry effects draw them, those without bounds and the clipping path of the objects kept in a
+/// clipping layer. A layer whose own geometry effects draw on `r` keeps all its objects: the effects read them together.
+fn keep_on(n: &mut Arc<Node>, symbols: &vectorcraft_doc::SymbolBoxes, r: craft_geom::Rect, drawn: &DrawnBoxes) {
     let touches = |b: craft_geom::Rect| b.x0 <= r.x1 && b.x1 >= r.x0 && b.y0 <= r.y1 && b.y1 >= r.y0;
-    if let Some(children) = Arc::make_mut(n).children_mut() {
-        // An object whose bounds can't be measured (type in a missing font) stays: dropping it loses art.
-        children.retain(|c| c.is_layer() || c.visual_bounds_with(symbols).is_none_or(touches));
+    if drawn.any(n.id, touches) {
+        return;
+    }
+    // An object whose bounds can't be measured (type in a missing font) stays: dropping it loses art.
+    let stays = |c: &Node| c.is_layer() || c.visual_bounds_with(symbols).is_none_or(touches) || drawn.any(c.id, touches);
+    let n = Arc::make_mut(n);
+    let clips = n.clips();
+    if let Some(children) = n.children_mut() {
+        let mut clip = clips;
+        children.retain(|c| std::mem::take(&mut clip) || stays(c));
         for c in children.iter_mut().filter(|c| c.is_layer()) {
-            keep_on(c, symbols, r);
+            keep_on(c, symbols, r, drawn);
+        }
+        // A clipping path off the page that clips nothing on it would only widen the file's bounds.
+        if clips && children.first().is_some_and(|c| !stays(c)) && children.iter().skip(1).all(|c| is_bare(c)) {
+            children.remove(0);
         }
     }
+}
+
+/// Whether `n` is a layer without objects, in its sublayers too.
+fn is_bare(n: &Node) -> bool {
+    n.is_layer() && n.children().into_iter().flatten().all(|c| is_bare(c))
+}
+
+/// Whether `n` has a visible geometry effect of its own, or one on a visible fill or stroke.
+fn has_own_geometry(n: &Node) -> bool {
+    use vectorcraft_render::effects::has_geometry;
+
+    has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && has_geometry(i.effects()))
+}
+
+/// Whether `n` or an object in it has a geometry effect ([`has_own_geometry`]) or shows a symbol
+/// whose art has effects.
+fn holds_geometry(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+
+    let in_symbol = |n: &Node| matches!(&n.kind, vectorcraft_doc::NodeKind::SymbolInstance { symbol, .. } if symbols.has_effects(symbol));
+    n.try_walk(&mut |n| if has_own_geometry(n) || in_symbol(n) { Break(()) } else { Continue(()) }).is_break()
 }
 
 /// `doc` with empty layers: the pages of a `.ai` file saved without PDF content.
@@ -1221,8 +1302,9 @@ impl SaveJob {
     pub fn encode(&self) -> Result<Encoded> {
         let (encoded, fallback) = with_lobe_fallback(|| -> Result<Encoded> {
             let mut enc = self.encode_one(&self.doc)?;
+            let drawn = if self.boards.is_empty() { DrawnBoxes::default() } else { DrawnBoxes::of(&self.doc) };
             for &b in &self.boards {
-                let one = self.encode_one(&artboard_doc(&self.doc, b))?;
+                let one = self.encode_one(&artboard_doc(&self.doc, b, &drawn))?;
                 enc.files.extend(one.files.into_iter().map(|(_, bytes)| (Some(b), bytes)));
             }
             Ok(enc)
