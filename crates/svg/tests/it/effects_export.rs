@@ -97,6 +97,87 @@ fn a_strokes_own_glow_filters_the_stroke_element_only() {
     assert!(!export(&doc_with(n), &ExportOptions::default()).contains("<filter "));
 }
 
+/// The region of a filter holds all that its object paints, not only its outline: nothing is cut off
+/// that a region as large as the page keeps. The region still ends near the object.
+#[test]
+fn a_filter_region_holds_what_its_object_paints() {
+    const SIZE: (u32, u32) = (300, 200);
+    let effect = |id: &str, params: serde_json::Value| Effect { params, ..fx(id) };
+    let blur = || effect("blur.gaussian", json!({"radius": 1}));
+    let shadow = || effect("stylize.dropShadow", json!({"x": 30, "y": 30, "blur": 4}));
+    let square = |effects: Vec<Effect>| {
+        let mut n = Node::path(
+            NodeId(0),
+            shapes::rectangle(Rect::new(80.0, 60.0, 130.0, 110.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        n.appearance.effects = effects;
+        n
+    };
+    // Letters on top of an arch, and in front of where it starts.
+    let arch = || craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M80 150C80 70 220 70 220 150").unwrap());
+    let type_on_path = || {
+        let mut t = TextObject::point(Point::ZERO, "Type on a path", CharStyle { size: 30.0, ..Default::default() });
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: arch(), start: 0.0, end: None };
+        Node::new(NodeId(0), NodeKind::Text(Box::new(t)))
+    };
+    let brushed = || {
+        let mut n = Node::path(NodeId(0), arch(), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+        n.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+        n
+    };
+    let nib = vectorcraft_brush::Calligraphic { size: 24.0, ..Default::default() };
+    let nib = vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) };
+    // What is filtered, in a group, in a symbol or by itself.
+    for (what, art) in [("type on a path", type_on_path()), ("a brushed stroke", brushed()), ("a shadowed square", square(vec![shadow()]))] {
+        for holder in ["itself", "a group", "a symbol"] {
+            let mut d = Document::new(f64::from(SIZE.0), f64::from(SIZE.1));
+            vectorcraft_brush::store(&mut d, std::slice::from_ref(&nib));
+            let mut n = Node { id: d.alloc_id(), ..art.clone() };
+            if holder == "a group" {
+                n = Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)]);
+            } else if holder == "a symbol" {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: std::sync::Arc::new(n) });
+                n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+            }
+            n.appearance.effects.push(blur());
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            let svg = export(&d, &ExportOptions { outline_text: true, ..Default::default() });
+            // The same file with every region as large as the page.
+            let xml = roxmltree::Document::parse(&svg).unwrap();
+            let mut open = svg.clone();
+            let mut regions = std::collections::BTreeSet::new();
+            for f in xml.descendants().filter(|n| n.has_tag_name(("http://www.w3.org/2000/svg", "filter"))) {
+                let [x, y, w, h] = ["x", "y", "width", "height"].map(|a| f.attribute(a).unwrap());
+                let page = Rect::new(0.0, 0.0, f64::from(SIZE.0), f64::from(SIZE.1));
+                let area = w.parse::<f64>().unwrap() * h.parse::<f64>().unwrap();
+                assert!(area < 0.8 * page.area(), "{what} in {holder}: a region of {w} by {h}");
+                let region = format!("x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"");
+                if !regions.insert(region.clone()) {
+                    continue;
+                }
+                assert!(open.contains(&region), "{svg}");
+                open = open.replace(&region, &format!("x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"", SIZE.0, SIZE.1));
+            }
+            assert_ne!(svg, open, "{what} in {holder} is filtered");
+            let (cut, whole) = (drawn(&svg, SIZE), drawn(&open, SIZE));
+            assert!(whole.ink() > 500, "{what} in {holder} is drawn");
+            let differ = vectorcraft_testkit::raster::perceptual_diff(&cut, &whole, 12.0).bad_pixels;
+            assert_eq!(differ, 0, "{what} in {holder} is cut off: {svg}");
+        }
+    }
+}
+
+/// `svg` drawn on white at 1 px/pt.
+fn drawn(svg: &str, (width, height): (u32, u32)) -> vectorcraft_testkit::raster::Image {
+    use craft_svg::tree::draw::resvg;
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
+    let mut pm = resvg::tiny_skia::Pixmap::new(width, height).unwrap();
+    pm.fill(resvg::tiny_skia::Color::WHITE);
+    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pm.as_mut());
+    vectorcraft_testkit::raster::Image { width, height, rgba: pm.data().to_vec() }
+}
+
 /// A visible stack filter on a type frame encloses the frame's path and leaves the characters outside it.
 #[test]
 fn a_type_path_stack_filter_is_exported_around_its_frame() {

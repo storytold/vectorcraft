@@ -1,0 +1,1 @@
+The region of a filter that SVG export writes for a shadow, glow, blur or feather holds all that the object paints, measured as the canvas measures it. It was made from the object's box, without what paints past that box, so the filter cut off the letters of type on a path, brush art wider than its stroke, and the shadows of a group's members and of a symbol's art.

@@ -952,7 +952,7 @@ impl Writer<'_> {
             }
             return (0, false);
         }
-        let bounds = n.visual_bounds_with(&self.symbol_lookup.unmeasured());
+        let bounds = self.filtered_bounds(n, effects);
         // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
         let grow = 18.0 / self.doc.raster_ppi();
         let reach: f64 =
@@ -1109,6 +1109,36 @@ impl Writer<'_> {
             opened += 1;
         }
         (opened, live_filter_written)
+    }
+
+    /// The box of what the filters of `effects` run on: `n`'s visual box and all that `n` paints without
+    /// them, as the canvas measures it ([`vectorcraft_render::effect_bounds`]). Type on a path stands
+    /// outside its path's box, brush art paints past its stroke, and the members of a group and a
+    /// symbol's art can have shadows of their own. Brush art is measured as it is drawn, except in a
+    /// symbol or under effects of its own, where it gets the room the canvas leaves for it. When
+    /// `effects` are one fill's or stroke's, `n` is measured without the effects of the others too.
+    fn filtered_bounds(&self, n: &Node, effects: &[vectorcraft_doc::Effect]) -> Option<Rect> {
+        let symbols = self.symbol_lookup.unmeasured();
+        let visual = n.visual_bounds_with(&symbols);
+        if !has_raster(effects) {
+            return visual;
+        }
+        let mut art = n.clone();
+        let shapes = |fx: &mut Vec<vectorcraft_doc::Effect>| fx.retain(|e| !vectorcraft_effects::is_raster(&e.id));
+        shapes(&mut art.appearance.effects);
+        if !std::ptr::eq(effects, n.appearance.effects.as_slice()) {
+            art.appearance.items.iter_mut().for_each(|i| shapes(i.effects_mut()));
+        }
+        let mut painted = craft_geom::union_opt(visual, vectorcraft_render::effect_bounds(&symbols, &art));
+        let mut room = false;
+        art.walk_art(&mut |c| {
+            let brushed = vectorcraft_brush::has_brush(c);
+            room |= matches!(c.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. }) || (brushed && has_raster(&c.appearance.effects));
+            if brushed && let Some(drawn) = vectorcraft_brush::expand(self.doc, c) {
+                painted = craft_geom::union_opt(painted, drawn.visual_bounds_with(&symbols));
+            }
+        });
+        if room { craft_geom::union_opt(painted, vectorcraft_render::painted_bounds_with(&symbols, &art)) } else { painted }
     }
 
     /// Open the group of filter `fid` on `n`. `fade` is the opacity and blend mode of `n` when this
