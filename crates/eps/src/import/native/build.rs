@@ -326,10 +326,12 @@ fn left_out_of_comparisons(page: Page, mut restyled: Vec<Rect>, placeholders: Ve
     restyled
 }
 
-/// The boxes of `doc`'s symbol instances and groups `ids`, instances measured by their symbols' art.
+/// The boxes of what `doc`'s symbol instances and groups `ids` show, instances measured by their
+/// symbols' art. An id the document doesn't have adds none.
 fn instance_boxes(doc: &Document, ids: &[NodeId]) -> Vec<Rect> {
     let symbols = doc.symbol_boxes();
-    ids.iter().filter_map(|id| doc.node(*id)?.visual_bounds_with(&symbols)).collect()
+    let paths = doc.index_paths(ids.iter().copied());
+    ids.iter().filter_map(|id| ai::shown_bounds(doc.node_at(paths.get(id)?)?, Some(&symbols))).collect()
 }
 
 /// A single PDF page capped at the format's 14,400-unit limit, without user-space scaling.
@@ -3683,6 +3685,39 @@ mod candidate_tests {
         for (side, want) in [(b.x0, 37.0), (b.y0, 24.0), (b.x1, 43.0), (b.y1, 36.0)] {
             assert!((side - want).abs() < 1e-6, "{b:?}");
         }
+    }
+
+    /// The box left out of the comparison for a group that shows a symbol instance holds what the group
+    /// shows, not its hidden members, whether they are in the group or in a group in it.
+    #[test]
+    fn a_groups_box_leaves_out_its_hidden_members() {
+        let mut doc = Document::new(100.0, 100.0);
+        let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(-1.0, -2.0, 1.0, 2.0)), Default::default());
+        doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+        let xf = Affine::translate((40.0, 30.0));
+        let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf });
+        let far = Rect::new(80.0, 80.0, 90.0, 90.0);
+        let [mut beside, mut nested] = [(); 2].map(|()| Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(far), Default::default()));
+        (beside.visible, nested.visible) = (false, false);
+        let inner = Node::group(doc.alloc_id(), vec![Arc::new(placed.clone()), Arc::new(nested)]);
+        let group = Node::group(doc.alloc_id(), vec![Arc::new(inner), Arc::new(beside)]);
+        let id = group.id;
+        let alone = placed.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        assert_eq!(super::instance_boxes(&doc, &[id]), [alone]);
+    }
+
+    /// Ids that left the document, as those of instances in a group replaced by the page's art do,
+    /// are looked up in one walk of it rather than in one each.
+    #[test]
+    fn instances_that_left_the_document_take_one_walk() {
+        let mut doc = Document::new(100.0, 100.0);
+        let lost: Vec<NodeId> = (0..100).map(|_| doc.alloc_id()).collect();
+        // The lookup cache is built before the count starts.
+        assert!(doc.node(doc.layers[0].id).is_some());
+        let walks = vectorcraft_doc::tree_walks();
+        assert!(super::instance_boxes(&doc, &lost).is_empty());
+        assert_eq!(vectorcraft_doc::tree_walks() - walks, 1);
     }
 
     /// Symbols drawn ten times as large keep every instance where and as large as it was (on a layer,

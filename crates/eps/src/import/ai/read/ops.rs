@@ -995,7 +995,7 @@ impl<'a> Reader<'a> {
         if let Some(appearance) = appearance {
             let Some(mut object) = f.children.pop() else { return };
             let Some(look) = f.children.pop() else { return };
-            let left_out = look.visual_bounds().filter(|_| !hidden && object.visible && look.visible);
+            let left_out = crate::import::ai::envelope::shown_bounds(&look, None).filter(|_| !hidden && object.visible && look.visible);
             if let Some(b) = left_out {
                 self.restyled.push(b);
             }

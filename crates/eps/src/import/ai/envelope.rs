@@ -37,7 +37,7 @@ use vectorcraft_doc::live::{
     envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
 };
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, ImageBlob, LayerColor, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeLayer,
+    Appearance, AppearanceItem, Document, Effect, ImageBlob, LayerColor, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeLayer, SymbolBoxes,
 };
 
 use super::obj::Obj;
@@ -1162,7 +1162,7 @@ impl WarpedType {
             let group = grouped.get(&one.slot).copied().filter(|g| doc.parent_of(id) == Some(*g));
             let Ok(look) = doc.remove(one.look) else { continue };
             if shown.contains(&one.look) && shown.contains(&id) {
-                restyled.extend(look.visual_bounds().and_then(|b| clipped_box(doc, id, b)));
+                restyled.extend(shown_bounds(&look, None).and_then(|b| clipped_box(doc, id, b)));
             }
             let Some(text) = doc.node_mut(id) else { continue };
             text.appearance = one.styled.appearance.clone();
@@ -1303,6 +1303,19 @@ fn put_type(n: &mut Node, texts: &HashMap<NodeId, Node>) {
         (n.visible, n.locked) = (visible, locked);
     } else if !matches!(n.kind, NodeKind::Compound { .. }) {
         n.children_mut().into_iter().flatten().for_each(|c| put_type(Arc::make_mut(c), texts));
+    }
+}
+
+/// The visual box of what `n` draws when it shows, symbol instances measured by their art in `symbols`
+/// ([`Node::visual_bounds_with`]): the hidden members of groups, at any depth, add nothing to it.
+pub(crate) fn shown_bounds(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+    if let NodeKind::Group { clip: false, .. } = n.kind {
+        let shown = n.editing_children().iter().filter(|c| c.visible);
+        return n.visual_of_measured_members(shown.map(|c| (c.as_ref(), shown_bounds(c, symbols))), symbols);
+    }
+    match symbols {
+        Some(symbols) => n.visual_bounds_with(symbols),
+        None => n.visual_bounds(),
     }
 }
 
