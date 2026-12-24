@@ -10084,8 +10084,8 @@ fn type_keeps_a_calligraphic_brush_on_strokes_of_its_own() {
 }
 
 /// Type with one of a new document's Calligraphic brushes writes the brushes, as a path with one does,
-/// and keeps its brush. A second brush of the same name at other settings doesn't change which one a
-/// stroke names: the type keeps the first.
+/// and keeps its brush. A second stored brush of the same name is read as "3 pt. Round 2", so the
+/// type keeps the first and both are written.
 #[test]
 fn type_keeps_the_first_brush_of_its_name() {
     let mut doc = one_swatch_document(200.0, 100.0);
@@ -10094,9 +10094,9 @@ fn type_keeps_the_first_brush_of_its_name() {
     put(&mut doc, n.clone());
     let round = vectorcraft_brush::defaults().iter().find(|b| b.name == "3 pt. Round").unwrap();
     let vectorcraft_brush::BrushKind::Calligraphic(settings) = &round.kind else { panic!("a Calligraphic brush: {round:?}") };
-    let check = |doc: &Document, what: &str| {
+    let check = |doc: &Document, warnings: &[&str], what: &str| {
         let out = export_ai_editing(doc, &opts()).unwrap();
-        assert_eq!(out.warnings, [writer::BRUSHES], "{what}");
+        assert_eq!(out.warnings, warnings, "{what}");
         let back = read_back(doc);
         let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:?}", back.layers) };
         assert_type_appearance(got, &n, what);
@@ -10105,13 +10105,15 @@ fn type_keeps_the_first_brush_of_its_name() {
         let [kept] = named.as_slice() else { panic!("{what}: {named:?}") };
         let vectorcraft_brush::BrushKind::Calligraphic(c) = &kept.kind else { panic!("{what}: {kept:?}") };
         assert_eq!((c.size, c.roundness, c.angle, c.modes()), (settings.size, settings.roundness, settings.angle, settings.modes()), "{what}");
+        lib.into_iter().map(|b| b.name).collect::<Vec<_>>()
     };
-    check(&doc, "a new document's brushes");
+    // Its Pattern and Bristle brushes are left out.
+    check(&doc, &[writer::BRUSHES], "a new document's brushes");
     let mut other = settings.clone();
     other.size = 9.0;
     let second = vectorcraft_brush::Brush { name: round.name.clone(), kind: vectorcraft_brush::BrushKind::Calligraphic(other) };
     vectorcraft_brush::store(&mut doc, &[round.clone(), second]);
-    check(&doc, "two brushes of one name");
+    assert_eq!(check(&doc, &[], "two brushes of one name"), ["3 pt. Round", "3 pt. Round 2"]);
 }
 
 /// The frames of a thread keep Calligraphic brushes of their own: one on the first, one over a fill
@@ -10379,13 +10381,14 @@ fn type_with_an_effect_keeps_its_variable() {
 /// wouldn't read back (a freeform or contour gradient, one of too many stops or no length, one that
 /// repeats, one along a stroke, one on a fill and a stroke, one that an effect moves, a hidden one
 /// placed by hand, a pattern that isn't in the document, can't be written as a pattern or placed,
-/// lies at two places or is moved by an effect, a Warp, an Art or Scatter brush, a brush that isn't in
-/// the document or whose name an earlier brush has, a Calligraphic brush at settings of the stroke's
-/// own or painting with a gradient, dashes aligned to corners), its
-/// story leaves out what it paints (an underline, its type path's fill, a character's pattern that can't be written
-/// as a pattern), it is in a thread with a frame whose appearance is one of these, or it is somewhere a
-/// style isn't written on type (in perspective, an opacity mask's art, a symbol, a large canvas, a
-/// clipping object). Neither its story nor a style of its own is left behind.
+/// lies at two places or is moved by an effect, a Warp, an Art, Scatter or Pattern brush, a brush that
+/// isn't in the document, a Calligraphic brush at settings of the stroke's own, on a stroke with a
+/// gradient, a pattern, dashes, an arrowhead, a width profile or an alignment inside the path, or on a
+/// large canvas, dashes aligned to corners), its story leaves out what it paints (an underline, its
+/// type path's fill, a character's pattern that can't be written as a pattern), it is in a thread
+/// with a frame whose appearance is one of these, or it is somewhere a style isn't written on type (in
+/// perspective, an opacity mask's art, a symbol, a large canvas, a clipping object). Neither its story
+/// nor a style of its own is left behind.
 #[test]
 fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
     type Make = fn(&mut Document);
@@ -10399,7 +10402,7 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         let n = with(doc, vec![AppearanceItem::Stroke(stroke)], vec![]);
         put(doc, n);
     }
-    let cases: [(&str, Make); 33] = [
+    let cases: [(&str, Make); 39] = [
         ("characters with a pattern in rows like bricks", |doc| {
             *doc = named_patterns(&["Dots"], vec![]);
             for def in doc.patterns.iter_mut() {
@@ -10539,7 +10542,30 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let graded = StrokeLayer { paint: gradient_paint(sunset(), None, None), ..brush_line("Nib", 1.0) };
             with_brush(doc, &brush_library(), graded);
         }),
-        ("a Calligraphic brush after a Pattern brush of its name", |doc| {
+        ("a Calligraphic brush painting with a pattern", |doc| {
+            *doc = tiled_document(200.0, 100.0, &["Dots"]);
+            with_brush(doc, &brush_library(), StrokeLayer { paint: patterned("Dots", Affine::IDENTITY), ..brush_line("Nib", 1.0) });
+        }),
+        ("a Calligraphic brush on dashes", |doc| {
+            let dash = Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: false };
+            with_brush(doc, &brush_library(), StrokeLayer { dash: Some(dash), ..brush_line("Nib", 1.0) });
+        }),
+        ("a Calligraphic brush with an arrowhead", |doc| {
+            let start_arrow = Some(vectorcraft_doc::Arrowhead::Triangle);
+            with_brush(doc, &brush_library(), StrokeLayer { start_arrow, ..brush_line("Nib", 1.0) });
+        }),
+        ("a Calligraphic brush with a width profile", |doc| {
+            let profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.5), (1.0, 0.0, 1.0)] });
+            with_brush(doc, &brush_library(), StrokeLayer { profile, ..brush_line("Nib", 1.0) });
+        }),
+        ("a Calligraphic brush aligned inside the path", |doc| {
+            with_brush(doc, &brush_library(), StrokeLayer { align: vectorcraft_doc::StrokeAlign::Inside, ..brush_line("Nib", 1.0) });
+        }),
+        ("a Calligraphic brush on a large canvas", |doc| {
+            doc.artboards[0].rect = Rect::new(0.0, 0.0, 20_000.0, 20_000.0);
+            with_brush(doc, &brush_library(), brush_line("Nib", 1.0));
+        }),
+        ("a Pattern brush whose name a later Calligraphic brush has too", |doc| {
             let rail = vectorcraft_brush::defaults().iter().find(|b| matches!(b.kind, vectorcraft_brush::BrushKind::Pattern(_))).unwrap();
             let rail = vectorcraft_brush::Brush { name: "Nib".into(), ..rail.clone() };
             with_brush(doc, &[rail, brush_library().remove(0)], brush_line("Nib", 1.0));

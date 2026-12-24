@@ -2051,11 +2051,11 @@ pub(crate) fn parsed_type_pattern(parsed: &ParsedStyle) -> Option<&str> {
 /// [`styled`] reads one gradient fill on objects other than type, and each gradient on type where the
 /// drawn look places it. A stroke that names a brush is read with that brush's name, as [`styled`]
 /// reads it on a path or compound path, and a Calligraphic brush on type, when the Brushes panel keeps
-/// that brush at those settings, which [`crate::import::ai::brush::BrushesRead::style_reads`] checks. A pattern is placed as the style
-/// places it ([`style_pattern`]), by the name in the style: `tiles` holds the tiles of the file's
-/// patterns by that name, and takes art space to the document. `None` when the reader doesn't read
-/// it, it paints with a pattern that `tiles` doesn't have, or it has more or fewer gradients than
-/// `own_gradients`. `parsed` is left as it is, for the next object.
+/// that brush at those settings, which [`crate::import::ai::brush::BrushesRead::style_reads`]
+/// checks. A pattern is placed as the style places it ([`style_pattern`]), by the name in the style:
+/// `tiles` holds the tiles of the file's patterns by that name, and takes art space to the document.
+/// `None` when the reader doesn't read it, it paints with a pattern that `tiles` doesn't have, or it
+/// has more or fewer gradients than `own_gradients`. `parsed` is left as it is, for the next object.
 pub(crate) fn read_parsed_style(
     parsed: &ParsedStyle,
     own_gradients: &[&Paint],
