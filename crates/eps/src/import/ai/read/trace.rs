@@ -28,7 +28,7 @@ use vectorcraft_trace::{Method, Mode, Palette, TraceParams};
 
 use super::legacy_object::last_kept;
 use super::obj::Names;
-use super::{Affine, Arc, BlendMode, HashSet, Knockout, Node, NodeId, NodeKind, Obj, Reader, Rect, V};
+use super::{Affine, Arc, BlendMode, Knockout, Node, NodeId, NodeKind, Obj, Reader, Rect, V};
 
 /// The plug-in that writes Image Trace objects.
 pub(super) const PLUGIN: &str = "Adobe Vectorized Object"; // brand-ok: the plug-in name the files use
@@ -261,16 +261,8 @@ impl Reader<'_> {
             _ => None,
         };
         // Objects the reader couldn't read come in as the page's art in their place, which the
-        // tracing didn't make. Ids are given out in reading order: only those from the source's
-        // first on can be the tracing's.
-        let first = image.as_ref().map_or(source.id, |i| i.id.min(source.id));
-        let left: HashSet<NodeId> = self.unread.iter().rev().map(|(id, _)| *id).take_while(|id| *id >= first).collect();
-        let mut unread = false;
-        if !left.is_empty() {
-            for part in [source, drawn] {
-                part.walk(&mut |n| unread |= left.contains(&n.id));
-            }
-        }
+        // tracing didn't make.
+        let unread = self.unread.any_in(source) || self.unread.any_in(drawn);
         // The name and state after the `XP` are the tracing's, live or not.
         self.after_object = true;
         let settings = trace.params.and_then(|p| serde_json::to_value(p).ok());
