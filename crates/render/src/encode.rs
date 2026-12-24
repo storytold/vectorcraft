@@ -776,19 +776,9 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
 
 /// `n`, a group or layer that doesn't clip, without the hidden objects, guides and template layers
 /// in it and in the groups and layers in it that don't clip, or `None` when it holds none of them
-/// or is anything else. A Shaper group keeps all its members, and so does a group or layer with a
-/// visible geometry, Pathfinder, Crop Marks or 3D effect, or with a visible effect on one of its
-/// own visible fills or strokes.
+/// or is anything else. One whose own effects read them ([`fx::keeps_undrawn`]) keeps all its members.
 fn without_undrawn(n: &Node) -> Option<Node> {
-    use crate::effects;
-    let keeps_all = n.extras().shaper.is_some()
-        || effects::has_geometry(&n.appearance.effects)
-        || effects::has_pathfinder(n)
-        || effects::has_crop_marks(n)
-        || effects::has_revolve(n)
-        || effects::has_solid(n)
-        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible));
-    if keeps_all || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
+    if fx::keeps_undrawn(n) || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
         return None;
     }
     let undrawn = |c: &Node| !c.visible || c.is_guide() || c.is_template();
