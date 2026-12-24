@@ -36,6 +36,7 @@ mod device;
 mod entry;
 mod reshaped;
 mod state;
+mod type3_size;
 
 pub(crate) use cid::replacement;
 #[cfg(test)]

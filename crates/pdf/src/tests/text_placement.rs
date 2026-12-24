@@ -487,6 +487,114 @@ fn type3_font_with_to_unicode_imports_as_live_text() {
     }
 }
 
+/// How the glyphs of [`type3_letters`] are drawn.
+#[derive(Clone, Copy, Debug)]
+enum Drawn {
+    Path,
+    /// In a glyph space whose y axis points down, which the font's matrix turns up again.
+    YDown,
+    /// By a form named in the font's own resources.
+    Form,
+    /// As a 64 × 64 bitmap, blank around the letter.
+    Bitmap,
+}
+
+/// A 300 × 200 pt page drawing `content` with `/T`, a Type 3 font with a ToUnicode map whose `a` and
+/// `b` are filled boxes as large as Source Sans 3's letters and as far apart, in a glyph space of
+/// `units` an em that `scale` takes to text space.
+fn type3_letters(drawn: Drawn, scale: f64, units: f64, content: &str) -> Vec<u8> {
+    let face = sans();
+    let n = first_extra(1);
+    let k = units / face.units_per_em();
+    let glyph = |c: char| {
+        let b = FontDb::global().outline(&face, face.glyph_for(c)).bounding_box();
+        // Source Sans 3's outlines are y-down.
+        let (x0, y0, x1, y1) = (b.x0 * k, -b.y1 * k, b.x1 * k, -b.y0 * k);
+        let up = format!("{x0} {y0} {} {} re f", x1 - x0, y1 - y0);
+        let art = match drawn {
+            Drawn::Path => up.clone(),
+            Drawn::YDown => format!("{x0} {} {} {} re f", -y1, x1 - x0, y1 - y0),
+            Drawn::Form => format!("/{c} Do"),
+            Drawn::Bitmap => {
+                // Its top row is 48 units above the baseline; a 0 paints.
+                let mut data = String::new();
+                for row in 0..64 {
+                    let y = 47.5 - f64::from(row);
+                    let paints = |x: u32| (y0..y1).contains(&y) && (x0..x1).contains(&(f64::from(x) + 0.5));
+                    let bits = (0..64).fold(0u64, |bits, x| bits << 1 | u64::from(!paints(x)));
+                    data += &format!("{bits:016X}");
+                }
+                format!("q 64 0 0 64 0 -16 cm BI /W 64 /H 64 /IM true /BPC 1 /F /AHx ID {data}> EI Q")
+            }
+        };
+        let w = width(c) * units / 1000.0;
+        (
+            w,
+            stream("", &format!("{w} 0 0 0 {w} {units} d1 {art}")),
+            stream(&format!("/Type /XObject /Subtype /Form /BBox [0 {} {units} {units}]", -units), &up),
+        )
+    };
+    let ((aw, a, a_form), (bw, b, b_form)) = (glyph('a'), glyph('b'));
+    let map = stream(
+        "",
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T def /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar <61> <0061> <62> <0062> endbfchar endcmap end end",
+    );
+    let y = if matches!(drawn, Drawn::YDown) { -scale } else { scale };
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 {} {units} {units}] /FontMatrix [{scale} 0 0 {y} 0 0] /CharProcs << /a {} 0 R /b {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [{aw} {bw}] /ToUnicode {} 0 R /Resources << /XObject << /a {} 0 R /b {} 0 R >> >> >>",
+        -units,
+        n + 1,
+        n + 2,
+        n + 3,
+        n + 4,
+        n + 5
+    );
+    let page = PdfPage { resources: format!("/Font << /T {n} 0 R >>"), ..PdfPage::new(300.0, 200.0, content) };
+    pdf_with(&[page], &[&font, &a, &b, &map, &a_form, &b_form], None)
+}
+
+/// Type in a Type 3 font is as large as the font draws its letters, whatever the units of its glyph
+/// space (#14326): the same letters as in Source Sans 3 at 20 pt open as they do.
+#[test]
+fn type3_type_is_as_large_as_its_font_draws_it() {
+    // One size for the em and the text space unit, and glyph spaces that need 200 and 2 pt for it.
+    let fonts = [
+        (Drawn::Path, 0.001, 1000.0),
+        (Drawn::Bitmap, 0.025, 40.0),
+        (Drawn::Path, 0.01, 10.0),
+        (Drawn::Path, 0.0001, 1000.0),
+        (Drawn::Path, 1.0, 10.0),
+        (Drawn::Path, 0.01, 1000.0),
+        (Drawn::YDown, 0.01, 10.0),
+        (Drawn::Form, 0.01, 10.0),
+        (Drawn::Bitmap, 0.0025, 40.0),
+    ];
+    for content in [
+        "BT /FONT SIZE Tf 20 50 Td (abab) Tj ET",
+        "BT /FONT 1 Tf SIZE 0 0 SIZE 20 50 Tm (abab) Tj ET",
+        "BT /FONT SIZE Tf 50 Tz 5 Ts 20 50 Td (abab) Tj ET",
+        "q 0.5 0 0 0.5 0 0 cm BT /FONT SIZE Tf 0.866 0.5 -0.5 0.866 40 40 Tm (abab) Tj ET Q",
+    ] {
+        let shown = |font: &str, size: f64| content.replace("FONT", font).replace("SIZE", &size.to_string());
+        let ink = |d: &Document| contours(d).into_iter().reduce(|a, b| a.union(b)).expect("the type draws letters");
+        let reference = open_as(&page(&shown("F1", 20.0), ""), TextAs::Text);
+        let want = texts(&reference)[0].runs[0].style.size;
+        for (drawn, scale, units) in fonts {
+            let d = open_as(&type3_letters(drawn, scale, units, &shown("T", 20.0 / (scale * units))), TextAs::Text);
+            let case = format!("{content}: {drawn:?}, {units} units an em at {scale}");
+            assert_eq!(plain(&d), ["abab"], "{case}");
+            let size = texts(&d)[0].runs[0].style.size;
+            // A bitmap's edges are up to a pixel, 1/40 em, off.
+            let near = if matches!(drawn, Drawn::Bitmap) { want * 0.05 } else { want * 1e-3 };
+            assert!((size - want).abs() < near, "{case}: {size} pt, not {want}");
+            assert!(off(ink(&d), ink(&reference)) < near + 0.02, "{case}: {:?}, not {:?}", ink(&d), ink(&reference));
+            if (scale * units - 1.0).abs() < 1e-9 {
+                assert!((size - want).abs() < 1e-6, "{case}: a font whose em is the text space unit keeps its size, not {size}");
+            }
+        }
+    }
+}
+
 /// Invisible Type 3 text (mode 3) with ToUnicode imports as searchable text.
 #[test]
 fn type3_invisible_with_to_unicode_imports_as_searchable_text() {
