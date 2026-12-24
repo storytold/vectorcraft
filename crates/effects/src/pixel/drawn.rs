@@ -54,7 +54,7 @@ impl Surface<'_> {
     fn shades(&self, place: &Place) -> Plane {
         let toward = self.light.toward();
         let turn = if self.invert { -1.0 } else { 1.0 };
-        // Threads finer than two pixels fade instead of aliasing.
+        // Canvas threads finer than two pixels fade instead of aliasing.
         let fade = (1.5 * self.scaling / place.px).min(1.0) * turn;
         // Slopes over a quarter point of the surface, or half a pixel where pixels are larger.
         let step = (0.25f64).max(0.5 * place.px / self.scaling);
@@ -71,7 +71,7 @@ impl Surface<'_> {
                     -(side + upright) * fade
                 } else {
                     let d = toward * step;
-                    (self.texture.height(p - d) - self.texture.height(p + d)) / step * fade
+                    (self.texture.height(p - d) - self.texture.height(p + d)) / step * turn
                 };
                 out.push(if shade.is_finite() { shade.clamp(-1.0, 1.0) as f32 } else { 0.0 });
             }
@@ -366,10 +366,17 @@ fn lightest_along(art: &Art, mut plane: Plane, dir: Vec2, reach: f64) -> Plane {
     plane
 }
 
+/// How far (document units) a filter reads that looks `far` around a pixel at [`Art::grown`]
+/// colors: one that the object doesn't cover there takes its color from no farther away than the
+/// pixel itself, along rows, columns and diagonals.
+fn grown_reach(far: f64) -> f64 {
+    2.1 * far
+}
+
 /// How widely (document units) Colored Pencil reads around a pixel at pencil width `width`.
 pub(super) fn colored_pencil_reach(width: f64) -> f64 {
     let width = width.clamp(1.0, 24.0);
-    PICK + (4.5 + 0.7 * width).max(3.0 * (4.5 + 0.35 * width)) + 2.0
+    grown_reach(PICK + (4.5 + 0.7 * width).max(3.0 * (4.5 + 0.35 * width)) + 2.0)
 }
 
 /// The softness (document units) of Neon Glow's narrow glow at `size` (-24..24); its wide one is
@@ -380,7 +387,7 @@ fn glow_softness(size: f64) -> f64 {
 
 /// How far (document units) Neon Glow reads around a pixel at `size`.
 pub(super) fn neon_glow_reach(size: f64) -> f64 {
-    6.0 * glow_softness(size) + 1.0
+    grown_reach(6.0 * glow_softness(size) + 1.0)
 }
 
 /// Neon Glow: the object in grays with `colour` glowing in its light areas around darker ones. The
@@ -441,11 +448,14 @@ pub(super) fn plastic_wrap(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
     let gain = (0.25 * 1.16f64.powf(detail)) as f32;
     let held = |edge: f32| 24.0 / (0.35 + edge * gain);
     let (gx, gy) = slopes(&soft);
-    // The object's outline holds the film down too.
-    let bare: Vec<bool> = px.iter().map(|p| p[3] == 0).collect();
-    let outline = |x: usize, y: usize| [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|by| bare[art.shifted(x, y, *by)]);
-    let any_bare = bare.contains(&true);
-    let start = art.map(|x, y, k| held(if any_bare && outline(x, y) { 40.0 } else { gx[k].hypot(gy[k]).min(40.0) }));
+    // The object's outline holds the film down too. In a coarse raster a pixel it covers in part can
+    // be all that lies past it.
+    let outline = |x: usize, y: usize| {
+        let around = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)].map(|by| u32::from(px[art.shifted(x, y, by)][3]));
+        let (low, high) = around.iter().fold((255, 0), |(low, high), a| (low.min(*a), high.max(*a)));
+        low == 0 || 10 * low < 9 * high
+    };
+    let start = art.map(|x, y, k| held(if outline(x, y) { 40.0 } else { gx[k].hypot(gy[k]).min(40.0) }));
     let lowest = held(40.0);
     let rise: Plane = art.distances(start, 1.0, None).into_iter().map(|d| d - lowest).collect();
     // Its height as a share of the highest point of the bulge around it.
@@ -494,8 +504,8 @@ pub(super) fn plastic_wrap(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
 
 /// Poster Edges: the object's tones in 2^(`posterization` + 1) even steps (`posterization` 0..6)
 /// that keep its hues, with black lines on the darker side of its edges and along its outline. A
-/// tone is a color's largest channel, so pure hues and white meet without a line. `thickness` (0..10) widens the lines, and `intensity` (0..10) lets fainter edges take one.
-/// Coverage is kept.
+/// tone is a color's largest channel, so pure hues and white meet without a line. `thickness`
+/// (0..10) widens the lines, and `intensity` (0..10) lets fainter edges take one. Coverage is kept.
 pub(super) fn poster_edges(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, thickness: f64, intensity: f64, posterization: f64) {
     if ![thickness, intensity, posterization].iter().all(|v| v.is_finite()) {
         return;
@@ -530,7 +540,8 @@ fn poster_line(thickness: f64) -> f64 {
 
 /// How far (document units) Poster Edges reads around a pixel at `thickness`.
 pub(super) fn poster_edges_reach(thickness: f64) -> f64 {
-    3.0 * poster_line(thickness) + 2.0
+    // The lines, and the softened tones that choose the steps.
+    (3.0 * poster_line(thickness) + 2.0).max(grown_reach(3.0 * 0.8 + 1.0))
 }
 
 /// The width (document units) of the windows Rough Pastels compares a color with.
@@ -546,8 +557,8 @@ pub(super) fn rough_pastels_reach(length: f64) -> f64 {
     drag_length(length) + AROUND + 2.0
 }
 
-/// Rough Pastels: strokes `length` (0..40) long that drag the object's colors up to the right, on
-/// a `surface` whose raised parts take more of its own colors and whose hollows more of the dragged
+/// Rough Pastels: strokes `length` (0..40) long that drag the colors up to the right, those of the
+/// white paper around the object included, on a `surface` whose raised parts take more of its own colors and whose hollows more of the dragged
 /// ones. A higher `detail` (1..20) makes the strokes contrast more. Coverage is kept.
 pub(super) fn rough_pastels(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, length: f64, detail: f64, surface: &Surface) {
     if ![length, detail].iter().all(|v| v.is_finite()) || !surface.usable() {

@@ -110,8 +110,9 @@ at any Document Raster Effects resolution.
   side of its edges and inside its outline. A tone is a color's largest channel, so pure hues and white meet
   without a line.
 - Rough Pastels (Stroke Length 0–40, default 6; Stroke Detail 1–20, default 4; Relief 0–50, default 20; Light
-  Direction, default Bottom): colors dragged up to the right in broken strokes over the surface. Stroke Detail
-  sets their contrast. Flat areas show the surface only faintly.
+  Direction, default Bottom): colors dragged up to the right in broken strokes over the surface, with the white of
+  the paper around the object dragged in over its lower left edges. Stroke Detail sets their contrast. Flat areas
+  show the surface only faintly.
 - Underpainting (Brush Size 0–40, default 6; Texture Coverage 0–40, default 16; Relief 0–50, default 4): soft
   brushwork that leaves out marks narrower than the brush. Only what the object covers counts, so a thin line by
   itself keeps its color. The surface shows where colors change.

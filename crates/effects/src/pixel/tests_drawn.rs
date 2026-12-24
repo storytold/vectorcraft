@@ -80,6 +80,36 @@ fn plastic_wrap_bulges_over_flat_areas() {
     assert!(white[50] < 235 && white[21] > white[50] + 15, "{white:?}");
 }
 
+/// In a coarse raster only partly covered pixels show where an object ends.
+#[test]
+fn plastic_wrap_is_held_down_by_a_partly_covered_outline() {
+    let inside = 1..59;
+    let src = image(60, 60, |x, y| if inside.contains(&x) && inside.contains(&y) { grey(120) } else { [60, 60, 60, 128] });
+    let lit = row(&run("artistic.plasticWrap", json!({}), &src, 60, 60), 60);
+    assert!(lit[30] > lit[4] + 25, "{lit:?}");
+}
+
+/// The mean difference from the flat color `v` that Rough Pastels makes in pixels of `px` points.
+fn pastel_relief(params: Value, v: [u8; 4], px: f64) -> f64 {
+    let mut out = image(60, 60, |_, _| v);
+    fx("artistic.roughPastels", params).apply(&mut out, 60, 60, &PixelSpace { px, to_doc: Affine::scale(px), ..space(60, 60) });
+    out.as_chunks::<4>().0.iter().map(|p| f64::from(p[0].abs_diff(v[0]))).sum::<f64>() / 3600.0
+}
+
+#[test]
+fn bricks_wider_than_a_pixel_stay_as_strong_zoomed_out() {
+    let relief = |px: f64| pastel_relief(json!({"texture": "brick", "relief": 50}), grey(150), px);
+    assert!(relief(4.0) > 0.8 * relief(1.0), "{} and {}", relief(4.0), relief(1.0));
+}
+
+#[test]
+fn pastel_heather_shows_its_canvas_on_flat_color() {
+    let library = vectorcraft_doc::style_libs::builtin_style_library("painted-sketched").unwrap();
+    let params = library.style("Pastel Heather").unwrap().appearance.effects[0].params.clone();
+    let relief = pastel_relief(params, [167, 140, 165, 255], 1.0);
+    assert!(relief > 3.0, "{relief}");
+}
+
 #[test]
 fn poster_edges_steps_the_tones_and_keeps_the_hues() {
     let color = [200u8, 90, 30, 255];
@@ -171,7 +201,7 @@ fn underpainting_keeps_the_color_of_a_thin_line_by_itself() {
 #[test]
 fn brushes_carry_colors_within_the_object() {
     let bounds = craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0);
-    for id in ["artistic.roughPastels", "artistic.underpainting"] {
+    for id in ["artistic.coloredPencil", "artistic.roughPastels", "artistic.underpainting"] {
         let f = fx(id, json!({}));
         assert!(f.outset(bounds) == 0.0 && f.carries(bounds) > 5.0, "{id}: {}", f.carries(bounds));
     }
@@ -257,14 +287,24 @@ fn drawn_filters_read_no_farther_than_their_reach() {
             _ => [230, 220, v / 2, 255],
         }
     };
-    for (id, p) in [
-        ("artistic.coloredPencil", json!({"pencilWidth": 8})),
-        ("artistic.neonGlow", json!({"glowSize": -9})),
-        ("artistic.posterEdges", json!({"edgeThickness": 10})),
-        ("artistic.roughPastels", json!({"strokeLength": 0})),
-        ("artistic.roughPastels", json!({"strokeLength": 30})),
-        ("artistic.underpainting", json!({"brushSize": 40})),
-    ] {
+    // Two objects with a gap between them, which the filters fill from both.
+    let apart = |x: usize, _: usize| match x {
+        0..141 => grey(240),
+        141..172 => [0; 4],
+        _ => grey(10),
+    };
+    type Art<'a> = &'a dyn Fn(usize, usize) -> [u8; 4];
+    let cases: [(&str, Value, Art); 8] = [
+        ("artistic.coloredPencil", json!({"pencilWidth": 8}), &art),
+        ("artistic.neonGlow", json!({"glowSize": -9}), &art),
+        ("artistic.neonGlow", json!({"glowSize": 9}), &apart),
+        ("artistic.posterEdges", json!({"edgeThickness": 10}), &art),
+        ("artistic.posterEdges", json!({"edgeThickness": 10}), &apart),
+        ("artistic.roughPastels", json!({"strokeLength": 0}), &art),
+        ("artistic.roughPastels", json!({"strokeLength": 30}), &art),
+        ("artistic.underpainting", json!({"brushSize": 40}), &art),
+    ];
+    for (id, p, art) in cases {
         let f = fx(id, p.clone());
         let far = f.reach(1.0).unwrap().ceil() as usize;
         let mut whole = image(w, h, art);
