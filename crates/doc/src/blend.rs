@@ -1334,9 +1334,11 @@ fn blends_edges(x: &StrokeLayer, y: &StrokeLayer) -> bool {
 }
 
 /// Whether `ap` or a fill or stroke of it has effects. Those of an object or a fill can read the
-/// object's top stroke, which would be only part of a stroke that a step draws as two.
+/// object's top stroke, which would be only part of a stroke that a step draws as two. The ones that
+/// Don't Fill Open Paths gives a fill ([`crate::open_fills::is_part_effect`]) read no stroke.
 fn has_effects(ap: &Appearance) -> bool {
-    !ap.effects.is_empty() || ap.items.iter().any(|item| !item.effects().is_empty())
+    let reads = |e: &crate::Effect| !crate::open_fills::is_part_effect(&e.id);
+    !ap.effects.is_empty() || ap.items.iter().any(|item| item.effects().iter().any(reads))
 }
 
 /// How far stroke `s` of a closed path reaches inside and outside the path, before its width
@@ -4819,15 +4821,16 @@ pub(crate) fn point_pair_pad(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crat
     point_pair_reach_with(a, b, symbols, (0.0, false), &Node::geometric_bounds).1
 }
 
-/// Combine measured keys, interpolated point strokes, and a spine in the same measuring frame.
+/// Combine measured keys, interpolated point strokes, and a spine in the same measuring frame. The paint
+/// of the keys reaches `outset` past them there.
 pub(crate) fn visual_bounds(
     keys: &[Arc<Node>],
     spine: Option<Rect>,
     bounds: Option<Rect>,
+    mut outset: f64,
     symbols: Option<&crate::SymbolBoxes>,
     measure: impl Fn(&Node) -> Option<Rect>,
 ) -> Option<Rect> {
-    let mut outset = crate::live::max_outset(keys, symbols);
     let bounds = keys.windows(2).fold(bounds, |acc, pair| {
         let (reach, pad) = point_pair_reach_with(&pair[0], &pair[1], symbols, (0.0, false), &measure);
         outset = outset.max(pad);
@@ -5530,6 +5533,7 @@ impl Lerp {
             keep_contents_sides(&mut appearance, &a.appearance, &b.appearance, tc);
         }
         self.place_stroke_edges(&mut appearance, tc, &n);
+        crate::open_fills::settle_step(&mut appearance, &n);
         n.appearance = appearance.into();
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
@@ -9603,6 +9607,17 @@ mod tests {
         let pair = Lerp::new(&group, &other, (None, None));
         let plain = pair.at(0.25);
         assert_eq!(pair.with_stroke_edges(true).at(0.25), plain, "a group with an effect follows the plain rule");
+        // Don't Fill Open Paths limits a group's fill to closed subpaths, which reads no stroke.
+        let limited = |n: &Node, id: u64| {
+            let mut group = Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(n.clone())], clip: false });
+            group.appearance.set_fill(Paint::solid(Color::WHITE));
+            let closed = crate::Effect { id: crate::open_fills::CLOSED_PARTS.into(), params: serde_json::Value::Null, visible: true };
+            group.appearance.fill_mut().unwrap().effects.push(closed);
+            group
+        };
+        let step = Lerp::new(&limited(&inside, 3), &limited(&outside, 4), (None, None)).with_stroke_edges(true).at(0.25);
+        let rows = stroke_rows(&step.children().unwrap()[0]);
+        assert_eq!(rows, [(StrokeAlign::Inside, 3.0), (StrokeAlign::Center, 4.0)], "groups whose fills paint closed subpaths");
         let shorter = restroked(inside.clone(), |s| s.profile = Some(detailed(128)));
         let step = Lerp::new(&shorter, &outside, (None, None)).with_stroke_edges(true).at(0.25);
         assert_eq!(stroke_rows(&step), [(StrokeAlign::Inside, 3.0), (StrokeAlign::Center, 4.0)], "a width profile of 128 points");

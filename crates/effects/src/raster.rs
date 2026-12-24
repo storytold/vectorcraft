@@ -90,6 +90,22 @@ impl RasterFx {
             RasterFx::Rasterize(r) => r.outset(),
         }
     }
+    /// How far (document units) this effect carries the colors of what covers `bounds`, past it or
+    /// within it ([`PixelFx::carries`]).
+    pub fn carries(&self, bounds: Rect) -> f64 {
+        match self {
+            RasterFx::Pixel(p) => p.carries(bounds),
+            fx => fx.outset(bounds),
+        }
+    }
+    /// How many pixels more this effect looks across, whatever their size
+    /// ([`PixelFx::pixels_around`]).
+    pub fn pixels_around(&self) -> f64 {
+        match self {
+            RasterFx::Pixel(p) => p.pixels_around(),
+            _ => 0.0,
+        }
+    }
     /// This effect with a Rasterize that takes the document's resolution at `ppi` ([`Rasterize::at_document_ppi`]).
     pub fn at_document_ppi(&self, ppi: f64) -> RasterFx {
         match self {
@@ -856,26 +872,37 @@ pub(crate) fn follows(id: &str) -> bool {
 }
 
 thread_local! {
-    /// The linear part of the Transform effects of the groups and layers whose members are being
-    /// evaluated ([`LaterGroups`]), which those groups apply to the members' raster effects once
+    /// The linear part of the Transform effects of the groups, layers and live objects whose members
+    /// are being evaluated ([`LaterGroups`]), which those apply to the members' raster effects once
     /// the members are evaluated: the members' light and stroke directions are rounded for them as
     /// well ([`follow_transform`]).
     static LATER_GROUPS: std::cell::Cell<Affine> = const { std::cell::Cell::new(Affine::IDENTITY) };
 }
 
-/// The Transform effects of a group or layer whose members are being evaluated before the group's
-/// own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped.
+/// The Transform effects of a group, layer or live object whose members are being evaluated before
+/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped.
 pub(crate) struct LaterGroups(Affine);
 
 impl LaterGroups {
-    /// Add the Transform effects of group or layer `owner` ([`contents_step`]) to those the members
-    /// will still go through.
+    /// Add the Transform effects of `owner`, such an object ([`contents_step`]), to those the
+    /// members will still go through.
     pub(crate) fn enter(owner: &Node) -> Self {
+        Self::enter_effects(&owner.appearance.effects, owner.id.0)
+    }
+
+    /// [`Self::enter`] for `effects`, applied to the art of the object `seed` names.
+    pub(crate) fn enter_effects(effects: &[Effect], seed: u64) -> Self {
         let was = LATER_GROUPS.with(|l| l.get());
-        if let Some(step) = contents_step(&owner.appearance.effects, owner.id.0) {
+        if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
         LaterGroups(was)
+    }
+
+    /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order.
+    pub(crate) fn enter_listed(fx: &[&Effect], seed: u64) -> Self {
+        let transforms: Vec<Effect> = fx.iter().copied().filter(|e| e.id == "distort.transform").cloned().collect();
+        Self::enter_effects(&transforms, seed)
     }
 }
 
