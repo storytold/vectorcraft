@@ -13,15 +13,15 @@
 //! The rest is VectorCraft's own. The footnotes, then the endnotes, go after the main text and its
 //! text boxes, in the order of the first references to them, each from a new paragraph and followed
 //! by the text boxes anchored in it. A note is placed once: another reference to it repeats its mark.
-//! Of two notes with one id, the first is read. A reference to no note, and one in a note, which
-//! §17.11 doesn't allow, is left out. The number formats and restarts of
+//! Of two notes with one id, the first is read. A reference to no note, and one in a note, a header
+//! or a footer, which §17.11 doesn't allow, is left out. The number formats and restarts of
 //! `w:footnotePr` and `w:endnotePr` are not read.
 
 use std::collections::HashMap;
 
 use vectorcraft_doc::text::NumberStyle;
 
-use super::{Archive, El, Reader, attr, font_name, local, parse, part, reason, relationship};
+use super::{Archive, El, Reader, Room, attr, local, reason, relationship};
 
 /// The names and the numbering of footnotes or endnotes.
 struct Kind {
@@ -51,26 +51,13 @@ pub(super) struct Part {
 /// An error is why the part can't be read.
 pub(super) type Parts = [Option<Result<Part, String>>; KINDS.len()];
 
-/// The notes parts that the main part `main`, parsed as `doc`, refers to. Together with the main part
-/// they can unpack to `most` bytes.
-pub(super) fn read(zip: &Archive, main: &str, doc: &El, most: usize, cmd: &str) -> Parts {
-    let mut left = most.saturating_sub(zip.size(main).unwrap_or_default());
+/// The notes parts that the main part `main`, parsed as `doc`, refers to, as far as they fit in `room`.
+pub(super) fn read(zip: &Archive, main: &str, doc: &El, room: &mut Room, cmd: &str) -> Parts {
     KINDS.map(|kind| {
         doc.descendants().any(|n| local(n) == Some(kind.reference)).then(|| {
             let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
             let name = relationship(zip, main, kind.notes, cmd).map_err(reason)?.unwrap_or_else(|| format!("{folder}{}.xml", kind.notes));
-            // The name is kept as short as a font's.
-            let shown = font_name(&name);
-            let Some(size) = zip.size(&name) else { return Err(format!("its package has no `{shown}`")) };
-            if size > left {
-                return Err(format!("with the parts before it, `{shown}` unpacks to more than {} MB", most >> 20));
-            }
-            left -= size;
-            let xml = part(zip, &name, cmd).map_err(reason)?.unwrap_or_default();
-            let doc = parse(&xml, &name, cmd).map_err(reason)?;
-            if local(&doc) != Some(kind.notes) {
-                return Err(format!("`{shown}` doesn't hold {}", kind.notes));
-            }
+            let doc = room.read(zip, &name, &[kind.notes], kind.notes, cmd)?;
             Ok(Part { name, doc })
         })
     })
@@ -97,7 +84,7 @@ struct List<'a> {
     order: Vec<i64>,
     /// How many notes have an automatic mark.
     count: u32,
-    /// A reference to no note, or in a note, has been left out.
+    /// A reference to no note, or in a note, a header or a footer, has been left out.
     unfound: bool,
     /// A note with text or a picture has been placed.
     placed: bool,
@@ -110,6 +97,8 @@ pub(super) struct Notes<'a> {
     lists: [List<'a>; KINDS.len()],
     /// The note being read: the number of its kind in [`KINDS`], and its automatic mark.
     reading: Option<(usize, Option<String>)>,
+    /// The notes have been read: what is read now is a header or a footer.
+    pub(super) over: bool,
 }
 
 impl<'a> Notes<'a> {
@@ -142,7 +131,7 @@ impl<'a> Notes<'a> {
             return number.clone();
         }
         let (list, kind) = self.lists.iter_mut().zip(&KINDS).find(|(_, k)| k.reference == name)?;
-        let found = id(n).filter(|_| self.reading.is_none()).and_then(|id| list.notes.get_mut(&id).map(|note| (id, note)));
+        let found = id(n).filter(|_| self.reading.is_none() && !self.over).and_then(|id| list.notes.get_mut(&id).map(|note| (id, note)));
         let Some((id, note)) = found else {
             list.unfound = true;
             return None;
@@ -172,7 +161,9 @@ impl<'a> Notes<'a> {
             match list.unread {
                 Some(why) if list.unfound => warnings.push(format!("the Word document's {notes} were left out: {why}")),
                 None if list.unfound => {
-                    warnings.push(format!("references to {notes} that the Word document doesn't hold, or that are in a note, were left out"));
+                    warnings.push(format!(
+                        "references to {notes} that the Word document doesn't hold, or that are in a note, a header or a footer, were left out"
+                    ));
                 }
                 _ => {}
             }
@@ -224,7 +215,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MAX_FILES, MAX_PARAGRAPHS, MAX_PART, W, import, import_within, pictures};
+    use super::super::{MAX_FILES, MAX_PARAGRAPHS, MAX_PART, W, import, import_within, parse, pictures};
     use super::*;
     use crate::cmd::fileio::zip;
     use crate::tests_links::png;
@@ -299,7 +290,10 @@ mod tests {
         let zip = zip::store(&[("word/document.xml", &main), ("word/footnotes.xml", &foot), ("word/endnotes.xml", &end)]).unwrap();
         let zip = Archive::open(&zip, MAX_FILES).unwrap();
         let doc = parse(&main, "word/document.xml", "test").unwrap();
-        let held = |most: usize| read(&zip, "word/document.xml", &doc, most, "test").map(|part| part.unwrap().is_ok());
+        let held = |most: usize| {
+            let mut room = Room::after(&zip, "word/document.xml", most);
+            read(&zip, "word/document.xml", &doc, &mut room, "test").map(|part| part.unwrap().is_ok())
+        };
         let all = main.len() + foot.len() + end.len();
         assert_eq!(held(MAX_PART), [true, true]);
         assert_eq!(held(all), [true, true]);

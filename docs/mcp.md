@@ -17407,12 +17407,13 @@ other format is written in Arabic digits, and a symbol font's bullet with no lis
 whose mark is hidden or deleted goes on in the next one; the next one's marker is left out when it would be text in the
 middle of that line. A level that a list skips counts as used once: after `1` and `1.1.1`, the next number of the second
 level is `1.2`, and in a list that starts at `1.1`, the next number of the first level is `2`. Hidden and deleted text,
-table rows and cells deleted with Track Changes, field instructions, shapes, charts, headers and footers are left
+table rows and cells deleted with Track Changes, field instructions, shapes, charts and comments are left
 out. A package with more than 10,000 files, an XML part that unpacks to more than 16 MiB or nests elements more than 256
 deep, and a document with more than 4 MiB of text (markers placed as text included; those a list draws are not text),
-100,000 paragraphs or runs (those of its text boxes and notes and blank ones that are left out included) or 10,000 text
-boxes are refused, except that a document whose numbering part is too large, nested too deep or damaged is placed
-without its lists, with a warning. A document that names a numbering,
+100,000 paragraphs or runs (those of its text boxes, notes, headers and footers and blank ones that are left out
+included) or 10,000 text boxes are refused, except that a document whose numbering part is too large, nested too deep or
+damaged is placed without its lists, with a warning, and one whose notes, headers or footers can't be read is placed
+without them, as below. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
 each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
 `format: "docx"`.
@@ -17433,11 +17434,27 @@ document. The place of the notes is VectorCraft's own rule, and so is that the n
 document sets for its notes are not read. A note is placed once, and another reference to it repeats its number. A note
 that is only referred to in hidden or deleted text or in a field's instructions is left out and not counted. `warnings`
 says that notes were placed after the text. It also says when a reference to a note the document doesn't hold, or one in
-the text of a note, was left out, and when the footnotes or the endnotes were left out because their part is missing,
-damaged or too large. The main text's part, the footnotes part and the endnotes part share 16 MiB unpacked, in that
-order: a notes part that doesn't fit in what the parts before it leave is left out. With a main text's part of 4 MiB and
-notes parts of 7 MiB each, the footnotes are placed and the endnotes are left out. A notes part that the text doesn't
-refer to, or that is itself left out for its size, takes none of the 16 MiB.
+the text of a note, a header or a footer, was left out, and when the footnotes or the endnotes were left out because
+their part is missing, damaged or too large. The main text's part, the footnotes part and the endnotes part share 16 MiB
+unpacked, in that order, each notes part with its relationships: a notes part that doesn't fit in what the parts before
+it leave is left out. With a main text's part of 4 MiB and notes parts of 7 MiB each, the footnotes are placed and the
+endnotes are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none
+of the 16 MiB.
+
+The headers and footers of a Word document come after its notes with their formatting, each from a new paragraph and each
+one once, not once for each page: for each section its headers and then its footers, those of the first page, of odd
+pages (every page, when even pages have none of their own) and of even pages. One that a section takes from the section
+before it, or that another section refers to again, is not placed again. The text of the text boxes anchored in them
+follows after the last one. One for the first page places only when a section that has it, or takes it from the section
+before, has a different first page (`w:titlePg`), and one for even pages only when the document's settings give even pages
+their own (`w:evenAndOddHeaders`); the others are left out, with a warning when one has text or a picture. A page number
+places as the result its field holds. Of two references of a section for the same pages, the first is read. A section
+break deleted with Track Changes ends no section: the next section takes its headers and footers where it has none of
+its own, and the others are left out with a warning. Where the headers and footers go is VectorCraft's own rule, and
+`warnings` says that they were placed after the text. It also says when some or all of them were left out, and why the
+first one was: its part is missing, damaged, holds something else or doesn't fit, with its relationships, in what the
+parts before it (the main text's, the notes', the document's settings and the other headers and footers) leave of the
+16 MiB. When the settings can't be read, even pages have none of their own.
 
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol

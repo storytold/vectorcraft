@@ -40,20 +40,23 @@
 //!   comes right after it. This order is VectorCraft's own.
 //! - Footnotes and endnotes ([`notes`]): their text is placed after the main text and its text
 //!   boxes, and their automatic marks are text, at the reference and in the note.
+//! - Headers and footers ([`headers`]): the text of each one that a section's pages show is placed
+//!   once, after the notes, and a page number in it is the result its field holds.
 //!
 //! Hidden text (`w:vanish`), deleted text, table rows and cells, and field instructions, with the
 //! pictures and text boxes anchored in them and the notes referred to only in them, hidden shapes,
 //! the shapes themselves, charts, objects without a preview picture, symbol characters (`w:sym`),
-//! headers, footers, comments and their references are left out. A package with more than
-//! [`MAX_FILES`] files, an XML part that unpacks to more than [`MAX_PART`] bytes or nests elements
-//! more than [`MAX_NESTING`] deep, and a document with more than [`MAX_BOXES`] text boxes, or whose
-//! main text, text boxes and notes together have more than [`MAX_PARAGRAPHS`] paragraphs,
-//! [`MAX_RUNS`] runs of one formatting or [`text::MAX_TEXT`] bytes of text (list markers placed as
-//! text and note marks included; a marker that a list draws is not text) are refused; a document
-//! whose numbering part or notes parts can't be read is placed without them, with a warning. The
-//! main part and then the footnotes and endnotes parts share [`MAX_PART`] bytes unpacked, and a
-//! notes part that doesn't fit in what the ones before it leave can't be read. A document whose
-//! package lacks the numbering, styles or theme part that a relationship names is placed without
+//! comments and their references are left out, and so are headers and footers that no page shows,
+//! with a warning. A package with more than [`MAX_FILES`] files, an XML part that unpacks to more
+//! than [`MAX_PART`] bytes or nests elements more than [`MAX_NESTING`] deep, and a document with more
+//! than [`MAX_BOXES`] text boxes, or whose main text, text boxes, notes, headers and footers together
+//! have more than [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one formatting or
+//! [`text::MAX_TEXT`] bytes of text (list markers placed as text and note marks included; a marker
+//! that a list draws is not text) are refused. A document is placed without its lists, notes, headers
+//! or footers when their parts can't be read, with a warning. The main part, the footnotes, the
+//! endnotes, the settings and the headers and footers share [`MAX_PART`] bytes unpacked ([`Room`]), in
+//! that order, and a part that doesn't fit in what the ones before it leave can't be read. A document
+//! whose package lacks the numbering, styles or theme part that a relationship names is placed without
 //! what that part holds, with a warning. Tables, content controls and other containers nested more
 //! than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
 
@@ -67,6 +70,7 @@ use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 use crate::cmd::fileio::zip::{self, Archive, ReadError};
 
+mod headers;
 mod lists;
 mod notes;
 mod pictures;
@@ -156,8 +160,11 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
         return Err(bad(cmd, "not a Word document: its main part is not a WordprocessingML document"));
     }
     let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
-    let notes = notes::read(&zip, &main, &doc, MAX_PART, cmd);
-    let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, cmd)?, notes: notes::Notes::new(&notes), ..Reader::default() };
+    let drawings = pictures::Drawings::new(&zip, &main, limits, cmd)?;
+    let mut room = Room::after(&zip, &main, MAX_PART);
+    let notes = notes::read(&zip, &main, &doc, &mut room, cmd);
+    let headers = headers::read(&zip, (&main, &doc), &drawings, &mut room, cmd);
+    let mut r = Reader { pictures: drawings, notes: notes::Notes::new(&notes), ..Reader::default() };
     // What is left out because the package lacks a part that a relationship names.
     let mut missing = vec![];
     let mut named = |kind: &str, default: &str, what: &str| -> Result<String> {
@@ -186,15 +193,18 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     if let Some(xml) = part(&zip, &styles, cmd)? {
         r.styles(&parse(&xml, &styles, cmd)?);
     }
+    let mut headers_placed = false;
     if let Some(body) = child(&doc, "body") {
         r.block(body, 0);
         r.text_boxes();
         r.place_notes(cmd);
+        headers_placed = r.place_headers(&headers, cmd);
     }
     // Pictures aren't read after Cancel.
     vectorcraft_doc::cancel::check()?;
     let boxes = r.boxes_placed.then(|| "the Word document's text boxes were placed after its text".to_string());
-    let changed = r.lists.warnings().into_iter().chain(boxes).chain(r.notes.warnings()).chain(r.pictures.warnings());
+    let after = r.notes.warnings().into_iter().chain(headers.warnings(headers_placed));
+    let changed = r.lists.warnings().into_iter().chain(boxes).chain(after).chain(r.pictures.warnings());
     let warnings = missing.into_iter().chain(unread).chain(changed).collect();
     Ok((r.finish(cmd)?, warnings))
 }
@@ -224,7 +234,23 @@ fn package_error(cmd: &str, e: ReadError) -> EngineError {
 /// The part `name` of the package as text (UTF-8, or UTF-16 with a byte-order mark); None: the
 /// package has no such part.
 fn part(zip: &Archive, name: &str, cmd: &str) -> Result<Option<String>> {
-    let Some(bytes) = zip.read(name, MAX_PART).map_err(|e| package_error(cmd, e))? else { return Ok(None) };
+    text_of(zip.read(name, MAX_PART), name, cmd)
+}
+
+/// [`part`], unpacked no further than the size the package gives it: one that unpacks to more is
+/// damaged.
+fn sized_part(zip: &Archive, name: &str, cmd: &str) -> Result<Option<String>> {
+    let size = zip.size(name).unwrap_or_default().min(MAX_PART);
+    let bytes = zip.read(name, size).map_err(|e| match e {
+        ReadError::TooLarge(name) if size < MAX_PART => ReadError::Damaged(name),
+        e => e,
+    });
+    text_of(bytes, name, cmd)
+}
+
+/// The text of the part `name`, whose bytes the package gives as `read`.
+fn text_of(read: std::result::Result<Option<Vec<u8>>, ReadError>, name: &str, cmd: &str) -> Result<Option<String>> {
+    let Some(bytes) = read.map_err(|e| package_error(cmd, e))? else { return Ok(None) };
     let utf16 = |rest: &[u8], le: bool| -> String {
         let units = rest.as_chunks::<2>().0.iter().map(|&c| if le { u16::from_le_bytes(c) } else { u16::from_be_bytes(c) });
         char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
@@ -236,6 +262,40 @@ fn part(zip: &Archive, name: &str, cmd: &str) -> Result<Option<String>> {
         _ => std::str::from_utf8(&bytes).map(str::to_string),
     };
     text.map(Some).map_err(|_| bad(cmd, format!("`{name}` in the Word document is not UTF-8 or UTF-16 text")))
+}
+
+/// How much the parts that hold a document's text can unpack to together.
+struct Room {
+    /// The bytes for all of them, and the ones left.
+    most: usize,
+    left: usize,
+}
+
+impl Room {
+    /// What the main part `main` leaves of `most` bytes.
+    fn after(zip: &Archive, main: &str, most: usize) -> Self {
+        Self { most, left: most.saturating_sub(zip.size(main).unwrap_or_default()) }
+    }
+
+    /// The XML of the part `name`, which holds `what` when its root is one of the WordprocessingML
+    /// elements `roots`. It takes the bytes of the part and of its relationships. An error is why the
+    /// part can't be read.
+    fn read(&mut self, zip: &Archive, name: &str, roots: &[&str], what: &str, cmd: &str) -> std::result::Result<El, String> {
+        // The name is kept as short as a font's.
+        let shown = font_name(name);
+        let Some(size) = zip.work(name) else { return Err(format!("its package has no `{shown}`")) };
+        let size = size.saturating_add(zip.work(&rels_part(name).1).unwrap_or_default());
+        let Some(left) = self.left.checked_sub(size) else {
+            return Err(format!("with the parts before it, `{shown}` unpacks to more than {} MB", self.most >> 20));
+        };
+        self.left = left;
+        let xml = sized_part(zip, name, cmd).map_err(reason)?.unwrap_or_default();
+        let doc = parse(&xml, name, cmd).map_err(reason)?;
+        if !local(&doc).is_some_and(|root| roots.contains(&root)) {
+            return Err(format!("`{shown}` doesn't hold {what}"));
+        }
+        Ok(doc)
+    }
 }
 
 /// The XML of the part `name`.
@@ -494,7 +554,8 @@ struct Style {
     para: ParaProps,
 }
 
-/// Where a story (the main text, a text box or a note) starts in what a [`Reader`] has read.
+/// Where a story (the main text, a text box, a note, a header or a footer) starts in what a
+/// [`Reader`] has read.
 #[derive(Clone, Copy, Default)]
 struct StoryStart {
     /// The bytes of text and the ended paragraphs before it.
@@ -1021,8 +1082,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Ends the main text or a note and reads the text boxes anchored in it, each followed by the
-    /// ones anchored in its own text.
+    /// Ends the story being read and reads the text boxes found in it, each followed by the ones
+    /// anchored in its own text.
     fn text_boxes(&mut self) {
         if self.boxes.is_empty() {
             return;
@@ -1039,9 +1100,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Ends the story being read, the main text, a text box or a note: its open fields end with it, the
-    /// blank paragraphs at its end are dropped, and the next story starts a paragraph. Does the
-    /// story have text or a picture?
+    /// Ends the story being read: its open fields end with it, the blank paragraphs at its end are
+    /// dropped, and the next story starts a paragraph. Does the story have text or a picture?
     fn end_story(&mut self) -> bool {
         // Past a limit nothing is placed, and `len` counts text that isn't in `spans`.
         if self.full {

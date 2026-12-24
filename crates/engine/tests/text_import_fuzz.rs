@@ -70,6 +70,7 @@ proptest! {
         numbering in prop_oneof![1 => prop::collection::vec(arb_docx_token(), 0..40), 6 => prop::collection::vec(arb_docx_list(), 0..4)],
         footnotes in arb_docx_notes("footnote"),
         endnotes in arb_docx_notes("endnote"),
+        (sections, header, footer, settings) in arb_docx_headers(),
         changes in prop_oneof![
             3 => Just(vec![]),
             1 => prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..3),
@@ -78,7 +79,11 @@ proptest! {
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
         let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
-        let document = format!("<w:document {w} {DOCX_PICTURE_NS}><w:body>{}</w:body></w:document>", body.concat());
+        let document = format!("<w:document {w} {DOCX_PICTURE_NS}><w:body>{}{sections}</w:body></w:document>", body.concat());
+        let document_rels = DOCX_PICTURE_RELS.replace("</Relationships>", &format!("{DOCX_HEADER_RELS}</Relationships>"));
+        let header = format!("<w:hdr {w} {DOCX_PICTURE_NS}>{header}</w:hdr>");
+        let footer = format!("<w:ftr {w} {DOCX_PICTURE_NS}>{footer}</w:ftr>");
+        let settings = format!("<w:settings {w}>{settings}</w:settings>");
         let styles = format!("<w:styles {w}>{}</w:styles>", styles.concat());
         let numbering = format!("<w:numbering {w}>{}</w:numbering>", numbering.concat());
         let footnotes = format!("<w:footnotes {w} {DOCX_PICTURE_NS}>{footnotes}</w:footnotes>");
@@ -91,7 +96,11 @@ proptest! {
         let wmz = wmz.finish().unwrap();
         let files = [
             ("word/document.xml", document.as_bytes()),
-            ("word/_rels/document.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
+            ("word/_rels/document.xml.rels", document_rels.as_bytes()),
+            ("word/header1.xml", header.as_bytes()),
+            ("word/_rels/header1.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
+            ("word/footer1.xml", footer.as_bytes()),
+            ("word/settings.xml", settings.as_bytes()),
             ("word/styles.xml", styles.as_bytes()),
             ("word/numbering.xml", numbering.as_bytes()),
             ("word/footnotes.xml", footnotes.as_bytes()),
@@ -549,6 +558,33 @@ fn arb_docx_notes(kind: &'static str) -> impl Strategy<Value = String> {
         6 => prop::collection::vec(note, 0..4).prop_map(|v| v.concat()),
     ]
 }
+
+/// The ends of the document's sections, what its header and its footer hold, and its settings. The
+/// sections refer to the two and to parts that are missing or something else, for any pages.
+fn arb_docx_headers() -> impl Strategy<Value = (String, String, String, &'static str)> {
+    let kind = prop::sample::select(vec!["header", "footer"]);
+    let page = prop::sample::select(vec![" w:type=\"first\"", " w:type=\"default\"", " w:type=\"even\"", " w:type=\"x\"", ""]);
+    let id = prop::sample::select(vec!["rIdH", "rIdF", "rIdH", "rIdF", "rIdGone", "rIdMain", "rId1", "rId3", "none", ""]);
+    let reference = (kind, page, id).prop_map(|(kind, page, id)| format!("<w:{kind}Reference{page} r:id=\"{id}\"/>"));
+    let title = prop::sample::select(vec!["", "<w:titlePg/>", "<w:titlePg w:val=\"0\"/>"]);
+    let section = (prop::collection::vec(reference, 0..6), title)
+        .prop_map(|(references, title)| format!("<w:sectPr>{}{title}</w:sectPr>", references.concat()));
+    let sections = (prop::collection::vec(section.clone(), 0..3), section).prop_map(|(ends, last)| {
+        let ends: String = ends.iter().map(|end| format!("<w:p><w:pPr>{end}</w:pPr></w:p>")).collect();
+        format!("{ends}{last}")
+    });
+    let inside = || {
+        prop_oneof![
+            1 => prop::collection::vec(arb_docx_token(), 0..20).prop_map(|v| v.concat()),
+            6 => prop::collection::vec(arb_docx_paragraph(), 0..3).prop_map(|v| v.concat()),
+        ]
+    };
+    let settings = prop::sample::select(vec!["", "<w:evenAndOddHeaders/>", "<w:evenAndOddHeaders w:val=\"off\"/>", "<w:evenAndOddHeaders>"]);
+    (sections, inside(), inside(), settings)
+}
+
+/// The relationships of the parts that [`arb_docx_headers`] refers to.
+const DOCX_HEADER_RELS: &str = r#"<Relationship Id="rIdH" Type="header" Target="header1.xml"/><Relationship Id="rIdF" Type="footer" Target="footer1.xml"/><Relationship Id="rIdGone" Type="header" Target="header2.xml"/><Relationship Id="rIdMain" Type="header" Target="document.xml"/>"#;
 
 /// The namespaces of the drawings [`arb_docx_picture`] and [`arb_docx_group`] make.
 const DOCX_PICTURE_NS: &str = r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape""#;

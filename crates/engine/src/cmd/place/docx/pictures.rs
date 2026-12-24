@@ -35,7 +35,7 @@ use vectorcraft_doc::{MAX_RASTER_ALLOC, cancel};
 use super::super::pictures::{Picture, Pictures, Source};
 use super::super::symbols::copied_bytes;
 use super::super::{Affine, Art, Loaded, Rect, on_artboard, pt_per_px};
-use super::{Archive, El, Result, fileio, font_name, measure, parse, part, rels_part, resolve};
+use super::{Archive, El, Result, fileio, font_name, measure, parse, rels_part, resolve, sized_part};
 use crate::cmd::links;
 
 /// The most bytes one picture's part may unpack to, and the most the gzip data in it may.
@@ -157,7 +157,8 @@ impl Space {
 
 /// A relationship of the part being read.
 struct Target {
-    /// The part it names. None: a file outside the package.
+    /// The part it names, as it is written: a name with the folder in it for each relationship could
+    /// take far more memory than the package. None: a file outside the package.
     part: Option<String>,
     /// The number of its art, or why it has none, once a picture has asked for it.
     art: Option<std::result::Result<usize, LeftOut>>,
@@ -167,7 +168,8 @@ struct Target {
 #[derive(Default)]
 pub(super) struct Drawings<'a> {
     package: Option<&'a Archive<'a>>,
-    /// The relationships of the part being read by id.
+    /// The folder of the part being read (`""` or ending in `/`), and its relationships by id.
+    folder: String,
     targets: HashMap<String, Target>,
     /// The number of the art of each part read, or why it has none.
     parts: HashMap<String, std::result::Result<usize, LeftOut>>,
@@ -190,13 +192,20 @@ pub(super) struct Drawings<'a> {
 impl<'a> Drawings<'a> {
     /// The pictures of the part `main` of the package `zip`, within `limits`.
     pub(super) fn new(zip: &'a Archive<'a>, main: &str, limits: Limits, cmd: &str) -> Result<Self> {
-        Ok(Self { package: Some(zip), targets: targets(zip, main, cmd)?, limits, ..Self::default() })
+        Ok(Self { package: Some(zip), folder: rels_part(main).0.to_string(), targets: targets(zip, main, cmd)?, limits, ..Self::default() })
     }
 
     /// Reads the drawings of the part `source` from here on. When its relationships can't be read, its
     /// pictures are left out.
     pub(super) fn enter(&mut self, source: &str, cmd: &str) {
+        self.folder = rels_part(source).0.to_string();
         self.targets = self.package.and_then(|zip| targets(zip, source, cmd).ok()).unwrap_or_default();
+    }
+
+    /// The part that the relationship `id` of the part being read names. None: it names a file outside
+    /// the package, or there is no such relationship.
+    pub(super) fn target(&self, id: &str) -> Option<String> {
+        self.targets.get(id)?.part.as_deref().map(|target| resolve(&self.folder, target))
     }
 
     /// What the drawing `n` (`w:drawing`, `w:pict`, `w:object` or `mc:AlternateContent`) holds. The
@@ -373,7 +382,7 @@ impl<'a> Drawings<'a> {
         if let Some(art) = target.art {
             return art;
         }
-        let Some(name) = target.part.clone() else { return Err(LeftOut::Linked) };
+        let Some(name) = self.target(id) else { return Err(LeftOut::Linked) };
         // The package finds a part in any ASCII case.
         let key = name.to_ascii_lowercase();
         let art = match self.parts.get(&key) {
@@ -684,12 +693,12 @@ fn unturned(orientation: u8, w: f64, h: f64) -> Affine {
 
 /// The relationships of the part `source` by id.
 fn targets(zip: &Archive, source: &str, cmd: &str) -> Result<HashMap<String, Target>> {
-    let (folder, rels) = rels_part(source);
+    let (_, rels) = rels_part(source);
     let mut targets = HashMap::new();
-    if let Some(xml) = part(zip, &rels, cmd)? {
+    if let Some(xml) = sized_part(zip, &rels, cmd)? {
         for n in parse(&xml, &rels, cmd)?.elements().filter(|n| n.local() == "Relationship") {
             if let (Some(id), Some(target)) = (n.attr("Id"), n.attr("Target")) {
-                let part = (n.attr("TargetMode") != Some("External")).then(|| resolve(folder, target));
+                let part = (n.attr("TargetMode") != Some("External")).then(|| target.to_string());
                 targets.entry(id.to_string()).or_insert(Target { part, art: None });
             }
         }
@@ -790,6 +799,23 @@ mod tests {
     /// [`placed`] of a package of [`files`].
     fn within(limits: Limits, media: &[(&str, &[u8])], shown: &[&str]) -> (usize, Vec<usize>, Vec<String>) {
         placed(&zip::store(&files(media, shown)).unwrap(), limits)
+    }
+
+    /// The relationships of a part in a folder with a long name take no copy of the name each, and
+    /// name their parts in that folder.
+    #[test]
+    fn relationships_keep_their_targets_as_they_are_written() {
+        let folder = format!("{}/", "f".repeat(1000));
+        let one = |id: usize| format!(r#"<Relationship Id="{id}" Type="image" Target="a.png"/>"#);
+        let rels = format!("<Relationships>{}</Relationships>", (0..100).map(one).collect::<String>());
+        let zip = zip::store(&[(format!("{folder}_rels/document.xml.rels"), rels)]).unwrap();
+        let zip = Archive::open(&zip, 1).unwrap();
+        let mut drawings = Drawings::new(&zip, &format!("{folder}document.xml"), Limits::default(), "test").unwrap();
+        let kept: usize = drawings.targets.values().map(|target| target.part.as_ref().map_or(0, String::len)).sum();
+        assert_eq!((drawings.targets.len(), kept), (100, 100 * "a.png".len()));
+        assert_eq!(drawings.target("99"), Some(format!("{folder}a.png")));
+        drawings.enter("word/none.xml", "test");
+        assert_eq!(drawings.target("99"), None);
     }
 
     #[test]

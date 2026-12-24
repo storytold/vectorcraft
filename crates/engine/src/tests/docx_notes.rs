@@ -10,23 +10,25 @@ use super::docx_pictures::{
 use super::links::png;
 use crate::*;
 
-const FOOTNOTES: &str = "the Word document's footnotes were placed after its text, numbered from 1";
+pub(super) const FOOTNOTES: &str = "the Word document's footnotes were placed after its text, numbered from 1";
 const ENDNOTES: &str = "the Word document's endnotes were placed after its text, numbered from i";
 /// The warning about references that no note is placed for.
-const UNFOUND: &str = "references to footnotes that the Word document doesn't hold, or that are in a note, were left out";
+pub(super) const UNFOUND: &str =
+    "references to footnotes that the Word document doesn't hold, or that are in a note, a header or a footer, were left out";
 
-/// The notes part of `kind` (`footnotes` or `endnotes`) holding `inside`.
-fn notes_part(kind: &str, inside: &str) -> String {
+/// The part whose root element is `kind` (`footnotes`, `endnotes`, `hdr`, `ftr` or `settings`),
+/// holding `inside`.
+pub(super) fn notes_part(kind: &str, inside: &str) -> String {
     main_part(inside).replace("<w:body>", "").replace("</w:body>", "").replace("w:document", &format!("w:{kind}"))
 }
 
 /// A run with a reference to the note `id` of `kind` (`footnote` or `endnote`).
-fn reference(kind: &str, id: i64) -> String {
+pub(super) fn reference(kind: &str, id: i64) -> String {
     run(&format!(r#"<w:{kind}Reference w:id="{id}"/>"#))
 }
 
 /// The note `id` of `kind`: a paragraph with its mark and ` text`.
-fn note(kind: &str, id: i64, text: &str) -> String {
+pub(super) fn note(kind: &str, id: i64, text: &str) -> String {
     let mark = run(&format!("<w:{kind}Ref/>"));
     format!(r#"<w:{kind} w:id="{id}">{}</w:{kind}>"#, paragraph(&[mark, words(&format!(" {text}"))].concat()))
 }
