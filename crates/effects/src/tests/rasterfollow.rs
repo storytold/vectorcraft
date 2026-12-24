@@ -845,8 +845,8 @@ fn images_of_art_with_many_anchors_are_placed_as_often_as_asked() {
 }
 
 /// Art too complex to resolve into one area for all its places is covered by its subpaths in each
-/// place, all one way round, and a subpath that is too complex on its own by its box. Nothing that
-/// is painted is left out.
+/// place, all one way round, and a subpath that is too complex on its own by its box. So is art whose
+/// area can't be verified. Nothing that is painted is left out.
 #[test]
 fn the_outline_of_placed_art_too_complex_to_resolve_covers_all_of_it() {
     let places = [Affine::IDENTITY, Affine::translate((0.5, 0.0))];
@@ -886,6 +886,18 @@ fn the_outline_of_placed_art_too_complex_to_resolve_covers_all_of_it() {
     let (outline, _) = crate::placed_outline(&(grid.to_bezpath(), FillRule::EvenOdd), &many);
     assert_eq!(PathData::from_bezpath(&outline).subpaths.len(), 200 * 101);
     assert!(crate::try_whole_effects(|| crate::placed_outline(&(grid.to_bezpath(), FillRule::EvenOdd), &many)).is_err());
+    // The area of art that winds more than eight times around a point can't be verified: ten squares,
+    // each inside the one before it, are followed one by one, where eight are followed as one area.
+    for (squares, followed) in [(8, 1), (10, 10)] {
+        let mut nested = PathData::default();
+        for i in 0..squares {
+            nested.subpaths.extend(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0).inset(-f64::from(i))).subpaths);
+        }
+        let art = (nested.to_bezpath(), FillRule::NonZero);
+        let (outline, rule) = crate::placed_outline(&art, &places);
+        assert_eq!((PathData::from_bezpath(&outline).subpaths.len(), rule), (2 * followed, FillRule::NonZero), "{squares} squares");
+        assert_eq!(crate::try_whole_effects(|| crate::placed_outline(&art, &places)).is_err(), followed > 1, "{squares} squares");
+    }
     // One place, and places clear of each other, keep the outline and its rule.
     let apart = [Affine::IDENTITY, Affine::translate((2000.0, 0.0))];
     for places in [&places[..1], &apart] {
@@ -898,10 +910,11 @@ fn the_outline_of_placed_art_too_complex_to_resolve_covers_all_of_it() {
 /// also when the area of the art has fewer anchors than the art.
 #[test]
 fn the_outline_of_placed_art_is_where_it_is_measured() {
-    // 250 squares, each inside the one before it: 1,000 anchors, and 4 around their area.
-    let mut squares = PathData::default();
-    for i in 0..250 {
-        squares.subpaths.extend(shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, 1000.0).inset(-f64::from(i))).subpaths);
+    // A square with 249 small ones inside it, apart from each other: 1,000 anchors, and 4 around their area.
+    let mut squares = shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, 1000.0));
+    for i in 0..249 {
+        let at = Point::new(50.0 + 60.0 * f64::from(i % 16), 50.0 + 60.0 * f64::from(i / 16));
+        squares.subpaths.extend(shapes::rectangle(Rect::from_origin_size(at, (20.0, 20.0))).subpaths);
     }
     let art = squares.to_bezpath();
     let maps: Vec<_> = (0..4000).map(|k| Affine::translate((f64::from(k), 0.0))).collect();

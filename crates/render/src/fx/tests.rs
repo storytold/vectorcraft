@@ -4341,6 +4341,94 @@ fn a_nested_bitmap_reuses_the_images_of_one_object_in_two_colors_free() {
     assert_eq!(lefts, [60, 60], "the coverage pass charges both images once, before and after the nested Bitmap");
 }
 
+/// The Rasterize images placed inside one another on one path are different images, the same ones each
+/// time the path is evaluated. A nested transparent Bitmap that reuses them in the coverage pass
+/// charges none of them again.
+#[test]
+fn a_nested_bitmap_reuses_the_images_placed_in_a_placed_image_free() {
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET, TileId, image_owner};
+
+    let mut d = Document::new(200.0, 200.0);
+    let mut path = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    path.appearance.effects = [("rasterize", json!({"background": "transparent"})), ("distort.transform", json!({"moveH": 5, "copies": 1}))]
+        .into_iter()
+        .cycle()
+        .take(6)
+        .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+        .collect();
+    // The path's last image, the one placed in it and the one placed in that.
+    let owners = || {
+        let (mut owners, mut n) = (vec![], path.clone());
+        while let Some((stage, _)) = super::bounds::rasterize_stage(&d, &n) {
+            let Some(group) = crate::effects::placed_image_group(&stage) else {
+                owners.push(image_owner(&stage));
+                break;
+            };
+            assert_eq!(group.id, path.id);
+            owners.push(image_owner(&group));
+            n = (*group.children().unwrap()[0]).clone();
+        }
+        owners
+    };
+    let images = owners();
+    assert_eq!(images.len(), 3);
+    assert_eq!(images, owners());
+    let distinct: std::collections::BTreeSet<_> = images.iter().collect();
+    assert_eq!(distinct.len(), 3, "{images:?}");
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut pixels = BandPixels::default();
+    pixels.reserve(20);
+    let colors = (crate::ink::Ink::Display, false, false);
+    let [live, coverage] = [false, true].map(|coverage| {
+        let charge = |owner: &u64| Renderer::new().share_recorded_draw(pixels.clone(), TileId::image(*owner, colors, coverage), None).0;
+        images.iter().map(charge).collect::<Vec<_>>()
+    });
+    let draw = |r: &mut Renderer, images: &[BandPixels]| {
+        images.iter().for_each(|image| r.replay_band_pixels(image));
+        r.band_pixels.left()
+    };
+
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let (live_left, charged) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| draw(r, &live));
+    let (lefts, _) = r.bitmap_coverage_pass(&start, |r| {
+        r.band_pixels.set_live_draws(&charged);
+        let before = draw(r, &coverage);
+        let start = r.band_pixels.clone();
+        let (_, first) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| draw(r, &live));
+        let (_, second) = r.bitmap_coverage_pass(&start, |r| draw(r, &coverage));
+        r.charge_bitmap_passes(&start, BitmapPasses::Coverage, [first, second]);
+        [before, r.band_pixels.left()]
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(live_left, 40, "the live pass charges each image");
+    assert_eq!(lefts, [40, 40], "the coverage pass charges each image once, before and after the nested Bitmap");
+}
+
+/// An image that holds pixels that only repeat others in a coverage pass is charged: the places
+/// around it do not share it.
+#[test]
+fn repeated_band_pixels_are_a_charge() {
+    use super::raster::{BandPixels, BitmapPasses};
+
+    assert!(BandPixels::default().is_empty());
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let mut pixels = BandPixels::default();
+    pixels.reserve(20);
+    let (repeated, _) = r.bitmap_coverage_pass(&start, |r| {
+        let start = r.band_pixels.clone();
+        r.record_band_pixels(|r| r.charge_bitmap_passes(&start, BitmapPasses::Coverage, [pixels.clone(), BandPixels::default()])).1
+    });
+    assert!(!repeated.is_empty(), "the live pass of a Bitmap inside a coverage pass charges repeated pixels");
+}
+
 /// A kept coverage tile counts in a coverage pass for each draw of the live pass that it stands for.
 /// A record that names a live tile that the live pass did not draw does not count again.
 #[test]

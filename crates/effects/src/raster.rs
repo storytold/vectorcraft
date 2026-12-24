@@ -1074,22 +1074,23 @@ const MAX_SWEEP_PAIRS: usize = 1 << 23;
 const MAX_SUBPATH_PAIRS: usize = 4 * MAX_SWEEP_PAIRS;
 
 /// The area `outline` fills by `rule`, for the nonzero rule: no point winds the negative way, so
-/// copies of it that overlap never cancel out. When the whole is too complex to resolve, or `places`
-/// of the area would pass [`Budget::EFFECTS`] and one costs over an eighth and 64 anchors or lines
-/// more than `outline`, it is covered by its subpaths instead, holes filled in: each the area it
-/// winds around, or its box when that is too complex as well. That covers all of the art, never
-/// less, and fails an evaluation that requires whole effects ([`crate::try_whole_effects`]). `None`
-/// when `outline` fills no area.
+/// copies of it that overlap never cancel out. When the whole is too complex to resolve or the
+/// result can't be verified, as when `outline` winds more than eight times around a point, or when
+/// `places` of the area would pass [`Budget::EFFECTS`] and one costs over an eighth and 64 anchors
+/// or lines more than `outline`, it is covered by its subpaths instead, holes filled in: each the
+/// verified area it winds around, or else its box. That covers all of the art, never less, and
+/// fails an evaluation that requires whole effects ([`crate::try_whole_effects`]). `None` when
+/// `outline` fills no area.
 fn one_way_outline(outline: &BezPath, rule: FillRule, places: usize) -> Option<BezPath> {
     let art = PathData::from_bezpath(outline);
     let cost = Budget::of(&art);
     let share = Budget { anchors: Budget::EFFECTS.anchors / places.max(1), lines: Budget::EFFECTS.lines / places.max(1) };
     let slack = Budget { anchors: cost.anchors / 8 + 64, lines: cost.lines / 8 + 64 };
     let most = share.at_least(cost.plus(slack));
-    // A union with nothing: `try_boolean` checks the windings the sweep gives the art.
+    // A union with nothing, which is an error unless the windings that the sweep gives the art add up.
     let nothing = PathData::default();
     let resolve = |path: &PathData, rule| {
-        craft_pathops::try_boolean(path, rule, &nothing, FillRule::NonZero, craft_pathops::BoolOp::Union, OUTLINE_PRECISION).ok()
+        craft_pathops::try_boolean_checked(path, rule, &nothing, FillRule::NonZero, craft_pathops::BoolOp::Union, OUTLINE_PRECISION).ok()
     };
     let turned = |mut area: PathData| {
         if area.subpaths.iter().map(|sp| sp.signed_area()).sum::<f64>() < 0.0 {
