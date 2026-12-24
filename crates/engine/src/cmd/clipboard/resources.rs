@@ -1035,18 +1035,18 @@ fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
 /// Is `ours` (a document symbol's art) the art a paste gives symbol art `theirs`: `redrawn`
 /// ([`Clipboard::redrawn_art`]) when the paste draws its graphs again, else `theirs` relinked by `r`
 /// ([`same_art`])?
-fn same_symbol_art(r: &Relink, ours: &Arc<Node>, theirs: &Arc<Node>, redrawn: Option<&Node>) -> bool {
+fn same_symbol_art(r: &Relink, ours: &Arc<Node>, theirs: &Arc<Node>, redrawn: Option<&Arc<Node>>) -> bool {
     match redrawn {
-        Some(art) => comparable_unstyled(ours) == *art,
+        Some(art) => same_but_ids(&[unstyled(ours)], std::slice::from_ref(art)),
         None => same_art(r, std::slice::from_ref(ours), std::slice::from_ref(theirs)),
     }
 }
 
-/// [`comparable_art`] of `art` without its graphic style links, which are relinked last.
-fn comparable_unstyled(art: &Node) -> Node {
+/// `art` without its graphic style links, which are relinked last.
+fn unstyled(art: &Node) -> Arc<Node> {
     let mut n = art.clone();
     Relink::default().links(&mut n);
-    comparable_art(&n)
+    Arc::new(n)
 }
 
 /// Are `a` and `b` the same art, whatever ids the objects of each have ([`comparable_art`])? A
@@ -1402,8 +1402,10 @@ impl Imported {
     /// Lay out the type that came without its layout in the art of the symbols, patterns and graph
     /// designs this import added to `d`, in the composite fonts `d` has. Art read from a file has
     /// no layouts, and until it has, an instance's box, a tile's art and an inline graphic are
-    /// measured by an estimate. The art `d` had already is left as it is, and type that shows
-    /// symbols inline is laid out as the edit ends ([`refresh_bounds_but_inline`]).
+    /// measured by an estimate. The art `d` had already is left as it is. In the art of symbols and
+    /// patterns, type that shows symbols inline is laid out as the edit ends
+    /// ([`refresh_bounds_but_inline`]). In a graph design it is laid out here, after the symbols: the
+    /// same edit can draw a graph with the design, scaled by the box of its art.
     pub(crate) fn lay_out_added(&self, d: &mut Document) {
         if self.added_symbols.is_empty() && self.added_patterns.is_empty() && self.added_designs.is_empty() {
             return;
@@ -1411,9 +1413,15 @@ impl Imported {
         let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
         refresh_bounds_but_inline(d, |d, lay| {
             d.symbols.iter_mut().filter(|s| self.added_symbols.contains(&s.name)).for_each(|s| lay(&mut s.art));
-            d.patterns.iter_mut().filter(|p| self.added_patterns.contains(&p.name)).flat_map(|p| p.art.iter_mut()).for_each(&mut *lay);
-            d.graph_designs.iter_mut().filter(|g| self.added_designs.contains(&g.name)).for_each(|g| lay(&mut g.art));
+            d.patterns.iter_mut().filter(|p| self.added_patterns.contains(&p.name)).flat_map(|p| p.art.iter_mut()).for_each(lay);
         });
+        for i in 0..d.graph_designs.len() {
+            if self.added_designs.contains(&d.graph_designs[i].name) {
+                let mut art = Arc::clone(&d.graph_designs[i].art);
+                refresh_bounds_in(d, &mut art);
+                d.graph_designs[i].art = art;
+            }
+        }
     }
     /// Point a pasted copy at the document's resources. A pie's legend labels in wedges that now show a color of the
     /// other darkness take the contrast a redraw sets there. Fonts the copy carries are bound to the faces `d` holds.
@@ -2214,9 +2222,9 @@ impl Clipboard {
 
     /// Symbol art `art` relinked as `out` has placed its resources, with its graphs drawn again with
     /// the designs of `d` that draw them otherwise ([`Self::design_differs`]), as a paste that adds
-    /// the symbol draws it, to compare ([`comparable_unstyled`]). `None` when no graph of it draws
-    /// with such a design.
-    fn redrawn_art(&self, d: &Document, art: &Arc<Node>, same_doc: bool, out: &Imported) -> Option<Node> {
+    /// the symbol draws it, to compare ([`same_symbol_art`]). `None` when no graph of it draws with
+    /// such a design.
+    fn redrawn_art(&self, d: &Document, art: &Arc<Node>, same_doc: bool, out: &Imported) -> Option<Arc<Node>> {
         let names = crate::cmd::graph::drawn_designs(art);
         if names.is_empty() {
             return None;
@@ -2228,12 +2236,13 @@ impl Clipboard {
         }
         let mut art = Arc::clone(art);
         out.relink.node(Arc::make_mut(&mut art));
-        // The paste lays out the type of the art it adds before it draws the graphs again, and a
-        // graph's plot can be placed by its labels' boxes.
-        refresh_bounds_in(&mut art);
         // Comparing art must not consume document ids.
-        crate::cmd::graph::redraw_detached(&mut d.clone(), Arc::make_mut(&mut art), &differs);
-        Some(comparable_unstyled(&art))
+        let mut d = d.clone();
+        // The paste lays out the type of the art it adds before it draws the graphs again, as
+        // [`Imported::lay_out_added`] does, and a graph's plot can be placed by its labels' boxes.
+        refresh_bounds_but_inline(&mut d, |_, lay| lay(&mut art));
+        crate::cmd::graph::redraw_detached(&mut d, Arc::make_mut(&mut art), &differs);
+        Some(unstyled(&art))
     }
 
     /// Graph designs: the document's design of a name stays as it is and the pasted graphs draw

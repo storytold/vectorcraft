@@ -270,14 +270,13 @@ fn showing(mut t: TextObject, symbol: &str) -> TextObject {
 #[test]
 fn library_symbols_showing_a_symbol_inline_are_laid_out_once_and_not_added_twice() {
     let mut s = session();
-    let bar = Node::path(NodeId(1000), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 10.0)), Appearance::default_art());
     let mut auto = unfitted_label("auto ");
     // Too narrow for the text beside a graphic 5 em wide, and wide enough beside one of 1 em.
     auto.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 150.0)) };
     let mut block = showing(unfitted_block("block "), "Bar");
     block.runs.push(TextRun::new("\nillicit", block.runs[0].style.clone()));
     let labels = [("Point", showing(type_object("point "), "Bar")), ("Auto", showing(auto, "Bar")), ("Block", block)];
-    let mut symbols = vec![Symbol { name: "Bar".into(), art: Arc::new(bar), dynamic: false }];
+    let mut symbols = vec![bar(1000)];
     symbols.extend(labels.into_iter().zip(1001..).map(|((name, t), id)| Symbol { name: name.into(), art: node(id, t), dynamic: false }));
     let lib = load_symbols(&mut s, "Marks", symbols);
 
@@ -358,6 +357,51 @@ fn a_library_graphic_styles_pattern_has_its_type_laid_out() {
     assert_eq!(doc(&s).patterns.len(), 1);
 }
 
+/// Symbol "Bar": a bar about six times as wide as it is high.
+fn bar(id: u64) -> Symbol {
+    let art = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 10.0)), Appearance::default_art());
+    Symbol { name: "Bar".into(), art: Arc::new(art), dynamic: false }
+}
+
+/// The inline graphics in the tile of a library graphic style's pattern take the size of the
+/// document's symbol before the type is laid out, so it is laid out once.
+#[test]
+fn a_library_graphic_styles_pattern_shows_the_documents_symbol_inline() {
+    let mut s = session();
+    let with_bar = |s: &mut Session| {
+        s.edit("Symbol", |d, _| {
+            d.symbols.push(bar(3000));
+            Ok(())
+        })
+        .unwrap();
+    };
+    with_bar(&mut s);
+    s.edit("Pattern", |d, _| {
+        push_pattern(d, "Letters");
+        d.patterns[0].art = vec![node(2000, showing(unfitted_block("block "), "Bar"))];
+        Ok(())
+    })
+    .unwrap();
+    let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40}))["id"].clone();
+    run(&mut s, "paint.setFill", json!({"swatch": "Letters"}));
+    run(&mut s, "graphicStyle.new", json!({"name": "Lettered", "id": id}));
+    let data = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Lettered"]}))["data"].clone();
+    let lib = run(&mut s, "graphicStyle.loadLibrary", json!({"data": data, "name": "kit.vcstyles"}))["library"].clone();
+
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    with_bar(&mut s);
+    MEASURED.with_borrow_mut(Vec::clear);
+    run(&mut s, "graphicStyle.addFromLibrary", json!({"library": lib, "name": "Lettered"}));
+    assert_eq!(MEASURED.take(), ["block \u{fffc}"]);
+    let d = doc(&s);
+    assert_eq!(d.patterns.len(), 1);
+    let graphics: Vec<_> = text_of(&d.patterns[0].art[0]).runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.bounds).collect();
+    assert_eq!(graphics, [Some(d.inline_art_bounds("Bar").unwrap())]);
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": lib, "name": "Lettered"}));
+    assert_eq!(r["existing"], json!(["Lettered"]), "{r}");
+    assert_eq!(doc(&s).patterns.len(), 1);
+}
+
 #[test]
 fn a_files_graph_design_has_its_type_laid_out() {
     let bytes = file(|d| {
@@ -376,6 +420,27 @@ fn a_files_graph_design_has_its_type_laid_out() {
     assert_eq!(t.cached_bounds, Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds));
 }
 
+/// A graph drawn in the edit that brings a design in scales it by the box of its art, so its type
+/// is laid out as it comes in, around the inline graphics at the sizes their symbols have.
+#[test]
+fn a_files_graph_design_showing_a_symbol_inline_is_laid_out_as_it_comes_in() {
+    let bytes = file(|d| {
+        d.symbols.push(bar(3001));
+        d.graph_designs.push(GraphDesign { name: "Coin".into(), art: node(3000, showing(type_object(NARROW), "Bar")) });
+    });
+    let src = vectorcraft_format::load(&bytes).unwrap();
+    let mut d = Document::new(200.0, 200.0);
+    MEASURED.with_borrow_mut(Vec::clear);
+    cmd::clipboard::resources::import_graph_designs(&src, &mut d, &["Coin".to_string()]).unwrap();
+    assert_eq!(MEASURED.take(), [format!("{NARROW}\u{fffc}")]);
+    assert_eq!((d.symbols.len(), d.graph_designs.len()), (1, 1));
+    let t = text_of(&d.graph_designs[0].art);
+    let size = d.inline_art_bounds("Bar");
+    assert!(size.is_some());
+    assert_eq!(t.runs[1].inline.as_ref().unwrap().bounds, size);
+    assert_eq!(t.cached_bounds, Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds));
+}
+
 #[test]
 fn type_in_an_opacity_mask_is_laid_out_with_the_object_it_masks() {
     let mut d = Document::new(200.0, 200.0);
@@ -390,18 +455,43 @@ fn type_in_an_opacity_mask_is_laid_out_with_the_object_it_masks() {
     assert_laid_out(text_of(&mask.art));
 }
 
+/// Runs `document.patch` with `p` on the document as it is.
+fn patch(s: &mut Session, mut p: Value) {
+    let base = run(s, "document.inspect", json!({}));
+    for key in ["uid", "revision", "identity"] {
+        p[key] = base[key].clone();
+    }
+    run(s, "document.patch", p);
+}
+
+/// The tile of a new pattern has room for a symbol the same patch brings, shown inline in its type.
+#[test]
+fn a_patched_patterns_tile_holds_the_symbol_its_type_shows_inline() {
+    let mut s = session();
+    let bar = serde_json::to_value(&*bar(5000).art).unwrap();
+    let row = serde_json::to_value(&*node(5001, showing(type_object("a"), "Bar"))).unwrap();
+    MEASURED.with_borrow_mut(Vec::clear);
+    patch(&mut s, json!({"symbols": [{"name": "Bar", "art": bar}], "patterns": [{"name": "Rows", "art": [row]}]}));
+    assert_eq!(MEASURED.take(), ["a\u{fffc}"]);
+    let d = doc(&s);
+    assert_eq!(d.patterns.len(), 1);
+    let size = d.inline_art_bounds("Bar").unwrap();
+    // The graphic is as high as the type's size, 20 points.
+    let wide = 20.0 * size.width() / size.height();
+    let tile = d.patterns[0].tile;
+    assert!(wide > 80.0 && tile.width() > wide, "{tile:?} around a graphic {wide} wide");
+    let mut fitted = d.patterns[0].clone();
+    fitted.fit_tile_to_art();
+    assert_eq!(tile, fitted.tile);
+}
+
 /// The definitions `document.patch` brings hold type without a layout, and a new pattern's tile
 /// is as large as its art.
 #[test]
 fn patched_symbols_and_patterns_have_their_type_laid_out() {
     let mut s = session();
     let art = serde_json::to_value(&*node(5000, type_object(NARROW))).unwrap();
-    let mut p = json!({"symbols": [{"name": "Sign", "art": art}], "patterns": [{"name": "Letters", "art": [art]}]});
-    let base = run(&mut s, "document.inspect", json!({}));
-    for key in ["uid", "revision", "identity"] {
-        p[key] = base[key].clone();
-    }
-    run(&mut s, "document.patch", p);
+    patch(&mut s, json!({"symbols": [{"name": "Sign", "art": art}], "patterns": [{"name": "Letters", "art": [art]}]}));
     let d = doc(&s);
     let (symbols, patterns) = (d.symbols.clone(), d.patterns.clone());
     assert_eq!((symbols.len(), patterns.len()), (1, 1));

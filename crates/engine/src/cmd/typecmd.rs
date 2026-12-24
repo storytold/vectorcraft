@@ -600,16 +600,20 @@ fn unmeasured(t: &TextObject) -> bool {
 
 /// [`refresh_bounds_of`] for art that is in no layer: the type in `art` (a symbol's, a graph
 /// design's, or an object of a pattern tile, opacity-mask art included) that lacks the layout
-/// caches is laid out.
-pub(crate) fn refresh_bounds_in(art: &mut Arc<Node>) {
-    each_text_where(art, &mut unmeasured, &mut refresh_bounds);
+/// caches is laid out, its inline graphics at the sizes the symbols of `d` give them.
+pub(crate) fn refresh_bounds_in(d: &Document, art: &mut Arc<Node>) {
+    let mut lay = |t: &mut TextObject| {
+        d.resolve_text_inline(t);
+        refresh_bounds(t);
+    };
+    each_text_where(art, &mut unmeasured, &mut lay);
 }
 
-/// Lay out the type in the trees of `d` that `trees` runs its closure on that lacks the layout
-/// caches, for a caller in a [`Session::edit`]. Type is left out when one of its inline graphics
-/// has yet to take its symbol's size: the end of the edit gives it that size and lays the type out
-/// ([`super::inline::refresh`]).
-pub(crate) fn refresh_bounds_but_inline(d: &mut Document, trees: impl Fn(&mut Document, &mut dyn FnMut(&mut Arc<Node>))) {
+/// Lay out the type in the trees that `trees` runs its closure on, of `d` or drawn with its
+/// symbols, that lacks the layout caches, for a caller in a [`Session::edit`]. Type is left out
+/// when one of its inline graphics has yet to take its symbol's size: the end of the edit gives it
+/// that size and lays the type out ([`super::inline::refresh`]).
+pub(crate) fn refresh_bounds_but_inline(d: &mut Document, mut trees: impl FnMut(&mut Document, &mut dyn FnMut(&mut Arc<Node>))) {
     let mut names = std::collections::BTreeSet::new();
     trees(d, &mut |art| {
         each_text_where(art, &mut |t| unmeasured(t) && t.runs.iter().all(|r| r.inline.is_none()), &mut refresh_bounds);

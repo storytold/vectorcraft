@@ -286,7 +286,7 @@ pub(crate) fn set_symbol(d: &mut Document, name: &str, art: &Node) -> std::resul
     }
     let mut art = Arc::new(d.reid_with_connectors(art));
     // Art from a client holds type without its layout.
-    crate::cmd::typecmd::refresh_bounds_in(&mut art);
+    crate::cmd::typecmd::refresh_bounds_in(d, &mut art);
     match d.symbols.iter_mut().find(|s| s.name == name) {
         Some(symbol) => symbol.art = art,
         None if name.trim().is_empty() => return Err("a symbol needs a name".into()),

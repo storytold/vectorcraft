@@ -336,7 +336,7 @@ pub(crate) fn set_pattern(
     }
     let mut art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().map(|n| Arc::new(d.reid(n))).collect());
     // Art from a client holds type without its layout, which the tile's size below needs.
-    art.iter_mut().flatten().for_each(super::typecmd::refresh_bounds_in);
+    art.iter_mut().flatten().for_each(|n| super::typecmd::refresh_bounds_in(d, n));
     let set = |def: &mut PatternDef| {
         def.tile_type = options.tile_type.unwrap_or(def.tile_type);
         if let Some(overlap) = &options.overlap {
