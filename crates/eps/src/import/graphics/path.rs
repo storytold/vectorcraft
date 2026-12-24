@@ -1,7 +1,9 @@
+use super::paint::{polygon, shading_extent};
 use super::state::{ccw_turn, turn};
 use super::{
-    Affine, BezPath, Dash, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_OUTLINED, MAX_PATH, MEAN_WEIGHTS, Obj, Op, PathEl, Point,
-    PsError, Rect, Res, Shape, StrokeLayer, Vec2, deep_clips, ps_err,
+    Affine, Appearance, AppearanceItem, BezPath, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_OUTLINED, MAX_PATH,
+    MEAN_WEIGHTS, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Vec2, deep_clips,
+    ps_err,
 };
 use vectorcraft_doc::stroke_geometry::stretched::FileLine;
 
@@ -211,6 +213,35 @@ impl Interp<'_> {
         }
         let (paint, overprint) = (self.g.paint.clone(), self.g.overprint);
         self.out.fill(bp, rule, paint, overprint, &self.g.clips);
+        Ok(())
+    }
+
+    /// Fill `area` with `paint`, a pattern paint (the mesh of a mesh pattern in its place), seen
+    /// through `mask`: an image mask painted with a pattern.
+    pub(in super::super) fn fill_area(&mut self, paint: Paint, area: BezPath, mask: Option<OpacityMask>) -> Res {
+        let clips = self.g.clips.clone();
+        if let Some((sh, m)) = self.g.mesh.clone() {
+            let Some(node) = self.mesh_art(&sh, m)? else { return Ok(()) };
+            // The opacity mask hides what lies past the image.
+            if mask.is_none() {
+                self.clip_with(area, FillRule::NonZero);
+            }
+            let inside = std::mem::replace(&mut self.g.clips, clips);
+            self.out.push(node.with_mask(mask.map(Box::new)), &inside);
+            return Ok(());
+        }
+        // Not extended, a gradient paints only between its ends.
+        let extent = self.g.shading.as_ref().and_then(|(sh, m)| shading_extent(sh, *m, area.bounding_box()));
+        if extent.as_ref().is_some_and(|pts| pts.len() < 3) {
+            return Ok(());
+        }
+        if let Some(pts) = extent {
+            self.clip_with(polygon(&pts), FillRule::NonZero);
+        }
+        let item = AppearanceItem::Fill(FillLayer { overprint: self.g.overprint, ..FillLayer::new(paint) });
+        let node = Node::path(NodeId(0), PathData::from_bezpath(&area), Appearance { items: vec![item], ..Appearance::default() });
+        let inside = std::mem::replace(&mut self.g.clips, clips);
+        self.out.push(node.with_mask(mask.map(Box::new)), &inside);
         Ok(())
     }
 

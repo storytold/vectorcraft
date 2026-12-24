@@ -300,7 +300,7 @@ fn stroked_text_is_outlined_as_paths_and_has_one_weight_as_type() {
     let paths = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap().document;
     let o = objects(&paths);
     let [filled, stroked] = &o[..] else { panic!("the glyph filled, then its line: {o:?}") };
-    assert!(o.iter().all(is_glyph_outlines), "{o:?}");
+    assert!(is_glyph_outlines(filled) && is_glyph_outlines(stroked), "{o:?}");
     assert!(stroke(stroked).is_none() && is_glyph_line_outlines(stroked) && !is_glyph_line_outlines(filled), "{o:?}");
     let (a, b) = (filled.geometric_bounds().unwrap(), stroked.geometric_bounds().unwrap());
     assert!((a.x0 - b.x0 - 1.125).abs() < 0.05 && (a.y0 - b.y0 - 0.5).abs() < 0.05, "{a:?} {b:?}");
