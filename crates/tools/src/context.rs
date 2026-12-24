@@ -404,6 +404,10 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Show handles when multiple anchors are selected: off, Direct
     /// Selection shows and drags handles only while a single anchor is selected.
     pub handles_multiple: bool,
+    /// Selection & Anchor Display → Cmd/Ctrl-Drag Scales Both Handles in Proportion (off by
+    /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its
+    /// anchor's handles by one factor, each on its own line, instead of mirroring the opposite one.
+    pub cmd_drag_scales_handles: bool,
     /// Selection & Anchor Display → Hide Corner Widget for angles greater than (degrees): corners
     /// wider than this show no Live Corners widget.
     pub corner_widget_max_angle: f64,
@@ -459,6 +463,10 @@ pub struct ToolContext<'a> {
     /// lands its nearest anchor or edge on the other art's paths
     /// ([`guides::Targets::snap_moved_art`]).
     pub snap_moved_nearest: bool,
+    /// Smart Guides → Snap Moved Objects Tangent to Paths: with [`Self::snap_tangent`], the outline of
+    /// a dragged selection lands tangent to the other art's paths, wherever it was grabbed
+    /// ([`guides::Targets::snap_moved_art`]).
+    pub snap_moved_tangent: bool,
     /// Smart Guides → Snapping Scope: the art whose anchors, edges, centres, gaps and glyphs give
     /// snap targets ([`Self::snap_art`]); the whole document by default.
     pub snap_scope: guides::SnapScope,
@@ -639,6 +647,7 @@ impl ToolContext<'_> {
             painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
+            hides_below: false,
             hide_templates: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,
