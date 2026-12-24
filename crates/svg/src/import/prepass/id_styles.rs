@@ -103,7 +103,7 @@ fn preserve_with_limit(
         if declarations.is_empty() && !(is_marked && style.contains("important")) {
             continue;
         }
-        for declaration in simplecss::DeclarationTokenizer::from(style).filter(|d| is_kept(d)) {
+        for declaration in simplecss::DeclarationTokenizer::from(style).filter(is_kept) {
             append(&mut declarations, &declaration, &mut remaining)?;
         }
         if let Some((_, _, previous)) = edits.styles.remove(&node.id()) {
