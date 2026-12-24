@@ -71,9 +71,13 @@ impl Interp<'_> {
     /// Back to the `i`th graphics state saved, which stays saved.
     fn back_to(&mut self, i: usize) -> Res {
         self.saved.truncate(i + 1);
-        let Some(g) = self.saved.last().cloned() else { return Ok(()) };
-        self.spend_elements(g.path.elements().len())?;
-        self.g = g;
+        let Some((paint, elements)) = self.saved.last().map(|g| (super::paint_bytes(&g.paint), g.path.elements().len())) else { return Ok(()) };
+        // What the copy takes is paid for first, as `gsave` pays for its own.
+        self.spend_bytes(paint)?;
+        self.spend_elements(elements)?;
+        if let Some(g) = self.saved.last() {
+            self.g = g.clone();
+        }
         Ok(())
     }
 

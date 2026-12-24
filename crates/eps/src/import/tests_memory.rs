@@ -9,7 +9,7 @@ use vectorcraft_doc::Document;
 
 use super::graphics::{GState, Out};
 use super::interp::{Interp, max_ops, with_live_limit, with_ops_limit};
-use super::obj::{Obj, PsError, Res, live_bytes};
+use super::obj::{Obj, PsError, Res, VALUES_COPIED, live_bytes};
 
 /// An interpreter that ran `src`, and how that ended.
 fn ran(src: &str) -> (Interp<'_>, Res) {
@@ -164,10 +164,116 @@ fn copying_a_gradient_is_charged() {
         "gstate 100 { dup setgstate } repeat pop",
         "100 { 0 0 moveto 9 9 lineto strokepath newpath } repeat",
         "100 { (A) stringwidth pop pop } repeat",
+        // The state an open `save` saved stays saved: each of these copies it.
+        "save 100 { grestore } repeat pop",
+        "save 100 { grestoreall } repeat pop",
     ] {
         let copying = count(copies) - without;
         assert!(copying > 60_000, "{copies}: {copying} operations");
     }
+}
+
+/// The table of an Indexed color space, from a string or a procedure, and the names of a DeviceN
+/// space's inks count for as long as a graphics state holds the space, and no longer.
+#[test]
+fn the_color_spaces_a_program_holds_are_counted() {
+    let table = ("/s 12288 string def", "[/Indexed /DeviceRGB 4095 s]");
+    let made = ("/p { pop 0 0 0 } def", "[/Indexed /DeviceRGB 4095 /p load]");
+    let inks = ("/n 60000 string def", "[/DeviceN [n n] /DeviceGray { pop }]");
+    for (operands, space) in [table, made, inks] {
+        // About 98 KB, 98 KB and 120 KB each time.
+        let program = |then: &str| format!("{operands} 60 {{ {space} setcolorspace gstate {then} }} repeat");
+        let held = program("");
+        let (mut it, end) = with_live_limit(4 << 20, || ran(&held));
+        assert_eq!(end, Err(PsError::Limit("the program uses too much memory")), "{held}");
+        it.release();
+        let dropped = program("pop");
+        let (mut it, end) = with_live_limit(4 << 20, || ran(&dropped));
+        assert_eq!(end, Ok(()), "{dropped}");
+        it.release();
+    }
+}
+
+/// Setting a color space is charged for the table it converts and the names it copies, also when no
+/// color space has the name.
+#[test]
+fn setting_a_color_space_is_charged_for_what_it_copies() {
+    for (operand, space, least) in [
+        ("/s 1000000 string def", "[/Indexed /DeviceRGB 0 s]", 30_000),
+        ("/n 256000 string def", "[/DeviceN [n n] /DeviceGray { pop }]", 150_000),
+        ("/n 256000 string def", "[n]", 80_000),
+    ] {
+        let count = |op: &str| spent(&format!("{operand} 100 {{ {{ {space} {op} }} stopped clear }} repeat false"), false);
+        let copying = count("setcolorspace") - count("pop");
+        assert!(copying > least, "{space}: {copying} operations");
+    }
+}
+
+/// A color space takes its family and operands from an array, however long, without copying the rest.
+#[test]
+fn a_long_color_space_array_is_not_copied() {
+    let copied = |op: &str| {
+        VALUES_COPIED.with(|n| n.set(0));
+        let src = format!("/a 100000 array def a 0 /DeviceGray put a {op}");
+        let (mut it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{op}");
+        it.release();
+        VALUES_COPIED.with(std::cell::Cell::get)
+    };
+    assert_eq!(copied("setcolorspace"), copied("pop"));
+}
+
+/// The lists of the spot inks used keep the name of each new ink, which counts for the program's
+/// memory once, however often the ink is used. A pattern that paints in an ink is listed with it.
+#[test]
+fn the_names_of_the_spot_inks_used_are_counted() {
+    let memory = |src: &str| {
+        let (mut it, end) = ran(src);
+        assert_eq!(end, Ok(()), "{src}");
+        let used = it.used().0;
+        it.release();
+        used
+    };
+    // Twenty names of 60,000 characters, each different when `ink` puts the loop's number in it.
+    let inks =
+        |ink: &str, op: &str| memory(&format!("0 1 19 {{ /n 60000 string def n 0 3 -1 roll {ink} [/Separation n /DeviceGray {{ }}] {op} }} for"));
+    let each = inks("put", "setcolorspace") - inks("put", "pop");
+    assert!(each >= 20 * 120_000, "{each} bytes");
+    let same = inks("pop pop pop", "setcolorspace") - inks("pop pop pop", "pop");
+    assert!((120_000..240_000).contains(&same), "{same} bytes");
+    // Twenty tints of one ink, each with a cell that paints in it: the rectangle and the list have a copy.
+    let tints = memory(
+        "/n 60000 string def /P << /PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 \
+         /PaintProc { pop 0 0 4 4 rectfill } >> matrix makepattern def \
+         [/Pattern [/Separation n /DeviceGray { }]] setcolorspace 0 1 19 { 20 div P setcolor } for",
+    );
+    assert!(tints >= 20 * 120_000, "{tints} bytes");
+}
+
+/// Each type object and each run of its type has copies of its font's names, which count for the
+/// program's memory when they are longer than a font's name can be, and setting the type is charged
+/// for reading them.
+#[test]
+fn long_font_names_are_counted_in_the_type_set() {
+    // The memory and the operations a program that sets type in `font` takes.
+    let used = |font: &str, drawing: &str| {
+        let src = format!("/n 60000 string def 0 1 59999 {{ n exch 65 put }} for {font} findfont 10 scalefont setfont 0 0 moveto {drawing}");
+        let (mut it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{drawing}");
+        let used = it.used();
+        it.release();
+        used
+    };
+    let tracked = format!("({}) [{}] xshow", "ab".repeat(10), "10 20 ".repeat(10));
+    for drawing in ["20 { (A) show } repeat", &tracked] {
+        let (long, normal) = (used("n", drawing), used("/Helvetica", drawing));
+        assert!(long.0 - normal.0 >= 20 * 60_000, "{drawing}: {} bytes", long.0 - normal.0);
+    }
+    let measuring = "20 { (A) stringwidth pop pop } repeat";
+    let (long, normal) = (used("n", measuring), used("/Helvetica", measuring));
+    assert!(long.1 - normal.1 >= 20 * 60_000, "{} operations", long.1 - normal.1);
+    // Names of a normal length count for nothing.
+    assert_eq!(used("/Helvetica", "20 { (A) show } repeat").0, used("/Helvetica", "10 { (A) show } repeat").0);
 }
 
 /// A limit that only the last operation goes past ends the program with its error, not as if it

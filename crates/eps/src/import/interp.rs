@@ -577,6 +577,17 @@ impl<'a> Interp<'a> {
         self.spend((n / 256) as u64)
     }
 
+    /// The text of name or string `o` ([`Obj::text`]), its bytes charged first: a string's text is
+    /// copied, and a name's when an error or a list keeps it.
+    pub fn text_of(&mut self, o: &Obj) -> Res<Option<Rc<str>>> {
+        self.spend_bytes(match o {
+            Obj::Name(n) | Obj::Exec(n) => n.len(),
+            Obj::Str(s) | Obj::ExecStr(s) => s.len(),
+            _ => 0,
+        })?;
+        Ok(o.text())
+    }
+
     /// The operations left in the budget ([`Self::limits`]).
     pub fn ops_left(&self) -> u64 {
         self.limits().1.saturating_sub(self.ops)

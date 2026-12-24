@@ -334,7 +334,22 @@ pub(crate) fn postscript_form(family: &str, style: &str) -> String {
 /// Can `name` be a font's PostScript name: 1 to 127 printable ASCII characters other than spaces
 /// and PostScript's delimiters?
 pub(crate) fn postscript_word(name: &str) -> bool {
-    (1..=127).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic() && !b"()<>[]{}/%".contains(&b))
+    (1..=NORMAL_NAME).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic() && !b"()<>[]{}/%".contains(&b))
+}
+
+/// Most bytes a font's name has (PLRM 3rd ed., appendix B, table B.1). A program can name a font by
+/// a string of megabytes all the same.
+const NORMAL_NAME: usize = 127;
+
+/// What a font's name of `bytes` bytes counts for against the budgets: nothing at a normal length.
+fn long_name(bytes: usize) -> usize {
+    if bytes > NORMAL_NAME { bytes } else { 0 }
+}
+
+/// What the names of the font in a copy of type style `st` count for ([`long_name`]).
+fn font_name_bytes(st: &CharStyle) -> usize {
+    let kept = |name: &Option<String>| name.as_ref().map_or(0, |n| long_name(n.len()));
+    long_name(st.font_family.len()) + long_name(st.font_style.len()) + kept(&st.font_version) + kept(&st.font_postscript)
 }
 
 impl Interp<'_> {
@@ -750,8 +765,15 @@ impl Interp<'_> {
             Some(f) => f,
             None => self.find_font(&Obj::name(DEFAULT_FONT))?,
         };
+        let name = font.borrow().get(&Key::name("FontName")).cloned();
+        let name = match name {
+            Some(name) => self.text_of(&name)?,
+            None => None,
+        };
+        let name = name.map_or_else(|| DEFAULT_FONT.to_string(), |n| n.to_string());
+        // Finding the family and the style in a name reads each of its bytes many times.
+        self.spend(long_name(name.len()) as u64)?;
         let f = font.borrow();
-        let name = f.get(&Key::name("FontName")).and_then(Obj::text).map_or_else(|| DEFAULT_FONT.to_string(), |n| n.to_string());
         // A composite font's glyphs are its descendants', in their glyph space under its matrix
         // (PLRM 3rd ed., §5.10 "Composite Fonts"): the first descendant stands for them all.
         if font_type(&f) == Some(0.0) {
@@ -931,8 +953,14 @@ impl Interp<'_> {
         };
         let (fs_type, metrics) = data.facts();
         let (ascent, descent) = metrics.unwrap_or_default();
+        // A font listed the first time keeps its names in the list, its index and its description.
+        let names = 3 * (long_name(family.len()) + long_name(style.len())) + long_name(postscript.len());
+        let listed = self.out.file_glyphs.listed();
         let info = || FileFontInfo { family: family.clone(), style: style.clone(), postscript, ascent, descent, fs_type };
         let font = self.out.file_glyphs.font(&family, &style, info);
+        if self.out.file_glyphs.listed() > listed {
+            self.keep(names)?;
+        }
         if !self.out.file_glyphs.fits(font, &file) {
             return Ok(Some(false));
         }
@@ -1017,8 +1045,8 @@ impl Interp<'_> {
         // Nothing shows on the null device (`nulldevice`, a Type 3 glyph only measured);
         // `charpath` adds the outlines there too.
         let painted = draw == Draw::Path || (!self.g.paint.is_none() && !self.g.null);
-        // What the copy of its paint that each run of a type object has takes.
-        let paint_of_run = |t: &TextObject| t.runs.first().map_or(0, |r| super::graphics::paint_bytes(&r.style.fill));
+        // What the copies of its paint and of its font's names that each run of a type object has take.
+        let style_of_run = |t: &TextObject| t.runs.first().map_or(0, |r| super::graphics::paint_bytes(&r.style.fill) + font_name_bytes(&r.style));
         if across {
             // Moves across the baseline (`yshow`, `xyshow`): each character where the file puts it.
             let mut pen = at;
@@ -1031,10 +1059,10 @@ impl Interp<'_> {
                         self.type_path(&t)?;
                     } else {
                         if kept {
-                            super::file_fonts::mark(&mut t);
+                            self.mark_kept(&mut t)?;
                         }
                         // `kshow`'s procedure can have changed the paint.
-                        self.keep(paint_of_run(&t))?;
+                        self.keep(style_of_run(&t))?;
                         let clips = self.g.clips.clone();
                         self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips);
                     }
@@ -1065,7 +1093,7 @@ impl Interp<'_> {
                 // Hundredths of a thousandth of an em: no drift along a line, no noise in the panels.
                 .map(|(want, has)| (((want - has) / size * 1000.0).clamp(-1000.0, 10000.0) * 100.0).round() / 100.0)
                 .collect();
-            let copied = paint_of_run(&t);
+            let copied = style_of_run(&t);
             self.keep(copied)?;
             let mut kept_bytes = copied;
             if tracking.iter().any(|t| *t != 0.0)
@@ -1076,6 +1104,7 @@ impl Interp<'_> {
                     match runs.last_mut() {
                         Some(last) if last.style.tracking == *tr => last.text.push(c),
                         _ => {
+                            self.spend_bytes(copied)?;
                             self.keep(copied)?;
                             kept_bytes += copied;
                             runs.push(vectorcraft_doc::TextRun {
@@ -1098,7 +1127,7 @@ impl Interp<'_> {
                 self.unalloc(kept_bytes);
             } else {
                 if kept {
-                    super::file_fonts::mark(&mut t);
+                    self.mark_kept(&mut t)?;
                 }
                 let clips = self.g.clips.clone();
                 if self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips).is_some()
@@ -1109,6 +1138,14 @@ impl Interp<'_> {
             }
         }
         self.g.cur = Some(self.xf() * (at + total));
+        Ok(())
+    }
+
+    /// Mark type `t` as shown in a font the file carries ([`super::file_fonts::mark`]), with a copy of
+    /// the names of its font.
+    fn mark_kept(&mut self, t: &mut TextObject) -> Res {
+        self.keep(t.runs.first().map_or(0, |r| font_name_bytes(&r.style)))?;
+        super::file_fonts::mark(t);
         Ok(())
     }
 
@@ -1742,7 +1779,8 @@ impl Interp<'_> {
             }
         }
         if text.trim().is_empty()
-            && let Some(name) = self.g.font.as_ref().and_then(|f| f.borrow().get(&Key::name("FontName")).and_then(Obj::text))
+            && let Some(name) = self.g.font.as_ref().and_then(|f| f.borrow().get(&Key::name("FontName")).cloned())
+            && let Some(name) = self.text_of(&name)?
         {
             text = name.to_string();
         }

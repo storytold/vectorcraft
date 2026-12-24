@@ -1,8 +1,9 @@
 use super::state::{GState, Space, Tiling, Warned, process, tiling_hash};
 use super::{
-    Affine, Arc, Color, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet, Interp, Key, LIMIT,
-    MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj, Paint, PatternDef, Point,
-    PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between, ps_err,
+    Affine, Arc, Color, Counted, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet, Interp, Key,
+    LIMIT, Live, MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj, Paint,
+    PatternDef, Point, PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between,
+    ps_err,
 };
 
 /// Most placements a pattern is drawn for so that its images have hard pixels where they are coarse.
@@ -31,15 +32,17 @@ impl Interp<'_> {
         if depth > 4 {
             return ps_err("limitcheck", "setcolorspace");
         }
-        let (family, items) = match o {
-            Obj::Name(n) | Obj::Exec(n) => (n.clone(), vec![]),
-            Obj::Array { items, .. } => {
-                let v = items.to_vec();
-                let n = v.first().and_then(Obj::text).ok_or(PsError::Ps("typecheck", "setcolorspace".into()))?;
-                (n, v)
-            }
+        let items: Vec<Obj> = match o {
+            Obj::Name(_) | Obj::Exec(_) => vec![o.clone()],
+            // No color space reads more than its family and three operands of it.
+            Obj::Array { items, .. } => items.borrow().iter().take(4).cloned().collect(),
             _ => return ps_err("typecheck", "setcolorspace"),
         };
+        let family = match items.first() {
+            Some(first) => self.text_of(first)?,
+            None => None,
+        };
+        let family = family.ok_or(PsError::Ps("typecheck", "setcolorspace".into()))?;
         let arg = |i: usize| items.get(i).cloned().ok_or(PsError::Ps("rangecheck", "setcolorspace".into()));
         Ok(match &*family {
             "DeviceGray" | "CIEBasedA" | "CalGray" => Space::Gray,
@@ -58,25 +61,38 @@ impl Interp<'_> {
                 _ => Space::Rgb,
             },
             "Separation" | "DeviceN" => {
-                let names: Vec<Rc<str>> = match arg(1)? {
-                    Obj::Array { items, .. } => items.borrow().iter().filter_map(Obj::text).collect(),
-                    o => o.text().into_iter().collect(),
+                let inks = match arg(1)? {
+                    Obj::Array { items, .. } if items.len() > MAX_INKS => return ps_err("limitcheck", "DeviceN"),
+                    Obj::Array { items, .. } => items.to_vec(),
+                    o => vec![o],
                 };
-                if names.len() > MAX_INKS {
-                    return ps_err("limitcheck", "DeviceN");
+                let mut names: Vec<Rc<str>> = Vec::with_capacity(inks.len());
+                for ink in &inks {
+                    names.extend(self.text_of(ink)?);
                 }
+                // The space can outlive the array the names came from.
+                let live = Live::new(names.iter().map(|n| n.len() + std::mem::size_of::<Rc<str>>()).sum());
                 let alt = self.space_of(&arg(2)?, depth + 1)?;
-                Space::Inks { names, alt: Rc::new(alt), tint: arg(3)? }
+                Space::Inks { names: Rc::new(Counted::new(names, live)), alt: Rc::new(alt), tint: arg(3)? }
             }
             "Indexed" => {
                 let base = self.space_of(&arg(1)?, depth + 1)?;
                 let hival =
                     arg(2)?.as_num().filter(|v| (0.0..=MAX_HIVAL as f64).contains(v)).ok_or(PsError::Ps("rangecheck", "Indexed".into()))? as usize;
                 let n = base.n();
-                let table: Vec<f64> = match arg(3)? {
-                    Obj::Str(s) => s.borrow().iter().map(|b| f64::from(*b) / 255.0).collect(),
+                let source = arg(3)?;
+                let len = match &source {
+                    // A color past `hival` that the string has is read too, up to the most entries.
+                    Obj::Str(s) => s.len().min((MAX_HIVAL + 1) * n),
+                    _ => (hival + 1) * n,
+                };
+                // Counted before it is made: the procedure can make tables of its own.
+                self.spend_bytes(len * std::mem::size_of::<f64>())?;
+                let live = Live::new(len * std::mem::size_of::<f64>());
+                let table: Vec<f64> = match source {
+                    Obj::Str(s) => s.borrow().iter().take(len).map(|b| f64::from(*b) / 255.0).collect(),
                     p @ Obj::Array { .. } => {
-                        let mut t = Vec::with_capacity((hival + 1) * n);
+                        let mut t = Vec::with_capacity(len);
                         for i in 0..=hival {
                             self.push(Obj::Int(i as i64))?;
                             self.call(p.clone())?;
@@ -90,7 +106,7 @@ impl Interp<'_> {
                     }
                     _ => return ps_err("typecheck", "Indexed"),
                 };
-                Space::Indexed { base: Rc::new(base), table: Rc::new(table) }
+                Space::Indexed { base: Rc::new(base), table: Rc::new(Counted::new(table, live)) }
             }
             _ => return ps_err("undefined", &family),
         })
@@ -131,10 +147,14 @@ impl Interp<'_> {
                         Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0).tinted(t), swatch: Some(REGISTRATION.into()), tint: t }
                     }
                     [one] => {
+                        self.spend_bytes(one.len())?;
                         let full = match self.out.spot_colors.get(one) {
                             Some(c) => *c,
                             None => {
                                 let c = self.tint_color(alt, tint, &[1.0])?;
+                                // Both lists keep the name until the program ends.
+                                let entries = std::mem::size_of::<(String, Color)>() + std::mem::size_of::<(Rc<str>, Color)>();
+                                self.alloc(2 * one.len() + entries)?;
                                 self.out.spots.push((one.to_string(), c));
                                 // The tint transform may have listed this ink already: the color
                                 // listed first stays.
@@ -142,7 +162,6 @@ impl Interp<'_> {
                                 c
                             }
                         };
-                        self.spend_bytes(one.len())?;
                         Paint::Solid { color: full.tinted(t), swatch: Some(one.to_string()), tint: t }
                     }
                     _ => Paint::solid(self.tint_color(alt, tint, comps)?),
@@ -276,6 +295,8 @@ impl Interp<'_> {
             self.out.warn(NESTED_PATTERNS);
             return Ok(Paint::solid(Color::gray(0.5)));
         }
+        // The pattern is listed with a copy of the paint an uncolored one paints in.
+        self.keep(under.as_ref().map_or(0, super::paint_bytes))?;
         // Drawn again, the cell leaves the stacks as they were: a pattern with one swatch runs its
         // `PaintProc` only once.
         let stacks = if other.is_some() {

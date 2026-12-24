@@ -62,6 +62,11 @@ impl FileFontGlyphs {
         i
     }
 
+    /// How many fonts are listed.
+    pub fn listed(&self) -> usize {
+        self.fonts.len()
+    }
+
     /// Can `glyphs` all be drawn in font `font`: no character among them has a glyph there, or
     /// earlier in `glyphs`, that differs in outline or advance (a font keeps one glyph per
     /// character), and the font has room for the characters it doesn't have yet? Each glyph is

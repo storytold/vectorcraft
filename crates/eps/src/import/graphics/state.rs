@@ -1,6 +1,6 @@
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer, FillRule, Hash,
-    HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Color, Counted, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer, FillRule,
+    Hash, HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData,
     PatternDef, Point, Rc, Rect, Shared, StrokeLayer, TOO_MUCH, Vec2, coarse,
 };
 
@@ -12,13 +12,13 @@ pub(crate) enum Space {
     Cmyk,
     /// Separation and DeviceN: the ink names, the alternate space and the tint transform.
     Inks {
-        names: Vec<Rc<str>>,
+        names: Rc<Counted<Vec<Rc<str>>>>,
         alt: Rc<Space>,
         tint: Obj,
     },
     Indexed {
         base: Rc<Space>,
-        table: Rc<Vec<f64>>,
+        table: Rc<Counted<Vec<f64>>>,
     },
     /// Patterns; an uncoloured one paints in a colour of the underlying space.
     Pattern(Option<Rc<Space>>),

@@ -16,7 +16,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, FillLayer, Lin
 
 use super::data::coarse;
 use super::interp::{Interp, MAX_GSAVE, matrix_obj};
-use super::obj::{DictRef, Key, Live, Obj, Op, PsError, Res, Shared, clamp_between, ps_err};
+use super::obj::{Counted, DictRef, Key, Live, Obj, Op, PsError, Res, Shared, clamp_between, ps_err};
 
 mod ops;
 mod paint;
