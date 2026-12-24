@@ -114,15 +114,29 @@ impl Art {
     }
 
     /// The object's straight colors. A pixel too faint for 8 bits to hold its color takes that of
-    /// the nearest that isn't, unless the whole object is as faint.
-    fn grown(px: &[[u8; 4]], w: usize, h: usize, space: &PixelSpace) -> Option<Self> {
+    /// the nearest that isn't, or keeps its own where that is more than `lent` (document units) away.
+    /// One that the object doesn't cover takes the color of the nearest that it does. A filter that
+    /// looks `lent` around a pixel meets no color that 8 bits don't hold around one that isn't faint.
+    fn grown(px: &[[u8; 4]], w: usize, h: usize, space: &PixelSpace, lent: f64) -> Option<Self> {
         let mut art = Self::new(px, w, h, space)?;
-        let least = if px.iter().any(|p| p[3] >= FAINT) { FAINT } else { 1 };
-        let covered = |p: &[u8; 4]| p[3] >= least;
         let mut from: Vec<u32> = (0..px.len() as u32).collect();
-        if !px.iter().all(covered) {
-            let start = px.iter().map(|p| if covered(p) { 0.0 } else { f32::INFINITY }).collect();
-            art.distances(start, 1.0, Some(&mut from));
+        // The distances from the pixels of alpha `least` or more.
+        let nearest = |least: u8, from: &mut Vec<u32>| {
+            let start = px.iter().map(|p| if p[3] >= least { 0.0 } else { f32::INFINITY }).collect();
+            art.distances(start, 1.0, Some(from))
+        };
+        if px.iter().any(|p| (1..FAINT).contains(&p[3])) {
+            // A neighbor counts as near however large the pixels are.
+            let lent = lent.max(1.5 * art.place.px) as f32;
+            let far = nearest(FAINT, &mut from);
+            for (k, (from, far)) in from.iter_mut().zip(far).enumerate() {
+                if far > lent {
+                    *from = k as u32;
+                }
+            }
+        }
+        if px.iter().any(|p| p[3] == 0) {
+            nearest(1, &mut from);
         }
         art.color = [0, 1, 2].map(|c| {
             let of = |k: &u32| px.get(*k as usize).map_or(0.0, |p| (255.0 * f32::from(p[c]) / f32::from(p[3].max(1))).min(255.0));
@@ -179,26 +193,10 @@ impl Art {
             return out;
         }
         let mut tmp = vec![0.0; out.len()];
-        // Each row goes on past the raster in its end pixels, as far as the passes read. The sums
-        // leave out the value of its first pixel, which keeps them short.
-        let past: usize = boxes.iter().sum();
         for (len, other) in [(self.w, self.h), (self.h, self.w)] {
-            let wide = len + 2 * past;
-            let (mut line, mut next) = (vec![0.0f32; wide], vec![0.0f32; wide]);
-            for row in out.chunks_exact_mut(len) {
-                let (first, last) = (row[0], row[len - 1]);
-                line[..past].fill(0.0);
-                for (l, v) in line[past..].iter_mut().zip(row.iter()) {
-                    *l = v - first;
-                }
-                line[past + len..].fill(last - first);
-                for r in boxes {
-                    box_plane(&line, &mut next, wide, r);
-                    std::mem::swap(&mut line, &mut next);
-                }
-                for (v, l) in row.iter_mut().zip(&line[past..]) {
-                    *v = l + first;
-                }
+            match padding(boxes, len) {
+                Some(past) => soft_padded(&mut out, len, boxes, past),
+                None => soft_summed(&mut out, len, boxes),
             }
             transpose(&out, &mut tmp, len, other);
             std::mem::swap(&mut out, &mut tmp);
@@ -274,6 +272,75 @@ impl Art {
     }
 }
 
+/// How many pixels past each end of a row of `len` box passes of the radii `boxes` read, or `None`
+/// when that is more than the row holds: padding it would take longer than softening it.
+pub(super) fn padding(boxes: [usize; 3], len: usize) -> Option<usize> {
+    let past: usize = boxes.iter().sum();
+    (past <= len).then_some(past)
+}
+
+/// Soften the rows of `len` values of `plane` by box passes of the radii `boxes`, which read `past`
+/// pixels past their ends. Each row goes on there in its end pixels. The sums leave out the value of
+/// its first pixel, which keeps them short.
+pub(super) fn soft_padded(plane: &mut [f32], len: usize, boxes: [usize; 3], past: usize) {
+    let wide = len + 2 * past;
+    let (mut line, mut next) = (vec![0.0f32; wide], vec![0.0f32; wide]);
+    for row in plane.chunks_exact_mut(len) {
+        let (first, last) = (row[0], row[len - 1]);
+        line[..past].fill(0.0);
+        for (l, v) in line[past..].iter_mut().zip(row.iter()) {
+            *l = v - first;
+        }
+        line[past + len..].fill(last - first);
+        for r in boxes {
+            box_plane(&line, &mut next, wide, r);
+            std::mem::swap(&mut line, &mut next);
+        }
+        for (v, l) in row.iter_mut().zip(&line[past..]) {
+            *v = l + first;
+        }
+    }
+}
+
+/// What [`soft_padded`] does, in a time that doesn't depend on the radii: a box pass is a difference
+/// of two running sums, so three passes are one of eight running sums of running sums of running
+/// sums. Past the ends of a row, where its values stay the same, those are polynomials.
+pub(super) fn soft_summed(plane: &mut [f32], len: usize, boxes: [usize; 3]) {
+    // Where the eight sums are read, from a pixel's column, and whether they are added.
+    let [a, b, c] = boxes.map(|r| [(r as i64 + 1, 1.0), (-(r as i64), -1.0)]);
+    let ends = a.into_iter().flat_map(|(a, s)| b.map(|(b, t)| (a + b, s * t))).flat_map(|(a, s)| c.map(|(c, t)| (a + c, s * t)));
+    let ends: Vec<(i64, f64)> = ends.collect();
+    let share = 1.0 / boxes.iter().map(|r| (2 * r + 1) as f64).product::<f64>();
+    let mut sums = Vec::with_capacity(len);
+    for row in plane.chunks_exact_mut(len) {
+        let (first, last) = (row[0], f64::from(row[len - 1] - row[0]));
+        // The sums, up to but not including each column, of the row's values less its first, of
+        // those sums, and of the sums of those.
+        let (mut one, mut two, mut three) = (0.0f64, 0.0f64, 0.0f64);
+        sums.clear();
+        for v in row.iter() {
+            sums.push(three);
+            three += two;
+            two += one;
+            one += f64::from(v - first);
+        }
+        let sum = |at: i64| {
+            if at <= 0 {
+                return 0.0;
+            }
+            sums.get(at as usize).copied().unwrap_or_else(|| {
+                let m = (at - len as i64) as f64;
+                let pairs = m * (m - 1.0) / 2.0;
+                three + m * two + pairs * one + pairs * (m - 2.0) / 3.0 * last
+            })
+        };
+        for (x, v) in row.iter_mut().enumerate() {
+            let all: f64 = ends.iter().map(|(by, sign)| sign * sum(x as i64 + by)).sum();
+            *v = first + (all * share) as f32;
+        }
+    }
+}
+
 /// `v` darkened towards black by `shade` below 0, lightened by it above.
 fn shaded(v: f32, shade: f32) -> f32 {
     v * (1.0 + shade)
@@ -288,8 +355,8 @@ pub(super) fn colored_pencil(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
     if ![width, pressure, paper].iter().all(|v| v.is_finite()) {
         return;
     }
-    let Some(mut art) = Art::grown(px, w, h, space) else { return };
     let width = width.clamp(1.0, 24.0);
+    let Some(mut art) = Art::grown(px, w, h, space, pencil_far(width)) else { return };
     let press = (pressure.clamp(0.0, 15.0) / 9.0) as f32;
     let paper = (paper.clamp(0.0, 50.0) / 50.0 * 255.0) as f32;
     let tone = art.grey();
@@ -366,15 +433,19 @@ fn lightest_along(art: &Art, mut plane: Plane, dir: Vec2, reach: f64) -> Plane {
 
 /// How far (document units) a filter reads that looks `far` around a pixel at [`Art::grown`]
 /// colors: one that the object doesn't cover there takes its color from no farther away than the
-/// pixel itself, along rows, columns and diagonals.
+/// pixel itself, along rows, columns and diagonals, and a faint one there from up to `far` on.
 fn grown_reach(far: f64) -> f64 {
-    2.1 * far
+    3.1 * far
+}
+
+/// How far (document units) around a pixel Colored Pencil looks at pencil width `width` (1..24).
+fn pencil_far(width: f64) -> f64 {
+    PICK + (4.5 + 0.7 * width).max(3.0 * (4.5 + 0.35 * width)) + 2.0
 }
 
 /// How widely (document units) Colored Pencil reads around a pixel at pencil width `width`.
 pub(super) fn colored_pencil_reach(width: f64) -> f64 {
-    let width = width.clamp(1.0, 24.0);
-    grown_reach(PICK + (4.5 + 0.7 * width).max(3.0 * (4.5 + 0.35 * width)) + 2.0)
+    grown_reach(pencil_far(width.clamp(1.0, 24.0)))
 }
 
 /// The softness (document units) of Neon Glow's narrow glow at `size` (-24..24); its wide one is
@@ -383,9 +454,14 @@ fn glow_softness(size: f64) -> f64 {
     0.77 + 0.435 * size.abs().min(24.0)
 }
 
+/// How far (document units) around a pixel Neon Glow looks at `size`.
+fn glow_far(size: f64) -> f64 {
+    6.0 * glow_softness(size) + 1.0
+}
+
 /// How far (document units) Neon Glow reads around a pixel at `size`.
 pub(super) fn neon_glow_reach(size: f64) -> f64 {
-    grown_reach(6.0 * glow_softness(size) + 1.0)
+    grown_reach(glow_far(size))
 }
 
 /// Neon Glow: the object in grays with `colour` glowing in its light areas around darker ones. The
@@ -396,7 +472,7 @@ pub(super) fn neon_glow(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpa
     if ![size, brightness].iter().all(|v| v.is_finite()) {
         return;
     }
-    let Some(mut art) = Art::grown(px, w, h, space) else { return };
+    let Some(mut art) = Art::grown(px, w, h, space, glow_far(size)) else { return };
     let brightness = brightness.clamp(0.0, 50.0);
     let grey: Plane = art.grey().into_iter().map(|v| v / 255.0).collect();
     let dark = size < 0.0;
@@ -429,7 +505,8 @@ pub(super) fn plastic_wrap(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
     if ![highlight, detail, smoothness].iter().all(|v| v.is_finite()) || highlight <= 0.0 {
         return;
     }
-    let Some(mut art) = Art::grown(px, w, h, space) else { return };
+    // It reads the whole object, so color may come from anywhere in it.
+    let Some(mut art) = Art::grown(px, w, h, space, f64::INFINITY) else { return };
     let light = (highlight.min(20.0) / 15.0) as f32;
     let detail = detail.clamp(0.0, 15.0);
     let smooth = smoothness.clamp(1.0, 15.0);
@@ -508,7 +585,7 @@ pub(super) fn poster_edges(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
     if ![thickness, intensity, posterization].iter().all(|v| v.is_finite()) {
         return;
     }
-    let (Some(mut art), Some(sheet)) = (Art::grown(px, w, h, space), Art::on_paper(px, w, h, space)) else { return };
+    let (Some(mut art), Some(sheet)) = (Art::grown(px, w, h, space, POSTER_FAR), Art::on_paper(px, w, h, space)) else { return };
     let steps = 2f32.powi(posterization.round().clamp(0.0, 6.0) as i32 + 1);
     let own = art.tone();
     let level: Plane = art.soft(&own, 0.8).into_iter().map(|v| (v / 255.0 * steps).round() / steps * 255.0).collect();
@@ -536,10 +613,13 @@ fn poster_line(thickness: f64) -> f64 {
     1.2 + 0.29 * thickness.clamp(0.0, 10.0)
 }
 
+/// How far (document units) around a pixel the softened tones lie that choose Poster Edges' steps.
+const POSTER_FAR: f64 = 3.0 * 0.8 + 1.0;
+
 /// How far (document units) Poster Edges reads around a pixel at `thickness`.
 pub(super) fn poster_edges_reach(thickness: f64) -> f64 {
     // The lines, and the softened tones that choose the steps.
-    (3.0 * poster_line(thickness) + 2.0).max(grown_reach(3.0 * 0.8 + 1.0))
+    (3.0 * poster_line(thickness) + 2.0).max(grown_reach(POSTER_FAR))
 }
 
 /// The width (document units) of the windows Rough Pastels compares a color with.
@@ -552,7 +632,8 @@ fn drag_length(length: f64) -> f64 {
 
 /// How far (document units) Rough Pastels reads around a pixel at Stroke Length `length`.
 pub(super) fn rough_pastels_reach(length: f64) -> f64 {
-    drag_length(length) + AROUND + 2.0
+    // A faint pixel takes its color from up to a stroke farther on.
+    2.0 * drag_length(length) + AROUND + 2.0
 }
 
 /// Rough Pastels: strokes `length` (0..40) long that drag the colors up to the right, those of the
@@ -563,7 +644,7 @@ pub(super) fn rough_pastels(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixe
         return;
     }
     // The object's straight colors, translucent or not, with white paper where it covers nothing.
-    let Some(mut art) = Art::grown(px, w, h, space) else { return };
+    let Some(mut art) = Art::grown(px, w, h, space, drag_length(length)) else { return };
     for color in &mut art.color {
         for (v, _) in color.iter_mut().zip(px.iter()).filter(|(_, p)| p[3] == 0) {
             *v = 255.0;

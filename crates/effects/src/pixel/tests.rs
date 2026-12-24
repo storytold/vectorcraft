@@ -2888,6 +2888,11 @@ fn artistic_outsets_and_docs() {
     }
 }
 
+/// The coverage of each pixel.
+fn alphas(d: &[u8]) -> Vec<u8> {
+    d.as_chunks::<4>().0.iter().map(|p| p[3]).collect()
+}
+
 #[test]
 fn colored_pencil_strokes_change_pixels_and_keep_coverage() {
     let (w, h) = (48, 32);
@@ -2895,7 +2900,7 @@ fn colored_pencil_strokes_change_pixels_and_keep_coverage() {
     let mut out = src.clone();
     fx("artistic.coloredPencil", json!({"strokePressure": 12})).apply(&mut out, w, h, &space(w, h));
     assert_ne!(out, src);
-    assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
+    assert_eq!(alphas(&out), alphas(&src));
     let mut bare = src.clone();
     fx("artistic.coloredPencil", json!({"strokePressure": 0, "paperBrightness": 0})).apply(&mut bare, w, h, &space(w, h));
     let paper: Vec<u8> = src.as_chunks::<4>().0.iter().flat_map(|s| [0, 0, 0, s[3]]).collect();
@@ -2997,7 +3002,7 @@ fn underpainting_softens_more_with_a_larger_brush_and_keeps_coverage() {
     assert!(diff(40.0) > diff(2.0) * 5 / 4, "large brush {} vs small {}", diff(40.0), diff(2.0));
     let mut out = src.clone();
     fx("artistic.underpainting", json!({})).apply(&mut out, w, h, &space(w, h));
-    assert!(out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]));
+    assert_eq!(alphas(&out), alphas(&src));
 }
 
 #[test]

@@ -213,6 +213,55 @@ fn rough_pastels_keep_a_half_covered_outline_from_turning_black() {
     }
 }
 
+/// Beside a color, a rim too faint to hold its own takes it, whatever the size of the pixels.
+#[test]
+fn a_faint_rim_takes_the_color_beside_it() {
+    for (px, rim) in [(1.0, 4), (12.0, 1)] {
+        let w = 20 + rim;
+        let mut out = halves(w, 10, 20, grey(200), [0, 0, 0, 8]);
+        fx("artistic.roughPastels", json!({"relief": 0})).apply(&mut out, w, 10, &PixelSpace { px, to_doc: Affine::scale(px), ..space(w, 10) });
+        assert_eq!(out, halves(w, 10, 20, grey(200), [6, 6, 6, 8]), "pixels of {px} points");
+    }
+}
+
+/// The end of a soft edge reads as black: 8 bits hold no color in a coverage of 1.
+#[test]
+fn a_soft_edge_throws_no_false_color_into_the_object() {
+    let src = image(100, 30, |x, _| match x {
+        0..30 => grey(100),
+        30..44 => [0, 0, 0, 1],
+        _ => [0; 4],
+    });
+    let flat = image(100, 30, |_, _| grey(100));
+    for id in ["artistic.coloredPencil", "artistic.neonGlow"] {
+        let (soft, flat) = (run(id, json!({}), &src, 100, 30), run(id, json!({}), &flat, 100, 30));
+        assert_eq!(row(&soft, 100)[..30], row(&flat, 100)[..30], "{id}");
+    }
+    // On the side that strokes come from.
+    let src = halves(60, 30, 12, [0, 0, 0, 1], grey(100));
+    let flat = image(60, 30, |_, _| grey(100));
+    let (soft, flat) = (run("artistic.roughPastels", json!({}), &src, 60, 30), run("artistic.roughPastels", json!({}), &flat, 60, 30));
+    assert_eq!(row(&soft, 60)[12..], row(&flat, 60)[12..]);
+}
+
+/// Zoomed in on a narrow object, a blur is far wider than the raster.
+#[test]
+fn a_blur_wider_than_the_raster_softens_it_alike_without_padding() {
+    assert_eq!(drawn::padding([2175, 2175, 2176], 8), None);
+    assert_eq!(drawn::padding([2, 3, 3], 8), Some(8));
+    for len in [1, 2, 8, 41] {
+        let rows: Vec<f32> = (0..3 * len).map(|i| ((i * i * 37 + i * 11) % 256) as f32).collect();
+        for boxes in [[0, 0, 1], [1, 2, 2], [5, 5, 6], [40, 41, 41], [2175, 2175, 2176]] {
+            let (mut padded, mut summed) = (rows.clone(), rows.clone());
+            drawn::soft_padded(&mut padded, len, boxes, boxes.iter().sum());
+            drawn::soft_summed(&mut summed, len, boxes);
+            for (a, b) in padded.iter().zip(&summed) {
+                assert!((a - b).abs() < 0.05, "rows of {len}, {boxes:?}: {a} and {b}");
+            }
+        }
+    }
+}
+
 /// The view leaves two pixels around an object, however far it is zoomed in.
 #[test]
 fn poster_edges_outline_is_as_dark_zoomed_in() {
@@ -330,8 +379,17 @@ fn drawn_filters_read_no_farther_than_their_reach() {
         141..172 => [0; 4],
         _ => grey(10),
     };
+    // A black object far from faint white with a gap in it: neither takes its color from there.
+    let faint = |x: usize, _: usize| match x {
+        0..20 => grey(0),
+        125..130 => [0; 4],
+        _ => [8; 4],
+    };
     type Art<'a> = &'a dyn Fn(usize, usize) -> [u8; 4];
-    let cases: [(&str, Value, Art); 8] = [
+    let cases: [(&str, Value, Art); 11] = [
+        ("artistic.neonGlow", json!({"glowSize": -9}), &faint),
+        ("artistic.posterEdges", json!({}), &faint),
+        ("artistic.roughPastels", json!({}), &faint),
         ("artistic.coloredPencil", json!({"pencilWidth": 8}), &art),
         ("artistic.neonGlow", json!({"glowSize": -9}), &art),
         ("artistic.neonGlow", json!({"glowSize": 9}), &apart),
