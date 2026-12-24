@@ -1097,7 +1097,8 @@ fn a_cmyk_document_prints_its_colors_as_document_colors_says() {
         (Color::Rgb { r, g, b }, false) => [r, g, b],
         other => panic!("{other:?}"),
     };
-    assert!(rgb(&mut s).iter().all(|v| *v > 0.05), "black ink as its profile shows it");
+    let [r, g, b] = rgb(&mut s);
+    assert!(r > 0.05 && g > 0.05 && b > 0.05, "black ink as its profile shows it: {r} {g} {b}");
     s.execute("prefs.set", &json!({"key": "blackOutput", "value": "rich"})).unwrap();
     assert_eq!(rgb(&mut s), [0.0; 3]);
     for (p, says) in [

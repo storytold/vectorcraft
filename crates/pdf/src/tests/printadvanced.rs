@@ -165,7 +165,7 @@ fn overprints_stay_device_cmyk_with_the_document_profile_as_the_output_intent() 
     let kept = job_text(&d, DocumentColors::Profile, false, json!({}));
     assert!(kept.contains("/OPM 1") && kept.contains("/OutputIntents") && !kept.contains("/ICCBased"));
     let fills = job_colours(&d, DocumentColors::Profile, false, json!({}));
-    assert!(fills.iter().all(|(op, _)| op == "k"), "{fills:?}");
+    assert!(fills.len() == 2 && fills.iter().all(|(op, _)| op == "k"), "{fills:?}");
     // Discarded overprints leave nothing to overprint: the numbers are tagged.
     let discarded = job_text(&d, DocumentColors::Profile, false, json!({"advanced": {"overprints": "discard"}}));
     assert!(discarded.contains("/ICCBased") && !discarded.contains("/OPM"));

@@ -1013,9 +1013,9 @@ mod tests {
     fn stops_between_cmyk_colors_hold_their_mixed_inks() {
         let (cyan, yellow) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 1.0, 0.0));
         let out = ink_mixed_stops(vec![(0.0, cyan, 1.0), (0.5, yellow, 0.5), (1.0, yellow, 1.0)], GradientKind::Linear);
-        assert_eq!(out.len(), INK_STEPS + 2, "nothing between two stops of one color: {out:?}");
+        let offsets: Vec<f32> = out.iter().map(|s| s.0).collect();
+        assert_eq!(offsets, [0.0, 0.0625, 0.125, 0.1875, 0.25, 0.3125, 0.375, 0.4375, 0.5, 1.0], "nothing between two stops of one color");
         assert_eq!(out[INK_STEPS / 2], (0.25, Color::cmyk(0.5, 0.0, 0.5, 0.0), 0.75));
-        assert!(out.windows(2).all(|w| w[0].0 < w[1].0), "{out:?}");
         // Colors that aren't both CMYK, and stops at one offset, get none.
         for stops in [
             vec![(0.0, cyan, 1.0), (1.0, Color::rgb(1.0, 0.0, 0.0), 1.0)],
