@@ -1,5 +1,7 @@
 //! The colors of thin art: strokes and small lettering too narrow to have a flat inside.
 
+use std::collections::HashSet;
+
 use super::unmix::Px;
 
 type Rgb = [f64; 3];
@@ -45,6 +47,9 @@ const LEAST: usize = 8;
 /// The least share of a noisy image that makes a color, the share that solid colors need as well.
 const LEAST_SHARE: f64 = 0.001;
 
+/// A stroke this many pixels from a gradient or nearer can be a part of it.
+const AWAY: usize = 12;
+
 /// The most noise, in RGB steps, that is allowed for.
 const MAX_NOISE: f64 = 16.0;
 
@@ -64,6 +69,12 @@ fn dot(a: Rgb, b: Rgb) -> f64 {
 
 fn sub(a: Rgb, b: Rgb) -> Rgb {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// The middle one of `values` in order (0 when there are none).
+fn median(mut values: Vec<f64>) -> f64 {
+    let middle = values.len() / 2;
+    if middle < values.len() { *values.select_nth_unstable_by(middle, f64::total_cmp).1 } else { 0.0 }
 }
 
 /// Where `c` lies along the line from `a` to `b` (0 at `a`, 1 at `b`), and its squared distance from
@@ -280,6 +291,31 @@ impl Image<'_> {
         [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().all(|way| self.step(x, y, way, 1).flatten().is_some_and(|q| dist2(q, c) < 100.0))
     }
 
+    /// Where the squares wider than a stroke end that hold only flat pixels within `off2` (squared) of `c`
+    /// and close to no known color. None when at least half of them are of one color, as in solid art.
+    fn shaded_areas(&self, c: Rgb, off2: f64) -> Vec<(usize, usize)> {
+        // The side of the largest such square that ends at each pixel of the row above and of this row.
+        let (mut above, mut row) = (vec![0; self.w + 1], vec![0; self.w + 1]);
+        let (mut ends, mut colors): (Vec<(usize, usize)>, Vec<Rgb>) = (Vec::new(), Vec::new());
+        for y in 0..self.h {
+            let (mut left, mut corner) = (0, 0);
+            for (x, (up, side)) in above.iter().skip(1).zip(row.iter_mut().skip(1)).enumerate() {
+                let near = self.at(x, y).filter(|q| self.known.get(y * self.w + x) == Some(&u8::MAX) && dist2(*q, c) < off2);
+                let of_color = near.is_some_and(|q| self.flat(x, y, q));
+                *side = if of_color { 1 + left.min(corner).min(*up) } else { 0 };
+                (left, corner) = (*side, *up);
+                if let Some(q) = near.filter(|_| *side > WIDEST.unsigned_abs()) {
+                    ends.push((x, y));
+                    colors.push(q);
+                }
+            }
+            std::mem::swap(&mut above, &mut row);
+        }
+        let middle = [0, 1, 2].map(|k| median(colors.iter().map(|q| q[k]).collect()));
+        let solid = colors.iter().filter(|q| dist2(**q, middle) < 9.0).count();
+        if 2 * solid >= colors.len() { Vec::new() } else { ends }
+    }
+
     /// Whether at least `long` pixels in a row, this one among them, are within `off2` (squared) of `c`.
     fn runs_on(&self, x: usize, y: usize, c: Rgb, long: isize, off2: f64) -> bool {
         [(1, 0), (0, 1), (1, 1), (1, -1)].into_iter().any(|way| {
@@ -361,9 +397,22 @@ pub(crate) fn thin_colours(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], mo
         // A thinner part of another stroke is of that stroke's color.
         let part_of = |o: Rgb| along(color, ground, o).0 < 1.0 && off_blend2(color, ground, o) < off2;
         let of = |c: &&Core| dist2(c.color, color) < one2;
-        let clear = 2 * cores.iter().filter(of).filter(|c| c.clear).count() > cores.iter().filter(of).count();
+        let count = cores.iter().filter(of).count();
+        let clear = 2 * cores.iter().filter(of).filter(|c| c.clear).count() > count;
         let thinned = !clear && groups.iter().enumerate().any(|(j, (o, _))| j != i && part_of(*o));
-        if !thinned && found.iter().all(|q| dist2(*q, color) >= apart2) {
+        if thinned || found.iter().any(|q| dist2(*q, color) < apart2) {
+            continue;
+        }
+        // The corner of a gradient is narrow as well, but most of its color lies in wide areas, and too
+        // little of it lies away from them to make a color.
+        let shaded = img.shaded_areas(color, one2);
+        let cell = |x: usize, y: usize| (x / AWAY, y / AWAY);
+        let cells: HashSet<(usize, usize)> = shaded.iter().map(|&(x, y)| cell(x, y)).collect();
+        let away = |c: &&Core| {
+            let (cx, cy) = cell(c.x, c.y);
+            !(cx.saturating_sub(1)..cx + 2).any(|x| (cy.saturating_sub(1)..cy + 2).any(|y| cells.contains(&(x, y))))
+        };
+        if shaded.len() <= count || cores.iter().filter(of).filter(away).count() as f64 >= least {
             found.push(color);
         }
     }
@@ -405,13 +454,8 @@ fn grouped(cores: &[Core], one2: f64) -> Vec<(Rgb, Rgb)> {
         if members.len() * stride < LEAST {
             break;
         }
-        let median = |value: &dyn Fn(&Core) -> f64| {
-            let mut v: Vec<f64> = members.iter().map(value).collect();
-            v.sort_by(f64::total_cmp);
-            v.get(v.len() / 2).copied().unwrap_or(0.0)
-        };
-        let color = [0, 1, 2].map(|k| median(&|c| c.color[k]));
-        let ground = [0, 1, 2].map(|k| median(&|c| c.ground[k]));
+        let color = [0, 1, 2].map(|k| median(members.iter().map(|c| c.color[k]).collect()));
+        let ground = [0, 1, 2].map(|k| median(members.iter().map(|c| c.ground[k]).collect()));
         left.retain(|c| dist2(c.color, center) >= one2 && dist2(c.color, color) >= one2);
         groups.push((color, ground));
     }
@@ -516,6 +560,35 @@ mod tests {
         assert_eq!(thin_colours(&ruled(18, 3, GRAY), 60, 40, &[BLACK], 8), vec![GRAY], "on white");
         assert_eq!(thin_colours(&clear(ruled(18, 2, GRAY)), 60, 40, &[BLACK], 8), vec![GRAY], "on transparency");
         assert!(thin_colours(&ruled(28, 1, [20; 3]), 60, 40, &[BLACK], 8).is_empty(), "off the grid");
+    }
+
+    /// The narrow corner of a shape adds no color when a gradient fills the shape, unless it is too
+    /// speckled to be one. A solid one adds its color, and strokes do beside a square of theirs.
+    #[test]
+    fn the_corner_of_a_gradient_is_no_thin_stroke() {
+        const TEAL: [u8; 3] = [20, 140, 130];
+        let shape = |slope: usize, speckle: usize| {
+            let on = |x: usize, y: usize| x >= 4 && y.abs_diff(20) < 13 && x + 3 * y.abs_diff(20) < 50;
+            image(|x, y| if on(x, y) { TEAL.map(|v| v + (slope * y + speckle * ((x + y) % 2)) as u8) } else { [255; 3] })
+        };
+        assert_eq!(thin_colours(&shape(3, 0), 60, 40, &[INK], 8), Vec::<[u8; 3]>::new());
+        assert_ne!(thin_colours(&shape(3, 12), 60, 40, &[INK], 8), Vec::<[u8; 3]>::new());
+        assert_eq!(thin_colours(&shape(0, 0), 60, 40, &[INK], 8), vec![TEAL]);
+        let strokes = image(|x, y| if (x % 12 < 2 && x > 6) || (x < 46 && y < 38 && x >= 22 && y >= 10) { TEAL } else { [255; 3] });
+        assert_eq!(thin_colours(&strokes, 60, 40, &[INK], 8), vec![TEAL]);
+    }
+
+    /// Strokes keep their color when a gradient some way off them passes through it.
+    #[test]
+    fn a_gradient_elsewhere_leaves_a_stroke_its_color() {
+        const OLIVE: [u8; 3] = [120, 120, 40];
+        let art = image(|x, y| match x {
+            2..24 if (5..35).contains(&y) => [40 + 4 * y as u8, 120, 40],
+            48 | 49 if (10..30).contains(&y) => OLIVE,
+            _ => [255; 3],
+        });
+        let found = thin_colours(&art, 60, 40, &[INK], 8);
+        assert!(found.contains(&OLIVE), "{found:?}");
     }
 
     /// A line that mixes white with the red and the blue on either side of it is none of its own, and

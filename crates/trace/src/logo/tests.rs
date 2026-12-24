@@ -862,6 +862,31 @@ fn hard_edged_lines_a_pixel_wide_keep_their_color() {
     }
 }
 
+/// Two close oranges become one color between them. Thin red arcs beside the discs get their color, and
+/// the discs stay orange, although red and yellow mix to an orange that is nearer theirs.
+#[test]
+fn a_flat_area_is_no_mix_with_a_thin_color() {
+    const GROUND: [u8; 3] = [245, 176, 62];
+    const ORANGES: [[u8; 3]; 2] = [[237, 109, 48], [203, 108, 34]];
+    const ARC: [u8; 3] = [219, 13, 39];
+    let center = |i: usize| (32.0 + 45.0 * (i % 4) as f64, if i < 4 { 35.0 } else { 95.0 });
+    let img = render(200, 130, 0.0, |x, y| {
+        // The disc within `wider` pixels.
+        let on = |wider: f64| (0..8).find(|&i| (x - center(i).0).hypot(y - center(i).1) <= [15.0, 8.0][i % 2] + wider);
+        Some(on(0.0).map(|i| ORANGES[i % 2]).or(on(2.0).filter(|&i| y > center(i).1).map(|_| ARC)).unwrap_or(GROUND))
+    });
+    let res = trace(&img, &crate::preset("Flat Logo").unwrap());
+    assert!(res.palette.len() == 3 && res.palette.iter().any(|c| near(*c, ARC, 24)), "palette {:?}", res.palette);
+    for i in 0..8 {
+        let (x, y) = center(i);
+        // The middle, and the last whole pixels of the disc on the side without an arc.
+        for up in [0.0, [15.0, 8.0][i % 2] - 1.2] {
+            let color = top_color(&res, Point::new(x, y - up)).unwrap();
+            assert!(near(color, ORANGES[i % 2], 40), "disc {i} is {color:?} {up} above its middle; palette {:?}", res.palette);
+        }
+    }
+}
+
 /// Thin colors fill the palette up to the number of colors asked for, and no further.
 #[test]
 fn thin_colors_stay_within_the_colors_setting() {

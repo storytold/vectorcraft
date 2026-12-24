@@ -7,7 +7,7 @@ use super::outline::{Stats, Style, fit_outline};
 use super::palette::{WHITE_MIN, auto_palette, flat_fraction, fold_tones, parse_hex, unexplained_colours};
 use super::restore::RestoreParams;
 use super::thin::thin_colours;
-use super::unmix::{Px, Switched, count_ambiguous, unmix};
+use super::unmix::{Px, Switched, count_ambiguous, unmix, unmix_flat_areas};
 use crate::{Raster, TraceError, TraceParams, TraceResult, TracedPath};
 use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
 
@@ -435,8 +435,8 @@ thread_local! {
 }
 
 /// Adds the colours too small to be found at first to `palette`, thin strokes' up to `most` colours in
-/// all, and returns whether there were any, and whether any were thin strokes'.
-fn add_small_colours(pix: &[Px], w: usize, h: usize, residual: &[f32], palette: &mut Vec<[u8; 3]>, most: usize) -> (bool, bool) {
+/// all, and returns whether there were any, and how many (the last ones) are thin strokes'.
+fn add_small_colours(pix: &[Px], w: usize, h: usize, residual: &[f32], palette: &mut Vec<[u8; 3]>, most: usize) -> (bool, usize) {
     // Some show up as pixels nothing explains.
     let extra = unexplained_colours(pix, w, h, residual, palette);
     let any = !extra.is_empty();
@@ -448,9 +448,9 @@ fn add_small_colours(pix: &[Px], w: usize, h: usize, residual: &[f32], palette: 
     // A thin stroke has no flat run of pixels, so its color is found by the stroke's cross-section.
     let room = most.min(MAX_COLOURS).saturating_sub(palette.len());
     let thin = if room > 0 { thin_colours(pix, w, h, palette, room) } else { Vec::new() };
-    let strokes = !thin.is_empty();
+    let strokes = thin.len();
     palette.extend(thin);
-    (any || strokes, strokes)
+    (any || strokes > 0, strokes)
 }
 
 /// Trace a flat-colour logo.
@@ -489,9 +489,10 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
         let (any, strokes) = add_small_colours(&pix, w, h, &residual, &mut palette, params.colors as usize);
         if any {
             // (A stroke a pixel wide is lost in the blur, so its color alone does not call for it.)
-            soften = !strokes || is_aliased(&planes, &switched, w, h);
+            soften = strokes == 0 || is_aliased(&planes, &switched, w, h);
             classes = classes_for(&palette, own_white);
-            let (planes, _, switched) = unmix(&pix, w, h, &classes);
+            let (mut planes, _, switched) = unmix(&pix, w, h, &classes);
+            unmix_flat_areas(&mut planes, &pix, (w, h), &classes, palette.len() - strokes..palette.len());
             (planes, switched)
         } else {
             (planes, switched)
