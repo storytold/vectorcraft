@@ -60,6 +60,7 @@ mod files;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
+mod server_transform;
 mod symbol_units;
 mod text;
 mod unused_symbols;

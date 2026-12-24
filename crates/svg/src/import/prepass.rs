@@ -2,7 +2,7 @@ use super::convert::{MADE_UP_ID, href};
 use super::layers::{INKSCAPE, marked_layer};
 use super::{
     Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, XNode, css, css_transform, files, roxmltree,
-    symbol_units, vector_effect,
+    server_transform, symbol_units, vector_effect,
 };
 
 mod id_styles;
@@ -74,7 +74,7 @@ fn tried() {
 }
 
 impl Edits {
-    fn insert(&mut self, at: usize, text: String) {
+    pub(super) fn insert(&mut self, at: usize, text: String) {
         self.list.push((at..at, text));
     }
 
@@ -201,6 +201,8 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 /// * linked files are read, and the data URLs of `<image>` and `<feImage>` elements are each
 ///   changed to a key that the resolver decodes once ([`files`]);
 /// * percentage lengths in a `<symbol>` with a `viewBox` become numbers ([`symbol_units`]);
+/// * a gradient or pattern that takes its transform over from the one it links to gets it as its own
+///   ([`server_transform`]);
 /// * what style sheet rules with a `:not()` or a `:root` set goes in `style` attributes ([`not_rules`]).
 ///
 /// Whether each is there at all is read from `markers`: `svg` with its data URLs left out
@@ -216,6 +218,7 @@ pub(super) fn prepass<'s>(
     // (`:` for prefixed elements such as `<svg:image>`.)
     let css_transform = has_css_transform(markers);
     let not = markers.contains(":not(") || markers.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b":root"));
+    let server_transforms = ["gradientTransform", "patternTransform"].iter().any(|t| markers.contains(t));
     let events = SVG_EVENTS.iter().any(|e| markers.contains(e));
     let foreign_attrs = markers.contains("xmlns:") && has_foreign_attributes(xml);
     let attribute_selectors =
@@ -223,6 +226,7 @@ pub(super) fn prepass<'s>(
     let ellipses = !attribute_selectors && ["<circle", ":circle", "<ellipse", ":ellipse"].iter().any(|t| markers.contains(t));
     if !css_transform
         && !not
+        && !server_transforms
         && !events
         && !foreign_attrs
         && !ellipses
@@ -310,6 +314,9 @@ pub(super) fn prepass<'s>(
     if !symbols.is_empty() && markers.contains('%') {
         edits.list.extend(symbol_units::rewrites(xml));
     }
+    if server_transforms {
+        server_transform::write_inherited(svg, xml, &mut edits);
+    }
     if css_transform {
         edits.list.extend(css_transform::rewrites(svg, xml));
     }
@@ -375,7 +382,7 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
 }
 
 /// Where the start tag of element `n` ends its name (where an attribute can go).
-fn tag_name_end(svg: &str, n: XNode) -> usize {
+pub(super) fn tag_name_end(svg: &str, n: XNode) -> usize {
     let start = n.range().start;
     svg.get(start + 1..).and_then(|s| s.find(|c: char| c.is_whitespace() || c == '/' || c == '>')).map_or(start + 2, |i| start + 1 + i)
 }

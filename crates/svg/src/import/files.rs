@@ -851,10 +851,17 @@ impl Files {
         let Some(height) = depth::height(&xml, left) else { return leave_out(&self.too_deep, true) };
         // usvg's parser would overflow on it, as on the SVG holding it (`import`).
         super::convolve_matrices_ok(&xml).ok()?;
-        self.set_spent(spent.add(cost));
         let mut edits = Edits::default();
         self.take_data_urls(&xml, &mut edits);
+        super::server_transform::write_inherited(text, &xml, &mut edits);
         let keyed = edits.apply(text);
+        // What the edits add counts as text read. They leave the elements and styles measured above.
+        let read = self.svg_text.load(Ordering::Relaxed).saturating_add(keyed.len().saturating_sub(text.len()) as u64);
+        if read > MAX_NESTED_SVG_TEXT {
+            return leave_out(&self.too_much_svg_read, true);
+        }
+        self.svg_text.store(read, Ordering::Relaxed);
+        self.set_spent(spent.add(cost));
         self.depth.store(used + height, Ordering::Relaxed);
         let within = self.within.lock().ok().map(|mut w| w.push(file)).is_some();
         // usvg's `Tree::from_data_nested`, except that hrefs to files go to the resolver.
@@ -1559,6 +1566,20 @@ mod tests {
                 MAX_NESTED_SVG_TEXT >> 20
             )]
         );
+    }
+
+    /// The transforms written for linked gradients ([`super::super::server_transform`]) count toward
+    /// the text cap.
+    #[test]
+    fn what_is_written_in_svg_images_counts_toward_the_text_cap() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><linearGradient id="a" gradientTransform="scale(2)"/><linearGradient href="#a"/><rect width="1" height="1"/></svg>"##;
+        for (room, shown) in [(1000, true), (0, false)] {
+            let files = Files::default();
+            files.svg_text.store(MAX_NESTED_SVG_TEXT - svg.len() as u64 - room, Ordering::Relaxed);
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+            assert_eq!(matches!(kind, Some(ImageKind::SVG(_))), shown, "{room}");
+            assert_eq!(files.left_out().is_empty(), shown, "{room}");
+        }
     }
 
     /// SVG import's pixels through craft-image-codecs (#778) are those the image crate decoded:
