@@ -673,7 +673,6 @@ mod tests {
         answer_dialog(&mut app, dialog, &[(SELECTED, json!("Other"))], false);
         // Deleted: shown as missing, nothing selected, OK off.
         app.session.execute("svgFilter.delete", &json!({"name": "Other"})).unwrap();
-        app.session.execute("svgFilter.apply", &json!({"name": "Other", "index": 0, "item": null, "xml": ""})).ok();
         let gone = vectorcraft_doc::Effect { id: "svg.filter".into(), params: json!({"name": "Gone"}), visible: true };
         app.session
             .edit("Plant", |d, _| {

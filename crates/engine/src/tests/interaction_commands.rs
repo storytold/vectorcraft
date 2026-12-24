@@ -1576,7 +1576,7 @@ fn input_that_retypes_the_selection_leaves_a_dialog_preview_on_show() {
             let steps = s.doc().unwrap().history.undo.len();
             s.begin_interaction("Format").unwrap();
             s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
-            s.preview("text.setFormat", &json!({"ids": [id], "leftIndent": 40, "tracking": 100})).unwrap();
+            s.preview("text.setFormat", &json!({"ids": [id], "leftIndent": 40})).unwrap();
             let shown = s.doc().unwrap().doc.clone();
             assert_ne!(shown, before, "{case}: the preview shows");
 
