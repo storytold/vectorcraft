@@ -40,6 +40,7 @@ pub(crate) struct HoverKey {
     use_preview_bounds: bool,
     type_glyph_bounds: bool,
     show_handles_multiple_anchors: bool,
+    move_shared_points_together: bool,
     /// [`Session::behind_armed`].
     behind_armed: bool,
 }
@@ -489,6 +490,7 @@ impl Session {
             use_preview_bounds: p.use_preview_bounds,
             type_glyph_bounds: p.type_glyph_bounds,
             show_handles_multiple_anchors: p.show_handles_multiple_anchors,
+            move_shared_points_together: p.move_shared_points_together,
             behind_armed: self.behind_armed(),
         }
     }

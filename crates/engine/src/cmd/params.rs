@@ -429,6 +429,7 @@ const MEMBER_KEYS: &[(&str, &str, &[&str])] = &[
     ("object.setLiveShape", "items", &["id", "corners"]),
     ("addon.pathtools.cornerSet", "items", &["id", "anchors"]),
     ("addon.pathtools.cornerRemove", "items", &["id", "anchors"]),
+    ("path.moveAnchors", "with", &["id", "anchors"]),
     ("path.reshapeSegment", "with", &["id", "subpath", "segment", "reversed"]),
 ];
 

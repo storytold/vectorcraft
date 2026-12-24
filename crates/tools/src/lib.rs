@@ -401,6 +401,12 @@ pub trait Tool: Send {
     fn dragged_meshes(&self) -> Vec<NodeId> {
         vec![]
     }
+    /// The paths whose anchors or segments the drag under way names by index though they aren't
+    /// selected, once it has begun. The session ends the drag when a command from outside the tool
+    /// numbers them anew.
+    fn dragged_paths(&self) -> Vec<NodeId> {
+        vec![]
+    }
     /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
     /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}

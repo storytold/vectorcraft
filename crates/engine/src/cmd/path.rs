@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchors",
             [],
             None,
-            "{dx, dy (a move by 0, or one that the pixel-grid snap of pixel-aligned paths takes back, changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints), drawn?: bool (false; true: (dx, dy) is a move on the canvas: anchors in a blend key that the blend draws turned are moved so that each is drawn (dx, dy) from where it was, also with keys turned differently, and the key keeps its turn and its other points)} move direct-selected anchors (whole paths if fully selected); with Live Corners that store a radius (rounded, or straightened by an earlier move), each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target, and a straightened corner that bends again rounds again; refused while an object of a symbol instance's art is selected",
+            "{dx, dy (a move by 0, or one that the pixel-grid snap of pixel-aligned paths takes back, changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints), drawn?: bool (false; true: (dx, dy) is a move on the canvas: anchors in a blend key that the blend draws turned are moved so that each is drawn (dx, dy) from where it was, also with keys turned differently, and the key keeps its turn and its other points), with?: [{id, anchors: [[subpath, anchor], ...]}, ...] (anchors of other paths that move with the selection and join it in the same undo step, as Direct Selection sends with prefs moveSharedPointsTogether; a locked or hidden path is refused)} move direct-selected anchors (whole paths if fully selected); with Live Corners that store a radius (rounded, or straightened by an earlier move), each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target, and a straightened corner that bends again rounds again; refused while an object of a symbol instance's art is selected",
             has_selection,
             move_anchors
         ),
@@ -267,18 +267,24 @@ fn snap_keeping_selection(d: &mut Document, id: NodeId, sel: &mut Selection, bef
 /// holding one) the answer is `false` without trying. An anchor edit turns a live rectangle or
 /// polygon into a live path with the same outline, radii and kinds; that conversion alone counts
 /// as no change, while any change to the uncut outline or the corner settings still counts.
-fn snap_undoes(s: &Session, ids: impl IntoIterator<Item = NodeId>, apply: impl FnOnce(&mut Document, &mut Selection) -> Result<()>) -> Result<bool> {
+/// `selection` is what `apply` moves.
+fn snap_undoes(
+    s: &Session,
+    selection: &Selection,
+    ids: impl IntoIterator<Item = NodeId>,
+    apply: impl FnOnce(&mut Document, &mut Selection) -> Result<()>,
+) -> Result<bool> {
     let st = s.doc()?;
     let ids: Vec<NodeId> = ids.into_iter().collect();
     if !ids.iter().any(|&id| st.doc.node(compound_or_self(&st.doc, id)).is_some_and(|n| n.extras().pixel_aligned)) {
         return Ok(false);
     }
     let mut doc = (*st.doc).clone();
-    let mut sel = st.selection.clone();
+    let mut sel = selection.clone();
     apply(&mut doc, &mut sel)?;
     super::refresh_pixel_aligned(&st.doc, &mut doc);
     for &id in &ids {
-        let (Some(NodeKind::Path { path, live, .. }), Some(anchors)) = (st.doc.node(id).map(|n| &n.kind), st.selection.anchors.get(&id)) else {
+        let (Some(NodeKind::Path { path, live, .. }), Some(anchors)) = (st.doc.node(id).map(|n| &n.kind), selection.anchors.get(&id)) else {
             continue;
         };
         // Relative radii of corners the edit bent and the snap straightened again are converted
@@ -317,7 +323,7 @@ fn snap_undoes(s: &Session, ids: impl IntoIterator<Item = NodeId>, apply: impl F
         }
     }
     // A live shape put back above has its stored settings again.
-    for &id in st.selection.anchors.keys() {
+    for &id in selection.anchors.keys() {
         if let (Some(was), Some(n)) = (st.doc.node(id), doc.node_mut(id)) {
             CustomShape::restore_unchanged(was, n);
         }
@@ -416,15 +422,47 @@ pub(crate) fn nudge_anchors(s: &mut Session, p: &Value) -> Result<Value> {
     move_selected(s, p, true, "Move")
 }
 
+/// The anchors `path.moveAnchors`'s `with` lists, each path with its own. During a drag, a path that
+/// a command locked or hid since the drag began is left out, and stays.
+fn moved_with(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<AnchorRef>)>> {
+    let list = match p.get("with") {
+        None | Some(Value::Null) => return Ok(vec![]),
+        Some(v) => v.as_array().ok_or_else(|| bad(cmd, "`with` must be an array"))?,
+    };
+    let st = s.doc()?;
+    let in_scope = st.editable_in_isolation();
+    let locked_guide = |id| super::select::locked_guide_path(&st.doc, id, s.menu.guides_locked);
+    let mut out = vec![];
+    for (i, w) in list.iter().enumerate() {
+        if !w.is_object() {
+            return Err(bad(cmd, format!("with[{i}] must be an object")));
+        }
+        let id = object_param(w, "id", cmd)?.ok_or_else(|| bad(cmd, format!("with[{i}]: missing id")))?;
+        let anchors: BTreeSet<AnchorRef> = super::select::checked_refs(w.get("anchors"), cmd)?.into_iter().collect();
+        let path = st.doc.node(id).and_then(Node::path_data).ok_or_else(|| bad(cmd, format!("with[{i}]: object {id} is not a path")))?;
+        if anchors.iter().any(|&(si, ai)| path.subpaths.get(si).is_none_or(|sp| ai >= sp.anchors.len())) {
+            return Err(bad(cmd, format!("with[{i}]: no such anchor")));
+        }
+        if in_scope(id) && !locked_guide(id) {
+            out.push((id, anchors));
+        } else if st.interaction.is_none() {
+            return Err(bad(cmd, format!("with[{i}]: object {id} is locked, hidden or outside the isolated object")));
+        }
+    }
+    Ok(out)
+}
+
 /// Move the selection by `(dx, dy)`: its direct-selected anchors with their handles, and the
-/// objects selected whole. With `bend`, each selected curved segment bends instead and its anchors
-/// stay, except an anchor that also ends a selected straight segment, which moves with it. The undo
-/// step is `label`, or Reshape when a segment bends.
+/// objects selected whole. The anchors `with` lists join the selection first. With `bend`, each
+/// selected curved segment bends instead and its anchors stay, except an anchor that also ends a
+/// selected straight segment, which moves with it. The undo step is `label`, or Reshape when a
+/// segment bends.
 fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<Value> {
     const C: &str = "path.moveAnchors";
     let d = Vec2::new(number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
     check_switches(p, &["patterns", "interpolate"], C)?;
     let drawn = switch_or(p, "drawn", false, C)?;
+    let with = moved_with(s, p, C)?;
     // An object selected in a symbol instance's art stays where the symbol puts it.
     super::edit::refuse_symbol_part(s)?;
     // A move by 0 changes nothing, and the document and its undo history stay as they are.
@@ -432,17 +470,16 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
         return ok();
     }
     let st = s.doc()?;
-    let mut sel = st.selection.clone();
+    let mut selection = st.selection.clone();
+    super::select::select_anchor_items(&st.doc, &mut selection, with, "add", false);
+    let mut sel = selection.clone();
     // The move as each object is stored: the same for them all unless a blend turns some of them.
     let offset = |doc: &Document, id: NodeId| if drawn { stored_offset(doc, id, d) } else { d };
     let (held, bends) = if bend { held_segments(&st.doc, &mut sel, |id| offset(&st.doc, id)) } else { (false, vec![]) };
     // A path with a curved segment that bends or holds its anchors is edited anchor by anchor, so
     // the segment indices found above stay valid.
-    let plain: BTreeSet<NodeId> = bends
-        .iter()
-        .map(|b| b.0)
-        .chain(sel.anchors.iter().filter(|(id, set)| st.selection.anchors.get(id) != Some(*set)).map(|(id, _)| *id))
-        .collect();
+    let plain: BTreeSet<NodeId> =
+        bends.iter().map(|b| b.0).chain(sel.anchors.iter().filter(|(id, set)| selection.anchors.get(id) != Some(*set)).map(|(id, _)| *id)).collect();
     // Segments that hold their anchors and don't bend, with nothing else to move, change nothing.
     let whole = sel.whole();
     if held && bends.is_empty() && whole.is_empty() && sel.guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty) {
@@ -455,6 +492,7 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
     let moves = if drawn { by_offset(&s.doc()?.doc, &sel, d, offset) } else { vec![(d, sel.clone())] };
     let frames: HashMap<_, _> = if drawn { drawn_transforms(&s.doc()?.doc, whole.iter().copied()).into_iter().collect() } else { HashMap::new() };
     let apply = |doc: &mut Document, live: &mut Selection| -> Result<()> {
+        live.clone_from(&selection);
         for (by, part) in &moves {
             let motion = SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames };
             transform_selected_in_frame(doc, part, live, &plain, motion, sc, interpolate)?;
@@ -468,7 +506,7 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
     };
     // Anchors and objects selected whole that the pixel-grid snap puts back where they were change
     // nothing, and record no undo step.
-    if sel.guides.is_empty() && snap_undoes(s, sel.anchors.keys().copied().chain(whole.iter().copied()), apply)? {
+    if sel.guides.is_empty() && snap_undoes(s, &selection, sel.anchors.keys().copied().chain(whole.iter().copied()), apply)? {
         return ok();
     }
     let transform_mesh = |doc: &Document, id| {

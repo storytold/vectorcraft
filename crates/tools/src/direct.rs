@@ -93,7 +93,7 @@ use crate::rulerguide::GuideEdit;
 use crate::select::{
     MoveSnap, held_on_path, hit_center, hold_point, is_area_type, is_path_type, matrix_json, release_guide_at, selection_bounds, unselected_center_at,
 };
-use crate::shared::{self, SharedSegment};
+use crate::shared::{self, SharedAnchors, SharedSegment};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, ScreenFrame, Tool, ToolContext, ToolKey, drawn};
 
 /// An ordinary path's handle drag keeps its owner across previews, which each start at Begin.
@@ -289,10 +289,15 @@ fn reshape_params(cx: &ToolContext, items: &[(NodeId, Vec<AnchorRef>)], d: Vec2)
     drawn::on_canvas(cx, items.iter().map(|(id, _)| *id), params)
 }
 
-/// The preview of a drag that moves the direct-selected anchors and the objects selected whole by
-/// `d` on the canvas.
-fn move_selected_anchors(cx: &ToolContext, d: Vec2) -> Action {
-    Action::Preview("path.moveAnchors".into(), drawn::on_canvas(cx, moving_objects(cx), json!({"dx": d.x, "dy": d.y})))
+/// The preview of a drag that moves the direct-selected anchors, the ones in `joined` with them, and
+/// the objects selected whole by `d` on the canvas.
+fn move_selected_anchors(cx: &ToolContext, d: Vec2, joined: &SharedAnchors) -> Action {
+    let mut params = json!({"dx": d.x, "dy": d.y});
+    if !joined.is_empty() {
+        params["with"] = shared::items(joined).into();
+    }
+    let moving = moving_objects(cx).into_iter().chain(joined.keys().copied());
+    Action::Preview("path.moveAnchors".into(), drawn::on_canvas(cx, moving, params))
 }
 
 /// How far (pt) a snap must move a dragged point for the arrow to say it snapped.
@@ -330,6 +335,7 @@ struct HoverHandle {
     screen: Option<ScreenFrame>,
     revision: (u64, u64),
     multiple: bool,
+    move_shared: bool,
     zoom: f64,
 }
 
@@ -385,9 +391,8 @@ pub struct DirectSelectionTool {
     click: Option<(NodeId, usize, usize)>,
     /// A click on a whole path picks the segment on release; a drag still moves the whole path.
     click_segment: Option<(NodeId, usize, usize)>,
-    /// What puts the selection back when Escape cancels a move that shared points joined as it began
-    /// ([`shared::take_along`]).
-    joined: Vec<Action>,
+    /// The anchors that joined the move in progress as it began ([`shared::take_along`]).
+    joined: SharedAnchors,
     /// A Group Selection click, or an Alt-click on a path selected whole, adds this enclosing
     /// group on release. A drag keeps the selection; an Alt-drag still copies it.
     click_group: Option<NodeId>,
@@ -497,7 +502,7 @@ impl DirectSelectionTool {
             guide: GuideEdit::default(),
             click: None,
             click_segment: None,
-            joined: vec![],
+            joined: SharedAnchors::new(),
             click_group: None,
             frame: BTreeMap::new(),
             frame_revision: (0, 0),
@@ -1000,7 +1005,8 @@ fn handle_anchors(cx: &ToolContext) -> Vec<(NodeId, usize, usize, Anchor)> {
             (id, si, ai, a)
         }));
     }
-    if !cx.handles_multiple && v.len() > 1 {
+    // Shared points picked together count as the one point they show as.
+    if !cx.handles_multiple && v.len() > 1 && !(cx.move_shared_points && shared::shows_one_point(cx.doc, cx.selection)) {
         v.clear();
     }
     v
@@ -1378,6 +1384,13 @@ impl Tool for DirectSelectionTool {
     fn dragged_meshes(&self) -> Vec<NodeId> {
         self.mesh.dragged_meshes()
     }
+    fn dragged_paths(&self) -> Vec<NodeId> {
+        match &self.state {
+            State::MoveAnchors { began: true, .. } | State::MoveObject { began: true, .. } => self.joined.keys().copied().collect(),
+            State::Segment { began: true, with, .. } => with.iter().map(|s| s.id).collect(),
+            _ => vec![],
+        }
+    }
     fn edits_on_release(&self) -> bool {
         !matches!(self.state, State::Marquee { .. })
     }
@@ -1485,7 +1498,6 @@ impl Tool for DirectSelectionTool {
         if let Some(press) = kept {
             self.handles = press.picked;
         }
-        let moving = matches!(self.state, State::MoveAnchors { began: true, .. } | State::MoveObject { began: true, .. });
         self.state = State::Idle;
         self.guides.clear();
         (self.anchor_snap, self.copy_snap, self.move_snap) = (None, None, None);
@@ -1494,7 +1506,6 @@ impl Tool for DirectSelectionTool {
         match (frame, handles) {
             (true, _) => vec![Action::Cancel, Action::Notify(FRAME_PICKED.into())],
             (_, true) => vec![Action::Cancel, Action::Notify(HANDLES_PICKED.into())],
-            _ if moving => std::iter::once(Action::Cancel).chain(std::mem::take(&mut self.joined)).collect(),
             _ => vec![Action::Cancel],
         }
     }
@@ -1857,7 +1868,7 @@ impl Tool for DirectSelectionTool {
                     && let Some(handle) = self.handle_hover
                     && handle.screen == cx.screen
                     && handle.revision == cx.revision
-                    && handle.multiple == cx.handles_multiple
+                    && (handle.multiple, handle.move_shared) == (cx.handles_multiple, cx.move_shared_points)
                     && handle.zoom == cx.zoom
                     && !self.bracket_hover.is_some_and(|pointer| {
                         if cx.plane_widget.is_none() {
@@ -2088,6 +2099,7 @@ impl DirectSelectionTool {
                 screen: cx.screen,
                 revision: cx.revision,
                 multiple: cx.handles_multiple,
+                move_shared: cx.move_shared_points,
                 zoom: cx.zoom,
             });
         }
@@ -2596,7 +2608,10 @@ impl DirectSelectionTool {
                 } else {
                     Self::select_segment(h.leaf, (s.si, s.seg), &with)
                 };
-                self.state = if s.curved && !ev.mods.shift {
+                // A curve that lies on a straight segment is as good as straight: both move, as a
+                // straight segment bends unlike a curve.
+                let curved = s.curved && !with.iter().any(|s| s.straight);
+                self.state = if curved && !ev.mods.shift {
                     State::Segment { id: h.leaf, si: s.si, seg: s.seg, t: s.t, start: p, began: false, with }
                 } else {
                     // Held by the segment itself, so the segment is what lands on a
@@ -2827,26 +2842,19 @@ impl DirectSelectionTool {
             return vec![];
         }
         let mut out = vec![];
-        // The anchors that share a place with a moving one join the selection as the move begins.
-        let along = if began { None } else { shared::take_along(cx) };
-        let joined;
-        let cx = if let Some(shared::TakenAlong { select, selection, .. }) = &along {
-            out.push(select.clone());
-            joined = ToolContext { selection, ..*cx };
-            &joined
-        } else {
-            cx
-        };
         if !began {
-            self.joined = along.as_ref().map(|along| along.back.clone()).unwrap_or_default();
+            // The anchors that share a place with a moving one move with it.
+            let along = shared::take_along(cx);
+            let moving = ToolContext { selection: &along.selection, ..*cx };
             out.push(Action::Begin("Move".into()));
             self.state = State::MoveAnchors { start, grab, began: true, segment };
-            self.anchor_snap = Some(PointSnap::moving(cx, || Targets::for_anchor_drag(cx.snap_art(), cx.selection)));
-            self.line_end = line_end_leave(cx, grab);
+            self.anchor_snap = Some(PointSnap::moving(&moving, || Targets::for_anchor_drag(moving.snap_art(), moving.selection)));
+            self.line_end = line_end_leave(&moving, grab);
             // A segment held by a point along it lands its anchors on the grid (the box round
             // them, an edge on a gridline on each axis), not that point (#3835).
             let grid = segment && (cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Moving));
-            self.partial_grid = grid.then(|| MoveSnap::grid_only(drawn_anchor_bounds(cx)));
+            self.partial_grid = grid.then(|| MoveSnap::grid_only(drawn_anchor_bounds(&moving)));
+            self.joined = along.anchors;
         }
         let mut d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
         let unsnapped = d;
@@ -2874,7 +2882,7 @@ impl DirectSelectionTool {
         }
         self.snapped = snapped(d, unsnapped, ev.mods.shift, &self.guides);
         self.moved = Some(d);
-        out.push(move_selected_anchors(cx, d));
+        out.push(move_selected_anchors(cx, d, &self.joined));
         out
     }
     /// A press at `p` on the object hit (`h`) that moves the selection, held where the press took
@@ -2895,25 +2903,20 @@ impl DirectSelectionTool {
             return vec![];
         }
         let mut out = vec![];
-        let along = if began || ev.mods.alt { None } else { shared::take_along(cx) };
-        let joined;
-        let cx = if let Some(shared::TakenAlong { select, selection, .. }) = &along {
-            out.push(select.clone());
-            joined = ToolContext { selection, ..*cx };
-            &joined
-        } else {
-            cx
-        };
         if !began {
-            self.joined = along.as_ref().map(|along| along.back.clone()).unwrap_or_default();
+            // The anchors that share a place with a moving one move with it; a copy (Alt, which can
+            // go down or up at any time) leaves them out.
+            let along = shared::take_along(cx);
+            let moving = ToolContext { selection: &along.selection, ..*cx };
             // With direct-selected anchors or segments in the selection, the drag moves
             // them and the objects selected whole (`path.moveAnchors`), as an anchor drag
             // does, while Alt is up; the other anchors of a partly selected path stay in
             // place. The history names the move or the copy at the end.
-            self.partial_snap =
-                (!cx.selection.anchors.is_empty()).then(|| PointSnap::moving(cx, || Targets::for_anchor_drag(cx.snap_art(), cx.selection)));
+            self.partial_snap = (!cx.selection.anchors.is_empty())
+                .then(|| PointSnap::moving(&moving, || Targets::for_anchor_drag(moving.snap_art(), moving.selection)));
             let grid = self.partial_snap.is_some() && grab.is_none() && (cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Moving));
-            self.partial_grid = grid.then(|| MoveSnap::grid_only(drawn_anchor_bounds(cx)));
+            self.partial_grid = grid.then(|| MoveSnap::grid_only(drawn_anchor_bounds(&moving)));
+            self.joined = along.anchors;
             let copy = ev.mods.alt && self.partial_snap.is_none();
             out.push(Action::Begin(if copy { "Copy".into() } else { "Move".into() }));
             self.state = State::MoveObject { start, grab, hold, edge, began: true, deselect: None };
@@ -2956,7 +2959,7 @@ impl DirectSelectionTool {
             }
             self.snapped = snapped(d, unsnapped, ev.mods.shift, &self.guides);
             self.moved = Some(d);
-            out.push(move_selected_anchors(cx, d));
+            out.push(move_selected_anchors(cx, d, &self.joined));
             return out;
         }
         let snap = if ev.mods.alt { &self.copy_snap } else { &self.anchor_snap };

@@ -9,7 +9,7 @@ use craft_geom::{CubicBez, Point};
 use craft_pathops::addons::pathtools::COINCIDENCE;
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::walk_drawn;
-use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection};
+use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, Selection};
 
 use crate::direct::{in_selection, in_selection_all};
 use crate::{Action, ToolContext, drawn};
@@ -42,6 +42,8 @@ pub(crate) struct SharedSegment {
     pub segment: usize,
     /// It runs from the pressed segment's end to its start.
     pub reversed: bool,
+    /// Its handles are on its anchors.
+    pub straight: bool,
 }
 
 #[cfg(test)]
@@ -104,6 +106,19 @@ fn anchors_at(cx: &ToolContext, at: Vec<Point>, skip: impl Fn(NodeId, AnchorRef)
     found
 }
 
+/// Whether anchors are selected and all of them are at one place, as the ones a press picks together
+/// are, so that they show as one point.
+pub fn shows_one_point(doc: &Document, selection: &Selection) -> bool {
+    let mut at: Option<Point> = None;
+    let mut here = |p: Point| at.get_or_insert(p).distance(p) <= COINCIDENCE;
+    let all_here = selection.objects.iter().all(|&id| {
+        let set = selection.partial(id);
+        let picked = |si: usize, ai: usize| set.is_none_or(|set| set.contains(&(si, ai)));
+        drawn::path(doc, id).is_some_and(|path| path.anchors().filter(|(si, ai, _)| picked(*si, *ai)).all(|(_, _, a)| here(a.p)))
+    });
+    all_here && at.is_some() && selection.segments.is_empty()
+}
+
 /// Whether anchors are selected and all of them are where anchor `anchor` of path `id` is, so that
 /// they show as one point. False while the option is off.
 pub(crate) fn one_point_selected(cx: &ToolContext, id: NodeId, anchor: AnchorRef) -> bool {
@@ -144,7 +159,7 @@ pub(crate) fn segments_with(cx: &ToolContext, id: NodeId, (subpath, segment): (u
                 let s = sp.segment(seg);
                 let reversed = lies_on(&s, &back);
                 if reversed || lies_on(&s, &c) {
-                    found.push(SharedSegment { id: other, subpath: si, segment: seg, reversed });
+                    found.push(SharedSegment { id: other, subpath: si, segment: seg, reversed, straight: sp.segment_is_line(seg) });
                 }
             }
         }
@@ -153,9 +168,14 @@ pub(crate) fn segments_with(cx: &ToolContext, id: NodeId, (subpath, segment): (u
     found
 }
 
+/// `anchors` as the objects a command lists them in: each path's id with its anchors.
+pub(crate) fn items(anchors: &SharedAnchors) -> Vec<Value> {
+    anchors.iter().map(|(id, set)| json!({"id": id.0, "anchors": set})).collect()
+}
+
 /// `select.anchorsMany` for `anchors` in `mode` (add or subtract). None without anchors.
 fn select_anchors(anchors: &SharedAnchors, mode: &str) -> Option<Action> {
-    let items: Vec<Value> = anchors.iter().map(|(id, set)| json!({"id": id.0, "anchors": set})).collect();
+    let items = items(anchors);
     (!items.is_empty()).then(|| Action::Exec("select.anchorsMany".into(), json!({"items": items, "mode": mode})))
 }
 
@@ -217,21 +237,20 @@ pub(crate) fn toggle_segments(cx: &ToolContext, id: NodeId, shared: &[SharedSegm
 
 /// The anchors that join a move of the direct-selected ones ([`take_along`]).
 pub(crate) struct TakenAlong {
-    /// Selects them.
-    pub select: Action,
-    /// The selection that leaves.
+    /// Those `path.moveAnchors` lists in `with`.
+    pub anchors: SharedAnchors,
+    /// The selection with them.
     pub selection: Selection,
-    /// Puts the selection back as it was, when the move is canceled.
-    pub back: Vec<Action>,
 }
 
 /// As a move of the direct-selected anchors begins: the anchors that share a place with one that
 /// moves and stay behind so far, such as a third shape's corner at the end of a picked edge. None
-/// while the option is off, and when nothing is left behind. A shape selected whole moves as an
-/// object, without its neighbors' points.
-pub(crate) fn take_along(cx: &ToolContext) -> Option<TakenAlong> {
-    if !cx.move_shared_points || cx.selection.anchors.is_empty() {
-        return None;
+/// join while the option is off. A shape selected whole moves as an object, without its neighbors'
+/// points.
+pub(crate) fn take_along(cx: &ToolContext) -> TakenAlong {
+    let mut selection = cx.selection.clone();
+    if !cx.move_shared_points || selection.anchors.is_empty() {
+        return TakenAlong { anchors: SharedAnchors::new(), selection };
     }
     let mut at = vec![];
     for (id, set) in cx.selection.anchors.iter().filter(|(id, _)| applies(cx, **id)) {
@@ -240,17 +259,8 @@ pub(crate) fn take_along(cx: &ToolContext) -> Option<TakenAlong> {
     }
     let selected = in_selection_all(cx);
     let moves = |id: NodeId, r: AnchorRef| selected.contains(&id) && cx.selection.partial(id).is_none_or(|set| set.contains(&r));
-    let mut found = anchors_at(cx, at, moves);
-    if found.is_empty() {
-        return None;
-    }
-    // The anchors go again, and then the segments the paths they are on had picked come back.
-    let mut back = Vec::from_iter(select_anchors(&found, "subtract"));
-    for (id, set) in cx.selection.segments.iter().filter(|(id, _)| found.contains_key(id)) {
-        back.push(Action::Exec("select.segments".into(), json!({"id": id.0, "segments": set, "mode": "add"})));
-    }
-    let mut selection = cx.selection.clone();
-    for (id, set) in &mut found {
+    let mut anchors = anchors_at(cx, at, moves);
+    for (id, set) in &mut anchors {
         // Adding an anchor to a path lets its picked segments go, and their ends with them: they are
         // added again as anchors.
         set.extend(cx.selection.partial(*id).into_iter().flatten().copied());
@@ -262,7 +272,7 @@ pub(crate) fn take_along(cx: &ToolContext) -> Option<TakenAlong> {
             selection.anchors.insert(*id, set.clone());
         }
     }
-    select_anchors(&found, "add").map(|select| TakenAlong { select, selection, back })
+    TakenAlong { anchors, selection }
 }
 
 #[cfg(test)]

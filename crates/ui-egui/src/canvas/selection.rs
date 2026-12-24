@@ -382,13 +382,16 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
     let curvature = tool == "curvature";
     let drags_handles = vectorcraft_tools::catalog::edits_anchors(tool);
     let prefs = &app.session.prefs;
+    // Shared points that a press picks together count as one anchor.
+    let one_point = || prefs.move_shared_points_together && vectorcraft_tools::shared::shows_one_point(&st.doc, &st.selection);
+    let shows_handles = prefs.show_handles_multiple_anchors || one_point();
     let mut out = Anchors {
         paths: vec![],
         selection: PathSelection::default(),
         plain: vec![],
         plain_selection: PathSelection::default(),
         shown: if curvature { AnchorsShown::Curvature } else { AnchorsShown::All },
-        handles: if prefs.show_handles_multiple_anchors { HandlesShown::Selected } else { HandlesShown::OneAnchor },
+        handles: if shows_handles { HandlesShown::Selected } else { HandlesShown::OneAnchor },
         segment_mark: SegmentMark::Line,
         options: path_options(prefs, tool),
     };
@@ -1659,7 +1662,7 @@ fn view_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) 
     let hides = ViewHides::of(app);
     (st.uid, hides.templates, hides.guides, hidden(app), tool, tool_points).hash(&mut h);
     let prefs = &app.session.prefs;
-    (prefs.anchor_size, prefs.show_handles_multiple_anchors, prefs.handle_style.as_str()).hash(&mut h);
+    (prefs.anchor_size, prefs.show_handles_multiple_anchors, prefs.move_shared_points_together, prefs.handle_style.as_str()).hash(&mut h);
     h.finish()
 }
 

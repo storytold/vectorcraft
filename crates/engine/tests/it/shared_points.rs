@@ -301,21 +301,213 @@ fn escape_puts_every_shape_back() {
     assert_eq!((document(&s), undo_len(&s)), (before, undo));
 }
 
-/// Escape also takes the corners that joined an edge's drag out of the selection again.
+/// Escape, a second finger that drops the press, or Undo after the release takes the corners that
+/// joined an edge's drag out of the selection again and leaves the current layer as it was, with
+/// Real-time Drawing on and off.
 #[test]
-fn escape_deselects_the_corners_that_joined_the_drag() {
+fn a_drag_taken_back_deselects_the_corners_that_joined_it() {
+    let take_back: [fn(&mut Session); 3] = [
+        |s| {
+            s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+        },
+        |s| s.drop_tool_press(view()).unwrap(),
+        |s| {
+            pointer(s, PointerKind::Up, (220.0, 150.0), Mods::default());
+            assert_eq!(s.doc().unwrap().selection.objects.len(), 3, "the corner below joined");
+            run(s, "edit.undo", json!({}));
+        },
+    ];
+    for (i, back) in take_back.into_iter().enumerate() {
+        for real_time in [true, false] {
+            let (mut s, ids) = map(true);
+            s.prefs.real_time_drawing = real_time;
+            run(&mut s, "layer.collectInNew", json!({"ids": [ids[2]]}));
+            ready(&mut s);
+            click(&mut s, (200.0, 150.0), Mods::default());
+            let state = |s: &Session| {
+                let st = s.doc().unwrap();
+                (json!(st.doc), st.selection.objects.clone(), st.selection.anchors.clone(), st.selection.segments.clone(), st.active_layer)
+            };
+            let before = state(&s);
+            pointer(&mut s, PointerKind::Down, (200.0, 150.0), Mods::default());
+            pointer(&mut s, PointerKind::Drag, (220.0, 150.0), Mods::default());
+            back(&mut s);
+            assert_eq!(state(&s), before, "way {i}, real time {real_time}");
+        }
+    }
+}
+
+/// The [`map`] with the shape below, `id`, reversed and nothing else changed.
+fn below_reversed(id: NodeId) -> Session {
+    let mut s = map(true).0;
+    run(&mut s, "select.set", json!({"ids": [id]}));
+    run(&mut s, "path.reverse", json!({}));
+    s
+}
+
+/// A command during the drag that numbers a joined shape's anchors anew ends the drag: no other
+/// corner of that shape moves.
+#[test]
+fn reversing_a_joined_shape_during_the_drag_ends_it() {
     let (mut s, ids) = map(true);
     click(&mut s, (200.0, 150.0), Mods::default());
-    let selection = |s: &Session| {
-        let sel = &s.doc().unwrap().selection;
-        (sel.objects.clone(), sel.anchors.clone(), sel.segments.clone())
-    };
-    let before = selection(&s);
     pointer(&mut s, PointerKind::Down, (200.0, 150.0), Mods::default());
     pointer(&mut s, PointerKind::Drag, (220.0, 150.0), Mods::default());
-    assert_eq!(picked(&s, &ids)[2], [(0, 1)], "the corner below joined");
-    s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
-    assert_eq!(selection(&s), before);
+    run(&mut s, "path.reverse", json!({"ids": [ids[2]]}));
+    pointer(&mut s, PointerKind::Drag, (230.0, 150.0), Mods::default());
+    pointer(&mut s, PointerKind::Up, (230.0, 150.0), Mods::default());
+    assert_eq!(stayed(&s, &below_reversed(ids[2]), &ids), [vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
+}
+
+/// The same while Alt is down and the drag shows a copy, which leaves the joined shapes out: letting
+/// Alt go moves no other corner.
+#[test]
+fn reversing_a_joined_shape_while_alt_is_down_ends_the_drag() {
+    let (mut s, ids, _) = map_and_square();
+    let alt = Mods { alt: true, ..Mods::default() };
+    pointer(&mut s, PointerKind::Down, (530.0, 440.0), Mods::default());
+    pointer(&mut s, PointerKind::Drag, (540.0, 450.0), Mods::default());
+    pointer(&mut s, PointerKind::Drag, (550.0, 470.0), alt);
+    run(&mut s, "path.reverse", json!({"ids": [ids[2]]}));
+    pointer(&mut s, PointerKind::Drag, (560.0, 480.0), Mods::default());
+    pointer(&mut s, PointerKind::Up, (560.0, 480.0), Mods::default());
+    assert_eq!(stayed(&s, &below_reversed(ids[2]), &ids), [vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
+}
+
+/// A joined shape that a command locks during the drag stays, and the drag goes on with the others.
+#[test]
+fn a_joined_shape_locked_during_the_drag_stays() {
+    let (mut s, ids) = map(true);
+    click(&mut s, (200.0, 150.0), Mods::default());
+    pointer(&mut s, PointerKind::Down, (200.0, 150.0), Mods::default());
+    pointer(&mut s, PointerKind::Drag, (220.0, 150.0), Mods::default());
+    run(&mut s, "layer.setProps", json!({"id": ids[2], "locked": true}));
+    pointer(&mut s, PointerKind::Drag, (230.0, 150.0), Mods::default());
+    pointer(&mut s, PointerKind::Up, (230.0, 150.0), Mods::default());
+    near(anchor(&s, ids[0], 2).p, (230.0, 200.0));
+    near(anchor(&s, ids[1], 3).p, (230.0, 200.0));
+    near(anchor(&s, ids[2], 1).p, (200.0, 200.0));
+}
+
+/// A move so small that the pixel grid takes it back records no undo step and leaves a joined live
+/// rectangle one.
+#[test]
+fn a_move_the_pixel_grid_takes_back_leaves_a_joined_rectangle_alone() {
+    let mut s = session(false);
+    let [selected, joined] = [100, 200].map(|x| run(&mut s, "shape.rectangle", json!({"x": x, "y": 100, "width": 100, "height": 100}))["id"].clone());
+    run(&mut s, "object.setPixelAligned", json!({"ids": [selected, joined]}));
+    // The top edge of each.
+    let top = json!([[0, 0], [0, 1]]);
+    run(&mut s, "select.anchors", json!({"id": selected, "anchors": top, "mode": "set"}));
+    let (before, undo) = (document(&s), undo_len(&s));
+    run(&mut s, "path.moveAnchors", json!({"dx": 0, "dy": 0.2, "with": [{"id": joined, "anchors": top}]}));
+    assert_eq!((document(&s), undo_len(&s)), (before, undo));
+}
+
+/// The [`map`] with a fourth square apart from it, selected whole beside the corner that the left
+/// square shares.
+fn map_and_square() -> (Session, [NodeId; 3], NodeId) {
+    let (mut s, ids) = map(true);
+    let square = shape(&mut s, json!([{"x": 500, "y": 400}, {"x": 600, "y": 400}, {"x": 600, "y": 500}, {"x": 500, "y": 500}]));
+    ready(&mut s);
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": ids[0], "anchors": [[0, 2]]}], "mode": "add"}));
+    run(&mut s, "select.add", json!({"ids": [square]}));
+    assert_eq!((picked(&s, &ids), s.doc().unwrap().selection.objects.len()), (vec![vec![(0, 2)], vec![], vec![]], 2));
+    (s, ids, square)
+}
+
+/// Alt pressed during a drag copies the shapes that were selected, not those whose corners joined
+/// the move as it began.
+#[test]
+fn alt_during_a_drag_copies_the_selected_shapes_alone() {
+    let (mut s, ids, square) = map_and_square();
+    let alt = Mods { alt: true, ..Mods::default() };
+    pointer(&mut s, PointerKind::Down, (530.0, 440.0), Mods::default());
+    pointer(&mut s, PointerKind::Drag, (540.0, 450.0), Mods::default());
+    near(anchor(&s, ids[1], 3).p, (210.0, 210.0));
+    pointer(&mut s, PointerKind::Drag, (550.0, 470.0), alt);
+    pointer(&mut s, PointerKind::Up, (550.0, 470.0), alt);
+    let copies = s.doc().unwrap().selection.objects.clone();
+    let mut corners: Vec<_> = copies.iter().map(|id| anchor(&s, *id, 0).p).map(|p| (p.x.round(), p.y.round())).collect();
+    corners.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(corners, [(120.0, 130.0), (520.0, 430.0)], "copies of the left square and the one apart");
+    assert_eq!(stayed(&s, &map_and_square().0, &ids), [vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
+    near(anchor(&s, square, 0).p, (500.0, 400.0));
+}
+
+/// A drag that begins with Alt down and goes on without it moves the shared corner in every shape.
+#[test]
+fn alt_released_during_a_drag_moves_the_shared_corner_in_every_shape() {
+    let (mut s, ids, square) = map_and_square();
+    pointer(&mut s, PointerKind::Down, (530.0, 440.0), Mods { alt: true, ..Mods::default() });
+    pointer(&mut s, PointerKind::Drag, (540.0, 450.0), Mods { alt: true, ..Mods::default() });
+    pointer(&mut s, PointerKind::Drag, (550.0, 470.0), Mods::default());
+    pointer(&mut s, PointerKind::Up, (550.0, 470.0), Mods::default());
+    for (id, i) in ids.into_iter().zip([2, 3, 1]) {
+        near(anchor(&s, id, i).p, (220.0, 230.0));
+    }
+    near(anchor(&s, square, 0).p, (520.0, 430.0));
+}
+
+/// An edge with a handle a thousandth of a point long moves with the straight edge it lies on: bent,
+/// the two would part.
+#[test]
+fn an_edge_with_a_tiny_handle_moves_with_the_straight_edge_under_it() {
+    let mut s = session(true);
+    let left = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}, {"x": 100, "y": 200}]));
+    let right = shape(&mut s, json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}, {"x": 300, "y": 200}, {"x": 200, "y": 200, "out": [200, 199.999]}]));
+    ready(&mut s);
+    assert!(anchor(&s, right, 3).has_out());
+    drag(&mut s, (200.0, 150.0), (220.0, 150.0));
+    for (id, i, y) in [(left, 1, 100.0), (left, 2, 200.0), (right, 0, 100.0), (right, 3, 200.0)] {
+        near(anchor(&s, id, i).p, (220.0, y));
+    }
+    near(anchor(&s, right, 3).h_out, (220.0, 199.999));
+}
+
+/// `path.moveAnchors` moves the anchors `with` lists with the selection, which they join, in one
+/// undo step.
+#[test]
+fn move_anchors_moves_the_anchors_listed_with_it() {
+    let (mut s, ids) = map(false);
+    run(&mut s, "select.anchors", json!({"id": ids[0], "anchors": [[0, 2]], "mode": "set"}));
+    let undo = undo_len(&s);
+    run(&mut s, "path.moveAnchors", json!({"dx": 20, "dy": 30, "with": [{"id": ids[1], "anchors": [[0, 3], [0, 0]]}]}));
+    for (id, i, at) in [(ids[0], 2, (220.0, 230.0)), (ids[1], 3, (220.0, 230.0)), (ids[1], 0, (220.0, 130.0))] {
+        near(anchor(&s, id, i).p, at);
+    }
+    assert_eq!(picked(&s, &ids), [vec![(0, 2)], vec![(0, 0), (0, 3)], vec![]]);
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+}
+
+/// A bad `with` of `path.moveAnchors` is refused, and nothing changes.
+#[test]
+fn move_anchors_refuses_a_bad_with() {
+    let (mut s, ids) = map(false);
+    run(&mut s, "layer.setProps", json!({"id": ids[2], "locked": true}));
+    let guide = shape(&mut s, json!([{"x": 500, "y": 100}, {"x": 600, "y": 100}, {"x": 600, "y": 200}]));
+    run(&mut s, "select.set", json!({"ids": [guide]}));
+    run(&mut s, "view.guides.make", json!({}));
+    run(&mut s, "view.guides.lock", json!({"locked": true}));
+    run(&mut s, "select.anchors", json!({"id": ids[0], "anchors": [[0, 2]], "mode": "set"}));
+    let (before, undo) = (document(&s), undo_len(&s));
+    for (with, message) in [
+        (json!({"id": ids[1], "anchors": [[0, 3]]}), "`with` must be an array"),
+        (json!([3]), "with[0] must be an object"),
+        (json!([{"anchors": [[0, 3]]}]), "with[0]: missing id"),
+        (json!([{"id": ids[1]}]), "`anchors` must be an array"),
+        (json!([{"id": ids[1], "anchors": [[0, 9]]}]), "with[0]: no such anchor"),
+        (json!([{"id": ids[1], "anchors": [[4, 0]]}]), "with[0]: no such anchor"),
+        (json!([{"id": ids[2], "anchors": [[0, 1]]}]), "is locked, hidden"),
+        (json!([{"id": guide, "anchors": [[0, 0]]}]), "is locked, hidden"),
+        (json!([{"id": 9999, "anchors": [[0, 1]]}]), "9999"),
+        (json!([{"id": ids[1], "anchor":[[0, 3]]}]), "unknown parameter `with[0].anchor`"),
+    ] {
+        let p = json!({"dx": 20, "dy": 30, "with": with});
+        let error = s.execute("path.moveAnchors", &p).unwrap_err().to_string();
+        assert!(error.contains(message), "{p}: {error}");
+        assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{p}");
+    }
 }
 
 /// `path.reshapeSegment` bends the segments `with` lists with its own, each once, in one undo step.

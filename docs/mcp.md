@@ -12992,7 +12992,9 @@ With `keepAngles: true` (default: the `reshapeKeepsHandleAngles` preference; `pe
 handles keep their directions and only change length, as that preference describes.
 `with: [{id, subpath?, segment, reversed?}]` bends other segments the same way in the same undo step, those with
 `reversed: true` at `1 - t`; a segment listed twice bends once. A `with` that is not an array of objects, or that names
-a path or segment that is not there, is refused and nothing changes.
+a path or segment that is not there, is refused and nothing changes. `path.moveAnchors` takes
+`with: [{id, anchors: [[subpath, anchor], ...]}]`: anchors of other paths that move with the selection and are selected
+with it afterwards, in the same undo step. It is refused in the same way, and for a locked or hidden path too.
 `path.reshapeSegment` refuses a delta of 1e9 pt or longer ("invalid delta"), as `object.blend.spine.reshapeSegment`
 does. `path.convertAnchor` (its `x`, `y`) and `path.freehand` (each of its `points`) refuse a point whose x or y is
 1e9 pt or more in size ("x and y must be finite"). The canvas check after an edit measures a segment of a selected
@@ -15514,8 +15516,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   the same ends and handles, on other visible, unlocked paths (in isolation mode, those in the isolated object), and a
   drag moves or bends them together in one undo step. Points count as shared within 0.002 pt, VectorCraft's own value.
   A corner that touches the middle of another shape's edge has no point there to move with, and a drag of a direction
-  handle moves that handle alone. A smooth point at the end of a bent curve turns its other handle as usual; a third
-  shape that shares only that next segment does not follow. Off, only what was pressed is picked.
+  handle moves that handle alone. A smooth point at the end of a bent curve turns its other handle as usual; a shape
+  whose point there is a corner, or that shares only the next segment, does not follow that turn. Points picked at one
+  place count as a single anchor for `showHandlesMultipleAnchors`. Off, only what was pressed is picked.
 - `reshapeKeepsHandleAngles` (Selection & Anchor Display › Keep Handle Angles When Reshaping Segments, off by default): the default of
   the `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved segment dragged
   with Direct Selection, the Anchor Point tool or the Pen with Alt). Direct Selection and the Anchor Point tool

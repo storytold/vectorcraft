@@ -65,6 +65,27 @@ fn shared_points_are_searched_for_on_the_press_and_as_the_drag_begins() {
     assert_eq!(shared::SEARCHES.get(), before + 1, "a press that picks an anchor");
 }
 
+/// With Show Handles When Multiple Anchors Are Selected off, anchors picked together at one place
+/// keep their handles while the option is on; anchors apart don't.
+#[test]
+fn shared_points_picked_together_keep_their_handles() {
+    let (mut d, arch) = arch_doc();
+    let layer = d.layers[0].id;
+    let twin = d.alloc_id();
+    let path = d.node(arch).unwrap().path_data().unwrap().clone();
+    d.insert(Some(layer), 2, vectorcraft_doc::Node::path(twin, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let p = paint();
+    let handles = |on: bool, twin_anchor: usize| {
+        let mut sel = Selection::default();
+        for (id, i) in [(arch, 1), (twin, twin_anchor)] {
+            sel.add(id);
+            sel.anchors.insert(id, [(0, i)].into());
+        }
+        handle_anchors(&ToolContext { handles_multiple: false, move_shared_points: on, ..cx(&d, &sel, &p) }).len()
+    };
+    assert_eq!((handles(true, 1), handles(false, 1), handles(true, 0)), (2, 0, 0));
+}
+
 /// #414: a ruler guide is picked over the art, but an anchor on it is picked first.
 #[test]
 fn direct_and_group_selection_pick_ruler_guides() {
