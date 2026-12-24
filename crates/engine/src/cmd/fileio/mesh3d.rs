@@ -30,12 +30,12 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, Rect, SubPath};
+use craft_geom::{Affine, PathData, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::freeform::spread_scale;
 use vectorcraft_doc::color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};
-use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, MeshPaint, SolidMesh, SurfaceMap, SymbolArt};
+use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, MeshPaint, SolidMesh, SurfaceMap, SymbolArt, paths_reach};
 
 mod library_materials;
 pub(crate) use library_materials::LibrarySurfaces;
@@ -563,29 +563,15 @@ fn usda(stem: &str, scene: &Scene) -> String {
 }
 
 /// Does the filled area of any path of `art`, a group of filled paths
-/// ([`vectorcraft_render::effects::mesh_graphics_art`]), overlap `face`?
-fn reaches(art: &Node, face: Rect) -> bool {
-    // An area that only touches the edge of `face` does not overlap it.
-    let inner = face.inflate(-1e-6 * face.width(), -1e-6 * face.height());
-    art.children().into_iter().flatten().any(|n| {
-        let NodeKind::Path { path, rule, .. } = &n.kind else { return false };
-        let overlaps = path.bounds().is_some_and(|b| {
-            let both = b.intersect(face);
-            both.width() > 0.0 && both.height() > 0.0
-        });
-        // An open path is filled up to the straight line back to its start.
-        let closing = || {
-            path.subpaths.iter().filter(|sp| !sp.closed).filter_map(|sp| sp.anchors.first().zip(sp.anchors.last())).any(|(a, b)| {
-                let line = PathData::single(SubPath::polyline(&[b.p, a.p], false));
-                craft_geom::hit::intersects_rect(&line, inner)
-            })
-        };
-        // Without an edge of the area in it, `face` lies wholly inside or outside.
-        overlaps
-            && (craft_geom::hit::intersects_rect(path, inner)
-                || closing()
-                || craft_geom::hit::fill_contains(&path.to_bezpath(), *rule, inner.center()))
-    })
+/// ([`vectorcraft_render::effects::mesh_graphics_art`]), overlap one of `triangles`, whose corners
+/// lie at the points `corners` ([`paths_reach`])?
+fn reaches(art: &Node, corners: &[Point], triangles: &[[u32; 3]], steps: &mut u64) -> bool {
+    let paths = art.children().into_iter().flatten().filter_map(|n| {
+        let NodeKind::Path { path, rule, .. } = &n.kind else { return None };
+        let path: &PathData = path;
+        Some((path, *rule))
+    });
+    paths_reach(paths, corners, triangles, steps)
 }
 
 /// The pictures of the gradients and patterns of `parts` ([`SolidMesh::paint`]) and of the graphics
@@ -615,9 +601,9 @@ pub(crate) fn textures<'a>(
     for part in parts {
         // A library surface shows its own maps in place of a picture.
         if part.surface.is_some() {
-            if let Some(g) = &part.graphics {
-                budget.covered |= match vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g) {
-                    Ok(art) => art.zip(g.art_bounds()).is_some_and(|(art, face)| reaches(&art, face)),
+            if let Some(g) = part.graphics.as_ref().filter(|_| !budget.covered) {
+                budget.covered = match vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g) {
+                    Ok(art) => art.is_some_and(|art| reaches(&art, &g.art, &part.mesh.triangles, &mut 0)),
                     Err(_) => true,
                 };
             }
@@ -629,7 +615,7 @@ pub(crate) fn textures<'a>(
         // that shows graphics takes its one color under them, and one that shows none its paint.
         if let (Some(on), true) = (g.filter(|g| g.unrolled), paint.is_some()) {
             let art = vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, on), NodeId(0), on)?;
-            if art.zip(on.art_bounds()).is_some_and(|(art, side)| reaches(&art, side)) {
+            if art.is_some_and(|art| reaches(&art, &on.art, &part.mesh.triangles, &mut 0)) {
                 paint = None;
             } else {
                 g = None;

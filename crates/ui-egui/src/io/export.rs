@@ -790,6 +790,7 @@ pub(crate) fn export_files_then(
     then: Option<crate::dialogs::confirm::Then>,
     retry: Option<crate::dialogs::confirm::Then>,
 ) -> Result<Value, String> {
+    forget_stopped_notes(app);
     let asking = ReplaceAsk::for_params(app, "", &params);
     let (again, p) = (id.to_string(), params.clone());
     let open_location = params.get("openLocation").and_then(Value::as_bool).unwrap_or(false);
@@ -1177,13 +1178,34 @@ pub(crate) fn report_after_meshes(app: &mut VectorcraftApp, mut r: Value, notes:
     report_saved(app, name.rsplit('/').next().unwrap_or(name), &r);
 }
 
+/// Shows `status`, that the rest of an export failed or was cancelled, in the status bar. The
+/// warnings `notes` of the meshes written before that are listed after it in the bar's hover.
+pub(crate) fn stop_after_meshes(app: &mut VectorcraftApp, status: String, mut notes: Vec<String>) {
+    if notes.is_empty() {
+        return app.status(status);
+    }
+    notes.insert(0, status.clone());
+    show_with_notes(app, status, notes);
+}
+
+/// Drops the hover notes that [`stop_after_meshes`] kept for an earlier export: the status bar would
+/// show them again with a later message of the same text.
+fn forget_stopped_notes(app: &mut VectorcraftApp) {
+    if app.ui.script_print_failure_notes.is_empty() {
+        app.ui.status_notes.take_if(|(status, notes)| notes.first() == Some(status));
+    }
+}
+
 /// A prepared joint export; its pictures are encoded on the export lane before either half writes.
 pub(crate) struct JointAssets {
     files: StagedFiles,
     export: Option<ScreenExport>,
     meshes: Value,
     pictures: Value,
-    /// The warnings of the mesh export, reported before those of the pictures.
+    /// How many of the files are the mesh export's. They come first.
+    mesh_files: usize,
+    /// The warnings of the mesh export, reported before those of the pictures, and also when the
+    /// export stops after writing the mesh files.
     mesh_notes: Vec<String>,
     reply: Value,
     folder: String,
@@ -1192,6 +1214,12 @@ pub(crate) struct JointAssets {
 }
 
 impl JointAssets {
+    /// The mesh export's warnings once all its files, which are written first, are there: a warning
+    /// does not name its asset, so before that it may be about one that is not written.
+    fn written_mesh_notes(&self) -> Vec<String> {
+        if self.written >= self.mesh_files { self.mesh_notes.clone() } else { vec![] }
+    }
+
     /// Check the prepared paths before starting a worker, without encoding pictures on the UI thread.
     pub(crate) fn replaced(&self, asking: &ReplaceAsk) -> Vec<String> {
         let mut files = asking.files(&self.files.entries.iter().map(|(p, _, _)| p.clone()).collect::<Vec<_>>());
@@ -1231,6 +1259,8 @@ impl JointAssets {
         let rules = asking.rules();
         let new_file = app.services.write_new.clone();
         let label = format!("Exporting {}", fileio::file_name(&self.folder));
+        // The status bar's count before the export's own "Exporting…" line.
+        let (failing, sets) = (label.clone(), app.ui.status_sets);
         let state = Arc::new(Mutex::new(Some(self)));
         let prepared = state.clone();
         background::run_with_progress(
@@ -1258,7 +1288,7 @@ impl JointAssets {
                         batch.reply = export
                             .write(&mut |p, b| batch.files.push(p, b).map_err(vectorcraft_engine::EngineError::Other))
                             .map_err(|e| e.to_string())?;
-                        prepend_notes(&mut batch.reply, std::mem::take(&mut batch.mesh_notes));
+                        prepend_notes(&mut batch.reply, batch.mesh_notes.clone());
                     }
                     // Encoding and a pending question can outlive directory identities.
                     let mut destinations = std::collections::HashSet::new();
@@ -1298,12 +1328,37 @@ impl JointAssets {
                 let batch = state.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or("nothing to export")?;
                 let replaces = result.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
                 if (result.is_err() || !replaces.is_empty()) && asked.cancelled() {
-                    app.status(EXPORT_CANCELLED);
+                    stop_after_meshes(app, EXPORT_CANCELLED.into(), batch.written_mesh_notes());
                     return Ok(json!({"cancelled": true}));
                 }
-                let reply = result?;
+                // A line set since by something else stays.
+                let shown = background::status_unchanged(app, sets, &format!("{failing}…"));
+                let at_once = app.ui.status_sets == sets;
+                let notes = batch.written_mesh_notes();
+                let failed = move |app: &mut VectorcraftApp, e: &str, notes: Vec<String>| {
+                    // The text that the background worker, or the caller of an export made at once, reports.
+                    if shown && !notes.is_empty() {
+                        stop_after_meshes(app, if at_once { e.to_string() } else { format!("{failing} failed: {e}") }, notes);
+                    }
+                };
+                let reply = match result {
+                    Ok(reply) => reply,
+                    Err(e) => {
+                        failed(app, &e, notes);
+                        return Err(e);
+                    }
+                };
                 if !replaces.is_empty() {
-                    return batch.ask(app, asking, replaces).map(|()| Value::Null);
+                    let folder = batch.folder.clone();
+                    if let Err(e) = batch.ask(app, asking, replaces) {
+                        failed(app, &e, notes);
+                        return Err(e);
+                    }
+                    // Cancel leaves the mesh files there, so their warnings are shown with the question.
+                    if shown && !notes.is_empty() {
+                        report_saved(app, &folder, &json!({ "warnings": notes }));
+                    }
+                    return Ok(Value::Null);
                 }
                 let open = batch.pictures["openLocation"].as_bool().unwrap_or(false);
                 let reply = report_exported(app, reply, &batch.folder, None, open)?;
@@ -1332,6 +1387,7 @@ impl JointAssets {
 
 /// Stage the mesh's returned bytes and prepare the picture snapshot for encoding on the export lane.
 pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, pictures: Value) -> Result<JointAssets, String> {
+    forget_stopped_notes(app);
     let mut original = meshes.clone();
     if let Some(o) = original.as_object_mut() {
         o.remove("openLocation");
@@ -1360,6 +1416,7 @@ pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, pi
     app.session.take_back_journaled(at, "assets.export");
     let export = export.map_err(|e| e.to_string())?;
     Ok(JointAssets {
+        mesh_files: files.entries.len(),
         files,
         export: Some(export),
         meshes: original,

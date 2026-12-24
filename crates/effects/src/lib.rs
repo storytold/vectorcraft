@@ -136,8 +136,8 @@ pub use solids::{
     graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol, shown_graphic_symbols,
 };
 pub use solids::{
-    MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MapSurface, MeshMap, SurfaceKind, SurfaceMap, map_surfaces_at,
-    map_surfaces_with, surface_maps, takes_map_art, with_surface_map,
+    MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_REACH_STEPS, MapSurface, MeshMap, SurfaceKind, SurfaceMap,
+    map_surfaces_at, map_surfaces_with, paths_reach, surface_maps, takes_map_art, with_surface_map,
 };
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;

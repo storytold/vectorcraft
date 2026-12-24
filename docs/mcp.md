@@ -19467,9 +19467,12 @@ applies to the side and its graphics together too. glTF embeds the PNG as a data
 and an MTL `map_Kd`; OBJ and USDA write the PNG beside them as `<name>-texture-1.png`, `-texture-2.png` and so on
 (whitespace, `#` and `@` become `_`). USD reads a face's opacity from the texture's alpha (`outputs:a`), and an OBJ
 whose face is not opaque also gets `<name>-texture-1-opacity.png`, the alpha as gray levels, for the MTL's `map_d`.
-Faces with the same paint, opacity, graphics and bounds share one texture. `textureSize` (128 to
+Faces of one asset with the same paint, opacity, graphics and bounds share one texture. Different assets share none: each
+asset's textures count toward the limits below. `textureSize` (128 to
 4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture. The
-textures of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG files. A texture's opacity picture
+textures of the gradients, patterns and graphics of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG
+files. The maps of library surfaces do not count toward these limits: each asset with a library surface has limits of
+its own, given below. A texture's opacity picture
 counts toward the bytes but not the pixels. Graphics past either limit are refused. Gradients and patterns without
 graphics take at most half of each limit; past that, or when the graphics or library materials would otherwise be refused, they are exported in one color and `warnings`
 says so. Graphics on Revolve's side are a texture
@@ -19491,8 +19494,8 @@ wall, a bevel or Revolve's side that shows mapped art takes one color under it, 
 gray for a pattern. These rules are VectorCraft's own:
 
 - The files hold no lights, so Shade Artwork is left out: the mapped art keeps the symbol's own colors.
-- With Invisible Geometry only the surfaces with a map are written, clear around the art. An object is refused when no
-  map has art whose bounds reach its surface.
+- With Invisible Geometry only the surfaces that a map's art overlaps are written, clear around the art. An object is
+  refused when there are none. Art that lies past its surface or in a hole of a cap does not overlap it.
 - The Wireframe surface exports the solid without mapped art. So do maps past the limits under
   [Map Art in three-d.md](three-d.md#map-art): 400,000 path elements on the caps, and 400,000 points on the walls, the
   bevels or Revolve's side, with at most 400,000 path elements on each of them. The file holds every surface, so the art

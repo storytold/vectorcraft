@@ -56,6 +56,8 @@ pub use material::MATERIAL;
 mod material_textures;
 mod mesh_paint;
 pub use mesh_paint::MeshPaint;
+mod reach;
+pub use reach::{MAX_REACH_STEPS, paths_reach};
 
 pub const EXTRUDE: &str = "threeD.extrude";
 pub const INFLATE: &str = "threeD.inflate";

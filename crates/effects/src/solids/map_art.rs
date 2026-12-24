@@ -483,8 +483,8 @@ impl MeshMaps {
     /// The mesh of the surface that carries `map`, painted `color`. As on the canvas, the opacity of
     /// the fill or stroke applies to the face and its mapped art together, so it is the object's
     /// ([`super::MeshGraphics::object`]), with that of a gradient averaged into `color`. With
-    /// Invisible Geometry the face itself has no opacity, and a surface that the art lies past gives
-    /// `None`.
+    /// Invisible Geometry the face itself has no opacity, and a surface that the art's filled area does
+    /// not overlap (it lies past the surface or in a hole of it) gives `None`.
     pub(crate) fn mesh(
         &self,
         (mesh, art): (vectorcraft_three_d::Mesh, Vec<Point>),
@@ -493,9 +493,10 @@ impl MeshMaps {
         color: [f32; 4],
     ) -> Option<crate::SolidMesh> {
         if self.bare {
-            let (m, (_, bounds)) = self.maps.iter().zip(&self.art).find(|(m, _)| m.surface == map.surface)?;
-            let (placed, area) = (m.placement(*bounds, center, face == PlanarFace::Back).transform_rect_bbox(*bounds), box_of(&art)?);
-            if placed.x0 >= area.x1 || placed.x1 <= area.x0 || placed.y0 >= area.y1 || placed.y1 <= area.y0 {
+            let (m, (pieces, bounds)) = self.maps.iter().zip(&self.art).find(|(m, _)| m.surface == map.surface)?;
+            let place = m.placement(*bounds, center, face == PlanarFace::Back);
+            let placed = pieces.iter().map(|piece| (piece.path.transformed(place), piece.rule));
+            if !crate::solids::reach::paths_reach(placed, &art, &mesh.triangles, &mut 0) {
                 return None;
             }
         }

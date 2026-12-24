@@ -704,6 +704,24 @@ fn invisible_geometry_refuses_maps_without_art_on_their_surface() {
     assert_eq!(mapped_surfaces(&exported(CLASSIC_EXTRUDE, maps).unwrap()), [Some(2)]);
 }
 
+/// With Invisible Geometry, art that lies in a hole of a cap shows nowhere, so the cap is not
+/// written until the art reaches past the hole's edge.
+#[test]
+fn invisible_geometry_leaves_out_a_cap_whose_art_lies_in_its_hole() {
+    let holed = "M0 0L100 0L100 100L0 100Z M40 40L40 60L60 60L60 40Z";
+    let exported = |x: f64| {
+        let mut n = object(CLASSIC_EXTRUDE, json!({"mapInvisible": true, "mapArt": [{"surface": 1, "symbol": "Mark", "x": x}]}));
+        if let NodeKind::Path { path, .. } = &mut n.kind {
+            *path = PathData::from_bezpath(&BezPath::from_svg(holed).unwrap());
+        }
+        crate::three_d_meshes_in(Some(&document()), &n)
+    };
+    // The hole reaches 10 pt from the center of the cap, and the art 5 pt from its own.
+    let refused = exported(0.0).unwrap_err();
+    assert!(refused.contains("Invisible Geometry"), "{refused}");
+    assert_eq!(mapped_surfaces(&exported(8.0).unwrap()), [Some(1)]);
+}
+
 /// The opacity of the fill applies to a face and the art mapped onto it together.
 #[test]
 fn a_mapped_surface_takes_the_opacity_of_its_fill() {

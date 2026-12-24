@@ -307,6 +307,31 @@ fn graphics_on_a_library_material_are_left_out_of_the_export_with_a_warning() {
     }
 }
 
+/// A graphic in a hole of the front shows on nothing, so the export with a library material gives no
+/// warning until the graphic reaches past the hole's edge.
+#[test]
+fn a_graphic_in_a_hole_of_a_library_material_surface_gives_no_warning() {
+    let mut s = set_up();
+    let name = import(&mut s);
+    let mark = command(&mut s, "path.create", json!({"d":"M0 0 L10 0 L10 10 L0 10 Z"}))["id"].clone();
+    command(&mut s, "threeD.addGraphic", json!({"name":"Mark","ids":[mark]}));
+    let holed = "M0 0 L100 0 L100 100 L0 100 Z M40 40 L40 60 L60 60 L60 40 Z";
+    let id = command(&mut s, "path.create", json!({"d":holed}))["id"].as_u64().unwrap();
+    command(&mut s, "effect.apply", json!({"effect":"threeD.extrude","params":{"depth":20}}));
+    command(&mut s, "material.apply", json!({"name":name,"ids":[id]}));
+    let assets = command(&mut s, "assets.add3D", json!({"ids":[id]}))["assets"].clone();
+    // The hole reaches 10 pt from the center of the front, and the graphic 5 pt from its own.
+    for (x, shows) in [(0, false), (8, true)] {
+        let graphics = json!([{"symbol":"Mark","face":"front","x":x,"y":0,"scale":100}]);
+        command(&mut s, "select.set", json!({"ids":[id]}));
+        command(&mut s, "effect.setParams", json!({"index":0,"params":{"graphics":graphics}}));
+        let exported = command(&mut s, "assets.export3D", json!({"assets":assets}));
+        assert!(!exported["files"].as_array().unwrap().is_empty());
+        let warned = exported["warnings"].to_string().contains("Graphics on a surface with a library material");
+        assert_eq!(warned, shows, "{x}: {}", exported["warnings"]);
+    }
+}
+
 /// Asset Export carries the actual material and its transformed UV coordinates with the mesh.
 #[test]
 fn material_asset_export_keeps_textures_and_mapping() {
