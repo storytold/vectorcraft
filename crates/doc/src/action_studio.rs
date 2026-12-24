@@ -1213,9 +1213,9 @@ mod tests {
         let group = live.group_onto(b, a).expect("grouped");
         assert!(live.set_lock(group, Lock::Full));
         assert!(live.find_group(group).is_some_and(|g| g.lock == Lock::Full));
-        assert!(live.find_group(group).is_some_and(|g| g.children.iter().all(|e| e.lock == Lock::Full)));
+        assert!(live.find_group(group).is_some_and(|g| !g.children.is_empty() && g.children.iter().all(|e| e.lock == Lock::Full)));
         assert!(live.set_lock(group, Lock::None));
-        assert!(live.find_group(group).is_some_and(|g| g.children.iter().all(|e| e.lock == Lock::None)));
+        assert!(live.find_group(group).is_some_and(|g| !g.children.is_empty() && g.children.iter().all(|e| e.lock == Lock::None)));
     }
 
     #[test]

@@ -299,7 +299,6 @@ pub static LUCIDE_ICONS: &[(&str, &[u8])] = &[
     ("external-link", include_bytes!("../../../assets/icons/external-link.svg")),
     ("git-branch", include_bytes!("../../../assets/icons/git-branch.svg")),
     ("message-circle", include_bytes!("../../../assets/icons/message-circle.svg")),
-    ("link", include_bytes!("../../../assets/icons/link.svg")),
     ("link-2-off", include_bytes!("../../../assets/icons/link-2-off.svg")),
     ("lock-open", include_bytes!("../../../assets/icons/lock-open.svg")),
     ("map", include_bytes!("../../../assets/icons/map.svg")),
