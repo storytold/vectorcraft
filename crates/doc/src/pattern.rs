@@ -639,19 +639,12 @@ impl StandInSearch<'_> {
         // A stroke whose brush the document doesn't have is drawn plain.
         let brushed = self.brushed;
         let brushed = |s: &StrokeLayer| s.brush.is_some() && brushed(s);
-        // How large a shape row `i` needs to paint. A plain stroke draws a dot at a point, with a
-        // butt cap none.
-        let extent = |i: &AppearanceItem| match i {
-            AppearanceItem::Stroke(s) if s.cap == LineCap::Butt && !brushed(s) && s.start_arrow.is_none() && s.end_arrow.is_none() => Extent::Line,
-            i if i.is_fill() => Extent::Area,
-            _ => Extent::Point,
-        };
         let shows = |i: &&AppearanceItem| {
             i.visible()
                 && i.opacity() > 0.0
                 && drawn
                 && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
-                && (reshaped || any_shown(i.effects()) || Self::shaped(n, extent(i), false))
+                && (reshaped || any_shown(i.effects()) || Self::shaped(n, Extent::needed_by(i, &brushed), false))
                 && (!image || i.effects().iter().any(crate::Effect::gives_image_shape))
         };
         for i in items.iter().filter(shows) {
@@ -728,18 +721,45 @@ fn any_shown(effects: &[crate::Effect]) -> bool {
 
 /// How large a shape must be for a fill or stroke to paint it.
 #[derive(Clone, Copy, PartialEq)]
-enum Extent {
+enum Extent<'a> {
     Point,
     Line,
+    /// A line on which the dashes of the stroke paint something.
+    Dashes(&'a StrokeLayer),
     Area,
 }
 
-impl Extent {
+impl<'a> Extent<'a> {
+    /// How large a shape `item` needs to paint, where `brushed` tells whether a stroke draws with a
+    /// brush. A plain stroke draws a dot at a point, with a butt cap none. Its dashes can leave out all
+    /// of a line.
+    fn needed_by(item: &'a AppearanceItem, brushed: &dyn Fn(&StrokeLayer) -> bool) -> Self {
+        let AppearanceItem::Stroke(s) = item else { return Self::Area };
+        if brushed(s) || s.start_arrow.is_some() || s.end_arrow.is_some() {
+            Self::Point
+        } else if s.dash.is_some() {
+            Self::Dashes(s)
+        } else if s.cap == LineCap::Butt {
+            Self::Line
+        } else {
+            Self::Point
+        }
+    }
+
     /// Whether `path` is at least this large.
     fn fits(self, path: &BezPath) -> bool {
         match self {
             Self::Point => !path.elements().is_empty(),
             Self::Line => has_length(path),
+            Self::Dashes(s) => {
+                let dots = s.cap != LineCap::Butt;
+                if !has_length(path) {
+                    return dots && !path.elements().is_empty();
+                }
+                // Without dashes that can be drawn, the line is solid.
+                let dashed = s.dash.as_ref().and_then(|d| crate::stroke_geometry::dash(path, d));
+                dashed.is_none_or(|d| !d.path.elements().is_empty() || (dots && !d.dots.is_empty()))
+            }
             Self::Area => has_area(path),
         }
     }
@@ -5861,6 +5881,23 @@ mod tests {
             for dot in [dot, unbrushed] {
                 assert_eq!(&stand_in(dot), want, "the stroke of points with the cap {cap:?}");
             }
+        }
+        // Dashes that draw nothing on the line give no color: dots with a butt cap, or a line that ends
+        // in the first gap.
+        for (dashes, offset, cap, want) in [
+            (vec![0.0, 4.0], 0.0, LineCap::Butt, &red),
+            (vec![0.0, 4.0], 0.0, LineCap::Round, &blue),
+            (vec![0.0, 4.0], 0.0, LineCap::Square, &blue),
+            (vec![0.0, 0.0], 0.0, LineCap::Butt, &blue),
+            (vec![0.0, 4.0, 2.0], 0.0, LineCap::Butt, &blue),
+            (vec![5.0, 100.0], 20.0, LineCap::Butt, &red),
+            (vec![5.0, 100.0], 20.0, LineCap::Round, &red),
+            (vec![5.0, 100.0], 0.0, LineCap::Butt, &blue),
+        ] {
+            let mut line = path("M0 5L10 5", &Paint::None, &blue);
+            let stroke = line.appearance.stroke_mut().unwrap();
+            (stroke.cap, stroke.dash) = (cap, Some(crate::Dash { pattern: dashes.clone(), offset, align_corners: false }));
+            assert_eq!(&stand_in(line), want, "dashes {dashes:?} from {offset} with the cap {cap:?}");
         }
         // The stroke of a clip group runs along its clipping path, which needs a length for a butt cap.
         for (frame, cap, want) in [("M5 5L5 5", LineCap::Butt, &red), ("M5 5L5 5", LineCap::Round, &blue), ("M0 5L10 5", LineCap::Butt, &blue)] {

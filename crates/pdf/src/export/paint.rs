@@ -649,7 +649,8 @@ impl Exporter<'_> {
         }
         // Pattern art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
-        let placement = std::mem::replace(&mut self.tile_placement, Affine::IDENTITY);
+        let placement = self.tile_placement;
+        self.tile_placement = placement * at;
         let tagging = std::mem::take(&mut self.tagging);
         self.pattern_depth += 1;
         self.tile_instances(&mut cs, def, Affine::IDENTITY, cell);

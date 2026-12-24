@@ -869,9 +869,9 @@ impl<'a> Writer<'a> {
     }
 
     /// The stroke's width, cap, join, miter limit and dashes ([`ai_ops::line_style`]) as `st` has
-    /// them.
+    /// them. Dashes too short to draw are left out, and the line is solid as on the canvas.
     fn line_style(&mut self, st: &StrokeLayer) {
-        ai_ops::line_style(&mut self.body, st);
+        ai_ops::line_style(&mut self.body, &scaled_stroke(st, 1.0));
     }
 
     // ---------- colour ----------
@@ -1353,15 +1353,17 @@ impl<'a> Writer<'a> {
             let mut appearance = vectorcraft_doc::Appearance { items, ..vectorcraft_doc::Appearance::default() };
             appearance.pin_gradients(layout.bounds);
             appearance.transform_gradients(t.xf);
-            for item in &mut appearance.items {
-                if let AppearanceItem::Stroke(s) = item {
-                    // The dashes are in text space, as the width is.
-                    *s = scaled_stroke(s, scale);
-                }
-            }
-            let mut n = Node::path(vectorcraft_doc::NodeId(0), path.clone(), vectorcraft_doc::Appearance::default());
+            let mut n = Node::path(vectorcraft_doc::NodeId(0), path, vectorcraft_doc::Appearance::default());
             n.appearance = appearance.into();
-            self.shape(&n, &path, FillRule::NonZero);
+            // The width and dashes of the stroke are in text space. The run is written in a space of
+            // that size, so the type and the tiles around it scale them once, together.
+            n.transform(Affine::scale(scale.recip()), vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
+            if let NodeKind::Path { path, .. } = &n.kind {
+                let to_art = self.to_art;
+                self.to_art = to_art * Affine::scale(scale);
+                self.shape(&n, path, FillRule::NonZero);
+                self.to_art = to_art;
+            }
         }
         self.line("U");
     }
