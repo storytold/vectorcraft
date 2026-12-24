@@ -10,7 +10,7 @@ use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
-    doc_raster_ppi, draws_from_whole_color, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin,
+    doc_raster_ppi, draws_from_whole_color, effect_paint, effect_rgb, grid_start, image_size, linear_key, note_band_work_fallback, pan_margin,
     rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, tile_raster_side, tile_scale, transparent_bitmap,
 };
 use super::work::ShortShadow;
@@ -187,9 +187,18 @@ impl Renderer {
                 let reach = reach + Vec2::new(dx, dy);
                 let whole = f.view.transform_rect_bbox(reach).inflate(spread, spread);
                 // The raster's region and scale within `budget` pixels, coarser than 1 only with `coarser`,
-                // the least it may be: `None` when over the limits.
+                // the least it may be: `None` when over the limits. Where that least is more than 1, the
+                // tiles of a picture share a grid, through the whole pixel at the view's origin.
+                let origin = f.view.translation();
                 let region = |r: Rect, coarser: Option<f64>, budget: f64| {
-                    let (x0, y0) = (r.x0.floor(), r.y0.floor());
+                    let (x0, y0) = match coarser {
+                        Some(least) if least > 1.0 => {
+                            // Rounding error in the view does not move the grid.
+                            let pixel = |v: f64| ((v * 1_048_576.0).round() / 1_048_576.0).floor();
+                            (grid_start(r.x0, pixel(origin.x), least), grid_start(r.y0, pixel(origin.y), least))
+                        }
+                        _ => (r.x0.floor(), r.y0.floor()),
+                    };
                     let (w, h) = (r.x1.ceil() - x0, r.y1.ceil() - y0);
                     let scale = coarser.map_or(1.0, |least| (w * h / budget).sqrt().ceil().max(least));
                     if !scale.is_finite() || scale > 1.0 && blur / 2.0 / f.px / scale < 2.0 {
@@ -229,7 +238,7 @@ impl Renderer {
                         let least = (1.0 / tile_scale(self.tile_side, m, whole, budget)).ceil();
                         let (x0, y0, w, h, scale) = region(r, Some(least), budget)?;
                         #[cfg(test)]
-                        super::raster::note_tile_scale(self.tile_side, 1.0 / scale);
+                        super::raster::note_tile_grid(self.tile_side, 1.0 / scale, (x0, y0), origin);
                         // The padded crop can fit at a different scale in another band.
                         if self.rejects_reduced_band_effect(1.0 / scale) {
                             return None;
@@ -253,7 +262,7 @@ impl Renderer {
                 // Art is culled against the raster's own area: members of a group outside the view cast their shadows in it.
                 let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
                 let ink = darkness.map_or(f.ink, |d| f.ink.darkened(d));
-                let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
+                let crop = Frame { mt: false, exact_pans: true, view, visible, ink, px: f.px * scale, ..*f };
                 let before = self.stats.moved;
                 let fallbacks = self.stats.contour_fallbacks;
                 let (decoded, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
@@ -478,7 +487,7 @@ impl Renderer {
             RasterFx::DropShadow { darkness: Some(d), .. } => f.ink.darkened(*d),
             _ => f.ink,
         };
-        let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
+        let crop = Frame { mt: false, exact_pans: true, view, visible, ink, px: f.px * scale, ..*f };
         let (fallbacks, decoded, raster_room) = (self.stats.contour_fallbacks, crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
         let work = self.start_raster_work(content);
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));

@@ -19131,12 +19131,14 @@ every option.
 
 A raster export has at most 32,768 pixels a side and between 268 and 805 megapixels, depending on the computer's
 memory (268 on the web). A `gray` TIFF can be larger, for an imagesetter or platesetter: past
-32,768 pixels a side or 268 megapixels it is drawn in tiles, and each is encoded as it is drawn, so the memory holds the
-file and a few tiles instead of the whole picture; the finished file is then saved or returned. Its sides have no limit of their own. It can have as many pixels as fit in
-three quarters of the memory at 3 bytes a pixel, up to 4,294 megapixels and the 4 GB a TIFF file holds (268 megapixels on the web): an A4
-page at 4000 ppi, 1547 megapixels, is allowed on a computer with 8 GB. The other artboards of the same export count
-against that memory at a byte a pixel. Canceling the export stops it between tiles. A raster effect that reaches further
-than about 400 pixels is drawn at a lower resolution, the same in every tile. These limits are VectorCraft's own. A
+32,768 pixels a side or 268 megapixels it is drawn in tiles, and each row of tiles is encoded once all of it is drawn, so
+the memory holds the file and a few tiles instead of the whole picture; the finished file is then saved or returned. Its
+sides have no limit of their own. It can have as many pixels as fit in three quarters of the memory at 3 bytes a pixel, up
+to 4,294 megapixels and the 4 GB a TIFF file holds: an A4 page at 4000 ppi, 1547 megapixels, is allowed on a computer with
+8 GB. The other artboards of the same export count against that memory at a byte a pixel. On the web, and where the
+computer's memory can't be read, the limit is 268 megapixels for each artboard, whatever the others take. Canceling the
+export stops it between tiles. A raster effect that reaches further than about 400 pixels is drawn at a lower resolution,
+on the same grid in every tile. These limits are VectorCraft's own. A
 larger image is refused with an error that names its size: `document.export` checks every artboard before it draws the
 first, and `document.exportForScreens` checks each file before it draws that file, so the files before it may already be
 written. Give a large raster export a `path`: without one its files come back as base64, and files of more than 268 MB

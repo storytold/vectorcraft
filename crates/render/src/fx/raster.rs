@@ -906,19 +906,20 @@ pub(super) fn drag_scale(dragging: bool, (rw, rh): (f64, f64), k: f64) -> Option
 /// [`PIXEL_BUDGET`] and [`crate::options::MAX_CONTEXT_SIDE`] pixels a side. At a high zoom the
 /// spread of a wide blur is tens of thousands of pixels a side, whatever the size of the view
 /// (#1706). In a picture drawn in tiles of `tile` pixels a side, the scale is that of all its tiles
-/// ([`tile_scale`]). `None`: nothing to draw.
-pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64, tile: Option<u32>) -> Option<(f64, f64, u16, u16, f64)> {
+/// ([`tile_scale`]), and the pixels lie on one grid through `origin`, the view's translation
+/// ([`grid_start`]). `None`: nothing to draw.
+pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64, tile: Option<u32>, origin: Vec2) -> Option<(f64, f64, u16, u16, f64)> {
     #[cfg(test)]
     let budget = FILTER_PIXEL_BUDGET.get();
     #[cfg(not(test))]
     let budget = PIXEL_BUDGET;
     let spread = filter_spread(blur);
-    filter_region_up_to(reach, screen, blur, budget, tile_scale(tile, spread, reach.inflate(spread, spread), budget))
+    filter_region_up_to(reach, screen, blur, budget, tile_scale(tile, spread, reach.inflate(spread, spread), budget), origin)
 }
 
 /// The region [`filter_region`] returns, within `budget` pixels instead of [`PIXEL_BUDGET`].
 pub(super) fn filter_region_within(reach: Rect, screen: (u16, u16), blur: f64, budget: f64) -> Option<(f64, f64, u16, u16, f64)> {
-    filter_region_up_to(reach, screen, blur, budget, 1.0)
+    filter_region_up_to(reach, screen, blur, budget, 1.0, Vec2::ZERO)
 }
 
 /// The scale all the tiles of a picture draw an effect at, for one that looks `margin` pixels
@@ -929,10 +930,26 @@ pub(super) fn filter_region_within(reach: Rect, screen: (u16, u16), blur: f64, b
 pub(super) fn tile_scale(side: Option<u32>, margin: f64, whole: Rect, budget: f64) -> f64 {
     let Some(side) = side else { return 1.0 };
     let most = f64::from(crate::MAX_RASTER_SIDE);
-    let fit = |w: f64, h: f64| (budget / (w * h)).sqrt().min(most / w).min(most / h).min(1.0);
+    let fit = |w: f64, h: f64| {
+        if w * h <= budget && w <= most && h <= most {
+            return 1.0;
+        }
+        // On a coarser grid a region starts on the pixel before it ([`grid_start`]) and ends on the
+        // one after it: `k` solves (w × k + 2) × (h × k + 2) = `budget`.
+        let (sum, area) = (w + h, w * h);
+        let k = ((sum * sum + area * (budget - 4.0)).sqrt() - sum) / area;
+        k.min((most - 2.0) / w).min((most - 2.0) / h)
+    };
     // The regions start and end on whole pixels.
     let tile = f64::from(side) + 2.0 * margin + 4.0;
     fit(tile, tile).max(fit(whole.width() + 2.0, whole.height() + 2.0))
+}
+
+/// Where a raster whose pixels are `step` device pixels wide starts to hold `v`: on a grid through
+/// `origin`, a point fixed in the picture. The tiles of a picture draw an effect on one grid this
+/// way, so that the pixels two tiles draw of it are the same ones.
+pub(super) fn grid_start(v: f64, origin: f64, step: f64) -> f64 {
+    origin + ((v - origin) / step).floor() * step
 }
 
 /// The longer side, at most, of the rasters that all the tiles of a picture draw an effect in at
@@ -943,20 +960,25 @@ pub(super) fn tile_raster_side(side: Option<u32>, margin: Option<f64>, whole: Re
     let side = f64::from(side?);
     let all = whole.width().max(whole.height()) + 2.0;
     let longest = margin.map_or(all, |m| all.min(side + 2.0 * m + 4.0));
-    Some((longest * k).ceil().max(1.0) as u32)
+    // A coarser grid adds a pixel at each end ([`tile_scale`]).
+    let ends = if k < 1.0 { 2.0 } else { 0.0 };
+    Some((longest * k + ends).ceil().max(1.0) as u32)
 }
 
 #[cfg(test)]
 thread_local! {
-    /// The scales the effects of the tiles of a picture were drawn at.
-    pub(super) static TILE_SCALES: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(vec![]) };
+    /// The grids the effects of the tiles of a picture were drawn on: the scale, and how far into a
+    /// grid pixel the view's origin lies, in millionths across and down.
+    pub(super) static TILE_GRIDS: std::cell::RefCell<Vec<(f64, [i64; 2])>> = const { std::cell::RefCell::new(vec![]) };
 }
 
-/// Adds `scale` to [`TILE_SCALES`] when the picture is drawn in tiles.
+/// Adds the grid of a raster at `scale` that starts at `start` to [`TILE_GRIDS`] when the picture is
+/// drawn in tiles. `origin` is the view's translation.
 #[cfg(test)]
-pub(super) fn note_tile_scale(tile: Option<u32>, scale: f64) {
+pub(super) fn note_tile_grid(tile: Option<u32>, scale: f64, start: (f64, f64), origin: Vec2) {
     if tile.is_some() {
-        TILE_SCALES.with_borrow_mut(|scales| scales.push(scale));
+        let into = |start: f64, origin: f64| (((origin - start) * scale).rem_euclid(1.0) * 1e6).round() as i64 % 1_000_000;
+        TILE_GRIDS.with_borrow_mut(|grids| grids.push((scale, [into(start.0, origin.x), into(start.1, origin.y)])));
     }
 }
 
@@ -966,12 +988,14 @@ pub(super) fn filter_spread(blur: f64) -> f64 {
     blur.max(0.0) * 1.5 + 2.0
 }
 
-/// [`filter_region_within`] at a scale of at most `most`.
-fn filter_region_up_to(reach: Rect, screen: (u16, u16), blur: f64, budget: f64, most: f64) -> Option<(f64, f64, u16, u16, f64)> {
+/// [`filter_region_within`] at a scale of at most `most`: when that is below 1, on a grid through
+/// `origin` ([`grid_start`]).
+fn filter_region_up_to(reach: Rect, screen: (u16, u16), blur: f64, budget: f64, most: f64, origin: Vec2) -> Option<(f64, f64, u16, u16, f64)> {
     let spread = filter_spread(blur);
     let screen = Rect::new(0.0, 0.0, f64::from(screen.0), f64::from(screen.1)).inflate(spread, spread);
     let r = reach.inflate(spread, spread).intersect(screen);
-    let (x0, y0) = (r.x0.floor(), r.y0.floor());
+    let (x0, y0) =
+        if most < 1.0 { (grid_start(r.x0, origin.x, 1.0 / most), grid_start(r.y0, origin.y, 1.0 / most)) } else { (r.x0.floor(), r.y0.floor()) };
     let (rw, rh) = (r.x1.ceil() - x0, r.y1.ceil() - y0);
     // (Also false for a reach or a blur that isn't a number.)
     if !(rw >= 1.0 && rh >= 1.0 && rw.is_finite() && rh.is_finite()) {

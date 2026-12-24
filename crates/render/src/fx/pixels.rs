@@ -3,9 +3,9 @@ use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGe
 use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
-    filter_region, filter_region_within, filter_spread, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback,
-    pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks, restore_rasterize_band_fallbacks,
-    separate_pixels, separated_plane, tile_raster_side, tile_scale, transparent_bitmap,
+    filter_region, filter_region_within, filter_spread, grid_start, hard_edged, image_bands, image_size, linear_key, looks_around,
+    note_band_work_fallback, pan_margin, rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks,
+    restore_rasterize_band_fallbacks, separate_pixels, separated_plane, tile_raster_side, tile_scale, transparent_bitmap,
 };
 #[cfg(test)]
 use super::raster::{RASTERIZED, RASTERIZED_FROM_FRAME};
@@ -383,14 +383,19 @@ impl Renderer {
         // or more in magnitude are kept as they are. Size fractions round ties away from zero.
         let snap_origin = |v: f64| if v.abs() < 4_294_967_296.0 { (v * 1_048_576.0).round_ties_even() / 1_048_576.0 } else { v };
         let round_size = |v: f64| v.trunc() + (v.fract() * 1_048_576.0).round() / 1_048_576.0;
-        let (x0, y0) = (snap_origin(region.x0).floor(), snap_origin(region.y0).floor());
+        let most = crop_margin.map_or(1.0, |m| tile_scale(tile_side, m, full, budget));
+        let origin = f.view.translation();
+        let (x0, y0) = if most < 1.0 {
+            (grid_start(region.x0, origin.x, 1.0 / most), grid_start(region.y0, origin.y, 1.0 / most))
+        } else {
+            (snap_origin(region.x0).floor(), snap_origin(region.y0).floor())
+        };
         let (rw, rh) = (round_size((region.x1 - x0).max(1.0)), round_size((region.y1 - y0).max(1.0)));
         // (vello_cpu panics drawing near `u16::MAX` pixels a side.)
         let side = f64::from(crate::MAX_RASTER_SIDE);
-        let most = crop_margin.map_or(1.0, |m| tile_scale(tile_side, m, full, budget));
         let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(most);
         #[cfg(test)]
-        super::raster::note_tile_scale(tile_side, k);
+        super::raster::note_tile_grid(tile_side, k, (x0, y0), origin);
         // A band's padded view can contain the whole effect while another band crops it and uses a different grid.
         if crop_margin.is_some() && self.rejects_reduced_band_effect(k) {
             return;
@@ -588,8 +593,10 @@ impl Renderer {
         // A cancelled export drew part of the content, and a draft raster around a pattern tile
         // kept at stored quality is not what later drafts draw: neither is kept for later frames.
         // Nor is a raster with a frame-dependent Rasterize fallback, or one drawn in a Rasterize
-        // band that is being discarded.
+        // band that is being discarded. A kept raster draws on whole pixels ([`PixelEntry::top_left`]),
+        // which one on the coarser grid of a picture's tiles can start between.
         if !vectorcraft_doc::cancel::is_cancelled()
+            && (x0.fract(), y0.fract()) == (0.0, 0.0)
             && !showed_still
             && !work_fallback
             && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
@@ -1812,9 +1819,10 @@ impl Renderer {
                 self.stats.view_sized += 1;
             }
         }
-        let Some((x0, y0, w, h, k)) = filter_region(device_reach, size, blur_pixels, self.tile_side) else { return };
+        let origin = f.view.translation();
+        let Some((x0, y0, w, h, k)) = filter_region(device_reach, size, blur_pixels, self.tile_side, origin) else { return };
         #[cfg(test)]
-        super::raster::note_tile_scale(self.tile_side, k);
+        super::raster::note_tile_grid(self.tile_side, k, (x0, y0), origin);
         // A mask or group crops its source to the context, so a filter reaching beyond a
         // Rasterize band draws in the expanded region before compositing onto the band.
         let band_source = self.rasterize_band.is_some() && device_reach.union(screen) != screen;
