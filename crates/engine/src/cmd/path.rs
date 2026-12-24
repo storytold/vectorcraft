@@ -422,34 +422,53 @@ pub(crate) fn nudge_anchors(s: &mut Session, p: &Value) -> Result<Value> {
     move_selected(s, p, true, "Move")
 }
 
-/// The anchors `path.moveAnchors`'s `with` lists, each path with its own. During a drag, a path that
-/// a command locked or hid since the drag began is left out, and stays.
-fn moved_with(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<AnchorRef>)>> {
+/// The paths `with` lists, each with what `read` takes from its item (`with[i]` in a message). A
+/// path that is locked, hidden or outside the isolated object is refused. During a drag, which a
+/// command can lock or hide one in, it is left out instead, there and in the journal, and stays.
+pub(super) fn listed_with<T>(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    read: impl Fn(&Value, &PathData, usize) -> Result<T>,
+) -> Result<Vec<(NodeId, T)>> {
     let list = match p.get("with") {
         None | Some(Value::Null) => return Ok(vec![]),
         Some(v) => v.as_array().ok_or_else(|| bad(cmd, "`with` must be an array"))?,
     };
-    let st = s.doc()?;
-    let in_scope = st.editable_in_isolation();
-    let locked_guide = |id| super::select::locked_guide_path(&st.doc, id, s.menu.guides_locked);
-    let mut out = vec![];
-    for (i, w) in list.iter().enumerate() {
-        if !w.is_object() {
-            return Err(bad(cmd, format!("with[{i}] must be an object")));
+    let (mut out, mut kept) = (vec![], vec![]);
+    {
+        let st = s.doc()?;
+        let in_scope = st.editable_in_isolation();
+        for (i, w) in list.iter().enumerate() {
+            if !w.is_object() {
+                return Err(bad(cmd, format!("with[{i}] must be an object")));
+            }
+            let id = object_param(w, "id", cmd)?.ok_or_else(|| bad(cmd, format!("with[{i}]: missing id")))?;
+            let path = st.doc.node(id).and_then(Node::path_data).ok_or_else(|| bad(cmd, format!("with[{i}]: object {id} is not a path")))?;
+            let item = read(w, path, i)?;
+            if in_scope(id) && !super::select::locked_guide_path(&st.doc, id, s.menu.guides_locked) {
+                out.push((id, item));
+                kept.push(w.clone());
+            } else if st.interaction.is_none() {
+                return Err(bad(cmd, format!("with[{i}]: object {id} is locked, hidden or outside the isolated object")));
+            }
         }
-        let id = object_param(w, "id", cmd)?.ok_or_else(|| bad(cmd, format!("with[{i}]: missing id")))?;
+    }
+    if kept.len() < list.len() {
+        s.note_journal("with", json!(kept));
+    }
+    Ok(out)
+}
+
+/// The anchors `path.moveAnchors`'s `with` lists, each path with its own.
+fn moved_with(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<AnchorRef>)>> {
+    listed_with(s, p, cmd, |w, path, i| {
         let anchors: BTreeSet<AnchorRef> = super::select::checked_refs(w.get("anchors"), cmd)?.into_iter().collect();
-        let path = st.doc.node(id).and_then(Node::path_data).ok_or_else(|| bad(cmd, format!("with[{i}]: object {id} is not a path")))?;
         if anchors.iter().any(|&(si, ai)| path.subpaths.get(si).is_none_or(|sp| ai >= sp.anchors.len())) {
             return Err(bad(cmd, format!("with[{i}]: no such anchor")));
         }
-        if in_scope(id) && !locked_guide(id) {
-            out.push((id, anchors));
-        } else if st.interaction.is_none() {
-            return Err(bad(cmd, format!("with[{i}]: object {id} is locked, hidden or outside the isolated object")));
-        }
-    }
-    Ok(out)
+        Ok(anchors)
+    })
 }
 
 /// Move the selection by `(dx, dy)`: its direct-selected anchors with their handles, and the
@@ -462,7 +481,7 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
     let d = Vec2::new(number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
     check_switches(p, &["patterns", "interpolate"], C)?;
     let drawn = switch_or(p, "drawn", false, C)?;
-    let with = moved_with(s, p, C)?;
+    let mut with = moved_with(s, p, C)?;
     // An object selected in a symbol instance's art stays where the symbol puts it.
     super::edit::refuse_symbol_part(s)?;
     // A move by 0 changes nothing, and the document and its undo history stay as they are.
@@ -471,6 +490,10 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
     }
     let st = s.doc()?;
     let mut selection = st.selection.clone();
+    // Adding an anchor to a path lets its picked segments go: their ends join as anchors.
+    for (id, set) in &mut with {
+        set.extend(selection.partial(*id).into_iter().flatten().copied());
+    }
     super::select::select_anchor_items(&st.doc, &mut selection, with, "add", false);
     let mut sel = selection.clone();
     // The move as each object is stored: the same for them all unless a blend turns some of them.

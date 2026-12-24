@@ -387,6 +387,55 @@ fn a_joined_shape_locked_during_the_drag_stays() {
     near(anchor(&s, ids[0], 2).p, (230.0, 200.0));
     near(anchor(&s, ids[1], 3).p, (230.0, 200.0));
     near(anchor(&s, ids[2], 1).p, (200.0, 200.0));
+    let (_, params) = s.journal.iter().rfind(|(command, _)| command == "path.moveAnchors").unwrap();
+    assert_eq!(params["with"], json!([]), "the journal leaves it out, so the drag replays");
+}
+
+/// A shape locked while the curve it shares bends keeps its curve.
+#[test]
+fn a_curve_of_a_shape_locked_during_the_drag_stays() {
+    let mut s = session(true);
+    let left = shape(
+        &mut s,
+        json!([{"x": 100, "y": 100}, {"x": 200, "y": 100, "out": [240, 130]}, {"x": 200, "y": 200, "in": [240, 170]}, {"x": 100, "y": 200}]),
+    );
+    let right = shape(
+        &mut s,
+        json!([{"x": 200, "y": 100, "in": [240, 130]}, {"x": 300, "y": 100}, {"x": 300, "y": 200}, {"x": 200, "y": 200, "out": [240, 170]}]),
+    );
+    ready(&mut s);
+    // The curve a quarter of the way from (200, 100); the right shape is above.
+    pointer(&mut s, PointerKind::Down, (222.5, 124.0625), Mods::default());
+    pointer(&mut s, PointerKind::Drag, (232.5, 124.0625), Mods::default());
+    run(&mut s, "layer.setProps", json!({"id": left, "locked": true}));
+    pointer(&mut s, PointerKind::Drag, (242.5, 124.0625), Mods::default());
+    pointer(&mut s, PointerKind::Up, (242.5, 124.0625), Mods::default());
+    near(anchor(&s, left, 1).h_out, (240.0, 130.0));
+    assert!(anchor(&s, right, 0).h_in.x > 245.0, "the pressed curve bends");
+}
+
+/// A Shift-click that takes a corner out of the selection leaves the edge picked in a shape whose
+/// own corner there isn't selected.
+#[test]
+fn a_shift_click_on_a_shared_corner_keeps_an_edge_picked_elsewhere() {
+    let (mut s, ids) = map(true);
+    run(&mut s, "select.anchors", json!({"id": ids[0], "anchors": [[0, 0], [0, 2]], "mode": "set"}));
+    run(&mut s, "select.anchors", json!({"id": ids[2], "anchors": [[0, 1], [0, 3]], "mode": "add"}));
+    run(&mut s, "select.segments", json!({"id": ids[1], "segments": [[0, 1]], "mode": "add"}));
+    click(&mut s, (200.0, 200.0), Mods { shift: true, ..Mods::default() });
+    assert_eq!(picked(&s, &ids), [vec![(0, 0)], vec![(0, 1), (0, 2)], vec![(0, 3)]]);
+    assert_eq!(s.doc().unwrap().selection.segments[&ids[1]], [(0, 1)].into());
+}
+
+/// `path.moveAnchors` moves the picked edge of a path that `with` lists another anchor of.
+#[test]
+fn move_anchors_keeps_moving_the_picked_edge_of_a_listed_path() {
+    let (mut s, ids) = map(false);
+    run(&mut s, "select.segments", json!({"id": ids[1], "segments": [[0, 1]], "mode": "add"}));
+    run(&mut s, "path.moveAnchors", json!({"dx": 20, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]}));
+    for (i, at) in [(0, (200.0, 100.0)), (1, (320.0, 100.0)), (2, (320.0, 200.0)), (3, (220.0, 200.0))] {
+        near(anchor(&s, ids[1], i).p, at);
+    }
 }
 
 /// A move so small that the pixel grid takes it back records no undo step and leaves a joined live
@@ -531,8 +580,10 @@ fn reshape_segment_bends_the_segments_listed_once() {
 #[test]
 fn reshape_segment_refuses_a_bad_with() {
     let (mut s, ids) = map(false);
+    run(&mut s, "layer.setProps", json!({"id": ids[2], "locked": true}));
     let (before, undo) = (document(&s), undo_len(&s));
     for (with, message) in [
+        (json!([{"id": ids[2], "segment": 0}]), "is locked, hidden"),
         (json!({"id": ids[1], "segment": 3}), "`with` must be an array"),
         (json!([3]), "with[0] must be an object"),
         (json!([{"segment": 3}]), "with[0]: missing id"),

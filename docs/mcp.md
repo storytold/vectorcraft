@@ -12992,9 +12992,10 @@ With `keepAngles: true` (default: the `reshapeKeepsHandleAngles` preference; `pe
 handles keep their directions and only change length, as that preference describes.
 `with: [{id, subpath?, segment, reversed?}]` bends other segments the same way in the same undo step, those with
 `reversed: true` at `1 - t`; a segment listed twice bends once. A `with` that is not an array of objects, or that names
-a path or segment that is not there, is refused and nothing changes. `path.moveAnchors` takes
-`with: [{id, anchors: [[subpath, anchor], ...]}]`: anchors of other paths that move with the selection and are selected
-with it afterwards, in the same undo step. It is refused in the same way, and for a locked or hidden path too.
+a path or segment that is not there or a path that is locked or hidden, is refused and nothing changes. `path.moveAnchors`
+takes `with: [{id, anchors: [[subpath, anchor], ...]}]`: anchors of other paths that move with the selection and are
+selected with it afterwards, in the same undo step. It is refused in the same way. A path locked or hidden during a
+drag stays, and the drag goes on without it.
 `path.reshapeSegment` refuses a delta of 1e9 pt or longer ("invalid delta"), as `object.blend.spine.reshapeSegment`
 does. `path.convertAnchor` (its `x`, `y`) and `path.freehand` (each of its `points`) refuse a point whose x or y is
 1e9 pt or more in size ("x and y must be finite"). The canvas check after an edit measures a segment of a selected

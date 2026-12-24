@@ -423,22 +423,12 @@ pub(super) fn convert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The segments `path.reshapeSegment`'s `with` lists: object, subpath, segment, and whether it runs
 /// the other way.
-fn reshaped_with(p: &Value, cmd: &str) -> Result<Vec<(NodeId, usize, usize, bool)>> {
-    let list = match p.get("with") {
-        None | Some(Value::Null) => return Ok(vec![]),
-        Some(v) => v.as_array().ok_or_else(|| bad(cmd, "`with` must be an array"))?,
-    };
-    list.iter()
-        .enumerate()
-        .map(|(i, w)| {
-            if !w.is_object() {
-                return Err(bad(cmd, format!("with[{i}] must be an object")));
-            }
-            let id = object_param(w, "id", cmd)?.ok_or_else(|| bad(cmd, format!("with[{i}]: missing id")))?;
-            let segment = usize_opt(w, "segment", cmd)?.ok_or_else(|| bad(cmd, format!("with[{i}]: missing segment")))?;
-            Ok((id, usize_opt(w, "subpath", cmd)?.unwrap_or(0), segment, switch_or(w, "reversed", false, cmd)?))
-        })
-        .collect()
+fn reshaped_with(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, usize, usize, bool)>> {
+    let listed = crate::cmd::path::listed_with(s, p, cmd, |w, _, i| {
+        let segment = usize_opt(w, "segment", cmd)?.ok_or_else(|| bad(cmd, format!("with[{i}]: missing segment")))?;
+        Ok((usize_opt(w, "subpath", cmd)?.unwrap_or(0), segment, switch_or(w, "reversed", false, cmd)?))
+    })?;
+    Ok(listed.into_iter().map(|(id, (si, seg, reversed))| (id, si, seg, reversed)).collect())
 }
 
 /// `path.reshapeSegment`: bends a segment so that its point at `t` moves by `(dx, dy)`, and the
@@ -459,7 +449,7 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
     let mut listed = BTreeSet::from([(id, si, seg)]);
     // Each segment once, with where on it the point that moves is and the move as its path is stored.
     let mut bends = vec![(id, si, seg, t, dv)];
-    for (id, si, seg, reversed) in reshaped_with(p, C)? {
+    for (id, si, seg, reversed) in reshaped_with(s, p, C)? {
         if listed.insert((id, si, seg)) {
             bends.push((id, si, seg, if reversed { 1.0 - t } else { t }, dv));
         }

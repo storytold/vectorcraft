@@ -204,9 +204,18 @@ pub(crate) fn toggle_anchors(cx: &ToolContext, id: NodeId, anchor: AnchorRef, to
         return vec![toggle];
     }
     // The end of a picked segment isn't a selected anchor: the click selects it.
-    let selected =
-        in_selection(cx, id) && !cx.selection.segments.contains_key(&id) && cx.selection.partial(id).is_none_or(|set| set.contains(&anchor));
-    if !selected {
+    let has = |id: NodeId, r: &AnchorRef| {
+        in_selection(cx, id) && !cx.selection.segments.contains_key(&id) && cx.selection.partial(id).is_none_or(|set| set.contains(r))
+    };
+    let selected = has(id, &anchor);
+    if selected {
+        // Taking an anchor out of a path lets its picked segments go, so a path without the anchor
+        // is left alone.
+        anchors.retain(|other, set| {
+            set.retain(|r| has(*other, r));
+            !set.is_empty()
+        });
+    } else {
         anchors.retain(|other, _| *other == id || !whole(cx, *other));
     }
     // A path selected itself changes with the others in one command, so each shape keeps or loses the
