@@ -676,6 +676,7 @@ fn fidelity_warning(f: &Format) -> Option<String> {
 #[derive(Clone)]
 pub struct SaveJob {
     plan: SavePlan,
+    _document_fonts: Option<Arc<crate::cmd::documentfonts::DocumentFonts>>,
     /// The document as written (with the view to reopen at, links relative to the file).
     doc: Arc<Document>,
     /// The encoder's params.
@@ -1137,6 +1138,7 @@ fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: Sav
     let link_paths = (st.path.clone(), st.links_from.clone());
     Ok(SaveJob {
         plan,
+        _document_fonts: st.document_fonts(),
         doc,
         params,
         recording_options,

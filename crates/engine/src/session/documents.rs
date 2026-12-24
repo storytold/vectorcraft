@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, TextObject};
 use vectorcraft_render::effects::stroke;
 
@@ -202,6 +202,7 @@ impl Session {
             reading: false,
             place_hand_off: None,
             image_only: std::cell::Cell::new(None),
+            vector_only: std::cell::Cell::new(None),
             queue_hand_off: None,
             place_queue_roots: None,
             place_queue_loads: 0,
@@ -294,6 +295,29 @@ impl Session {
 
     pub fn active_index(&self) -> Option<usize> {
         self.active
+    }
+
+    /// The index of the open document whose own file ([`DocState::path`]) `is_file` accepts: the
+    /// active document when it is one of them, else the first.
+    pub fn index_of_file(&self, is_file: impl Fn(&str) -> bool) -> Option<usize> {
+        let from_file = |st: &DocState| st.path.as_deref().is_some_and(&is_file);
+        self.active.filter(|&i| self.docs.get(i).is_some_and(from_file)).or_else(|| self.docs.iter().position(from_file))
+    }
+
+    /// What opening a file answers when it brings the open document `index` to the front instead
+    /// of reading the file: `activated: true` with the keys of `document.open`'s result that
+    /// describe the document. `restored` and the link reports belong to a read, so they are left
+    /// out. `None`: no such document.
+    pub fn activated_reply(&self, index: usize) -> Option<Value> {
+        let st = self.docs.get(index)?;
+        Some(json!({
+            "index": index,
+            "title": st.title(),
+            "fileInfoTitle": st.doc.info_title(),
+            "format": st.format,
+            "warnings": [],
+            "activated": true,
+        }))
     }
 
     pub fn active(&self) -> Option<&DocState> {
@@ -494,17 +518,23 @@ impl Session {
     /// holds for the type in symbol definitions, pattern tiles, graph designs and opacity masks too,
     /// not only in the layers (#1738).
     pub(crate) fn refresh_text_bounds(doc: &mut Document) -> Vec<String> {
+        Self::refresh_text_bounds_after_font_load(doc, false)
+    }
+
+    /// Refresh text bounds before opening, including already measured type when fonts were loaded.
+    pub(crate) fn refresh_text_bounds_after_font_load(doc: &mut Document, fonts_loaded: bool) -> Vec<String> {
         // The document is not open yet: the limit set is another document's.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
-        let mut warnings = Self::refresh_text_bounds_keeping_wrap(doc);
+        let mut warnings = Self::refresh_text_bounds_keeping_wrap(doc, fonts_loaded);
         if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
             warnings.push(warning.into());
         }
         warnings
     }
 
-    /// [`Session::refresh_text_bounds`] with area type left in the wrap shapes it is stored with.
-    pub(crate) fn refresh_text_bounds_keeping_wrap(doc: &mut Document) -> Vec<String> {
+    /// [`Session::refresh_text_bounds_after_font_load`] with area type left in the wrap shapes it is
+    /// stored with.
+    pub(crate) fn refresh_text_bounds_keeping_wrap(doc: &mut Document, fonts_loaded: bool) -> Vec<String> {
         // The document is not open yet: the limit set is another document's.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
         // The fonts files carried for their type draw it ([`vectorcraft_doc::FileFonts`]).
@@ -513,7 +543,11 @@ impl Session {
         doc.resolve_inline_art();
         let mut uncached = |t: &TextObject| t.cached_bounds.is_none();
         for tree in text_trees_mut(doc) {
-            each_text_where(tree, &mut uncached, &mut cmd::typecmd::refresh_bounds_for_first_frame);
+            if fonts_loaded {
+                remeasure_tree(tree);
+            } else {
+                each_text_where(tree, &mut uncached, &mut cmd::typecmd::refresh_bounds_for_first_frame);
+            }
         }
         // The symbols' type is measured now: the inline graphics showing those symbols take their
         // art's measured size, a symbol's type before the type that shows that symbol inline.
@@ -831,6 +865,8 @@ impl Session {
         st.view = old.view.clone();
         st.new_type_attrs.clone_from(old.chosen_new_type_attrs());
         st.layers_open = old.layers_open.clone();
+        // The fonts from the files that came with the document stay in use.
+        st.document_fonts = old.document_fonts.clone();
         let old = std::mem::replace(&mut self.docs[index], st);
         if let Some(stash) = &mut self.batch_stash {
             stash.docs.push(old);
@@ -914,6 +950,8 @@ impl Session {
             self.forget_concept_jobs(uid);
             self.font_reflow_selection_lost.remove(&uid);
         }
+        // Fonts from the document's own files that another open document is drawn in stay with that one.
+        cmd::documentfonts::hand_over(&mut self.docs, index);
         let old = self.docs.remove(index);
         if let Some(stash) = &mut self.batch_stash {
             stash.docs.push(old);
