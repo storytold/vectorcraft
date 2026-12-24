@@ -8277,10 +8277,14 @@ The Selection, Direct Selection and Group Selection tools pick a guide within th
 (an anchor on it comes first with Direct Selection), and drag the selected guides: `mods.alt` copies them,
 `mods.shift` snaps the dragged guide to the ruler's ticks, and otherwise it snaps to whole pixels, the grid or, with
 Smart Guides, the edges, centres (so the sides' midpoints) and anchors of the art and of the artboards; with Smart
-Guides off, View › Snap to Point pulls it onto anchors. In the desktop app a guide dragged out of a ruler snaps the
-same way and is made where it is released over the canvas (with the Artboard tool, as an artboard guide of the
-active artboard), a guide dropped off the canvas onto its ruler is deleted, and hidden guides (View › Guides › Hide
-Guides) can't be picked. An artboard guide is picked, drawn and snapped to across its artboard only.
+Guides off, View › Snap to Point pulls it onto anchors. A drag starts at the first `drag` event 3 screen pixels or
+more from the press; without one, the `up` event counts as a click, wherever it is. A drag that ends anywhere but on
+the guide's ruler places the guides with the position and `mods` of its `up` event, and the undo step is Copy Guide or
+Move Guide by whether Alt is down then. An angled guide has no ruler, so its drag places the guides wherever it ends.
+In the desktop app a guide dragged out of a ruler snaps the same way and is made where it is
+released over the canvas (with the Artboard tool, as an artboard guide of the active artboard), a horizontal or
+vertical guide dropped off the canvas onto its ruler is deleted (undo step Delete Guide), or, with Alt down, stays
+where it was with no copy and no undo step, and hidden guides (View › Guides › Hide Guides) can't be picked. An artboard guide is picked, drawn and snapped to across its artboard only.
 Preferences › Guides & Grid › Artboard Guides with Cmd/Ctrl + Ruler Drag (`cmdRulerDragArtboardGuides`, off by
 default) is VectorCraft's own option. With it on, Cmd/Ctrl held when a drag leaves a ruler makes the guide an artboard
 guide of the active artboard, with any tool but the Artboard tool, and with the Artboard tool a canvas guide. The key
