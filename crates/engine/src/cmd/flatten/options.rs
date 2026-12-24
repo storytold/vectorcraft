@@ -235,9 +235,9 @@ impl FlattenOptions {
     /// The visible images under object `root` of `d` (itself included) that
     /// [`Self::keeps_overprinting_colorize`] accepts under `white`, added to `out` with their image
     /// keys. Hidden objects and everything inside them are left out, and so are images inside a
-    /// knockout group or a clip group or clipping layer, the groups and layers around `root`
-    /// included: those stay transparency, which knocks out and clips as the groups do. `pixels`:
-    /// as [`Self::keeps_overprinting_colorize`] says.
+    /// knockout group, a blend object whose steps knock each other out, a clip group or a clipping
+    /// layer, the groups and layers around `root` included: those stay transparency, which knocks
+    /// out and clips as the groups do. `pixels`: as [`Self::keeps_overprinting_colorize`] says.
     pub(crate) fn overprinting_colorize_of(
         &self,
         d: &Document,
@@ -250,7 +250,7 @@ impl FlattenOptions {
         let ancestry = d.ancestry(root).unwrap_or_default();
         let (mut knockout, mut inside) = (false, false);
         for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| d.node(*id)) {
-            knockout = a.knocks_out(knockout);
+            knockout = members_knock_out(a, knockout);
             inside |= knockout || a.clips();
         }
         self.overprinting_colorize_under(d, n, white, (knockout, inside), pixels, out);
@@ -277,7 +277,7 @@ impl FlattenOptions {
         {
             out.insert(n.id, im.key.clone());
         }
-        let knockout = n.knocks_out(knockout);
+        let knockout = members_knock_out(n, knockout);
         let inside = inside || knockout || n.clips();
         for c in n.children().into_iter().flatten() {
             self.overprinting_colorize_under(d, c, white, (knockout, inside), pixels, out);
@@ -320,6 +320,15 @@ impl FlattenOptions {
     /// Regions (a group rasterized whole is clipped to all of its regions).
     pub(crate) fn region_limit(&self) -> Option<usize> {
         (!self.clip_complex_regions && self.balance > 0.0 && self.balance < 100.0).then(|| 10f64.powf(self.balance / 20.0).floor() as usize)
+    }
+}
+
+/// Whether the members of `n`, in a group whose members knock each other out when `enclosing`, knock
+/// each other out: those of a knockout group, and the steps of a blend object whose knockout shows.
+fn members_knock_out(n: &Node, enclosing: bool) -> bool {
+    match n.kind {
+        NodeKind::Blend { .. } => n.knockout.resolve(enclosing) && vectorcraft_doc::blend::knockout_shows(n),
+        _ => n.knocks_out(enclosing),
     }
 }
 

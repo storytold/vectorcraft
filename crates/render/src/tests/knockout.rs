@@ -57,6 +57,92 @@ fn knockout_group_shows_the_top_object_over_the_backdrop() {
     }
 }
 
+/// The translucent steps of a blend object that knocks out hide the ones below them, with a drop
+/// shadow (here outside the page) on the blend as without one.
+#[test]
+fn a_blend_with_a_drop_shadow_keeps_its_steps_knocked_out() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+
+    for (knockout, want) in [(Knockout::On, [204, 204, 255, 255]), (Knockout::Off, [97, 0, 158, 255])] {
+        for shadow in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let (mut red, mut blue) = (half(&mut d, 10.0, (1.0, 0.0, 0.0)), half(&mut d, 40.0, (0.0, 0.0, 1.0)));
+            (red.opacity, blue.opacity) = (1.0, 0.2);
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+            let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(red), Arc::new(blue)], spec });
+            blend.knockout = knockout;
+            if shadow {
+                let params = serde_json::json!({"x": 300, "y": 0, "blur": 0});
+                blend.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });
+            }
+            d.insert(Some(d.layers[0].id), 0, blend).unwrap();
+            // All five steps cover the middle.
+            let got = render(&d).pixel(50, 50);
+            assert!(close(got, want), "knockout {knockout:?}, shadow {shadow}: {got:?}");
+        }
+    }
+}
+
+/// A blend object that knocks out, with `effect`, of `keys` with one step between them.
+fn blend_with_effect(d: &mut Document, keys: [Node; 2], effect: &str, params: serde_json::Value) -> Node {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.map(Arc::new).into(), spec });
+    blend.knockout = Knockout::On;
+    blend.appearance.effects.push(Effect { id: effect.into(), params, visible: true });
+    blend
+}
+
+/// The copies of a Repeat in the steps show through each other under a drop shadow too: each step
+/// is one element of the blend's knockout group.
+#[test]
+fn a_repeat_in_the_steps_of_a_blend_with_a_drop_shadow_is_one_element() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    for shadow in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        // A half-opaque square and its reflection, one on the other: 75% blue.
+        let mut mirrored = |opacity: f32| {
+            let source = vec![Arc::new(half(&mut d, 25.0, (0.0, 0.0, 1.0)))];
+            let kind = RepeatKind::Mirror { angle: 90.0, center: craft_geom::Point::new(50.0, 50.0) };
+            let mut n = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source }));
+            n.opacity = opacity;
+            n
+        };
+        let keys = [mirrored(0.5), mirrored(1.0)];
+        let mut blend = blend_with_effect(&mut d, keys, "stylize.dropShadow", serde_json::json!({"x": 300, "y": 0, "blur": 0}));
+        if !shadow {
+            blend.appearance.effects.clear();
+        }
+        d.insert(Some(d.layers[0].id), 0, blend).unwrap();
+        // Each step leaves a quarter of what is below it, and adds 75% of blue at its own opacity
+        // (50%, 75% and 100%): 91.4% in all.
+        let got = render(&d).pixel(50, 50);
+        assert!(close(got, [22, 22, 255, 255]), "shadow {shadow}: {got:?}");
+    }
+}
+
+/// The ink dots of a CMYK Vector Halftone on a blend object multiply, whatever the blend's
+/// knockout setting: the dots are not the blend's steps.
+#[test]
+fn the_ink_dots_of_a_halftoned_blend_do_not_knock_out() {
+    let pixels = [Knockout::On, Knockout::Off].map(|knockout| {
+        let mut d = Document::new(100.0, 100.0);
+        let mut key = |x: f64| {
+            let mut n = half(&mut d, x, (0.4, 0.2, 0.1));
+            n.opacity = 1.0;
+            n
+        };
+        let keys = [key(10.0), key(40.0)];
+        let mut blend = blend_with_effect(&mut d, keys, "addon.color.halftone", serde_json::json!({"mode": "cmyk", "frequency": 9}));
+        blend.knockout = knockout;
+        d.insert(Some(d.layers[0].id), 0, blend).unwrap();
+        render(&d).pixels
+    });
+    assert!(pixels[1].iter().any(|p| *p != 255), "the dots are drawn");
+    assert!(pixels[0] == pixels[1], "the knockout setting changed the dots");
+}
+
 #[test]
 fn opacity_defines_the_knockout_shape() {
     // The blue object's 50% opacity knocks out only half of the red below it.
