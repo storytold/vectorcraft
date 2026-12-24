@@ -193,6 +193,7 @@ impl VectorcraftApp {
                 grab: None,
                 kept_copy: false,
                 carry_target: None,
+                carry_cursor: None,
                 last_drag: None,
                 escaped_press: false,
                 press_selection: None,

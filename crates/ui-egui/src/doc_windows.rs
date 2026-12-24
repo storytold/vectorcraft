@@ -602,5 +602,7 @@ fn pressed_on_layer(ui: &egui::Ui) -> bool {
     at.is_some_and(|at| ui.ctx().layer_id_at(at) == Some(ui.layer_id()))
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod os_drag_tests;
 #[cfg(test)]
 mod tests;
