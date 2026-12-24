@@ -48,8 +48,9 @@ type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
 /// A piece of a mesh-warped image, a scale step, and the sides it stops at
 /// ([`Renderer::widened_piece`]).
 type WidenedKey = (usize, usize, Option<Sides>);
-/// The images of a knockout group, and the sides each of their pieces stops at.
-type WarpEdges = (Arc<WarpImages>, Arc<Vec<Sides>>);
+/// The images of a knockout group, held weakly (their pieces are freed when
+/// [`LiveCache::warp_images`] drops them), and the sides each of their pieces stops at.
+type WarpEdges = (Weak<WarpImages>, Arc<Vec<Sides>>);
 
 /// The pieces of mesh-warped images in a knockout group ([`Renderer::warp_images`]).
 pub(crate) struct WarpImages {
@@ -177,10 +178,10 @@ pub(crate) struct LiveCache {
     pub(crate) widened: FrameCache<WidenedKey, (Arc<Node>, Arc<Node>)>,
     /// The mesh-warped images of knockout groups, by the first piece in each group
     /// ([`Renderer::warp_images`]).
-    warp_images: FrameCache<usize, Arc<WarpImages>>,
+    pub(crate) warp_images: FrameCache<usize, Arc<WarpImages>>,
     /// The sides those images' pieces stop at, by the first piece in the group and scale step
     /// ([`Renderer::warp_edges`]).
-    warp_edges: FrameCache<(usize, usize), WarpEdges>,
+    pub(crate) warp_edges: FrameCache<(usize, usize), WarpEdges>,
     /// How many live objects [`Renderer::live_expanded`] evaluated and how many meshes
     /// [`Renderer::mesh_quads`] tessellated.
     #[cfg(test)]
@@ -767,12 +768,14 @@ impl Renderer {
         let (step, pixel) = pixel_step(f)?;
         let key = (Arc::as_ptr(images.pieces.first()?) as usize, step);
         if let Some(kept) = self.live.warp_edges.get(&key, self.stamp)
-            && Arc::ptr_eq(&kept.0, images)
+            && std::ptr::eq(kept.0.as_ptr(), Arc::as_ptr(images))
         {
             return Some(kept.1.clone());
         }
         let sides = Arc::new(crate::effects::warp_pieces_edge_over(&images.pieces, &images.image_of, SPREAD * pixel));
-        self.live.warp_edges.insert(key, (images.clone(), sides.clone()), sides.len() * size_of::<Sides>(), self.stamp);
+        // The weak reference keeps the allocation of the images, without their pieces and outlines.
+        let bytes = size_of::<WarpEdges>() + size_of::<WarpImages>() + sides.len() * size_of::<Sides>();
+        self.live.warp_edges.insert(key, (Arc::downgrade(images), sides.clone()), bytes, self.stamp);
         Some(sides)
     }
 
