@@ -1683,35 +1683,77 @@ fn a_coarser_glow_or_shadow_reaches_as_far_round_a_members_effect() {
     }
 }
 
-/// A hairline thinner than half a pixel casts as dense a shadow from a coarser raster as from one
-/// at full size: the least width it is drawn at doesn't grow with the raster's pixels.
+/// A page with a group round a horizontal hairline from (30, 40) to (70, 40), thinner than half a
+/// pixel and with the effects `own`: the group casts a shadow 20 pt below it.
+fn group_shadow_of_a_hairline(own: Vec<Effect>) -> (Document, vectorcraft_doc::NodeId) {
+    let mut d = Document::new(100.0, 100.0);
+    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.02);
+    let mut line = Node::path(d.alloc_id(), shapes::line(Point::new(30.0, 40.0), Point::new(70.0, 40.0)), stroke);
+    line.appearance.effects = own;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(line)]);
+    let shadow = json!({"mode": "normal", "opacity": 100, "x": 0, "y": 20, "blur": 3});
+    group.appearance.effects = vec![Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true }];
+    let (id, layer) = (group.id, d.layers[0].id);
+    d.insert(Some(layer), 0, group).unwrap();
+    (d, id)
+}
+
+/// A shadow of a hairline's own, tight around it.
+fn tight_shadow() -> Effect {
+    Effect { id: "stylize.dropShadow".into(), params: json!({"mode": "normal", "opacity": 100, "x": 0, "y": 0, "blur": 1}), visible: true }
+}
+
+/// A blur of a hairline's own.
+fn slight_blur() -> Effect {
+    Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true }
+}
+
+/// A hairline thinner than half a pixel, plain or with an effect of its own, casts as dense a
+/// shadow from a coarser raster as from one at full size: the least width it is drawn at doesn't
+/// grow with the raster's pixels.
 #[test]
 fn a_hairlines_coarser_shadow_is_as_dense_as_at_full_size() {
     use super::renderer::SHADOW_PIXEL_BUDGET;
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let mut d = Document::new(100.0, 100.0);
-    let line = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.02);
-    let mut n = Node::path(d.alloc_id(), shapes::line(Point::new(30.0, 40.0), Point::new(70.0, 40.0)), line);
-    n.appearance.effects = vec![Effect {
-        id: "stylize.dropShadow".into(),
-        params: json!({"mode": "normal", "opacity": 100, "x": 0, "y": 20, "blur": 3}),
-        visible: true,
-    }];
-    let layer = d.layers[0].id;
-    d.insert(Some(layer), 0, n).unwrap();
-    // The raster's scale, and how much darker than the page the middle of the shadow is.
-    let drawn = |budget: f64| {
-        let kept = SHADOW_PIXEL_BUDGET.replace(budget);
+    for (label, own) in [("plain", vec![]), ("with a shadow", vec![tight_shadow()]), ("blurred", vec![slight_blur()])] {
+        let (d, id) = group_shadow_of_a_hairline(own);
+        // The raster's scale, and how much darker than the page the middle of the shadow is.
+        let drawn = |budget: f64| {
+            let kept = SHADOW_PIXEL_BUDGET.replace(budget);
+            let mut r = Renderer::new();
+            let image = r.render(&d, 400, 400, Affine::scale(4.0), &opts);
+            SHADOW_PIXEL_BUDGET.set(kept);
+            let scale = r.shadows.values().find(|e| e.node.id() == id).unwrap().scale;
+            (scale, WHITE - (220..260).map(|y| lum(image.pixel(200, y))).min().unwrap())
+        };
+        let ((full, dense), (coarse, coarse_dense)) = (drawn(SHADOW_PIXEL_BUDGET.get()), drawn(4_000.0));
+        assert!(full == 1.0 && coarse > 1.0, "{label}: scales {full} and {coarse}");
+        assert!(dense > 9, "{label}: the shadow shows: {dense}");
+        assert!(coarse_dense * 2 < dense * 3, "{label}: {dense} at full size, {coarse_dense} coarser");
+        assert!(coarse_dense * 3 > dense * 2, "{label}: {dense} at full size, {coarse_dense} coarser");
+    }
+}
+
+/// The raster of a hairline's own shadow or blur made for its group's coarser silhouette at 800%,
+/// where the hairline itself is out of view, is not drawn at 400%, where the pixels are as large
+/// but the hairline's least width is another.
+#[test]
+fn a_members_raster_made_for_a_coarser_silhouette_is_made_again_at_another_zoom() {
+    use super::renderer::SHADOW_PIXEL_BUDGET;
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let at_400 = Affine::scale(4.0);
+    for (label, own) in [("shadow", tight_shadow()), ("blur", slight_blur())] {
+        let (d, id) = group_shadow_of_a_hairline(vec![own]);
         let mut r = Renderer::new();
-        let image = r.render(&d, 400, 400, Affine::scale(4.0), &opts);
-        SHADOW_PIXEL_BUDGET.set(kept);
-        let scale = r.shadows.values().next().unwrap().scale;
-        (scale, WHITE - (220..260).map(|y| lum(image.pixel(200, y))).min().unwrap())
-    };
-    let ((full, dense), (coarse, coarse_dense)) = (drawn(SHADOW_PIXEL_BUDGET.get()), drawn(4_000.0));
-    assert!(full == 1.0 && coarse > 1.0, "scales {full} and {coarse}");
-    assert!(dense > 9, "the shadow shows: {dense}");
-    assert!(coarse_dense * 2 < dense * 3, "{dense} at full size, {coarse_dense} coarser");
+        let budget = SHADOW_PIXEL_BUDGET.replace(12_000.0);
+        r.render(&d, 400, 400, Affine::translate((-200.0, -400.0)) * Affine::scale(8.0), &opts);
+        SHADOW_PIXEL_BUDGET.set(budget);
+        let group = r.shadows.values().find(|e| e.node.id() == id).unwrap();
+        assert!(group.scale == 2.0, "{label}: the silhouette is drawn at 400%: {}", group.scale);
+        assert_eq!(r.shadows.len() + r.pixel_fx.len(), 2, "{label}: the member's raster is kept");
+        let zoomed = r.render(&d, 400, 400, at_400, &opts);
+        assert!(zoomed.pixels == Renderer::new().render(&d, 400, 400, at_400, &opts).pixels, "{label}: 400% draws as a fresh render");
+    }
 }
 
 /// While interacting, a moved group draws the coarser glow round its member's shadow from the

@@ -384,9 +384,9 @@ pub(crate) struct Frame<'a> {
     /// Size of one of this frame's pixels in document units (of the full-size frame's: [`Self::coarser`]).
     pub(crate) px: f64,
     /// How many times larger than `px` this frame's pixels are: 1, except in the silhouette of a
-    /// shadow or glow made coarser to fit its budget. Art drawn there keeps the least stroke width
-    /// and the level of detail of the full-size frame (`px`), and the effects in it are measured in
-    /// the silhouette's own pixels ([`Self::on_own_pixels`]).
+    /// shadow or glow made coarser to fit its budget, and in what is drawn for it. Art drawn there
+    /// keeps the least stroke width and the level of detail of the full-size frame (`px`), and the
+    /// effects in it are measured in the silhouette's own pixels ([`Self::own_px`]).
     pub(crate) coarser: f64,
     pub(crate) opts: &'a RenderOptions,
     /// The order-independent fingerprint of `opts.hidden`, shared by this frame's raster lookups.
@@ -422,14 +422,12 @@ pub(crate) fn source_symbols_read() -> usize {
     SOURCE_SYMBOLS_READ.with(std::cell::Cell::get)
 }
 
-impl<'a> Frame<'a> {
-    /// This frame with `px` the size of its own pixels, as raster effects measure their blurs.
-    pub(crate) fn on_own_pixels(&self) -> Frame<'a> {
-        Frame { px: self.px * self.coarser, coarser: 1.0, ..*self }
-    }
-}
-
 impl Frame<'_> {
+    /// The size of this frame's own pixels in document units, which raster effects measure in.
+    pub(crate) fn own_px(&self) -> f64 {
+        self.px * self.coarser
+    }
+
     pub(crate) fn source_symbol(&self, name: &str) -> Option<&vectorcraft_doc::Symbol> {
         let symbols = self.unseparated?;
         #[cfg(test)]
