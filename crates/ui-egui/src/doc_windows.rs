@@ -28,10 +28,10 @@ use crate::state::View;
 
 mod views;
 pub(crate) use views::{
-    Views, Win, close_current, close_window, current, label, new_window, retain as retain_views, show_window, unfit_all, view, view_by_id_mut,
+    Views, Win, close_current, close_window, current, find, label, new_window, retain as retain_views, show_window, unfit_all, view, view_by_id_mut,
     view_mut, windows,
 };
-use views::{find, key, window_param};
+use views::{key, window_param};
 
 /// Where a torn-off document's window opens: this far up and left of the pointer, so the pointer
 /// is over its title bar.

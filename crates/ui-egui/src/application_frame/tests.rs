@@ -402,7 +402,15 @@ fn a_documents_window_is_known_until_the_document_closes() {
     window.settle();
     window.run("file.close", json!({})).unwrap();
     window.settle();
-    assert_eq!(documents.iter().filter(|key| window.app.keeps_document_window(**key)).count(), 1);
+    let known = |window: &Window| documents.iter().filter(|key| window.app.keeps_document_window(**key)).count();
+    assert_eq!(known(&window), 1);
+    // Closed during a full-screen mode, its window does not open again.
+    window.app.ui.screen_mode = 2;
+    window.settle();
+    assert_eq!(known(&window), 1);
+    window.run("file.close", json!({})).unwrap();
+    assert!(window.app.session.documents().is_empty());
+    assert_eq!(known(&window), 0, "the closed document's window waits for the end of the mode");
 }
 
 /// The bars stay in front of the documents while an icon column's panel shows in its flyout.

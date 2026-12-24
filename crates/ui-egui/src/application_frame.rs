@@ -206,10 +206,11 @@ impl VectorcraftApp {
     }
 
     /// Whether the document window `key` ([`DocumentOsWindow::key`]) is open, or opens again when a full-screen
-    /// mode ends.
+    /// mode ends. The window of a document that has closed does not.
     pub fn keeps_document_window(&self, key: u32) -> bool {
         let shelved = self.frame.shelved.iter().map(|shelved| &shelved.window);
-        self.ui.floating.iter().chain(shelved).any(|window| window.number == key)
+        let open = |window: &crate::doc_windows::DocWindow| crate::doc_windows::find(self, (window.uid, window.view)).is_some();
+        self.ui.floating.iter().chain(shelved).any(|window| window.number == key && open(window))
     }
 
     /// Follows the host at the start of the main window's pass: `fullscreen` while the OS shows the
