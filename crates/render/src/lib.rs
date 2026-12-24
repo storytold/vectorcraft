@@ -462,8 +462,9 @@ pub struct Renderer {
     /// piece's outline in the document: all that shows of the image. It stays until the piece is
     /// done, because a knockout group draws the image twice.
     piece_clip: Option<BezPath>,
-    /// The kept tiles that the tiny pieces of the bent image last drawn in this frame share.
-    kept_tiles: Option<renderer::KeptTiles>,
+    /// The kept tiles that the tiny pieces of the bent images in this frame share, one for each level
+    /// of an image: neighboring pieces can draw from different levels.
+    kept_tiles: Vec<renderer::KeptTiles>,
     /// The address of the document whose page is being drawn ([`Self::draw_page`]), 0 when none:
     /// images are drawn as stacks only there ([`Self::stack_of`]).
     stacked_page: usize,

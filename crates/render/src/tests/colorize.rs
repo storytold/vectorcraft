@@ -3194,6 +3194,15 @@ fn tiny_pieces_of_a_bent_image_share_its_pixels() {
     }
 }
 
+/// A bent image of 2500 × 2100 pixels that its 8 × 8 cells draw a few pixels across, from (-10.5,
+/// 146.4) to (8.25, 162.15). `shade` makes its pixels its own, so that no other test keeps them.
+fn tiny_bent(shade: fn(u8) -> u8) -> Document {
+    let (w, h) = (2500, 2100);
+    let gray = wave(w, h, false).into_iter().map(shade).collect();
+    let bend = Bend { map: |p| craft_geom::Point::new(p.x * 0.03 - 6.0, p.y * 0.03 + 150.0), masked: false, pixelated: false };
+    bent(image::GrayImage::from_raw(w, h, gray).unwrap().into(), bend, Some(false))
+}
+
 /// Zoomed far out from a view that made only the tiles in it, a frame of kept images draws the pieces
 /// over those tiles from one picture of them, whatever other tiles are missing.
 #[test]
@@ -3201,10 +3210,7 @@ fn tiny_pieces_of_a_bent_image_draw_from_its_kept_tiles() {
     // GUARDS: the canvas showed a gray box for a tiny piece until its image was made whole.
     use crate::images::WINDOW_PIXELS;
     let (w, h) = (2500, 2100);
-    // Its own image: no other test keeps it whole.
-    let gray = wave(w, h, false).into_iter().map(|g| 255 - g).collect();
-    let bend = Bend { map: |p| craft_geom::Point::new(p.x * 0.03 - 6.0, p.y * 0.03 + 150.0), masked: false, pixelated: false };
-    let d = bent(image::GrayImage::from_raw(w, h, gray).unwrap().into(), bend, Some(false));
+    let d = tiny_bent(|g| 255 - g);
     // Neither the first column of tiles nor the last row: the image ends at 162 pt, this view at 156.
     let zoomed = Affine::scale(40.0) * Affine::translate((0.0, -146.0));
     WINDOW_PIXELS.with(|n| n.set(0));
@@ -3219,5 +3225,30 @@ fn tiny_pieces_of_a_bent_image_draw_from_its_kept_tiles() {
     let want = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &RenderOptions::default());
     // The pieces below reach the last row of tiles.
     let off = unlike(&r, |x, y| if y < 159 { want.pixel(x, y) } else { r.pixel(x, y) });
+    assert!(off < ON_EDGES, "{off} pixels differ");
+}
+
+/// Pieces that find their kept tiles at different levels share one picture for each level, however
+/// often the drawing switches between them.
+#[test]
+fn tiny_pieces_of_a_bent_image_share_the_kept_tiles_of_each_level() {
+    // GUARDS: each switch of level put the tiles together again, and the frame held every copy.
+    use crate::images::KEPT_WINDOW_PIXELS;
+    let (w, h) = (2500, 2100);
+    let d = tiny_bent(|g| 255 - g / 2);
+    // Full size tiles, then half size ones only under the last column of cells. Each row of cells is
+    // drawn from left to right.
+    let zoomed = |scale: f64, x: f64| Affine::scale(scale) * Affine::translate((-x, -146.0));
+    Renderer::new().render(&d, 640, 400, zoomed(40.0, 0.0), &RenderOptions::default());
+    let mips = RenderOptions { image_mips: true, ..Default::default() };
+    Renderer::new().render(&d, 200, 740, zoomed(53.0, 5.0), &mips);
+    KEPT_WINDOW_PIXELS.with(|n| n.set(0));
+    let r = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &RenderOptions { kept_images_only: true, ..mips });
+    let held = KEPT_WINDOW_PIXELS.with(std::cell::Cell::get);
+    assert!(held > (w - 1024) * h, "both levels are drawn: {held} pixels");
+    assert!(held <= w * h, "each level once: {held} pixels");
+    let want = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &RenderOptions::default());
+    // The cells drawn from the full size tiles, above the last row.
+    let off = unlike(&r, |x, y| if x < 5 && y < 159 { want.pixel(x, y) } else { r.pixel(x, y) });
     assert!(off < ON_EDGES, "{off} pixels differ");
 }

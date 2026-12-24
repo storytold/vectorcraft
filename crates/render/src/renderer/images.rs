@@ -831,8 +831,8 @@ pub(crate) struct KeptTiles {
 
 /// A retained whole level or all its derived tiles that show ([`visible_tiles`]), without
 /// decoding or conversion. Tiny areas ([`Window::tiny`]) are drawn only in a frame of kept
-/// images (not `touch`), from `shared`: made for the first of them and again, larger, for one that
-/// needs other tiles.
+/// images (not `touch`), from `shared`, one for each level: made for the first of them and
+/// again, larger, for one that needs other tiles.
 fn kept_level(
     f: &Frame,
     (im, area): (&vectorcraft_doc::ImageObject, Option<&BezPath>),
@@ -840,7 +840,7 @@ fn kept_level(
     (w, h): (u16, u16),
     level: u8,
     touch: bool,
-    shared: &mut Option<KeptTiles>,
+    shared: &mut Vec<KeptTiles>,
 ) -> Option<Shown> {
     let key = images::ImageKey { mip: level, ..key.clone() };
     if let Some(pm) = lookup(&key, touch) {
@@ -853,7 +853,7 @@ fn kept_level(
         // A frame that makes pixels makes the whole level instead ([`in_view`]).
         return None;
     }
-    let made = shared.as_ref().filter(|made| tiny && made.key == key);
+    let made = shared.iter().find(|made| tiny && made.key == key);
     if let Some(made) = made.filter(|made| window.tiles().all(|tile| made.tiles.contains(&tile))) {
         return Some(Shown { pm: made.pm.clone(), level, at: made.window.at });
     }
@@ -882,7 +882,8 @@ fn kept_level(
     }
     let (pm, at) = (Arc::new(out), window.at);
     if tiny {
-        *shared = Some(KeptTiles { key, tiles: tiles.into_iter().map(|(tile, _)| tile).collect(), window, pm: pm.clone() });
+        shared.retain(|made| made.key != key);
+        shared.push(KeptTiles { key, tiles: tiles.into_iter().map(|(tile, _)| tile).collect(), window, pm: pm.clone() });
     }
     Some(Shown { pm, level, at })
 }
