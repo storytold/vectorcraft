@@ -15,7 +15,7 @@ use super::lex::Lexer;
 use super::obj::{Obj, Op, PsError, Res, Shared, VALUES_COPIED};
 
 /// An interpreter that has run `src`, with the operands it left.
-fn after(src: &[u8]) -> Interp<'_> {
+pub(super) fn after(src: &[u8]) -> Interp<'_> {
     let mut doc = Document::new(100.0, 100.0);
     doc.layers.clear();
     let page = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);

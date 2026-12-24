@@ -57,6 +57,8 @@ mod tests;
 #[cfg(test)]
 mod tests_cid;
 #[cfg(test)]
+mod tests_color_spaces;
+#[cfg(test)]
 mod tests_composite;
 #[cfg(test)]
 mod tests_fontnames;
