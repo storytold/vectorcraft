@@ -120,6 +120,59 @@ fn a_save_leaves_the_workspace_the_person_saved_under_its_name() {
     assert!(app.session.script_report().unwrap()["workspaceError"].is_string());
 }
 
+/// The script's A B is a-b in its copy. The person's A-B, saved meanwhile, takes that id, so the
+/// script's save and the delete by the id that rests on it are left out.
+#[test]
+fn a_delete_by_id_leaves_the_workspace_the_person_saved_under_that_id() {
+    let mut app = app();
+    start(&mut app, "vc.log([app.saveWorkspace('A B'), app.switchWorkspace('Essentials'), app.deleteWorkspace('a-b')]);");
+    app.run("window.workspace.new", json!({"name": "A-B"})).unwrap();
+    app.run("window.workspace", json!({"name": "Essentials"})).unwrap();
+    assert_eq!(find(&app.ui, "A-B").map(|w| w.id.as_str()), Some("a-b"));
+    let before = app.ui.workspaces.clone();
+    finish(&mut app);
+    assert_eq!(log(&app), json!([[true, true, true]]));
+    assert_eq!(app.ui.workspaces, before);
+    assert!(app.session.script_report().unwrap()["workspaceError"].is_string());
+}
+
+/// The script's A B and A_B are a-b-2 and a-b-3 in its copy, beside the person's A-B. Once the person
+/// deletes A-B they would be a-b and a-b-2, and the script's delete of a-b-2 would act on A_B.
+#[test]
+fn a_save_is_left_out_when_its_workspace_would_get_another_id() {
+    let mut app = app();
+    app.run("window.workspace.new", json!({"name": "A-B"})).unwrap();
+    app.run("window.workspace", json!({"name": "Essentials"})).unwrap();
+    start(&mut app, "vc.log([app.saveWorkspace('A B'), app.saveWorkspace('A_B'), app.switchWorkspace('Essentials'), app.deleteWorkspace('a-b-2')]);");
+    app.run("window.workspace.delete", json!({"name": "A-B"})).unwrap();
+    let before = app.ui.workspaces.clone();
+    finish(&mut app);
+    assert_eq!(log(&app), json!([[true, true, true, true]]));
+    assert_eq!(app.ui.workspaces, before);
+    assert!(app.session.script_report().unwrap()["workspaceError"].is_string());
+}
+
+/// A renamed workspace keeps its id, which switches to it and deletes it as its name does. A name to
+/// save is refused when the id its workspace would get is another workspace's name.
+#[test]
+fn a_script_names_a_workspace_by_its_id() {
+    let mut app = app();
+    for (name, to) in [("Mine", "Keep"), ("Seed", "a-b")] {
+        app.run("window.workspace.new", json!({"name": name})).unwrap();
+        app.run("window.workspace.rename", json!({"name": name, "to": to})).unwrap();
+    }
+    start(
+        &mut app,
+        "vc.log([app.switchWorkspace('Mine'), app.saveWorkspace('A B'), app.switchWorkspace('Essentials'), app.deleteWorkspace('Mine'),\
+         app.switchWorkspace('Keep')]);",
+    );
+    finish(&mut app);
+    assert_eq!(log(&app), json!([[true, false, true, true, false]]));
+    assert!(find(&app.ui, "Keep").is_none());
+    assert!(find(&app.ui, "A B").is_none());
+    assert_eq!(current_name(&app.ui), "Essentials");
+}
+
 /// The person saves Mine again, or deletes it and makes another Mine, while a script that acts on it
 /// runs: the script's change and the ones after it are left out.
 #[test]

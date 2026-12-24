@@ -575,9 +575,9 @@ fn keep_toolbars_and_units(ui: &mut UiState) {
     }
 }
 
-/// The name a workspace saved as `name` in `set` gets, and the id of the user workspace it would
-/// replace, or why `set` refuses the name.
-fn savable(set: &WorkspaceSet<String>, name: &str) -> Result<(String, Option<String>), String> {
+/// The name a workspace saved as `name` in `set` gets, the id of the user workspace it would replace
+/// and the id it gets, or why `set` refuses the name.
+fn savable(set: &WorkspaceSet<String>, name: &str) -> Result<(String, Option<String>, String), String> {
     let (name, existing) = set.check_name(name).map(|(n, e)| (n.to_owned(), e.map(str::to_owned))).map_err(|e| refusal(e, name.trim()))?;
     if resolve(set, &name).is_some_and(|w| Some(w.id.as_str()) != existing.as_deref()) {
         return Err("This workspace name is not available".into());
@@ -587,12 +587,12 @@ fn savable(set: &WorkspaceSet<String>, name: &str) -> Result<(String, Option<Str
     if resolve(set, &id).is_some_and(|w| w.id != id) {
         return Err("This workspace name is not available".into());
     }
-    Ok((name, existing))
+    Ok((name, existing, id))
 }
 
 /// Save the current layout as `name` (replacing a user workspace of that name) and make it current.
 pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
-    let (name, existing) = savable(&ui.workspaces.set, name)?;
+    let (name, existing, _) = savable(&ui.workspaces.set, name)?;
     // The workspace left keeps its toolbars and units, which the one saved starts with a copy of.
     if existing.as_deref() != Some(ui.workspaces.set.current.as_str()) {
         keep_toolbars_and_units(ui);
@@ -788,7 +788,7 @@ struct ScriptCopy {
 impl ScriptWorkspaces for ScriptCopy {
     fn change(&mut self, call: WorkspaceCall) -> Option<WorkspaceChange> {
         let set = &mut self.set;
-        let id = acts_on(set, &call).ok()?;
+        let (id, new_id) = acts_on(set, &call).ok()?;
         let saved = id.as_ref().filter(|id| !self.own.contains(*id)).map(|id| self.saves.of(id));
         match (&call, &id) {
             (WorkspaceCall::Save(name), _) => {
@@ -799,17 +799,17 @@ impl ScriptWorkspaces for ScriptCopy {
             (WorkspaceCall::Switch(_) | WorkspaceCall::Delete(_), None) => return None,
             (WorkspaceCall::Reset, _) => {}
         }
-        Some(WorkspaceChange { call, id, saved })
+        Some(WorkspaceChange { call, id, new_id, saved })
     }
 }
 
 /// The id of the workspace `call` acts on in `set`, `None` when there is none (a save under a new
-/// name), or why `set` refuses the name to save.
-fn acts_on(set: &WorkspaceSet<String>, call: &WorkspaceCall) -> Result<Option<String>, String> {
+/// name), and the id a new workspace of that save gets, or why `set` refuses the name to save.
+fn acts_on(set: &WorkspaceSet<String>, call: &WorkspaceCall) -> Result<(Option<String>, Option<String>), String> {
     match call {
-        WorkspaceCall::Save(name) => savable(set, name).map(|(_, existing)| existing),
-        WorkspaceCall::Switch(key) | WorkspaceCall::Delete(key) => Ok(resolve(set, key).map(|w| w.id.clone())),
-        WorkspaceCall::Reset => Ok(Some(set.current.clone())),
+        WorkspaceCall::Save(name) => savable(set, name).map(|(_, existing, id)| if existing.is_some() { (existing, None) } else { (None, Some(id)) }),
+        WorkspaceCall::Switch(key) | WorkspaceCall::Delete(key) => Ok((resolve(set, key).map(|w| w.id.clone()), None)),
+        WorkspaceCall::Reset => Ok((Some(set.current.clone()), None)),
     }
 }
 
@@ -827,8 +827,9 @@ pub(crate) fn for_script(ui: &UiState) -> Box<dyn ScriptWorkspaces> {
 
 /// Makes the changes the run that ended made to its copy, in order. The workspaces can have changed
 /// since the run started: the first change that can no longer be made, or that would act on another
-/// workspace or on one the person saved again or renamed, is left out with the ones after it, which
-/// may rest on it. The status bar and the run's report then show why. → that error.
+/// workspace or on one the person saved again or renamed, or whose new workspace would get another id
+/// than in the copy, is left out with the ones after it, which may rest on it. The status bar and the
+/// run's report then show why. → that error.
 pub(crate) fn apply_script_changes(app: &mut VectorcraftApp) -> Option<String> {
     let changes = app.session.take_script_workspace_changes();
     let error = changes.iter().find_map(|change| apply_script_change(app, change).err())?;
@@ -838,9 +839,9 @@ pub(crate) fn apply_script_changes(app: &mut VectorcraftApp) -> Option<String> {
 }
 
 fn apply_script_change(app: &mut VectorcraftApp, change: &WorkspaceChange) -> Result<(), String> {
-    let id = acts_on(&app.ui.workspaces.set, &change.call)?;
+    let (id, new_id) = acts_on(&app.ui.workspaces.set, &change.call)?;
     let saved_again = id.as_ref().zip(change.saved).is_some_and(|(id, saved)| app.ui.workspace_saves.of(id) != saved);
-    if id != change.id || saved_again {
+    if id != change.id || new_id != change.new_id || saved_again {
         return Err("The workspaces changed while the script ran, so its other changes to them were left out".into());
     }
     match &change.call {

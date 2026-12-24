@@ -8,7 +8,8 @@
 //!   run ends without an error, and a run that fails or is stopped changes no workspace.
 //! - They give `true` when the change can be made and `false`, with nothing changed, when it
 //!   cannot: no workspace has the name to switch to or delete, the name to save is a built-in
-//!   workspace's or another workspace's id, or the workspace to delete is built in or current.
+//!   workspace's or another workspace's id, the id the new workspace would get is another
+//!   workspace's name, or the workspace to delete is built in or current.
 //! - A name is read as Window › Workspace's commands read it: in any case, without the spaces
 //!   around it, and a workspace's id names it too. Saving under the name of a saved workspace
 //!   replaces it, and the workspace saved becomes the current one.

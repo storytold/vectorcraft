@@ -5229,12 +5229,17 @@ through `$`:
   makes the changes in order when the run ends without an error, so a saved workspace holds the panels and bars as they
   are then; a run that fails or is stopped changes no workspace. A call gives `true` when the change can be made, and
   `false`, with nothing changed, when no workspace has the name to switch to or delete, the name to save is a built-in
-  workspace's or is another workspace's id, or the workspace to delete is built in or current. When the person changes
-  the workspaces while the script runs, the first change that can no longer be made, or that would act on another
-  workspace than the one the script changed, is left out with the ones after it; the status bar and `workspaceError`
-  in the run's report say why. A workspace the person saved again under its name, or renamed, counts as another one.
-  Names are read in any case and without the spaces around them, and saving under a saved workspace's name replaces
-  it. A name that is not a string throws a `TypeError`, an empty one an error, and one of more than 4,096 bytes a
+  workspace's or is another workspace's id, the id the new workspace would get is another workspace's name (`A B` gets
+  the id `a-b`), or the workspace to delete is built in or current. When the person changes the workspaces while the
+  script runs, the first change that can no longer be made, or that would act on another workspace than the one the
+  script changed, is left out with the ones after it; the status bar and `workspaceError` in the run's report say why.
+  A workspace the person saved again under its name, or renamed, counts as another one, and a save is left out when
+  its new workspace would no longer get the id it had in the run, since the person saved or deleted a workspace whose id
+  is alike. A reset also drops the changes the person made in that workspace while the script ran. Names are read in any
+  case and without the spaces around them, and saving under a saved workspace's name replaces it. `switchWorkspace` and
+  `deleteWorkspace` take a workspace's id as well as its name. A workspace gets its id when it is first saved and keeps
+  it when it is renamed: after `Mine` is renamed to `Keep`, `switchWorkspace('Mine')` still switches to it, by its id
+  `mine`. A name that is not a string throws a `TypeError`, an empty one an error, and one of more than 4,096 bytes a
   `RangeError`, as does the 101st call of these methods in a run; a call that throws counts too. In a run outside the
   app, or inside `command.batch`, the methods throw `Workspaces are not available here`.
 - `object.newGroup {parent?, index?, compound?}` adds an empty group to a shown, unlocked layer or group (`parent`;

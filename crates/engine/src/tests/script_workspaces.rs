@@ -26,12 +26,14 @@ impl ScriptWorkspaces for Names {
             }
             WorkspaceCall::Reset => Some("now".into()),
         };
-        Some(WorkspaceChange { call, id, saved: None })
+        Some(change(call, id.as_deref()))
     }
 }
 
+/// The change of `call`, whose save makes a workspace with its name as its id.
 fn change(call: WorkspaceCall, id: Option<&str>) -> WorkspaceChange {
-    WorkspaceChange { call, id: id.map(str::to_owned), saved: None }
+    let new_id = if let WorkspaceCall::Save(name) = &call { Some(name.clone()) } else { None };
+    WorkspaceChange { call, id: id.map(str::to_owned), new_id, saved: None }
 }
 
 fn run(s: &mut Session, source: &str) -> Result<Value> {
