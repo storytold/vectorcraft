@@ -106,7 +106,7 @@ pub(super) fn hits(file: &File, params: &Params) -> Vec<Hit> {
         let [id, given] = arguments(m, at)[..] else { continue };
         let (named, written) = (literal(file.src, m, id), keys(file, given));
         if let (Some(id), Some(keys)) = (&named, &written) {
-            let followed = if unwraps(m, at) { Some(vec![at]) } else { must_succeed(file, all(), &mut calls, at, &mut vec![]) };
+            let followed = if unwraps(m, at) { Some(vec![at]) } else { must_succeed(file, all(), &mut calls, at) };
             if let Some(followed) = followed {
                 let mut hits = check(file, params, at, id, keys);
                 hits.iter_mut().for_each(|(_, hit)| hit.gates.extend(followed.iter().flat_map(|&at| lines_of(file, at))));
@@ -129,7 +129,7 @@ pub(super) fn hits(file: &File, params: &Params) -> Vec<Hit> {
     for (index, run) in passed.iter().enumerate().filter(|(_, run)| run.fails != Fails::Neither) {
         let callers = calls.entry(run.callee).or_insert_with(|| calls_of(file, all(), run.callee)).clone();
         for (at, args) in &callers {
-            let followed = if run.fails == Fails::Test { Some(vec![]) } else { must_succeed(file, all(), &mut calls, *at, &mut vec![]) };
+            let followed = if run.fails == Fails::Test { Some(vec![]) } else { must_succeed(file, all(), &mut calls, *at) };
             let Some(followed) = followed else { continue };
             let id_of = |run: &Run| match &run.id {
                 Given::Written(id) => Some(id.clone()),
@@ -195,33 +195,48 @@ fn asks(m: &[u8], at: usize) -> bool {
     after(m, at).is_some_and(|next| m.get(next) == Some(&b'?'))
 }
 
-/// The calls that take an error of the call at `at` to where it fails a test, `at` among them: a call
+/// Every call that takes an error of the call at `at` to where it fails a test, `at` among them: a call
 /// that panics, or one whose function gives the error to a caller that does. `None` when no test needs
-/// the call to succeed. `seen` holds the functions whose callers are already followed.
-fn must_succeed(file: &File, all: &[Callable], calls: &mut Calls, at: usize, seen: &mut Vec<usize>) -> Option<Vec<usize>> {
+/// the call to succeed.
+fn must_succeed(file: &File, all: &[Callable], calls: &mut Calls, at: usize) -> Option<Vec<usize>> {
     let m = &file.m;
-    if unwraps(m, at) {
-        return Some(vec![at]);
-    }
-    let own = holder(all, at).filter(|&own| gives_error(m, &all[own], at))?;
-    let callers = calls.entry(own).or_insert_with(|| calls_of(file, all, own)).iter().map(|&(at, _)| at);
-    // A call of the function in itself gives the error to the same callers.
-    let callers: Vec<usize> = callers.filter(|&at| holder(all, at) != Some(own) || unwraps(m, at)).collect();
-    if callers.is_empty() {
+    // The calls that the error can go through, each once, and the pairs of a call and a caller of the
+    // function around it. Two paths can meet in one caller, and functions can call each other.
+    let (mut reached, mut steps) = (vec![at], vec![]);
+    let mut fails = vec![];
+    let mut next = 0;
+    while let Some(&at) = reached.get(next) {
+        next += 1;
+        if unwraps(m, at) {
+            fails.push(at);
+            continue;
+        }
+        let Some(own) = holder(all, at).filter(|&own| gives_error(m, &all[own], at)) else { continue };
+        let callers = calls.entry(own).or_insert_with(|| calls_of(file, all, own)).iter().map(|&(at, _)| at);
+        // A call of the function in itself gives the error to the same callers.
+        let callers: Vec<usize> = callers.filter(|&at| holder(all, at) != Some(own) || unwraps(m, at)).collect();
         // A test, or a function that only other files call.
-        let test = file.tests.iter().any(|t| t.open == all[own].body.0);
-        return (test || asks(m, at)).then(|| vec![at]);
+        if callers.is_empty() && (asks(m, at) || file.tests.iter().any(|t| t.open == all[own].body.0)) {
+            fails.push(at);
+        }
+        for caller in callers {
+            steps.push((at, caller));
+            if !reached.contains(&caller) {
+                reached.push(caller);
+            }
+        }
     }
-    if seen.contains(&own) {
-        return None;
+    // Back from the calls that fail a test to the ones that lead to them.
+    let mut next = 0;
+    while let Some(&failing) = fails.get(next) {
+        next += 1;
+        for &(at, _) in steps.iter().filter(|&&(_, caller)| caller == failing) {
+            if !fails.contains(&at) {
+                fails.push(at);
+            }
+        }
     }
-    seen.push(own);
-    let mut followed: Vec<usize> = callers.into_iter().filter_map(|at| must_succeed(file, all, calls, at, seen)).flatten().collect();
-    if followed.is_empty() {
-        return None;
-    }
-    followed.push(at);
-    Some(followed)
+    fails.contains(&at).then_some(fails)
 }
 
 /// Whether `own` gives an error of the call at `at` in its body to its caller: with a `?`, or as its
@@ -505,12 +520,29 @@ pub fn specs() -> Vec<CommandSpec> {
                 format!("{inner}fn outer(s: &mut Session) -> Result<()> {{\n    {asked}\n}}\n#[test]\nfn t() {{\n    outer(&mut s).unwrap();\n}}\n");
             let lines: Vec<usize> = (1..=12).filter(|&line| touches(&hits(&src)[0], Some(&[line].into()))).collect();
             assert_eq!(lines, [2, 6, 11], "a change of the run or of a call that leads to it");
-            let more = format!(
-                "{src}#[test]\nfn u() {{\n    outer(&mut s).unwrap();\n}}\n#[test]\nfn v() {{\n    assert!(outer(&mut s).is_err());\n}}\n"
-            );
+            let more =
+                format!("{src}#[test]\nfn u() {{\n    outer(&mut s).unwrap();\n}}\n#[test]\nfn v() {{\n    assert!(outer(&mut s).is_err());\n}}\n");
             let lines: Vec<usize> = (9..=20).filter(|&line| touches(&hits(&more)[0], Some(&[line].into()))).collect();
             assert_eq!(lines, [11, 15], "each test that needs the run to succeed, and not the one that expects a refusal");
         }
+        let lines = |src: &str| {
+            let found = hits(src);
+            assert_eq!(found.len(), 1, "{found:?}");
+            (1..=30).filter(|&line| touches(&found[0], Some(&[line].into()))).collect::<Vec<usize>>()
+        };
+        // `left` calls `inner` on line 6 and `right` on line 10. `both` calls the two on lines 14 and 15.
+        let way = |name: &str| format!("fn {name}(s: &mut Session) -> Result<()> {{\n    inner(s)?;\n    Ok(())\n}}\n");
+        let both = "fn both(s: &mut Session) -> Result<()> {\n    left(s)?;\n    right(s)?;\n    Ok(())\n}\n";
+        let tests = "#[test]\nfn t() {\n    both(&mut s).unwrap();\n}\n#[test]\nfn u() {\n    assert!(right(&mut s).is_err());\n}\n";
+        let meeting = format!("{written}{}{}{both}{tests}", way("left"), way("right"));
+        assert_eq!(lines(&meeting), [2, 6, 10, 14, 15, 20], "each of the ways that meet in one caller");
+        // `outer` calls `again` on line 6 and `inner` on line 7, and `again` calls `outer` on line 10.
+        let turns = "fn outer(s: &mut Session, n: u8) -> Result<()> {\n    again(s, n)?;\n    inner(s)\n}\n\
+                     fn again(s: &mut Session, n: u8) -> Result<()> {\n    outer(s, n - 1)\n}\n";
+        let needed = format!("{written}{turns}#[test]\nfn t() {{\n    outer(&mut s, 1).unwrap();\n}}\n");
+        assert_eq!(lines(&needed), [2, 6, 7, 10, 14], "functions that call each other");
+        let refused = hits(&needed.replace("outer(&mut s, 1).unwrap()", "assert!(outer(&mut s, 1).is_err())"));
+        assert!(refused.is_empty(), "the test expects the error of functions that call each other: {refused:?}");
         let uncalled = "pub fn seed(s: &mut Session, again: bool) -> Result<()> {\n    if again {\n        seed(s, false)?;\n    }\n    \
                         s.execute(\"text.setFormat\", &json!({\"tracking\": 1}))?;\n    Ok(())\n}\n";
         assert_eq!(hits(uncalled).len(), 1, "a function that only other files and itself call");

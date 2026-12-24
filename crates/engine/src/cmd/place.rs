@@ -255,7 +255,8 @@ fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(
     }
     // A Word document is recognized by its name or by its package's `word/document.xml`.
     if docx::is_docx(name, bytes) {
-        return Ok(Some((docx::import(bytes, cmd)?, &docx::FORMAT, vec![])));
+        let (story, warnings) = docx::import(bytes, cmd)?;
+        return Ok(Some((story, &docx::FORMAT, warnings)));
     }
     // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
     // stream.
@@ -1675,7 +1676,7 @@ pub(crate) fn color_mode(bytes: &[u8]) -> &'static str {
             _ => "RGB",
         },
         _ if craft_image_codecs::detect(bytes) == Some(craft_image_codecs::Format::WebP) => "RGB",
-        _ => match craft_image_codecs::decode(bytes).ok().map(|img| img.layout()) {
+        _ => match vectorcraft_doc::decode::decode_stored(bytes, &Default::default()).ok().map(|img| img.layout()) {
             Some(L::Gray | L::GrayA) => "Grayscale",
             Some(L::Cmyk | L::CmykA) => "CMYK",
             _ => "RGB",
