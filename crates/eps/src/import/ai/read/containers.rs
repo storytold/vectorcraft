@@ -616,12 +616,18 @@ impl<'a> Reader<'a> {
     }
 
     /// The clipping paths `clip` and the other nodes `rest` of a container at depth `at` whose clipping groups would be too
-    /// deep, with the groups of linked type used as a mask among the clipping paths that don't fit
-    /// ([`Self::linked_type_that_fits`]) taken apart, or else those deeper in that are too deep themselves, and the indexes
-    /// of the clipping paths left. `None` when there is none.
+    /// deep, with groups of linked type used as a mask taken apart: those in the art that are too deep under one clipping
+    /// path, then those among the clipping paths that don't fit ([`Self::linked_type_that_fits`]), or else those in the art
+    /// that are too deep under all the clipping paths. And the indexes of the clipping paths left. `None` when there is none.
     fn without_linked_type_clips(&mut self, mut clip: Vec<Indexed>, mut rest: Vec<Indexed>, at: usize) -> Option<(Vec<Node>, Vec<usize>)> {
+        let mut any = false;
+        // Under one clipping path the art is a level under the container. Type too deep there can't clip in any case, and
+        // the art goes less deep without its clip. Two paths can still be read as one, so more levels aren't sure here.
+        for (_, n) in &mut rest {
+            any |= unclip_linked_type(n, at + 1, &self.linked_clips, &mut self.legacy_slot_ids);
+        }
         let fits = self.linked_type_that_fits(&clip, &rest, at);
-        let mut any = clip.iter().any(|(i, n)| self.linked_type_in(n).is_some() && !fits.contains(i));
+        any |= clip.iter().any(|(i, n)| self.linked_type_in(n).is_some() && !fits.contains(i));
         if !any {
             // The art goes in the innermost clipping group ([`Self::clip_first`]), a level under it.
             let level = at + clip.len();
@@ -1783,15 +1789,22 @@ fn deepest<'a>(nodes: impl IntoIterator<Item = (usize, &'a Node)>, linked: &Hash
 }
 
 /// The frames of the linked text object that `group` holds ([`Reader::linked_type_group`]), hidden and locked as it is.
-/// What was written for the group after text that was never updated goes where it does after other linked type: the text
-/// wrap and the opacity mask to every frame, the name, the URL and tags and the ids (through `ids`, a group's id and its
-/// frame's) to the last one. The type is unpainted, so the group's transparency shows nothing.
+/// What was written for the group after text that was never updated goes where it does after other linked type: the
+/// transparency, the text wrap and the opacity mask to every frame, the name, the URL and tags and the ids (through `ids`,
+/// a group's id and its frame's) to the last one. The type is unpainted, so its transparency shows only once it is painted.
 fn linked_type_frames(mut group: Node, ids: &mut HashMap<NodeId, NodeId>) -> Vec<Arc<Node>> {
     let mut frames = group.children_mut().map(std::mem::take).unwrap_or_default();
     let of = group.extras();
     for frame in &mut frames {
         let frame = Arc::make_mut(frame);
         (frame.visible, frame.locked) = (group.visible, group.locked);
+        // As in [`Reader::ungrouped_type`], which leaves Knockout Group out too.
+        frame.opacity *= group.opacity;
+        if group.blend != BlendMode::Normal || group.isolate {
+            frame.blend = group.blend;
+        }
+        frame.isolate |= group.isolate;
+        frame.knockout_shape |= group.knockout_shape;
         if let Some(wrap) = of.wrap {
             frame.extras_mut().wrap = Some(wrap);
         }
@@ -1946,6 +1959,37 @@ mod tests {
         }
     }
 
+    /// Of two linked text objects that clip a container, the outer one still clips when linked type used as a mask in the art
+    /// is too deep even under one of them: that type stops clipping, which leaves room for one.
+    #[test]
+    fn linked_type_too_deep_in_the_art_leaves_room_for_the_outer_linked_type() {
+        let leaf = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        let mut reader = Reader::new(&[]);
+        reader.linked_clips.extend([(1011, 1012), (1012, 1012), (1021, 1022), (1022, 1022)].map(|(id, first)| (NodeId(id), NodeId(first))));
+        let art = clipped_to_linked_type(20, &mut reader.linked_clips);
+        let kids = vec![leaf(1011), leaf(1012), leaf(1021), leaf(1022), art];
+        let (children, clip) = reader.clip_first(kids, &[0, 1, 2, 3], false, vectorcraft_doc::MAX_DEPTH - 2).unwrap();
+        let nesting = nesting_of(&Node::new(NodeId(0), NodeKind::Group { children, clip }));
+        assert_eq!(nesting, "clip(group(1011 1012) 1021 1022 group(22 23 24))");
+        assert_eq!(reader.warnings, [MASK_NOT_CLIPPED]);
+    }
+
+    /// Linked type used as a mask in the art still clips when the paths around it are read as one, once the linked type
+    /// beside them has stopped clipping.
+    #[test]
+    fn linked_type_in_the_art_still_clips_when_the_paths_around_it_combine() {
+        let leaf = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        let mut reader = Reader::new(&[]);
+        reader.linked_clips.extend([1011, 1012].map(|id| (NodeId(id), NodeId(1012))));
+        let art = clipped_to_linked_type(20, &mut reader.linked_clips);
+        let [plain, _] = paths_that_only_nest();
+        let kids = vec![leaf(1011), leaf(1012), plain.clone(), plain, art];
+        let (children, clip) = reader.clip_first(kids, &[0, 1, 2, 3], false, vectorcraft_doc::MAX_DEPTH - 3).unwrap();
+        let nesting = nesting_of(&Node::new(NodeId(0), NodeKind::Group { children, clip }));
+        assert_eq!(nesting, "clip(1 1011 1012 clip(group(22 23) 24))");
+        assert_eq!(reader.warnings, [MASK_NOT_CLIPPED, CLIPS_COMBINED]);
+    }
+
     /// An opacity mask on linked type used as a mask, or on the group of its frames, that is too deep doesn't keep the type
     /// from clipping beside clipping paths, nor the paths from being read as one. That of other art is still refused.
     #[test]
@@ -2009,7 +2053,7 @@ mod tests {
 
     /// The art of a frame's opacity mask doesn't count to the depth of linked type used as a mask: the type paints nothing,
     /// so it clips without its mask. The frames taken out of their group take on what was written for it:
-    /// the wrap each of them, the name, the tags and the ids the last one.
+    /// the transparency and the wrap each of them, the name, the tags and the ids the last one.
     #[test]
     fn linked_type_that_is_too_deep_is_unclipped_with_what_its_group_had() {
         let (mut linked, mut ids) = (HashMap::new(), HashMap::new());
@@ -2020,8 +2064,10 @@ mod tests {
         type_group.name = Some("Heading".into());
         type_group.extras_mut().wrap = wrap;
         type_group.edit_attrs(|a| a.data.push(("part".into(), "A-12".into())));
+        (type_group.opacity, type_group.blend, type_group.isolate, type_group.knockout_shape) = (0.5, BlendMode::Multiply, true, true);
         let art = Node::path(NodeId(20), PathData::default(), Default::default());
         let frame = Arc::make_mut(&mut type_group.children_mut().unwrap()[0]);
+        (frame.opacity, frame.blend) = (0.5, BlendMode::Screen);
         frame.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
         assert!(!unclip_linked_type(&mut clipped, level, &linked, &mut ids), "the frames fit, and the mask's art doesn't");
         assert!(unclip_linked_type(&mut clipped, level + 1, &linked, &mut ids), "the frames are too deep");
@@ -2031,6 +2077,9 @@ mod tests {
         assert!(first.extras().mask.is_some() && last.extras().mask.is_none());
         assert_eq!([first, last, art].map(|n| (n.name.as_deref(), n.extras().wrap)), [(None, wrap), (Some("Heading"), wrap), (None, None)]);
         assert_eq!([first, last].map(|n| n.extras().attrs.as_ref().map_or(0, |a| a.data.len())), [0, 1]);
+        let looks = [first, last, art].map(|n| (n.opacity, n.blend, n.isolate, n.knockout_shape));
+        let multiplied = |opacity| (opacity, BlendMode::Multiply, true, true);
+        assert_eq!(looks, [multiplied(0.25), multiplied(0.5), (1.0, BlendMode::Normal, false, false)]);
         assert_eq!(ids, HashMap::from([(NodeId(11), NodeId(13))]));
         // Nor does the mask's art keep the frames from being grouped: here at the last level that they fit.
         let frames: Vec<Node> = children.iter().take(2).map(|n| n.as_ref().clone()).collect();
