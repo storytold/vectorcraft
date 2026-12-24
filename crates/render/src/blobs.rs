@@ -118,12 +118,13 @@ pub(crate) fn image_mip(key: images::ImageKey, pm: Arc<Pixmap>, m: Affine) -> (i
 
 /// Can image node `n` (`im`) clipped by `region` be painted straight into the region: visible,
 /// with no transparency, effects or paint of its own, and the region inside the image's frame
-/// (within a pixel), so no paint past the image's edge shows?
-pub(crate) fn plain_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: &BezPath) -> bool {
+/// (within a pixel), so no paint past the image's edge shows? Without a `region`, whether the image
+/// can be painted into one that something else keeps from showing past the frame.
+pub(crate) fn plain_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: Option<&BezPath>) -> bool {
     if !(n.visible && n.has_default_transparency() && n.appearance.items.is_empty() && n.appearance.effects.is_empty()) {
         return false;
     }
-    inside_frame(im, region, 1.0)
+    region.is_none_or(|r| inside_frame(im, r, 1.0))
 }
 
 /// Is `region` inside image `im`'s frame (within `slack` pixels)?
@@ -139,8 +140,9 @@ fn inside_frame(im: &vectorcraft_doc::ImageObject, region: &BezPath, slack: f64)
 /// Can image node `n` (`im`), whose opacity mask is one plain white path with Clip on (see
 /// [`white_shape_mask`]) shaped like `region`, be painted straight into the region: the mask shows
 /// the image fully inside the shape and hides it outside, as a clipping path does. The region must
-/// lie inside the image's frame, since outside the frame the mask shows nothing.
-pub(crate) fn shape_masked_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: &BezPath) -> bool {
+/// lie inside the image's frame, since outside the frame the mask shows nothing. Without a `region`
+/// the same as [`plain_image`].
+pub(crate) fn shape_masked_image(n: &Node, im: &vectorcraft_doc::ImageObject, region: Option<&BezPath>) -> bool {
     n.visible
         && n.opacity >= 1.0
         && n.blend == vectorcraft_color::BlendMode::Normal
@@ -149,7 +151,7 @@ pub(crate) fn shape_masked_image(n: &Node, im: &vectorcraft_doc::ImageObject, re
         && !n.knockout_shape
         && n.appearance.items.is_empty()
         && n.appearance.effects.is_empty()
-        && inside_frame(im, region, 1e-6)
+        && region.is_none_or(|r| inside_frame(im, r, 1e-6))
 }
 
 /// Is opacity mask `m` one path filled with opaque white and nothing else, with Clip on and

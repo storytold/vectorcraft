@@ -65,8 +65,8 @@ pub(super) use texts::{FONT_RESOLVES, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES};
 pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 
 /// How deep symbols, live objects and pattern tiles may nest in one another (deeper art is left
-/// out). Groups and layers need no limit of their own: a document is never deeper than
-/// [`vectorcraft_doc::MAX_DEPTH`].
+/// out). The document's groups and layers need no limit of their own: a document is never deeper than
+/// [`vectorcraft_doc::MAX_DEPTH`]. [`Writer::warp_pieces`] checks it for the groups it adds.
 pub(super) const MAX_NEST: u32 = 8;
 
 pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted type in a symbol's definition or an envelope's contents or with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint or an opacity mask, and type with fills, strokes or effects of the object's own that is in perspective, a thread, a graph, an envelope, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
@@ -203,6 +203,9 @@ pub(super) struct Writer<'a> {
     clip: Option<PathData>,
     /// Symbols, live objects and pattern tiles being written inside one another.
     nest: u32,
+    /// How many objects the one being written is inside, itself included: at least as deep as it is
+    /// read back ([`vectorcraft_doc::MAX_DEPTH`]).
+    depth: usize,
     /// The XML ids objects are named with so far.
     ids: HashSet<String>,
     /// The number the next object named after each XML id tries first.
@@ -288,6 +291,9 @@ pub(super) struct Writer<'a> {
     /// The objects bound to variables so far, in the order they are written: each one's id, its XML
     /// id and the variables it is bound to ([`Self::bound_variables`]).
     bound: Vec<(vectorcraft_doc::NodeId, String, Vec<String>)>,
+    /// The changed copies of the widened pieces being written ([`Self::warp_pieces`]: each piece and
+    /// its clipping path), each with the object it is written in place of.
+    widened: HashMap<*const Node, *const Node>,
     /// The text document: the stories of the type written as text.
     pub(super) texts: texts::TextDoc,
     /// The area type with wrap shapes that may be written as type ([`texts::wraps_held`]).
@@ -445,6 +451,7 @@ impl<'a> Writer<'a> {
             typed: false,
             bound_type: None,
             bound: vec![],
+            widened: HashMap::new(),
             asset_ids: assets::art_ids(doc),
             asset_written: HashSet::new(),
             asset_order: vec![],
@@ -461,6 +468,7 @@ impl<'a> Writer<'a> {
             block_end: usize::MAX,
             clip: None,
             nest: 0,
+            depth: 0,
             ids: HashSet::new(),
             next: HashMap::new(),
             brushes: None,
@@ -709,6 +717,7 @@ impl<'a> Writer<'a> {
     /// (`Xy`, `0 0 Xd`, `7 () XW`) when it has any, `LB`, `%AI5_EndLayer--`.
     fn write_layer(&mut self, n: &Node, after: &[Arc<Node>]) {
         let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images } = &n.kind else { return };
+        self.depth += 1;
         let (index, [r, g, b]) = ai_ops::layer_color(*color);
         self.effects(n);
         if n.extras().mask.is_some() {
@@ -746,7 +755,9 @@ impl<'a> Writer<'a> {
         } else if *clip && !children.is_empty() {
             // The added art lies outside the clipping path, or the clipping object isn't a path:
             // the clipped art is a clipping group, or a group of the art cut to the object.
+            self.depth += 1;
             self.clip_group(children, Xy::PLAIN);
+            self.depth -= 1;
         } else {
             for c in children {
                 self.node(c);
@@ -755,6 +766,7 @@ impl<'a> Writer<'a> {
         for c in after {
             self.node(c);
         }
+        self.depth -= 1;
         let xy = Xy::of(n);
         if xy != Xy::PLAIN {
             // Always written: the layer takes the `Xy` its own state block has.
@@ -842,12 +854,95 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// One object: its state before it, its transparency, and its name and opacity mask after it.
+    /// The members `children` of group `n`, a graph with these records when `graph` is given.
+    fn members(&mut self, n: &Node, children: &[Arc<Node>], graph: Option<&crate::ai_graph::Records>) {
+        if opaque_warp_pieces(self.doc, n) {
+            return self.warp_pieces(children);
+        }
+        for c in children {
+            self.series_tag = graph.and_then(|g| g.tags.get(&c.id).cloned());
+            self.node(c);
+        }
+    }
+
+    /// The members `children` of a group, the pieces of an opaque mesh-warped image
+    /// ([`opaque_warp_pieces`]), each reaching [`PIECE_REACH`] past its triangle. The pieces that
+    /// follow each other are in a clipping group cut by the image's outline, so its outer edge is
+    /// drawn once however many pieces meet there. A piece that can't be drawn so
+    /// ([`vectorcraft_render::joined_warp_pieces`]) is a member of its own, inside its image's own
+    /// frame, as are all of them in art cut to a clipping object and in a group so deep that the
+    /// clipping group would put their clipping paths past [`vectorcraft_doc::MAX_DEPTH`].
+    fn warp_pieces(&mut self, children: &[Arc<Node>]) {
+        if self.clip.is_some() || self.depth + 3 > vectorcraft_doc::MAX_DEPTH {
+            return children.iter().for_each(|c| self.wide_piece(c));
+        }
+        let joined = vectorcraft_render::joined_warp_pieces(children, PIECE_REACH);
+        // One contour around what the pieces show, not one for each piece.
+        let outlines: Vec<Option<PathData>> = joined
+            .outlines
+            .iter()
+            .map(|o| craft_pathops::try_normalize(&PathData::from_bezpath(o), FillRule::NonZero).ok().filter(|o| !o.is_empty()))
+            .collect();
+        // The image of the pieces in `run`, and each of them with the piece it is written in place of.
+        let mut run: (usize, Vec<(&Arc<Node>, Node)>) = (0, vec![]);
+        for (c, piece) in children.iter().zip(joined.pieces) {
+            let piece = piece.filter(|(image, _)| outlines.get(*image).is_some_and(Option::is_some));
+            if piece.as_ref().is_none_or(|(image, _)| *image != run.0) {
+                self.joined_pieces(outlines.get(run.0).and_then(Option::as_ref), std::mem::take(&mut run.1));
+            }
+            match piece {
+                Some((image, wide)) => {
+                    run.0 = image;
+                    run.1.push((c, wide));
+                }
+                None => self.wide_piece(c),
+            }
+        }
+        self.joined_pieces(outlines.get(run.0).and_then(Option::as_ref), run.1);
+    }
+
+    /// Pieces of a mesh-warped image that follow each other, as a clipping group cut by `outline`:
+    /// each with the piece it is written in place of.
+    fn joined_pieces(&mut self, outline: Option<&PathData>, pieces: Vec<(&Arc<Node>, Node)>) {
+        let (Some(outline), Some((first, _))) = (outline, pieces.first()) else { return };
+        let mut clip = Node::path(first.id, outline.clone(), Default::default());
+        clip.set_clipping_path(true);
+        let mut children = vec![Arc::new(clip)];
+        let mut copies = HashMap::new();
+        for (c, wide) in pieces {
+            let wide = Arc::new(wide);
+            copies.extend(piece_copies(&wide, c));
+            children.push(wide);
+        }
+        let outer = std::mem::replace(&mut self.widened, copies);
+        self.state(false, false);
+        self.clip_group(&children, Xy::PLAIN);
+        self.widened = outer;
+    }
+
+    /// Piece `c` of an opaque mesh-warped image reaching [`PIECE_REACH`] past its triangle, inside
+    /// its image's own frame, with the variables `c` and its clipping path are bound to.
+    fn wide_piece(&mut self, c: &Node) {
+        let Some(wide) = vectorcraft_effects::widened_warp_piece(c, PIECE_REACH) else { return self.node(c) };
+        let outer = std::mem::replace(&mut self.widened, piece_copies(&wide, c).collect());
+        self.node(&wide);
+        self.widened = outer;
+    }
+
+    /// One object or sublayer, a level deeper than what holds it.
     fn node(&mut self, n: &Node) {
-        let tag = self.series_tag.take();
-        if let NodeKind::Layer { .. } = n.kind {
+        if n.is_layer() {
+            self.series_tag = None;
             return self.write_layer(n, &[]);
         }
+        self.depth += 1;
+        self.object(n);
+        self.depth -= 1;
+    }
+
+    /// One object: its state before it, its transparency, and its name and opacity mask after it.
+    fn object(&mut self, n: &Node) {
+        let tag = self.series_tag.take();
         // Ruler guides are kept in the document's native copy only: no object, state or style.
         if n.is_ruler_guide() {
             return;
@@ -901,10 +996,7 @@ impl<'a> Writer<'a> {
             NodeKind::Group { children, clip: false } => {
                 if self.open_group("u") {
                     self.in_graph |= graph.is_some();
-                    for c in children {
-                        self.series_tag = graph.as_ref().and_then(|g| g.tags.get(&c.id).cloned());
-                        self.node(c);
-                    }
+                    self.members(n, children, graph.as_ref());
                     self.in_graph &= graph.is_none();
                     self.end_group("U", xy);
                 }
@@ -1316,9 +1408,12 @@ impl<'a> Writer<'a> {
         // The art's objects (not those inside its symbols, live objects or pattern tiles, which are
         // deeper) may be written with their art styles.
         let level = self.mask_level.replace((self.hidden, self.nest));
+        // The reader groups several objects again.
+        self.depth += 1;
         for c in members {
             self.node(c);
         }
+        self.depth -= 1;
         self.mask_level = level;
         self.hidden -= 1;
         self.nest -= 1;
@@ -2295,6 +2390,28 @@ fn masked_warp_pieces(n: &Node) -> bool {
     n.knockout == Knockout::On
         && matches!(&n.kind, NodeKind::Group { children, clip: false }
             if !children.is_empty() && children.iter().all(|c| c.extras().warp_piece && c.extras().mask.is_some()))
+}
+
+/// Piece `wide` and its parts, each with the piece `c` or the part of it that it is a copy of.
+fn piece_copies(wide: &Node, c: &Node) -> impl Iterator<Item = (*const Node, *const Node)> {
+    let parts = |n: &Node| n.children().into_iter().flatten().map(Arc::as_ptr).collect::<Vec<_>>();
+    std::iter::once((std::ptr::from_ref(wide), std::ptr::from_ref(c))).chain(parts(wide).into_iter().zip(parts(c)))
+}
+
+/// How far (in points) each piece of an opaque mesh-warped image is written past its triangle: no
+/// seams show between them in the file drawn at a pixel a point or larger.
+const PIECE_REACH: f64 = vectorcraft_doc::image_quad::Density::PAGE.overlap;
+
+/// Is `n` a knockout group of the pieces of a mesh-warped image that is opaque in `doc`? What is
+/// read from the data draws each piece over the ones below it, so a wider overlap of partly
+/// transparent pieces would show.
+fn opaque_warp_pieces(doc: &Document, n: &Node) -> bool {
+    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
+    if n.knockout != Knockout::On || children.is_empty() || !children.iter().all(|c| c.extras().warp_piece) {
+        return false;
+    }
+    let pieces: Vec<&Node> = children.iter().map(|c| &**c).collect();
+    !vectorcraft_effects::warp_pieces_translucent(doc, &pieces)
 }
 
 /// `text`'s lines on `%_` lines, as a part of the data that readers of the printed form skip (an

@@ -61,6 +61,7 @@ pub mod svg_filter;
 pub mod trap;
 mod util;
 mod warp;
+mod warp_pieces;
 
 #[cfg(test)]
 mod tests;
@@ -84,7 +85,7 @@ pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paints, expand_clipping, expanded_clip,
     geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
 };
-pub use distort::transform_move;
+pub use distort::{forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, transform_move, valid_placement_map};
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
@@ -100,7 +101,7 @@ pub use live::{
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace};
-pub use placed::{draw_mask_art, effect_reach, place_from_file};
+pub use placed::{draw_mask_art, effect_reach, place_from_file, plain_transforms};
 pub use placement::pinned_gradient_item;
 pub use raster::{
     RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, has_raster_effects, item_effects_in, outset, raster_effects,
@@ -145,6 +146,9 @@ pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
 pub use warp::{WARP_NET, WarpNet, WarpStyle, map_version, warp_point, warp_version};
+pub use warp_pieces::{
+    Sides, collapsed_warp_piece, spread_warp_piece, warp_piece_images, warp_pieces_edge_over, warp_pieces_outline, widened_warp_piece,
+};
 
 mod catalog;
 mod geometry;

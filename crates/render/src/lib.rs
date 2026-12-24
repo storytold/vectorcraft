@@ -57,7 +57,7 @@ pub use changed::{Changed, DrawnAround, Moved, changed, moved_rigidly, placed_ar
 pub use effects::stroke::width_outline;
 pub use fx::{PluginEffectObjects, casts_alone, pinned_appearance_for_geometry_edit, plugin_overlays};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
-pub use live::expand_live;
+pub use live::{JoinedPieces, expand_live, joined_warp_pieces};
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
 pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
@@ -420,6 +420,9 @@ pub struct Renderer {
     /// ([`vectorcraft_doc::Node::warp_piece_image`]): a copy of the whole image, which is not crossed
     /// ([`Self::cross_linked_image`]).
     in_warp_piece: bool,
+    /// Drawing the pieces of a mesh-warped image that run past its outer edge, inside a layer their
+    /// outline clips ([`Self::draw_warp_pieces`]): each one's image is painted past its frame too.
+    in_warp_run: bool,
     /// Inline graphics being drawn inside inline graphics (a symbol whose art holds text showing
     /// it): drawing stops at [`MAX_INLINE_DEPTH`].
     inline_depth: u32,
@@ -448,6 +451,11 @@ pub struct Renderer {
     proof_plates: Option<Arc<proof::PlateLut>>,
     /// Plate-prepared art and its last use, kept for the placed documents the frame shows.
     placed_proof_art: HashMap<String, placed_document::PlacedProof>,
+    /// [`Self::proof_art`] for the symbols and patterns of placed files that effects and live
+    /// objects draw with ([`Self::with_placed_resources`]).
+    mounted_proof_art: Option<proof::Prepared>,
+    /// [`Self::proof_source_art`] for the same symbols and patterns.
+    mounted_proof_source_art: Option<proof::Prepared>,
     /// Width of [`Self::hairline`] in the pixels being drawn: 1, or the supersampling factor while
     /// a supersampled render draws its larger frame, so outlines stay one output pixel wide. Type
     /// outlines and dotted guides scale by it too.

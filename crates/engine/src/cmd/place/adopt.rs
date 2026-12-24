@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
-use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, Symbol};
+use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, PlacedDocument, Symbol};
 
 use super::super::Result;
 use super::super::clipboard::SymbolOptions;
@@ -105,18 +105,15 @@ fn appearance_graphic_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut
     }
 }
 
-/// Every resource reference held by `appearance`: an object's own or its type path's.
+/// The brushes of the strokes of `appearance`, and the symbols and material textures of its effects.
 fn appearance_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut impl FnMut(Ref)) {
     appearance_graphic_refs(appearance, f);
-    for it in &mut appearance.items {
-        match it {
-            AppearanceItem::Fill(fl) => paint_refs(&mut fl.paint, f),
-            AppearanceItem::Stroke(st) => {
-                paint_refs(&mut st.paint, f);
-                if let Some(brush) = &mut st.brush {
-                    f(Ref::Brush(brush));
-                }
-            }
+    appearance.map_material_texture_keys(|key| f(Ref::Image(key, false)));
+    for item in &mut appearance.items {
+        if let AppearanceItem::Stroke(stroke) = item
+            && let Some(brush) = &mut stroke.brush
+        {
+            f(Ref::Brush(brush));
         }
     }
 }
@@ -125,20 +122,25 @@ fn appearance_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut impl Fn
 fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
     each_mut(n, &mut |n| {
         appearance_refs(&mut n.appearance, f);
+        vectorcraft_doc::swatches::node_paints_mut(n).for_each(|p| paint_refs(p, f));
         match &mut n.kind {
             NodeKind::Text(t) => {
-                if let Some(appearance) = t.type_path_paint.as_deref_mut() {
-                    appearance_refs(appearance, f);
+                if let Some(path) = t.type_path_paint.as_deref_mut() {
+                    appearance_refs(path, f);
                 }
-                for r in &mut t.runs {
-                    paint_refs(&mut r.style.fill, f);
-                    paint_refs(&mut r.style.stroke, f);
-                    if let Some(inline) = &mut r.inline {
-                        f(Ref::Symbol(&mut inline.symbol));
-                    }
+                for inline in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
+                    f(Ref::Symbol(&mut inline.symbol));
                 }
                 if let Some(fonts) = &mut t.file_fonts {
                     fonts.map_keys(|key| f(Ref::Image(key, false)));
+                }
+            }
+            NodeKind::Mesh(mesh) => {
+                for point in mesh.points.iter_mut().filter(|p| p.swatch.is_some()) {
+                    f(Ref::Swatch(&mut point.swatch));
+                    if point.swatch.is_none() {
+                        point.tint = 1.0;
+                    }
                 }
             }
             NodeKind::Image(im) => {
@@ -160,6 +162,14 @@ fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
                 .flat_map(|override_| [&mut override_.fill, &mut override_.stroke])
                 .flatten()
                 .for_each(|paint| paint_refs(paint, f));
+            if let Some(graph) = extras.graph.as_deref_mut() {
+                let own_legend_fill = graph.label_styles.legend_fill_is_own();
+                vectorcraft_doc::swatches::graph_paints_mut(graph).for_each(|paint| paint_refs(paint, f));
+                // A black legend fill of the labels' own stays theirs when it loses its link.
+                if own_legend_fill && !graph.label_styles.legend_fill_is_own() {
+                    graph.label_styles.legend_fill_set = true;
+                }
+            }
         }
         // A color-masked image's masked pixels come along, and the key they were made from
         // follows the image's.
@@ -1004,6 +1014,88 @@ fn map_renamed_raster_keys(
     Ok(rasters)
 }
 
+/// Equal font bytes can reuse an existing image entry whose runtime lease is still empty.
+/// Transfer the validated lease of `blob` too: cached text nodes hold only weak references.
+fn share_file_font(target: &mut ImageBlob, blob: &ImageBlob) {
+    if blob.mime != vectorcraft_doc::FILE_FONT_MIME {
+        return;
+    }
+    let owner = blob.file_font.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(face) = owner.as_ref().filter(|face| std::ptr::eq(face.bytes(), blob.bytes.as_slice()) || face.bytes() == blob.bytes.as_slice()) {
+        *target.file_font.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(face.clone());
+    }
+}
+
+/// The placed documents that `nodes`, art of `d`, show, one for each key, those in the art of the
+/// symbols, patterns and brushes they use included.
+pub(super) fn placed_documents(d: &Document, nodes: &[Node]) -> Vec<PlacedDocument> {
+    let mut nodes = nodes.to_vec();
+    let (used, brushes, ..) = collect_resources(d, &mut nodes, false);
+    let mut placed = BTreeMap::new();
+    let mut visit = |n: &Node| {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            if let NodeKind::PlacedDocument(p) = &n.kind {
+                placed.entry(p.key.clone()).or_insert_with(|| (**p).clone());
+            }
+        });
+    };
+    nodes.iter().for_each(&mut visit);
+    d.symbols.iter().filter(|s| used.symbols.contains(&s.name)).for_each(|s| visit(&s.art));
+    d.patterns.iter().filter(|p| used.patterns.contains(&p.name)).flat_map(|p| &p.art).for_each(|n| visit(n));
+    brushes.iter().filter(|b| used.brushes.contains(&b.name)).flat_map(|b| b.art()).for_each(&mut visit);
+    placed.into_values().collect()
+}
+
+/// Copy the resources that `n` uses and `dst` lacks from `src`, a copy of `dst` that resources were
+/// added to, under the names they have there.
+pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
+    let composites = src.composite_fonts.len() > dst.composite_fonts.len();
+    let (used, src_brushes, families, dimension_families) = collect_resources(src, std::slice::from_mut(n), composites);
+    // The ids of the art added to `src` stay out of those `dst` gives out.
+    dst.raise_next_id(src.peek_next_id());
+    for name in &used.images {
+        let Some(blob) = src.images.get(name) else { continue };
+        match dst.images.get_mut(name) {
+            Some(target) => share_file_font(target, blob),
+            None => {
+                dst.images.insert(name.clone(), blob.clone());
+            }
+        }
+    }
+    for name in &used.symbols {
+        if !dst.symbols.iter().any(|s| s.name == *name)
+            && let Some(symbol) = src.symbols.iter().find(|s| s.name == *name)
+        {
+            dst.symbols.push(symbol.clone());
+            SymbolOptions::of(src, name).give(dst, name);
+        }
+    }
+    for name in &used.patterns {
+        if dst.pattern(name).is_none()
+            && let Some(pattern) = src.pattern(name)
+        {
+            dst.patterns.push(pattern.clone());
+        }
+    }
+    for name in &used.swatches {
+        if dst.swatch(name).is_none()
+            && let Some(swatch) = src.swatch(name)
+        {
+            dst.swatches.push(swatch.clone());
+        }
+    }
+    let held = vectorcraft_brush::library(dst);
+    let lacks = |name: &&String| !held.iter().any(|b| b.name == **name);
+    let brushes: Vec<Brush> = used.brushes.iter().filter(lacks).filter_map(|name| src_brushes.iter().find(|b| b.name == *name)).cloned().collect();
+    vectorcraft_brush::append(dst, &brushes);
+    let named =
+        |name: &String| CompositeFont::named(&src.composite_fonts, name).filter(|f| CompositeFont::named(&dst.composite_fonts, &f.name).is_none());
+    let fonts: Vec<CompositeFont> = families.union(&dimension_families).filter_map(named).cloned().collect();
+    if !fonts.is_empty() {
+        dst.composite_fonts = dst.composite_fonts.iter().cloned().chain(fonts).collect::<Vec<_>>().into();
+    }
+}
+
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
 /// `nodes` at the names they got.
 pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
@@ -1122,17 +1214,9 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     }
     dst.images.extend(copies(&images).into_iter().filter_map(|(old, new)| src.images.get(old).map(|blob| (new.to_string(), blob.clone()))));
     dst.images.extend(copies(&rasters).into_iter().map(|(old, new)| (new.to_string(), renamed_images[old].clone())));
-    // Equal font bytes can reuse an existing image entry whose runtime lease is still empty.
-    // Transfer the validated source lease too: cached text nodes hold only weak references.
     for (old, (new, copy)) in &images {
-        if *copy {
-            continue;
-        }
-        let Some(blob) = src.images.get(old).filter(|b| b.mime == vectorcraft_doc::FILE_FONT_MIME) else { continue };
-        let Some(target) = new.as_ref().and_then(|key| dst.images.get_mut(key)) else { continue };
-        let owner = blob.file_font.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(face) = owner.as_ref().filter(|face| std::ptr::eq(face.bytes(), blob.bytes.as_slice()) || face.bytes() == blob.bytes.as_slice()) {
-            *target.file_font.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(face.clone());
+        if !*copy && let (Some(blob), Some(target)) = (src.images.get(old), new.as_ref().and_then(|key| dst.images.get_mut(key))) {
+            share_file_font(target, blob);
         }
     }
     for (old, new) in copies(&symbols) {
@@ -1776,6 +1860,136 @@ mod separated_image_tests {
             assert!(target.swatch(&plate.name).is_none());
             assert_eq!(plate.cmyk, [0.0, 1.0, 1.0, 0.0]);
             assert_eq!(plate.data, [128]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+    use craft_geom::{Point, Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, CharStyle, Effect, GradientMesh, GraphKind, GraphSpec, MeshPoint, NodeId, SeriesPaint, TextKind, TextObject};
+
+    /// The swatch of a mesh point and of a graph, the brush and symbol on a type path and the
+    /// texture of a 3D material, by the names `art` ([`art`]) gives them; `-` for no swatch.
+    fn names_in(art: &[Node; 4]) -> [String; 5] {
+        let [mesh, graph, text, solid] = art;
+        let NodeKind::Mesh(mesh) = &mesh.kind else { panic!("a mesh") };
+        let Some(Paint::Solid { swatch, .. }) = &graph.extras().graph.as_ref().unwrap().series_paints[0].fill else { panic!("a solid fill") };
+        let NodeKind::Text(text) = &text.kind else { panic!("type") };
+        let path = text.type_path_paint.as_ref().unwrap();
+        let link = |swatch: &Option<String>| swatch.clone().unwrap_or_else(|| "-".into());
+        [
+            link(&mesh.points[0].swatch),
+            link(swatch),
+            path.stroke().unwrap().brush.clone().unwrap(),
+            path.effects[0].params["graphics"][0]["symbol"].as_str().unwrap().into(),
+            solid.appearance.material_texture_keys().next().unwrap().into(),
+        ]
+    }
+
+    /// A gradient mesh, a graph, area type whose frame has a brushed stroke and a graphic on its
+    /// 3D effect, and a path with a textured 3D material.
+    fn art() -> [Node; 4] {
+        let linked = |name: &str| Paint::Solid { color: Color::rgb8(255, 0, 0), swatch: Some(name.into()), tint: 1.0 };
+        let extrude = |params| Effect { id: "threeD.extrude".into(), params, visible: true };
+        let frame = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+
+        let corners = [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)];
+        let mut points = corners.map(|(x, y)| MeshPoint::new(Point::new(x, y), Color::WHITE, 1.0, Default::default())).to_vec();
+        points[0].set_paint(&linked("Mesh Ink"));
+        let mesh = Node::new(NodeId(1), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points }));
+
+        let mut graph = Node::group(NodeId(2), vec![]);
+        let series = SeriesPaint { fill: Some(linked("Graph Ink")), ..Default::default() };
+        graph.extras_mut().graph = Some(Box::new(GraphSpec { series_paints: vec![series], ..Default::default() }));
+
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Nib".into());
+        look.effects.push(extrude(json!({"graphics": [{"symbol": "Leaf"}]})));
+        let mut text = TextObject::point(Point::ZERO, "", Default::default());
+        text.kind = TextKind::Area { frame: frame.clone() };
+        text.type_path_paint = Some(Box::new(look));
+
+        let mut solid = Node::path(NodeId(4), frame, Appearance::default_art());
+        solid.appearance.effects.push(extrude(json!({"material": {"maps": {"baseColor": {"key": "texture"}}}})));
+        [mesh, graph, Node::new(NodeId(3), NodeKind::Text(Box::new(text))), solid]
+    }
+
+    /// A document with a resource under each name that [`art`] uses.
+    fn holding(color: Color, brush: usize, texture: u8) -> Document {
+        let mut d = Document::new(10.0, 10.0);
+        d.swatches.extend(["Mesh Ink", "Graph Ink"].map(|name| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: false }));
+        let leaf =
+            Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        d.symbols.push(Symbol { dynamic: false, name: "Leaf".into(), art: Arc::new(leaf) });
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Nib".into(), ..vectorcraft_brush::defaults()[brush].clone() }]);
+        d.images.insert("texture".into(), ImageBlob::new("image/png", vec![texture]));
+        d
+    }
+
+    /// Placed art brings in what its gradient meshes, graphs, type paths and 3D materials use. A
+    /// name that the document has for something else is changed, or unlinked for a swatch.
+    #[test]
+    fn editable_placement_brings_in_what_meshes_graphs_type_paths_and_materials_use() {
+        let red = Color::rgb8(255, 0, 0);
+        let source = holding(red, 0, 1);
+        for (mut target, swatches, want) in [
+            (Document::new(10.0, 10.0), red, ["Mesh Ink", "Graph Ink", "Nib", "Leaf", "texture"]),
+            (holding(Color::BLACK, 1, 2), Color::BLACK, ["-", "-", "Nib 2", "Leaf 2", "texture 2"]),
+        ] {
+            let mut art = art();
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            let names = names_in(&art);
+            assert_eq!(names, want);
+            for name in ["Mesh Ink", "Graph Ink"] {
+                assert_eq!(target.swatch(name).map(|w| &w.paint), Some(&Paint::solid(swatches)), "{name}");
+            }
+            let [.., nib, leaf, texture] = names;
+            let brushes = vectorcraft_brush::library(&target);
+            assert_eq!(brushes.iter().find(|b| b.name == nib).map(|b| &b.kind), Some(&vectorcraft_brush::defaults()[0].kind));
+            let symbol = target.symbols.iter().find(|s| s.name == leaf).map(|s| &s.art.appearance);
+            assert_eq!(symbol, Some(&source.symbols[0].art.appearance));
+            assert_eq!(target.images.get(&texture), source.images.get("texture"));
+        }
+    }
+
+    /// A mesh point that loses its swatch link has tint 1, as every unlinked point has, and keeps
+    /// its color. A linked one keeps its tint.
+    #[test]
+    fn editable_placement_resets_the_tint_of_a_mesh_point_that_loses_its_link() {
+        let red = Color::rgb8(255, 0, 0);
+        let shown = red.tinted(0.5);
+        let source = holding(red, 0, 1);
+        for (mut target, swatch, tint) in [(Document::new(10.0, 10.0), Some("Mesh Ink"), 0.5), (holding(Color::BLACK, 0, 1), None, 1.0)] {
+            let mut art = art();
+            let NodeKind::Mesh(mesh) = &mut art[0].kind else { panic!("a mesh") };
+            mesh.points[0].set_paint(&Paint::Solid { color: shown, swatch: Some("Mesh Ink".into()), tint: 0.5 });
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            let NodeKind::Mesh(mesh) = &art[0].kind else { panic!("a mesh") };
+            assert_eq!(mesh.points[0].paint(), Paint::Solid { color: shown, swatch: swatch.map(str::to_owned), tint });
+        }
+    }
+
+    /// A black legend fill linked to a swatch stays the legend labels' own when it loses the link,
+    /// so a pie with Legends in Wedges does not pick their fill. The default black stays the default.
+    #[test]
+    fn editable_placement_keeps_a_black_legend_fill_that_loses_its_link() {
+        let source = holding(Color::BLACK, 0, 1);
+        let linked = Paint::Solid { color: Color::BLACK, swatch: Some("Graph Ink".into()), tint: 1.0 };
+        for (fill, picks) in [(linked, false), (Paint::solid(Color::BLACK), true)] {
+            let mut target = holding(Color::rgb8(255, 0, 0), 0, 1);
+            let mut art = art();
+            let graph = art[1].extras_if_any().unwrap().graph.as_deref_mut().unwrap();
+            (graph.kind, graph.legend, graph.pie_legend_in_wedges) = (GraphKind::Pie, true, true);
+            graph.label_styles.legend = Some(CharStyle { fill, ..Default::default() });
+            assert_eq!(graph.picks_legend_fill(), picks, "before placement");
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            let graph = art[1].extras().graph.as_deref().unwrap();
+            assert_eq!(graph.label_styles.legend.as_ref().unwrap().fill, Paint::solid(Color::BLACK));
+            assert_eq!(graph.picks_legend_fill(), picks, "after placement");
         }
     }
 }

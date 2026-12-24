@@ -258,6 +258,22 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     (carried && !excluded).then_some(t)
 }
 
+/// The params of effect `e` ([`merged_params`]) for art `n`, whose reference box `measure` gives.
+/// A Transform effect in art that a placement turned or skewed finds its reference point on the box
+/// of the art turned back ([`crate::distort::pin_reference`]).
+pub(crate) fn params_on(e: &Effect, n: &Node, measure: impl FnOnce(&Node) -> Option<Rect>) -> serde_json::Value {
+    let mut params = merged_params(&e.id, &e.params);
+    crate::distort::pin_reference(&e.id, &mut params, |back| measure(&transformed(n, back)));
+    params
+}
+
+/// `n` moved by `a` to be measured: its strokes and effects stay as they are.
+fn transformed(n: &Node, a: Affine) -> Node {
+    let mut n = n.clone();
+    n.transform(a, false);
+    n
+}
+
 /// `piece`, the art that the effects of `n` (a group or layer whose own effects split at `t`,
 /// [`copied_container_raster_at`]) before the Transform effect at `t` make of it, with the raster
 /// effects among them as its own, copied by that Transform effect: a group with `n`'s id holding
@@ -268,15 +284,21 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
 /// one piece. The copies stop where [`copy_art`]'s do, each with its raster effects. The copies
 /// inside `piece` that an earlier copying Transform effect of `n` made, which carry `n`'s id, have
 /// their raster effects moved, turned, reflected and scaled with each copy in the same way
-/// ([`follow_carried`]). The copies are made about `bounds`, the piece's bounds. Returns the art
-/// and the raster effects from `t` on, as they ran.
-pub(crate) fn copied_container_art(doc: Option<&Document>, n: &Node, t: usize, piece: Node, bounds: Option<Rect>) -> (Node, Vec<Effect>) {
+/// ([`follow_carried`]). The copies are made about the bounds in `about`, the piece's bounds, with
+/// the Transform effect's params for the piece ([`params_on`]). Returns the art and the raster
+/// effects from `t` on, as they ran.
+pub(crate) fn copied_container_art(
+    doc: Option<&Document>,
+    n: &Node,
+    t: usize,
+    piece: Node,
+    about: Option<(Rect, serde_json::Value)>,
+) -> (Node, Vec<Effect>) {
     let rest = n.appearance.effects.get(t..).unwrap_or_default();
     let own = piece.appearance.effects.clone();
     let original = piece.clone();
     let mut art = Node::group(n.id, vec![Arc::new(piece)]);
-    if let (Some(e), Some(bounds)) = (rest.first(), bounds) {
-        let params = merged_params(&e.id, &e.params);
+    if let Some((bounds, params)) = about {
         let (m, copies) = crate::distort::transform_map(bounds, &params, n.id.0);
         let max = Budget::EFFECTS.at_least(art_cost(&art));
         copy_art(&mut art, m, copies, copy_scaling(crate::distort::TransformOptions::of(&params)), max);
@@ -1782,7 +1804,14 @@ fn outline_art_with(
         },
         NodeKind::SymbolInstance { symbol, xf } => {
             let mut a = match symbols {
-                Some(d) => d.place_symbol_art(symbol, symbol_art?, *xf)?,
+                Some(d) => {
+                    let source = symbol_art?;
+                    // The caller charges the art itself, and 9-slice guides can cut it into more.
+                    d.place_symbol_art_reserving(symbol, source, *xf, |most| {
+                        let most = usize::try_from(most).unwrap_or(usize::MAX);
+                        vectorcraft_doc::live::reserve_placement_work(|| most.saturating_sub(source.count_with_masks()))
+                    })?
+                }
                 None => {
                     let mut a = symbol_art?.clone();
                     a.transform(*xf, false);
@@ -1877,7 +1906,8 @@ impl SymbolNodes {
         self.charge_count(art.count_with_masks() as u64)
     }
 
-    fn charge_count(&self, count: u64) -> bool {
+    /// Count `count` more objects, as [`Self::charge`] counts those of art.
+    pub(crate) fn charge_count(&self, count: u64) -> bool {
         let total = self.0.get().saturating_add(count);
         let fits = total <= SYMBOL_ART_MAX_NODES;
         self.0.set(if fits { total } else { u64::MAX });
@@ -2720,9 +2750,12 @@ fn copied_raster_art(
     let mut art = Node::group(n.id, vec![Arc::new(piece)]);
     // Type's effects measure its letters.
     let is_type = matches!(n.kind, NodeKind::Text(_));
-    let letters = if is_type { letter_bounds(&art, Node::geometric_bounds) } else { None };
-    if let (Some(e), Some(bounds)) = (rest.first(), letters.or_else(|| art.geometric_bounds())) {
-        let params = merged_params(&e.id, &e.params);
+    let measure = |art: &Node| {
+        let letters = if is_type { letter_bounds(art, Node::geometric_bounds) } else { None };
+        letters.or_else(|| art.geometric_bounds())
+    };
+    if let (Some(e), Some(bounds)) = (rest.first(), measure(&art)) {
+        let params = params_on(e, &art, measure);
         let (m, copies) = crate::distort::transform_map(bounds, &params, n.id.0);
         let options = crate::distort::TransformOptions::of(&params);
         // The raster effects follow the copies below; Scale Strokes & Effects scales the others.
@@ -3531,11 +3564,13 @@ fn reshape_linked_leaves(
     // ([`crate::raster::contents_step`], [`follow_art`]).
     let held = listed.iter().any(|e| crate::raster::holds_back(e));
     for e in fx {
-        let letters = if letters_box { letter_bounds(art, |letters| warped.bounds(letters)) } else { None };
-        let bounds = letters.or_else(|| warped.bounds(art));
+        let measure = |art: &Node| {
+            let letters = if letters_box { letter_bounds(art, |letters| warped.bounds(letters)) } else { None };
+            letters.or_else(|| warped.bounds(art))
+        };
         // Empty outlines (including art emptied by an earlier effect) have nothing left to reshape.
-        let Some(bounds) = bounds else { break };
-        let params = merged_params(&e.id, &e.params);
+        let Some(bounds) = measure(art) else { break };
+        let params = params_on(e, art, measure);
         // Where a live-effect plug-in sits, which it is listed by when it is deferred.
         let effect = owner.iter().position(|x| std::ptr::eq(x, *e)).or_else(|| listed.iter().position(|x| std::ptr::eq(*x, *e)));
         let strict = complete.is_some();
@@ -3906,16 +3941,11 @@ impl Step<'_> {
             }
             let stage = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
             let ctx = GeomContext { seed, stage, ..GeomContext::of(leaf) };
-            let Some(out) = apply_one(&e.id, params, &path, bounds, &ctx, room, self.strict) else {
+            let Some(out) = charging_members(|| apply_one(&e.id, params, &path, bounds, &ctx, room, self.strict)) else {
                 kept_ids.insert(leaf.id);
                 kept_leaves.insert(at);
                 return;
             };
-            if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&out)) {
-                kept_ids.insert(leaf.id);
-                kept_leaves.insert(at);
-                return;
-            }
             took = true;
             // A Transform effect's copies of a path are subpaths of it, each with the path's anchors.
             if counts(leaf.id)
@@ -4264,7 +4294,7 @@ fn copy_scaling(options: crate::distort::TransformOptions) -> vectorcraft_doc::S
 /// [`crate::scale_effect`] for the effects that do not follow a Transform effect as raster effects
 /// do ([`crate::raster::follows`]): Scale Strokes & Effects scales them, and [`follow_art`] moves
 /// the others.
-fn scale_unfollowed(e: &mut Effect, s: f64) {
+pub(crate) fn scale_unfollowed(e: &mut Effect, s: f64) {
     if !crate::raster::follows(&e.id) {
         crate::scale_effect(e, s);
     }
@@ -4522,6 +4552,8 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
         if nodes > crate::distort::MAX_COPY_OBJECTS || !vectorcraft_doc::live::reserve_placement_work(|| one) {
             break;
         }
+        #[cfg(test)]
+        crate::distort::COPIES_MADE.with(|n| n.set(n.get() + 1));
         let mut copy = drawn.clone();
         copy.transform(xf, scaling);
         let cost = copy_cost(&copy);
@@ -4576,6 +4608,8 @@ fn copy_leaf(leaf: &mut Node, path: &PathData, m: Affine, copies: usize, scaling
         }
         // A copy scaled up is drawn with more lines.
         let moved = path.transformed(xf);
+        #[cfg(test)]
+        crate::distort::COPIES_MADE.with(|n| n.set(n.get() + 1));
         let mut copy = leaf.clone();
         copy.transform(xf, scaling);
         keep_listed(&mut copy, kept);
@@ -4931,13 +4965,24 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         let room = limit.minus(*used);
         // The fill's or stroke's gradient follows the geometry effects before the Transform effect.
         let mut carry = crate::Carry::default();
-        let g = if crate::has_geometry(before) && !path.is_empty() {
-            crate::geometry::apply_geometry_carrying_within(before, &path, bounds, &ctx.item(item), room, Some(&mut carry))
-        } else {
-            path.clone()
+        let reshaped = crate::has_geometry(before) && !path.is_empty();
+        // A limit on the work takes the copies in the geometry as they are made. The members it
+        // becomes are charged with them, not again below.
+        let charged = reshaped && vectorcraft_doc::live::counts_work();
+        let mut geometry = || {
+            if reshaped {
+                crate::geometry::apply_geometry_carrying_within(before, &path, bounds, &ctx.item(item), room, Some(&mut carry))
+            } else {
+                path.clone()
+            }
+        };
+        let Some(g) = (if charged { charging_members(|| Some(geometry())) } else { Some(geometry()) }) else {
+            *used = used_before;
+            return;
         };
         let Some(tb) = g.bounds() else { continue };
-        let params = merged_params(&fx[at].id, &fx[at].params);
+        let mut params = merged_params(&fx[at].id, &fx[at].params);
+        crate::distort::pin_reference(&fx[at].id, &mut params, |back| g.transformed(back).bounds());
         // Where each effect the piece keeps sits among the item's effects.
         let kept: Vec<usize> = (0..at).filter(|&k| !is_geometry(&fx[k].id)).chain(at + 1..fx.len()).collect();
         // A Transform effect after this one that makes copies or moves at random holds the raster
@@ -5000,7 +5045,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
                 built
             } else {
                 crate::note_incomplete_effect();
-                if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
+                if !charged && !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
                     *used = used_before;
                     return;
                 }
@@ -5014,7 +5059,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             pieces.push(Arc::new(p));
             continue;
         }
-        if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
+        if !charged && !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
             *used = used_before;
             return;
         }
@@ -5121,7 +5166,8 @@ fn transform_piece(
         let from = held.min(j);
         let mut holds = false;
         let stage = vectorcraft_plugins::deferred::Stage { object: seed, effect: kept.get(j).copied().unwrap_or(j), item: Some(source) };
-        let at = PieceStage { j, from, outer, seed, bounds, doc, stage };
+        let turned = turned_boxes(p, j);
+        let at = PieceStage { j, from, outer, seed, bounds, turned, doc, stage };
         // Stage `j` on `leaf`, a path `used` counts at `piece_cost` when `share`: whether `used`
         // counts each path it became so, or `None` when it stays as it was.
         let mut on_leaf = |leaf: &mut Node, share: bool| -> Option<Vec<bool>> {
@@ -5361,17 +5407,45 @@ thread_local! {
 /// Where a stage of [`transform_piece`] runs: `j`, the index of its effect among the piece's
 /// effects; `from`, the first of the effects before it whose raster effects follow a Transform
 /// effect; `outer`, how many of the piece's effects a Transform effect before them holds back; the
-/// object's `seed`; the reference box `bounds` of all the piece's paths; the document that painted
-/// pieces' swatches and patterns must be in; and the `stage` a deferred live-effect plug-in is
-/// listed by.
+/// object's `seed`; the reference box `bounds` of all the piece's paths and that box `turned` back
+/// ([`turned_boxes`]); the document that painted pieces' swatches and patterns must be in; and the
+/// `stage` a deferred live-effect plug-in is listed by.
 struct PieceStage<'a> {
     j: usize,
     from: usize,
     outer: usize,
     seed: u64,
     bounds: Rect,
+    turned: Vec<(Affine, Rect)>,
     doc: Option<&'a Document>,
     stage: vectorcraft_plugins::deferred::Stage,
+}
+
+impl PieceStage<'_> {
+    /// `e` with its reference point found on the bounds of the whole piece
+    /// ([`crate::distort::pin_reference`]), as the paths of the piece take it one by one.
+    fn pinned<'e>(&self, e: &'e Effect) -> Cow<'e, Effect> {
+        let Some(map) = crate::distort::reference_map(&e.params) else { return Cow::Borrowed(e) };
+        let mut e = e.clone();
+        crate::distort::pin_reference(&e.id, &mut e.params, |_| self.turned.iter().find(|(m, _)| *m == map).map(|(_, b)| *b));
+        Cow::Owned(e)
+    }
+}
+
+/// Each map that a placement gave the Transform effects at index `j` of the fills and strokes in `p`
+/// ([`crate::distort::reference_map`]), with the bounds of all of `p` turned back by it.
+fn turned_boxes(p: &mut Node, j: usize) -> Vec<(Affine, Rect)> {
+    let mut maps: Vec<Affine> = vec![];
+    for_each_leaf(p, &mut |l| {
+        for e in l.appearance.items.iter().filter_map(|item| item.effects().get(j)).filter(|e| e.visible && e.id == "distort.transform") {
+            if let Some(map) = crate::distort::reference_map(&e.params)
+                && !maps.contains(&map)
+            {
+                maps.push(map);
+            }
+        }
+    });
+    maps.into_iter().filter_map(|map| Some((map, transformed(p, map.inverse()).geometric_bounds()?))).collect()
 }
 
 /// Can stage `j` of [`transform_piece`] run once for all of a path's `items`: there is at most one,
@@ -5406,6 +5480,7 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
     // The effects before this one as they were before it moved the path.
     let was = item.effects().get(at.from..at.j).unwrap_or_default();
     let (path, rule) = leaf_geometry(leaf)?;
+    let e = &*at.pinned(e);
     if let Some(plugin) = painted_plugin(e) {
         let params = merged_params(&e.id, &e.params);
         return paint_piece(leaf, &item, (appearance, index), (plugin, &params), at.bounds, room, at.doc, Some(at.stage));
@@ -5444,10 +5519,9 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
     };
     let ctx = GeomContext { stroke, rule, seed: at.seed, appearance: Some(appearance), item: Some(index), doc: at.doc, stage: Some(at.stage) };
     let mut carry = crate::Carry::default();
-    let out = crate::geometry::apply_geometry_carrying_within(std::slice::from_ref(e), &path, at.bounds, &ctx, room, Some(&mut carry));
-    if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&out)) {
-        return None;
-    }
+    let out = charging_members(|| {
+        Some(crate::geometry::apply_geometry_carrying_within(std::slice::from_ref(e), &path, at.bounds, &ctx, room, Some(&mut carry)))
+    })?;
     let made = Budget::of(&out);
     // The fill's or stroke's gradient follows the effect as the object's does.
     if carry.moves(&leaf.appearance) {
@@ -6170,6 +6244,8 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
                 break;
             }
             xf *= m;
+            #[cfg(test)]
+            crate::distort::COPIES_MADE.with(|n| n.set(n.get() + 1));
             let copy = placed(xf);
             if !copy.geometric_bounds().is_some_and(crate::distort::within_reach) {
                 break;
@@ -6249,6 +6325,13 @@ pub(crate) fn leaf_geometry(n: &Node) -> Option<(PathData, FillRule)> {
 fn compound_members(path: &PathData) -> usize {
     let count = path.subpaths.len();
     if count > 1 { count } else { 0 }
+}
+
+/// The path a geometry effect makes in `make`, with the members of the compound path it becomes
+/// charged to the placement limit as far as making its copies did not reserve them. `None` as well
+/// when the limit refuses them.
+fn charging_members(make: impl FnOnce() -> Option<PathData>) -> Option<PathData> {
+    vectorcraft_doc::live::charging_unreserved(make, |out| out.as_ref().map_or(0, compound_members)).flatten()
 }
 
 /// Replace the geometry of path or compound `n` (a compound when `path` has several subpaths).
@@ -6370,6 +6453,7 @@ mod review11_marks {
             outer: 0,
             seed: 1,
             bounds,
+            turned: vec![],
             doc: None,
             stage: vectorcraft_plugins::deferred::Stage { object: 1, effect: 0, item: Some(0) },
         };
