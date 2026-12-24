@@ -69,6 +69,18 @@ pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * MAX_CHECKED;
 /// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
 /// their drawn looks.
 pub(crate) const MAX_DASH_CHECKS: usize = 256;
+/// How much one reading of a file's editing data checks objects whose effect moves an opacity mask,
+/// gradients, patterns or other effects along with their outline against their drawn looks (apart
+/// from [`MAX_CHECKED`]): each such object counts once, and so does each object in it that has one
+/// of these or paints under a mask or an effect in it. VectorCraft's own limit. More keep their
+/// drawn looks.
+pub(crate) const MAX_MOVE_CHECKS: usize = 512;
+/// The fewest pixels an object must ink in a comparison for a fault in it to show
+/// ([`moved_alike`]).
+const MIN_INKED: f64 = 16.0;
+/// How far a channel of a pixel (0 to 255) may be off among neighbors that are off too when a moved
+/// object is compared ([`moved_alike`]).
+const MOVED_LEVELS: u8 = 4;
 
 #[cfg(test)]
 thread_local! {
@@ -705,7 +717,7 @@ impl WeighedStroke {
 
     /// The pixels where it shows over `region` at `scale`: those it changes.
     fn shown(&self, layer: NodeId, shared: &Shared<'_>, region: Rect, scale: f64) -> usize {
-        differing(&alone(&self.with, layer, shared), &alone(&self.without, layer, shared), region, scale).map_or(0, |(any, ..)| any)
+        differing(&alone(&self.with, layer, shared), &alone(&self.without, layer, shared), region, scale, None).map_or(0, |(any, ..)| any)
     }
 }
 
@@ -769,7 +781,8 @@ fn strokes_scale<'a>(effects: impl IntoIterator<Item = &'a Effect>) -> f64 {
 /// lightness or colour, seen on white or on black (each is drawn on its own: white art shows only on
 /// black), those whose neighbours all differ too (where one draws something the other doesn't, not
 /// an edge drawn a little apart), and the pixels either inks. `None` when they can't be drawn.
-fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64) -> Option<(usize, usize, usize)> {
+/// With `levels`, a pixel among such neighbors differs when one of its channels does by more.
+fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64, levels: Option<u8>) -> Option<(usize, usize, usize)> {
     // Keep the same sampling as the page check: the drawn envelope may represent an
     // editable mask as an ordinary image with alpha.
     let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
@@ -782,8 +795,12 @@ fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64) -> Opt
     let (xs, ys) = (x.pixels.as_chunks::<4>().0, y.pixels.as_chunks::<4>().0);
     let differs: Vec<bool> = xs.iter().zip(ys).map(|(p, q)| differ(p, q) || differ_in_colour(p, q) || differ_on_black(p, q)).collect();
     let inked = xs.iter().zip(ys).filter(|(p, q)| p[3] > 8 || q[3] > 8).count();
-    let at = |i: usize, j: usize| differs.get(j * w + i).copied().unwrap_or(false);
     let any = differs.iter().filter(|d| **d).count();
+    let patches: Vec<bool> = match levels {
+        Some(most) => xs.iter().zip(ys).map(|(p, q)| p.iter().zip(q).any(|(a, b)| a.abs_diff(*b) > most)).collect(),
+        None => differs,
+    };
+    let at = |i: usize, j: usize| patches.get(j * w + i).copied().unwrap_or(false);
     let solid = (1..h.saturating_sub(1))
         .flat_map(|j| (1..w.saturating_sub(1)).map(move |i| (i, j)))
         .filter(|&(i, j)| (j - 1..=j + 1).all(|n| (i - 1..=i + 1).all(|m| at(m, n))))
@@ -1359,7 +1376,7 @@ pub(super) fn warps(appearance: &Appearance) -> bool {
 /// added to `spent` when they do on every one). Both are drawn on `layer`, a layer id no other node
 /// has.
 pub(super) fn drawn_alike(live: &Node, drawn: &Node, layer: NodeId, shared: &Shared<'_>, pages: &[Rect], spent: &mut Spent) -> bool {
-    alike_within(live, drawn, live.visual_bounds(), None, layer, shared, pages, spent)
+    alike_within(live, drawn, (live.visual_bounds(), None), None, layer, shared, pages, spent)
 }
 
 /// [`drawn_alike`] for type under a Warp, compared over all that its effects draw, which can reach
@@ -1375,16 +1392,71 @@ pub(super) fn warped_alike(
     pages: &[Rect],
     spent: &mut Spent,
 ) -> bool {
-    let reach = vectorcraft_render::effect_bounds(&alone(live, layer, shared).symbol_boxes(), live);
-    alike_within(live, drawn, craft_geom::union_opt(live.visual_bounds(), reach), weighed, layer, shared, pages, spent)
+    alike_within(live, drawn, (effect_reach(live, layer, shared), None), weighed, layer, shared, pages, spent)
 }
 
-/// [`warped_alike`], with `live` measured as `reach`.
+/// How many objects there are, and what makes one of them, by its number.
+pub(super) type Made<'a> = (usize, &'a mut dyn FnMut(usize) -> Option<Node>);
+
+/// [`warped_alike`] for an object whose effect moves more than its outline, on no page. `members`
+/// are the objects in `live` that a fault may be confined to, each as it shows there with that
+/// effect: the pixels that may differ are counted against the one that inks the least
+/// ([`least_part`]), so a fault in one small object isn't missed. A gradient a little out of place
+/// differs by less than [`warped_alike`] sees, so a whole patch differs here from [`MOVED_LEVELS`]
+/// on. A variable-width stroke (`weighed`) is weighed as [`warped_alike`] weighs it.
+pub(super) fn moved_alike(live: &Node, drawn: &Node, members: Made<'_>, weighed: Option<&WeighedStroke>, layer: NodeId, shared: &Shared<'_>) -> bool {
+    let Some(part) = least_part(live, members, layer, shared) else { return false };
+    // All that either draws: the look can hold objects with effects of their own.
+    let reach = vectorcraft_render::effect_bounds(&alone(live, layer, shared).symbol_boxes(), live);
+    // A variable-width stroke is weighed where it is without the effect.
+    let reach = craft_geom::union_opt(reach, weighed.and_then(|w| w.with.visual_bounds()));
+    let reach = craft_geom::union_opt(reach, effect_reach(drawn, layer, shared));
+    alike_within(live, drawn, (reach, Some(part)), weighed, layer, shared, &[], &mut Spent::default())
+}
+
+/// The share of the pixels `whole` inks that the one of `members` inking the least does, at most 1,
+/// each drawn on its own (1 without members). `None` when they can't be drawn or one inks nothing.
+/// One member at a time is held, made once to measure it and once to draw it.
+fn least_part(whole: &Node, (count, member): Made<'_>, layer: NodeId, shared: &Shared<'_>) -> Option<f64> {
+    if count == 0 {
+        return Some(1.0);
+    }
+    let own = effect_reach(whole, layer, shared)?;
+    let boxes = (0..count).map(|i| effect_reach(&member(i)?, layer, shared)).collect::<Option<Vec<_>>>()?;
+    let all = boxes.iter().fold(own, |a, b| a.union(*b)).inflate(2.0, 2.0);
+    if !all.is_finite() || all.width().max(all.height()) > 1e6 {
+        return None;
+    }
+    let scale = compare_scale(all);
+    let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
+    let inked = |n: &Node, b: &Rect| {
+        let drawn = vectorcraft_render::Renderer::new().render_region_with(&alone(n, layer, shared), b.inflate(2.0, 2.0), scale, &opts);
+        drawn.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 8).count()
+    };
+    let mut least = usize::MAX;
+    for (i, b) in boxes.iter().enumerate() {
+        least = least.min(inked(&member(i)?, b));
+    }
+    let of = inked(whole, &own);
+    (least > 0 && of > 0).then(|| (least as f64 / of as f64).min(1.0))
+}
+
+/// The bounds of all that `live` draws, its effects included.
+fn effect_reach(live: &Node, layer: NodeId, shared: &Shared<'_>) -> Option<Rect> {
+    let reach = vectorcraft_render::effect_bounds(&alone(live, layer, shared).symbol_boxes(), live);
+    craft_geom::union_opt(live.visual_bounds(), reach)
+}
+
+/// [`drawn_alike`], with `live` measured as `reach`. For a `moved` object ([`moved_alike`]), a whole
+/// patch differs from [`MOVED_LEVELS`] on, and the pixels that may differ are counted against that
+/// share (at most 1) of those inked, which must be [`MIN_INKED`] or more when it is less than 1. With
+/// a stroke to weigh them by (`weighed`), the pixels where that stroke shows take the place of those
+/// inked.
 #[allow(clippy::too_many_arguments)]
 fn alike_within(
     live: &Node,
     drawn: &Node,
-    reach: Option<Rect>,
+    (reach, moved): (Option<Rect>, Option<f64>),
     weighed: Option<&WeighedStroke>,
     layer: NodeId,
     shared: &Shared<'_>,
@@ -1407,12 +1479,17 @@ fn alike_within(
         return false;
     }
     let (x, y) = (alone(live, layer, shared), alone(drawn, layer, shared));
-    let Some((any, solid, inked)) = differing(&x, &y, region, scale) else { return false };
+    let Some((any, solid, inked)) = differing(&x, &y, region, scale, moved.map(|_| MOVED_LEVELS)) else { return false };
     let inked = weighed.map_or(inked, |w| w.shown(layer, shared, region, scale));
     if inked == 0 {
         return false;
     }
-    let share = |n: usize| n as f64 / inked as f64;
+    let part = moved.unwrap_or(1.0);
+    let counted = inked as f64 * part;
+    if part < 1.0 && counted < MIN_INKED {
+        return false;
+    }
+    let share = |n: usize| n as f64 / counted;
     if share(solid) > MAX_SOLID || share(any) > MAX_ANY {
         return false;
     }
@@ -1429,7 +1506,7 @@ fn alike_within(
             return false;
         }
         spent.compared += 1;
-        let Some((any, solid, _)) = differing(&x, &y, on_page, scale) else { return false };
+        let Some((any, solid, _)) = differing(&x, &y, on_page, scale, None) else { return false };
         let pixels = (page.width() * scale * page.height() * scale).max(1.0);
         let (was_any, was_solid) = spent.on(page);
         let (any, solid) = (was_any + any as f64 / pixels, was_solid + solid as f64 / pixels);

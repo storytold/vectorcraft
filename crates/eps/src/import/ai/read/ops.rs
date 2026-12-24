@@ -886,11 +886,7 @@ impl<'a> Reader<'a> {
         // empty group, with nothing to check the stroke against.
         let drawn;
         let look = if !hidden && self.styles.get(&style).is_some_and(|st| centered_with_only_copies(object, look, st, &self.hidden_ids)) {
-            let mut copy = look.clone();
-            if let Some(children) = copy.children_mut() {
-                children.clear();
-            }
-            drawn = copy;
+            drawn = emptied(look);
             &drawn
         } else {
             look
@@ -910,9 +906,10 @@ impl<'a> Reader<'a> {
         };
         // A stroke whose widths are one centered array, on an object other than type whose look draws
         // something: the look is checked below. The look stays without a check on anything but a path
-        // or a compound path, in a brush's art, and once no check is left.
+        // or a compound path, in a brush's art, and once no check is left of those the object takes.
         let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
-        let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
+        let checks = (self.dash_checks, self.move_checks);
+        let unchecked = centered && !self.styles.get(&style).is_some_and(|st| can_check_widths(object, st, self.in_brush_art, checks));
         let appearance = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st))).and_then(|st| {
             styled(
                 object,
@@ -948,12 +945,27 @@ impl<'a> Reader<'a> {
         // dashes waits over its drawn look until it is laid out
         // ([`crate::import::ai::envelope::WarpedType::settle_dashed`]). A stroke with one centered
         // width array, whose widths between its points are VectorCraft's own, takes one of the same
-        // checks, where the comparison is fine enough to show its widths ([`varied_stroke`]).
+        // checks, where the comparison is fine enough to show its widths ([`varied_stroke`]). An
+        // object whose effect moves an opacity mask, gradients, patterns or other effects along with
+        // its outline is compared too, its dashes and centered widths included, within checks of its
+        // own ([`crate::import::ai::MAX_MOVE_CHECKS`]). In a brush's art it keeps its drawn look,
+        // which the brush may bend: it bends no art with a mask or effects
+        // ([`super::super::brush::art_bends`]).
         let mut dashed = None;
         let appearance = match appearance {
             Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => {
                 dashed = Some(ap);
                 None
+            }
+            Some(ap) if moves_more(object, &ap) => {
+                let varied = centered.then(|| varied_stroke(object, &ap)).flatten();
+                let alike = !self.in_brush_art && self.move_checks > 0 && varied.is_some() == centered && {
+                    let layer = self.doc.alloc_id();
+                    let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
+                    let (live, plain) = to_compare(object, &ap, look, (&self.hidden_ids, &self.kept_type), hidden);
+                    moved_alike(&live, &plain, varied.as_ref(), layer, &shared, &mut self.move_checks)
+                };
+                alike.then_some(ap)
             }
             Some(ap) if matches!(object.kind, NodeKind::Image(_)) && ap.effects.iter().any(|e| e.id.starts_with("warp.")) => {
                 let alike = self.envelope_checks > 0 && {
@@ -967,7 +979,7 @@ impl<'a> Reader<'a> {
                 alike.then_some(ap)
             }
             Some(ap) if centered || aligns_dashes(&ap) => {
-                let varied = if centered { varied_stroke(object, &ap) } else { None };
+                let varied = centered.then(|| varied_stroke(object, &ap)).flatten();
                 let alike = self.dash_checks > 0 && varied.is_some() == centered && {
                     self.dash_checks -= 1;
                     #[cfg(test)]
@@ -1320,26 +1332,197 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
     }
 }
 
-/// Is `n` a path, a compound path or a group without a clip, with no opacity mask, the objects
-/// whose outline the effects that move it (Transform, Twist, Free Distort) are read on? Images,
-/// type (and a text object's slot, filled with type placed where the page has it) and live objects
-/// draw more than their outline, and a mask stays where it is.
+/// Is `n` a path, a compound path or a group without a clip, the objects whose outline the effects
+/// that move it (Transform, Twist, Free Distort) are read on? Images, type (and a text object's
+/// slot, filled with type placed where the page has it) and live objects draw more than their
+/// outline.
 fn outlines_only(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { clip: false, .. })
-        && n.extras().mask.is_none()
-        && slot_of(n.name.as_deref()).is_none()
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { clip: false, .. }) && slot_of(n.name.as_deref()).is_none()
 }
 
-/// Does `n`, inside an object whose outline an effect moves, move with it: is it and everything in
-/// it [`outlines_only`], painting with no gradient or pattern (which stay where they are placed)
-/// and with no effects of its own (drawn after the outer effect, not before)? Deeper than
-/// [`MAX_DEPTH`] counts as no.
+/// Is `n`, inside an object whose outline an effect moves, [`outlines_only`] with everything in it?
+/// Deeper than [`MAX_DEPTH`] counts as no.
+fn all_outlines(n: &Node, depth: usize) -> bool {
+    depth <= MAX_DEPTH && outlines_only(n) && n.children().into_iter().flatten().all(|c| all_outlines(c, depth + 1))
+}
+
+/// Does `paint` have a place of its own: a gradient or a pattern?
+fn placed_paint(paint: &Paint) -> bool {
+    matches!(paint, Paint::Gradient(_) | Paint::Pattern { .. })
+}
+
+/// Does `n`, or anything in it (to [`MAX_DEPTH`]), paint with a gradient or a pattern?
+fn paints_placed(n: &Node, depth: usize) -> bool {
+    depth > MAX_DEPTH
+        || n.appearance.items.iter().any(|i| placed_paint(i.paint()))
+        || n.children().into_iter().flatten().any(|c| paints_placed(c, depth + 1))
+}
+
+/// Does `n` itself, whatever is in it, have more for an effect around it to move than its outline:
+/// an opacity mask, a gradient or pattern, or effects of its own?
+fn more_than_outline(n: &Node) -> bool {
+    n.extras().mask.is_some()
+        || !n.appearance.effects.is_empty()
+        || n.appearance.items.iter().any(|i| !i.effects().is_empty() || placed_paint(i.paint()))
+}
+
+/// Does `n`, inside an object whose outline an effect moves, move with it as its outline alone: is
+/// it and everything in it [`outlines_only`] with nothing else to move ([`more_than_outline`])?
+/// Deeper than [`MAX_DEPTH`] counts as no.
 fn moves_alike(n: &Node, depth: usize) -> bool {
+    depth <= MAX_DEPTH && outlines_only(n) && !more_than_outline(n) && n.children().into_iter().flatten().all(|c| moves_alike(c, depth + 1))
+}
+
+/// Does an effect that moves the outline of `object` move nothing but outlines and solid colors, so
+/// that what it draws needs no check against the drawn look? `gradient` says whether the object
+/// itself paints with a gradient or pattern.
+fn moves_plainly(object: &Node, gradient: bool) -> bool {
+    !gradient && object.extras().mask.is_none() && object.children().into_iter().flatten().all(|c| moves_alike(c, 1))
+}
+
+/// Does `appearance`, on `object`, have an effect that moves the outline and more to move than
+/// outlines and solid colors ([`moves_plainly`]), so that it is read only where it draws as the
+/// object's drawn look ([`moved_alike`])? Type keeps such an effect without a check.
+fn moves_more(object: &Node, appearance: &Appearance) -> bool {
+    slot_of(object.name.as_deref()).is_none()
+        && appearance.effects.iter().any(crate::import::ai::style::moves_outline)
+        && !moves_plainly(object, appearance.items.iter().any(|i| placed_paint(i.paint())))
+}
+
+/// Add to `out` the shown objects in `n` (to [`MAX_DEPTH`]) that have more to move than their
+/// outline ([`more_than_outline`]), and those that paint in an object with an opacity mask or, with
+/// `within`, in one with effects, which can leave out one of them alone. Each comes after the
+/// containers it is in, `around` (those around `n`) and `n` first ([`Members::alone`]). Stops once
+/// `out` has more than `most`.
+fn moved_members<'a>(n: &'a Node, within: bool, most: usize, around: &mut Vec<&'a Node>, out: &mut Vec<Vec<&'a Node>>) {
+    let within = within || n.extras().mask.is_some();
+    // A compound path paints as one.
+    if around.len() > MAX_DEPTH || matches!(n.kind, NodeKind::Compound { .. }) {
+        return;
+    }
+    let Some(children) = n.children() else { return };
+    around.push(n);
+    for c in children.iter().filter(|c| c.visible) {
+        if out.len() > most {
+            break;
+        }
+        if more_than_outline(c) || (within && c.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none())) {
+            out.push(around.iter().copied().chain([&**c]).collect());
+        }
+        moved_members(c, within || !c.appearance.effects.is_empty(), most, around, out);
+    }
+    around.pop();
+}
+
+/// The [`moved_members`] of an object, each made alone only when it is drawn: with an effect around
+/// it, it is a copy of all the art in it.
+struct Members<'a> {
+    /// Each member after the containers it is in, the outermost first.
+    members: Vec<Vec<&'a Node>>,
+    /// The containers met so far, by address: each without its members, and their [`members_box`].
+    containers: HashMap<*const Node, (Node, Option<Node>)>,
+}
+
+impl<'a> Members<'a> {
+    /// Those in `n`, or the first `most` and one more when it has more than that.
+    fn of(n: &'a Node, most: usize) -> Self {
+        let mut members = vec![];
+        moved_members(n, false, most, &mut vec![], &mut members);
+        Self { members, containers: HashMap::new() }
+    }
+
+    fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    /// Member `i` alone in copies of the containers around it, so that their opacity masks hide of
+    /// it what they do among the others, and their effects move it as they do there
+    /// ([`members_box`]).
+    fn alone(&mut self, i: usize) -> Option<Node> {
+        let (&member, containers) = self.members.get(i)?.split_last()?;
+        let mut alone = member.clone();
+        for &n in containers.iter().rev() {
+            let (around, bounds) = self.containers.entry(std::ptr::from_ref(n)).or_insert_with(|| {
+                let mut around = n.clone();
+                around.appearance.items.clear();
+                if let Some(members) = around.children_mut() {
+                    members.clear();
+                }
+                (around, members_box(n))
+            });
+            alone = alone_in(around, bounds.as_ref(), alone);
+        }
+        Some(alone)
+    }
+}
+
+/// `member` alone in container `around`. With `bounds`, the box of all the members `around` stands
+/// for ([`members_box`]), the effects of `around` that reshape it are applied to the member as they
+/// are among the others, and the box is left out again, so that the effects of a container around it
+/// aren't measured from it.
+fn alone_in(around: &Node, bounds: Option<&Node>, member: Node) -> Node {
+    let holding = |children: Vec<Node>| {
+        let mut n = around.clone();
+        if let Some(members) = n.children_mut() {
+            members.extend(children.into_iter().map(Arc::new));
+        }
+        n
+    };
+    let Some(bounds) = bounds else { return holding(vec![member]) };
+    let boxed = holding(vec![bounds.clone(), member]);
+    let Some(mut drawn) = vectorcraft_effects::evaluate_container(None, &boxed) else { return boxed };
+    match drawn.children_mut() {
+        Some(members) if members.len() == 2 => {
+            members.remove(0);
+            drawn
+        }
+        _ => boxed,
+    }
+}
+
+/// An unpainted rectangle as large as all the members of container `n` with their own effects drawn,
+/// which are what the effects of `n` are measured from: with it, they move one member alone as they
+/// do among the others. `None` when `n` has no effect that reshapes it, and when it has one that
+/// makes copies or a Pathfinder effect, which would take the rectangle as a member.
+fn members_box(n: &Node) -> Option<Node> {
+    let effects = &n.appearance.effects;
+    if !vectorcraft_effects::has_geometry(effects) || vectorcraft_effects::geometry_makes_copies(effects) || vectorcraft_effects::has_pathfinder(n) {
+        return None;
+    }
+    // A Transform that moves nothing: the members are drawn for it, and stay where they are.
+    let still = vectorcraft_effects::new_effect("distort.transform", &serde_json::json!({}))?;
+    let mut members = n.clone();
+    members.appearance = Appearance { effects: vec![still], ..Appearance::default() }.into();
+    members.extras_mut().mask = None;
+    let drawn = vectorcraft_effects::evaluate_container(None, &members)?;
+    Some(Node::path(n.id, craft_geom::shapes::rectangle(drawn.geometric_bounds()?), Appearance::default()))
+}
+
+/// Does the comparison with a drawn look draw all of `n` that shows, the art of its opacity masks
+/// and of the patterns it paints with included? It has only the patterns and images of `shared`: a
+/// pattern a symbol's definition paints with, a brush, a symbol instance and type not laid out yet
+/// draw alike whatever they are. `seen` holds the names of the patterns looked at.
+fn comparable(n: &Node, shared: &crate::import::ai::envelope::Shared<'_>, depth: usize, seen: &mut HashSet<String>) -> bool {
+    if !n.visible {
+        return true;
+    }
+    let whole = match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } => slot_of(n.name.as_deref()).is_none(),
+        NodeKind::Image(image) => shared.images.contains_key(&image.key),
+        _ => false,
+    };
     depth <= MAX_DEPTH
-        && outlines_only(n)
-        && n.appearance.effects.is_empty()
-        && n.appearance.items.iter().all(|i| i.effects().is_empty() && !matches!(i.paint(), Paint::Gradient(_) | Paint::Pattern { .. }))
-        && n.children().into_iter().flatten().all(|c| moves_alike(c, depth + 1))
+        && whole
+        && n.extras().mask.as_deref().is_none_or(|m| m.disabled || comparable(&m.art, shared, depth + 1, seen))
+        && n.appearance.items.iter().all(|i| {
+            if matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some()) {
+                return false;
+            }
+            let Paint::Pattern { pattern, .. } = i.paint() else { return true };
+            !seen.insert(pattern.to_string())
+                || shared.patterns.iter().find(|p| p.name == *pattern).is_some_and(|p| p.art.iter().all(|a| comparable(a, shared, depth + 1, seen)))
+        })
+        && n.children().into_iter().flatten().all(|c| comparable(c, shared, depth + 1, seen))
 }
 
 /// Does `n` or anything in it (to [`MAX_DEPTH`]) have a stroke that paints?
@@ -1417,28 +1600,30 @@ const MAX_TWIST: f64 = 90.0;
 /// look.
 const MAX_STRAIGHT_TWIST: f64 = 180.0;
 
-/// Is `object` one that style `st`, whose effect moves the outline, is read on? It and everything
-/// in it [`moves_alike`], and the style paints no gradient. Twist is read only when nothing is
-/// stroked and its angle is a number: up to [`MAX_STRAIGHT_TWIST`] degrees either way on a path or
-/// compound path with straight segments (only at 0° when its guide members reach past its other
-/// members, see [`guides_reach_past`]), or up to [`MAX_TWIST`] degrees either way on another object
-/// with no guide in it. Transform that scales, turns or reflects is read only when nothing is stroked
-/// (its reference point lies on the bounds without strokes) and, unless Transform Objects is off,
-/// no guide reaches past the rest of the object's art ([`guides_reach_past`]). Free Distort that
-/// moves a corner of a group is read only when no guide in the group reaches past the rest of its
-/// art. The live effect is measured from bounds that take in the guides, so such an object keeps
-/// its drawn look.
+/// Is `object` one that style `st`, whose effect moves the outline, may be read on? It and
+/// everything in it is an outline ([`all_outlines`]). Where there is more to move than outlines and
+/// solid colors, the caller also checks that the live effect draws as the drawn look
+/// ([`moves_more`]). Twist is read only when nothing is painted with a gradient or pattern, which
+/// it leaves where they are placed, nothing is stroked and its angle is a number: up to
+/// [`MAX_STRAIGHT_TWIST`] degrees either way on a path or compound path with straight segments (only
+/// at 0° when its guide members reach past its other members, see [`guides_reach_past`]), or up to
+/// [`MAX_TWIST`] degrees either way on another object with no guide in it. Transform that scales,
+/// turns or reflects is read only when nothing is stroked (its reference point lies on the bounds
+/// without strokes) and, unless Transform Objects is off, no guide reaches past the rest of the
+/// object's art ([`guides_reach_past`]). Free Distort that moves a corner of a group is read only
+/// when no guide in the group reaches past the rest of its art. The live effect is measured from
+/// bounds that take in the guides, so such an object keeps its drawn look.
 fn moves_with(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
     use crate::import::ai::style::StyleItem;
     let stroked = st.items.iter().any(|i| matches!(i, StyleItem::Stroke { paint, .. } if !paint.is_none()))
         || object.children().into_iter().flatten().any(|c| strokes(c, 1));
-    !st.items.iter().any(|i| matches!(i, StyleItem::Gradient { .. }))
-        && outlines_only(object)
-        && object.children().into_iter().flatten().all(|c| moves_alike(c, 1))
+    let placed_paints = || paints_gradient(st) || object.children().into_iter().flatten().any(|c| paints_placed(c, 1));
+    all_outlines(object, 0)
         && st.effects.iter().all(|e| match e.id.as_str() {
             "distort.twist" => {
                 let within = |limit: f64| e.params["angle"].as_f64().is_some_and(|a| a.abs() <= limit);
                 !stroked
+                    && !placed_paints()
                     && if straight(object) {
                         within(MAX_STRAIGHT_TWIST) && (e.params["angle"].as_f64() == Some(0.0) || !guides_reach_past(object))
                     } else {
@@ -1447,9 +1632,9 @@ fn moves_with(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
             }
             "distort.transform" => {
                 let p = &e.params;
-                // With Transform Objects off, nothing is placed from the bounds: a style read here and
-                // the object's members paint with no pattern for Transform Patterns to move (`simple`,
-                // `moves_alike`).
+                // With Transform Objects off, no outline is placed from the bounds. A style read here
+                // paints with no pattern (`simple`), and what Transform Patterns does to a member's is
+                // checked against the drawn look (`moves_more`).
                 let placed = p["objects"].as_bool() != Some(false);
                 !transform_measures(p) || (!stroked && (!placed || !guides_reach_past(object)))
             }
@@ -1458,6 +1643,37 @@ fn moves_with(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
             }
             _ => true,
         })
+}
+
+/// Does style `st` fill with a gradient?
+fn paints_gradient(st: &crate::import::ai::style::ArtStyle) -> bool {
+    st.items.iter().any(|i| matches!(i, crate::import::ai::style::StyleItem::Gradient { .. }))
+}
+
+/// Does `live`, whose effect moves more than its outline ([`moves_more`]), draw as its drawn look
+/// `plain` (both from [`to_compare`])? Checking it spends one of `checks` for the object and one for
+/// each of its [`moved_members`]. With too few left, or with art the comparison can't draw
+/// ([`comparable`]), it doesn't. The differences of an object with a centered width array are weighed
+/// against its stroke `varied`.
+fn moved_alike(
+    live: &Node,
+    plain: &Node,
+    varied: Option<&WeighedStroke>,
+    layer: NodeId,
+    shared: &crate::import::ai::envelope::Shared<'_>,
+    checks: &mut usize,
+) -> bool {
+    // Spent first: looking through the art a comparison can't draw takes time too.
+    let Some(left) = checks.checked_sub(1) else { return false };
+    *checks = left;
+    let mut seen = HashSet::new();
+    if !comparable(live, shared, 0, &mut seen) || !comparable(plain, shared, 0, &mut seen) {
+        return false;
+    }
+    let mut members = Members::of(live, left);
+    let Some(left) = checks.checked_sub(members.len()) else { return false };
+    *checks = left;
+    crate::import::ai::envelope::moved_alike(live, plain, (members.len(), &mut |i| members.alone(i)), varied, layer, shared)
 }
 
 /// Is `object` an image without an opacity mask, and `st` one Warp on it with nothing else that
@@ -1481,26 +1697,39 @@ fn look_alike(
     appearance: &Appearance,
     look: &Node,
     varied: Option<&WeighedStroke>,
-    (hidden_ids, kept_type): (&HashSet<NodeId>, &HashSet<NodeId>),
+    ids: (&HashSet<NodeId>, &HashSet<NodeId>),
     hidden: bool,
     layer: NodeId,
     shared: &crate::import::ai::envelope::Shared<'_>,
     pages: &[Rect],
     spent: &mut crate::import::ai::envelope::Spent,
 ) -> bool {
+    let (live, plain) = to_compare(object, appearance, look, ids, hidden);
+    crate::import::ai::envelope::warped_alike(&live, &plain, varied, layer, shared, pages, spent)
+}
+
+/// `object` with `appearance`, and its drawn look `look`, as [`look_alike`] compares them.
+fn to_compare(
+    object: &Node,
+    appearance: &Appearance,
+    look: &Node,
+    (hidden_ids, kept_type): (&HashSet<NodeId>, &HashSet<NodeId>),
+    hidden: bool,
+) -> (Node, Node) {
     let mut live = object.clone();
     live.appearance = appearance.clone().into();
     let mut plain = look.clone();
     if !hidden {
         strip(&mut plain, hidden_ids, kept_type);
     }
-    if !plain.visible {
-        show_members(&mut plain);
-    }
+    // The members of a hidden object are hidden too.
     for n in [&mut live, &mut plain] {
+        if !n.visible {
+            show_members(n);
+        }
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
-    crate::import::ai::envelope::warped_alike(&live, &plain, varied, layer, shared, pages, spent)
+    (live, plain)
 }
 
 /// Does `appearance` stroke with dashes aligned to corners and path ends?
@@ -1520,10 +1749,23 @@ fn centered_with_look(object: &Node, look: &Node, st: &crate::import::ai::style:
     st.centered && slot_of(object.name.as_deref()).is_none() && draws_as_shown(look, &HashSet::new())
 }
 
-/// Can a stroke with one centered width array on `object` be checked against its drawn look: is it
-/// on a path or a compound path, outside a brush's art, with one of `checks` left?
-fn can_check_widths(object: &Node, in_brush_art: bool, checks: usize) -> bool {
-    matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !in_brush_art && checks > 0
+/// `look`, a group, with nothing in it.
+fn emptied(look: &Node) -> Node {
+    let mut empty = look.clone();
+    if let Some(children) = empty.children_mut() {
+        children.clear();
+    }
+    empty
+}
+
+/// Can a stroke with one centered width array, on `object` with style `st`, be checked against its
+/// drawn look: is it on a path or a compound path, outside a brush's art, with one left of the
+/// checks it takes? `dashes` and `moves` are what is left of [`Reader::dash_checks`] and
+/// [`Reader::move_checks`]; an object whose effect moves more than its outline takes the latter.
+fn can_check_widths(object: &Node, st: &crate::import::ai::style::ArtStyle, in_brush_art: bool, (dashes, moves): (usize, usize)) -> bool {
+    let moving = st.moves_outline() && !moves_plainly(object, paints_gradient(st));
+    let left = if moving { moves } else { dashes };
+    matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !in_brush_art && left > 0
 }
 
 /// The one shown variable-width stroke of `appearance` on `object`, for [`look_alike`].
@@ -1576,6 +1818,11 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     // A style with one gradient fill: the object's own gradient, placed as the object's fill is.
     let gradients = st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count();
     let own_gradient = object.appearance.fill().filter(|f| matches!(f.paint, Paint::Gradient(_)));
+    // An effect that moves the outline takes the gradient along from where the object has it. The
+    // drawn look has it after the move.
+    if !slot && st.moves_outline() && gradients > 0 && own_gradient.is_none() {
+        return None;
+    }
     // A style's gradients are written in a space of the object's bounds that isn't documented; its
     // drawn look has each where the app placed it.
     let (mut placed, mut moved) = (HashMap::new(), HashSet::new());
@@ -2042,10 +2289,12 @@ pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradient: Option<&Pain
     })
 }
 
-/// Is art style `parsed` read on `object` as far as an effect that moves the outline goes: the style
-/// has none, or `object` is one [`moves_with`] reads it on, as [`styled`] checks?
+/// Is art style `parsed` read on `object` as far as an effect that moves the outline goes, whatever
+/// its drawn look is: the style has none, or `object` is one [`moves_with`] reads it on, as
+/// [`styled`] checks, with nothing to check against the look ([`moves_plainly`])?
 pub(crate) fn parsed_moves_with(parsed: &ParsedStyle, object: &Node) -> bool {
-    !parsed.style.moves_outline() || moves_with(object, &parsed.style)
+    let st = &parsed.style;
+    !st.moves_outline() || (moves_with(object, st) && moves_plainly(object, paints_gradient(st)))
 }
 
 /// A style's stroke as an appearance item, its arrowheads the heads of `arrowheads` by symbol
@@ -2579,7 +2828,8 @@ mod tests {
 
     #[test]
     fn an_outline_moves_with_its_effect_only_on_outlines() {
-        // GUARDS: a top-level image or masked path took an effect that moves the outline.
+        // GUARDS: a top-level image took an effect that moves the outline, and a masked path took one
+        // with no check of what its mask does.
         use crate::import::ai::style::ArtStyle;
         let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
         let style = |e| ArtStyle { effects: vec![e], ..ArtStyle::default() };
@@ -2588,12 +2838,127 @@ mod tests {
         assert!(moves_with(&path, &twist));
         let mut masked = Node::clone(&path);
         masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::group(NodeId(7), vec![]), true)));
-        assert!(!moves_with(&masked, &twist));
+        let turned = Appearance { effects: twist.effects.clone(), ..Appearance::default() };
+        assert!(moves_with(&masked, &twist) && moves_more(&masked, &turned), "checked against its look");
+        assert!(!moves_more(&path, &turned), "an outline alone needs no check");
+        // Twist leaves a gradient where it is placed.
+        let gradient = square(3, Paint::Gradient(Box::new(vectorcraft_color::gradient::GradientPaint::new(Gradient::default()))));
+        assert!(!moves_with(&Node::group(NodeId(1), vec![gradient]), &twist));
         let image =
             ImageObject { key: "a".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
         let image = Node::new(NodeId(4), NodeKind::Image(Box::new(image)));
         let distort = style(effect("distort.freeDistort", serde_json::json!({"corners": [[0.1, 0.0], [1.1, 0.0], [1.0, 1.0], [0.0, 1.0]]})));
         assert!(!moves_with(&image, &distort));
         assert!(moves_with(&path, &distort));
+    }
+
+    /// A Free Distort that makes a group smaller leaves its strokes as wide, so a filled member takes
+    /// a smaller share of what the group draws with the effect than without it. A patch on that
+    /// member that is too large for its share with the effect, but not for the other, is a
+    /// difference. Alone, the member is drawn where it is among the others.
+    #[test]
+    fn a_member_is_weighed_as_the_effect_draws_it() {
+        use craft_geom::{Point, SubPath};
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let solid = |r, g, b| Paint::solid(vectorcraft_color::Color::rgb(r, g, b));
+        let rect = |id: u64, r: Rect, fill: Paint| Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let line = |i: u32| {
+            let x = 15.0 + 30.0 * f64::from(i);
+            let path = PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x, 200.0)], false));
+            Arc::new(Node::path(NodeId(10 + u64::from(i)), path, Appearance::basic(Paint::None, solid(0.0, 0.0, 0.0), 8.0)))
+        };
+        // Its own effect, which moves nothing, makes it a member to weigh.
+        let mut member = rect(2, Rect::new(260.0, 0.0, 320.0, 60.0), solid(0.0, 0.0, 1.0));
+        member.appearance.effects.push(effect("distort.transform", serde_json::json!({})));
+        let group = |patch: Option<Node>| {
+            let mut n = Node::group(NodeId(1), (0..8).map(line).chain([Arc::new(member.clone())]).chain(patch.map(Arc::new)).collect());
+            n.appearance
+                .effects
+                .push(effect("distort.freeDistort", serde_json::json!({"corners": [[0.0, 0.0], [0.4, 0.0], [0.4, 0.4], [0.0, 0.4]]})));
+            n
+        };
+        let live = group(None);
+        let shared = crate::import::ai::envelope::Shared { patterns: &[], images: &std::collections::BTreeMap::new() };
+        let alike = |look: &Node| {
+            let look = vectorcraft_effects::evaluate_container(None, look).expect("the group's look");
+            moved_alike(&live, &look, None, NodeId(999), &shared, &mut 2)
+        };
+        assert!(alike(&live));
+        assert!(!alike(&group(Some(rect(3, Rect::new(280.0, 20.0, 295.0, 35.0), solid(1.0, 0.0, 0.0))))));
+
+        let mut members = Members::of(&live, 1);
+        assert_eq!(members.len(), 1);
+        let among = vectorcraft_effects::evaluate_container(None, &live).expect("the effect");
+        let alone = members.alone(0).expect("the member");
+        assert_same_box(alone.children().and_then(|c| c.last()), among.children().and_then(|c| c.last()));
+    }
+
+    /// Do `alone` and `among` lie in the same place?
+    fn assert_same_box(alone: Option<&Arc<Node>>, among: Option<&Arc<Node>>) {
+        let [a, b] = [alone, among].map(|n| n.and_then(|n| n.geometric_bounds()).expect("the member"));
+        let off = [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{a:?} {b:?}");
+    }
+
+    /// A member of a group in a group, both with effects, is drawn alone where it is among the
+    /// others. A Pathfinder effect takes no box beside the member: it would be one of its shapes.
+    #[test]
+    fn a_member_of_a_nested_group_is_moved_as_among_the_others() {
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let fill = || Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let disk = |id: u64, r: Rect| Arc::new(Node::path(NodeId(id), shapes::ellipse(r), fill()));
+        let mut turned = Node::group(NodeId(1), vec![disk(2, Rect::new(0.0, 0.0, 100.0, 100.0)), disk(3, Rect::new(150.0, 40.0, 170.0, 60.0))]);
+        turned.appearance.effects.push(effect("distort.transform", serde_json::json!({"rotate": 45.0})));
+        let mut live = Node::group(NodeId(4), vec![disk(5, Rect::new(300.0, 0.0, 340.0, 40.0)), Arc::new(turned.clone())]);
+        live.appearance.effects.push(effect("distort.freeDistort", serde_json::json!({"corners": [[0.0, 0.0], [0.4, 0.0], [0.4, 0.4], [0.0, 0.4]]})));
+
+        let mut members = Members::of(&live, 3);
+        assert_eq!(members.len(), 3, "the group and its members");
+        let among = vectorcraft_effects::evaluate_container(None, &live).expect("the effects");
+        let among = among.children().and_then(|c| c.last()).and_then(|c| c.children()).expect("the group in it");
+        // What the group in it holds with member `i` alone: the group itself, the large disk, the small one.
+        let mut nested = |i: usize| {
+            let alone = members.alone(i).expect("a member");
+            alone.children().and_then(|c| c.last()).and_then(|c| c.children()).cloned().expect("the group in it")
+        };
+        assert_eq!(nested(0).len(), 2);
+        assert_same_box(nested(1).first(), among.first());
+        assert_same_box(nested(2).first(), among.last());
+
+        assert!(members_box(&turned).is_some());
+        turned.appearance.effects.insert(0, effect("pathfinder.add", serde_json::json!({})));
+        assert!(members_box(&turned).is_none());
+    }
+
+    #[test]
+    fn art_the_comparison_cant_draw_is_not_comparable() {
+        // GUARDS: a pattern, an image, a symbol instance or type missing from the comparison draws the
+        // same on both sides, so the check passed wherever they were.
+        let patterns = [vectorcraft_doc::PatternDef::new("Dots", vec![])];
+        let images = std::collections::BTreeMap::new();
+        let shared = crate::import::ai::envelope::Shared { patterns: &patterns, images: &images };
+        let fits = |n: &Node| comparable(n, &shared, 0, &mut HashSet::new());
+        let solid = || square(2, Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)));
+        let tiled = |name: &str| square(3, Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY });
+        assert!(fits(&Node::group(NodeId(1), vec![solid(), tiled("Dots")])));
+        assert!(!fits(&Node::group(NodeId(1), vec![solid(), tiled("Lines")])));
+        // Opacity masks whose art is a path, an image it has no pixels of, or a text object's slot.
+        let masked = |art: Node| {
+            let mut n = Node::clone(&solid());
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            Node::group(NodeId(1), vec![Arc::new(n)])
+        };
+        assert!(fits(&masked(Node::clone(&solid()))));
+        let image =
+            ImageObject { key: "a".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        assert!(!fits(&masked(Node::new(NodeId(4), NodeKind::Image(Box::new(image))))));
+        let mut slot = Node::group(NodeId(6), vec![]);
+        slot.name = Some(format!("{}0", super::super::document::TEXT_SLOT));
+        assert!(!fits(&masked(slot)));
+        let mut brushed = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)), 1.0);
+        brushed.brush = Some("Charcoal".into());
+        let mut line = Node::clone(&solid());
+        line.appearance.items.push(AppearanceItem::Stroke(brushed));
+        assert!(!fits(&line));
     }
 }

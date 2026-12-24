@@ -250,8 +250,13 @@ pub(super) struct ArtStyle {
 impl ArtStyle {
     /// Do its effects move the object's outline (Transform, Twist, Free Distort)?
     pub fn moves_outline(&self) -> bool {
-        self.effects.iter().any(|e| matches!(e.id.as_str(), "distort.transform" | "distort.twist" | "distort.freeDistort"))
+        self.effects.iter().any(moves_outline)
     }
+}
+
+/// Does `e` move the object's outline (Transform, Twist, Free Distort)?
+pub(super) fn moves_outline(e: &Effect) -> bool {
+    matches!(e.id.as_str(), "distort.transform" | "distort.twist" | "distort.freeDistort")
 }
 
 // A stroke takes about 300 bytes and the other items about 100; a style holds a few of each.
