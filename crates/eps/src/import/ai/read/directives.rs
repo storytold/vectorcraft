@@ -87,7 +87,8 @@ impl<'a> Reader<'a> {
             }
             if let Some(v) = bytes.strip_prefix(b"%Creator:") {
                 let creator = v.trim_ascii();
-                self.symbols_own_size = creator == crate::ai_editing::CREATOR_TEXT.as_bytes();
+                self.symbols_own_size = crate::ai_editing::own_creator(creator);
+                self.crops_are_artboards = super::document::crops_are_artboards(creator);
                 // `Adobe Illustrator(R) 24.0` and the like.
                 const ILLUSTRATOR: &[u8] = b"Adobe Illustrator"; // brand-ok: the creator line the files have
                 self.illustrator_creator = creator.strip_prefix(ILLUSTRATOR).is_some_and(|rest| matches!(rest, [] | [b' ' | b'(', ..]));
@@ -922,6 +923,7 @@ impl<'a> Reader<'a> {
         sub.names = obj::Names::new(self.names.encoding);
         // In a space of its own (y down), with no head to take.
         sub.pattern = Some(PatternHead { taken: true, ..PatternHead::default() });
+        sub.in_brush_art = true;
         sub.subreader_depth = self.subreader_depth + 1;
         // The gradients, art styles and patterns defined so far, and which patterns are in the
         // version 7 form, lent.

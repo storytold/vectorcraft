@@ -1014,6 +1014,9 @@ pub(crate) fn normal_char_style(d: &Document) -> CharStyle {
     }
     let normal = Kind::Char.attrs(d, NORMAL_CHAR).unwrap_or_default();
     let base = d.default_char_style();
+    if normal.is_empty() {
+        return base;
+    }
     with_attrs(&base, &normal, "text.create").unwrap_or(base)
 }
 
@@ -1067,6 +1070,28 @@ fn style_param(d: &Document, p: &Value, kind: Kind, verb: &str, kept: Option<&St
 /// The character attributes `m` of a style, validated and in the form a style stores them. Those
 /// that `kept` holds stay as they are ([`attrs_param`]).
 fn checked_chars(d: &Document, m: &Map<String, Value>, kept: Option<&Map<String, Value>>, c: &str) -> Result<Map<String, Value>> {
+    // Explicit imported selectors survive definition editing and loading. Capturing a style from
+    // selected text still omits the file's selector.
+    let full = char_run_attrs(&checked_char_style(d, m, kept, c)?);
+    Ok(m.keys().filter_map(|k| full.get(k).map(|v| (k.clone(), v.clone()))).collect())
+}
+
+/// The name `charStyle.new` (`para`: `paraStyle.new`) gives a style when it is given none: the
+/// first "Character Style N" ("Paragraph Style N") that no character style (paragraph style) of the
+/// document has.
+pub fn new_style_name(d: &Document, para: bool) -> String {
+    let kind = if para { Kind::Para } else { Kind::Char };
+    let base = if para { "Paragraph Style" } else { "Character Style" };
+    (1..).map(|i| format!("{base} {i}")).find(|n| kind.attrs(d, n).is_none()).unwrap_or_else(|| base.to_string())
+}
+
+fn name_param<'a>(p: &'a Value, kind: Kind, verb: &str) -> Result<&'a str> {
+    str_param(p, "name").ok_or_else(|| bad(&kind.cmd(verb), "missing `name`"))
+}
+
+/// The implicit Normal character style with the attributes `m` of a character style, checked for
+/// command `c`. `kept` as in [`attrs_param`].
+fn checked_char_style(d: &Document, m: &Map<String, Value>, kept: Option<&Map<String, Value>>, c: &str) -> Result<CharStyle> {
     if m.contains_key("glyphAlternate") {
         return Err(bad(c, "`glyphAlternate` belongs to one character, not to a character style (text.setGlyphAlternate sets it)"));
     }
@@ -1091,23 +1116,30 @@ fn checked_chars(d: &Document, m: &Map<String, Value>, kept: Option<&Map<String,
     if changed("features") {
         style_features(&st.features, kept, c)?;
     }
-    // Explicit imported selectors survive definition editing and loading. Capturing a style from
-    // selected text still omits the file's selector.
-    let full = char_run_attrs(&st);
-    Ok(m.keys().filter_map(|k| full.get(k).map(|v| (k.clone(), v.clone()))).collect())
+    Ok(st)
 }
 
-/// The name `charStyle.new` (`para`: `paraStyle.new`) gives a style when it is given none: the
-/// first "Character Style N" ("Paragraph Style N") that no character style (paragraph style) of the
-/// document has.
-pub fn new_style_name(d: &Document, para: bool) -> String {
-    let kind = if para { Kind::Para } else { Kind::Char };
-    let base = if para { "Paragraph Style" } else { "Character Style" };
-    (1..).map(|i| format!("{base} {i}")).find(|n| kind.attrs(d, n).is_none()).unwrap_or_else(|| base.to_string())
+/// `base` with the character style attributes `attrs`, checked as `charStyle.new` checks its own,
+/// for command `c`, `kept` as [`attrs_param`] takes it. A new font or style has none of `base`'s
+/// versions or Variable Font settings.
+pub(super) fn with_checked_char_attrs(
+    d: &Document,
+    base: &CharStyle,
+    attrs: &Map<String, Value>,
+    kept: &Map<String, Value>,
+    c: &str,
+) -> Result<CharStyle> {
+    let full = char_attrs(&checked_char_style(d, attrs, Some(kept), c)?);
+    let stored = attrs
+        .keys()
+        .map(|k| full.get(k).map(|v| (k.clone(), v.clone())).ok_or_else(|| bad(c, format!("unknown attribute `{k}`"))))
+        .collect::<Result<Map<String, Value>>>()?;
+    with_stored_char_attrs(base, &stored, c)
 }
 
-fn name_param<'a>(p: &'a Value, kind: Kind, verb: &str) -> Result<&'a str> {
-    str_param(p, "name").ok_or_else(|| bad(&kind.cmd(verb), "missing `name`"))
+/// [`with_checked_char_attrs`] for attributes that passed the checks when they were stored.
+pub(super) fn with_stored_char_attrs(base: &CharStyle, attrs: &Map<String, Value>, c: &str) -> Result<CharStyle> {
+    Ok(font_change(base, with_attrs(base, attrs, c)?, attrs))
 }
 
 /// The `attrs` of `p`, validated. `kept` holds the style's current attributes (`charStyle.edit`,
