@@ -7775,7 +7775,8 @@ and use an estimate. `readout` is included when the tool has its own value to sh
   takes its `axis`. Both are in degrees counter-clockwise.
 - `{kind: "shear", center, axis, angle}` during a Shear tool drag. `axis` is the line the art slides along, in
   degrees counter-clockwise on the page: 0 for a horizontal shear and 90 for a vertical one, plus the angle of a turned
-  bounding box. `angle` is the shear angle in degrees. Both are as `object.shear` takes them.
+  bounding box. With anchors selected with Direct Selection it is 0 or 90 whatever the box's angle, unless Alt or the
+  backquote key is held. `angle` is the shear angle in degrees. Both are as `object.shear` takes them.
 - `{kind: "brush", brush}` while the Paintbrush is the tool. `brush` is the brush it paints with, or null.
 
 Lengths are in points. A drag's `angle` is in degrees counter-clockwise from the x axis. `center` is the center of the
@@ -13970,7 +13971,10 @@ and Reflect dialogs, the Transform and Properties panels' flips, the Scale tool 
 and Shift steps follow the box the same way; a Reflect axis drawn with the tool is the line drawn on the page.
 
 A Shear tool drag also acts along the box: it slides the art along the box's width or its height, whichever is nearer
-the direction of the drag. `object.shear` and the Shear dialog do not follow the box: their `axis` is a line on the page.
+the direction of the drag. Selections whose objects stand at different angles, and anchors selected with Direct
+Selection, shear along the page's axes. With anchors selected, a drag released with Alt copies the whole objects, and
+one with the backquote key held transforms only their pattern tiles; both act along the box. `object.shear` and the
+Shear dialog do not follow the box: their `axis` is a line on the page.
 
 The X, Y, W and H fields of the Transform panel, Properties and the Control bar and the Info panel's W and H measure the
 selection square to the page, also after a rotation: a 100 × 50 pt rectangle turned 90° shows W 50 and H 100, and
