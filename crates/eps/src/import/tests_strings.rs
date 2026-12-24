@@ -502,6 +502,18 @@ fn glyphshow_finds_a_string_in_the_encoding() {
     }
 }
 
+/// Looking a glyph name up compares it with the 256 entries of the `Encoding`, so it counts one
+/// operation for each byte of the name.
+#[test]
+fn looking_a_glyph_name_up_counts_its_bytes() {
+    let shown = |name: &str| {
+        let font = "<< /FontType 3 /FontMatrix [0.001 0 0 0.001 0 0] /FontBBox [0 0 1000 1000] /Encoding 256 array /BuildChar { pop pop } >>";
+        cost(&format!("/T3 {font} definefont 50 scalefont setfont 0 0 moveto /{name}"), Op::GlyphShow)
+    };
+    let (short, long) = (shown("a"), shown(&"a".repeat(127)));
+    assert_eq!(long - short, 126);
+}
+
 /// The median of `runs`.
 fn median(runs: &[Duration]) -> Duration {
     let mut sorted = runs.to_vec();

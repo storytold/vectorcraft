@@ -559,6 +559,12 @@ impl Interp<'_> {
         Ok(())
     }
 
+    /// Count looking glyph name `name` up in an `Encoding` ([`encoding_code`]), which compares it with
+    /// up to 256 entries. One too long to name a glyph isn't looked up.
+    fn spend_encoding(&mut self, name: &str) -> Res {
+        self.spend_bytes(if too_long(name) { 0 } else { 256 * name.len() })
+    }
+
     /// The string operand of an operator that sets or measures type: a copy, counted before it is
     /// made, since a Type 3 glyph's procedure may change the string.
     fn pop_shown(&mut self) -> Res<Vec<u8>> {
@@ -671,6 +677,7 @@ impl Interp<'_> {
             Glyph::Name(n) => {
                 // Of the name as given: the standard encodings are all `.notdef` here, so its code
                 // there says nothing.
+                self.spend_encoding(&n)?;
                 let code = encoding_code(encoding.as_ref(), &n);
                 (if too_long(&n) { Rc::from(".notdef") } else { n }, code)
             }
@@ -1520,6 +1527,12 @@ impl Interp<'_> {
         let (chars, work) = map.decode(s, self.ops_left().saturating_mul(64));
         // Each code is compared with the CMap's ranges and mappings until one matches.
         self.spend((s.len() as u64).saturating_add(work / 64))?;
+        // The glyph names among them are looked up in their fonts' encodings.
+        for c in &chars {
+            if let Some(Base::Name(name)) = &c.base {
+                self.spend_encoding(name)?;
+            }
+        }
         Ok(chars
             .into_iter()
             .filter_map(|c| match (fonts.get(c.font), c.base) {
