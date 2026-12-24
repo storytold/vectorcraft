@@ -3,7 +3,9 @@
 //! **Effect → Pathfinder**: live Pathfinder operations on a group (or layer). The group's direct
 //! children are the Pathfinder stack (back → front). In the shape modes (Add, Subtract, Intersect,
 //! Exclude, Minus Back) a child group acts as one shape — the union of its leaves, styled like its
-//! top leaf — as in the Pathfinder panel. The result replaces the children at render time; each
+//! top leaf — as in the Pathfinder panel. The geometry effects that all of a member's fills and
+//! strokes share reshape it first, and a nested group with a Pathfinder effect takes part as the
+//! shapes that effect leaves. The result replaces the children at render time; each
 //! result keeps the appearance of the object whose paint it takes. Trap ([`crate::trap`]) keeps the
 //! children and adds its traps above them.
 //!
@@ -22,7 +24,7 @@ use craft_geom::{FillRule, PathData, Rect};
 use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
 
 use crate::reshape::SymbolNodes;
 
@@ -73,15 +75,19 @@ macro_rules! options_doc {
 /// The documentation of [`PATHFINDER_OPTION_KEYS`], shared by the Pathfinder effects' parameters.
 pub const PATHFINDER_OPTIONS_DOC: &str = options_doc!();
 
+/// What a Pathfinder effect combines, as a literal for `concat!`.
+macro_rules! members_doc {
+    () => {
+        " (groups and layers: live Pathfinder over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group with a Pathfinder effect, unless it is a clip group, as the shapes that effect leaves)"
+    };
+}
+
 /// The parameters of a Pathfinder effect other than Soft Mix.
-pub const PATHFINDER_PARAMS_DOC: &str = concat!("{", options_doc!(), "} (groups and layers: live Pathfinder over the members)");
+pub const PATHFINDER_PARAMS_DOC: &str = concat!("{", options_doc!(), "}", members_doc!());
 
 /// The parameters of Effect › Pathfinder › Soft Mix.
-pub const SOFT_MIX_PARAMS_DOC: &str = concat!(
-    "{mixingRate?: 1..100 % (50), ",
-    options_doc!(),
-    "} blend overlapping fills in CMYK bottom to top (groups and layers: live Pathfinder over the members)"
-);
+pub const SOFT_MIX_PARAMS_DOC: &str =
+    concat!("{mixingRate?: 1..100 % (50), ", options_doc!(), "} blend overlapping fills in CMYK bottom to top", members_doc!());
 
 /// The Pathfinder Options a Pathfinder effect evaluates with, read from its parameters. An effect
 /// without them (saved before effects kept their own) evaluates as it did then: the default
@@ -132,7 +138,9 @@ impl PathfinderEffectOptions {
     }
 }
 
-/// Does `n` (a group or layer) carry a visible Pathfinder effect, or is it a compound shape?
+/// Does `n` (a group or layer) carry a visible Pathfinder effect, or is it a compound shape? Those
+/// of a clip group itself do not count: no Pathfinder operation runs over its clipping path and the
+/// art it clips.
 pub fn has_pathfinder(n: &Node) -> bool {
     n.is_compound_shape()
         || (matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. })
@@ -152,25 +160,59 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 
 /// The paths and compound paths `n` takes part in a compound shape or a Pathfinder operation as,
 /// back to front: a compound shape as its area, a blend, an envelope or an object with a warp as
-/// the art it draws, and type and symbol instances as their art through `hook`. Past
+/// the art it draws, a group or layer with a Pathfinder effect as the shapes the operation leaves,
+/// and type and symbol instances as their art through `hook`. Past
 /// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art, further
 /// instances add nothing. The swatches and patterns that live-effect plug-ins painting their
 /// pieces name are looked up in `doc` ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     let mut out = vec![];
     leaves(doc, n, hook, &SymbolNodes::default(), &mut out);
+    out.retain(|l| !is_empty_operand(l));
     out
 }
 
-/// [`member_leaves`], with the symbol art given so far counted in `nodes`.
+/// What an object whose Pathfinder operation or geometry effects leave nothing of it takes part as:
+/// a shape without area. An object that has no points of its own takes no part.
+fn empty_operand(n: &Node) -> Node {
+    Node::group(n.id, vec![])
+}
+
+/// Is `l`, one of [`leaves`], a path or compound path without points, or an [`empty_operand`]?
+fn has_no_points(l: &Node) -> bool {
+    match &l.kind {
+        NodeKind::Path { path, .. } => path.is_empty(),
+        NodeKind::Compound { children, .. } => children.iter().all(|c| has_no_points(c)),
+        _ => is_empty_operand(l),
+    }
+}
+
+/// Is `l`, one of [`leaves`], an [`empty_operand`]?
+fn is_empty_operand(l: &Node) -> bool {
+    is_container(l)
+}
+
+/// [`member_leaves`], with the symbol art given so far counted in `nodes`, and an
+/// [`empty_operand`] for each object whose Pathfinder operation or geometry effects leave nothing
+/// while the symbol art budget permits the check.
 fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
     if !n.visible {
         return;
     }
-    // A blend, an envelope or an object with a warp takes part as the art it draws.
+    // A blend, an envelope, an object with a warp or a group with a Pathfinder effect takes part as
+    // the art it draws.
     if let Some(art) = shape_art_in(doc, n, hook, nodes) {
         let first = out.len();
         leaves(doc, &art, hook, nodes, out);
+        // Visible geometry that a Pathfinder or geometry effect removes still takes part.
+        let drawn = out.get(first..).unwrap_or_default();
+        if !nodes.spent()
+            && drawn.iter().all(has_no_points)
+            && ((!drawn.is_empty() && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes))
+        {
+            out.truncate(first);
+            out.push(empty_operand(n));
+        }
         // Every path of a live object's, type's or symbol instance's art, and every piece of a path
         // whose live-effect plug-in paints its pieces, is drawn inside the object's opacity and
         // blend mode.
@@ -251,6 +293,208 @@ fn drawn_in(l: &mut Node, opacity: f32, blend: BlendMode) {
     }
 }
 
+/// Is `n` a group or layer whose Pathfinder operation gives its members other shapes when it takes
+/// part in an operation around it? A compound shape takes part as its area instead
+/// ([`compound_shape_art_in`]), and so do the members of a group with only a Trap effect as they are.
+fn operates(n: &Node) -> bool {
+    !n.is_compound_shape() && cuts_members(n)
+}
+
+/// Does `n` contain visible geometry of a kind that can supply operands to [`leaves`], given `hook`?
+/// Symbol art examined by the check counts against the evaluation's budget in `nodes`.
+/// `outlined` means that the enclosing art evaluation outlines type even without a hook.
+fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, outlined: bool) -> bool {
+    if !n.visible || nodes.spent() {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Path { guide: false, path, .. } => !path.is_empty(),
+        NodeKind::Compound { children, .. } => children.iter().any(|c| c.path_data().is_some_and(|p| !p.is_empty())),
+        NodeKind::Text(_) => {
+            let art = match hook {
+                Some(h) => h(n),
+                None if outlined || crate::has_geometry(&n.appearance.effects) => crate::outline_text(n),
+                None => None,
+            };
+            art.is_some_and(|a| has_visible_geometry(doc, &a, None, nodes, false))
+        }
+        NodeKind::SymbolInstance { symbol, .. } => hook.is_some_and(|h| {
+            h(n).filter(|art| nodes.charge(art)).is_some_and(|art| {
+                let art = instance_art(doc, &art, h, nodes, symbol);
+                has_visible_geometry(doc, &art, None, nodes, true)
+            })
+        }),
+        NodeKind::Intertwine { .. } => hook.and_then(|h| h(n)).is_some_and(|art| has_visible_geometry(doc, &art, None, nodes, false)),
+        NodeKind::Mesh(_) | NodeKind::PlacedDocument(_) => {
+            let art = crate::reshape::outlined_members_with(None, doc, n, hook.unwrap_or(&crate::outline_text), nodes);
+            // One that a limit leaves as it is has no paths.
+            !matches!(art.kind, NodeKind::Mesh(_) | NodeKind::PlacedDocument(_)) && has_visible_geometry(doc, &art, None, nodes, true)
+        }
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            let outlined = outlined || (!operates(n) && crate::has_geometry(&n.appearance.effects));
+            children.iter().any(|c| has_visible_geometry(doc, c, hook, nodes, outlined))
+        }
+        NodeKind::Blend { children, .. } | NodeKind::Envelope { content: children, .. } => {
+            children.iter().any(|c| has_visible_geometry(doc, c, hook, nodes, true))
+        }
+        NodeKind::Repeat(r) => r.source.iter().any(|c| has_visible_geometry(doc, c, hook, nodes, true)),
+        NodeKind::Image(_) | NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => false,
+    }
+}
+
+/// Does `n` or a descendant visible through `n` hold a Pathfinder operation on visible geometry?
+/// Symbol art that the check of that geometry examines counts against the evaluation's budget in
+/// `nodes`. The objects of a symbol instance or placed document examined for operations are counted
+/// on their own.
+fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> bool {
+    if !n.visible || nodes.spent() {
+        return false;
+    }
+    // The check covers the descendants too: an operation inside `n` on visible geometry gives `n` that geometry.
+    if operates(n) {
+        return has_visible_geometry(doc, n, hook, nodes, false);
+    }
+    match &n.kind {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
+            n.children().is_some_and(|ch| ch.iter().any(|c| holds_operation(doc, c, hook, nodes)))
+        }
+        NodeKind::SymbolInstance { symbol, .. } => hook.is_some_and(|h| {
+            // The evaluation has counted this art in `nodes`: the count here only bounds the look at it.
+            let own = SymbolNodes::default();
+            h(n).filter(|art| own.charge(art)).is_some_and(|art| {
+                let mut art = instance_art(doc, &art, h, &own, symbol);
+                crate::reshape::outline_nested_text(doc, &mut art, false);
+                holds_operation(doc, &art, None, &own)
+            })
+        }),
+        NodeKind::PlacedDocument(_) => {
+            let own = SymbolNodes::default();
+            let art = crate::reshape::outlined_members_with(None, doc, n, hook.unwrap_or(&crate::outline_text), &own);
+            // One that a limit leaves as it is has no operations to find.
+            !matches!(art.kind, NodeKind::PlacedDocument(_)) && holds_operation(doc, &art, None, &own)
+        }
+        _ => false,
+    }
+}
+
+/// `n`, a group or layer with visible Pathfinder effects, with its members replaced by the shapes
+/// those effects leave and without the effects: how it takes part in the operation around it. Trap
+/// effects are left out, since traps are laid over the members and are no shapes of theirs. Past the
+/// budget of a live Pathfinder ([`pathfinder_children`]), its members' own shapes take their place.
+/// `None` for any other object ([`operates`]). The symbol art is counted in `nodes`.
+fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
+    if !operates(n) {
+        return None;
+    }
+    let mut m = n.clone();
+    m.appearance.effects.retain(|e| e.id != crate::trap::TRAP);
+    let pieces = pathfinder_pieces(doc, &m, hook, Some(nodes)).unwrap_or_else(|shapes| shapes.into_iter().map(Arc::new).collect());
+    m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    *m.children_mut()? = pieces;
+    Some(m)
+}
+
+/// `l`, a path or compound path from [`leaves`], as the shape its paint draws: when all its fills and
+/// strokes that paint have the same visible geometry effects and those make one shape of them, the
+/// effects are applied to its geometry and removed from them. Otherwise (an inset fill in a plain
+/// stroke) its fills and strokes draw different shapes around its path: `l` stays as it is, and the
+/// shapes the operation leaves keep the effects. So it does with a live-effect plug-in that paints
+/// its pieces.
+fn shaped_by_paint(doc: Option<&Document>, mut l: Node) -> Node {
+    let of = |i: &AppearanceItem| -> Vec<Effect> { i.effects().iter().filter(|e| e.visible && crate::is_geometry(&e.id)).cloned().collect() };
+    let items = &l.appearance.items;
+    let mut painting = items.iter().filter(|i| paints(i));
+    let Some(fx) = painting.next().map(of).filter(|fx| !fx.is_empty()) else { return l };
+    if painting.any(|i| of(i) != fx) || crate::has_painted_effects(&l) {
+        return l;
+    }
+    let Some((path, rule)) = geometry(&l) else { return l };
+    let ctx = crate::GeomContext { doc, ..crate::GeomContext::of(&l) };
+    let mut shape: Option<PathData> = None;
+    let mut shaped = vec![];
+    for i in items {
+        if !paints(i) {
+            shaped.push(i.clone());
+            continue;
+        }
+        let Some((g, item)) = shaped_item(doc, i, (&path, rule), &ctx) else { return l };
+        // The same effect can draw another shape for each: Outline Stroke follows a stroke's weight.
+        if shape.as_ref().is_some_and(|s| *s != g) {
+            return l;
+        }
+        shape = Some(g);
+        shaped.push(item);
+    }
+    let Some(shape) = shape else { return l };
+    if shape.is_empty() && !path.is_empty() {
+        return empty_operand(&l);
+    }
+    let path = shape;
+    l.appearance.items = shaped;
+    l.kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
+    l
+}
+
+/// The geometry `path` with the geometry effects of `item`, a fill or stroke of the object `ctx` is
+/// the context of, applied, and `item` without them. Its gradient moves with the outline, its raster
+/// effects follow the Transform effects, and a Transform effect scales its stroke and moves its
+/// pattern as its options say. An empty path when the effects leave no points. `None` when a
+/// Transform makes separate art that one item cannot paint, including copies with their own raster
+/// effects, or when separate art requires the context of the object's other appearance items.
+fn shaped_item(
+    doc: Option<&Document>,
+    item: &AppearanceItem,
+    (path, rule): (&PathData, FillRule),
+    ctx: &crate::GeomContext,
+) -> Option<(PathData, AppearanceItem)> {
+    let alone = shape_node(NodeId(ctx.seed), path.clone(), rule, Appearance { items: vec![item.clone()], ..Default::default() });
+    if crate::has_transform_options(&alone) || crate::has_copied_row_raster(&alone) {
+        if (item.is_fill() && item.effects().iter().any(|e| e.visible && e.id == "path.outlineStroke")) || crate::has_plugin_effect(&alone) {
+            return None;
+        }
+        let art = crate::reshape(doc, &alone, None)?;
+        let mut pieces = vec![];
+        leaves(doc, &art, None, &SymbolNodes::default(), &mut pieces);
+        if !path.is_empty() && pieces.iter().all(has_no_points) {
+            let mut it = item.clone();
+            crate::bake::clear_item_effects(&mut it);
+            return Some((PathData::default(), it));
+        }
+        let [one] = pieces.as_slice() else { return None };
+        let [it] = one.appearance.items.as_slice() else { return None };
+        let (g, _) = geometry(one).filter(|_| !crate::has_geometry(it.effects()))?;
+        return Some((g, it.clone()));
+    }
+    let (g, mut it) = crate::bake::apply_item(item, item, path, ctx);
+    crate::bake::clear_item_effects(&mut it);
+    Some((g, it))
+}
+
+/// `lv`, the [`leaves`] of a member of a Pathfinder operation, each as the shape its paint draws
+/// ([`shaped_by_paint`]), with their segments added to `segments`. Once those pass
+/// [`PATHFINDER_MAX_SEGMENTS`], the operation does not run and the rest stay as they are.
+fn shaped_leaves(doc: Option<&Document>, lv: Vec<Node>, segments: &mut usize) -> Vec<Node> {
+    lv.into_iter()
+        .map(|l| {
+            if *segments > PATHFINDER_MAX_SEGMENTS {
+                return l;
+            }
+            let l = shaped_by_paint(doc, l);
+            *segments += segment_count(&l);
+            l
+        })
+        .collect()
+}
+
+/// The segments of path or compound path `n`, 0 for any other object.
+fn segment_count(n: &Node) -> usize {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter().map(|sp| sp.segment_count()).sum(),
+        NodeKind::Compound { children, .. } => children.iter().map(|c| segment_count(c)).sum(),
+        _ => 0,
+    }
+}
+
 /// Move the opacity and blend mode of every group and layer inside `n` (not `n` itself, and not
 /// compound shapes, which take part with their own) onto the objects it holds ([`drawn_in`]), so
 /// that each path of `n` carries the transparency it is drawn with.
@@ -276,9 +520,10 @@ fn transparency_into_members(n: &mut Node) {
 /// is not its own paths: a live object evaluated (a blend's steps, an envelope's distorted art,
 /// type inside it outlined), and a path, compound path, group, compound shape, live object, type or
 /// symbol instance with visible geometry effects (such as a warp) reshaped by them, as the renderer
-/// draws it. Type and symbol instances inside the art are given as their art by `hook` (without
-/// one, type is outlined and symbol instances stay as they are);
-/// [`outline_object`](crate::outline_object) gives a symbol instance its symbol's art. The art
+/// draws it. A group or layer with a Pathfinder effect holds the shapes the operation leaves, which
+/// its geometry effects then reshape; a Trap effect adds nothing. Type and symbol instances inside
+/// the art are given as their art by `hook` (without one, type is outlined and symbol instances stay
+/// as they are); [`outline_object`](crate::outline_object) gives a symbol instance its symbol's art. The art
 /// keeps the effects of `n` other than its geometry effects, and the groups inside it pass their
 /// opacity and blend mode to the objects they hold. `None` when `n` is none of these, for images,
 /// for symbol instances without geometry effects, and for one without art from `hook`. A
@@ -299,6 +544,10 @@ fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
 /// [`shape_art_in`] before the groups inside the art pass on their transparency.
 fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
     let fx = crate::reshape::geometry_effects(n);
+    // A Pathfinder operation runs before the geometry effects of its group, as on the canvas.
+    if let Some(m) = operated(doc, n, hook, nodes) {
+        return if fx.is_empty() { Some(m) } else { reshaped_art(doc, &m, hook, nodes) };
+    }
     let outline = hook.unwrap_or(&crate::outline_text);
     match &n.kind {
         // A path with a live-effect plug-in that paints its pieces: the group of its pieces, each
@@ -572,17 +821,15 @@ fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
 /// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) for
 /// each effect) it returns the children as they are, and a Trap effect with too many shapes near each
 /// other ([`crate::trap::try_traps`]) adds no traps; both fail an evaluation that requires whole
-/// effects ([`crate::try_whole_effects`]). The swatches and patterns that live-effect
+/// effects ([`crate::try_whole_effects`]). The geometry effects that all the fills and strokes of a
+/// member share reshape it before the operation, and a group or layer with a Pathfinder effect of
+/// its own takes part as the shapes that effect leaves. The swatches and patterns that live-effect
 /// plug-ins painting their pieces name are looked up in `doc` ([`shape_art`]).
 pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<OutlineHook>) -> Option<Vec<Arc<Node>>> {
     if !has_pathfinder(group) {
         return None;
     }
     let source: &[Arc<Node>] = group.children()?;
-    let past_budget = || {
-        crate::note_incomplete_effect();
-        Some(source.to_vec())
-    };
     // A layer's ruler guides take no part in the operation: they stay above its result.
     let art = Node::guide_run_start(source);
     if art < source.len() {
@@ -594,6 +841,26 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         out.extend(source.iter().skip(art).cloned());
         return Some(out);
     }
+    Some(pathfinder_pieces(doc, group, hook, None).unwrap_or_else(|_| source.to_vec()))
+}
+
+/// The shapes the visible Pathfinder effects of `group` leave ([`pathfinder_children`]), or past the
+/// budget the shapes its members take part as ([`leaves`]), so that an operation around it does not
+/// work them out again. With `shared`, the symbol art is counted there instead of afresh for each
+/// effect.
+fn pathfinder_pieces(
+    doc: Option<&Document>,
+    group: &Node,
+    hook: Option<OutlineHook>,
+    shared: Option<&SymbolNodes>,
+) -> Result<Vec<Arc<Node>>, Vec<Node>> {
+    // The members' shapes, kept for a later effect that passes the budget.
+    let mut members: Option<Vec<Node>> = None;
+    let several = shared.is_some() && group.appearance.effects.iter().filter(|e| e.visible && op_of(&e.id).is_some()).count() > 1;
+    let past_budget = |shapes: Vec<Node>, members: Option<Vec<Node>>| {
+        crate::note_incomplete_effect();
+        Err(members.unwrap_or(shapes))
+    };
     // When the group has a visible fill of its own, that fill paints its members' geometry, a
     // compound shape's area included ([`evaluate_container`]), so Remove Unpainted Artwork keeps
     // every Divide piece. Outline's open segments still go by their source's fill.
@@ -617,19 +884,21 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         match compound_shape_area(doc, group, hook) {
             Some(area) if area.is_empty() => vec![],
             Some(area) => vec![Arc::new(Node::path(group.id, area, Appearance::default()))],
-            None => return past_budget(),
+            None => return past_budget(vec![], None),
         }
     } else {
-        source.to_vec()
+        group.children().cloned().unwrap_or_default()
     };
     for e in group.appearance.effects.iter().filter(|e| e.visible) {
         if e.id == crate::trap::TRAP {
-            let (mut lv, nodes) = (vec![], SymbolNodes::default());
+            let (mut lv, own) = (vec![], SymbolNodes::default());
+            let nodes = shared.unwrap_or(&own);
             for c in &stack {
-                leaves(doc, c, hook, &nodes, &mut lv);
+                leaves(doc, c, hook, nodes, &mut lv);
             }
+            let lv = shaped_leaves(doc, lv, &mut 0);
             if nodes.spent() || !within_budget(&lv) {
-                return past_budget();
+                return past_budget(lv, members);
             }
             let (ids, srcs): (Vec<NodeId>, Vec<crate::trap::TrapSource>) = lv
                 .iter()
@@ -650,24 +919,40 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         let options = PathfinderEffectOptions::from_params(&e.params);
         let shape_mode =
             matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
-        let nodes = SymbolNodes::default();
+        let own = SymbolNodes::default();
+        let nodes = shared.unwrap_or(&own);
+        let mut segments = 0;
         let all: Vec<Vec<Node>> = stack
             .iter()
             .map(|c| {
                 let mut lv = vec![];
-                leaves(doc, c, hook, &nodes, &mut lv);
-                lv
+                leaves(doc, c, hook, nodes, &mut lv);
+                shaped_leaves(doc, lv, &mut segments)
             })
             .collect();
         if nodes.spent() || !within_budget(all.iter().flatten()) {
-            return past_budget();
+            return past_budget(all.into_iter().flatten().collect(), members);
+        }
+        if several && members.is_none() {
+            members = Some(all.iter().flatten().cloned().collect());
         }
         // (style source, shape) per stack entry; keys index `sources`.
         let mut sources: Vec<Node> = vec![];
         let mut shapes: Vec<po::Shape> = vec![];
-        // Keys of the group operands whose art has no area left at the precision.
+        // Keys of the group operands whose art has no area left at the precision, and of the operands
+        // that their own effects left nothing of.
         let mut collapsed: Vec<u64> = vec![];
         for mut lv in all {
+            let emptied = lv.iter().find(|l| is_empty_operand(l)).cloned();
+            // Each path of a member is a shape of its own to Crop, one without area too: the front one crops.
+            lv.retain(|l| !has_no_points(l) || (op == PathfinderOp::Crop && is_empty_operand(l)));
+            if let Some(l) = emptied.filter(|_| shape_mode && lv.is_empty()) {
+                let key = sources.len() as u64;
+                collapsed.push(key);
+                shapes.push(po::Shape::new(PathData::default(), FillRule::NonZero, key));
+                sources.push(l);
+                continue;
+            }
             if shape_mode && lv.len() > 1 {
                 let parts: Vec<(PathData, FillRule)> = lv.iter().filter_map(geometry).collect();
                 let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
@@ -682,28 +967,33 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
                 }
             } else {
                 for l in lv {
-                    if let Some((p, r)) = geometry(&l) {
+                    if is_empty_operand(&l) {
+                        let key = sources.len() as u64;
+                        collapsed.push(key);
+                        shapes.push(po::Shape::new(PathData::default(), FillRule::NonZero, key));
+                        sources.push(l);
+                    } else if let Some((p, r)) = geometry(&l) {
                         shapes.push(po::Shape::new(p, r, sources.len() as u64));
                         sources.push(l);
                     }
                 }
             }
         }
-        // An operand with no area still takes part: Intersect, and Minus Front or Minus Back when
-        // it is the shape the others are cut from, then leave nothing.
+        // An operand with no area still takes part: Intersect, Minus Front or Minus Back when it is
+        // the shape the others are cut from, and Crop when it is the cropping shape, then leave nothing.
         let is_collapsed = |s: &po::Shape| collapsed.contains(&s.key);
         let nothing_left = match op {
             PathfinderOp::Intersect => shapes.iter().any(is_collapsed),
             PathfinderOp::MinusFront => shapes.first().is_some_and(is_collapsed),
-            PathfinderOp::MinusBack => shapes.last().is_some_and(is_collapsed),
+            PathfinderOp::MinusBack | PathfinderOp::Crop => shapes.last().is_some_and(is_collapsed),
             _ => false,
         };
         if nothing_left {
-            return Some(vec![]);
+            return Ok(vec![]);
         }
         shapes.retain(|s| !s.path.is_empty() && s.path.subpaths.iter().all(|sp| sp.anchors.iter().all(|a| a.p.x.is_finite() && a.p.y.is_finite())));
         if shapes.is_empty() {
-            return Some(vec![]);
+            return Ok(vec![]);
         }
         // Remove Redundant Points: each result loses the anchors that don't change its shape.
         let tidy = |path: PathData| if options.remove_redundant_points { po::remove_redundant_points(&path, options.precision) } else { path };
@@ -742,7 +1032,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
                 .collect()
         };
     }
-    Some(stack)
+    Ok(stack)
 }
 
 fn mixing_rate(params: &Value) -> f64 {
