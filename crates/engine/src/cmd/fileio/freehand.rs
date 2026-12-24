@@ -14,6 +14,7 @@ use vectorcraft_doc::{Artboard, Document, ImageObject, LayerColor, Node, NodeKin
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
 use super::load::{err, header_layout, is_raster_image, raster_image};
+use super::{psdread, tgaread};
 use crate::Result;
 use crate::cmd::links::{kept_unread, readable_and_kept};
 
@@ -180,10 +181,14 @@ impl Builder {
 
     /// `file` decoded into the document's images, within what is left of [`IMAGE_BYTES`].
     fn store(&mut self, file: &[u8]) -> std::result::Result<Stored, &'static str> {
-        let rgba = |w: u32, h: u32| u64::from(w) * u64::from(h) * 4;
+        const PAST_LIMIT: &str = "placed images past the safety limit were left out";
+        // A header can declare sides whose product does not fit.
+        let rgba = |w: u32, h: u32| (u64::from(w) * u64::from(h)).saturating_mul(4);
+        let left = self.image_bytes;
         let known = header_layout(file).map(|(_, w, h, _)| rgba(w, h));
-        if self.image_bytes == 0 || known.is_some_and(|bytes| bytes > self.image_bytes) {
-            return Err("placed images past the safety limit were left out");
+        let declared = known.or_else(|| psdread::size(file).or_else(|| tgaread::size(file)).map(|(w, h)| rgba(w, h)));
+        if left == 0 || declared.is_some_and(|bytes| bytes > left) {
+            return Err(PAST_LIMIT);
         }
         let read = raster_image(file).and_then(|mut r| {
             r.blob = readable_and_kept(r.blob, kept_unread(file), false)?;
@@ -199,8 +204,13 @@ impl Builder {
             (Err(_), None) if is_raster_image(file) => IMAGE_BYTES / 64,
             (Err(_), None) => 0,
         };
-        self.image_bytes = self.image_bytes.saturating_sub(used);
+        self.image_bytes = left.saturating_sub(used);
         let r = read.map_err(|_| "a placed image that is damaged or in a format that could not be read was left out")?;
+        // The other formats give their size only once decoded. That work counts, so a drawing full
+        // of pictures past the limit does not decode every one.
+        if used > left {
+            return Err(PAST_LIMIT);
+        }
         self.doc.images.entry(r.key.clone()).or_insert(r.blob);
         Ok(Stored { key: r.key, width: r.width, height: r.height, turn: stored_turn(file), gray: is_gray(file) })
     }
@@ -323,11 +333,35 @@ fn stored_turn(file: &[u8]) -> Affine {
 /// Whether the picture's header says it is black-and-white or gray, or gives it a palette of grays.
 fn is_gray(file: &[u8]) -> bool {
     use craft_image_codecs::RasterColorType as T;
+    if psdread::is_psd(file) {
+        return psdread::is_gray(file);
+    }
     let Some(info) = craft_image_codecs::inspect_raster(file).ok().flatten() else { return false };
     match info.palette {
         Some(palette) if !palette.is_empty() => palette.iter().all(|[r, g, b]| r == g && g == b),
+        _ if info.color_type == T::Indexed => tiff_color_map_is_gray(file).unwrap_or(false),
         _ => matches!(info.color_type, T::Bitmap | T::Gray | T::GrayAlpha),
     }
+}
+
+/// Whether every entry of a TIFF's ColorMap is a gray, on the page that is shown. `None` when it
+/// has no ColorMap that can be read.
+fn tiff_color_map_is_gray(file: &[u8]) -> Option<bool> {
+    use tiff::tags::{IfdPointer, Tag};
+    let info = craft_image_codecs::tiff_info(file).ok()?;
+    let page = info.pages.get(info.default_page()?)?;
+    let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(file)).ok()?;
+    let directory = decoder.read_directory(IfdPointer(page.ifd_offset)).ok()?;
+    // Three values for each index of at most 16 bits; a longer map is not read.
+    let values = directory.get(Tag::ColorMap)?.count();
+    if values == 0 || !values.is_multiple_of(3) || values > 3 << 16 {
+        return None;
+    }
+    // All the reds, then the greens, then the blues.
+    let map = decoder.read_directory_tags(&directory).find_tag_unsigned_vec::<u16>(Tag::ColorMap).ok()??;
+    let (reds, others) = map.split_at_checked(map.len() / 3)?;
+    let (greens, blues) = others.split_at_checked(reds.len())?;
+    Some(reds == greens && greens == blues)
 }
 
 fn style_of(run: &fh::TextRun) -> CharStyle {
@@ -474,6 +508,10 @@ mod tests {
         huge[22..26].copy_from_slice(&side.to_le_bytes());
         assert!(builder.image(&placed(&huge)).is_none());
         assert_eq!(builder.image_bytes, left - IMAGE_BYTES / 64);
+        // A PSD cut off in its samples takes the small share too.
+        let short = psd(1, &[]);
+        assert!(builder.image(&placed(&short[..short.len() - 1])).is_none());
+        assert_eq!(builder.image_bytes, left - 2 * (IMAGE_BYTES / 64));
         assert!(builder.image(&placed(&whole)).is_some());
     }
 
@@ -490,12 +528,86 @@ mod tests {
         assert_eq!((builder.image_bytes, builder.doc.images.len()), (8, 1));
     }
 
+    /// A 4 by 2 pixel PSD in color mode `mode` (1 gray, 2 indexed) whose eight samples are 0 and 1.
+    fn psd(mode: u8, palette: &[u8]) -> Vec<u8> {
+        let header = [0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 4, 0, 8, 0, mode];
+        let palette_size = u32::try_from(palette.len()).unwrap().to_be_bytes();
+        // No resources, no layers, uncompressed samples.
+        [b"8BPS".as_slice(), &header, &palette_size, palette, &[0; 10], &[0, 1, 0, 1, 1, 0, 1, 0]].concat()
+    }
+
+    #[test]
+    fn pictures_no_signature_probe_sizes_stop_at_the_allowance() {
+        // A gray Targa file of 4 by 2 pixels.
+        let targa = [[0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 2, 0, 8, 0].as_slice(), &[90; 8]].concat();
+        // A Pixar picture of 4 by 2 pixels in one tile, which holds no data.
+        let mut pixar = vec![0; 520];
+        pixar[..2].copy_from_slice(&[0x80, 0xe8]);
+        for (at, value) in [(416, 2), (418, 4), (420, 2), (422, 4), (424, 14)] {
+            pixar[at] = value;
+        }
+        // One decoded before its size is known counts even when it is then left out.
+        for (name, file, spent) in [("psd", psd(1, &[]), 0), ("targa", targa, 0), ("pixar", pixar, 31)] {
+            assert!(header_layout(&file).is_none(), "{name}");
+            for (allowance, kept, left) in [(31, false, 31 - spent), (32, true, 0), (40, true, 8)] {
+                let mut builder = Builder::new(Document::new(100.0, 80.0));
+                builder.image_bytes = allowance;
+                assert_eq!(builder.image(&placed(&file)).is_some(), kept, "{name} {allowance}");
+                let warnings = if kept { vec![] } else { vec!["placed images past the safety limit were left out"] };
+                assert_eq!(builder.warnings, warnings, "{name} {allowance}");
+                assert_eq!((builder.image_bytes, builder.doc.images.len()), (left, usize::from(kept)), "{name} {allowance}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_with_sides_past_any_size_is_left_out() {
+        // Four bytes for each of 2^62 pixels is one past the largest 64-bit number.
+        let mut file = png([1, 2, 3]);
+        for at in [16, 20] {
+            file[at..at + 4].copy_from_slice(&(1u32 << 31).to_be_bytes());
+        }
+        assert_eq!(header_layout(&file).map(|(_, w, h, _)| (w, h)), Some((1 << 31, 1 << 31)));
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        assert!(builder.image(&placed(&file)).is_none());
+        assert_eq!(builder.warnings, ["placed images past the safety limit were left out"]);
+        assert_eq!((builder.image_bytes, builder.doc.images.len()), (IMAGE_BYTES, 0));
+    }
+
+    /// A TIFF of 4 by 2 pixels with the color map `map` (16-bit values, every red first), after a
+    /// thumbnail page with a map of two colors.
+    fn tiff_with_map(map: &[u16]) -> Vec<u8> {
+        use tiff::tags::Tag;
+        let mut file = std::io::Cursor::new(Vec::new());
+        let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
+        for (thumbnail, map) in [(1u32, color_map([200, 0, 0], [0, 0, 200]).as_slice()), (0, map)] {
+            let mut page = encoder.new_image::<tiff::encoder::colortype::Gray8>(4, 2).unwrap();
+            page.encoder().write_tag(Tag::NewSubfileType, thumbnail).unwrap();
+            page.encoder().write_tag(Tag::PhotometricInterpretation, 3u16).unwrap();
+            page.encoder().write_tag(Tag::ColorMap, map).unwrap();
+            page.write_data(&[0, 1, 0, 1, 1, 0, 1, 0]).unwrap();
+        }
+        file.into_inner()
+    }
+
+    /// A color map of 256 entries, the first two `a` and `b` and the rest black.
+    fn color_map(a: [u8; 3], b: [u8; 3]) -> Vec<u16> {
+        let mut map = vec![0; 768];
+        for channel in 0..3 {
+            map[channel * 256] = u16::from(a[channel]) * 257;
+            map[channel * 256 + 1] = u16::from(b[channel]) * 257;
+        }
+        map
+    }
+
     #[test]
     fn a_color_on_a_gray_picture_is_named_in_a_warning() {
         let gray = encoded(image::GrayImage::from_pixel(4, 2, image::Luma([90])).into(), image::ImageFormat::Png);
         let palette = |palette: &[[u8; 3]]| craft_image_codecs::encode_bmp_indexed(4, 2, &[0, 1, 0, 1, 1, 0, 1, 0], palette).unwrap();
         let gray_palette = palette(&[[40; 3], [90; 3], [200; 3]]);
         let two_colors = palette(&[[200, 0, 0], [0, 0, 200]]);
+        let (grays, colors) = (color_map([40; 3], [90; 3]), color_map([200, 0, 0], [0, 0, 200]));
+        let bytes = |map: &[u16]| map.iter().map(|v| v.to_be_bytes()[0]).collect::<Vec<_>>();
         let red = Some(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
         let black = Some(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
         for (file, color, warned) in [
@@ -505,6 +617,11 @@ mod tests {
             (&gray_palette, red, true),
             (&two_colors, red, false),
             (&png([200, 10, 10]), red, false),
+            (&tiff_with_map(&grays), red, true),
+            (&tiff_with_map(&colors), red, false),
+            (&psd(1, &[]), red, true),
+            (&psd(2, &bytes(&grays)), red, true),
+            (&psd(2, &bytes(&colors)), red, false),
         ] {
             let mut builder = Builder::new(Document::new(100.0, 80.0));
             assert!(builder.image(&fh::Image { color, ..placed(file) }).is_some());
