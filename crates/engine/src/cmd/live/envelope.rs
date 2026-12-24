@@ -356,7 +356,8 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
     use vectorcraft_render::effects::{expanded_clipping_live_group, expanded_live_group};
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let clips = crate::cmd::brushsym::InstanceClip::of(d, id).adds_nothing;
-    let g = envelope_art(d, &n, |doc, n| Ok(if clips { expanded_clipping_live_group(doc, n) } else { expanded_live_group(Some(doc), n) }))?;
+    let framed = d.stored_in_clipping_path(id);
+    let g = envelope_art(d, &n, |doc, n| Ok(if clips { expanded_clipping_live_group(doc, n, framed) } else { expanded_live_group(Some(doc), n) }))?;
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
 }

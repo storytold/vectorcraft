@@ -131,10 +131,11 @@ pub fn expanded_live_group(doc: Option<&Document>, n: &Node) -> Node {
 /// [`expanded_live_group`] of an envelope that supplies a clipping region ([`Node::clip_shapes`]).
 /// Symbol instances add nothing to it: they stay instances, undistorted, and no effect turns their
 /// art into art of its own. The graphics that effects map onto other objects are drawn as elsewhere.
-/// Type is outlined without the shapes of its painted frame and strokes, and the art of each placed
-/// document is clipped to its bent frame. Linked opacity masks do not supply the region, so their
-/// art bends as in any other envelope.
-pub fn expanded_clipping_live_group(doc: &Document, n: &Node) -> Node {
+/// Type is outlined without the shapes of its painted frame and strokes. With `frame_placed`, the art
+/// of each placed document is clipped to its bent frame, by which it clips; without it (an envelope
+/// that a clip group clips, in an envelope that supplies a region), that art and type are given as elsewhere.
+/// Linked opacity masks do not supply the region, so their art bends as in any other envelope.
+pub fn expanded_clipping_live_group(doc: &Document, n: &Node, frame_placed: bool) -> Node {
     fn rename_instances(n: &mut Node, rename: &impl Fn(&mut String)) {
         if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
             rename(symbol);
@@ -171,7 +172,8 @@ pub fn expanded_clipping_live_group(doc: &Document, n: &Node) -> Node {
     };
     with_hooks(Some(doc), Vec2::ZERO, |h| {
         let clipping = h.in_clipping_path(true);
-        live::expanded_group_hooks(n, Hooks { appearance: Some(&appearance), pattern: h.pattern, frame_placed: true, ..clipping })
+        let hooks = Hooks { appearance: Some(&appearance), pattern: h.pattern, frame_placed, clipped_art: !frame_placed, ..clipping };
+        live::expanded_group_hooks(n, hooks)
     })
 }
 
@@ -668,13 +670,14 @@ mod tests {
             warp(group)
         };
         let mark = || serde_json::json!([{"symbol": "S"}]);
-        let mapped = expanded_clipping_live_group(&doc, &group(false, mark()));
-        assert!(mapped.count() > expanded_clipping_live_group(&doc, &group(false, serde_json::json!([]))).count(), "{mapped:?}");
+        let expand = |doc: &Document, n: &Node| expanded_clipping_live_group(doc, n, true);
+        let mapped = expand(&doc, &group(false, mark()));
+        assert!(mapped.count() > expand(&doc, &group(false, serde_json::json!([]))).count(), "{mapped:?}");
         assert_eq!(mapped, expanded_live_group(Some(&doc), &group(false, mark())));
 
         let kept = |doc: &Document| {
             let mut kept = vec![];
-            expanded_clipping_live_group(doc, &group(true, mark())).walk(&mut |n| {
+            expand(doc, &group(true, mark())).walk(&mut |n| {
                 if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
                     kept.push(symbol.clone());
                 }
@@ -695,7 +698,7 @@ mod tests {
         let mut group = Node::group(NodeId(4), vec![Arc::new(square(5, 0.0, 100.0)), Arc::new(instance())]);
         group.appearance.effects.push(crate::new_effect(crate::EXTRUDE, &turned).unwrap());
         let source = warp(group);
-        let expanded = expanded_clipping_live_group(&doc, &source);
+        let expanded = expand(&doc, &source);
         assert!(crate::has_solid(&expanded.children().unwrap()[0]), "{expanded:?}");
         let [before, after] = [&source, &expanded].map(|clip| {
             use craft_geom::Shape;
@@ -709,7 +712,27 @@ mod tests {
         let mut masked = square(6, 0.0, 100.0);
         masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(solid, true)));
         let masked = warp(masked);
-        assert_eq!(expanded_clipping_live_group(&doc, &masked), expanded_live_group(Some(&doc), &masked));
+        assert_eq!(expand(&doc, &masked), expanded_live_group(Some(&doc), &masked));
+    }
+
+    /// In an envelope that supplies a clipping region, type that a clip group clips keeps its painted
+    /// frame, and type that supplies the region gives only its glyphs.
+    #[test]
+    fn a_clipping_envelope_keeps_the_frame_of_clipped_type() {
+        let doc = Document::new(100.0, 100.0);
+        let options = EnvelopeOptions::default();
+        let clip = square(20, Appearance::default());
+        let group = Node::new(NodeId(21), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(painted_type())], clip: true });
+        let type_paths = |source: &Node, clipping: bool| {
+            let art = if clipping { expanded_clipping_live_group(&doc, source, true) } else { expanded_live_group(Some(&doc), source) };
+            let n = &art.children().unwrap()[1];
+            paths(if n.clips() { &n.children().unwrap()[1] } else { n })
+        };
+        let clipped = enveloped(group, options);
+        let elsewhere = type_paths(&clipped, false);
+        assert_eq!(type_paths(&clipped, true), elsewhere, "the clipped type");
+        let region = enveloped(painted_type(), options);
+        assert!(type_paths(&region, true).len() < elsewhere.len(), "the type that supplies the region");
     }
 
     #[test]
