@@ -7,13 +7,15 @@ use craft::ui::display::Picture;
 use craft::ui::list::{List, ListRow, ThumbAspect};
 use craft::ui::testing::layout::in_region;
 use craft::ui::testing::{Fixture, Target, pointer};
-use egui::{Modifiers, PointerButton, Pos2, vec2};
+use egui::{Key, Modifiers, PointerButton, Pos2, vec2};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 
 use super::*;
 use crate::dialogs::{brush_options, new_brush};
 use crate::i18n::LangExt as _;
+use crate::tests::panel_harness::Panel;
+use crate::tests::picks::{answer_dialog, open_dialogs};
 
 /// Where the panel sits in the trial's window, 236 pt wide as in the dock, and the drag source under it.
 const PANEL: Rect = Rect { min: Pos2 { x: 0.0, y: 0.0 }, max: Pos2 { x: 236.0, y: 1000.0 } };
@@ -411,6 +413,27 @@ fn selecting_other_art_ends_the_brush_multi_selection() {
     assert_eq!((brushes.0.as_deref(), brushes.1), (Some(three[0].as_str()), None));
 }
 
+/// With a path of a compound path selected, a click on a brush gives it to the compound path, the panel
+/// shows that brush, and Remove Brush Stroke takes it off again.
+#[test]
+fn a_selected_compound_member_shows_and_takes_the_compounds_brush() {
+    let mut t = Trial::new();
+    let (a, b) = (rect(&t, 10.0), rect(&t, 30.0));
+    t.run("select.set", json!({"ids": [a.0, b.0]}));
+    let compound = NodeId(t.run("object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
+    t.run("select.set", json!({"ids": [a.0]}));
+    t.fixture.settle();
+    let name = brushes(&t.app()).0[1].0.clone();
+    assert!(!t.enabled(&t.target("Remove Brush Stroke")), "nothing to remove yet");
+    t.click(&name, Modifiers::NONE);
+    t.fixture.settle();
+    assert_eq!(brush_of(&t.app(), compound).as_deref(), Some(name.as_str()));
+    assert_eq!(selected_brush(&t.app()).as_deref(), Some(name.as_str()));
+    assert!(t.enabled(&t.target("Remove Brush Stroke")));
+    t.click("Remove Brush Stroke", Modifiers::NONE);
+    assert_eq!(brush_of(&t.app(), compound), None);
+}
+
 /// After other art is selected, a Shift-click selects the range from that art's brush, not from
 /// the brush clicked before.
 #[test]
@@ -533,8 +556,9 @@ fn a_brush_dragged_onto_another_of_its_type_moves_before_it() {
     let mut t = Trial::new();
     let app = t.app();
     let st = app.session.active().unwrap();
+    let shown = document_brushes(st);
     let order: Vec<String> =
-        rows((st.uid, st.reverts), &document_brushes(st), &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.label).collect();
+        rows((st.uid, st.reverts), &shown, &by_name(&shown), &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.label).collect();
     drop(app);
     assert_eq!(order[..4], ["3 pt. Round", "6 pt. Flat", "10 pt. Oval", "Dots"]);
     let undo = |t: &Trial| undo_count(&t.app());
@@ -880,11 +904,136 @@ fn rows_of_two_brushes_with_one_name_show_the_first() {
     // Rows of one name that reach the panel unnumbered still show the first, in one row.
     let st = app.session.active().unwrap();
     let raw: Vec<Shown> = twins.iter().map(|b| Shown::of(&st.doc, b)).collect();
-    let shown = by_name(&raw)["Twin"];
+    let first = by_name(&raw);
+    let shown = first["Twin"];
     assert_eq!(shown.ty, "art");
     assert_eq!(shown.def, got, "the first of two rows of one name is the one shown");
-    let keys: Vec<BrushKey> = rows((st.uid, st.reverts), &raw, &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.key).collect();
+    let keys: Vec<BrushKey> = rows((st.uid, st.reverts), &raw, &first, &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.key).collect();
     assert_eq!(keys, [BrushKey::brush((st.uid, st.reverts), "Twin")], "one row, under the first one's type");
+    assert!(rows((st.uid, st.reverts), &raw, &first, &["art".into()]).is_empty(), "hiding the first type must not show its duplicate");
+}
+
+/// The panel on a new document, in List View with `list`, else in Thumbnail View, with the brush `name` clicked.
+fn clicked(list: bool, name: &str) -> Panel {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.ui.brushes_view.list = list;
+    let mut panel = Panel::new(app, show);
+    panel.click(name);
+    panel
+}
+
+/// In List View F2 renames a brush in its row as one undo step, and it stays the current brush.
+#[test]
+fn f2_in_list_view_renames_the_brush_in_its_row() {
+    let mut panel = clicked(true, "Charcoal");
+    let steps = undo_count(&panel.app());
+    panel.key(Key::F2, Modifiers::NONE);
+    panel.type_text("Soot");
+    assert!(panel.shows_value("Soot"), "the rename field is open in the row");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let app = panel.app();
+    let all = names(&app);
+    assert!(all.contains(&"Soot".into()) && !all.contains(&"Charcoal".into()), "{all:?}");
+    assert_eq!(undo_count(&app), steps + 1);
+    assert_eq!(brushes(&app).1.as_deref(), Some("Soot"));
+    assert!(open_dialogs(&app).is_empty(), "no dialog opens");
+}
+
+/// Renaming a brush of a multi-selection, in its row or in Brush Options, keeps every brush selected, the renamed one by
+/// its new name. That holds for the current brush too.
+#[test]
+fn a_renamed_brush_stays_in_the_multi_selection() {
+    let selected = |panel: &Panel| {
+        let app = panel.app();
+        let (list, current) = brushes(&app);
+        targets(&app, &list, current.as_deref())
+    };
+    for list in [true, false] {
+        let mut panel = clicked(list, "Charcoal");
+        panel.click_with("Dots", Modifiers::COMMAND);
+        assert_eq!(selected(&panel), ["Charcoal", "Dots"]);
+        panel.key(Key::F2, Modifiers::NONE);
+        if list {
+            panel.type_text("Specks");
+            panel.key(Key::Enter, Modifiers::NONE);
+        } else {
+            answer_with_name(&mut panel.app(), "Specks");
+        }
+        panel.frame();
+        assert_eq!(selected(&panel), ["Charcoal", "Specks"], "list view: {list}");
+
+        assert_eq!(brushes(&panel.app()).1.as_deref(), Some("Charcoal"));
+        panel.app().run("ui.brushOptions", json!({"name": "Charcoal"})).unwrap();
+        answer_with_name(&mut panel.app(), "Soot");
+        panel.frame();
+        assert_eq!(selected(&panel), ["Soot", "Specks"], "list view: {list}: the current brush is renamed");
+    }
+}
+
+/// OK on the open Brush Options with the name `name`.
+fn answer_with_name(app: &mut VectorcraftApp, name: &str) {
+    let open = open_dialogs(app);
+    assert_eq!(open.len(), 1, "one dialog is open");
+    assert_eq!(open[0].key.as_deref(), Some(brush_options::KIND));
+    answer_dialog(app, open[0].id, &[("name", json!(name))], true);
+}
+
+/// An empty name, the brush's own name and Escape keep the name and record no undo step. A name another brush has is
+/// refused with a message.
+#[test]
+fn a_rename_in_the_row_that_gives_no_new_name_changes_nothing() {
+    for (typed, key, refused) in
+        [(" ", Key::Enter, false), ("Charcoal", Key::Enter, false), ("Soot", Key::Escape, false), ("Confetti", Key::Enter, true)]
+    {
+        let mut panel = clicked(true, "Charcoal");
+        let before = names(&panel.app());
+        let steps = undo_count(&panel.app());
+        panel.app().ui.status.clear();
+        panel.key(Key::F2, Modifiers::NONE);
+        panel.type_text(typed);
+        assert!(panel.shows_value(typed), "{typed:?}: the rename field is open");
+        panel.key(key, Modifiers::NONE);
+        let app = panel.app();
+        assert_eq!(names(&app), before, "{typed:?}");
+        assert_eq!(undo_count(&app), steps, "{typed:?}");
+        assert_eq!(app.ui.status.contains("Confetti"), refused, "{typed:?}: {}", app.ui.status);
+    }
+}
+
+/// In Thumbnail View F2 opens the Brush Options of the brush with the keyboard cursor, past the rules between types,
+/// and no field in the tile. Its OK renames the brush.
+#[test]
+fn f2_in_thumbnail_view_opens_the_brush_options_of_the_brush_at_the_cursor() {
+    for (clicks, arrow, at_cursor) in [("Tapered Stroke", false, "Tapered Stroke"), ("6 pt. Flat", true, "10 pt. Oval")] {
+        let mut panel = clicked(false, clicks);
+        if arrow {
+            panel.key(Key::ArrowRight, Modifiers::NONE);
+        }
+        let steps = undo_count(&panel.app());
+        panel.key(Key::F2, Modifiers::NONE);
+        assert!(!panel.shows_role(at_cursor, Role::TEXT_INPUT) && !panel.shows_value(at_cursor), "no field opens in the tile of {at_cursor}");
+        let mut app = panel.app();
+        let open = open_dialogs(&app);
+        assert_eq!(open.last().and_then(|d| d.fields.as_ref()).map(|f| &f["name"]), Some(&json!(at_cursor)));
+        assert_eq!(undo_count(&app), steps, "opening the dialog records no undo step");
+        answer_with_name(&mut app, "Renamed");
+        let all = names(&app);
+        assert!(all.contains(&"Renamed".into()) && !all.contains(&at_cursor.into()), "{all:?}");
+        assert_eq!(undo_count(&app), steps + 1);
+    }
+}
+
+/// A rename open in a row does not move into the brush's tile when the view changes to Thumbnail View.
+#[test]
+fn a_rename_open_in_a_row_does_not_move_into_a_tile() {
+    let mut panel = clicked(true, "Charcoal");
+    panel.key(Key::F2, Modifiers::NONE);
+    panel.type_text("Draft");
+    assert!(panel.shows_value("Draft"), "the rename field is open in the row");
+    panel.app().ui.brushes_view.list = false;
+    panel.frame();
+    assert!(panel.shows("Charcoal") && !panel.shows_value("Draft"), "the tile holds no field");
 }
 
 /// A brush's menu acts on it alone, or on the multi-selection when the brush is one of several
@@ -934,4 +1083,249 @@ fn a_brushs_menu_acts_on_it_or_on_the_selection_it_is_in() {
     t.fixture.settle();
     t.right_click("Charcoal");
     assert_eq!(rows_of(&t, &["Delete Brush"]), [false]);
+}
+
+#[test]
+fn brush_actions_find_lower_rows_across_all_selected_targets() {
+    let empty = VectorcraftApp::new(Session::new(), Default::default());
+    assert_eq!(brush_actions(&empty), (false, false));
+    let mut t = Trial::new();
+    let (a, b) = (rect(&t, 10.0), rect(&t, 30.0));
+    t.run("select.set", json!({"ids": [a.0, b.0]}));
+    let shape = NodeId(t.run("object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+    t.run("brush.apply", json!({"name": "3 pt. Round"}));
+    t.run("appearance.addStroke", json!({}));
+    // A new top stroke is plain, while the lower row keeps the brush.
+    t.app()
+        .session
+        .edit("Plain top stroke", |d, _| {
+            d.node_mut(shape).unwrap().appearance.stroke_mut().unwrap().brush = None;
+            Ok(())
+        })
+        .unwrap();
+    let loose = rect(&t, 100.0);
+    t.run("brush.remove", json!({"ids": [loose.0]}));
+    t.run("select.set", json!({"ids": [loose.0, a.0]}));
+    t.fixture.settle();
+    assert_eq!(selected_brush(&t.app()), None, "highlighting still follows the top stroke");
+    for label in ["Remove Brush Stroke", "Expand Brush Strokes"] {
+        assert!(t.enabled(&t.target(label)), "{label} accepts a lower brushed row");
+    }
+    let check_menu = |t: &Trial, remove: bool, expand: bool| {
+        let mut states = CommandStates::new();
+        menu_states(&t.app(), &mut states);
+        for (id, on) in [("brush.remove", remove), ("object.expandBrush", expand)] {
+            assert_eq!(states.get(&CommandRef::new(id)), Some(&CommandState::new().enabled(on)));
+        }
+    };
+    check_menu(&t, true, true);
+    t.app()
+        .session
+        .edit("Hide brushed row", |d, _| {
+            for item in &mut d.node_mut(shape).unwrap().appearance.items {
+                if let vectorcraft_doc::AppearanceItem::Stroke(row) = item
+                    && row.brush.is_some()
+                {
+                    row.visible = false;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    t.fixture.settle();
+    assert!(t.enabled(&t.target("Remove Brush Stroke")));
+    assert!(!t.enabled(&t.target("Expand Brush Strokes")));
+    check_menu(&t, true, false);
+    t.run("brush.remove", json!({}));
+    t.fixture.settle();
+    check_menu(&t, false, false);
+    assert!(!t.enabled(&t.target("Remove Brush Stroke")));
+    assert!(!t.enabled(&t.target("Expand Brush Strokes")));
+    assert!(t.app().run("object.expandBrush", json!({})).is_err());
+    t.run("select.none", json!({}));
+    check_menu(&t, false, false);
+}
+
+/// Layer targeting filters hidden and locked objects before brush commands gather their targets.
+#[test]
+fn brush_actions_follow_targeted_layers_selected_objects() {
+    let mut t = Trial::new();
+    let path = rect(&t, 10.0);
+    t.run("brush.apply", json!({"name": "3 pt. Round"}));
+    let layer = t.app().session.active().unwrap().doc.parent_of(path).unwrap();
+    for (visible, locked, enabled) in [(true, false, true), (false, false, false), (true, true, false)] {
+        t.app()
+            .session
+            .edit("Object availability", |d, _| {
+                let n = d.node_mut(path).unwrap();
+                n.visible = visible;
+                n.locked = locked;
+                Ok(())
+            })
+            .unwrap();
+        t.run("layer.target", json!({"id": layer.0}));
+        t.fixture.settle();
+        assert_eq!(brush_actions(&t.app()), (enabled, enabled), "visible={visible}, locked={locked}");
+        let mut states = CommandStates::new();
+        menu_states(&t.app(), &mut states);
+        for (id, label) in [("brush.remove", "Remove Brush Stroke"), ("object.expandBrush", "Expand Brush Strokes")] {
+            assert_eq!(states.get(&CommandRef::new(id)), Some(&CommandState::new().enabled(enabled)));
+            assert_eq!(t.enabled(&t.target(label)), enabled);
+        }
+        if !enabled {
+            assert!(t.app().run("object.expandBrush", json!({})).is_err());
+        }
+    }
+}
+
+/// Preview resource resolution must match a document stroke, including recursive-brush filtering.
+#[test]
+fn brush_preview_retains_brushes_used_by_symbols() {
+    use vectorcraft_brush::{BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::{AppearanceItem, NodeKind, StrokeLayer, Symbol};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut art = Node::path(
+        NodeId(0),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 4.0)),
+        Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    art.appearance
+        .items
+        .push(AppearanceItem::Stroke(StrokeLayer { brush: Some("preview".into()), ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) }));
+    doc.symbols.push(Symbol { dynamic: false, name: "Brushed".into(), art: Arc::new(art) });
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Brushed".into(), xf: craft_geom::Affine::IDENTITY });
+    let brush =
+        Brush { name: "Sample".into(), kind: BrushKind::Scatter(Scatter { art: instance, colorization: Colorization::None, ..Default::default() }) };
+    let mut dependency = vectorcraft_brush::find(&doc, "3 pt. Round").unwrap();
+    dependency.name = "preview".into();
+    vectorcraft_brush::store(&mut doc, &[dependency.clone(), brush.clone()]);
+    let mut def = serde_json::to_value(&brush).unwrap();
+    for name in ["Sample", "preview"] {
+        def["name"] = json!(name);
+        let (painted, _) = pixels(&doc, &def);
+        assert_eq!(painted, 0, "a symbol containing a resolved brushed stroke must be omitted");
+    }
+    let preview = preview_doc(&doc, &def, 80.0, 40.0).unwrap();
+    assert_eq!(serde_json::to_value(vectorcraft_brush::find(&preview, "preview").unwrap()).unwrap(), json!(dependency));
+    // An unresolved brush draws a plain stroke, so this symbol remains visible.
+    vectorcraft_brush::store(&mut doc, &[]);
+    assert!(pixels(&doc, &def).0 > 0);
+    assert!(preview_doc(&doc, &json!({"type": "scatter"}), 80.0, 40.0).is_none());
+    assert!(preview_doc(&doc, &json!({"name": "Sample", "type": "invalid"}), 80.0, 40.0).is_none());
+}
+
+#[test]
+fn brush_preview_sampling_leaves_blank_and_invalid_locations_unpicked() {
+    let doc = Document::new(100.0, 100.0);
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(240.0, 50.0));
+    let def = json!({"name": "Sample", "type": "calligraphic", "size": 3.0});
+    assert!(sample_definition(&doc, &def, rect, rect.center(), 1.0).is_some());
+    assert!(sample_definition(&doc, &def, rect, rect.left_top(), 1.0).is_none());
+    assert!(sample_definition(&doc, &def, rect, Pos2::new(-1.0, 25.0), 1.0).is_none());
+    assert!(sample_definition(&doc, &def, Rect::NOTHING, Pos2::ZERO, 1.0).is_none());
+    assert!(sample_definition(&doc, &json!({}), rect, rect.center(), 1.0).is_none());
+}
+
+/// Sampling keeps working RGB numbers, converts other paint models, and removes coverage alpha.
+/// The paint-model, document-mode and opacity cases require 18 preview renders.
+#[test]
+fn brush_preview_samples_working_colors_in_rgb_and_cmyk_documents() {
+    use vectorcraft_brush::{ArtBrush, BrushKind, Colorization};
+    use vectorcraft_color::cms::{self, Intent};
+    use vectorcraft_doc::ColorMode;
+
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(240.0, 50.0));
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        let mut doc = Document::new_with_mode(100.0, 100.0, mode);
+        doc.color_profiles.rgb = Some(cms::DISPLAY_P3.into());
+        doc.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
+        let cms = cms::for_document(doc.color_profiles.rgb.as_deref(), doc.color_profiles.cmyk.as_deref());
+        for color in [Color::rgb(0.0, 1.0, 0.0), Color::cmyk(0.2, 0.7, 0.1, 0.1), Color::gray(0.4)] {
+            let expected = cms.convert(&color, cms::Model::Rgb, Intent::RelativeColorimetric);
+            let Color::Rgb { r, g, b } = expected else { panic!("RGB conversion") };
+            for opacity in [1.0, 0.5] {
+                let mut art = Node::path(
+                    NodeId(0),
+                    craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 70.0, 20.0)),
+                    Appearance::basic(Paint::solid(color), Paint::None, 0.0),
+                );
+                art.opacity = opacity;
+                let brush =
+                    Brush { name: "Sample".into(), kind: BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() }) };
+                let def = serde_json::to_value(brush).unwrap();
+                if mode == ColorMode::Rgb {
+                    let request = ThumbRequest::for_cell(rect.width().max(rect.height()), 1.0);
+                    let ThumbRender::Ready(image) = (BrushPictures { doc: &doc, def: &def }).render(&BrushThumb::of(0, rect), &request) else {
+                        panic!("painted preview")
+                    };
+                    let actual = image.pixels[image.size[1] / 2 * image.size[0] + image.size[0] / 2].to_srgba_unmultiplied();
+                    for (got, want) in actual[..3].iter().zip(cms.display_rgb(&color)) {
+                        assert!((f32::from(*got) / 255.0 - want).abs() < 0.015, "preview {color:?}: {actual:?}");
+                    }
+                }
+                let sampled = sample_definition(&doc, &def, rect, rect.center(), 1.0).expect("painted center");
+                let Color::Rgb { r: sr, g: sg, b: sb } = sampled else { panic!("RGB sample") };
+                for (got, want) in [sr, sg, sb].into_iter().zip([r, g, b]) {
+                    assert!((got - want).abs() < 0.015, "{mode:?}, {color:?}, opacity {opacity}: got {sampled:?}, expected {expected:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Profile edits invalidate previews; unrelated data and unavailable profiles keep the same resolved colors.
+/// This test includes the initial setup of the built-in color profiles.
+#[test]
+fn brush_preview_keys_follow_resolved_document_profiles() {
+    use vectorcraft_color::cms;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let def = serde_json::to_value(vectorcraft_brush::find(&doc, "3 pt. Round").unwrap()).unwrap();
+    let original = preview_key(&doc, &def, vec![]).0;
+    doc.unknown.insert("unrelated".into(), json!(true));
+    assert_eq!(preview_key(&doc, &def, vec![]).0, original);
+    doc.color_profiles.rgb = Some("Unavailable preview RGB profile".into());
+    assert_eq!(preview_key(&doc, &def, vec![]).0, original, "an unavailable profile falls back to working RGB");
+    doc.color_profiles.rgb = Some(cms::DISPLAY_P3.into());
+    let profiled = preview_key(&doc, &def, vec![]).0;
+    assert_ne!(profiled, original);
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    assert_ne!(preview_key(&doc, &def, vec![]).0, profiled);
+}
+
+/// Generated roots draw regardless of visibility, while their hidden descendants stay hidden.
+#[test]
+fn brush_preview_forces_generated_roots_and_preserves_hidden_descendants() {
+    use vectorcraft_brush::{BrushKind, Colorization, Scatter};
+
+    let doc = Document::new(100.0, 100.0);
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(240.0, 50.0));
+    let mut leaf = Node::path(
+        NodeId(0),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 70.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    let definition = |art| {
+        json!(Brush { name: "Sample".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) })
+    };
+    let visible = definition(leaf.clone());
+    let painted = pixels(&doc, &visible).0;
+    assert!(painted > 0);
+    let sample = sample_definition(&doc, &visible, rect, rect.center(), 1.0);
+    assert!(sample.is_some());
+    leaf.visible = false;
+    let hidden_root = definition(leaf.clone());
+    assert_eq!(pixels(&doc, &hidden_root).0, painted, "hidden generated roots still paint");
+    assert_eq!(sample_definition(&doc, &hidden_root, rect, rect.center(), 1.0), sample);
+    let mut group = Node::group(NodeId(0), vec![Arc::new(leaf.clone())]);
+    group.visible = false;
+    let hidden_child = definition(group.clone());
+    assert_eq!(pixels(&doc, &hidden_child).0, 0, "forcing the root must not reveal its hidden child");
+    assert!(sample_definition(&doc, &hidden_child, rect, rect.center(), 1.0).is_none());
+    leaf.visible = true;
+    *group.children_mut().unwrap() = vec![Arc::new(leaf)];
+    let hidden_group = definition(group);
+    assert_eq!(pixels(&doc, &hidden_group).0, painted, "hidden group roots still paint their visible children");
+    assert_eq!(sample_definition(&doc, &hidden_group, rect, rect.center(), 1.0), sample);
 }

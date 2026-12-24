@@ -145,11 +145,13 @@ pub(crate) fn finish(mut pdf: Vec<u8>, standard: Standard, pdf13: bool) -> Resul
 /// Refuse a file (`objects`, without its stream data) with transparency: `kind` files have none.
 fn flat(objects: &[u8], kind: &str) -> Result<(), PdfError> {
     match transparency(objects) {
-        Some(what) => Err(PdfError::Unsupported(format!(
-            "{kind} files have no transparency, and the file would have {what}: flatten it first (object.flattenTransparency)"
-        ))),
+        Some(what) => Err(transparency_error(kind, what)),
         None => Ok(()),
     }
+}
+
+pub(crate) fn transparency_error(kind: &str, what: &str) -> PdfError {
+    PdfError::Unsupported(format!("{kind} files have no transparency, and the file would have {what}: flatten it first (object.flattenTransparency)"))
 }
 
 /// Refuse a written file that breaks `standard`: transparency in PDF/X-1a and PDF/X-3 (soft

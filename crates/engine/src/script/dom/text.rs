@@ -243,8 +243,9 @@ fn set_index(state: &TextState, frames: &mut HashMap<(u64, u64), Log>, key: (u64
         total -= l.index.table_bytes();
         l.index = Rc::new(index);
     }
+    let budget = index_budget();
     for (k, l) in frames.iter_mut() {
-        if total <= INDEX_BUDGET {
+        if total <= budget {
             break;
         }
         if *k != key && !l.index.is_bare() {
@@ -253,6 +254,15 @@ fn set_index(state: &TextState, frames: &mut HashMap<(u64, u64), Log>, key: (u64
         }
     }
     state.table_bytes.set(total);
+}
+
+/// [`INDEX_BUDGET`], or in tests the bytes a test set.
+fn index_budget() -> usize {
+    #[cfg(test)]
+    if let Some(n) = crate::script::TEST_INDEX_BUDGET.with(std::cell::Cell::get) {
+        return n;
+    }
+    INDEX_BUDGET
 }
 
 fn text_of(st: &DocState, id: NodeId) -> Option<&TextObject> {
@@ -306,8 +316,18 @@ fn observe(h: &Host, st: &DocState, id: NodeId) -> std::result::Result<(Rc<Index
             Some(t.plain_text())
         }
     };
-    // Tables given up under the budget are made again from the text the log keeps.
-    let fresh = fresh.or_else(|| frames.get(&key).filter(|l| l.index.is_bare()).map(|l| l.index.text.clone()));
+    // Tables given up under the budget are made again from the text the log keeps, and the run is
+    // charged for the text it reads again.
+    let fresh = match fresh {
+        Some(text) => Some(text),
+        None => match frames.get(&key).filter(|l| l.index.is_bare()) {
+            Some(l) => {
+                h.charge_call(l.index.text.len() as u64)?;
+                Some(l.index.text.clone())
+            }
+            None => None,
+        },
+    };
     if let Some(text) = fresh {
         set_index(&h.dom.text, &mut frames, key, Index::new(text));
     }
@@ -369,7 +389,7 @@ fn edit_text(h: &Host, item: Item, id: &str, params: &Value) -> std::result::Res
 
 /// Throws `Cannot edit` for the `class` object of `item` when it or a layer or group it is in is
 /// hidden or locked, or it is on a locked artboard.
-fn refuse_protected(h: &Host, item: Item, class: &str) -> std::result::Result<(), HostError> {
+pub(super) fn refuse_protected(h: &Host, item: Item, class: &str) -> std::result::Result<(), HostError> {
     let (ok, on_locked) = with_doc(h, item.doc, |_, st| (editable(&st.doc, item.id), super::on_locked_artboard(h, st, item.id)));
     if !ok {
         return Err(HostError::Error(format!("Cannot edit {class} {}: it, or a layer or group it is in, is hidden or locked", item.id.0)));
@@ -1016,14 +1036,8 @@ fn attr_value(h: &Host, attr: Attr, t: &TextObject, s: &CharStyle, para: usize) 
         Attr::TextFont => font_ref(h, &s.font_family, &s.font_style),
         Attr::FillColor => colors::of_paint(&s.fill),
         Attr::StrokeColor => colors::of_paint(&s.stroke),
-        Attr::StrokeWeight => num(s.stroke_width * stroke_scale(t)),
+        Attr::StrokeWeight => num(s.stroke_width * crate::inspect::char_stroke_scale(t)),
     }
-}
-
-/// Document points per text-space point of a character stroke, as `text.setRangeStyle` scales a
-/// `strokeWidth` it is given.
-fn stroke_scale(t: &TextObject) -> f64 {
-    vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0)
 }
 
 /// The `text.setRangeStyle` parameter for `attr` set to `v`, and the value it reads as after in
@@ -1211,11 +1225,15 @@ fn font_applied(h: &Host, item: Item, (a, b): (usize, usize), (family, style): (
         }
         kept
     });
-    if kept > 0 {
-        let noun = if kept == 1 { "character, which keeps its" } else { "characters, which keep their" };
-        return Err(HostError::Error(format!("textFont: the font has no glyph for {kept} {noun} font because Missing Glyph Protection is on")));
+    match kept {
+        0 => Ok(()),
+        n @ 1 => Err(HostError::Error(format!(
+            "textFont: the font has no glyph for {n} character, which keeps its font because Missing Glyph Protection is enabled"
+        ))),
+        n => Err(HostError::Error(format!(
+            "textFont: the font has no glyph for {n} characters, which keep their font because Missing Glyph Protection is enabled"
+        ))),
     }
-    Ok(())
 }
 
 // ---- paragraph attributes ----
@@ -1582,6 +1600,7 @@ fn with_fonts<T>(h: &Host, f: impl FnOnce(&mut Vec<(String, String)>) -> T) -> T
     let mut fonts = h.dom.text.fonts.borrow_mut();
     let list = fonts.get_or_insert_with(|| {
         let db = vectorcraft_text::FontDb::global();
+        let _fonts = crate::cmd::compositefonts::lend_active(&h.session.borrow(), db);
         let mut v = Vec::new();
         for family in db.menu_family_list().iter() {
             for style in db.styles(family) {
@@ -1668,7 +1687,9 @@ fn font_style(h: &Host, a: &[Data]) -> Answer {
 /// installed.
 fn font_name(h: &Host, a: &[Data]) -> Answer {
     let (family, style) = font_of(h, arg(a, 0))?;
-    let face = vectorcraft_text::FontDb::global().face(&family, &style);
+    let db = vectorcraft_text::FontDb::global();
+    let _fonts = crate::cmd::compositefonts::lend_active(&h.session.borrow(), db);
+    let face = db.face(&family, &style);
     Ok(text(face.map_or_else(|| format!("{family}-{style}").replace(' ', ""), |f| f.postscript_name())))
 }
 

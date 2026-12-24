@@ -37,6 +37,12 @@ pub fn stroke_pieces<'a>(bp: &'a BezPath, st: &StrokeLayer) -> StrokePieces<'a> 
     pieces(bp, st)
 }
 
+/// Whether `sp` is one of the subpaths that arrowheads are placed among: one with a line to draw.
+/// An open lone anchor is not.
+pub(crate) fn has_line(sp: &craft_geom::SubPath) -> bool {
+    sp.anchors.len() > usize::from(!sp.closed)
+}
+
 /// How far a cap reaches past the end of a stroke of `width`.
 pub fn cap_extent(cap: LineCap, width: f64) -> f64 {
     match cap {
@@ -71,9 +77,11 @@ pub struct Arrow {
 fn pieces<'a>(bp: &'a BezPath, st: &StrokeLayer) -> StrokePieces<'a> {
     let subs = subpaths(bp);
     let els = bp.elements();
-    // Heads go on the start of the first subpath and the end of the last one, when open.
+    // Heads go on the start of the first subpath and the end of the last one (or the stroke's
+    // `end_arrow_subpath`), when open.
+    let end_index = st.end_arrow_index(subs.len());
     let first = subs.first().filter(|s| !s.1).map(|s| s.0.clone());
-    let last = subs.last().filter(|s| !s.1).map(|s| s.0.clone());
+    let last = subs.get(end_index).filter(|s| !s.1).map(|s| s.0.clone());
     let cap = cap_extent(st.cap, st.width);
     let (hw0, hw1) = (st.arrow_weight(false), st.arrow_weight(true));
     let start = st.start_arrow.clone().zip(first).map(|(k, r)| {
@@ -113,7 +121,7 @@ fn pieces<'a>(bp: &'a BezPath, st: &StrokeLayer) -> StrokePieces<'a> {
     if let Some((k, r, i)) = end {
         place(k, r, false, i, hw1);
         if tip_mode {
-            trims[subs.len() - 1].1 = i;
+            trims[end_index].1 = i;
         }
     }
     if !tip_mode {
@@ -181,6 +189,12 @@ fn cut_from_end(segs: &[PathSeg], dist: f64) -> Option<(usize, f64)> {
         acc += len;
     }
     None
+}
+
+/// Whether `trim(segs, s0, s1)` retains a subpath fragment. Used by both [`stroke_pieces`] and
+/// the Across-gradient dash mapper so retained subpath indices match identically.
+pub fn trim_retains(segs: &[PathSeg], s0: f64, s1: f64) -> bool {
+    (s0 == 0.0 && s1 == 0.0) || cut_from_start(segs, s0).zip(cut_from_end(segs, s1)).is_some_and(|(a, b)| a < b)
 }
 
 /// The segments with `s0` of arc length removed from the start and `s1` from the end (empty when

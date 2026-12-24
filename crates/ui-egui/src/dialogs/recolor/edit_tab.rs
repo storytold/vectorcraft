@@ -25,9 +25,9 @@ use craft::ui::runtime::access::PopupKind;
 use craft::ui::runtime::env::{Env, Label};
 use egui::{Response, Ui};
 use serde_json::{Value, json};
-use vectorcraft_color::Color;
 use vectorcraft_color::harmony::{Harmony, in_model_of};
 use vectorcraft_color::recolor::ColorKey;
+use vectorcraft_color::{Color, hsb_to_rgb};
 
 use super::prominent::{ProminentBar, ProminentPart, weights};
 use super::{
@@ -430,6 +430,12 @@ fn marker_items(ui: &mut Ui, rows: &[Value], i: usize, base: Option<usize>) -> O
     choice
 }
 
+/// The display color of Select Shade's cell of hue `h`, saturation `s` and brightness `v`.
+pub(super) fn shade_color(h: f32, [s, v]: [f32; 2]) -> Srgba {
+    let [r, g, b] = hsb_to_rgb([h, s, v]);
+    Srgba::rgb(r, g, b)
+}
+
 /// Select Shade's grid of `c`'s hue, saturations across and brightnesses down, the cell nearest `c` marked. Returns
 /// the saturation and brightness of the cell picked.
 fn shade_grid(ui: &mut Ui, c: &Color) -> Option<[f32; 2]> {
@@ -442,7 +448,7 @@ fn shade_grid(ui: &mut Ui, c: &Color) -> Option<[f32; 2]> {
         .map(|at| {
             let [s, v] = shade_at(at % SHADE_COLS, at / SHADE_COLS);
             let name = format!("{} {}%, {} {}%", tl!("Saturation"), (s * 100.0).round(), tl!("Brightness"), (v * 100.0).round());
-            (Label::from(name), srgba(&Color::from_hsb(h, s, v)))
+            (Label::from(name), shade_color(h, [s, v]))
         })
         .collect();
     let out = SwatchTable::new(tl!("Select Shade"), &cells)

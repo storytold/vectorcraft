@@ -53,6 +53,12 @@ fn token(name: &str, p: &NameParts<'_>) -> Option<String> {
     })
 }
 
+/// Does `template` use the date or time when it names a file?
+pub fn uses_clock(template: &str) -> bool {
+    // The unbracketed date forms all start with `YYYY`, including the year on its own.
+    ["YYYY", "<date>", "<time>", "<MM>", "<DD>", "<hh>", "<mm>", "<ss>"].into_iter().any(|token| template.contains(token))
+}
+
 /// Does `template` place the row's suffix itself (so it isn't added at the end)?
 pub fn has_suffix_token(template: &str) -> bool {
     template.contains("<suffix>")
@@ -142,6 +148,15 @@ mod tests {
         assert_eq!(render("<unknown>-x", &p), "-unknown--x");
         assert_eq!(render("logo.<format>", &p), "logo", "the extension comes from the format");
         assert!(has_suffix_token("a<suffix>") && !has_suffix_token("a"));
+    }
+
+    #[test]
+    fn only_date_and_time_tokens_use_the_clock() {
+        assert!(uses_clock("Proof-YYYY-MM-DD"));
+        assert!(uses_clock("Proof-<date>"));
+        assert!(uses_clock("Proof-<time>"));
+        assert!(uses_clock("Proof-<mm>"));
+        assert!(!uses_clock("<filename>-####"));
     }
 
     #[test]

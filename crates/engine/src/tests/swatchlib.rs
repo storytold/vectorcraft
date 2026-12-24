@@ -193,8 +193,8 @@ fn add_brings_a_library_color_group_holding_a_gradient_whole() {
 
 /// The swatch library commands, and the graphic style library save and load that share their file
 /// handling, refuse a parameter of the wrong form, such as `user: "true"` or `names: "Grays"`, with
-/// an error that names it; the document keeps its swatches and no undo step is recorded. A null
-/// counts as a value left out.
+/// an error that names it; the document keeps its swatches and no undo step is recorded. A null is
+/// refused too.
 #[test]
 fn library_commands_refuse_params_of_the_wrong_form() {
     let mut s = session();
@@ -227,20 +227,22 @@ fn library_commands_refuse_params_of_the_wrong_form() {
         ("graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "apply": true, "add": "true"}), "`add` must be true or false"),
         ("graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "apply": true, "ids": "x"}), "ids must be an array"),
         ("graphicStyle.loadLibrary", json!({"path": 5, "data": "{}"}), "`path` must be a string"),
+        ("swatch.library.save", json!({"path": null}), "`path` must be a string"),
+        ("swatch.resetDefaults", json!({"replace": null}), "`replace` must be true or false"),
     ] {
         let e = s.execute(cmd, &p).unwrap_err().to_string();
         assert!(e.contains(msg), "{cmd} {p}: {e}");
     }
     assert_eq!((swatches(&s), undo_len(&s)), (names.clone(), before), "nothing changed");
-    let r = run(&mut s, "swatch.library.save", json!({"path": null, "format": null, "name": null, "names": null, "user": null}));
+    let r = run(&mut s, "swatch.library.save", json!({}));
     assert_eq!(r["format"], "vcswatches");
-    let r = run(&mut s, "swatch.library.load", json!({"path": null, "data": data, "dataBase64": null, "name": null}));
+    let r = run(&mut s, "swatch.library.load", json!({"data": data}));
     assert_eq!(r["count"], 9);
-    run(&mut s, "swatch.resetDefaults", json!({"replace": null}));
-    let r = run(&mut s, "swatch.library.add", json!({"library": "earth-tones", "names": null, "apply": null, "focus": null}));
+    run(&mut s, "swatch.resetDefaults", json!({}));
+    let r = run(&mut s, "swatch.library.add", json!({"library": "earth-tones"}));
     assert!(r["added"].as_array().is_some_and(|a| !a.is_empty()) && r.get("applied").is_none(), "{r}");
-    run(&mut s, "graphicStyle.saveLibrary", json!({"name": null, "names": null}));
-    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": null, "names": null}));
+    run(&mut s, "graphicStyle.saveLibrary", json!({}));
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows"}));
     assert!(r["added"].as_array().is_some_and(|a| !a.is_empty()), "{r}");
 }
 
@@ -285,6 +287,94 @@ fn libraries_saved_in_the_user_folder_are_user_defined() {
     assert_eq!(r["library"], "user/Library.vcswatches");
     assert_eq!(cmd::swatchlib::library(&s, "user/Library.vcswatches").map(|(info, _)| info.name), Some("...".into()));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Refreshing User Defined keeps the parsed library while its bytes match and picks up replacements and removals.
+#[test]
+fn refreshing_user_libraries_reuses_only_the_same_contents() {
+    use std::sync::Arc;
+
+    let dir = temp_dir("user-library-refresh");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Colors.gpl");
+    let original = "GIMP Palette\nName: Warm\n255 0 0 Red\n";
+    let replacement = "GIMP Palette\nName: Cool\n0 0 255 Sky\n";
+    assert_eq!(original.len(), replacement.len());
+    std::fs::write(&path, original).unwrap();
+
+    let mut s = session();
+    s.swatch_libraries.set_user_dir(Some(dir.to_string_lossy().into_owned()));
+    let id = "user/Colors.gpl";
+    let (_, first) = s.swatch_libraries.get(id).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(Arc::ptr_eq(&first, &s.swatch_libraries.get(id).unwrap().1), "the unchanged palette is still parsed once");
+
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, replacement).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    let (info, replaced) = s.swatch_libraries.get(id).unwrap();
+    assert_eq!(info.name, "Cool");
+    assert!(replaced.swatch("Sky").is_some());
+    assert!(!Arc::ptr_eq(&first, &replaced));
+
+    std::fs::remove_file(&path).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).is_none(), "a removed file is no longer listed");
+    std::fs::write(&path, original).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).unwrap().1.swatch("Red").is_some(), "a readded file is parsed again");
+
+    std::fs::write(&path, b"not a palette").unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).is_none(), "invalid bytes evict the cached library");
+    std::fs::write(&path, original).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).is_some());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).is_none(), "an unreadable file is skipped");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, replacement).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).unwrap().1.swatch("Sky").is_some(), "a repaired file is read again");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Graphic style libraries share the content cache and discard invalid replacements.
+#[test]
+fn refreshing_user_style_libraries_reuses_only_the_same_contents() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{StyleLibrary, style_libs};
+
+    let dir = temp_dir("user-style-library-refresh");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Looks.vcstyles");
+    let write = |name: &str| {
+        std::fs::write(&path, style_libs::write(&StyleLibrary { name: name.into(), ..StyleLibrary::default() })).unwrap();
+    };
+    write("Warm");
+    let mut libraries = cmd::swatchlib::Libraries::<StyleLibrary>::default();
+    libraries.set_user_dir(Some(dir.to_string_lossy().into_owned()));
+    let id = "user/Looks.vcstyles";
+    let (_, first) = libraries.get(id).unwrap();
+    libraries.rescan();
+    assert!(Arc::ptr_eq(&first, &libraries.get(id).unwrap().1));
+    write("Cool");
+    libraries.rescan();
+    let (info, replaced) = libraries.get(id).unwrap();
+    assert_eq!(info.name, "Cool");
+    assert!(!Arc::ptr_eq(&first, &replaced));
+    std::fs::write(&path, b"not a style library").unwrap();
+    libraries.rescan();
+    assert!(libraries.get(id).is_none());
+    write("Back");
+    libraries.rescan();
+    assert_eq!(libraries.get(id).unwrap().0.name, "Back");
+    libraries.set_user_dir(None);
+    assert!(libraries.get(id).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A library kind whose reader panics on a file that holds `trap`, as a parser bug would.
@@ -2387,7 +2477,8 @@ fn save_counts_the_swatches_the_file_holds() {
         let held = if format == "css" {
             r["data"].as_str().unwrap().lines().filter(|l| l.starts_with("  --")).count() as u64
         } else {
-            let load = json!({"data": r["data"], "dataBase64": r["dataBase64"], "name": format!("Saved.{format}")});
+            let key = if r["data"].is_null() { "dataBase64" } else { "data" };
+            let load = json!({key: r[key], "name": format!("Saved.{format}")});
             run(&mut s, "swatch.library.load", load)["count"].as_u64().unwrap()
         };
         counts.push((format, r["count"].as_u64().unwrap(), held));
@@ -2733,8 +2824,222 @@ fn a_pattern_swatch_takes_a_pattern_by_name() {
     run(&mut s, "swatch.edit", json!({"name": "Dots", "paint": {"pattern": "Bars"}}));
     assert_eq!(doc(&s).swatch("Dots").unwrap().paint, vectorcraft_doc::pattern::pattern_paint("Bars"));
     let before = doc(&s).swatch("Dots").unwrap().paint.clone();
-    assert!(s.execute("swatch.edit", &json!({"name": "Dots", "paint": {"pattern": "Nope"}})).is_err());
+    for (pattern, message) in [(json!("Nope"), "no pattern `Nope`"), (json!(5), "`pattern` must be a string")] {
+        let e = s.execute("swatch.edit", &json!({"name": "Dots", "paint": {"pattern": pattern, "swatch": "Dots"}})).unwrap_err().to_string();
+        assert!(e.contains(message), "{pattern}: {e}");
+    }
     assert_eq!(doc(&s).swatch("Dots").unwrap().paint, before);
+}
+
+/// A pattern has no tints: `swatch.new` and `swatch.edit` refuse a `tint` with a `pattern`, also
+/// when a `swatch` is named beside them, and leave the document and the undo history as they were.
+#[test]
+fn a_tint_of_a_pattern_given_by_name_is_refused() {
+    let mut s = session();
+    let r = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
+    run(&mut s, "select.set", json!({"ids": [r["id"]]}));
+    run(&mut s, "object.pattern.make", json!({"name": "Dots", "width": 20, "height": 20}));
+    run(&mut s, "object.pattern.done", json!({}));
+    let before = (doc(&s).clone(), undo_len(&s));
+    for paint in [json!({"pattern": "Dots", "tint": 40}), json!({"pattern": "Dots", "swatch": "Dots", "tint": 40})] {
+        for (cmd, p) in
+            [("swatch.new", paint.clone()), ("swatch.new", json!({ "paint": paint })), ("swatch.edit", json!({"name": "Dots", "paint": paint}))]
+        {
+            let e = s.execute(cmd, &p).expect_err(&format!("{cmd} {p}")).to_string();
+            assert!(e.contains("`tint` needs"), "{cmd} {p}: {e}");
+            assert_eq!((doc(&s).clone(), undo_len(&s)), before, "{cmd} {p}");
+        }
+    }
+}
+
+/// `swatch.new` saves the color, tint, gradient or pattern that its `paint` gives, as it saves the
+/// same one given directly, and not the current fill.
+#[test]
+fn a_new_swatch_saves_its_paint_param() {
+    let mut s = session();
+    let r = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
+    run(&mut s, "select.set", json!({"ids": [r["id"]]}));
+    run(&mut s, "object.pattern.make", json!({"name": "Dots", "width": 20, "height": 20}));
+    run(&mut s, "object.pattern.done", json!({}));
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#336699", "spot": true}));
+    run(&mut s, "paint.setFill", json!({"color": "#123456"}));
+    let fill = s.paint.fill.clone();
+    for paint in [
+        json!({"color": "#ff0000"}),
+        json!({"swatch": "Ink"}),
+        json!({"swatch": "Ink", "tint": 40}),
+        json!({"gradient": radial_gradient(json!({"aspect": 50}))}),
+        json!({"pattern": "Dots"}),
+    ] {
+        let undo = undo_len(&s);
+        let nested = run(&mut s, "swatch.new", json!({ "paint": paint }))["name"].as_str().unwrap().to_string();
+        assert_eq!(undo_len(&s), undo + 1, "{paint}");
+        let direct = run(&mut s, "swatch.new", paint.clone())["name"].as_str().unwrap().to_string();
+        let saved = doc(&s).swatch(&nested).unwrap().paint.clone();
+        assert_ne!(saved, fill, "{paint}");
+        assert_eq!(saved, doc(&s).swatch(&direct).unwrap().paint, "{paint}");
+    }
+    run(&mut s, "swatch.new", json!({"name": "Half", "paint": {"gradient": radial_gradient(json!({"aspect": 50}))}}));
+    assert_swatch_applies_with_half_aspect(&mut s, "Half");
+    run(&mut s, "swatch.new", json!({"name": "Plate", "spot": true, "group": "Brights", "paint": {"color": "#ff0000"}}));
+    let group = doc(&s).swatch_groups.iter().find(|g| g.name == "Brights").unwrap();
+    assert!(group.swatches.iter().any(|w| w.name == "Plate" && w.spot && w.global), "the other params apply to the paint");
+}
+
+/// A `paint` that gives no paint, one next to another paint param, and a `pattern` or `colors` of
+/// the wrong type are errors that leave the document and its undo history as they were.
+#[test]
+fn a_new_swatch_refuses_a_paint_it_cannot_save() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#336699", "spot": true}));
+    let before = (doc(&s).clone(), undo_len(&s));
+    let red = json!({"color": "#ff0000"});
+    for (p, message) in [
+        (json!({"paint": {}}), "`paint` must give"),
+        (json!({"paint": "#ff0000"}), "`paint` must give"),
+        (json!({"paint": {"tint": 40}}), "`paint` must give"),
+        (json!({"paint": {"none": true}}), "a swatch needs a colour"),
+        (json!({"paint": {"color": "nope"}}), "bad color"),
+        (json!({"paint": {"color": "#ff0000", "tint": 40}}), "`tint` needs"),
+        (json!({"paint": {"color": "#ff0000", "tint": 40, "swatch": null}}), "`tint` needs"),
+        (json!({"paint": {"color": "#ff0000", "tint": 40, "swatch": 5}}), "`swatch` must be a string"),
+        (json!({"paint": {"pattern": "Nope", "swatch": 5}}), "`swatch` must be a string"),
+        (json!({"paint": {"swatch": "Red", "tint": 40}}), "process colour"),
+        (json!({"paint": {"pattern": "Nope"}}), "no pattern `Nope`"),
+        (json!({"paint": {"pattern": 5}}), "`pattern` must be a string"),
+        (json!({"paint": {"color": "#ff0000", "keepModel": "yes"}}), "`keepModel` must be true or false"),
+        (json!({"paint": red, "color": "#00ff00"}), "`paint` or `color`"),
+        (json!({"paint": red, "colors": ["#00ff00"]}), "`paint` or `colors`"),
+        (json!({"paint": red, "swatch": "Ink"}), "`paint` or `swatch`"),
+        (json!({"paint": red, "tint": 40}), "`paint` or `tint`"),
+        (json!({"paint": red, "gradient": radial_gradient(json!({}))}), "`paint` or `gradient`"),
+        (json!({"paint": red, "pattern": "Nope"}), "`paint` or `pattern`"),
+        (json!({"paint": red, "none": true}), "`paint` or `none`"),
+        (json!({"paint": {"pattern": "Nope", "none": "true"}}), "`none` must be true or false"),
+        (json!({"paint": {"pattern": "Nope", "tint": "40"}}), "`tint` must be a number"),
+        (json!({"pattern": 5}), "`pattern` must be a string"),
+        (json!({"colors": "#ff0000"}), "`colors` must be a list"),
+    ] {
+        let e = s.execute("swatch.new", &p).expect_err(&p.to_string()).to_string();
+        assert!(e.contains(message), "{p}: {e}");
+        assert_eq!((doc(&s).clone(), undo_len(&s)), before, "{p}");
+    }
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    let before = (doc(&s).clone(), undo_len(&s));
+    let e = s.execute("swatch.new", &json!({"name": "Empty"})).unwrap_err().to_string();
+    assert!(e.contains("a swatch needs a colour"), "a current fill of None: {e}");
+    assert_eq!((doc(&s).clone(), undo_len(&s)), before);
+}
+
+/// `swatch.edit` refuses a `paint` next to another param that names a paint, and a `tint` in a
+/// `paint` that names no swatch, as `swatch.new` does, and leaves the swatch and the undo history
+/// as they were. A null param and a `none` of false name no paint.
+#[test]
+fn a_swatch_edit_refuses_a_paint_it_would_use_in_part() {
+    let mut s = session();
+    let before = (doc(&s).clone(), undo_len(&s));
+    let blue = json!({"color": "#0000ff"});
+    for (p, message) in [
+        (json!({"paint": blue, "color": "#00ff00"}), "give `paint` or `color`, not both"),
+        (json!({"paint": blue, "colors": ["#00ff00"]}), "give `paint` or `colors`, not both"),
+        (json!({"paint": blue, "swatch": "Teal"}), "give `paint` or `swatch`, not both"),
+        (json!({"paint": blue, "tint": 40}), "give `paint` or `tint`, not both"),
+        (json!({"paint": blue, "gradient": radial_gradient(json!({}))}), "give `paint` or `gradient`, not both"),
+        (json!({"paint": blue, "pattern": "Nope"}), "give `paint` or `pattern`, not both"),
+        (json!({"paint": blue, "none": true}), "give `paint` or `none`, not both"),
+        (json!({"paint": {"color": "#0000ff", "tint": 40}}), "`tint` needs"),
+        (json!({"paint": {"color": "#0000ff", "tint": 40, "swatch": null}}), "`tint` needs"),
+        (json!({"paint": {"color": "#0000ff", "tint": 40, "swatch": 5}}), "`swatch` must be a string"),
+    ] {
+        let mut p = p;
+        p["name"] = json!("Red");
+        let e = s.execute("swatch.edit", &p).expect_err(&p.to_string()).to_string();
+        assert!(e.contains(message), "{p}: {e}");
+        assert_eq!((doc(&s).clone(), undo_len(&s)), before, "{p}");
+    }
+    // test-lint: allow unlisted-param another paint that is null or false is not one given beside `paint`
+    run(&mut s, "swatch.edit", json!({"name": "Red", "paint": blue, "color": null, "swatch": null, "none": false}));
+    assert_eq!(doc(&s).swatch("Red").unwrap().paint, Paint::solid(Color::from_hex("#0000ff").unwrap()));
+}
+
+/// A gradient that replaces a gradient swatch in a CMYK document keeps its RGB stops with the
+/// command's `keepModel`, and converts them without it.
+#[test]
+fn a_gradient_paint_param_keeps_its_stop_models_with_keep_model() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    for keep in [true, false] {
+        let p = json!({"paint": {"gradient": radial_gradient(json!({}))}, "keepModel": keep});
+        let new = run(&mut s, "swatch.new", p.clone())["name"].as_str().unwrap().to_string();
+        let edited = run(&mut s, "swatch.new", json!({"gradient": {"kind": "linear"}}))["name"].as_str().unwrap().to_string();
+        let mut q = p;
+        q["name"] = json!(edited);
+        run(&mut s, "swatch.edit", q);
+        for swatch in [&new, &edited] {
+            let Paint::Gradient(g) = &doc(&s).swatch(swatch).unwrap().paint else { panic!("{swatch}: a gradient swatch") };
+            assert_eq!(matches!(g.gradient.stops[0].color, Color::Rgb { .. }), keep, "{swatch}");
+        }
+    }
+}
+
+/// In a CMYK document an RGB color in the `paint` of `swatch.new` and `swatch.edit` becomes CMYK
+/// unless `keepModel` is true. The `keepModel` in `paint` goes before the command's own, and a
+/// `mode` converts the color as given.
+#[test]
+fn a_paint_param_keeps_its_color_model_with_keep_model() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    let red = Color::from_hex("#ff0000").unwrap();
+    for (extra, own, kept) in [
+        (json!({}), None, false),
+        (json!({"keepModel": true}), None, true),
+        (json!({}), Some(true), true),
+        (json!({"keepModel": true}), Some(false), false),
+        (json!({"mode": "rgb"}), None, true),
+    ] {
+        let mut paint = json!({"color": "#ff0000"});
+        if let Some(own) = own {
+            paint["keepModel"] = json!(own);
+        }
+        let mut p = extra.clone();
+        p["paint"] = paint;
+        let name = run(&mut s, "swatch.new", p.clone())["name"].as_str().unwrap().to_string();
+        let edited = run(&mut s, "swatch.new", json!({"color": {"gray": 40}}))["name"].as_str().unwrap().to_string();
+        let mut q = p.clone();
+        q["name"] = json!(edited);
+        run(&mut s, "swatch.edit", q);
+        for swatch in [&name, &edited] {
+            let color = doc(&s).swatch(swatch).unwrap().paint.color().unwrap();
+            if kept {
+                assert_eq!(color, red, "{swatch} {p}");
+            } else {
+                assert!(matches!(color, Color::Cmyk { .. }), "{swatch} {p}: {color:?}");
+            }
+        }
+    }
+}
+
+/// In a CMYK document `swatch.edit` keeps the RGB model of a swatch given its own color again, in
+/// `paint` as in `color`, also with `keepModel` false. Another RGB color becomes CMYK.
+#[test]
+fn a_swatch_given_its_own_color_in_a_paint_keeps_its_model() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff0000", "keepModel": true, "global": true}));
+    let red = Color::from_hex("#ff0000").unwrap();
+    for p in [
+        json!({"color": "#ff0000"}),
+        json!({"paint": {"color": "#ff0000"}}),
+        json!({"paint": {"color": "#ff0000", "keepModel": false}}),
+        json!({"paint": {"color": "#ff0000", "swatch": null}}),
+    ] {
+        let mut q = p.clone();
+        q["name"] = json!("Ink");
+        run(&mut s, "swatch.edit", q);
+        assert_eq!(doc(&s).swatch("Ink").unwrap().paint.color(), Some(red), "{p}");
+    }
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "paint": {"color": "#00ff00"}}));
+    assert!(matches!(doc(&s).swatch("Ink").unwrap().paint.color(), Some(Color::Cmyk { .. })), "another color");
 }
 
 #[test]

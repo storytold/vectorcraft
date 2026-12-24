@@ -12,7 +12,11 @@
 //! is named twice, when a group is empty, and when a crate's features in its shard differ from
 //! its features in `cargo test --workspace`. Cargo resolves features over the packages a command
 //! selects, so a feature that only another crate's dev-dependencies turn on is off in a shard
-//! without that crate, and the tests behind it do not build.
+//! without that crate, and the tests behind it do not build. The desktop app's
+//! dev-dependencies turn on such features of the packages it builds on, so a build that a pull
+//! request's test selection narrows to the app and other crates takes those packages from the cached
+//! build of the whole workspace. [`check`] names each one that has other features on the gate's
+//! target, build dependencies and proc macros left out ([`check_narrowed`]).
 //!
 //! A [`Split`] runs the tests of its crates on several shards in a row ([`Group::Part`]). Each
 //! part builds the same tests and runs its share of them: the tests its `pinned` list names, and
@@ -367,20 +371,73 @@ pub fn assign(groups: &[Group], members: &[Member]) -> Result<Vec<Shard>, String
 /// Other copies of a member's name (craft-libs' git copies of geom and pathops) are not members.
 pub fn tree_features(tree: &str, members: &[Member]) -> BTreeMap<String, BTreeSet<String>> {
     let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for line in tree.lines() {
-        let line = line.trim_end();
-        let line = line.strip_suffix(" (*)").unwrap_or(line);
-        let Some((package, features)) = line.split_once('|') else { continue };
+    for (package, features) in tree_packages(tree) {
         let Some(m) =
             members.iter().find(|m| package.strip_prefix(&format!("{} v{} (", m.name, m.version)).is_some_and(|source| !source.contains("://")))
         else {
             continue;
         };
-        let mut features: Vec<&str> = features.split(',').map(str::trim).filter(|f| !f.is_empty()).collect();
-        features.sort_unstable();
-        found.entry(m.name.clone()).or_default().insert(features.join(","));
+        found.entry(m.name.clone()).or_default().insert(features);
     }
     found
+}
+
+/// Each package line of `cargo tree -f '{p}|{f}'`: the package as `{p}` shows it, and its features,
+/// sorted and joined with commas.
+fn tree_packages(tree: &str) -> impl Iterator<Item = (&str, String)> {
+    tree.lines().filter_map(|line| {
+        let line = line.trim_end();
+        let (package, features) = line.strip_suffix(" (*)").unwrap_or(line).split_once('|')?;
+        let mut features: Vec<&str> = features.split(',').map(str::trim).filter(|f| !f.is_empty()).collect();
+        features.sort_unstable();
+        Some((package, features.join(",")))
+    })
+}
+
+/// The crate [`narrowed_differences`] is checked with: the desktop app, which builds on nearly
+/// every library of the workspace. A larger selection can only add features to the packages a
+/// build of this crate alone uses, so when those have all their features here, they have them in
+/// every selection that holds it, as one for a change to the engine or the panels does. A selection
+/// without it (the MCP server and the CLI, the web app, the thumbnail handler or xtask alone) is
+/// not checked, and Cargo can build shared packages again for it: the CLI, say, does not turn on the
+/// features the panels' own dependencies do.
+const NARROWEST: &str = "vectorcraft";
+
+/// The target the gate builds for. [`narrowed_differences`] compares its trees, so the check gives the
+/// same answer on every developer's machine: some packages are built for one platform only.
+const CI_TARGET: &str = "x86_64-unknown-linux-gnu";
+
+/// One line for each package whose features in `alone`, the [`tree`] of a narrowed selection, differ
+/// from its features in `workspace`, the whole workspace's tree. A pull request's test selection
+/// narrows the gate's build to some crates. A feature difference can make Cargo rebuild the package
+/// and its dependents. Both trees exclude build dependencies and proc macros because `cargo tree`
+/// does not distinguish host packages from target packages.
+fn narrowed_differences(workspace: &str, alone: &str) -> Vec<String> {
+    let whole: BTreeMap<_, _> = tree_packages(workspace).collect();
+    tree_packages(alone)
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
+        .filter_map(|(package, features)| {
+            let expected = whole.get(package).filter(|expected| **expected != features)?;
+            let name = package.split(" (").next().unwrap_or(package);
+            Some(format!("{name}: features [{features}], [{expected}] with the whole workspace"))
+        })
+        .collect()
+}
+
+/// Fails with the [`narrowed_differences`] of `alone`, the tree of [`NARROWEST`].
+fn check_narrowed(workspace: &str, alone: &str) -> Result<(), String> {
+    let narrowed = narrowed_differences(workspace, alone);
+    if narrowed.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} package(s) build with other features for `cargo test -p {NARROWEST}` than in `cargo test --workspace`, so CI compiles \
+         them and every crate above them again when a pull request's test selection narrows the build (turn the features on in \
+         the dev-dependencies of apps/vectorcraft/Cargo.toml too):\n  {}",
+        narrowed.len(),
+        narrowed.join("\n  ")
+    ))
 }
 
 /// One line for each crate of `shard` whose features in `alone` (the shard's tree) differ from
@@ -404,11 +461,11 @@ pub fn feature_differences(
         .collect()
 }
 
-/// `cargo tree` with the features of each package, for `select` (`--workspace` or `-p` ids).
-fn tree(select: &[String]) -> Result<String, String> {
+/// Package features from `cargo tree` for the given selection and edge kinds.
+fn tree(select: &[String], edge_kinds: &str) -> Result<String, String> {
     let mut c = crate::cargo();
     // Without `--color never`, CARGO_TERM_COLOR=always (as the gate sets it) colors the ` (*)` marks.
-    c.args(["tree", "--color", "never", "-e", "normal,dev,build", "--prefix", "none", "-f", "{p}|{f}"]).args(select);
+    c.args(["tree", "--color", "never", "-e", edge_kinds, "--prefix", "none", "-f", "{p}|{f}"]).args(select);
     let out = c.output().map_err(|e| format!("cargo tree: failed to spawn: {e}"))?;
     if !out.status.success() {
         return Err(format!("cargo tree {}: exited with {}:\n{}", select.join(" "), out.status, String::from_utf8_lossy(&out.stderr)));
@@ -455,19 +512,20 @@ pub fn assigned() -> Result<Vec<Shard>, String> {
     assign(GROUPS, &members(&crate::metadata()?)?)
 }
 
-/// The shards of this workspace, after the checks in [`assign`] and [`feature_differences`].
+/// The shards of this workspace, after the checks in [`assign`], [`feature_differences`] and
+/// [`check_narrowed`].
 pub fn check() -> Result<Vec<Shard>, String> {
     // The shared gate runs only the shards that test a crate a pull request reaches, by these
     // lines, so a mismatch fails every shard instead of one test that selection may skip.
     workflow_members(include_str!("../../.github/workflows/ci.yml"))?;
     let members = members(&crate::metadata()?)?;
     let shards = assign(GROUPS, &members)?;
-    let workspace = tree_features(&tree(&["--workspace".to_owned()])?, &members);
+    let workspace = tree_features(&tree(&["--workspace".to_owned()], "normal,dev,build")?, &members);
     let mut differences = Vec::new();
     for (i, shard) in shards.iter().enumerate() {
         // Each run is its own cargo command, so cargo resolves features over that run's crates.
         for r in &shard.runs {
-            let alone = tree_features(&tree(&select(&r.crates))?, &members);
+            let alone = tree_features(&tree(&select(&r.crates), "normal,dev,build")?, &members);
             differences.extend(feature_differences(i + 1, &r.crates, &workspace, &alone));
         }
     }
@@ -480,6 +538,12 @@ pub fn check() -> Result<Vec<Shard>, String> {
             differences.join("\n  ")
         ));
     }
+    let narrowest = members
+        .iter()
+        .find(|m| m.name == NARROWEST)
+        .ok_or_else(|| format!("no workspace member is named `{NARROWEST}` (xtask/src/shards.rs › NARROWEST)"))?;
+    let for_ci = |selection: Vec<String>| tree(&[selection, vec!["--target".to_owned(), CI_TARGET.to_owned()]].concat(), "no-build,no-proc-macro");
+    check_narrowed(&for_ci(vec!["--workspace".to_owned()])?, &for_ci(select(std::slice::from_ref(narrowest)))?)?;
     Ok(shards)
 }
 
@@ -781,6 +845,40 @@ geom v0.1.0 (/w/geom)|
             feature_differences(4, &[m("lib")], &workspace, &BTreeMap::new()),
             ["lib: features absent in shard 4, [default,synth] with the whole workspace"]
         );
+    }
+
+    #[test]
+    fn a_feature_a_narrowed_build_loses_is_a_difference() {
+        let workspace = "\
+app v0.1.0 (/w/app)|
+lib v0.1.0 (/w/lib)|default,count
+shared v0.1.0 (https://github.com/x/y?rev=1#1)|synth,tree
+random v1.0.0|std
+other v0.1.0 (/w/other)|more
+";
+        let alone = "\
+app v0.1.0 (/w/app)|
+lib v0.1.0 (/w/lib)|default
+lib v0.1.0 (/w/lib)|default (*)
+shared v0.1.0 (https://github.com/x/y?rev=1#1)|tree
+random v1.0.0|
+";
+        assert_eq!(
+            narrowed_differences(workspace, alone),
+            [
+                "lib v0.1.0: features [default], [count,default] with the whole workspace",
+                "random v1.0.0: features [], [std] with the whole workspace",
+                "shared v0.1.0: features [tree], [synth,tree] with the whole workspace",
+            ]
+        );
+        // The order in which `cargo tree` lists packages and features does not count.
+        let same = "\
+shared v0.1.0 (https://github.com/x/y?rev=1#1)|tree,synth
+lib v0.1.0 (/w/lib)|count,default
+";
+        assert_eq!(check_narrowed(workspace, same), Ok(()));
+        let refused = check_narrowed(workspace, alone).unwrap_err();
+        assert!(refused.starts_with("3 package(s)") && refused.contains("\n  random v1.0.0: features []"), "{refused}");
     }
 
     #[test]

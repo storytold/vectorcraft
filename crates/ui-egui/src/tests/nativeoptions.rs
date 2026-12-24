@@ -192,6 +192,25 @@ fn export_asks_before_replacing_artboard_files_that_are_there() {
     assert_eq!(app.session.active().map(|d| d.uid), Some(uid));
 }
 
+/// In the document portal, which takes only the name its save panel answered, Export As with a
+/// file per artboard is refused before the replace question and before anything is written; the
+/// same export to one file writes the answered name.
+#[test]
+fn export_with_a_file_per_artboard_into_the_document_portal_is_refused() {
+    let portal = "/run/user/1000/doc/a1b2c3d4/art.png";
+    let (mut app, written) = app(portal);
+    host(&mut app);
+    three_boards(&mut app);
+    app.services.exists = Some(std::sync::Arc::new(|p: &str| p == "/run/user/1000/doc/a1b2c3d4/art-B.png"));
+    let e = crate::io::export(&mut app, Some("png"), Some(portal.into()), &json!({"useArtboards": true})).unwrap_err();
+    assert!(e.contains("“art.png”") && e.contains("3 other files"), "{e}");
+    pass(&mut app);
+    assert_eq!(replace_files(&app), None, "no replace question for a refused export");
+    assert!(written.borrow().is_empty());
+    crate::io::export(&mut app, Some("png"), Some(portal.into()), &json!({})).unwrap();
+    assert_eq!(names(&written), [portal]);
+}
+
 /// The replace and confirm questions' fields in docs/control-protocol.md.
 const CONTROL_QUESTIONS: [&str; 2] = [
     "opens a `replaceFiles` dialog (one field, `choice`: `proceed`, the default, or `cancel`;",

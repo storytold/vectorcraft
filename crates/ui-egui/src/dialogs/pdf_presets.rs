@@ -41,14 +41,17 @@ pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) {
 
 /// The presets, the built-in ones first.
 fn rows(app: &VectorcraftApp) -> Vec<ManagerRow> {
-    let presets = app.session.pdf_presets();
-    let built_ins = presets.len().saturating_sub(app.session.prefs.pdf_presets.len());
-    presets.iter().enumerate().map(|(i, preset)| ManagerRow::new(preset.name.clone(), i < built_ins)).collect()
+    builtin_presets(APP)
+        .into_iter()
+        .map(|preset| ManagerRow::new(preset.name, true))
+        .chain(app.session.prefs.pdf_presets.iter().map(|preset| ManagerRow::new(preset.name.as_str(), false)))
+        .collect()
 }
 
 /// The stored preset `name`.
 fn stored(app: &VectorcraftApp, name: &str) -> Value {
-    let found = app.session.pdf_presets().into_iter().find(|preset| preset.name == name);
+    let built_ins = builtin_presets(APP);
+    let found = built_ins.iter().chain(&app.session.prefs.pdf_presets).find(|preset| preset.name == name);
     found.and_then(|preset| serde_json::to_value(preset).ok()).unwrap_or_default()
 }
 
@@ -259,7 +262,8 @@ mod tests {
         open(&mut app, Some("Mine"));
         press(&mut app, ManagerAction::Export);
         // The save panel suggests the preset's name.
-        assert_eq!(picker.requests().last().and_then(|r| r.file_name.clone()).as_deref(), Some("Mine.vcpdfpresets"));
+        let suggested = picker.requests().last().and_then(|r| r.file_name.clone()).unwrap();
+        assert!(crate::io::has_dated_settings_filename(&suggested, "Mine", "vcpdfpresets"), "{suggested}");
         picker.answer_saved(&file, None);
         let ctx = ctx(&app);
         crate::tests_picks::poll(&mut app, &ctx);

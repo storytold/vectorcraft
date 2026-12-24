@@ -15,10 +15,13 @@ use std::sync::LazyLock;
 use craft::behavior::{ColumnWidth, IconId};
 use craft::egui::{Response, Ui};
 use craft::host::PickRequest;
+use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::overlay::Trigger;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::dialog::DrawnColors;
 use craft::ui::display::{Shade, Text};
+use craft::ui::form::Field;
 use craft::ui::layout::{RowAlign, empty_cell};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::menu::Menu;
@@ -26,11 +29,14 @@ use craft::ui::patterns::form_dialogs::ParamRows;
 use craft::ui::pickers::{ComboBox, Select};
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::FocusRequest;
+use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
+use vectorcraft_color::Color;
+use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::fileio::{self, ScreenSize};
 
-use super::export_for_screens::{drop_unread_screen_settings, editable_row, folders};
+use super::export_for_screens::{NAMING_KEYS, drop_unread_screen_settings, editable_row, folders};
 use super::{form, png_options, svg_options};
 use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
@@ -52,10 +58,6 @@ pub(crate) const FORMATS: [(&str, &str, Option<u8>, bool); 14] = [
     ("AI", "ai", None, false),
     ("VectorCraft", "vectorcraft", None, false),
 ];
-/// The labels of [`FORMATS`], in order.
-pub(crate) const FORMAT_LABELS: [&str; 14] =
-    ["PNG", "PNG 8", "JPG 100", "JPG 80", "JPG 50", "WebP", "GIF", "TIFF", "SVG", "PDF", "PDF Print", "EPS", "AI", "VectorCraft"];
-
 /// The printer's marks a PDF Print row writes: trim marks, registration targets, colour bars and
 /// page information.
 pub(crate) fn print_marks() -> Value {
@@ -222,10 +224,10 @@ pub(crate) fn export_preset(app: &mut VectorcraftApp, name: &str, then: impl FnO
 }
 
 /// The file name Export Preset… suggests for preset `name`: the name made safe as a file name, as
-/// Export Library… makes a library's (`library::file_stem_for`), with the `.vcexportpresets`
-/// extension.
+/// Export Library… makes a library's (`library::file_stem_for`), followed by today's date and
+/// the `.vcexportpresets` extension.
 pub(crate) fn preset_file_name(name: &str) -> String {
-    format!("{}.{}", vectorcraft_engine::cmd::library::file_stem_for(name), fileio::SCREEN_EXPORT_PRESET_FORMAT)
+    crate::io::dated_settings_filename(&vectorcraft_engine::cmd::library::file_stem_for(name), fileio::SCREEN_EXPORT_PRESET_FORMAT)
 }
 
 /// `list` (the rows of `document.exportPresets.list`) made the rows for the saved presets `saved`:
@@ -252,10 +254,9 @@ pub(crate) fn preset_set(presets: &[Value], fields: &mut Map<String, Value>) -> 
     let name = text(fields, "exportPreset").to_string();
     let preset = presets.iter().find(|p| p["name"] == name.as_str()).cloned();
     match preset {
-        Some(preset) => {
-            apply_preset(fields, &preset);
-            Ok(())
-        }
+        Some(preset) => apply_preset(fields, &preset).inspect_err(|_| {
+            fields.insert("exportPreset".into(), json!(""));
+        }),
         None => {
             fields.insert("exportPreset".into(), json!(""));
             if name.is_empty() { Ok(()) } else { Err(format!("no export preset `{name}` (see document.exportPresets.list)")) }
@@ -267,10 +268,7 @@ pub(crate) fn preset_set(presets: &[Value], fields: &mut Map<String, Value>) -> 
 /// preset's keys that the dialog does not show (a file name pattern, Full Document, a folder).
 pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Value>, pick: PresetPick) {
     let done = match pick {
-        PresetPick::Apply(preset) => {
-            apply_preset(fields, &preset);
-            Ok(())
-        }
+        PresetPick::Apply(preset) => apply_preset(fields, &preset),
         // The name as saved (trimmed and capped).
         PresetPick::Save(name) => {
             let applied = text(fields, "exportPreset");
@@ -286,6 +284,13 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
             settings.insert("formats".into(), fields.get("formats").cloned().unwrap_or(json!([])));
             settings.insert("settings".into(), fields.get("settings").cloned().unwrap_or(json!({})));
             settings.insert("prefix".into(), json!(text(fields, "prefix")));
+            if fields.contains_key("name") {
+                for key in NAMING_KEYS {
+                    if let Some(value) = fields.get(key) {
+                        settings.insert(key.into(), value.clone());
+                    }
+                }
+            }
             settings.insert("folders".into(), json!(folders(fields)));
             for key in ["includeBleed", "includeArtboardFill"] {
                 settings.insert(key.into(), json!(flag(fields, key)));
@@ -309,10 +314,17 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
 }
 
 /// Set the dialog's `fields` to format preset `preset` (`{name, settings}`): its rows (or the mobile
-/// or density rows it names), their settings, the prefix and the sub-folders; what it doesn't name
-/// keeps the dialog's value.
-pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) {
+/// or density rows it names), their settings, the prefix and the sub-folders. A preset that
+/// replaces the filename pattern also supplies its naming defaults.
+pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> Result<(), String> {
     let st = &preset["settings"];
+    let mut naming = Map::from_iter(NAMING_KEYS.into_iter().filter_map(|key| st.get(key).map(|value| (key.into(), value.clone()))));
+    if naming.get("name").is_some_and(Value::is_null) {
+        naming.insert("name".into(), json!(""));
+    }
+    if fields.contains_key("name") {
+        fileio::validate_screen_naming(&Value::Object(naming.clone())).map_err(|error| error.to_string())?;
+    }
     if let Some(rows) = st["formats"].as_array() {
         fields.insert("formats".into(), json!(rows.iter().filter(|r| r.is_object()).map(editable_row).collect::<Vec<_>>()));
         fields.insert("preset".into(), json!(""));
@@ -345,12 +357,21 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) {
     if let Some(prefix) = st["prefix"].as_str() {
         fields.insert("prefix".into(), json!(prefix));
     }
+    if fields.contains_key("name") {
+        if naming.contains_key("name") {
+            for key in NAMING_KEYS {
+                fields.remove(key);
+            }
+        }
+        fields.extend(naming);
+    }
     for key in ["includeBleed", "includeArtboardFill"] {
         if let Some(b) = st[key].as_bool() {
             fields.insert(key.into(), json!(b));
         }
     }
     fields.insert("exportPreset".into(), json!(preset["name"]));
+    Ok(())
 }
 
 /// The dialog's format presets menu, drawn in the Formats row over the dialog's fields.
@@ -365,16 +386,27 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
     let mut rows: Vec<Value> = fields.get("formats").and_then(Value::as_array).cloned().unwrap_or_default();
     let preset = text(fields, "preset").to_string();
     let sizes: Vec<Entry<String>> = SIZES.iter().map(|s| Entry::new((*s).to_string(), *s)).collect();
-    let formats: Vec<Entry<usize>> = FORMAT_LABELS.iter().enumerate().map(|(i, l)| Entry::new(i, *l)).collect();
+    let formats: Vec<Entry<usize>> = FORMATS
+        .iter()
+        .enumerate()
+        .map(|(i, (label, _, _, print))| {
+            if *print {
+                // This describes the choice. A saved PDF row can have its own marks.
+                Entry::new(i, tl!("PDF Print (adds printer's marks when chosen)")).closed_label(*label)
+            } else {
+                Entry::new(i, *label)
+            }
+        })
+        .collect();
     let (mut edited, mut add, mut open_settings) = (false, false, false);
     let (mut platform, mut remove) = (None, None);
     let one = rows.len() == 1;
     let first = settings_format(&rows);
     let shown = Stack::new().show(ui, |ui, _| {
-        // The buttons end at the right edge; a column too narrow for them puts them on more lines.
-        Row::new().fill_width().align(RowAlign::SpaceBetween).show(ui, |ui, _| {
-            Text::new(tl!("Formats:")).shade(Shade::Muted).show(ui);
-            Row::new().wrap(true).show(ui, |ui, _| {
+        // The label stands on the buttons' line; the buttons end at the right edge, and a column too narrow for them puts
+        // them on more lines.
+        Field::new(tl!("Formats:")).id_salt("efs-formats").show(ui, |ui, _| {
+            Row::new().fill_width().wrap(true).align(RowAlign::End).show(ui, |ui, _| {
                 for (id, label) in PLATFORMS {
                     if Button::new(tl!(label)).selected(preset == id).id_salt(id).show(ui).clicked() {
                         platform = Some(id);
@@ -451,15 +483,8 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
     if open_settings {
         fields.insert("__settings".into(), json!(first));
     }
-    if let Some(id) = platform
-        && let Some(preset_rows) = fileio::screen_preset_rows(id)
-    {
-        rows = preset_rows;
-        fields.insert("subfolders".into(), json!(true));
-        fields.insert("subfolderBy".into(), json!("scale"));
-        fields.remove("__itemFolders");
-        fields.insert("formats".into(), json!(rows));
-        fields.insert("preset".into(), json!(id));
+    if let Some(rows_of) = platform.and_then(|id| apply_platform(fields, id)) {
+        rows = rows_of;
     }
     if let Some(i) = remove.filter(|i| *i < rows.len()) {
         rows.remove(i);
@@ -485,6 +510,20 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
     }
     shown.output
 }
+
+/// Sets `fields` to the rows of platform preset `id` (`mobile` or `density`), as the iOS and Android buttons do:
+/// those rows, sub-folders by scale, and `preset` set to `id` → the rows, or `None` (nothing changed) when `id` is not
+/// a platform preset.
+pub(crate) fn apply_platform(fields: &mut Map<String, Value>, id: &str) -> Option<Vec<Value>> {
+    let rows = fileio::screen_preset_rows(id)?;
+    fields.insert("subfolders".into(), json!(true));
+    fields.insert("subfolderBy".into(), json!("scale"));
+    fields.remove("__itemFolders");
+    fields.insert("formats".into(), json!(rows));
+    fields.insert("preset".into(), json!(id));
+    Some(rows)
+}
+
 /// The format Format Settings opens on for format rows `rows`: the first row's format when it has
 /// settings of its own, else PNG. Row spellings (`jpeg`, `tif`) give the canonical id.
 pub(crate) fn settings_format(rows: &[Value]) -> &'static str {
@@ -496,14 +535,41 @@ pub(crate) fn settings_format(rows: &[Value]) -> &'static str {
         .unwrap_or("png")
 }
 
-/// Format Settings: the format `__settings` names (a format list switches it), the options of that
-/// format that apply to every row of it, then Done (which sets `__settings` to ""). `presets` are
-/// the PDF preset names the PDF Preset list offers. Only an edit writes `settings`, so an untouched
-/// format keeps no keys.
-pub(crate) fn settings(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[String]) -> Response {
+/// The format Format Settings shows: the one `__settings` names, else PNG.
+fn shown_format(fields: &Map<String, Value>) -> &'static str {
     let wanted = text(fields, "__settings");
-    let id = SETTINGS.iter().map(|(id, _)| *id).find(|id| *id == wanted).unwrap_or("png");
-    let mine = fields.get("settings").and_then(|all| all.get(id)).and_then(Value::as_object).cloned().unwrap_or_default();
+    SETTINGS.iter().map(|(id, _)| *id).find(|id| *id == wanted).unwrap_or("png")
+}
+
+/// Format Settings shows the format `__settings` names (a format list switches it), its shared options,
+/// and Done (which sets `__settings` to ""). A row's own option takes precedence over the shared option. `presets` are
+/// the PDF preset names the PDF Preset list offers. Only an edit writes `settings`, so an untouched
+/// format keeps no keys. `drawn` gives the color a color row's swatch draws in place of its own. Returns the color
+/// picker a swatch press asks for with the format it is for; [`answer_color`] takes the picked color.
+pub(crate) fn settings(
+    ui: &mut Ui,
+    fields: &mut Map<String, Value>,
+    presets: &[String],
+    drawn: Option<&DrawnColors>,
+) -> Option<(&'static str, ColorRequest)> {
+    let id = shown_format(fields);
+    let mut mine = fields.get("settings").and_then(|all| all.get(id)).and_then(Value::as_object).cloned().unwrap_or_default();
+    // The color rows read their named choices and `"#rrggbb"` text. The export takes a color in other forms too,
+    // and `none` and `transparent` alike for no color. An edit of another row keeps the color in the form it has.
+    let stored = ["background", "matte"].map(|key| (key, mine.get(key).cloned()));
+    for (key, choices) in [("background", png_options::BACKGROUNDS), ("matte", png_options::MATTES)] {
+        let Some(value) = mine.get_mut(key) else { continue };
+        if value.as_str().is_some_and(|text| ["none", "transparent"].iter().any(|word| text.eq_ignore_ascii_case(word))) {
+            *value = json!(choices[0]);
+        } else if !value.as_str().is_some_and(|text| choices.iter().any(|choice| text.eq_ignore_ascii_case(choice)))
+            && let Some(color) = color_value(value)
+        {
+            *value = json!(match color {
+                Color::Rgb { r, g, b } => Srgba::rgb(r, g, b).to_hex(),
+                _ => color.to_hex(),
+            });
+        }
+    }
     let tiny = mine.get("profile").and_then(Value::as_str) == Some("tiny12");
     let params = match id {
         "svg" => svg_options::svg_params(svg_options::Mode::Export, true, tiny),
@@ -516,7 +582,8 @@ pub(crate) fn settings(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[
     let mut switch = None;
     let mut changed: Option<Map<String, Value>> = None;
     let mut done = false;
-    let shown = Stack::new().show(ui, |ui, _| {
+    let mut picking = None;
+    Stack::new().show(ui, |ui, _| {
         Text::new(tl!("Format Settings")).show(ui);
         Row::new().show(ui, |ui, _| {
             Text::new(tl!("Format:")).shade(Shade::Muted).show(ui);
@@ -537,12 +604,26 @@ pub(crate) fn settings(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[
                 }
             });
         } else {
-            let shown = ParamRows::new(tl!("Format Settings"), &params, Bind::given(form::fields_of(&params, &mine))).show(ui);
+            let rows = ParamRows::new(tl!("Format Settings"), &params, Bind::given(form::fields_of(&params, &mine)));
+            let shown = match drawn {
+                Some(drawn) => rows.drawn_colors(drawn),
+                None => rows,
+            }
+            .show(ui);
             if shown.changed
                 && let Some(values) = shown.values
             {
-                changed = Some(form::json_of(&params, &values));
+                let mut next = form::json_of(&params, &values);
+                for (key, color) in &stored {
+                    if let (Some(color), Some(value)) = (color, next.get_mut(*key))
+                        && mine.get(*key) == Some(value)
+                    {
+                        *value = color.clone();
+                    }
+                }
+                changed = Some(next);
             }
+            picking = shown.pick_color.map(|request| (id, request));
         }
         done |= Button::new(tl!("Done")).show(ui).clicked();
     });
@@ -557,7 +638,46 @@ pub(crate) fn settings(ui: &mut Ui, fields: &mut Map<String, Value>, presets: &[
     if done {
         fields.insert("__settings".into(), json!(""));
     }
-    shown.output
+    picking
+}
+
+/// Writes the color picked for option `key` of `format` ([`settings`]) as the `"#rrggbb"` text the export reads. A
+/// format without settings gets them, as an edit of its rows gives it.
+pub(crate) fn answer_color(fields: &mut Map<String, Value>, format: &str, key: &str, color: Srgba) {
+    /// The map in `value`, an empty one in place of anything else (a preset can hold `null`).
+    fn map_in(value: &mut Value) -> Option<&mut Map<String, Value>> {
+        if !value.is_object() {
+            *value = json!({});
+        }
+        value.as_object_mut()
+    }
+    let options = map_in(fields.entry("settings").or_insert(Value::Null)).and_then(|all| map_in(all.entry(format).or_insert(Value::Null)));
+    if let Some(options) = options {
+        options.insert(key.into(), json!(Srgba { a: 1.0, ..color }.to_hex()));
+    }
+}
+
+/// Whether the format whose Format Settings show writes CMYK colors, which JPEG and TIFF can: every format row of it
+/// does, with the row's own color model over the shared one, or the shared one is CMYK when no row has the format.
+pub(crate) fn settings_write_cmyk(fields: &Map<String, Value>) -> bool {
+    let id = shown_format(fields);
+    if !matches!(id, "jpg" | "tiff") {
+        return false;
+    }
+    // A row's null model overrides the shared model and exports as RGB. The preview shows the picked color for
+    // both null and models the export refuses.
+    let is_cmyk = |options: &Value| {
+        let model = options.get("colorModel")?;
+        Some(model.as_str().is_some_and(|model| model.eq_ignore_ascii_case("cmyk")))
+    };
+    let shared = fields.get("settings").and_then(|all| all.get(id)).and_then(is_cmyk).unwrap_or(false);
+    let rows = fields.get("formats").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let mut models = rows
+        .iter()
+        .filter(|row| row["format"].as_str().and_then(fileio::format).is_some_and(|format| format.id == id))
+        .map(|row| is_cmyk(row).unwrap_or(shared))
+        .peekable();
+    if models.peek().is_some() { models.all(|cmyk| cmyk) } else { shared }
 }
 
 #[cfg(test)]
@@ -565,6 +685,7 @@ mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
+    use craft::ui::dialog::{DialogId, OpenDialog, dialog_id};
     use egui::{Key, Modifiers};
 
     fn export_panel() -> Panel {
@@ -584,6 +705,244 @@ mod tests {
 
     fn set(panel: &Panel, key: &str, value: Value) {
         super::super::tests_export::set(&mut panel.app(), key, value);
+    }
+
+    /// Shows the Format Settings of `format` with `options` set in them.
+    fn show_settings(panel: &mut Panel, format: &str, options: &[(&str, &str)]) {
+        let mut all = fields(panel)["settings"].clone();
+        for (key, value) in options {
+            all[format][*key] = json!(value);
+        }
+        set(panel, "settings", all);
+        set(panel, "__settings", json!(format));
+        // The pump hands the dialog its drawn colors after the pass that shows the format.
+        panel.frame();
+        panel.frame();
+    }
+
+    fn press_swatch(panel: &mut Panel, label: &str) -> OpenDialog {
+        let screens = dialog_id(super::super::export_for_screens::KIND);
+        panel.click_role(label, Role::COLOR_WELL);
+        panel.frame();
+        crate::tests::picks::open_dialogs(&panel.app())
+            .into_iter()
+            .find(|dialog| dialog.parent == Some(screens))
+            .expect("the swatch opens a color picker over the dialog")
+    }
+
+    fn answer_picker(panel: &mut Panel, picker: DialogId, color: Option<&str>, confirm: bool) {
+        let ctx = panel.ctx().clone();
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|host| {
+            if let Some(color) = color {
+                host.set_json_field(&ctx, picker, "color", json!(color)).unwrap();
+            }
+            if confirm {
+                assert!(host.confirm_by_id(&ctx, picker), "the picker takes OK");
+            } else {
+                assert!(host.cancel_by_id(&ctx, picker), "the picker takes Cancel");
+            }
+        });
+        panel.frame();
+    }
+
+    /// The background picker writes to the format that asked, even if another format shows by then.
+    /// The matte picker changes only the matte on OK and keeps both colors on Cancel.
+    #[test]
+    fn format_settings_color_swatch_opens_the_color_picker_and_takes_its_color() {
+        let mut panel = export_panel();
+        let ctx = panel.ctx().clone();
+        show_settings(&mut panel, "png", &[("background", "#804020")]);
+        let picker = press_swatch(&mut panel, "Background Color:").id;
+
+        let screens = dialog_id(super::super::export_for_screens::KIND);
+        let dialogs = panel.app().dialogs().unwrap();
+        let jpg = fields_of_screens(&panel)["settings"]["jpg"].clone();
+        dialogs.with(|host| host.set_json_field(&ctx, screens, "__settings", json!("jpg"))).unwrap();
+        answer_picker(&mut panel, picker, Some("#204060"), true);
+        let settings = fields_of_screens(&panel)["settings"].clone();
+        assert_eq!(settings["png"]["background"], "#204060");
+        assert_eq!(settings["jpg"], jpg, "the format that shows now keeps its settings");
+
+        show_settings(&mut panel, "gif", &[("background", "#804020"), ("matte", "#406080")]);
+        let mut expected = fields_of_screens(&panel)["settings"].clone();
+        let picker = press_swatch(&mut panel, "Matte:").id;
+        answer_picker(&mut panel, picker, Some("#204060"), false);
+        assert_eq!(fields_of_screens(&panel)["settings"], expected);
+
+        let picker = press_swatch(&mut panel, "Matte:").id;
+        answer_picker(&mut panel, picker, Some("#204060"), true);
+        expected["gif"]["matte"] = json!("#204060");
+        assert_eq!(fields_of_screens(&panel)["settings"], expected);
+    }
+
+    /// Either word for no color shows as the row's own word for it, without a swatch.
+    #[test]
+    fn transparent_format_settings_have_no_color_swatches() {
+        let mut panel = export_panel();
+        for value in ["NoNe", "TrAnSpArEnT"] {
+            set(&panel, "settings", json!({"gif": {"background": value, "matte": value}}));
+            show_settings(&mut panel, "gif", &[]);
+            assert_eq!(panel.value_role("Background Color:", Role::COMBO_BOX).as_deref(), Some("Transparent"), "{value}");
+            assert_eq!(panel.value_role("Matte:", Role::COMBO_BOX).as_deref(), Some("None"), "{value}");
+            assert!(!panel.shows_role("Background Color:", Role::COLOR_WELL));
+            assert!(!panel.shows_role("Matte:", Role::COLOR_WELL));
+        }
+    }
+
+    #[test]
+    fn png_background_in_other_color_forms_opens_the_picker_at_that_color() {
+        for background in [json!([1, 0, 0]), json!("#f00")] {
+            let mut panel = export_panel();
+            set(&panel, "settings", json!({"png": {"background": background}}));
+            show_settings(&mut panel, "png", &[]);
+
+            panel.click_role("Interlaced", Role::CHECK_BOX);
+            panel.frame();
+            let png = fields(&panel)["settings"]["png"].clone();
+            assert_eq!((&png["interlaced"], &png["background"]), (&json!(true), &background), "another option's edit keeps the color's form");
+
+            let picker = press_swatch(&mut panel, "Background Color:");
+            assert_eq!(picker.fields.unwrap()["color"], "#ff0000");
+            assert_eq!(fields_of_screens(&panel)["settings"]["png"]["background"], background);
+            answer_picker(&mut panel, picker.id, None, true);
+            assert_eq!(fields_of_screens(&panel)["settings"]["png"]["background"], "#ff0000");
+        }
+    }
+
+    /// The fields of Export for Screens, under a color picker too.
+    fn fields_of_screens(panel: &Panel) -> Value {
+        let open = crate::tests::picks::open_dialogs(&panel.app());
+        let screens = open.into_iter().find(|dialog| dialog.key.as_deref() == Some(super::super::export_for_screens::KIND));
+        screens.and_then(|dialog| dialog.fields).expect("Export for Screens is open")
+    }
+
+    /// Over a CMYK document, Format Settings draws a background outside the CMYK gamut as picked for a format that
+    /// writes RGB, and as it prints for one that writes CMYK. The stored background stays as picked.
+    #[test]
+    fn format_settings_draw_the_printed_background_of_a_cmyk_format_only() {
+        use crate::tests::panel_harness::previews_of;
+        use vectorcraft_color::{Color, cms};
+
+        const VIVID: &str = "#0307fa";
+        let vivid = Color::from_hex(VIVID).unwrap();
+        let assert_printed = |panel: &mut Panel| {
+            let profiles = vectorcraft_engine::cmd::colormgmt::doc_cms(&panel.app().session.active().unwrap().doc);
+            let picked = [3.0 / 255.0, 7.0 / 255.0, 250.0 / 255.0];
+            let ink = profiles.lab_to_cmyk(cms::lab::srgb_to_lab(picked), profiles.settings().intent);
+            let bytes = ink.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let [c, m, y, k] = bytes.map(|byte| f32::from(byte) / 255.0);
+            let [r, g, b] = profiles.display_rgb(&Color::cmyk(c, m, y, k));
+            assert!(panel.shows_role("Background Color:", Role::COLOR_WELL));
+            assert_eq!(previews_of(panel, vivid), 0, "CMYK cannot hold the picked color");
+            assert_eq!(previews_of(panel, Color::rgb(r, g, b)), 1, "the swatch shows the printed color");
+        };
+        let mut panel = export_panel();
+        show_settings(&mut panel, "tiff", &[("background", VIVID), ("colorModel", "cmyk")]);
+        assert_printed(&mut panel);
+        assert_eq!(fields(&panel)["settings"]["tiff"]["background"], VIVID);
+
+        panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        show_settings(&mut panel, "png", &[("background", VIVID)]);
+        assert_eq!(previews_of(&mut panel, vivid), 1, "PNG writes the picked color");
+        show_settings(&mut panel, "jpg", &[("background", VIVID), ("colorModel", "cmyk")]);
+        assert_printed(&mut panel);
+        let picker = press_swatch(&mut panel, "Background Color:");
+        assert_eq!(picker.fields.unwrap()["color"], VIVID);
+        answer_picker(&mut panel, picker.id, None, false);
+        show_settings(&mut panel, "jpg", &[("colorModel", "rgb")]);
+        assert_eq!(previews_of(&mut panel, vivid), 1, "an RGB JPEG writes the picked color");
+        assert_eq!(fields(&panel)["settings"]["jpg"]["background"], VIVID);
+    }
+
+    /// A format row's own color model wins over the shared one, and a format some rows write in RGB is not CMYK.
+    #[test]
+    fn settings_write_cmyk_when_every_row_of_the_format_does() {
+        let check = |shared: Value, rows: Value| {
+            let fields = json!({"__settings": "jpg", "settings": {"jpg": shared}, "formats": rows});
+            settings_write_cmyk(fields.as_object().unwrap())
+        };
+        let (cmyk, rgb) = (json!({"colorModel": "CMYK"}), json!({"colorModel": "rgb"}));
+        let row = |model: &str| json!({"format": "jpeg", "colorModel": model});
+        assert!(check(cmyk.clone(), json!([{"format": "png", "colorModel": "rgb"}])), "no row of the format: the shared model");
+        assert!(check(cmyk.clone(), json!([{"format": "jpeg"}])));
+        assert!(check(rgb.clone(), json!([row("cmyk")])));
+        assert!(!check(cmyk.clone(), json!([row("rgb")])));
+        assert!(!check(cmyk.clone(), json!([{"format": "jpeg", "colorModel": null}])), "a null model exports as RGB");
+        assert!(!check(cmyk.clone(), json!([row("unknown")])), "an unknown model shows the picked color");
+        assert!(!check(cmyk, json!([{"format": "jpeg", "colorModel": 1}])), "a numeric model shows the picked color");
+        let png = json!({"__settings": "png", "formats": [{"format": "png", "colorModel": "cmyk"}]});
+        assert!(!settings_write_cmyk(png.as_object().unwrap()), "PNG writes RGB");
+        assert!(!check(rgb, json!([row("cmyk"), {"format": "jpg"}])), "the rows differ");
+        assert!(!check(json!({}), json!([])), "RGB without a color model");
+    }
+
+    /// A color picked for a format that has no settings yet starts them.
+    #[test]
+    fn a_picked_color_starts_the_settings_of_a_format_without_any() {
+        let color = Srgba::rgb(1.0, 0.0, 0.0);
+        for before in [json!({}), json!({"settings": {"png": null}}), json!({"settings": {"jpg": {"quality": 50}}})] {
+            let mut fields = before.as_object().unwrap().clone();
+            answer_color(&mut fields, "png", "background", color);
+            assert_eq!(fields["settings"]["png"], json!({"background": "#ff0000"}));
+            assert_eq!(fields["settings"].get("jpg"), before["settings"].get("jpg"), "another format keeps its settings");
+        }
+    }
+
+    /// "Formats:" stands on the line of the platform buttons after it.
+    #[test]
+    fn the_formats_label_is_centered_on_its_buttons() {
+        let panel = export_panel();
+        let (label, button) = (panel.painted("Formats:")[0], panel.rect_role("iOS", Role::BUTTON));
+        assert!((label.center().y - button.center().y).abs() <= 1.5, "the label {label:?}, the button {button:?}");
+    }
+
+    #[test]
+    fn print_pdf_choice_explains_its_defaults_and_does_not_describe_custom_marks_as_enabled() {
+        let mut panel = export_panel();
+        let label = "PDF Print (adds printer's marks when chosen)";
+        let row = json!({"format": "pdf", "scale": "1x", "suffix": ""});
+        set(&panel, "formats", json!([row]));
+
+        panel.click_role("Format", Role::COMBO_BOX);
+        assert!(panel.shows_role("PDF", Role::LIST_BOX_OPTION));
+        panel.click_role(label, Role::LIST_BOX_OPTION);
+        assert_eq!(fields(&panel)["formats"][0]["marks"], print_marks());
+        assert_eq!(fields(&panel)["formats"][0]["suffix"], "-print");
+
+        let custom = json!({
+            "format": "pdf", "scale": "1x", "suffix": "-custom",
+            "marks": {"trim": false, "registration": false, "colorBars": false, "pageInfo": false},
+        });
+        set(&panel, "formats", json!([custom.clone()]));
+        panel.frame();
+        assert_eq!(panel.value_role("Format", Role::COMBO_BOX).as_deref(), Some(label));
+        assert_eq!(fields(&panel)["formats"][0], custom, "reading the choice leaves all four marks off");
+        panel.click_role("Format", Role::COMBO_BOX);
+        panel.click_role("PDF", Role::LIST_BOX_OPTION);
+        assert_eq!(fields(&panel)["formats"][0], json!({"format": "pdf", "scale": "1x", "suffix": "-custom"}));
+    }
+
+    #[test]
+    fn asset_export_offers_the_same_explanation_in_its_format_picker() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+        app.run("assets.add", json!({"ids": [rect["id"]]})).unwrap();
+        // A populated panel places settings above the footer. The picker reveals the current PDF
+        // row on open, where plain PDF and PDF Print are next to each other.
+        app.run("assets.settings.set", json!({"formats": [{"format": "pdf", "scale": "1x", "suffix": ""}]})).unwrap();
+        let mut panel = Panel::new(app, crate::panels::asset_export::show);
+        panel.room(egui::vec2(420.0, 1000.0));
+        panel.frame();
+        assert_eq!(panel.value_role("Format", Role::COMBO_BOX).as_deref(), Some("PDF"));
+
+        let print = "PDF Print (adds printer's marks when chosen)";
+        panel.click_role("Format", Role::COMBO_BOX);
+        assert!(panel.shows_role("PDF", Role::LIST_BOX_OPTION), "the format picker opens on the plain PDF row");
+        panel.click_role(print, Role::LIST_BOX_OPTION);
+        let settings = panel.app().run("document.exportSettings", json!({})).unwrap();
+        assert_eq!(settings["settings"]["formats"][0]["marks"], print_marks());
     }
 
     #[test]
@@ -742,5 +1101,26 @@ mod tests {
         assert_eq!(picked(&mut app, "different-extension.svg", bytes), Ok(vec!["Fleet".to_string()]));
         assert_eq!(app.ui.status, "Imported export presets: Fleet");
         assert_eq!(app.session.active().unwrap().uid, document);
+    }
+
+    /// With the framework's comfortable gaps between items on a line and between stacked rows, the options column keeps
+    /// the room its rows need: the Save Preset name field stands above the dialog's file count, and a click in it
+    /// takes the typed name.
+    #[test]
+    fn the_preset_name_field_stays_reachable_with_the_comfortable_gaps() {
+        crate::theme::with_comfortable_gaps(|| {
+            let mut panel = export_panel();
+            set(&panel, "__savePreset", json!(""));
+            panel.frame();
+            let name = panel.rect_role("Name:", Role::TEXT_INPUT);
+            let count = panel.rect("Selected: 1, Total number of files to export: 1");
+            assert!(name.bottom() <= count.top(), "the name field {name:?} stands above the file count {count:?}");
+            panel.click_role("Name:", Role::TEXT_INPUT);
+            panel.type_text("Fleet");
+            assert!(panel.enabled("Save"), "a click in the name field takes the typed name");
+            panel.click("Save");
+            panel.frame();
+            assert_eq!(fields(&panel)["exportPreset"], "Fleet");
+        });
     }
 }

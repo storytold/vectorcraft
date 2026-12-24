@@ -20,9 +20,13 @@ use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, PaintUi, Pro
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx};
 use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, Vec2};
 use egui::{Color32, Rect, Response, Shape, Stroke, StrokeKind, vec2};
+use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_doc::{Document, NodeId, NodeKind};
 use vectorcraft_engine::{DocState, Prefs, ViewInfo};
-use vectorcraft_tools::Mods;
+use vectorcraft_tools::{HoverTarget, Mods};
+
+use crate::caches::{HoverOutlineCache, HoverOutlineKey, Hovered};
+use crate::panels::memo::Memo;
 
 use super::cursor::ViewKey;
 use super::outline::{
@@ -80,14 +84,6 @@ pub(super) struct Anchors {
     pub options: PathOptionsSettings,
 }
 
-/// The outline of the object under the pointer and its layer colour.
-pub(super) struct Hovered {
-    /// The object's outline, in document units.
-    pub path: BezPath,
-    /// The object's layer colour.
-    pub color: Color32,
-}
-
 /// The dots of the selection: where each is, in document units, and its layer colour.
 #[derive(Default)]
 pub(super) struct Dots {
@@ -99,6 +95,8 @@ pub(super) struct Dots {
     pub key_anchor: Option<(Point, Color32)>,
     /// Points bigger or smaller than the default anchor size.
     pub grow: f32,
+    /// The registration point of a selected symbol instance.
+    pub registrations: Vec<(Point, Color32)>,
 }
 
 /// A hash of what a `SelectionOutline` is given: every element of `paths` and of `key`, the element kinds, and
@@ -150,9 +148,106 @@ pub(super) fn path_options(prefs: &Prefs, tool: &str) -> PathOptionsSettings {
     options
 }
 
+/// The side of the bounding box's corner and side handles: `theme_side` (the theme's `size.handle.md`) at the default
+/// Size, one point bigger or smaller per step of Selection & Anchor Display › Size, as the anchors grow. The tools take
+/// a press on the handles at the same side ([`vectorcraft_tools::box_handle_side`]).
+pub(super) fn box_handle_side(prefs: &Prefs, theme_side: f32) -> f32 {
+    vectorcraft_tools::box_handle_side(f64::from(theme_side), prefs.anchor_size) as f32
+}
+
 /// Points bigger (or smaller) than the default size, per step of Size.
 fn grow(prefs: &Prefs) -> f32 {
     prefs.anchor_size.clamp(1, 7) as f32 - DEFAULT_SIZE as f32
+}
+
+/// An ordinary symbol instance in a visible layer or group whose artwork is outlined.
+struct OutlineRegistration {
+    at: Point,
+    template: bool,
+}
+
+/// Collect registration points from ordinary layer and group contents, respecting each layer's Preview option.
+fn outline_registrations(doc: &Document, outline: bool) -> Vec<OutlineRegistration> {
+    fn walk(
+        doc: &Document,
+        symbols: &vectorcraft_doc::SymbolBoxes<'_>,
+        node: &vectorcraft_doc::Node,
+        outline: bool,
+        template: bool,
+        out: &mut Vec<OutlineRegistration>,
+    ) {
+        if !node.visible {
+            return;
+        }
+        match &node.kind {
+            NodeKind::Layer { preview, template: layer_template, .. } => {
+                // Template layers stay in Preview; other layers inherit Outline or choose it themselves.
+                let outline = !layer_template && (outline || !preview);
+                let template = template || *layer_template;
+                for child in node.drawn_children() {
+                    walk(doc, symbols, child, outline, template, out);
+                }
+            }
+            NodeKind::Group { .. } => {
+                for child in node.drawn_children() {
+                    walk(doc, symbols, child, outline, template, out);
+                }
+            }
+            NodeKind::SymbolInstance { symbol, .. } if outline && symbols.symbol(symbol).is_some() => {
+                if let Some(at) = doc.instance_registration_point(node, symbols) {
+                    out.push(OutlineRegistration { at, template });
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if !doc.symbols.is_empty() {
+        let symbols = doc.symbol_boxes();
+        for layer in &doc.layers {
+            walk(doc, &symbols, layer, outline, false, &mut out);
+        }
+    }
+    out
+}
+
+/// Registration marks are screen overlays, independent of document zoom or the artwork's raster cache.
+fn registration_shapes(center: egui::Pos2, arm: f32, color: Color32) -> [Shape; 2] {
+    let stroke = Stroke::new(1.0, color);
+    [vec2(arm, 0.0), vec2(0.0, arm)].map(|arm| Shape::line_segment([center - arm, center + arm], stroke))
+}
+
+/// The small registration marks in Outline view also show when selection edges are hidden. Keep the
+/// document positions between frames, separately for Preview and Outline, as the other document memos do.
+pub(super) fn show_outline_registrations(app: &VectorcraftApp, ui: &egui::Ui, space: &CanvasSpace) {
+    let Some(st) = app.session.active() else { return };
+    if st.doc.symbols.is_empty()
+        || super::revolve_editing(app)
+        || st.isolation.is_some()
+        || st.doc.pattern_edit.is_some()
+        || st.doc.symbol_edit.is_some()
+        || st.doc.mask_edit.is_some()
+        || app.ui.screen_mode == 3
+        || app.ui.view.trim_view
+        || hidden(app)
+    {
+        return;
+    }
+    thread_local! {
+        static MARKS: std::cell::RefCell<[Memo<Document, Vec<OutlineRegistration>>; 2]> = Default::default();
+    }
+    let outline = app.outline_view();
+    let marks = MARKS.with(|memo| memo.borrow_mut()[usize::from(outline)].get(&st.doc, st.revision, || outline_registrations(&st.doc, outline)));
+    let painter = ui.painter().with_clip_rect(space.view.rect);
+    let near = space.view.rect.expand(3.0);
+    for mark in marks.iter().filter(|mark| app.ui.view.templates || !mark.template) {
+        let center = space.view.to_screen(mark.at);
+        if near.contains(center) {
+            for shape in registration_shapes(center, 2.0, Color32::BLACK) {
+                painter.add(shape);
+            }
+        }
+    }
 }
 
 /// The mark rules do not apply: Halftone Preview selects its dots, whose marks would hide the art.
@@ -206,9 +301,9 @@ pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
         }
     } else {
         for id in &sel.objects {
-            let Some(node) = st.doc.node(*id) else { continue };
+            let Some(node) = drawn_object(&st.doc, *id) else { continue };
             // Linked images and placed documents are also crossed from corner to corner.
-            for path in [node_outline(node, &symbols, hides), linked_crosses(node, hides)] {
+            for path in [node_outline(&node, &symbols, hides), linked_crosses(&node, hides)] {
                 if !path.elements().is_empty() {
                     group(&mut out, color_of(*id)).paths.push(path);
                 }
@@ -218,11 +313,11 @@ pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
             group(&mut out, color_of(blend)).paths.push(spine.to_bezpath());
         }
     }
-    if let Some((key, node)) = sel.key.and_then(|key| Some((key, st.doc.node(key)?))) {
-        let path = if too_many_anchors([node], hides) {
+    if let Some((key, node)) = sel.key.and_then(|key| Some((key, drawn_object(&st.doc, key)?))) {
+        let path = if too_many_anchors([&*node], hides) {
             node.geometric_bounds_with(&symbols).map(bounds_path)
         } else {
-            Some(node_outline(node, &symbols, hides))
+            Some(node_outline(&node, &symbols, hides))
         };
         if let Some(path) = path {
             group(&mut out, color_of(key)).key = Some(path);
@@ -269,7 +364,7 @@ fn edit_path(key: u64, path: &PathData, color: Color32) -> EditPath {
     EditPath::new(key, subpaths).colored(Some(srgba(color)))
 }
 
-/// The points of a gradient mesh or an envelope's mesh, each an open subpath of one corner anchor.
+/// The points of a gradient mesh, an envelope's mesh or a top object's outline, each an open subpath of one corner anchor.
 fn grid_path(key: u64, points: impl Iterator<Item = Point>, color: Color32) -> EditPath {
     let subpaths = points.map(|p| EditSubpath::new(vec![Knot::corner(p)], false)).collect();
     EditPath::new(key, subpaths).colored(Some(srgba(color)))
@@ -309,10 +404,10 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
     let mut plain: Vec<(u64, Vec<KnotRef>)> = vec![];
     let mut segment: Option<(u64, KnotRef)> = None;
     for id in &sel.objects {
-        let Some(node) = st.doc.node(*id) else { continue };
+        let Some(node) = drawn_object(&st.doc, *id) else { continue };
         let partial = sel.partial(*id);
         let color = c32(st.doc.layer_color(*id));
-        walk_drawn(node, hides, &mut |c| {
+        walk_drawn(&node, hides, &mut |c| {
             let envelope = vectorcraft_doc::live::envelope_overlay(c).and_then(|(_, grid)| grid);
             let grid = match &c.kind {
                 NodeKind::Mesh(m) => Some(m),
@@ -320,6 +415,11 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
             };
             if let Some(grid) = grid {
                 out.paths.push(grid_path(c.id.0, grid.points.iter().map(|q| q.p), color));
+                return;
+            }
+            // A top object envelope's points are the anchors of its outline.
+            if let Some(path) = vectorcraft_doc::live::envelope_outline(c) {
+                out.paths.push(grid_path(c.id.0, path.anchors().map(|(.., a)| a.p), color));
                 return;
             }
             let NodeKind::Path { path, .. } = &c.kind else { return };
@@ -331,10 +431,28 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
                 plain.push((c.id.0, path.anchors().map(|(si, ai, _)| KnotRef::new(si, ai)).collect()));
                 return;
             }
-            out.paths.push(edit_path(c.id.0, path, color));
+            let edit = edit_path(c.id.0, path, color);
             if let Some(&(si, seg)) = segments.and_then(|s| s.iter().next()) {
                 segment.get_or_insert((c.id.0, KnotRef::new(si, seg)));
+                let mut endpoints = Vec::new();
+                let mut endpoint_refs = Vec::new();
+                for &(si, seg) in segments.into_iter().flatten() {
+                    if let Some(subpath) = edit.subpaths.get(si)
+                        && let Some((from, to)) = subpath.segment_ends(seg)
+                        && let (Some(from), Some(to)) = (subpath.knots.get(from), subpath.knots.get(to))
+                    {
+                        for point in [from.anchor, to.anchor] {
+                            endpoints.push(EditSubpath::new(vec![Knot::corner(point)], false));
+                            endpoint_refs.push(KnotRef::new(endpoint_refs.len(), 0));
+                        }
+                    }
+                }
+                if !endpoints.is_empty() {
+                    out.plain.push(EditPath::new(c.id.0, endpoints).colored(Some(Srgba::from(color))));
+                    plain.push((c.id.0, endpoint_refs));
+                }
             }
+            out.paths.push(edit);
             // A selected segment shows the others' anchors hollow.
             if segments.is_some() {
                 return;
@@ -401,7 +519,7 @@ fn by_key<K: Copy + Eq + Hash, V>(listed: impl IntoIterator<Item = (K, Vec<V>)>)
 /// Cmd is held, the selection tool a press borrows.
 pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, zoom: f64, still: bool) -> Option<Hovered> {
     let (view, prefs) = (&app.ui.view, &app.session.prefs);
-    if !still || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
+    if !still || !prefs.allow_snapping || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
         return None;
     }
     if app.session.tool_busy() || !matches!(tool, "selection" | "directSelection" | "groupSelection") {
@@ -419,29 +537,58 @@ pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, 
     if kept {
         return None;
     }
-    outline_of(st, id, ViewHides::of(app))
+    outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(app))
 }
 
 /// The hover outline of `id` in its layer colour, without the members `hides` leaves out, unless it has too many
 /// points.
-fn outline_of(st: &DocState, id: NodeId, hides: ViewHides) -> Option<Hovered> {
-    let node = st.doc.node(id).filter(|n| !too_many_anchors([*n], hides))?;
-    Some(Hovered { path: node_outline(node, &st.doc.symbol_boxes(), hides), color: c32(st.doc.layer_color(id)) })
+fn outline_of(cache: &HoverOutlineCache, st: &DocState, id: NodeId, hides: ViewHides) -> Option<Hovered> {
+    let key = HoverOutlineKey { doc: (st.uid, st.revision), object: id, templates_hidden: hides.templates, guides_hidden: hides.guides };
+    cache.resolve(key, || {
+        st.doc.node(id).filter(|n| !too_many_anchors([*n], hides))?;
+        let node = drawn_object(&st.doc, id)?;
+        Some(Hovered { path: node_outline(&node, &st.doc.symbol_boxes(), hides), color: c32(st.doc.layer_color(id)) })
+    })
 }
 
 /// The hover outline the canvas shows at document point `at` with the keys `held`: none while Space lends the view
 /// tools, since a press then pans the view; with the Eyedropper, the object its click there acts on
-/// ([`eyedropper_hover`]); else the selection tools' outline ([`hover`]). `tool`, `zoom` and `still` are as [`hover`]
-/// takes them.
-pub(super) fn hover_target(app: &mut VectorcraftApp, tool: &str, at: Point, held: Mods, zoom: f64, still: bool) -> Option<Hovered> {
+/// ([`eyedropper_hover`]); with a Type tool, the path its click there sets type in or along ([`type_hover`]); else the
+/// selection tools' outline ([`hover`]). With it comes the arrow to the side of the path that type along it takes.
+/// `tool`, `zoom` and `still` are as [`hover`] takes them.
+pub(super) fn hover_target(
+    app: &mut VectorcraftApp,
+    tool: &str,
+    at: Point,
+    held: Mods,
+    zoom: f64,
+    still: bool,
+) -> Option<(Hovered, Option<BezPath>)> {
     if held.space && (held.cmd || !app.session.tool_wants_text()) {
         return None;
     }
+    if super::task_bar::TYPE_TOOLS.contains(&tool) {
+        return type_hover(app, at, held);
+    }
     if tool == "eyedropper" {
-        return eyedropper_hover(app, at, held, still);
+        return eyedropper_hover(app, at, held, still).map(|h| (h, None));
     }
     let st = app.session.active()?;
-    hover(app, st, tool, at, zoom, still)
+    hover(app, st, tool, at, zoom, still).map(|h| (h, None))
+}
+
+/// The outline of the path a Type tool's click at `at` with `mods` would set type in or along, and the arrow to the
+/// side that type along it takes ([`vectorcraft_engine::Session::hover_object`]). It shows which path the click takes,
+/// so it does not depend on Smart Guides, the snapping options or the view being still. None during a press, and for a
+/// path with too many points to outline.
+fn type_hover(app: &mut VectorcraftApp, at: Point, mods: Mods) -> Option<(Hovered, Option<BezPath>)> {
+    if app.session.tool_busy() {
+        return None;
+    }
+    let info = app.view_info();
+    let target = hover_object_at(app, at, mods, info)?;
+    let outline = outline_of(&app.canvas.hover_outline, app.session.active()?, target.id, ViewHides::of(app))?;
+    Some((outline, target.arrow))
 }
 
 /// The outline of the object the Eyedropper's click at `at` with `mods` would act on
@@ -451,23 +598,34 @@ pub(super) fn hover_target(app: &mut VectorcraftApp, tool: &str, at: Point, held
 /// click on it still acts on it. None under the conditions [`hover`] names.
 pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, still: bool) -> Option<Hovered> {
     let (view, prefs) = (&app.ui.view, &app.session.prefs);
-    if !still || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview || app.session.tool_busy() {
+    if !still
+        || !prefs.allow_snapping
+        || !view.smart_guides
+        || !prefs.object_highlighting
+        || view.snap_to_grid
+        || view.pixel_preview
+        || app.session.tool_busy()
+    {
         return None;
     }
     let info = app.view_info();
-    let id = eyedropper_hover_object(app, at, mods, info)?;
-    outline_of(app.session.active()?, id, ViewHides::of(app))
+    let id = hover_object_at(app, at, mods, info)?.id;
+    outline_of(&app.canvas.hover_outline, app.session.active()?, id, ViewHides::of(app))
 }
 
-/// What the Eyedropper's hover object depends on: the point, the keys held, the document as it is, the selection and
+/// What a tool's hover object depends on: the tool, the point, the keys held, the document as it is, the selection and
 /// isolation, the tool's options (an armed pick), the paint defaults and the selected gradient stop, the selection
-/// tolerance, Eyedropper Options (the raster sample size), whether guides show and are locked, and the view's zoom and
-/// Outline mode: everything the tool's context gives a click that can change what it acts on.
+/// tolerance, Object Selection and Type Object Selection by Path Only, Eyedropper Options (the raster sample size),
+/// whether guides show and are locked, and the view's zoom and Outline mode: everything the tool's context gives a click
+/// that can change what it acts on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverObjectKey {
+    tool: &'static str,
     at: Point,
     mods: Mods,
     doc: (u64, u64),
+    /// The stroke trimming key for hit testing and color sampling.
+    trim: u64,
     selection: vectorcraft_doc::Selection,
     isolation: Option<NodeId>,
     options: serde_json::Value,
@@ -475,6 +633,8 @@ pub struct HoverObjectKey {
     fill_active: bool,
     stop: Option<usize>,
     tolerance: f64,
+    path_only: (bool, bool),
+    painted_live_art_only: bool,
     eyedropper: vectorcraft_engine::EyedropperOptions,
     guides: (bool, bool),
     zoom: f64,
@@ -482,16 +642,20 @@ pub struct HoverObjectKey {
 }
 
 /// [`vectorcraft_engine::Session::hover_object`] at `at`, found again only when its [`HoverObjectKey`] changes: over
-/// an image, or with Shift held, finding it samples a color. The cached key is compared field by field, the cheap
-/// fields first, and the key is copied only when it changed.
-fn eyedropper_hover_object(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewInfo) -> Option<NodeId> {
+/// an image, or with Shift held, the Eyedropper samples a color to find it, and a Type tool looks for the nearest point
+/// of the path. The cached key is compared field by field, the cheap fields first, and the key is copied only when it
+/// changed.
+fn hover_object_at(app: &mut VectorcraftApp, at: Point, mods: Mods, view: ViewInfo) -> Option<HoverTarget> {
     let st = app.session.active()?;
     let s = &app.session;
+    let trim = vectorcraft_render::effects::stroke::trim_key();
     let cached = app.canvas.hover_object.as_ref().filter(|(k, _)| {
         let HoverObjectKey {
+            tool,
             at: k_at,
             mods: k_mods,
             doc,
+            trim: k_trim,
             selection,
             isolation,
             options,
@@ -499,18 +663,24 @@ fn eyedropper_hover_object(app: &mut VectorcraftApp, at: Point, mods: Mods, view
             fill_active,
             stop,
             tolerance,
+            path_only,
+            painted_live_art_only,
             eyedropper,
             guides,
             zoom,
             outline,
         } = k;
         *k_at == at
+            && *tool == s.tool_id()
             && *k_mods == mods
             && *doc == (st.uid, st.revision)
+            && *k_trim == trim
             && *isolation == st.isolation
             && *fill_active == s.fill_active
             && *stop == s.shown_stop()
             && *tolerance == s.prefs.selection_tolerance
+            && *path_only == (s.prefs.object_selection_by_path_only, s.prefs.type_selection_by_path_only)
+            && *painted_live_art_only == s.prefs.select_blends_and_envelopes_by_art
             && *eyedropper == s.prefs.eyedropper
             && *guides == (view.guides, s.guides_locked())
             && *zoom == view.zoom
@@ -519,13 +689,15 @@ fn eyedropper_hover_object(app: &mut VectorcraftApp, at: Point, mods: Mods, view
             && *paint == s.paint
             && *options == s.tool_options()
     });
-    if let Some((_, id)) = cached {
-        return *id;
+    if let Some((_, target)) = cached {
+        return target.clone();
     }
     let key = HoverObjectKey {
+        tool: app.session.tool_id(),
         at,
         mods,
         doc: (st.uid, st.revision),
+        trim,
         selection: st.selection.clone(),
         isolation: st.isolation,
         options: app.session.tool_options(),
@@ -533,14 +705,18 @@ fn eyedropper_hover_object(app: &mut VectorcraftApp, at: Point, mods: Mods, view
         fill_active: app.session.fill_active,
         stop: app.session.shown_stop(),
         tolerance: app.session.prefs.selection_tolerance,
+        path_only: (app.session.prefs.object_selection_by_path_only, app.session.prefs.type_selection_by_path_only),
+        painted_live_art_only: app.session.prefs.select_blends_and_envelopes_by_art,
         eyedropper: app.session.prefs.eyedropper,
         guides: (view.guides, app.session.guides_locked()),
         zoom: view.zoom,
         outline: view.outline,
     };
-    let id = app.session.hover_object(at, mods, view);
-    app.canvas.hover_object = Some((key, id));
-    id
+    #[cfg(test)]
+    tests::HOVERS_FOUND.with(|found| found.set(found.get() + 1));
+    let target = app.session.hover_object(at, mods, view);
+    app.canvas.hover_object = Some((key, target.clone()));
+    target
 }
 
 /// The dots of the selection: point type's origin, the centre of each object that shows it, and the key anchor.
@@ -551,21 +727,30 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
     }
     let symbols = st.doc.symbol_boxes();
     for id in &st.selection.objects {
-        let Some(node) = st.doc.node(*id) else { continue };
+        let Some(node) = drawn_object(&st.doc, *id) else { continue };
         let color = c32(st.doc.layer_color(*id));
         if node.shows_center()
-            && let Some(b) = node.geometric_bounds_with(&symbols)
+            && let Some(c) = node.center_point_with(&symbols)
         {
-            out.centers.push((b.center(), color));
+            out.centers.push((c, color));
         }
         if let NodeKind::Text(tx) = &node.kind
             && matches!(tx.kind, vectorcraft_doc::TextKind::Point)
         {
             out.origins.push((tx.xf * Point::ZERO, color));
         }
+        if let NodeKind::SymbolInstance { symbol, .. } = &node.kind
+            && symbols.symbol(symbol).is_some()
+            && let Some(at) = st.doc.instance_registration_point(&node, &symbols)
+        {
+            out.registrations.push((at, Color32::BLACK));
+        }
     }
-    if let Some(((id, _), at)) = st.selection.key_anchor.zip(st.selection.key_anchor_point(&st.doc)) {
-        out.key_anchor = Some((at, c32(st.doc.layer_color(id))));
+    if let Some((id, (si, ai))) = st.selection.key_anchor
+        && let Some(node) = drawn_object(&st.doc, id)
+        && let Some(anchor) = node.path_data().and_then(|path| path.subpaths.get(si)?.anchors.get(ai))
+    {
+        out.key_anchor = Some((anchor.p, c32(st.doc.layer_color(id))));
     }
     out
 }
@@ -588,6 +773,7 @@ struct SelectionDots<'a> {
     #[common]
     common: Common,
     dots: &'a Dots,
+    registrations_visible: bool,
 }
 
 impl Component for SelectionDots<'_> {
@@ -620,6 +806,14 @@ impl Component for SelectionDots<'_> {
         for &(at, color) in &dots.origins {
             painter.painter.add(Shape::circle_filled(view.to_screen(at), ORIGIN_RADIUS, color));
         }
+        // Symbol registration marks are upright, eight screen points across.
+        if self.registrations_visible {
+            for &(at, color) in &dots.registrations {
+                for shape in registration_shapes(view.to_screen(at), 4.0, color) {
+                    painter.painter.add(shape);
+                }
+            }
+        }
         // The key anchor: a filled square bigger than the other anchors, in a frame as thick as a key object's outline.
         if let Some((at, color)) = dots.key_anchor {
             let key = side + KEY_ANCHOR_GROW;
@@ -643,7 +837,10 @@ impl Component for SelectionDots<'_> {
 // selection stalled every frame. `AnchorMarks` draws what the overlay draws under `BezierTool::Anchors`, from the
 // kept marks, and keeps it as one mesh while the marks, the view and the look stay the same. When the craft-libs pin
 // includes both pull requests, remove `AnchorMarks` and this section and go back to
-// `BezierOverlay::display(...).revision(marks.key)`.
+// `BezierOverlay::display(...).revision(marks.key)`. `AnchorMarks` sizes the direction handles' ends with the anchors
+// and fills Solid and Large ends with the path's color ([`handle_end_side`], [`handle_end_fill`]), which the overlay at
+// the pinned craft-libs does not; check that the overlay does the same (craft-libs#3870) before going back to it.
+// Halos measure from the painted outer edge: inside square strokes and outside circle strokes.
 
 /// The marks' look, resolved from the theme: the colors and widths `BezierOverlay` paints anchors, handles and
 /// outlines with.
@@ -653,13 +850,18 @@ struct AnchorMarksStyle {
     metrics: Metrics,
     /// The outline of a path without a color of its own, and the fill of a selected anchor.
     line: craft::ui::style::StyleColor,
-    /// The fill of a hollow anchor and of a handle's end, per state.
+    /// The fill of a hollow anchor and of a Hollow handle's end, per state.
     fill: craft::ui::style::Stateful<craft::ui::style::StyleColor>,
     /// The edge of an anchor or a handle's end, for a path without a color of its own.
     edge: craft::ui::style::StyleColor,
-    /// An anchor's side.
+    /// The ring just outside an anchor's or a handle end's edge.
+    halo: craft::ui::style::StyleColor,
+    /// The width of that ring.
+    halo_width: f32,
+    /// An anchor's side when the Path Options give no anchor size, and the theme's small handle end.
     anchor: f32,
-    /// A handle end's side with Large handles.
+    /// The theme's large handle end: Large handle ends are bigger than the anchors as this is than `anchor`
+    /// ([`handle_end_side`]).
     large: f32,
     thin: f32,
     medium: f32,
@@ -674,6 +876,8 @@ struct MarkLook {
     line: Color32,
     fill: Color32,
     edge: Color32,
+    halo: Color32,
+    halo_width: f32,
     anchor: f32,
     large: f32,
     thin: f32,
@@ -737,7 +941,7 @@ impl KeptMesh {
     /// and `options` the Path Options they are drawn with. The mesh moves when the marks' whole move since they were
     /// tessellated is a whole number of physical pixels on screen, and when every point's `f32` screen position moves
     /// by this move's whole pixels too, within the `f32` rounding of the two positions. Every square [`mark_shapes`]
-    /// could draw at a point, at the anchor side and at the handle side, must take the same way through the tessellator
+    /// could draw at a point, at the anchor side and at the handle side and the halo squares under them, must take the same way through the tessellator
     /// before and after the move (its edge drawn as a fill or not) and have each edge round to pixels as the tessellator
     /// rounds it, moved by the same whole pixels; a square thin enough for the tessellator to draw as a line is
     /// tessellated again. Within that, the moved mesh differs from a new tessellation only by the `f32` rounding of
@@ -771,7 +975,9 @@ impl KeptMesh {
         let ppp_f32 = key.pixels_per_point;
         let snapped = |edge: f32| f64::from((edge * ppp_f32).round());
         let lands = |from: f32, to: f32, px: f64| snapped(to) - snapped(from) == px;
-        let sides = mark_sides(options, &key.look);
+        let [anchor, handle] = mark_sides(options, &key.look);
+        // The marks' squares, then the halo squares under them.
+        let sides = [anchor, handle, halo_side(anchor, false, &key.look), halo_side(handle, false, &key.look)];
         // Below this side the tessellator draws a filled square as a line, which it rounds other ways.
         let feathering = if key.options.feathering { key.options.feathering_size_in_pixels / ppp_f32 } else { 0.0 };
         if sides.iter().any(|side| *side <= 2.0 * feathering) {
@@ -883,6 +1089,8 @@ impl Component for AnchorMarks<'_> {
             line: cx.color(tokens.color.overlay.line),
             fill: handle.fill,
             edge: handle.stroke,
+            halo: cx.color(tokens.color.overlay.halo),
+            halo_width: tokens.stroke.thin,
             anchor: tokens.size.handle.sm,
             large: handle.side,
             thin: tokens.stroke.thin,
@@ -903,6 +1111,8 @@ impl Component for AnchorMarks<'_> {
             line: style.line.egui(),
             fill: cx.resolve(&style.fill).egui(),
             edge: style.edge.egui(),
+            halo: style.halo.egui(),
+            halo_width: style.halo_width,
             anchor: style.anchor,
             large: style.large,
             thin: style.thin,
@@ -939,7 +1149,7 @@ impl Component for AnchorMarks<'_> {
             Some(kept) => Arc::clone(&kept.mesh),
             None => {
                 let shapes = shapes();
-                let mesh = Arc::new(tessellate(shapes, &key));
+                let mesh = Arc::new(tessellate(shapes, key.pixels_per_point, key.options, key.clip));
                 *kept = Some(KeptMesh { key, mesh: Arc::clone(&mesh), moved: [0.0; 2] });
                 mesh
             }
@@ -960,11 +1170,11 @@ impl Component for AnchorMarks<'_> {
 
 /// `shapes` as one mesh, tessellated as the frame would tessellate them, except that a small filled circle is a
 /// polygon rather than a disc from the font atlas, so a later change to the atlas cannot leave the mesh wrong.
-fn tessellate(shapes: Vec<Shape>, key: &MeshKey) -> egui::Mesh {
+pub(super) fn tessellate(shapes: Vec<Shape>, pixels_per_point: f32, options: egui::epaint::TessellationOptions, clip: Rect) -> egui::Mesh {
     #[cfg(test)]
     tests::MESHES_BUILT.with(|built| built.set(built.get() + 1));
-    let mut tessellator = egui::epaint::Tessellator::new(key.pixels_per_point, key.options, [1, 1], Vec::new());
-    tessellator.set_clip_rect(key.clip);
+    let mut tessellator = egui::epaint::Tessellator::new(pixels_per_point, options, [1, 1], Vec::new());
+    tessellator.set_clip_rect(clip);
     let mut mesh = egui::Mesh::default();
     for shape in shapes {
         tessellator.tessellate_shape(shape, &mut mesh);
@@ -998,19 +1208,42 @@ enum MarkFill {
 /// The side of an anchor's mark, then of a direction handle's end, under `options`.
 fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
     let anchor = options.anchor_size.unwrap_or(look.anchor);
-    let handle = if options.handles == HandleStyle::Large { look.large } else { look.anchor };
-    [anchor, handle]
+    [anchor, handle_end_side(options.handles, anchor, look.anchor, look.large)]
 }
 
-/// The egui shapes `BezierOverlay` paints for `set` under `BezierTool::Anchors`, in its order: every outline, the
-/// selected segment, then the anchors and handles near `rect`, then the handles of the other paths' selected anchors
-/// that reach near `rect`. An anchor's or a handle end's fill and edge are one shape under `joins`.
+/// The halo extends from the mark's outer edge: square strokes are inside, circle strokes outside.
+fn halo_side(side: f32, circle: bool, look: &MarkLook) -> f32 {
+    side + if circle { 2.0 * look.thin } else { 0.0 } + 2.0 * look.halo_width
+}
+
+/// The side of a direction handle's end beside anchors `anchor` wide, so that Selection & Anchor Display › Size sizes
+/// the handle ends with the anchors: the anchor's side, or with Large handles the anchor's side grown as the theme's
+/// large handle end (`large`) is to its small one (`small`). A theme whose small handle end is not above 0 gives Large
+/// ends the anchor's side. The canvas's anchor marks and the tools' marks both size their handle ends here.
+pub(super) fn handle_end_side(style: HandleStyle, anchor: f32, small: f32, large: f32) -> f32 {
+    if style == HandleStyle::Large && small > 0.0 { anchor * large / small } else { anchor }
+}
+
+/// The fill of a direction handle's end under `style`: the look's fill (white) with Hollow handles, else the path's
+/// color, as Solid and Large handle ends are solid dots.
+fn handle_end_fill(style: HandleStyle) -> MarkFill {
+    if style == HandleStyle::Hollow { MarkFill::Look } else { MarkFill::Path }
+}
+
+/// The egui shapes `BezierOverlay` paints for `set` under `BezierTool::Anchors`, in its order, except that the handle
+/// ends are sized with the anchors ([`handle_end_side`]) and Solid and Large ends are filled with the path's color
+/// ([`handle_end_fill`]): visible outlines, the selected segment, then of the anchors and handles near `rect` and the
+/// handles of the other paths' selected anchors that reach near `rect`: every handle's line, then every handle's end,
+/// then every anchor. Each anchor and handle end paints over a ring in the halo color just outside its edge, and its
+/// fill and edge are one shape under `joins`.
 fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect: Rect, look: &MarkLook, joins: Option<Joins>) {
     let options = set.options;
     let option_color = options.color.map(|[r, g, b]| Color32::from(Srgba::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0)));
     let path_color = |path: &EditPath| path.color.map(Color32::from);
     let [anchor_side, handle_side] = mark_sides(options, look);
     let circles = set.shown == AnchorsShown::Curvature;
+    // SelectionOutline normally paints the paths separately. The marks pass still paints a selected segment.
+    let draw_outlines = !options.thickness.is_some_and(|thickness| thickness <= 0.0);
     let line = |out: &mut Vec<Shape>, points: Vec<egui::Pos2>, closed: bool, segment: bool, color: Option<Color32>| {
         let named = if segment { look.thick } else { look.medium };
         let ink = color.unwrap_or(look.line);
@@ -1028,9 +1261,11 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
     };
     for path in set.paths {
         let color = path.color.map(Color32::from).or(option_color);
-        for sub in &path.subpaths {
-            for (points, closed) in path_runs(view, &sub.bez_path()) {
-                line(out, points, closed, false, color);
+        if draw_outlines {
+            for sub in &path.subpaths {
+                for (points, closed) in path_runs(view, &sub.bez_path()) {
+                    line(out, points, closed, false, color);
+                }
             }
         }
         if set.segment_mark == SegmentMark::Line
@@ -1055,13 +1290,16 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             MarkFill::Path => color.unwrap_or(look.line),
         };
         let edge = Stroke::new(look.thin, color.unwrap_or(look.edge));
-        let shape = |fill: Color32, stroke: Stroke| {
+        let shape = |side: f32, fill: Color32, stroke: Stroke| {
             if circle {
                 Shape::Circle(egui::epaint::CircleShape { center: at, radius: side / 2.0, fill, stroke })
             } else {
                 Shape::Rect(egui::epaint::RectShape::new(Rect::from_center_size(at, egui::Vec2::splat(side)), 0.0, fill, stroke, StrokeKind::Inside))
             }
         };
+        // The halo ring under the mark, just outside its edge.
+        out.push(shape(halo_side(side, circle, look), look.halo, Stroke::NONE));
+        let shape = |fill: Color32, stroke: Stroke| shape(side, fill, stroke);
         if Joins::join(joins, edge) {
             out.push(shape(fill, edge));
         } else {
@@ -1069,16 +1307,21 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             out.push(shape(Color32::TRANSPARENT, edge));
         }
     };
-    // A direction handle: its line from the anchor, then its end.
-    let handle = |out: &mut Vec<Shape>, path: &EditPath, knot: KnotRef, end: egui::Pos2| {
+    // The handles' lines, the handles' ends and the anchors, painted in that order.
+    let (mut lines, mut ends, mut anchors) = (Vec::new(), Vec::new(), Vec::new());
+    // A direction handle: its line from the anchor and its end.
+    let handle = |lines: &mut Vec<Shape>, ends: &mut Vec<Shape>, path: &EditPath, knot: KnotRef, end: egui::Pos2| {
         let color = path_color(path);
         if let Some(knot) = path.knot(knot) {
-            out.push(Shape::line(vec![view.to_screen(knot.anchor), end], Stroke::new(look.thin, color.unwrap_or(look.line))));
+            lines.push(Shape::line(vec![view.to_screen(knot.anchor), end], Stroke::new(look.thin, color.unwrap_or(look.line))));
         }
-        mark(out, end, handle_side, true, MarkFill::Look, color);
+        mark(ends, end, handle_side, true, handle_end_fill(options.handles), color);
     };
     let selected = Selected::of(set.selection);
     let near = rect.expand(look.reach);
+    // A handle end is near `rect` within the reach, or within its half side, edge, halo and one point for its feathered
+    // edge when that is further.
+    let ends_near = rect.expand(look.reach.max(handle_side / 2.0 + look.thin + look.halo_width + 1.0));
     let shown = if circles { Vec::new() } else { shown_handles(set.paths, set.selection, &selected, set.handles, view) };
     let mut handles = shown.iter().peekable();
     for (at, path) in set.paths.iter().enumerate() {
@@ -1087,22 +1330,22 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             let anchor = view.to_screen(knot.anchor);
             if near.contains(anchor) && set.selection.shows(path.key, knot_ref.subpath) {
                 let fill = if selected.draws_selected(path.key, knot_ref) { MarkFill::Path } else { MarkFill::Look };
-                mark(out, anchor, anchor_side, circles, fill, path_color(path));
+                mark(&mut anchors, anchor, anchor_side, circles, fill, path_color(path));
             }
             while let Some(&(_, _, end)) = handles.next_if(|(p, k, _)| *p == at && *k == knot_ref) {
-                if near.contains(end) {
-                    handle(out, path, knot_ref, end);
+                if ends_near.contains(end) {
+                    handle(&mut lines, &mut ends, path, knot_ref, end);
                 }
             }
         }
     }
     if circles || set.handles == HandlesShown::All {
+        out.extend(lines.into_iter().chain(ends).chain(anchors));
         return;
     }
     // The handles of anchors selected in paths other than the edited one whose end is near `rect`, or whose line from
-    // the anchor may cross it. Near is the reach, or the half side and edge of the largest handle end and one point for
-    // its feathered edge when that is further.
-    let near = rect.expand(look.reach.max(look.anchor.max(look.large) / 2.0 + look.thin + 1.0));
+    // the anchor may cross it.
+    let near = ends_near;
     let edited = set.selection.path.map_or(0, |_| set.selection.anchors.len());
     for path in set.paths {
         if set.selection.path == Some(path.key) || !selected.listed.contains(&path.key) {
@@ -1113,10 +1356,11 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
         for (_, knot, end) in handles_of(std::slice::from_ref(path), &own, listed, selected.others_len + edited, set.handles, view) {
             let reaches = near.contains(end) || path.knot(knot).is_some_and(|k| Rect::from_two_pos(view.to_screen(k.anchor), end).intersects(near));
             if reaches {
-                handle(out, path, knot, end);
+                handle(&mut lines, &mut ends, path, knot, end);
             }
         }
     }
+    out.extend(lines.into_iter().chain(ends).chain(anchors));
 }
 
 /// Strokes the run `points`, closed or open, on its centre line. A closed run with a corner sharper than the miter
@@ -1262,11 +1506,24 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         (_, Some(at)) => hover_target(app, tool, at, super::held_mods(ui.ctx()), space.view.zoom, still),
     };
     let Some(st) = app.session.active() else { return };
-    if let Some(h) = hovered {
+    if let Some((h, arrow)) = hovered {
         HoverOutline::new("Object highlight", Some(HoverShape::Path(h.path))).color(DataColor::new(h.color)).show_at(ui, rect);
+        if let Some(arrow) = arrow {
+            HoverOutline::new("Type side", Some(HoverShape::Path(arrow))).color(DataColor::new(h.color)).show_at(ui, rect);
+        }
+    } else if kind != BodyKind::Pane && app.hover_doc.is_none() {
+        app.canvas.hover_outline.clear();
+    }
+    let view = view_key(app, st, tool, tool_points);
+    if st.selection.is_empty() && st.selection.key.is_none() && st.selection.key_anchor.is_none() {
+        // A temporary deselection paints no marks. Keep the last selection's marks only
+        // while the same drawing and display settings still hold them.
+        if app.canvas.selection_marks.as_ref().is_some_and(|kept| kept.view != view || kept.doc.as_ptr() != Arc::as_ptr(&st.doc)) {
+            app.canvas.selection_marks = None;
+        }
+        return;
     }
     let key = marks_key(app, st, tool, tool_points);
-    let view = view_key(app, st, tool, tool_points);
     let marks = match app.canvas.selection_marks.take() {
         Some(kept) if kept.key == key => kept,
         Some(kept) if kept.view == view && kept.selection == st.selection => {
@@ -1283,8 +1540,10 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     }
     paint_anchor_marks(ui, rect, &marks);
     let dots = &marks.dots;
-    if !(dots.centers.is_empty() && dots.origins.is_empty() && dots.key_anchor.is_none()) {
-        SelectionDots { common: Common::new(), dots }.label("Selection dots").show_at(ui, rect);
+    let registrations_visible = app.ui.screen_mode != 3;
+    if !(dots.centers.is_empty() && dots.origins.is_empty() && (!registrations_visible || dots.registrations.is_empty()) && dots.key_anchor.is_none())
+    {
+        SelectionDots { common: Common::new(), dots, registrations_visible }.label("Selection dots").show_at(ui, rect);
     }
     app.canvas.selection_marks = Some(marks);
 }
@@ -1363,6 +1622,9 @@ impl SelectionMarks {
         let mesh = self.mesh.get_mut();
         if mesh.as_mut().is_some_and(|kept| !kept.translate(by, knot_points(&self.anchors), &self.anchors.options)) {
             *mesh = None;
+        }
+        for (at, _) in &mut self.dots.registrations {
+            *at += by;
         }
         let shift = craft_geom::Affine::translate(by);
         for o in &mut self.outlines {

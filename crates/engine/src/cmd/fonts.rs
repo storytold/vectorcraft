@@ -5,11 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use craft_geom::Rect;
+use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{AppearanceItem, CharStyle, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
 
+use super::fileio::HiddenArtwork;
 use super::panelcmds::listed_artboards;
 use super::select::on_artboard;
 use super::typecmd::refresh_bounds;
@@ -22,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fonts in Document",
             [],
             None,
-            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: characters of its text the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts its characters are drawn in, and missingGlyphs counts the characters their part's font lacks",
+            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts its characters are drawn in, and missingGlyphs counts the characters their part's font lacks",
             has_doc,
             fonts
         ),
@@ -31,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Font",
             [],
             None,
-            "{from: {family, style?}, to: {family (any of its names; stored as the font's own family name, a composite font's as its own name), style?}, selectionOnly?} (style omitted: every style of the family / keep the closest style); the type in the opacity masks of the objects in scope (disabled masks too) and in the art of the symbols and patterns in scope changes too (all of the document's, or those the selected objects show through their instances and paints, so every instance of a symbol and every object a pattern paints follows); text that is hidden or locked, in a hidden or locked group or layer (or group of a symbol's, pattern's or mask's art), in the mask of a hidden or locked object, or on a locked artboard keeps its font; when no run changes (text already set in the new font, or none to change), the document and its undo history stay as they are → {runs: the runs changed, skipped?: the text objects left in the font, warning?: text (some text was left in its font, or the style set isn't available: its type is drawn in the family's closest style)}",
+            "{from: {family, style?}, to: {family (any of its names; stored as the font's own family name, a composite font's as its own name), style?}, selectionOnly?} (style omitted: every style of the family / keep the closest style); an unavailable replacement family is an error that includes any font folder problems; the type in the opacity masks of the objects in scope (disabled masks too) and in the art of the symbols and patterns in scope changes too (all of the document's, or those the selected objects show through their instances and paints, so every instance of a symbol and every object a pattern paints follows); text that is hidden or locked, in a hidden or locked group or layer (or group of a symbol's, pattern's or mask's art), in the mask of a hidden or locked object, or on a locked artboard keeps its font; when no run changes (text already set in the new font, or none to change), the document and its undo history stay as they are → {runs: the runs changed, skipped?: the text objects left in the font, warning?: text (some text was left in its font, or the style set isn't available: its type is drawn in the family's closest style)}",
             has_doc,
             replace
         ),
@@ -49,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Font List",
             [],
             None,
-            "{family?, style?} → {families: [names]} sorted: the bundled fonts, fonts added and the fonts installed on the system (none on the web), each the family's English (canonical) name for `text.setStyle` and documents (without the system's hidden families, whose names start with a dot; they still resolve by name). Preferences › Type › Show Font Names in English only changes the UI menu labels, not this list; with family: {family, styles: [names] (upright styles by weight, then italics; an error when the family isn't available), axes: [{tag, name, min, default, max, value, hidden}] (a variable font's variation axes, the Character panel's Variable Font sliders, with `value` the setting of `style`, else of the first style; empty for a static font; `hidden`: the font asks for the axis not to be shown)}",
+            "{family?, style?} → {families: [names]}: the active document's composite fonts by name, then, sorted together, the bundled fonts, fonts added and the fonts installed on the system (none on the web), each the family's English (canonical) name for `text.setStyle` and documents (without the system's hidden families, whose names start with a dot, nor on macOS the installed families the system does not list as available; they still resolve by name). Preferences › Type › Show Font Names in English only changes the UI menu labels, not this list; with family: {family, styles: [names] (upright styles by weight, then italics; an error that includes any font folder problems when the family isn't available), axes: [{tag, name, min, default, max, value, hidden}] (a variable font's variation axes, the Character panel's Variable Font sliders, with `value` the setting of `style`, else of the first style; empty for a static font; `hidden`: the font asks for the axis not to be shown)}; either form adds `warnings: [lines]` when the `fonts` folder a desktop build reads most fonts from has problems (not found, written for another build, a font file missing, of another size or not a readable font)",
             always,
             font_list
         ),
@@ -58,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show Similar Fonts",
             [],
             None,
-            "{family (any of its names), limit?: whole number 1..100000 (default: all)} → {family: the family's own name, families: [names]}: the families `text.fontList` lists, ordered as a font menu's Show Similar Fonts orders them: the family itself first, then those that set the same script (Japanese, Thai or neither), then the others, each group nearest first by VectorCraft's own measure of the faces nearest an upright Regular (OS/2 PANOSE digits, weight and width classes, x-height, cap height and average character width, the italic angle, and the kind; a family that shares none of these numbers with it comes after those that share one); an error when the family isn't available or the font menus don't list it, or `limit` is not a whole number from 1 to 100000",
+            "{family (any of its names), limit?: whole number 1..100000 (default: all)} → {family: the family's own name, families: [names]}: the families `text.fontList` lists, ordered as a font menu's Show Similar Fonts orders them: the family itself first, then those that set the same script (Japanese, Thai or neither), then the others, each group nearest first by VectorCraft's own measure of the faces nearest an upright Regular (OS/2 PANOSE digits, weight and width classes, x-height, cap height and average character width, the italic angle, and the kind; a family that shares none of these numbers with it comes after those that share one); an error when the family isn't available or the font menus don't list it (including any font folder problems), or `limit` is not a whole number from 1 to 100000",
             always,
             similar_fonts
         ),
@@ -67,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glyph Categories",
             [],
             None,
-            "{family, style?} the OpenType categories of the font's glyphs, what the Glyphs panel's Show menu lists after Alternates for Current Selection: from the font's GSUB table, the glyphs that the single, alternate, multiple and ligature substitutions of each kind's features give, each glyph once by id, in this order: `ligatures` (liga, dlig, hlig), `swashes` (swsh, cswh), `stylisticAlternates` (salt), `ss01` to `ss20`, `smallCaps` (smcp, c2sc), `ornaments` (ornm), `fractions` (frac, afrc, numr, dnom) and `figures` (lnum, onum, pnum, tnum); a kind without glyphs is left out; contextual lookups are not followed → {family, style, categories: [{id, name?: a stylistic set's name in the font, glyphs: [glyph id]}]} (style omitted: the family's first style; an error when the family or style isn't available)",
+            "{family, style?} the OpenType categories of the font's glyphs, what the Glyphs panel's Show menu lists after Alternates for Current Selection: from the font's GSUB table, the glyphs that the single, alternate, multiple and ligature substitutions of each kind's features give, each glyph once by id, in this order: `ligatures` (liga, dlig, hlig), `swashes` (swsh, cswh), `stylisticAlternates` (salt), `ss01` to `ss20`, `smallCaps` (smcp, c2sc), `ornaments` (ornm), `fractions` (frac, afrc, numr, dnom) and `figures` (lnum, onum, pnum, tnum); a kind without glyphs is left out; for fractions, a Format 3 chained context with 2 to 32 single-glyph input positions whose first lookup record calls a ligature lookup at position 0 adds a ligature glyph only if the ligature matches the start of the input sequence, and chained contexts in Formats 1 and 2 are not read → {family, style, categories: [{id, name?: a stylistic set's name in the font, glyphs: [glyph id]}]} (style omitted: the family's first style; an error that includes any font folder problems when the family or style isn't available)",
             always,
             glyph_categories
         ),
@@ -76,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Refresh Font List",
             [],
             None,
-            "{} scan the system font folders again, for fonts installed or removed since the app started; text in a font that became available redraws in it, and text in a family that was removed redraws in the fallback font (no fonts are installed on the web) → {families, faces} (families listed, installed faces found)",
+            "{} scan the system font folders again, for fonts installed, removed or saved again under the same file name since the app started; text in a font that became available redraws in it, text in a font whose file was saved again (another size or modification time) redraws in its new version unless the text names no version and an unchanged loaded file holds another version of the same family and style, and text in a family that was removed redraws in the fallback font (no fonts are installed on the web). The Type tool's caret or selected range follows the same characters in a threaded story. A partial range that can no longer be edited within one frame ends the selection, with a warning asking for a new selection → {families, faces, warning?} (families listed, installed faces found)",
             always,
             rescan
         ),
@@ -131,6 +132,25 @@ fn pattern_being_edited(d: &Document, name: &str) -> bool {
 /// wider than 0.
 fn paints(i: &AppearanceItem) -> bool {
     i.visible() && i.opacity() > 0.0 && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
+}
+
+/// The patterns that paint `n` when it prints: those of its own fills and strokes and of `runs`,
+/// its characters that draw. A fill or stroke of an image prints only with an effect that gives it
+/// a shape.
+fn printed_patterns<'a>(n: &'a Node, runs: &[&'a TextRun]) -> Vec<&'a str> {
+    let image = matches!(n.kind, NodeKind::Image(_));
+    let rows = n.appearance.items.iter().filter(|i| paints(i) && (!image || vectorcraft_doc::overprint::image_row_draws(i)));
+    let mut out: Vec<&str> = rows.filter_map(|i| pattern_name(i.paint())).collect();
+    if let NodeKind::Text(t) = &n.kind {
+        let ruby = ruby_runs(t);
+        out.extend(runs.iter().copied().flat_map(|r| drawn_run_paints(t, &ruby, r)).filter_map(pattern_name));
+    }
+    out
+}
+
+/// The patterns that paint the frame or path of type `n` when it prints.
+fn type_path_patterns(n: &Node) -> Vec<&str> {
+    drawn_type_path_appearance(n).into_iter().flat_map(|a| a.items.iter()).filter(|i| paints(i)).filter_map(|i| pattern_name(i.paint())).collect()
 }
 
 /// The name of pattern paint `p`.
@@ -192,7 +212,7 @@ fn paint_patterns(n: &Node) -> Vec<&str> {
         && t.runs.iter().flat_map(run_paints).any(|p| pattern_name(p).is_some())
     {
         let ruby = ruby_runs(t);
-        out.extend(drawn_runs(t).0.into_iter().flat_map(|r| drawn_run_paints(t, &ruby, r)).filter_map(pattern_name));
+        out.extend(drawn_runs(t, false).0.into_iter().flat_map(|r| drawn_run_paints(t, &ruby, r)).filter_map(pattern_name));
     }
     out
 }
@@ -202,7 +222,7 @@ fn paint_patterns(n: &Node) -> Vec<&str> {
 fn inline_symbols(n: &Node) -> Vec<&str> {
     match &n.kind {
         NodeKind::Text(t) if t.runs.iter().any(draws_inline) => {
-            drawn_runs(t).0.into_iter().filter(|r| draws_inline(r)).filter_map(|r| r.inline.as_ref().map(|art| art.symbol.as_str())).collect()
+            drawn_runs(t, false).0.into_iter().filter(|r| draws_inline(r)).filter_map(|r| r.inline.as_ref().map(|art| art.symbol.as_str())).collect()
         }
         _ => vec![],
     }
@@ -484,17 +504,10 @@ pub(super) fn used_fonts(d: &Document) -> BTreeSet<UsedFont> {
 /// in `art` (art read from a file, its resources in `d`), the type in opacity masks included. The
 /// pattern being edited is read from the editing layer only.
 pub(super) fn art_fonts(d: &Document, art: &[Node]) -> BTreeSet<UsedFont> {
-    fonts_of(d, art, false)
-}
-
-/// [`art_fonts`]; `drawn`: only those the type is drawn in, not the fonts of runs drawn in a font
-/// their file carried ([`in_file_fonts`]).
-fn fonts_of(d: &Document, art: &[Node], drawn: bool) -> BTreeSet<UsedFont> {
     let mut fonts = BTreeSet::new();
     let mut add = |n: &Node| {
         if let NodeKind::Text(t) = &n.kind {
-            let file = if drawn { in_file_fonts(t) } else { vec![] };
-            fonts.extend(t.runs.iter().filter(|r| !file.contains(&(r.style.font_family.as_str(), r.style.font_style.as_str()))).flat_map(run_fonts));
+            fonts.extend(t.runs.iter().flat_map(run_fonts));
         }
     };
     let patterns = d.patterns.iter().filter(|p| !pattern_being_edited(d, &p.name)).flat_map(|p| p.art.iter().map(|a| &**a));
@@ -518,25 +531,116 @@ fn fonts_of(d: &Document, art: &[Node], drawn: bool) -> BTreeSet<UsedFont> {
 /// fills or strokes of its own, are taken with it when what it paints meets an area, and so is the
 /// art of a placed document (`d` as [`Document::with_placed_art`] gives it, for that art's
 /// resources).
-pub(super) fn printed_type(d: &Document, layers: &[Arc<Node>], areas: &[Rect]) -> (BTreeSet<UsedFont>, BTreeSet<NodeId>) {
+pub(super) fn printed_art(
+    d: &Document,
+    layers: &[Arc<Node>],
+    areas: &[Rect],
+    bitmap: bool,
+    skip_overprints: Option<&dyn Fn(&Node) -> bool>,
+    separations: bool,
+) -> PrintedArt {
     let mut walk = Printed::new(d);
-    for l in layers {
-        walk.node(l, Some(areas));
+    walk.fallbacks = Some(PrintedFallbacks::default());
+    walk.images = Some(BTreeMap::new());
+    walk.skip_overprints = skip_overprints;
+    walk.separations = separations;
+    walk.force_pattern_roots = !bitmap;
+    walk.children(layers, Some(&PrintAreas::Sheet(areas)));
+    PrintedArt {
+        fonts: walk.fonts,
+        overflow: walk.overflow,
+        fallbacks: walk.fallbacks.unwrap_or_default(),
+        images: walk.images.unwrap_or_default().into_values().collect(),
+        missing_image: walk.missing_image,
+        objects: walk.objects,
     }
-    (walk.fonts, walk.overflow)
+}
+
+pub(super) struct PrintedArt {
+    pub fonts: BTreeSet<UsedFont>,
+    pub overflow: BTreeSet<NodeId>,
+    pub fallbacks: PrintedFallbacks,
+    /// The pixels of the images that print, the whole art of opacity masks, patterns, brushes and
+    /// symbols counted as printing with the objects that show it.
+    pub images: Vec<PrintedImage>,
+    /// Whether the document doesn't hold the pixels of an image that prints.
+    pub missing_image: bool,
+    /// The objects that print.
+    pub objects: HashSet<NodeId>,
+}
+
+/// The pixels of an image that prints.
+pub(super) struct PrintedImage {
+    pub blob: ImageBlob,
+    /// Whether an object with raster effects draws it: printing renders those as images.
+    pub in_effect: bool,
+    /// Whether an object draws it colorized outside raster effects: the PDF writer decodes its pixels.
+    pub colorized: bool,
+}
+
+#[derive(Default)]
+pub(super) struct PrintedFallbacks {
+    pub images: BTreeSet<String>,
+    pub image_read_limit: BTreeSet<String>,
+    pub placed: BTreeSet<String>,
+    pub placed_read_limit: BTreeSet<String>,
+}
+
+/// Preview pixels used by the source art of an SVG effect image.
+pub(super) fn rasterized_fallbacks(d: &Document, node: &Node) -> (PrintedFallbacks, BTreeSet<String>) {
+    let mut walk = Printed::new(d);
+    walk.fallbacks = Some(PrintedFallbacks::default());
+    walk.mask_only = true;
+    walk.raster_depth = Some(0);
+    walk.raster_inputs = Some(BTreeSet::new());
+    walk.node(node, None);
+    (walk.fallbacks.unwrap_or_default(), walk.raster_inputs.unwrap_or_default())
 }
 
 /// The warning of an export that draws `layers` of `d` over `areas` (document space; `None`: the
 /// whole of them) about the area type and type on a path that it draws and whose text doesn't fit,
-/// found as [`printed_type`] finds them for Print: visible objects of the document that aren't on
+/// found as [`printed_art`] finds them for Print: visible objects of the document that aren't on
 /// a template layer.
 pub(super) fn export_overflow_warning(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Option<String> {
     let mut walk = Printed::new(d);
+    let areas = areas.map(PrintAreas::Sheet);
     for l in layers {
-        walk.node(l, areas);
+        walk.node(l, areas.as_ref());
     }
     let overflow: Vec<NodeId> = walk.overflow.into_iter().collect();
     super::typecmd::export_overflow_warning(&overflow)
+}
+
+/// Text warnings for an output area, including text rasterized before its writer lays it out.
+pub(super) fn export_text_warnings(d: &Document, layers: &[Arc<Node>], areas: &[Rect]) -> Vec<String> {
+    export_text_warnings_in(d, layers, Some(areas))
+}
+
+/// The output-area text warning walk, with `None` meaning the entire document and `Some([])`
+/// meaning a selected output with no regions. The type in the symbols, patterns and scatter brushes
+/// that the art of placed documents draws counts for the omitted Ruby readings.
+pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
+    let _reads = d.nest_placed_reads();
+    // Strokes in placed art draw with the brushes of their own file, and the documents placed in
+    // the art of stored brushes are mounted too.
+    let scoped = (d.has_placed() || d.unknown.contains_key(vectorcraft_brush::DOC_KEY)).then(|| {
+        let mut scoped = d.clone();
+        vectorcraft_brush::scope_placed_brushes(&mut scoped);
+        scoped
+    });
+    let mounted = scoped.as_ref().unwrap_or(d).with_placed_art();
+    let mut walk = Printed::new(&mounted);
+    walk.check_ruby = true;
+    let areas = areas.map(PrintAreas::Sheet);
+    for layer in layers {
+        walk.node(layer, areas.as_ref());
+    }
+    let overflow: Vec<NodeId> = walk.overflow.into_iter().collect();
+    let mut warnings: Vec<String> = super::typecmd::export_overflow_warning(&overflow).into_iter().collect();
+    if !walk.ruby_omitted.is_empty() {
+        warnings.push("Ruby readings were omitted to keep text layout bounded".into());
+    }
+    warnings
 }
 
 /// The objects behind production findings. Resource art points to its first visible owner on
@@ -545,19 +649,51 @@ pub(super) fn export_overflow_warning(d: &Document, layers: &[Arc<Node>], areas:
 pub(super) struct PreflightType {
     pub fonts: BTreeMap<UsedFont, BTreeSet<NodeId>>,
     pub overflow: BTreeSet<NodeId>,
+    pub ruby_omitted: BTreeSet<NodeId>,
     pub images: BTreeMap<NodeId, NodeId>,
+    pub fallbacks: PrintedFallbacks,
 }
 
-pub(super) fn preflight_type(d: &Document, layers: &[Arc<Node>], areas: &[Rect]) -> PreflightType {
+pub(super) fn preflight_type(d: &Document, layers: &[Arc<Node>], areas: &[Rect], check_fallbacks: bool) -> PreflightType {
     let mut walk = Printed::new(d);
     walk.preflight = Some(PreflightType::default());
-    for l in layers {
-        walk.node(l, Some(areas));
-    }
-    walk.preflight.unwrap_or_default()
+    walk.fallbacks = check_fallbacks.then(PrintedFallbacks::default);
+    walk.children(layers, Some(&PrintAreas::Sheet(areas)));
+    let mut report = walk.preflight.unwrap_or_default();
+    report.fallbacks = walk.fallbacks.unwrap_or_default();
+    report
 }
 
-/// The walk of [`printed_type`].
+/// Which images in art draw their pixels.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ImagePixels {
+    All,
+    /// Those of the patterns that paint it: a 3D face draws its symbol's fills and strokes alone.
+    InPatterns,
+    /// None: a hidden clipping path draws outlines.
+    None,
+}
+
+/// The art that an object's fills, strokes and effects draw from the document's resources.
+struct PaintArt<'a> {
+    /// The patterns that paint it.
+    patterns: Vec<&'a str>,
+    /// The symbols on the faces its 3D effects show.
+    graphics: Vec<String>,
+}
+
+impl PaintArt<'_> {
+    fn is_empty(&self) -> bool {
+        self.patterns.is_empty() && self.graphics.is_empty()
+    }
+}
+
+/// What the walk of a resource's art depends on besides the art: whether it paints, whether it
+/// only shapes a mask, whether it is in a raster effect, whether overprinting images are omitted,
+/// and which images draw their pixels.
+type WalkState = (bool, bool, bool, bool, ImagePixels);
+
+/// The walk of [`printed_art`].
 struct Printed<'a> {
     d: &'a Document,
     /// `d`'s symbols, found by name. Each object is measured in boxes of its own made from these
@@ -568,11 +704,188 @@ struct Printed<'a> {
     fonts: BTreeSet<UsedFont>,
     /// The objects of the document whose text doesn't fit.
     overflow: BTreeSet<NodeId>,
+    /// The visible objects whose Ruby readings exceeded the layout work bound.
+    ruby_omitted: BTreeSet<NodeId>,
     /// The symbols and patterns whose art was walked.
-    symbols: BTreeSet<String>,
-    patterns: BTreeSet<String>,
+    symbols: BTreeSet<(String, WalkState)>,
+    patterns: BTreeSet<(String, WalkState)>,
+    /// The symbols walked as the instances with overrides draw them, with those overrides and the
+    /// color a Repeater gives the instance.
+    overridden: BTreeSet<(String, String, WalkState)>,
     preflight: Option<PreflightType>,
+    check_ruby: bool,
+    fallbacks: Option<PrintedFallbacks>,
+    /// The pixels of the images that paint, by the address of their bytes, when they are collected.
+    images: Option<BTreeMap<usize, PrintedImage>>,
+    /// Overprinting colorized images that the writer omits.
+    skip_overprints: Option<&'a dyn Fn(&Node) -> bool>,
+    /// Whether the job prints separations, which omit such an image with its opacity mask.
+    separations: bool,
+    /// [`PrintedArt::missing_image`], while the images are collected.
+    missing_image: bool,
+    /// Whether the walk is in an object with raster effects, while [`Printed::images`] are collected.
+    in_effect: bool,
+    /// [`PrintedArt::objects`], while the images are collected.
+    objects: HashSet<NodeId>,
+    /// Whether hidden objects of pattern tiles print: the PDF and PostScript writers draw them. A tile
+    /// that a flattener expands loses them, which is known only once the flattener has run, so they count.
+    force_pattern_roots: bool,
+    /// Which images in the art being walked draw their pixels, for [`Printed::images`].
+    pixels: ImagePixels,
+    painting: bool,
+    knockout: bool,
+    mask_only: bool,
+    /// The current placement depth when checking artwork rendered as pixels for SVG.
+    raster_depth: Option<usize>,
+    raster_inputs: Option<BTreeSet<String>>,
     owner: Option<NodeId>,
+    /// The hidden objects the output writes, walked as if they were visible.
+    hidden: HiddenArtwork,
+}
+
+/// Intersect a query with the sheet, clip bounds and lower knockout art only as needed. Each
+/// knockout adds a union of lower bounds; keeping those unions separate avoids fragmenting a
+/// grid of crossing strips, even when the knockout itself contains other knockout groups.
+/// Each query has a fixed budget for knockout intersection checks. If it needs more checks,
+/// it returns true so Print keeps the warning.
+enum PrintAreas<'a> {
+    Sheet(&'a [Rect]),
+    Clip(Rect, Option<&'a Self>),
+    Translated(Vec2, &'a Self),
+    Knockout(&'a KnockoutBounds, usize, &'a Self),
+}
+
+impl PrintAreas<'_> {
+    fn meets(&self, query: Rect) -> bool {
+        let mut remaining = KNOCKOUT_INTERSECTION_LIMIT;
+        self.meets_with_budget(query, &mut remaining)
+    }
+
+    fn meets_with_budget(&self, query: Rect, remaining: &mut usize) -> bool {
+        match *self {
+            Self::Sheet(rects) => rects.iter().any(|&rect| meets_rect(rect, query)),
+            Self::Clip(rect, parent) => meets_rect(rect, query) && parent.is_none_or(|p| p.meets_with_budget(rect.intersect(query), remaining)),
+            Self::Translated(offset, parent) => parent.meets_with_budget(query + offset, remaining),
+            Self::Knockout(lower, end, parent) => lower.index.meets(&lower.rects, end, query, parent, remaining, false),
+        }
+    }
+}
+
+fn meets_rect(rect: Rect, query: Rect) -> bool {
+    rect.intersect(query).area() > 0.0 || rect.contains_rect(query)
+}
+
+struct KnockoutBounds {
+    rects: Vec<(usize, Rect)>,
+    index: KnockoutIndex,
+}
+
+impl KnockoutBounds {
+    fn new(mut rects: Vec<(usize, Rect)>) -> Self {
+        let index = KnockoutIndex::build(&mut rects, 0);
+        Self { rects, index }
+    }
+}
+
+/// Spatially partitioned bounds with their earliest stacking position, shared by the knockout
+/// elements of a container. A query can skip whole branches above the element.
+struct KnockoutIndex {
+    bounds: Rect,
+    first: usize,
+    range: std::ops::Range<usize>,
+    children: Option<Box<[Self; 2]>>,
+}
+
+impl KnockoutIndex {
+    fn build(rects: &mut [(usize, Rect)], start: usize) -> Self {
+        let bounds = rects.iter().map(|&(_, rect)| rect).reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO);
+        let first = rects.iter().map(|&(order, _)| order).min().unwrap_or(usize::MAX);
+        let range = start..start + rects.len();
+        let children = if rects.len() > 8 {
+            let across = bounds.width() >= bounds.height();
+            let center = |r: &Rect| if across { r.x0 * 0.5 + r.x1 * 0.5 } else { r.y0 * 0.5 + r.y1 * 0.5 };
+            let mid = rects.len() / 2;
+            rects.select_nth_unstable_by(mid, |a, b| center(&a.1).total_cmp(&center(&b.1)));
+            let (left, right) = rects.split_at_mut(mid);
+            Some(Box::new([Self::build(left, start), Self::build(right, start + mid)]))
+        } else {
+            None
+        };
+        Self { bounds, first, range, children }
+    }
+
+    fn meets(&self, rects: &[(usize, Rect)], end: usize, query: Rect, parent: &PrintAreas<'_>, remaining: &mut usize, parent_checked: bool) -> bool {
+        if self.first >= end {
+            return false;
+        }
+        if !check_knockout_intersection(remaining) {
+            return true;
+        }
+        if !meets_rect(self.bounds, query) {
+            return false;
+        }
+        let clipped = self.bounds.intersect(query);
+        if (!parent_checked || clipped != query) && !parent.meets_with_budget(clipped, remaining) {
+            return false;
+        }
+        if let Some(children) = &self.children {
+            return children.iter().any(|child| child.meets(rects, end, clipped, parent, remaining, true));
+        }
+        rects[self.range.clone()].iter().any(|&(order, rect)| {
+            order < end
+                && (!check_knockout_intersection(remaining)
+                    || meets_rect(rect, clipped) && (rect.contains_rect(clipped) || parent.meets_with_budget(rect.intersect(clipped), remaining)))
+        })
+    }
+}
+
+const KNOCKOUT_INTERSECTION_LIMIT: usize = 4096;
+
+fn check_knockout_intersection(remaining: &mut usize) -> bool {
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    #[cfg(test)]
+    KNOCKOUT_INTERSECTIONS.with(|count| count.set(count.get() + 1));
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    static KNOCKOUT_INTERSECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The combined offset of visible effects that only translate their input.
+fn print_move(n: &Node) -> Option<Vec2> {
+    n.appearance.effects.iter().filter(|effect| effect.visible).try_fold(Vec2::ZERO, |offset, effect| {
+        if effect.id != "distort.transform" {
+            return None;
+        }
+        let (shift, copies) = vectorcraft_render::effects::transform_move(&effect.params)?;
+        (copies == 0).then_some(offset + shift)
+    })
+}
+
+fn translated_areas<'a>(areas: Option<&'a PrintAreas<'a>>, offset: Option<Vec2>) -> Option<PrintAreas<'a>> {
+    areas.zip(offset).filter(|(_, offset)| *offset != Vec2::ZERO).map(|(areas, offset)| PrintAreas::Translated(offset, areas))
+}
+
+/// Whether the PDF writer draws the art that `n` shows, its patterns' and symbols' included, as
+/// the document holds it: not generated by a live object or a brush, and in its own colors.
+fn draws_art_as_is(n: &Node) -> bool {
+    use NodeKind::{Compound, Group, Image, Layer, Path, SymbolInstance, Text};
+    matches!(n.kind, Layer { .. } | Group { .. } | Path { .. } | Compound { .. } | Text(_) | Image(_) | SymbolInstance { .. })
+        && !vectorcraft_brush::has_brush(n)
+        && !n
+            .appearance
+            .effects
+            .iter()
+            .chain(n.appearance.items.iter().flat_map(|i| i.effects()))
+            .any(|e| e.visible && !vectorcraft_doc::overprint::reshapes_only(&e.id))
+        && n.extras().symbol_overrides.is_empty()
+        && n.extras().repeater_color.is_none()
+        && !vectorcraft_doc::symbol_overrides::repaints(n)
 }
 
 impl<'a> Printed<'a> {
@@ -585,89 +898,199 @@ impl<'a> Printed<'a> {
             own: true,
             fonts: BTreeSet::new(),
             overflow: BTreeSet::new(),
+            ruby_omitted: BTreeSet::new(),
             symbols: BTreeSet::new(),
             patterns: BTreeSet::new(),
+            overridden: BTreeSet::new(),
             preflight: None,
+            check_ruby: false,
+            fallbacks: None,
+            images: None,
+            skip_overprints: None,
+            separations: false,
+            missing_image: false,
+            in_effect: false,
+            objects: HashSet::new(),
+            force_pattern_roots: false,
+            pixels: ImagePixels::All,
+            painting: true,
+            knockout: d.page_knockout,
+            mask_only: false,
+            raster_depth: None,
+            raster_inputs: None,
             owner: None,
+            hidden: HiddenArtwork::Omitted,
         }
+    }
+
+    fn state(&self) -> WalkState {
+        (self.painting, self.mask_only, self.in_effect, self.skip_overprints.is_some(), self.pixels)
     }
 
     /// Adds the fonts of `n` and its descendants that print, and the ids of those that don't fit
     /// while [`Printed::own`] is set: those whose bounds meet one of `areas`, or with `None` (in the
     /// art of a symbol, opacity mask, pattern or placed document, in brush pieces, or in a live
     /// object) all of them but those outside the clipping path of a clip group.
-    fn node(&mut self, n: &Node, areas: Option<&[Rect]>) {
+    fn node(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
         let previous = self.owner;
         if self.own {
             self.owner = Some(n.id);
         }
-        self.node_contents(n, areas);
+        self.node_contents(n, areas, false);
         self.owner = previous;
     }
 
-    fn node_contents(&mut self, n: &Node, areas: Option<&[Rect]>) {
-        if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+    fn node_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, force_root: bool) {
+        let written = match self.hidden {
+            HiddenArtwork::Omitted => false,
+            HiddenArtwork::PdfLayers => matches!(n.kind, NodeKind::Layer { .. }),
+            HiddenArtwork::Included => true,
+        };
+        if (!n.visible && !force_root && !written) || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+            return;
+        }
+        let painting = self.painting;
+        let knockout = self.knockout;
+        let in_effect = self.in_effect;
+        let overprints = self.skip_overprints;
+        if overprints.is_some() && !draws_art_as_is(n) {
+            self.skip_overprints = None;
+        }
+        self.in_effect |= self.images.is_some() && !super::rasterfx::raster_fx(n).is_empty();
+        self.knockout = n.knocks_out(knockout);
+        self.painting &= self.fallbacks.is_none() || n.opacity > 0.0;
+        if self.painting || self.preflight.is_some() {
+            self.visible_contents(n, areas);
+        }
+        self.painting = painting;
+        self.knockout = knockout;
+        self.in_effect = in_effect;
+        self.skip_overprints = overprints;
+    }
+
+    fn children(&mut self, children: &[Arc<Node>], areas: Option<&PrintAreas<'_>>) {
+        for child in children {
+            self.node(child, areas);
+        }
+        if !self.knockout || !self.painting || self.fallbacks.is_none() {
+            return;
+        }
+        // Like the output renderer, use a zero-opacity element's artwork as the knockout
+        // shape only when it can erase a lower element. Its own opacity mask is excluded.
+        let elements = Node::knockout_elements(children);
+        let knockout = |n: &Node| n.opacity <= 0.0 && !n.knockout_shape;
+        let Some(last) = elements.iter().rposition(|n| knockout(n)).filter(|&i| i > 0) else { return };
+        let lower = KnockoutBounds::new(
+            elements[..last]
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.opacity > 0.0)
+                .filter_map(|(i, n)| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).map(|b| (i, b)))
+                .filter(|(_, b)| b.area() > 0.0)
+                .collect(),
+        );
+        let preflight = self.preflight.take();
+        let old = std::mem::replace(&mut self.mask_only, true);
+        let overprints = self.skip_overprints.take();
+        for (order, n) in elements[..=last].iter().enumerate().skip(1) {
+            if knockout(n) && lower.index.first < order {
+                self.knockout_shape(n, &lower, order, areas);
+            }
+        }
+        self.mask_only = old;
+        self.skip_overprints = overprints;
+        self.preflight = preflight;
+    }
+
+    fn knockout_shape(&mut self, n: &Node, lower: &KnockoutBounds, order: usize, areas: Option<&PrintAreas<'_>>) {
+        let mut shape = n.clone().with_mask(None);
+        shape.opacity = 1.0;
+        let Some(bounds) = vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), &shape).filter(|b| b.area() > 0.0) else { return };
+        let clipped = PrintAreas::Clip(bounds, areas);
+        let overlap = PrintAreas::Knockout(lower, order, &clipped);
+        if clipped.meets(bounds) && overlap.meets(bounds) {
+            self.node(&shape, Some(&overlap));
+        }
+    }
+
+    fn overset_text_findings(&mut self, n: &Node, area: &PrintAreas<'_>) {
+        if !(self.preflight.is_some() || self.check_ruby) {
+            return;
+        }
+        let NodeKind::Text(t) = &n.kind else { return };
+        if !n.geometric_bounds().is_some_and(|bounds| area.meets(bounds)) {
+            return;
+        }
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        if let (Some(report), Some(owner)) = (&mut self.preflight, self.owner) {
+            if layout.overflow {
+                report.overflow.insert(owner);
+            }
+            if layout.ruby_omitted {
+                report.ruby_omitted.insert(owner);
+            }
+        }
+        if self.check_ruby && layout.ruby_omitted {
+            self.ruby_omitted.insert(self.owner.unwrap_or(n.id));
+        }
+    }
+
+    fn visible_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
+        // Separations hide inkless images along with their opacity masks.
+        if self.separations
+            && self.skip_overprints.is_some()
+            && let NodeKind::Image(im) = &n.kind
+            && self.skips_image(n, Self::image_colorized(n, self.d.image_blob(&self.d.shown_image(n, im))))
+        {
             return;
         }
         // A layer or group with effects, fills or strokes of its own prints where they paint (moved,
         // shadowed…), drawn from its members' shapes.
         let moved = vectorcraft_render::effects::has_container_appearance(n);
-        let open = !moved && matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. });
+        let container_clip = match &n.kind {
+            NodeKind::Layer { clip, .. } | NodeKind::Group { clip, .. } => Some(*clip),
+            _ => None,
+        };
+        let open = !moved && container_clip == Some(false);
+        let bounds = (!open && (areas.is_some() || container_clip == Some(true)))
+            .then(|| vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n))
+            .flatten();
         if let Some(a) = areas
             && !open
-            && !self.meets(n, a)
+            && !bounds.is_some_and(|b| a.meets(b))
         {
-            // An entirely overset frame paints nothing, but is still a delivery problem. Keep
-            // the export walk unchanged; only preflight checks the frame itself in this case.
-            if let (Some(p), Some(owner), NodeKind::Text(t)) = (&mut self.preflight, self.owner, &n.kind)
-                && n.geometric_bounds().is_some_and(|b| a.iter().any(|r| r.intersect(b).area() > 0.0 || r.contains_rect(b)))
-                && vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).overflow
-            {
-                p.overflow.insert(owner);
-            }
+            // Overset text paints nothing, but retain its output findings without recursing.
+            self.overset_text_findings(n, a);
             return;
+        }
+        // A hidden clipping path only shapes what it clips.
+        if self.images.is_some() && self.painting && self.pixels != ImagePixels::None {
+            self.objects.insert(n.id);
         }
         // The art that its opacity mask, pattern paints and brushed strokes draw.
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
-        let (runs, overflows) = match &n.kind {
-            NodeKind::Text(t) => drawn_runs(t),
-            _ => (vec![], false),
+        let (runs, overflows, ruby_omitted) = match &n.kind {
+            NodeKind::Text(t) => drawn_runs(t, (self.preflight.is_some() || self.check_ruby) && !t.ruby.is_empty()),
+            _ => (vec![], false, false),
         };
-        let items: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| paints(i)).collect();
-        let ruby = match &n.kind {
-            NodeKind::Text(t) => ruby_runs(t),
-            _ => HashSet::new(),
-        };
-        let run_patterns = runs.iter().flat_map(|r| match &n.kind {
-            NodeKind::Text(t) => Some(drawn_run_paints(t, &ruby, r)),
-            _ => None,
-        });
-        let patterns: Vec<&str> = items.iter().map(|i| i.paint()).chain(run_patterns.flatten()).filter_map(pattern_name).collect();
+        let own_paint = n.appearance.items.iter().any(|i| paints(i) && !i.paint().is_none());
+        let paint = PaintArt { patterns: printed_patterns(n, &runs), graphics: vectorcraft_render::effects::shown_graphic_symbols(self.d, n) };
+        let frame = PaintArt { patterns: type_path_patterns(n), graphics: type_path_graphic_symbols(self.d, n) };
         let brushed = vectorcraft_brush::has_brush(n);
-        if (mask.is_some() || !patterns.is_empty() || brushed) && areas.is_none_or(|a| !open || self.meets(n, a)) {
-            if let Some(m) = mask {
-                self.art(&m.art);
-            }
-            let d = self.d;
-            for name in patterns {
-                if self.patterns.insert(name.to_string())
-                    && let Some(p) = d.pattern(name)
-                {
-                    for art in &p.art {
-                        self.art(art);
-                    }
-                }
-            }
-            // The pieces its brushes draw along the path (art and pattern brushes leave type out).
-            if brushed {
-                for piece in vectorcraft_brush::node_pieces(d, n).unwrap_or_default() {
-                    self.art(&piece);
-                }
-            }
+        if (mask.is_some() || !paint.is_empty() || !frame.is_empty() || brushed) && areas.is_none_or(|a| !open || self.meets(n, a)) {
+            self.drawn_art(n, mask.map(|m| &*m.art), &paint, &frame, brushed);
         }
         match &n.kind {
             NodeKind::Text(t) => {
-                if overflows && self.own {
+                if ruby_omitted {
+                    if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
+                        p.ruby_omitted.insert(owner);
+                    }
+                    if self.check_ruby {
+                        self.ruby_omitted.insert(n.id);
+                    }
+                }
+                if overflows && self.own && !self.mask_only {
                     self.overflow.insert(n.id);
                 }
                 if overflows && let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
@@ -676,7 +1099,7 @@ impl<'a> Printed<'a> {
                 let file = in_file_fonts(t);
                 for r in runs {
                     // Drawn in a font its file carried: printed as the file drew it.
-                    if !file.contains(&(r.style.font_family.as_str(), r.style.font_style.as_str())) {
+                    if !self.mask_only && !file.contains(&(r.style.font_family.as_str(), r.style.font_style.as_str())) {
                         let fonts = run_fonts(r);
                         if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
                             for font in &fonts {
@@ -691,45 +1114,311 @@ impl<'a> Printed<'a> {
                     }
                 }
             }
-            NodeKind::Image(_) => {
-                if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
-                    p.images.entry(n.id).or_insert(owner);
+            NodeKind::Image(im) => self.record_image(n, &self.d.shown_image(n, im)),
+            // An instance whose overrides change its symbol's art draws that changed art.
+            NodeKind::SymbolInstance { symbol, .. } if !n.extras().symbol_overrides.is_empty() => {
+                // Each set of overrides of a symbol is walked once, so nested instances stay bounded.
+                let overrides = format!("{:?} {:?}", n.extras().symbol_overrides, n.extras().repeater_color);
+                if self.overridden.insert((symbol.clone(), overrides, self.state()))
+                    && let Some(s) = self.boxes.symbol(symbol)
+                {
+                    let art = vectorcraft_doc::symbol_overrides::instance_art(&s.art, n);
+                    let own = std::mem::replace(&mut self.own, false);
+                    self.node_contents(&art, None, true);
+                    self.own = own;
                 }
             }
             NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol),
             NodeKind::PlacedDocument(p) => {
+                if let Some(depth) = self.raster_depth {
+                    self.rasterized_placement(p, depth);
+                    return;
+                }
                 if let (Some(report), Some(owner)) = (&mut self.preflight, self.owner) {
                     report.images.entry(n.id).or_insert(owner);
                 }
-                for art in p.art(n) {
-                    self.art(&art);
+                // The sheet is in output coordinates, while the placed children are still in
+                // their original positions. Translate the sheet back for simple moves. Other
+                // effects can change the children independently, so keep the outer bounds test.
+                let offset = print_move(n);
+                let shifted = translated_areas(areas, offset);
+                let areas = offset.and(shifted.as_ref().or(areas));
+                let own = std::mem::replace(&mut self.own, false);
+                for art in p.art_in(n, Some(self.d)) {
+                    self.node(&art, areas);
                 }
+                self.own = own;
             }
-            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } if !moved => {
-                // Each object prints where it lies, inside the clipping path of a clip group.
-                let clipped = match (clip, areas) {
-                    (false, _) => None,
-                    (true, Some(a)) => Some(self.clip(n, a)),
-                    (true, None) => vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).map(|c| vec![c]),
-                };
-                for c in children {
-                    self.node(c, clipped.as_deref().or(areas));
+            NodeKind::Blend { children, spec } => {
+                // The steps can draw type of hidden keys and of hidden objects in the keys.
+                if self.hidden != HiddenArtwork::Included {
+                    let own = std::mem::replace(&mut self.own, false);
+                    vectorcraft_doc::blend::blend_steps_from_hidden(children, spec, |step| {
+                        self.step_images(&step);
+                        self.node_contents(&step, None, false);
+                    });
+                    self.own = own;
+                }
+                self.children(children, None);
+            }
+            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
+                let offset = print_move(n);
+                // A hidden clipping path still clips, with its type's glyph outlines.
+                let hidden_clip = children.first().filter(|c| *clip && !c.visible && self.hidden != HiddenArtwork::Included);
+                if moved && (own_paint || offset.is_none()) {
+                    if let Some(c) = hidden_clip {
+                        self.clip_fonts(c);
+                    }
+                    self.children(children, None);
+                    return;
+                }
+                let shifted = translated_areas(areas, offset);
+                let areas = shifted.as_ref().or(areas);
+                // The measured bounds include the move. Bring them back to child coordinates
+                // so the clip is intersected before the query is translated to its parent.
+                let clipped = bounds.filter(|_| *clip).map(|bounds| PrintAreas::Clip(bounds + -offset.unwrap_or(Vec2::ZERO), areas));
+                let areas = clipped.as_ref().or(areas);
+                if *clip && let Some((mask, rest)) = children.split_first() {
+                    match hidden_clip {
+                        Some(c) => self.clip_fonts(c),
+                        None => self.node(mask, areas),
+                    }
+                    self.children(rest, areas);
+                } else {
+                    self.children(children, areas);
                 }
             }
             _ => {
-                for c in n.children().map(Vec::as_slice).unwrap_or_default() {
-                    self.node(c, None);
-                }
+                self.children(n.children().map(Vec::as_slice).unwrap_or_default(), None);
             }
         }
     }
 
+    fn rasterized_placement(&mut self, p: &vectorcraft_doc::PlacedDocument, depth: usize) {
+        let Some(blob) = self.d.images.get(&p.key) else { return };
+        use vectorcraft_render::placed_document::{ExactPlacedArt, exact_placed_art};
+
+        let (read, saved_preview) = match exact_placed_art(p, blob, depth) {
+            Some(ExactPlacedArt::Document { read, saved_preview }) => (read, saved_preview),
+            Some(ExactPlacedArt::Preview(_)) => return self.record_rasterized_placed_preview(&p.key, depth),
+            None => return,
+        };
+        if p.art_xf(read.frame).is_none_or(|m| {
+            let scale = m.determinant().abs().sqrt();
+            !scale.is_finite() || scale <= 1e-12
+        }) {
+            return;
+        }
+        if saved_preview {
+            return self.record_rasterized_placed_preview(&p.key, depth);
+        }
+        // Exact bitmap drawing enters the file with its own resources and prepared child reads.
+        let _reads = read.doc.use_prepared_placed_reads();
+        let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
+        let mut inner = Printed::new(&read.doc);
+        inner.fallbacks = Some(PrintedFallbacks::default());
+        inner.mask_only = true;
+        inner.knockout = self.knockout;
+        inner.raster_depth = Some(depth + 1);
+        inner.node(&read.art, None);
+        if let (Some(out), Some(inside)) = (&mut self.fallbacks, inner.fallbacks) {
+            let prefix = vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+            let qualified = |key: String| format!("{prefix}{}/{key}", p.key);
+            out.images.extend(inside.images.into_iter().map(qualified));
+            out.image_read_limit.extend(inside.image_read_limit.into_iter().map(qualified));
+            out.placed.extend(inside.placed.into_iter().map(qualified));
+            out.placed_read_limit.extend(inside.placed_read_limit.into_iter().map(qualified));
+        }
+    }
+
+    fn record_rasterized_placed_preview(&mut self, key: &str, depth: usize) {
+        if let Some(out) = &mut self.fallbacks {
+            if depth >= vectorcraft_doc::placed_document::MAX_DEPTH || self.d.placed_preview_hit_read_limit(key) {
+                out.placed_read_limit.insert(key.to_owned());
+            } else {
+                out.placed.insert(key.to_owned());
+            }
+        }
+    }
+
+    /// Records for the preflight the images and placed documents that `step` of a blend shows, under
+    /// the ids of the ones in the keys that it copies. A clipping path hides none of them: one that
+    /// it hides in this step can show in the steps between.
+    fn step_images(&mut self, step: &Node) {
+        let (Some(report), Some(owner)) = (&mut self.preflight, self.owner) else { return };
+        if !step.visible {
+            return;
+        }
+        if matches!(step.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) {
+            report.images.entry(step.id).or_insert(owner);
+        }
+        for c in step.children().into_iter().flatten() {
+            self.step_images(c);
+        }
+    }
+
+    fn image_colorized(n: &Node, blob: Option<&ImageBlob>) -> bool {
+        matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. })) && blob.is_none_or(ImageBlob::takes_colorize)
+    }
+
+    fn skips_image(&self, n: &Node, colorized: bool) -> bool {
+        !self.in_effect && !n.is_distorted_image() && colorized && self.skip_overprints.is_some_and(|omits| omits(n))
+    }
+
+    fn record_image(&mut self, n: &Node, im: &ImageObject) {
+        let blob = self.d.image_blob(im);
+        let colorized = Self::image_colorized(n, blob);
+        let skipped = self.skips_image(n, colorized);
+        if self.painting
+            && im.link.is_none()
+            && let Some(inputs) = &mut self.raster_inputs
+        {
+            inputs.insert(im.key.clone());
+        }
+        if self.painting
+            && self.pixels == ImagePixels::All
+            && let Some(images) = &mut self.images
+        {
+            if let Some(blob) = blob.filter(|_| !skipped) {
+                let printed = images.entry(Arc::as_ptr(&blob.bytes) as usize).or_insert_with(|| PrintedImage {
+                    blob: blob.clone(),
+                    in_effect: false,
+                    colorized: false,
+                });
+                printed.in_effect |= self.in_effect;
+                printed.colorized |= colorized && !self.in_effect;
+            } else if !skipped {
+                self.missing_image = true;
+            }
+        }
+        if self.painting
+            && let Some(fallbacks) = &mut self.fallbacks
+        {
+            if self.d.placed_preview_hit_read_limit(&im.key) {
+                fallbacks.placed_read_limit.insert(im.key.clone());
+            } else if self.d.is_placed_preview(&im.key) {
+                fallbacks.placed.insert(im.key.clone());
+            } else if im.link.is_some() && self.d.image_blob(im).is_some_and(ImageBlob::is_proxy) {
+                if self.d.image_preview_hit_read_limit(&im.key) {
+                    fallbacks.image_read_limit.insert(im.key.clone());
+                } else {
+                    fallbacks.images.insert(im.key.clone());
+                }
+            }
+        }
+        if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
+            p.images.entry(n.id).or_insert(owner);
+        }
+    }
+
+    /// Adds the fonts of the art `n` draws besides its own shapes: its opacity mask, the art of its
+    /// paints and of those of its frame or path of type, and the pieces its brushes draw.
+    fn drawn_art(&mut self, n: &Node, mask: Option<&Node>, paint: &PaintArt<'_>, frame: &PaintArt<'_>, brushed: bool) {
+        if let Some(m) = mask {
+            let own = std::mem::replace(&mut self.own, false);
+            let overprints = self.skip_overprints.take();
+            self.node_contents(m, None, true);
+            self.skip_overprints = overprints;
+            self.own = own;
+        }
+        self.paint_art(paint);
+        if !frame.is_empty() {
+            // The frame or path of type has raster effects of its own.
+            let in_effect = self.in_effect;
+            self.in_effect |= self.images.is_some() && n.type_path_shape().is_some_and(|shape| !super::rasterfx::raster_fx(&shape).is_empty());
+            self.paint_art(frame);
+            self.in_effect = in_effect;
+        }
+        // The pieces its brushes draw along the path (art and pattern brushes leave type out).
+        if brushed {
+            for piece in vectorcraft_brush::node_pieces(self.d, n).unwrap_or_default() {
+                self.art(&piece);
+            }
+        }
+    }
+
+    /// Adds the art of the patterns and symbols of `paint` that the walk hasn't been through yet.
+    fn paint_art(&mut self, paint: &PaintArt<'_>) {
+        let d = self.d;
+        let pixels = self.pixels;
+        if pixels == ImagePixels::InPatterns {
+            self.pixels = ImagePixels::All;
+        }
+        for &name in &paint.patterns {
+            if self.patterns.insert((name.to_string(), self.state()))
+                && let Some(p) = d.pattern(name)
+            {
+                let own = std::mem::replace(&mut self.own, false);
+                for art in &p.art {
+                    self.node_contents(art, None, self.force_pattern_roots && !self.in_effect);
+                }
+                self.own = own;
+            }
+        }
+        // The symbols on the faces of 3D effects. The PDF writer omits none of their images.
+        let overprints = self.skip_overprints.take();
+        self.pixels = pixels.max(ImagePixels::InPatterns);
+        for name in &paint.graphics {
+            self.symbol(name);
+        }
+        self.pixels = pixels;
+        self.skip_overprints = overprints;
+    }
+
+    /// Adds the fonts whose glyph outlines `n` clips to as a hidden clipping path: its own type,
+    /// the clipping path of a clip group, or the visible members of another group or layer.
+    /// [`Node::clip_shapes`] expands live objects before outlining them, so count their type
+    /// conservatively without expanding them here.
+    fn clip_fonts(&mut self, n: &Node) {
+        match &n.kind {
+            NodeKind::Text(t) => self.text_fonts(t),
+            NodeKind::Group { children, clip: true } => {
+                if let Some(c) = children.first() {
+                    self.clip_fonts(c);
+                }
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                for c in children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible) {
+                    self.clip_fonts(c);
+                }
+            }
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+                let own = std::mem::replace(&mut self.own, false);
+                let pixels = std::mem::replace(&mut self.pixels, ImagePixels::None);
+                self.node_contents(n, None, true);
+                self.pixels = pixels;
+                self.own = own;
+            }
+            _ => {}
+        }
+    }
+
+    /// Adds the fonts used to outline the drawn runs of a hidden clipping path, excluding fonts
+    /// carried by its file.
+    fn text_fonts(&mut self, t: &TextObject) {
+        if self.mask_only {
+            return;
+        }
+        let file = in_file_fonts(t);
+        let (runs, ..) = drawn_runs(t, false);
+        let fonts: Vec<UsedFont> =
+            runs.into_iter().filter(|r| !file.contains(&(r.style.font_family.as_str(), r.style.font_style.as_str()))).flat_map(run_fonts).collect();
+        if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
+            for font in &fonts {
+                p.fonts.entry(font.clone()).or_default().insert(owner);
+            }
+        }
+        self.fonts.extend(fonts);
+    }
+
     /// Adds the fonts of symbol `name`'s art, the first time it is shown.
     fn symbol(&mut self, name: &str) {
-        if self.symbols.insert(name.to_string())
+        if self.symbols.insert((name.to_string(), self.state()))
             && let Some(s) = self.boxes.symbol(name)
         {
-            self.art(&s.art);
+            let own = std::mem::replace(&mut self.own, false);
+            self.node_contents(&s.art, None, true);
+            self.own = own;
         }
     }
 
@@ -743,35 +1432,66 @@ impl<'a> Printed<'a> {
     }
 
     /// Whether what `n` paints, its effects applied, meets one of `areas`.
-    fn meets(&self, n: &Node, areas: &[Rect]) -> bool {
-        vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n)
-            .is_some_and(|b| areas.iter().any(|r| b.intersect(*r).area() > 0.0 || r.contains_rect(b)))
+    fn meets(&self, n: &Node, areas: &PrintAreas<'_>) -> bool {
+        vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).is_some_and(|b| areas.meets(b))
     }
+}
 
-    /// The parts of `areas` inside the bounds of clip group `n` (its clipping path's).
-    fn clip(&self, n: &Node, areas: &[Rect]) -> Vec<Rect> {
-        let Some(c) = vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n) else { return areas.to_vec() };
-        areas.iter().filter(|r| c.intersect(**r).area() > 0.0 || r.contains_rect(c)).map(|r| r.intersect(c)).collect()
+/// The appearance of the type path `n` draws. Type in perspective draws no type path.
+fn drawn_type_path_appearance(n: &Node) -> Option<&vectorcraft_doc::Appearance> {
+    match &n.kind {
+        NodeKind::Text(t) if n.extras().perspective.is_none() => t.type_path_appearance(),
+        _ => None,
     }
+}
+
+/// The symbols that the shown 3D effects of the type path of `n` draw on faces the viewer sees.
+fn type_path_graphic_symbols(d: &Document, n: &Node) -> Vec<String> {
+    use vectorcraft_render::effects::{appearance_graphic_symbols, shown_graphic_symbols};
+    let named = drawn_type_path_appearance(n).is_some_and(|a| !appearance_graphic_symbols(a).is_empty());
+    n.type_path_shape().filter(|_| named).map_or_else(Vec::new, |frame| shown_graphic_symbols(d, &frame))
 }
 
 /// The runs of `t` that print, and whether its text doesn't fit: all of them, or of area type and
 /// type on a path that don't fit, the runs that their layout draws glyphs or inline graphics of.
-fn drawn_runs(t: &vectorcraft_doc::TextObject) -> (Vec<&TextRun>, bool) {
-    let drawn: Option<BTreeSet<usize>> = (!matches!(t.kind, TextKind::Point))
-        .then(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t))
-        .filter(|lay| lay.overflow)
-        .map(|lay| lay.glyphs.iter().map(|g| g.run).chain(lay.inlines.iter().map(|i| i.run)).collect());
+fn drawn_runs(t: &vectorcraft_doc::TextObject, check_ruby: bool) -> (Vec<&TextRun>, bool, bool) {
+    if matches!(t.kind, TextKind::Point) && !check_ruby {
+        return (t.runs.iter().collect(), false, false);
+    }
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let ruby_omitted = layout.ruby_omitted;
+    let drawn: Option<BTreeSet<usize>> = (!matches!(t.kind, TextKind::Point) && layout.overflow)
+        .then(|| layout.glyphs.iter().map(|g| g.run).chain(layout.inlines.iter().map(|i| i.run)).collect());
     let runs = t.runs.iter().enumerate().filter(|(i, _)| drawn.as_ref().is_none_or(|d| d.contains(i))).map(|(_, r)| r).collect();
-    (runs, drawn.is_some())
+    (runs, drawn.is_some(), ruby_omitted)
 }
 
 /// What an export that draws type (as outlines, embedded fonts or pixels) says when `d` uses font
 /// families that aren't available (their type is drawn in the fallback font, not the font it
 /// names) or styles that its family doesn't have (the closest style is drawn). Type drawn in a
 /// font its file carried isn't substituted.
-pub(super) fn substitution_warning(d: &Document) -> Option<String> {
-    substitution_warning_of(fonts_of(d, &[], true))
+/// Only the type the export writes counts, found on `layers` over `areas` (document space; `None`:
+/// the whole of them) as [`printed_art`] finds it for Print: visible type that isn't on a template
+/// layer, with the type of the opacity masks, patterns, brushes and symbols that art draws.
+/// `hidden` names the hidden objects the export writes anyway: hidden layers alone, or every hidden
+/// object.
+pub(super) fn substitution_warning(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, hidden: HiddenArtwork) -> Option<String> {
+    let mut walk = Printed::new(d);
+    walk.hidden = hidden;
+    walk.children(layers, areas.map(PrintAreas::Sheet).as_ref());
+    substitution_warning_of(walk.fonts)
+}
+
+/// The fonts that [`substitution_warning`] counts for a PSD of `area`: the type of its merged image
+/// and of `art`, what its layer records draw ([`vectorcraft_render::encode::psd::LayerReport::art`]),
+/// those of hidden layers and objects included.
+pub(super) fn psd_fonts(d: &Document, area: Rect, art: &[Arc<Node>]) -> BTreeSet<UsedFont> {
+    let mut walk = Printed::new(d);
+    let area = [area];
+    let areas = PrintAreas::Sheet(&area);
+    walk.children(&d.layers, Some(&areas));
+    walk.children(art, Some(&areas));
+    walk.fonts
 }
 
 /// The families and styles of the runs of `t` drawn in a font its file carried
@@ -784,7 +1504,7 @@ fn in_file_fonts(t: &vectorcraft_doc::TextObject) -> Vec<(&str, &str)> {
 
 /// [`substitution_warning`] for type set in `fonts`.
 pub(super) fn substitution_warning_of(fonts: BTreeSet<UsedFont>) -> Option<String> {
-    substitutions(fonts, ("were written", "was drawn"))
+    substitutions(vectorcraft_text::FontDb::global(), fonts, ("were written", "was drawn"))
 }
 
 /// The font (family, style, version) of character style `st`.
@@ -796,32 +1516,40 @@ pub(super) fn font_of(st: &vectorcraft_doc::CharStyle) -> UsedFont {
 /// fonts they set type in (`fonts`) don't draw it: the family isn't available (the fallback font
 /// is drawn) or doesn't have that style (its closest style is drawn). `None` when all draw it.
 pub(super) fn set_font_warning(fonts: BTreeSet<UsedFont>) -> Option<String> {
-    substitutions(fonts, ("are drawn", "is drawn"))
+    substitutions(vectorcraft_text::FontDb::global(), fonts, ("are drawn", "is drawn"))
 }
 
 /// The warning for type set in `fonts`, with the verbs `written` and `drawn` (an export's are
 /// `were written` and `was drawn`).
-fn substitutions(fonts: BTreeSet<UsedFont>, (written, drawn): (&str, &str)) -> Option<String> {
-    let db = vectorcraft_text::FontDb::global();
-    let mut missing: Vec<String> = Vec::new();
+fn substitutions(db: &vectorcraft_text::FontDb, fonts: BTreeSet<UsedFont>, (written, drawn): (&str, &str)) -> Option<String> {
+    let mut missing: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut undrawn = BTreeSet::new();
     let mut styles: BTreeSet<String> = BTreeSet::new();
     for (family, style, _) in fonts {
         match db.resolve(&family, &style) {
-            None | Some((_, vectorcraft_text::FontMatch::Missing)) => missing.push(family),
+            None => {
+                undrawn.insert(family);
+            }
+            Some((face, vectorcraft_text::FontMatch::Missing)) => {
+                missing.entry((face.family.clone(), face.style.clone())).or_default().insert(family);
+            }
             Some((face, vectorcraft_text::FontMatch::Style)) => {
                 styles.insert(format!("{family} {style} {drawn} in {} {}", face.family, face.style));
             }
             Some(_) => {}
         }
     }
-    // Sorted by family: its styles and versions are neighbours.
-    missing.dedup();
     let mut parts = Vec::new();
-    if !missing.is_empty() {
+    for ((family, style), names) in missing {
         parts.push(format!(
-            "fonts that aren't available {written} in the fallback font, {}: {} (install them, or replace them with Find Font)",
-            vectorcraft_text::FALLBACK_FAMILY,
-            missing.join(", ")
+            "fonts that aren't available {written} in the fallback font, {family} {style}: {} (install them, or replace them with Find Font)",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !undrawn.is_empty() {
+        parts.push(format!(
+            "fonts that aren't available could not be drawn: {} (install them, or replace them with Find Font)",
+            undrawn.into_iter().collect::<Vec<_>>().join(", ")
         ));
     }
     if !styles.is_empty() {
@@ -850,6 +1578,11 @@ fn fonts(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 impl Session {
+    /// Report unavailable fonts and styles used to draw these runs, including composite font parts.
+    pub fn text_font_warning(runs: &[TextRun]) -> Option<String> {
+        set_font_warning(runs.iter().flat_map(run_fonts).collect())
+    }
+
     /// List the fonts in the document, or in the given objects and their symbols.
     pub fn font_inventory(&self, selected: Option<&[NodeId]>) -> Result<Value> {
         font_inventory(self, selected)
@@ -931,12 +1664,16 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     let masked: Vec<(NodeId, bool)> = masked.into_iter().map(|id| (id, true)).collect();
     texts.extend(mask_texts(d, &masked).into_iter().map(|(_, t, _)| t));
     texts.extend(resource_texts(d, resources.as_ref()).into_iter().map(|(_, t, _)| t));
-    // Each font's runs, objects and the text of its runs.
-    let mut found: BTreeMap<UsedFont, (usize, usize, Vec<&str>)> = BTreeMap::new();
+    // Each font's runs, objects, the text of its runs, and the characters they are drawn in (in the
+    // numeral system, All Caps and Small Caps) by the font that draws them: the font itself, or a
+    // composite font's parts.
+    let font_of = |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone());
+    type Drawn = BTreeMap<UsedFont, BTreeSet<char>>;
+    let mut found: BTreeMap<UsedFont, (usize, usize, Vec<&str>, Drawn)> = BTreeMap::new();
     for t in texts {
         let mut seen = BTreeSet::new();
         for r in &t.runs {
-            let font = (r.style.font_family.clone(), r.style.font_style.clone(), r.style.font_version.clone());
+            let font = font_of(&r.style);
             let e = found.entry(font.clone()).or_default();
             e.0 += 1;
             e.2.push(&r.text);
@@ -944,29 +1681,55 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
                 e.1 += 1;
             }
         }
+        // Layout splits composite type by part, then shapes the runs.
+        let split = db.composite_split(t);
+        let (split_runs, from) = split.as_ref().map_or((&t.runs, None), |(split, from)| (&split.runs, Some(from)));
+        let clusters = vectorcraft_text::drawn_clusters(split_runs);
+        let mut capitals = clusters.into_iter().flat_map(|(len, capitals)| std::iter::repeat_n(capitals, len));
+        for (i, r) in split_runs.iter().enumerate() {
+            let Some(named) = t.runs.get(from.map_or(i, |from| from.get(i).copied().unwrap_or(i))) else { continue };
+            let drawn = found.entry(font_of(&named.style)).or_default().3.entry(font_of(&r.style)).or_default();
+            for (c, capital) in r.text.chars().zip(capitals.by_ref()) {
+                // An inline graphic is drawn without a glyph.
+                if r.inline.is_some() || c.is_whitespace() {
+                    continue;
+                }
+                for c in vectorcraft_text::drawn_chars(c.encode_utf8(&mut [0; 4]), r.style.digits) {
+                    if capital {
+                        drawn.extend(c.to_uppercase());
+                    } else {
+                        drawn.insert(c);
+                    }
+                }
+            }
+        }
     }
+    // The face type is set in: the version it names when that one is installed.
+    let face_of = |(family, style, version): &UsedFont| {
+        db.resolve(family, style).map(|(f, m)| (db.face_version(family, style, version.as_deref()).unwrap_or(f), m))
+    };
     let list: Vec<Value> = found
         .into_iter()
-        .map(|((family, style, version), (runs, objects, texts))| {
-            // The face the type is set in: the version it names when that one is installed.
-            let mut resolved = db.resolve(&family, &style).map(|(f, m)| (db.face_version(&family, &style, version.as_deref()).unwrap_or(f), m));
-            let (status, lacking) = match db.composite_coverage(&family, &texts) {
+        .map(|(font, (runs, objects, texts, drawn))| {
+            let lacking: BTreeSet<char> = drawn
+                .into_iter()
+                .flat_map(|(font, chars)| {
+                    let face = face_of(&font);
+                    chars.into_iter().filter(move |c| !face.as_ref().is_some_and(|(f, _)| f.covers(*c)))
+                })
+                .collect();
+            let mut resolved = face_of(&font);
+            let (family, style, version) = font;
+            let status = match db.composite_coverage(&family, &texts) {
                 // A composite font: each character is drawn by the font of the part it falls in, and
                 // the row names the face of the first part that isn't there as named.
                 Some(c) => {
                     if c.status != vectorcraft_text::FontMatch::Exact {
                         resolved = c.face.map(|f| (f, c.status));
                     }
-                    (c.status, c.lacking)
+                    c.status
                 }
-                None => {
-                    let status = resolved.as_ref().map(|(_, m)| *m).unwrap_or(vectorcraft_text::FontMatch::Missing);
-                    let mut lacking: Vec<char> = texts.concat().chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect();
-                    lacking.sort_unstable();
-                    lacking.dedup();
-                    lacking.retain(|c| !resolved.as_ref().is_some_and(|(f, _)| f.covers(*c)));
-                    (status, lacking)
-                }
+                None => resolved.as_ref().map(|(_, m)| *m).unwrap_or(vectorcraft_text::FontMatch::Missing),
             };
             let mut row = json!({
                 "family": family, "style": style, "runs": runs, "objects": objects,
@@ -1000,13 +1763,14 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     // composite font as its own name.
     let composite = db.composite_font(&tf).is_some();
     let Some(tf) = db.stored_family(&tf, ts.as_deref().unwrap_or("Regular")) else {
-        return Err(bad(C, format!("font family `{tf}` is not available")));
+        return Err(font_unavailable(C, format!("font family `{tf}` is not available")));
     };
     let matches = |st: &vectorcraft_doc::CharStyle| {
         st.font_family.eq_ignore_ascii_case(&ff) && fs.as_ref().is_none_or(|x| st.font_style.eq_ignore_ascii_case(x))
     };
     // The style a matching run is set in after the change, or `None` when the run doesn't match or
-    // is already set in that family and style with no version or Variable Font settings.
+    // is already set in that family and style with no kept PostScript name, version, or Variable
+    // Font settings.
     let new_style = |st: &vectorcraft_doc::CharStyle| {
         if !matches(st) {
             return None;
@@ -1015,7 +1779,8 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         // parts name their own styles: the run keeps its style).
         let closest = || if composite { None } else { db.face(&tf, &st.font_style).map(|f| f.style.clone()) };
         let style = ts.clone().or_else(closest).unwrap_or_else(|| st.font_style.clone());
-        (st.font_family != tf || st.font_style != style || st.font_version.is_some() || !st.font_axes.is_empty()).then_some(style)
+        (st.font_family != tf || st.font_style != style || st.font_postscript.is_some() || st.font_version.is_some() || !st.font_axes.is_empty())
+            .then_some(style)
     };
     // Only text the Selection tool can reach changes: not hidden or locked, in a hidden or locked
     // group or layer, or on a locked artboard. The text left in the font is counted. The type in
@@ -1048,8 +1813,9 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
                     if let Some(style) = new_style(&r.style) {
                         r.style.font_family = tf.clone();
                         r.style.font_style = style;
-                        // Another font: none of the old one's versions or Variable Font settings.
+                        // Clear the old font's version, PostScript name, and Variable Font settings.
                         r.style.font_version = None;
+                        r.style.font_postscript = None;
                         r.style.font_axes.clear();
                         set.extend(run_fonts(r));
                         changed = true;
@@ -1218,15 +1984,18 @@ impl FontScope {
     }
 }
 
-fn font_list(_: &mut Session, p: &Value) -> Result<Value> {
+fn font_list(s: &mut Session, p: &Value) -> Result<Value> {
     let db = vectorcraft_text::FontDb::global();
-    match str_param(p, "family") {
+    let _fonts = super::compositefonts::lend_active(s, db);
+    let result = match str_param(p, "family") {
         Some(family) => {
             if !db.has_family(family) {
-                return Err(bad("text.fontList", format!("font family `{family}` is not available")));
+                return Err(font_unavailable("text.fontList", format!("font family `{family}` is not available")));
             }
-            // The name as the font spells it.
-            let name = db.family_list().iter().find(|f| f.eq_ignore_ascii_case(family)).cloned().unwrap_or_else(|| family.to_string());
+            // The name as the font spells it, a composite font's before an installed font's.
+            let composite = db.composite_font(family).map(|f| f.name.clone());
+            let installed = || db.family_list().iter().find(|f| f.eq_ignore_ascii_case(family)).cloned();
+            let name = composite.or_else(installed).unwrap_or_else(|| family.to_string());
             let styles = db.styles(family);
             let style = str_param(p, "style").map(str::to_string).or_else(|| styles.first().cloned()).unwrap_or_else(|| "Regular".into());
             let axes: Vec<Value> = db
@@ -1243,18 +2012,44 @@ fn font_list(_: &mut Session, p: &Value) -> Result<Value> {
                         .collect()
                 })
                 .unwrap_or_default();
-            Ok(json!({ "family": name, "styles": styles, "axes": axes }))
+            json!({ "family": name, "styles": styles, "axes": axes })
         }
-        None => Ok(json!({ "families": *db.menu_family_list() })),
+        None => json!({ "families": *db.menu_family_list() }),
+    };
+    Ok(with_font_folder_warnings(result, vectorcraft_text::font_folder_warnings()))
+}
+
+fn with_font_folder_warnings(mut result: Value, warnings: Vec<String>) -> Value {
+    if !warnings.is_empty()
+        && let Some(object) = result.as_object_mut()
+    {
+        object.insert("warnings".into(), json!(warnings));
     }
+    result
+}
+
+/// `message` followed by each of `warnings`, in order, each after "; "; `message` alone when there are none.
+fn append_font_folder_warnings(mut message: String, warnings: &[String]) -> String {
+    if !warnings.is_empty() {
+        message.push_str("; ");
+        message.push_str(&warnings.join("; "));
+    }
+    message
+}
+
+/// The error `command` gives for a font, family or style that is not available: `message` followed by the font
+/// folder's warnings ([`vectorcraft_text::font_folder_warnings`]).
+pub(crate) fn font_unavailable(command: &str, message: impl Into<String>) -> super::EngineError {
+    bad(command, append_font_folder_warnings(message.into(), &vectorcraft_text::font_folder_warnings()))
 }
 
 /// The most families `text.similarFonts` takes as its `limit`.
 const MAX_SIMILAR: u64 = 100_000;
 
-fn similar_fonts(_: &mut Session, p: &Value) -> Result<Value> {
+fn similar_fonts(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.similarFonts";
     let db = vectorcraft_text::FontDb::global();
+    let _fonts = super::compositefonts::lend_active(s, db);
     let family = match p.get("family") {
         Some(Value::String(f)) if !f.trim().is_empty() => f.as_str(),
         Some(Value::String(_)) | None => return Err(bad(C, "`family` is required")),
@@ -1271,7 +2066,7 @@ fn similar_fonts(_: &mut Session, p: &Value) -> Result<Value> {
     // Any of the family's names, spelled as the font menus list it; a family they don't list is not available.
     let menu = db.menu_family_list();
     let listed = db.has_family(family).then(|| db.canonical(family, "").0).and_then(|c| menu.iter().find(|f| f.eq_ignore_ascii_case(&c)).cloned());
-    let Some(family) = listed else { return Err(bad(C, format!("font family `{family}` is not available"))) };
+    let Some(family) = listed else { return Err(font_unavailable(C, format!("font family `{family}` is not available"))) };
     let mut families = db.similar_families(&family, &menu);
     if let Some(n) = limit.and_then(|n| usize::try_from(n).ok()) {
         families.truncate(n);
@@ -1281,7 +2076,7 @@ fn similar_fonts(_: &mut Session, p: &Value) -> Result<Value> {
 
 /// `text.glyphCategories`: the OpenType categories of a font's glyphs
 /// ([`vectorcraft_text::FontFace::glyph_categories`]).
-fn glyph_categories(_: &mut Session, p: &Value) -> Result<Value> {
+fn glyph_categories(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.glyphCategories";
     let text = |key: &str| match p.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -1290,8 +2085,9 @@ fn glyph_categories(_: &mut Session, p: &Value) -> Result<Value> {
     };
     let family = text("family")?.ok_or_else(|| bad(C, "missing `family`"))?;
     let db = vectorcraft_text::FontDb::global();
+    let _fonts = super::compositefonts::lend_active(s, db);
     if !db.has_family(family) {
-        return Err(bad(C, format!("font family `{family}` is not available")));
+        return Err(font_unavailable(C, format!("font family `{family}` is not available")));
     }
     let styles = db.styles(family);
     let style = match text("style")? {
@@ -1299,10 +2095,10 @@ fn glyph_categories(_: &mut Session, p: &Value) -> Result<Value> {
             .iter()
             .find(|s| s.eq_ignore_ascii_case(style))
             .cloned()
-            .ok_or_else(|| bad(C, format!("style `{style}` of `{family}` is not available")))?,
+            .ok_or_else(|| font_unavailable(C, format!("style `{style}` of `{family}` is not available")))?,
         None => styles.first().cloned().unwrap_or_else(|| "Regular".into()),
     };
-    let face = db.face(family, &style).ok_or_else(|| bad(C, format!("style `{style}` of `{family}` is not available")))?;
+    let face = db.face(family, &style).ok_or_else(|| font_unavailable(C, format!("style `{style}` of `{family}` is not available")))?;
     let categories: Vec<Value> = face
         .glyph_categories()
         .iter()
@@ -1335,6 +2131,7 @@ fn fonts_changed() {
 }
 
 pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
+    let before = super::font_reflow_selection(s);
     let db = vectorcraft_text::FontDb::global();
     #[cfg(not(target_arch = "wasm32"))]
     let faces = db.load_system_fonts();
@@ -1346,15 +2143,43 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
     // back later (Undo, Redo, a canceled preview) once it is current.
     fonts_changed();
     // The Type tool takes the text that flowed as it is now, as no edit of its own or a command's.
-    if s.measure_type_in_fonts_now(false).0 {
+    let selection_lost = if s.measure_type_in_fonts_now(false).0 {
         s.notify_text_tool("text.relayout");
+        super::restore_font_reflow_selection(s, before)
+    } else {
+        false
+    };
+    let _fonts = super::compositefonts::lend_active(s, db);
+    let mut report = json!({ "families": db.menu_family_list().len(), "faces": faces });
+    if selection_lost {
+        report["warning"] = json!(super::FONT_REFLOW_SELECTION_WARNING);
     }
-    Ok(json!({ "families": db.menu_family_list().len(), "faces": faces }))
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_list_includes_warnings_only_when_the_folder_has_problems() {
+        let result = json!({ "families": ["A"] });
+        assert_eq!(with_font_folder_warnings(result.clone(), Vec::new()), result);
+        assert_eq!(
+            with_font_folder_warnings(result, vec!["folder id differs".into(), "font file is missing".into()]),
+            json!({ "families": ["A"], "warnings": ["folder id differs", "font file is missing"] }),
+        );
+    }
+
+    #[test]
+    fn font_error_includes_warnings_only_when_the_folder_has_problems() {
+        let message = "font family `Example` is not available";
+        assert_eq!(append_font_folder_warnings(message.into(), &[]), message);
+        assert_eq!(
+            append_font_folder_warnings(message.into(), &["folder id differs".into(), "font file is missing".into()]),
+            "font family `Example` is not available; folder id differs; font file is missing",
+        );
+    }
 
     /// Type › Options › Additional Fonts Folder (#683) adds its folder to the system font scan,
     /// trimmed; clearing it takes the folder out again.
@@ -1648,6 +2473,29 @@ mod tests {
         assert_eq!(r, json!({"runs": 1}));
         assert_eq!(steps(&s), before + 1);
         assert_eq!(text_family(&s, sans), "Inter");
+    }
+
+    /// Replace Font into the family and style type already shows in takes away the PostScript name
+    /// an opened file gave its font, as one undo step; done again, it changes nothing.
+    #[test]
+    fn replace_font_clears_kept_postscript_name_in_same_family_and_style() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let made = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Sans", "font": "Source Sans 3"})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        style.font_postscript = Some("MissingFont-Regular".to_string());
+        let p = json!({"from": {"family": style.font_family}, "to": {"family": style.font_family, "style": style.font_style}});
+
+        let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+        let before = steps(&s);
+        assert_eq!(s.execute("text.replaceFont", &p).unwrap(), json!({"runs": 1}));
+        assert_eq!(text(&s.doc().unwrap().doc, id).unwrap().runs[0].style.font_postscript, None);
+        assert_eq!(steps(&s), before + 1);
+        assert_eq!(s.execute("text.replaceFont", &p).unwrap(), json!({"runs": 0}));
+        assert_eq!(steps(&s), before + 1);
     }
 
     /// Change and Change All add no undo step when the type in a symbol's art already has the new
@@ -2053,7 +2901,11 @@ mod tests {
         s.execute("paint.setFill", &json!({"swatch": "Dots", "ids": [painted]})).unwrap();
         let printed = |s: &Session| {
             let d = &s.doc().unwrap().doc;
-            printed_type(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)]).0.into_iter().map(|(family, ..)| family).collect::<Vec<_>>()
+            printed_art(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)], false, None, false)
+                .fonts
+                .into_iter()
+                .map(|(family, ..)| family)
+                .collect::<Vec<_>>()
         };
         assert_eq!(s.execute("select.font", &json!({"family": "Source Serif 4"})).unwrap()["count"], 1);
         assert_eq!(printed(&s), ["Source Serif 4"]);
@@ -2074,6 +2926,34 @@ mod tests {
             .unwrap();
         assert_eq!(r, json!({"runs": 0}));
         assert_eq!(pattern_families(&s, "Dots"), ["Source Serif 4"]);
+    }
+
+    #[test]
+    fn print_follows_patterns_painted_by_the_type_frame() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let tile = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Ab", "font": "Source Serif 4"})).unwrap()["id"].clone();
+        s.execute("object.pattern.make", &json!({"ids": [tile], "name": "Letter Tile", "edit": false})).unwrap();
+        s.execute("select.set", &json!({"ids": [tile]})).unwrap();
+        s.execute("edit.clear", &json!({})).unwrap();
+        let frame = s.execute("text.create", &json!({"x": 20, "y": 50, "text": "Text", "area": {"width": 80, "height": 60}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let tile_paints = |fill, stroke| {
+            let pattern = || vectorcraft_doc::pattern::pattern_paint("Letter Tile");
+            vectorcraft_doc::Appearance::basic(if fill { pattern() } else { Paint::None }, if stroke { pattern() } else { Paint::None }, 2.0)
+        };
+        for (fill, stroke) in [(true, false), (false, true), (false, false)] {
+            s.edit("Paint the type frame", |d, _| {
+                let NodeKind::Text(t) = &mut d.node_mut(NodeId(frame)).unwrap().kind else { panic!("not type") };
+                t.type_path_paint = Some(Box::new(tile_paints(fill, stroke)));
+                Ok(())
+            })
+            .unwrap();
+            let d = &s.doc().unwrap().doc;
+            let report = printed_art(d, &d.layers, &[Rect::new(0.0, 0.0, 200.0, 200.0)], false, None, false);
+            assert_eq!(report.fonts.iter().any(|(family, ..)| family == "Source Serif 4"), fill || stroke);
+        }
     }
 
     /// Characters of area type that don't fit its frame paint nothing: their pattern's type isn't
@@ -2191,7 +3071,11 @@ mod tests {
         let found = |s: &mut Session| s.execute("select.font", &json!({"family": "Source Serif 4"})).unwrap()["count"].as_u64();
         let printed = |s: &Session| {
             let d = &s.doc().unwrap().doc;
-            printed_type(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)]).0.into_iter().map(|(family, ..)| family).collect::<Vec<_>>()
+            printed_art(d, &d.layers, &[Rect::new(-1000.0, -1000.0, 1000.0, 1000.0)], false, None, false)
+                .fonts
+                .into_iter()
+                .map(|(family, ..)| family)
+                .collect::<Vec<_>>()
         };
         style(&mut s, &|t| {
             for r in t.runs.iter_mut().filter(|r| r.inline.is_some()) {
@@ -2351,6 +3235,58 @@ mod tests {
 mod open_tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn substitution_warnings_name_the_resolved_face_without_replacing_the_source() {
+        use kurbo::Shape;
+        use vectorcraft_doc::CharStyle;
+        use vectorcraft_text::{FALLBACK_FAMILY, FileFontInfo, FileGlyph, FontDb, FontMatch, build_file_font};
+
+        let db = FontDb::with_font_dirs(vec![]);
+        for (family, style) in [("Liberation Sans", "Regular"), ("Liberation Sans", "Bold"), ("Warning Style Control", "Regular")] {
+            let info = FileFontInfo { family: family.into(), style: style.into(), ..Default::default() };
+            let glyph = FileGlyph { ch: 'x', outline: Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+            assert_eq!(db.add_font(build_file_font(&info, &[glyph]).unwrap()), 1);
+        }
+        for (written, drawn) in [("are drawn", "is drawn"), ("were written", "was drawn")] {
+            for style in ["Regular", "Bold"] {
+                let t = TextObject::point(
+                    kurbo::Point::ZERO,
+                    "x",
+                    CharStyle { font_family: "Arial".into(), font_style: style.into(), ..Default::default() },
+                );
+                let (face, status) = db.resolve("Arial", style).unwrap();
+                assert_eq!((face.family.as_str(), face.style.as_str(), status), ("Liberation Sans", style, FontMatch::Missing));
+                let warning = substitutions(&db, BTreeSet::from([font_of(&t.runs[0].style)]), (written, drawn)).unwrap();
+                assert!(warning.contains(&format!("{written} in the fallback font, Liberation Sans {style}: Arial")), "{warning}");
+                assert!(!warning.contains(FALLBACK_FAMILY), "{warning}");
+                assert_eq!(t.runs[0].style.font_family, "Arial");
+                let saved: TextObject = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+                assert_eq!(font_of(&saved.runs[0].style), ("Arial".into(), style.into(), None));
+                let (face, status) = db.resolve(&saved.runs[0].style.font_family, &saved.runs[0].style.font_style).unwrap();
+                assert_eq!((face.family.as_str(), face.style.as_str(), status), ("Liberation Sans", style, FontMatch::Missing));
+            }
+            let fallback = BTreeSet::from([("No Such Warning Family".into(), "Regular".into(), None)]);
+            let (face, status) = db.resolve("No Such Warning Family", "Regular").unwrap();
+            assert_eq!((face.family.as_str(), status), (FALLBACK_FAMILY, FontMatch::Missing));
+            let warning = substitutions(&db, fallback, (written, drawn)).unwrap();
+            assert!(
+                warning.contains(&format!("{written} in the fallback font, {FALLBACK_FAMILY} {}: No Such Warning Family", face.style)),
+                "{warning}"
+            );
+            let style = BTreeSet::from([("Warning Style Control".into(), "Bold".into(), None)]);
+            let warning = substitutions(&db, style, (written, drawn)).unwrap();
+            assert_eq!(
+                warning,
+                format!(
+                    "font styles that aren't available {written} in the closest style: Warning Style Control Bold {drawn} in Warning Style Control Regular (pick a style the family has)"
+                )
+            );
+            let exact = BTreeSet::from([("Warning Style Control".into(), "Regular".into(), None)]);
+            assert_eq!(substitutions(&db, exact, (written, drawn)), None);
+        }
+    }
+
     #[test]
     fn list_says_how_each_font_resolved() {
         let mut s = Session::new();
@@ -2384,6 +3320,39 @@ mod open_tests {
         s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Ab 雅楽", "font": "Inter"})).unwrap();
         let inter = s.execute("text.fonts", &json!({})).unwrap().as_array().unwrap().iter().find(|f| f["family"] == "Inter").cloned().unwrap();
         assert_eq!(inter["missingGlyphs"], 2, "雅 and 楽 come from a fallback font: {inter}");
+    }
+
+    /// `missingGlyphs` counts the characters drawn: the capitals in All Caps and Small Caps, in a
+    /// font and in a composite font's part.
+    #[test]
+    fn missing_glyphs_are_those_of_the_characters_drawn() {
+        const FAMILY: &str = "Cased Inventory Test";
+        let outline = craft_geom::Shape::to_path(&Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+        let glyphs = ['H', 'x'].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+        let info = vectorcraft_text::FileFontInfo { family: FAMILY.into(), style: "Regular".into(), ..Default::default() };
+        vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+        for font in [FAMILY, "CF Cased Inventory"] {
+            // The characters the font lacks of "hH " and of "x", as typed and in each case setting.
+            for (case, upper, lower) in [(json!({}), 1, 0), (json!({"allCaps": true}), 0, 1), (json!({"smallCaps": true}), 0, 1)] {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+                let composite = json!({"name": "CF Cased Inventory", "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": FAMILY}}});
+                s.execute("type.compositeFonts.set", &json!({"fonts": [composite]})).unwrap();
+                let mut total = 0;
+                for (text, missing) in [("hH ", upper), ("x", lower)] {
+                    let id = s.execute("text.create", &json!({"x": 10, "y": 20, "text": text, "font": font})).unwrap()["id"].clone();
+                    if case != json!({}) {
+                        let mut params = case.clone();
+                        params["ids"] = json!([id]);
+                        s.execute("text.setFormat", &params).unwrap();
+                    }
+                    total += missing;
+                    let fonts = s.execute("text.fonts", &json!({})).unwrap();
+                    let row = fonts.as_array().unwrap().iter().find(|f| f["family"] == font).unwrap();
+                    assert_eq!(row["missingGlyphs"], total, "{text:?} with {case}: {row}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2505,8 +3474,99 @@ mod dirty_tests {
             d.insert(Some(l), usize::MAX, n).unwrap();
         }
         let before = vectorcraft_doc::symbols_read();
-        printed_type(&d, &d.layers, &[Rect::new(0.0, 0.0, 100.0, 100.0)]);
+        printed_art(&d, &d.layers, &[Rect::new(0.0, 0.0, 100.0, 100.0)], false, None, false);
         let read = vectorcraft_doc::symbols_read() - before;
         assert!(read <= d.symbols.len(), "{read} symbols read, {} in the document", d.symbols.len());
+    }
+
+    #[test]
+    fn sparse_knockout_regions_skip_unrelated_lower_objects() {
+        let grid: Vec<_> =
+            (0..100).flat_map(|x| (0..100).map(move |y| Rect::from_origin_size((2.0 * f64::from(x), 2.0 * f64::from(y)), (1.0, 1.0)))).collect();
+        let lower = super::KnockoutBounds::new(grid.iter().copied().enumerate().collect());
+        let sheet = super::PrintAreas::Clip(Rect::new(0.0, 0.0, 200.0, 200.0), None);
+        let root = super::PrintAreas::Knockout(&lower, grid.len(), &sheet);
+        let nested = super::PrintAreas::Knockout(&lower, grid.len(), &root);
+        super::KNOCKOUT_INTERSECTIONS.set(0);
+        for rect in grid.iter().step_by(100) {
+            assert!(nested.meets(*rect));
+            assert!(!nested.meets(*rect + craft_geom::Vec2::new(1.0, 0.0)));
+        }
+        assert!(super::KNOCKOUT_INTERSECTIONS.get() < grid.len());
+    }
+
+    #[test]
+    fn nested_knockout_regions_keep_overlap_once_and_preserve_gaps() {
+        let sheet = super::PrintAreas::Sheet(&[Rect::new(0.0, 0.0, 20.0, 20.0)]);
+        let left = Rect::new(1.0, 1.0, 8.0, 8.0);
+        let upper = Rect::new(3.0, 3.0, 10.0, 10.0);
+        let right = Rect::new(12.0, 1.0, 18.0, 8.0);
+        let lower = super::KnockoutBounds::new([left, upper, right].into_iter().enumerate().collect());
+        let outer = super::PrintAreas::Knockout(&lower, 3, &sheet);
+        let inner = super::PrintAreas::Knockout(&lower, 2, &outer);
+        assert!(inner.meets(left.intersect(upper)));
+        assert!(inner.meets(Rect::new(8.0, 3.0, 10.0, 4.0)));
+        assert!(!inner.meets(Rect::new(10.0, 3.0, 12.0, 4.0)));
+        assert!(!inner.meets(right), "a higher object cannot contribute lower paint");
+        let only_right = super::PrintAreas::Clip(right, Some(&inner));
+        assert!(!only_right.meets(left.union(right)), "the lower bounds and parent clips must meet in the same place");
+    }
+
+    #[test]
+    fn nested_knockout_regions_bound_checks_in_an_outer_gap() {
+        let bounds = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let sheet_rects = [bounds];
+        let sheet = super::PrintAreas::Sheet(&sheet_rects);
+        let outer_lower = super::KnockoutBounds::new([(0, Rect::new(0.0, 0.0, 8.0, 20.0)), (1, Rect::new(12.0, 0.0, 20.0, 20.0))].into());
+        let inner_lower = super::KnockoutBounds::new((0..16).map(|order| (order, bounds)).collect());
+        let outer = super::PrintAreas::Knockout(&outer_lower, 2, &sheet);
+        let first = super::PrintAreas::Knockout(&inner_lower, 16, &outer);
+        let second = super::PrintAreas::Knockout(&inner_lower, 16, &first);
+        let third = super::PrintAreas::Knockout(&inner_lower, 16, &second);
+        let deepest = super::PrintAreas::Knockout(&inner_lower, 16, &third);
+        let gap = Rect::new(9.0, 2.0, 11.0, 4.0);
+        super::KNOCKOUT_INTERSECTIONS.set(0);
+        assert!(!deepest.meets(gap));
+        let checks = super::KNOCKOUT_INTERSECTIONS.get();
+        assert!(checks <= super::KNOCKOUT_INTERSECTION_LIMIT, "{checks} intersection checks");
+
+        // An inconclusive query keeps the warning.
+        let mut remaining = 1;
+        super::KNOCKOUT_INTERSECTIONS.set(0);
+        assert!(deepest.meets_with_budget(gap, &mut remaining));
+        assert_eq!(super::KNOCKOUT_INTERSECTIONS.get(), 1);
+    }
+
+    #[test]
+    fn crossing_knockout_bounds_do_not_fragment_into_grid_cells() {
+        let count = 128;
+        let side = f64::from(count * 2);
+        let sheet = super::PrintAreas::Clip(Rect::new(0.0, 0.0, side, side), None);
+        let strips: Vec<_> = (0..count)
+            .flat_map(|i| {
+                let start = f64::from(i * 2);
+                [Rect::new(start, 0.0, start + 1.0, side), Rect::new(0.0, start, side, start + 1.0)]
+            })
+            .collect();
+        let lower = super::KnockoutBounds::new(strips.iter().copied().enumerate().collect());
+        let region = super::PrintAreas::Knockout(&lower, strips.len(), &sheet);
+        assert!(lower.rects.len() <= strips.len());
+        super::KNOCKOUT_INTERSECTIONS.set(0);
+        assert!(region.meets(Rect::new(0.0, 0.0, side, side)));
+        assert!(region.meets(Rect::new(0.25, 1.25, 0.75, 1.75)));
+        assert!(!region.meets(Rect::new(1.25, 1.25, 1.75, 1.75)));
+        assert!(super::KNOCKOUT_INTERSECTIONS.get() <= 2 * strips.len());
+    }
+
+    #[test]
+    fn nested_knockout_regions_stop_at_full_lower_coverage() {
+        let sheet = Rect::new(0.0, 0.0, 512.0, 2.0);
+        let clips: Vec<_> = (0..256).map(|i| Rect::from_origin_size((2.0 * f64::from(i), 0.0), (1.0, 1.0))).collect();
+        let areas = super::PrintAreas::Sheet(&clips);
+        let lower = super::KnockoutBounds::new((0..clips.len()).map(|i| (i, sheet)).collect());
+        let nested = super::PrintAreas::Knockout(&lower, clips.len(), &areas);
+        super::KNOCKOUT_INTERSECTIONS.set(0);
+        assert!(nested.meets(sheet));
+        assert!(super::KNOCKOUT_INTERSECTIONS.get() < clips.len());
     }
 }

@@ -131,16 +131,19 @@ const UNREADABLE_NOTE: &str = "an array in it is damaged and can't be read";
 /// functions, color spaces or calculator procedures nested too deep ([`NESTED_NOTE`]). Every
 /// object is looked at, and every array, dictionary and stream written inside one, wherever it
 /// is used from: the interpreter builds functions and color spaces from resources, shadings,
-/// images, patterns, masks and graphics states alike.
+/// images, patterns, masks and graphics states alike. The stream holding the editing data is
+/// decoded only within its own limit ([`crate::streams::editing_refused`]), so a native document
+/// past 256 MB doesn't refuse the file.
 fn hostile(pdf: &Pdf) -> Option<String> {
     let xref = pdf.xref();
     let mut known = HashMap::new();
+    let editing = crate::editing::editing_stream_id(pdf);
     // The objects of the file, then what each holds directly (64 deep at most: the reader's cap).
     let mut pending: Vec<Object<'_>> = pdf.objects().into_iter().collect();
     while let Some(o) = pending.pop() {
         // A stream's own checks come first: a calculator function is decoded below.
         if let Object::Stream(s) = &o
-            && let Some(r) = refused(s)
+            && let Some(r) = if Some(s.obj_id()) == editing { crate::streams::editing_refused(s) } else { refused(s) }
         {
             return Some(stream_note(pdf, s, r));
         }
@@ -179,8 +182,8 @@ fn stream_note(pdf: &Pdf, s: &Stream<'_>, r: Refusal) -> String {
 }
 
 /// What the stream `id` with dictionary `dict` holds, for [`stream_note`]: an image (and its size
-/// in pixels), a form, a page's content, the editing data an `.ai` keeps in its first page's
-/// `PieceInfo`, or another stream.
+/// in pixels), a form, the editing data a PDF saved with Preserve Editing carries, a page's
+/// content, the editing data an `.ai` keeps in its first page's `PieceInfo`, or another stream.
 fn stream_kind(pdf: &Pdf, id: ObjectIdentifier, dict: &Dict<'_>) -> String {
     let subtype = dict.get::<Name<'_>>(b"Subtype");
     let subtype_is = |v: &[u8]| subtype.as_ref().is_some_and(|n| n.as_ref() == v);
@@ -190,6 +193,9 @@ fn stream_kind(pdf: &Pdf, id: ObjectIdentifier, dict: &Dict<'_>) -> String {
     }
     if subtype_is(b"Form") {
         return "a form in it".to_string();
+    }
+    if crate::editing::editing_stream_id(pdf) == Some(id) {
+        return "its editing data".to_string();
     }
     let is = |m: Option<MaybeRef<Object<'_>>>| matches!(m, Some(MaybeRef::Ref(r)) if ObjectIdentifier::from(r) == id);
     let pages = pdf.pages();
@@ -251,6 +257,14 @@ pub fn open_pdf(bytes: &[u8], password: Option<&str>) -> Result<Opened, PdfError
 }
 
 impl Opened {
+    /// Tag `doc` with the CMYK profile the file's `ICCBased` CMYK spaces hold, when its pages paint
+    /// in them and they all hold the same one, as an import of its pages does ([`crate::import_profile`]); for a document read
+    /// another way (an editor's own copy of the art) that has no CMYK profile of its own.
+    pub fn adopt_cmyk_profile(&self, doc: &mut vectorcraft_doc::Document, warnings: &mut Vec<String>) {
+        let painted = || vectorcraft_doc::depth::with_deep_stack(|| crate::import_profile::paints_in_icc_cmyk(&self.pdf));
+        crate::import_profile::adopt_cmyk(&self.pdf, painted, doc, warnings);
+    }
+
     /// The pages and their boxes, as [`info`] lists them.
     pub fn info(&self) -> PdfInfo {
         info_in(&self.pdf)
@@ -286,9 +300,29 @@ impl Opened {
         streamed_private_data(&self.pdf, read).ok().flatten()
     }
 
+    /// Can the editing-data reader count bytes it consumes as bytes stored in the PDF?
+    /// Filters can expand a short input, and several keys can replay the same stored stream.
+    pub fn illustrator_data_has_distinct_raw_streams(&self) -> bool {
+        let Some((private, key)) = private_streams(&self.pdf) else { return false };
+        let mut seen = HashSet::new();
+        for n in 1..=MAX_PRIVATE_STREAMS {
+            let Some(stream) = private.get::<Stream<'_>>(format!("{key}{n}").as_bytes()) else { return n > 1 };
+            let id = stream.obj_id();
+            if id.obj_number == 0 || !seen.insert(id) || !matches!(stream_form(&stream), Ok(false)) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Does the first page carry an editor's copy of the art, as [`has_illustrator_data`] says?
     pub fn has_illustrator_data(&self) -> bool {
         has_private_data_keys(&self.pdf)
+    }
+
+    /// Does the first page carry the `.ai` form of the editing data (`AIPrivateData` keys)?
+    pub fn has_ai_private_data(&self) -> bool {
+        self.pdf.pages().first().is_some_and(has_private_data)
     }
 
     /// The File Info, as [`crate::file_info`] reads it.
@@ -301,6 +335,13 @@ impl Opened {
     pub fn page_widths(&self) -> crate::PageWidths {
         let pages = self.pdf.pages();
         crate::page_widths::page_widths(pages.iter().map(|p| p.resources()))
+    }
+
+    /// Does any page state where its art is, by an art, trim or bleed box? The notice that an `.ai`
+    /// saved without its PDF part shows in place of its art states none, and its fonts aren't the
+    /// art's.
+    pub fn states_art(&self) -> bool {
+        self.pdf.pages().iter().any(|p| states_art(p))
     }
 
     /// How many pages the PDF has, as [`info`] lists them.
@@ -323,6 +364,24 @@ impl Opened {
             user_unit: pages.first().map_or(1.0, |page| f64::from(page.user_unit())),
             bleed,
         }
+    }
+
+    /// Trim box sizes in points, in the unrotated frame of a drawing's private editing data.
+    pub fn unrotated_trim_sizes(&self) -> Vec<(f64, f64)> {
+        use craft::pdf::syntax::page::Rotation;
+
+        self.pdf
+            .pages()
+            .iter()
+            .map(|page| {
+                let trim = frame(page, CropTo::Trim).1;
+                if matches!(page.rotation(), Rotation::Horizontal | Rotation::FlippedHorizontal) {
+                    (trim.height(), trim.width())
+                } else {
+                    (trim.width(), trim.height())
+                }
+            })
+            .collect()
     }
 
     /// How far page `index`'s (0-based) bleed box reaches past its trim box, `[top, bottom, left,
@@ -508,6 +567,12 @@ pub(crate) fn frame(page: &Page<'_>, which: CropTo) -> (Affine, Rect) {
     let b = init.transform_rect_bbox(page_box(page, which));
     let (w, h) = page.render_dimensions();
     (init, if b.is_finite() && b.area() > 0.0 { b } else { Rect::new(0.0, 0.0, w as f64, h as f64) })
+}
+
+/// The boxes of `page` that say how large it is, in the space `xf` maps PDF user space to. Its art
+/// box isn't one: that is the extent of its art (ISO 32000-1 §14.11.2), which can be a clip's.
+pub(crate) fn boxes(page: &Page<'_>, xf: Affine) -> [Rect; 4] {
+    [CropTo::Media, CropTo::Crop, CropTo::Bleed, CropTo::Trim].map(|which| xf.transform_rect_bbox(page_box(page, which)))
 }
 
 /// How far `page`'s bleed box reaches past its trim box as the page shows (rotated): the bleed

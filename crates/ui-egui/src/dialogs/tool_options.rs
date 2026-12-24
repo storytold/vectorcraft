@@ -48,10 +48,25 @@ fn localized_reference_corners() -> WordRows {
 
 /// A row of the nine-point reference picker over the index `key` holds ([`reference_index`]).
 pub(crate) fn reference_param(key: &str, label: impl Into<Label>) -> Param {
+    reference_row(key, label, false)
+}
+
+/// A row of the nine-point reference picker for a dialog whose OK refuses a value that is not an index from 0 to 8:
+/// such a value shows no point picked, so any pick replaces it.
+pub(crate) fn exact_reference_param(key: &str, label: impl Into<Label>) -> Param {
+    reference_row(key, label, true)
+}
+
+fn reference_row(key: &str, label: impl Into<Label>, exact: bool) -> Param {
     let name = key.to_owned();
     Param::custom(key, label, move |ui, fields, _| {
-        let shown = reference_index(fields, &name);
-        let mut anchor = Some(Anchor9::ALL.get(shown).copied().unwrap_or(Anchor9::TopLeft));
+        let held = if exact {
+            fields.int(&name).and_then(|n| usize::try_from(n).ok()).filter(|n| *n < Anchor9::ALL.len())
+        } else {
+            Some(reference_index(fields, &name))
+        };
+        let shown = held.unwrap_or(Anchor9::ALL.len());
+        let mut anchor = held.and_then(|at| Anchor9::ALL.get(at).copied());
         let picker = ReferencePoint::new(tl!("Reference Point"), Bind::bound(&mut anchor)).look(ReferencePointLook::Squares);
         let show = |ui: &mut egui::Ui| picker.show(ui);
         let words = localized_reference_corners();

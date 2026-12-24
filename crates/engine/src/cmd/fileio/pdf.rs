@@ -7,14 +7,17 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use vectorcraft_color::cms;
 use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_pdf::{
     APP, ActiveProfiles, Overprint, PdfError, PdfOptions, PdfPreset, PdfSettings, Standard, THUMBNAIL_SIZE, Thumbnail, default_preset_name,
     leaves_out_bleed, page_bleed,
 };
+use vectorcraft_render::RenderOptions;
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-use super::super::flatten::{FlattenOptions, flatten_document, see_through_images};
-use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, text_param};
+use super::super::flatten::{FlattenOptions, GAPS_COVERED, GRADIENTS_RASTERIZED, OutputNotes, flatten_document_noting_in, see_through_images};
+use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, switch_or, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
 
@@ -48,7 +51,7 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
         name: "preserveEditing",
         ty: "boolean",
         default: "true",
-        description: "embed the native document so VectorCraft reopens the PDF editable (the default preset's choice)",
+        description: "embed the native document and preserve off-artboard artwork for compatible editors (the default preset's choice)",
     },
     FormatOption { name: "thumbnails", ty: "boolean", default: "false", description: "each page drawn as a /Thumb image, 106 px on its long side" },
     FormatOption {
@@ -69,7 +72,7 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
         name: "bleed",
         ty: "object",
         default: "null",
-        description: "{useDocument, top, bottom, left, right} in points: the page grows by the bleed (BleedBox) around its artboard (TrimBox); a PDF/X file with no bleed on a side where the document's bleed has one comes back with a warning, and so do objects that reach the trim edge on a side with a bleed but stop short of the bleed edge",
+        description: "{useDocument, top, bottom, left, right} in points. The bleed (BleedBox) extends the page beyond its artboard (TrimBox). The export warns if PDF/X omits document bleed or if the measured bounds of artwork centered on another artboard reach the bleed without crossing the trim. On sides with more than 0.5 pt of bleed, it also warns if objects reach within 0.5 pt of the trim edge but stop more than 0.5 pt before the bleed edge.",
     },
     FormatOption {
         name: "output",
@@ -108,6 +111,12 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
         description: "layers and sublayers as PDF layers (optional content groups with their visibility, print state and lock, sublayers listed under their layers; PDF 1.5 or later)",
     },
     FormatOption {
+        name: "tagged",
+        ty: "boolean",
+        default: "false",
+        description: "a tagged PDF: a structure tree with one paragraph for each type object that draws content, in reading order, and everything else marked as an artifact (PDF 1.4 or later). PDF presets don't keep it; null is refused",
+    },
+    FormatOption {
         name: "flattenerPreset",
         ty: "string",
         default: "\"\"",
@@ -117,7 +126,7 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
         name: "flattener",
         ty: "object",
         default: "null",
-        description: "flattener options over flattenerPreset (as object.flattenTransparency)",
+        description: "object.flattenTransparency preset fields over flattenerPreset. Export trimming follows the General preference",
     },
 ];
 
@@ -128,7 +137,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export PDF",
             [],
             None,
-            "{path?, preset?: \"VectorCraft Default\" (built-in or saved: pdf.preset.list), artboard? | artboards?: [i…] | range?: \"1-3, 5\" (1-based; default all, one page each), useArtboards?: true (false: one page, the bounds of the visible art the page draws (non-printing layers left out unless includeNonPrinting or createLayers keeps them), as document.export writes it; artboard, artboards and range are then ignored, Preserve Editing is left out (with a warning when it is on), and a document with no visible art is refused), standard?: none|pdfA2b|pdfX1a (CMYK, grey and spot colours only: colours and images converted to output.destination or the CMYK output intent, untagged; transparency flattened with flattenerPreset; PDF 1.3)|pdfX3 (colours ICC-tagged, CMYK in the output intent's profile as DeviceCMYK; transparency flattened; PDF 1.3)|pdfX4 (transparency and layers kept; colours ICC-tagged, CMYK in the output intent's profile as DeviceCMYK; PDF 1.6 at most) (PDF/X: a /GTS_PDFX output intent, by default the CMYK profile in effect, embedded; TrimBox, Trapped, GTS_PDFXVersion, title and dates; fonts embedded or outlined), compatibility?: 1.3 (no transparency: it is flattened with flattenerPreset, without the layers the file leaves out; images keep no see-through pixels)|1.4|1.5|1.6|1.7 (default)|2.0 (choosing a standard sets its version: 1.7 for pdfA2b, 1.6 for pdfX4, 1.3 for pdfX1a and pdfX3, which write 1.4 as 1.3 too; pdfA2b refuses 1.3; in pdfA2b files, and with longPagesInPoints: false, a page with a side longer than 14,400 pt keeps its size with a UserUnit from 1.6 on: 1.5 is then written as 1.6, with 1.5's encryption, and so is 1.4 in pdfA2b files, with a warning; PDF/X files and other 1.3 and 1.4 files write it in points, and 1.3 and 1.4 (pdfX1a and pdfX3 too) refuse a page past 32,767 pt whose size or art needs a real number past 32,767; a page whose short side is 3 pt or longer but would be under 3 units at that UserUnit gets a smaller one that keeps the short side at 3 units; a warning gives each such page's size), longPagesInPoints?: true (such a page is written at its size in points, without a UserUnit, at every version, and 1.5 stays 1.5, in files without a standard (PDF/A files keep the UserUnit); apps that keep to the limit cut it to 200 in; false: the UserUnit as above, with a warning that names this option), preserveEditing? (on in VectorCraft Default: the native document as an embedded file, which document.open restores; choosing a standard turns it off, a standard refuses it), thumbnails? (each page drawn as a /Thumb image, 106 px on its long side), fastWebView? (a linearised file: the first page shows while the rest downloads; it stays linearised when encrypted), viewAfterSaving? (the app opens the written file), createLayers? (each layer and sublayer but template layers as a PDF layer, an optional content group listed under its layer's: hidden layers off, non-printing ones /PrintState /OFF, locked ones locked; needs 1.5 or later; they reopen as layers; choosing pdfX1a or pdfX3 turns it off; they refuse it), includeNonPrinting? (keep layers whose Print option is off; left out by default unless createLayers), flattenerPreset?: \"\" (High Resolution) | high | medium | low | a saved preset (flattener.presets.list): what PDF 1.3 files flatten transparency with, flattener?: {object.flattenTransparency options over it}, compression?: {color?, gray?: {downsample: none|average|subsample|bicubic, ppi: 300, abovePpi: 450, compression: none|zip|jpeg|jpeg2000|auto, quality: minimum|low|medium|high|maximum}, mono?: {downsample, ppi: 1200, abovePpi: 1800, compression: none|ccittG3|ccittG4|zip|runLength} (black-and-white images), compressText?: true} (images above abovePpi are resampled to ppi; auto keeps JPEGs JPEG, the others lossless; JPEG needs opaque images; none, jpeg2000, CCITT and runLength are written as ZIP with a warning), marks?: {trim, registration, colorBars, pageInfo, kind: roman|japanese, weight: 0.25 (trim marks and targets), offset: 6 (pt from the artboard, at least the bleed)} (printer's marks in [Registration], every plate: trim marks, registration targets mid-side, CMYK/spot/black-tint colour bars on top, page information (title, artboard, date UTC) below), bleed?: {useDocument (the document's bleed, document.setup), top, bottom, left, right} (pt; art in the bleed is kept; a PDF/X file with no bleed on a side where the document's bleed has one comes back with a warning, and so does a count of the visible objects that reach the trim edge (within 0.5 pt) on a side with a bleed but end before the bleed edge; layers that don't print are left out unless includeNonPrinting, and art and boxes are written unchanged). Each page: TrimBox = artboard, BleedBox = artboard + bleed, MediaBox = that + the marks' room (art clipped to the BleedBox), output?: {conversion: none (default)|destination (every colour into the destination profile's model, CMYK or RGB, also colours of that model in another profile)|preserveNumbers (only colours of the other model and Lab; those in the destination's model keep their numbers) (grey stays grey; images are converted too, and with destination and an sRGB destination a gray or RGB image tagged with an ICC profile is converted from it and written untagged; with destination and a CMYK destination, or another RGB one images are converted to (not when colours are ICC-tagged), an RGB image tagged with one is converted from it through sRGB; with preserveNumbers (and pdfX1a) only untagged images keep their numbers: an RGB image tagged with one is converted from it to sRGB or through sRGB to the destination, and a gray one is converted from it in an sRGB destination; any other image whose colors are converted (a CMYK image, an RGB one going to a CMYK destination, or with destination to an RGB one other than sRGB) but whose pixels can't be decoded or written that way is left out with a warning; printer's marks are not), destination: profile name (edit.colorSettings lists them; default: the document's profile for its colour mode), profiles: none (device colours; images are written without the ICC profiles they carry, a JPEG without its ICC_PROFILE segments, but in PDF/A, pdfX3 and pdfX4)|all|destination|taggedSource (documents assigned a profile: edit.assignProfile)|default (not set, the default; \"default\" unsets a preset's value, null keeps it: device colours, and gray and RGB images keep the profiles they carry, but in pdfX1a) (ICC-based colours: CMYK with the destination or document CMYK profile, RGB as sRGB, grey with the sRGB tone curve; PDF/A, pdfX3 and pdfX4 always, whatever profiles says, but in pdfX3 and pdfX4 CMYK colors in the profile of a CMYK output intent are DeviceCMYK, and with none and a CMYK output intent pdfX3 and pdfX4 write every CMYK color as DeviceCMYK, unless colors are converted to a CMYK destination of another profile; a CMYK image that keeps its numbers carries the CMYK profile it embeds with all and taggedSource, and in PDF/A, pdfX3 and pdfX4 unless destination, never in pdfX1a, nor when CMYK colors are DeviceCMYK and either its profile is the output intent's or profiles is none), outputIntent: profile name (embedded as the catalog's /GTS_PDFX output intent; a name that isn't a profile is only named, which pdfX1a and pdfX3 allow only with a registry and pdfX4 refuses; pdfX1a needs a CMYK one), outputCondition, outputConditionId (default: outputIntent; FOGRA51 or FOGRA52 for the built-in profiles computed from that data, with registry http://www.color.org unless registry is given), registry, trapped (/Trapped /True; /False when an output intent is written)} (PDF/A files keep their own output intent), advanced?: {fontSubsetPercent: 100 (below 100 is accepted with a warning: fonts are always embedded as subsets), outlineText: false (type as real, selectable and searchable text in embedded subset fonts with a ToUnicode map; fonts whose licence forbids embedding, or allows only whole fonts, stay outlines with a warning; true: every glyph as an outline), overprint: preserve (overprinting fills and strokes set /OP /op true, /OPM 1; white ones not linked to a spot swatch at a tint above 0% knock out with document.setup discardWhiteOverprint)|discard (they knock out)}, security?: {openPassword, permissionsPassword, printing: none|low|high, changes: none|pages|forms|comments|any, copy, screenReader, plaintextMetadata}, acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out), format?: \"pdf\"} → {path, bytes, warnings}; no path → {dataBase64, bytes, warnings}. The options apply over the preset (null keeps its value); options accepted but not applied yet come back as warnings; a standard with a PDF version it doesn't allow and a password with a standard are refused, and so is a PDF/X file that would still break its standard (transparency the flattener left, RGB in pdfX1a, a font not embedded) or a PDF 1.3 file with transparency left. document.export {format: pdf} takes the same options. A key PDF doesn't take, and an unknown key inside one of the option objects, are refused. Under automation read roots, a PDF that carries the native document (preserveEditing on, every artboard, useArtboards not false) is refused, before any file is written, while the document links a JavaScript file outside them (svgInteractivity; a URL is not checked)",
+            "{path?, preset?: \"VectorCraft Default\" (built-in or saved: pdf.preset.list), artboard? | artboards?: [i…] | range?: \"1-3, 5\" (1-based; default all, one page each), useArtboards?: true (false: one page, the bounds of the visible art the page draws (non-printing layers left out unless includeNonPrinting or createLayers keeps them), as document.export writes it; artboard, artboards and range are then ignored, Preserve Editing is left out (with a warning when it is on), and a document with no visible art is refused), standard?: none|pdfA2b|pdfX1a (CMYK, grey and spot colours only: colours and images converted to output.destination or the CMYK output intent, untagged; transparency flattened with flattenerPreset; PDF 1.3)|pdfX3 (colours ICC-tagged, CMYK in the output intent's profile as DeviceCMYK; transparency flattened; PDF 1.3)|pdfX4 (transparency and layers kept; colours ICC-tagged, CMYK in the output intent's profile as DeviceCMYK; PDF 1.6 at most) (PDF/X: a /GTS_PDFX output intent, by default the CMYK profile in effect, embedded; TrimBox, Trapped, GTS_PDFXVersion, title and dates; fonts embedded or outlined), compatibility?: 1.3 (no transparency: it is flattened with flattenerPreset, without the layers the file leaves out; images keep no see-through pixels)|1.4|1.5|1.6|1.7 (default)|2.0 (choosing a standard sets its version: 1.7 for pdfA2b, 1.6 for pdfX4, 1.3 for pdfX1a and pdfX3, which write 1.4 as 1.3 too; pdfA2b refuses 1.3; in pdfA2b files, and with longPagesInPoints: false, a page with a side longer than 14,400 pt keeps its size with a UserUnit from 1.6 on: 1.5 is then written as 1.6, with 1.5's encryption, and so is 1.4 in pdfA2b files, with a warning; PDF/X files and other 1.3 and 1.4 files write it in points, and 1.3 and 1.4 (pdfX1a and pdfX3 too) refuse a page past 32,767 pt whose size or art needs a real number past 32,767; a page whose short side is 3 pt or longer but would be under 3 units at that UserUnit gets a smaller one that keeps the short side at 3 units; a warning gives each such page's size), longPagesInPoints?: true (such a page is written at its size in points, without a UserUnit, at every version, and 1.5 stays 1.5, in files without a standard (PDF/A files keep the UserUnit); apps that keep to the limit cut it to 200 in; false: the UserUnit as above, with a warning that names this option), preserveEditing? (on in VectorCraft Default: the native document as an embedded file, which document.open restores, plus an editing copy for compatible editors when artwork extends outside the artboards; choosing a standard turns it off, a standard refuses it), thumbnails? (each page drawn as a /Thumb image, 106 px on its long side), fastWebView? (a linearised file: the first page shows while the rest downloads; it stays linearised when encrypted), viewAfterSaving? (the app opens the written file), createLayers? (each layer and sublayer but template layers as a PDF layer, an optional content group listed under its layer's: hidden layers off, non-printing ones /PrintState /OFF, locked ones locked; needs 1.5 or later; they reopen as layers; choosing pdfX1a or pdfX3 turns it off; they refuse it), includeNonPrinting? (keep layers whose Print option is off; left out by default unless createLayers), tagged?: false (true: a tagged PDF, a structure tree with one /P paragraph for each type object that draws content in reading order (pages in order, each from the bottom of the stack to the top, threaded frames together) and everything else marked as an artifact; no heading levels; type written as outlines, or painted with a brush or a pattern written as its tiles, keeps its characters as the paragraph's /ActualText; PDF 1.3, pdfX1a and pdfX3 refuse it; a PDF preset doesn't keep it; null is refused), flattenerPreset?: \"\" (High Resolution) | high | medium | low | a saved preset (flattener.presets.list): what PDF 1.3 files flatten transparency with, flattener?: {preset fields of object.flattenTransparency over it} (export trimming follows the General preference), compression?: {color?, gray?: {downsample: none|average|subsample|bicubic, ppi: 300, abovePpi: 450, compression: none|zip|jpeg|jpeg2000|auto, quality: minimum|low|medium|high|maximum}, mono?: {downsample, ppi: 1200, abovePpi: 1800, compression: none|ccittG3|ccittG4|zip|runLength} (black-and-white images), compressText?: true} (images above abovePpi are resampled to ppi; auto keeps JPEGs JPEG, the others lossless; JPEG needs opaque images; none, jpeg2000, CCITT and runLength are written as ZIP with a warning), marks?: {trim, registration, colorBars, pageInfo, kind: roman|japanese, weight: 0.25 (trim marks and targets), offset: 6 (pt from the artboard, at least the bleed)} (printer's marks in [Registration], every plate: trim marks, registration targets mid-side, CMYK/spot/black-tint colour bars on top, page information (title, artboard, date UTC) below), bleed?: {useDocument (the document's bleed, document.setup), top, bottom, left, right} (pt; art in the bleed is kept; a PDF/X file with no bleed on a side where the document's bleed has one comes back with a warning, and so does a count of the visible objects that reach the trim edge (within 0.5 pt) on a side with a bleed greater than 0.5 pt but end more than 0.5 pt before the bleed edge. The export also warns if the measured bounds of artwork centered on another artboard reach the bleed without crossing the trim; layers that don't print are left out unless includeNonPrinting, and art and boxes are written unchanged). Each page: TrimBox = artboard, BleedBox = artboard + bleed, MediaBox = that + the marks' room (art clipped to the BleedBox), output?: {conversion: none (default)|destination (every colour into the destination profile's model, CMYK or RGB, also colours of that model in another profile)|preserveNumbers (only colours of the other model and Lab; those in the destination's model keep their numbers) (grey stays grey; images are converted too, and with destination and an sRGB destination a gray or RGB image tagged with an ICC profile is converted from it and written untagged; with destination and a CMYK destination, or another RGB one images are converted to (not when colours are ICC-tagged), an RGB image tagged with one is converted from it through sRGB; with preserveNumbers (and pdfX1a) an RGB image tagged with a profile is converted from it to sRGB or through sRGB to the destination, and a gray one is converted from it in an sRGB destination, and a CMYK image with a different profile is converted to the CMYK destination and the source profile is removed; untagged CMYK images and images already in the CMYK destination's profile keep their values; a malformed CMYK profile or one that cannot be used with the selected intent leaves the values unchanged and produces a warning (the warning also reports when the PDF version cannot embed the source profile); any other image whose colors are converted (a CMYK image, an RGB one going to a CMYK destination, or with destination to an RGB one other than sRGB) but whose pixels can't be decoded or written that way is left out with a warning; printer's marks are not), destination: profile name (edit.colorSettings lists them; default: the document's profile for its colour mode), profiles: none (device colours; images are written without the ICC profiles they carry, a JPEG without its ICC_PROFILE segments, but in PDF/A, pdfX3 and pdfX4)|all|destination|taggedSource (documents assigned a profile: edit.assignProfile)|default (not set, the default; \"default\" unsets a preset's value, null keeps it: device colours, and gray and RGB images keep the profiles they carry, but in pdfX1a) (ICC-based colours: CMYK with the destination or document CMYK profile, RGB as sRGB, grey with the sRGB tone curve; PDF/A, pdfX3 and pdfX4 always, whatever profiles says, but in pdfX3 and pdfX4 CMYK colors in the profile of a CMYK output intent are DeviceCMYK, and with none and a CMYK output intent pdfX3 and pdfX4 write every CMYK color as DeviceCMYK, unless colors are converted to a CMYK destination of another profile; a CMYK image that keeps its numbers carries the CMYK profile it embeds with all and taggedSource, and in PDF/A, pdfX3 and pdfX4 unless destination, never in pdfX1a, nor when CMYK colors are DeviceCMYK and either its profile is the output intent's or profiles is none), outputIntent: profile name (embedded as the catalog's /GTS_PDFX output intent; a name that isn't a profile is only named, which pdfX1a and pdfX3 allow only with a registry and pdfX4 refuses; pdfX1a needs a CMYK one), outputCondition, outputConditionId (default: outputIntent; FOGRA51 or FOGRA52 for the built-in profiles computed from that data, with registry http://www.color.org unless registry is given), registry, trapped (/Trapped /True; /False when an output intent is written)} (PDF/A files keep their own output intent), advanced?: {fontSubsetPercent: 100 (below 100 is accepted with a warning: fonts are always embedded as subsets), outlineText: false (type as real, selectable and searchable text in embedded subset fonts with a ToUnicode map; fonts whose licence forbids embedding, or allows only whole fonts, stay outlines with a warning; true: every glyph as an outline), overprint: preserve (overprinting fills and strokes set /OP /op true, /OPM 1; white ones not linked to a spot swatch at a tint above 0% knock out with document.setup discardWhiteOverprint)|discard (they knock out)}, security?: {openPassword, permissionsPassword, printing: none|low|high, changes: none|pages|forms|comments|any, copy, screenReader, plaintextMetadata}, acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out), format?: \"pdf\"} → {path, bytes, warnings}; no path → {dataBase64, bytes, warnings}. The options apply over the preset (null keeps its value); options accepted but not applied yet come back as warnings; a standard with a PDF version it doesn't allow and a password with a standard are refused, and so is a PDF/X file that would still break its standard (transparency the flattener left, RGB in pdfX1a, a font not embedded) or a PDF 1.3 file with transparency left. document.export {format: pdf} takes the same options. A key PDF doesn't take, and an unknown key inside one of the option objects, are refused. Under automation read roots, a PDF that carries the native document (preserveEditing on, every artboard, useArtboards not false) is refused, before any file is written, while the document links a JavaScript file outside them (svgInteractivity; a URL is not checked)",
             has_doc,
             export_pdf
         ),
@@ -137,7 +146,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "PDF Settings",
             [],
             None,
-            "{preset?, includeDocument?: false, …options of document.exportPdf} → {settings (the preset with the options applied), presets: [name…], changed: [{option: \"compression.compressText\", value}] (what differs from the preset), warnings}; includeDocument also exports the active document in memory (one page of the art's bounds with useArtboards: false) and adds its warnings (knockout groups approximated, effects left out…). A key PDF doesn't take, and an unknown key inside one of the option objects, are refused",
+            "{preset?, includeDocument?: false, …options of document.exportPdf} → {settings (the preset with the options applied), tagged (included when true), presets: [name…], changed: [{option: \"compression.compressText\", value}] (what differs from the preset, including tagged when true), warnings}; includeDocument also exports the active document in memory (one page of the art's bounds with useArtboards: false) and adds its warnings (knockout groups approximated, effects left out…). A key PDF doesn't take, and an unknown key inside one of the option objects, are refused",
             always,
             pdf_settings
         ),
@@ -267,14 +276,43 @@ pub fn options(cmd: &str, doc: &Document, p: &Value) -> Result<PdfOptions> {
 fn options_at(cmd: &str, doc: &Document, p: &Value, now: Option<i64>) -> Result<PdfOptions> {
     let pick = if p.is_object() { ArtboardPick::deserialize(p).map_err(|e| bad(cmd, format!("PDF options: {e}")))? } else { ArtboardPick::default() };
     let artboards = pick.resolve(doc.artboards.len()).map_err(|e| bad(cmd, e))?;
+    let settings = settings(cmd, p)?;
     Ok(PdfOptions {
-        settings: settings(cmd, p)?,
+        tagged: tagged(cmd, p, &settings)?,
+        settings,
         artboards,
         display_doc_title: bool_or(p, "_displayDocTitle", super::has_own_title(doc)),
         created: doc.metadata.created.or(now),
         modified: now,
         ..Default::default()
     })
+}
+
+/// Whether `p` asks for a tagged PDF (`tagged`, off when it is left out), refused for a file with
+/// the settings `set` that can't have tags.
+fn tagged(cmd: &str, p: &Value, set: &PdfSettings) -> Result<bool> {
+    let tagged = switch_or(p, "tagged", false, cmd)?;
+    if tagged {
+        vectorcraft_pdf::check_tagged(set).map_err(|e| pdf_error(cmd, e))?;
+    }
+    Ok(tagged)
+}
+
+pub(super) fn check_save_options(cmd: &str, doc: &Document, p: &Value) -> Result<()> {
+    if super::encode::use_artboards(cmd, p)? == Some(false) {
+        // The encoder derives its page from the art's bounds and ignores the artboard selection.
+        let settings = settings(cmd, p)?;
+        tagged(cmd, p, &settings)?;
+        return flattener_options(cmd, &settings, p).map(drop);
+    }
+    check_page_options(cmd, doc, p)
+}
+
+/// Validate PDF options for writers that always use the artboards as pages.
+pub(super) fn check_page_options(cmd: &str, doc: &Document, p: &Value) -> Result<()> {
+    let options = options_at(cmd, doc, p, None)?;
+    vectorcraft_pdf::check_page_sizes(doc, &options).map_err(|e| pdf_error(cmd, e))?;
+    flattener_options(cmd, &options.settings, p).map(drop)
 }
 
 /// Why a PDF of some artboards carries no editing data.
@@ -313,7 +351,9 @@ pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value) -> Result<Option<(D
     }
     let set = settings(cmd, p)?;
     let keeps = set.include_non_printing || set.create_layers;
-    super::encode::art_page(cmd, doc, p, |l| !keeps && matches!(l.kind, NodeKind::Layer { printable: false, .. }))
+    // The bounds leave template sublayers out of a layer's own fills, strokes and effects, so the
+    // page, which carries no editing data, does too.
+    super::encode::art_page(cmd, &doc.without_template_sublayers(), p, |l| !keeps && matches!(l.kind, NodeKind::Layer { printable: false, .. }))
 }
 
 /// The warning for a PDF/X file that leaves out the document's bleed
@@ -332,16 +372,37 @@ const EDGE_TOLERANCE: f64 = 0.5;
 /// mask and, unless `non_printing`, layers whose Print option is off are left out. A side whose
 /// bleed is [`EDGE_TOLERANCE`] or less counts as having none. Each object counts once.
 pub fn short_of_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non_printing: bool) -> usize {
-    let bleed = bleed.map(|b| if b.is_finite() && b > EDGE_TOLERANCE { b } else { 0.0 });
-    if bleed.iter().all(|b| *b == 0.0) {
-        return 0;
+    check_bleed(doc, bleed, artboards, non_printing, false).0
+}
+
+/// Check both bleed concerns in the same walk of printable artwork.
+fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non_printing: bool, check_neighbours: bool) -> (usize, bool) {
+    let bleed = bleed.map(|b| if b.is_finite() && b > 0.0 { b } else { 0.0 });
+    let short_bleed = bleed.map(|b| if b > EDGE_TOLERANCE { b } else { 0.0 });
+    let check_short = short_bleed.iter().any(|b| *b > 0.0);
+    let check_neighbours = check_neighbours && doc.artboards.len() > 1 && bleed.iter().any(|b| *b > 0.0);
+    if !check_short && !check_neighbours {
+        return (0, false);
     }
+    // As the pages draw the art.
+    let doc = &*doc.without_template_sublayers();
     let trims: Vec<craft_geom::Rect> = match artboards {
         Some(picked) => picked.iter().filter_map(|&i| doc.artboards.get(i)).map(|a| a.rect).collect(),
         None => doc.artboards.iter().map(|a| a.rect).collect(),
     };
     let symbols = doc.symbol_boxes();
     let mut count = 0;
+    let mut neighbours = false;
+    let mut check = |b: craft_geom::Rect| {
+        if b.area() > 0.0 {
+            if check_short && trims.iter().any(|t| stops_short(b, *t, short_bleed)) {
+                count += 1;
+            }
+            if check_neighbours && !neighbours {
+                neighbours = neighbouring_bleed(b, &trims, doc, bleed);
+            }
+        }
+    };
     // Each object with the clipping path of the layers above it.
     let mut stack: Vec<(&Node, Option<craft_geom::Rect>)> = doc.layers.iter().map(|l| (&**l, None)).collect();
     while let Some((n, clip)) = stack.pop() {
@@ -359,9 +420,7 @@ pub fn short_of_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize
                     && let Drawn::Bounds(b) = clip_paint_drawn(first, inner, &symbols)
                 {
                     let b = clip.map_or(b, |c| c.intersect(b));
-                    if b.area() > 0.0 && trims.iter().any(|t| stops_short(b, *t, bleed)) {
-                        count += 1;
-                    }
+                    check(b);
                 }
                 (Some(inner), children.get(1..).unwrap_or_default())
             } else {
@@ -372,12 +431,23 @@ pub fn short_of_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize
         }
         let Drawn::Bounds(b) = drawn_bounds(n, &symbols) else { continue };
         let b = clip.map_or(b, |c| c.intersect(b));
-        if b.area() > 0.0 && trims.iter().any(|t| stops_short(b, *t, bleed)) {
-            count += 1;
-        }
+        check(b);
     }
-    count
+    (count, neighbours)
 }
+
+/// Art centred on an artboard whose bounds reach the bleed of a different page, but not its trim.
+/// Bounds can overstate painted pixels, so the warning describes a possible intrusion.
+fn neighbouring_bleed(b: craft_geom::Rect, trims: &[craft_geom::Rect], doc: &Document, [top, bottom, left, right]: [f64; 4]) -> bool {
+    if !doc.artboards.iter().any(|a| a.rect.contains(b.center())) {
+        return false;
+    }
+    trims.iter().any(|t| {
+        b.intersect(*t).area() == 0.0 && b.intersect(craft_geom::Rect::new(t.x0 - left, t.y0 - top, t.x1 + right, t.y1 + bottom)).area() > 0.0
+    })
+}
+
+pub const NEIGHBOURING_BLEED: &str = "Artwork from another artboard may appear in the bleed. Check the page before printing";
 
 /// What [`drawn_bounds`] finds an object draws.
 enum Drawn {
@@ -403,11 +473,11 @@ fn paints(n: &Node) -> bool {
 /// What `n` draws on a page, by its visual bounds (strokes included): a group without a clipping
 /// path by the members that draw, and a clip group by the part of them inside its clipping path
 /// together with what the clipping path paints itself ([`clip_paint_drawn`]).
-/// Hidden objects, guides, objects at 0% opacity and paths that paint nothing draw nothing. Art
-/// with a brushed stroke that draws, in `n` or (outside groups) in the objects it holds, art with
-/// an opacity mask, and area type and type on a path are [`Drawn::Unknown`].
+/// Hidden objects, guides, template layers, objects at 0% opacity and paths that paint nothing draw
+/// nothing. Art with a brushed stroke that draws, in `n` or (outside groups) in the objects it
+/// holds, art with an opacity mask, and area type and type on a path are [`Drawn::Unknown`].
 fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
-    if !n.visible || n.is_guide() || n.opacity <= 0.0 || !paints(n) {
+    if !n.visible || n.is_guide() || n.is_template() || n.opacity <= 0.0 || !paints(n) {
         return Drawn::Nothing;
     }
     // An opacity mask decides what shows of the object, and the bounds of area type and type on a
@@ -442,16 +512,19 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
                 Drawn::Nothing => art,
             }
         }
+        // Symbol art that is empty, at any depth of symbols, draws nothing: its instance would
+        // measure as a default square.
+        NodeKind::SymbolInstance { symbol, .. } if symbols.is_empty(symbol) => None,
         _ if vectorcraft_brush::reach_within(n) > 0.0 => return Drawn::Unknown,
         _ => n.visual_bounds_with(symbols),
     };
     measured.map_or(Drawn::Nothing, Drawn::Bounds)
 }
 
-/// The region the clipping path of a clip group or clipping layer with `children` clips to: its
-/// geometric bounds, without its strokes.
+/// The region the clipping path of a clip group or clipping layer with `children` clips to: the box
+/// of its shapes ([`Node::clip_box`]), without its strokes.
 fn clip_region(children: &[Arc<Node>], symbols: &vectorcraft_doc::SymbolBoxes) -> Option<craft_geom::Rect> {
-    children.first()?.geometric_bounds_with(symbols)
+    children.first()?.clip_box(Some(symbols))
 }
 
 /// What clipping path `clip` paints itself ([`Node::clip_paint`]): its fills inside `region`, the
@@ -459,7 +532,7 @@ fn clip_region(children: &[Arc<Node>], symbols: &vectorcraft_doc::SymbolBoxes) -
 fn clip_paint_drawn(clip: &Node, region: craft_geom::Rect, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
     let paint = clip.clip_paint();
     let mut out = None;
-    for (part, clipped) in [(paint.fill, true), (paint.stroke, false)] {
+    for (part, clipped) in [(paint.background, false), (paint.fill, true), (paint.stroke, false)] {
         let Some(part) = part else { continue };
         match drawn_bounds(&part, symbols) {
             Drawn::Unknown => return Drawn::Unknown,
@@ -516,7 +589,7 @@ pub const LONG_PAGES_IN_POINTS: &str = ": turn on Write pages longer than 200 in
 
 /// Encode `doc` as PDF with the options in `p` → (bytes, notes). Raster effects are rendered
 /// to images at the document's raster effects resolution. Preserve Editing embeds `doc` itself
-/// when the PDF has every artboard (a PDF of some reopens as just those).
+/// when the PDF has every artboard and adds an editing copy when artwork extends outside them.
 pub fn encode(cmd: &str, doc: &Document, p: &Value) -> Result<(Vec<u8>, Vec<Note>)> {
     encode_at(cmd, doc, p, None)
 }
@@ -525,29 +598,81 @@ pub fn encode(cmd: &str, doc: &Document, p: &Value) -> Result<(Vec<u8>, Vec<Note
 pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i64>) -> Result<(Vec<u8>, Vec<Note>)> {
     // Keep the editable object tree independent of preview fallbacks used by the drawn pages.
     let (full, placed) = crate::cmd::place::document::full_documents(doc);
+    let _reads = full.use_prepared_placed_reads();
     let mut notes: Vec<Note> = placed.into_iter().map(Note::loss).collect();
     // The editing data leaves out an Export for Screens folder outside the read roots.
     let native = || Ok(vectorcraft_format::save(&super::access::with_readable_settings_folder(doc), false));
-    let (bytes, drawn) = encode_carrying_at(cmd, &full, p, modified, true, native, || Ok(None))?;
+    let private = |art: &Document| {
+        let art = art.without_edit_modes();
+        if !has_pasteboard_art(&art) {
+            return Ok(None);
+        }
+        // A PDF's profiles are its `output.profiles`, on the pages.
+        let (mut data, lost) = editor_data(cmd, &art, vectorcraft_eps::AiVersion::Current, false)?;
+        data.editable_pdf = true;
+        Ok(Some((data, lost)))
+    };
+    let (bytes, drawn) = encode_carrying_at(cmd, &full, p, modified, true, native, private)?;
     notes.extend(drawn);
     if notes.iter().any(|n| n.text.ends_with(SHOWN_SMALLER)) && options(cmd, &full, p)?.settings.standard == Standard::None {
         for n in notes.iter_mut().filter(|n| n.text.ends_with(SHOWN_SMALLER)) {
             n.text.push_str(LONG_PAGES_IN_POINTS);
         }
     }
-    notes.extend(overflow_warning(cmd, &full, p)?.map(Note::loss));
+    for warning in text_warnings(cmd, &full, p)? {
+        if !notes.iter().any(|note| note.text == warning) {
+            notes.push(Note::loss(warning));
+        }
+    }
     Ok((bytes, notes))
 }
 
-/// The warning about the type that the pages of a PDF of `doc` with the options in `p` draw and
-/// whose text doesn't fit (see [`crate::cmd::fonts::export_overflow_warning`]): on the pages
-/// chosen, leaving out the layers that don't print unless the PDF writes them.
-fn overflow_warning(cmd: &str, doc: &Document, p: &Value) -> Result<Option<String>> {
+/// How far (points) art may reach past every artboard before it counts as outside them: as far as
+/// PDF import leaves art unclipped past its page ([`vectorcraft_pdf::PAGE_EDGE_TOLERANCE`]), and a
+/// thousandth of a point for rounding.
+const PASTEBOARD_TOLERANCE: f64 = vectorcraft_pdf::PAGE_EDGE_TOLERANCE + 0.001;
+
+/// Does art of `doc` reach past every artboard by more than [`PASTEBOARD_TOLERANCE`]?
+///
+/// Measure a layer's own appearance when it paints or transforms its children. Check the
+/// children of plain layers individually so artwork on separate artboards counts separately.
+fn has_pasteboard_art(doc: &Document) -> bool {
+    let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(PASTEBOARD_TOLERANCE, PASTEBOARD_TOLERANCE)).collect();
+    let symbols = doc.symbol_boxes();
+    let mut objects: Vec<(&Node, bool, bool)> = doc.layers.iter().map(|layer| (layer.as_ref(), true, false)).collect();
+    while let Some((node, measure_drawn, ancestor_hidden)) = objects.pop() {
+        if matches!(node.kind, NodeKind::Layer { template: true, .. }) || node.is_guide() {
+            continue;
+        }
+        let hidden = ancestor_hidden || !node.visible;
+        let plain_layer = node.is_layer() && !vectorcraft_render::effects::has_container_appearance(node);
+        let container = matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        if container {
+            let measure_children = measure_drawn && plain_layer;
+            // Drawn container bounds already account for visible members. Walk the stored
+            // members too, including those that inherit a hidden parent's visibility.
+            objects.extend(node.children().into_iter().flatten().map(|child| (child.as_ref(), measure_children, hidden)));
+        }
+        let bounds = if hidden && !container {
+            node.geometric_bounds_with(&symbols)
+        } else if !hidden && measure_drawn && !plain_layer {
+            vectorcraft_render::drawn_bounds_with(&symbols, node).or_else(|| node.geometric_bounds_with(&symbols))
+        } else {
+            None
+        };
+        if bounds.is_some_and(|bounds| !artboards.iter().any(|artboard| artboard.contains_rect(bounds))) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The text warnings for a PDF of `doc` with the options in `p`: on the pages chosen, leaving out
+/// the layers that don't print unless the PDF writes them.
+fn text_warnings(cmd: &str, doc: &Document, p: &Value) -> Result<Vec<String>> {
     let opts = options(cmd, doc, p)?;
     let areas = vectorcraft_pdf::page_areas(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
-    let set = &opts.settings;
-    let printed = if set.include_non_printing || set.create_layers { None } else { without_non_printing(&doc.layers) };
-    Ok(crate::cmd::fonts::export_overflow_warning(doc, printed.as_deref().unwrap_or(&doc.layers), Some(&areas)))
+    Ok(crate::cmd::fonts::export_text_warnings(doc, &pdf_art(doc, &opts.settings).layers, &areas))
 }
 
 /// [`encode`] the pages of `doc`, carrying `native()` as the editing data (a `.ai` file: the
@@ -561,7 +686,26 @@ pub(super) fn encode_carrying(
     native: impl FnOnce() -> Result<Vec<u8>>,
     private: impl FnOnce() -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
-    encode_carrying_at(cmd, doc, p, None, false, native, private)
+    encode_carrying_at(cmd, doc, p, None, false, native, |_| private())
+}
+
+/// The editing copy for compatible editors in the form of `version`, with any losses reported by
+/// its writer. `embed_profiles`: whether it carries the document's assigned profile. Colors are
+/// worked out in the document's own spaces, whichever document is in front.
+pub(super) fn editor_data(
+    cmd: &str,
+    doc: &Document,
+    version: vectorcraft_eps::AiVersion,
+    embed_profiles: bool,
+) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
+    let options = vectorcraft_eps::AiEditingOptions {
+        title: doc.info_title().to_owned(),
+        created: doc.metadata.created.or_else(vectorcraft_doc::metadata::output_time),
+        version,
+        embed_profiles,
+    };
+    let spaces = crate::cmd::colormgmt::doc_cms(doc);
+    cms::with_active(spaces, || vectorcraft_eps::ai_private_data(doc, &options)).map_err(|e| bad(cmd, e))
 }
 
 /// [`encode_carrying`] modified at `modified` (Unix seconds) when given, instead of the time of
@@ -573,20 +717,26 @@ fn encode_carrying_at(
     modified: Option<i64>,
     bleed_check: bool,
     native: impl FnOnce() -> Result<Vec<u8>>,
-    private: impl FnOnce() -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
+    private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
     let mut opts = options_at(cmd, doc, p, modified.or_else(vectorcraft_doc::metadata::output_time))?;
     // Measured before the pages' background colors join the art. Only art that prints counts:
     // createLayers writes non-printing layers with /PrintState /OFF, so they count only with
     // includeNonPrinting, which writes them as printing art.
     let set = &opts.settings;
-    let short = if bleed_check { short_of_bleed(doc, page_bleed(&set.bleed, doc), opts.artboards.as_deref(), set.include_non_printing) } else { 0 };
+    let (short, neighbours) = if bleed_check {
+        check_bleed(doc, page_bleed(&set.bleed, doc), opts.artboards.as_deref(), set.include_non_printing, true)
+    } else {
+        (0, false)
+    };
     // The pages' background colors, behind the art (the editing data keeps them as colors).
     let pages = opts.artboards.clone().unwrap_or_else(|| (0..doc.artboards.len()).collect());
     let filled = super::export::with_artboard_fills(doc, p, pages).map_err(|e| bad(cmd, e))?;
     let doc = &*filled;
     // A page the file can't hold fails the export before the thumbnails and the flattening.
     vectorcraft_pdf::check_page_sizes(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     if opts.settings.thumbnails {
         opts.thumbnails = thumbnails(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     }
@@ -598,10 +748,16 @@ fn encode_carrying_at(
     }
     // Art that reaches the trim edge but leaves part of the page's bleed empty.
     notes.extend(short_of_bleed_warning(short).map(Note::loss));
+    if neighbours {
+        notes.push(Note::loss(NEIGHBOURING_BLEED));
+    }
+    // The editing copy holds all of the art, whatever the pages show.
+    let before_copy = vectorcraft_render::addons::halftone::uncut_strokes();
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
+            vectorcraft_doc::cancel::check()?;
             opts.native = Some(native()?);
-            if let Some((data, lost)) = private()? {
+            if let Some((data, lost)) = private(doc)? {
                 opts.private_data = Some(data);
                 notes.extend(lost.into_iter().map(Note::loss));
             }
@@ -610,12 +766,66 @@ fn encode_carrying_at(
             notes.push(Note::setting(EDITING_NEEDS_EVERY_ARTBOARD));
         }
     }
+    let uncut_in_copy = vectorcraft_render::addons::halftone::uncut_strokes() != before_copy;
     let set = &opts.settings;
     if set.pdf13() {
         vectorcraft_doc::cancel::progress(0, 0, "Flattening transparency");
     }
-    let (flat, flattened) = flatten_for(cmd, doc, set, p)?;
+    let [top, bottom, left, right] = page_bleed(&set.bleed, doc);
+    let regions: Vec<_> = doc
+        .artboards
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| opts.artboards.as_ref().is_none_or(|boards| boards.contains(i)))
+        .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
+        .collect();
+    let art = pdf_art(doc, set);
+    let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, &opts).map_err(|e| pdf_error(cmd, e))? {
+        super::export::HiddenArtwork::PdfLayers
+    } else {
+        super::export::HiddenArtwork::Omitted
+    };
+    // Count the type the pages draw, leaving out hidden type the file doesn't write.
+    let substituted = crate::cmd::fonts::substitution_warning(&art, &art.layers, Some(&regions), hidden);
+    // The flattener and the pages prepare the raster effects of more art than the pages show (the
+    // other artboards): the band warning covers the art they write.
+    // The pages write the objects within 1 pt of their area.
+    let shown: Vec<_> = regions.iter().map(|r| r.inflate(1.0, 1.0)).collect();
+    let (written, band) = super::export::with_band_warning_over(
+        &art,
+        &art,
+        &shown,
+        hidden,
+        || write_pages(cmd, &art, &opts, p, &regions),
+        |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
+        |art| {
+            let (flat, ..) = flatten_for(cmd, art, &opts.settings, p, &regions).ok()?;
+            // As in write_pages, crop the art to the exact page areas before preparing raster effects.
+            let prepared = {
+                let source = flat.as_ref().unwrap_or(art);
+                let cropped = super::export::trim_raster_export_source(source, &regions);
+                // The crop leaves out flattener images the pages do not write, and the fallbacks they hold.
+                if let std::borrow::Cow::Owned(d) = &cropped {
+                    let all = super::export::image_bytes(source);
+                    let kept: std::collections::HashSet<_> = super::export::image_bytes(d).iter().map(Arc::as_ptr).collect();
+                    vectorcraft_render::leave_out_band_fallback_images(all.iter().filter(|b| !kept.contains(&Arc::as_ptr(b))));
+                }
+                match super::super::rasterfx::flatten_raster_effects(&cropped) {
+                    Some(d) => Some(d),
+                    None => match cropped {
+                        std::borrow::Cow::Owned(d) => Some(d),
+                        std::borrow::Cow::Borrowed(_) => None,
+                    },
+                }
+            };
+            prepared.or(flat)
+        },
+    );
+    let (r, flattened, flat_notes, fallback) = written?;
+    // The warning's check flattens again and stops early when cancelled.
     vectorcraft_doc::cancel::check()?;
+    // An image the flattener draws into a raster on the pages is not one the PDF writer checks.
+    let undecoded = flat_notes.undecoded.then_some(super::super::rasterfx::UNDECODED);
     if let Some(o) = flattened {
         let kind = if set.standard.flattens() { set.standard.label() } else { set.compatibility.label() };
         let line_ppi = o.line_art_ppi.round() as u32;
@@ -623,77 +833,155 @@ fn encode_carrying_at(
         notes.push(Note::loss(format!(
             "transparency is flattened into opaque art and images ({kind} files have none) at {line_ppi} ppi line art and text, {grad_ppi} ppi gradients and meshes: see the flattener preset"
         )));
+        if flat_notes.gradients {
+            notes.push(Note::loss(GRADIENTS_RASTERIZED));
+        }
+        if flat_notes.covers_gaps {
+            notes.push(Note::loss(GAPS_COVERED));
+        }
     }
-    let r = super::super::rasterfx::export_pdf_with_report(flat.as_ref().unwrap_or(doc), &opts).map_err(|e| pdf_error(cmd, e))?;
-    notes.extend(r.warnings.into_iter().map(Note::loss));
+    // The flattener, the editing data and the PDF pages can report the same loss.
+    let fallback = fallback.then(|| STROKE_OUTLINE_LOBES.to_string());
+    for warning in undecoded.map(str::to_owned).into_iter().chain(r.warnings).chain(fallback) {
+        super::encode::add_note(&mut notes, Note::loss(warning));
+    }
+    // Fallbacks counted outside that preparation come from the thumbnails and the editing data.
+    let drawn = super::super::rasterfx::rasterize_band_warning(band_fallbacks);
+    notes.extend(drawn.or(band).map(Note::loss));
+    let uncut = if uncut_in_copy {
+        super::super::rasterfx::uncut_strokes_warning(uncut_before)
+    } else {
+        super::export::uncut_strokes_warning_over(&art, &regions, hidden, uncut_before)
+    };
+    if let Some(w) = uncut {
+        super::encode::add_note(&mut notes, Note::loss(w));
+    }
     notes.extend(r.setting_notes.into_iter().map(Note::setting));
-    notes.extend(crate::cmd::fonts::substitution_warning(doc).map(Note::loss));
+    notes.extend(substituted.map(Note::loss));
     Ok((r.bytes, notes))
+}
+
+/// The PDF pages `opts` export of `doc`, the art they draw ([`pdf_art`]), over `regions`: its
+/// transparency flattened when the file needs that ([`flatten_for`]), then its raster effects drawn
+/// and the pages written. → the written file, the flattener's options when it flattened, what the
+/// flattening reports ([`OutputNotes`]), and whether the flattening drew a complex stroke without
+/// trimming it.
+fn write_pages(
+    cmd: &str,
+    doc: &Document,
+    opts: &PdfOptions,
+    p: &Value,
+    regions: &[craft_geom::Rect],
+) -> Result<(vectorcraft_pdf::ExportReport, Option<FlattenOptions>, OutputNotes, bool)> {
+    // The pages are drawn without template sublayers; the editing data keeps them.
+    let doc = &*doc.without_template_sublayers();
+    // The transparency flattener can extend an opaque image and its clip past the source art.
+    // Select the artwork for raster effects after those edges have been generated.
+    let (flat, fallback) = with_lobe_fallback(|| flatten_for(cmd, doc, &opts.settings, p, regions));
+    let (flat, flattened, flat_notes) = flat?;
+    vectorcraft_doc::cancel::check()?;
+    let artwork = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(doc), regions);
+    let r = super::super::rasterfx::export_pdf_with_report(&artwork, opts).map_err(|e| pdf_error(cmd, e))?;
+    Ok((r, flattened, flat_notes, fallback))
 }
 
 /// The flattener preset of PDF 1.3 files whose `flattenerPreset` is empty.
 pub const DEFAULT_FLATTENER: &str = "High Resolution";
 
-/// `doc` with its transparency flattened for a PDF 1.3 file (asked for, or PDF/X-1a and PDF/X-3,
-/// whose files have none), with `flattenerPreset` (default High Resolution) and `p`'s `flattener`
-/// options over it; images with see-through pixels and colorized images, including those in
-/// pattern tiles, count as transparency. Rasterized areas are clipped to their regions and keep no
-/// alpha, and discarded overprints are dropped. Layers the pages leave out (non-printing ones, unless asked
-/// for) are left out of the flattening, hidden. → the document to write (`None`: `doc` as it is)
-/// and whether its transparency was flattened.
-fn flatten_for(cmd: &str, doc: &Document, set: &PdfSettings, p: &Value) -> Result<(Option<Document>, Option<FlattenOptions>)> {
+fn flattener_options(cmd: &str, set: &PdfSettings, p: &Value) -> Result<Option<FlattenOptions>> {
     if !set.pdf13() {
-        return Ok((None, None));
+        return Ok(None);
     }
-    let printed = if set.include_non_printing || set.create_layers { None } else { without_non_printing(&doc.layers) };
-    let shown = printed.map(|layers| {
-        let mut d = doc.clone();
-        d.layers = layers;
-        d
-    });
     let name = Some(set.flattener_preset.trim()).filter(|n| !n.is_empty()).unwrap_or(DEFAULT_FLATTENER);
-    let mut o = FlattenOptions::for_export(Some(name), p.get("flattener"), &[]).map_err(|e| bad(cmd, format!("PDF flattener: {e}")))?;
+    FlattenOptions::for_export(Some(name), p.get("flattener"), &[]).map(Some).map_err(|e| bad(cmd, format!("PDF flattener: {e}")))
+}
+
+/// `doc`, the art the pages draw ([`pdf_art`]), with its transparency flattened for a PDF 1.3 file
+/// (asked for, or PDF/X-1a and PDF/X-3, whose files have none), with `flattenerPreset` (default High
+/// Resolution) and `p`'s `flattener` options over it; images with see-through pixels and colorized
+/// images, including those in pattern tiles, count as transparency. Rasterized areas are clipped to
+/// their regions and keep no alpha, and discarded overprints are dropped. → the document to write
+/// (`None`: `doc` as it is), the flattener's options when it was flattened, and whether an image
+/// made on the pages holds a gradient or mesh, can cover gaps in its art or misses an image that
+/// couldn't be decoded.
+fn flatten_for(
+    cmd: &str,
+    doc: &Document,
+    set: &PdfSettings,
+    p: &Value,
+    regions: &[craft_geom::Rect],
+) -> Result<(Option<Document>, Option<FlattenOptions>, OutputNotes)> {
+    let Some(mut o) = flattener_options(cmd, set, p)? else { return Ok((None, None, OutputNotes::default())) };
     o.preserve_overprints &= set.advanced.overprint == Overprint::Preserve;
     o.no_transparency = Some(see_through_images(doc));
+    o.converts_process = !vectorcraft_pdf::keeps_process_numbers(doc, set);
     // Without soft masks a rasterized area can't be a rectangle with see-through pixels around
     // its art: it is clipped to its regions (opaque inside them). Rasters keep no alpha either.
     o.clip_complex_regions = true;
     o.preserve_alpha = false;
-    Ok(match flatten_document(shown.as_ref().unwrap_or(doc), &o)? {
-        Some(flat) => (Some(flat), Some(o)),
-        None => (shown, None),
+    let (flat, notes) = flatten_document_noting_in(doc, &o, regions)?;
+    Ok(match flat {
+        Some(flat) => (Some(flat), Some(o), notes),
+        None => (None, None, OutputNotes::default()),
     })
 }
 
 /// The pages `opts` export of `doc` drawn on white, [`THUMBNAIL_SIZE`] pixels on their long side:
-/// the thumbnails Embed Page Thumbnails embeds. Layers the pages leave out (non-printing ones,
-/// unless asked for) are left out of them too.
-fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Result<Vec<Thumbnail>, PdfError> {
+/// the thumbnails Embed Page Thumbnails embeds. Layers the pages leave out ([`pdf_art`]) are left
+/// out of them too. A canceled export stops before the next page.
+pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Result<Vec<Thumbnail>, PdfError> {
     let areas = vectorcraft_pdf::page_areas(doc, opts)?;
-    let set = &opts.settings;
-    let printed = if set.include_non_printing || set.create_layers { None } else { without_non_printing(&doc.layers) };
-    let shown = printed.map(|layers| {
-        let mut d = doc.clone();
-        d.layers = layers;
-        d
-    });
-    let doc = shown.as_ref().unwrap_or(doc);
+    let art = pdf_art(doc, &opts.settings);
+    let doc = &*art;
     let mut r = vectorcraft_render::Renderer::new();
-    Ok(areas
+    let render_opts = RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    let doc = &*doc.without_template_sublayers();
+    areas
         .into_iter()
         .map(|a| {
-            let img = r.render_region(doc, a, f64::from(THUMBNAIL_SIZE) / a.width().max(a.height()).max(1.0), true);
+            vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
+            let img = r.render_region_with(doc, a, f64::from(THUMBNAIL_SIZE) / a.width().max(a.height()).max(1.0), &render_opts);
             // Drawn on white: every pixel is opaque.
             let rgb = img.pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-            Thumbnail { width: img.width, height: img.height, rgb }
+            Ok(Thumbnail { width: img.width, height: img.height, rgb })
         })
-        .collect())
+        .collect()
 }
 
-/// `layers` with the non-printing layers among them (at any depth) hidden; `None` when there are
-/// none.
-fn without_non_printing(layers: &[Arc<Node>]) -> Option<Vec<Arc<Node>>> {
-    super::encode::hidden_nodes(layers, &|l| matches!(l.kind, NodeKind::Layer { printable: false, .. }))
+/// `doc` without the art of the layers and sublayers that a PDF with the settings `set` leaves out:
+/// template layers and, unless includeNonPrinting or createLayers keeps them, those whose Print
+/// option is off. A layer's own fills, strokes and effects read its sublayers, so this comes before
+/// they are evaluated.
+fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Document> {
+    match without_left_out(&doc.layers, set.include_non_printing || set.create_layers) {
+        Some(layers) => {
+            let mut d = doc.clone();
+            d.layers = layers;
+            Cow::Owned(d)
+        }
+        None => Cow::Borrowed(doc),
+    }
+}
+
+/// `nodes` with the template layers among them and, unless `non_printing`, the layers that do not
+/// print, at any depth, hidden and emptied, without their appearance and opacity mask, so the
+/// symbols and patterns that only they or their art name count as unused. `None` when it holds none.
+fn without_left_out(nodes: &[Arc<Node>], non_printing: bool) -> Option<Vec<Arc<Node>>> {
+    let mut out: Option<Vec<Arc<Node>>> = None;
+    for (i, n) in nodes.iter().enumerate() {
+        let left_out = matches!(n.kind, NodeKind::Layer { template, printable, .. } if template || !(printable || non_printing));
+        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, clip: false }) = &n.kind else { continue };
+        let children = if left_out { Some(vec![]) } else { without_left_out(children, non_printing) };
+        let Some(children) = children else { continue };
+        let mut new = if left_out { Node { visible: false, ..Node::new(n.id, n.kind.clone()) } } else { (**n).clone() };
+        if let Some(held) = new.children_mut() {
+            *held = children;
+        }
+        if let Some(slot) = out.get_or_insert_with(|| nodes.to_vec()).get_mut(i) {
+            *slot = Arc::new(new);
+        }
+    }
+    out
 }
 
 fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
@@ -750,21 +1038,76 @@ fn pdf_settings(s: &mut Session, p: &Value) -> Result<Value> {
     let saved = &s.prefs.pdf_presets;
     let set = settings_with(Q, p, saved)?;
     super::encode::use_artboards(Q, p)?;
-    let diff = changes(&set, &preset_settings(Q, p, saved)?);
-    let warnings = match s.active() {
-        Some(st) if bool_or(p, "includeDocument", false) => {
-            let q = expand_preset(s, Q, p)?;
-            let doc = st.doc.without_edit_modes();
-            let (_, notes) = match encode_art_page(Q, &doc, &q)? {
-                Some(encoded) => encoded,
-                None => encode(Q, &doc, &q)?,
-            };
-            note_texts(&notes)
-        }
-        _ => set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect(),
+    let tagged = tagged(Q, p, &set)?;
+    let mut diff = changes(&set, &preset_settings(Q, p, saved)?);
+    if tagged {
+        diff.push(json!({ "option": "tagged", "value": true }));
+    }
+    let warnings = if bool_or(p, "includeDocument", false) {
+        snapshot_document_check(s, Q, p)?.warnings()?
+    } else {
+        set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect()
     };
     let v = serde_json::to_value(&set).map_err(|e| EngineError::Other(e.to_string()))?;
-    Ok(json!({ "settings": v, "presets": presets(s), "changed": diff, "warnings": warnings }))
+    let mut result = json!({ "settings": v, "presets": presets(s), "changed": diff, "warnings": warnings });
+    if tagged {
+        result["tagged"] = json!(true);
+    }
+    Ok(result)
+}
+
+/// The warnings of `document.pdfSettings {includeDocument: true}`, ready to compute away from the session: the
+/// active document's snapshot, the options with the saved presets written out and the color context in force.
+/// The PDF settings command and [`document_check`] both capture this snapshot.
+pub struct DocumentCheck {
+    cmd: &'static str,
+    /// The active document, if any.
+    doc: Option<Arc<Document>>,
+    /// The options as the encoders take them ([`expand_preset`]).
+    q: Value,
+    /// The settings whose warnings are used when there is no document.
+    set: PdfSettings,
+    /// The color context in force when the check was made; the encoders read it on the worker.
+    cms: Arc<cms::Cms>,
+}
+
+impl DocumentCheck {
+    /// The warnings of a PDF of the document written in memory in the captured color context (one page
+    /// of the art's bounds with `useArtboards: false`), or the settings' own warnings when no document is open.
+    pub fn warnings(&self) -> Result<Vec<String>> {
+        cms::with_active(self.cms.clone(), || {
+            let Some(doc) = &self.doc else {
+                return Ok(self.set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect());
+            };
+            let doc = doc.without_edit_modes();
+            let (_, notes) = match encode_art_page(self.cmd, &doc, &self.q)? {
+                Some(encoded) => encoded,
+                None => encode(self.cmd, &doc, &self.q)?,
+            };
+            Ok(note_texts(&notes))
+        })
+    }
+}
+
+/// Validate `p` against the `document.pdfSettings` parameters before capturing the active document and
+/// color context. Direct callers such as the Save PDF dialog can run [`DocumentCheck::warnings`] on
+/// another thread. Errors from interpreting the PDF options use `cmd`.
+pub fn document_check(s: &Session, cmd: &'static str, p: &Value) -> Result<DocumentCheck> {
+    super::super::params::check_params("document.pdfSettings", p)?;
+    snapshot_document_check(s, cmd, p)
+}
+
+/// Capture the document check after the caller applies its parameter policy. During replay, the
+/// dispatcher permits keys the current command no longer reads.
+fn snapshot_document_check(s: &Session, cmd: &'static str, p: &Value) -> Result<DocumentCheck> {
+    let set = settings_with(cmd, p, &s.prefs.pdf_presets)?;
+    super::encode::use_artboards(cmd, p)?;
+    tagged(cmd, p, &set)?;
+    let (doc, q) = match s.active() {
+        Some(st) => (Some(st.doc.clone()), expand_preset(s, cmd, p)?.into_owned()),
+        None => (None, p.clone()),
+    };
+    Ok(DocumentCheck { cmd, doc, q, set, cms: cms::active() })
 }
 
 /// Is `key` a top-level PDF setting (a [`PdfSettings`] field as `document.exportPdf` names it)?

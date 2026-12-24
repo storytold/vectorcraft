@@ -32,8 +32,9 @@ pub(crate) struct Open {
     id: DialogId,
     click: Value,
     doc: Option<u64>,
-    /// The radius the circle was last looked for at, and the circle's parameters for [`DRAW`] (`None`: no circle).
-    tried: Option<(f64, Option<Value>)>,
+    /// The radius and the document's coordinate limit the circle was last looked for at, and the circle's parameters
+    /// for [`DRAW`] (`None`: no circle).
+    tried: Option<((f64, f64), Option<Value>)>,
     /// Why there is no circle at the radius the dialog held at the last frame (in English), which the dialog shows
     /// under its rows with OK off; `None` while there is one.
     note: Option<String>,
@@ -119,22 +120,29 @@ fn radius(open: &Open, fields: &DialogFields) -> Result<f64, String> {
 /// The radius `fields` hold and the circle of that radius, as [`DRAW`]'s parameters. `Err` says why there is none:
 /// a radius outside the tool's range, no document clicked in, either segment in it no longer the one clicked (a
 /// control request edited or removed its path), or no circle of that radius there. The circle is looked for again
-/// only when the radius changed.
+/// only when the radius or the document's coordinate limit changed.
 fn circle(app: &VectorcraftApp, open: &mut Open, fields: &DialogFields) -> Result<(f64, Value), String> {
     let r = radius(open, fields)?;
     let no_circle = || tangent_circle::NO_CIRCLE.to_string();
     if !doc(app, open).is_some_and(|doc| tangent_circle::segments_unchanged(doc, &open.click)) {
         return Err(no_circle());
     }
+    // The circle may lie as far out as the clicked document's canvas allows.
+    let limit = doc(app, open).map_or(vectorcraft_doc::MAX_COORD, Document::coord_limit);
     let found = match &open.tried {
-        Some((tried, found)) if *tried == r => found.clone(),
+        Some((tried, found)) if *tried == (r, limit) => found.clone(),
         _ => {
+            let _limit = vectorcraft_doc::canvas::CoordLimit::set(limit);
             let found = tangent_circle::radius_circle(&open.click, r);
-            open.tried = Some((r, found.clone()));
+            open.tried = Some(((r, limit), found.clone()));
             found
         }
     };
-    found.map(|points| (r, points)).ok_or_else(no_circle)
+    let mut params = found.ok_or_else(no_circle)?;
+    if !app.session.prefs.select_newly_drawn_objects {
+        params["select"] = json!(false);
+    }
+    Ok((r, params))
 }
 
 /// Why the active document cannot take a new circle now: its target layer is locked or hidden. The draw would be
@@ -165,7 +173,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let found = circle(app, &mut open, &fields);
     // Without a circle the preview rolls back; the preview reports its own failures on the status line.
     let previewed = match &found {
-        Ok((_, points)) => (previewing, points.clone()),
+        Ok((_, params)) => (previewing, params.clone()),
         Err(_) => (false, Value::Null),
     };
     let _ = preview.run(app, previewed.0, "Tangent Circle", DRAW, &previewed.1);
@@ -188,7 +196,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 /// becomes the tool's when it is in the tool's range. Without a circle the dialog stays open.
 fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
     let Some(mut open) = app.addon_dialogs.tangent_radius.take() else { return Err(shown(tangent_circle::NO_CIRCLE)) };
-    let (r, points) = match circle(app, &mut open, &result.fields) {
+    let (r, params) = match circle(app, &mut open, &result.fields) {
         Ok(found) => found,
         Err(why) => {
             app.addon_dialogs.tangent_radius = Some(open);
@@ -197,7 +205,7 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
     };
     let auto = app.session.tool_options_of(tangent_circle::ID).get("autoUpdateDefault").and_then(Value::as_bool) == Some(true);
     // A failed commit leaves the interaction running: the dialog keeps its preview, so Cancel still ends it.
-    if let Err(e) = open.preview.clone().commit(app, DRAW, points) {
+    if let Err(e) = open.preview.clone().commit(app, DRAW, params) {
         app.addon_dialogs.tangent_radius = Some(open);
         return Err(e);
     }
@@ -273,6 +281,37 @@ mod tests {
         assert!(!confirm(app, id), "OK is off");
         frame(app);
         assert!(is_open(app));
+    }
+
+    #[test]
+    fn the_radius_dialog_follows_select_newly_drawn_objects() {
+        for select_new in [true, false] {
+            let mut app = app_with_lines(&[100, 140]);
+            app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": select_new})).unwrap();
+            let before = app.session.doc().unwrap().selection.objects.clone();
+            assert_eq!(before.len(), 1);
+            let steps = undo_steps(&app);
+
+            click(&mut app, 150.0, 100.0, false);
+            click(&mut app, 200.0, 140.0, false);
+            frame(&mut app);
+            let st = app.session.doc().unwrap();
+            let children = st.doc.layers[0].children().unwrap();
+            assert_eq!(children.len(), 3);
+            let circle = children.last().unwrap().id;
+            let after = if select_new { vec![circle] } else { before.clone() };
+            assert_eq!(st.selection.objects, after);
+
+            assert!(press_ok(&mut app), "{}", app.ui.status);
+            assert_eq!((count(&app), undo_steps(&app)), (3, steps + 1));
+            assert_eq!(app.session.doc().unwrap().selection.objects, after);
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(count(&app), 2);
+            assert_eq!(app.session.doc().unwrap().selection.objects, before);
+            app.run("edit.redo", json!({})).unwrap();
+            assert_eq!(count(&app), 3);
+            assert_eq!(app.session.doc().unwrap().selection.objects, after);
+        }
     }
 
     #[test]
@@ -374,6 +413,57 @@ mod tests {
         assert_eq!(count(&app), paths);
         press_ok_while_off(&mut app);
         assert_eq!(count(&app), paths);
+    }
+
+    #[test]
+    fn a_canvas_made_infinite_while_the_dialog_is_open_takes_a_circle_past_the_standard_limit() {
+        let mut app = app_with_lines(&[]);
+        // Two lines at right angles, 100 pt inside the standard canvas's right edge and apart at the corner: a circle
+        // of radius 60 that touches both reaches 20 pt past the edge.
+        let x = vectorcraft_doc::MAX_COORD - 100.0;
+        for (a, b) in [([x + 10.0, 100.0], [x + 95.0, 100.0]), ([x, 120.0], [x, 400.0])] {
+            app.run("path.create", json!({"anchors": [{"x": a[0], "y": a[1]}, {"x": b[0], "y": b[1]}]})).unwrap();
+        }
+        app.session.select_tool(tool::ID, ViewInfo::default()).unwrap();
+        let paths = count(&app);
+        click(&mut app, x + 40.0, 100.0, false);
+        click(&mut app, x, 140.0, true);
+        assert!(is_open(&app), "{}", app.ui.status);
+        let id = dialog_id(&app);
+        set(&app, id, "radius", json!(60));
+        frame(&mut app);
+        assert_eq!(note(&app).as_deref(), Some(tool::NO_CIRCLE));
+        assert_eq!(count(&app), paths);
+        app.run("document.setup", json!({"canvas": "infinite"})).unwrap();
+        frame(&mut app);
+        assert_eq!(note(&app), None, "the circle is looked for again at the same radius");
+        assert_eq!(count(&app), paths + 1);
+    }
+
+    #[test]
+    fn a_canvas_made_standard_while_the_dialog_is_open_refuses_the_clicked_circle_past_its_limit() {
+        let mut app = app_with_lines(&[]);
+        app.run("document.setup", json!({"canvas": "infinite"})).unwrap();
+        // The lines of the test above, on an infinite canvas: the click itself finds the circle that reaches past the
+        // standard canvas's edge.
+        let x = vectorcraft_doc::MAX_COORD - 100.0;
+        for (a, b) in [([x + 10.0, 100.0], [x + 95.0, 100.0]), ([x, 120.0], [x, 400.0])] {
+            app.run("path.create", json!({"anchors": [{"x": a[0], "y": a[1]}, {"x": b[0], "y": b[1]}]})).unwrap();
+        }
+        app.session.select_tool(tool::ID, ViewInfo::default()).unwrap();
+        app.run("tool.setOption", json!({"tool": tool::ID, "key": "radius", "value": 60})).unwrap();
+        click(&mut app, x + 40.0, 100.0, false);
+        click(&mut app, x, 140.0, true);
+        assert!(is_open(&app), "{}", app.ui.status);
+        let id = dialog_id(&app);
+        assert_eq!(read(&app, id, |f| f.number("radius")), Some(60.0));
+        set(&app, id, "preview", json!(false));
+        frame(&mut app);
+        assert_eq!(note(&app), None);
+        app.run("document.setup", json!({"canvas": "standard"})).unwrap();
+        frame(&mut app);
+        assert_eq!(note(&app).as_deref(), Some(tool::NO_CIRCLE));
+        press_ok_while_off(&mut app);
     }
 
     #[test]

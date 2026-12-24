@@ -90,6 +90,22 @@ fn a_script_dialog_opens_while_a_palette_is_open() {
     assert!(is_open::<PaletteWindow>(&app));
 }
 
+/// A message reported while a palette shows (a save or export that failed in the background) waits its turn, and
+/// the palette beside the documents does not keep it from opening.
+#[test]
+fn a_message_told_while_a_palette_is_open_opens_beside_it() {
+    let mut app = app();
+    shown(&mut app, TOOLS);
+    crate::dialogs::confirm::tell(&mut app, "Could not save", "");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let dialogs = app.dialogs().unwrap();
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| dialogs.with(|host| host.run(ui)));
+    out.textures_delta.clear();
+    assert!(is_open::<crate::dialogs::confirm::Message>(&app), "the message opens beside the palette");
+    assert!(is_open::<PaletteWindow>(&app), "the palette stays open");
+}
+
 #[test]
 fn a_palette_shown_before_a_modal_dialog_does_not_open_above_it() {
     let mut app = app();

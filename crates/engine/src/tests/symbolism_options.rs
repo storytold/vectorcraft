@@ -284,7 +284,7 @@ fn random_style_follows_the_brush_strength() {
     let styled = |intensity: u32| {
         let mut s = session();
         let ids = [(200.0, 150.0), (201.0, 150.0), (200.0, 151.0), (199.0, 150.0), (200.0, 149.0)].map(|(x, y)| dot(&mut s, x, y));
-        let p = json!({"tool": "style", "points": [[200, 150]], "radius": 1000, "intensity": intensity, "method": "random", "color": "#ff0000"});
+        let p = json!({"tool": "style", "points": [[200, 150]], "radius": 1000, "intensity": intensity, "method": "random", "style": "Heavy Ink"});
         adjust(&mut s, p);
         ids.map(|id| f64::from(node(&s, id).appearance.fill().map_or(0.0, |f| f.opacity)))
     };
@@ -881,6 +881,230 @@ fn the_styler_applies_the_style_by_the_brushs_strength() {
     assert!(amounts.iter().all(|a| *a <= 0.25 + 1e-6), "{amounts:?}");
     assert!(amounts.iter().any(|a| *a > 0.0), "{amounts:?}");
     assert!(amounts.iter().any(|a| (a - amounts[0]).abs() > 1e-6), "{amounts:?}");
+}
+
+/// The paint and opacity of instance `id`'s fills, bottom to top.
+fn fills(s: &Session, id: NodeId) -> Vec<(vectorcraft_color::Paint, f32)> {
+    node(s, id)
+        .appearance
+        .items
+        .iter()
+        .filter_map(|i| if let vectorcraft_doc::AppearanceItem::Fill(f) = i { Some((f.paint.clone(), f.opacity)) } else { None })
+        .collect()
+}
+
+/// An instance of Dot at (100, 150) with a full red stain.
+fn stained_dot(s: &mut Session) -> NodeId {
+    let a = dot(s, 100.0, 150.0);
+    for _ in 0..8 {
+        adjust(s, json!({"tool": "stain", "points": [[100, 150]], "radius": 10, "intensity": 10, "color": "#ff0000"}));
+    }
+    assert!(fills(s, a).first().is_some_and(|(_, o)| *o > 0.99), "{:?}", fills(s, a));
+    a
+}
+
+/// With no style chosen, or one the document does not have, the Symbol Styler applies nothing: the
+/// stroke is an error, and the instance keeps its stain with no undo step added.
+#[test]
+fn the_styler_without_a_chosen_style_leaves_the_fill() {
+    let mut s = session();
+    stained_dot(&mut s);
+    let base = json!({"tool": "style", "points": [[100, 150]], "radius": 10, "intensity": 10});
+    refused(&mut s, "symbol.adjust", base.clone(), "no graphic style chosen: select one in the Graphic Styles panel");
+    let mut alt = base.clone();
+    alt["alt"] = json!(true);
+    refused(&mut s, "symbol.adjust", alt, "no graphic style chosen: select one in the Graphic Styles panel");
+    let mut missing = base.clone();
+    missing["style"] = json!("No Such Style");
+    refused(&mut s, "symbol.adjust", missing, "unknown graphic style `No Such Style`");
+    let mut wrong = base;
+    wrong["style"] = json!(3);
+    refused(&mut s, "symbol.adjust", wrong, "`style` must be a graphic style's name, not 3");
+}
+
+/// A style without a fill (the stroke-only "Black Outline") has nothing an instance draws, so the
+/// Styler refuses it, with or without Alt or Shift, and the stain stays. Average, which moves the
+/// amounts the instances already have, takes it.
+#[test]
+fn the_styler_refuses_a_style_without_a_fill() {
+    let mut s = session();
+    let a = stained_dot(&mut s);
+    let stain = fills(&s, a);
+    for extra in [json!({}), json!({"alt": true}), json!({"shift": true}), json!({"method": "random"})] {
+        let mut p = json!({"tool": "style", "points": [[100, 150]], "radius": 10, "intensity": 10, "style": "Black Outline"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        refused(&mut s, "symbol.adjust", p, "graphic style `Black Outline` has no fill to apply");
+    }
+    assert_eq!(fills(&s, a), stain);
+    // Average with that style, or with none, moves the stained instance's amount toward the mean
+    // of it and an unstained one beside it, keeping its paint; an unknown name is still refused.
+    let b = dot(&mut s, 110.0, 150.0);
+    let average = |style: Value| json!({"tool": "style", "points": [[105, 150]], "radius": 40, "intensity": 10, "method": "average", "style": style});
+    refused(&mut s, "symbol.adjust", average(json!("No Such Style")), "unknown graphic style `No Such Style`");
+    for style in [json!("Black Outline"), Value::Null] {
+        let mut t = session();
+        let a = stained_dot(&mut t);
+        dot(&mut t, 110.0, 150.0);
+        assert!(adjust(&mut t, average(style.clone()))["count"].as_u64().unwrap() >= 1, "{style}");
+        let f = fills(&t, a);
+        assert_eq!(f.len(), 1, "{style}: {f:?}");
+        assert_eq!(f[0].0, stain[0].0, "{style}: the stain's paint stays");
+        assert!(f[0].1 < 1.0 && f[0].1 > 0.0, "{style}: toward the mean: {f:?}");
+    }
+    assert!(fills(&s, b).is_empty());
+}
+
+/// With no fill on any instance under the brush and no style, Average with the Styler has no
+/// paint to apply and leaves every instance as it is.
+#[test]
+fn average_with_the_styler_and_no_paint_changes_nothing() {
+    let mut s = session();
+    dot(&mut s, 100.0, 150.0);
+    dot(&mut s, 110.0, 150.0);
+    let before = state(&s);
+    let r = adjust(&mut s, json!({"tool": "style", "points": [[105, 150]], "radius": 40, "intensity": 10, "method": "average"}));
+    assert_eq!(r["count"], 0);
+    assert!(state(&s) == before);
+}
+
+/// Style: User Defined with no style chosen gives a sprayed instance no style, even when the
+/// document's first style after the default one has a fill: the User Defined stain stays.
+#[test]
+fn the_sprayer_without_a_chosen_style_keeps_the_stain() {
+    let mut s = session();
+    s.execute("graphicStyle.delete", &json!({"name": "Black Outline"})).unwrap();
+    assert!(!s.doc().unwrap().doc.graphic_styles[1].appearance.fill_paint().is_none(), "a style with a fill follows the default one");
+    let p = json!({"name": "Dot", "points": [[200, 150]], "radius": 4, "attributes": {"stain": "userDefined", "style": "userDefined"}, "color": "#0000ff"});
+    let set = NodeId(s.execute("symbol.spray", &p).unwrap()["id"].as_u64().unwrap());
+    let f = fills(&s, members(&s, set)[0]);
+    assert_eq!(f.len(), 1, "{f:?}");
+    let rgb = f[0].0.color().map(|c| c.to_rgb());
+    assert!(rgb.is_some_and(|[r, g, b]| r < 0.01 && g < 0.01 && b > 0.99), "the blue stain, not the style's fill: {f:?}");
+}
+
+/// Alt with the Symbol Styler and Method Random takes off each instance's own share of the style:
+/// from none to the User Defined amount, different from one instance to the next.
+#[test]
+fn random_alt_with_the_styler_reduces_each_instance_by_its_share() {
+    let mut s = session();
+    let ring: Vec<NodeId> = (0..6)
+        .map(|i| {
+            let a = f64::from(i) * std::f64::consts::TAU / 6.0;
+            dot(&mut s, 100.0 + 5.0 * a.cos(), 150.0 + 5.0 * a.sin())
+        })
+        .collect();
+    let sunshine = s.doc().unwrap().doc.graphic_styles.iter().find(|g| g.name == "Sunshine").unwrap().appearance.fill_paint();
+    adjust(&mut s, json!({"tool": "style", "points": [[100, 150]], "radius": 1000, "intensity": 10, "style": "Sunshine"}));
+    adjust(&mut s, json!({"tool": "style", "points": [[100, 150]], "radius": 1000, "intensity": 10, "style": "Sunshine"}));
+    adjust(
+        &mut s,
+        json!({"tool": "style", "points": [[100, 150]], "radius": 10, "intensity": 10, "style": "Sunshine", "alt": true, "method": "random"}),
+    );
+    // Each instance is 5 pt from the point with a 10 pt brush: the User Defined amount is 0.5.
+    let amounts: Vec<f32> = ring
+        .iter()
+        .map(|a| {
+            let f = fills(&s, *a);
+            assert_eq!(f.len(), 1, "{f:?}");
+            assert_eq!(f[0].0, sunshine);
+            f[0].1
+        })
+        .collect();
+    assert!(amounts.iter().all(|a| *a >= 0.5 - 1e-6 && *a <= 1.0 + 1e-6), "{amounts:?}");
+    assert!(amounts.iter().any(|a| (a - amounts[0]).abs() > 1e-6), "{amounts:?}");
+}
+
+/// Alt with the Symbol Styler leaves a stained instance that has no style as it is.
+#[test]
+fn alt_with_the_styler_keeps_a_stain() {
+    let mut s = session();
+    let a = stained_dot(&mut s);
+    let before = state(&s);
+    for method in ["userDefined", "random"] {
+        let r = adjust(
+            &mut s,
+            json!({"tool": "style", "points": [[100, 150]], "radius": 10, "intensity": 10, "style": "Sunshine", "alt": true, "method": method}),
+        );
+        assert_eq!(r["count"], 0, "{method}");
+        assert!(state(&s) == before, "{method} changed the stain or the history: {:?}", fills(&s, a));
+    }
+}
+
+/// Alt with the Symbol Styler reduces the style by the brush's strength and removes its fill only
+/// at 0.
+#[test]
+fn alt_with_the_styler_reduces_the_style_gradually() {
+    let mut s = session();
+    let a = dot(&mut s, 100.0, 150.0);
+    let sunshine = s.doc().unwrap().doc.graphic_styles.iter().find(|g| g.name == "Sunshine").unwrap().appearance.fill_paint();
+    let p = |alt: bool, intensity: u32| json!({"tool": "style", "points": [[100, 150]], "radius": 10, "intensity": intensity, "style": "Sunshine", "alt": alt});
+    adjust(&mut s, p(false, 10));
+    assert_eq!(fills(&s, a), vec![(sunshine.clone(), 1.0)]);
+    // Half strength with Alt: half of the style is left.
+    assert_eq!(adjust(&mut s, p(true, 5))["count"], 1);
+    assert_eq!(fills(&s, a), vec![(sunshine, 0.5)]);
+    // Full strength with Alt takes the rest off.
+    adjust(&mut s, p(true, 10));
+    assert!(fills(&s, a).is_empty(), "{:?}", fills(&s, a));
+    // Nothing left to take off: no change and no undo step.
+    let before = state(&s);
+    assert_eq!(adjust(&mut s, p(true, 10))["count"], 0);
+    assert!(state(&s) == before);
+}
+
+/// Gives instance `id` the fills `layers`, bottom to top, in place of its own.
+fn set_fills(s: &mut Session, id: NodeId, layers: Vec<vectorcraft_doc::FillLayer>) {
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(id).unwrap().appearance.items = layers.into_iter().map(vectorcraft_doc::AppearanceItem::Fill).collect();
+}
+
+/// A stroke that changes the amount of the instance's top fill leaves the fills under it as they
+/// are, and Alt takes off only that fill at 0.
+#[test]
+fn the_styler_keeps_the_fills_under_the_style() {
+    let mut s = session();
+    let a = stained_dot(&mut s);
+    let red = fills(&s, a)[0].0.clone();
+    let sunshine = s.doc().unwrap().doc.graphic_styles.iter().find(|g| g.name == "Sunshine").unwrap().appearance.fill_paint();
+    let layer = |paint: &vectorcraft_color::Paint| vectorcraft_doc::FillLayer::new(paint.clone());
+    set_fills(&mut s, a, vec![layer(&red), layer(&sunshine)]);
+    let stain = vec![(red.clone(), 1.0)];
+    let p = |alt: bool| json!({"tool": "style", "points": [[100, 150]], "radius": 10, "intensity": 5, "style": "Sunshine", "alt": alt});
+    let with = |amount: f32| [stain.clone(), vec![(sunshine.clone(), amount)]].concat();
+    adjust(&mut s, p(true));
+    assert_eq!(fills(&s, a), with(0.5));
+    adjust(&mut s, p(false));
+    assert_eq!(fills(&s, a), with(1.0));
+    adjust(&mut s, p(true));
+    adjust(&mut s, p(true));
+    assert_eq!(fills(&s, a), stain);
+    // The samples of one Alt stroke after the one that takes the top fill off leave the fills under
+    // it, whether they have the same paint or another.
+    for (tool, top, under) in [("style", &sunshine, &sunshine), ("stain", &red, &sunshine)] {
+        set_fills(&mut s, a, vec![layer(under), layer(top)]);
+        let points = [[100, 150]; 20];
+        adjust(&mut s, json!({"tool": tool, "points": points, "radius": 10, "intensity": 10, "style": "Sunshine", "color": "#ff0000", "alt": true}));
+        assert_eq!(fills(&s, a), [(under.clone(), 1.0)], "{tool}");
+    }
+}
+
+/// A hidden fill with the style's paint shows nothing: Alt leaves it, and a stroke puts a visible
+/// fill in its place.
+#[test]
+fn the_styler_replaces_a_hidden_fill_with_the_styles_paint() {
+    let mut s = session();
+    let a = dot(&mut s, 100.0, 150.0);
+    let sunshine = s.doc().unwrap().doc.graphic_styles.iter().find(|g| g.name == "Sunshine").unwrap().appearance.fill_paint();
+    let mut hidden = vectorcraft_doc::FillLayer::new(sunshine.clone());
+    hidden.visible = false;
+    set_fills(&mut s, a, vec![hidden]);
+    let p = |alt: bool| json!({"tool": "style", "points": [[100, 150]], "radius": 10, "intensity": 5, "style": "Sunshine", "alt": alt});
+    let before = state(&s);
+    assert_eq!(adjust(&mut s, p(true))["count"], 0);
+    assert!(state(&s) == before);
+    adjust(&mut s, p(false));
+    assert_eq!(fills(&s, a), [(sunshine, 0.5)]);
+    assert!(node(&s, a).appearance.fill().unwrap().visible);
 }
 
 /// A sprayed instance's Average stain is the stain of the nearest instance whose stain shows: one

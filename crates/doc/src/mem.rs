@@ -100,6 +100,7 @@ impl Document {
         n += shared(&self.graphic_styles, &newer.graphic_styles, |g| {
             vec_bytes(g) + g.iter().map(|g: &GraphicStyle| g.name.capacity() + appearance_heap_bytes(&g.appearance)).sum::<usize>()
         });
+        n += shared(&self.materials, &newer.materials, |m| vec_bytes(m) + m.iter().map(crate::MaterialPreset::heap_bytes).sum::<usize>());
         let styles = |s: &Vec<TextStyleDef>| vec_bytes(s) + s.iter().map(|s| s.name.capacity() + map_bytes(&s.attrs)).sum::<usize>();
         n += shared(&self.char_styles, &newer.char_styles, styles);
         n += shared(&self.para_styles, &newer.para_styles, styles);
@@ -126,6 +127,9 @@ impl Document {
                     })
                     .sum::<usize>()
         });
+        n += shared(&self.mojikumi_sets, &newer.mojikumi_sets, |sets| {
+            vec_bytes(sets) + sets.iter().map(crate::MojikumiSet::heap_bytes).sum::<usize>()
+        });
         n += shared(&self.saved_selections, &newer.saved_selections, |s| {
             vec_bytes(s) + s.iter().map(|s: &SavedSelection| s.name.capacity() + vec_bytes(&s.objects)).sum::<usize>()
         });
@@ -139,6 +143,9 @@ impl Document {
                 + v.bindings.values().map(|b| entry + 8 + b.iter().map(|s| entry + s.capacity()).sum::<usize>()).sum::<usize>()
         });
         n += shared(&self.unknown, &newer.unknown, map_bytes);
+        n += shared(&self.svg_source_ids, &newer.svg_source_ids, |ids| {
+            vec_bytes(ids) + ids.iter().map(|entry| entry.base.capacity() + entry.id.capacity()).sum::<usize>()
+        });
         n
     }
 }
@@ -311,7 +318,7 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
         | NodeKind::Group { children, .. }
         | NodeKind::Compound { children, .. }
         | NodeKind::Intertwine { children } => vec_bytes(children),
-        NodeKind::Blend { children, .. } => vec_bytes(children) + ALLOC + size_of::<BlendSpec>(),
+        NodeKind::Blend { children, spec } => vec_bytes(children) + blend_spec_bytes(spec),
         NodeKind::Envelope { content, .. } => vec_bytes(content) + 2 * ALLOC + size_of::<EnvelopeKind>() + size_of::<Affine>(),
         NodeKind::Repeat(r) => vec_bytes(&r.source) + OTHER_KIND,
         NodeKind::Text(t) => ALLOC + text_bytes(t),
@@ -320,6 +327,22 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
         _ => OTHER_KIND,
     };
     b
+}
+
+fn blend_spec_bytes(spec: &BlendSpec) -> usize {
+    ALLOC
+        + size_of::<BlendSpec>()
+        + vec_bytes(&spec.matches)
+        + spec
+            .matches
+            .iter()
+            .map(|pair| {
+                vec_bytes(&pair.layout)
+                    + vec_bytes(&pair.members)
+                    + vec_bytes(&pair.contours)
+                    + pair.contours.iter().map(|m| vec_bytes(&m.parts) + m.splits.iter().map(vec_bytes).sum::<usize>()).sum::<usize>()
+            })
+            .sum::<usize>()
 }
 
 fn path_bytes(p: &PathData) -> usize {
@@ -356,6 +379,7 @@ fn text_bytes(t: &TextObject) -> usize {
         + t.runs.iter().map(|r: &TextRun| r.text.capacity()).sum::<usize>()
         + t.paras.capacity() * size_of::<ParaStyle>()
         + vec_bytes(&t.wrap)
+        + t.wrap.iter().map(|shape| vec_bytes(&shape.member_ends)).sum::<usize>()
         + vec_bytes(&t.cached_baselines)
 }
 
@@ -486,8 +510,35 @@ mod tests {
         let d = doc_with_rects(10);
         let copy = d.clone();
         // Only the document itself and its own lists: no node, no shared resource.
-        assert!(d.retained_bytes(&copy) < 2048, "{}", d.retained_bytes(&copy));
+        let own = size_of::<Document>() + ALLOC + ARC + d.lists_bytes() + d.resources_bytes(&d);
+        assert_eq!(d.retained_bytes(&copy), own);
         assert_eq!(d.retained_bytes(&d), 0);
+    }
+
+    #[test]
+    fn a_blend_with_stored_matches_retains_more_memory() {
+        let mut before = Document::new(1000.0, 1000.0);
+        let layer = before.layers[0].id;
+        let mut group = |path| {
+            let member = Arc::new(Node::path(before.alloc_id(), path, Appearance::default_art()));
+            Arc::new(Node::group(before.alloc_id(), vec![member]))
+        };
+        let triangle = SubPath::polyline(&[kurbo::Point::new(0.0, 0.0), kurbo::Point::new(10.0, 0.0), kurbo::Point::new(5.0, 10.0)], true);
+        let children = vec![group(PathData::single(triangle)), group(shapes::rectangle(kurbo::Rect::new(20.0, 0.0, 30.0, 10.0)))];
+        let id = before.alloc_id();
+        let matches = crate::blend::blend_matches(&children, &BlendSpec::default());
+        before.insert(Some(layer), 0, Node::new(id, NodeKind::Blend { children, spec: Box::default() })).unwrap();
+        let mut after = before.clone();
+        let NodeKind::Blend { spec, .. } = &mut after.node_mut(id).unwrap().kind else { panic!("expected a blend") };
+        assert!(!matches[0].members.is_empty());
+        assert!(matches[0].contours[0].splits.iter().any(|s| !s.is_empty()));
+        let spec_with = |matches| super::blend_spec_bytes(&BlendSpec { matches, ..BlendSpec::default() });
+        let mut unsplit = matches.clone();
+        unsplit[0].contours[0].splits = Default::default();
+        assert!(spec_with(matches.clone()) > spec_with(unsplit), "the splits are counted");
+        spec.matches = matches;
+        let (without, with) = before.retained_bytes_each(&after);
+        assert!(with > without, "the stored matches own heap memory");
     }
 
     /// Moving every rectangle: each keeps its old node and anchors (its appearance stays shared).
@@ -508,7 +559,10 @@ mod tests {
             }
         }
         let per = before.retained_bytes(&after) / n;
-        assert!((400..1200).contains(&per), "{per} bytes per moved rectangle");
+        assert!(per >= 400, "{per} bytes per moved rectangle");
+        // The node, its subpath and its four anchors, and what the allocations around them add.
+        let most = 2 * (size_of::<Node>() + size_of::<SubPath>() + 4 * size_of::<Anchor>());
+        assert!(per < most, "{per} bytes per moved rectangle, at most {most}");
     }
 
     /// An object's attributes count with their text: a version of a rectangle with a long tag and
@@ -537,8 +591,12 @@ mod tests {
         let kids = std::mem::take(layer.children_mut().unwrap());
         layer.children_mut().unwrap().push(Arc::new(Node::group(gid, kids)));
         assert_eq!(ids.len(), 100);
-        let bytes = before.retained_bytes(&after);
-        assert!(bytes < 8192, "only the old layer and its child list: {bytes}");
+        assert_eq!(before.retained_bytes(&after), with_its_layer(&before, &after), "only the old layer and its child list");
+    }
+
+    /// What `before` keeps when only its first layer and that layer's child list are its own.
+    fn with_its_layer(before: &Document, after: &Document) -> usize {
+        before.retained_bytes(&before.clone()) + node_bytes(&before.layers[0], Some(&after.layers[0]), &mut HashSet::new())
     }
 
     /// One walk gives both ways, each what a walk the other way gives; an insertion and a deletion
@@ -557,7 +615,7 @@ mod tests {
         assert_eq!((kept, added), (before.retained_bytes(&after), after.retained_bytes(&before)));
         assert_eq!(after.retained_bytes_each(&before), (added, kept));
         // The old layer and its list are the old version's own; the new one holds three new nodes.
-        assert!(kept < 4096, "{kept}");
+        assert_eq!(kept, with_its_layer(&before, &after));
         assert!(added > kept + 3 * 300, "{added} for three new rectangles");
     }
 
@@ -591,5 +649,21 @@ mod tests {
         let same = before.retained_bytes(&after);
         after.swatches.push(before.swatches[1].clone());
         assert!(before.retained_bytes(&after) > same + 1000, "the old swatch list is the old version's own");
+    }
+
+    #[test]
+    fn retained_svg_source_ids_count_only_when_replaced() {
+        let mut before = doc_with_rects(100);
+        let ids: Vec<_> = before.layers[0].children().unwrap().iter().map(|c| c.id).collect();
+        let assignments = |suffix: &str| {
+            ids.iter().map(|&node| crate::SvgSourceId { node, base: format!("path{}", node.0), id: format!("path{}{suffix}", node.0) }).collect()
+        };
+        before.retain_svg_source_ids(assignments(""));
+        let shared = before.clone();
+        let unchanged = before.retained_bytes(&shared);
+        let mut after = before.clone();
+        after.retain_svg_source_ids(assignments("-renamed"));
+        let table = vec_bytes(&before.svg_source_ids) + before.svg_source_ids.iter().map(|e| e.base.capacity() + e.id.capacity()).sum::<usize>();
+        assert_eq!(before.retained_bytes(&after), unchanged + ALLOC + ARC + table, "the old ID table is the old version's own");
     }
 }

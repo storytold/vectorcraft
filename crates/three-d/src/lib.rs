@@ -15,7 +15,7 @@ mod visibility;
 pub use solid::{
     Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, FaceMap, Facet, Inflate, MapCell, MeshFace, PlanarFace, SolidSurface, SurfaceKind,
     TOO_COMPLEX_SOLID, View, extrude, extrude_face_map, extrude_mesh_face, extrude_side_size, extrude_surfaces, inflate, inflate_each,
-    inflate_together, plane, plane_face_map, plane_mesh_face,
+    inflate_together, plane, plane_face_map, plane_lines, plane_mesh_face,
 };
 pub use visibility::{VisibleFace, visible_faces};
 mod shading;
@@ -1262,7 +1262,7 @@ fn cut_region(points: &[Point], closed: bool, axis: f64) -> Vec<Vec<Point>> {
     }
     let crossed = PathData::new(vec![craft_geom::SubPath::polyline(&ring, true)]);
     // A loop thinner than 0.000001 pt is left out, as the solids' rings leave out such debris.
-    match vectorcraft_pathops::try_unite_all_with(&[(&crossed, FillRule::NonZero)], 1e-6) {
+    match craft_pathops::try_unite_all_with(&[(&crossed, FillRule::NonZero)], 1e-6) {
         Ok(loops) => loops
             .subpaths
             .iter()
@@ -1410,7 +1410,7 @@ fn cut_loops(contours: &[(Vec<Point>, bool)], rule: FillRule, axis: f64) -> Resu
         _ => {
             let subpaths = rings.iter().map(|r| cut_ring(r, true, axis)).filter(|r| r.len() >= 3).map(|r| craft_geom::SubPath::polyline(&r, true));
             let path = PathData::new(subpaths.collect());
-            let filled = vectorcraft_pathops::try_unite_all_with(&[(&path, rule)], 1e-6).map_err(|_| TOO_COMPLEX_PROFILE.to_string())?;
+            let filled = craft_pathops::try_unite_all_with(&[(&path, rule)], 1e-6).map_err(|_| TOO_COMPLEX_PROFILE.to_string())?;
             // The union gives outlines counterclockwise and holes clockwise. A loop thinner than
             // 0.000001 pt is left out, as in [`cut_region`].
             out.extend(

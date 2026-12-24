@@ -9,7 +9,8 @@ use std::collections::HashMap;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::PathEl;
-use vectorcraft_color::Paint;
+use vectorcraft_color::{GradientPaint, Paint};
+use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit};
 use vectorcraft_effects::stroke;
 
@@ -29,12 +30,31 @@ const NO_TRUE_COLOR: &str = "true colour needs DXF 2004 or later: colours are wr
 const NO_TRANSPARENCY: &str = "transparency needs DXF 2004 or later: transparent objects are written opaque";
 const NO_FILLS: &str = "DXF R12 has no fills: filled areas are written as their outlines";
 const NO_IMAGES: &str = "DXF R12 has no images: placed images are left out";
+const NO_UNITS: &str =
+    "DXF before 2000 records no drawing unit: an app that opens the file reads its numbers in the unit it assumes (VectorCraft assumes millimeters)";
+
+/// The warning for a 1:1 drawing in `unit`, which has no `$INSUNITS` code: the file is unitless,
+/// and VectorCraft reads it in millimeters when it reads as `metric`, else in inches.
+fn no_unit_code(unit: Unit, metric: bool) -> String {
+    let name = match unit {
+        Unit::Q | Unit::Ha => unit.label().to_string(),
+        _ => unit.label().to_lowercase(),
+    };
+    let assumed = if metric { "millimeters" } else { "inches" };
+    format!(
+        "the file has no unit code for {name}: the drawing is written without a unit, and an app that opens it reads its numbers in the unit it assumes (VectorCraft assumes {assumed})"
+    )
+}
+
 const IMAGES_OFF: &str = "placed images are left out (Include Placed Images is off)";
 const HATCHES_OFF: &str = "fill hatches are left out: filled areas are written as their outlines (Include Fill Hatches is off)";
 const WIDE_LINES: &str =
     "lines wider than 2.11 mm (the widest lineweight) are written at 2.11 mm: Alter Paths for Appearance writes their true width";
 const STROKE_EXTRAS: &str = "stroke alignment, width profiles, arrowheads and brushes are left out (Maximize Editability writes strokes as lines)";
+const STROKE_TRIMMED_LOBES: &str = "strokes on tight curves are written as lines, which paint the inner lobes that stroke trimming leaves out (Alter Paths for Appearance keeps them out)";
+const STROKE_TRIMMED_LOBES_FALLBACK: &str = "a stroke whose trimmed outline could not be filled was written as a line";
 const CLIPPING: &str = "clipping masks are not applied: the art they clip is written whole";
+const RASTER_FX: &str = "raster effects (shadows, glows, blurs, feathering) are left out";
 const DISTORTED_IMAGES: &str = "images changed by Perspective Distort or Free Distort are written as the nearest parallelogram";
 const TYPE_ITEMS: &str = "fills and strokes added to whole type objects are left out of text entities (outline the text to keep them)";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
@@ -61,6 +81,20 @@ struct Sub {
     start: Point,
     segs: Vec<Seg>,
     closed: bool,
+}
+
+impl Sub {
+    fn open_path(&self) -> BezPath {
+        let mut path = BezPath::new();
+        path.move_to(self.start);
+        for &seg in &self.segs {
+            match seg {
+                Seg::Line(p) => path.line_to(p),
+                Seg::Cubic(a, b, p) => path.curve_to(a, b, p),
+            }
+        }
+        path
+    }
 }
 
 /// A subpath close enough to a circle to preserve as a native DXF CIRCLE/ARC. VectorCraft's
@@ -530,6 +564,15 @@ pub(crate) struct Scene<'a> {
     setting_notes: Vec<String>,
     brushes: Option<Vec<vectorcraft_brush::Brush>>,
     extents: Option<[f64; 4]>,
+    /// How many points the entities written so far have placed: art that adds none wrote no entity.
+    points: u64,
+    /// How many objects that draw something were left out off the region, counted inside an object
+    /// with a raster effect.
+    cropped: usize,
+    /// Whether the current object is inside one with a raster effect, or has one.
+    raster: bool,
+    /// Objects left to look at for `cropped` and the raster effects warning.
+    look_left: usize,
     /// The opacity of the containers around the current object.
     opacity: f32,
     /// Symbols and brush art being written inside one another.
@@ -568,6 +611,10 @@ impl<'a> Scene<'a> {
             setting_notes: vec![],
             brushes: None,
             extents: None,
+            points: 0,
+            cropped: 0,
+            raster: false,
+            look_left: vectorcraft_effects::MAX_LOOKED_AT,
             opacity: 1.0,
             nest: 0,
             #[cfg(test)]
@@ -589,6 +636,14 @@ impl<'a> Scene<'a> {
         let limits = [0.0, 0.0, r.width() * self.k, r.height() * self.k];
         let one = (self.o.scale - 1.0).abs() < 1e-12;
         let insunits = if one { crate::insunits_code(self.o.unit).unwrap_or(0) } else { 0 };
+        if insunits != 0 && !self.o.version.r2000() {
+            self.warn(NO_UNITS);
+        }
+        let metric = matches!(self.o.unit, Unit::Millimeters | Unit::Centimeters | Unit::Meters | Unit::Q | Unit::Ha);
+        if one && crate::insunits_code(self.o.unit).is_none() {
+            // Before 2000 the file has no `$MEASUREMENT` either, and reads back in millimeters.
+            self.warn(&no_unit_code(self.o.unit, metric || !self.o.version.r2000()));
+        }
         let drawing = Drawing {
             version: self.o.version.into(),
             layers: self.layers,
@@ -600,7 +655,7 @@ impl<'a> Scene<'a> {
             extents: self.extents.unwrap_or(limits),
             limits,
             insunits,
-            metric: matches!(self.o.unit, Unit::Millimeters | Unit::Centimeters | Unit::Meters),
+            metric,
             next: self.next,
         };
         DxfOutput { bytes: drawing.write().into_bytes(), images: self.files, warnings: self.warnings, setting_notes: self.setting_notes }
@@ -609,9 +664,13 @@ impl<'a> Scene<'a> {
     /// Note `w`, once, about something of the document that the drawing leaves out or that reaches
     /// it changed. A note about an option goes to [`Self::note_setting`].
     fn warn(&mut self, w: &str) {
-        if !self.warnings.iter().any(|x| x == w) {
+        if !self.warned(w) {
             self.warnings.push(w.to_string());
         }
+    }
+
+    fn warned(&self, w: &str) -> bool {
+        self.warnings.iter().any(|x| x == w)
     }
 
     /// Note `w`, once, about something left out because an option turns it off.
@@ -627,8 +686,9 @@ impl<'a> Scene<'a> {
         h
     }
 
-    /// A document point in drawing units, counted in the extents.
+    /// A document point in drawing units, counted in the extents and in [`Self::points`].
     fn pt(&mut self, p: Point) -> Point {
+        self.points += 1;
         let q = self.to_dxf * p;
         let e = self.extents.get_or_insert([q.x, q.y, q.x, q.y]);
         *e = [e[0].min(q.x), e[1].min(q.y), e[2].max(q.x), e[3].max(q.y)];
@@ -653,14 +713,34 @@ impl<'a> Scene<'a> {
         }
         if self.o.crop && !layer {
             match n.visual_bounds_with(&self.symbols) {
-                Some(b) if !overlaps(b, self.o.region) => return,
+                Some(b) if !overlaps(b, self.o.region) => {
+                    if self.raster && !self.warned(RASTER_FX) && !self.left_out(n.opacity) {
+                        // Art at 0% opacity counts in the versions that write it.
+                        let (doc, clear_counts, mut left) = (self.doc, self.o.version.true_color(), self.look_left);
+                        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
+                        let draws = vectorcraft_effects::art_draws(doc, n, clear_counts, &mut left, &mut art);
+                        self.look_left = left;
+                        self.cropped += usize::from(draws);
+                    }
+                    return;
+                }
                 None if !n.is_container() => return,
                 _ => {}
             }
         }
-        self.note_losses(n);
+        // A layer whose art is left out keeps its DXF layer, and its look loses nothing.
+        let left_out = self.left_out(n.opacity);
+        if left_out && !layer {
+            return;
+        }
+        if !left_out {
+            stroke::note_baked_lobe_fallback(n);
+        }
+        let (points, cropped) = (self.points, self.cropped);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
+        let raster = self.raster;
+        self.raster = raster || vectorcraft_effects::has_raster_effects(n);
         match &n.kind {
             NodeKind::Layer { children, printable, clip, .. } => {
                 let outer = (self.layer.clone(), self.flags);
@@ -679,8 +759,11 @@ impl<'a> Scene<'a> {
             }
             NodeKind::Compound { children, rule } => {
                 let mut bp = BezPath::new();
-                for p in children.iter().filter_map(|c| c.path_data()) {
-                    bp.extend(p.to_bezpath());
+                for child in children {
+                    if let Some(path) = child.path_data() {
+                        stroke::note_baked_lobe_fallback(child);
+                        bp.extend(path.to_bezpath());
+                    }
                 }
                 self.shape(n, &bp, *rule);
             }
@@ -736,15 +819,24 @@ impl<'a> Scene<'a> {
             | NodeKind::Repeat(_)
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. } => {
+                let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
+                let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
                 let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
+                }
+                if undistorted && self.points > points {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
             }
             // Ruler guides draw on screen only.
             NodeKind::RulerGuide { .. } => {}
         }
         self.opacity = opacity;
+        self.raster = raster;
+        if !left_out {
+            self.note_losses(n, self.points > points, self.cropped > cropped);
+        }
     }
 
     /// A container's children; a clipping container's first child is its clipping path, which
@@ -754,14 +846,20 @@ impl<'a> Scene<'a> {
             children.iter().for_each(|c| self.node(c, false));
             return;
         };
-        self.warn(CLIPPING);
+        let points = self.points;
         let paint = first.clip_paint();
+        if let Some(background) = &paint.background {
+            self.node(background, false);
+        }
         if let Some(f) = &paint.fill {
             self.node(f, false);
         }
         rest.iter().for_each(|c| self.node(c, false));
         if let Some(s) = &paint.stroke {
             self.node(s, false);
+        }
+        if self.points > points {
+            self.warn(CLIPPING);
         }
     }
 
@@ -786,17 +884,25 @@ impl<'a> Scene<'a> {
         self.blocks.push(Block { name, record, begin, end, entities });
     }
 
-    /// Warn about what DXF can't hold in `n`'s look.
-    fn note_losses(&mut self, n: &Node) {
-        if n.blend != vectorcraft_color::BlendMode::Normal {
+    /// Warn about what DXF can't hold in `n`'s look, `written` being whether its art wrote any
+    /// entity: a look changes nothing in the drawing without one, except a shadow or a glow that
+    /// reaches the region from art `cropped` off it.
+    fn note_losses(&mut self, n: &Node, written: bool, cropped: bool) {
+        if written && n.blend != vectorcraft_color::BlendMode::Normal {
             self.warn("blending modes are left out");
         }
-        if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
+        if written && n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn("opacity masks are left out");
         }
-        let raster = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
-        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| raster(i.effects())) {
-            self.warn("raster effects (shadows, glows, blurs, feathering) are left out");
+        // Asked until the first warning: it can take the art of brushes.
+        if !self.warned(RASTER_FX) {
+            let (doc, mut left) = (self.doc, self.look_left);
+            let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
+            let draw = vectorcraft_effects::raster_effects_draw(doc, n, written || cropped, &mut left, &mut art);
+            self.look_left = left;
+            if draw {
+                self.warn(RASTER_FX);
+            }
         }
     }
 
@@ -815,27 +921,47 @@ impl<'a> Scene<'a> {
     }
 
     /// One colour for a paint: a solid colour, the average of a gradient's stops, or a pattern's
-    /// first solid fill.
+    /// first solid fill. `None` for no paint and for a gradient whose every colour is at 0% opacity.
     fn paint_rgb(&mut self, p: &Paint) -> Option<[u8; 3]> {
-        let rgb = |c: &vectorcraft_color::Color| {
-            let [r, g, b, _] = c.to_rgba8(1.0);
-            [r, g, b]
-        };
         match p {
             Paint::None => None,
-            Paint::Solid { color, .. } => Some(rgb(color)),
-            Paint::Gradient(g) => {
-                self.warn("gradients are written as one colour, the average of their stops");
-                let stops = &g.gradient.stops;
-                let n = stops.len().max(1) as f64;
-                let sum = stops.iter().map(|s| rgb(&s.color)).fold([0.0; 3], |a, c| [0, 1, 2].map(|i| a[i] + f64::from(c[i])));
-                Some(sum.map(|v| (v / n).round().clamp(0.0, 255.0) as u8))
-            }
+            Paint::Solid { color, .. } => Some(rgb_of(color)),
+            Paint::Gradient(g) if !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g) => None,
+            Paint::Gradient(g) => Some(self.gradient_rgb(g)),
             Paint::Pattern { pattern, .. } => {
                 self.warn("pattern fills are written as one colour");
                 let first = self.doc.pattern(pattern).and_then(|def| def.art.iter().find_map(|a| first_solid(a)));
-                Some(first.map_or([128; 3], |c| rgb(&c)))
+                Some(first.map_or([128; 3], |c| rgb_of(&c)))
             }
+        }
+    }
+
+    /// The average colour of a gradient's stops, whatever their opacity, with a warning.
+    fn gradient_rgb(&mut self, g: &GradientPaint) -> [u8; 3] {
+        self.warn("gradients are written as one colour, the average of their stops");
+        let stops = &g.gradient.stops;
+        let n = stops.len().max(1) as f64;
+        let sum = stops.iter().map(|s| rgb_of(&s.color)).fold([0.0; 3], |a, c| [0, 1, 2].map(|i| a[i] + f64::from(c[i])));
+        sum.map(|v| (v / n).round().clamp(0.0, 255.0) as u8)
+    }
+
+    /// Whether art at `opacity` (times the containers') is left out: it draws nothing, and the
+    /// version has no transparency to write it with (before 2004), so it would be opaque.
+    fn left_out(&self, opacity: f32) -> bool {
+        !self.o.version.true_color() && self.opacity * opacity <= 0.0
+    }
+
+    /// The transparency of an entity at `opacity` (times the containers'): `None` when it is opaque,
+    /// and before 2004, which has none, with a warning.
+    fn alpha(&mut self, opacity: f32) -> Option<u8> {
+        let opacity = (self.opacity * opacity).clamp(0.0, 1.0);
+        if opacity >= 0.998 {
+            None
+        } else if self.o.version.true_color() {
+            Some((opacity * 255.0).round() as u8)
+        } else {
+            self.warn(NO_TRANSPARENCY);
+            None
         }
     }
 
@@ -843,15 +969,7 @@ impl<'a> Scene<'a> {
     /// stroke weight (points) and linetype.
     fn style(&mut self, rgb: [u8; 3], opacity: f32, weight: Option<f64>, linetype: Option<String>) -> EntityStyle {
         let v = self.o.version;
-        let opacity = (self.opacity * opacity).clamp(0.0, 1.0);
-        let alpha = if opacity >= 0.998 {
-            None
-        } else if v.true_color() {
-            Some((opacity * 255.0).round() as u8)
-        } else {
-            self.warn(NO_TRANSPARENCY);
-            None
-        };
+        let alpha = self.alpha(opacity);
         EntityStyle {
             aci: nearest_aci(rgb, self.o.colors),
             rgb: (self.o.colors == ColorDepth::True).then(|| u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]])),
@@ -864,10 +982,15 @@ impl<'a> Scene<'a> {
     /// The DXF lineweight nearest to `width` points (scaled with the drawing when asked).
     fn lineweight(&mut self, width: f64) -> i32 {
         let hundredths = self.hundredths(width);
-        let max = LINEWEIGHTS[LINEWEIGHTS.len() - 1];
-        if hundredths > f64::from(max) + 5.0 {
+        if hundredths > f64::from(LINEWEIGHTS[LINEWEIGHTS.len() - 1]) + 5.0 {
             self.warn(WIDE_LINES);
         }
+        Self::nearest_lineweight(hundredths)
+    }
+
+    /// The DXF lineweight nearest to `hundredths` of a millimeter.
+    fn nearest_lineweight(hundredths: f64) -> i32 {
+        let max = LINEWEIGHTS[LINEWEIGHTS.len() - 1];
         LINEWEIGHTS.into_iter().min_by(|a, b| (f64::from(*a) - hundredths).abs().total_cmp(&(f64::from(*b) - hundredths).abs())).unwrap_or(max)
     }
 
@@ -886,6 +1009,11 @@ impl<'a> Scene<'a> {
         !v.handles() || (v.r2000() && self.hundredths(width).round() <= f64::from(LINEWEIGHTS[LINEWEIGHTS.len() - 1]))
     }
 
+    /// The written lineweight or polyline width in document points.
+    fn written_line_width(&self, style: &EntityStyle, polyline_width: Option<f64>) -> Option<f64> {
+        style.lineweight.map(|weight| f64::from(weight) * 72.0 / (2540.0 * self.o.scale)).or(polyline_width)
+    }
+
     /// A linetype for dash pattern `d` (one per distinct pattern).
     fn linetype(&mut self, d: &Dash) -> String {
         let mut lengths: Vec<f64> = d.pattern.iter().map(|v| v * self.k).collect();
@@ -902,13 +1030,15 @@ impl<'a> Scene<'a> {
         name
     }
 
-    /// A path's fills and strokes, in paint order.
+    /// A path's fills and strokes, in paint order. One without a paint draws nothing, not even its
+    /// brush art.
     fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule) {
         if bp.elements().is_empty() {
             return;
         }
         for item in &n.appearance.items {
             match item {
+                i if i.paint().is_none() || self.left_out(i.opacity()) => {}
                 AppearanceItem::Fill(f) if f.visible => {
                     if let Some(rgb) = self.paint_rgb(&f.paint) {
                         let style = self.style(rgb, f.opacity, None, None);
@@ -922,6 +1052,16 @@ impl<'a> Scene<'a> {
     }
 
     fn stroke(&mut self, bp: &BezPath, rule: FillRule, st: &StrokeLayer) {
+        self.stroke_with_outline(bp, rule, st, stroke::outline_region);
+    }
+
+    fn stroke_with_outline(
+        &mut self,
+        bp: &BezPath,
+        rule: FillRule,
+        st: &StrokeLayer,
+        outline: impl FnOnce(&PathData, FillRule, &StrokeLayer) -> PathData,
+    ) {
         let appearance = self.o.preserve == Preserve::Appearance;
         if appearance
             && st.brush.is_some()
@@ -936,31 +1076,66 @@ impl<'a> Scene<'a> {
             self.opacity = opacity;
             return;
         }
-        let Some(rgb) = self.paint_rgb(&st.paint) else { return };
+        let rgb = match &st.paint {
+            // A brush's own art draws under a gradient with only clear stops too: the line that
+            // stands for the art is written.
+            Paint::Gradient(g) if self.brush(st).is_some_and(|b| b.has_art()) => Some(self.gradient_rgb(g)),
+            paint => self.paint_rgb(paint),
+        };
+        let Some(rgb) = rgb else { return };
         let plain = stroke::is_plain(st);
-        // A linetype has no phase: dashes that start part way into their pattern need outlines.
-        let lined = plain && st.dash.as_ref().is_none_or(starts_with_pattern);
+        // A linetype has no phase: dashes that start part way into their pattern need outlines. A
+        // line can also paint the inner lobes of tight turns that stroke trimming leaves out.
+        let plain_along = stroke::is_plain_along(bp, st);
+        let dash_starts_with_pattern = st.dash.as_ref().is_none_or(starts_with_pattern);
+        let lined = plain_along && dash_starts_with_pattern;
         // Alter Paths for Appearance outlines a stroke only when a line can't draw it.
-        let altered = self.o.alter_paths && !(lined && self.line_keeps_width(st.width));
-        if altered || (appearance && !lined) {
-            let region = stroke::outline_region(&PathData::from_bezpath(bp), rule, st);
-            let style = self.style(rgb, st.opacity, None, None);
-            self.area(&region.to_bezpath(), FillRule::NonZero, &style, true);
-            return;
-        }
-        if !plain {
+        let width_needs_outline = self.o.alter_paths && !self.line_keeps_width(st.width);
+        if width_needs_outline || ((self.o.alter_paths || appearance) && !lined) {
+            let region = outline(&PathData::from_bezpath(bp), rule, st);
+            if !region.is_empty() || !plain || !dash_starts_with_pattern || width_needs_outline {
+                let style = self.style(rgb, st.opacity, None, None);
+                self.area(&region.to_bezpath(), FillRule::NonZero, &style, true);
+                return;
+            }
+            self.warn(STROKE_TRIMMED_LOBES_FALLBACK);
+        } else if !plain {
             self.warn(STROKE_EXTRAS);
         }
+        let lobe_stroke = (st.brush.is_none() && stroke::trims_inner_lobes()).then_some(st);
         let linetype = st.dash.as_ref().filter(|d| d.is_dashed()).map(|d| self.linetype(d));
         let style = self.style(rgb, st.opacity, Some(st.width), linetype);
-        self.lines(bp, &style, st.width);
+        self.lines(bp, &style, st.width, lobe_stroke);
+    }
+
+    /// Warn when the line written for subpath `sub` at `width` points, with the dash pattern a
+    /// DXF linetype keeps, paints an inner lobe that stroke trimming leaves out.
+    fn warn_line_lobes(&mut self, sub: &Sub, st: &StrokeLayer, width: f64) {
+        let mut line = sub.open_path();
+        if sub.closed {
+            line.close_path();
+        }
+        let mut st = std::borrow::Cow::Borrowed(st);
+        if st.dash.as_ref().is_some_and(|d| d.offset != 0.0 || d.align_corners)
+            && let Some(dash) = &mut st.to_mut().dash
+        {
+            dash.offset = 0.0;
+            dash.align_corners = false;
+        }
+        if stroke::centered_stroke_loses_inner_lobe(&line, &st, width) {
+            self.warn(STROKE_TRIMMED_LOBES);
+        }
+    }
+
+    /// The brush stroke `st` draws with; `None` without one, or when the document lacks it.
+    fn brush(&mut self, st: &StrokeLayer) -> Option<&vectorcraft_brush::Brush> {
+        let (doc, name) = (self.doc, st.brush.as_deref()?);
+        self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc)).iter().find(|b| b.name == name)
     }
 
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
         let doc = self.doc;
-        let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
-        let b = st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name))?;
-        Some(vectorcraft_brush::stroke_pieces(doc, b, bp, st))
+        self.brush(st).map(|b| vectorcraft_brush::stroke_pieces(doc, b, bp, st))
     }
 
     /// A filled area as its outlines followed by a solid hatch (R12, or with hatches left out: the
@@ -969,12 +1144,12 @@ impl<'a> Scene<'a> {
     fn area(&mut self, bp: &BezPath, rule: FillRule, style: &EntityStyle, clean: bool) {
         if !self.o.version.handles() {
             self.warn(NO_FILLS);
-            self.lines(&closed_fill(bp), style, 0.0);
+            self.lines(&closed_fill(bp), style, 0.0, None);
             return;
         }
         let several = bp.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count() > 1;
         let normalized = (rule == FillRule::NonZero && several && !clean)
-            .then(|| vectorcraft_pathops::try_normalize(&PathData::from_bezpath(bp), rule).ok())
+            .then(|| craft_pathops::try_normalize(&PathData::from_bezpath(bp), rule).ok())
             .flatten()
             .map(|p| p.to_bezpath());
         let outline = normalized.as_ref().unwrap_or(bp);
@@ -984,7 +1159,7 @@ impl<'a> Scene<'a> {
             return;
         }
         // The outlines close as the fill does, so an open path's fill keeps its closing edge.
-        self.lines(&closed_fill(outline), style, 0.0);
+        self.lines(&closed_fill(outline), style, 0.0, None);
         if !self.o.include_hatches {
             self.note_setting(HATCHES_OFF);
             return;
@@ -1020,7 +1195,7 @@ impl<'a> Scene<'a> {
     /// with bulges for subpaths of straight segments and circular arcs, and cubic splines for
     /// other curved ones (flattened polylines in R12).
     /// `width`: the stroke weight, which DXF before 2000 gives polylines as a width.
-    fn lines(&mut self, bp: &BezPath, style: &EntityStyle, width: f64) {
+    fn lines(&mut self, bp: &BezPath, style: &EntityStyle, width: f64, lobe_stroke: Option<&StrokeLayer>) {
         let v = self.o.version;
         let width = (!v.r2000() && width > 0.0).then_some(width * self.k);
         for sub in subpaths(bp) {
@@ -1037,32 +1212,31 @@ impl<'a> Scene<'a> {
                     (false, None, &[a, b]) => self.line(a, b, style),
                     _ => self.polyline(&pts, &[], sub.closed, style, width),
                 }
-            } else if (v.handles() || width.is_none()) && self.circular(&sub, style) {
-                // Native circles/arcs are preferred by CAD/CAM software. In R12, however, a
-                // stroked curve must stay on the flattened POLYLINE path so groups 40/41 retain
-                // its width. Non-circular curves continue through the existing fallback.
-            } else if v.handles() && self.elliptical(&sub, style) {
-                // R13 and later write an ellipse as a native ELLIPSE.
+                continue;
+            }
+            // R12 keeps stroked curves as polylines so groups 40 and 41 retain their width.
+            let polyline = if ((v.handles() || width.is_none()) && self.circular(&sub, style)) || (v.handles() && self.elliptical(&sub, style)) {
+                false
             } else if let Some(b) = bulged_subpath(&sub) {
                 // Straight segments and circular arcs: one polyline whose bulges draw the arcs.
                 b.extrema.iter().for_each(|p| _ = self.pt(*p));
                 let flip = if self.to_dxf.determinant() < 0.0 { -1.0 } else { 1.0 };
                 let bulges: Vec<f64> = b.turns.iter().map(|t| flip * (t / 4.0).tan()).collect();
                 self.polyline(&b.pts, &bulges, sub.closed, style, width);
+                true
             } else if v.handles() {
                 self.spline(&sub, style);
+                false
             } else {
-                let mut path = BezPath::new();
-                path.move_to(sub.start);
-                for s in &sub.segs {
-                    match *s {
-                        Seg::Line(p) => path.line_to(p),
-                        Seg::Cubic(a, b, p) => path.curve_to(a, b, p),
-                    }
-                }
-                for pts in polygons(&path) {
+                for pts in polygons(&sub.open_path()) {
                     self.polyline(&pts, &[], sub.closed, style, width);
                 }
+                true
+            };
+            if let Some(st) = lobe_stroke
+                && let Some(written) = self.written_line_width(style, width.filter(|_| polyline).map(|_| st.width))
+            {
+                self.warn_line_lobes(&sub, st, written);
             }
         }
     }
@@ -1293,6 +1467,9 @@ impl<'a> Scene<'a> {
             }
             return;
         }
+        if let Some(frame) = n.type_path_shape() {
+            self.node(&frame, true);
+        }
         if !n.appearance.items.is_empty() {
             self.warn(TYPE_ITEMS);
         }
@@ -1329,8 +1506,8 @@ impl<'a> Scene<'a> {
                 });
                 let Some(s) = marker.as_deref().or_else(|| plain.get(lo..hi).map(str::trim_end)).filter(|s| !s.trim().is_empty()) else { continue };
                 let Some(cs) = t.runs.get(first.run).map(|r| &r.style) else { continue };
-                let paint = if cs.fill.is_none() { &cs.stroke } else { &cs.fill };
-                let Some(rgb) = self.paint_rgb(paint) else { continue };
+                let stroke = if cs.has_stroke() { &cs.stroke } else { &Paint::None };
+                let Some(rgb) = self.paint_rgb(&cs.fill).or_else(|| self.paint_rgb(stroke)) else { continue };
                 let style = self.style(rgb, 1.0, None, None);
                 let text_style = self.text_style(&cs.font_family);
                 // The height is that of the size the layout draws: Shrink Text to Fit scales the size by `layout.fit_scale`.
@@ -1399,7 +1576,7 @@ impl<'a> Scene<'a> {
         def.reactors.push((reactor, handle));
         let def = def.handle;
         let layer = self.layer.clone();
-        let style = EntityStyle { aci: 7, ..EntityStyle::default() };
+        let style = EntityStyle { aci: 7, alpha: self.alpha(1.0), ..EntityStyle::default() };
         self.e.entity("IMAGE", handle, self.owner, &layer, &style, "AcDbRasterImage");
         self.e.int(90, 0);
         self.e.xyz(10, at.x, at.y);
@@ -1456,7 +1633,7 @@ impl<'a> Scene<'a> {
         if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
             return Err("an image is too large for DXF and was left out".to_string());
         }
-        let decoded = craft_image_codecs::decode(&blob.bytes).map_err(|_| UNDECODED.to_string())?;
+        let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).map_err(|_| UNDECODED.to_string())?;
         let size = decoded.dimensions();
         let mut rgba = decoded.to_rgba8();
         let bytes = match self.o.raster {
@@ -1484,6 +1661,12 @@ impl<'a> Scene<'a> {
     }
 }
 
+/// Colour `c` in 8-bit RGB.
+fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
+    let [r, g, b, _] = c.to_rgba8(1.0);
+    [r, g, b]
+}
+
 /// The first visible solid fill colour in `n` (pattern art).
 fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
     let own = n.appearance.items.iter().find_map(|i| match i {
@@ -1491,6 +1674,34 @@ fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
         _ => None,
     });
     own.or_else(|| n.children().into_iter().flatten().find_map(|c| first_solid(c)))
+}
+
+#[cfg(test)]
+#[test]
+fn failed_trimmed_stroke_outline_writes_a_line_and_warning() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::LineCap;
+
+    let k = 30.0 * craft_geom::shapes::KAPPA;
+    let mut arc = BezPath::new();
+    arc.move_to((60.0, 30.0));
+    arc.curve_to((60.0, 30.0 + k), (30.0 + k, 60.0), (30.0, 60.0));
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+    st.cap = LineCap::Butt;
+    let doc = Document::new(100.0, 100.0);
+    for (version, entity, paints_lobes) in [(crate::DxfVersion::R2018, "ARC", false), (crate::DxfVersion::R12, "POLYLINE", true)] {
+        let o = DxfOptions { region: doc.artboards[0].rect, version, ..DxfOptions::default() };
+        let mut scene = Scene::new(&doc, &o);
+        stroke::with_trim_inner_lobes(true, || {
+            scene.stroke_with_outline(&arc, FillRule::NonZero, &st, |_, _, _| PathData::default());
+        });
+        let out = scene.run();
+        let dxf = std::str::from_utf8(&out.bytes).unwrap();
+        let lines: Vec<_> = dxf.lines().collect();
+        assert!(lines.as_chunks::<2>().0.iter().any(|[code, value]| code.trim() == "0" && *value == entity));
+        assert!(out.warnings.iter().any(|w| w == STROKE_TRIMMED_LOBES_FALLBACK));
+        assert_eq!(out.warnings.iter().any(|w| w == STROKE_TRIMMED_LOBES), paints_lobes, "{version:?}");
+    }
 }
 
 #[cfg(test)]

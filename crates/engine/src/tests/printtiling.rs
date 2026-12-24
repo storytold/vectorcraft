@@ -93,6 +93,35 @@ fn untiled_pages_come_from_the_sheets_once_per_page() {
 }
 
 #[test]
+fn print_tiling_draws_the_pages_of_a_background_only_artboard() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "color": "#336699"})).unwrap();
+    let params = json!({"settings": {"skipBlank": true}});
+    let job = s.execute("file.print", &params).unwrap();
+    assert_eq!(job["pages"], 1, "the background prints");
+
+    s.execute("print.setup", &params).unwrap();
+    let pages = crate::cmd::printtiling::pages(&s.doc().unwrap().doc).expect("the canvas should show the printed background's page");
+    assert_eq!(pages.len(), 1);
+    assert_eq!(tiling(&mut s, json!({}))["pages"][0]["artboard"], 0);
+}
+
+#[test]
+fn print_tiling_places_the_origin_on_a_background_only_artboard() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 400, "y": 60, "width": 300, "height": 200})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 1, "color": "#336699"})).unwrap();
+    s.execute("print.setup", &json!({"settings": {"skipBlank": true}})).unwrap();
+
+    let expected = json!({"placed": true, "x": 24.0, "y": 37.0});
+    let inferred = s.execute("print.tiling.set", &json!({"origin": [424, 97]})).unwrap();
+    assert_eq!(inferred["tileOrigin"], expected, "use the printed artboard under the tool");
+    let explicit = s.execute("print.tiling.set", &json!({"origin": [424, 97], "artboard": 1})).unwrap();
+    assert_eq!(explicit["tileOrigin"], expected);
+}
+
+#[test]
 fn the_tool_puts_the_first_page_where_it_is_dragged_as_one_undo_step() {
     let mut s = session();
     let v = ViewInfo::default();
@@ -193,7 +222,8 @@ fn invalid_print_tiling_parameters_leave_the_view_unchanged() {
         assert!(!st.print_tiling, "showed the tiling for {params}");
         assert_eq!(st.history.undo.len(), undo, "recorded undo for {params}");
     }
-    // Left out, or null as for every command, it toggles.
+    // Left out, it toggles; a null is refused.
+    assert!(s.execute("view.printTiling", &json!({"on": null})).is_err());
     assert_eq!(s.execute("view.printTiling", &json!(null)).unwrap(), json!({"on": true}));
-    assert_eq!(s.execute("view.printTiling", &json!({"on": null})).unwrap(), json!({"on": false}));
+    assert_eq!(s.execute("view.printTiling", &json!({})).unwrap(), json!({"on": false}));
 }

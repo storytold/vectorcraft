@@ -129,14 +129,15 @@ fn paint(cx: &ContentPainterCx<'_>, view: &CanvasView, quad: [Point; 4]) {
 fn pad(ui: &mut egui::Ui, fields: &mut DialogFields, aspect: f64) -> Response {
     let before = corners(fields);
     let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
-    let (least_width, height) = {
-        let plot = &Env::of(ui).tokens.size.plot;
-        (plot.width, plot.height)
-    };
+    let side = Env::of(ui).tokens.size.plot.width;
     let mut after = before;
     let mut reset = false;
     let shown = Stack::new().fill_width().show(ui, |ui, _| {
-        let (room, _) = ui.allocate_exact_size(vec2(ui.available_width().max(least_width), height), Sense::hover());
+        // While the dialog measures its rows, the room offered is the widest the dialog may be: the pad asks for a
+        // square there, and fills the row once the dialog has its size.
+        let offered = if craft::ui::runtime::measure::active(ui.ctx()) { 0.0 } else { ui.available_width() };
+        let width = offered.max(side);
+        let (room, _) = ui.allocate_exact_size(vec2(width, side), Sense::hover());
         // The document is the box with a margin round it; its units are `aspect` times as wide as tall.
         let extent = SIDE + 2.0 * MARGIN;
         let zoom = (f64::from(room.width()) / (extent * aspect)).min(f64::from(room.height()) / extent);

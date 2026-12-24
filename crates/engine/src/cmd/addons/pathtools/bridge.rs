@@ -3,9 +3,9 @@
 //! the bridges connect, replacing the circles or added above them.
 
 use craft_geom::PathData;
+use craft_pathops::addons::pathtools as pt;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, LiveShape, Node, NodeId, NodeKind};
-use vectorcraft_pathops::addons::pathtools as pt;
 
 use super::super::super::pathops::{Beside, remove_each};
 use super::super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_selection, switch_or};

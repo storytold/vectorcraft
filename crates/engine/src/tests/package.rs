@@ -133,7 +133,7 @@ fn an_unsaved_document_cant_be_packaged() {
 }
 
 #[test]
-fn a_param_of_the_wrong_type_is_refused_and_null_keeps_the_default() {
+fn a_param_of_the_wrong_type_is_refused_and_one_left_out_keeps_the_default() {
     let dir = Folder::new("package-types");
     let mut s = poster(&dir);
     let out = dir.file("out");
@@ -145,6 +145,8 @@ fn a_param_of_the_wrong_type_is_refused_and_null_keeps_the_default() {
         (json!({"folder": out, "report": 1}), "`report` must be true or false"),
         (json!({"folder": out, "name": 5}), "`name` must be a string"),
         (json!({"folder": 5}), "`folder` must be a string"),
+        (json!({"folder": out, "copyLinks": null}), "`copyLinks` must be true or false"),
+        (json!({"folder": out, "name": null}), "`name` must be a string"),
     ] {
         let e = match s.execute("file.package", &p) {
             Ok(r) => panic!("{p} gave {r}"),
@@ -153,7 +155,7 @@ fn a_param_of_the_wrong_type_is_refused_and_null_keeps_the_default() {
         assert!(e.contains(msg), "{p}: {e}");
         assert!(!std::path::Path::new(&out).exists(), "{p} wrote nothing");
     }
-    let r = run(&mut s, "file.package", json!({"folder": null, "name": null, "copyLinks": null, "copyFonts": null, "report": null}));
+    let r = run(&mut s, "file.package", json!({}));
     assert_eq!(r["name"], "poster Folder.zip");
     let files: Vec<&str> = r["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
     assert_eq!(files, ["poster.vectorcraft", "Links/red.png", "Links/blue.png", "Fonts/SourceSans3-Regular.ttf", "poster Report.txt"]);
@@ -243,6 +245,48 @@ fn a_prepared_package_writes_what_file_package_writes() {
     assert!(e.contains("can't name a folder"), "{e}");
 }
 
+/// The artwork prepared before a Save As into another folder keeps the link found by name beside its file then.
+#[test]
+fn a_package_holding_earlier_artwork_finds_its_links_where_they_were() {
+    let dir = Folder::new("package-holding");
+    let mut s = poster(&dir);
+    std::fs::remove_file(dir.file("art/blue.png")).unwrap();
+    // Other pixels than the document holds, so the packaged file shows where it was read from.
+    let beside = png(60, 60, BLUE);
+    write(&dir.file("blue.png"), &beside);
+    let earlier = s.prepare_package(&json!({})).unwrap();
+    std::fs::create_dir_all(dir.0.join("other")).unwrap();
+    save(&mut s, &dir.file("other/flyer.vectorcraft"));
+    let now = s.prepare_package(&json!({})).unwrap();
+    let (r, _) = write_prepared(now.holding(earlier));
+    assert_eq!((r["links"].as_u64(), r["missingLinks"].clone()), (Some(2), json!([])), "{r}");
+    let zip = unzip(&vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap());
+    assert_eq!(zip["flyer Folder/Links/blue.png"], beside);
+}
+
+/// The file that the earlier artwork was read from with losses is still kept when the document no longer names it.
+#[test]
+fn a_package_holding_earlier_artwork_keeps_the_file_it_was_read_from() {
+    let dir = Folder::new("package-holding-lossy");
+    let mut s = poster(&dir);
+    let source = dir.file("handoff/poster.vectorcraft");
+    write(&source, b"the original");
+    let package = json!({"folder": dir.0, "name": "handoff"});
+    s.doc_mut().unwrap().imported_from = Some(source.clone());
+    s.doc_mut().unwrap().import_losses = vec!["hidden layers".into()];
+    let earlier = s.prepare_package(&package).unwrap();
+    s.doc_mut().unwrap().import_losses.clear();
+    let now = s.prepare_package(&package).unwrap();
+    let mut written = vec![];
+    let result = now.holding(earlier).write(&mut |path, _| {
+        written.push(path.to_string());
+        Ok(())
+    });
+    let e = result.unwrap_err().to_string();
+    assert!(e.contains("would be overwritten"), "{e}");
+    assert!(written.is_empty(), "{written:?}");
+}
+
 #[test]
 fn a_prepared_package_holds_the_document_as_it_was() {
     let dir = Folder::new("package-snapshot");
@@ -298,6 +342,79 @@ fn a_package_never_replaces_its_source_or_its_links() {
     assert_eq!(std::fs::read(&doc).unwrap(), saved);
     assert_eq!(std::fs::read(dir.file("art/red.png")).unwrap(), red);
     assert!(!dir.0.join("art/poster.vectorcraft").exists() && !dir.0.join("poster Report.txt").exists());
+}
+
+/// The file the document was read from, when reading it left things out, is kept as the document's
+/// own file is.
+#[test]
+fn a_package_never_replaces_the_file_an_import_left_things_out_of() {
+    let dir = Folder::new("package-lossy-source");
+    let mut s = poster(&dir);
+    let source = dir.file("handoff/poster.vectorcraft");
+    write(&source, b"the original");
+    let package = json!({"folder": dir.0, "name": "handoff"});
+    s.doc_mut().unwrap().imported_from = Some(source.clone());
+    s.doc_mut().unwrap().import_losses = vec!["hidden layers".into()];
+    let e = s.execute("file.package", &package).unwrap_err().to_string();
+    assert!(e.contains("would be overwritten"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
+    assert_eq!(std::fs::read_dir(dir.0.join("handoff")).unwrap().count(), 1, "nothing is written beside it");
+    // Another name of the same file is kept too.
+    let original = dir.file("original.vectorcraft");
+    std::fs::hard_link(&source, &original).unwrap();
+    s.doc_mut().unwrap().imported_from = Some(original.clone());
+    let e = s.execute("file.package", &package).unwrap_err().to_string();
+    assert!(e.contains("would be overwritten"), "{e}");
+    assert_eq!(std::fs::read(&original).unwrap(), b"the original");
+    // So is a path to it through a folder that the package would make first.
+    let through = json!({"folder": dir.0.join("new").join(".."), "name": "handoff"});
+    let e = s.execute("file.package", &through).unwrap_err().to_string();
+    assert!(e.contains("would be overwritten"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
+    assert!(!dir.0.join("new").exists(), "no folder is made before the check");
+    // So is a file opened by a path through a folder that is gone by now.
+    s.doc_mut().unwrap().imported_from = Some(dir.0.join("new").join("..").join("handoff").join("poster.vectorcraft").to_string_lossy().into_owned());
+    let e = s.execute("file.package", &package).unwrap_err().to_string();
+    assert!(e.contains("would be overwritten"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
+    // Read whole, the file is replaced as any other file there.
+    s.doc_mut().unwrap().import_losses.clear();
+    run(&mut s, "file.package", package);
+    assert_ne!(std::fs::read(&source).unwrap(), b"the original");
+}
+
+/// A path that comes to lead to a kept file while the package is written is refused when its turn
+/// comes, also when another program has saved the kept file again since.
+#[test]
+fn a_package_checks_each_file_right_before_writing_it() {
+    for saved_again in [false, true] {
+        let dir = Folder::new("package-late-link");
+        let mut s = poster(&dir);
+        let original = dir.file("original.vectorcraft");
+        write(&original, b"the original");
+        s.doc_mut().unwrap().imported_from = Some(original.clone());
+        s.doc_mut().unwrap().import_losses = vec!["hidden layers".into()];
+        let report = dir.0.join("handoff").join("poster Report.txt");
+        let package = s.prepare_package(&json!({"folder": dir.0, "name": "handoff"})).unwrap();
+        let mut written = vec![];
+        let e = package
+            .write(&mut |path, _| {
+                if written.is_empty() {
+                    if saved_again {
+                        let newer = dir.file("newer.vectorcraft");
+                        write(&newer, b"saved again");
+                        std::fs::rename(newer, &original).unwrap();
+                    }
+                    std::fs::hard_link(&original, &report).unwrap();
+                }
+                written.push(std::path::PathBuf::from(path));
+                Ok(())
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("poster Report.txt") && e.contains("would be overwritten"), "{e}");
+        assert!(!written.is_empty() && !written.contains(&report), "{written:?}");
+    }
 }
 
 #[test]
@@ -1062,6 +1179,35 @@ fn package_copies_the_fonts_of_the_type_on_a_linked_pdf_page() {
         let r = run(&mut s, "file.package", json!({"folder": dir.file(out), "copyLinks": copy_links}));
         assert_eq!((r["fonts"].as_u64(), r["skippedFonts"].clone()), (Some(1), json!([])), "{out}: {r}");
         assert!(dir.0.join(out).join("poster Folder/Fonts/SourceSans3-Regular.ttf").is_file(), "{out}");
+    }
+}
+
+#[test]
+fn a_cancelled_placed_pdf_read_stops_the_package_before_writing() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let dir = Folder::new("package-cancel-placed-pdf");
+    let path = dir.file("art/flyer.pdf");
+    write(&path, &pdf(&[PdfPage::new(100.0, 80.0, "0 0 1 rg 10 10 20 20 re f")], None));
+    let mut s = session();
+    run(&mut s, "file.place", json!({"path": path}));
+    save(&mut s, &dir.file("poster.vectorcraft"));
+
+    for (copy_links, copy_fonts) in [(true, false), (false, true)] {
+        let params = json!({"folder": dir.file("out"), "copyLinks": copy_links, "copyFonts": copy_fonts, "report": false});
+        let package = s.prepare_package(&params).unwrap();
+        let token = cancel::CancelToken::new();
+        token.cancel();
+        let mut writes = 0;
+        let result = cancel::scope(&token, None, || {
+            package.write(&mut |_, _| {
+                writes += 1;
+                Ok(())
+            })
+        });
+        assert!(matches!(result, Err(EngineError::Cancelled)), "copyLinks {copy_links}, copyFonts {copy_fonts}: {result:?}");
+        assert_eq!(writes, 0);
+        assert!(!dir.0.join("out").exists());
     }
 }
 

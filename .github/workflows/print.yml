@@ -9,7 +9,6 @@ on:
       - "apps/vectorcraft/src/printing/**"
       - "crates/ui-egui/Cargo.toml"
       - "crates/ui-egui/src/print.rs"
-      - "crates/ui-egui/src/tests/printps.rs"
       - ".github/workflows/print.yml"
   # A push to main saves the Windows cache entry that pull requests restore.
   push:
@@ -22,7 +21,6 @@ on:
       - "apps/vectorcraft/src/printing/**"
       - "crates/ui-egui/Cargo.toml"
       - "crates/ui-egui/src/print.rs"
-      - "crates/ui-egui/src/tests/printps.rs"
       - ".github/workflows/print.yml"
   # A weekly run on main saves a fresh entry after a new stable Rust changes the cache key.
   schedule:
@@ -52,14 +50,8 @@ jobs:
       craft-fonts-ref: ""
       tools: ""
       targets: ""
-      # Both test runs select the same two packages, so Cargo resolves features once and the
-      # second run reuses the first run's dependencies. The first runs every test of the app
-      # (`--bin vectorcraft --test it`), the second the UI crate's `tests::printps` tests. A filter
-      # that matches nothing still passes, so the printps run fails unless some test ran.
+      # The test run takes every test of the app (`--bin vectorcraft --test it`). The UI crate's
+      # `tests::printps` tests use mock print services and run in ci.yml's test shards.
       command: |
-        set -o pipefail
         cargo clippy --locked -p vectorcraft --all-targets -- -D warnings
-        cargo test --locked -p vectorcraft -p vectorcraft-ui-egui --bin vectorcraft --test it
-        log="$RUNNER_TEMP/printps.log"
-        cargo test --locked -p vectorcraft -p vectorcraft-ui-egui --lib -- tests::printps | tee "$log"
-        grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log" || { echo "::error::tests::printps matched no tests"; exit 1; }
+        cargo test --locked -p vectorcraft --bin vectorcraft --test it

@@ -1,8 +1,8 @@
 //! `cargo xtask cursors`: does the cursor manifest (`crates/tools/src/cursors.toml`) cover every
 //! `Cursor` value?
 //!
-//! The manifest check only warns: a cursor without an entry still works in the app (it falls
-//! back), it just isn't listed for whoever draws the cursors. Development never stops for a missing cursor.
+//! The manifest check only warns: a cursor without an entry still shows in the app, it just isn't
+//! listed for whoever draws the cursors. Development never stops for a missing entry.
 
 use std::collections::BTreeSet;
 use std::path::Path;

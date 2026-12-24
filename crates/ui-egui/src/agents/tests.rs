@@ -48,7 +48,8 @@ fn app_with_agents(base: &Path, switch: AgentSwitch) -> (VectorcraftApp, Arc<Mut
         into.lock().unwrap().push(settings.clone());
         Ok(())
     });
-    let agents = Agents::new(Some(base.join("settings")), "VectorCraft test".into(), switch, settings, save).with_default_folder(None);
+    let agents =
+        Agents::new(Some(base.join("settings")), "VectorCraft test".into(), switch, settings, save).with_default_folder(None).with_inline_jobs();
     let app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services).with_agents(agents));
     (app, saved)
 }
@@ -66,18 +67,16 @@ fn agent_request(app: &mut VectorcraftApp, client: &mut Option<ControlClient>, m
         let r = c.call(&sent, params);
         let _ = done.send((c, r));
     });
-    loop {
+    let mut got = Err(TryRecvError::Empty);
+    vectorcraft_testkit::wait_until("the client's reply", || {
         app.run_control(&ctx);
         app.poll_input(&ctx);
-        match reply.try_recv() {
-            Ok((c, r)) => {
-                *client = Some(c);
-                return r;
-            }
-            Err(TryRecvError::Empty) => std::thread::yield_now(),
-            Err(TryRecvError::Disconnected) => panic!("the client thread for {method:?} stopped without a reply"),
-        }
-    }
+        got = reply.try_recv();
+        !matches!(got, Err(TryRecvError::Empty))
+    });
+    let (c, r) = got.unwrap_or_else(|_| panic!("the client thread for {method:?} stopped without a reply"));
+    *client = Some(c);
+    r
 }
 
 // With the launcher's switch naming VectorCraft, the window serves agents on loopback and publishes

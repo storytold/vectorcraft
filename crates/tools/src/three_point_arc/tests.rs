@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
 use craft_geom::Rect;
-use vectorcraft_doc::Selection;
+use vectorcraft_doc::{MAX_COORD, Selection};
 
 fn ev(kind: PointerKind, (x, y): (f64, f64), mods: Mods) -> PointerEvent {
     PointerEvent::new(kind, x, y).with_mods(mods)

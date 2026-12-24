@@ -1,0 +1,1 @@
+In SVG Source, a path `d` value that changes only whitespace, separators or the spelling of its numbers leaves the native path unchanged and adds no undo step. Coordinates the native path holds beyond SVG Source's seven decimal places are kept, and such a path does not count toward the 60,000-element limit of an edit.

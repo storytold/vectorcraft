@@ -1,0 +1,1 @@
+File › Print takes custom paper sizes from 3 pt a side (PDF's smallest page side) instead of 72 pt, in `print.setup`, `print.preview` and scripting `PrintPaperOptions`, and the Size list keeps printer driver sizes under 72 pt, such as label and sticker stock smaller than an inch.

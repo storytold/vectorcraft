@@ -70,7 +70,11 @@ impl Series {
 
     /// The series of a machine from `cut.machines`, or `None` for a machine that is not a GCC one.
     pub fn of(machine: &Machine) -> Option<Self> {
-        let id = machine.id;
+        Self::of_id(machine.id)
+    }
+
+    /// The series of a `cut.machines` id, or `None` for a machine that is not a GCC one.
+    pub fn of_id(id: &str) -> Option<Self> {
         if id.starts_with("gcc-expert-ii-") {
             Some(Self::ExpertII)
         } else if id.starts_with("gcc-jaguar-vi-") {

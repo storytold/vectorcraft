@@ -1,0 +1,1 @@
+Switching documents with Create Font open clears keyboard focus from the focused Create Font control, and a field's cursor position and undo history do not carry over to the next document. Each document keeps its own open sections and scroll positions in the color palette lists.

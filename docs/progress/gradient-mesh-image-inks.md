@@ -1,0 +1,3 @@
+Create Gradient Mesh preserves the ink amounts of an image stored as CMYK, including faint samples in a 16-bit CMYK TIFF. The resulting mesh uses the document's CMYK profile and reports when an active embedded profile may cause a change in appearance. In a CMYK document, an RGB image is separated using its embedded profile when available and the document's CMYK settings. Conversion between profiles uses a wide-gamut color space.
+
+The mesh uses the pixel data already embedded in the document. Place stores a CMYK TIFF with an alpha channel as RGB with transparency. An image placed that way follows the RGB conversion path and its mesh points retain their sampled opacity.

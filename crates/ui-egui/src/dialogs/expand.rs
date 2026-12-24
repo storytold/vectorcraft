@@ -142,7 +142,7 @@ fn refresh(info: ExpandInfo, fields: &mut DialogFields) {
 /// The rows of the dialog.
 fn rows() -> Vec<Param> {
     let mut rows = vec![Param::section(tl!("Expand"))];
-    rows.extend(OPTIONS.map(|(key, label)| Param::new(key, label, ParamKind::bool(true)).enabled_when(can_key(key), true)));
+    rows.extend(OPTIONS.map(|(key, label)| Param::new(key, tl!(label), ParamKind::bool(true)).enabled_when(can_key(key), true)));
     rows.push(Param::section(tl!("Expand Gradient To")));
     let choices = vec![("mesh".to_owned(), tl!("Gradient Mesh").into()), ("objects".to_owned(), tl!("Specify:").into())];
     rows.push(Param::new("gradient", "", ParamKind::radio(choices, Some("objects".to_owned()))).enabled_when(can_key("gradient"), true));
@@ -546,6 +546,23 @@ mod tests {
         app.run("select.set", json!({"ids": [path]})).unwrap();
         app.run("symbol.new", json!({"name": "Plain"})).unwrap();
         assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a symbol instance of the plain path");
+    }
+
+    /// A gradient mesh keeps Expand… available, its Object option is enabled, and OK turns the mesh into a group of
+    /// filled pieces.
+    #[test]
+    fn expand_is_available_for_a_gradient_mesh_and_object_expands_it() {
+        let mut app = app();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let mesh = plain_path(&mut app);
+        app.run("object.mesh.create", json!({"rows": 2, "cols": 2})).unwrap();
+        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a gradient mesh");
+        crate::menus::invoke(&mut app, "object.expand", json!({}));
+        assert_eq!(fields(&app).bool("__canObject"), Some(true), "Object has the mesh to expand");
+        ok_and_close(&mut app);
+        let n = app.session.doc().unwrap().doc.node(vectorcraft_engine::doc::NodeId(mesh)).cloned().expect("the mesh's id stays");
+        let NodeKind::Group { children, .. } = &n.kind else { panic!("a group of pieces: {:?}", n.kind) };
+        assert!(!children.is_empty() && children.iter().all(|c| matches!(c.kind, NodeKind::Path { .. })), "filled pieces");
     }
 
     /// An object selected in a dynamic symbol instance's art dims Expand… with `object.expand`'s refusal of it, not

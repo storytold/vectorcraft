@@ -1,6 +1,7 @@
-use super::expand::{Hooks, Outliner, Warper, map_node};
+use super::expand::{Hooks, Outliner, Warper, map_node, reserve_placement_work};
 use super::mesh::{GradientMesh, MeshPoint, grid_len, grid_points, surface_of};
 use super::{Affine, Arc, Color, Deserialize, Node, NodeId, NodeKind, PathData, Point, Rect, Serialize, Vec2, yes};
+use crate::pattern::MaskScope;
 use craft_geom::Homography;
 
 fn is_zero(n: &u32) -> bool {
@@ -44,7 +45,8 @@ pub enum EnvelopeKind {
         path: PathData,
         /// The anchors (indices into the outline, the path's largest subpath, in its own order)
         /// at the top left, top right, bottom right and bottom left corners, as a saved file gives
-        /// them. `None`: the corners are found from the outline.
+        /// them or as the first edit of the outline found them. `None`: the corners are found from
+        /// the outline.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         corners: Option<[u32; 4]>,
     },
@@ -196,6 +198,11 @@ static TYPE_INK: std::sync::OnceLock<(TypeInk, crate::hit::LiveInputs)> = std::s
 pub fn set_type_ink(f: TypeInk, inputs: crate::hit::LiveInputs) {
     // Already set: the same measure, registered by another session, an import or a renderer.
     let _ = TYPE_INK.set((f, inputs));
+}
+
+/// The number registered with [`set_type_ink`] now, `None` while nothing is registered.
+pub(crate) fn type_ink_inputs() -> Option<u64> {
+    TYPE_INK.get().map(|(_, inputs)| inputs())
 }
 
 /// How many entries each table of [`TypeInks`] holds before it is emptied.
@@ -439,15 +446,15 @@ fn typed_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank_t
                 None => type_ink(n, t, to * t.xf, None),
                 Some(h) => type_ink(n, t, t.xf, Some((h, to))),
             };
-            let m = moved();
             let ink = match ink {
                 Some(Some(ink)) => ink,
                 Some(None) if !blank_type_box => return None,
-                _ => return own(&m),
+                _ => return own(&moved()),
             };
             if !stroked {
                 return Some(ink);
             }
+            let m = moved();
             let (Some(v), Some(g)) = (m.visual_bounds(), m.geometric_bounds()) else { return Some(ink) };
             Some(Rect::new(
                 ink.x0 - (g.x0 - v.x0).max(0.0),
@@ -459,13 +466,22 @@ fn typed_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank_t
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             // A clipping path that paints strokes over the clip edge, as in `Node::visual_bounds`.
             let clip = children.first()?;
-            content_box_in(
-                clip,
-                stroked && matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)),
-                to,
-                typed,
-                blank_type_box,
-            )
+            let stroked = stroked && matches!(clip.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
+            let measure = |n: &Arc<Node>| content_box_in(n, stroked, to, typed, blank_type_box);
+            if stroked {
+                return measure(clip);
+            }
+            if !typed.holds.contains(&(Arc::as_ptr(clip) as usize)) {
+                return moved_into(clip, to).clip_box(None);
+            }
+            // Type in the clipping path is measured by its glyphs. Only the objects that shape the
+            // region of a group count, as in `Node::clip_box`.
+            match clip.clip_sources() {
+                Some(sources) if !matches!(clip.kind, NodeKind::Group { clip: true, .. }) => {
+                    sources.into_iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure(n)))
+                }
+                _ => measure(clip),
+            }
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             let layer = matches!(n.kind, NodeKind::Layer { .. });
@@ -599,11 +615,16 @@ pub fn smooth_handles(rows: u32, cols: u32, points: &[Point]) -> Vec<[Vec2; 4]> 
     out
 }
 
+/// Whether `count` points form a nonempty mesh envelope grid of `rows` by `cols` patches.
+pub fn valid_envelope_grid_size(rows: u32, cols: u32, count: usize) -> bool {
+    rows != 0 && cols != 0 && grid_len(rows, cols) == Some(count)
+}
+
 /// A mesh envelope's grid (`rows`×`cols` patches, `points` and their `handles`; without handles
 /// the smooth ones, see [`smooth_handles`]) as a gradient mesh with black points: what the
 /// canvas draws and the Mesh tool and Direct Selection edit. `None` for a malformed grid.
 pub fn envelope_grid(rows: u32, cols: u32, points: &[Point], handles: &[[Vec2; 4]]) -> Option<GradientMesh> {
-    if rows == 0 || cols == 0 || grid_len(rows, cols) != Some(points.len()) {
+    if !valid_envelope_grid_size(rows, cols, points.len()) {
         return None;
     }
     let smooth;
@@ -613,7 +634,7 @@ pub fn envelope_grid(rows: u32, cols: u32, points: &[Point], handles: &[[Vec2; 4
         smooth = smooth_handles(rows, cols, points);
         &smooth
     };
-    let points = points.iter().zip(handles).map(|(p, h)| MeshPoint { p: *p, color: Color::BLACK, opacity: 1.0, handles: *h }).collect();
+    let points = points.iter().zip(handles).map(|(p, h)| MeshPoint::new(*p, Color::BLACK, 1.0, *h)).collect();
     Some(GradientMesh { rows, cols, points })
 }
 
@@ -633,7 +654,8 @@ pub fn envelope_of(doc: &crate::Document, id: NodeId) -> Option<&Node> {
 
 /// What a selected envelope shows on the canvas: its mesh lines (a warp's surface on its
 /// [`warp_grid`], a mesh envelope's own grid) or its top object's outline, and for a warp or mesh
-/// envelope the grid to edit (its points and handles; none while its contents are edited).
+/// envelope the grid to edit (its points and handles; none while its contents are edited). A top
+/// object's outline is edited by its own anchors ([`super::envelope_outline`]).
 pub fn envelope_overlay(n: &Node) -> Option<(PathData, Option<GradientMesh>)> {
     let NodeKind::Envelope { kind, editing, .. } = &n.kind else { return None };
     let points = |grid: GradientMesh| (!*editing).then_some(grid);
@@ -732,11 +754,14 @@ fn build_warp_grid(n: &Node) -> Option<GradientMesh> {
 }
 
 /// The frame an envelope keeps after transform `m` (its frame so far composed with the
-/// transform): identity when its axes stay square to the page, unflipped, since evaluating on
-/// the page axes gives the same result then.
+/// transform): identity when its axes are square to the page and unflipped.
 pub fn envelope_frame(m: Affine) -> Affine {
     let [a, b, c, d, _, _] = m.as_coeffs();
     if b.abs() < 1e-12 && c.abs() < 1e-12 && a > 0.0 && d > 0.0 { Affine::IDENTITY } else { m }
+}
+
+fn usable_frame(frame: Affine) -> bool {
+    frame.is_finite() && frame.determinant().abs() > 1e-12
 }
 
 /// An envelope's point map: content placed in the envelope's own frame maps, by its bounds there,
@@ -753,10 +778,13 @@ impl<'a> EnvelopeMap<'a> {
     /// content's bounds with type measured by its glyph outlines ([`envelope_content_bounds`]).
     /// `None` when the content has no bounds.
     pub fn new(content: &[Arc<Node>], kind: &'a EnvelopeKind, frame: Affine, options: EnvelopeOptions) -> Option<Self> {
-        let frame = if frame.is_finite() && frame.determinant().abs() > 1e-12 { frame } else { Affine::IDENTITY };
+        Self::new_with(kind, frame, options, |to| content_set_box(content, false, to, false).or_else(|| content_set_box(content, false, to, true)))
+    }
+
+    fn new_with(kind: &'a EnvelopeKind, frame: Affine, options: EnvelopeOptions, measure: impl FnOnce(Affine) -> Option<Rect>) -> Option<Self> {
+        let frame = if usable_frame(frame) { frame } else { Affine::IDENTITY };
         let to_frame = frame.inverse();
-        let src = content_set_box(content, false, to_frame, false).or_else(|| content_set_box(content, false, to_frame, true))?;
-        let src = options.source_box(src);
+        let src = options.source_box(measure(to_frame)?);
         Some(Self { src, frame, to_frame, surface: surface_of(kind, src, frame) })
     }
 
@@ -799,11 +827,15 @@ impl<'a> EnvelopeMap<'a> {
 
     /// The surface's bounds (sampled; a mesh's points and a top object's path bound it exactly).
     fn bounds(&self) -> Option<Rect> {
+        self.bounds_in(Affine::IDENTITY)
+    }
+
+    fn bounds_in(&self, transform: Affine) -> Option<Rect> {
         const N: usize = 16;
         let mut r: Option<Rect> = None;
         for j in 0..=N {
             for i in 0..=N {
-                let q = self.at(i as f64 / N as f64, j as f64 / N as f64);
+                let q = transform * self.at(i as f64 / N as f64, j as f64 / N as f64);
                 r = Some(r.map_or(Rect::from_points(q, q), |r| r.union_pt(q)));
             }
         }
@@ -827,7 +859,17 @@ pub(super) fn expand_envelope(
     frame: Affine,
     hooks: Hooks,
 ) -> Vec<Node> {
-    let Some(map) = EnvelopeMap::new(content, kind, frame, options) else { return content.iter().map(|c| (**c).clone()).collect() };
+    // Keep the source bounds and each group's geometry intact. Only skip hidden direct content.
+    let members = content.iter().filter(|c| hooks.reserve.is_none() || c.visible);
+    let Some(map) = EnvelopeMap::new(content, kind, frame, options) else {
+        if !reserve_placement_work(|| members.clone().map(|n| n.count_with_masks()).fold(0, usize::saturating_add)) {
+            return vec![];
+        }
+        return members
+            .map(|c| hooks.reserve.is_none_or(|reserve| reserve(c.count_with_masks())).then(|| (**c).clone()))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+    };
     let src = map.src();
     let fid = if fidelity.is_finite() { fidelity.clamp(0.0, 100.0) / 100.0 } else { 0.5 };
     let f = |p: Point| map.map(p);
@@ -836,24 +878,67 @@ pub(super) fn expand_envelope(
         piece: src.width().hypot(src.height()).max(1e-6) / (8.0 + fid * 56.0),
         eps: (src.width().max(src.height()) * 0.05).max(0.5),
         cells: (4.0 + fid * 12.0).round() as usize,
-        hooks,
+        hooks: hooks.child(),
         options,
         depth: 0,
         type_outlines: false,
+        prepaid: None,
+        hidden: false,
+        scope: MaskScope::default(),
     };
-    content.iter().map(|c| map_node(c, &w)).collect()
+    members.map(|c| map_node(c, &Warper { hidden: hooks.skips(c), ..w })).collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
+/// Geometric content measurement with the envelope's glyph and blank-type rules.
+pub(crate) fn envelope_content_geometry(node: &Arc<Node>, to: Affine, blank: bool) -> Option<Rect> {
+    content_box(node, false, to, blank)
 }
 
 /// Envelope bounds: a mesh's points, a top object's path, the warp's surface (sampled).
 pub fn envelope_bounds(content: &[Arc<Node>], kind: &EnvelopeKind, frame: Affine, options: EnvelopeOptions) -> Option<Rect> {
+    envelope_bounds_with(content, kind, frame, options, Affine::IDENTITY, |content, to| {
+        content_set_box(content, false, to, false).or_else(|| content_set_box(content, false, to, true))
+    })
+}
+
+/// Envelope geometry with the caller's content measurement context.
+pub(crate) fn envelope_bounds_with(
+    content: &[Arc<Node>],
+    kind: &EnvelopeKind,
+    frame: Affine,
+    options: EnvelopeOptions,
+    transform: Affine,
+    measure: impl FnOnce(&[Arc<Node>], Affine) -> Option<Rect>,
+) -> Option<Rect> {
+    use craft_geom::kurbo::Shape;
     match kind {
-        EnvelopeKind::Mesh { rows, cols, points, handles } if !handles.is_empty() => envelope_grid(*rows, *cols, points, handles)?.outline().bounds(),
+        EnvelopeKind::Mesh { rows, cols, points, handles } if !handles.is_empty() => {
+            Some((transform * envelope_grid(*rows, *cols, points, handles)?.outline().to_bezpath()).bounding_box())
+        }
         EnvelopeKind::Mesh { points, .. } => {
             let first = *points.first()?;
-            Some(points.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p)))
+            Some(points.iter().fold(Rect::from_points(transform * first, transform * first), |r, p| r.union_pt(transform * *p)))
         }
-        EnvelopeKind::TopObject { path, .. } => path.bounds(),
-        EnvelopeKind::Warp { .. } => EnvelopeMap::new(content, kind, frame, options)?.bounds(),
+        EnvelopeKind::TopObject { path, .. } => {
+            if transform == Affine::IDENTITY {
+                return path.bounds();
+            }
+            let mut path = path.clone();
+            path.transform(transform);
+            path.bounds()
+        }
+        EnvelopeKind::Warp { .. } => {
+            if transform != Affine::IDENTITY {
+                let composed = transform * frame;
+                let moved_frame = envelope_frame(composed);
+                // A reset or invalid frame remeasures live content on the transformed page
+                // axes. In particular, a Grid Repeat still uses its spacing on those axes.
+                if moved_frame != composed || !usable_frame(frame) || !usable_frame(composed) {
+                    return EnvelopeMap::new_with(kind, moved_frame, options, |to| measure(content, to * transform))?.bounds();
+                }
+            }
+            EnvelopeMap::new_with(kind, frame, options, |to| measure(content, to))?.bounds_in(transform)
+        }
     }
 }
 
@@ -861,6 +946,18 @@ pub fn envelope_bounds(content: &[Arc<Node>], kind: &EnvelopeKind, frame: Affine
 mod tests {
     use super::*;
     use crate::{CharStyle, TextObject};
+
+    #[test]
+    fn review_top_object_bounds_include_lone_anchors() {
+        let mut path = craft_geom::shapes::rectangle(Rect::new(10.0, 15.0, 150.0, 55.0));
+        path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(350.0, 225.0)], false));
+        let kind = EnvelopeKind::TopObject { path: path.clone(), corners: None };
+        for to in [Affine::IDENTITY, Affine::rotate(0.3)] {
+            let actual = envelope_bounds_with(&[], &kind, Affine::IDENTITY, EnvelopeOptions::default(), to, |_, _| None).unwrap();
+            let point = to * Point::new(350.0, 225.0);
+            assert!(actual.x1 >= point.x && actual.y1 >= point.y, "{actual:?} excludes {point:?}");
+        }
+    }
 
     /// Look `n` up in `kept`, measuring it (and counting the measures) when it isn't there.
     fn look_up(kept: &mut TypeInks, n: &Arc<Node>, linear: Affine, measured: &mut usize) -> Option<Rect> {

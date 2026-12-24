@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
@@ -140,7 +140,7 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
 /// dialog is open (its OK acts on the active document, which a trace's result changes), nor while
 /// an interaction is open or a tool drags with the pointer button held, as [`crate::placing::poll`].
 pub fn poll(app: &mut VectorcraftApp) {
-    if app.asking_dialog_open() || app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()) {
+    if app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
         return;
     }
     let mut i = 0;
@@ -157,16 +157,26 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
 }
 
-/// Waits for each trace running to end and leaves what it handed back for [`poll`] to apply.
-#[cfg(test)]
-pub(crate) fn wait_until_done(app: &mut VectorcraftApp) {
+/// Waits for each trace running to end, for at most `limit` each, and leaves what it handed back for [`poll`] to
+/// apply → whether every one ended.
+pub fn wait_until_done(app: &mut VectorcraftApp, limit: std::time::Duration) -> bool {
+    let mut all = true;
     for r in &mut app.trace_runs.running {
         let (tx, done) = channel();
-        if let Ok(handed) = r.done.recv() {
-            let _ = tx.send(handed);
+        match r.done.recv_timeout(limit) {
+            Ok(handed) => {
+                let _ = tx.send(handed);
+            }
+            // Its thread ended without a result: the new channel's sender is dropped too.
+            Err(RecvTimeoutError::Disconnected) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                all = false;
+                continue;
+            }
         }
         r.done = done;
     }
+    all
 }
 
 /// Waits for each trace running to end, in the order they were started, and applies it as
@@ -226,7 +236,7 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
     }
     traced.hand_in(&mut app.session);
     match app.run(run.command(), run.params().clone()) {
-        Ok(v) if r.from_panel => crate::panels::image_trace::traced(app, &v),
+        Ok(_) if r.from_panel => crate::panels::image_trace::traced(app),
         Ok(_) => {}
         Err(e) => app.status(format!("Image Trace failed: {e}")),
     }

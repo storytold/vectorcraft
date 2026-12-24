@@ -1,4 +1,5 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use egui::{Key, Modifiers, Pos2, pos2};
 use serde_json::json;
@@ -285,7 +286,7 @@ fn a_library_drop_of_a_swatch_row_held_across_file_revert_adds_nothing() {
     app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
     app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
     app.run("library.create", json!({"name": "Brand"})).unwrap();
-    let name = "Sunset";
+    let name = "Dusk";
     let gradient = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
     app.run("swatch.new", json!({"name": name, "gradient": gradient})).unwrap();
     let folder = vectorcraft_testkit::TempDir::new("library-swatch-drop-revert");
@@ -325,7 +326,7 @@ fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
     let mut app = app();
     app.run("library.create", json!({"name": "Brand"})).unwrap();
     let sunset = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
-    app.run("swatch.new", json!({"name": "Sunset", "gradient": sunset})).unwrap();
+    app.run("swatch.new", json!({"name": "Dusk", "gradient": sunset})).unwrap();
     let dot = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 8, "height": 8})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [dot]})).unwrap();
     app.run("object.pattern.make", json!({"name": "Checks", "width": 16, "height": 16})).unwrap();
@@ -333,7 +334,7 @@ fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
     app.ui.libraries_list_view = true;
     let mut panel = Harness::new(app, with_source);
     panel.frame();
-    for name in ["Sunset", "Checks"] {
+    for name in ["Dusk", "Checks"] {
         let paint = panel.app().session.active().unwrap().doc.swatch(name).unwrap().paint.clone();
         drop_at(&mut panel, PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: None, library: None, source: None }, BELOW);
     }
@@ -342,13 +343,13 @@ fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
         let lib = app.session.libraries.get("Brand").unwrap();
         assert_eq!((lib.gradients.len(), lib.patterns.len()), (1, 1));
     }
-    for s in ["Gradients", "Sunset", "Patterns", "Checks"] {
+    for s in ["Gradients", "Dusk", "Patterns", "Checks"] {
         assert!(panel.shows(s), "{s} shows");
     }
     let id = panel.app().run("shape.rectangle", json!({"x": 40, "y": 40, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
     panel.app().run("select.set", json!({"ids": [id]})).unwrap();
     let fill = |panel: &Harness| panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.fill_paint();
-    panel.click("Sunset");
+    panel.click("Dusk");
     assert!(matches!(fill(&panel), Paint::Gradient(_)), "{:?}", fill(&panel));
     panel.click("Checks");
     assert!(matches!(fill(&panel), Paint::Pattern { ref pattern, .. } if pattern == "Checks"), "{:?}", fill(&panel));
@@ -378,6 +379,51 @@ fn the_list_view_shows_hex_values_and_takes_drops_by_row() {
     panel.app().ui.libraries_list_view = false;
     panel.frame();
     assert!(!panel.shows("#0044aa"), "back to chips");
+}
+
+#[test]
+fn cmyk_library_items_show_ink_values_and_apply_the_stored_color() {
+    let mut app = app();
+    app.run("file.new", json!({"colorMode": "cmyk"})).unwrap();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    // Original synthetic swatch values from the stock replay. An unnamed drop is keyed by its values.
+    let paint = json!({"c": 18, "m": 72, "y": 27, "k": 11});
+    let added = app.run("library.add", json!({"kind": "fillColor", "color": paint})).unwrap();
+    let key = added["name"].as_str().unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Print Pink", "color": {"c": 24, "m": 64, "y": 20, "k": 9}})).unwrap();
+    app.run("library.add", json!({"kind": "fillColor", "name": "Ocean Blue", "color": "#0044aa"})).unwrap();
+    let id = art(&mut app, 10.0, None)[0];
+    let fill = |panel: &Harness| panel.app().session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint().color();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+
+    let ink_values = "C 18% M 72% Y 27% K 11%";
+    let tip = format!("{key}, {ink_values}");
+    assert!(panel.shows(&tip), "the tile's accessible name includes the stored ink values");
+    assert!(panel.painted(&tip).is_empty(), "the tooltip is absent before hovering");
+    panel.hover(&tip);
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    assert!(!panel.painted(&tip).is_empty(), "the actual tooltip shows the CMYK components");
+    assert!(panel.shows("Print Pink, C 24% M 64% Y 20% K 9%"));
+    assert!(panel.shows("Ocean Blue"), "RGB tile keeps its name");
+
+    let cmyk = Color::cmyk(0.18, 0.72, 0.27, 0.11);
+    assert_ne!(fill(&panel), Some(cmyk));
+    panel.frame_with(vec![egui::Event::PointerGone]);
+    panel.frame();
+    panel.click(&tip);
+    assert_eq!(fill(&panel), Some(cmyk), "the tile still applies the exact stored CMYK color");
+    let library = panel.app().run("library.get", json!({})).unwrap();
+    assert_eq!(library["colors"][0]["name"], key, "the displayed values do not replace the item key");
+
+    panel.app().ui.libraries_list_view = true;
+    panel.frame();
+    assert!(!panel.painted(ink_values).is_empty(), "list paints the original ink values");
+    assert!(panel.description(key).is_some_and(|text| text.contains(ink_values)), "the list reads the ink values with the name");
+    assert!(panel.description("Print Pink").is_some_and(|text| text.contains("C 24% M 64% Y 20% K 9%")));
+    assert!(panel.description("Ocean Blue").is_some_and(|text| text.contains("#0044aa")));
 }
 
 /// Dragging in the panel and dropping on it: items move before or after another of their kind
@@ -428,6 +474,62 @@ fn a_spot_swatch_dropped_on_the_list_stays_spot() {
     let lib = app.session.libraries.get("Brand").unwrap();
     let inks: Vec<_> = lib.colors.iter().map(|c| (c.spot.as_deref(), c.tint)).collect();
     assert_eq!(inks, [(Some("Kiss-cut"), 1.0), (Some("Kiss-cut"), 0.5)]);
+}
+
+/// A CMYK process swatch dropped on the panel keeps its name, and its chip's tooltip and its list
+/// row show that name with its CMYK values, with no RGB hex (#11410).
+#[test]
+fn a_cmyk_swatch_dropped_on_the_panel_keeps_its_name() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    app.run("swatch.new", json!({"name": "Brand Teal", "color": {"c": 80, "m": 0, "y": 40, "k": 10}, "keepModel": true})).unwrap();
+    let mut panel = Harness::new(app, with_source);
+    panel.frame();
+    // As the Swatches panel drags a swatch: its paint, with its name.
+    let paint = panel.app().session.active().unwrap().doc.swatch("Brand Teal").unwrap().paint.clone();
+    let drag = PanelDrag::Paint { paint, params: json!({"swatch": "Brand Teal"}), rows: None, library: None, source: None };
+    drop_at(&mut panel, drag, BELOW);
+    let names: Vec<String> = panel.app().session.libraries.get("Brand").unwrap().colors.iter().map(|c| c.name.clone()).collect();
+    assert_eq!(names, ["Brand Teal"], "the swatch's name comes along");
+    let values = "C 80% M 0% Y 40% K 10%";
+    let tip = format!("Brand Teal, {values}");
+    panel.hover(&tip);
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    assert!(!panel.painted(&tip).is_empty(), "the chip's tooltip names the swatch with its values");
+    panel.app().ui.libraries_list_view = true;
+    panel.frame();
+    let beside = panel.description("Brand Teal").unwrap_or_default();
+    assert!(beside.contains(values) && !beside.contains('#'), "the row's values: {beside}");
+    // Gray and Lab colors show their own values too, not a hex.
+    panel.app().run("library.add", json!({"kind": "fillColor", "name": "Mid Gray", "color": {"gray": 40}})).unwrap();
+    panel.app().run("library.add", json!({"kind": "fillColor", "name": "Plum", "color": {"l": 52, "a": 70, "b": -30}})).unwrap();
+    panel.frame();
+    let gray = panel.description("Mid Gray").unwrap_or_default();
+    assert!(gray.contains("K 40%") && !gray.contains('#'), "the gray row's value: {gray}");
+    let lab = panel.description("Plum").unwrap_or_default();
+    assert!(lab.contains("L 52 a 70 b -30") && !lab.contains('#'), "the Lab row's values: {lab}");
+}
+
+/// An unnamed color's row shows the values its name was made from: a channel ending in .5 rounds
+/// away from zero in both, and a channel just below zero reads 0 in both, never -0.
+#[test]
+fn an_unnamed_colors_row_rounds_its_values_as_its_name_does() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let mut add = |color: Value| app.run("library.add", json!({"kind": "fillColor", "color": color})).unwrap()["name"].as_str().unwrap().to_string();
+    let lab = add(json!({"l": 52.5, "a": -30.5, "b": -0.4}));
+    let cmyk = add(json!({"c": 12.5, "m": 0, "y": 0, "k": 0}));
+    let gray = add(json!({"gray": 12.5}));
+    assert_eq!([lab.as_str(), cmyk.as_str(), gray.as_str()], ["L=53 a=-31 b=0", "C=13 M=0 Y=0 K=0", "Gray K=13"]);
+    let mut panel = Harness::new(app, with_source);
+    panel.app().ui.libraries_list_view = true;
+    panel.frame();
+    for (name, values) in [(lab, "L 53 a -31 b 0"), (cmyk, "C 13% M 0% Y 0% K 0%"), (gray, "K 13%")] {
+        let beside = panel.description(&name).unwrap_or_default();
+        assert!(beside.contains(values), "{name}'s row: {beside}");
+    }
 }
 
 /// The open dialog opened last, and the value of its field `name`.
@@ -570,6 +672,93 @@ fn a_character_styles_menu_applies_adds_renames_and_deletes() {
     panel.click("Delete");
     assert!(panel.app().session.libraries.get(&lib).unwrap().char_styles.is_empty());
     assert_eq!(panel.app().session.active().unwrap().doc.char_styles.len(), 1, "the document's style stays");
+}
+
+/// A color theme shows under Color Themes in both views. Its menu and a double click add it to the
+/// document's swatches as a color group, a click does not, and without a document the menu's row is
+/// disabled. Rename… and Delete act on the library's theme.
+#[test]
+fn a_color_theme_is_added_to_the_swatches() {
+    let mut app = app();
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    app.run("swatch.newGroup", json!({"name": "Duo", "colors": ["#112233", "#445566"]})).unwrap();
+    app.run("library.add", json!({"kind": "colorTheme", "colorGroup": "Duo"})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    let added = |panel: &Harness| {
+        let app = panel.app();
+        let groups = &app.session.active().unwrap().doc.swatch_groups;
+        groups.iter().filter(|g| g.name.starts_with("Duo")).map(|g| (g.name.clone(), g.swatches.len())).collect::<Vec<_>>()
+    };
+    // A tile is named with its colors.
+    let tile = "Duo, R=17 G=34 B=51, R=68 G=85 B=102";
+    assert!(panel.shows("Color Themes") && panel.shows(tile));
+    panel.click(tile);
+    assert!(added(&panel).is_empty(), "a click adds nothing");
+    // Away from the click's time, so the next click does not count as its second.
+    panel.advance(2.0);
+    panel.secondary_click(tile);
+    let undo = panel.app().session.active().unwrap().history.undo.len();
+    panel.click("Add to Swatches");
+    assert_eq!(added(&panel), [("Duo".to_string(), 2)]);
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+    for list in [false, true] {
+        panel.app().ui.libraries_list_view = list;
+        panel.advance(2.0);
+        panel.frame();
+        let before = added(&panel).len();
+        panel.double_click(if list { "Duo" } else { tile });
+        assert_eq!(added(&panel).len(), before + 1, "a double click adds it, list view {list}");
+    }
+    panel.advance(2.0);
+    panel.secondary_click("Duo");
+    panel.click("Rename…");
+    let (id, name) = last_dialog(&panel.app());
+    assert_eq!(name, json!("Duo"));
+    answer_dialog(&mut panel.app(), id, &[("name", json!("Pair"))], true);
+    for _ in 0..2 {
+        panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+    }
+    assert!(panel.app().session.active().is_none());
+    panel.frame();
+    panel.secondary_click("Pair");
+    assert!(panel.shows("Add to Swatches") && !panel.enabled("Add to Swatches"), "no document to add to");
+    panel.click("Delete");
+    assert!(panel.app().session.libraries.all()[0].1.color_themes.is_empty());
+}
+
+/// Rename… in the menu of a graphic, a gradient, a pattern and a paragraph style opens the name
+/// dialog with the item's name (a graphic's name, not its id), and OK renames that item alone.
+#[test]
+fn a_graphic_gradient_pattern_and_paragraph_style_rename_from_their_menu() {
+    let mut app = app();
+    let data = json!({
+        "name": "Brand",
+        "graphics": [{"id": "graphic-7", "name": "Logo", "width": 10.0, "height": 10.0, "data": ""}],
+        "patterns": [{"name": "Checks", "pattern": "Checks", "data": ""}],
+        "paraStyles": [{"name": "Body", "attrs": {}}],
+    });
+    app.run("library.import", json!({"data": data.to_string()})).unwrap();
+    let glow = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
+    app.run("swatch.new", json!({"name": "Glow", "gradient": glow})).unwrap();
+    app.run("library.add", json!({"kind": "fillGradient", "swatch": "Glow"})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    let mut names = ["Glow", "Checks", "Body", "Logo"];
+    for (i, new) in ["Dusk", "Tiles", "Text", "Mark"].into_iter().enumerate() {
+        let old = std::mem::replace(&mut names[i], new);
+        panel.secondary_click(old);
+        panel.click("Rename…");
+        let (id, name) = last_dialog(&panel.app());
+        assert_eq!(name, json!(old), "the dialog opens with the item's name");
+        answer_dialog(&mut panel.app(), id, &[("name", json!(new))], true);
+        panel.frame();
+        let app = panel.app();
+        let lib = app.session.libraries.get("Brand").unwrap();
+        assert_eq!(lib.items().map(|(.., name)| name).collect::<Vec<_>>(), names);
+    }
+    assert_eq!(panel.app().session.libraries.get("Brand").unwrap().graphics[0].id, "graphic-7");
 }
 
 fn the_panel_menu_creates_a_library_and_acts_on_the_current_one() {
@@ -735,4 +924,230 @@ fn graphic_thumbnails_decode_a_few_a_frame_and_once() {
     }
     assert!(later > 0, "the rest decode in later frames");
     assert_eq!(decoded(&mut panel), 0, "a shown thumbnail is not decoded again");
+}
+
+/// A pattern renamed to the name another pattern had shows its own thumbnail, also when the two
+/// PNGs are as long as each other and end alike, as with the same comment after the pixels.
+#[test]
+fn a_pattern_that_takes_anothers_name_shows_its_own_thumbnail() {
+    // A PNG header, which the import checks, `pixels` in place of the pixels, and a comment.
+    let png = |pixels: u8| {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01".to_vec();
+        bytes.extend([pixels; 24]);
+        bytes.extend(b"the same comment at the end of both of the pictures");
+        vectorcraft_format::base64_encode(&bytes)
+    };
+    assert_eq!(png(1).len(), png(2).len());
+    let pattern = |name: &str, end: u8| json!({"name": name, "pattern": name, "data": "", "thumbnail": png(end)});
+    let data = json!({"name": "Brand", "patterns": [pattern("Dots", 1), pattern("Checks", 2)]});
+    let mut app = app();
+    app.run("library.import", json!({"data": data.to_string()})).unwrap();
+    let mut panel = Harness::new(app, show);
+    panel.frame();
+    super::counters::READ.with(|c| c.set(0));
+    assert_eq!(decoded(&mut panel), 0, "both thumbnails show");
+    assert_eq!(super::counters::READ.with(std::cell::Cell::get), 0, "a shown thumbnail is not read again in every frame");
+    panel.app().run("library.removeItem", json!({"kind": "fillPattern", "item": "Dots"})).unwrap();
+    panel.app().run("library.renameItem", json!({"kind": "fillPattern", "item": "Checks", "name": "Dots"})).unwrap();
+    assert_eq!(decoded(&mut panel), 1, "the renamed pattern's picture is made, not the removed one's shown");
+}
+
+/// The kinds of the shapes the frame paints, in the order they are drawn.
+type Drawn = Vec<std::mem::Discriminant<Shape>>;
+
+/// What a stored gradient's chip paints (#12525): the kinds of its shapes in drawing order, and the
+/// vertices of its last mesh (the gradient, drawn over the checkerboard).
+fn chip(paint: GradientPaint) -> (Drawn, Vec<egui::epaint::Vertex>) {
+    use craft::ui::display::Picture;
+    use craft::ui::testing::Fixture;
+    fn walk(shape: &Shape, drawn: &mut Drawn, meshes: &mut Vec<egui::Mesh>) {
+        match shape {
+            Shape::Vec(inner) => inner.iter().for_each(|s| walk(s, drawn, meshes)),
+            Shape::Mesh(mesh) => {
+                drawn.push(std::mem::discriminant(shape));
+                meshes.push(egui::Mesh::clone(mesh));
+            }
+            _ => drawn.push(std::mem::discriminant(shape)),
+        }
+    }
+    let mut fixture = Fixture::new(move |ui| {
+        let paint = paint.clone();
+        Picture::painter("", ThumbAspect::new(1, 1), move |cx, rect| Look::Gradient(&paint).paint(cx, rect)).show(ui);
+    });
+    fixture.frame(vec![]);
+    let (mut drawn, mut meshes) = (Vec::new(), Vec::new());
+    fixture.frame_shapes().iter().for_each(|s| walk(s, &mut drawn, &mut meshes));
+    let vertices = meshes.pop().filter(|mesh| !mesh.indices.is_empty()).map(|mesh| mesh.vertices).unwrap_or_default();
+    (drawn, vertices)
+}
+
+/// A color theme's thumbnail is its colors side by side in order, filling it, a tint shown as the tint.
+#[test]
+fn a_color_theme_thumbnail_shows_its_colors_in_order() {
+    use craft::ui::display::Picture;
+    use craft::ui::testing::Fixture;
+    fn walk(shape: &Shape, found: &mut Vec<(Color32, Rect)>) {
+        match shape {
+            Shape::Vec(inner) => inner.iter().for_each(|s| walk(s, found)),
+            Shape::Rect(r) => found.push((r.fill, r.rect)),
+            _ => {}
+        }
+    }
+    let ink = Color::rgb(0.8, 0.1, 0.4);
+    let color = |color, spot: Option<&str>, tint| LibraryColor { name: String::new(), color, spot: spot.map(str::to_string), tint };
+    let colors = [color(Color::rgb(0.1, 0.5, 0.2), None, 1.0), color(ink, Some("Ink"), 1.0), color(ink, Some("Ink"), 0.5)];
+    let want = [colors[0].color, ink, ink.tinted(0.5)].map(|c| {
+        let [r, g, b, _] = c.to_rgba8(1.0);
+        Color32::from_rgb(r, g, b)
+    });
+    let thumbnail = Rc::new(Cell::new(Rect::NOTHING));
+    let given = thumbnail.clone();
+    let mut fixture = Fixture::new(move |ui| {
+        let (colors, given) = (colors.clone(), given.clone());
+        let paint = move |cx: &ContentPainterCx, rect: Rect| {
+            given.set(rect);
+            Look::Theme(&colors).paint(cx, rect);
+        };
+        Picture::painter("", ThumbAspect::new(1, 1), paint).show(ui);
+    });
+    fixture.frame(vec![]);
+    let mut found = Vec::new();
+    fixture.frame_shapes().iter().for_each(|s| walk(s, &mut found));
+    found.retain(|(fill, _)| want.contains(fill));
+    assert_eq!(found.iter().map(|(fill, _)| *fill).collect::<Vec<_>>(), want);
+    for (a, b) in found.iter().zip(&found[1..]) {
+        assert!((a.1.right() - b.1.left()).abs() < 0.01 && (a.1.width() - b.1.width()).abs() < 0.01, "{found:?}");
+    }
+    let (filled, thumbnail) = (found[0].1.union(found[1].1).union(found[2].1), thumbnail.get());
+    assert!(thumbnail.is_positive(), "{thumbnail:?}");
+    assert!((filled.min - thumbnail.min).length() < 0.01 && (filled.max - thumbnail.max).length() < 0.01, "{filled:?} in {thumbnail:?}");
+}
+
+/// A theme's tip shows the first 256 characters of a swatch's name, which a library file can hold
+/// longer.
+#[test]
+fn a_color_theme_tip_shortens_long_swatch_names() {
+    let color = |name: String| LibraryColor { name, color: Color::rgb(0.1, 0.5, 0.2), spot: None, tint: 1.0 };
+    assert_eq!(theme_value(&[color("n".repeat(300)), color("Sky".into())]), format!("{}, Sky", "n".repeat(256)));
+}
+
+/// The middle of the box around `vertices`.
+fn middle(vertices: &[egui::epaint::Vertex]) -> Pos2 {
+    let (min, max) =
+        vertices.iter().fold((Pos2::new(f32::MAX, f32::MAX), Pos2::new(f32::MIN, f32::MIN)), |(lo, hi), v| (lo.min(v.pos), hi.max(v.pos)));
+    min + (max - min) / 2.0
+}
+
+/// A stored radial gradient's chip darkens with the distance from its middle, where its White start
+/// stop is, as the Swatches panel shows it (#12525): it was drawn as a strip from left to right,
+/// White at the left edge.
+#[test]
+fn radial_gradient_chip_spreads_from_its_center() {
+    let (_, vertices) = chip(GradientPaint::new(vectorcraft_color::Gradient { kind: vectorcraft_color::GradientKind::Radial, ..Default::default() }));
+    assert!(!vertices.is_empty(), "the chip paints a mesh with triangles");
+    let center = middle(&vertices);
+    let nearest = |to: Pos2| vertices.iter().min_by(|a, b| a.pos.distance(to).total_cmp(&b.pos.distance(to))).map(|v| v.color.r());
+    let left = vertices.iter().map(|v| v.pos.x).fold(f32::MAX, f32::min);
+    let (mid, left_edge) = (nearest(center), nearest(pos2(left, center.y)));
+    assert!(mid > left_edge, "middle {mid:?}, middle of the left edge {left_edge:?}");
+    let out_of_order = vertices.iter().find_map(|a| {
+        vertices
+            .iter()
+            .find(|b| a.pos.distance(center) + 0.5 < b.pos.distance(center) && a.color.r().saturating_add(1) < b.color.r())
+            .map(|b| (a.pos, b.pos))
+    });
+    assert_eq!(out_of_order, None, "a nearer point is darker than a farther one");
+}
+
+/// A stored linear gradient keeps its angle on the chip: at 90 degrees its colors run from White at
+/// the bottom to Black at the top and stay the same along each row (#12525).
+#[test]
+fn linear_gradient_chip_follows_its_angle() {
+    let mut paint = GradientPaint::new(vectorcraft_color::Gradient::default());
+    paint.angle = 90.0;
+    let (_, vertices) = chip(paint);
+    assert!(!vertices.is_empty(), "the chip paints a mesh with triangles");
+    let same_row_differs = vertices.iter().any(|a| vertices.iter().any(|b| a.pos.y == b.pos.y && a.color != b.color));
+    assert!(!same_row_differs, "a row changes color");
+    let top = vertices.iter().min_by(|a, b| a.pos.y.total_cmp(&b.pos.y)).map(|v| v.color.r());
+    let bottom = vertices.iter().max_by(|a, b| a.pos.y.total_cmp(&b.pos.y)).map(|v| v.color.r());
+    assert!(bottom > top, "bottom {bottom:?}, top {top:?}");
+}
+
+/// A see-through stop puts the checkerboard under the chip, and an opaque gradient draws none.
+#[test]
+fn a_see_through_gradient_chip_has_the_checkerboard_under_it() {
+    let opaque = GradientPaint::new(vectorcraft_color::Gradient::default());
+    let mut clear = opaque.clone();
+    clear.gradient.stops[0].opacity = 0.5;
+    let ((opaque_drawn, opaque_mesh), (clear_drawn, clear_mesh)) = (chip(opaque), chip(clear));
+    assert!(!opaque_mesh.is_empty() && !clear_mesh.is_empty(), "both chips paint the gradient's mesh");
+    assert_eq!(clear_drawn.len(), opaque_drawn.len() + 1, "the see-through chip draws one shape more, its checkerboard");
+    let checker = clear_drawn.iter().zip(&opaque_drawn).position(|(a, b)| a != b).unwrap_or(opaque_drawn.len());
+    let gradient = clear_drawn.iter().rposition(|d| *d == std::mem::discriminant(&Shape::Mesh(Default::default())));
+    assert!(gradient.is_some_and(|g| checker < g), "checkerboard drawn at {checker}, gradient at {gradient:?}");
+    assert!(clear_mesh.iter().any(|v| v.color.a() < u8::MAX), "the see-through stop stays see-through");
+}
+
+/// The shared tile/list chip draws non-linear gradients across both dimensions.
+#[test]
+fn gradient_chips_show_the_stored_geometry() {
+    use craft::ui::contract::Show as _;
+    use craft::ui::display::Picture;
+    use craft::ui::list::ThumbAspect;
+    use craft::ui::testing::Fixture;
+    use egui::Mesh;
+    use vectorcraft_color::{Gradient, GradientKind};
+
+    fn meshes<'a>(shape: &'a Shape, found: &mut Vec<&'a Mesh>) {
+        match shape {
+            Shape::Mesh(mesh) => found.push(mesh),
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| meshes(s, found)),
+            _ => {}
+        }
+    }
+
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond, GradientKind::Freeform] {
+        let mut paint = GradientPaint::new(Gradient { kind, ..Default::default() });
+        paint.gradient.stops[0].opacity = 0.5;
+        let mut fixture = Fixture::new(move |ui| {
+            let paint = paint.clone();
+            Picture::painter("", ThumbAspect::new(1, 1), move |cx, rect| Look::Gradient(&paint).paint(cx, rect)).show(ui);
+        });
+        fixture.frame(vec![]);
+        let shapes = fixture.frame_shapes();
+        let mut found = Vec::new();
+        shapes.iter().for_each(|s| meshes(s, &mut found));
+        let mesh = found.last().expect("the gradient chip paints a mesh");
+        let vertices = &mesh.vertices;
+        assert!(vertices.iter().any(|v| v.color.a() < 255), "translucent stop remains translucent");
+        if kind == GradientKind::Linear {
+            assert!(vertices.iter().any(|a| vertices.iter().any(|b| a.pos.x != b.pos.x && a.color != b.color)));
+            assert!(!vertices.iter().any(|a| vertices.iter().any(|b| a.pos.x == b.pos.x && a.color != b.color)));
+        } else {
+            assert!(vertices.len() > 4);
+            let colors: std::collections::HashSet<_> = vertices.iter().map(|v| v.color).collect();
+            assert!(colors.len() > 1, "{kind:?} should show more than one color");
+            let rows_differ = vertices.iter().any(|a| vertices.iter().any(|b| b.pos.x == a.pos.x && b.pos.y != a.pos.y && b.color != a.color));
+            assert!(rows_differ, "{kind:?} should vary vertically");
+        }
+    }
+}
+
+#[test]
+fn group_membership_keeps_identical_keys_of_different_kinds_distinct() {
+    use vectorcraft_engine::cmd::library::ItemRef;
+
+    let lib = Library {
+        groups: vec![
+            LibraryGroup { name: "Colors".into(), items: vec![ItemRef { kind: ItemKind::Color, item: "Accent".into() }] },
+            LibraryGroup { name: "Type".into(), items: vec![ItemRef { kind: ItemKind::CharStyle, item: "Accent".into() }] },
+        ],
+        ..Default::default()
+    };
+    let membership = Membership::of("Brand", &lib, None);
+    assert_eq!(membership.group_of(ItemKind::Color, "Accent"), Some(0));
+    assert_eq!(membership.group_of(ItemKind::CharStyle, "Accent"), Some(1));
+    assert_eq!(membership.group_of(ItemKind::ParaStyle, "Accent"), None);
+    assert_eq!(membership.group_of(ItemKind::Color, "Other"), None);
 }

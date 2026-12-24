@@ -77,7 +77,7 @@ fn readonly_export_file_leaves_every_export_destination_unchanged() {
     let mut readonly = original.clone();
     readonly.set_readonly(true);
     std::fs::set_permissions(sidecar, readonly).unwrap();
-    let result = super::write_encoded(Some(&path), "Poster.svg", &doc, &enc, json!({}));
+    let result = super::write_encoded(Some(&path), "Poster.svg", &doc, &enc, json!({}), None);
     std::fs::set_permissions(sidecar, original).unwrap();
     let error = result.unwrap_err();
     assert!(matches!(error, EngineError::ReadOnlyLocation(_)), "{error}");
@@ -106,4 +106,27 @@ fn readonly_failed_save_keeps_document_and_options() {
     assert_eq!(st.save_options, options);
     assert!(st.is_dirty());
     assert_eq!(serde_json::to_value(&*st.doc).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn confined_exclusive_writer_rechecks_the_open_directory_before_placement() {
+    use crate::file_access::{AutomationRoots, confine};
+    let dir = vectorcraft_testkit::TempDir::new("exclusive-confined");
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    let root = dir.join("root");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(root.join("inside")).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let roots = AutomationRoots::new(&[], &[&root]).unwrap();
+    let path = root.join("inside/export.svg");
+    let result = confine(roots.as_ref(), || {
+        super::write_new_file_with(&path.to_string_lossy(), |f| {
+            use std::io::Write;
+            f.write_all(b"new export")?;
+            std::fs::rename(root.join("inside"), outside.join("moved"))
+        })
+    });
+    assert!(result.is_err(), "a directory moved outside the roots received the export");
+    assert!(std::fs::read_dir(outside.join("moved")).unwrap().next().is_none(), "staged content must be cleaned up");
 }

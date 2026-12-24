@@ -9,6 +9,7 @@ pub mod action_select_object;
 pub mod action_set_options;
 pub mod action_stop;
 pub(crate) mod actions;
+pub(crate) mod artboard_guide_label;
 pub mod artboard_options;
 pub mod attributes_panel_options;
 pub mod blend_options;
@@ -17,14 +18,17 @@ pub mod brush_delete;
 pub mod brush_options;
 pub mod brush_replace_art;
 pub mod bullets_numbering;
+mod centerline_preview;
 pub mod char_style_options;
 pub mod check_spelling;
 pub mod circle_options;
 pub mod color_balance;
+mod color_context;
 pub mod color_group_options;
 pub mod color_guide_options;
 pub(crate) mod color_picker;
 pub(crate) mod command;
+pub(crate) mod compare_fonts;
 pub mod composite_fonts;
 pub mod confirm;
 pub mod corners;
@@ -46,7 +50,7 @@ pub(crate) mod effect_rows;
 pub mod envelope;
 pub mod eps_options;
 pub mod expand;
-mod export_as;
+pub(crate) mod export_as;
 mod export_for_screens;
 pub(crate) mod export_host;
 pub mod eyedropper;
@@ -60,12 +64,14 @@ pub mod flattener_presets;
 pub(crate) mod form;
 pub(crate) mod free_distort;
 pub mod freehand;
+pub(crate) mod glyph_snap_options;
 pub(crate) mod gradient_stop;
 pub mod graph_data;
 pub mod graph_design;
 pub mod graph_type;
 pub mod graphic_style_options;
 pub mod halftone;
+mod halftone_pictures;
 pub(crate) mod host;
 pub mod hpgl_options;
 pub mod hyphenation;
@@ -107,6 +113,9 @@ pub mod pixel_snap_options;
 pub mod place;
 pub mod placement_options;
 pub mod plugin;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod plugin_archive;
+pub(crate) mod plugin_files;
 mod png_options;
 pub(crate) mod preset_manager;
 pub(crate) mod preview;
@@ -123,6 +132,7 @@ pub mod recolor;
 pub mod recolor_preset;
 pub mod relink;
 pub mod rename_artboards;
+pub mod repeater_style;
 pub(crate) mod revolve;
 pub(crate) mod revolve_gizmo;
 pub(crate) mod revolve_lights;
@@ -137,10 +147,12 @@ pub mod save_style_library;
 pub mod save_swatch_library;
 pub mod save_symbol_library;
 pub(crate) mod saved_names;
+mod screen_extended;
 pub(crate) mod screen_formats;
 pub mod script_check;
 pub mod script_run;
 pub mod script_window;
+pub mod select_by_path_options;
 pub mod shape_builder_options;
 pub(crate) mod shapes;
 pub mod shortcut_import;
@@ -160,8 +172,9 @@ pub mod symbolism_options;
 pub mod tate_chu_yoko;
 mod text_export;
 pub mod text_import;
+mod text_range_picker;
 pub(crate) mod three_d;
-mod three_d_classic;
+pub(crate) mod three_d_classic;
 pub(crate) mod three_d_materials;
 pub mod three_point_arc_options;
 mod tiff_bmp_tga;
@@ -177,8 +190,8 @@ pub(crate) mod variation;
 pub mod warichu;
 mod warp_effect;
 pub mod width_point;
+pub mod workspace_options;
 
-pub use color_picker::open as open_color_picker;
 pub use document_setup::open as open_document_setup;
 pub use effect::open as open_effect_dialog;
 pub(crate) use effect_params::{FILM_GRAIN_FIELDS, PAINT_DAUB_BRUSH_TYPE_LABELS};
@@ -190,6 +203,7 @@ pub(crate) use export_for_screens::{
 };
 pub(crate) use new_document::preset_name;
 pub use new_document::{create_without_dialog as new_document_without_dialog, open as open_new_document};
+pub use text_range_picker::open as open_color_picker;
 
 /// The words the window's shell shows its dialogs under: the rows of the open dialogs whose framework words VectorCraft
 /// changes for now (`print::title_words`, `new_document::name_words`), or `None` when no such dialog is open.
@@ -222,9 +236,13 @@ mod tests_plugin_export;
 #[cfg(test)]
 mod tests_plugin_fields;
 #[cfg(test)]
+mod tests_plugin_files;
+#[cfg(test)]
 mod tests_plugin_generate;
 #[cfg(test)]
 mod tests_plugin_import;
+#[cfg(test)]
+mod tests_plugin_tool;
 #[cfg(test)]
 mod tests_raster_formats;
 #[cfg(test)]
@@ -238,6 +256,8 @@ mod tests_dxf;
 mod tests_screen_assets;
 #[cfg(test)]
 mod tests_screens;
+#[cfg(test)]
+mod tests_screens_extended;
 
 #[cfg(test)]
 mod tests_eps;
@@ -256,6 +276,9 @@ mod tests_psd;
 
 #[cfg(test)]
 mod tests_print;
+
+#[cfg(test)]
+mod tests_print_ppd;
 
 #[cfg(test)]
 mod tests_print_presets;

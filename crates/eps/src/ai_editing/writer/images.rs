@@ -8,16 +8,29 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Shape};
-use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo};
+use vectorcraft_color::swatch::REGISTRATION;
+use vectorcraft_color::{Color, Paint, cms};
+use vectorcraft_doc::source_icc::SampleProfile;
+use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
 
 use super::{Writer, Xy};
 use crate::{ai_ops, ps};
 
 pub(in crate::ai_editing) const IMAGES: &str = "images that can't be decoded or have more than 33,554,432 pixels are written as their outlines filled mid gray in the editing data for other apps";
 pub(in crate::ai_editing) const IMAGE_DEPTH: &str = "images of 16 bits a channel are written at 8 bits a channel in the editing data for other apps";
+pub(in crate::ai_editing) const COLORIZED: &str =
+    "some images colorized with a process color are written as images of that color, no longer colorized, in the editing data for other apps";
+pub(in crate::ai_editing) const COLORIZED_OVERPRINT: &str =
+    "the overprint of images written in the process color that colorizes them is left out of the editing data for other apps";
+pub(in crate::ai_editing) const COLORIZED_LINKS: &str = "linked colorized images are written without that color in the editing data for other apps";
+pub(in crate::ai_editing) const LINKS_EMBEDDED_14: &str =
+    "linked images are written as embedded images in the editing data for other apps: version 14 files hold no preview of a linked file";
 pub(in crate::ai_editing) const LINKS_EMBEDDED: &str =
     "linked images in opacity masks, pattern tiles and symbols are written as embedded images in the editing data for other apps";
+
+/// The entry in an ink image's dictionary that marks it opaque ([`Node::colorize_opaque`]): 1, or 2
+/// when its white pixels are clear on the canvas ([`Node::colorize_clear_on_screen`]).
+pub(crate) const OPAQUE_INK_KEY: &str = "VectorCraftOpaqueInk";
 
 /// The most pixels an image is written with: as many as the reader reads.
 pub(super) const MAX_PIXELS: u64 = 1 << 25;
@@ -138,6 +151,65 @@ pub(super) struct Samples {
     color: Vec<u8>,
     /// The alpha channel, a byte a pixel, when a pixel isn't opaque.
     alpha: Option<Vec<u8>>,
+    form: Form,
+    /// The samples are RGB numbers of another space than the working RGB space.
+    other_rgb: bool,
+}
+
+/// What an image's samples stand for in the data.
+#[derive(Clone)]
+enum Form {
+    /// The image's own colors.
+    Plain,
+    /// The tints of one ink ([`Samples::tints`]): the operands of `XC` that put them in its
+    /// Separation space (`1 [… (name) /Separation]`).
+    Ink(String),
+    /// Where the fill color shows ([`Samples::flat`]): 0 where it paints and 255 where the image is
+    /// clear, written as an image mask of 1 bit a pixel.
+    Mask,
+}
+
+/// What an embedded image is colorized with, as [`Writer::colorized`] writes it.
+#[derive(Clone, PartialEq)]
+pub(super) enum Colorize {
+    /// An ink: the operands of `XC` and the tint of it.
+    Ink(String, f32),
+    /// Another color, and whether the image is opaque ([`Node::colorize_opaque`]).
+    Color(Color, bool),
+}
+
+/// How dark a gray or RGB pixel is, as a colorize color covers it: 255 less its luminance
+/// ([`ImageBlob::coverage`]).
+fn darkness(pixel: &[u8]) -> f32 {
+    let luma = match pixel {
+        [g] => f32::from(*g),
+        [r, g, b] => 0.2126 * f32::from(*r) + 0.7152 * f32::from(*g) + 0.0722 * f32::from(*b),
+        _ => 255.0,
+    };
+    (255.0 - luma).clamp(0.0, 255.0)
+}
+
+/// The display RGB of a CMYK pixel, worked out once for each color that `memo` has room for.
+fn cmyk_rgb(memo: &mut HashMap<[u8; 4], [u8; 3]>, inks: [u8; 4]) -> [u8; 3] {
+    if memo.len() > 1 << 16 {
+        memo.clear();
+    }
+    *memo.entry(inks).or_insert_with(|| {
+        let [c, m, y, k] = inks.map(|v| f32::from(v) / 255.0);
+        let [r, g, b, _] = Color::cmyk(c, m, y, k).to_rgba8(1.0);
+        [r, g, b]
+    })
+}
+
+/// `color` as an image's samples: their color space, the image type of `XI` and one pixel. CMYK
+/// keeps its inks and Gray its level; another color is its display RGB, as an image's own pixels are.
+fn color_samples(color: Color) -> (&'static str, u8, Vec<u8>) {
+    let byte = |v: f32| (ai_ops::unit(v) * 255.0).round() as u8;
+    match color {
+        Color::Gray { k } => ("/DeviceGray", 1, vec![255 - byte(k)]),
+        Color::Cmyk { c, m, y, k } => ("/DeviceCMYK", 4, [c, m, y, k].map(byte).to_vec()),
+        other => ("/DeviceRGB", 3, other.to_rgb().map(byte).to_vec()),
+    }
 }
 
 impl Samples {
@@ -153,7 +225,16 @@ impl Samples {
             && let Some(inks) = blob.cmyk()
             && u64::from(inks.width) * u64::from(inks.height) <= MAX_PIXELS
         {
-            let s = Samples { space: "/DeviceCMYK", kind: 4, width: inks.width, height: inks.height, color: inks.data, alpha: None };
+            let s = Samples {
+                space: "/DeviceCMYK",
+                kind: 4,
+                width: inks.width,
+                height: inks.height,
+                color: inks.data,
+                alpha: None,
+                form: Form::Plain,
+                other_rgb: false,
+            };
             return Some((s, blob.is_cmyk16()));
         }
         let img = super::decode_bounded(&blob.bytes, MAX_PIXELS)?;
@@ -178,7 +259,68 @@ impl Samples {
         let alpha = (!opaque).then(|| rgba.pixels().map(|p| p.0[3]).collect());
         let color = if gray { rgba.pixels().map(|p| p.0[0]).collect() } else { rgba.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).collect() };
         let (space, kind) = if gray { ("/DeviceGray", 1) } else { ("/DeviceRGB", 3) };
-        Some((Samples { space, kind, width, height, color, alpha }, deep))
+        // Untagged pixels are sRGB.
+        let other_rgb = !gray && {
+            let own = SampleProfile::resolve(super::icc_profile(&blob.bytes).as_deref(), true);
+            !own.uses_working_rgb() && (own.needs_conversion() || !cms::active().rgb_is_srgb())
+        };
+        Some((Samples { space, kind, width, height, color, alpha, form: Form::Plain, other_rgb }, deep))
+    }
+
+    /// What `level` makes of each pixel's index and [`darkness`], rounded; a CMYK pixel's darkness
+    /// is its display RGB's.
+    fn dark(&self, level: impl Fn(usize, f32) -> f32) -> Vec<u8> {
+        let level = |(i, dark): (usize, f32)| level(i, dark).round() as u8;
+        if self.kind == 4 {
+            let mut memo = HashMap::new();
+            return self.color.as_chunks::<4>().0.iter().map(|inks| darkness(&cmyk_rgb(&mut memo, *inks))).enumerate().map(level).collect();
+        }
+        self.color.chunks_exact(usize::from(channels(self.kind))).map(darkness).enumerate().map(level).collect()
+    }
+
+    /// These pixels as the tints of the ink `ink` (the operands of `XC`) at `tint`: how much of the
+    /// ink each pixel lays, 255 at 100 %, as a colorize color covers it ([`darkness`]). The alpha
+    /// channel stays as it is.
+    fn tints(&self, ink: String, tint: f32) -> Samples {
+        let (width, height) = (self.width, self.height);
+        let tint = tint.clamp(0.0, 1.0);
+        let color = self.dark(|_, dark| dark * tint);
+        Samples { space: "/DeviceGray", kind: 1, width, height, color, alpha: self.alpha.clone(), form: Form::Ink(ink), other_rgb: false }
+    }
+
+    /// These pixels colorized with `color`. When each pixel shows all of the color or none of it, an
+    /// image mask ([`Form::Mask`]); else plain samples of the color, with how much of it each pixel
+    /// shows ([`ImageBlob::coverage`]) as the alpha channel. With `opaque`, plain samples of the color
+    /// at each pixel's darkness, over white, and the image's own alpha channel.
+    fn flat(&self, color: Color, opaque: bool) -> Samples {
+        let (width, height) = (self.width, self.height);
+        let (space, kind, pixel) = color_samples(color);
+        // Display RGB ([`color_samples`]).
+        let other_rgb = kind == 3 && !cms::active().rgb_is_srgb();
+        if opaque {
+            let dark = self.dark(|_, dark| dark);
+            // Each darkness's color, made once.
+            let levels: Vec<_> = (0..=255u8).map(|d| color_samples(color.tinted(f32::from(d) / 255.0)).2).collect();
+            let color = dark.iter().filter_map(|d| levels.get(usize::from(*d))).flatten().copied().collect();
+            return Samples { space, kind, width, height, color, alpha: self.alpha.clone(), form: Form::Plain, other_rgb };
+        }
+        let alpha = |i: usize| self.alpha.as_ref().and_then(|a| a.get(i)).copied().unwrap_or(255);
+        let cover = self.dark(|i, dark| dark * f32::from(alpha(i)) / 255.0);
+        if cover.iter().all(|c| matches!(c, 0 | 255)) {
+            let color = cover.into_iter().map(|c| 255 - c).collect();
+            return Samples { space: "/DeviceGray", kind: 1, width, height, color, alpha: None, form: Form::Mask, other_rgb: false };
+        }
+        Samples { space, kind, width, height, color: pixel.repeat(cover.len()), alpha: Some(cover), form: Form::Plain, other_rgb }
+    }
+
+    /// The color samples as the data holds them: 8 bits each, or for an image mask 1 bit a pixel
+    /// from the high bit down, each row padded to a whole byte.
+    fn color_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        if !matches!(self.form, Form::Mask) {
+            return (&self.color).into();
+        }
+        let pack = |bits: &[u8]| bits.iter().enumerate().fold(0u8, |byte, (i, v)| byte | (*v & (0x80u8 >> i)));
+        self.color.chunks(self.width.max(1) as usize).flat_map(|row| row.chunks(8).map(pack)).collect::<Vec<u8>>().into()
     }
 
     /// The pixels of `window` (`[x0, y0, x1, y1]`, within the image) alone.
@@ -191,6 +333,8 @@ impl Samples {
             height: y1 - y0,
             color: ai_ops::window_samples(&self.color, self.width, usize::from(self.kind), window),
             alpha: self.alpha.as_ref().map(|a| ai_ops::window_samples(a, self.width, 1, window)),
+            form: self.form.clone(),
+            other_rgb: self.other_rgb,
         }
     }
 
@@ -213,17 +357,27 @@ impl Writer<'_> {
         doc.image_blob(im).and_then(|b| self.samples(b)).is_some()
     }
 
-    /// Image object `im` of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
-    /// placed file with a preview ([`Self::placed_file`]), except in a part of the data written on
-    /// `%_` lines (other than a styled object's copy on the layers, [`Self::styled_object`]) and in
-    /// a symbol's art. One whose pixels can't be read is its outline filled mid gray. Where the art is
+    /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
+    /// placed file with a preview ([`Self::placed_file`]), except in version 14 data, in a part of the
+    /// data written on `%_` lines (other than a styled object's copy on the layers,
+    /// [`Self::styled_object`]) and in a symbol's art. One whose pixels can't be read is its outline filled mid gray. Where the art is
     /// cut to a clipping path, the image is in a clipping group of that path; a raster of pixels
     /// written whole already is then the part of them that the path shows ([`ai_ops::image_window`]).
+    /// An embedded image colorized with a spot ink or Registration is written in that ink's
+    /// Separation space, one colorized with another color as an image mask or in that color
+    /// ([`Self::colorized`]); an ink image and a mask keep the overprint of the color. An opaque ink
+    /// image's dictionary says so ([`OPAQUE_INK_KEY`]).
     /// True when the image is written as an image.
-    pub(super) fn image(&mut self, im: &ImageObject, xy: Xy) -> bool {
+    pub(super) fn image(&mut self, n: &Node, im: &ImageObject, xy: Xy) -> bool {
         let doc = self.doc;
         let blob = doc.image_blob(im);
         let read = blob.and_then(|b| self.samples(b));
+        let placed = im.link.is_some() && !self.v14 && (self.hidden == 0 || self.styled_copy) && !self.in_symbol;
+        let colorized = match (&read, blob) {
+            (Some(read), Some(blob)) => self.colorized(n, blob, read, placed),
+            _ => None,
+        };
+        let read = colorized.or(read);
         let Some((samples, deep)) = read.as_deref() else {
             let bounds = PathData::from_bezpath(&(im.xf * Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)).to_path(0.1)));
             self.warn(IMAGES);
@@ -243,23 +397,32 @@ impl Writer<'_> {
             self.warn(IMAGE_DEPTH);
         }
         let cut = self.clip.take();
-        let at_q = (self.state, self.gs);
+        // `Q` sets the locked and hidden state back, not the transparency.
+        let at_q = self.state;
         if cut.is_some() {
             self.line("q");
         }
         self.set_object_xy(xy.object());
+        // The reader takes a mask's color from the fill in force, and its overprint and an ink
+        // image's from the fill's (`O`).
+        if let (Form::Mask, Some(paint)) = (&samples.form, n.extras().colorize.as_deref()) {
+            self.color(paint, false);
+        }
+        if !matches!(samples.form, Form::Plain) {
+            self.line(if n.colorize_overprints() { "1 O" } else { "0 O" });
+        }
         // The object places the image's own pixel grid (its width × height) wherever the file's is.
         let fit =
             Affine::scale_non_uniform(f64::from(im.width.max(1)) / f64::from(samples.width), f64::from(im.height.max(1)) / f64::from(samples.height));
         match &im.link {
-            Some(link) if (self.hidden == 0 || self.styled_copy) && !self.in_symbol => {
+            Some(link) if placed => {
                 // Cut to a region, the placed file is in a clipping group.
                 self.placed = cut.is_none();
                 self.placed_file(link, samples, (im.width.max(1), im.height.max(1)), im.xf);
             }
             other => {
                 if other.is_some() {
-                    self.warn(LINKS_EMBEDDED);
+                    self.warn(if self.v14 { LINKS_EMBEDDED_14 } else { LINKS_EMBEDDED });
                 }
                 // An image written whole already: the part its region shows, placed where it is in
                 // the image (the pieces of a warped image each show a small part of the same one).
@@ -292,6 +455,11 @@ impl Writer<'_> {
                 }
             }
         }
+        // Right after the image, inside the clipping group: a dictionary after `Q` is the group's.
+        if matches!(samples.form, Form::Ink(_)) && n.colorize_opaque() {
+            let kind = if n.colorize_clear_on_screen() { 2 } else { 1 };
+            let _ = writeln!(self.body, "%_/ArtDictionary :\n%_{kind} /Int ({OPAQUE_INK_KEY}) ,\n%_;\n%_");
+        }
         if let Some(region) = &cut {
             self.line("0 XR");
             // Several subpaths clip as one compound path (`*u` … `*U`), as a clipping group's do.
@@ -307,7 +475,7 @@ impl Writer<'_> {
             if several {
                 self.line("*U");
             }
-            (self.state, self.gs) = at_q;
+            self.state = at_q;
             self.end_group("Q", Xy::PLAIN);
         }
         self.clip = cut;
@@ -316,33 +484,121 @@ impl Writer<'_> {
 
     /// An embedded image whose pixels `xf` places in the document: `%AI5_File:`,
     /// `%AI5_BeginRaster`, `() 1 XG` (no file), the color space `XN`, `[matrix] w h 0 Xh`,
-    /// `[matrix] 0 0 w h w h 8 type alpha reserved 1 0 4 4 0 0`, `%%BeginData:` counting `XI`, its
+    /// `[matrix] 0 0 w h w h 8 type alpha reserved 1 0 4 4 0 0`, or for an ink's tints its
+    /// Separation space `XC` and 3 in place of both zeros (in the files users sent, 3 marks samples
+    /// that are the ink's tints, 255 at 100 %, and 2 the gray the ink shows; a reader that reads
+    /// every `XC` image as tints and one that tells 2 from 3 both read these back the same way), or
+    /// for an image mask 1 bit a pixel in place of 8 and 1 (§8.1's ImageMask) in place of the second
+    /// zero,
+    /// `%%BeginData:` counting `XI`, its
     /// line end and the color samples, `XI`, the color samples then the alpha channel in binary,
-    /// `%%EndData`, `XH`, `%AI5_EndRaster`, `N`. The matrix is an art-space matrix applied to the
+    /// `%%EndData`, `XH`, `%AI5_EndRaster`, `N` (`F` for a mask, which the fill color set before it
+    /// colorizes). The matrix is an art-space matrix applied to the
     /// pixels with their rows running downwards, `(u, -v)`, as §8.1's image matrix; in a symbol's
     /// art (outside a pattern's tile in it), a matrix in the canvas's space turned y up about art
-    /// space's origin there, as an instance's matrix in it is.
+    /// space's origin there, as an instance's matrix in it is. In a pattern's tile it is in the
+    /// canvas's space turned y up about art space's origin as well, reached from the tile's own y-down
+    /// space ([`Self::tile_grad_space`]), as the reader takes it.
     fn raster(&mut self, s: &Samples, xf: Affine) {
-        let space = if self.in_symbol && self.defining.is_empty() { self.instance_space } else { self.to_art };
+        let space = if !self.defining.is_empty() {
+            self.tile_grad_space
+        } else if self.in_symbol {
+            self.instance_space
+        } else {
+            self.to_art
+        };
+        self.other_rgb |= s.other_rgb;
         let m = matrix(space * xf * Affine::FLIP_Y);
         let (w, h) = (s.width, s.height);
         let alpha = u8::from(s.alpha.is_some());
-        let mut payload = Vec::with_capacity(2 + s.color.len() + s.alpha.as_ref().map_or(0, Vec::len));
+        let color = s.color_bytes();
+        let mut payload = Vec::with_capacity(2 + color.len() + s.alpha.as_ref().map_or(0, Vec::len));
         payload.extend_from_slice(b"\r\n");
-        payload.extend_from_slice(&s.color);
+        payload.extend_from_slice(&color);
         if let Some(a) = &s.alpha {
             payload.extend_from_slice(a);
         }
         let mark = self.payload(payload);
+        let (space, bits, flag, image_mask, end) = match &s.form {
+            Form::Ink(ink) => (format!("{ink} XC"), 8, 3, 3, 'N'),
+            Form::Plain => (format!("{} XN", s.space), 8, 0, 0, 'N'),
+            Form::Mask => (format!("{} XN", s.space), 1, 0, 1, 'F'),
+        };
         let _ = writeln!(
             self.body,
-            "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n{} XN\n{m} {w} {h} 0 Xh\n{m} 0 0 {w} {h} {w} {h} 8 {} {alpha} {} 1 0 4 4 0 0\n%%BeginData: {}\nXI{mark}%%EndData\nXH\n%AI5_EndRaster\nN",
-            s.space,
+            "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n{space}\n{m} {w} {h} {flag} Xh\n{m} 0 0 {w} {h} {w} {h} {bits} {} {alpha} {} 1 {image_mask} 4 4 0 0\n%%BeginData: {}\nXI{mark}%%EndData\nXH\n%AI5_EndRaster\n{end}",
             s.kind,
             s.reserved(),
             // `XI`, CR LF.
-            4 + s.color.len(),
+            4 + color.len(),
         );
+    }
+
+    /// The pixels `read` of image `blob` of node `n` as the color that colorizes `n` shows them, when
+    /// they take it ([`ImageBlob::takes_colorize`]): colorized with a spot ink or Registration, as the
+    /// ink's tints ([`Samples::tints`]), as the PDF part writes the image in it; with another color, as an image mask of the color or, with a warning, in the color itself
+    /// ([`Samples::flat`]). `None` for an image not colorized; also, with a warning, for one `placed`
+    /// as a linked file, which keeps no color. The last one made is kept for the next copy of the same
+    /// pixels in the same color.
+    fn colorized(&mut self, n: &Node, blob: &ImageBlob, read: &Read, placed: bool) -> Option<Read> {
+        let paint = n.extras().colorize.as_deref().filter(|_| blob.takes_colorize())?;
+        let color = paint.color()?;
+        if placed {
+            self.warn(COLORIZED_LINKS);
+            return None;
+        }
+        let with = match self.separation(paint) {
+            Some((ink, tint)) => Colorize::Ink(ink, tint),
+            None => Colorize::Color(color, n.colorize_opaque()),
+        };
+        let last = self.last_colorized.as_ref().filter(|(from, key, _)| Arc::ptr_eq(from, read) && *key == with);
+        let colorized = match last {
+            Some((.., colorized)) => colorized.clone(),
+            None => {
+                let samples = match &with {
+                    Colorize::Ink(ink, tint) => read.0.tints(ink.clone(), *tint),
+                    Colorize::Color(color, opaque) => read.0.flat(*color, *opaque),
+                };
+                let colorized = Arc::new((samples, read.1));
+                self.last_colorized = Some((read.clone(), with, colorized.clone()));
+                colorized
+            }
+        };
+        if matches!(colorized.0.form, Form::Plain) {
+            self.warn(COLORIZED);
+            if n.colorize_overprints() {
+                self.warn(COLORIZED_OVERPRINT);
+            }
+        }
+        Some(colorized)
+    }
+
+    /// The operands of `XC` for solid paint `p`'s ink (`1 [c m y k /DeviceCMYK (name) /Separation]`
+    /// for a CMYK spot color, the RGB values with `/DeviceRGB` for another, Registration's in every
+    /// process ink) and the tint of it `p` paints. `None` for a color that isn't a spot color or
+    /// Registration.
+    fn separation(&self, p: &Paint) -> Option<(String, f32)> {
+        let Paint::Solid { swatch: Some(name), tint, .. } = p else { return None };
+        let mut s = String::from("1 [");
+        if name == REGISTRATION {
+            s.push_str("1 1 1 1 /DeviceCMYK ");
+        } else {
+            let sw = self.doc.swatch(name).filter(|s| s.spot)?;
+            let Paint::Solid { color: full, swatch: None, .. } = sw.paint else { return None };
+            match ai_ops::as_written(full) {
+                Color::Cmyk { c, m, y, k } => {
+                    ps::push_nums(&mut s, &[c, m, y, k].map(|v| f64::from(v.clamp(0.0, 1.0))));
+                    s.push_str("/DeviceCMYK ");
+                }
+                other => {
+                    ps::push_nums(&mut s, &ai_ops::rgb_values(other).map(f64::from));
+                    s.push_str("/DeviceRGB ");
+                }
+            }
+        }
+        s.push_str(&ps::bytes(name.as_bytes()));
+        s.push_str(" /Separation]");
+        Some((s, *tint))
     }
 
     /// A linked image whose pixels `xf` places in the document: `%AI5_BeginPlace`,
@@ -473,23 +729,13 @@ fn preview(s: &Samples) -> (u32, u32, Vec<u8>) {
         (s.width, s.height)
     };
     let n = usize::from(channels(s.kind));
-    let cmyk_memo = std::cell::RefCell::new(std::collections::HashMap::new());
+    let cmyk_memo = std::cell::RefCell::new(HashMap::new());
     // Pixel `i` premultiplied: r, g, b, a.
     let pixel = |i: usize| -> [u64; 4] {
         let c = |k: usize| s.color.get(i * n + k).copied().unwrap_or(0);
         let rgb = match s.kind {
             1 => [c(0); 3],
-            4 => {
-                let mut memo = cmyk_memo.borrow_mut();
-                if memo.len() > 1 << 16 {
-                    memo.clear();
-                }
-                *memo.entry([c(0), c(1), c(2), c(3)]).or_insert_with(|| {
-                    let f = |v: u8| f32::from(v) / 255.0;
-                    let [r, g, b, _] = Color::cmyk(f(c(0)), f(c(1)), f(c(2)), f(c(3))).to_rgba8(1.0);
-                    [r, g, b]
-                })
-            }
+            4 => cmyk_rgb(&mut cmyk_memo.borrow_mut(), [c(0), c(1), c(2), c(3)]),
             _ => [c(0), c(1), c(2)],
         };
         let a = u64::from(s.alpha.as_ref().and_then(|a| a.get(i)).copied().unwrap_or(255));

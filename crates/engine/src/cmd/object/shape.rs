@@ -1,5 +1,5 @@
 use craft_geom::PathData;
-use vectorcraft_doc::AnchorRef;
+use vectorcraft_doc::{AnchorRef, Selection};
 
 use super::spans::Span;
 use super::transform::{scaling_options, transform_patterns};
@@ -7,7 +7,6 @@ use super::{
     Affine, BTreeSet, CornerKind, EngineError, LiveCorners, LiveShape, NodeId, NodeKind, Result, Scaling, Session, Value, bad, check_numbers,
     check_switches, convert_radii_relative, ok, selected_roots, set_corners, targets,
 };
-use crate::MAX_COORD;
 
 /// The largest scale of 0 or more at which `spans`, with the margins that scale grown by `k`,
 /// reach across `size` together. Returns 1 when their geometric boxes reach 1e-9 or less across
@@ -83,8 +82,14 @@ pub(super) fn expand_shape(s: &mut Session, _: &Value) -> Result<Value> {
     }
     s.edit("Expand Shape", |d, _| {
         for id in &ids {
-            if let Some(NodeKind::Path { live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) {
+            let Some(n) = d.node_mut(*id) else { continue };
+            if let NodeKind::Path { live: live @ Some(_), .. } = &mut n.kind {
                 *live = None;
+                // The shape settings stored beside a live shape describe it, not the plain path.
+                let key = vectorcraft_tools::addons::box3d::KEY;
+                if n.extras().attrs.as_deref().is_some_and(|a| a.data.iter().any(|(k, _)| k == key)) {
+                    n.edit_attrs(|a| a.data.retain(|(k, _)| k != key));
+                }
             }
         }
         Ok(())
@@ -133,11 +138,70 @@ fn line_edit(l: &LiveShape, len: Option<f64>, angle: Option<f64>) -> Option<Live
 /// Whether a star's anchors are laid out differently after an edit: a new point count, or a ratio
 /// that changes which corners a rounded star cuts (each drawn anchor's source corner).
 fn star_relaid(old: &LiveShape, new: &LiveShape) -> bool {
-    fn layout(l: &LiveShape) -> Option<Vec<Vec<usize>>> {
-        let path = l.to_path();
-        LiveCorners::new(&path, Some(l)).map(|c| c.sources().to_vec())
+    old.star_points().is_some() && (old.star_points() != new.star_points() || corner_layout(old) != corner_layout(new))
+}
+
+/// Each drawn anchor's source corner, including cuts skipped on very small outlines.
+fn corner_layout(l: &LiveShape) -> Option<Vec<Vec<usize>>> {
+    let path = l.to_path();
+    LiveCorners::new(&path, Some(l)).map(|c| c.sources().to_vec())
+}
+
+/// Whether setting the radii of the live rectangle `live`, drawn as `path`, changes it even at the
+/// radii it has: a legacy scale folds into its size, and legacy sheared arcs are cut again where
+/// the stored outline differs from today's circular corners.
+pub(in crate::cmd) fn needs_recut(path: &PathData, live: &LiveShape) -> bool {
+    if live.folded() != *live {
+        return true;
     }
-    old.star_points().is_some() && (old.star_points() != new.star_points() || layout(old) != layout(new))
+    if live.sheared_rectangle_outline().is_none() || !LiveCorners::new(path, Some(live)).is_some_and(|c| c.is_cut()) {
+        return false;
+    }
+    drawn_differently(path, &live.to_path())
+}
+
+/// Whether two outlines differ by more than the rounding differences a move can introduce.
+fn drawn_differently(path: &PathData, other: &PathData) -> bool {
+    path.subpaths.len() != other.subpaths.len()
+        || path.subpaths.iter().zip(&other.subpaths).any(|(a, b)| {
+            a.closed != b.closed
+                || a.anchors.len() != b.anchors.len()
+                || a.anchors
+                    .iter()
+                    .zip(&b.anchors)
+                    .any(|(a, b)| a.p.distance(b.p) > 1e-9 || a.h_in.distance(b.h_in) > 1e-9 || a.h_out.distance(b.h_out) > 1e-9)
+        })
+}
+
+/// Equivalent effective ellipse starts and sweeps, allowing rounding from wrapping a turn.
+/// Starts are circular; sweeps retain their direction and size.
+pub(in crate::cmd) fn same_pie_angles(old: Option<(f64, f64)>, new: Option<(f64, f64)>) -> bool {
+    match (old, new) {
+        (None, None) => true,
+        (Some((start, span)), Some((start2, span2))) => {
+            let turn = (start - start2).rem_euclid(360.0);
+            turn.min(360.0 - turn) < 1e-9 && (span - span2).abs() < 1e-9
+        }
+        _ => false,
+    }
+}
+
+/// Whether a live shape's anchors are laid out differently after an edit: a star's
+/// ([`star_relaid`]), a polygon's side count or drawn corners, or an ellipse's effective pie angles.
+fn relaid(old: &LiveShape, new: &LiveShape) -> bool {
+    let pie = |(start, end): (f64, f64)| {
+        let span = (end - start).rem_euclid(360.0);
+        (start.is_finite() && end.is_finite() && span.min(360.0 - span) >= 1e-9).then_some((start.rem_euclid(360.0), span))
+    };
+    match (old, new) {
+        (LiveShape::Polygon { sides: was, .. }, LiveShape::Polygon { sides: now, .. }) => was != now || corner_layout(old) != corner_layout(new),
+        (LiveShape::Ellipse { pie: was, .. }, LiveShape::Ellipse { pie: now, .. }) => {
+            !same_pie_angles(pie(*was), pie(*now))
+                || old.to_path().subpaths.iter().map(|sp| sp.anchors.len()).collect::<Vec<_>>()
+                    != new.to_path().subpaths.iter().map(|sp| sp.anchors.len()).collect::<Vec<_>>()
+        }
+        _ => star_relaid(old, new),
+    }
 }
 
 /// The transform that takes live shape `old` to `new` where they differ only in place, angle and
@@ -182,7 +246,17 @@ fn carry(old: &LiveShape, new: &LiveShape) -> Option<Affine> {
 pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(
         p,
-        &["constrainPie", "invertPie", "makeSidesEqual", "rectanglesOnly", "relativeRadii", "strokes", "patterns"],
+        &[
+            "constrainPie",
+            "invertPie",
+            "makeSidesEqual",
+            "rectanglesOnly",
+            "recoverRoundedCorners",
+            "relativeRadii",
+            "strokes",
+            "symbolArtStrokes",
+            "patterns",
+        ],
         "object.setLiveShape",
     )?;
     check_numbers(p, &["radius", "sides", "points", "ratio"], "object.setLiveShape")?;
@@ -203,10 +277,13 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         ),
         Some(v) => return Err(bad("object.setLiveShape", format!("`items` must be an array of {{id, corners?}}, not {v}"))),
     };
-    let ids = match &items {
+    let mut ids = match &items {
         Some(items) => items.iter().map(|(id, _)| *id).collect(),
         None => targets(s, p)?,
     };
+    // Restore recovered metadata and remap the drawn selection only once per object.
+    let mut seen = BTreeSet::new();
+    ids.retain(|id| seen.insert(*id));
     let shared = corners_param(p)?;
     let corners_of = |id: NodeId| match &items {
         Some(items) => items.iter().find(|(i, _)| *i == id).and_then(|(_, c)| c.clone()),
@@ -233,7 +310,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let angle = |k: &str| Ok::<_, EngineError>(number(k, |_| true, "an angle in degrees")?.map(|a| a.rem_euclid(360.0)));
-    let length = |k: &str| number(k, |x| x > 0.0 && x <= MAX_COORD, "a length in points above 0");
+    let length = |k: &str| number(k, |x| x > 0.0 && x <= crate::coord_limit(), "a length in points above 0");
     // Saved steps ([`Session::replay`]) can hold values a direct call refuses, recorded before these
     // checks: a negative radius is 0, a whole side count of 0 or more is brought into 3 to 1000, and
     // a fractional or negative one is ignored. A whole number written as 5.0 counts as 5, as in a
@@ -283,7 +360,8 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         })
     };
     // A line's Line Properties: its length (its first end stays) and its angle (about its midpoint).
-    // A line's length can reach across the whole canvas, past `MAX_COORD`: its ends are checked below.
+    // A line's length can reach across the whole canvas, past the coordinate limit: its ends are
+    // checked below.
     let line_length = number("lineLength", |x| x > 0.0, "a length in points above 0")?;
     let line_angle = angle("lineAngle")?;
     // An ellipse's pie becomes `pie_of(pie)`. An end of 0 is a full turn (Illustrator shows a whole
@@ -325,19 +403,32 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(NodeKind::Path { live: Some(l), .. }) = st.doc.node(*id).map(|n| &n.kind) else { continue };
             if let Some(new) = line_edit(l, line_length, line_angle) {
                 let LiveShape::Line { a, b } = &new else { continue };
-                if ![a.x, a.y, b.x, b.y].iter().all(|c| c.abs() <= MAX_COORD) {
-                    return Err(bad("object.setLiveShape", format!("coordinate out of range (limit ±{MAX_COORD} pt)")));
+                let limit = st.doc.coord_limit();
+                if ![a.x, a.y, b.x, b.y].iter().all(|c| c.abs() <= limit) {
+                    return Err(bad("object.setLiveShape", format!("coordinate out of range (limit ±{limit} pt)")));
                 }
                 lines.insert(*id, new);
             }
         }
     }
+    // Expanded paths keep their geometry until an explicit corner edit recovers their outline.
+    let recovered: std::collections::BTreeMap<_, _> = if p["recoverRoundedCorners"] == true {
+        ids.iter()
+            .filter_map(|id| match &st.doc.node(*id)?.kind {
+                NodeKind::Path { path, live: None, .. } => LiveCorners::recover_shape(path).map(|shape| (*id, shape)),
+                _ => None,
+            })
+            .collect()
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let has_values = |id: &NodeId| {
         let Some(NodeKind::Path { path, live, .. }) = st.doc.node(*id).map(|n| &n.kind) else { return true };
         if lines.contains_key(id) {
             return false;
         }
-        match live.as_deref() {
+        let live = live.as_deref().or_else(|| recovered.get(id));
+        match live {
             Some(l @ LiveShape::Polygon { sides: now, .. })
                 if !(sides.is_none_or(|n| n.clamp(3, 1000) == u64::from(*now))
                     && (!equal || l.polygon_sides_equal())
@@ -358,17 +449,15 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             Some(l @ LiveShape::Rectangle { .. }) if rectangle_angle.is_some_and(|a| !at_angle(l.shape_angle(), a)) => return false,
             _ => {}
         }
-        if relative_radii.is_some_and(|on| takes_rounding(live.as_deref()) && live.as_deref().is_some_and(LiveShape::radii_relative) != on) {
+        if relative_radii.is_some_and(|on| takes_rounding(live) && live.is_some_and(LiveShape::radii_relative) != on) {
             return false;
         }
         if radius.is_none() && kind.is_none() {
             return true;
         }
-        let Some(c) = LiveCorners::new(path, live.as_deref()) else { return true };
+        let Some(c) = LiveCorners::new(path, live) else { return true };
         let picked = corners_of(*id).unwrap_or_else(|| c.picked(st.selection.anchors.get(id)));
-        // Setting a radius folds a scale left in a rectangle's transform into its size, which
-        // changes it. A kind the corners already have leaves the rectangle as it is.
-        (radius.is_none() || live.as_deref().is_none_or(|l| l.folded() == *l))
+        (radius.is_none() || live.is_none_or(|l| !needs_recut(path, l)))
             && picked.iter().all(|k| {
                 *k < c.base.anchor_count()
                     // A radius stored in document units can be larger than it draws; a relative
@@ -462,18 +551,36 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     // A shape that moves, turns or scales takes the rest of the object along as a transform does:
-    // Scale Strokes & Effects and Transform Patterns come from `strokes` and `patterns` or the
-    // preferences, and are noted in the journal so a replay does the same. Corner radii in the rest
-    // of the object keep their size, as the shape's own do; Scale Corners does not apply.
+    // Scale Strokes & Effects, scaling symbol art strokes and Transform Patterns take their
+    // options as a transform does, with the chosen values recorded for replay. Corner radii in
+    // the rest of the object keep their size, as the shape's own do.
     let carried: Vec<NodeId> = reshaped.iter().filter(|(_, (old, new))| carry(old, new).is_some()).map(|(id, _)| *id).collect();
     let scales = reshaped.values().any(|(old, new)| carry(old, new).is_some_and(|xf| Scaling::factor(xf).is_some()));
     let base = if scales {
         let sc = scaling_options(s, p);
         s.note_journal("strokes", serde_json::json!(sc.strokes));
+        if sc.strokes {
+            s.note_journal("symbolArtStrokes", serde_json::json!(sc.symbol_art_strokes));
+        }
         sc
     } else {
         Scaling::default()
     };
+    // Resolve implicit corner picks while drawn indices still refer to the original outline.
+    let st = s.doc()?;
+    let implicit: std::collections::BTreeMap<_, _> = ids
+        .iter()
+        .filter_map(|id| {
+            if corners_of(*id).is_some() {
+                return None;
+            }
+            let partial = st.selection.anchors.get(id)?;
+            let NodeKind::Path { path, live, .. } = &st.doc.node(*id)?.kind else { return None };
+            let c = LiveCorners::new(path, live.as_deref().or_else(|| recovered.get(id)))?;
+            let picked = c.corners_of(partial);
+            (!picked.is_empty()).then_some((*id, picked))
+        })
+        .collect();
     let sc = Scaling { patterns: !carried.is_empty() && transform_patterns(s, p, &carried)?, keep_corners: true, ..base };
     s.edit("Live Shape", |d, sel| {
         // Each object once, however often `ids` or `items` names it.
@@ -484,21 +591,22 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 let bbox_angle = n.bbox_angle;
                 n.transform(xf, sc);
                 n.bbox_angle = bbox_angle;
+            } else if matches!(old, LiveShape::Line { a, b } if a == b) && matches!(new, LiveShape::Line { a, b } if a != b) {
+                // Lengthening a point creates new line geometry with no affine map from the old line.
+                let mut extras = n.extras_mut();
+                extras.port_frame = None;
+                extras.port_segment_delta = None;
             }
             if let NodeKind::Path { path, live, .. } = &mut n.kind {
                 *live = Some(Box::new(new.clone()));
                 *path = new.to_path();
             }
-            // A new point count, or a ratio that changes which corners the rounded star cuts, lays its
-            // anchors out again: anchors and segments selected on the old layout would name others,
-            // or none.
-            if star_relaid(old, new) {
-                sel.anchors.remove(id);
-                sel.segments.remove(id);
-            }
         }
         for id in &ids {
             let Some(NodeKind::Path { path, live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
+            if let Some(shape) = recovered.get(id) {
+                *live = Some(Box::new(shape.clone()));
+            }
             if let Some(on) = relative_radii
                 && let Some(l) = live.as_deref_mut()
             {
@@ -508,7 +616,6 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             if radius.is_none() && kind.is_none() {
                 continue;
             }
-            let partial = sel.anchors.get_mut(id);
             // The corners to edit, the Direct-Selected ones and the anchor layout before the edit.
             let Some(c) = LiveCorners::new(path, live.as_deref()) else { continue };
             let corners = corners_of(*id);
@@ -519,9 +626,15 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                     return Err(bad("object.setLiveShape", format!("object {id} has anchors 0–{} for `corners`, not {past:?}", n.saturating_sub(1))));
                 }
                 Some(k) => k.clone(),
-                None => c.picked(partial.as_deref()),
+                None => implicit.get(id).map_or_else(|| c.all(), |picked| picked.iter().copied().filter(|k| *k < c.base.anchor_count()).collect()),
             };
-            recut(path, live, partial, &picked, radius, kind);
+            recut(path, live, sel, *id, &picked, radius, kind);
+        }
+        for (id, (old, new)) in &reshaped {
+            // Anchors and segments selected on the old layout would name others on a new one, or none.
+            if relaid(old, new) {
+                sel.select_path_whole(*id);
+            }
         }
         // The snap to the pixel grid moves the patterns of a carried shape when the carry did.
         for id in &ids {
@@ -531,29 +644,135 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         // A shape named in `ids` and not selected is not checked after the edit: one that a turn or
         // a new radius would take past the coordinate limit is an error here, and nothing changes.
         if !crate::sanity::objects_in_range(d, &ids) {
-            return Err(bad("object.setLiveShape", format!("coordinate out of range (limit ±{MAX_COORD} pt)")));
+            return Err(bad("object.setLiveShape", format!("coordinate out of range (limit ±{} pt)", d.coord_limit())));
         }
         Ok(())
     })?;
     ok()
 }
 
-/// [`set_corners`] with the Direct-Selected corners (`partial`, the path's selected anchors)
-/// staying selected as they gain or lose anchors.
+/// The anchor as drawn after an edit that stands for anchor `r` as drawn before it. `before` and
+/// `after` list, for each anchor as drawn (per subpath), the anchor of the uncut outline it comes
+/// from ([`LiveCorners::sources`]), and `k` is the outline anchor `r` comes from, numbered as after
+/// the edit. When that outline anchor is drawn with as many anchors as before, `r` keeps its place
+/// among them (the same end of a cut corner); otherwise it goes to the first of them. `None` when
+/// the outline anchor is not drawn after the edit.
+pub(in crate::cmd) fn same_corner_anchor(before: &[Vec<usize>], r: AnchorRef, after: &[Vec<usize>], k: usize) -> Option<AnchorRef> {
+    // The anchors drawn for `k` in the order the path runs through them: a corner cut at a closed
+    // subpath's start is drawn with its last anchor and its first, in that order.
+    fn drawn(sources: &[Vec<usize>], k: usize) -> Vec<AnchorRef> {
+        let mut out = vec![];
+        for (si, v) in sources.iter().enumerate() {
+            let n = v.len();
+            let at: Vec<usize> = (0..n).filter(|&ai| v[ai] == k).collect();
+            let from = at.iter().position(|&ai| v[(ai + n - 1) % n] != k).unwrap_or(0);
+            out.extend(at[from..].iter().chain(&at[..from]).map(|&ai| (si, ai)));
+        }
+        out
+    }
+    let was = drawn(before, *before.get(r.0)?.get(r.1)?);
+    let now = drawn(after, k);
+    let nth = was.iter().position(|a| *a == r)?;
+    if was.len() == now.len() { now.get(nth).copied() } else { now.first().copied() }
+}
+
+/// Cut corners while following selected anchors, segment endpoints and the key through the
+/// drawn layout. An anchor selection expands to each corner's drawn anchors. Edges between
+/// corners follow their outgoing and incoming ends; other segments need adjacent mapped endpoints.
 pub(in crate::cmd) fn recut(
     path: &mut PathData,
     live: &mut Option<Box<LiveShape>>,
-    partial: Option<&mut BTreeSet<AnchorRef>>,
+    sel: &mut Selection,
+    id: NodeId,
     picked: &BTreeSet<usize>,
     radius: Option<f64>,
     kind: Option<CornerKind>,
 ) {
-    let before = LiveCorners::new(path, live.as_deref()).map(|c| (partial.as_deref().map(|a| c.corners_of(a)), c.sources().to_vec()));
+    let before = LiveCorners::new(path, live.as_deref()).map(|c| {
+        let selected = sel.anchors.get(&id).map(|a| {
+            // Segment endpoints follow their edges; only independent anchors expand to a
+            // corner's complete drawn selection when its cut changes the anchor layout.
+            let mut independent = a.clone();
+            if let Some(segments) = sel.segments.get(&id) {
+                for &(si, k) in segments {
+                    if let Some(sp) = path.subpaths.get(si) {
+                        independent.remove(&(si, k));
+                        independent.remove(&(si, if k + 1 < sp.anchors.len() { k + 1 } else { 0 }));
+                    }
+                }
+            }
+            c.corners_of(&independent)
+        });
+        (selected, c.sources().to_vec(), sel.segments.get(&id).cloned().unwrap_or_default())
+    });
     set_corners(path, live, picked, radius, kind);
-    if let (Some(anchors), Some((Some(selected), layout))) = (partial, before)
+    if let Some((selected, layout, segments)) = before
         && let Some(c) = LiveCorners::new(path, live.as_deref())
         && c.sources() != layout
     {
-        *anchors = c.anchors_of(&selected);
+        let mapped: Vec<Vec<_>> = layout
+            .iter()
+            .zip(c.sources())
+            .map(|(before, after)| {
+                let grouped = |sources: &[usize]| {
+                    let mut groups = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+                    for (ai, &k) in sources.iter().enumerate() {
+                        groups.entry(k).or_default().push(ai);
+                    }
+                    for (&k, anchors) in &mut groups {
+                        let first = anchors.iter().position(|&ai| sources[(ai + sources.len() - 1) % sources.len()] != k).unwrap_or(0);
+                        anchors.rotate_left(first);
+                    }
+                    groups
+                };
+                let (was, now) = (grouped(before), grouped(after));
+                let mut to = vec![None; before.len()];
+                for (k, anchors) in was {
+                    if let Some(new) = now.get(&k) {
+                        for (nth, ai) in anchors.iter().enumerate() {
+                            to[*ai] = new.get(if anchors.len() == new.len() { nth } else { 0 }).copied();
+                        }
+                    }
+                }
+                to
+            })
+            .collect();
+        // An edge between corners runs from the outgoing end of its first corner to the
+        // incoming end of the next. A single anchor map cannot express both roles.
+        let edges: Vec<std::collections::BTreeMap<_, _>> = c
+            .sources()
+            .iter()
+            .zip(&path.subpaths)
+            .map(|(sources, sp)| {
+                (0..sp.segment_count())
+                    .filter_map(|k| {
+                        let pair = (sources[k], sources[(k + 1) % sources.len()]);
+                        (pair.0 != pair.1).then_some((pair, k))
+                    })
+                    .collect()
+            })
+            .collect();
+        let kept: BTreeSet<_> = segments
+            .iter()
+            .filter_map(|&(si, k)| {
+                let was = layout.get(si)?;
+                let pair = (*was.get(k)?, *was.get((k + 1) % was.len())?);
+                edges.get(si)?.get(&pair).copied().map(|k| (si, k))
+            })
+            .collect();
+        sel.renumber_anchors(id, &mapped, path);
+        for &(si, k) in &kept {
+            let n = path.subpaths[si].anchors.len();
+            sel.anchors.entry(id).or_default().extend([(si, k), (si, (k + 1) % n)]);
+        }
+        if !kept.is_empty() {
+            sel.segments.entry(id).or_default().extend(kept);
+        }
+        if let Some(selected) = selected {
+            let anchors = c.anchors_of(&selected);
+            if !anchors.is_empty() {
+                sel.anchors.entry(id).or_default().extend(anchors);
+            }
+        }
     }
 }

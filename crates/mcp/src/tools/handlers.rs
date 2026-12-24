@@ -335,42 +335,59 @@ pub(super) fn transform(b: &mut dyn Backend, a: &Args) -> Result<Value, String> 
     {
         return Err(format!("`origin` must be [x, y], not {o}"));
     }
+    let moving = a.contains_key("dx") || a.contains_key("dy");
+    let rotate = a.get("rotate").and_then(Value::as_f64);
+    let scaling = sx.is_some() || sy.is_some();
+    if !copy && !moving && rotate.is_none() && !scaling && reflect.is_none() && shear.is_none() {
+        return Err("give at least one of dx/dy, rotate, scale/scaleX/scaleY, reflect, shear".into());
+    }
     select_ids(b, a)?;
-    // With `copy`, the first operation duplicates and the rest transform the copy (the new selection).
-    let copy = std::cell::Cell::new(copy);
-    let with = |mut p: Value| {
-        if let Some(o) = a.get("origin") {
+    // The first operation selects its copies and returns their IDs. Later operations use that selection.
+    let mut copy = copy;
+    let mut copied = None;
+    let mut run = |cmd: &str, mut p: Value| -> Result<(), String> {
+        if cmd != "object.move"
+            && let Some(o) = a.get("origin")
+        {
             p["origin"] = o.clone();
         }
-        p["copy"] = json!(copy.replace(false));
-        p
+        let copying = std::mem::take(&mut copy);
+        p["copy"] = json!(copying);
+        let mut result = exec(b, cmd, p)?;
+        if copying {
+            copied = Some(result["ids"].take());
+        }
+        Ok(())
     };
     let mut done = vec![];
-    if a.contains_key("dx") || a.contains_key("dy") {
+    if moving {
         let num = |k: &str| a.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-        exec(b, "object.move", json!({"dx": num("dx"), "dy": num("dy"), "copy": copy.replace(false)}))?;
+        run("object.move", json!({"dx": num("dx"), "dy": num("dy")}))?;
         done.push("move");
     }
-    if let Some(r) = a.get("rotate").and_then(Value::as_f64) {
-        exec(b, "object.rotate", with(json!({"angle": r})))?;
+    if let Some(r) = rotate {
+        run("object.rotate", json!({"angle": r}))?;
         done.push("rotate");
     }
-    if sx.is_some() || sy.is_some() {
-        exec(b, "object.scale", with(json!({"sx": sx.unwrap_or(100.0), "sy": sy.unwrap_or(100.0)})))?;
+    if scaling {
+        run("object.scale", json!({"sx": sx.unwrap_or(100.0), "sy": sy.unwrap_or(100.0)}))?;
         done.push("scale");
     }
     if let Some(axis) = reflect {
-        exec(b, "object.reflect", with(json!({"axis": axis})))?;
+        run("object.reflect", json!({"axis": axis}))?;
         done.push("reflect");
     }
     if let Some(sh) = shear {
-        exec(b, "object.shear", with(json!({"angle": sh})))?;
+        run("object.shear", json!({"angle": sh}))?;
         done.push("shear");
     }
     if done.is_empty() {
-        return Err("give at least one of dx/dy, rotate, scale/scaleX/scaleY, reflect, shear".into());
+        run("object.move", json!({"dx": 0, "dy": 0}))?;
     }
-    Ok(json!({"applied": done}))
+    Ok(match copied {
+        Some(ids) => json!({"applied": done, "ids": ids}),
+        None => json!({"applied": done}),
+    })
 }
 
 /// Most fields one `answer_dialog` call may set.
@@ -439,12 +456,22 @@ pub(super) fn screenshot(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, St
     if max.is_some() && !window {
         return Err("`max_side` applies to a window capture (`window: true`); size an artboard render with `scale`".into());
     }
+    let viewport = match a.get("viewport") {
+        None => None,
+        Some(v) => Some(v.as_str().ok_or("`viewport` must be a string")?),
+    };
+    if viewport.is_some() && !window {
+        return Err("`viewport` applies to a window capture (`window: true`)".into());
+    }
     let trace_views = trace_views(a)?;
     // The backend writes the file, where its automation roots allow, and sends the image back too
     // (`data`): this process writes nothing.
     let mut p = json!({"data": true});
     if let Some(path) = path {
         p["path"] = json!(path);
+    }
+    if let Some(viewport) = viewport {
+        p["viewport"] = json!(viewport);
     }
     let r = if window {
         need_ui(b, "screenshot {window:true}")?;
@@ -466,7 +493,7 @@ pub(super) fn screenshot(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, St
         // (loopback: the same machine).
         None => match path {
             Some(path) => std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?,
-            None if window => return old_window_capture(b, max),
+            None if window => return old_window_capture(b, max, viewport),
             None => return Err("the renderer returned no image".into()),
         },
     };
@@ -475,18 +502,26 @@ pub(super) fn screenshot(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, St
         let png = fit_capture(png, max, &mut info)?;
         Ok(image_result(&png, info))
     } else {
-        Ok(image_result(&png, json!({"width": r.get("width"), "height": r.get("height"), "path": path})))
+        let mut info = json!({"width": r.get("width"), "height": r.get("height"), "path": path});
+        if let Some(warnings) = r.get("warnings") {
+            info["warnings"] = warnings.clone();
+        }
+        Ok(image_result(&png, info))
     }
 }
 
 /// The window of an app from before `ui.screenshot {data}`, captured through a temporary file in a
 /// new folder of its own inside the system's temporary folder ([`new_capture_folder`]). The folder
 /// and everything in it are removed once the capture is read, and also when the app or the read
-/// fails.
-fn old_window_capture(b: &mut dyn Backend, max: Option<u32>) -> Result<ToolResult, String> {
+/// fails. `viewport` names the window to capture, as `ui.screenshot` takes it.
+fn old_window_capture(b: &mut dyn Backend, max: Option<u32>, viewport: Option<&str>) -> Result<ToolResult, String> {
     let dir = new_capture_folder(&std::env::temp_dir())?;
     let tmp = dir.join("window.png").to_string_lossy().to_string();
-    let captured = b.call("ui.screenshot", json!({"path": tmp})).and_then(|r| Ok((std::fs::read(&tmp).map_err(|e| format!("read {tmp}: {e}"))?, r)));
+    let mut p = json!({"path": tmp});
+    if let Some(viewport) = viewport {
+        p["viewport"] = json!(viewport);
+    }
+    let captured = b.call("ui.screenshot", p).and_then(|r| Ok((std::fs::read(&tmp).map_err(|e| format!("read {tmp}: {e}"))?, r)));
     // Best effort: a folder that can't be removed holds only this capture, and on unix only its
     // owner can open it.
     let _ = std::fs::remove_dir_all(&dir);

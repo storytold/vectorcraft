@@ -49,7 +49,7 @@ enum Phase {
 }
 
 /// Snap `p` as the drawing tools do ([`DrawSnap`]), then to the nearest ruler guide within reach
-/// (guides win, and the Smart Guides are then not shown).
+/// (guides win, and the Smart Guides are then not shown), unless the guides are hidden.
 fn snap(draw: &mut DrawSnap, cx: &ToolContext, p: Point, phase: Phase) -> (Point, Vec<Overlay>) {
     let mut q = match phase {
         Phase::Hover => draw.hover(cx, p, &[], None),
@@ -58,11 +58,13 @@ fn snap(draw: &mut DrawSnap, cx: &ToolContext, p: Point, phase: Phase) -> (Point
     };
     let mut ov = draw.guides().to_vec();
     let tol = cx.tol(5.0);
-    let guides = cx.doc.ruler_guides();
+    let guides = if cx.guides_visible { cx.doc.ruler_guides() } else { vec![] };
     let nearest = |vertical: bool, v: f64| {
         guides
             .iter()
-            .filter(|g| g.vertical == vertical && (g.pos - v).abs() <= tol && cx.doc.guide_shown(g) && cx.doc.guide_passes(g, p, tol))
+            .filter(|g| {
+                g.vertical == vertical && g.slant().is_none() && (g.pos - v).abs() <= tol && cx.doc.guide_shown(g) && cx.doc.guide_passes(g, p, tol)
+            })
             .min_by(|a, b| (a.pos - v).abs().total_cmp(&(b.pos - v).abs()))
     };
     if let Some(g) = nearest(true, p.x) {
@@ -94,6 +96,13 @@ impl Tool for SliceTool {
 
     fn busy(&self) -> bool {
         self.start.is_some()
+    }
+
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.start.is_none() {
+            self.guides.clear();
+            self.snap.clear();
+        }
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
@@ -183,16 +192,18 @@ impl Drag {
     }
 }
 
-/// What a user slice's handle snaps to, gathered when it is pressed: the art's bounds through
-/// [`PointSnap`], as a bounding-box handle snaps, and the ruler guides on their own.
+/// What a user slice's handle snaps to, gathered when it is pressed: the art's bounds, and with Snap
+/// to Slices the other user slices, through [`PointSnap`], as a bounding-box handle snaps, and the
+/// ruler guides on their own.
 struct ResizeSnap {
     art: PointSnap,
     rulers: Targets,
 }
 
 impl ResizeSnap {
-    fn new(cx: &ToolContext) -> Self {
-        Self { art: PointSnap::scaling(cx, || Targets::collect(cx.doc, &[], None)), rulers: Targets::rulers(cx) }
+    /// For a handle of user slice `id`.
+    fn new(cx: &ToolContext, id: NodeId) -> Self {
+        Self { art: PointSnap::scaling_slice(cx, id, || Targets::collect(cx.snap_art(), &[], None)), rulers: Targets::rulers(cx) }
     }
 
     /// Snap the resize `a` ([`scale_for_drag`]) of the slice `rect` by `handle`: the handle snaps
@@ -202,6 +213,10 @@ impl ResizeSnap {
     fn scale(&self, cx: &ToolContext, rect: Rect, handle: Handle, a: Affine, m: Mods) -> (Affine, Vec<Overlay>) {
         let bx = OrientedBox::aligned(rect);
         let (a, ov) = self.art.snap_scale(cx, &bx, handle, a, m.shift, m.alt);
+        // The ruler guides may have been hidden or locked since the press.
+        if !cx.guides {
+            return (a, ov);
+        }
         let (b, guide) = self.rulers.snap_scale(&bx, handle, a, m.shift, m.alt, cx.tol(5.0));
         let (r, s) = (a.transform_rect_bbox(rect), b.transform_rect_bbox(rect));
         let moved = [r.x0 - s.x0, r.y0 - s.y0, r.x1 - s.x1, r.y1 - s.y1].iter().any(|d| d.abs() > 1e-9);
@@ -264,7 +279,7 @@ impl Tool for SliceSelectionTool {
                 }
                 if let Some((id, handle, rect)) = handle_at(cx, p) {
                     self.drag = Some(Drag::Resize { id, handle, rect, began: false });
-                    self.snap = Some(ResizeSnap::new(cx));
+                    self.snap = Some(ResizeSnap::new(cx, id));
                     return vec![];
                 }
                 let selected = &cx.selection.slices;
@@ -416,6 +431,22 @@ mod tests {
             Action::Preview(c, v) if c == "object.slice.create" => Some(v.clone()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn idle_slice_hover_guides_clear_when_leaving_canvas() {
+        let (doc, _) = doc_with_rect();
+        let selection = Selection::default();
+        let paint = paint();
+        let context = cx(&doc, &selection, &paint);
+        let mut tool = SliceTool::default();
+        let hover = ev(PointerKind::Move, 98.0, 102.0);
+        tool.pointer(&context, &hover);
+        assert!(!tool.overlays(&context).is_empty());
+        tool.hover_ended(&context);
+        assert!(tool.overlays(&context).is_empty());
+        tool.pointer(&context, &hover);
+        assert!(!tool.overlays(&context).is_empty());
     }
 
     #[test]
@@ -595,6 +626,125 @@ mod tests {
         // With Snap to Grid on, the guide takes the corner's x and the grid still takes its y.
         let grid = ToolContext { snap_to_grid: true, ..cx(&d, &sel, &p) };
         assert!(near(resize(&grid, (60.0, 40.0), (99.0, 46.0), none), Rect::new(10.0, 10.0, 98.0, 45.0)));
+    }
+
+    /// With Snap to Slices on, a drawn slice's corner and a resized slice's side land on another
+    /// slice's edge, and the guide shows; the resized slice's own edges and center do not hold it.
+    #[test]
+    fn slices_snap_to_the_other_slices_with_snap_to_slices_on() {
+        let (d, a, _) = doc_with_slices();
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([a]);
+        for on in [false, true] {
+            let c = ToolContext { snap_to_slices: on, ..cx(&d, &sel, &p) };
+            let to = |free: f64, edge: f64| if on { edge } else { free };
+            let mut t = SliceTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, 450.0, 220.0));
+            // 3 pt right of the right edge of the slice at 300–400.
+            let v = create_preview(&t.pointer(&c, &ev(PointerKind::Drag, 403.0, 280.0))).unwrap();
+            assert_eq!(v["x"], to(403.0, 400.0), "{v}");
+            assert_eq!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "align")), on);
+            let none = Mods::default();
+            assert!(near(resize(&c, (60.0, 25.0), (298.0, 25.0), none), Rect::new(10.0, 10.0, to(298.0, 300.0), 40.0)), "{on}");
+            // Near where the side was, and near the slice's center: neither holds it.
+            for x in [62.0, 36.0] {
+                assert!(near(resize(&c, (60.0, 25.0), (x, 25.0), none), Rect::new(10.0, 10.0, x, 40.0)), "{on} {x}");
+            }
+        }
+    }
+
+    /// A slice reaching past the artboard is a target where the canvas draws it: clipped with Clip to
+    /// Artboard on, whole with it off.
+    #[test]
+    fn a_clipped_slice_is_a_target_where_it_is_drawn() {
+        let mut d = Document::new(500.0, 500.0);
+        let id = d.alloc_id();
+        d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(420.0, 100.0, 580.0, 160.0), options: Default::default() });
+        let (s, p) = (Selection::default(), paint());
+        // The clipped slice's center is at x = 460, and the whole one's at the artboard's edge.
+        for (clip, x) in [(true, 460.0), (false, 462.0)] {
+            d.slices_clip_to_artboard = clip;
+            let c = ToolContext { snap_to_slices: true, ..cx(&d, &s, &p) };
+            assert_eq!(DrawSnap::default().hover(&c, Point::new(462.0, 400.0), &[], None).x, x, "clipped: {clip}");
+        }
+    }
+
+    /// Turning Snap to Slices on between two hovers gathers the slices for the second.
+    #[test]
+    fn a_hover_reads_snap_to_slices_again() {
+        let (d, ..) = doc_with_slices();
+        let (s, p) = (Selection::default(), paint());
+        let off = cx(&d, &s, &p);
+        let on = ToolContext { snap_to_slices: true, ..cx(&d, &s, &p) };
+        let mut draw = DrawSnap::default();
+        let at = Point::new(403.0, 280.0);
+        assert_eq!([&off, &on, &off].map(|c| draw.hover(c, at, &[], None).x), [403.0, 400.0, 403.0]);
+    }
+
+    /// The Snapping Scope preferences limit the slices as they limit the art: with Snap Only to the
+    /// Active Artboard on, a slice off that artboard holds neither a hovering point nor a resized
+    /// slice, and with Snap Only Inside the Isolated Group on, no slice does.
+    #[test]
+    fn slices_keep_to_the_snapping_scope() {
+        use crate::guides::SnapScope;
+        let (mut d, a, _) = doc_with_slices();
+        let mut board = d.artboards[0].clone();
+        board.rect = Rect::new(600.0, 0.0, 1100.0, 500.0);
+        d.artboards.push(board);
+        let id = d.alloc_id();
+        d.slices.push(Slice { id, rect: Rect::new(700.0, 100.0, 760.0, 140.0), options: Default::default() });
+        let layer = d.layers[0].id;
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([a]);
+        // One `DrawSnap` for all: a changed scope gathers the slices again.
+        let mut draw = DrawSnap::default();
+        for (artboard, isolated, x, side) in [
+            (None, None, 760.0, 300.0),
+            (Some(0), None, 763.0, 300.0),
+            (Some(1), None, 760.0, 298.0),
+            (None, Some(layer), 763.0, 298.0),
+            (None, None, 760.0, 300.0),
+        ] {
+            let scope = SnapScope { artboard, isolated };
+            let c = ToolContext { snap_to_slices: true, snap_scope: scope, ..cx(&d, &sel, &p) };
+            // 3 pt right of the slice on the second artboard.
+            assert_eq!(draw.hover(&c, Point::new(763.0, 280.0), &[], None).x, x, "hover: {scope:?}");
+            // The first slice's right side, 2 pt left of the slice at 300–400 on the first artboard.
+            let r = resize(&c, (60.0, 25.0), (298.0, 25.0), Mods::default());
+            assert!(near(r, Rect::new(10.0, 10.0, side, 40.0)), "resize: {scope:?} {r:?}");
+        }
+    }
+
+    /// A drawn slice's corner and a resized slice's side land on a ruler guide until the guides are
+    /// hidden, before the press or during the drag. Locked, they still pull the drawn corner only.
+    #[test]
+    fn slices_leave_hidden_ruler_guides_alone() {
+        let (mut d, a, _) = doc_with_slices();
+        d.add_ruler_guide(&Guide::new(true, 78.0));
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([a]);
+        let shown = cx(&d, &sel, &p);
+        let hidden = guides_hidden(&shown);
+        let locked = ToolContext { guides: false, ..cx(&d, &sel, &p) };
+        for (down, drag, corner, side) in [
+            (&shown, &shown, 78.0, 78.0),
+            (&shown, &locked, 78.0, 80.0),
+            (&locked, &locked, 78.0, 80.0),
+            (&shown, &hidden, 80.0, 80.0),
+            (&hidden, &hidden, 80.0, 80.0),
+        ] {
+            let mut t = SliceTool::default();
+            t.pointer(down, &ev(PointerKind::Down, 30.0, 60.0));
+            let v = create_preview(&t.pointer(drag, &ev(PointerKind::Drag, 80.0, 75.0))).unwrap();
+            assert_eq!(v["width"], corner - 30.0, "{v}");
+            let mut t = SliceSelectionTool::default();
+            t.pointer(down, &ev(PointerKind::Down, 60.0, 25.0));
+            let r = set_rect(&t.pointer(drag, &ev(PointerKind::Drag, 80.0, 25.0)));
+            assert!(near(r, Rect::new(10.0, 10.0, side, 40.0)), "{r:?}");
+        }
     }
 
     #[test]

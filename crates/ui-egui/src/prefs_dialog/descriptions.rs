@@ -17,42 +17,142 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("usePreciseCursors", "Drawing tools show a crosshair pointer instead of their icon; Caps Lock does the same while it is on."),
     ("showToolTips", "Shows a tip when the pointer rests on a button or field that has one."),
     ("showToolCards", "Shows a card with what a toolbar tool does and what its keys do instead of its tip; it needs Show Tool Tips."),
+    (
+        "searchFindsSettings",
+        "Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it.",
+    ),
     ("showExternalScriptWarning", "Shows a warning before a script you choose runs."),
     (
         "runStartupScripts",
         "Runs the scripts in the Startup Scripts folder when VectorCraft starts and before each script from File › Scripts; not in Safe Mode.",
     ),
     ("antiAliasedArtwork", "Smooths the edges of artwork on the canvas."),
+    ("showContourGradient", "Offers a gradient type that follows the outline of the painted shape."),
+    (
+        "radialRepeatCenterHandle",
+        "Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.",
+    ),
+    (
+        "repeaterReleaseSelectsShapes",
+        "Object › Repeat › Release selects only a Repeater's shapes and leaves its boundary unselected. When off, Release selects the boundary too, or the group that holds the shapes and the boundary.",
+    ),
     (
         "selectSameTintPercent",
         "Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.",
+    ),
+    (
+        "newDocumentClipboardPreset",
+        "New Document lists a Clipboard preset the size of the art you copied, opens on it, and marks the presets smaller than that art.",
     ),
     ("showHomeScreen", "Shows the Home screen when no document is open; off, the window stays empty until you click Home."),
     (
         "usePreviewBounds",
         "Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.",
     ),
+    ("alignOpticalCenters", "Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute."),
+    (
+        "alignOutsideEdges",
+        "Adds four Align buttons that move objects against the outside of the selection, key object or artboard, so that their edges touch it.",
+    ),
+    (
+        "alignPushTogether",
+        "Adds two buttons to the Align panel that slide objects together until their outlines touch, plus the Distribute Spacing value.",
+    ),
     (
         "displayPrintSize",
         "At 100% zoom, one inch of the document fills an inch of the display, or 96 screen points where the system reports no usable display size.",
     ),
     ("doubleClickToIsolate", "Double-clicking a group, path or image with the Selection tool opens it in isolation mode."),
+    ("ungroupKeepsClippingMasks", "Ungroup leaves clipping masks whole. Object › Clipping Mask › Release still removes the mask."),
     (
         "transformPatternTiles",
         "Pattern fills and strokes transform with the art, unless a transform or the Transform panel's menu chooses otherwise.",
     ),
     ("scaleCorners", "Live corner radii scale with the art, unless the scale chooses otherwise."),
     ("scaleStrokes", "Stroke weights, dashes and effect distances scale with the art, unless the scale chooses otherwise."),
+    (
+        "scaleSymbolArtStrokes",
+        "With Scale Strokes & Effects on, scaling a symbol instance also scales the strokes in its symbol's art, for that instance only. When off, they keep their weight.",
+    ),
+    (
+        "trimInnerStrokeLobes",
+        "Where a stroke is wider than a curve is tight, the inside of the stroke stops at the center of the curve, on the canvas, in Outline Stroke and in PDF, EPS and SVG exports.",
+    ),
+    (
+        "transformAgainFollowsHistory",
+        "Undo and Redo also bring back the transformation Transform Again repeats, so it repeats the one the undo history now ends on. When off, Transform Again repeats the last transformation made.",
+    ),
+    (
+        "wireframesTraceStrokesAsLines",
+        "Expand as Wireframes gives a stroked shape turned by Rotate as its own path, and one with Extrude & Bevel or Inflate as the solid inside its path. When off, and where that solid can't stand for the path (as with an open one), it gives both sides of the stroke. Revolve is the same either way.",
+    ),
     ("zoomWithMouseWheel", "The mouse wheel zooms the canvas instead of scrolling it."),
     ("ctrlWheelScrollsSideways", "The mouse wheel with Cmd/Ctrl held scrolls the canvas sideways."),
+    (
+        "altSelectsMenuBar",
+        "Alt pressed alone gives the menu bar the keyboard, and Alt with a letter opens a menu; off, F10 and clicks still do, and Alt shortcuts still run.",
+    ),
     ("scrubNumericFields", "Dragging sideways on a numeric field's label changes the field's value."),
+    (
+        "wholeInkPercents",
+        "CMYK and Gray percent fields show and take whole numbers, and a color the Color panel's CMYK sliders convert to CMYK (such as a spectrum pick or a hex value) stores whole percents. When off, they show up to two decimals.",
+    ),
     ("trackpadRotateView", "A two-finger rotate gesture on a trackpad rotates the canvas view."),
+    ("panWithSpaceWithoutClick", "Move the pointer to pan while holding Space. When off, hold Space and drag with the primary button."),
     ("interpolateControlPoints", "When you move anchor points, each curve with one moved end keeps its shape relative to its ends."),
     ("deleteKeepsPathsJoined", "Delete removes the selected anchor points and refits the curve around each one, instead of opening the path there."),
     ("doubleClickAddsAnchorPoints", "Double-clicking a path segment with the Direct Selection tool adds an anchor point there."),
-    ("holdToolKeys", "Holding a tool's shortcut key chooses the tool until you let go, and then the previous tool is chosen again."),
-    ("holdShortcuts", "Holding a key runs the tool or command in its Hold column in Keyboard Shortcuts; a quick press runs its usual shortcut."),
+    (
+        "easeArcEnds",
+        "Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis.",
+    ),
+    (
+        "keepEllipseAnchorsLive",
+        "An ellipse drawn with more or fewer than 4 anchor points stays a live shape, so you can still cut it into a pie with its widgets or angles. When off, it is drawn as a plain path.",
+    ),
+    (
+        "paintbrushClickDrawsDot",
+        "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.",
+    ),
+    (
+        "repeatOptionsOnMake",
+        "Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.",
+    ),
+    (
+        "repeaterLastSettings",
+        "A new Repeater starts with the settings of the Repeater you made, changed or released last. When off, it starts with the default settings.",
+    ),
+    ("repeatPreviewRadialMirror", "Repeat Options for a radial or mirror repeat shows a Preview checkbox. When off, their options apply on OK only."),
+    (
+        "repeaterResizeChangesCount",
+        "Resizing a Grid Repeater with its bounding box, the Scale tool or the Transform panel resizes only its boundary, so its copies keep their size and more or fewer of them fit. Fixed Tile Count fits the spacing to the new boundary. Rotating, shearing or reflecting a Repeater, and resizing one with a template, still transform its copies. When off, resizing a Repeater stretches its copies.",
+    ),
+    (
+        "holdToolKeys",
+        "Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.",
+    ),
+    (
+        "holdShortcuts",
+        "Tap a key to run its usual shortcut. Hold it past the delay to run the action assigned in Edit › Keyboard Shortcuts once. A Hold assignment takes priority over temporarily switching tools.",
+    ),
     ("keyHoldDelay", "How long, in seconds, a key must be held before its hold shortcut runs instead of its usual shortcut."),
+    (
+        "selectNewlyDrawnObjects",
+        "Select what the drawing and type tools make: shapes, arcs, spirals, flares, Pencil, Paintbrush and Blob Brush strokes, Smart Connector lines, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.",
+    ),
+    (
+        "scissorsCutWidthProfile",
+        "With the Scissors tool, holding Shift+Alt splits an open path's variable-width profile between the two pieces or rotates a closed path's profile so widths stay in place. Turn this off to keep Shift+Alt adding an anchor point like Alt.",
+    ),
+    (
+        "selectWidthEditedPaths",
+        "Select an unselected path when the Width tool or its Width Point Edit dialog changes its variable-width stroke. Turn this off to keep the previous selection instead.",
+    ),
+    (
+        "widthToolStartArrow",
+        "With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts.",
+    ),
+    ("escapeDeselects", "Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it."),
     ("boundingBoxWhileMovingAndDrawing", "Shows the bounding box while you move the selection or draw a shape."),
     ("japaneseCropMarks", "Create Trim Marks draws Japanese-style marks instead of Roman ones."),
     ("newArtBasic", "New art takes only the fill and stroke of the selection; off, it takes the selected object's whole appearance."),
@@ -75,6 +175,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "artboardUpdateWhileDragging",
         "With Fade Region Outside Artboard on, the area outside the artboards stays dark while you drag with the Artboard tool.",
     ),
+    (
+        "convertToArtboardsOffset",
+        "How far Convert to Artboards moves each edge of a new artboard out from the object's bounds; a negative value moves it in.",
+    ),
     // Type
     (
         "typeSizeIncrement",
@@ -93,6 +197,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Shows the options for Japanese and other East Asian type in the Character, Paragraph, OpenType and Glyphs panels, and Type › Composite Fonts.",
     ),
     (
+        "warichuPreview",
+        "Warichu Settings opens with Preview on, so the text shows each change as you make it. When the dialog closes, its Preview box is saved to this setting.",
+    ),
+    (
         "showIndicOptions",
         "Shows the options for Arabic, Hebrew and Indic type in the Character and Paragraph panels, such as paragraph direction, kashidas and digits.",
     ),
@@ -101,6 +209,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "autoSizeAreaType",
         "New area type starts with Auto Size on, so a rectangular frame of horizontal type grows or shrinks in height to fit its text.",
+    ),
+    (
+        "keepPointTypeInPlace",
+        "Alignment buttons and shortcuts leave the longest line of point type where it is; off, the lines move about the point the type was placed at.",
     ),
     ("fontPreview", "Font lists and the Type › Font menu show a sample of each font beside its name."),
     (
@@ -122,6 +234,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "highlightSubstitutedFonts",
         "A pink highlight on the canvas marks text drawn in a substitute font because its font is missing; it does not print or export.",
     ),
+    (
+        "invertTextSelection",
+        "Text selected with a Type tool shows with the colors under it inverted and a line around it, instead of a blue tint. Windows that cannot invert colors, such as those drawn with OpenGL, keep the tint, and so do selections with too many parts to invert in one frame.",
+    ),
     ("placeholderText", "New type made with a Type tool starts with placeholder text, selected, so typing replaces it."),
     ("typedLists", "Typing a list marker such as 1. or * and then a space at the start of a paragraph makes the paragraph a list."),
     ("fontsFolder", "Fonts in this folder show in the font menus and can be used without being installed."),
@@ -138,10 +254,15 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "marqueeSelection",
         "Whether the Selection tool's box selects objects it touches or only those fully inside; Drag Direction selects those inside on a drag to the right. E reverses it mid-drag.",
     ),
+    ("selectBlendsAndEnvelopesByArt", "Select blends and envelopes by clicking the artwork they draw."),
     ("objectSelectionByPathOnly", "A click selects a filled object only on its path, not inside its fill."),
     (
         "selectInsideUnfilledShapes",
         "A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on or the view is Outline; off, a click that hits nothing else starts a selection box.",
+    ),
+    (
+        "highlightSimilarObjects",
+        "Before Global Edit starts, with the Selection tool active and one object selected, the other objects Start Global Edit would take are outlined, except while a drag edits the document; off, they are outlined only while Global Edit is on.",
     ),
     (
         "snapToPointTolerance",
@@ -151,14 +272,30 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "ctrlClickSelectsBehind",
         "With the Selection tool, Cmd/Ctrl-click selects the object under the selected one at the pointer; each further click goes one object deeper.",
     ),
+    (
+        "keepDrawingToolDuringSelectionHold",
+        "While you hold Cmd/Ctrl with a drawing tool, Switch Selection Tools changes the temporary selection tool. Release Cmd/Ctrl to reset the choice.",
+    ),
     ("zoomToSelection", "Zoom In and Zoom Out bring the center of the selection to the middle of the view."),
     (
         "moveLockedWithArtboard",
         "Locked and hidden artwork inside an artboard moves, scales and is copied with the artboard, as the other artwork does.",
     ),
+    (
+        "reshapeKeepsHandleAngles",
+        "When you drag a curved segment, both of its handles keep their directions and only change length; a handle pushed through its anchor makes that anchor a corner. Shift-drag overrides this and bends perpendicular to the chord, which can change both handle directions.",
+    ),
+    (
+        "cmdDragScalesHandles",
+        "With the Direct Selection tool, a Cmd/Ctrl-drag of a direction handle lengthens or shortens both handles of its anchor by the same percentage and keeps their directions. When off, it mirrors the opposite handle at the same length.",
+    ),
     ("anchorSize", "The size of anchor points and direction handle ends on the canvas; larger anchors can also be picked from farther away."),
     ("handleStyle", "Draws the ends of direction handles as solid dots, hollow dots or larger solid dots."),
     ("highlightAnchorsOnHover", "With the Direct Selection tool, the anchor under the pointer is highlighted."),
+    (
+        "highlightNearestScissorsCut",
+        "With the Scissors tool, the nearest point a click could cut is highlighted while you hover, even while the pointer is not on that point.",
+    ),
     (
         "showHandlesMultipleAnchors",
         "Shows direction handles when more than one anchor is selected; off, they show only while a single anchor is selected.",
@@ -172,8 +309,15 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "The unit for new documents from built-in sizes other than pixel sizes and for opened files that record no unit; choosing one here and clicking OK also sets the active document's units.",
     ),
     ("unitsStroke", "Stroke weights, dashes and gaps show in this unit, and numbers typed for them are read in it."),
-    ("unitsType", "Type sizes, leading and baseline shift show in this unit, and numbers typed for them are read in it."),
-    ("unitsAsianType", "The unit for East Asian type measurements, which no field uses yet."),
+    (
+        "unitsType",
+        "Font Size and Baseline Shift in the Character controls use this unit when the workspace follows Preferences. Bare numbers use the displayed unit unless Numbers Without Units Are Points is on for picas.",
+    ),
+    (
+        "unitsAsianType",
+        "Leading in the Character controls shows in this unit. Bare numbers use it unless Numbers Without Units Are Points is on for picas.",
+    ),
+    ("dimensionOptionsPerDocument", "Save measurement units, precision, and scale with the active document."),
     ("numbersWithoutUnitsArePoints", "When on, a number typed without a unit into a field in picas is read in points."),
     ("identifyObjectsBy", "With XML ID, object names show as XML IDs in the Layers panel, the Variables panel and Layer Options."),
     // Guides & Grid
@@ -194,6 +338,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("gridColor", "The color of the grid; the lines between major gridlines are drawn in a fainter shade of it."),
     ("gridStyle", "Draws the grid as lines, or as dots along the major gridlines at each subdivision."),
     (
+        "snapKeyboardNudgesToGrid",
+        "Moves selected artwork or anchors to the next gridline with a plain arrow key when Snap to Grid is on. Pixel-aligned artwork passes a gridline too near for it to reach.",
+    ),
+    (
         "gridlineEvery",
         "The distance between major gridlines, in every open document and in new ones; a VectorCraft document opens with the grid it was saved with.",
     ),
@@ -204,6 +352,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("gridsInBack", "Draws the grid behind the artwork; off, the grid is drawn over it."),
     ("showPixelGrid", "In Pixel Preview at 600% zoom or more, the active view shows a line at the edge of every document pixel over the artwork."),
     ("patternTileEdgeColor", "The color of the tile edge and the dashed swatch bounds shown while you edit a pattern."),
+    ("transparencyGridOverride", "Use these colors and size in every document that shows the transparency grid."),
+    ("transparencyGridSize", "The size of each transparency grid square on screen."),
+    ("transparencyGridColor1", "The first transparency grid color. Set both colors the same for a solid background."),
+    ("transparencyGridColor2", "The second transparency grid color. Set both colors the same for a solid background."),
     // Smart Guides
     (
         "__smartGuides",
@@ -212,15 +364,40 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("smartGuideColor", "The color of Smart Guide lines and labels."),
     (
         "alignmentGuides",
-        "Shows a line along the edge or center that art lines up with; off, art still lines up without the line, and Snap to Glyph does not apply.",
+        "Shows lines where art lines up with an edge or center, and dotted guides where art meets a gridline. With this off, Snap to Glyph does not apply.",
     ),
     ("objectHighlighting", "With a selection tool, outlines the unselected object under the pointer in its layer color while you are not dragging."),
     ("transformToolsGuides", "Shows the size or angle next to the pointer while you scale, rotate, shear or reflect art."),
     ("constructionGuides", "While you draw, points snap to lines at the chosen Angles through the point the segment or shape starts from."),
     ("constructionAngles", "The set of angles the construction guides follow while Construction Guides is on."),
+    (
+        "typePathAngleTicks",
+        "While you drag a bracket of type on a circle or an ellipse, shows a tick every 5 degrees around it and snaps the bracket to a nearby tick.",
+    ),
+    (
+        "rotationAngleTicks",
+        "While you rotate art or guides by dragging, shows a tick every 5° around the pivot and snaps the turn to a tick the pointer comes near.",
+    ),
+    (
+        "rotationLevelGuides",
+        "While you rotate art by dragging, snaps the turn to one that lines two anchors up horizontally or vertically, and shows a line through them.",
+    ),
     ("anchorPathLabels", "Names what a point snaps to, such as an anchor, a path or an alignment; off, points snap the same way without the names."),
     ("measurementLabels", "Shows distances, angles and how far art has moved next to the pointer while you draw or move it."),
+    (
+        "measureCurveNormals",
+        "While hovering over a curve with Measure & Inspect, hold Shift to see its sampled normals or Alt (Option) for the normal at the pointer.",
+    ),
+    (
+        "measureCurveNormalDivisions",
+        "Sets how many equal divisions of the Bézier parameter Measure & Inspect uses for curve normals while you hold Shift.",
+    ),
     ("spacingGuides", "Snaps moved or resized art to the same gap as between nearby objects, and marks the equal gaps."),
+    (
+        "drawingSpacingGuides",
+        "Matches nearby gaps when dragging page-aligned rectangles and ellipses from a corner. Requires Smart Guides and Spacing Guides. \
+         Pauses with Shift, Alt, Space or perspective.",
+    ),
     (
         "distanceGuides",
         "With something selected, holding Alt/Option over another object or an artboard shows the distances between it and the selection.",
@@ -230,11 +407,32 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "A selection dragged back to within the Snapping Tolerance of where the drag began goes back to exactly that place; a copy does not.",
     ),
     (
+        "snapMovedNearest",
+        "With Smart Guides on, art dragged from inside it also lands its nearest anchor or edge on the anchors and paths of other art, unless its bounds line up sooner.",
+    ),
+    ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
+    ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
+    ("snapToSizeReference", "Snaps a selection resize to the width or height marked in the Snapping menu."),
+    ("snapToSlices", "With Smart Guides on, snaps to the edges and centers of the slices drawn with the Slice tool while they are shown."),
+    ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
+    (
         "snappingTolerance",
         "How near on screen the pointer or a dragged point must come to art for Smart Guides to snap to it; the distance is the same at every zoom.",
     ),
     ("snapTangent", "Snaps the end of a line segment, or a circle drawn from its center, so that it touches a nearby curve."),
+    (
+        "snapMovedTangent",
+        "With Smart Guides and Snap to Tangent on, dragged art lands where its outline is tangent to a nearby path, or to two paths at once, unless its bounds line up sooner.",
+    ),
     ("snapPerpendicular", "Snaps the end of a line segment so that it meets a nearby straight segment at a right angle."),
+    (
+        "snapActiveArtboardOnly",
+        "Points and moved art snap only to art whose bounds touch the active artboard, and to no other artboard; ruler guides and the grid still snap.",
+    ),
+    (
+        "snapIsolatedGroupOnly",
+        "In isolation mode, points and moved art snap only to art inside the isolated group; ruler guides and the grid still snap.",
+    ),
     // Slices
     ("showSliceNumbers", "Shows each slice's number in a box at its top left on the canvas; off, the slice outlines still show."),
     ("sliceLineColor", "The color of user and object slice outlines and their number boxes; auto slices use a dimmer shade of it."),
@@ -256,11 +454,17 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "pluginInstructionBudget",
         "The larger budget raises each object filter run's base instructions fivefold and keeps the same allowance per input byte; heavy filters, live effects, exporters and importers keep their own limits.",
     ),
+    (
+        "pluginZipArchives",
+        "On the desktop, Install Plug-in… also offers .zip files and installs a .wasm or .vcplugin plug-in from inside one, asking which when it holds several. The plug-in still asks for approval like a plug-in file.",
+    ),
+    ("showCenterlineCommand", "Shows Centerline in the Path Precision Tools menu; automation can still use the command while it is hidden."),
     ("scratchPrimary", "The first scratch disk choice: Startup, None or a folder path; VectorCraft stores it but does not use scratch disks yet."),
     ("scratchSecondary", "The second scratch disk choice: Startup, None or a folder path; VectorCraft stores it but does not use scratch disks yet."),
     // User Interface
     ("uiBrightness", "How light or dark the interface is."),
     ("uiColorScheme", "The set of colors the interface is drawn in."),
+    ("uiContrast", "Uses higher contrast for interface text, keyboard focus indicators, and outlines of selected controls."),
     ("uiAccent", "The color of controls that are on, chosen or focused; the menu is dimmed while the Color Scheme has an accent of its own."),
     (
         "canvasColor",
@@ -271,13 +475,46 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "autoCollapseIconPanels",
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
     ),
+    (
+        "taskBarPaintPopover",
+        "Open the Fill and Stroke color palette at the Contextual Task Bar. Off, the chips open the Swatches panel in its usual place.",
+    ),
+    (
+        "hideStatusBarSnapping",
+        "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu; the View menu and the shortcuts still change snapping.",
+    ),
+    (
+        "hidePropertiesSnapOptions",
+        "The Properties panel leaves out the Snap Options section it shows with nothing selected; the View menu and the shortcuts still change snapping.",
+    ),
+    (
+        "swatchGroupFolders",
+        "The Swatches panel shows each color group as a folder; click a folder or press Enter on it to see its swatches, and Back to return. Off, every color group shows its swatches in the list, all groups at once.",
+    ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
+    (
+        "toolStripsInRow",
+        "A tool group you tear off a toolbar opens as a row of tools; off, it opens as a column. Groups already torn off keep their layout.",
+    ),
+    (
+        "addToolSubmenus",
+        "The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
+    ),
     ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
+    (
+        "toolIconSize",
+        "The size of the tool buttons and their icons in the Tools panel, its flyouts and the toolbars you made. The rest of the window keeps its size; UI Scaling changes everything.",
+    ),
+    ("menuToggleCheckmarks", "Menu toggles such as Show Rulers keep a fixed label and show a checkmark when enabled."),
     (
         "openDocumentsAsTabs",
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
     ),
     ("largeTabs", "Makes the document tabs taller and their names larger."),
+    (
+        "regularWidthTabTitles",
+        "Shows document tab names in the regular semibold interface face instead of the narrower condensed face. Large Tabs are not affected.",
+    ),
     (
         "systemTitleBar",
         "From the next start, the system draws the window's title bar where VectorCraft would otherwise draw its own; on Linux and the BSDs, the VECTORCRAFT_TITLEBAR variable takes precedence.",
@@ -317,7 +554,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "renderThreads",
-        "How many worker threads draw the artwork; -1 uses one fewer than the cores VectorCraft may use, at most 8, and 0 uses none. The web version always uses none.",
+        "How many worker threads draw the artwork; with Automatic Render Threads on, the count VECTORCRAFT_RENDER_THREADS gives when it is set, otherwise one for each processor thread VectorCraft may use, at most 64 (none when it may use only one), and with 0, none. The web version always uses none.",
     ),
     (
         "linuxDisplayServer",
@@ -333,6 +570,15 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "backgroundExport",
         "On the desktop, exports to files and packages are written in the background while you keep editing, except 3D exports; off, you wait for them.",
     ),
+    ("exportAsRasterOptions", "Shows raster format settings in Export As before you choose a destination."),
+    (
+        "exportForScreensExtended",
+        "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",
+    ),
+    (
+        "exportSelectionPerObject",
+        "File › Export Selection collects one asset per selected object; an object inside another selected object is part of that object's asset. When off, it collects the selection as one asset.",
+    ),
     (
         "autosaveRecovery",
         "Every few minutes, keeps a recovery copy of each document with unsaved changes made since its last copy; off, no timed copies are made.",
@@ -342,6 +588,11 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "recoveryFolder",
         "On the desktop, the folder recovery copies are kept in; leave it blank for VectorCraft's own folder. The web version keeps them in the browser.",
     ),
+    (
+        "saveToFileAutomatically",
+        "On the desktop, every few minutes saves the document in front to its own .vectorcraft file when it has unsaved changes; documents never saved, in another format, converted from an older version (marked [Converted]) or recovered still need File › Save. A document whose changed-on-disk question was canceled waits until its file changes again.",
+    ),
+    ("saveToFileInterval", "How many minutes pass between automatic saves while Save Changes to File Automatically is on."),
     ("recoveryOffForComplex", "No timed recovery copies are made of documents with more than 20,000 objects."),
     (
         "recentFilesCount",
@@ -352,6 +603,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "When a document opens, a linked EPS image that shows its saved preview keeps it instead of reading the EPS file again; changed files still follow Update Links.",
     ),
     ("pdfImportEmbeddedFonts", "Uses a PDF's embedded glyphs for imported text when its font is missing; off, it uses the fallback font."),
+    (
+        "svgImportStandardSizing",
+        "Uses 96 SVG pixels per inch. Pixel-sized and unitless artwork opens at 75% of its legacy size when neither root dimension is physical.",
+    ),
     (
         "smoothBitmaps",
         "Smooths images unless Pixel Preview draws its own pixel raster and uses the setting below. \
@@ -370,6 +625,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "pdfTextAs",
         "The text of a PDF you open or embed comes in as editable type, or as outlines that look the same on a computer without its fonts.",
     ),
+    ("pdfTextAsForAi", "Use Import PDF Text As when importing the PDF pages of an AI file. Restored editing artwork keeps its editable type."),
     (
         "templatesFolder",
         "On the desktop, the folder New from Template… and Save as Template… start in; leave it blank for VectorCraft Templates in your documents folder.",
@@ -386,12 +642,20 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "useCompression",
         "VectorCraft files and templates are saved compressed, so they are smaller, unless a save says otherwise; saves for versions that cannot open compressed files stay uncompressed.",
     ),
+    (
+        "explorerAppIcon",
+        "File Explorer and file dialogs show VectorCraft files and templates with the icon of the app that opens them, so they don't look like exported images; off, they show a picture of the artwork.",
+    ),
+    (
+        "hostSaveInPlace",
+        "Save sends a document the hosting page opened back to the page under the file's name and in its format; a file VectorCraft can't save back still asks. Off, the first Save asks for a name and a format.",
+    ),
     // Clipboard Handling
     (
         "copyAsSvg",
         "Copy and Cut also give other apps SVG code of the art; on the desktop, the code is not copied as text when the art embeds more than 1 MiB of images.",
     ),
-    ("copyAsPdf", "On Windows and macOS, Copy and Cut also give other apps a PDF of the art; the other platforms do not copy a PDF yet."),
+    ("copyAsPdf", "On the desktop, Copy and Cut also give other apps a PDF of the art."),
     ("copyAicb", "VectorCraft stores this choice, but Copy and Cut do not use a legacy vector clipboard format yet."),
     (
         "aicbMode",

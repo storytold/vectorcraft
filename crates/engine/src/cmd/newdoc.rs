@@ -16,9 +16,11 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Artboard, Background, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit};
+use vectorcraft_doc::{
+    Artboard, Background, CanvasKind, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit,
+};
 
-use super::{CommandSpec, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -27,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Document Presets",
             [],
             None,
-            "{category?: \"Recent\"|\"Saved\"|\"Mobile\"|\"Web\"|\"Print\"|\"Film & Video\"|\"Art & Illustration\"|\"Branding\"|\"Social\"} the New Document presets by category (Recent: the last sizes used; Saved: the user's presets) → {categories: [{name, presets: [{name, size: \"1920 × 1080 px\", width: pt, height: pt, units, orientation, artboards, artboardLayout: {layout, columns, rows? (a grid by column made with rows), spacing, rightToLeft}, bleed, backgroundContents, colorMode, rasterEffectsPpi, previewMode, alignNewObjectsToPixelGrid (on in the Mobile and Web presets)}]}]}; file.new {preset: name} starts from one",
+            "{category?: \"Recent\"|\"Saved\"|\"Mobile\"|\"Web\"|\"Print\"|\"Film & Video\"|\"Art & Illustration\"|\"Branding\"|\"Social\"} the New Document presets by category (Recent: the last sizes used; Saved: the user's presets) → {categories: [{name, presets: [{name, size: \"1920 × 1080 px\", width: pt, height: pt, units, orientation, artboards, artboardLayout: {layout, columns, rows? (a grid by column made with rows), spacing, rightToLeft}, bleed, backgroundContents, colorMode, rasterEffectsPpi, previewMode, alignNewObjectsToPixelGrid (on in the Mobile and Web presets)}]}], clipboard?: {name: \"Custom\", …the same fields}: New Document's Clipboard preset, as wide and tall as the visual bounds of the objects on the clipboard, in prefs unitsGeneral, listed only while prefs newDocumentClipboardPreset is on and the clipboard holds objects of a size file.new accepts}; file.new {preset: name} starts from a listed preset, and takes the clipboard settings as explicit settings (width, height, units), not by name",
             always,
             list
         ),
@@ -196,6 +198,10 @@ pub struct DocSettings {
     pub bleed: [f64; 4],
     pub background: Background,
     pub color_mode: ColorMode,
+    /// The canvas the document draws on ([`vectorcraft_doc::Document::canvas`]): standard in every
+    /// built-in preset and in a saved or Recent preset from before it.
+    #[serde(skip_serializing_if = "CanvasKind::is_standard")]
+    pub canvas: CanvasKind,
     /// 1 to 2400 ppi (a saved preset's value outside that range is read as the nearer end).
     #[serde(deserialize_with = "de_ppi")]
     pub raster_effects_ppi: f64,
@@ -227,6 +233,7 @@ impl Default for DocSettings {
             bleed: [0.0; 4],
             background: Background::Transparent,
             color_mode: ColorMode::Rgb,
+            canvas: CanvasKind::Standard,
             raster_effects_ppi: 72.0,
             preview_mode: PreviewMode::Default,
             align_new_objects_to_pixel_grid: false,
@@ -301,6 +308,7 @@ impl DocSettings {
             "bleed": self.bleed,
             "backgroundContents": self.background.id(),
             "colorMode": color_mode_id(self.color_mode),
+            "canvas": self.canvas.key(),
             "rasterEffectsPpi": self.raster_effects_ppi,
             "previewMode": self.preview_mode.id(),
             "alignNewObjectsToPixelGrid": self.align_new_objects_to_pixel_grid,
@@ -362,6 +370,9 @@ impl DocSettings {
                 _ => return Err(bad(cmd, format!("colorMode must be rgb or cmyk, not `{m}`"))),
             };
         }
+        if let Some(c) = p.get("canvas") {
+            self.canvas = canvas_param(c, cmd)?;
+        }
         if let Some(v) = p.get("rasterEffectsPpi").filter(|v| !v.is_null()) {
             self.raster_effects_ppi = v
                 .as_f64()
@@ -378,7 +389,7 @@ impl DocSettings {
             Some(v) => self.profile = Some(profile_name(v, cmd)?.to_string()),
         }
         let extent = self.boards().iter().fold(Rect::ZERO, |a, r| a.union(*r));
-        if extent.width().max(extent.height()) + self.bleed.iter().fold(0.0f64, |a, b| a.max(*b)) * 2.0 > crate::MAX_COORD {
+        if extent.width().max(extent.height()) + self.bleed.iter().fold(0.0f64, |a, b| a.max(*b)) * 2.0 > self.canvas.coord_limit() {
             return Err(bad(cmd, "the artboards don't fit on the canvas: fewer artboards, less spacing or a smaller size"));
         }
         Ok(self)
@@ -451,14 +462,20 @@ impl DocSettings {
         origins.into_iter().map(|o| Rect::from_origin_size(o, (self.width, self.height))).collect()
     }
 
-    /// The new document (title and swatches set by `file.new`).
+    /// The new document (title and swatches set by `file.new`). The transparency grid is shown in a
+    /// document of the Film & Video profile and hidden in the others.
     pub fn document(&self) -> Document {
         let mut d = Document::new_with_mode(self.width, self.height, self.color_mode);
+        if self.color_mode == ColorMode::Cmyk {
+            d.normal_char_default_color = Some(super::newart::default_black(self.color_mode));
+        }
         d.units = self.units;
         d.raster_effects_ppi = self.raster_effects_ppi;
         d.setup.bleed = self.bleed;
         d.setup.background = self.background;
         d.setup.align_new_objects_to_pixel_grid = self.align_new_objects_to_pixel_grid;
+        d.canvas = self.canvas;
+        d.transparency_grid = self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE);
         d.artboards = self
             .boards()
             .into_iter()
@@ -488,10 +505,9 @@ impl DocSettings {
     /// profile's colors converted as Document Color Mode converts them). The profile's art,
     /// layers and artboards are left out: the document has one empty layer.
     pub fn document_from_profile(&self, mut profile: Document) -> Document {
-        if profile.color_mode != self.color_mode {
-            super::colormgmt::set_color_mode(&mut profile, self.color_mode, true, None, super::colormgmt::Grays::Profile);
-        }
+        convert_profile_to_mode(&mut profile, self.color_mode);
         let profile_next_id = profile.peek_next_id();
+        let profile_normal_color = profile.normal_char_default_color;
         let mut d = self.document();
         d.swatches = profile.swatches;
         d.swatch_groups = profile.swatch_groups;
@@ -505,12 +521,22 @@ impl DocSettings {
         d.images = profile.images;
         d.svg_filters = profile.svg_filters;
         d.spot_use_lab = profile.spot_use_lab;
-        d.ruler_origin = profile.ruler_origin;
+        // A profile on an infinite canvas can hold ruler origins past a standard canvas's limit: a
+        // standard document made from it keeps its own origin for each of those instead.
+        if d.within_limit(profile.ruler_origin) {
+            d.ruler_origin = profile.ruler_origin;
+        }
         d.rulers = profile.rulers;
-        d.artboard_ruler_origins = profile.artboard_ruler_origins.into_iter().filter(|(id, _)| d.artboards.iter().any(|a| a.id == *id)).collect();
+        let origins = profile
+            .artboard_ruler_origins
+            .into_iter()
+            .filter(|(id, offset)| d.artboards.iter().any(|a| a.id == *id && d.within_limit(craft_geom::Point::new(a.rect.x0, a.rect.y0) + *offset)));
+        d.artboard_ruler_origins = origins.collect();
         d.transparency_grid = profile.transparency_grid;
         d.print_setup = profile.print_setup;
         d.color_profiles = profile.color_profiles;
+        // The profiles the profile document's file carried stay registered while the new document lives.
+        d.profile_owners = profile.profile_owners;
         // The resolution stays the preset's (raster_effects_ppi); the other raster effects settings
         // are the profile's.
         d.raster_effects = profile.raster_effects;
@@ -535,6 +561,10 @@ impl DocSettings {
         d.fix_next_id();
         let layer = d.alloc_id();
         d.layers = vec![Arc::new(Node::layer(layer, "Layer 1", LayerColor::Preset(0)))];
+        // Retained runs that use the profile's implicit fill keep that Normal baseline.
+        if d.normal_char_default_color != profile_normal_color && super::textstyles::has_implicit_character_fill(&d, profile_normal_color) {
+            d.normal_char_default_color = profile_normal_color;
+        }
         // Images only the profile's art used stay behind: an image is kept when an object of the new
         // document names it in its `key`, as a native save keeps only the images its objects name.
         let images = std::mem::take(&mut d.images);
@@ -600,6 +630,12 @@ pub(crate) fn side_error(cmd: &str, units: Unit) -> crate::EngineError {
 }
 /// Largest artboard spacing, points.
 pub(crate) const MAX_SPACING: f64 = 1.0e5;
+
+/// The `canvas` param of `file.new` and `document.setup`: `"standard"` or `"infinite"`, else an
+/// error under `cmd`.
+pub(crate) fn canvas_param(v: &Value, cmd: &str) -> Result<CanvasKind> {
+    v.as_str().and_then(CanvasKind::from_key).ok_or_else(|| bad(cmd, format!("canvas must be standard or infinite, not {v}")))
+}
 
 pub fn color_mode_id(m: ColorMode) -> &'static str {
     match m {
@@ -762,8 +798,12 @@ pub const CATEGORIES: &[Category] = &[
             ("A3", 297.0, 420.0, MM),
             ("A4", 210.0, 297.0, MM),
             ("A5", 148.0, 210.0, MM),
-            ("B4", 250.0, 353.0, MM),
-            ("B5", 176.0, 250.0, MM),
+            ("B3 (ISO)", 353.0, 500.0, MM),
+            ("B4 (ISO)", 250.0, 353.0, MM),
+            ("B5 (ISO)", 176.0, 250.0, MM),
+            ("B3 (JIS)", 364.0, 515.0, MM),
+            ("B4 (JIS)", 257.0, 364.0, MM),
+            ("B5 (JIS)", 182.0, 257.0, MM),
         ],
     ),
     (
@@ -828,6 +868,11 @@ pub const CATEGORIES: &[Category] = &[
 /// (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/pixel-preview-mode-for-web-graphics.html>).
 const PIXEL_ALIGNED_CATEGORIES: [&str; 2] = ["Mobile", "Web"];
 
+/// The New Document profile whose documents start with View › Show Transparency Grid on: Film &
+/// Video, the profile that has transparency grid options
+/// (<https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=68>).
+const TRANSPARENCY_GRID_PROFILE: &str = "Film & Video";
+
 /// The category tabs in order: Recent, Saved, then the built-in categories.
 pub fn category_names() -> impl Iterator<Item = &'static str> {
     ["Recent", "Saved"].into_iter().chain(CATEGORIES.iter().map(|c| c.0))
@@ -862,6 +907,20 @@ pub fn category(s: &Session, name: &str) -> Option<Vec<DocSettings>> {
     CATEGORIES.iter().find(|c| c.0.eq_ignore_ascii_case(name)).map(|c| builtin(c, s.default_units()).collect())
 }
 
+/// Built-in presets that earlier versions listed under another name, as (old name, name): scripts,
+/// saved steps and Recent entries that use the old name find the same size.
+const RENAMED: [(&str, &str); 2] = [("B4", "B4 (ISO)"), ("B5", "B5 (ISO)")];
+
+/// The preset called `name` (any case) in `presets`, else the one a [`RENAMED`] old name now names.
+fn named(presets: Vec<DocSettings>, name: &str) -> Option<DocSettings> {
+    let renamed = RENAMED.iter().find(|(old, _)| old.eq_ignore_ascii_case(name)).map(|&(_, new)| new);
+    let at = presets
+        .iter()
+        .position(|p| p.name.eq_ignore_ascii_case(name))
+        .or_else(|| renamed.and_then(|new| presets.iter().position(|p| p.name == new)))?;
+    presets.into_iter().nth(at)
+}
+
 /// A preset by name (any case): a saved one first, then the built-in ones.
 pub fn find(s: &Session, name: &str) -> Option<DocSettings> {
     let name = name.trim();
@@ -870,7 +929,7 @@ pub fn find(s: &Session, name: &str) -> Option<DocSettings> {
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(name))
         .cloned()
-        .or_else(|| CATEGORIES.iter().flat_map(|c| builtin(c, s.default_units())).find(|p| p.name.eq_ignore_ascii_case(name)))
+        .or_else(|| named(CATEGORIES.iter().flat_map(|c| builtin(c, s.default_units())).collect(), name))
 }
 
 /// The preset the `preset` param of `cmd` names, looked up in the category `presetCategory` names
@@ -883,7 +942,7 @@ fn preset_param(s: &Session, p: &Value, cmd: &str) -> Result<DocSettings> {
     if s.replaying() {
         let Some(name) = str_param(p, "preset") else { return Ok(s.default_settings()) };
         let found = match str_param(p, "presetCategory") {
-            Some(c) => category(s, c).and_then(|ps| ps.into_iter().find(|q| q.name.eq_ignore_ascii_case(name.trim()))),
+            Some(c) => category(s, c).and_then(|ps| named(ps, name.trim())),
             None => find(s, name),
         };
         return found.ok_or_else(|| bad(cmd, format!("no preset called `{name}` (see file.newPresets)")));
@@ -903,7 +962,7 @@ fn preset_param(s: &Session, p: &Value, cmd: &str) -> Result<DocSettings> {
         };
     };
     let found = match wanted {
-        Some(c) => category(s, c).and_then(|ps| ps.into_iter().find(|q| q.name.eq_ignore_ascii_case(name.trim()))),
+        Some(c) => category(s, c).and_then(|ps| named(ps, name.trim())),
         None => find(s, name),
     };
     found.ok_or_else(|| bad(cmd, format!("no preset called `{name}` (see file.newPresets)")))
@@ -933,7 +992,8 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     let (profile, profile_error) = match settings.profile.as_deref() {
         Some(name) => match s.read_profile(name) {
             Ok(p) => (p, None),
-            Err(e) => (None, Some(e)),
+            Err(e @ EngineError::Cancelled) => return Err(e),
+            Err(e) => (None, Some(e.to_string())),
         },
         None => (None, None),
     };
@@ -954,10 +1014,7 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     // The profile's links keep their relative paths, which name places from the profile's file, as
     // a new document from a history state keeps its source's.
     s.doc_mut()?.links_from = links_from;
-    // A profile whose Default Graphic Style was redefined gives new art in the document that style.
-    if super::newart::redefined_default_style(&s.doc()?.doc).is_some() {
-        super::newart::reset(s);
-    }
+    super::newart::reset(s);
     // Overprint Preview is the engine's (the UI turns Pixel Preview on from `previewMode`). Both
     // are views of the whole app, so Default leaves them as they are. A script's run turns it on
     // when the run ends, and not at all when the run fails.
@@ -982,10 +1039,10 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Put `settings` first in Recent (one entry per size and units).
+/// Put `settings` first in Recent (one entry per size, units and canvas kind).
 fn remember(s: &mut Session, settings: &DocSettings) {
     let recent = &mut s.prefs.recent_new_docs;
-    recent.retain(|r| (r.width, r.height, r.units) != (settings.width, settings.height, settings.units));
+    recent.retain(|r| (r.width, r.height, r.units, r.canvas) != (settings.width, settings.height, settings.units, settings.canvas));
     recent.insert(0, settings.clone());
     recent.truncate(RECENT);
 }
@@ -1003,7 +1060,31 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .map(|n| json!({ "name": n, "presets": category(s, n).unwrap_or_default().iter().map(DocSettings::to_json).collect::<Vec<_>>() }))
         .collect();
-    Ok(json!({ "categories": categories }))
+    let mut out = json!({ "categories": categories });
+    if let Some(clipboard) = clipboard_preset(s) {
+        out["clipboard"] = clipboard.to_json();
+    }
+    Ok(out)
+}
+
+/// New Document's Clipboard preset while Preferences ▸ General ▸ New Document ▸ Offer a Clipboard
+/// Preset Sized to Copied Art (`newDocumentClipboardPreset`) is on: a Custom document as wide and
+/// tall as the visual bounds of the objects on the internal clipboard, in Preferences ▸ Units ▸
+/// General. None while the preference is off, while the clipboard holds no objects (nothing, or
+/// only artboards or guides), and when a side of the art is not one [`side_in_range`] accepts.
+pub fn clipboard_preset(s: &Session) -> Option<DocSettings> {
+    if !s.prefs.new_document_clipboard_preset {
+        return None;
+    }
+    let bounds = s.clipboard.bounds()?;
+    let (width, height) = (bounds.width(), bounds.height());
+    (side_in_range(width) && side_in_range(height)).then(|| DocSettings {
+        name: "Custom".into(),
+        width,
+        height,
+        units: s.default_units(),
+        ..DocSettings::default()
+    })
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1127,7 +1208,7 @@ impl Session {
     /// the reason when the request being served may not read it, or its file is a link or a folder,
     /// can't be read, is larger than [`MAX_PROFILE_BYTES`] or isn't a native document VectorCraft
     /// reads.
-    fn read_profile(&self, name: &str) -> std::result::Result<Option<ReadProfile>, String> {
+    fn read_profile(&self, name: &str) -> Result<Option<ReadProfile>> {
         let Some(path) = self.profile_path(name) else { return Ok(None) };
         let file = path.to_string_lossy().to_string();
         // Checked before the file is looked for, so a request that may not read the folder learns
@@ -1147,17 +1228,19 @@ impl Session {
             // Read without following a link, so a link put in the file's place since the check
             // above is refused too.
             crate::store::read_capped_plain(&path, MAX_PROFILE_BYTES).map(Some)
-        })?;
+        })
+        .map_err(EngineError::Other)?;
         let Some(bytes) = read else { return Ok(None) };
         // The color profiles the file carries are installed where missing, as opening it installs
         // them, so the new document's assigned profiles draw and are saved with it.
-        let (mut doc, _, mut warnings) = super::fileio::decode_native_file(&bytes).map_err(|e| e.to_string())?;
+        let (mut doc, _, mut warnings) = super::fileio::decode_native_file(&bytes)?;
         // Linked images in its symbols, patterns and brushes are read from their files, as placing
         // a document reads them. They are part of the profile, so a script's gate does not apply to
         // them either; the automation roots in force still do.
         crate::file_access::app_folder_read(|| {
             super::links::resolve(&mut doc, super::links::LinkBase::file(Some(&file)), false, false);
         });
+        vectorcraft_doc::cancel::check()?;
         warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
         Ok(Some(ReadProfile { doc, file, warnings }))
     }
@@ -1268,17 +1351,13 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(Some(p)) => (p.doc, p.warnings),
         // The shipped profile: the defaults of a new document in this color mode.
         Ok(None) => (Document::new_with_mode(1.0, 1.0, mode), vec![]),
+        Err(e @ EngineError::Cancelled) => return Err(e),
         Err(e) => return Err(bad(C, format!("the {name} profile can't be read: {e}"))),
     };
-    if src.color_mode != mode {
-        super::colormgmt::set_color_mode(&mut src, mode, true, None, super::colormgmt::Grays::Profile);
-    }
+    convert_profile_to_mode(&mut src, mode);
     // A profile without a Default Graphic Style gives the shipped one, as a new document from it
     // starts with the shipped fill and stroke.
-    let look = match src.graphic_style(DEFAULT_GRAPHIC_STYLE) {
-        Some(g) => g.clone(),
-        None => Document::new_with_mode(1.0, 1.0, mode).graphic_style(DEFAULT_GRAPHIC_STYLE).cloned().unwrap_or_else(shipped_default_style),
-    };
+    let look = src.graphic_style(DEFAULT_GRAPHIC_STYLE).cloned().unwrap_or_else(|| shipped_default_style(mode));
     let normal = super::textstyles::style_attrs(&src, false, super::textstyles::NORMAL_CHAR).unwrap_or_default();
     let chars = s.prefs.override_char_color;
     // A composite font the style names comes with it, in place of the document's of its name, as
@@ -1290,7 +1369,7 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|f| super::compositefonts::with_font(&fonts_before, f))
         .filter(|after| *after != fonts_before);
     if let Some(after) = &fonts {
-        super::compositefonts::check_set(after, C)?;
+        super::compositefonts::check_set(after, &fonts_before, C)?;
     }
     let fonts_changed = match &fonts {
         Some(after) => super::compositefonts::register(s, &fonts_before, after),
@@ -1348,7 +1427,47 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// The shipped Default Graphic Style: white fill, 1 pt black stroke.
-fn shipped_default_style() -> GraphicStyle {
-    GraphicStyle::new(DEFAULT_GRAPHIC_STYLE, vectorcraft_doc::Appearance::default_art())
+fn convert_profile_to_mode(profile: &mut Document, mode: ColorMode) {
+    let default_style = profile.graphic_style_index(DEFAULT_GRAPHIC_STYLE).filter(|_| super::newart::redefined_default_style(profile).is_none());
+    if profile.color_mode != mode {
+        super::colormgmt::set_color_mode(profile, mode, true, None, super::colormgmt::Grays::Profile);
+    }
+    if let Some(index) = default_style {
+        let old = profile.graphic_styles[index].clone();
+        let next = vectorcraft_doc::Appearance::default_art_for_mode(mode);
+        if old.appearance != next {
+            for art in profile
+                .layers
+                .iter_mut()
+                .chain(profile.symbols.iter_mut().map(|s| &mut s.art))
+                .chain(profile.graph_designs.iter_mut().map(|g| &mut g.art))
+                .chain(profile.patterns.iter_mut().flat_map(|p| &mut p.art))
+            {
+                update_shipped_style_art(Arc::make_mut(art), &old, &next, false);
+            }
+            profile.graphic_styles[index].appearance = next;
+        }
+    }
+}
+
+fn update_shipped_style_art(n: &mut Node, old: &GraphicStyle, next: &vectorcraft_doc::Appearance, inherited: bool) {
+    let link = n.extras().graphic_style;
+    let follows = match link {
+        Some(id) => old.id == id && super::style::in_sync(n, old),
+        None => inherited,
+    };
+    if follows && old.appearance.approx_eq(&n.appearance) {
+        *n.appearance = next.clone();
+    }
+    let inherited = follows && n.appearance == vectorcraft_doc::Appearance::default();
+    for child in n.children_mut().into_iter().flatten() {
+        update_shipped_style_art(Arc::make_mut(child), old, next, inherited);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+        update_shipped_style_art(Arc::make_mut(&mut mask.art), old, next, false);
+    }
+}
+
+fn shipped_default_style(mode: ColorMode) -> GraphicStyle {
+    GraphicStyle::new(DEFAULT_GRAPHIC_STYLE, vectorcraft_doc::Appearance::default_art_for_mode(mode))
 }

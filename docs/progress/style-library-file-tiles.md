@@ -1,0 +1,1 @@
+Saving graphic style libraries stops before writing when a selected style paints with a tile that contains an image or placed document. The error names the style and tile. Save the drawing to keep its artwork, or save other styles as a library.

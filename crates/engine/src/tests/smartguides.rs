@@ -120,6 +120,42 @@ fn pixel_preview_turns_smart_guides_off() {
     }
 }
 
+/// Preferences › Smart Guides › Angle Ticks for Type on a Path: off (the default), the start
+/// bracket of type on a circle dragged 1.5° past the 65° tick stays where it was dragged; on, it
+/// lands on the tick.
+#[test]
+fn type_on_a_circle_brackets_snap_with_the_preference() {
+    for on in [false, true] {
+        let mut s = session();
+        let e = s.execute("shape.ellipse", &json!({"x": 300, "y": 300, "width": 200, "height": 200})).unwrap();
+        // The point at `deg` degrees counterclockwise from the right on the circle.
+        let at = |deg: f64| {
+            let t = deg.to_radians();
+            Point::new(400.0 + 100.0 * t.cos(), 400.0 - 100.0 * t.sin())
+        };
+        let start = at(60.0);
+        let r = s.execute("text.createInPath", &json!({"path": e["id"], "mode": "onPath", "text": "Around", "at": [start.x, start.y]})).unwrap();
+        let id = NodeId(r["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        if on {
+            s.execute("prefs.set", &json!({"key": "typePathAngleTicks", "value": true})).unwrap();
+        }
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        let (from, to) = (at(60.0), at(66.5));
+        pointer(&mut s, PointerKind::Down, from.x, from.y);
+        pointer(&mut s, PointerKind::Drag, to.x, to.y);
+        pointer(&mut s, PointerKind::Up, to.x, to.y);
+        let d = s.doc().unwrap();
+        let Some(vectorcraft_doc::NodeKind::Text(t)) = d.doc.node(id).map(|n| &n.kind) else { panic!("no type") };
+        let vectorcraft_doc::TextKind::OnPath { path, start, .. } = &t.kind else { panic!("not type on a path") };
+        let arc = craft_geom::ArcPath::new(path);
+        let p = t.xf * arc.at(start * arc.len()).0;
+        let angle = (400.0 - p.y).atan2(p.x - 400.0).to_degrees();
+        let want = if on { 65.0 } else { 66.5 };
+        assert!((angle - want).abs() < 0.02, "{on}: the start is at {angle}°");
+    }
+}
+
 /// Preferences › Smart Guides › Construction Guides: on (the default), a Pen anchor near the
 /// 45° guide through the last one lands on it; off, it stays where it was clicked.
 #[test]

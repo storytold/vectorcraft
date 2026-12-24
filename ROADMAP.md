@@ -1,8 +1,8 @@
 # VectorCraft Roadmap
 
-**Stage: alpha** · next: beta, ~8 points (ready for real work ~67% → ~75%, and reliable `.ai` exchange) and ~170–270 h away
+**Stage: alpha.** The last scored assessment estimated beta at ~170–270 h of work and ~4 points of readiness improvement (ready for real work ~71% → ~75%, and reliable `.ai` exchange).
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-11-22 · **Change:** minor (Upcoming: G11 names what is left (#864's unit preference, #885), not the fixed Shape Builder regions and Asset Export borders, with docs/roadmap.md's 6–13 h, and the Essentials row names Shape Builder's remaining depth, #8314; previously: G5: built-in Neon & Glow graphic style library (Cyan Neon, Magenta Laser, Amber Tube, Electric Lime, Pulse Violet, Cobalt Phosphor); G5 estimate unchanged (3–13 h); previously: Tech Circuit brush library, G5; previously: docs tidy-up, no content change: stray notes at the top moved into the revision table; scores and estimates unchanged; previously minor: Raster effects 85% → 88%, gallery thumbnails and in-dialog preview in; headline numbers unchanged; Symbols area ~87% → ~88%: dynamic instance parts take opacity, blend, gradient and pattern on the canvas; G5 docs sync for Overlap and Pattern auto corners; previously minor: Tools stays beside the canvas with left-side panels; Hindi catalog draft complete under the translation tests; contributor loanword terminology reviewed; wider proofreading welcome; Compound Shapes add-on, beyond Illustrator; scores and estimates unchanged; Contour add-on, beyond Illustrator; scores and estimates unchanged; new gradients follow document color mode; scores and estimates unchanged) · **Target:** Adobe Illustrator 2026 (30.x)
+> **Last reviewed:** 2026-12-23 · **Last updated:** 2026-12-23 · **Change:** minor (scores and hours from the scored pass of 2026-12-23: breadth ~99%, depth ~89%, ready for real work ~71%; previously: Tamil (`ta`) catalog complete under the translation tests, AI-assisted, reviewed by native speakers; the web build fetches Noto Sans Tamil when the interface needs it; previously: Upcoming: G11 names what is left (#864's unit preference, #885), not the fixed Shape Builder regions and Asset Export borders, with docs/roadmap.md's 6–13 h, and the Essentials row names Shape Builder's remaining depth, #8314; previously: G5: built-in Neon & Glow graphic style library (Cyan Neon, Magenta Laser, Amber Tube, Electric Lime, Pulse Violet, Cobalt Phosphor); G5 estimate unchanged (3–13 h); previously: Tech Circuit brush library, G5; previously: docs tidy-up, no content change: stray notes at the top moved into the revision table; scores and estimates unchanged; previously minor: Raster effects 85% → 88%, gallery thumbnails and in-dialog preview in; headline numbers unchanged; Symbols area ~87% → ~88%: dynamic instance parts take opacity, blend, gradient and pattern on the canvas; G5 docs sync for Overlap and Pattern auto corners; previously minor: Tools stays beside the canvas with left-side panels; Hindi catalog draft complete under the translation tests; contributor loanword terminology reviewed; wider proofreading welcome; Compound Shapes add-on, beyond Illustrator; scores and estimates unchanged; Contour add-on, beyond Illustrator; scores and estimates unchanged; new gradients follow document color mode; scores and estimates unchanged) · **Target:** Adobe Illustrator 2026 (30.x)
 
 VectorCraft is a clean-room, open-source, pure-Rust reimplementation of the Adobe Illustrator workflow. It runs
 on macOS, Windows, Linux, FreeBSD and the web (WASM), and agents can drive all of it over MCP, the CLI and a JSON
@@ -10,7 +10,7 @@ control channel. This page is the summary; the evidence is in [`docs/target-app-
 and the work list in [`docs/gaps.md`](docs/gaps.md).
 
 **Why alpha:** the core workflows exist end to end (drawing and path editing, Pathfinder, paint and appearance,
-type, SVG/PDF/EPS, print, export) and feature depth is ~79%, but a professional can't yet switch: Illustrator's
+type, SVG/PDF/EPS, print, export) and feature depth is ~89%, but a professional can't yet switch: Illustrator's
 own `.ai` files open with a wrong layer structure in real cases and are saved back with an editing copy that
 keeps live effects only on paths, compound paths and groups that qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports (see [docs/file-format-parity.md](docs/file-format-parity.md)), and writes live objects as their art, the interaction details have never been checked side by side, and some machines fail to start the
 app. Beta needs those closed (the beta list in [gaps.md](docs/gaps.md)). It passes the core-workflow
@@ -20,21 +20,39 @@ blocking it ([Alpha gate](docs/roadmap.md#alpha-gate)).
 
 > **Gujarati status (2026-11-14, #6613):** 4,673 catalog rows: the original 4,286 remain unchanged; all 387 additions are contributor-reviewed and approved, with 11 wording corrections. Status and error messages: 4,946 `@msg` and 56 `@msgplural` rows (2026-12-02); with 155 menu, label and undo rows added the same day the catalog has 10,890 rows; all machine-assisted, native review pending; `gu` is in `COMPLETE_MESSAGES`. The pinned CI/release fonts include Noto Sans Gujarati as an optional `Gujr` fallback, and since 2026-12-02 the web build fetches it when the interface needs it (`crates/text/web-fonts.txt`, `demand`), so a web build made with `CRAFT_FONTS_DIR` pointing at a craft-fonts checkout that has Noto Sans Gujarati offers Gujarati; a web build without it does not. Scores and estimates unchanged.
 
+## Current status review (2026-12-22 UTC)
+
+Seven of nine tracked feature requests are closed; the transparency grid
+default visibility and full SVG/XML editing requests remain partially
+implemented. Recent main merges include the standalone Quick Actions panel,
+canvas context Expand actions, guide-label color in Properties, and raster font
+ranking in Retype. The [feature review](docs/target-app-parity.md#current-status-review-2026-12-22)
+identifies each issue and its associated merged or open pull request. The
+[open work snapshot](docs/roadmap.md#open-work-snapshot-2026-12-22-utc) records
+the first-party PRs that were in review at that time.
+
+The headline percentages below come from the scored pass of 2026-12-23, which
+scored every feature area against the documentation. They count a feature as
+finished when its code is written, also while its pull request is open, so a
+build can lack it. The hours to beta and the
+hours per audience date from 2026-10-10. The nine-request closure count
+measures a different set of features.
+
 ## Headline numbers
 
 | | Value | Kind |
 |---|---|---|
-| **Feature breadth** (Illustrator's menu items, tools, effects, formats exist) | **~96%** | measured in part: menu items 815/816 wired (99.9%), tools 91/92, Illustrator effects 50/50, Photoshop effects 57/57, 3D 4/4 plus 3 Classic (initial types, graphics on the Materials page (#6960), no base materials) |
-| **Feature depth** (weighted by use, scored by behaviour) | **~79%** | estimated |
+| **Feature breadth** (Illustrator's menu items, tools, effects, formats exist) | **~99%** | measured in part: menu items 816/816 wired (100%), tools 91/92, Illustrator effects 50/50, Photoshop effects 57/57, 3D 4/4 plus 3 Classic (with graphics (#6960) and base materials on the Materials page) |
+| **Feature depth** (weighted by use, scored by behaviour) | **~89%** | estimated; ~87% with generative AI |
 | **To beta** | **~170–270 h** one agent · ~50–80 h with 4–6 agents | estimated |
-| **To full parity** | **~360–590 h** one agent · ~95–165 h with 4–6 agents | estimated |
+| **To full parity** | **~280–500 h** one agent · ~75–140 h with 4–6 agents | estimated |
 
 **Readiness by audience** (all estimated; method in [target-app-parity.md](docs/target-app-parity.md#ready-for-real-work)):
 
 | Audience | Ready % | Opus 5.5 agent hours to ~95% (one agent) | With 4–6 agents | Work that dominates |
 |---|---:|---:|---:|---|
-| **Full Illustrator** (ready for real work; decides the stage) | **~67%** (62–72%) | **~340–560 h** | ~95–160 h | the mainstream work below, plus 3D (50–85 h), raster effects (23–39 h), advanced type (20–28 h), generative AI (30–60 h), localization (50–85 h) and ecosystem |
-| **Mainstream illustrator** | **~65%** (60–70%) | **~230–380 h** | ~65–110 h | the interaction-fidelity pass (60–90 h), hardening and QA (30–50 h), stability (20–35 h), performance budgets (15–25 h), `.ai` exchange (10–20 h), the remaining depth of the everyday areas |
+| **Full Illustrator** (ready for real work; decides the stage) | **~71%** (66–76%) | **~340–560 h** | ~95–160 h | the mainstream work below, plus 3D (50–85 h), raster effects (23–39 h), advanced type (20–28 h), generative AI (30–60 h), localization (50–85 h) and ecosystem |
+| **Mainstream illustrator** | **~70%** (65–75%) | **~230–380 h** | ~65–110 h | the interaction-fidelity pass (60–90 h), hardening and QA (30–50 h), stability (20–35 h), performance budgets (15–25 h), `.ai` exchange (10–20 h), the remaining depth of the everyday areas |
 | **Essentials user** | **~77%** (72–82%) | **~60–105 h** | ~25–45 h | launch and stability on Windows (20–35 h), the Windows print crashes (#8021, #9261), help articles and onboarding (8–15 h), basic QA (10–15 h), Shape Builder depth (4–8 h; #937's reproduced case is fixed, unconfirmed on the reporter's file), UI polish |
 
 Hours are Opus 5.5 agent wall-clock hours, calibrated from this repo's merged-PR timestamps (e.g. 0.7–1.2 h per
@@ -46,9 +64,9 @@ everything is measured from our code against Illustrator's public documentation.
 
 | Dimension | % | One agent (h) | Doc |
 |---|---:|---:|---|
-| Features (depth) | 79% | 220–360 | [target-app-parity.md](docs/target-app-parity.md) |
+| Features (depth, with generative AI) | 87% | 168–328 | [target-app-parity.md](docs/target-app-parity.md) |
 | UI/UX fidelity | 60% | 70–110 | [ui-parity.md](docs/ui-parity.md) |
-| File formats | 75% | 15–30 | [file-format-parity.md](docs/file-format-parity.md) |
+| File formats | 87% | 10–19 | [file-format-parity.md](docs/file-format-parity.md) |
 | Hardware (GPU, pen, touch, displays) | 45% | 25–45 | [hardware-parity.md](docs/hardware-parity.md) |
 | Localization (12 key languages) | 87% (measured) | 50–85 | [localization-parity.md](docs/localization-parity.md) |
 | Performance | ~60% | 15–25 | [gaps.md › G15](docs/gaps.md#g15-performance-budgets-and-a-gpu-renderer) |
@@ -64,28 +82,28 @@ The dimension hours overlap (feature rows hold some UI, format and AI work), so 
 
 | Area | % | One agent (h) |
 |---|---:|---:|
-| Selection, transform & align | 86% | 4–6 |
-| Drawing tools | 88% | 8–13 |
-| Path operations, Pathfinder, Shape Builder, Live Paint | 85% | 4–8 |
-| Colour, swatches, gradients, patterns, mesh, recolor | 92% | 4–7 |
-| Strokes, brushes, width profiles | 90% | 8–15 |
-| Appearance, transparency, graphic styles, masks | 97% | 1–2 |
-| Live vector effects | 90% | 4–8 |
-| Raster effects (Effect Gallery) — [effects-parity.md](docs/effects-parity.md) | 55% | — |
-| 3D and Materials | ~35% | 30–55 |
-| Type core — [type-parity.md](docs/type-parity.md) | 83% | 14–19 |
-| Type advanced (CJK, spelling, Touch Type) | 60% | 20–28 |
-| Symbols, blends, envelopes, Repeat, perspective | 90% | 4–7 |
-| Image Trace, graphs, image tools | 78% | 5–8 |
-| Layers, artboards, document setup | 82% | 5–8 |
-| View & navigation | 80% | 9–14 |
-| Guides, grids, smart guides, snapping | 80% | 4–7 |
-| File formats — [file-format-parity.md](docs/file-format-parity.md) | 75% | 10–20 |
-| Export for Screens, Asset Export, slices | 87% | 2–4 |
-| Print, colour management, separations | 80% | 2–4 |
-| Automation (Actions, Variables, scripting) | 80% | 8–14 |
-| UI chrome (panels, Properties, preferences) | 80% | 13–20 |
-| Libraries, Links, Package | 82% | 2–3 |
+| Selection, transform & align | 93.3% | 3–6.5 |
+| Drawing tools | 92.2% | 6–11 |
+| Path operations, Pathfinder, Shape Builder, Live Paint | 92.3% | 4–8.5 |
+| Colour, swatches, gradients, patterns, mesh, recolor | 95% | 4–7.5 |
+| Strokes, brushes, width profiles | 95.5% | 4–9 |
+| Appearance, transparency, graphic styles, masks | 99% | 1.5–3.5 |
+| Live vector effects | 93% | 2–5 |
+| Raster effects (Effect Gallery) — [effects-parity.md](docs/effects-parity.md) | 40% | 25–30 |
+| 3D and Materials | 67.5% | 20–37 |
+| Type core — [type-parity.md](docs/type-parity.md) | 91% | 9–15 |
+| Type advanced (CJK, spelling, Touch Type) | 76.5% | 11–20 |
+| Symbols, blends, envelopes, Repeat, perspective | 97% | 3–7 |
+| Image Trace, graphs, image tools | 83.5% | 6–13 |
+| Layers, artboards, document setup | 89.5% | 3–6 |
+| View & navigation | 87% | 5–9 |
+| Guides, grids, smart guides, snapping | 91.5% | 2.5–4.5 |
+| File formats — [file-format-parity.md](docs/file-format-parity.md) | 87% | 10–19 |
+| Export for Screens, Asset Export, slices | 90.5% | 4–9 |
+| Print, colour management, separations | 87.5% | 8–17 |
+| Automation (Actions, Variables, scripting) | 83% | 12–24 |
+| UI chrome (panels, Properties, preferences) | 85% | 11–17 |
+| Libraries, Links, Package | 84.8% | 5–9 |
 | Generative AI | 0% | 30–60 |
 
 Weights, evidence and the missing items per area: [target-app-parity.md](docs/target-app-parity.md#feature-areas).
@@ -99,6 +117,7 @@ Weights, evidence and the missing items per area: [target-app-parity.md](docs/ta
 | Spanish | `es` | full | 100% |
 | Hindi | `hi` | catalog complete; machine-assisted draft, native review pending | complete under the scanner |
 | Gujarati | `gu` | 4,673 contributor-reviewed catalog rows; 11 corrections applied to the 387 additions | menus, dialogs, status and error messages (messages machine-assisted, review pending) |
+| Tamil | `ta` | catalog complete under the translation tests; AI-assisted, reviewed by native speakers in the running app | menus, dialogs, tooltips, status and error messages |
 | Arabic | `ar` | 12,865 catalog rows, not reviewed by a native speaker; the window layout stays left to right | menus, dialogs, tooltips, status and error messages |
 | French | `fr` | full | 100% |
 | Portuguese (Brazil) | `pt-br` | full | 100% |
@@ -119,11 +138,14 @@ Ranked; detail in [docs/roadmap.md](docs/roadmap.md) and [docs/gaps.md](docs/gap
 1. **Interaction-fidelity pass** (G1), tool by tool from [ui-parity.md](docs/ui-parity.md): 60–90 h.
 2. **`.ai` files from real users** (G9): layer structure, guides, speed: 10–20 h.
 3. **Launch and stability on real machines** (G10): 20–35 h.
-4. **Core-tool correctness** (G11: the unit preference reverting to points, #864, SVG export units fixed; a Transform effect in a fill's or stroke's own effects (#5221, #885), Shape Builder regions and Asset Export borders are fixed): 6–13 h.
+4. **Core-tool correctness** (G11: SVG export units (#864), a Transform effect in a fill's or stroke's own effects (#5221, #885), Shape Builder regions and Asset Export borders are fixed): 6–13 h.
 5. **Then:** type core and advanced type (G4), the Illustrator 2026 additions (G13), 3D (G3). The Effect Gallery's filter thumbnails and in-dialog preview are in (G2).
 
 ## Progress log
 
+- 2026-12-12: Type > Create Font maps artboards to Unicode characters, fits margins to visible outlines, suggests kerning pairs from sample text, previews spacing and kerning, and exports TTF, OTF, WOFF, WOFF2, SVG and UFOZ files.
+
+- 2026-12-11: `vectorcraft-cli convert --compress` writes smaller native `.vectorcraft` and `.drawcraft` files that open normally in VectorCraft. Omit the flag for text diffs (#3628). Headline numbers unchanged.
 - 2026-12-05: Window › Swatch Strip shows a None chip and the document's color swatches as a strip of chips that wraps to the panel's room: docked on the window's bottom edge it runs across in one line, and in a dock column or a narrow floating window it runs down. A click sets the fill and a right-click or Alt-click sets the stroke (#10951). A VectorCraft addition: headline numbers unchanged.
 - 2026-12-05: Cut jobs for vinyl cutters and pen plotters: `cut.preview` gives the toolpaths of the selected paths laid out on the media (position, scale, rotation, mirror, copies), cut inner paths first and then the nearest path next, with their length, the head-up moves and a time estimate, and `cut.export` writes the job as an HP-GL or GP-GL file. Both check the layout against the media size, passes and overcut a machine takes, and neither changes the document. A VectorCraft addition: headline numbers unchanged.
 - 2026-12-06: File › Cut… sets up a cut job for the selected paths: a machine from a list of generic HP-GL and GP-GL cutters and Graphtec and Silhouette models, its language and tool, speed, force and blade offset where the machine's language sets them, passes, overcut, the layout and the media size. The dialog draws the toolpaths on the media as the settings change, with lengths, time, warnings and the reason a setting is refused; Export Cut File writes the program, Dry Run shows it as text (`cut.dryRun`), up to its first 500 lines with a note of how many more there are, and each machine's tool settings are remembered. Silhouette cutters get their own GP-GL dialect, and `cut.machines` lists the machines. A VectorCraft addition: headline numbers unchanged.
@@ -137,6 +159,7 @@ Ranked; detail in [docs/roadmap.md](docs/roadmap.md) and [docs/gaps.md](docs/gap
 - 2026-12-07: Cut jobs write DMPL too: `language: "dmpl"` and the Generic DMPL cutter in `cut.machines` and File › Cut… export the toolpaths in 0.001 in steps with `y` up from the media's bottom edge, as HP-GL export measures it, and the travel counts the closing move back to the origin. A VectorCraft addition: headline numbers unchanged.
 - 2026-12-07: Cut job order past its work budgets: the 2026-12-05 cut jobs line says inner paths are cut first and then the nearest path next. Finding which paths lie inside others stops after 200 million box and point comparisons, with a warning. Picking the nearest next path has a budget of 200 million paths weighed, one for each path free to cut at each pick, and stops with a warning when the next pick would go past it. When picking stops, the rest of the paths are cut in the order they came in, each still after the paths inside it. When finding the paths inside others stops, every path is cut in the order it came in, so an outer shape can be cut before its holes. Docs only: headline numbers unchanged.
 - 2026-12-04: Raster Settings OK edits the objects selected when the dialog opened. It keeps the dialog open with the reason if its document is not active, was reverted or had an Undo, a Redo or a canceled edit that put back an earlier state, if a target was changed, deleted, locked or hidden, if another edit is in progress, or if the change is refused. Headline numbers unchanged.
+- 2026-12-11: PDF export and PDF-compatible saves write small raster effect images faster. The PDF keeps the same effect pixels (#9218). Headline numbers unchanged.
 - 2026-12-04: Paste from CAD apps: on Windows, Paste reads the enhanced metafile CAD and office apps copy as vector art, and a `.dxf`, `.dwg` or HP-GL plot file copied in a file manager pastes as its drawing through the new command `clipboard.importCad` (#10819). Headline numbers unchanged.
 
 - 2026-12-03: View › Show Curvature Comb (`view.curvatureComb`) draws the curvature comb of the selected paths and compound paths: teeth along the normal as long as the curvature, and a line through their tips that starts again where the path turns back on itself at a cusp, a straight segment included (#10659). Headline numbers unchanged.
@@ -161,6 +184,7 @@ Ranked; detail in [docs/roadmap.md](docs/roadmap.md) and [docs/gaps.md](docs/gap
 - 2026-11-05: Release Type on a Path joins the Type Tools add-on (Object › Plug-ins › Type Tools): each selected type on a path splits into point type with the same text and attributes, on one straight line starting where its first character sat, and the plain path it was set on, with its exact shape and place in the stacking order and no paint; or keeps only the path or only the text, optionally leaving the original. A dialog with Preview, one undo step (`addon.type.releasePath`, #5532). A VectorCraft addition: headline numbers unchanged.
 - 2026-11-14: Unit Converter add-on (Object › Plug-ins › Unit Converter): a panel with one field per unit (pt, picas, in, mm, cm, px, ft & in, m, yd, ft, Q, Ha) where a length typed in any field updates the others as it is typed; From Selection reads the selection's width or height, Apply sets it as one undo step, and each field copies its value with or without the unit (`addon.units.convert`, `addon.units.selectionSize`, #5528). A VectorCraft addition: headline numbers unchanged.
 - 2026-11-04: New Document: the units chosen in Preset Details now belong to the chosen document, as the pane's options are listed for the selected preset; the chosen card shows them, every other Recent and Saved card keeps the units its document or preset was made in, and the built-in tabs still follow the chosen units, so switching between inches and millimetres no longer restyles every recent template. Scores and estimates unchanged.
+- 2026-12-08: New Document: Print lists JIS B4 (257 × 364 mm) and JIS B5 (182 × 257 mm), and the ISO sizes are named B4 (ISO) and B5 (ISO), as in the Print dialog; scripts and saved steps that name B4 or B5 still get the ISO sizes (part of #11386). Scores and estimates unchanged.
 - 2026-11-14: Packaging Tools add-on (Object › Plug-ins › Packaging Tools): fold line roles for dielines (Cut, Crease, Partial Cut, Perforation), each carried by the swatch on a path's top stroke through a per-document role table that native files keep; PDF prints a role line on its swatch's separation when that swatch is a spot color, as the default role swatches are, and SVG, DXF and HP-GL keep the stroke's color. Make Cut Line, Make Crease Line, Make Partial Cut Line and Make Perforation Line give the selected paths a role, overprinting by default, and make a missing role swatch; the Fold Lines panel counts each role in the selection or the document, and its Role Swatches… picks another swatch for a role (`addon.packaging.setRole`, `addon.packaging.roles`, `addon.packaging.setRoleSwatch`). A VectorCraft addition: headline numbers unchanged.
 - 2026-11-16: Check Fold Lines in the Packaging Tools add-on (Object › Plug-ins › Packaging Tools, and the Fold Lines panel's Check button): the fold lines of the selection or the document are split into blanks, panels and hinges (cut lines bound the material, and creases, partial cuts and perforations divide it into panels), and 15 kinds of issue are listed, errors and warnings, each naming its lines: cut lines that enclose nothing or end loose, gaps closed within a tolerance, a cut on top of a crease, duplicate lines, creases that end inside a panel, divide nothing, lie outside the blank or are not straight, gaps too narrow to map, fold lines in a hole, panels joined by no crease, and fold lines on a non-printing layer. The panel lists the issues in the interface language; clicking one selects its lines (`addon.packaging.check`). A VectorCraft addition: headline numbers unchanged.
 - 2026-11-16: Fold Preview in the Packaging Tools add-on (Object › Plug-ins › Packaging Tools, and the Fold Lines panel's Fold Preview button): a window that folds the document's blank into its 3D shape about its largest panel, or the panel double-clicked, with the printed art on the outside of each panel (fold lines and non-printing layers left out, unless Show Fold Lines is on) and the board's inside color on the back. Creases and perforations fold 90° away from the print and partial cuts 90° toward it; a Fold slider goes from flat to folded, and the view turns by dragging and the arrow keys, zooms, moves and takes a perspective and seven view presets. The status line says when a joint does not close or two panels pass through each other (`addon.packaging.fold`, `ui.foldPreview`). A VectorCraft addition: headline numbers unchanged.
@@ -286,6 +310,7 @@ The full earlier record of what landed is kept in [docs/roadmap.md](docs/roadmap
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-08 | minor | Tamil (`ta`): 11,075-row catalog (5,194 rows from the craft-i18n Tamil catalogs, the rest AI-assisted), reviewed in the running app by native speakers, with the 167 rows the European catalogs gained and the 13 rows main's tests asked for reviewed by a native speaker on 2026-12-08; Tamil font names in the desktop font list; the web fetches Noto Sans Tamil when the interface needs it; scores and estimates unchanged |
 | 2026-11-26 | minor | Show Missing Links in View and the Links panel marks missing linked images and placed documents on the canvas; the link watcher scans them in the background, so turning it on never waits on a file; transient overlays stay out of artwork, export and undo history; command API controls and lists markers (#5547). Scores and estimates unchanged. |
 | 2026-11-20 | minor | Color conversion indexes global swatch bases and linked-paint lookups (#8804); scores, estimates and measured budgets unchanged. |
 | 2026-11-22 | minor | Upcoming: the G11 item names what is left, the unit preference reverting to points (#864; SVG export units are fixed) and a Transform effect in a fill's or stroke's own effects (#885), instead of Shape Builder regions and Asset Export borders, which are fixed (#937, #983 / #1037); its estimate follows docs/roadmap.md and docs/gaps.md, 8–15 → 6–13 h, #8314. The Essentials readiness row's Shape Builder item names what its 4–8 h still covers (checking #937's fix on the reporter's file, still unconfirmed). Headline numbers unchanged. |

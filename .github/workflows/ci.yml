@@ -24,17 +24,40 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # On a push to main, waits until this run may start, or ends it when a newer commit supersedes it.
+  # The two gate calls below share this turn, so a commit's tests run together or not at all. Other
+  # events skip it.
+  turn:
+    permissions:
+      contents: read
+    uses: storytold/craft-common-actions/.github/workflows/main-ci-turn.yml@main
+
   gate:
-    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
+    needs: turn
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+    # `cache-replace` below needs `actions: write` to delete cache entries. Of gate.yml's jobs that
+    # run here, only `cache replace` inherits it; the others set their own permissions.
+    permissions:
+      contents: read
+      actions: write
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      # The `turn` job above waits instead.
+      main-ci-interval-minutes: 0
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       # A cold build of every shard's tests (the nightly run, or any run after a toolchain or
       # lockfile change) took 90 minutes to reach its last three steps on 2026-11-27 and was
       # canceled there; with those steps and the save it needs about two hours.
       timeout-minutes: 150
+      # A test shard's command stops after 90 minutes, and its log lists the processes still running
+      # a minute before. A shard runs the archived tests and compiles only xtask. From 2026-12-17 to
+      # 2026-12-19 no passing shard took more than 59 minutes, except one that waited 99 minutes on
+      # a stalled download. The build and lint jobs keep the 150 minutes above.
+      shard-gate-timeout-minutes: 90
       # The gate's test binaries carry no debug info and no symbols (CARGO_PROFILE_TEST_DEBUG=0,
       # CARGO_PROFILE_TEST_STRIP=symbols), as photocraft's do: linking ~100 test binaries with line
       # tables ran the hosted runner out of resources, and it stopped mid-link with "received a
@@ -46,19 +69,21 @@ jobs:
       # The `build (<os>)` job builds every shard's tests with one cargo command, which compiles
       # vectorcraft-engine's and vectorcraft-ui-egui's library test harnesses one at a time and
       # alone (xtask/src/rustc_lock.rs), and writes one nextest archive per shard with that shard's
-      # test binaries (`cargo xtask ci archive`), then runs the doctests and the tests
-      # built without the bundled fonts (`cargo xtask ci after-archive`), whose second build of the
-      # workspace crates the build job's cache entry keeps. Five test legs download their own archive and
+      # test binaries (`cargo xtask ci archive`), then runs the doctests from the same build
+      # (`cargo xtask ci doctests`). The test legs and the cache save wait for that job, so steps
+      # that need a build of their own run elsewhere. Five test legs download their own archive and
       # run it without building: shards 1 and 2 each run half of vectorcraft-ui-egui's tests, and
-      # shards 3 to 5 the tests of their own crates (xtask/src/shards.rs). The `lint (<os>)` leg
-      # runs the other `cargo xtask ci` steps beside them, with a dependency cache of its own.
+      # shards 3 to 5 the tests of their own crates (xtask/src/shards.rs). The `lint (<os>)` leg and
+      # the `font-tests` job below run the other `cargo xtask ci` steps beside them, each with a
+      # dependency cache of its own.
       # `gate (<os>)` passes when the build and every test leg that ran passed; `lint (<os>)` is a
       # check of its own.
       test-shards: 5
       shard-command: cargo xtask ci shard
       archive-command: cargo xtask ci archive
+      add-swap: true
       shard-archives: true
-      after-archive-command: cargo xtask ci after-archive
+      after-archive-command: cargo xtask ci doctests
       lint-command: cargo xtask ci checks
       # A pull request runs only the test shards whose crates its changes reach: the crates that
       # own a changed file or declare a read of it (`[package.metadata.craft] reads`), and every
@@ -75,10 +100,13 @@ jobs:
       # The dependency cache also keeps the compiled workspace crates and their library and binary
       # test executables (not the integration tests' executables), so a pull request's build
       # rebuilds only the crates its changes reach. Each main run's `build` job saves a rolling
-      # entry of its own, every build restores the newest one, and
-      # cache-prune.yml deletes the one it replaced after each attempt. The nightly run restores
-      # nothing and builds everything from source.
+      # entry of its own, and every build restores the newest one. With `cache-replace`, the gate's
+      # `cache replace` job deletes the entry it replaced as soon as the `build` job ends, so the
+      # branch does not hold two rolling entries while the test legs run; cache-prune.yml still runs
+      # after each attempt and deletes any entry that job missed. The nightly run restores nothing
+      # and builds everything from source.
       cache-workspace-crates: true
+      cache-replace: true
       cold-build: ${{ github.event_name == 'schedule' }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
@@ -90,15 +118,49 @@ jobs:
         **/fixtures/**
         crates/plugins/example-panel/**
 
+  # The tests that need builds of their own (`cargo xtask ci font-tests`): vectorcraft-text without
+  # its bundled fonts, and the text, CLI and PDF tests that read the fonts from a folder. The test
+  # archives compile the fonts in, so the two builds share only the dependencies. `select-tests`
+  # passes the pull request's selection, and the command runs nothing when that selects only some
+  # tests and the changes touch no fonts code.
+  font-tests:
+    needs: turn
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+    permissions:
+      contents: read
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      main-ci-interval-minutes: 0
+      # Same craft-fonts commit as the gate above and release.yml.
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      timeout-minutes: 120
+      # As in the gate above: no debug info, symbols or line tables.
+      dev-strip: true
+      dev-debug: "0"
+      # No wasm32 target: the gate's `lint` leg checks the wasm build.
+      targets: ""
+      # One leg without `test-shards`, whose result artifacts would replace those of the gate above.
+      command: cargo xtask ci font-tests
+      select-tests: true
+      # Its own dependency cache, apart from the gate above.
+      cache-name: font-tests
+      packages: >-
+        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+        libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+        libgl1-mesa-dev
+
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the
   # 10 GB cache limit and get the corpus, SonarCloud and Windows ARM64 entries evicted. This deletes
-  # the old entries when the `build` job starts saving (scripts/ci-clear-rolling-cache.py). When
-  # the job fails or is canceled, before its save or during it, this job fails too, so "Re-run
-  # failed jobs" runs it again beside the re-run build. The build starts after `gate / select legs`
-  # and a free runner. The script allows 180 minutes from its start for the build to start, then
-  # waits up to 160 minutes from the build's start. GitHub's 360-minute job limit can end this job
-  # before the script's deadlines expire when runner waits take too long.
+  # the old entries when the `build` job starts saving (craft-common-actions actions/cache-prune,
+  # `clear-rolling-on-save`). When the job fails or is canceled, before its save or during it, this
+  # job fails too, so "Re-run failed jobs" runs it again beside the re-run build. The build starts
+  # after `gate / select legs` and a free runner. The action waits up to `watch-minutes` from its
+  # own start for the build to start, then up to `watch-minutes` from the build's start for the save
+  # to finish, so `timeout-minutes` stays above twice `watch-minutes`.
   cold-cache-clear:
     name: cold cache clear
     if: github.event_name == 'schedule'
@@ -108,13 +170,20 @@ jobs:
       actions: write
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Delete the old rolling entries before the save
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci-clear-rolling-cache.py
+        uses: storytold/craft-common-actions/actions/cache-prune@main
+        with:
+          clear-rolling-on-save: '^gate / build \(ubuntu-'
+          # The rolling family of the gate's `build` job: its keys without the profile hash and the
+          # run and attempt numbers.
+          rolling-family: v2-rust-gate-crates-Linux-x64
+          # The same condition as the gate's `cache-save` for the build job.
+          cache-save: ${{ github.ref_name == github.event.repository.default_branch }}
+          # The build job's step with `continue-on-error: true` (craft-common-actions gate.yml).
+          tolerated-steps: Trim the cache entry to this build
+          # Longer than the gate's `timeout-minutes` above, so a build that runs to its limit still
+          # reaches its save.
+          watch-minutes: 160

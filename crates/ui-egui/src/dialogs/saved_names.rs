@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, ItemSource, Selection};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, CollectionEvent, ColumnSpec, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, ColumnSpec, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
@@ -76,6 +76,11 @@ impl NamesDraft {
         self.rows.iter().enumerate().filter(|(_, row)| !row.deleted).map(|(at, _)| at).collect()
     }
 
+    /// The first visible row, without preparing the full list.
+    fn first_visible(&self) -> Option<usize> {
+        self.rows.iter().position(|row| !row.deleted)
+    }
+
     /// The first picked row that is still in the list.
     fn selected(&self, selection: &Selection<usize>) -> Option<usize> {
         selection.items.iter().copied().find(|at| self.rows.get(*at).is_some_and(|row| !row.deleted))
@@ -123,7 +128,8 @@ impl DisplayOrder<usize> for Shown<'_> {
     }
 
     fn index_of(&self, key: &usize) -> Option<usize> {
-        self.at.iter().position(|row| row == key)
+        // NamesDraft::visible keeps the draft's ascending row order.
+        self.at.binary_search(key).ok()
     }
 
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
@@ -174,7 +180,7 @@ impl SavedNamesDialog {
 
     /// Picks the first row still in the list, or none when every row is deleted.
     fn reselect(&mut self) {
-        self.selection = self.draft.visible().first().map_or_else(Selection::default, |at| Selection::single(*at));
+        self.selection = self.draft.first_visible().map_or_else(Selection::default, Selection::single);
     }
 
     /// Shows the list and Delete over `draft`.
@@ -186,8 +192,10 @@ impl SavedNamesDialog {
         Row::new().show(ui, |ui, _| {
             Field::new(names.list).show(ui, |ui, _| {
                 let order = Shown { rows: &draft.rows, at: &visible };
-                let columns = vec![ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
+                // Let the list measure its names before the dialog assigns width to this row.
+                let columns = vec![ColumnSpec::new(NAME, Label::Empty, ColumnWidth::Content)];
                 let out = List::<usize>::new(names.list)
+                    .sizing(Sizing::Content)
                     .surface(SurfaceKind::Sunken)
                     .header(false)
                     .select(SelectMode::Single)
@@ -284,7 +292,7 @@ impl StackDialog for SavedNamesDialog {
             fields[format!("name{at}")] = json!(row.name);
             fields[format!("deleted{at}")] = json!(row.deleted);
         }
-        let selected = self.draft.selected(&self.selection).or_else(|| self.draft.visible().first().copied());
+        let selected = self.draft.selected(&self.selection).or_else(|| self.draft.first_visible());
         fields["selected"] = json!(selected.unwrap_or_default());
         Some(fields)
     }
@@ -369,6 +377,45 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_name_dialogs_paint_the_numbered_labels_in_full() {
+        use egui::epaint::Shape;
+
+        for (command, names) in
+            [("select.save", ["Selection 1", "Selection 2", "Selection 3"]), ("view.saved.new", ["Saved View 1", "Saved View 2", "Saved View 3"])]
+        {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            for name in names {
+                app.run(command, json!({"name": name})).unwrap();
+            }
+            if command == "select.save" {
+                crate::dialogs::edit_selection::open(&mut app).unwrap();
+            } else {
+                crate::dialogs::edit_views::open(&mut app).unwrap();
+            }
+
+            let ctx = app.ui_ctx.clone().unwrap();
+            let input =
+                || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), ..Default::default() };
+            crate::testing::app_frame(&mut app, &ctx, input());
+            let frame = crate::testing::app_frame(&mut app, &ctx, input());
+            let painted: Vec<String> = crate::tests_labels::painted_shapes(&frame.shapes)
+                .into_iter()
+                .filter_map(|(shape, transform, clip)| match shape {
+                    Shape::Text(text) if clip.contains_rect(transform * text.visual_bounding_rect()) => {
+                        Some(text.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr)).collect())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for label in names.into_iter().chain(["Delete"]) {
+                assert!(painted.iter().any(|text| text == label), "{command}: expected the full painted label {label:?}");
+            }
+        }
+    }
 
     struct SavedFile(std::path::PathBuf);
 

@@ -4,6 +4,8 @@
 //! runs `addon.select.byArtboards` with the relation chosen; Select by Link Status
 //! ([`link_status`], #5526); and Edit Points Only ([`points_only`]).
 
+use std::collections::HashSet;
+
 use craft::behavior::{Selection, keyed};
 use craft::i18n::Folder;
 use craft::i18n::matcher::Matcher;
@@ -78,6 +80,8 @@ pub(crate) struct ArtboardsDialog {
     pub(crate) fields: Fields,
     /// Each artboard's name and size text, read when the dialog opened.
     rows: Vec<(String, String)>,
+    /// Search text, folding rules and the matching row indices for the opening rows.
+    visible: Option<(String, Folder, Vec<usize>)>,
     /// The artboard a double click asked to fit in the window, for [`pump`].
     go_to: Option<usize>,
 }
@@ -93,15 +97,15 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         })
         .unwrap_or_default();
     let fields = Fields { artboards: vec![app.view().map_or(0, |v| v.artboard)], relation: "overlap".into(), search: String::new() };
-    app.dialogs().ok_or("no window")?.with(|host| host.open(ArtboardsDialog { fields, rows, go_to: None }));
+    app.dialogs().ok_or("no window")?.with(|host| host.open(ArtboardsDialog { fields, rows, visible: None, go_to: None }));
     Ok(json!({ "dialog": KIND }))
 }
 
 /// The indices of `names` the search `query` finds, in the language `folder` folds for (all of them
 /// for an empty query).
-pub(crate) fn shown(names: &[String], query: &str, folder: &Folder) -> Vec<usize> {
+pub(crate) fn shown<S: AsRef<str>>(names: impl IntoIterator<Item = S>, query: &str, folder: &Folder) -> Vec<usize> {
     let matcher = Matcher::new(folder, query);
-    names.iter().enumerate().filter(|(_, name)| matcher.score(name).is_some()).map(|(i, _)| i).collect()
+    names.into_iter().enumerate().filter(|(_, name)| matcher.score(name.as_ref()).is_some()).map(|(i, _)| i).collect()
 }
 
 /// Select All (`on`) or None: choose every row `shown`, or none of them. Rows the search hides
@@ -112,6 +116,7 @@ pub(crate) fn choose_shown(chosen: &mut Vec<usize>, shown: &[usize], on: bool) {
         chosen.sort_unstable();
         chosen.dedup();
     } else {
+        let shown: HashSet<_> = shown.iter().copied().collect();
         chosen.retain(|i| !shown.contains(i));
     }
 }
@@ -119,6 +124,7 @@ pub(crate) fn choose_shown(chosen: &mut Vec<usize>, shown: &[usize], on: bool) {
 /// The artboards chosen once the list reports `selected` of the rows `shown`: those chosen and
 /// hidden by the search stay, the shown ones are the list's.
 pub(crate) fn merge_chosen(chosen: &[usize], shown: &[usize], selected: &[usize]) -> Vec<usize> {
+    let shown: HashSet<_> = shown.iter().copied().collect();
     let mut merged: Vec<usize> = chosen.iter().copied().filter(|i| !shown.contains(i)).chain(selected.iter().copied()).collect();
     merged.sort_unstable();
     merged.dedup();
@@ -138,10 +144,10 @@ impl StackDialog for ArtboardsDialog {
     }
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Fields>> {
-        let ArtboardsDialog { fields, rows, go_to } = self;
+        let ArtboardsDialog { fields, rows, visible, go_to } = self;
         let can = !fields.artboards.is_empty();
         let shown = FormDialog::new(label(tl!("Select by Artboards")), Bind::bound(fields)).ok_enabled(can).show(ui, |ui, _, fields| {
-            body(ui, fields, rows, go_to);
+            body(ui, fields, rows, visible, go_to);
             !fields.artboards.is_empty()
         });
         finished(shown)
@@ -161,15 +167,20 @@ impl StackDialog for ArtboardsDialog {
 }
 
 /// The dialog's rows: the search, the artboards, Select All / None with the count, and the relation.
-fn body(ui: &mut Ui, fields: &mut Fields, rows: &[(String, String)], go_to: &mut Option<usize>) {
-    let names: Vec<String> = rows.iter().map(|(name, _)| name.clone()).collect();
+fn body(ui: &mut Ui, fields: &mut Fields, rows: &[(String, String)], visible: &mut Option<(String, Folder, Vec<usize>)>, go_to: &mut Option<usize>) {
     TextField::search(label(tl!("Search artboards")), Bind::bound(&mut fields.search)).show(ui);
-    let visible = shown(&names, &fields.search, &Env::of(ui).folder());
-    let on: Vec<usize> = fields.artboards.iter().copied().filter(|i| visible.contains(i)).collect();
+    let folder = Env::of(ui).folder();
+    if visible.as_ref().is_some_and(|(query, folding, _)| query != &fields.search || *folding != folder) {
+        *visible = None;
+    }
+    let (_, _, visible) =
+        visible.get_or_insert_with(|| (fields.search.clone(), folder, shown(rows.iter().map(|(name, _)| name.as_str()), &fields.search, &folder)));
+    let visible = visible.as_slice();
+    let on: Vec<usize> = fields.artboards.iter().copied().filter(|i| visible.binary_search(i).is_ok()).collect();
     let lead = on.last().copied();
     let mut selection = Selection::new(on, lead, lead);
     let widest = rows.len().to_string();
-    let source = keyed(&visible, |i| *i);
+    let source = keyed(visible, |i| *i);
     let out = List::<usize>::new(label(tl!("Select by Artboards")))
         .select(SelectMode::Multi)
         .allow_empty(true)
@@ -188,13 +199,13 @@ fn body(ui: &mut Ui, fields: &mut Fields, rows: &[(String, String)], go_to: &mut
             *go_to = Some(i);
         }
     }
-    fields.artboards = merge_chosen(&fields.artboards, &visible, &selection.items);
+    fields.artboards = merge_chosen(&fields.artboards, visible, &selection.items);
     Row::new().show(ui, |ui, _| {
         if Button::new(label(tl!("Select All"))).show(ui).clicked() {
-            choose_shown(&mut fields.artboards, &visible, true);
+            choose_shown(&mut fields.artboards, visible, true);
         }
         if Button::new(label(tl!("None"))).show(ui).clicked() {
-            choose_shown(&mut fields.artboards, &visible, false);
+            choose_shown(&mut fields.artboards, visible, false);
         }
         // Rows hidden by the search stay chosen: the count says how many are.
         let count =

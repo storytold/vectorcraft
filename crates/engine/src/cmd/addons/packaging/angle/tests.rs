@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use super::{KEY, fold_angles, own_angle};
+use super::{FOLD_ANCESTRY_SCANS, KEY, fold_angles, own_angle};
 use crate::*;
 
 const SET: &str = "addon.packaging.setFoldAngle";
@@ -51,7 +51,8 @@ fn tray(s: &mut Session) -> (u64, Vec<u64>) {
 /// its outline's points (absolute moves and lines only) is above the base.
 fn top_wall(p: &Value) -> bool {
     let d = p["outline"].as_str().unwrap();
-    let n: Vec<f64> = d.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).filter_map(|t| t.parse().ok()).collect();
+    let parts = d.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'));
+    let n: Vec<f64> = parts.filter(|t| !t.is_empty()).map(|t| t.parse().unwrap()).collect();
     let ys = n.iter().skip(1).step_by(2).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &t| (lo.min(t), hi.max(t)));
     (ys.0 + ys.1) / 2.0 < 140.0
 }
@@ -158,6 +159,47 @@ fn set_fold_angle_is_dimmed_without_a_line_it_can_change() {
     assert_eq!(r["scope"].as_str(), Some("document"), "{r}");
     assert_eq!(r["roles"][1]["count"].as_u64(), Some(4), "{r}");
     assert_eq!((r["foldLines"].as_u64(), &r["foldAngle"], r["ownAngles"].as_u64()), (Some(0), &Value::Null, Some(0)), "{r}");
+}
+
+#[test]
+fn ordinary_top_level_paths_do_not_scan_fold_ancestry() {
+    let mut s = session();
+    let ids: Vec<u64> = (0..8).map(|y| path(&mut s, &format!("M10 {y} L50 {y}"))).collect();
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects.len(), ids.len());
+    FOLD_ANCESTRY_SCANS.set(0);
+
+    let enabled = find_command(SET).unwrap().enabled;
+    assert_eq!(enabled(&s).unwrap_err(), super::NO_FOLD_LINE);
+    assert_eq!(FOLD_ANCESTRY_SCANS.get(), 0, "an ordinary selection needs no fold ancestry scan");
+}
+
+#[test]
+fn a_legacy_fold_swatch_without_a_definition_still_enables_the_menu() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = session();
+    let id = path(&mut s, "M10 10 L50 50");
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let enabled = find_command(SET).unwrap().enabled;
+    assert_eq!(enabled(&s).unwrap_err(), super::NO_FOLD_LINE);
+
+    s.edit("Add legacy crease stroke", |d, _| {
+        let stroke = Paint::Solid { color: Color::rgb8(0, 255, 255), swatch: Some("Crease".into()), tint: 1.0 };
+        d.node_mut(NodeId(id)).unwrap().appearance.set_stroke(stroke);
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.doc().unwrap().doc.swatch("Crease").is_none());
+    assert_eq!(enabled(&s), Ok(()));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(enabled(&s).unwrap_err(), super::NO_FOLD_LINE);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(enabled(&s), Ok(()));
+    let result = s.execute(SET, &json!({"angle": 35})).unwrap();
+    assert_eq!((&result["ids"], result["changed"].as_u64()), (&json!([id]), Some(1)));
+    assert_eq!(stored(&s, id).as_deref(), Some("35"));
 }
 
 #[test]

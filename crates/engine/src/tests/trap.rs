@@ -153,20 +153,54 @@ fn out_of_range_and_unreadable_numbers_are_refused() {
         (json!({"tintReduction": false}), "`tintReduction` must be a number, not false"),
         (json!({"trapsWithProcessColor": "yes"}), "`trapsWithProcessColor` must be true or false"),
         (json!({"reverseTraps": 1}), "`reverseTraps` must be true or false"),
+        (json!({"thickness": null}), "`thickness` must be a number, not null"),
+        (json!({"reverseTraps": null}), "`reverseTraps` must be true or false"),
     ] {
         let r = s.execute("object.pathfinder.trap", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{p}: {r:?}");
     }
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
-    // Null keeps the default thickness, 0.25 pt; a thickness with a unit is read as a distance.
-    let r = s.execute("object.pathfinder.trap", &json!({"thickness": null, "reverseTraps": null, "tintReduction": 100})).unwrap();
+    // Left out, the thickness is the default, 0.25 pt; a thickness with a unit is read as a distance.
+    let r = s.execute("object.pathfinder.trap", &json!({"tintReduction": 100})).unwrap();
     let bb = traps(&s, &r)[0].geometric_bounds().unwrap();
     assert!(near(bb.x1, 50.25), "{bb:?}");
     s.execute("edit.undo", &json!({})).unwrap();
     let r = s.execute("object.pathfinder.trap", &json!({"thickness": "0.1 in", "tintReduction": 100})).unwrap();
     let bb = traps(&s, &r)[0].geometric_bounds().unwrap();
     assert!(near(bb.x1, 57.2), "{bb:?}");
+}
+
+#[test]
+fn hidden_objects_inside_a_selected_group_make_no_traps() {
+    let (mut s, a, b) = abutting();
+    let g = NodeId(s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    s.edit("hide", |d, _| {
+        if let Some(n) = d.node_mut(a) {
+            n.visible = false;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo_len = s.doc().unwrap().history.undo.len();
+    // The hidden yellow rectangle does not print, so the blue one has nothing to trap with.
+    let e = s.execute("object.pathfinder.trap", &json!({"thickness": 4, "tintReduction": 100})).unwrap_err().to_string();
+    assert!(e.contains("two or more objects"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
+    // Shown again, it traps with its neighbor.
+    s.edit("show", |d, _| {
+        if let Some(n) = d.node_mut(a) {
+            n.visible = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+    let r = s.execute("object.pathfinder.trap", &json!({"thickness": 4, "tintReduction": 100})).unwrap();
+    assert_eq!(traps(&s, &r).len(), 1);
 }
 
 #[test]

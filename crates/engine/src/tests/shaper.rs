@@ -1,7 +1,7 @@
 use crate::*;
 use craft_geom::{Point, Shape as _};
 use serde_json::json;
-use vectorcraft_doc::shaper::{FILL_PREFIX, SOURCES, STROKE_PREFIX};
+use vectorcraft_doc::shaper::{FILL_PREFIX, FaceEdit, SOURCES, STROKE_PREFIX};
 use vectorcraft_doc::{LiveShape, Node};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -236,6 +236,90 @@ fn shaper_face_paint_survives_source_edits_and_expand_discards_only_sources() {
     assert!(node(&s, g).extras().shaper.is_none());
     assert!(s.doc().unwrap().doc.node(a).is_none());
     assert_eq!(fill(&s, g, 75.0, 50.0).as_deref(), Some("#00ff00"));
+}
+
+#[test]
+fn mesh_create_refuses_live_shaper_output_until_expanded() {
+    let mut s = session();
+    rectangle(&mut s, 0.0, "#ff0000");
+    rectangle(&mut s, 50.0, "#0000ff");
+    let group = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
+    let output = |prefix: &str| {
+        node(&s, group).children().unwrap().iter().find(|n| n.name.as_deref().is_some_and(|name| name.starts_with(prefix))).unwrap().id
+    };
+    let face = output(FILL_PREFIX);
+    let edge = output(STROKE_PREFIX);
+    let plain = rectangle(&mut s, 250.0, "#00ff00");
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+
+    let attempted = s.execute("object.mesh.create", &json!({"ids": [face.0], "rows": 1, "cols": 1}));
+    assert_eq!(s.doc().unwrap().doc, before, "a refused conversion must keep the live appearance");
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert!(attempted.unwrap_err().to_string().contains("expand the Shaper group first"));
+
+    let result = s.execute("object.mesh.create", &json!({"ids": [face.0, edge.0, plain.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(node(&s, group), before.node(group).unwrap());
+    assert_eq!(result["ids"], json!([plain.0]));
+    let skipped = result["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 2);
+    for id in [face, edge] {
+        assert!(skipped.iter().any(|skip| skip["id"] == id.0 && skip["reason"] == result["warning"]));
+    }
+    assert_eq!(s.doc().unwrap().selection.objects, [plain]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    s.execute("shaper.expand", &json!({"id": group.0})).unwrap();
+    let result = s.execute("object.mesh.create", &json!({"ids": [face.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(result["ids"], json!([face.0]));
+    assert!(matches!(node(&s, face).kind, NodeKind::Mesh(_)));
+}
+
+#[test]
+fn mesh_create_refuses_grouped_shaper_output_until_expanded() {
+    let mut s = session();
+    rectangle(&mut s, 0.0, "#ff0000");
+    rectangle(&mut s, 50.0, "#0000ff");
+    let shaper = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
+    let face = node(&s, shaper).children().unwrap().iter().find(|n| n.name.as_deref().is_some_and(|name| name.starts_with(FILL_PREFIX))).unwrap().id;
+    s.execute("select.set", &json!({"ids": [face.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().doc.parent_of(face), Some(group));
+    assert_eq!(s.doc().unwrap().doc.parent_of(group), Some(shaper));
+    let before = s.doc().unwrap().doc.clone();
+
+    let attempted = s.execute("object.mesh.create", &json!({"ids": [face.0], "rows": 1, "cols": 1}));
+    assert!(s.doc().unwrap().doc == before, "grouping must preserve the protection of live output");
+    assert!(attempted.unwrap_err().to_string().contains("expand the Shaper group first"));
+
+    s.execute("shaper.expand", &json!({"id": shaper.0})).unwrap();
+    let result = s.execute("object.mesh.create", &json!({"ids": [face.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(result["ids"], json!([face.0]));
+    assert!(matches!(node(&s, face).kind, NodeKind::Mesh(_)));
+}
+
+#[test]
+fn mesh_create_skips_shaper_sources_until_released() {
+    let mut s = session();
+    let source = rectangle(&mut s, 0.0, "#ff0000");
+    rectangle(&mut s, 50.0, "#0000ff");
+    let group = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
+    let plain = rectangle(&mut s, 250.0, "#00ff00");
+    let live = node(&s, group).clone();
+
+    let result = s.execute("object.mesh.create", &json!({"ids": [source.0, plain.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(node(&s, group), &live);
+    assert_eq!(result["ids"], json!([plain.0]));
+    assert_eq!(result["skipped"][0]["id"], source.0);
+    assert_eq!(result["skipped"][0]["reason"], result["warning"]);
+    assert!(result["warning"].as_str().unwrap().contains("remove the source from the Shaper group first"));
+
+    s.execute("shaper.releaseSource", &json!({"source": source.0})).unwrap();
+    let result = s.execute("object.mesh.create", &json!({"ids": [source.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(result["ids"], json!([source.0]));
+    assert!(matches!(node(&s, source).kind, NodeKind::Mesh(_)));
 }
 
 /// Send to Back on a Shaper Group's face sends it to the bottom of the shown art: the group's
@@ -723,6 +807,123 @@ fn shaper_joined_outline_keeps_its_stroke_paint_after_source_edits() {
     }
 }
 
+/// The shown face of Shaper Group `g` at a point.
+fn face(s: &Session, g: NodeId, x: f64, y: f64) -> NodeId {
+    node(s, g)
+        .children()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|n| {
+            n.name.as_deref().is_some_and(|n| n.starts_with(FILL_PREFIX))
+                && n.path_data().is_some_and(|p| p.to_bezpath().winding(Point::new(x, y)) != 0)
+        })
+        .unwrap()
+        .id
+}
+fn face_edits(s: &Session, g: NodeId) -> Vec<FaceEdit> {
+    node(s, g).extras().shaper.as_deref().unwrap().faces.clone()
+}
+fn move_source(s: &mut Session, id: NodeId, dx: f64) {
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.move", &json!({"dx": dx, "dy": 0})).unwrap();
+}
+
+/// Repainting a merged face after an original shape moved changes the edit each of its parts has, in
+/// one undo step: the parts keep the shape they take their opacity from, also when the file holds a
+/// second edit for each part that lacks it.
+#[test]
+fn shaper_repaint_after_a_source_move_keeps_one_edit_for_each_face() {
+    let mut s = session();
+    rectangle(&mut s, 0.0, "#ff0000");
+    let b = rectangle(&mut s, 50.0, "#0000ff");
+    s.execute("object.setProps", &json!({"ids": [b.0], "opacity": 50})).unwrap();
+    // The merge starts in the right shape, so the face takes its opacity.
+    let g = scribble(&mut s, &[[125.0, 20.0], [75.0, 35.0], [25.0, 50.0], [75.0, 65.0]]);
+    assert_eq!(face_edits(&s, g).len(), 3);
+    move_source(&mut s, b, 10.0);
+    let before = face_edits(&s, g);
+    let undo = s.doc().unwrap().history.undo.len();
+
+    let merged = face(&s, g, 80.0, 50.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [merged.0]})).unwrap();
+    let repainted = face_edits(&s, g);
+    assert_eq!(repainted.len(), 3, "{repainted:?}");
+    assert!(repainted.iter().all(|e| e.paint_source == Some(1) && e.merge == before[0].merge && !e.erase), "{repainted:?}");
+    assert_eq!(fill(&s, g, 80.0, 50.0).as_deref(), Some("#00ff00"));
+    assert_eq!(node(&s, face(&s, g, 80.0, 50.0)).opacity, 0.5);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(face_edits(&s, g), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(face_edits(&s, g), repainted);
+
+    // A file with a second edit for each part, which lacks the paint source.
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(g).unwrap();
+    let spec = n.extras_if_any().unwrap().shaper.as_mut().unwrap();
+    for mut second in repainted {
+        second.selector.anchor.x += 0.01;
+        second.paint_source = None;
+        spec.faces.push(second);
+    }
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    assert_eq!(back.layers, s.doc().unwrap().doc.layers);
+    s.doc_mut().unwrap().doc = std::sync::Arc::new(back);
+    assert_eq!(face_edits(&s, g).len(), 6);
+    let merged = face(&s, g, 80.0, 50.0);
+    s.execute("paint.setFill", &json!({"color": "#ffff00", "ids": [merged.0]})).unwrap();
+    let repainted = face_edits(&s, g);
+    assert_eq!(repainted.len(), 6, "{repainted:?}");
+    assert!(repainted.iter().all(|e| e.paint_source == Some(1)), "{repainted:?}");
+    assert_eq!(fill(&s, g, 80.0, 50.0).as_deref(), Some("#ffff00"));
+    assert_eq!(node(&s, face(&s, g, 80.0, 50.0)).opacity, 0.5);
+}
+
+/// A Shaper Group of a wide red bar crossed by a tall one, whose fill is erased → (tall bar, group).
+fn crossed_bars(s: &mut Session) -> (NodeId, NodeId) {
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": []})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 100, "width": 280, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": []})).unwrap();
+    let tall = s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 100, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    (NodeId(tall), scribble(s, &[[120.0, 60.0], [180.0, 70.0], [130.0, 80.0], [170.0, 90.0]]))
+}
+
+/// A repaint keeps the edit of a hidden face that applies to the painted one only as the nearest: the
+/// hidden face shows its own paint again when it reappears.
+#[test]
+fn shaper_repaint_keeps_the_paint_of_a_hidden_face_with_the_same_sources() {
+    let mut s = session();
+    let (tall, g) = crossed_bars(&mut s);
+    let right = face(&s, g, 240.0, 150.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [right.0]})).unwrap();
+    // The tall bar covers the right part, and the left part is the only face of the wide bar alone.
+    move_source(&mut s, tall, 90.0);
+    let left = face(&s, g, 50.0, 150.0);
+    s.execute("paint.setFill", &json!({"color": "#ffff00", "ids": [left.0]})).unwrap();
+    assert_eq!(fill(&s, g, 50.0, 150.0).as_deref(), Some("#ffff00"));
+    move_source(&mut s, tall, -90.0);
+    assert_eq!(fill(&s, g, 50.0, 150.0).as_deref(), Some("#ffff00"));
+    assert_eq!(fill(&s, g, 240.0, 150.0).as_deref(), Some("#00ff00"));
+}
+
+/// Two faces that a source move joins keep their own edits through a repaint of the joined face: when
+/// they separate again, the erased one is still erased.
+#[test]
+fn shaper_repaint_of_joined_faces_keeps_an_erased_face_erased() {
+    let mut s = session();
+    let (tall, _) = crossed_bars(&mut s);
+    let g = scribble(&mut s, &[[20.0, 120.0], [80.0, 130.0], [30.0, 150.0], [70.0, 180.0]]);
+    let right = face(&s, g, 240.0, 150.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [right.0]})).unwrap();
+    move_source(&mut s, tall, 200.0);
+    let joined = face(&s, g, 50.0, 150.0);
+    s.execute("paint.setFill", &json!({"color": "#ffff00", "ids": [joined.0]})).unwrap();
+    assert_eq!(fill(&s, g, 50.0, 150.0).as_deref(), Some("#ffff00"));
+    move_source(&mut s, tall, -200.0);
+    assert_eq!(fill(&s, g, 50.0, 150.0), None);
+    assert_eq!(fill(&s, g, 240.0, 150.0).as_deref(), Some("#ffff00"));
+}
+
 fn source_ids(s: &Session, g: NodeId) -> Vec<NodeId> {
     node(s, g).children().unwrap()[0].children().unwrap().iter().map(|n| n.id).collect()
 }
@@ -836,6 +1037,34 @@ fn shaper_outside_test_handles_flat_and_touching_bounds() {
     let square = Rect::new(0.0, 0.0, 100.0, 100.0);
     assert!(!wholly_outside(Rect::new(100.0, 0.0, 200.0, 100.0), square));
     assert!(wholly_outside(Rect::new(100.5, 0.0, 200.0, 100.0), square));
+}
+
+#[test]
+fn releasing_the_last_shaper_source_marks_the_new_mask() {
+    let mut s = session();
+    let art = rectangle(&mut s, 300.0, "#00ff00");
+    let a = rectangle(&mut s, 0.0, "#ff0000");
+    let b = rectangle(&mut s, 50.0, "#0000ff");
+    let shaper = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
+    s.execute("shaper.releaseSource", &json!({"source": b.0})).unwrap();
+    s.edit("Load Shaper mask", |doc, _| {
+        let id = doc.alloc_id();
+        doc.wrap(&[art, shaper], |mut children| {
+            children.sort_by_key(|child| child.id != shaper);
+            Node::new(id, NodeKind::Group { children, clip: true })
+        })?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(node(&s, shaper).is_clipping_path());
+
+    s.execute("shaper.releaseSource", &json!({"source": a.0})).unwrap();
+
+    assert!(s.doc().unwrap().doc.node(shaper).is_none());
+    assert!(node(&s, a).is_clipping_path());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(node(&s, shaper).is_clipping_path());
+    assert!(!node(&s, a).is_clipping_path());
 }
 
 /// `shaper.releaseSource` takes the named original shape out, refuses a shape of another group or

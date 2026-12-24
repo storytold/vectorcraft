@@ -369,7 +369,10 @@ fn undo_and_redo_reuse_the_estimates() {
     let st = s.doc().unwrap();
     let redo = st.history.redo.last().unwrap();
     assert_eq!(redo.bytes, fresh(redo, &st.doc));
-    assert!(redo.bytes < 4096, "the document without the objects keeps little of its own: {}", redo.bytes);
+    // An unchanged copy keeps `alone`. The rest is the emptied layer, whose list can still have room for the 200 objects.
+    let alone = redo.doc.retained_bytes(&Document::clone(&redo.doc));
+    let layer = 2 * size_of::<Node>() + 200 * size_of::<Arc<Node>>();
+    assert!(redo.bytes < alone + layer, "the document without the objects keeps little of its own: {} over {alone}", redo.bytes);
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.redo", &json!({})).unwrap();
     let st = s.doc().unwrap();
@@ -526,6 +529,19 @@ fn only_steps_an_effect_records_keep_the_effect() {
     s.preview("command.batch", &json!({"commands": [{"command": "effect.apply", "params": {"effect": "stylize.feather"}}]})).unwrap();
     s.commit_interaction().unwrap();
     assert_eq!(last(&s), Some(("Feather".into(), None)), "a batch the preview ran");
+}
+
+/// A Pathfinder panel operation's step keeps the Pathfinder effect of the same name. Unite keeps
+/// none: its effect is named Add.
+#[test]
+fn a_pathfinder_step_keeps_the_effect_of_its_name() {
+    for (op, want) in [("outline", ("Outline", Some("pathfinder.outline"))), ("unite", ("Unite", None))] {
+        let mut s = session_with_rects(2);
+        s.execute("select.all", &json!({})).unwrap();
+        s.execute(&format!("object.pathfinder.{op}"), &json!({})).unwrap();
+        let last = s.doc().unwrap().history.undo.last().unwrap();
+        assert_eq!((last.label.as_str(), last.effect()), want);
+    }
 }
 
 /// An `effect.setParams` step keeps the effect it edited only when every target has that effect at

@@ -1,0 +1,1 @@
+Pasting objects that another Craft app copied converts each color from the profile it carries to the document's RGB or CMYK profile. Colors whose profile can't be read keep their numbers, and the paste says that color profiles were left out.

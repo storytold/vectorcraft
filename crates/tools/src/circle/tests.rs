@@ -1,6 +1,25 @@
 use super::*;
 use crate::testutil::*;
-use vectorcraft_doc::Selection;
+use vectorcraft_doc::{MAX_COORD, Selection};
+
+mod values;
+
+/// The value box's cells, when the tool shows it: the size, then the angle.
+fn cells(o: &[Overlay]) -> Option<&[crate::value_box::ValueCell]> {
+    o.iter().find_map(|o| match o {
+        Overlay::ValueBox { cells, .. } => Some(cells.as_slice()),
+        _ => None,
+    })
+}
+
+/// The size the tool shows, in the value box or in the label by the pointer.
+fn size_shown(o: &[Overlay]) -> Option<String> {
+    let label = o.iter().find_map(|o| match o {
+        Overlay::Measure { text, .. } => Some(text.clone()),
+        _ => None,
+    });
+    cells(o).map(|cells| format!("{}: {}", cells[0].name, cells[0].text)).or(label)
+}
 
 fn ev(kind: PointerKind, (x, y): (f64, f64), mods: Mods) -> PointerEvent {
     PointerEvent::new(kind, x, y).with_mods(mods)
@@ -69,9 +88,9 @@ fn two_clicks_draw_the_circle_on_their_diameter() {
     let center = Point::new(340.0, 330.0);
     let lines = o.iter().filter(|o| matches!(o, Overlay::Line { a, .. } if *a == center)).count();
     assert_eq!(lines, 2, "a radius to each point: {o:?}");
-    assert!(o.iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text.starts_with("D: 100"))), "{o:?}");
+    assert_eq!(size_shown(&o).as_deref(), Some("Diameter: 100.00 pt"));
     let without_labels = ToolContext { measurement_labels: false, ..cx };
-    assert!(!t.overlays(&without_labels).iter().any(|o| matches!(o, Overlay::Measure { .. })));
+    assert_eq!(size_shown(&t.overlays(&without_labels)), None);
     assert_eq!(click(&mut t, &cx, (380.0, 360.0)), circle(&[(300.0, 300.0), (380.0, 360.0)]));
     assert!(!t.ends_on_escape(&cx));
 }
@@ -124,7 +143,7 @@ fn the_options_show_or_hide_the_center_radii_and_diameter_in_their_color() {
     let c = Point::new(340.0, 330.0);
     let blue = crate::draw2::FEEDBACK;
     assert_eq!(annotations(&t.overlays(&cx), c), (vec![blue; 2], vec![blue; 2]));
-    let diameter = |t: &CircleTool| t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { .. }));
+    let diameter = |t: &CircleTool| size_shown(&t.overlays(&cx)).is_some();
     assert!(diameter(&t));
     t.set_option("center", &json!(false));
     assert_eq!(annotations(&t.overlays(&cx), c), (vec![blue; 2], vec![]));
@@ -142,7 +161,8 @@ fn the_options_show_or_hide_the_center_radii_and_diameter_in_their_color() {
     assert!(o.iter().any(|o| matches!(o, Overlay::Path { color, .. } if *color == blue)), "{o:?}");
     assert_eq!(
         t.options(),
-        json!({"center": true, "radii": true, "diameter": false, "color": "red", "standardAnchors": true, "dragThird": true, "fromCenter": false})
+        json!({"center": true, "radii": true, "diameter": false, "color": "red", "standardAnchors": true, "dragThird": true, "fromCenter": false,
+            "centerSize": "radius", "roundSizes": false, "tangentToStartPath": false})
     );
     // A value an option does not take leaves it as it was.
     for (key, value) in [("color", json!("orange")), ("center", json!("no")), ("radii", json!(0))] {
@@ -206,6 +226,17 @@ fn anchors_at_the_points_keep_the_path_on_the_canvas() {
     let o = t.overlays(&cx);
     assert!(!o.iter().any(|o| matches!(o, Overlay::Path { .. })), "{o:?}");
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, points[2], Mods::default())), vec![]);
+}
+
+/// The canvas edge is the coordinate limit of the document the tool works on: a circle past a
+/// standard canvas is drawn on an infinite one.
+#[test]
+fn a_circle_past_the_standard_canvas_fits_an_infinite_one() {
+    let x = 3.0 * MAX_COORD;
+    let points = [Point::new(x, 0.0), Point::new(x + 100.0, 0.0)];
+    assert_eq!(circle_of(&points), None);
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(vectorcraft_doc::MAX_COORD_INFINITE);
+    assert_eq!(circle_of(&points), Some((Point::new(x + 50.0, 0.0), 50.0)));
 }
 
 /// With `dragThird` off, a click in reach of both placed points is on the nearer one: nearer the
@@ -387,6 +418,8 @@ fn check_options_takes_only_the_values_the_options_take() {
         (json!({"dragThird": null}), "`dragThird` must be true or false"),
         (json!({"color": "orange"}), "`color` must be one of red, blue, magenta, green, black, gray"),
         (json!({"colour": "red"}), "unknown Circle tool option `colour`"),
+        (json!({"centerSize": "area"}), "`centerSize` must be one of radius, diameter"),
+        (json!({"roundSizes": "on"}), "`roundSizes` must be true or false"),
     ] {
         assert_eq!(check_options(bad.as_object().unwrap()), Err(error.to_string()), "{bad}");
         assert_eq!(tool.check_options(bad.as_object().unwrap()), Err(error.to_string()), "{bad}");
@@ -746,7 +779,7 @@ fn from_center_the_outline_passes_through_the_opposite_corner() {
         })
         .collect();
     assert_eq!(radii, vec![Point::new(100.0, 100.0)], "one radius, to the pointer: {o:?}");
-    assert!(o.iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text.starts_with("D: 282.84"))), "{o:?}");
+    assert_eq!(size_shown(&o).as_deref(), Some("Radius: 141.42 pt"));
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, (101.0, 101.5), Mods::default())), centered((200.0, 200.0), (100.0, 100.0)));
     assert_eq!(circle_for(&[center, Point::new(100.0, 100.0)], true), Some((center, r)));
 }
@@ -888,14 +921,66 @@ fn the_options_are_checked() {
     assert_eq!(t.check_option("radius", &json!(5)), Err("unknown Circle tool option `radius`".into()));
 }
 
-/// The tool is in the Ellipse tool's group, after the Ellipse tool.
+/// The tool heads a toolbar group of its own, right after the group holding the Ellipse tool, so
+/// its button shows without opening the Ellipse tool's flyout.
 #[test]
-fn the_circle_tool_follows_the_ellipse_tool() {
+fn the_circle_tool_has_a_group_of_its_own_after_the_ellipse_tool() {
     let tool = crate::create(ID);
     assert_eq!(tool.id(), ID);
     let group = crate::catalog::group_of(ID).unwrap();
-    assert_eq!(crate::catalog::group_of("ellipse"), Some(group));
-    let ids: Vec<&str> = crate::TOOL_GROUPS[group].iter().map(|t| t.id).collect();
-    let ellipse = ids.iter().position(|id| *id == "ellipse").unwrap();
-    assert_eq!(ids.get(ellipse + 1), Some(&ID));
+    assert_eq!(crate::TOOL_GROUPS[group][0].id, ID);
+    assert_eq!(crate::catalog::group_of("ellipse").map(|g| g + 1), Some(group));
+}
+
+/// A start on a straight path constrains the diameter to its normal. Off, or away from the
+/// path, the same drag remains unconstrained.
+#[test]
+fn tangent_to_start_path_constrains_only_a_path_start() {
+    use vectorcraft_doc::{Appearance, Document, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M50 100 L250 100").unwrap());
+    d.insert(Some(layer), usize::MAX, Node::path(id, path, Appearance::default_art())).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let mut t = CircleTool::default();
+    assert_eq!(t.options()["tangentToStartPath"], json!(false));
+    assert_eq!(drag(&mut t, &cx, (100.0, 100.0), &[(130.0, 180.0)], Mods::default()), circle(&[(100.0, 100.0), (130.0, 180.0)]));
+    t.set_option("tangentToStartPath", &json!(true));
+    let acts = drag(&mut t, &cx, (100.0, 100.0), &[(130.0, 180.0)], Mods::default());
+    let [Action::Exec(command, params)] = acts.as_slice() else { panic!("{acts:?}") };
+    assert_eq!(command, "shape.circleThroughPoints");
+    for (point, expected) in params["points"].as_array().unwrap().iter().zip([Point::new(100.0, 100.0), Point::new(100.0, 180.0)]) {
+        let actual = Point::new(point[0].as_f64().unwrap(), point[1].as_f64().unwrap());
+        assert!(actual.distance(expected) < 1e-9, "{actual:?} != {expected:?}");
+    }
+    assert_eq!(params["points"].as_array().unwrap().len(), 2);
+    assert_eq!(drag(&mut t, &cx, (100.0, 300.0), &[(130.0, 380.0)], Mods::default()), circle(&[(100.0, 300.0), (130.0, 380.0)]));
+    t.set_option("fromCenter", &json!(true));
+    let centered = drag(&mut t, &cx, (100.0, 100.0), &[(130.0, 180.0)], Mods::default());
+    assert_eq!(centered, vec![Action::Exec("shape.circleThroughPoints".into(), json!({"center": [100.0, 100.0], "points": [[130.0, 180.0]]}))]);
+}
+
+/// A curved path uses its local tangent, and a click followed by a second click uses the same
+/// constrained diameter as a drag.
+#[test]
+fn tangent_to_start_path_uses_the_curve_at_the_pressed_point() {
+    use vectorcraft_doc::{Appearance, Document, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M100 200 C100 100 300 100 300 200").unwrap());
+    d.insert(Some(layer), usize::MAX, Node::path(id, path, Appearance::default_art())).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let mut t = CircleTool::default();
+    t.set_option("tangentToStartPath", &json!(true));
+    click(&mut t, &cx, (200.0, 125.0));
+    let acts = click(&mut t, &cx, (230.0, 185.0));
+    let [Action::Exec(_, v)] = acts.as_slice() else { panic!("{acts:?}") };
+    let points = v["points"].as_array().unwrap();
+    for (p, want) in points.iter().zip([[200.0, 125.0], [200.0, 185.0]]) {
+        assert!((p[0].as_f64().unwrap() - want[0]).abs() < 1e-6 && (p[1].as_f64().unwrap() - want[1]).abs() < 1e-6, "{v}");
+    }
 }

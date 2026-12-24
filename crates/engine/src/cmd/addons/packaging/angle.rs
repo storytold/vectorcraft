@@ -58,6 +58,11 @@ thread_local! {
     static LAST_ANSWER: std::cell::RefCell<Option<Answer>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static FOLD_ANCESTRY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The selection holds a line that folds and that Set Fold Angle can change, or an id of no object.
 fn has_fold_line(s: &Session) -> std::result::Result<(), String> {
     refuse_symbol_part(s).map_err(|e| e.to_string())?;
@@ -68,12 +73,35 @@ fn has_fold_line(s: &Session) -> std::result::Result<(), String> {
         _ => None,
     });
     let found = kept.unwrap_or_else(|| {
-        // An id of no object (given as `ids`) is left to the command, which names it.
-        let found = objects.iter().any(|id| st.doc.node(*id).is_none()) || any_fold_line(&st.doc, objects);
+        let found = has_missing_or_foldable_object(&st.doc, objects);
         LAST_ANSWER.set(Some(Answer { doc: Arc::downgrade(&st.doc), revision: st.revision, objects: objects.clone(), found }));
         found
     });
     if found { Ok(()) } else { Err(NO_FOLD_LINE.into()) }
+}
+
+/// Ordinary paths have no folding role. Only selections that might contain one need the
+/// ancestry checks for groups, compound paths and selected ancestors.
+fn has_missing_or_foldable_object(d: &Document, roots: &[NodeId]) -> bool {
+    if roots.is_empty() {
+        return false;
+    }
+    let table = RoleTable::of(d);
+    for (index, id) in roots.iter().enumerate() {
+        let Some(path) = d.index_path(*id) else {
+            // Leave an unknown explicit id to the command, which names it.
+            return true;
+        };
+        let Some(node) = d.node_at(&path) else { return true };
+        let parent = path.split_last().and_then(|(_, parent)| d.node_at(parent));
+        if matches!(node.kind, NodeKind::Group { .. })
+            || table.role_of(node).is_some_and(folds)
+            || parent.is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))
+        {
+            return roots[index + 1..].iter().any(|id| d.node(*id).is_none()) || any_fold_line(d, roots, &table);
+        }
+    }
+    false
 }
 
 /// Whether the objects `roots` of `d` hold a line that folds and can be changed, looking through
@@ -81,7 +109,10 @@ fn has_fold_line(s: &Session) -> std::result::Result<(), String> {
 /// takes them, an object inside another one given is left out (a crease in a selected layer counts
 /// no more than the layer does), a layer is left out, and a path of a compound path stands for the
 /// compound path, which holds its role, unless it is locked or hidden.
-fn any_fold_line(d: &Document, roots: &[NodeId]) -> bool {
+fn any_fold_line(d: &Document, roots: &[NodeId], table: &RoleTable) -> bool {
+    #[cfg(test)]
+    FOLD_ANCESTRY_SCANS.update(|count| count + 1);
+
     fn find(n: &Node, hit: &dyn Fn(&Node) -> bool) -> bool {
         match &n.kind {
             // A group's clipping path draws no stroke.
@@ -89,7 +120,6 @@ fn any_fold_line(d: &Document, roots: &[NodeId]) -> bool {
             _ => hit(n),
         }
     }
-    let table = RoleTable::of(d);
     let editable = d.editable();
     let hit = |n: &Node| table.role_of(n).is_some_and(folds) && editable(n.id);
     let given: HashSet<NodeId> = roots.iter().copied().collect();

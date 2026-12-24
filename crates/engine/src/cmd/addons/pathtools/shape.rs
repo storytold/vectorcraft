@@ -3,20 +3,26 @@
 //! shape is an ordinary path whose numbers sit in one entry of its object data
 //! (`vectorcraft_tools::addons::parametric_shape`), which SVG export leaves out.
 
+use craft_geom::corners::cut_corners;
 use craft_geom::{Affine, FillRule, PathData, Point};
+use craft_pathops::addons::pathtools::shapes::{ParametricShape, ShapeKind, recognise_with_order};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeKind, Scaling};
-use vectorcraft_pathops::addons::pathtools::shapes::{ParametricShape, ShapeKind, recognise};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Scaling};
 use vectorcraft_render::effects;
 use vectorcraft_tools::addons::parametric_shape::{CREATE, EDIT, KEY, apply, read, stored, to_json};
 
+use super::super::super::edit::{copy_above, outermost, refuse_symbol_part};
 use super::super::super::menucmds::whole_or;
-use super::super::super::object;
-use super::super::super::{CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, has_doc, has_selection};
-use crate::{EngineError, MAX_COORD, Result, Session};
+use super::super::super::object::{self, same_corner_anchor};
+use super::super::super::{CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, given, has_doc, has_selection};
+use crate::{EngineError, Result, Session};
 
 /// The undo step's name and the command's label.
 const CONVERT: &str = "Convert to Parametric Shape";
+/// The undo step's name and the command's label.
+const REVERSE: &str = "Reverse Slice";
+/// The undo step's name and the command's label.
+const DUPLICATE_REVERSE: &str = "Duplicate and Reverse Slice";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -34,9 +40,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Parametric Shape",
             [],
             None,
-            "{id, kind?, center?, width?, height?, rotation?: degrees clockwise (0: upright), count?, a?, b?, radius?, sliceStart?, sliceEnd?, reference?: 0..8 (a point on the 9-point grid of the bounding box as object.setBounds measures it, rotated with rotated objects), strokes?, patterns?: bool (Scale Strokes & Effects and Transform Patterns, as object.scale takes them; default: the preferences)} change a parametric shape's numbers (as addon.pathtools.shape.create takes them; a new kind takes its own defaults for the values not given), as one undo step; a new center, size or rotation moves, scales or turns the object as a transform does, so a linked opacity mask, placed gradients and (with `patterns`) pattern tiles go with it, and with `strokes` its strokes and effects scale; with `reference` and no `center`, that point of the bounding box keeps its place (as the Transform panel's W and H do; snapping to the pixel grid and an attachment to a path apply afterwards), with `center` the shape's center moves to it, otherwise the center stays; with none, or the same ones, nothing changes → {id, shape (its numbers now; null when snapping to the pixel grid left a plain path)}",
+            "{id, kind?, center?, width?, height?, rotation?: degrees clockwise (0: upright), count?, a?, b?, radius?, sliceStart?, sliceEnd?, reference?: 0..8 (a point on the bounding box's 9-point grid, measured using the box's stored angle, which may differ from the shape's rotation), strokes?, symbolArtStrokes?, patterns?: bool (Scale Strokes & Effects, its scaling of symbol instances' art strokes and Transform Patterns, as object.scale takes them; default: the preferences)} change a parametric shape's numbers (as addon.pathtools.shape.create takes them; a new kind takes its own defaults for the values not given), as one undo step; a new center, size or rotation moves, scales or turns the object as a transform does, so a linked opacity mask, placed gradients and (with `patterns`) pattern tiles go with it, and with `strokes` its strokes and effects scale; with `reference` and no `center`, that point of the bounding box keeps its place (as object.setBounds keeps it; snapping to the pixel grid and an attachment to a path apply afterwards), with `center` the shape's center moves to it, otherwise the center stays; with none, or the same ones, nothing changes → {id, shape (its numbers now; null when snapping to the pixel grid left a plain path)}",
             has_doc,
             set
+        ),
+        cmd!(
+            "addon.pathtools.shape.basicShape",
+            "Basic Shape",
+            ["Object", "Plug-ins", "Path Precision Tools"],
+            None,
+            "{ids?: [id…] (default: the selection)} restore the defaults of each editable parametric shape's current kind, clearing its corners and slice while keeping its center, overall size and rotation, as one undo step → {ids (changed)}",
+            has_selection,
+            basic_shape
         ),
         cmd!(
             "addon.pathtools.shape.convert",
@@ -46,6 +61,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?: [id…] (default: the selection)} make each plain closed path that is a rectangle, an ellipse or a polygon with equal sides and corners (stretched along its own axes at most) a parametric shape of the same outline, as one undo step → {ids (converted)}",
             has_selection,
             convert
+        ),
+        cmd!(
+            "addon.pathtools.shape.reverseSlice",
+            "Reverse Slice",
+            [],
+            None,
+            "{ids?: [id…] (default: the selection)} swap the slice start and end (sliceStart, sliceEnd) of each parametric shape that is cut as a slice, so it keeps the part the slice left out, as one undo step; other objects are skipped, and with no sliced shape among them it is refused → {ids (reversed)}",
+            has_selection,
+            reverse_slice
+        ),
+        cmd!(
+            "addon.pathtools.shape.duplicateReverseSlice",
+            "Duplicate and Reverse Slice",
+            [],
+            None,
+            "{ids?: [id…] (default: the selection)} copy each parametric shape that is cut as a slice directly above itself and swap the copy's slice start and end (as addon.pathtools.shape.reverseSlice does), so the original and its copy make up the whole shape; the copies are selected, as one undo step; other objects are skipped, and with no sliced shape among them it is refused → {ids (the copies)}",
+            has_selection,
+            duplicate_reverse_slice
         ),
     ]
 }
@@ -80,6 +113,45 @@ fn reshape(n: &mut Node, old: &ParametricShape, new: &ParametricShape, sc: Scali
     }
     shape_node(n, new, path);
     Ok(())
+}
+
+/// The anchor of shape `new`'s outline that stands for anchor (`si`, `ai`) of `old`'s; `None` when
+/// none does.
+fn same_anchor(old: &ParametricShape, new: &ParametricShape, (si, ai): (usize, usize)) -> Option<(usize, usize)> {
+    if old.kind != new.kind {
+        return None;
+    }
+    // A slice of a single contour starts at its center, whatever its boundary.
+    if (si, ai) == (0, 0) && old.sliced() && new.sliced() && old.kind != ShapeKind::Ring {
+        return Some((0, 0));
+    }
+    // The outlines about the shape's center, so that its place does not matter.
+    let upright = |s: &ParametricShape| ParametricShape { center: Point::ZERO, rotation: 0.0, ..*s };
+    let (was, now) = (upright(old).path()?, upright(new).path()?);
+    if !old.sliced() && !new.sliced() && (!old.kind.counted() || old.count == new.count) {
+        // For each anchor of a whole outline, the corner of the outline with sharp corners it comes from.
+        let corners = |s: &ParametricShape| {
+            let sharp = ParametricShape { radius: 0.0, ..upright(s) }.path()?;
+            let radius = if s.kind.rounds() { s.radius } else { 0.0 };
+            Some(cut_corners(&sharp, &vec![radius; sharp.anchor_count()], &[]).1)
+        };
+        let (before, after) = (corners(old)?, corners(new)?);
+        let corner = *before.get(si)?.get(ai)?;
+        // The anchor keeps its place where its corner is drawn with as many anchors, round or sharp.
+        let drawn = |layout: &[Vec<usize>]| layout.iter().flatten().filter(|c| **c == corner).count();
+        if drawn(&before) == drawn(&after) {
+            return same_corner_anchor(&before, (si, ai), &after, corner);
+        }
+    }
+    // Otherwise it is the anchor exactly where stretching the shape puts it.
+    let stretch = Affine::scale_non_uniform(new.width / old.width, new.height / old.height);
+    let meets = |a: Point, b: Point| (stretch * a).distance(b) <= 1e-6_f64.max(b.x.abs().max(b.y.abs()) * 1e-9);
+    if was.anchor_count() == now.anchor_count() && was.anchors().zip(now.anchors()).all(|((_, _, a), (_, _, b))| meets(a.p, b.p)) {
+        return Some((si, ai));
+    }
+    let p = was.subpaths.get(si)?.anchors.get(ai)?.p;
+    let mut there = now.anchors().filter(|(_, _, a)| meets(p, a.p)).map(|(si, ai, _)| (si, ai));
+    there.next().filter(|_| there.next().is_none())
 }
 
 /// The outline of `s`, checked already.
@@ -117,7 +189,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the path is locked or hidden"));
     }
     let old = d.node(id).and_then(read).ok_or_else(|| bad(C, "the object is not an editable parametric shape"))?;
-    check_switches(p, &["strokes", "corners", "patterns"], C)?;
+    check_switches(p, &["strokes", "symbolArtStrokes", "corners", "patterns"], C)?;
     let reference = match p.get("reference").filter(|v| !v.is_null()) {
         Some(_) => match whole_or(p, "reference", 4, C)? {
             i @ 0..=8 => Some(i as usize),
@@ -127,10 +199,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let shape = apply(old, p).map_err(|e| bad(C, e))?;
     if shape != old {
-        // Without a center, the reference point of the bounding box (as the Transform panel and
-        // `object.setBounds` measure it; the geometric box where the preview leaves none) keeps
-        // its place: the new outline moves onto it. The box after the edit is measured the same way
-        // as the box before it.
+        // Keep the reference point in the box's stored orientation. Measure the new outline the
+        // same way, using geometric bounds if preview bounds were unavailable.
         let how = s.bounds_measure();
         let geometric = effects::preview::Measure { preview: false, ..how };
         let boxed = |d: &Document, m: effects::preview::Measure| effects::preview::oriented_bounds_with(d, &[id], m).map(|b| (m, b));
@@ -161,10 +231,11 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             // A shape named by `id` and not selected is not checked after the edit: one the edit
             // takes past the coordinate limit is an error here, and nothing changes.
             if !crate::sanity::objects_in_range(d, &[id]) {
-                return Err(bad(C, format!("coordinate out of range (limit ±{MAX_COORD} pt)")));
+                return Err(bad(C, format!("coordinate out of range (limit ±{} pt)", d.coord_limit())));
             }
             sel.anchors.remove(&id);
             sel.segments.remove(&id);
+            sel.renumber_key_anchor(id, |r| same_anchor(&old, &shape, r));
             Ok(())
         })?;
         // The numbers the edit committed (an object attached to a path is put back on it); none
@@ -175,17 +246,54 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "id": id.0, "shape": to_json(&shape) }))
 }
 
+fn basic_shape(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "addon.pathtools.shape.basicShape";
+    let st = s.doc()?;
+    let roots = if super::super::super::given(p, "ids").is_some() {
+        checked_ids_or_selection(s, p, C)?
+    } else {
+        super::super::super::edit::refuse_symbol_part(s)?;
+        super::super::super::edit::outermost(&st.doc, st.selection.objects.clone())
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut found = vec![];
+    for id in roots.into_iter().filter(|id| seen.insert(*id)) {
+        let Some(old) = st.doc.node(id).filter(|_| st.doc.is_editable(id)).and_then(read) else { continue };
+        let shape = ParametricShape { rotation: old.rotation, ..ParametricShape::new(old.kind, old.center, old.width, old.height) };
+        if old != shape {
+            found.push((id, old, shape, outline(&shape, C)?));
+        }
+    }
+    let ids: Vec<NodeId> = found.iter().map(|(id, ..)| *id).collect();
+    if !ids.is_empty() {
+        s.edit("Basic Shape", |d, sel| {
+            for (id, old, shape, path) in found {
+                shape_node(d.node_mut(id).ok_or(EngineError::NoNode(id))?, &shape, path);
+                sel.anchors.remove(&id);
+                sel.segments.remove(&id);
+                sel.renumber_key_anchor(id, |r| same_anchor(&old, &shape, r));
+            }
+            if !crate::sanity::objects_in_range(d, &ids) {
+                return Err(bad(C, format!("coordinate out of range (limit ±{} pt)", d.coord_limit())));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(json!({ "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>() }))
+}
+
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.pathtools.shape.convert";
     let roots = checked_ids_or_selection(s, p, C)?;
     let d = &s.doc()?.doc;
+    let mut seen = std::collections::HashSet::new();
     let mut found = vec![];
-    for id in roots {
+    for id in roots.into_iter().filter(|id| seen.insert(*id)) {
         let Some(n) = d.node(id).filter(|n| d.is_editable(id) && read(n).is_none()) else { continue };
         if let NodeKind::Path { path, guide: false, clipping: false, .. } = &n.kind
-            && let Some(shape) = recognise(path)
+            && let Some((shape, order)) = recognise_with_order(path)
         {
-            found.push((id, shape, outline(&shape, C)?));
+            found.push((id, shape, outline(&shape, C)?, order));
         }
     }
     if found.is_empty() {
@@ -193,7 +301,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids: Vec<u64> = found.iter().map(|(id, ..)| id.0).collect();
     s.edit(CONVERT, |d, sel| {
-        for (id, shape, path) in found {
+        for (id, shape, path, order) in found {
+            // The outline's anchor `i` stands where the path's anchor `order[i]` stood.
+            let same = path.subpaths.len() == 1 && path.subpaths.first().is_some_and(|sp| sp.anchors.len() == order.len());
+            sel.renumber_key_anchor(id, |(si, ai)| (same && si == 0).then(|| order.iter().position(|&old| old == ai).map(|i| (0, i))).flatten());
             shape_node(d.node_mut(id).ok_or(EngineError::NoNode(id))?, &shape, path);
             sel.anchors.remove(&id);
             sel.segments.remove(&id);
@@ -201,4 +312,72 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(json!({ "ids": ids }))
+}
+
+/// The editable parametric shapes cut as a slice among `ids` (else the selection), each with its
+/// slice reversed and the outline that gives; refused when there are none.
+fn reversed_slices(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, ParametricShape, PathData)>> {
+    let st = s.doc()?;
+    let roots = if given(p, "ids").is_some() {
+        checked_ids_or_selection(s, p, cmd)?
+    } else {
+        refuse_symbol_part(s)?;
+        outermost(&st.doc, st.selection.objects.clone())
+    };
+    let d = &st.doc;
+    let mut seen = std::collections::HashSet::new();
+    let mut found = vec![];
+    for id in roots.into_iter().filter(|id| seen.insert(*id)) {
+        let Some(shape) = d.node(id).filter(|_| d.is_editable(id)).and_then(read).filter(ParametricShape::sliced) else { continue };
+        let reversed = ParametricShape { slice_start: shape.slice_end, slice_end: shape.slice_start, ..shape };
+        found.push((id, reversed, outline(&reversed, cmd)?));
+    }
+    if found.is_empty() {
+        return Err(bad(cmd, "select parametric shapes cut as a slice"));
+    }
+    Ok(found)
+}
+
+fn reverse_slice(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "addon.pathtools.shape.reverseSlice";
+    let found = reversed_slices(s, p, C)?;
+    let ids: Vec<u64> = found.iter().map(|(id, ..)| id.0).collect();
+    s.edit(REVERSE, |d, sel| {
+        for (id, shape, path) in found {
+            let node = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+            let old = read(node);
+            shape_node(node, &shape, path);
+            sel.renumber_key_anchor(id, |r| same_anchor(old.as_ref()?, &shape, r));
+            sel.anchors.remove(&id);
+            sel.segments.remove(&id);
+        }
+        // Shapes named by `ids` and not selected are not checked after the edit: one whose other
+        // part lies past the coordinate limit is an error here, and nothing changes.
+        let changed: Vec<NodeId> = ids.iter().map(|&i| NodeId(i)).collect();
+        if !crate::sanity::objects_in_range(d, &changed) {
+            return Err(bad(C, format!("coordinate out of range (limit ±{} pt)", d.coord_limit())));
+        }
+        Ok(())
+    })?;
+    Ok(json!({ "ids": ids }))
+}
+
+fn duplicate_reverse_slice(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "addon.pathtools.shape.duplicateReverseSlice";
+    let found = reversed_slices(s, p, C)?;
+    let roots: Vec<NodeId> = found.iter().map(|(id, ..)| *id).collect();
+    let mut shapes: std::collections::HashMap<_, _> = found.into_iter().map(|(id, shape, path)| (id, (shape, path))).collect();
+    let copies = s.edit(DUPLICATE_REVERSE, |d, sel| {
+        let copies = copy_above(d, &roots, |_, n, c| {
+            if let Some((shape, path)) = shapes.remove(&n.id) {
+                shape_node(c, &shape, path);
+            }
+        })?;
+        if !crate::sanity::objects_in_range(d, &copies) {
+            return Err(bad(C, format!("coordinate out of range (limit ±{} pt)", d.coord_limit())));
+        }
+        sel.set(copies.iter().copied());
+        Ok(copies)
+    })?;
+    Ok(json!({ "ids": copies.iter().map(|i| i.0).collect::<Vec<_>>() }))
 }

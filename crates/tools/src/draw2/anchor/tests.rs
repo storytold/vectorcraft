@@ -166,6 +166,16 @@ fn anchor_point_keeps_blend_spine_handles_visible_and_editable_after_switch() {
     );
 }
 
+#[test]
+fn anchor_point_labels_a_visible_blend_spine_handle() {
+    let (d, _, sel) = blend_spine_doc(true);
+    let p = paint();
+    let c = ToolContext { smart_guides: true, anchor_path_labels: true, ..cx(&d, &sel, &p) };
+    let mut tool = AnchorTool::new("anchorPoint");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 190.0, 330.0));
+    assert!(tool.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == Point::new(190.0, 330.0) && text == "handle")));
+}
+
 /// P1-1: a handle 2pt from its anchor must not intercept a click at the anchor centre;
 /// dragging the anchor converts it, while a click on an eligible handle still retracts it.
 #[test]
@@ -206,6 +216,23 @@ fn anchor_point_prefers_a_blend_spine_anchor_over_its_short_handle() {
             json!({"id": id.0, "anchor": 1, "handle": "out", "x": 160.0, "y": 310.0, "independent": true}),
         )],
     );
+}
+
+#[test]
+fn spine_hits_use_only_the_first_subpath_and_keep_its_order() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let c = ToolContext { handles_multiple: false, ..cx(&d, &s, &p) };
+    let anchor = |x| Anchor::smooth(Point::new(x, 100.0), Point::new(x + 30.0, 100.0));
+    let path = craft_geom::PathData::new(vec![SubPath::new(vec![anchor(100.0)], false), SubPath::new(vec![anchor(200.0)], false)]);
+    assert_eq!(AnchorTool::spine_point(&path, Point::new(100.0, 100.0), 5.0), Some(0));
+    assert_eq!(AnchorTool::spine_point(&path, Point::new(200.0, 100.0), 5.0), None);
+    assert_eq!(AnchorTool::spine_handle(&c, &path, Point::new(130.0, 100.0), 5.0), Some((0, true)));
+    assert_eq!(AnchorTool::spine_handle(&c, &path, Point::new(230.0, 100.0), 5.0), None);
+    let path = craft_geom::PathData::new(vec![SubPath::new(vec![anchor(100.0), anchor(120.0)], false), SubPath::new(vec![anchor(110.0)], false)]);
+    assert_eq!(AnchorTool::spine_point(&path, Point::new(110.0, 100.0), 12.0), Some(0));
+    assert_eq!(AnchorTool::spine_handle(&c, &path, Point::new(150.0, 100.0), 5.0), None);
 }
 
 /// P2-2: with Show handles when multiple anchors are selected off, spine handles hide
@@ -300,6 +327,11 @@ fn scissors_splits_at_segment() {
 }
 
 fn scissors_crossing() -> (vectorcraft_doc::Document, NodeId, Selection) {
+    scissors_crossing_at(150.0)
+}
+
+/// The rectangle of [`doc_with_rect`], selected, with a line above it that crosses its top edge at `x`.
+fn scissors_crossing_at(x: f64) -> (vectorcraft_doc::Document, NodeId, Selection) {
     let (mut d, rect) = doc_with_rect();
     let line = d.alloc_id();
     d.insert(
@@ -307,7 +339,7 @@ fn scissors_crossing() -> (vectorcraft_doc::Document, NodeId, Selection) {
         1,
         vectorcraft_doc::Node::path(
             line,
-            craft_geom::shapes::line(Point::new(145.0, 90.0), Point::new(165.0, 130.0)),
+            craft_geom::shapes::line(Point::new(x - 5.0, 90.0), Point::new(x + 15.0, 130.0)),
             vectorcraft_doc::Appearance::default_art(),
         ),
     )
@@ -528,18 +560,31 @@ fn scissors_cursor_and_press_use_current_snaps() {
     let at = Point::new(204.0, 140.0);
     tool.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
     assert_eq!(tool.cursor(&c, at, Mods::default()), Cursor::Scissors);
-    assert_eq!(tool.cursor(&c, Point::new(204.0, 160.0), Mods::default()), Cursor::ScissorsNotAllowed);
+    let other = Point::new(204.0, 160.0);
+    assert_eq!(tool.cursor(&c, other, Mods::default()), Cursor::Scissors);
+    let mut fresh = AnchorTool::new("scissors");
+    let actions = fresh.pointer(&c, &PointerEvent::new(PointerKind::Down, other.x, other.y));
+    assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(200.0, 160.0)) < 1e-6);
     assert!(!tool.overlays(&c).is_empty());
     // These interaction inputs can change without a document revision. The old hover must not
-    // keep moving the cursor onto the path or showing guides until another pointer move.
+    // keep showing cached guides. The cursor freshly snaps exactly as a press does.
     c.selection_tolerance = 1.0;
-    assert_eq!(tool.cursor(&c, at, Mods::default()), Cursor::ScissorsNotAllowed);
+    assert!(tool.current_scissors_hover(&c).is_none());
+    assert_eq!(tool.cursor(&c, at, Mods::default()), Cursor::Scissors);
+    let actions = fresh.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(200.0, 140.0)) < 1e-6);
     assert!(tool.overlays(&c).is_empty());
     c.selection_tolerance = 3.0;
     tool.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
     assert_eq!(tool.cursor(&c, at, Mods::default()), Cursor::Scissors);
     assert!(!tool.overlays(&c).is_empty());
     c.isolation = Some(rect);
+    assert!(tool.current_scissors_hover(&c).is_none());
+    assert_eq!(tool.cursor(&c, at, Mods::default()), Cursor::Scissors);
+    let actions = fresh.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(200.0, 140.0)) < 1e-6);
+    assert!(tool.overlays(&c).is_empty());
+    c.isolation = Some(NodeId(u64::MAX));
     assert_eq!(tool.cursor(&c, at, Mods::default()), Cursor::ScissorsNotAllowed);
     assert!(tool.overlays(&c).is_empty());
     c.isolation = None;
@@ -556,22 +601,30 @@ fn scissors_cursor_and_press_use_current_snaps() {
     assert_eq!(tool.cursor(&c, at, Mods::default()), Cursor::ScissorsNotAllowed);
     c.zoom = 1.0;
     c.revision.1 += 1;
-    assert_eq!(tool.cursor(&c, at, Mods::default()), Cursor::ScissorsNotAllowed);
+    assert!(tool.current_scissors_hover(&c).is_none());
+    assert!(tool.overlays(&c).is_empty());
+    assert_eq!(tool.cursor(&c, at, Mods::default()), Cursor::Scissors);
+    let actions = fresh.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(200.0, 140.0)) < 1e-6);
 
-    let (crossing, _, selected) = scissors_crossing();
+    // The crossing is away from the middle of the edge, which takes the press too.
+    let (crossing, crossed, selected) = scissors_crossing_at(170.0);
     let before = cx(&crossing, &selected, &paint);
     let mut tool = AnchorTool::new("scissors");
-    tool.pointer(&before, &PointerEvent::new(PointerKind::Move, 152.0, 101.5));
+    tool.pointer(&before, &PointerEvent::new(PointerKind::Move, 172.0, 101.5));
+    let actions = AnchorTool::new("scissors").pointer(&before, &PointerEvent::new(PointerKind::Down, 172.0, 101.5));
+    assert!(scissors_cut_at(&crossing, crossed, &actions).distance(Point::new(170.0, 100.0)) < 1e-6, "CONTROL: {actions:?}");
     let after = ToolContext { revision: (0, 1), ..cx(&d, &selected, &paint) };
-    let actions = tool.pointer(&after, &PointerEvent::new(PointerKind::Down, 152.0, 101.5));
-    assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(152.0, 100.0)) < 1e-6, "{actions:?}");
+    let actions = tool.pointer(&after, &PointerEvent::new(PointerKind::Down, 172.0, 101.5));
+    assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(172.0, 100.0)) < 1e-6, "{actions:?}");
 }
 
-/// Ending the hover, release, Escape (including a dropped touch) and switching tools drop both the
-/// guides and the cursor's snap. Alt lends the raw Add Anchor Point tool, with no Scissors guide.
+/// Ending the hover, release, Escape (including a dropped touch) and switching tools clear the
+/// cached hover and guides. A fresh cursor still snaps as a press does. Alt lends the raw
+/// Add Anchor Point tool, with no Scissors guide.
 #[test]
 fn scissors_clears_its_snap_when_the_interaction_ends_or_alt_takes_over() {
-    let (d, _) = doc_with_rect();
+    let (d, rect) = doc_with_rect();
     let (selected, paint) = (Selection::default(), paint());
     let c = cx(&d, &selected, &paint);
     for ending in 0..7 {
@@ -606,7 +659,11 @@ fn scissors_clears_its_snap_when_the_interaction_ends_or_alt_takes_over() {
             }
         }
         assert!(tool.overlays(&c).is_empty(), "ending {ending}");
-        assert_eq!(tool.cursor(&c, Point::new(204.0, 140.0), Mods::default()), Cursor::ScissorsNotAllowed, "ending {ending}");
+        assert!(tool.current_scissors_hover(&c).is_none(), "ending {ending}");
+        assert!(tool.scissors_snap.is_current(&c, &[]), "ending {ending}: valid geometry targets remain cached");
+        assert_eq!(tool.cursor(&c, Point::new(204.0, 140.0), Mods::default()), Cursor::Scissors, "ending {ending}");
+        let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 204.0, 140.0));
+        assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(200.0, 140.0)) < 1e-6);
     }
 }
 
@@ -801,6 +858,31 @@ fn anchor_point_picks_within_the_tolerance_and_drags_shown_handles() {
     assert_eq!(dragged(press(&single, 240.0, 301.0)), "path.reshapeSegment");
 }
 
+#[test]
+fn anchor_point_labels_the_visible_direction_handle() {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let mut sp = craft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(200.0, 300.0), Point::new(300.0, 300.0)], false);
+    sp.anchors[1] = craft_geom::Anchor::smooth(Point::new(200.0, 300.0), Point::new(240.0, 300.0));
+    d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, craft_geom::PathData::single(sp), vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let c = ToolContext { smart_guides: true, anchor_path_labels: true, ..cx(&d, &s, &p) };
+    let mut t = AnchorTool::new("anchorPoint");
+    let label = |t: &AnchorTool, c: &ToolContext| {
+        t.overlays(c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == Point::new(240.0, 300.0) && text == "handle"))
+    };
+    t.pointer(&c, &PointerEvent::new(PointerKind::Move, 240.0, 301.0));
+    assert!(label(&t, &c));
+    assert!(!label(&t, &ToolContext { smart_guides: false, ..cx(&d, &s, &p) }));
+    assert!(!label(&t, &ToolContext { anchor_path_labels: false, ..cx(&d, &s, &p) }));
+    assert!(!label(&t, &ToolContext { handles_multiple: false, ..cx(&d, &s, &p) }));
+    t.hover_ended(&c);
+    assert!(!label(&t, &c));
+}
+
 /// #2267: clicking a handle end retracts that handle only; the anchor becomes a corner and
 /// keeps the other handle, as Illustrator's Anchor Point tool does.
 #[test]
@@ -968,6 +1050,29 @@ fn anchor_point_space_mid_drag_moves_the_anchor() {
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 260.0, 370.0));
     assert!(matches!(&a[..], [Action::Preview(c, _)] if c == "path.convertAnchor"), "{a:?}");
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 260.0, 370.0)), vec![Action::Commit]);
+}
+
+#[test]
+fn anchor_point_space_moves_the_original_spine_anchor_after_pinning() {
+    let (began, id, sel) = blend_spine_doc(true);
+    let mut shown = began.clone();
+    let vectorcraft_doc::NodeKind::Blend { spec, .. } = &mut shown.node_mut(id).unwrap().kind else {
+        panic!("expected a blend");
+    };
+    spec.spine.as_mut().unwrap().subpaths[0].anchors.insert(1, Anchor::corner(Point::new(145.0, 310.0)));
+    spec.key_anchors = vec![0, 3];
+    let paint = paint();
+    let initial = cx(&began, &sel, &paint);
+    let preview = ToolContext { interaction_doc: Some(&began), ..cx(&shown, &sel, &paint) };
+    let space = Mods { space: true, ..Mods::default() };
+    for down in [Point::new(160.0, 310.0), Point::new(190.0, 330.0)] {
+        let mut tool = AnchorTool::new("anchorPoint");
+        tool.pointer(&initial, &PointerEvent::new(PointerKind::Down, down.x, down.y));
+        let drag = PointerEvent::new(PointerKind::Drag, down.x + 5.0, down.y + 15.0);
+        assert!(matches!(&tool.pointer(&initial, &drag)[..], [Action::Begin(_), Action::Preview(..)]));
+        let actions = tool.pointer(&preview, &drag.with_mods(space));
+        assert_eq!(actions, [Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": id.0, "anchor": 1, "x": 160.0, "y": 310.0}))],);
+    }
 }
 
 /// Escape during a drag cancels it, whatever the drag does, and the release after it does
@@ -1264,6 +1369,48 @@ fn review_8655_scissors_marker_matches_the_fresh_split_geometry() {
     }
 }
 
+/// Two lines end at one point. Just inside one of them, the snap to the shared end stays, with
+/// either line selected: the cursor, the marker and the press agree that the end cannot be cut,
+/// and no short piece is cut off.
+#[test]
+fn scissors_cursor_marker_and_press_agree_at_a_shared_end_after_selection_changes() {
+    let (mut d, _) = doc_with_rect();
+    let above = d.alloc_id();
+    let below = d.alloc_id();
+    for (index, id, y) in [(1, above, 250.0), (2, below, 350.0)] {
+        d.insert(
+            Some(d.layers[0].id),
+            index,
+            vectorcraft_doc::Node::path(
+                id,
+                craft_geom::shapes::line(Point::new(150.0, y), Point::new(150.0, 300.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            ),
+        )
+        .unwrap();
+    }
+    let mut below_selected = Selection::default();
+    below_selected.set([below]);
+    let mut above_selected = Selection::default();
+    above_selected.set([above]);
+    let paint = paint();
+    let before = cx(&d, &below_selected, &paint);
+    let after = cx(&d, &above_selected, &paint);
+    let raw = Point::new(150.0, 300.8);
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&before, &PointerEvent::new(PointerKind::Move, raw.x, raw.y));
+    assert!(tool.current_scissors_hover(&after).is_some(), "the hover stays current across the selection change");
+    for (context, selected) in [(&before, below), (&after, above)] {
+        assert_eq!(tool.cursor(context, raw, Mods::default()), Cursor::ScissorsNotAllowed, "{selected:?} selected");
+        assert!(review_8655_markers(&tool, context).is_empty(), "{selected:?} selected");
+    }
+    let actions = tool.pointer(&after, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
+    let [Action::Exec(command, args)] = &actions[..] else { panic!("the press still reports the end: {actions:?}") };
+    assert_eq!(command, "path.split");
+    assert!(args.get("anchor").is_some() && args.get("segment").is_none(), "the press targets the end, not a segment: {args}");
+    assert_eq!(scissors_cut_at(&d, NodeId(args["id"].as_u64().unwrap()), &actions), Point::new(150.0, 300.0));
+}
+
 #[test]
 fn review_8655_scissors_selection_change_cannot_reuse_the_wrong_marker() {
     let (mut d, rectangle) = doc_with_rect();
@@ -1340,6 +1487,406 @@ fn review_8655_scissors_feedback_clears_on_miss_alt_stale_and_leave() {
     assert!(valid[0].distance(Point::new(170.0, 200.0)) < 1e-6);
 }
 
+/// The solid nearest-point marks of a Scissors hover (the hollow cut mark is
+/// [`review_8655_markers`]).
+fn scissors_nearest_marks(tool: &AnchorTool, context: &ToolContext) -> Vec<Point> {
+    tool.overlays(context)
+        .into_iter()
+        .filter_map(|overlay| match overlay {
+            Overlay::Anchor { p, color, filled: true, size } if color == crate::draw2::FEEDBACK && size == 7.0 => Some(p),
+            _ => None,
+        })
+        .collect()
+}
+
+/// With Highlight Nearest Scissors Cut Point on, hovering off a path highlights the nearest
+/// point that could be cut (solid), while a point the click would cut keeps its hollow mark.
+/// At an open path's end, where the click is refused, nothing is marked, and with Alt held
+/// nothing is marked either.
+#[test]
+fn scissors_pref_on_highlights_the_nearest_point() {
+    let (d, _) = doc_with_rect();
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &selected, &paint) };
+    let mut tool = AnchorTool::new("scissors");
+    // On the path, the cut point keeps its hollow mark; there is no nearest mark.
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 150.0, 100.6));
+    assert_eq!(review_8655_markers(&tool, &on).len(), 1);
+    assert!(scissors_nearest_marks(&tool, &on).is_empty());
+    // Off the path the nearest point is highlighted, and a press there cuts nothing.
+    for (at, nearest) in [(Point::new(150.0, 92.0), Point::new(150.0, 100.0)), (Point::new(20.0, 20.0), Point::new(100.0, 100.0))] {
+        tool.pointer(&on, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        let marks = scissors_nearest_marks(&tool, &on);
+        assert_eq!(marks.len(), 1, "the nearest cut point is highlighted from {at:?}");
+        assert!(marks[0].distance(nearest) < 1e-6, "from {at:?}: {marks:?}");
+        assert!(review_8655_markers(&tool, &on).is_empty(), "no cut is under the pointer at {at:?}");
+        assert!(tool.pointer(&on, &PointerEvent::new(PointerKind::Down, at.x, at.y)).is_empty(), "a press at {at:?} cuts nothing");
+        tool.pointer(&on, &PointerEvent::new(PointerKind::Up, at.x, at.y));
+    }
+    // Just beyond an open line's end, the highlighted point is past the end's hit region.
+    let (open_doc, _rect, open_selected) = scissors_crossing();
+    let open_cx =
+        ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&open_doc, &open_selected, &paint) };
+    let line_start = Point::new(145.0, 90.0);
+    tool.pointer(&open_cx, &PointerEvent::new(PointerKind::Move, 140.5, 81.0));
+    let marks = scissors_nearest_marks(&tool, &open_cx);
+    assert_eq!(marks.len(), 1);
+    // Not the end itself, and past its hit region, so a click there cuts on the line.
+    assert!(marks[0].distance(line_start) > open_cx.point_tol() && marks[0].distance(line_start) < 6.0, "{marks:?}");
+    // At the open end itself the click is refused, so nothing is marked.
+    tool.pointer(&open_cx, &PointerEvent::new(PointerKind::Move, line_start.x, line_start.y));
+    assert!(review_8655_markers(&tool, &open_cx).is_empty());
+    assert!(scissors_nearest_marks(&tool, &open_cx).is_empty(), "a refused point within reach marks nothing");
+    // Alt (Add Anchor Point) marks nothing.
+    let alt = PointerEvent::new(PointerKind::Move, 150.0, 92.0).with_mods(Mods { alt: true, ..Mods::default() });
+    tool.pointer(&on, &alt);
+    assert!(scissors_nearest_marks(&tool, &on).is_empty());
+    assert!(review_8655_markers(&tool, &on).is_empty());
+}
+
+/// Beyond an open line's end, the highlighted point is past the end anchor's hit region, so
+/// a click on the highlighted point itself cuts there instead of being refused at the end.
+#[test]
+fn scissors_pref_on_nearest_point_is_past_an_open_ends_hit_region() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        vectorcraft_doc::Node::path(
+            id,
+            craft_geom::shapes::line(Point::new(100.0, 300.0), Point::new(200.0, 300.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &selected, &paint) };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 80.0, 300.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let mark = marks[0];
+    assert!(mark.distance(Point::new(100.0, 300.0)) > on.point_tol(), "the mark is past the end's hit region: {mark:?}");
+    assert!(mark.y == 300.0 && mark.x > 100.0 && mark.x < 200.0, "the mark is on the line: {mark:?}");
+    // Moving onto the highlighted point and clicking cuts exactly there.
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, mark.x, mark.y));
+    let actions = tool.pointer(&on, &PointerEvent::new(PointerKind::Down, mark.x, mark.y));
+    assert!(scissors_cut_at(&d, id, &actions).distance(mark) < 1e-6, "a click on the mark cuts there");
+}
+
+/// With grid snapping, a snapped point with no cut does not suppress the nearest mark when
+/// the raw pointer has a valid (not refused) hit.
+#[test]
+fn scissors_pref_on_grid_snap_keeps_a_valid_raw_hit() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        vectorcraft_doc::Node::path(
+            id,
+            craft_geom::shapes::line(Point::new(100.0, 106.0), Point::new(200.0, 106.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext {
+        highlight_nearest_scissors_cut: true,
+        smart_guides: false,
+        snap_to_point: false,
+        snap_to_grid: true,
+        force_snap_to_grid: false,
+        ..cx(&d, &selected, &paint)
+    };
+    let mut tool = AnchorTool::new("scissors");
+    // The grid snaps the pointer to (150, 110), which has no cut; the raw point does.
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 150.0, 108.5));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let mark = marks[0];
+    assert!(mark.distance(Point::new(150.0, 106.0)) < 1e-6, "{marks:?}");
+    assert!(review_8655_markers(&tool, &on).is_empty());
+    // Clicking the mark itself cuts there: outside the grid tolerance, it is not snapped away.
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, mark.x, mark.y));
+    let actions = tool.pointer(&on, &PointerEvent::new(PointerKind::Down, mark.x, mark.y));
+    assert!(scissors_cut_at(&d, id, &actions).distance(mark) < 1e-6, "a click on the mark cuts there");
+}
+
+/// With pixel and grid snapping both on, pixel snapping takes the click's precedence: a
+/// whole-pixel cut between grid lines is highlighted even though the grid would move it.
+#[test]
+fn scissors_pref_on_pixel_snap_takes_precedence_over_grid() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        vectorcraft_doc::Node::path(
+            id,
+            craft_geom::shapes::line(Point::new(100.0, 109.0), Point::new(200.0, 109.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext {
+        highlight_nearest_scissors_cut: true,
+        smart_guides: false,
+        snap_to_point: false,
+        snap_to_pixel: true,
+        snap_to_grid: true,
+        force_snap_to_grid: false,
+        ..cx(&d, &selected, &paint)
+    };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 150.0, 101.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert!(marks[0].distance(Point::new(150.0, 109.0)) < 1e-6, "{marks:?}");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, marks[0].x, marks[0].y));
+    let actions = tool.pointer(&on, &PointerEvent::new(PointerKind::Down, marks[0].x, marks[0].y));
+    assert!(scissors_cut_at(&d, id, &actions).distance(marks[0]) < 1e-6, "a click on the mark cuts there");
+}
+
+/// With only pixel snapping on, the highlighted point is the whole-pixel cut near the
+/// projection, not the segment midpoint, when the rounded projection leaves the segment.
+#[test]
+fn scissors_pref_on_pixel_snap_finds_a_pixel_cut_near_the_projection() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        vectorcraft_doc::Node::path(
+            id,
+            craft_geom::shapes::line(Point::new(100.0, 100.0), Point::new(200.0, 150.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext {
+        highlight_nearest_scissors_cut: true,
+        smart_guides: false,
+        snap_to_point: false,
+        snap_to_pixel: true,
+        snap_to_grid: false,
+        ..cx(&d, &selected, &paint)
+    };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 141.0, 110.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert!(marks[0].distance(Point::new(136.0, 118.0)) < 1e-6, "{marks:?}");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, marks[0].x, marks[0].y));
+    let actions = tool.pointer(&on, &PointerEvent::new(PointerKind::Down, marks[0].x, marks[0].y));
+    assert!(scissors_cut_at(&d, id, &actions).distance(marks[0]) < 1e-6, "a click on the mark cuts there");
+}
+
+/// On a short cubic whose controls bunch at one end, the highlighted point is the
+/// arclength middle (the click-eligible interval's middle), not the parameter middle.
+#[test]
+fn scissors_pref_on_nearest_point_on_a_nonuniform_short_cubic() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let sp = craft_geom::SubPath::new(
+        vec![
+            craft_geom::Anchor::with_handles(Point::new(100.0, 300.0), Point::new(100.0, 300.0), Point::new(100.0, 300.0)),
+            craft_geom::Anchor::with_handles(Point::new(109.2, 300.0), Point::new(100.0, 300.0), Point::new(109.2, 300.0)),
+        ],
+        false,
+    );
+    d.insert(Some(d.layers[0].id), 0, vectorcraft_doc::Node::path(id, craft_geom::PathData::single(sp), vectorcraft_doc::Appearance::default_art()))
+        .unwrap();
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &selected, &paint) };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 80.0, 300.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let mark = marks[0];
+    assert!(mark.y == 300.0 && mark.x > 104.0 && mark.x < 105.2, "the mark is near the spatial middle: {mark:?}");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, mark.x, mark.y));
+    let actions = tool.pointer(&on, &PointerEvent::new(PointerKind::Down, mark.x, mark.y));
+    assert!(scissors_cut_at(&d, id, &actions).distance(mark) < 1e-6, "a click on the mark cuts there");
+}
+
+/// Under a forced grid, the highlighted point is one snapping leaves in place on the
+/// segment, so a click on it cuts there.
+#[test]
+fn scissors_pref_on_nearest_point_under_a_forced_grid() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        vectorcraft_doc::Node::path(
+            id,
+            craft_geom::shapes::line(Point::new(100.0, 300.0), Point::new(190.0, 300.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext {
+        highlight_nearest_scissors_cut: true,
+        smart_guides: false,
+        snap_to_point: false,
+        snap_to_grid: true,
+        ..cx(&d, &selected, &paint)
+    };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 80.0, 300.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let mark = marks[0];
+    assert!(
+        mark.y == 300.0 && mark.x > 100.0 && mark.x < 190.0 && (mark.x / 10.0).fract().abs() < 1e-9,
+        "the mark is a grid point on the segment: {mark:?}"
+    );
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, mark.x, mark.y));
+    let actions = tool.pointer(&on, &PointerEvent::new(PointerKind::Down, mark.x, mark.y));
+    assert!(scissors_cut_at(&d, id, &actions).distance(mark) < 1e-6, "a click on the mark cuts there");
+}
+
+/// Under a forced grid, a diagonal's highlighted point is a grid point it crosses in its
+/// interior, so a click on it cuts there.
+#[test]
+fn scissors_pref_on_nearest_point_on_a_diagonal_under_a_forced_grid() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        vectorcraft_doc::Node::path(
+            id,
+            craft_geom::shapes::line(Point::new(100.0, 100.0), Point::new(190.0, 160.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext {
+        highlight_nearest_scissors_cut: true,
+        smart_guides: false,
+        snap_to_point: false,
+        snap_to_grid: true,
+        ..cx(&d, &selected, &paint)
+    };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 80.0, 100.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let mark = marks[0];
+    // A grid point, on the diagonal: (130, 120) or (160, 140).
+    assert!((mark.x / 10.0).fract().abs() < 1e-9 && (mark.y / 10.0).fract().abs() < 1e-9, "the mark is a grid point: {mark:?}");
+    assert!(((mark.x - 100.0) * 60.0 - (mark.y - 100.0) * 90.0).abs() < 1e-6, "the mark is on the diagonal: {mark:?}");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, mark.x, mark.y));
+    let actions = tool.pointer(&on, &PointerEvent::new(PointerKind::Down, mark.x, mark.y));
+    assert!(scissors_cut_at(&d, id, &actions).distance(mark) < 1e-6, "a click on the mark cuts there");
+}
+
+/// With many segments and the nearest path visited last, the hover search validates only a
+/// few candidates — nearest first, stopping early — with and without Snap to Grid, and a
+/// redraw of the same hover validates none. (Calls are counted, not timed.)
+#[test]
+fn scissors_pref_on_nearest_search_counts_validations() {
+    let mut d = vectorcraft_doc::Document::new(800.0, 600.0);
+    // The near line is inserted first (visited last); the many-segment path sits on top.
+    let near = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        vectorcraft_doc::Node::path(
+            near,
+            craft_geom::shapes::line(Point::new(400.0, 400.0), Point::new(500.0, 400.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    let far = d.alloc_id();
+    let anchors: Vec<craft_geom::Anchor> =
+        (0..=300).map(|i| craft_geom::Anchor::corner(Point::new(10.0 + i as f64 * 1.4, 40.0 + (i % 2) as f64 * 30.0))).collect();
+    d.insert(
+        Some(d.layers[0].id),
+        1,
+        vectorcraft_doc::Node::path(
+            far,
+            craft_geom::PathData::single(craft_geom::SubPath::new(anchors, false)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+    let selected = Selection::default();
+    let paint = paint();
+    for grid in [false, true] {
+        let on = ToolContext {
+            highlight_nearest_scissors_cut: true,
+            smart_guides: false,
+            snap_to_point: false,
+            snap_to_grid: grid,
+            ..cx(&d, &selected, &paint)
+        };
+        let mut tool = AnchorTool::new("scissors");
+        tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 450.0, 390.0));
+        super::CLICK_CUTS_AT_CALLS.with(|calls| calls.set(0));
+        let marks = scissors_nearest_marks(&tool, &on);
+        assert_eq!(marks.len(), 1, "grid={grid}: {marks:?}");
+        assert!(marks[0].distance(Point::new(450.0, 400.0)) < 1e-6, "grid={grid}: {marks:?}");
+        let calls = super::CLICK_CUTS_AT_CALLS.with(|calls| calls.get());
+        assert!(calls <= 4, "grid={grid}: the search validated {calls} candidates");
+        // A redraw of the same hover reuses the kept result.
+        super::CLICK_CUTS_AT_CALLS.with(|calls| calls.set(0));
+        assert_eq!(scissors_nearest_marks(&tool, &on), marks);
+        assert_eq!(super::CLICK_CUTS_AT_CALLS.with(|calls| calls.get()), 0, "grid={grid}: a redraw searches again");
+    }
+}
+
+/// On a segment shorter than twice an end's hit region, the highlighted point is the
+/// click-eligible middle, not an offset that lands inside the other end's region.
+#[test]
+fn scissors_pref_on_nearest_point_on_a_short_segment() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        vectorcraft_doc::Node::path(
+            id,
+            craft_geom::shapes::line(Point::new(100.0, 300.0), Point::new(109.2, 300.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &selected, &paint) };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 80.0, 300.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let mark = marks[0];
+    assert!(mark.y == 300.0 && mark.x > 100.0 && mark.x < 109.2, "the mark is on the segment: {mark:?}");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, mark.x, mark.y));
+    let actions = tool.pointer(&on, &PointerEvent::new(PointerKind::Down, mark.x, mark.y));
+    assert!(scissors_cut_at(&d, id, &actions).distance(mark) < 1e-6, "a click on the mark cuts there");
+}
+
 /// The successful point is owned by path.split's consumer, including endpoint rejection and
 /// its canonical anchor threshold. Keep the emitted Down action itself unchanged.
 fn review_8655_endpoint_action_controls() -> Vec<(usize, Vec<Point>, Point)> {
@@ -1406,4 +1953,323 @@ fn review_8655_endpoint_action_controls() -> Vec<(usize, Vec<Point>, Point)> {
     assert!(projected.distance(start) > 1e-5, "CONTROL: raw curve evaluation differs from the committed canonical anchor");
     assert!(scissors_labels(&tool, &context).is_empty(), "grid contact adds no Smart Guide label");
     vec![(5, interior_markers, interior), (6, markers, start)]
+}
+
+/// The Anchor Point tool does not edit area type frames, so a selected area type frame's corner
+/// over a selected curve's handle end leaves the press to the handle.
+#[test]
+fn an_area_frame_corner_over_a_handle_end_leaves_it_to_anchor_point() {
+    use vectorcraft_doc::{NodeKind, TextKind, TextObject};
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let mut a0 = Anchor::corner(Point::new(100.0, 150.0));
+    a0.h_out = Point::new(150.0, 150.0);
+    let curve = craft_geom::PathData::single(craft_geom::SubPath::new(vec![a0, Anchor::corner(Point::new(200.0, 200.0))], false));
+    d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, curve, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let text = d.alloc_id();
+    let mut area = TextObject::point(Point::new(0.0, 0.0), "Area", Default::default());
+    area.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(151.0, 150.0, 250.0, 250.0)) };
+    d.insert(Some(l), 1, vectorcraft_doc::Node::new(text, NodeKind::Text(Box::new(area)))).unwrap();
+    let mut s = Selection::default();
+    s.set([id, text]);
+    s.anchors.insert(id, [(0, 0)].into());
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let press = Point::new(150.6, 150.0);
+    assert!(
+        matches!(AnchorTool::press_target(&c, press), State::Handle { id: h, si: 0, ai: 0, out: true, .. } if h == id),
+        "the Anchor Point tool takes the handle end"
+    );
+}
+
+/// A fresh or invalidated cursor computes the drawing snap just as a press does.
+#[test]
+fn scissors_cursor_without_hover_uses_the_press_snap() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 1.0, subdivisions: 1 };
+    let id = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        1,
+        vectorcraft_doc::Node::path(
+            id,
+            craft_geom::shapes::line(Point::new(100.6, 300.0), Point::new(200.4, 300.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    let selected = Selection::default();
+    let paint = paint();
+    for grid in [false, true] {
+        let c = ToolContext { smart_guides: false, snap_to_point: false, snap_to_grid: grid, snap_to_pixel: !grid, ..cx(&d, &selected, &paint) };
+        for (at, expected) in [
+            (Point::new(100.6, 300.0), Cursor::Scissors),
+            (Point::new(99.6, 300.0), Cursor::ScissorsNotAllowed),
+            (Point::new(200.4, 300.0), Cursor::Scissors),
+            (Point::new(200.6, 300.0), Cursor::ScissorsNotAllowed),
+            (Point::new(400.0, 400.0), Cursor::ScissorsNotAllowed),
+        ] {
+            for stale in [false, true] {
+                let mut tool = AnchorTool::new("scissors");
+                if stale {
+                    let previous = ToolContext { snap_to_grid: false, snap_to_pixel: false, ..cx(&d, &selected, &paint) };
+                    tool.pointer(&previous, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+                }
+                assert_eq!(tool.cursor(&c, at, Mods::default()), expected, "grid={grid}, stale={stale}, {at:?}");
+                let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+                let cuttable = match &actions[..] {
+                    [Action::Exec(_, args)] => {
+                        let cut = if let Some(ai) = args["anchor"].as_u64() {
+                            ScissorsCut::Anchor { id, si: 0, ai: ai as usize }
+                        } else {
+                            ScissorsCut::Segment { id, si: 0, seg: args["segment"].as_u64().unwrap() as usize, t: args["t"].as_f64().unwrap() }
+                        };
+                        cut.point(&c).is_some()
+                    }
+                    [] => false,
+                    _ => panic!("unexpected actions: {actions:?}"),
+                };
+                assert_eq!(cuttable, expected == Cursor::Scissors);
+            }
+        }
+    }
+}
+
+#[test]
+fn scissors_cut_location_rejects_stale_or_invalid_segment_hits() {
+    let (d, id) = doc_with_rect();
+    let selected = Selection::default();
+    let paint = paint();
+    let c = cx(&d, &selected, &paint);
+    let sp = &d.node(id).unwrap().path_data().unwrap().subpaths[0];
+    let hit = |id, si, seg, t| ScissorsCut::Segment { id, si, seg, t };
+    for t in [0.0, 0.5e-6] {
+        assert_eq!(hit(id, 0, 0, t).location(&c), Some(sp.anchors[0].p));
+    }
+    for t in [1.0 - 0.5e-6, 1.0] {
+        assert_eq!(hit(id, 0, 0, t).location(&c), Some(sp.anchors[1].p));
+    }
+    assert_eq!(hit(id, 0, 0, 0.5).location(&c), Some(sp.segment(0).eval(0.5)));
+    for invalid in [
+        hit(NodeId(u64::MAX), 0, 0, 0.5),
+        hit(id, usize::MAX, 0, 0.5),
+        hit(id, 0, sp.segment_count(), 0.5),
+        hit(id, 0, 0, -0.1),
+        hit(id, 0, 0, 1.1),
+        hit(id, 0, 0, f64::NAN),
+    ] {
+        assert!(invalid.location(&c).is_none());
+    }
+}
+
+/// [`AnchorTool::scissors_canonical_end`] on subpath `si` of object `id`, when there is one.
+fn canonical_end(cx: &ToolContext, id: NodeId, si: usize, p: Point) -> Option<ScissorsCut> {
+    let sp = drawn::subpath(cx.doc, id, si)?;
+    AnchorTool::scissors_canonical_end(cx, (id, si), &sp, p)
+}
+
+/// Every subpath treated as an open end at an art snap stays excluded when that
+/// snap gives way. A separate nearby path can still receive the fallback cut.
+#[test]
+fn scissors_fallback_excludes_all_canonical_open_ends() {
+    use craft_geom::kurbo::ParamCurveNearest;
+    for end in [false, true] {
+        for nearby in [false, true] {
+            let (mut d, rectangle) = doc_with_rect();
+            let empty = d.alloc_id();
+            d.insert(
+                Some(d.layers[0].id),
+                1,
+                vectorcraft_doc::Node::path(empty, craft_geom::PathData::default(), vectorcraft_doc::Appearance::default_art()),
+            )
+            .unwrap();
+            let start = if end { -999_899.5 } else { 99.5 };
+            let mut curve = craft_geom::SubPath::polyline(&[Point::new(start, 300.0), Point::new(start + 1_000_000.0, 300.0)], false);
+            curve.anchors[0].h_out = Point::new(start + 1_000_000.0 / 3.0, 300.0);
+            curve.anchors[1].h_in = Point::new(start + 2_000_000.0 / 3.0, 300.0);
+            let near = curve.segment(0).nearest(Point::new(100.0, 300.0), 1e-6);
+            assert!(if end { (1.0 - 1e-6..1.0).contains(&near.t) } else { near.t > 0.0 && near.t <= 1e-6 }, "fixture: end={end}, t={}", near.t);
+            assert!(near.distance_sq <= 1e-12);
+            let mut ends = Vec::new();
+            for index in 0..2 {
+                let id = d.alloc_id();
+                d.insert(
+                    Some(d.layers[0].id),
+                    index + 2,
+                    vectorcraft_doc::Node::path(id, craft_geom::PathData::single(curve.clone()), vectorcraft_doc::Appearance::default_art()),
+                )
+                .unwrap();
+                ends.push(id);
+            }
+            let stub = d.alloc_id();
+            d.insert(
+                Some(d.layers[0].id),
+                4,
+                vectorcraft_doc::Node::path(
+                    stub,
+                    craft_geom::shapes::line(Point::new(100.0, 250.0), Point::new(100.0, 300.0)),
+                    vectorcraft_doc::Appearance::default_art(),
+                ),
+            )
+            .unwrap();
+            let target = d.alloc_id();
+            if nearby {
+                d.insert(
+                    Some(d.layers[0].id),
+                    5,
+                    vectorcraft_doc::Node::path(
+                        target,
+                        craft_geom::shapes::line(Point::new(80.0, 301.0), Point::new(200.0, 301.0)),
+                        vectorcraft_doc::Appearance::default_art(),
+                    ),
+                )
+                .unwrap();
+            }
+            let paint = paint();
+            for selected in ends {
+                let mut selection = Selection::default();
+                selection.set([selected]);
+                let c = cx(&d, &selection, &paint);
+                let snap = Point::new(100.0, 300.0);
+                assert!(canonical_end(&c, rectangle, 0, snap).is_none());
+                assert!(canonical_end(&c, empty, 0, snap).is_none());
+                assert!(canonical_end(&c, NodeId(u64::MAX), 0, snap).is_none());
+                assert!(canonical_end(&c, selected, usize::MAX, snap).is_none());
+                assert!(canonical_end(&c, d.layers[0].id, 0, snap).is_none());
+                if nearby {
+                    assert!(canonical_end(&c, target, 0, Point::new(100.0, 301.0)).is_none(), "an interior hit remains eligible");
+                }
+                let mut tool = AnchorTool::new("scissors");
+                let raw = Point::new(if end { 98.5 } else { 101.5 }, 300.0);
+                tool.pointer(&c, &PointerEvent::new(PointerKind::Move, raw.x, raw.y));
+                assert!(tool.scissors_hover.as_ref().unwrap().shared.distance(Point::new(100.0, 300.0)) < 1e-6, "the stub end wins the art snap");
+                assert_eq!(
+                    tool.cursor(&c, raw, Mods::default()),
+                    if nearby { Cursor::Scissors } else { Cursor::ScissorsNotAllowed },
+                    "canonical ends must not supply a fallback cut: nearby={nearby}"
+                );
+                let markers = review_8655_markers(&tool, &c);
+                let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
+                let [Action::Exec(command, args)] = &actions[..] else { panic!("missing split: {actions:?}") };
+                assert_eq!(command, "path.split");
+                if nearby {
+                    assert_eq!(args["id"], target.0);
+                    let cut = scissors_cut_at(&d, target, &actions);
+                    assert!(cut.distance(Point::new(raw.x, 301.0)) < 1e-6);
+                    assert!(markers.iter().any(|p| p.distance(cut) < 1e-6));
+                } else {
+                    assert_eq!(args["id"], selected.0);
+                    let t = args["t"].as_f64().unwrap();
+                    assert!(if end { t >= 1.0 - 1e-6 } else { t <= 1e-6 }, "the press still reports the canonical end: {t}");
+                    assert!(markers.is_empty());
+                }
+            }
+        }
+    }
+}
+
+/// An end that is merely nearby does not displace a closer eligible segment.
+#[test]
+fn scissors_nearest_segment_stays_ahead_of_a_nonexact_end() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+    let id = d.alloc_id();
+    let points = [Point::new(100.0, 301.0), Point::new(200.0, 301.0), Point::new(200.0, 304.0), Point::new(120.0, 304.0), Point::new(120.0, 302.0)];
+    d.insert(
+        Some(d.layers[0].id),
+        1,
+        vectorcraft_doc::Node::path(
+            id,
+            craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    let mut selected = Selection::default();
+    selected.set([id]);
+    let paint = paint();
+    let c = ToolContext { smart_guides: false, snap_to_point: false, snap_to_grid: true, ..cx(&d, &selected, &paint) };
+    let mut tool = AnchorTool::new("scissors");
+    let raw = Point::new(120.2, 300.2);
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Move, raw.x, raw.y));
+    assert_eq!(tool.cursor(&c, raw, Mods::default()), Cursor::Scissors, "the nearer segment must stay eligible");
+    let markers = review_8655_markers(&tool, &c);
+    let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
+    let cut = scissors_cut_at(&d, id, &actions);
+    assert!(cut.distance(Point::new(120.0, 301.0)) < 1e-6);
+    assert!(markers.iter().any(|p| p.distance(cut) < 1e-6));
+}
+
+/// Choosing a cut on a blend key drawn turned reads the key as often with forty subpaths of each
+/// kind as with one: each read copies the whole key.
+#[test]
+fn scissors_read_a_turned_blend_key_as_often_whatever_its_subpaths() {
+    use craft_geom::{PathData, SubPath};
+    // Stored places; the blend turns the key about its center, (100, 100).
+    let (end, raw) = (Point::new(100.0, 100.0), Point::new(102.0, 100.0));
+    let reads = |count: u32| {
+        let line = |a: Point, b: Point| SubPath::polyline(&[a, b], false);
+        let mut subpaths = vec![line(Point::new(102.0, 70.0), Point::new(102.0, 130.0))];
+        for i in 0..count {
+            let y = 90.0 + 20.0 * f64::from(i) / f64::from(count);
+            // One ends at `end`, one ends just short of it, and one is out of reach.
+            subpaths.push(line(end, Point::new(70.0, y)));
+            subpaths.push(line(Point::new(end.x - 5e-7, end.y), Point::new(70.0, y)));
+            subpaths.push(line(Point::new(120.0, y), Point::new(130.0, y)));
+        }
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let id = d.alloc_id();
+        let key = vectorcraft_doc::Node::path(id, PathData { subpaths }, vectorcraft_doc::Appearance::default_art());
+        let m = add_turned_blend_key(&mut d, key);
+        let (selected, paint) = (Selection::default(), paint());
+        let c = ToolContext { smart_guides: true, snap_to_pixel: false, snap_to_grid: false, ..cx(&d, &selected, &paint) };
+        // The snap is to the drawn end, which cannot be cut; the pointer is on the first subpath.
+        let snapped = drawn::anchor(&d, id, 1, 0).unwrap().p;
+        drawn::OBJECT_READS.set(0);
+        let (at, cut, fallback) = AnchorTool::scissors_target(&c, m * raw, snapped);
+        let reads = drawn::OBJECT_READS.get();
+        assert!(fallback, "{count}: the snap gives way");
+        assert_eq!(cut.map(|cut| cut.subpath()), Some((id, 0)), "{count}");
+        assert!(at.distance(m * raw) < 1e-6, "{count}: {at:?}");
+        reads
+    };
+    assert_eq!(reads(40), reads(1));
+}
+
+/// Repaints reuse cursor targets until the document changes, without changing hover feedback.
+#[test]
+fn scissors_cursor_keeps_targets_until_the_revision_changes() {
+    let (d, rect) = doc_with_rect();
+    let (selected, paint) = (Selection::default(), paint());
+    let mut c = cx(&d, &selected, &paint);
+    for hovered in [false, true] {
+        let mut tool = AnchorTool::new("scissors");
+        if hovered {
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 204.0, 140.0));
+        }
+        // A different pointer position takes the no-current-hover branch in both cases.
+        let at = Point::new(204.0, 160.0);
+        let overlays = tool.overlays(&c);
+        let hover = tool.scissors_hover.as_ref().map(|h| (h.raw, h.shared, h.snapped));
+        assert!(!tool.scissors_cursor_snap.borrow().is_current(&c, &[]));
+        for _ in 0..3 {
+            assert_eq!(tool.cursor(&c, at, Mods::default()), Cursor::Scissors);
+            assert!(tool.scissors_cursor_snap.borrow().is_current(&c, &[]));
+            assert_eq!(tool.overlays(&c), overlays);
+            assert_eq!(tool.scissors_hover.as_ref().map(|h| (h.raw, h.shared, h.snapped)), hover);
+        }
+        c.revision.1 += 1;
+        assert!(!tool.scissors_cursor_snap.borrow().is_current(&c, &[]));
+        let overlays = tool.overlays(&c);
+        for at in [at, Point::new(400.0, 400.0), at] {
+            let expected = if at.x < 300.0 { Cursor::Scissors } else { Cursor::ScissorsNotAllowed };
+            assert_eq!(tool.cursor(&c, at, Mods::default()), expected);
+            assert!(tool.scissors_cursor_snap.borrow().is_current(&c, &[]));
+            assert_eq!(tool.overlays(&c), overlays);
+            assert_eq!(tool.scissors_hover.as_ref().map(|h| (h.raw, h.shared, h.snapped)), hover);
+        }
+        let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(200.0, 160.0)) < 1e-6);
+    }
 }

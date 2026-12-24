@@ -978,6 +978,7 @@ swatch	Brown	قهوه‌ای
 	Changing the width or height in the Transform panel, the Properties panel or the Control bar changes the other in proportion.	تغییر عرض یا ارتفاع در پنل تبدیل، پنل ویژگی‌ها یا نوار کنترل، دیگری را به تناسب تغییر می‌دهد.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	تغییر این تنظیمات ظاهر جلوه‌های شطرنجی را هنگام برون‌بری، تخت‌سازی یا گسترش تغییر می‌دهد.
 	Channel	کانال
+	Channels	کانال‌ها
 	Channel 1	کانال ۱
 	Channel 2	کانال ۲
 	Channel 3	کانال ۳

@@ -343,6 +343,13 @@ impl Tool for PuppetWarpTool {
     fn id(&self) -> &'static str {
         "puppetWarp"
     }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.hover = None;
+        self.off_mesh = None;
+    }
+    fn wants_rehover(&self) -> bool {
+        self.drag.is_none() && self.hover.is_none()
+    }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         match ev.kind {
@@ -417,6 +424,7 @@ impl Tool for PuppetWarpTool {
             }
             PointerKind::Up => match self.drag.take() {
                 Some(_) => {
+                    self.hover = self.hover.filter(|(at, mods)| *at == p && *mods == ev.mods);
                     self.start = None;
                     vec![Action::Commit, Action::Notify("pins".into())]
                 }
@@ -741,9 +749,20 @@ mod tests {
         r.ev(PointerKind::Move, 125.0, 150.0, alt());
         assert_eq!(r.cursor(125.0, 150.0, alt()), Cursor::Rotate);
         assert!(r.overlays().iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. })), "dotted ring");
+        r.tool.hover_ended(&cx(&r.doc, &r.sel, &paint()));
+        assert!(!r.overlays().iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. })), "the idle turn ring disappears off canvas");
+        r.ev(PointerKind::Move, 125.0, 150.0, alt());
+        assert!(r.overlays().iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. })), "the turn ring returns on reentry");
         assert_ne!(r.cursor(125.0, 150.0, Mods::default()), Cursor::Rotate, "only with Alt");
+        r.click(125.0, 150.0, alt());
+        assert!(
+            r.overlays().iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. })),
+            "a stationary release retains the current idle turn ring"
+        );
         // Drag a quarter turn around it.
         assert_eq!(r.ev(PointerKind::Down, 125.0, 150.0, alt()), vec![Action::Begin("Puppet Warp".into())]);
+        r.tool.hover_ended(&cx(&r.doc, &r.sel, &paint()));
+        assert!(r.overlays().iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. })), "the active turn ring stays");
         let acts = r.ev(PointerKind::Drag, 110.0, 165.0, alt());
         let Action::Preview(cmd, v) = &acts[0] else { panic!("{acts:?}") };
         assert_eq!(cmd, "object.puppetWarp");
@@ -794,6 +813,9 @@ mod tests {
         assert_eq!(r.pins().len(), 4);
         assert!(r.tool.selected.is_empty(), "the click deselects the pins");
         assert!(r.overlays().iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == OFF_MESH)));
+        r.tool.hover_ended(&cx(&r.doc, &r.sel, &paint()));
+        assert!(!r.overlays().iter().any(|o| matches!(o, Overlay::Label { .. })), "the off-mesh label disappears off canvas");
+        r.click(400.0, 400.0, Mods::default());
         r.ev(PointerKind::Move, 450.0, 450.0, Mods::default());
         assert!(!r.overlays().iter().any(|o| matches!(o, Overlay::Label { .. })), "gone once the pointer moves on");
         // The command refuses a pin off the mesh.

@@ -13,7 +13,7 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId, PatternDef, TileType};
 
 use super::Result;
 use super::clipboard::Clipboard;
-use super::clipboard::resources::{Imported, SwatchChoices};
+use super::clipboard::resources::{Imported, SwatchChoices, same_but_ids};
 use super::swatchlib::LibraryInfo;
 
 /// Names that swatches and patterns coming in under a numbered name skip, each with the library
@@ -195,15 +195,56 @@ pub(crate) fn present_pattern(d: &Document, lib: &Document, name: &str, reserved
     Some((imported_name(&imported, name), took))
 }
 
+/// Name pattern `old` of `d`, and what paints with it, `new`. Another pattern of that name gets a
+/// numbered one first.
+pub(crate) fn rename_pattern(d: &mut Document, old: &str, new: &str) {
+    if old == new {
+        return;
+    }
+    if d.pattern(new).is_some() {
+        let free = super::unique_name(new, |n| d.pattern(n).is_some() || d.swatch_name_taken(n));
+        rename_pattern(d, new, &free);
+    }
+    if let Some(def) = d.pattern_mut(old) {
+        def.name = new.to_string();
+    }
+    super::patterncmds::rename_pattern_uses(d, old, new);
+}
+
+/// What importing pattern `name` of `lib` into `d` under the name `held` does, when it uses pattern
+/// `held` of `d`.
+pub(crate) fn reuse_as(d: &Document, lib: &Document, name: &str, held: &str) -> Option<Imported> {
+    let (ours, def) = (d.pattern(held)?, lib.pattern(name)?);
+    let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
+    if ours.art.len() != def.art.len() || bare(ours) != bare(def) {
+        return None;
+    }
+    let mut lib = lib.clone();
+    rename_pattern(&mut lib, name, held);
+    let (_, _, imported) = probe_import(d, &lib, held, &gather(&lib, held), &Reserved::default()).ok()?;
+    (imported_name(&imported, held) == held).then_some(imported)
+}
+
+/// Whether pattern `held` of `d` is pattern `name` of `lib` but for its name and the ids of its
+/// objects, and for the numbered name that a resource its art uses, such as a color or another
+/// pattern, has in `d`: importing it uses that pattern, adds nothing, merges no color and draws no
+/// graph with another graph design. A spot swatch of another name is another ink.
+pub(crate) fn holds_pattern_as(d: &Document, lib: &Document, name: &str, held: &str) -> bool {
+    let other_ink = |r: &serde_json::Value| r["kind"] == "swatch" && r["to"].as_str().and_then(|to| d.swatch(to)).is_none_or(|w| w.spot);
+    reuse_as(d, lib, name, held).is_some_and(|i| i.added == 0 && i.merged == 0 && i.kept_designs.is_empty() && !i.renamed.iter().any(other_ink))
+}
+
+/// Whether `n` is `name` or a numbered copy of it ("Dots 2").
+pub(crate) fn is_name_or_copy(n: &str, name: &str) -> bool {
+    n == name || n.strip_prefix(name).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Whether `d` has a pattern that importing pattern `name` of `lib` can reuse: one under that name
 /// or a numbered copy of it with the same tile options and as many art objects.
 pub(crate) fn has_candidate(d: &Document, lib: &Document, name: &str) -> bool {
     let Some(def) = lib.pattern(name) else { return false };
     let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
-    let copy = |n: &str| {
-        n == name || n.strip_prefix(name).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
-    };
-    d.patterns.iter().any(|p| copy(&p.name) && p.art.len() == def.art.len() && bare(p) == bare(def))
+    d.patterns.iter().any(|p| is_name_or_copy(&p.name, name) && p.art.len() == def.art.len() && bare(p) == bare(def))
 }
 
 /// Import `gathered`, which paints with pattern `name` of `lib`, into a copy of `d` → the swatch
@@ -280,15 +321,15 @@ fn probe_skipping(
     Ok((add, with_add, added))
 }
 
-/// The pattern of `d` that is pattern `name` of library `lib`: the same tile options and art under
-/// that name or a numbered copy of it ("Polka Dots 2"), the name itself first.
+/// The pattern of `d` that is pattern `name` of library `lib`: the same tile options and art
+/// (whatever ids the objects of each have) under that name or a numbered copy of it ("Polka Dots 2"), the name itself first.
 pub(crate) fn existing_pattern(d: &Document, lib: &Document, name: &str) -> Option<String> {
     let def = lib.pattern(name)?;
     let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
     let copy = |n: &str| {
         n == name || n.strip_prefix(name).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
     };
-    let mut found: Vec<&PatternDef> = d.patterns.iter().filter(|p| copy(&p.name) && bare(p) == bare(def) && p.art == def.art).collect();
+    let mut found: Vec<&PatternDef> = d.patterns.iter().filter(|p| copy(&p.name) && bare(p) == bare(def) && same_but_ids(&p.art, &def.art)).collect();
     found.sort_by_key(|p| p.name != name);
     found.first().map(|p| p.name.clone())
 }
@@ -611,6 +652,19 @@ mod tests {
             d.patterns.push(PatternDef::new(other, vec![]));
             assert_eq!(existing_pattern(&d, &lib, "Dots").as_deref(), expected, "{other}");
         }
+    }
+
+    #[test]
+    fn a_pattern_whose_art_has_other_ids_is_the_librarys() {
+        let with_square = |id: u64, side: f64| {
+            let path = shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+            let mut d = Document::new(100.0, 100.0);
+            d.patterns.push(PatternDef::new("Dots", vec![Arc::new(Node::path(NodeId(id), path, Appearance::default()))]));
+            d
+        };
+        let lib = with_square(3, 5.0);
+        assert_eq!(existing_pattern(&with_square(8, 5.0), &lib, "Dots").as_deref(), Some("Dots"));
+        assert_eq!(existing_pattern(&with_square(8, 6.0), &lib, "Dots"), None, "another square");
     }
 
     fn grit_doc() -> Document {

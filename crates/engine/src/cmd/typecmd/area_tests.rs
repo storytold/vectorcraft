@@ -2030,6 +2030,9 @@ fn warichu_is_a_character_attribute_set_saved_and_exported() {
     s.execute("select.set", &json!({"ids": [id]})).unwrap();
     s.execute("text.setFormat", &json!({"warichuScale": 70})).unwrap();
     assert!(settings(&s).iter().all(|r| r.4 == 70.0));
+    // A whole number of lines may be written with a decimal point.
+    s.execute("text.setFormat", &json!({"warichuLines": 4.0})).unwrap();
+    assert!(runs(&s).iter().all(|r| r.style.warichu_lines == 4));
 
     let before = settings(&s);
     for (cmd, p, want) in [
@@ -2049,6 +2052,116 @@ fn warichu_is_a_character_attribute_set_saved_and_exported() {
         assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg == want), "{cmd} {p}: {e}");
     }
     assert_eq!(settings(&s), before);
+}
+
+/// Warichu Settings › Line Breaking Options (`warichuCharsBefore`, `warichuCharsAfter`): set by
+/// `text.setRangeStyle` and `text.setFormat` in one undo step, saved only when not 1, carried by a
+/// character style, and refused outside 1 to 10 without an edit.
+#[test]
+fn warichu_line_breaking_options_are_set_saved_and_checked() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "ab cdef g"})).unwrap()["id"].as_u64().unwrap();
+    let runs = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => t.runs.clone(),
+        _ => panic!("text"),
+    };
+    let breaks =
+        |s: &Session| runs(s).iter().map(|r| (r.text.clone(), r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>();
+    let saved = serde_json::to_value(&runs(&s)[0].style).unwrap();
+    assert!(saved.get("warichuCharsBefore").is_none() && saved.get("warichuCharsAfter").is_none(), "{saved}");
+
+    // The values the characters already have: no change and no undo step.
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("text.setFormat", &json!({"warichuCharsBefore": 1, "warichuCharsAfter": 1})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    let p = json!({"id": id, "start": 3, "end": 7, "warichu": true, "warichuCharsBefore": 2, "warichuCharsAfter": 3});
+    s.execute("text.setRangeStyle", &p).unwrap();
+    assert_eq!(breaks(&s), vec![("ab ".to_string(), 1, 1), ("cdef".to_string(), 2, 3), (" g".to_string(), 1, 1)]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    let saved = serde_json::to_value(&runs(&s)[1].style).unwrap();
+    assert_eq!((&saved["warichuCharsBefore"], &saved["warichuCharsAfter"]), (&json!(2), &json!(3)));
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let NodeKind::Text(t) = &back.node(NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>(), [(1, 1), (2, 3), (1, 1)]);
+    // Counts no byte holds in a saved run: the file opens, with the nearest ends of the range.
+    let file = String::from_utf8(vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let damaged =
+        file.replace("\"warichuCharsBefore\":2", "\"warichuCharsBefore\":-1").replace("\"warichuCharsAfter\":3", "\"warichuCharsAfter\":256");
+    let back = vectorcraft_format::load(damaged.as_bytes()).unwrap();
+    let NodeKind::Text(t) = &back.node(NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>(), [(1, 1), (1, 10), (1, 1)]);
+    let attrs = super::super::textstyles::char_attrs(&runs(&s)[1].style);
+    assert_eq!((attrs["warichuCharsBefore"].clone(), attrs["warichuCharsAfter"].clone()), (json!(2), json!(3)));
+
+    // text.setFormat sets the selected objects' characters; one key leaves the other alone.
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("text.setFormat", &json!({"warichuCharsAfter": 4})).unwrap();
+    assert_eq!(breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), [(1, 4), (2, 4), (1, 4)]);
+    // text.setRangeStyle with one key alone sets it on the range, in one undo step.
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 5})).unwrap();
+    assert_eq!(breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), [(5, 4), (2, 4), (1, 4)]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    // The values the range already has: no undo step, and Redo still has its step.
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 6})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (undo, redo) = (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
+    for p in [
+        json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 5}),
+        json!({"id": id, "start": 3, "end": 7, "warichuCharsBefore": 2, "warichuCharsAfter": 4}),
+        json!({"id": id, "warichuCharsAfter": 4}),
+        // A whole number written with a decimal point.
+        json!({"id": id, "warichuCharsAfter": 4.0}),
+    ] {
+        let out = s.execute("text.setRangeStyle", &p).unwrap();
+        assert_eq!(out, json!({"id": id, "runs": 3}), "{p}");
+        assert_eq!((s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len()), (undo, redo), "{p}");
+    }
+    assert_eq!((redo, breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>()), (1, vec![(5, 4), (2, 4), (1, 4)]));
+
+    let before = s.doc().unwrap().doc.clone();
+    for (cmd, p, want) in [
+        ("text.setFormat", json!({"warichuCharsBefore": 0}), "`warichuCharsBefore` must be a whole number from 1 to 10"),
+        ("text.setFormat", json!({"warichuCharsAfter": 11}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
+        ("text.setRangeStyle", json!({"id": id, "warichuCharsBefore": 1.5}), "`warichuCharsBefore` must be a whole number from 1 to 10"),
+        ("text.setRangeStyle", json!({"id": id, "warichuCharsAfter": "2"}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
+        ("text.setFormat", json!({"warichuCharsBefore": -1}), "`warichuCharsBefore` must be a whole number from 1 to 10"),
+        // 257 is 1 in eight bits.
+        ("text.setRangeStyle", json!({"id": id, "warichuCharsAfter": 257}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err();
+        assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg == want), "{cmd} {p}: {e}");
+    }
+    assert!(s.doc().unwrap().doc == before, "refused without an edit");
+    for (key, value) in
+        [("warichuCharsBefore", json!(12)), ("warichuCharsAfter", json!(0)), ("warichuCharsBefore", json!(2.5)), ("warichuCharsAfter", json!(-1))]
+    {
+        let e = s.execute("charStyle.new", &json!({"name": "Breaks", "attrs": {key: value}})).unwrap_err();
+        assert!(e.to_string().contains(&format!("`{key}` must be a whole number from 1 to 10")), "{key} {value}: {e}");
+        let mut style = serde_json::to_value(&runs(&s)[0].style).unwrap();
+        style[key] = value.clone();
+        let p = json!({"id": id, "start": 0, "end": 1, "runs": [{"text": "x", "style": style}]});
+        let e = s.execute("text.editRange", &p).unwrap_err();
+        assert!(e.to_string().contains(&format!("bad `runs`: `{key}` must be a whole number from 1 to 10")), "{key} {value}: {e}");
+        // A run given as an array of its values, whose style has no key to check, and a style given as one.
+        for run in [json!(["x", p["runs"][0]["style"], null]), json!({"text": "x", "style": []})] {
+            let e = s.execute("text.editRange", &json!({"id": id, "start": 0, "end": 1, "runs": [run]})).unwrap_err();
+            assert!(e.to_string().contains("each run must be an object {text, style}, with `style` an object"), "{run}: {e}");
+        }
+    }
+    assert!(s.doc().unwrap().doc == before, "refused without an edit");
+
+    // A character style carries them to the characters it is applied to.
+    s.execute("charStyle.new", &json!({"name": "Breaks", "attrs": {"warichuCharsBefore": 6, "warichuCharsAfter": 7}})).unwrap();
+    let e = s.execute("charStyle.setAttrs", &json!({"name": "Breaks", "attrs": {"warichuCharsAfter": 11}})).unwrap_err();
+    assert!(e.to_string().contains("`warichuCharsAfter` must be a whole number from 1 to 10"), "{e}");
+    s.execute("charStyle.apply", &json!({"name": "Breaks", "id": id})).unwrap();
+    assert!(breaks(&s).iter().all(|r| (r.1, r.2) == (6, 7)) && !breaks(&s).is_empty(), "{:?}", breaks(&s));
 }
 
 /// Insert Aki Left and Right (Character panel, East Asian options): character attributes in
@@ -2692,6 +2805,32 @@ fn new_type_is_composed_with_line_end_half_width_punctuation() {
     assert!(serde_json::to_value(&old).unwrap().get("mojikumi").is_none());
 }
 
+#[test]
+fn mojikumi_roman_spacing_is_paragraph_scoped_and_saved() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "雅A楽\n雅B楽"})).unwrap()["id"].as_u64().unwrap();
+    let spacings = |doc: &vectorcraft_doc::Document| match &doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => [t.para_at(0).mojikumi_roman_spacing(), t.para_at("雅A楽\n".len()).mojikumi_roman_spacing()],
+        _ => panic!("text"),
+    };
+    assert_eq!(spacings(&s.doc().unwrap().doc), [(250, 250); 2]);
+    s.execute("text.setFormat", &json!({"id": id, "start": 0, "end": 3, "mojikumiBeforeRoman": 0, "mojikumiAfterRoman": 75.5})).unwrap();
+    let edited = [(0, 755), (250, 250)];
+    assert_eq!(spacings(&s.doc().unwrap().doc), edited);
+    assert!(s.execute("text.setFormat", &json!({"id": id, "mojikumiBeforeRoman": 10, "mojikumiAfterRoman": 101})).is_err());
+    assert_eq!(spacings(&s.doc().unwrap().doc), edited);
+    let error = s.execute("text.setFormat", &json!({"id": id, "mojikumiBeforeRoman": 10, "mojikumiAfterRoman": null})).unwrap_err();
+    assert!(error.to_string().contains("mojikumiAfterRoman"), "{error}");
+    assert_eq!(spacings(&s.doc().unwrap().doc), edited);
+    let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    assert_eq!(spacings(&vectorcraft_format::load(&saved).unwrap()), edited);
+    s.execute("text.setFormat", &json!({"id": id, "start": 0, "end": 3, "mojikumiBeforeRoman": "preset"})).unwrap();
+    assert_eq!(spacings(&s.doc().unwrap().doc), [(250, 755), (250, 250)]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(spacings(&s.doc().unwrap().doc), edited);
+}
+
 /// `text.setFormat {mojikumi}` takes each predefined Mojikumi set as one undo step, refuses any
 /// other value without changing the type, and each set survives a native save and reopen and a
 /// paragraph style that captures it.
@@ -2740,10 +2879,10 @@ fn every_predefined_mojikumi_set_is_set_saved_and_carried_by_styles() {
         let p = para(&s);
         assert_eq!((p.mojikumi, p.left_indent), (Mojikumi::GyomatsuYakumonoZenkaku, 0.0), "{bad}");
     }
-    // A null value leaves the set as it is.
-    s.execute("text.setFormat", &json!({"mojikumi": null, "leftIndent": 12})).unwrap();
+    // A null value is rejected before the indent changes.
+    assert!(s.execute("text.setFormat", &json!({"mojikumi": null, "leftIndent": 12})).is_err());
     let p = para(&s);
-    assert_eq!((p.mojikumi, p.left_indent), (Mojikumi::GyomatsuYakumonoZenkaku, 12.0));
+    assert_eq!((p.mojikumi, p.left_indent), (Mojikumi::GyomatsuYakumonoZenkaku, 0.0));
 }
 
 #[test]
@@ -2989,14 +3128,16 @@ fn set_format_refuses_a_param_of_the_wrong_type() {
     }
     let err = s.execute("text.setFormat", &json!({"leftIndent": 30, "firstLineIndent": "12"})).unwrap_err().to_string();
     assert!(err.contains("`firstLineIndent` must be a number"), "{err}");
+    let err = s.execute("text.setFormat", &json!({"leftIndent": 30, "firstLineIndent": null})).unwrap_err().to_string();
+    assert!(err.contains("`firstLineIndent` must be a number, not null"), "{err}");
     assert!(state(&s) == before, "a refused call changes nothing and records no undo step");
-    s.execute("text.setFormat", &json!({"leftIndent": 30, "firstLineIndent": null})).unwrap();
+    s.execute("text.setFormat", &json!({"leftIndent": 30})).unwrap();
     let NodeKind::Text(t) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text") };
     assert_eq!((t.para_at(0).left_indent, t.para_at(0).first_line_indent), (30.0, 0.0));
 }
 
-/// `text.setFormat` reads a null value as one left out: a call whose attributes are all null has
-/// nothing to change, and records no edit, no undo step and no new revision.
+/// `text.setFormat` given null values is refused, and records no edit, no undo step and no new
+/// revision.
 #[test]
 fn set_format_with_only_null_values_changes_nothing() {
     let mut s = Session::new();
@@ -3013,23 +3154,15 @@ fn set_format_with_only_null_values_changes_nothing() {
         json!({"leftIndent": null, "firstLineIndent": null, "underline": null}),
         json!({"kerning": null, "antiAlias": null, "list": null, "wordSpacing": null}),
         json!({"mojikumi": null}),
+        json!({"leftIndent": 30, "mojikumi": null}),
         json!({"kinsoku": null, "kinsokuType": null, "direction": null, "leadingModel": null}),
         json!({"burasagari": null, "kashida": null, "singleWordJustification": null, "autoLeading": null}),
         json!({"ids": [id], "start": 0, "end": 3, "spaceBefore": null}),
     ] {
-        let err = s.execute("text.setFormat", &params).unwrap_err().to_string();
-        assert!(err.contains("nothing to change"), "{params}: {err}");
+        let error = s.execute("text.setFormat", &params).unwrap_err().to_string();
+        assert!(params.as_object().unwrap().iter().any(|(key, value)| value.is_null() && error.contains(key)), "{params}: {error}");
         assert!(state(&s) == before, "{params}: no edit, no undo step and no new revision");
     }
-    // A null beside a value leaves only its own attribute.
-    let para = |d: &vectorcraft_doc::Document| {
-        let NodeKind::Text(t) = &d.node(NodeId(id)).unwrap().kind else { panic!("text") };
-        (t.para_at(0).mojikumi, t.para_at(0).kinsoku)
-    };
-    let mojikumi = para(&before.0).0;
-    s.execute("text.setFormat", &json!({"mojikumi": null, "kinsoku": "soft"})).unwrap();
-    assert_eq!(para(&s.doc().unwrap().doc), (mojikumi, vectorcraft_doc::Kinsoku::Soft));
-    assert_eq!(s.doc().unwrap().history.undo.len(), before.1 + 1, "one undo step");
 }
 
 /// `text.setFormat` with the values the text already has succeeds and names its objects, but
@@ -3051,7 +3184,7 @@ fn set_format_with_the_current_values_records_nothing() {
         json!({"leftIndent": 0, "firstLineIndent": 0}),
         json!({"underline": false, "strikethrough": false, "hyphenate": hyphenate}),
         json!({"ids": [id], "start": 0, "end": 3, "spaceBefore": 0, "spaceAfter": 0}),
-        json!({"ids": [id], "start": 4, "end": 7, "leftIndent": null, "rightIndent": 0}),
+        json!({"ids": [id], "start": 4, "end": 7, "rightIndent": 0}),
     ] {
         let out = s.execute("text.setFormat", &params).unwrap();
         assert_eq!(out["ids"], json!([id]), "{params}");

@@ -43,6 +43,90 @@ fn undo_labels(s: &Session) -> Vec<String> {
     s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect()
 }
 
+/// Parallel rotated labels have intersecting page bounds but separate text boxes.
+fn overlapping_rotated_labels() -> (Session, NodeId, NodeId, Point) {
+    use craft_geom::Affine;
+
+    let mut s = session();
+    let (back, front) = (text(&mut s, "MMMMMMMMMMMM"), text(&mut s, "MMMMMMMMMMMM"));
+    let local = obj(&s, back).local_bounds();
+    let advance = local.height() + 12.0;
+    let rotation = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let place = Affine::translate((200.0, 200.0)) * rotation;
+    for (id, offset) in [(back, 0.0), (front, advance)] {
+        let next = place * Affine::translate((0.0, offset)) * obj(&s, id).xf.inverse();
+        s.execute("object.transform", &json!({"ids": [id.0], "matrix": next.as_coeffs()})).unwrap();
+    }
+    let p = obj(&s, back).xf * local.center();
+    let front_text = obj(&s, front);
+    assert!(front_text.bounds().unwrap().contains(p), "the nearer label's page bounds reach the click");
+    assert!(!front_text.local_bounds().inflate(8.0, 8.0).contains(front_text.xf.inverse() * p), "the nearer label itself is clear of the click");
+    s.execute("select.none", &json!({})).unwrap();
+    (s, back, front, p)
+}
+
+#[test]
+fn the_type_tool_edits_the_rotated_label_under_the_click() {
+    let (mut s, back, front, p) = overlapping_rotated_labels();
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    click(&mut s, p.x, p.y);
+    assert_eq!(s.tool_options()["editing"], back.0, "the Type tool must edit the hit label");
+    s.tool_typed_text("X", v).unwrap();
+    assert!(obj(&s, back).plain_text().contains('X'));
+    assert!(!obj(&s, front).plain_text().contains('X'));
+}
+
+#[test]
+fn selection_picks_the_rotated_label_under_the_click() {
+    let (mut s, back, _, p) = overlapping_rotated_labels();
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    click(&mut s, p.x, p.y);
+    assert_eq!(s.doc().unwrap().selection.objects, [back]);
+}
+
+#[test]
+fn selection_double_click_edits_the_rotated_label_under_the_click() {
+    let (mut s, back, front, p) = overlapping_rotated_labels();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    click(&mut s, p.x, p.y);
+    click(&mut s, p.x, p.y);
+    let requests = s.pointer(&PointerEvent::new(PointerKind::DoubleClick, p.x, p.y), v).unwrap();
+    assert_eq!(requests, [UiRequest::SwitchTool("type".into())]);
+    // The canvas applies the request and replays the click with the Type tool to place the caret.
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("prevTool", &json!("selection"));
+    click(&mut s, p.x, p.y);
+    assert_eq!(s.tool_options()["editing"], back.0, "double-click must edit the hit label");
+    s.tool_typed_text("X", v).unwrap();
+    assert!(obj(&s, back).plain_text().contains('X'));
+    assert!(!obj(&s, front).plain_text().contains('X'));
+}
+
+#[test]
+fn edit_range_takes_paragraph_attributes_and_ruby() {
+    let mut s = session();
+    let id = text(&mut s, "one\ntwo\nthree");
+    let before = obj(&s, id);
+    let indent = |v: f64| serde_json::to_value(vectorcraft_doc::ParaStyle { left_indent: v, ..before.para.clone() }).unwrap();
+    let indents = |s: &Session| obj(s, id).paragraph_styles().iter().map(|p| p.left_indent).collect::<Vec<_>>();
+    let p = json!({"id": id.0, "start": 4, "end": 7, "insert": "a\nb", "paras": [indent(5.0), indent(6.0)], "ruby": [{"start": 6, "end": 7, "text": "bee"}]});
+    s.execute("text.editRange", &p).unwrap();
+    assert_eq!(obj(&s, id).plain_text(), "one\na\nb\nthree");
+    assert_eq!(indents(&s), [0.0, 5.0, 6.0, 0.0]);
+    assert_eq!(obj(&s, id).ruby, [vectorcraft_doc::RubySpan::new(6, 7, "bee")]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(obj(&s, id), before);
+    // One entry per paragraph of the new text, and a list of each.
+    for bad in [json!({"paras": [indent(5.0)]}), json!({"paras": 5}), json!({"ruby": "bee"})] {
+        let mut p = json!({"id": id.0, "start": 4, "end": 7, "insert": "a\nb"});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(s.execute("text.editRange", &p).is_err(), "{bad}");
+        assert_eq!(obj(&s, id), before);
+    }
+}
+
 #[test]
 fn edit_range_replaces_and_undoes() {
     let mut s = session();
@@ -216,7 +300,9 @@ fn feature_values_are_set_replaced_and_saved() {
     assert!(String::from_utf8_lossy(&saved).contains("\"salt=2\""));
     range(&mut s, json!({"featureChanges": ["-salt"]})).unwrap();
     assert_eq!(features(&s)[1].1, ["ss01"], "-salt turns it off");
-    range(&mut s, json!({"featureChanges": ["salt=2"], "features": null})).unwrap();
+    assert!(range(&mut s, json!({"featureChanges": ["salt=2"], "features": null})).is_err());
+    assert_eq!(features(&s)[1].1, ["ss01"]);
+    range(&mut s, json!({"featureChanges": ["salt=2"]})).unwrap();
     range(&mut s, json!({"featureChanges": ["salt=0"]})).unwrap();
     assert_eq!(features(&s)[1].1, ["ss01"], "salt=0 turns it off");
     s.execute("edit.undo", &json!({})).unwrap();
@@ -404,6 +490,36 @@ fn horizontally_scaled_pair_reads_as_the_kerning_that_keeps_it() {
     assert!((moved - s.prefs.tracking_increment * 0.05).abs() < 0.01, "V moves by half a kerning increment at 100%: {moved}");
 }
 
+/// Letters standing upright in vertical type are kerned in the em at their Vertical Scale
+/// (`vectorcraft_text::upright_spacing_scale`): the font's pair reads as the same thousandths of an
+/// em at any scale, and a step moves V down by the increment in that em.
+#[test]
+fn an_upright_scaled_pair_reads_and_steps_in_the_em_down_the_column() {
+    use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(pair_kerning_font().unwrap());
+    let drawn_v = |t: &TextObject| vectorcraft_text::layout(db, t).glyphs.iter().find(|g| g.byte == 1).unwrap().xf.as_coeffs()[5];
+    let mut reads = Vec::new();
+    for (h_scale, v_scale) in [(100.0, 100.0), (50.0, 100.0), (100.0, 50.0)] {
+        let mut s = session();
+        let p = json!({"x": 10, "y": 10, "text": "AV", "size": 100, "font": PAIR_KERNING_FAMILY, "vertical": true});
+        let id = NodeId(s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap());
+        let scales = json!({"id": id.0, "start": 0, "end": 2, "hScale": h_scale, "vScale": v_scale, "standardVerticalRoman": true});
+        s.execute("text.setRangeStyle", &scales).unwrap();
+        let before = obj(&s, id);
+        assert!(before.vertical);
+        reads.push(crate::cmd::effective_kerning(db, &before, &vectorcraft_text::layout(db, &before), 0, 1));
+
+        s.execute("type.step", &json!({"id": id.0, "start": 1, "end": 1, "attribute": "kerning", "by": 1})).unwrap();
+        let moved = drawn_v(&obj(&s, id)) - drawn_v(&before);
+        let want = s.prefs.tracking_increment * 0.1 * v_scale / 100.0;
+        assert!((moved - want).abs() < 0.01, "{h_scale}% wide, {v_scale}% high: V moves {moved}, not {want}");
+    }
+    assert!(reads[0] < -1.0, "the font closes A-V up: {reads:?}");
+    assert!(reads.iter().all(|r| (r - reads[0]).abs() < 0.01), "one value at every scale: {reads:?}");
+}
+
 #[test]
 fn effective_auto_kerning_at_area_line_end_survives_unkerned_wrap() {
     use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
@@ -510,8 +626,8 @@ fn set_range_style_defaults_to_all_text_and_get_range() {
 }
 
 /// The type commands refuse a number or an on/off option given as text or as another value of the
-/// wrong kind, naming the key, and leave the document and its undo history as they were; true,
-/// false, numbers and null still work.
+/// wrong kind, naming the key, and leave the document and its undo history as they were. A null is
+/// refused too; true, false and numbers still work.
 #[test]
 fn type_commands_refuse_a_number_or_boolean_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -583,12 +699,20 @@ fn type_commands_refuse_a_number_or_boolean_given_as_text() {
     );
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    let style = json!({"id": id.0, "size": 30, "underline": true, "tracking": null, "start": null, "noBreak": true});
+    for (cmd, p) in [
+        ("text.setRangeStyle", json!({"id": id.0, "size": 30, "tracking": null})),
+        ("text.setFormat", json!({"ids": [id.0], "strikethrough": true, "hyphenate": null})),
+        ("type.size.increase", json!({"by": null})),
+        ("type.ruby", json!({"text": "a", "size": null, "overhang": false})),
+    ] {
+        assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}: a null is refused");
+    }
+    let style = json!({"id": id.0, "size": 30, "underline": true, "noBreak": true});
     s.execute("text.setRangeStyle", &style).unwrap();
-    s.execute("text.setFormat", &json!({"ids": [id.0], "strikethrough": true, "hyphenate": null})).unwrap();
-    s.execute("type.size.increase", &json!({"by": null})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id.0], "strikethrough": true})).unwrap();
+    s.execute("type.size.increase", &json!({})).unwrap();
     s.execute("type.opticalMarginAlignment", &json!({"on": true})).unwrap();
-    s.execute("type.ruby", &json!({"text": "a", "size": null, "overhang": false})).unwrap();
+    s.execute("type.ruby", &json!({"text": "a", "overhang": false})).unwrap();
     let t = obj(&s, id);
     let st = &t.runs[0].style;
     assert!(st.underline && st.strikethrough && st.no_break && t.optical_margin && st.size > 30.0, "{st:?}");
@@ -597,8 +721,8 @@ fn type_commands_refuse_a_number_or_boolean_given_as_text() {
 
 /// The Character commands, Ruby and Move Type Path Handle refuse a param of the wrong type with an
 /// error naming the param, also when another param would change something, and leave the
-/// document, its revision, the selection and the undo history as they were. Null counts as a param
-/// left out, which keeps its default, and `size` and `leading` take a length with a unit.
+/// document, its revision, the selection and the undo history as they were. A param left out keeps
+/// its default, and `size` and `leading` take a length with a unit.
 #[test]
 fn character_ruby_and_path_handle_refuse_a_param_of_the_wrong_type() {
     use crate::tests::{history, not_a_number, select_with_a_step_to_redo};
@@ -660,24 +784,25 @@ fn character_ruby_and_path_handle_refuse_a_param_of_the_wrong_type() {
         })
         .collect();
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    // Null keeps each default; a size and a leading with a unit are lengths.
-    let r = json!({"font": null, "style": null, "justify": null, "tracking": null, "features": null, "leading": null, "size": "5 mm"});
-    s.execute("text.setStyle", &r).unwrap();
+    // A null is refused; a key left out keeps its default, and a size and a leading with a unit are
+    // lengths.
+    assert!(s.execute("text.setStyle", &json!({"font": null, "size": "5 mm"})).is_err());
+    assert!(state(&s) == before, "a refused null changes nothing");
+    s.execute("text.setStyle", &json!({"size": "5 mm"})).unwrap();
     let st = obj(&s, id).runs[0].style.clone();
     assert!((st.size - 5.0 * 72.0 / 25.4).abs() < 1e-6 && st.tracking == 0.0 && st.leading.is_none(), "{st:?}");
     s.execute("text.setStyle", &json!({"size": "12 pt", "leading": "18 pt", "tracking": 50})).unwrap();
     let st = obj(&s, id).runs[0].style.clone();
     assert_eq!((st.size, st.leading, st.tracking), (12.0, Some(18.0), 50.0));
-    s.execute("type.ruby", &json!({"text": "a", "position": null, "align": null})).unwrap();
+    s.execute("type.ruby", &json!({"text": "a"})).unwrap();
     let ruby = obj(&s, id).ruby;
     assert!(ruby.iter().all(|r| r.position == vectorcraft_doc::RubyPosition::Above && r.align == vectorcraft_doc::RubyAlign::Center), "{ruby:?}");
-    s.execute("text.setPathHandle", &handle(Value::Null)).unwrap();
 }
 
 /// Range edits, Set Text, area and on-path type and the glyph commands refuse a param of the wrong
 /// type with an error naming the param, and leave the document and the undo history as they were:
 /// text that is not a string, a byte offset that is fractional or negative, and a point that is not
-/// two numbers. Null counts as a param left out, which keeps its default.
+/// two numbers, or a null. A param left out keeps its default.
 #[test]
 fn text_edits_refuse_a_param_of_the_wrong_type() {
     use crate::tests::not_refused;
@@ -707,10 +832,12 @@ fn text_edits_refuse_a_param_of_the_wrong_type() {
     .collect();
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    // Null keeps each default: nothing inserted, area type with no text, no start point.
-    s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": 1, "insert": null})).unwrap();
+    // A null is refused; left out, each takes its default: nothing inserted, area type with no text,
+    // no start point.
+    assert!(s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": 1, "insert": null})).is_err());
+    s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": 1})).unwrap();
     assert_eq!(obj(&s, id).plain_text(), "bc");
-    let r = s.execute("text.createInPath", &json!({"path": frame, "mode": null, "text": null, "at": null})).unwrap();
+    let r = s.execute("text.createInPath", &json!({"path": frame})).unwrap();
     let t = obj(&s, NodeId(r["id"].as_u64().unwrap()));
     assert!(matches!(t.kind, TextKind::Area { .. }) && t.plain_text().is_empty(), "{:?}", t.kind);
     s.execute("text.createInPath", &json!({"path": line, "mode": "onPath", "text": "a", "at": [100, 400]})).unwrap();
@@ -1603,17 +1730,17 @@ fn a_typed_list_takes_its_levels_from_tab_and_shift_tab() {
 }
 
 /// A byte offset given as a negative or fractional number is an error, not the end of the text
-/// (`at`) or its start or end (`start`, `end`), and the text is left as it was. Null keeps the default.
+/// (`at`) or its start or end (`start`, `end`), and the text is left as it was. Null is refused.
 #[test]
 fn byte_offsets_that_are_not_whole_numbers_are_refused() {
     let mut s = session();
     let id = text(&mut s, "x\n# ");
-    for at in [json!(-1), json!(1.5)] {
+    for at in [json!(-1), json!(1.5), json!(null)] {
         let e = s.execute("text.startList", &json!({"id": id.0, "at": at})).unwrap_err().to_string();
         assert!(e.contains("`at`"), "{e}");
     }
     assert_eq!(obj(&s, id).plain_text(), "x\n# ", "no list was started");
-    assert_eq!(s.execute("text.startList", &json!({"id": id.0, "at": null})).unwrap()["started"], json!(true));
+    assert_eq!(s.execute("text.startList", &json!({"id": id.0})).unwrap()["started"], json!(true));
     let id = text(&mut s, "Hello");
     for (cmd, p, key) in [
         ("text.getRange", json!({"id": id.0, "start": -1, "end": 2}), "start"),
@@ -1626,7 +1753,9 @@ fn byte_offsets_that_are_not_whole_numbers_are_refused() {
         assert!(e.contains(&format!("`{key}`")), "{cmd} {p}: {e}");
     }
     assert_eq!(obj(&s, id).plain_text(), "Hello");
-    assert_eq!(s.execute("text.getRange", &json!({"id": id.0, "start": 1.0, "end": null})).unwrap()["text"], json!("ello"));
+    let error = s.execute("text.getRange", &json!({"id": id.0, "start": 1.0, "end": null})).unwrap_err().to_string();
+    assert!(error.contains("end"), "{error}");
+    assert_eq!(s.execute("text.getRange", &json!({"id": id.0, "start": 1.0})).unwrap()["text"], json!("ello"));
 }
 
 /// #1881: a Cmd/Ctrl drag while typing (the Selection tool lent to the Type tool) moves the type
@@ -1957,7 +2086,7 @@ fn select_all_in_a_threaded_frame_selects_the_whole_story() {
     assert_eq!(r["length"], json!(story.len()));
     // The selection is highlighted in both frames.
     let v = ViewInfo::default();
-    let in_b = |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::Highlight { quad, color: [60, 120, 255, 90] } if quad.iter().all(|p| p.x > 190.0));
+    let in_b = |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::TextSelection { quad } if quad.iter().all(|p| p.x > 190.0));
     assert!(s.overlays(v).iter().any(in_b), "the text of the second frame is highlighted");
     // A fill reaches the text of both frames, as one undo step.
     let steps = undo_labels(&s).len();
@@ -1999,6 +2128,101 @@ fn select_all_edits_the_first_frame_that_holds_text() {
     assert_eq!(o, json!({"editing": b.0, "start": 0, "end": 13, "story": [a.0, b.0]}));
     key(&mut s, ToolKey::Delete, Mods::default());
     assert_eq!((obj(&s, a).plain_text(), obj(&s, b).plain_text()), (String::new(), String::new()));
+}
+
+/// The journal of `s` replayed in a new session, where no text is being edited.
+fn replayed(s: &Session) -> Session {
+    let mut r = Session::new();
+    for (id, p) in s.journal.iter() {
+        r.execute(id, p).unwrap();
+    }
+    r
+}
+
+/// A replay of Select All of the text being edited leaves the selection as it was, alone or as a
+/// batch step, and selects the frame of threaded text that it selected.
+#[test]
+fn select_all_of_the_text_being_edited_replays_the_same_selection() {
+    for (batch, typed) in [(false, false), (true, false), (false, true)] {
+        let mut s = session();
+        s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap();
+        let id = text(&mut s, "abc def");
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.select_tool("type", ViewInfo::default()).unwrap();
+        s.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 7, "caret": 7}));
+        assert!(s.tool_wants_text());
+        if typed {
+            s.tool_text("!", ViewInfo::default()).unwrap();
+        }
+        if batch {
+            s.execute("command.batch", &json!({"commands": [{"command": "select.all"}]})).unwrap();
+        } else {
+            s.execute("select.all", &json!({})).unwrap();
+        }
+        assert_eq!(s.in_interaction(), typed, "batch {batch}, typed {typed}: the typing goes on");
+        // Leaving the Type tool ends the typing.
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        let at = format!("batch {batch}, typed {typed}");
+        assert_eq!(s.doc().unwrap().selection.objects, [id], "{at}");
+        let r = replayed(&s);
+        assert_eq!(r.doc().unwrap().selection.objects, [id], "{at}: the replay keeps the text selected");
+        let typed_text = if typed { "abc def!" } else { "abc def" };
+        assert_eq!(obj(&s, id).plain_text(), typed_text, "{at}: the typing is kept");
+        assert_eq!(obj(&r, id).plain_text(), typed_text, "{at}: the replay types the same text");
+    }
+    // The frame it selected is journaled also when the params give `editing: true`.
+    for params in [json!({}), json!({"editing": true})] {
+        let (mut s, a, _, _) = threaded_story_edited_in_its_second_frame();
+        let start = s.journal.len();
+        s.execute("select.all", &params).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, [a], "{params}");
+        assert_eq!(replayed(&s).doc().unwrap().selection.objects, [a], "{params}: the replay selects the story's first frame");
+        // An action recorded around it does not name this document's frame.
+        assert_eq!(s.journal_for_action(start), [("select.all".to_string(), json!({"editing": true}))], "{params}");
+    }
+}
+
+/// `select.all` takes `editing` as true or the id of a type object, and selects every object
+/// without it.
+#[test]
+fn select_all_checks_editing() {
+    let mut s = session();
+    let r = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 10, "height": 10})).unwrap()["id"].clone();
+    let id = text(&mut s, "abc");
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    for bad in [json!(false), json!("1"), json!(-1), json!(99_999), r.clone()] {
+        assert!(s.execute("select.all", &json!({"editing": bad})).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(r.as_u64().unwrap())], "{bad}: the selection stays");
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.execute("select.all", &json!({"editing": true})).unwrap(), json!({"count": 0}));
+    assert_eq!(s.execute("select.all", &json!({"editing": id.0})).unwrap(), json!({"count": 1}));
+    assert_eq!(s.doc().unwrap().selection.objects, [id]);
+    assert_eq!(s.execute("select.all", &json!({"editing": null})).unwrap(), json!({"count": 2}));
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.execute("select.all", &json!({})).unwrap(), json!({"count": 2}));
+    // A bad value is refused also while text is being edited.
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 0}));
+    assert!(s.tool_wants_text());
+    assert!(s.execute("select.all", &json!({"editing": false})).is_err(), "while text is being edited");
+}
+
+/// When the story's first frame is on a locked artboard, a replay of Select All of the text being
+/// edited ends with the art selection the command left.
+#[test]
+fn select_all_of_a_story_whose_first_frame_is_on_a_locked_artboard_replays_the_same_selection() {
+    let (mut s, a, b, _) = threaded_story_edited_in_its_second_frame();
+    s.execute("artboard.new", &json!({"x": 0, "y": 0, "width": 180, "height": 100})).unwrap();
+    let last = s.doc().unwrap().doc.artboards.len() - 1;
+    s.execute("artboard.setProps", &json!({"index": last, "locked": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b.0, "anchor": 0, "caret": 0}));
+    assert!(s.tool_wants_text());
+    let o = s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(o["editing"], json!(a.0));
+    let live = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(replayed(&s).doc().unwrap().selection.objects, live, "the replay ends with the same selection");
 }
 
 #[test]
@@ -2043,7 +2267,7 @@ fn pick_red_source(s: &mut Session, mods: Mods) {
 }
 
 fn highlights(s: &mut Session) -> usize {
-    s.overlays(ViewInfo::default()).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Highlight { .. })).count()
+    s.overlays(ViewInfo::default()).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::TextSelection { .. })).count()
 }
 
 #[test]
@@ -2131,7 +2355,8 @@ fn an_eyedropper_pick_from_a_frame_of_the_selected_story_styles_the_other_frames
 
 /// Whether a character in the frame that `text.thread.add` places at [`THREADED_AT`] is highlighted.
 fn third_frame_highlighted(s: &mut Session) -> bool {
-    let in_frame = |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::Highlight { quad, color: [60, 120, 255, 90] } if quad.iter().all(|p| p.x > 690.0));
+    let in_frame =
+        |o: &vectorcraft_tools::Overlay| matches!(o, vectorcraft_tools::Overlay::TextSelection { quad } if quad.iter().all(|p| p.x > 690.0));
     s.overlays(ViewInfo::default()).iter().any(in_frame)
 }
 
@@ -2862,6 +3087,122 @@ fn converting_vertical_type_between_point_and_area_keeps_it_in_place() {
     }
 }
 
+fn laid(t: &TextObject) -> vectorcraft_text::TextLayout {
+    vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t)
+}
+
+/// Converts point type `id` to area type and back twice: every line stays where it is and none is
+/// left out of the frame.
+fn assert_conversions_keep_lines(s: &mut Session, id: NodeId, case: &str) {
+    let before = line_starts_doc(&obj(s, id));
+    assert!(!before.is_empty(), "{case}");
+    for round in 0..2 {
+        for command in ["type.convertToAreaType", "type.convertToPointType"] {
+            s.execute(command, &json!({"ids": [id.0]})).unwrap();
+            let t = obj(s, id);
+            assert!(!laid(&t).overflow, "{case}, round {round}, {command}: every line has room");
+            let after = line_starts_doc(&t);
+            assert_eq!(after.len(), before.len(), "{case}, round {round}, {command}: no rewrap");
+            for (a, b) in after.iter().zip(&before) {
+                assert!((*a - *b).hypot() < 0.01, "{case}, round {round}, {command}: {before:?} → {after:?}");
+            }
+        }
+    }
+}
+
+/// Whether the ink of `t` reaches higher than its first line's ascent, across its lines.
+fn ink_reaches_above_the_ascent(t: &TextObject) -> bool {
+    let lay = laid(t);
+    let bounds = lay.line_xf.inverse().transform_rect_bbox(lay.bounds);
+    bounds.y0 < lay.lines[0].baseline - lay.lines[0].ascent - 0.5
+}
+
+/// Convert To Area Type keeps type whose letters reach above its first line's ascent where it is
+/// (#14172): upright letters in vertical type at a small Vertical Scale, and horizontal type in a
+/// font whose letters are taller than its ascent.
+#[test]
+fn convert_to_area_keeps_letters_taller_than_the_ascent_in_place() {
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"x": 300, "y": 40, "text": "ABC", "size": 80, "vertical": true})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    s.execute("text.setFormat", &json!({"ids": [id.0], "standardVerticalRoman": true, "vScale": 40})).unwrap();
+    assert!(ink_reaches_above_the_ascent(&obj(&s, id)), "the letters are wider than the scaled column");
+    assert_conversions_keep_lines(&mut s, id, "vertical");
+
+    const FAMILY: &str = "Convert Tall Letters";
+    let info = vectorcraft_text::FileFontInfo {
+        family: FAMILY.into(),
+        style: "Regular".into(),
+        postscript: "ConvertTallLetters-Regular".into(),
+        ascent: 500.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 550.0, 900.0), 0.1);
+    let glyphs = [vectorcraft_text::FileGlyph { ch: 'l', outline, advance: 600.0 }];
+    vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+    let r = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "lll\nll", "size": 50, "font": FAMILY})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    assert!(ink_reaches_above_the_ascent(&obj(&s, id)), "the letters are taller than the font's ascent");
+    assert_conversions_keep_lines(&mut s, id, "horizontal");
+}
+
+/// Convert To Area Type measures the frame's top as area type places its first line: from the em
+/// box with top-to-top leading, and with room for the ruby above or below the line.
+#[test]
+fn convert_to_area_keeps_em_box_leading_and_ruby_in_place() {
+    let mut s = session();
+    let id = text(&mut s, "Base\nNext");
+    s.execute("text.setFormat", &json!({"ids": [id.0], "leadingModel": "emBoxTop"})).unwrap();
+    let lay = laid(&obj(&s, id));
+    assert!((lay.lines[0].first_baseline - lay.lines[0].ascent).abs() > 0.1, "the em box top is not the ascent");
+    assert_conversions_keep_lines(&mut s, id, "em box leading");
+
+    for vertical in [false, true] {
+        for position in ["above", "below"] {
+            let r = s.execute("text.create", &json!({"x": 300, "y": 100, "text": "Base\nNext", "size": 20, "vertical": vertical})).unwrap();
+            let id = NodeId(r["id"].as_u64().unwrap());
+            let plain = laid(&obj(&s, id)).lines[0].clone();
+            s.execute("type.ruby", &json!({"ids": [id.0], "text": "read", "start": 0, "end": 4, "position": position})).unwrap();
+            let ruby = laid(&obj(&s, id)).lines[0].clone();
+            assert!(ruby.ascent + ruby.descent > plain.ascent + plain.descent, "vertical {vertical}, {position}: the ruby needs room");
+            assert_conversions_keep_lines(&mut s, id, &format!("ruby {position}, vertical {vertical}"));
+        }
+    }
+}
+
+/// Convert To Area Type does not take the Area Type Options point type kept from a frame it had
+/// before: they were set for that frame, and would move the type or leave lines out of the new one.
+/// Auto Size and Shrink Text to Fit stay, and so do Dynamic Text's gaps.
+#[test]
+fn convert_to_area_leaves_the_options_of_an_earlier_frame_out() {
+    use vectorcraft_doc::AreaFit;
+    let mut s = session();
+    for (name, options, fit) in [
+        ("first baseline", json!({"firstBaseline": "xHeight"}), AreaFit::None),
+        ("first baseline minimum", json!({"firstBaseline": "fixed", "firstBaselineMin": 60}), AreaFit::None),
+        ("columns and inset", json!({"columns": 2, "gutter": 12, "inset": 6, "verticalAlign": "bottom"}), AreaFit::None),
+        ("Auto Size", json!({"fit": "autoHeight", "inset": 6}), AreaFit::AutoHeight),
+        ("Shrink Text to Fit", json!({"fit": "shrinkText", "fitMinPercent": 40}), AreaFit::ShrinkText { min_percent: 40.0 }),
+    ] {
+        let r =
+            s.execute("text.create", &json!({"x": 100, "y": 100, "text": "Wave\nWaves", "size": 20, "area": {"width": 300, "height": 200}})).unwrap();
+        let id = NodeId(r["id"].as_u64().unwrap());
+        let mut params = options.clone();
+        params["ids"] = json!([id.0]);
+        params["wordGap"] = json!(150);
+        s.execute("text.areaOptions", &params).unwrap();
+        s.execute("type.convertToPointType", &json!({"ids": [id.0]})).unwrap();
+        let point = obj(&s, id);
+        s.execute("type.convertToAreaType", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(obj(&s, id).area, vectorcraft_doc::AreaOptions { fit, word_gap: 150.0, ..Default::default() }, "{name}");
+        // One undo step takes the frame and its options back.
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(obj(&s, id), point, "{name}");
+        assert_conversions_keep_lines(&mut s, id, name);
+    }
+}
+
 #[test]
 fn convert_area_to_point_keeps_a_deeper_list_item_in_place() {
     let mut s = session();
@@ -3221,12 +3562,49 @@ fn a_previewed_transform_while_typing_keeps_the_typing() {
     assert!((left(&s, id) - 400.0).abs() < 1e-6);
 }
 
-/// With Performance › Real-time Drawing and Editing off, the typing is applied when its session
-/// ends. Ending it for another edit applies it first, as a step of its own: a dialog or a panel
-/// beginning its preview, the font menus ([`Session::keep_typing`]), a paint for the selected
-/// characters.
+/// #12824: with Performance › Real-time Drawing and Editing off, the text edited changes with each
+/// character typed, deleted or composed, in one undo step. The canvas used to show the old text,
+/// with the outlines of the new text over it, until the typing ended.
 #[test]
-fn ending_deferred_typing_for_another_edit_keeps_the_typing() {
+fn typing_changes_the_text_with_real_time_drawing_off() {
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    let v = ViewInfo::default();
+    let id = text(&mut s, "Hello");
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": 5}));
+    let steps = undo_labels(&s).len();
+    let shows = |s: &mut Session, text: &str| {
+        assert_eq!(obj(s, id).plain_text(), text);
+        let outlined = s.overlays(v).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Path { .. }));
+        assert!(!outlined, "{text}: no outlines stand for the text");
+    };
+    s.tool_text("A", v).unwrap();
+    shows(&mut s, "A");
+    s.tool_text("b", v).unwrap();
+    shows(&mut s, "Ab");
+    key(&mut s, ToolKey::Backspace, Mods::default());
+    shows(&mut s, "A");
+    s.tool_preedit("か", None, v).unwrap();
+    assert_eq!(obj(&s, id).plain_text(), "Aか", "marked text shows as it is composed");
+    s.tool_preedit("", None, v).unwrap();
+    shows(&mut s, "A");
+    s.tool_preedit("かな", None, v).unwrap();
+    assert_eq!(obj(&s, id).plain_text(), "Aかな");
+    s.tool_text("か", v).unwrap();
+    shows(&mut s, "Aか");
+    key(&mut s, ToolKey::Escape, Mods::default());
+    shows(&mut s, "Aか");
+    assert_eq!(undo_labels(&s)[steps..], ["Typing"]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(obj(&s, id).plain_text(), "Hello");
+}
+
+/// Ending the typing for another edit keeps it first, as a step of its own, with Performance ›
+/// Real-time Drawing and Editing off too: a dialog or a panel beginning its preview, the font
+/// menus ([`Session::keep_typing`]), a paint for the selected characters.
+#[test]
+fn ending_typing_for_another_edit_keeps_the_typing() {
     let typed = |end: &dyn Fn(&mut Session)| {
         let mut s = session();
         s.prefs.real_time_drawing = false;
@@ -3236,7 +3614,6 @@ fn ending_deferred_typing_for_another_edit_keeps_the_typing() {
         let b = s.doc().unwrap().doc.bounds_of(&[id], false).unwrap();
         click(&mut s, b.x1 - 1.0, b.center().y);
         s.tool_text(" world", v).unwrap();
-        assert_eq!(obj(&s, id).plain_text(), "Hello", "the typing waits for its session to end");
         let steps = undo_labels(&s).len();
         end(&mut s);
         assert_eq!(obj(&s, id).plain_text(), "Hello world");
@@ -3256,10 +3633,10 @@ fn ending_deferred_typing_for_another_edit_keeps_the_typing() {
     });
 }
 
-/// An effect applied while typing waits for its session to end keeps the typing as its own step
-/// first, and the effect's own step still keeps the effect it applied.
+/// An effect applied while typing keeps the typing as its own step first, and the effect's own
+/// step still keeps the effect it applied.
 #[test]
-fn an_effect_applied_while_typing_waits_keeps_its_effect_on_its_step() {
+fn an_effect_applied_while_typing_keeps_its_effect_on_its_step() {
     let mut s = session();
     s.prefs.real_time_drawing = false;
     let v = ViewInfo::default();
@@ -3588,6 +3965,38 @@ fn a_glyph_alternate_already_drawn_is_not_an_edit() {
     assert_eq!(state(&s).0, before.0 + 1, "an edit");
     let texts: Vec<String> = obj(&s, shared).runs.iter().map(|r| r.text.clone()).collect();
     assert_eq!(texts, ["x", "a", "ay"]);
+}
+
+/// A range that starts inside a run with a glyph choice, given the values it already has, is no
+/// edit in any of the range style commands: the run is not split. Another value splits it as one
+/// undo step.
+#[test]
+fn an_unchanged_range_inside_a_run_with_a_glyph_choice_is_not_an_edit() {
+    use vectorcraft_text::test_fonts::{alternates_family, alternates_font, unencoded_glyphs};
+    let _fonts = crate::adding_fonts();
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(alternates_font(true).expect("the test font builds"));
+    let [u1, ..] = unencoded_glyphs().expect("unencoded glyphs");
+    let face = db.face(alternates_family(true), "Regular").expect("the test face");
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"x": 100, "y": 100, "text": "aay", "size": 20, "font": alternates_family(true)})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("text") };
+    text.runs[0].style.glyph_alternate = Some(face.choice('a', u1));
+    crate::cmd::typecmd::refresh_bounds(text);
+    let state = |s: &Session| (s.doc().unwrap().history.undo.len(), s.doc().unwrap().revision);
+    let texts = |s: &Session| obj(s, id).runs.iter().map(|r| r.text.clone()).collect::<Vec<_>>();
+    let before = state(&s);
+    let r = s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 1, "end": 2, "warichuCharsBefore": 1})).unwrap();
+    assert_eq!(r["runs"], 1);
+    s.execute("text.setFormat", &json!({"ids": [id.0], "start": 1, "end": 2, "warichuCharsBefore": 1})).unwrap();
+    s.execute("text.setStyle", &json!({"ids": [id.0], "start": 1, "end": 2, "tracking": 0})).unwrap();
+    assert_eq!((state(&s), texts(&s)), (before, vec!["aay".to_string()]), "no edit");
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 1, "end": 2, "warichuCharsBefore": 2})).unwrap();
+    assert_eq!((state(&s).0, texts(&s)), (before.0 + 1, vec!["a".to_string(), "a".into(), "y".into()]));
+    let choices: Vec<bool> = obj(&s, id).runs.iter().map(|r| r.style.glyph_alternate.is_some()).collect();
+    assert_eq!(choices, [true, false, false], "the choice stays with its character");
 }
 
 /// A glyph the character's style keeps from being drawn (here All Caps draws the a as A) is an
@@ -4225,4 +4634,97 @@ fn tool_set_option_answers_the_missing_font_question() {
     s.tool_poll(v, false).unwrap();
     assert!(s.tool_wants_text());
     assert_eq!(s.tool_options()["editing"], json!(id.0));
+}
+
+/// Paragraph indexing uses the same UTF-8 boundary as the inserted runs.
+#[test]
+fn edit_range_paragraphs_follow_normalized_offsets() {
+    for (start, end) in [(0, 0), (1, 1), (2, 1), (99, 99)] {
+        let mut s = session();
+        let id = text(&mut s, "漢字");
+        let paras = [
+            vectorcraft_doc::ParaStyle { left_indent: 5.0, ..Default::default() },
+            vectorcraft_doc::ParaStyle { left_indent: 6.0, ..Default::default() },
+        ];
+        s.execute("text.editRange", &json!({"id": id.0, "start": start, "end": end, "insert": "\n", "paras": paras})).unwrap();
+        let t = obj(&s, id);
+        assert_eq!(t.plain_text(), if start == 99 { "漢字\n" } else { "\n漢字" });
+        assert_eq!(t.paragraph_styles(), paras);
+        let before = t.clone();
+        assert!(s.execute("text.editRange", &json!({"id": id.0, "start": start, "end": end, "insert": "\n", "paras": []})).is_err());
+        assert_eq!(obj(&s, id), before);
+    }
+}
+
+/// A same-text paste retains its semantic attributes on the next edit.
+#[test]
+fn same_text_paste_keeps_paragraphs_and_ruby() {
+    for realtime in [false, true] {
+        let mut s = session();
+        s.prefs.real_time_drawing = realtime;
+        let id = text(&mut s, "a");
+        let original = obj(&s, id);
+        let para = vectorcraft_doc::ParaStyle { left_indent: 9.0, ..original.para.clone() };
+        let ruby = vectorcraft_doc::RubySpan::new(0, 1, "aye");
+        let f = vectorcraft_doc::TypeFragment { runs: original.runs.clone(), paras: vec![para.clone()], ruby: vec![ruby.clone()] };
+        let v = ViewInfo::default();
+        s.select_tool("type", v).unwrap();
+        s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": 1}));
+        s.set_tool_option("copy", &json!(f));
+        s.tool_text("a", v).unwrap();
+        assert_eq!(obj(&s, id).ruby, std::slice::from_ref(&ruby), "real time {realtime}: the paste shows at once");
+        s.set_tool_option("copy", &json!([]));
+        s.tool_text("!", v).unwrap();
+        s.keep_typing().unwrap();
+        let pasted = obj(&s, id);
+        assert_eq!(pasted.plain_text(), "a!");
+        assert_eq!(pasted.para_at(0), &para);
+        assert_eq!(pasted.ruby, [ruby]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(obj(&s, id), original);
+    }
+}
+
+#[test]
+fn ordinary_same_text_edit_updates_paragraphs() {
+    for realtime in [false, true] {
+        let mut s = session();
+        let id = text(&mut s, "a\nb");
+        s.execute("text.setFormat", &json!({"id": id.0, "start": 0, "end": 1, "leftIndent": 10})).unwrap();
+        s.execute("text.setFormat", &json!({"id": id.0, "start": 2, "end": 3, "leftIndent": 20})).unwrap();
+        let before = obj(&s, id);
+        assert_ne!(before.para_at(0), before.para_at(1));
+        s.prefs.real_time_drawing = realtime;
+        let view = ViewInfo::default();
+        s.select_tool("type", view).unwrap();
+        s.set_tool_option("textSelection", &json!({"id": id.0, "start": 1, "end": 2}));
+        s.tool_text("\n", view).unwrap();
+        let after = obj(&s, id);
+        s.keep_typing().unwrap();
+        assert_eq!(obj(&s, id), after, "real time {realtime}: the edit shows before the typing ends");
+        assert_eq!(after.plain_text(), before.plain_text());
+        assert_eq!(after.para_at(0), after.para_at(1));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(obj(&s, id), before);
+    }
+}
+
+/// Typing whose edit is not in the document and can't be applied is canceled when it is settled.
+#[test]
+fn typing_that_cannot_be_applied_is_canceled_when_settled() {
+    let mut s = session();
+    let id = text(&mut s, "Original");
+    let before = obj(&s, id);
+    let view = ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": before.plain_text().len()}));
+    s.tool_text("Pending", view).unwrap();
+    super::unapply_typing(&mut s);
+    s.active_mut().unwrap().interaction.as_mut().unwrap().preview.as_mut().unwrap().1["ruby"] = json!("invalid");
+    s.keep_typing().unwrap();
+    assert_eq!(obj(&s, id), before);
+    assert!(!s.in_interaction());
+    assert_ne!(s.tool_options().get("typing").and_then(Value::as_bool), Some(true));
+    s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": before.plain_text().len(), "insert": "Later"})).unwrap();
+    assert_eq!(obj(&s, id).plain_text(), "Later");
 }

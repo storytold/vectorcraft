@@ -50,6 +50,23 @@ fn circle_from_center_persists() {
     assert_eq!(next.tool_options(), want);
 }
 
+#[test]
+fn circle_tangent_to_start_path_persists() {
+    let mut s = session();
+    select(&mut s, "circle");
+    assert_eq!(s.tool_options()["tangentToStartPath"], json!(false));
+    s.set_tool_option("tangentToStartPath", &json!(true));
+    select(&mut s, "selection");
+    select(&mut s, "circle");
+    assert_eq!(s.tool_options()["tangentToStartPath"], json!(true));
+
+    let saved = serde_json::to_string(&s.prefs).unwrap();
+    let mut next = session();
+    next.apply_prefs(serde_json::from_str(&saved).unwrap());
+    select(&mut next, "circle");
+    assert_eq!(next.tool_options()["tangentToStartPath"], json!(true));
+}
+
 /// An option set during a press (`tool.setOption`, or a Control bar change) is kept when the press
 /// is dropped: the drop gives back only what the press itself changed.
 #[test]
@@ -510,13 +527,13 @@ fn escape_puts_back_the_sides_after_another_tool_s_option_is_set() {
 fn alt_smooth_fidelity(s: &mut Session) -> Option<f64> {
     use vectorcraft_tools::{Action, Mods, PointerEvent, PointerKind};
     let mods = Mods { alt: true, ..Default::default() };
-    let mut last = vec![];
+    let mut sent = vec![];
     for (kind, x, y) in [(PointerKind::Down, 50.0, 150.0), (PointerKind::Drag, 150.0, 150.0), (PointerKind::Up, 250.0, 160.0)] {
         let ev = PointerEvent { mods, ..PointerEvent::new(kind, x, y) };
-        last = s.with_tool_cx(ViewInfo::default(), |t, cx| t.pointer(cx, &ev));
+        sent.extend(s.with_tool_cx(ViewInfo::default(), |t, cx| t.pointer(cx, &ev)));
     }
-    last.iter().find_map(|a| match a {
-        Action::Exec(c, v) if c == "path.smoothRegion" => v["fidelity"].as_f64(),
+    sent.iter().rev().find_map(|a| match a {
+        Action::Exec(c, v) | Action::Preview(c, v) if c == "path.smoothRegion" => v["fidelity"].as_f64(),
         _ => None,
     })
 }
@@ -545,13 +562,13 @@ fn alt_smoothing_takes_the_smooth_tools_fidelity() {
 fn alt_smoothness(s: &mut Session) -> Option<f64> {
     use vectorcraft_tools::Action;
     let mods = Mods { alt: true, ..Default::default() };
-    let mut last = vec![];
+    let mut sent = vec![];
     for (kind, x, y) in [(PointerKind::Down, 50.0, 150.0), (PointerKind::Drag, 150.0, 150.0), (PointerKind::Up, 250.0, 160.0)] {
         let ev = PointerEvent { mods, ..PointerEvent::new(kind, x, y) };
-        last = s.with_tool_cx(ViewInfo::default(), |t, cx| t.pointer(cx, &ev));
+        sent.extend(s.with_tool_cx(ViewInfo::default(), |t, cx| t.pointer(cx, &ev)));
     }
-    last.iter().find_map(|a| match a {
-        Action::Exec(c, v) if c == "path.smoothRegion" => v["smoothness"].as_f64(),
+    sent.iter().rev().find_map(|a| match a {
+        Action::Exec(c, v) | Action::Preview(c, v) if c == "path.smoothRegion" => v["smoothness"].as_f64(),
         _ => None,
     })
 }

@@ -3,7 +3,7 @@
 //! given by a run with nobody to ask; and the Color Picker of `app.showColorPicker`. The helpers
 //! over the dialog host are shared with the other script tests.
 
-use craft::color_ui::ui::{ColorPickerDialog, PickedColor};
+use craft::color_ui::ui::{ColorPickerDialog, PickedColor, PickedSwatch};
 use craft::ui::dialog::{DialogId, StackDialog, StandardPrompt};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
@@ -240,6 +240,38 @@ fn dialog_wait_survives_another_modal() {
     assert!(app.session.script_running());
     cancel(&mut app, CLOSE_KIND);
     assert!(until_dialog(&mut app), "the script's dialog opens once the other one closes");
+}
+
+/// While a panel shows in its icon column's flyout, a script's dialogs open at once: its `alert`, its Color Picker, its
+/// folder dialog and its ScriptUI dialog. The flyout is not a dialog, and the run does not wait for it to close.
+#[test]
+fn a_scripts_dialogs_open_while_a_panel_shows_in_its_flyout() {
+    use crate::dialogs::script_run::{PICKER_KIND, ScriptFiles};
+    use crate::dialogs::script_window::ScriptWindow;
+    let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app());
+    let flyout = |app: &VectorcraftApp| app.ui.open_panel.as_deref() == Some("imageTrace");
+    start(
+        &mut app,
+        "alert('x'); app.showColorPicker(new RGBColor()); vc.log(Folder.selectDialog('Folder') === null); \
+         var w = new Window('dialog'); w.add('statictext', undefined, 'Hi'); vc.log(w.show());",
+    );
+    script_runs::poll(&mut app);
+    assert!(is_open::<ScriptNotice>(&app) && flyout(&app), "the alert opens over the flyout");
+    assert!(confirm(&mut app, NOTICE_KIND));
+    assert!(until_picker(&mut app) && flyout(&app), "the Color Picker opens over the flyout");
+    answer_picker(&mut app, false);
+    let until = |app: &mut VectorcraftApp, open: fn(&VectorcraftApp) -> bool| {
+        (0..10_000).any(|_| {
+            script_runs::poll(app);
+            open(app)
+        })
+    };
+    assert!(until(&mut app, is_open::<ScriptFiles>) && flyout(&app), "the folder dialog opens over the flyout");
+    cancel(&mut app, PICKER_KIND);
+    assert!(until(&mut app, is_open::<ScriptWindow>) && flyout(&app), "the ScriptUI dialog opens over the flyout");
+    crate::dialogs::script_window::cancel(&mut app).unwrap();
+    assert!(!until_dialog(&mut app), "the run ends");
+    assert_eq!(log(&app), json!([true, 0]));
 }
 
 #[test]
@@ -512,7 +544,8 @@ fn a_pick_takes_the_model_of_the_document_the_script_made() {
 
 /// An RGB pick in the CMYK document a script made and assigned its own profiles separates through
 /// those profiles, not through the profiles of the document the window shows: a hex pick, and RGB
-/// values typed into the picker, which show the green they show in the window's RGB space.
+/// values typed into the picker, which show the green they show in the window's RGB space. A swatch
+/// of that document gives its own color.
 #[test]
 fn a_pick_separates_through_the_profiles_of_the_scripts_document() {
     const CHILD: &str = "VECTORCRAFT_TEST_SCRIPT_PICK_DOC_PROFILE";
@@ -579,6 +612,44 @@ fn a_pick_separates_through_the_profiles_of_the_scripts_document() {
         assert_eq!(got.split(',').next(), Some("CMYKColor"));
         for (g, w) in nums(&got).iter().zip(nums(&want)) {
             assert!((g - w).abs() < 0.01, "typed RGB {native}: picked {got}, the script's document separates green as {want}");
+        }
+    }
+
+    // A swatch gives its own color: stored inks as they are, and RGB values in the document's RGB space.
+    let green = |ctx: std::sync::Arc<cms::Cms>| {
+        let [r, g, b] = srgb;
+        cms::with_active(ctx, || Color::rgb(r, g, b).to_cmyk_managed(cms::active().settings().intent))
+    };
+    let own = green(cms::for_document(Some(cms::WIDE_GAMUT_RGB), Some(cms::FOGRA51_CMYK)));
+    assert_ne!(own, green(cms::for_document(None, None)), "the two documents separate the RGB swatch differently");
+    for (name, want) in [("Script ink", [0.2, 0.4, 0.6, 0.3]), ("Script green", own)] {
+        let mut app = app();
+        start(
+            &mut app,
+            &format!(
+                "app.documents.add(DocumentColorSpace.CMYK, 50, 60, 1); vc.run('edit.assignProfile', {{rgb: '{}', cmyk: '{}'}}); \
+                 vc.run('swatch.new', {{name: 'Script ink', color: 'cmyk 20 40 60 30', keepModel: true}}); \
+                 vc.run('swatch.new', {{name: 'Script green', color: '#80a060', keepModel: true}}); \
+                 var c = new RGBColor(); c.red = 255; var p = app.showColorPicker(c); \
+                 vc.log([p.typename, p.cyan, p.magenta, p.yellow, p.black].join());",
+                cms::WIDE_GAMUT_RGB,
+                cms::FOGRA51_CMYK
+            ),
+        );
+        assert!(until_picker(&mut app));
+        let id = color_picker::script_picker(&app).unwrap();
+        let view = &app.color_dialogs.pickers.iter().find(|open| open.id == id).unwrap().view;
+        let index = view[0].2.iter().position(|swatch| swatch.name == name).expect("the script's swatch is listed");
+        let picked = script_run::with_host(&app, |host, _| {
+            host.get_mut_by_id::<ColorPickerDialog>(id).and_then(|dialog| dialog.pick_swatch(PickedSwatch::new(0, index)))
+        });
+        assert_eq!(picked, Some(Some(())), "the picker takes {name}");
+        answer_picker(&mut app, true);
+        assert!(!until_picker(&mut app));
+        let got = log(&app)[0].as_str().unwrap().to_string();
+        assert_eq!(got.split(',').next(), Some("CMYKColor"));
+        for (g, w) in nums(&got).iter().zip(want) {
+            assert!((g - f64::from(w) * 100.0).abs() < 0.01, "{name}: picked {got}, want {want:?}");
         }
     }
 }

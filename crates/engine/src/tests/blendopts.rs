@@ -2,8 +2,9 @@
 //! start points from clicked anchors, adding keys to a blend instead of nesting it (M8.18), and
 //! Escape, or an edit made outside the tool, dropping the first pick.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
+use vectorcraft_doc::live::{BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
@@ -241,6 +242,145 @@ fn the_blend_tool_blends_from_clicked_anchors_and_keeps_adding() {
     // Alt-click asks for Blend Options.
     let r = s.pointer(&PointerEvent::new(PointerKind::Down, 600.0, 500.0).with_mods(Mods { alt: true, ..Default::default() }), ViewInfo::default());
     assert!(matches!(r.unwrap().as_slice(), [UiRequest::Dialog(k, _)] if k == "blendOptions"));
+}
+
+/// Blend tool clicks on anchors of two of a blend's key objects make the blend start from them,
+/// as one undo step, and the same clicks again record none.
+#[test]
+fn the_blend_tool_sets_an_existing_blends_starts_from_its_keys_anchors() {
+    let mut s = session();
+    let (a, b, c) = (rect(&mut s, 0.0, 0.0, 40.0), rect(&mut s, 200.0, 0.0, 40.0), rect(&mut s, 400.0, 0.0, 40.0));
+    s.select_tool("blend", ViewInfo::default()).unwrap();
+    let click = |s: &mut Session, x: f64, y: f64| s.pointer(&PointerEvent::new(PointerKind::Down, x, y), ViewInfo::default()).unwrap();
+    click(&mut s, 20.0, 20.0);
+    click(&mut s, 220.0, 20.0);
+    let g = s.doc().unwrap().selection.objects[0];
+    assert!(spec(&s, g).1.starts.is_empty());
+    let before = vectorcraft_doc::live::expand_live(&node(&s, g));
+    let undo = s.doc().unwrap().history.undo.len();
+    // a's top left, then b's bottom right.
+    click(&mut s, 0.0, 0.0);
+    click(&mut s, 240.0, 40.0);
+    let (keys, sp) = spec(&s, g);
+    assert_eq!(keys, vec![a, b]);
+    assert_eq!(sp.starts, vec![Some(0), Some(2)]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    assert_ne!(vectorcraft_doc::live::expand_live(&node(&s, g)), before, "the steps follow the new starts");
+    // The same anchors again change nothing.
+    click(&mut s, 0.0, 0.0);
+    click(&mut s, 240.0, 40.0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "no undo step when nothing changes");
+    // The next object still joins the blend, and the keys keep their starts.
+    click(&mut s, 420.0, 20.0);
+    let g2 = s.doc().unwrap().selection.objects[0];
+    let (keys, sp) = spec(&s, g2);
+    assert_eq!(keys, vec![a, b, c]);
+    assert_eq!(sp.starts, vec![Some(0), Some(2), None]);
+}
+
+#[test]
+fn blend_options_starts_set_one_blends_key_starts() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0), rect(&mut s, 100.0, 0.0, 10.0));
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "starts": [1, null]})).unwrap());
+    let undo = s.doc().unwrap().history.undo.len();
+    // null keeps a key's own start.
+    s.execute("object.blend.options", &json!({"id": g.0, "starts": [null, 3]})).unwrap();
+    assert_eq!(spec(&s, g).1.starts, vec![Some(1), Some(3)]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("object.blend.options", &json!({"id": g.0, "starts": [null, null]})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "all nulls change nothing");
+    for (p, msg) in [
+        (json!({"starts": [0, 0]}), "needs the blend's `id`"),
+        (json!({"id": g.0, "starts": [0, 4]}), "past the last anchor"),
+        (json!({"id": g.0, "starts": [0, 0, 0]}), "3 entries"),
+        (json!({"id": g.0, "starts": [-1]}), "anchor index"),
+        (json!({"id": g.0, "starts": "x"}), "array"),
+        (json!({"id": a.0, "starts": [0]}), "not a blend"),
+    ] {
+        sel(&mut s, &[g]);
+        let err = s.execute("object.blend.options", &p).unwrap_err().to_string();
+        assert!(err.contains(msg), "{p}: {err}");
+    }
+    assert_eq!(spec(&s, g).1.starts, vec![Some(1), Some(3)], "errors change nothing");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+}
+
+#[test]
+fn blend_options_open_starts_require_endpoints_without_changing_history_on_error() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0), rect(&mut s, 100.0, 0.0, 10.0));
+    let path =
+        craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(5.0, 5.0), Point::new(10.0, 0.0)], false));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(a).unwrap().kind = Node::path(a, path, Default::default()).kind;
+    let original = node(&s, a);
+    let undo = s.doc().unwrap().history.undo.len();
+    let err = s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "starts": [1, 0]})).unwrap_err().to_string();
+    assert!(err.contains("endpoint"), "{err}");
+    assert_eq!(node(&s, a), original);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "starts": [2, 1]})).unwrap());
+    for start in [0, 2] {
+        s.execute("object.blend.options", &json!({"id": g.0, "starts": [start, 1]})).unwrap();
+        assert_eq!(spec(&s, g).1.starts, vec![Some(start), Some(1)]);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    let before = node(&s, g);
+    let (undo, redo) = (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
+    let err = s.execute("object.blend.options", &json!({"id": g.0, "starts": [1, 2], "steps": 20})).unwrap_err().to_string();
+    assert!(err.contains("endpoint"), "{err}");
+    assert_eq!(node(&s, g), before);
+    assert_eq!((s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len()), (undo, redo));
+}
+
+#[test]
+fn blend_options_trailing_null_starts_preserve_history() {
+    let mut s = session();
+    let a = rect(&mut s, 20.0, 20.0, 100.0);
+    let b = rect(&mut s, 420.0, 20.0, 100.0);
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [a.0, b.0]})).unwrap());
+    s.execute("object.blend.options", &json!({"id": g.0, "starts": [0]})).unwrap();
+    s.execute("object.blend.options", &json!({"id": g.0, "starts": [null, 2]})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let before = node(&s, g);
+    let depth = s.doc().unwrap().history.undo.len();
+    let redo = s.doc().unwrap().history.redo.len();
+    assert!(redo > 0);
+    for starts in [json!([0, null]), json!([null, null]), json!([])] {
+        s.execute("object.blend.options", &json!({"id": g.0, "starts": starts})).unwrap();
+        assert_eq!(node(&s, g), before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), depth);
+        assert_eq!(s.doc().unwrap().history.redo.len(), redo);
+    }
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(spec(&s, g).1.starts, vec![Some(0), Some(2)]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, g), before);
+}
+
+#[test]
+fn blend_options_reject_top_level_null_starts_before_other_edits() {
+    let mut s = session();
+    let a = rect(&mut s, 20.0, 20.0, 40.0);
+    let b = rect(&mut s, 220.0, 20.0, 40.0);
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "spacing": "steps", "value": 5})).unwrap());
+    s.execute("object.blend.options", &json!({"id": g.0, "starts": [1]})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let before = node(&s, g);
+    let undo = s.doc().unwrap().history.undo.len();
+    let redo = s.doc().unwrap().history.redo.len();
+    let defaults = s.prefs.blend_options;
+    for params in [
+        json!({"id": g.0, "starts": null, "spacing": "steps", "value": 12}),
+        json!({"starts": null, "spacing": "steps", "value": 12}),
+        json!({"defaults": true, "starts": null, "spacing": "steps", "value": 12}),
+    ] {
+        assert!(s.execute("object.blend.options", &params).is_err(), "{params}");
+        assert_eq!(node(&s, g), before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        assert_eq!(s.doc().unwrap().history.redo.len(), redo);
+        assert_eq!(s.prefs.blend_options, defaults);
+    }
 }
 
 #[test]
@@ -946,4 +1086,256 @@ fn options_that_change_nothing_or_are_refused_record_no_undo_step() {
     let defaults = s.execute("object.blend.info", &json!({})).unwrap();
     assert!(s.execute("object.blend.options", &json!({"orientation": "sideways"})).is_err());
     assert_eq!(s.execute("object.blend.info", &json!({})).unwrap(), defaults);
+}
+
+/// A hexagon (6 anchors) and a circle (4 anchors) blended together.
+fn hexagon_to_circle(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    let a = id_of(&s.execute("shape.polygon", &json!({"cx": 100, "cy": 100, "radius": 60, "sides": 6})).unwrap());
+    let b = id_of(&s.execute("shape.ellipse", &json!({"x": 240, "y": 40, "width": 120, "height": 120})).unwrap());
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "steps": 2})).unwrap());
+    (a, b, g)
+}
+
+/// A blend's key objects and spec.
+fn keys_and_spec(s: &Session, g: NodeId) -> (Vec<std::sync::Arc<Node>>, BlendSpec) {
+    match node(s, g).kind {
+        NodeKind::Blend { children, spec } => (children, *spec),
+        _ => panic!("not a blend"),
+    }
+}
+
+/// The matches a blend of `keys` would work out with none stored.
+fn best_matches(keys: &[std::sync::Arc<Node>]) -> Vec<BlendPairMatches> {
+    vectorcraft_doc::blend::blend_matches(keys, &BlendSpec::default())
+}
+
+/// Store a match for blend `g`'s first pair of keys other than the best one, and return it.
+fn store_other_match(s: &mut Session, g: NodeId) -> BlendMatch {
+    let (_, sp) = keys_and_spec(s, g);
+    let best = &sp.matches[0].contours[0];
+    let other = BlendMatch { start: (best.start + 1) % 6, ..best.clone() };
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    match &mut doc.node_mut(g).unwrap().kind {
+        NodeKind::Blend { spec, .. } => {
+            spec.matches = vec![BlendPairMatches { contours: vec![other.clone()], ..sp.matches[0].clone() }];
+        }
+        _ => panic!("not a blend"),
+    }
+    other
+}
+
+#[test]
+fn make_blend_stores_the_start_its_closed_contours_are_matched_to() {
+    let mut s = session();
+    let (a, b, g) = hexagon_to_circle(&mut s);
+    let (keys, sp) = keys_and_spec(&s, g);
+    assert_eq!(sp.matches.len(), 1, "one pair of keys");
+    assert_eq!(sp.matches[0].keys, [a, b]);
+    assert_eq!(sp.matches[0].contours.len(), 1, "one pair of closed contours");
+    assert_eq!(sp.matches[0].contours[0].anchors, [6, 4]);
+    assert_eq!(sp.matches, best_matches(&keys));
+}
+
+#[test]
+fn an_added_anchor_saves_the_new_match_for_a_later_resize() {
+    let mut s = session();
+    let (_, _, g) = hexagon_to_circle(&mut s);
+    let kept = store_other_match(&mut s, g);
+    let last = id_of(&s.execute("shape.polygon", &json!({"cx": 500, "cy": 100, "radius": 60, "sides": 6})).unwrap());
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [g.0, last.0]})).unwrap());
+    let original = keys_and_spec(&s, g).1.matches;
+    s.execute("path.insertAnchor", &json!({"id": last.0, "segment": 0, "t": 0.5})).unwrap();
+    let (keys, spec) = keys_and_spec(&s, g);
+    let mut rematched = best_matches(&keys);
+    assert_ne!(rematched[1].layout, original[1].layout);
+    rematched[0].contours = vec![kept];
+    assert_eq!(spec.matches, rematched, "the anchor edit saves its match immediately");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(keys_and_spec(&s, g).1.matches, original);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(keys_and_spec(&s, g).1.matches, rematched);
+
+    s.execute("object.transform", &json!({"ids": [g.0], "matrix": [2, 0, 0, 1, 0, 0]})).unwrap();
+    let (keys, spec) = keys_and_spec(&s, g);
+    assert_eq!(spec.matches, rematched, "the resize keeps the match saved by the anchor edit");
+    assert_eq!(vectorcraft_doc::blend::blend_matches(&keys, &spec), rematched);
+}
+
+/// Make Blend of two blends keeps the matches of the pairs of keys in each of them.
+#[test]
+fn make_blend_of_two_blends_keeps_both_blends_matches() {
+    let mut s = session();
+    let (_, _, g1) = hexagon_to_circle(&mut s);
+    let c = id_of(&s.execute("shape.polygon", &json!({"cx": 100, "cy": 300, "radius": 60, "sides": 6})).unwrap());
+    let d = id_of(&s.execute("shape.ellipse", &json!({"x": 240, "y": 240, "width": 120, "height": 120})).unwrap());
+    let g2 = id_of(&s.execute("object.blend.make", &json!({"ids": [c.0, d.0], "steps": 2})).unwrap());
+    let first = store_other_match(&mut s, g1);
+    let second = store_other_match(&mut s, g2);
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [g1.0, g2.0]})).unwrap());
+    let (keys, sp) = keys_and_spec(&s, g);
+    assert_eq!(keys.len(), 4);
+    let contours = |i: usize| sp.matches.iter().find(|p| p.keys == [keys[i].id, keys[i + 1].id]).map(|p| p.contours.clone());
+    assert_eq!(contours(0), Some(vec![first]), "the first blend's pair keeps its match");
+    assert_eq!(contours(2), Some(vec![second]), "the second blend's pair keeps its match");
+    assert_eq!(contours(1), Some(best_matches(&keys[1..3])[0].contours.clone()), "the new pair is matched");
+}
+
+/// After Reverse Front to Back each pair blends the other way, and its contours are matched again.
+#[test]
+fn reverse_front_to_back_matches_each_pair_again() {
+    let mut s = session();
+    let (_, _, g) = hexagon_to_circle(&mut s);
+    sel(&mut s, &[g]);
+    s.execute("object.blend.reverseFrontToBack", &json!({})).unwrap();
+    let (keys, sp) = keys_and_spec(&s, g);
+    assert_eq!(sp.matches.first().and_then(|m| m.contours.first()).map(|m| m.anchors), Some([4, 6]));
+    assert_eq!(sp.matches, best_matches(&keys));
+}
+
+/// A blend that takes in another key keeps the match its own keys were made with, even where the
+/// keys would now match elsewhere, and matches the new pair.
+#[test]
+fn a_blend_taking_more_keys_keeps_its_pairs_matches() {
+    let mut s = session();
+    let (_, _, g) = hexagon_to_circle(&mut s);
+    let kept = store_other_match(&mut s, g);
+    let (keys, _) = keys_and_spec(&s, g);
+    assert_ne!(Some(kept.start), best_matches(&keys).first().map(|p| p.contours[0].start), "the kept start is not the best one");
+    let c = id_of(&s.execute("shape.polygon", &json!({"cx": 500, "cy": 100, "radius": 60, "sides": 5})).unwrap());
+    let g2 = id_of(&s.execute("object.blend.make", &json!({"ids": [g.0, c.0]})).unwrap());
+    let (keys, sp) = keys_and_spec(&s, g2);
+    assert_eq!(keys.len(), 3);
+    assert_eq!(sp.matches[0].contours, vec![kept], "the first pair keeps its match");
+    assert_eq!(sp.matches[1], best_matches(&keys[1..])[0], "the new pair is matched");
+}
+
+/// A start picked for a key in Blend Options matches the pairs it is in again and leaves the
+/// other pairs' matches as they are; picking the start it already has records no undo step.
+#[test]
+fn a_picked_start_matches_its_pairs_again() {
+    let mut s = session();
+    let (_, _, g) = hexagon_to_circle(&mut s);
+    let c = id_of(&s.execute("shape.polygon", &json!({"cx": 500, "cy": 100, "radius": 60, "sides": 6})).unwrap());
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [g.0, c.0]})).unwrap());
+    let kept = store_other_match(&mut s, g);
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("object.blend.options", &json!({"id": g.0, "starts": [null, null, 1]})).unwrap();
+    let (keys, sp) = keys_and_spec(&s, g);
+    assert_eq!(sp.starts, vec![None, None, Some(1)]);
+    let picked = vectorcraft_doc::blend::blend_matches(&keys, &BlendSpec { starts: sp.starts.clone(), ..BlendSpec::default() });
+    assert_eq!(sp.matches.len(), 2);
+    assert_eq!(sp.matches[0].contours, vec![kept], "the other pair keeps its match");
+    assert_eq!(sp.matches[1], picked[1], "the pair with the picked start is matched again");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("object.blend.options", &json!({"id": g.0, "starts": [null, null, 1]})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "an unchanged start recorded an undo step");
+}
+
+/// `rings` is off for a new blend, set per blend by `object.blend.options` as one undo step (and
+/// none when it does not change), refused unless it is a boolean, reported by `object.blend.info`,
+/// kept in the native file, and with nothing selected it is what new blends start with.
+#[test]
+fn rings_is_a_blend_option_new_blends_start_without() {
+    let mut s = session();
+    let g = make(&mut s, 0.0, json!({}));
+    assert!(!spec(&s, g).1.rings, "off by default");
+    sel(&mut s, &[g]);
+    assert_eq!(s.execute("object.blend.info", &json!({})).unwrap()["rings"], json!(false));
+    let depth = s.doc().unwrap().history.undo.len();
+    for bad in [json!({"rings": "yes"}), json!({"rings": 1})] {
+        assert!(s.execute("object.blend.options", &bad).is_err(), "{bad}");
+        assert!(!spec(&s, g).1.rings, "{bad}");
+    }
+    s.execute("object.blend.options", &json!({"rings": true})).unwrap();
+    assert!(spec(&s, g).1.rings);
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 1, "one undo step");
+    s.execute("object.blend.options", &json!({"rings": true})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 1, "no undo step when nothing changes");
+    assert_eq!(s.execute("object.blend.info", &json!({})).unwrap()["rings"], json!(true));
+    let d = &s.doc().unwrap().doc;
+    let back = vectorcraft_format::load(&vectorcraft_format::save(d, false)).unwrap();
+    assert_eq!(&back.layers, &d.layers);
+    let old: BlendSpec = serde_json::from_value(json!({"spacing": {"steps": 4}, "orientation": "alignToPage"})).unwrap();
+    assert!(!old.rings && serde_json::to_value(&old).unwrap().get("rings").is_none());
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("object.blend.options", &json!({"rings": true})).unwrap();
+    assert!(s.prefs.blend_options.is_some_and(|d| d.rings));
+    assert_eq!(s.execute("object.blend.info", &json!({})).unwrap()["rings"], json!(true));
+    let made = make(&mut s, 100.0, json!({}));
+    assert!(spec(&s, made).1.rings, "a new blend takes the setting");
+    let off = make(&mut s, 200.0, json!({"rings": false}));
+    assert!(!spec(&s, off).1.rings, "an explicit value wins");
+}
+
+#[test]
+fn adding_keys_keeps_the_blends_rings_option_unless_overridden() {
+    let mut s = session();
+    let on = make(&mut s, 0.0, json!({"rings": true}));
+    let key = rect(&mut s, 200.0, 0.0, 10.0);
+    sel(&mut s, &[on, key]);
+    let extended = id_of(&s.execute("object.blend.make", &json!({})).unwrap());
+    assert!(spec(&s, extended).1.rings, "the blend keeps rings on with the default off");
+
+    let key = rect(&mut s, 300.0, 0.0, 10.0);
+    sel(&mut s, &[extended, key]);
+    let off = id_of(&s.execute("object.blend.make", &json!({"rings": false})).unwrap());
+    assert!(!spec(&s, off).1.rings, "an explicit value turns rings off");
+
+    s.execute("object.blend.options", &json!({"defaults": true, "rings": true})).unwrap();
+    let key = rect(&mut s, 400.0, 0.0, 10.0);
+    sel(&mut s, &[off, key]);
+    let extended = id_of(&s.execute("object.blend.make", &json!({})).unwrap());
+    assert!(!spec(&s, extended).1.rings, "the blend keeps rings off with the default on");
+}
+
+/// `strokeEdges` is off for a new blend, set per blend by `object.blend.options` as one undo step
+/// (and none when it does not change), refused unless it is a boolean, reported by
+/// `object.blend.info`, kept in the native file, and with nothing selected it is what new blends
+/// start with.
+#[test]
+fn stroke_edges_is_a_blend_option_new_blends_start_without() {
+    let mut s = session();
+    let g = make(&mut s, 0.0, json!({}));
+    assert!(!spec(&s, g).1.stroke_edges, "off by default");
+    sel(&mut s, &[g]);
+    assert_eq!(s.execute("object.blend.info", &json!({})).unwrap()["strokeEdges"], json!(false));
+    let depth = s.doc().unwrap().history.undo.len();
+    assert!(s.execute("object.blend.options", &json!({"strokeEdges": "yes"})).is_err());
+    assert!(!spec(&s, g).1.stroke_edges);
+    s.execute("object.blend.options", &json!({"strokeEdges": true})).unwrap();
+    assert!(spec(&s, g).1.stroke_edges && !spec(&s, g).1.rings);
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 1, "one undo step");
+    s.execute("object.blend.options", &json!({"strokeEdges": true})).unwrap();
+    s.execute("object.blend.options", &json!({"rings": false})).unwrap();
+    assert!(spec(&s, g).1.stroke_edges, "a call without it leaves it on");
+    assert_eq!(s.doc().unwrap().history.undo.len(), depth + 1, "no undo step when nothing changes");
+    assert_eq!(s.execute("object.blend.info", &json!({})).unwrap()["strokeEdges"], json!(true));
+    let d = &s.doc().unwrap().doc;
+    let back = vectorcraft_format::load(&vectorcraft_format::save(d, false)).unwrap();
+    assert_eq!(&back.layers, &d.layers);
+    let old: BlendSpec = serde_json::from_value(json!({"spacing": {"steps": 4}, "orientation": "alignToPage"})).unwrap();
+    assert!(!old.stroke_edges && serde_json::to_value(&old).unwrap().get("strokeEdges").is_none());
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("object.blend.options", &json!({"strokeEdges": 1})).is_err());
+    s.execute("object.blend.options", &json!({"strokeEdges": true})).unwrap();
+    assert_eq!(s.execute("object.blend.info", &json!({})).unwrap()["strokeEdges"], json!(true));
+    let made = make(&mut s, 100.0, json!({}));
+    assert!(spec(&s, made).1.stroke_edges, "a new blend takes the setting");
+    let off = make(&mut s, 200.0, json!({"strokeEdges": false}));
+    assert!(!spec(&s, off).1.stroke_edges, "an explicit value wins");
+}
+
+#[test]
+fn adding_keys_keeps_the_blends_stroke_edges_option_unless_overridden() {
+    let mut s = session();
+    let on = make(&mut s, 0.0, json!({"strokeEdges": true}));
+    let key = rect(&mut s, 200.0, 0.0, 10.0);
+    sel(&mut s, &[on, key]);
+    let extended = id_of(&s.execute("object.blend.make", &json!({})).unwrap());
+    assert!(spec(&s, extended).1.stroke_edges, "the blend keeps it on with the default off");
+    let key = rect(&mut s, 300.0, 0.0, 10.0);
+    sel(&mut s, &[extended, key]);
+    let off = id_of(&s.execute("object.blend.make", &json!({"strokeEdges": false})).unwrap());
+    assert!(!spec(&s, off).1.stroke_edges, "an explicit value turns it off");
 }

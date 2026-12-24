@@ -1,6 +1,6 @@
 //! Events plug-ins react to ([`vectorcraft_plugins::events`]): the session notices a changed
 //! selection, current layer or set of layers by comparing each open document with how it was at the
-//! last check, and hears of each successful open and save ([`Session::note_plugin_event`]). It then
+//! last check, observes settled document activation and closure, and hears of each successful open and save ([`Session::note_plugin_event`]). It then
 //! calls the `vc_event` handler of each installed plug-in whose manifest names the event, after the
 //! change has finished and outside any undo step.
 //!
@@ -200,10 +200,18 @@ impl Failure {
         "its events are off until it is installed again or VectorCraft starts again, after {n} failed handlers in a row";
 }
 
+/// The last settled document identities and the lifecycle observers present then.
+struct Lifecycle {
+    documents: Vec<u64>,
+    active: Option<u64>,
+    observers: HashSet<Recipient>,
+}
+
 /// The session's plug-in event state.
 #[derive(Default)]
 pub struct PluginEvents {
     seen: Vec<Seen>,
+    lifecycle: Option<Lifecycle>,
     /// The plug-ins that reacted to events when `seen` was taken.
     seen_by: Vec<Recipient>,
     pending: VecDeque<Pending>,
@@ -247,12 +255,12 @@ impl PluginEvents {
     }
 
     /// Queues `event` for document `uid`, for the plug-ins `to`, with the reasons of a
-    /// `layer.changed`. A `selection.changed` or `layer.changed` already waiting for that document
+    /// `layer.changed`. A `selection.changed`, `document.changed` or `layer.changed` already waiting for that document
     /// takes it in: each plug-in in `to` is added, or adds the new reasons to the ones it was given,
     /// so a plug-in is given only the reasons of the changes it was given. Past [`MAX_PENDING`] the
     /// oldest event is dropped.
     fn queue(&mut self, event: Event, uid: u64, reasons: Vec<&'static str>, to: Vec<Recipient>) {
-        if matches!(event, Event::SelectionChanged | Event::LayerChanged)
+        if matches!(event, Event::SelectionChanged | Event::LayerChanged | Event::DocumentChanged)
             && let Some(p) = self.pending.iter_mut().find(|p| p.event == event && p.document == uid)
         {
             for r in to {
@@ -462,6 +470,54 @@ impl Session {
         for p in events.pending.iter_mut().chain(events.evicted.iter_mut()) {
             p.by_script = false;
         }
+        self.observe_plugin_lifecycle(false);
+    }
+
+    /// Observes identities at a settled boundary, independently of frame-coalesced content.
+    fn observe_plugin_lifecycle(&mut self, interaction_ended: bool) {
+        if self.script_in_run
+            || self.batch_stash.is_some()
+            || self.plugin_events.dispatching
+            || self.holds_interaction()
+            || (self.in_tool_actions && !interaction_ended)
+            || self.docs.iter().any(|d| d.interaction.is_some())
+        {
+            return;
+        }
+        let subs = self.plugin_events.subscribers();
+        let observers: HashSet<Recipient> = subs
+            .iter()
+            .filter(|p| p.manifest().reacts_to(Event::DocumentActivated) || p.manifest().reacts_to(Event::DocumentClosed))
+            .map(|p| recipient(p))
+            .collect();
+        if observers.is_empty() {
+            self.plugin_events.lifecycle = None;
+            return;
+        }
+        let documents: Vec<u64> = self.docs.iter().map(|d| d.uid).collect();
+        let active = self.active().map(|d| d.uid);
+        let before = self.plugin_events.lifecycle.replace(Lifecycle { documents, active, observers });
+        let Some(before) = before else { return };
+        let to = |event| -> Vec<Recipient> {
+            subs.iter().filter(|p| p.manifest().reacts_to(event)).map(|p| recipient(p)).filter(|r| before.observers.contains(r)).collect()
+        };
+        let closed = to(Event::DocumentClosed);
+        if !closed.is_empty() {
+            let current: HashSet<u64> = self.docs.iter().map(|d| d.uid).collect();
+            for uid in before.documents {
+                if !current.contains(&uid) {
+                    self.plugin_events.queue(Event::DocumentClosed, uid, Vec::new(), closed.clone());
+                }
+            }
+        }
+        if active != before.active
+            && let Some(uid) = active
+        {
+            let activated = to(Event::DocumentActivated);
+            if !activated.is_empty() {
+                self.plugin_events.queue(Event::DocumentActivated, uid, Vec::new(), activated);
+            }
+        }
     }
 
     /// A mark for [`Session::forget_plugin_opens_since`]: the events queued so far.
@@ -477,7 +533,7 @@ impl Session {
     }
 
     /// Compares each open document with how the last check saw it and queues the events its changes
-    /// give the installed plug-ins: `selection.changed` and `layer.changed`. A document neither the
+    /// give the installed plug-ins: `selection.changed`, `document.changed` and `layer.changed`. A document neither the
     /// last check nor [`Session::plugin_events_see_new_documents`] saw gives none, and a plug-in
     /// installed since the last check is given none: the
     /// change may have come before it. A waiting event is no longer for a plug-in that is not
@@ -509,12 +565,15 @@ impl Session {
         let to = |e: Event| -> Vec<Recipient> {
             subs.iter().filter(|p| p.manifest().reacts_to(e)).map(|p| recipient(p)).filter(|r| before_by.contains(r)).collect()
         };
-        let (selection, layers) = (to(Event::SelectionChanged), to(Event::LayerChanged));
+        let (selection, layers, content) = (to(Event::SelectionChanged), to(Event::LayerChanged), to(Event::DocumentChanged));
         let mut seen = Vec::with_capacity(self.docs.len());
         for st in &self.docs {
             if let Some(old) = before.iter().find(|s| s.uid == st.uid) {
                 if !selection.is_empty() && old.selection != st.selection {
                     events.queue(Event::SelectionChanged, st.uid, Vec::new(), selection.clone());
+                }
+                if !content.is_empty() && !st.same_content(&old.doc) {
+                    events.queue(Event::DocumentChanged, st.uid, Vec::new(), content.clone());
                 }
                 if !layers.is_empty() {
                     let reasons = layer_reasons(&old.doc, old.layer, &st.doc, st.active_layer);
@@ -549,6 +608,7 @@ impl Session {
         if self.plugin_events.dispatching {
             return false;
         }
+        self.observe_plugin_lifecycle(false);
         self.check_plugin_events(false);
         if self.plugin_events.pending.is_empty()
             || self.holds_interaction()
@@ -664,7 +724,7 @@ impl Session {
                 v["layer"] = json!(st.active_layer.map(|l| l.0));
                 v["reasons"] = json!(reasons);
             }
-            Event::DocumentOpened | Event::DocumentSaved => {}
+            Event::DocumentOpened | Event::DocumentSaved | Event::DocumentChanged | Event::DocumentActivated | Event::DocumentClosed => {}
         }
         v
     }
@@ -738,6 +798,7 @@ impl Session {
     /// them once a frame ([`Session::plugin_event_frames`]) or a script is running.
     pub(crate) fn plugin_events_after_command(&mut self) {
         self.plugin_events_see_new_documents();
+        self.observe_plugin_lifecycle(false);
         if std::mem::take(&mut self.plugin_events.interaction_ended) {
             self.plugin_events_interaction_ended();
         }
@@ -752,6 +813,7 @@ impl Session {
     /// before the next delivery.
     pub(crate) fn plugins_changed_for_events(&mut self) {
         if !self.plugin_events.dispatching {
+            self.observe_plugin_lifecycle(false);
             self.check_plugin_events(false);
         }
     }
@@ -763,6 +825,10 @@ impl Session {
     pub(crate) fn plugin_events_batch_settled(&mut self, settled: bool) {
         if self.plugin_events.dispatching || self.batch_stash.is_some() || self.script_in_run {
             return;
+        }
+        // A nested batch may still be inside a reversible outer command.
+        if self.depth <= 1 {
+            self.observe_plugin_lifecycle(settled);
         }
         if !settled {
             let installed: Vec<Recipient> = self.plugin_events.subscribers().iter().map(|p| recipient(p)).collect();
@@ -787,6 +853,7 @@ impl Session {
     pub(crate) fn plugin_events_interaction_ended(&mut self) {
         if !self.plugin_events.dispatching {
             if self.depth == 0 {
+                self.observe_plugin_lifecycle(true);
                 self.check_plugin_events(true);
             } else {
                 self.plugin_events.interaction_ended = true;

@@ -213,16 +213,15 @@ impl Pool {
 /// The threads of every search.
 static POOL: Pool = Pool::new(MAX_LIVE);
 
-/// The walker threads for a search: the logical CPUs less one and less the renderer's threads,
-/// from 2 to 8.
+/// The walker threads for a search: the logical CPUs the process may use, less one and less the
+/// renderer's threads, counting at most half the CPUs for the renderer; from 2 to 8.
 pub fn threads() -> usize {
-    let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
-    threads_for(cpus, usize::from(vectorcraft_render::default_threads()))
+    threads_for(vectorcraft_render::usable_threads(), usize::from(vectorcraft_render::default_threads()))
 }
 
 /// [`threads`] on `cpus` logical CPUs with `render` renderer threads.
 pub(crate) fn threads_for(cpus: usize, render: usize) -> usize {
-    cpus.saturating_sub(1 + render).clamp(2, MAX_THREADS)
+    cpus.saturating_sub(1 + render.min(cpus / 2)).clamp(2, MAX_THREADS)
 }
 
 /// A running (or ended) search. Dropping it stops it.

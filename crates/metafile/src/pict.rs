@@ -146,13 +146,13 @@ impl Writer {
             path.clone()
         } else {
             let cut = PathData::from_bezpath(&self.cut.to_path(0.1));
-            match vectorcraft_pathops::try_boolean(
+            match craft_pathops::try_boolean(
                 &PathData::from_bezpath(path),
                 rule,
                 &cut,
                 FillRule::NonZero,
-                vectorcraft_pathops::BoolOp::Intersect,
-                vectorcraft_pathops::DEFAULT_PRECISION,
+                craft_pathops::BoolOp::Intersect,
+                craft_pathops::DEFAULT_PRECISION,
             ) {
                 Ok(p) => p.to_bezpath(),
                 // Too complex to resolve: written as it is, filled even-odd, its coordinates kept

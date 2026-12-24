@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::LAYER_COLORS;
+use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
 use crate::{CanvasCache, VectorcraftApp};
 
@@ -124,7 +125,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
 }
 
 /// What a navigator picture slot shows: document `uid`, the artboards only, dashed lines drawn as
-/// solid lines. The document's revision and the region are the picture's version
+/// solid lines. The document's revision, the region, and stroke trimming are the picture's version
 /// ([`NavThumbs::revision`]), so a new revision replaces the picture of the same slot and the old
 /// one stays as its stand-in until the new one lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -149,12 +150,14 @@ struct NavThumbs {
     doc: Arc<vectorcraft_doc::Document>,
     revision: u64,
     region: DRect,
+    /// The stroke trimming cache key, whose low bit is the render setting.
+    trim: u64,
 }
 
 impl NavThumbs {
     /// The source of `doc` at `revision`, over `region` (document units).
     fn new(doc: &Arc<vectorcraft_doc::Document>, revision: u64, region: DRect) -> Self {
-        Self { doc: doc.clone(), revision, region }
+        Self { doc: doc.clone(), revision, region, trim: trim_key() }
     }
 }
 
@@ -163,26 +166,29 @@ impl ThumbSource<NavKey> for NavThumbs {
         let mut hasher = DefaultHasher::new();
         self.revision.hash(&mut hasher);
         [self.region.x0, self.region.y0, self.region.x1, self.region.y1].map(f64::to_bits).hash(&mut hasher);
+        self.trim.hash(&mut hasher);
         Revision::new(hasher.finish())
     }
 
     fn render(&self, key: &NavKey, request: &ThumbRequest) -> ThumbRender {
         let (doc, region, key) = (self.doc.clone(), self.region, *key);
+        let trim = self.trim & 1 != 0;
         // The longest side of the region gets `side` pixels.
         let scale = f64::from(request.side) / region.width().max(region.height()).max(f64::EPSILON);
         ThumbRender::Later(Box::new(move |_cancel| {
             let options = image_options(key);
+            let doc = doc.without_template_sublayers();
             let renderer = if key.solid_dashes { &SOLID_RENDERER } else { &NAV_RENDERER };
-            let image = renderer.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options));
+            let image = with_trim_inner_lobes(trim, || renderer.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options)));
             Ok(LoadedPicture::Image(crate::canvas::color_image_owned(image)))
         }))
     }
 }
 
 /// The region (artboards, and the art unless `artboard_only`, with a margin) to show `doc` (`uid`
-/// at `revision`) in; the art bounds walk the whole document, so the last one is kept in `cache`
-/// per revision. While `busy` (a drag) the last one of the document stays: the picture held for
-/// the drag was made for it.
+/// at `revision`) in, without the template layers the picture leaves out; the art bounds walk the
+/// whole document, so the last one is kept in `cache` per revision. While `busy` (a drag) the last
+/// one of the document stays: the picture held for the drag was made for it.
 fn region(doc: &vectorcraft_doc::Document, uid: u64, revision: u64, artboard_only: bool, busy: bool, cache: &mut CanvasCache) -> DRect {
     let key = (uid, revision, artboard_only);
     if let Some((k, r)) = cache.nav_region
@@ -191,7 +197,7 @@ fn region(doc: &vectorcraft_doc::Document, uid: u64, revision: u64, artboard_onl
         return r;
     }
     let mut region = doc.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0));
-    if !artboard_only && let Some(b) = doc.art_bounds() {
+    if !artboard_only && let Some(b) = doc.art_bounds_without_template_layers() {
         region = region.union(b);
     }
     let region = region.inflate(region.width() * 0.04 + 4.0, region.height() * 0.04 + 4.0);
@@ -247,8 +253,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A drag in progress: every pointer move makes a new revision. The picture waits for its end.
     let busy = st.interaction.is_some() || app.session.tool_busy();
     let Some(view) = app.canvas_view() else { return };
-    let options = app.ui.navigator_panel.clone();
-    let key = nav_key(uid, &options);
+    let options = &app.ui.navigator_panel;
+    let key = nav_key(uid, options);
     let region = region(&doc, uid, revision, key.artboard_only, busy, &mut app.canvas);
     let given = shifted(view, region);
     let env = Env::of(ui);
@@ -274,7 +280,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     // PLAN: assumed `DRect::size()` is the `kurbo::Size` the panel takes
     let out = NavigatorPanel::new(tl!("Navigator"), Bind::given(given), region.size())
-        .proxy(proxy_color(&options))
+        .proxy(proxy_color(options))
         .preview(NavigatorPreview::Paint(paint))
         .show(ui);
     if let Some(edited) = out.view.value()
@@ -292,6 +298,37 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The navigator's picture leaves template sublayers out of a layer's own fill, as an export does.
+    #[test]
+    fn the_navigator_picture_leaves_template_sublayers_out_of_a_layers_fill() {
+        let picture = |doc: vectorcraft_doc::Document| {
+            let doc = Arc::new(doc);
+            let source = NavThumbs::new(&doc, 1, DRect::new(0.0, 0.0, 100.0, 100.0));
+            let key = NavKey { uid: 1, artboard_only: false, solid_dashes: false };
+            let ThumbRender::Later(job) = source.render(&key, &ThumbRequest::for_cell(60.0, 1.0)) else { panic!("the picture is made on a lane") };
+            let Ok(LoadedPicture::Image(image)) = job(&craft::host::queue::Cancel::new()) else { panic!("the job draws the document") };
+            image.pixels.clone()
+        };
+        let blank = picture(vectorcraft_doc::Document::new(100.0, 100.0));
+        assert_eq!(picture(crate::testing::filled_layer_with_sublayer(true)), blank);
+        assert_ne!(picture(crate::testing::filled_layer_with_sublayer(false)), blank, "an ordinary sublayer is drawn");
+    }
+
+    /// The navigator fits the art its picture draws, not the template layers it leaves out, also in a
+    /// layer with a fill.
+    #[test]
+    fn the_navigator_region_leaves_template_layers_out() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut fitted = |doc, uid, artboard_only| region(&doc, uid, 1, artboard_only, false, &mut app.canvas);
+        let artboard = fitted(crate::testing::art_with_far_layers(true), 1, true);
+        assert_eq!(fitted(crate::testing::art_with_far_layers(true), 1, false), artboard, "the art drawn is on the artboard");
+        assert!(fitted(crate::testing::art_with_far_layers(false), 2, false).x1 > 900.0, "ordinary layers are measured");
+        let template = fitted(crate::testing::filled_layer_past_the_artboard(true), 3, false).x1;
+        assert!(template < 20.0, "the template square is not measured: {template}");
+        let ordinary = fitted(crate::testing::filled_layer_past_the_artboard(false), 4, false).x1;
+        assert!(ordinary > 80.0, "an ordinary sublayer's square is: {ordinary}");
+    }
 
     /// The navigator's picture, with and without solid dashes, holds the pixels it was rendered into.
     #[test]

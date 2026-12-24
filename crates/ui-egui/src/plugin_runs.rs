@@ -284,12 +284,12 @@ pub fn start(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> {
     }
     // Bad parameters and a missing document fail here, before anything runs.
     let run = FilterRun::prepare(&app.session, &p).map_err(|e| e.to_string())?;
-    // Typing Real-time Drawing off left out of the document is kept next, so the plug-in is given it.
+    // Typing that isn't in the document yet is kept next, so the plug-in is given it.
     let run = match plugin::keep_unapplied_typing(&mut app.session).map_err(|e| e.to_string())? {
         true => FilterRun::prepare(&app.session, &p).map_err(|e| e.to_string())?,
         false => run,
     };
-    let (who, params) = named(&run, p);
+    let (who, params) = named("plugin.run", &run, p);
     let plugin = run.plugin().id().to_string();
     let (tx, done) = channel();
     let shown = Progress::new();
@@ -306,10 +306,15 @@ pub fn start(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> {
 }
 
 /// The quoted name of `run`'s filter, and command params `p` that apply its output.
-fn named(run: &FilterRun, p: Value) -> (String, Value) {
+fn named(command: &str, run: &FilterRun, p: Value) -> (String, Value) {
     let who = format!("“{}”", run.plugin().manifest().name.trim_end_matches('…'));
     let mut params = p;
-    params["ids"] = json!(run.inputs().iter().map(|i| i.0).collect::<Vec<_>>());
+    if !run.has_scoped_input() {
+        let selection =
+            command == "plugin.run" && params.get("params").is_some() && params.get("useSelection").and_then(Value::as_bool) == Some(true);
+        let key = if selection && params.get("ids").is_none() { plugin::RESOLVED_SELECTION_IDS } else { "ids" };
+        params[key] = json!(run.inputs().iter().map(|i| i.0).collect::<Vec<_>>());
+    }
     (who, params)
 }
 
@@ -368,7 +373,7 @@ fn start_in_worker(app: &mut VectorcraftApp, c: &str, p: Value) -> Result<Value,
         false => run,
     };
     let calls = run.calls();
-    let (who, params) = named(&run, p);
+    let (who, params) = named(c, &run, p);
     let (job, run) = match calls {
         true => (FilterRun::begin_calls(&mut app.session, c, &params).map_err(|e| e.to_string())?, None),
         false => (run.job(), Some(run)),
@@ -481,6 +486,10 @@ pub fn poll(app: &mut VectorcraftApp) {
         match ended {
             Ended::Thread(done) => finish(app, r, done.map(|d| *d)),
             Ended::Worker(out) => finish_worker(app, r, out),
+        }
+        // A refusal shown while a run held the documents, as a paint control reports it, no longer applies.
+        if !holds_documents(app) && app.ui.status == EngineError::PluginBusy.to_string() {
+            app.ui.status.clear();
         }
     }
 }
@@ -624,14 +633,15 @@ fn finish_worker(app: &mut VectorcraftApp, r: Running, out: Option<Result<Vec<u8
     }
 }
 
-/// Reads the install checks' inboxes, and goes on with each checked install; while a dialog is
-/// open (one an install before it opened to ask, too), a run holds the documents or a script runs,
-/// only a failed or overdue check ends ([`InWorker::watch`]), and a checked install waits.
+/// Reads the install checks' inboxes, and goes on with each checked install; while a dialog or
+/// popup is open (one an install before it opened to ask, too), a run holds the documents or a
+/// script runs, only a failed or overdue check ends ([`InWorker::watch`]), and a checked install
+/// waits. A panel in an icon column's flyout does not count ([`VectorcraftApp::dialog_has_keys`]).
 fn poll_checks(app: &mut VectorcraftApp) {
     let t = now(app);
     let mut i = 0;
     loop {
-        let dialog = app.any_dialog_open() || app.session.plugin_calls_open() || app.session.script_running();
+        let dialog = app.dialog_has_keys() || app.session.plugin_calls_open() || app.session.script_running();
         let Some(c) = app.plugin_runs.checks.get_mut(i) else { break };
         let checked = loop {
             if dialog {
@@ -689,13 +699,15 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
             return;
         }
     };
-    // Typing started meanwhile with Real-time Drawing off isn't in what the plug-in was given.
+    // Typing started meanwhile isn't in what the plug-in was given.
     if !run.current(&app.session) || plugin::unapplied_typing(&app.session) {
         app.status(format!("{} finished, but the document or the plug-in changed meanwhile: run it again", r.who));
         return;
     }
     run.hand_in(&mut app.session, output);
-    if let Err(e) = app.run("plugin.run", r.params) {
+    let applied = app.run("plugin.run", r.params);
+    app.session.clear_plugin_files();
+    if let Err(e) = applied {
         app.status(format!("{} failed: {e}", r.who));
     }
 }
@@ -763,6 +775,25 @@ pub fn hide_all(app: &mut VectorcraftApp) -> Value {
         n += 1;
     }
     json!({ "hidden": n })
+}
+
+/// The filter runs still pending on this UI, without polling or applying their results. A module
+/// may have several runs; its `plugin` is not a run handle. Cancellation is a request, not an end.
+pub(crate) fn inspect(app: &VectorcraftApp) -> Value {
+    json!(
+        app.plugin_runs
+            .running
+            .iter()
+            .map(|run| json!({
+                "plugin": run.plugin,
+                "label": run.label,
+                "progress": run.progress.fraction(),
+                "hidden": run.hidden,
+                "cancelRequested": run.progress.cancelled(),
+                "holdsDocuments": run.holds(),
+            }))
+            .collect::<Vec<_>>()
+    )
 }
 
 /// Is a filter running, or an install being checked? The frames go on then, to read their results

@@ -117,6 +117,23 @@ fn leaves(s: &Session) -> Vec<Node> {
 const MM: f64 = 72.0 / 25.4;
 
 #[test]
+fn document_open_warns_when_a_truncated_dxf_has_complete_tag_pairs() {
+    let bytes = plan();
+    let mut s = Session::new();
+    let complete = open(&mut s, &bytes, json!({})).unwrap();
+    assert_eq!(complete["warnings"], json!([]));
+    let entity_count = leaves(&s).len();
+    assert!(entity_count > 0);
+
+    for suffix in [b"  0\nEOF\n".as_slice(), b"  0\nENDSEC\n  0\nEOF\n".as_slice()] {
+        let truncated = bytes.strip_suffix(suffix).unwrap();
+        let result = open(&mut s, truncated, json!({})).unwrap();
+        assert_eq!(leaves(&s).len(), entity_count);
+        assert_eq!(result["warnings"], json!(["the DXF end-of-file marker is missing: the drawing may be incomplete"]));
+    }
+}
+
+#[test]
 fn document_open_reads_a_dxf_drawing() {
     let mut s = Session::new();
     let r = open(&mut s, &plan(), json!({})).unwrap();
@@ -271,10 +288,10 @@ fn a_drawing_export_writes_opens_again() {
 
 /// A folder of a drawing linking `img\photo.png`, a 30 × 20 pixel PNG beside it, and `gone.png`,
 /// which isn't there (removed when dropped).
-struct Linked(std::path::PathBuf);
+pub(super) struct Linked(std::path::PathBuf);
 
 impl Linked {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("vectorcraft-dxfimage-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("img")).unwrap();
@@ -304,7 +321,7 @@ impl Linked {
         Self(dir)
     }
 
-    fn drawing(&self) -> String {
+    pub(super) fn drawing(&self) -> String {
         self.0.join("plan.dxf").to_string_lossy().into_owned()
     }
 }

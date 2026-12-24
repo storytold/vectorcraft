@@ -104,6 +104,20 @@ impl VectorcraftApp {
         self.session.documents().iter().filter(|st| st.is_dirty()).all(|st| st.recovery.as_ref().is_some_and(|c| st.same_content(&c.doc)))
     }
 
+    /// The window, whose graphics device is lost ([`Self::graphics_lost`]), was asked to close. It
+    /// can't show the Save Changes question: [`Self::close_decision`] closes it once the files being
+    /// written in the background are done, or at once when it is asked again. The modified
+    /// documents keep their recovery copies for the next launch.
+    pub fn close_without_questions(&mut self) {
+        crate::unsaved::close_unseen(self);
+    }
+
+    /// Whether the host closes the window now: Quit has nothing left to ask or to wait for, whatever
+    /// the status bar shows since.
+    pub fn quits(&self) -> bool {
+        self.ui.status == "quit" || self.close_waits.quits()
+    }
+
     /// Textures live in one egui context. When the host hands the app a new one (it started again
     /// after losing its graphics), everything uploaded to the old one is made again: the fonts and
     /// theme, the canvas, the place cursor's thumbnails and every [`TexCache`]. The host hands it
@@ -115,7 +129,13 @@ impl VectorcraftApp {
         if self.context == tag {
             return;
         }
+        ctx.add_plugin(crate::menus::model::MenuInputPass);
         if self.context != 0 {
+            // These questions belong to the adopted context's dialog host. Its replacement
+            // cannot deliver their answers: cancel them before file polling can wait on them.
+            // Deferred profile questions have no host yet and still get their turn.
+            self.pending_plugin_install = None;
+            crate::dialogs::profile_mismatch::cancel_open(self);
             log::info!("vectorcraft: new graphics context: uploading the UI again");
             forget_textures();
             // The IME tracker's pass numbers are per context. A new context starts at pass 0; only
@@ -124,6 +144,7 @@ impl VectorcraftApp {
             self.ime_context.end_viewport(ctx.viewport_id());
             self.canvas.texture = None;
             self.canvas.key = None;
+            self.canvas.isolation_frame = None;
         }
         self.context = tag;
     }
@@ -138,16 +159,45 @@ thread_local! {
 /// transparent where nothing paints. `build` makes the document of `size_px` pixels, as points.
 pub(crate) fn doc_image(size_px: [usize; 2], build: impl FnOnce(f64, f64) -> Option<vectorcraft_doc::Document>) -> Option<egui::ColorImage> {
     let (w, h) = (size_px[0] as f64, size_px[1] as f64);
-    let doc = build(w, h)?;
-    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(&doc, craft_geom::Rect::new(0.0, 0.0, w, h), 1.0, false));
-    Some(crate::canvas::color_image_owned(img))
+    Some(art_region(&build(w, h)?, craft_geom::Rect::new(0.0, 0.0, w, h), 1.0))
+}
+
+/// `region` of `doc` at `scale` pixels to the point, transparent where nothing paints and without template layers.
+pub(crate) fn art_region(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, scale: f64) -> egui::ColorImage {
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(doc, region, scale, false));
+    crate::canvas::color_image_owned(img)
 }
 
 /// `region` of `doc` rendered on white, its longest side `px` pixels (artboard and page
 /// thumbnails).
 pub(crate) fn region_image(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, px: u32) -> egui::ColorImage {
+    region_image_overprints(doc, region, px, false)
+}
+
+/// A region thumbnail with character overprints darkened when drawing a separated plate or a
+/// simulated composite.
+pub(crate) fn region_image_overprints(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, px: u32, overprints: bool) -> egui::ColorImage {
     let scale = f64::from(px) / region.width().max(region.height()).max(1.0);
-    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(doc, region, scale, true));
+    let opts = vectorcraft_render::RenderOptions {
+        background: Some([255, 255, 255, 255]),
+        skip_templates: true,
+        overprint_preview: overprints,
+        ..Default::default()
+    };
+    render_region(&doc.without_template_sublayers(), region, scale, &opts)
+}
+
+pub(crate) fn transparent_region(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, scale: f64) -> egui::ColorImage {
+    render_region(doc, region, scale, &vectorcraft_render::RenderOptions { background: None, ..Default::default() })
+}
+
+fn render_region(
+    doc: &vectorcraft_doc::Document,
+    region: craft_geom::Rect,
+    scale: f64,
+    opts: &vectorcraft_render::RenderOptions,
+) -> egui::ColorImage {
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_with_words(doc, region, scale, opts));
     crate::canvas::color_image_owned(img)
 }
 
@@ -178,6 +228,18 @@ mod tests {
         app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
         app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
         app
+    }
+
+    /// The picture of an artboard draws a layer's own fill without the shapes of its template
+    /// sublayers, as an export does.
+    #[test]
+    fn a_region_image_leaves_template_sublayers_out_of_a_layers_fill() {
+        let page = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+        let picture = |template| region_image(&crate::testing::filled_layer_with_sublayer(template), page, 100);
+        let template = picture(true);
+        assert!(!template.pixels.is_empty(), "the picture has pixels");
+        assert!(template.pixels.iter().all(|p| *p == egui::Color32::WHITE), "nothing is drawn of the template");
+        assert!(picture(false).pixels.iter().any(|p| *p != egui::Color32::WHITE), "an ordinary sublayer is drawn");
     }
 
     #[test]

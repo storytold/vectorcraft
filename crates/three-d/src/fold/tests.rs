@@ -497,6 +497,146 @@ fn thousands_of_cut_lines_on_top_of_each_other_are_too_complex_before_the_gap_se
 }
 
 #[test]
+fn closed_cuts_past_the_closed_gap_search_limit_still_make_blanks() {
+    // Every pair of rectangles is within the tolerance, so the gap search between closed paths
+    // stops at its work limit. Blanks use only the gaps from open ends, so each rectangle is still
+    // a blank, and the distant open cut's two ends are loose.
+    let mut lines: Vec<_> = (0..48)
+        .map(|i| {
+            let y = f64::from(i) / 2.0;
+            cut(&[(0.0, y), (10.0, y), (10.0, y + 0.25), (0.0, y + 0.25)], i as u64)
+        })
+        .collect();
+    lines.push(line(LineKind::Cut, &[(100.0, 0.0), (110.0, 0.0)], false, 48));
+    let (b, issues) = blanks(&lines, 24.0);
+    assert_eq!(b.len(), 48, "{issues:?}");
+    assert_eq!(codes(&issues), ["looseEnd", "looseEnd"]);
+}
+
+/// 48 closed Cut rectangles, (1000, 0) to (1010, 23.75), that pass the work limit of the gap search
+/// between closed paths at a 10 pt tolerance (keys 1000 to 1047).
+fn rectangles_past_the_closed_gap_search_limit() -> Vec<FoldLine> {
+    (0..48u64)
+        .map(|i| {
+            let y = i as f64 / 2.0;
+            cut(&[(1000.0, y), (1010.0, y), (1010.0, y + 0.25), (1000.0, y + 0.25)], 1000 + i)
+        })
+        .collect()
+}
+
+/// 4,096 Cut lines 0.5 pt long in a 64 × 64 grid 1.5 pt apart, from (3000, 0) (keys from 2000). At a
+/// 10 pt tolerance each end has most of them within 90 pt, where the gap search from open ends looks
+/// for a way round, so that search passes its work limit.
+fn lines_past_the_open_end_gap_search_limit() -> Vec<FoldLine> {
+    (0..64u64)
+        .flat_map(|i| (0..64u64).map(move |j| (i, j)))
+        .map(|(i, j)| {
+            let (x, y) = (3000.0 + 1.5 * i as f64, 1.5 * j as f64);
+            line(LineKind::Cut, &[(x, y), (x, y + 0.5)], false, 2000 + 64 * i + j)
+        })
+        .collect()
+}
+
+/// Whether [`gap_work_fits`] lets the gap search over the Cut `lines` run, and whether
+/// [`try_find_gaps`] then passes a work limit.
+fn gap_search(lines: &[FoldLine], tolerance: f64) -> (bool, bool) {
+    let pieces: Vec<Piece> =
+        lines.iter().enumerate().flat_map(|(line, l)| l.path.subpaths.iter().map(move |sp| Piece { sp: sp.clone(), line })).collect();
+    let shapes: Vec<Shape> = pieces.iter().map(|p| shape(p.sp.clone())).collect();
+    (gap_work_fits(&pieces.iter().collect::<Vec<_>>(), tolerance), try_find_gaps(&shapes, tolerance).is_err())
+}
+
+#[test]
+fn gaps_from_open_ends_are_found_at_every_size_past_the_closed_gap_search_limit() {
+    // 80 circles inside each other pass the limit of the search between closed paths at any gap
+    // length. Two open lines beside them are 0.95 of the gap length apart.
+    for max_gap in [1e-6, 1.1e-6, 1e-5, 1e-3, 0.1, 10.0] {
+        let circle = |i: u32| {
+            let r = 10.0 + f64::from(i) * 0.0001;
+            craft_geom::shapes::ellipse(Rect::new(-r, -r, r, r))
+        };
+        let mut shapes: Vec<Shape> = (0..80).map(|i| Shape::new(circle(i), FillRule::NonZero, 0)).collect();
+        let (from, to) = (p(500.0, 0.0), p(500.0 + 0.95 * max_gap, 0.0));
+        shapes.push(shape(SubPath::polyline(&[p(400.0, 0.0), from], false)));
+        shapes.push(shape(SubPath::polyline(&[to, p(600.0, 0.0)], false)));
+        assert!(try_find_gaps(&shapes, max_gap).is_err(), "{max_gap}");
+        let gaps = gaps_from_ends(&shapes, max_gap);
+        // Points 0.000001 pt apart count as one, so a gap that short is none.
+        let expected = if max_gap > 1e-6 { vec![[from, to]] } else { vec![] };
+        assert_eq!(gaps, Some(expected), "{max_gap}");
+    }
+}
+
+#[test]
+fn gap_lengths_narrower_than_the_coordinates_are_not_past_the_open_end_search_limit() {
+    // The lengths a gap may have, over 0.000001 pt up to `max_gap`, lie closer together than
+    // coordinates near 600, or near the farthest a document takes, can tell apart. Two open lines
+    // beside the circles are 0.000001005 pt apart, a little more than `max_gap`.
+    let max_gap = 1.0000000001e-6;
+    for at in [590.0, 3.9e6] {
+        let ring = |i: u32| {
+            let r = 10.0 + f64::from(i) * 0.0001;
+            Shape::new(craft_geom::shapes::ellipse(Rect::new(at - r, at - r, at + r, at + r)), FillRule::NonZero, 0)
+        };
+        let mut shapes: Vec<Shape> = (0..80).map(ring).collect();
+        shapes.push(shape(SubPath::polyline(&[p(at, -100.0), p(at, 0.0)], false)));
+        shapes.push(shape(SubPath::polyline(&[p(at, 1.005e-6), p(at, 100.0)], false)));
+        assert!(try_find_gaps(&shapes, max_gap).is_err(), "{at}");
+        assert_eq!(gaps_from_ends(&shapes, max_gap), Some(vec![]), "{at}");
+    }
+}
+
+#[test]
+fn a_gap_is_closed_beside_closed_cuts_past_the_closed_gap_search_limit() {
+    let rectangles = rectangles_past_the_closed_gap_search_limit();
+    assert_eq!(gap_search(&rectangles, 10.0), (true, true));
+    let mut lines = tray_with_gap(5.0);
+    lines.extend(rectangles);
+    let (b, issues) = blanks(&lines, 10.0);
+    assert_eq!(codes(&issues), ["gap"]);
+    assert_eq!(b.len(), 49);
+    let panels: usize = b.iter().map(|b| b.panels.len()).sum();
+    assert_eq!(panels, 48 + 5, "the tray's five panels and one for each rectangle");
+}
+
+#[test]
+fn open_cuts_past_the_gap_search_limit_are_too_complex() {
+    let (_, issues) = blanks(&tray_with_gap(5.0), 10.0);
+    assert_eq!(codes(&issues), ["gap"], "the tray alone");
+    let open = lines_past_the_open_end_gap_search_limit();
+    assert_eq!(gap_search(&open, 10.0), (true, true));
+    let mut lines = tray_with_gap(5.0);
+    lines.extend(open);
+    let (b, issues) = blanks(&lines, 10.0);
+    assert_eq!(codes(&issues), ["tooComplex"]);
+    assert!(b.is_empty());
+}
+
+#[test]
+fn open_cuts_past_the_gap_search_limit_are_too_complex_beside_closed_cuts_past_theirs() {
+    let mut lines = tray_with_gap(5.0);
+    lines.extend(rectangles_past_the_closed_gap_search_limit());
+    lines.extend(lines_past_the_open_end_gap_search_limit());
+    let (b, issues) = blanks(&lines, 10.0);
+    assert_eq!(codes(&issues), ["tooComplex"]);
+    assert!(b.is_empty());
+}
+
+#[test]
+fn closed_cuts_within_the_joined_distance_stay_separate_blanks() {
+    // At a 10 pt tolerance, two squares 0.0005 pt apart, closer than 1/10,000 of the tolerance,
+    // where ends count as joined, and an open Cut line far from both, whose ends are loose.
+    let lines = vec![
+        cut(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], 1),
+        cut(&[(100.0005, 0.0), (200.0, 0.0), (200.0, 100.0), (100.0005, 100.0)], 2),
+        line(LineKind::Cut, &[(0.0, 300.0), (50.0, 300.0)], false, 3),
+    ];
+    let (b, issues) = blanks(&lines, 10.0);
+    assert_eq!(b.len(), 2, "{issues:?}");
+    assert_eq!(codes(&issues), ["looseEnd", "looseEnd"]);
+}
+
+#[test]
 fn cut_lines_that_cross_an_outline_of_open_lines_leave_every_cell_material() {
     // A 90 pt square whose sides are open lines ending every 30 pt, and four cut lines right across
     // it: nine pieces of material, as with a closed outline.
@@ -581,6 +721,39 @@ fn open_cut_lines_far_from_the_origin_are_checked_without_overflow() {
     ];
     let (b, issues) = check(&lines);
     assert!(b.len() <= 1, "{issues:?}");
+}
+
+#[test]
+fn closed_cuts_closer_than_the_tolerance_stay_separate_blanks() {
+    // Two squares 0.05 pt apart, inside the 0.1 pt tolerance, and two circles of four curves that
+    // come within about 0.03 pt of each other.
+    let circle = |cx: f64, key| {
+        let c = craft_geom::shapes::ellipse(Rect::new(cx - 10.0, 200.0, cx + 10.0, 220.0));
+        FoldLine { path: c, kind: LineKind::Cut, key, angle: None }
+    };
+    let lines = vec![
+        cut(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)], 1),
+        cut(&[(100.05, 0.0), (200.0, 0.0), (200.0, 100.0), (100.05, 100.0)], 2),
+        circle(10.0, 3),
+        circle(30.03, 4),
+    ];
+    let (b, issues) = check(&lines);
+    assert_eq!(b.len(), 4, "{issues:?}");
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+#[test]
+fn an_open_cut_ending_where_closed_cuts_nearly_touch_does_not_join_them() {
+    // Two diamonds whose tips are 0.05 pt apart, and an open Cut line that ends on the left tip,
+    // where the two come closest. Its other end is loose.
+    let lines = vec![
+        cut(&[(0.0, 210.0), (10.0, 200.0), (20.0, 210.0), (10.0, 220.0)], 1),
+        cut(&[(20.05, 210.0), (30.05, 200.0), (40.05, 210.0), (30.05, 220.0)], 2),
+        line(LineKind::Cut, &[(20.0, 210.0), (20.0, 260.0)], false, 3),
+    ];
+    let (b, issues) = check(&lines);
+    assert_eq!(b.len(), 2, "{issues:?}");
+    assert_eq!(codes(&issues), ["looseEnd"]);
 }
 
 #[test]
@@ -768,7 +941,7 @@ fn a_window_split_by_a_cut_line_is_one_hole() {
     let (b, issues) = check(&lines);
     assert!(issues.is_empty(), "{issues:?}");
     assert_eq!(b[0].holes.len(), 1);
-    let area = vectorcraft_pathops::area(&b[0].holes[0], FillRule::NonZero);
+    let area = craft_pathops::area(&b[0].holes[0], FillRule::NonZero);
     assert!((area - 400.0).abs() < 1e-3, "{area}");
 }
 

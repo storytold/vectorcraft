@@ -75,6 +75,30 @@ fn type_redraws_when_its_font_becomes_available() {
     assert_eq!(after, Renderer::new().render(&d, 300, 150, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
 }
 
+/// Cached cull bounds measure type again when its font becomes available.
+#[test]
+fn type_bounds_change_when_its_font_becomes_available() {
+    let _adding = adding_fonts();
+    const FAMILY: &str = "Bounds Serif 4";
+    let mut d = Document::new(300.0, 150.0);
+    let style = CharStyle { size: 60.0, font_family: FAMILY.into(), ..Default::default() };
+    let n = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 100.0), "Hamburg", style)))));
+    let symbols = d.symbol_boxes();
+    let (mut r, before) = with_fonts_unchanged(|| {
+        let mut r = Renderer::new();
+        r.check_symbols(&d);
+        let before = r.bounds_of(&symbols, &n).unwrap();
+        (r, before)
+    });
+    let inputs = vectorcraft_text::layout_inputs();
+    assert!(vectorcraft_text::FontDb::global().add_font(serif_as(FAMILY)) > 0);
+    assert_ne!(vectorcraft_text::layout_inputs(), inputs, "adding the font changes the layout inputs");
+    r.check_symbols(&d);
+    let after = r.bounds_of(&symbols, &n).unwrap();
+    assert_ne!(before, after, "the cached bounds change with the glyphs");
+    assert_eq!(after, Renderer::new().bounds_of(&symbols, &n).unwrap(), "the bounds match a fresh measurement");
+}
+
 /// Same serialized text and node ids are not the same glyph geometry when each document owns
 /// different file-font bytes. Both fonts are bound before either render, so generation is steady.
 #[test]

@@ -25,6 +25,20 @@ const TOO_COMPLEX_SHAPE: &str = "The shape is too complex for a 3D effect";
 /// [`crate::MAX_OBJECT_FACES`].
 pub const TOO_COMPLEX_SURFACE: &str = "The 3D surface is too complex; simplify the shape";
 
+/// An error when `path`'s subpaths of two anchors or more take more than `limit` segments together,
+/// or hold a point that is not finite or lies past 100 million points, as [`sample`] refuses them.
+pub(super) fn check_outline(path: &PathData, limit: usize) -> Result<(), String> {
+    let drawn = || path.subpaths.iter().filter(|sp| sp.anchors.len() >= 2);
+    if drawn().map(|sp| sp.segment_count()).fold(0, usize::saturating_add) > limit {
+        return Err(TOO_COMPLEX_SHAPE.into());
+    }
+    let valid = |p: Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= 1e8 && p.y.abs() <= 1e8;
+    if drawn().flat_map(|sp| sp.anchors.iter()).any(|a| ![a.p, a.h_in, a.h_out].into_iter().all(valid)) {
+        return Err("The shape contains invalid coordinates".into());
+    }
+    Ok(())
+}
+
 /// How many straight pieces follow `c` within `tolerance` (Wang's bound on a cubic's distance from
 /// its chords), 1 to [`CURVE_PIECES`].
 fn pieces(c: craft_geom::CubicBez, tolerance: f64) -> u32 {
@@ -309,7 +323,7 @@ pub(super) fn solid_rings_traced(path: &PathData, rule: FillRule, size: f64, lim
     if !meets(&points, &closed) {
         return orient(sampled, rule);
     }
-    match vectorcraft_pathops::try_unite_all_with(&[(&closed, rule)], DEBRIS) {
+    match craft_pathops::try_unite_all_with(&[(&closed, rule)], DEBRIS) {
         Ok(merged) => sample_traced(&merged, size, limit, most).map(wound),
         Err(_) => orient(sampled, rule),
     }

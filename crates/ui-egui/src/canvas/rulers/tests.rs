@@ -1,13 +1,18 @@
 #![allow(clippy::unwrap_used)]
 
-use craft::behavior::{Axis, GesturePhase};
-use craft::ui::canvas::GuideDrag;
+use craft::behavior::{Axis, CanvasView, GesturePhase, Mixed};
+use craft::ui::canvas::{Canvas, GuideDrag};
+use craft::ui::contract::ShowContainer;
 use craft::ui::runtime::env::Env;
+use craft::ui::testing::{Fixture, pointer};
 use craft_geom::Point;
 use serde_json::json;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use vectorcraft_doc::Unit;
 use vectorcraft_engine::Session;
 
-use super::{guide, scales, zero_begin, zero_cancel, zero_commit, zero_update};
+use super::{BodyKind, apply, guide, scales, unit_of, units, zero_begin, zero_cancel, zero_commit, zero_update};
 use crate::VectorcraftApp;
 
 fn app() -> VectorcraftApp {
@@ -39,6 +44,47 @@ fn guides(app: &VectorcraftApp) -> Vec<(bool, f64)> {
 
 fn undo_len(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
+}
+
+#[test]
+fn the_ruler_menu_lists_each_document_unit_in_order() {
+    assert!(units().iter().copied().map(unit_of).eq(Unit::ALL.into_iter().map(Some)));
+}
+
+#[test]
+fn the_ruler_menu_distinguishes_feet_and_inches_from_feet() {
+    let mut app = app();
+    app.run("document.setUnits", json!({"units": "Feet & Inches"})).unwrap();
+    let app = Rc::new(RefCell::new(app));
+    let shown_app = Rc::clone(&app);
+    let menu_pos = Rc::new(Cell::new(egui::Pos2::ZERO));
+    let shown_pos = Rc::clone(&menu_pos);
+    let mut fixture = Fixture::new(move |ui| {
+        let mut app = shown_app.borrow_mut();
+        let rect = ui.available_rect_before_wrap();
+        shown_pos.set(egui::pos2(rect.center().x, rect.min.y + 4.0));
+        let view = CanvasView::new(rect, Point::new(f64::from(rect.center().x), f64::from(rect.center().y)), 1.0);
+        let (x, y, zero) = scales(&app);
+        let shown = Canvas::new("Document").view(view).rulers(x, y).with_rulers(Some(super::strips(zero, BodyKind::Live))).show(ui, |_, _| {});
+        if let Some(out) = shown.output.rulers {
+            apply(&mut app, ui, &out);
+        }
+    });
+    fixture.room(egui::vec2(500.0, 400.0)).settle();
+
+    for (before, after) in [(Unit::FeetInches, Unit::Feet), (Unit::Feet, Unit::FeetInches)] {
+        let at = menu_pos.get();
+        fixture.frame(vec![pointer::moved(at)]);
+        fixture.frame(vec![pointer::secondary(at, true)]);
+        fixture.frame(vec![pointer::secondary(at, false)]);
+        fixture.settle();
+        let current = fixture.by_label(before.label()).unwrap_or_else(|| panic!("the menu lists {}", before.label()));
+        let next = fixture.by_label(after.label()).unwrap_or_else(|| panic!("the menu lists {}", after.label()));
+        assert_eq!(fixture.tree().toggled_of(current.node), Some(Mixed::Same(true)));
+        assert_ne!(fixture.tree().toggled_of(next.node), Some(Mixed::Same(true)));
+        fixture.click(&next).settle();
+        assert_eq!(app.borrow().session.general_unit(), after);
+    }
 }
 
 /// Video Rulers at aspect 0.9 count a 720-wide artboard 800 pixels across and the height a pixel a point; off, the
@@ -259,4 +305,35 @@ fn ruler_labels_carry_the_sign_and_the_steps_decimals() {
     ] {
         assert_eq!(x.tick_label(&units, value, step), crate::tests::regional_text(want), "the tick at {value} of a {step} step");
     }
+}
+
+/// The top and left strips' thickness under the app's root values, and under them with `strip` instead.
+fn strips(strip: Option<craft::ui::canvas::RulerStrip>) -> (f32, f32) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let seen = Rc::new(Cell::new((0.0, 0.0)));
+    let shown = Rc::clone(&seen);
+    let mut fx = craft::ui::testing::Fixture::new(move |ui| {
+        let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        let (top, left, _) = craft::ui::canvas::Rulers::strips(ui, full);
+        shown.set((top.height(), left.width()));
+    });
+    let mut root = crate::app::root_env(&vectorcraft_engine::Prefs::default(), 1.0, None);
+    if let Some(strip) = strip {
+        root.values.set(strip);
+    }
+    fx.root(root).settle();
+    seen.get()
+}
+
+/// The canvas's rulers are the slim strips: thinner than the tall ones that leave room for markers, and as thick along
+/// the top as down the left.
+#[test]
+fn the_canvas_rulers_are_slim_strips() {
+    let (top, left) = strips(None);
+    let (tall_top, tall_left) = strips(Some(craft::ui::canvas::RulerStrip::Tall));
+    assert!(top > 0.0 && top < tall_top, "the top strip is thinner than a tall one: {top} against {tall_top}");
+    assert!(left < tall_left, "the left strip is thinner than a tall one: {left} against {tall_left}");
+    assert!((top - left).abs() < 0.5, "both strips are one thickness: {top} and {left}");
 }

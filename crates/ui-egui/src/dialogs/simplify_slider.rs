@@ -6,7 +6,7 @@
 //! the selection (`vectorcraft_engine::auto_simplify_level`), so the canvas first shows the
 //! auto-simplified paths, as the Simplify help page describes
 //! (https://helpx.adobe.com/illustrator/desktop/draw-shapes-and-paths/modify-paths/manually-simplify-paths.html).
-//! `vectorcraft_pathops::simplify_level_tolerance` maps levels to tolerances.
+//! `craft_pathops::simplify_level_tolerance` maps levels to tolerances.
 //!
 //! The strip ([`Strip`]) is shared with Object › Path › Smooth's slider (`smooth_slider`) through
 //! [`StripKind`]. The canvas body calls [`show`] once per frame.
@@ -123,8 +123,7 @@ impl Strip {
     }
 
     /// Rolls back the edit the strip's preview began, also when its last preview was refused and nothing shows.
-    /// An edit whose preview another command replaced, or that a tool joined after a refused preview, is left as it
-    /// is.
+    /// An edit that replaced the preview or began after canceling it stays in progress.
     fn cancel(self, app: &mut VectorcraftApp) {
         if self.in_source(app)
             && app.session.active().and_then(|doc| doc.interaction.as_ref()).is_some_and(|it| match &it.preview {

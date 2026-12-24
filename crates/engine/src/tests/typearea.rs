@@ -531,3 +531,30 @@ fn unchanged_area_type_options_add_no_undo_step() {
     s.execute("text.areaOptions", &json!({"verticalAlign": "center", "width": 180})).unwrap();
     assert_eq!(undo_len(&s), n + 1);
 }
+
+/// Resizing an area frame moves its placed gradient with the frame while character geometry and
+/// styles keep their size. Undo restores the frame and its paint together.
+#[test]
+fn a_handle_resize_moves_the_type_path_gradient_without_scaling_characters() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 120.0, 40.0, STORY);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"start": [60, 50], "end": [130, 70], "stroke": false})).unwrap();
+    let before = text(&s, id);
+    let before_shape = s.doc().unwrap().doc.node(id).unwrap().type_path_shape().unwrap();
+    sel(&mut s, &[id]);
+    let from = frame(&s, id);
+    drag(&mut s, "selection", Point::new(160.0, 80.0), Point::new(200.0, 140.0));
+    let after = text(&s, id);
+    let to = frame(&s, id);
+    let xf = before.xf * Affine::scale_non_uniform(to.width() / from.width(), to.height() / from.height()) * before.xf.inverse();
+    let mut expected = before_shape;
+    expected.transform(xf, false);
+    let actual = s.doc().unwrap().doc.node(id).unwrap().type_path_shape().unwrap();
+    assert_eq!(actual.appearance, expected.appearance);
+    assert_ne!(after.type_path_paint, before.type_path_paint);
+    assert_eq!(after.xf, before.xf);
+    assert_eq!(after.runs, before.runs);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(text(&s, id), before);
+}

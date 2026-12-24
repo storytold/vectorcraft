@@ -174,7 +174,7 @@ fn folder(name: &str) -> Workspace {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    Workspace(std::fs::canonicalize(&base).unwrap())
+    Workspace(crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap()))
 }
 
 /// A test that fails leaves no folder behind, also when it made a file in it read-only.
@@ -759,6 +759,34 @@ fn illustrator_save_options_start_at_illustrator19_compatibility() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// `ILLUSTRATOR14` saves the version 14 form of a `.ai` file, and the default the newest one after
+/// it; an EPS has no such version.
+#[test]
+fn illustrator14_compatibility_saves_version_14() {
+    let base = folder("aicompat14");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let path = dir.join("a.ai");
+    let mut save = |set: &str| {
+        let script =
+            format!("Folder.userData; var o = new IllustratorSaveOptions(); {set}app.activeDocument.saveAs(new File({}), o);", quoted(&path));
+        logged(&mut s, &base, &script);
+        let data = vectorcraft_pdf::illustrator_data(&std::fs::read(&path).unwrap(), None).unwrap();
+        let program = vectorcraft_eps::decode_ai_private(data.as_slice()).unwrap();
+        String::from_utf8_lossy(&program).contains("(CropAreaArray)")
+    };
+    assert!(save("o.compatibility = Compatibility.ILLUSTRATOR14;"));
+    assert!(!save(""));
+    let eps = format!(
+        "Folder.userData; var o = new EPSSaveOptions(); o.compatibility = Compatibility.ILLUSTRATOR14; app.activeDocument.saveAs(new File({}), o);",
+        quoted(&dir.join("a.eps"))
+    );
+    let e = failure(&mut s, &base, &eps);
+    assert!(e.contains("is not available yet"), "{e}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A path that resolves to a name that is not valid UTF-8 is refused before anything is written or
 /// opened, so no file with a lossy copy of the name is touched.
 #[cfg(unix)]
@@ -956,6 +984,75 @@ fn an_autocad_export_writes_a_dwg_or_a_dxf_with_its_options() {
     let p = std::fs::read_to_string(dir.join("p.dxf")).unwrap();
     assert!(dxf_widest(&p) > dxf_widest(&b) * 5.0, "a pica is a sixth of an inch: {} and {}", dxf_widest(&p), dxf_widest(&b));
     let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn autocad_open_applies_the_scale_mode_and_unit_mapping() {
+    let base = folder("autocad-open");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let input = dir.join("plan.dxf");
+    std::fs::write(
+        &input,
+        b"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nWalls\n10\n0\n20\n0\n11\n200\n21\n100\n0\nLINE\n8\nNotes\n10\n0\n20\n0\n11\n50\n21\n25\n0\nENDSEC\n0\nEOF\n",
+    )
+    .unwrap();
+    let f = format!("new File({})", quoted(&input));
+    let defaults = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var o = new OpenOptionsAutoCAD(); vc.log([o.typename, o.globalScaleOption, o.unitScaleRatio]); app.open({f}, undefined, o);"
+        ),
+    );
+    assert_eq!(defaults, json!([["OpenOptionsAutoCAD", "AutoCADGlobalScaleOption.FitArtboard", 1]]));
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    assert_eq!((board.width(), board.height()), (792.0, 612.0), "the default fits a landscape page");
+
+    let width = |s: &mut Session, mode: &str| {
+        logged(
+            s,
+            &base,
+            &format!(
+                "Folder.userData; var o = new OpenOptionsAutoCAD(); o.globalScaleOption = AutoCADGlobalScaleOption.{mode};\n\
+                 o.unit = AutoCADUnit.Points; o.unitScaleRatio = 2; o.globalScalePercent = 25; o.mergeLayers = true; app.open({f}, undefined, o);"
+            ),
+        );
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.layers.len(), 1, "the drawing's two layers are merged");
+        doc.artboards[0].rect.width()
+    };
+    assert!((width(&mut s, "OriginalSize") - 100.0).abs() < 1e-6);
+    assert!((width(&mut s, "ScaleByValue") - 25.0).abs() < 1e-6);
+
+    // Fit ignores the ratio. Scale by Value checks the combined scale, so a raw
+    // ratio below the lower bound can still produce a supported drawing scale.
+    for options in [
+        "o.unitScaleRatio = 0;",
+        "o.globalScaleOption = AutoCADGlobalScaleOption.ScaleByValue; o.unitScaleRatio = 1e-7; o.globalScalePercent = 0.01;",
+    ] {
+        assert_eq!(
+            logged(&mut s, &base, &format!("Folder.userData; var o = new OpenOptionsAutoCAD(); {options} app.open({f}, undefined, o); vc.log(1);"),),
+            json!([1]),
+        );
+    }
+}
+
+#[test]
+fn autocad_open_rejects_wrong_input_and_unusable_scale() {
+    let base = folder("autocad-open-invalid");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let input = dir.join("drawing.svg");
+    std::fs::write(&input, b"<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12'/>").unwrap();
+    assert!(s.documents().is_empty());
+    let f = format!("new File({})", quoted(&input));
+    let script = |options: &str| format!("Folder.userData; var o = new OpenOptionsAutoCAD(); {options} app.open({f}, undefined, o);");
+    let error = failure(&mut s, &base, &script(""));
+    assert!(error.contains("AutoCAD open options require a DXF or DWG file"), "{error}");
+    let error = failure(&mut s, &base, &script("o.globalScaleOption = AutoCADGlobalScaleOption.ScaleByValue; o.globalScalePercent = 0;"));
+    assert!(error.contains("positive range"), "{error}");
+    assert!(s.documents().is_empty(), "a rejected AutoCAD open adds no document");
 }
 
 /// `unitScaleRatio` is a percentage: 100 writes the drawing at the size an option left out gives,
@@ -1756,15 +1853,15 @@ fn pdf_open_options_reject_other_detected_formats() {
 }
 
 #[test]
-fn script_document_open_treats_null_pdf_options_as_omitted() {
-    let base = folder("nullpdfdefaults");
+fn script_document_open_treats_undefined_pdf_options_as_omitted() {
+    let base = folder("undefinedpdfdefaults");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
     s.execute("file.new", &json!({})).unwrap();
     for extension in ["svg", "vectorcraft"] {
         let file = dir.join(format!("drawing.{extension}"));
         s.execute("file.saveAs", &json!({"path": file.to_string_lossy()})).unwrap();
-        for options in ["page: null", "cropTo: null", "page: null, cropTo: null"] {
+        for options in ["page: undefined", "cropTo: undefined", "page: undefined, cropTo: undefined"] {
             let count = s.documents().len();
             logged(&mut s, &base, &format!("Folder.userData; vc.run('document.open', {{path: {}, {options}}});", quoted(&file)));
             assert_eq!(s.documents().len(), count + 1, "{extension}: {options}");
@@ -2287,7 +2384,8 @@ fn full_name_and_path_leave_out_a_file_outside_the_read_roots() {
     let base = folder("fullnameroots");
     let mut s = session(&base);
     data_folder(&mut s, &base);
-    let file = base.join("outside/hidden.svg");
+    // `fsName` uses the system's own separators, so each name is joined separately.
+    let file = base.join("outside").join("hidden.svg");
     s.execute("file.new", &json!({})).unwrap();
     s.execute("document.save", &json!({"path": file.to_string_lossy()})).unwrap();
     let query = "var d = app.activeDocument; vc.log([d.fullName.name, d.fullName.fsName, d.path === '' ? '' : d.path.fsName]);";

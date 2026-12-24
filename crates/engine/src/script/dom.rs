@@ -55,13 +55,15 @@
 //!   [`TOOL_NAME_PREFIX`], and the tool becomes the current tool when the run ends without an
 //!   error. A run that fails leaves the tool as it was.
 //! - `controlBounds` is the visible bounds, widened to take in the anchors and direction points of
-//!   the shown paths in the object; a clip group or clipping layer takes in only its clipping path's.
+//!   the shown paths in the object, every path of a compound path counting as shown; a clip group or
+//!   clipping layer takes in only its clipping path's.
 //! - `Document.views` holds the document's drawn windows ([`crate::Session::window_views`]),
 //!   in view-number order, and none without one. View objects keep their window's identity when
 //!   windows are renumbered. The screen mode is the app's:
 //!   setting it on one view sets it on every view. Its `zoom` is 1 at the window's displayed 100%;
-//!   the physical camera scale ranges from 0.0313 to 640, and the allowed zoom ratios account for
-//!   the window's display density with Display Print Size at 100% Zoom enabled. `screenMode` reads
+//!   the physical camera scale ranges from 0.0313 to 640 on a standard canvas and from 0.000001
+//!   to 100,000 on an infinite canvas. The allowed zoom ratios account for the window's display
+//!   density with Display Print Size at 100% Zoom enabled. `screenMode` reads
 //!   Presentation Mode as `ScreenMode.FULLSCREEN`. Changing a view runs no command, is not
 //!   undoable and stays when the run fails.
 //!   A center outside the canvas after coordinate conversion throws a `RangeError`.
@@ -75,6 +77,10 @@
 //!   so it is refused too. Its `name` and `note`
 //!   still change. An object that is hidden or locked itself, or is in a hidden or locked group,
 //!   takes them.
+//! - `sliced` is whether the object is an object slice, as Object › Slice › Make makes it, and an
+//!   object inside a group or a compound path can be one. Changing it on an object that is hidden or
+//!   locked, itself or by a layer or group it is in, or is on a locked artboard throws `Cannot edit`;
+//!   the value the object has changes nothing.
 //! - `name` and `note` take a number or a Boolean as the text `String(value)` gives.
 //! - A compound path whose last path `move` or `remove()` takes out stays, empty.
 //! - An object with nothing in it, such as an empty group or a compound path whose paths moved out,
@@ -505,8 +511,7 @@ pub(super) fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo
 }
 
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
-/// the check that a document, layer, page item, path point, text range or `GroupItems` collection
-/// `this` is still there.
+/// the check that a document, layer, page item, path point or text range `this` is still there.
 /// `hasOwnProperty` is false for it, so a script that checks for the member first skips it, and
 /// `reflect` leaves it out.
 pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
@@ -530,9 +535,6 @@ pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Des
             }
             "TextRange" => {
                 text::check_range(&h, arg(&a, 0))?;
-            }
-            "GroupItems" => {
-                layers::check_groups(&h, arg(&a, 0))?;
             }
             _ => {}
         }
@@ -587,10 +589,11 @@ fn number(d: &Data, what: &str) -> std::result::Result<f64, HostError> {
     }
 }
 
-/// A coordinate argument: a finite number within the canvas.
+/// A coordinate argument: a finite number within the largest canvas, an infinite one (twice its
+/// limit, for a distance across it). The edit it leads to checks the document's own limit.
 fn coordinate(d: &Data, what: &str) -> std::result::Result<f64, HostError> {
     let n = number(d, what)?;
-    if n.abs() > crate::MAX_COORD * 2.0 {
+    if n.abs() > vectorcraft_doc::MAX_COORD_INFINITE * 2.0 {
         return Err(HostError::Range(format!("{what} is outside the canvas")));
     }
     Ok(n)
@@ -1305,7 +1308,7 @@ const TOOL_NAMES: &[(&str, &str)] = &[
 /// The id of the tool `name` names: a tool's id (`pen`), its label (`Pen Tool`), or a name of the
 /// list [`TOOL_NAME_PREFIX`] cites.
 fn tool_named(name: &str) -> Option<&'static str> {
-    let tools = || vectorcraft_tools::catalog::all_tools();
+    let tools = || vectorcraft_tools::catalog::tools();
     if let Some(t) = tools().find(|t| t.id == name || t.label == name) {
         return Some(t.id);
     }
@@ -2156,7 +2159,9 @@ fn view_set_center(h: &Host, a: &[Data]) -> Answer {
     let (doc, id, _) = this_view(h, a)?;
     let p = point(arg(a, 1), "centerPoint")?;
     let to = with_doc(h, doc, |_, st| frame(st).map(|f| f.to_document(h.dom.coords.get(), p)))?;
-    if to.x.abs() > crate::MAX_COORD || to.y.abs() > crate::MAX_COORD {
+    // The document's canvas now, which a command earlier in the script may have changed.
+    let limit = with_doc(h, doc, |_, st| st.doc.coord_limit());
+    if to.x.abs() > limit || to.y.abs() > limit {
         return Err(HostError::Range("centerPoint is outside the canvas".into()));
     }
     set_window(h, doc, id, |v| v.center = to)
@@ -2170,7 +2175,8 @@ fn view_zoom(h: &Host, a: &[Data]) -> Answer {
 fn view_set_zoom(h: &Host, a: &[Data]) -> Answer {
     let (doc, id, v) = this_view(h, a)?;
     let z = number(arg(a, 1), "zoom")?;
-    let (min, max) = v.zoom_range();
+    let canvas = with_doc(h, doc, |_, st| st.doc.canvas);
+    let (min, max) = WindowView { canvas, ..v }.zoom_range();
     if !(min..=max).contains(&z) {
         return Err(HostError::Range(format!("zoom must be from {min} to {max}")));
     }
@@ -2750,6 +2756,39 @@ fn item_set_selected(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Undefined)
 }
 
+/// Whether the object or layer `n` is an object slice.
+fn is_sliced(n: &crate::doc::Node) -> bool {
+    n.extras().slice.is_some()
+}
+
+/// The command and its params that make the object or layer `id` an object slice (`on`) or release
+/// its slice.
+fn slice_command(id: NodeId, on: bool) -> (&'static str, Value) {
+    if on { ("object.slice.make", json!({"ids": [id.0]})) } else { ("object.slice.delete", json!({"slices": [id.0]})) }
+}
+
+fn item_sliced(h: &Host, a: &[Data]) -> Answer {
+    read_item(h, a, |_, n| Ok(Data::Bool(is_sliced(n))))
+}
+
+/// `sliced = true` makes the object an object slice, and `false` releases it. A change to an object
+/// that is hidden or locked, itself or by a layer or group it is in, or is on a locked artboard is
+/// refused.
+fn item_set_sliced(h: &Host, a: &[Data]) -> Answer {
+    let item = this_item(h, a)?;
+    let on = boolean(arg(a, 1), "sliced")?;
+    let (same, class) = with_doc(h, item.doc, |_, st| {
+        let n = st.doc.node(item.id);
+        (n.is_some_and(|n| is_sliced(n) == on), n.and_then(typename).unwrap_or("page item"))
+    });
+    if !same {
+        text::refuse_protected(h, item, class)?;
+        let (id, params) = slice_command(item.id, on);
+        edit_item(h, item, id, &params)?;
+    }
+    Ok(Data::Undefined)
+}
+
 /// The item's geometric bounds (`visual`: its visible bounds) in document coordinates and the
 /// document's [`Frame`]. An object with nothing in it, such as an empty group or a compound path
 /// whose paths moved out, has no bounds: its bounds read as zeros, and moving or resizing it does
@@ -2787,7 +2826,7 @@ fn item_control(h: &Host, a: &[Data]) -> Answer {
     // Each object and anchor the walk visits is charged, so reading a large group's bounds again
     // and again counts against the run.
     let mut steps = 0u64;
-    let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r, &mut steps)));
+    let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r, &mut steps, false)));
     h.charge_call(steps)?;
     Ok(f.bounds(h.dom.coords.get(), r))
 }
@@ -2795,10 +2834,11 @@ fn item_control(h: &Host, a: &[Data]) -> Answer {
 /// `r` with the anchors and direction handles of the shown paths in `n`, adding the objects and
 /// anchors it visits to `steps`. Hidden objects, the objects in them and guides are left out, as
 /// the visible bounds leave them out, a clip group or clipping layer gives only its clipping
-/// path's, and the source art a Shaper Group or a tracing keeps is left out.
-fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64) -> Rect {
+/// path's, and the source art a Shaper Group or a tracing keeps is left out. The paths of a
+/// compound path count even when hidden, since the compound path draws them (`drawn`).
+fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64, drawn: bool) -> Rect {
     *steps += 1;
-    if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+    if !(n.visible || drawn) || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
         return r;
     }
     for a in n.path_data().iter().flat_map(|p| p.subpaths.iter()).flat_map(|s| s.anchors.iter()) {
@@ -2807,8 +2847,9 @@ fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64) -> Rect {
     }
     let children = n.editing_children();
     let children = if n.clips() { &children[..children.len().min(1)] } else { children };
+    let compound = matches!(n.kind, NodeKind::Compound { .. });
     for c in children {
-        r = take_in_handles(c, r, steps);
+        r = take_in_handles(c, r, steps, compound);
     }
     r
 }
@@ -3681,6 +3722,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("hidden", property(l, item_hidden, item_set_hidden), typed("boolean")),
         ("locked", property(l, item_locked, item_set_locked), typed("boolean")),
         ("selected", property(l, item_selected, item_set_selected), typed("boolean")),
+        ("sliced", property(l, item_sliced, item_set_sliced), typed("boolean")),
         ("opacity", property(l, item_opacity, item_set_opacity), MemberInfo { min: Some(0.0), max: Some(100.0), ..typed("number") }),
         ("blendingMode", property(l, item_blending_mode, item_set_blending_mode), typed("BlendModes")),
         ("position", property(l, item_position, item_set_position), typed("Array")),
@@ -3770,7 +3812,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     page_item.extend(layers::page_item_members(l));
     page_item.extend(
-        ["artworkKnockout", "isIsolated", "pixelAligned", "sliced", "uRL", "uuid", "wrapInside", "wrapOffset", "wrapped", "bringInPerspective"]
+        ["artworkKnockout", "isIsolated", "pixelAligned", "uRL", "uuid", "wrapInside", "wrapOffset", "wrapped", "bringInPerspective"]
             .into_iter()
             .map(|m| later(l, "PageItem", m)),
     );

@@ -1,0 +1,1 @@
+The Command Palette and Add Command no longer list Export Cut File (`cut.export`), which returns the cut program without saving a file when a pick or a click runs it. File › Cut… stays in both and opens the Cut dialog, whose Export Cut File button saves the file.

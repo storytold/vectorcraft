@@ -162,6 +162,14 @@ pub fn quantize(rgba: &[u8], width: u32, height: u32, o: &PaletteOptions) -> Ind
 /// colours: reducing the colours further never drops them). Art with few enough colours keeps
 /// them all anyway; locked colours no pixel ends up using are left out.
 pub fn quantize_locked(rgba: &[u8], width: u32, height: u32, o: &PaletteOptions, locked: &[[u8; 3]]) -> Indexed {
+    quantize_locked_holding(rgba, width, height, o, locked, &[])
+}
+
+/// [`quantize_locked`], where the pixels whose nearest entry of the reduced palette is one of the
+/// `hold` colors take that entry without dither: they take no diffused error and pass none on
+/// (the colors Map to Transparent clears afterwards). `hold` colors the reduction does not keep
+/// change nothing.
+pub fn quantize_locked_holding(rgba: &[u8], width: u32, height: u32, o: &PaletteOptions, locked: &[[u8; 3]], hold: &[[u8; 3]]) -> Indexed {
     let px = rgba.as_chunks::<4>().0;
     let clear = clear_mask(rgba, width, o);
     let matte = o.matte.unwrap_or([255; 3]);
@@ -211,7 +219,8 @@ pub fn quantize_locked(rgba: &[u8], width: u32, height: u32, o: &PaletteOptions,
     if palette.is_empty() {
         palette.push(matte);
     }
-    finish(&clear, &colors, width, height, &palette, o, if exact { Dither::None } else { o.dither })
+    let hold: Vec<[u8; 3]> = hold.iter().filter(|c| palette.contains(c)).copied().collect();
+    finish(&clear, &colors, width, height, &palette, o, if exact { Dither::None } else { o.dither }, &hold)
 }
 
 /// [`quantize`] to the fixed `palette`: each pixel takes its nearest entry, with `o`'s dither,
@@ -219,6 +228,15 @@ pub fn quantize_locked(rgba: &[u8], width: u32, height: u32, o: &PaletteOptions,
 /// used. Only the first 256 colors of `palette` are used, or the first 255 when a pixel becomes
 /// transparent, leaving room for the transparent entry. Entries no pixel uses are left out.
 pub fn quantize_to(rgba: &[u8], width: u32, height: u32, o: &PaletteOptions, palette: &[[u8; 3]]) -> Indexed {
+    quantize_to_holding(rgba, width, height, o, palette, &[])
+}
+
+/// [`quantize_to`], where the pixels whose nearest color is one of the `hold` colors take their
+/// nearest entry of `palette` without dither: they take no diffused error and pass none on. The
+/// nearest color is looked for among the entries of `palette` and then the `hold` colors that are
+/// not in it, without dither, as [`nearest_entries`] measures it. The pixels nearest a `hold` color
+/// that `palette` leaves out (one whose pixels become transparent afterwards) are held too.
+pub fn quantize_to_holding(rgba: &[u8], width: u32, height: u32, o: &PaletteOptions, palette: &[[u8; 3]], hold: &[[u8; 3]]) -> Indexed {
     let px = rgba.as_chunks::<4>().0;
     let colors = opaque_colors(px, o, false);
     let clear = clear_mask(rgba, width, o);
@@ -227,7 +245,7 @@ pub fn quantize_to(rgba: &[u8], width: u32, height: u32, o: &PaletteOptions, pal
     if palette.is_empty() {
         palette.push(o.matte.unwrap_or([255; 3]));
     }
-    finish(&clear, &colors, width, height, &palette, o, o.dither)
+    finish(&clear, &colors, width, height, &palette, o, o.dither, hold)
 }
 
 /// For each pixel of `rgba` (`width` pixels a row), the entry of `palette` nearest its color, as
@@ -323,14 +341,50 @@ fn opaque_color(p: &[u8; 4], o: &PaletteOptions, gray: bool) -> [u8; 3] {
 
 /// Map the pixels (their opaque `colors`, transparent where `clear` says) to `palette` with
 /// `dither`, then drop the entries no pixel uses and put the transparent entry first when a pixel
-/// is transparent.
-fn finish(clear: &[bool], colors: &[[u8; 3]], width: u32, height: u32, palette: &[[u8; 3]], o: &PaletteOptions, dither: Dither) -> Indexed {
+/// is transparent. The opaque pixels whose nearest color among `palette` and then the `hold`
+/// colors not in it is a `hold` color take their nearest entry without dither, and take and pass on
+/// no diffused error; the other pixels then take no `hold` entry.
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    clear: &[bool],
+    colors: &[[u8; 3]],
+    width: u32,
+    height: u32,
+    palette: &[[u8; 3]],
+    o: &PaletteOptions,
+    dither: Dither,
+    hold: &[[u8; 3]],
+) -> Indexed {
     let clear = |i: usize| clear.get(i).copied().unwrap_or(false);
     let matte = o.matte.unwrap_or([255; 3]);
     let has_clear = (0..colors.len()).any(clear);
     let weights = o.reduction.weights();
     // (A width past the pixels there are would size the error rows from a number nothing checked.)
-    let mut indices = map(colors, (width as usize).min(colors.len()), palette, weights, dither, f32::from(o.dither_amount.min(100)) / 100.0, clear);
+    let row = (width as usize).min(colors.len());
+    let amount = f32::from(o.dither_amount.min(100)) / 100.0;
+    let still = held(colors, palette, hold, weights, dither, clear);
+    let mut indices = if still.is_empty() {
+        map(colors, row, palette, weights, dither, amount, clear)
+    } else {
+        let held = |i: usize| still.get(i).copied().unwrap_or(false);
+        // The other pixels take the entries that are not held (all of them when every one is).
+        let mut open: Vec<usize> = (0..palette.len()).filter(|&e| palette.get(e).is_some_and(|c| !hold.contains(c))).collect();
+        if open.is_empty() {
+            open = (0..palette.len()).collect();
+        }
+        let open_palette: Vec<[u8; 3]> = open.iter().filter_map(|&e| palette.get(e)).copied().collect();
+        let mut indices = map(colors, row, &open_palette, weights, dither, amount, |i| clear(i) || held(i));
+        let pal: Vec<[f32; 3]> = palette.iter().map(|c| c.map(f32::from)).collect();
+        let index = PaletteIndex::new(&pal, weights);
+        for (i, ix) in indices.iter_mut().enumerate() {
+            *ix = if held(i) {
+                colors.get(i).map_or(0, |c| index.nearest(c.map(f32::from)) as u8)
+            } else {
+                open.get(usize::from(*ix)).map_or(0, |&e| e as u8)
+            };
+        }
+        indices
+    };
     // Drop the entries no pixel uses (fixed palettes), keeping the order.
     let mut used = [false; 256];
     for (i, &ix) in indices.iter().enumerate() {
@@ -656,6 +710,24 @@ fn noise(x: usize, y: usize) -> f32 {
     h = h.wrapping_mul(0x2C1B_3C6D);
     h ^= h >> 12;
     (h >> 8) as f32 / (1 << 24) as f32
+}
+
+/// Which of the pixels `colors` (`clear` names the transparent ones) are nearest a `hold` color,
+/// looked for among `palette` and then the `hold` colors not in it, without dither. Empty
+/// (no pixel) without `hold` or without dither.
+fn held(colors: &[[u8; 3]], palette: &[[u8; 3]], hold: &[[u8; 3]], w: [f32; 3], dither: Dither, clear: impl Fn(usize) -> bool) -> Vec<bool> {
+    if hold.is_empty() || dither == Dither::None {
+        return vec![];
+    }
+    let all: Vec<[u8; 3]> = palette.iter().chain(hold.iter().filter(|c| !palette.contains(c))).copied().collect();
+    let pal: Vec<[f32; 3]> = all.iter().map(|c| c.map(f32::from)).collect();
+    let index = PaletteIndex::new(&pal, w);
+    let mut near: HashMap<[u8; 3], bool> = HashMap::new();
+    colors
+        .iter()
+        .enumerate()
+        .map(|(i, c)| !clear(i) && *near.entry(*c).or_insert_with(|| all.get(index.nearest(c.map(f32::from))).is_some_and(|n| hold.contains(n))))
+        .collect()
 }
 
 /// Map each colour to its nearest palette entry, dithering by `amount` (0–1). Pixels `skip`

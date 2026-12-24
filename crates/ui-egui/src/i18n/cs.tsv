@@ -1114,6 +1114,14 @@
 	Missing Profiles:	Chybějící profily:
 	Embedded Profile Mismatch	Nesoulad vloženého profilu
 	Missing Profile	Chybějící profil
+	The document “{name}” has an embedded color profile that does not match the current {mode} working space.	Dokument „{name}“ obsahuje vložený barevný profil, který neodpovídá aktuálnímu pracovnímu prostoru {mode}.
+	The document “{name}” does not have an embedded {mode} profile.	Dokument „{name}“ nemá vložený profil {mode}.
+	Working: {working}	Pracovní prostor: {working}
+	Use the embedded profile ({profile})	Použít vložený profil ({profile})
+	Convert to the working space ({profile})	Převést do pracovního prostoru ({profile})
+	Discard the embedded profile (don't color manage)	Zahodit vložený profil (bez správy barev)
+	Leave as is (don't color manage)	Ponechat beze změny (bez správy barev)
+	Assign working space	Přiřadit pracovní prostor
 	Paste Profile Mismatch	Nesoulad profilu při vkládání
 	“{name}” is not tagged with a {model} profile.	„{name}“ nemá přiřazen profil {model}.
 	“{name}” is tagged with the {model} profile “{profile}”, which is not the {model} working space “{working}”.	„{name}“ má profil {model} „{profile}“, který není pracovním prostorem {model} „{working}“.
@@ -5015,6 +5023,7 @@ font-technology	Variable	Variabilní
 	Couldn't copy to the system clipboard: {e}	Nelze kopírovat do systémové schránky: {e}
 	Couldn't paste from the clipboard: {e}	Nelze vložit ze schránky: {e}
 	Channel	Kanál
+	Channels	Kanály
 	Circle	Kruh
 	Circle Tool	Nástroj Kruh
 	Curvature Circle Tool	Nástroj Kružnice křivosti
@@ -7334,6 +7343,9 @@ axis	Y Axis	osa Y
 @plural	Packaged {n} file in {folder}|Packaged {n} files in {folder}	Zabalen {n} soubor do {folder}|Zabaleny {n} soubory do {folder}|Zabaleno {n} souborů do {folder}
 @plural	Packaged {n} file {note}|Packaged {n} files {note}	Zabalen {n} soubor {note}|Zabaleny {n} soubory {note}|Zabaleno {n} souborů {note}
 @plural	{n} file in {folder}. Show the package folder?|{n} files in {folder}. Show the package folder?	{n} soubor v {folder}. Zobrazit složku balíčku?|{n} soubory v {folder}. Zobrazit složku balíčku?|{n} souborů v {folder}. Zobrazit složku balíčku?
+	Reading	Čtení
+	Overhang	Přesah
+	applied	Použito
 	Clockwise	Ve směru hodinových ručiček
 	Dither	Rozptýlení
 	Fine noise hides banding in the gradient fill	Jemný šum skryje pruhy ve výplni přechodem

@@ -1,7 +1,8 @@
-//! Smart Guides: snapping to anchors, path segments (for dragged anchors and drawn points), object
-//! bounds (edges/centres), artboards, with the magenta construction lines and labels Illustrator
-//! users expect. Preferences › Smart Guides sets their colour, which of them show ([`GuideStyle`]),
-//! how near a target pulls (`ToolContext::snapping_tolerance`) and the angles of the construction
+//! Smart Guides: snapping to anchors, path segments and their middles (for dragged anchors, drawn
+//! points and a transform tool's reference point), the corners and the middles of the sides of
+//! turned images, placed files, type and symbol instances, object bounds (edges/centres), artboards, with the magenta
+//! construction lines and labels Illustrator users expect. Preferences › Smart Guides sets their
+//! colour, which of them show ([`GuideStyle`]), how near a target pulls (`ToolContext::snapping_tolerance`) and the angles of the construction
 //! guides drawn points land on (`ToolContext::construction_angles`).
 //!
 //! The drawing tools (Pen, Curvature, Pencil, the shape tools, Type, Artboard) all snap the points
@@ -20,21 +21,126 @@ use vectorcraft_text::{FontDb, layout as layout_text};
 use crate::bbox::Handle;
 use crate::{GlyphSnap, Overlay, ScreenFrame, ToolContext};
 
+/// A hit-tested direction handle whose smart guide label can be reused until the view,
+/// document, selection or handle display changes.
+#[derive(Clone, Copy)]
+pub(crate) struct HandleHover {
+    point: Point,
+    revision: (u64, u64),
+    screen: Option<ScreenFrame>,
+    multiple: bool,
+    zoom: f64,
+}
+
+impl HandleHover {
+    pub(crate) fn new(cx: &ToolContext, point: Point) -> Self {
+        Self { point, revision: cx.revision, screen: cx.screen, multiple: cx.handles_multiple, zoom: cx.zoom }
+    }
+
+    pub(crate) fn label(self, cx: &ToolContext) -> Option<Overlay> {
+        (cx.smart_guides
+            && cx.anchor_path_labels
+            && self.revision == cx.revision
+            && self.screen == cx.screen
+            && self.multiple == cx.handles_multiple
+            && self.zoom == cx.zoom)
+            .then(|| Overlay::Label { p: self.point, text: "handle".into(), color: cx.smart_guide_color })
+    }
+}
+
 mod bitangent;
+pub(crate) mod level;
+mod moved;
 mod snap;
 mod targets;
+pub(crate) mod ticks;
+mod touch;
 
 pub(crate) use bitangent::TangentLine;
+pub(crate) use moved::{Landing, MovedArt, Search};
 pub use snap::{
     DEFAULT_CONSTRUCTION_ANGLES, DrawSnap, HandleSnap, Leave, PointSnap, construction_angles, distance_guides, snap_draw, snap_pick, square,
 };
-pub(crate) use snap::{SnapSettings, hold_on_path};
+pub(crate) use snap::{SnapSettings, grid_move_guides, grid_snap_guides, hold_on_path, snap_reference_point};
 use targets::Kind;
-pub use targets::Targets;
+pub(crate) use targets::{ArtWithoutGuides, ShownTargets};
+pub use targets::{SnapArt, SnapScope, Targets};
 #[cfg(test)]
 use targets::{lines_near, object_boxes};
 
 pub const MAGENTA: [u8; 3] = [0xff, 0x3d, 0xfc];
+
+/// Angle matching against the fixed artwork for one selection rotation.
+pub(crate) struct RotationEdges {
+    original: Vec<(Point, Point)>,
+    selected: NodeId,
+    visible: Option<Rect>,
+    trim: u64,
+    scope: SnapScope,
+    targets: Option<Targets>,
+    /// The original remains a target when Alt rotates a copy.
+    copy_targets: Option<Targets>,
+}
+
+impl RotationEdges {
+    pub(crate) fn begin(cx: &ToolContext) -> Option<Self> {
+        if !cx.smart_guides || !cx.alignment_guides {
+            return None;
+        }
+        let &[id] = cx.selection.objects.as_slice() else { return None };
+        let path = crate::drawn::path(cx.doc, id)?;
+        // A bounding box is not an artwork edge. Use actual straight segments and limit
+        // the number of straight edges tested per drag, even for dense imported paths.
+        let original: Vec<_> = path
+            .subpaths
+            .iter()
+            .flat_map(|subpath| (0..subpath.segment_count()).map(move |index| (subpath, index)))
+            .filter(|(subpath, index)| subpath.segment_is_line(*index))
+            .take(64)
+            .map(|(subpath, index)| {
+                let segment = subpath.segment(index);
+                (segment.p0, segment.p3)
+            })
+            .collect();
+        if original.is_empty() {
+            return None;
+        }
+        Some(Self {
+            original,
+            selected: id,
+            visible: None,
+            trim: vectorcraft_effects::stroke::trim_key(),
+            scope: SnapScope::default(),
+            targets: None,
+            copy_targets: None,
+        })
+    }
+
+    pub(crate) fn overlays(&mut self, cx: &ToolContext, transform: Affine, copy: bool) -> Option<[Overlay; 2]> {
+        if !cx.smart_guides || !cx.alignment_guides {
+            return None;
+        }
+        let visible = snap::visible(cx);
+        let trim = vectorcraft_effects::stroke::trim_key();
+        if self.visible != visible || self.trim != trim || self.scope != cx.snap_scope {
+            self.visible = visible;
+            self.trim = trim;
+            self.scope = cx.snap_scope;
+            self.targets = None;
+            self.copy_targets = None;
+        }
+        let targets = if copy {
+            self.copy_targets.get_or_insert_with(|| Targets::for_angle_guides(cx, &[]))
+        } else {
+            self.targets.get_or_insert_with(|| Targets::for_angle_guides(cx, &[self.selected]))
+        };
+        self.original
+            .iter()
+            .filter_map(|&(a, b)| targets.parallel_edge(cx, transform * a, transform * b))
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, lines)| lines)
+    }
+}
 
 /// How Smart Guides look (Preferences › Smart Guides › Display Options): their colour, and whether
 /// the alignment lines and the anchor/path labels show. Snapping is the same either way.
@@ -43,7 +149,7 @@ pub struct GuideStyle {
     pub color: [u8; 3],
     /// Alignment Guides: the lines along the edges and centres the art lines up with.
     pub lines: bool,
-    /// Anchor/Path Labels: "anchor", "center", "path", "align"…
+    /// Anchor/Path Labels: "anchor", "center", "corner", "midpoint", "path", "align"…
     pub labels: bool,
 }
 
@@ -61,6 +167,7 @@ impl GuideStyle {
 }
 
 /// A ruler guide as a snap target.
+#[derive(Clone)]
 struct Ruler {
     vertical: bool,
     pos: f64,

@@ -5,37 +5,42 @@
 use craft::behavior::{CanvasView, PressPhase, ZoomScheme};
 use craft::keymap::Mods;
 use craft::ui::canvas::{
-    Canvas, CanvasScrollbars, CanvasSpace, ContextSource, RotateView, ShownBars, ToolHostResponse, ToolPass, ViewCommands, ViewRequest, ViewTarget,
-    canvas_space, tool_pass, with_canvas_space,
+    Canvas, CanvasScrollbars, CanvasSpace, ContextSource, MomentaryTool, RotateView, ShownBars, ToolHost, ToolHostResponse, ToolPass, ViewCommands,
+    ViewRequest, ViewTarget, canvas_space, tool_pass, with_canvas_space,
 };
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::primitives::PaintSlot;
-use craft::ui::runtime::env::Env;
+use craft::ui::runtime::env::{Env, with_env};
 use craft::ui::runtime::focus::NudgeMods;
 use craft::ui::style::StyleCx;
 use craft_geom::{Rect, Size};
 use egui::Ui;
 use serde_json::json;
+use vectorcraft_doc::CanvasKind;
 
 use crate::VectorcraftApp;
 use crate::doc_windows::{self, Win};
 use crate::state::ViewMove;
 
+mod accessibility;
 mod alternates_bar;
 mod artboards;
 pub(crate) mod bar_place;
 mod context_menu;
-mod contour_bar;
+pub(crate) mod contour_bar;
 mod cursor;
 mod drops;
 mod fill;
+pub(crate) mod font_comparison;
 mod grid;
 mod guides;
+mod hide_grid;
 mod home;
 pub(crate) mod marks;
 mod outline;
 mod overlays;
 pub(crate) mod panes;
+pub(crate) mod plugin_overlays;
 mod quick_pen_bar;
 mod quick_pen_wheel;
 mod raster;
@@ -43,22 +48,28 @@ pub(crate) mod rulers;
 pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
+mod text_highlight;
 mod tool_adapter;
+pub(crate) mod value_box;
 mod widgets;
 
-pub(crate) use artboards::shows_transparency_grid;
+pub(crate) use accessibility::SelectionDescription;
+pub(crate) use artboards::{shows_transparency_grid, transparency_grid_preview};
 pub use cursor::{HOVER_STILL_SECS, STILL_SECS, ViewKey};
 pub use fill::Fill;
 use home::home;
 pub use panes::{Layout as TileLayout, Panes};
 pub(crate) use panes::{consolidate, pane, tile, tiled_area};
-pub(crate) use raster::{KeptFrame, color_image_owned, render_job};
+pub(crate) use raster::{IsolationFrame, KeptFrame, color_image_owned, render_job};
 #[cfg(test)]
-pub(crate) use raster::{assert_handed_over, clear_handed_over};
+pub(crate) use raster::{TEST_STACK_BUDGET, assert_handed_over, clear_handed_over};
 pub(crate) use rulers::{general_lengths, stroke_lengths};
 pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
-pub(crate) use tool_adapter::{RotateViewCanvasTool, busy_tool, in_gesture, pose_on_page, tool_enter};
+pub use text_highlight::InvertTriangles;
+pub(crate) use tool_adapter::{
+    RotateViewCanvasTool, busy_tool, canvas_has_keys, edit_in_progress, in_gesture, pose_on_page, tool_enter, view_tool_held,
+};
 pub use tool_adapter::{apply_requests, dispatch, mods};
 
 /// Which body a document's canvas runs: the current window's interactive one, or a display-only
@@ -79,6 +90,14 @@ pub(crate) fn animated_zoom(p: &vectorcraft_engine::Prefs) -> bool {
 /// Whether a 3D effect is edited in its dialog: the selection's marks and widgets give way to the dialog's gizmo.
 pub(crate) fn revolve_editing(app: &VectorcraftApp) -> bool {
     crate::dialogs::three_d::editing_current_drawing(app)
+}
+
+/// Whether `tool`'s widgets include a Repeater's handles for the selection. The Home screen shows no widgets.
+pub(crate) fn repeater_handles_shown(app: &VectorcraftApp, tool: &str) -> bool {
+    !crate::menus::home_showing(app)
+        && app.ui.view.bounding_box
+        && selection_widgets::shown(app, tool).selecting
+        && app.session.active().is_some_and(|st| vectorcraft_tools::repeater::RepeaterHandles::offered(&st.doc, &st.selection))
 }
 
 /// The arrows the canvas takes with nothing in the window focused, as it takes every arrow while it has the focus:
@@ -105,21 +124,17 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // passes the tool host gives it in.
     let ended = crate::panels::image_trace::refresh_ignore_sampler(app);
     app.ui.trace_pick_stale = (ended || app.ui.trace_pick_stale) && ui.input(|i| i.pointer.primary_pressed());
-    // A release ends the Image Trace panel's eye-button hold, also when the panel is no longer
-    // drawn, so a later press elsewhere does not show the source image.
-    if app.ui.trace_hold_source.is_some() && !ui.input(|i| i.pointer.any_down()) {
-        app.ui.trace_hold_source = None;
-    }
-    // A document that opened, closed or became active since Home was chosen replaces it.
-    if app.ui.home.is_some_and(|k| k != crate::menus::home_key(app)) {
-        app.ui.home = None;
-    }
-    // The Home screen and the empty window show no marks: a closed document's text nodes are not kept.
+    end_released_trace_hold(app, ui.ctx());
+    app.clear_stale_home();
+    // Release the closed document's marks before drawing Home or the empty window.
     if app.session.active().is_none() {
+        app.canvas.selection_marks = None;
         marks::release_text_marks(app);
+        crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
     }
     let full = ui.available_rect_before_wrap();
     if crate::menus::home_showing(app) {
+        crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
         // No type editor shows to lose the keys: the marked text stays as typed.
         crate::type_editing::keep_marked_text(app);
         home(app, ui, full);
@@ -138,6 +153,17 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     show_document(app, ui, win, BodyKind::Live);
 }
 
+/// End the Image Trace panel's eye-button hold once the primary button is up, also when the panel
+/// is no longer drawn, so a later press elsewhere does not show the source image. The button is
+/// read in the window the hold started in ([`crate::state::UiState::trace_hold_viewport`]): a
+/// floating panel's window has a pointer of its own, which the main window does not see. The
+/// document area calls it every frame, tiled and floating documents included.
+pub(crate) fn end_released_trace_hold(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if app.ui.trace_hold_source.is_some() && !ctx.input_for(app.ui.trace_hold_viewport, |i| i.pointer.primary_down()) {
+        app.ui.trace_hold_source = None;
+    }
+}
+
 /// What the body of one pass hands back to the host.
 #[derive(Default)]
 struct Body {
@@ -147,6 +173,8 @@ struct Body {
     context_key: bool,
     /// A view a compass or scroll bar edit made this pass.
     edited: Option<CanvasView>,
+    /// The body already painted an absolute view from a Hand drag.
+    hand_pan: bool,
     /// The Quick Pen tool took this pass's wheel for its arc size ([`quick_pen_wheel::arc_size`]).
     arc_view: Option<CanvasView>,
     /// What this pass's pan by whole device pixels left ([`pan_on_device_pixels`]).
@@ -156,6 +184,19 @@ struct Body {
 /// Window `win`'s document in the framework canvas, filling the rest of `ui`. True when the canvas
 /// background got a press this pass, which asks for a pane's window to become the current one.
 pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKind) -> bool {
+    let t0 = craft::platform::clock::monotonic_ms();
+    // Each window zooms by its own document's canvas and display, whichever window is current: the
+    // root's zoom scheme is the current window's.
+    let native_ppp = ui.ctx().pixels_per_point() / ui.ctx().zoom_factor();
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, app.canvas_of(Some(win)));
+    let pressed = with_env(ui, |o| _ = o.values.set(scheme), |ui| show_document_body(app, ui, win, kind));
+    let ctx = ui.ctx();
+    app.spans.add_canvas(ctx.viewport_id(), ctx.cumulative_pass_nr(), craft::platform::clock::monotonic_ms() - t0);
+    pressed
+}
+
+/// [`show_document`]'s work.
+fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKind) -> bool {
     let area = ui.available_rect_before_wrap();
     let presenting = app.ui.screen_mode == 3;
     let scaling = app.ui_scaling();
@@ -172,9 +213,19 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
         app.before_view_command(win, command);
     }
     let ppp = ui.ctx().pixels_per_point();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ui.ctx().zoom_factor());
+    let native_ppp = ppp / ui.ctx().zoom_factor();
+    let canvas_kind = app.canvas_of(Some(win));
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas_kind);
     let target = view_target(app, win, &scheme);
     let Some(view) = doc_windows::view_mut(app, win) else { return false };
+    // A canvas made standard again brings the view back into the window's zoom range, including Display Print Size.
+    if !measuring && view.shown_canvas.is_some_and(|shown| shown != canvas_kind) {
+        let device_zoom = view.zoom * f64::from(native_ppp);
+        let clamped = scheme.clamp(device_zoom, target.document);
+        if clamped != device_zoom {
+            view.zoom = CanvasView::points_per_unit(clamped, native_ppp);
+        }
+    }
     let refit = refits(view);
     let (request, moved) = if measuring {
         (view.request, view.moved)
@@ -214,15 +265,29 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     let layers = move || bounds;
     let host_caps_lock = craft::ui::runtime::lock_keys::caps_lock(ui.ctx());
     app.follow_caps_lock(host_caps_lock);
+    app.canvas.theme_handle_side = Some(Env::of(ui).tokens.tokens().size.handle.md);
+    // Measured on a rect larger than any strip, so that a small pane does not shorten them.
+    let roomy = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0e4, 1.0e4));
+    let clear = clear_of_scroll_bars(app, ui, roomy);
+    app.canvas.scroll_bar_strips = (roomy.right() - clear.right(), roomy.bottom() - clear.bottom());
     // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows the precise
     // cursors the tools are told about.
     let precise = app.precise_cursors() != host_caps_lock;
     let prefs = &app.session.prefs;
     let before_wheel = cv;
+    // The framework uses one target for scrolling and fitting. Fit All and the Hand overview use the content bounds.
+    let mut canvas_target = target;
+    if let Some(bounds) = infinite_bounds(canvas_kind)
+        && !queued.iter().any(|r| matches!(r.command(), ViewCommands::FitOnScreen | ViewCommands::FillScreen))
+        && !ui.input(|i| i.pointer.primary_pressed() && i.key_down(egui::Key::H))
+    {
+        canvas_target.origin = bounds.origin();
+        canvas_target.document = bounds.size();
+    }
     let mut canvas = Canvas::new("Document")
         .id(canvas_id(win))
         .view(Bind::bound(&mut cv))
-        .document(target)
+        .document(canvas_target)
         .layer_bounds(&layers)
         .queued(&queued)
         .navigation(crate::app::view::navigation(prefs))
@@ -279,7 +344,27 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
                     .and_then(|v| v.pan_rest.filter(|rest| rest.kept == Some((v.center, v.zoom, v.rotation))));
                 pan_on_device_pixels(rest, ui.ctx().input(|i| i.max_texture_side), &mut space, pass.as_mut())
             });
-            body = with_canvas_space(ui, space, |ui| show_body(app, ui, &space, pass.as_ref(), win, kind, bar_shapes));
+            let mut tool = pass.as_ref().map(|pass| BodyTool { pass, advanced: None });
+            body = with_canvas_space(ui, space, |ui| {
+                if let Some(tool) = &mut tool
+                    && kind == BodyKind::Live
+                    && app.ui.screen_mode != 3
+                    && !ui.input(|i| i.pointer.any_pressed())
+                    && continuing_hand(app, ui, tool.pass)
+                {
+                    tool.advanced = Some(tool_adapter::run(app, ui, tool.pass));
+                }
+                if let Some(BodyTool { advanced: Some((reply, overlays_at)), .. }) = &mut tool
+                    && let Some(view) = reply.view.filter(|_| reply.pan.is_some() || reply.cancelled)
+                {
+                    space.set_view(settled_on_device_pixels(pan, view, false).0);
+                    *overlays_at = overlays_at.map(|_| app.view_info());
+                    let mut body = with_canvas_space(ui, space, |ui| show_body(app, ui, &space, tool, win, kind, bar_shapes));
+                    body.hand_pan = true;
+                    return body;
+                }
+                show_body(app, ui, &space, tool, win, kind, bar_shapes)
+            });
             body.arc_view = arc_turn.then_some(arc_view);
             body.pan = pan;
         }
@@ -293,8 +378,9 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     {
         rulers::apply(app, ui, out);
     }
+    accessibility::describe_canvas(app, win, &output.response, kind == BodyKind::Live);
     let pressed = matches!(output.press.phase, PressPhase::Down { .. });
-    let Body { reply, context_at, context_key, edited, arc_view, pan } = body;
+    let Body { reply, context_at, context_key, edited, hand_pan, arc_view, pan } = body;
     let request = reply
         .as_ref()
         .and_then(|r| r.context.as_ref())
@@ -308,11 +394,13 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     let view_now =
         if keeps_given { given } else { edited.or(reply.and_then(|r| r.view)).or(arc_view).or(pan.map(|p| p.view)).or(output.view).unwrap_or(cv) };
     // Pointer drags of the Hand, compass and scroll bars request absolute views without carrying a rounding remainder.
-    let absolute_drag = (edited.is_some() || app.session.tool_id() == "hand" || tool_adapter::view_tool_held(app))
-        && ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    let absolute_drag = hand_pan
+        || (edited.is_some() || app.session.tool_id() == "hand" || tool_adapter::view_tool_held(app))
+            && ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
     let (view_now, pan) = settled_on_device_pixels(pan, view_now, !absolute_drag);
     if let Some(view) = doc_windows::view_mut(app, win) {
         view.set_canvas(&view_now, scaling);
+        view.shown_canvas = Some(canvas_kind);
         view.pan_rest = pan.map(|rest| PanRest { kept: Some((view.center, view.zoom, view.rotation)), ..rest });
         // Fitted once, the view stays where it is moved.
         view.fitted |= refit;
@@ -431,13 +519,31 @@ fn settled_on_device_pixels(rest: Option<PanRest>, view: CanvasView, carry: bool
     }
 }
 
-/// The body of the canvas in order: controls that take presses first, the tool host, the selection's marks and the
-/// display-only widgets over it, the picture last.
+struct BodyTool<'a> {
+    pass: &'a ToolPass,
+    /// A Hand drag may apply its input before the body paints its overlays.
+    advanced: Option<(ToolHostResponse, Option<vectorcraft_engine::ViewInfo>)>,
+}
+
+/// A Hand gesture that already owns its press can settle its view before drawing the body.
+fn continuing_hand(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) -> bool {
+    if !ToolHost::in_gesture(ui.ctx(), pass.id) {
+        return false;
+    }
+    // A grabbed tool stays latched even if the Space key comes up before the mouse.
+    match app.canvas.momentary.as_mut().and_then(|tools| tools.tool(Mods::default(), true)) {
+        Some(tool) => tool == MomentaryTool::Hand,
+        None => app.session.tool_id() == "hand",
+    }
+}
+
+/// The body's controls take any new press before the tool host. The selection's marks and
+/// display-only widgets are drawn after it, with the picture last.
 fn show_body(
     app: &mut VectorcraftApp,
     ui: &mut Ui,
     space: &CanvasSpace,
-    pass: Option<&ToolPass>,
+    tool: Option<BodyTool<'_>>,
     win: Win,
     kind: BodyKind,
     bar_shapes: Vec<egui::Shape>,
@@ -455,6 +561,8 @@ fn show_body(
         find_shown_tool(app, ui.ctx(), space);
     }
     marks::show(app, ui, space, win, kind);
+    // Invert the artwork and page marks before painting the canvas controls.
+    let text_inversion = PaintSlot::reserve(&ui.painter().with_clip_rect(space.view.rect));
     if !presenting {
         crate::panels::tabs::stop_guide(app, ui, space);
         crate::dialogs::simplify_slider::show(app, ui, &space.view);
@@ -474,35 +582,73 @@ fn show_body(
             crate::dialogs::revolve_gizmo::show(app, ui, space);
         }
         selection_widgets::show(app, ui, space, win, kind);
-        out.edited = compass(app, ui, space).or_else(|| scroll_bars(app, ui, space));
-        if app.ui.screen_mode < 3 {
+        out.edited = compass(app, ui, space).or_else(|| scroll_bars(app, ui, space, win));
+        let mut task_bar_visible = false;
+        if !app.ui.presenting() {
             let strip = crate::dialogs::simplify_slider::showing(app) || crate::dialogs::smooth_slider::showing(app);
             // The bars give way to a drag, not to a click.
             let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.is_decidedly_dragging());
-            let task_bar = (app.ui.task_bar && !revolve_editing(app) && !strip && !dragging).then(|| task_bar::task_bar(app, ui, space)).flatten();
+            let comparing = font_comparison::active(app);
+            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !dragging;
+            let task_bar = task_bar.then(|| task_bar::task_bar(app, ui, space)).flatten();
+            task_bar_visible = task_bar.is_some();
             PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);
             contour_bar::contour_bar(app, ui, space);
+            font_comparison::show(app, ui, space);
             // After the task bar, which the row of character alternates keeps clear of.
             alternates_bar::alternates_bar(app, ui, space, task_bar);
             crate::free_transform::show(app, ui, space);
-            crate::dialogs::dimension::floating(app, ui, space.view.rect);
+            let area = clear_of_scroll_bars(app, ui, space.view.rect);
+            if area.is_positive() {
+                crate::dialogs::dimension::floating(app, ui, area);
+            }
         }
-        let editing = app.session.tool_wants_text();
+        let bar_visibility = ui.scope_id().with("task-bar-visible");
+        if !task_bar_visible {
+            crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
+        }
+        let was_visible = ui.data_mut(|data| {
+            let previous = data.get_temp::<bool>(bar_visibility).unwrap_or(false);
+            data.insert_temp(bar_visibility, task_bar_visible);
+            previous
+        });
+        // Only the loaded Place cursor needs the old bar's hit area cleared in this frame. An extra pass during
+        // selection gestures can interrupt the held-back presses that complete a double-click.
+        if was_visible && !task_bar_visible && app.session.tool_id() == "place" {
+            ui.ctx().request_discard("canvas task bar hidden");
+        }
+        let view = app.view_info();
+        let edited = app.session.tool_ime_target(view);
+        let focused = ui.ctx().memory(|m| m.focused());
         let editor = crate::type_editing::show(app, ui);
-        out.reply = pass.map(|pass| tool_adapter::run(app, ui, pass));
-        if let Some(editor) = editor
-            && pass.is_some_and(|pass| matches!(pass.press.phase, PressPhase::Release { .. } | PressPhase::Cancel { .. }))
-        {
-            crate::type_editing::keep_keys(app, ui.ctx(), editor);
+        app.canvas.type_editor = editor;
+        // The edit takes the keys of a pass whose focus stays on its editor (`menus::model::last_press`).
+        if editor.is_some_and(|id| craft::ui::runtime::focus::has(ui.ctx(), id)) && ui.ctx().memory(|m| m.focused()) == focused {
+            app.canvas.type_keys_at = Some(crate::menus::model::input_pass(ui.ctx()));
         }
-        // An edit the tool host started (a double-click on type) shows its editor in the same pass, so the keys of the
-        // next frame are the edit's.
-        if !editing {
-            crate::type_editing::show(app, ui);
+        if let Some(BodyTool { pass, advanced }) = tool {
+            let (reply, overlays_at) = advanced.unwrap_or_else(|| tool_adapter::run(app, ui, pass));
+            if let Some(view_info) = overlays_at {
+                tool_adapter::show_overlays(app, ui, space, view_info, text_inversion);
+                hide_grid::show(app, ui, space, win, view_info);
+            }
+            out.reply = Some(reply);
+            if let Some(editor) = editor {
+                crate::type_editing::keep_keys(app, ui.ctx(), pass.id, editor, pass.press.phase);
+            }
+        }
+        // An edit the tool host started (a double-click on type, a press in other type during an edit) shows its editor in
+        // the same pass, so the keys of the next frame are the edit's.
+        let view = app.view_info();
+        if app.session.tool_ime_target(view) != edited {
+            app.canvas.type_editor = crate::type_editing::show(app, ui);
         }
     }
     paint_into(ui, hollow, |ui| widgets::show_hollow_corners(app, ui, space, kind));
-    paint_into(ui, marks, |ui| selection::show(app, ui, space, win, kind));
+    paint_into(ui, marks, |ui| {
+        selection::show_outline_registrations(app, ui, space);
+        selection::show(app, ui, space, win, kind);
+    });
     paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     drops::show(app, ui, win, kind);
     raster::picture(app, ui, space, win, kind);
@@ -519,7 +665,7 @@ fn paint_into(ui: &mut Ui, slot: PaintSlot, draw: impl FnOnce(&mut Ui)) {
 /// The keys held now, as the engine's tools read them, with `space` set while Space is down.
 pub(crate) fn held_mods(ctx: &egui::Context) -> vectorcraft_tools::Mods {
     let (m, space) = ctx.input(|i| (i.modifiers, i.key_down(egui::Key::Space)));
-    mods(m, space)
+    tool_adapter::held_tool_mods(m, craft::keymap::egui::platform(ctx), space)
 }
 
 /// The tool whose marks and widgets the canvas draws with the keys held now: while Cmd is held, the selection tool
@@ -575,49 +721,64 @@ fn compass(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<Can
 }
 
 /// `rect` without the strips the scroll bars take, in the screen modes that show them ([`scroll_bars`]).
-fn clear_of_scroll_bars(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
+pub(crate) fn clear_of_scroll_bars(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
     if app.ui.screen_mode >= 2 {
         return rect;
     }
     CanvasScrollbars::clear_of(ui, rect, false, ShownBars::Both)
 }
 
+/// Where the canvas's floating bars may go: `rect` clear of the scroll bars ([`clear_of_scroll_bars`]) and a section
+/// gap in from each edge.
+fn bar_area(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
+    clear_of_scroll_bars(app, ui, rect).shrink(Env::of(ui).tokens.space.gap.section)
+}
+
 /// The scroll bars along the right and bottom edges (Normal and Full Screen with Menu Bar): the view
 /// a thumb drag or page press moved.
-fn scroll_bars(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<CanvasView> {
+fn scroll_bars(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, win: Win) -> Option<CanvasView> {
     if app.ui.screen_mode >= 2 {
         return None;
     }
     let visible = space.view.visible();
-    let extent = app.content_bounds()?.inflate(visible.width() / 2.0, visible.height() / 2.0);
+    let bounds = infinite_bounds(app.canvas_of(Some(win))).or_else(|| app.content_bounds())?;
+    let extent = bounds.inflate(visible.width() / 2.0, visible.height() / 2.0);
     let mut bar_view = space.view;
     CanvasScrollbars::new(tl!("Scroll"), Bind::bound(&mut bar_view), extent).show_at(ui, space.view.rect);
     (bar_view != space.view).then_some(bar_view)
 }
 
-/// The size of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
-/// the first when it has gone). The size is measured once per document revision ([`VectorcraftApp::content_bounds_of`]).
+fn infinite_bounds(canvas: CanvasKind) -> Option<Rect> {
+    let limit = canvas.coord_limit();
+    canvas.is_infinite().then(|| Rect::new(-limit, -limit, limit, limit))
+}
+
+/// The bounds of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
+/// the first when it has gone). The bounds are measured once per document revision ([`VectorcraftApp::content_bounds_of`]).
 /// Fit All in Window zooms up to the greatest zoom of `scheme`, as Fit Artboard does.
 pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win, scheme: &ZoomScheme) -> ViewTarget {
     let all = app.content_bounds_of(win.0);
     let (Some(st), Some(view)) = (app.session.documents().get(win.0), doc_windows::view(app, win)) else {
         return ViewTarget::new(Size::new(1.0, 1.0));
     };
-    let target = ViewTarget::new(document_size(all)).fit_ceiling(scheme.max_device());
+    let target = ViewTarget::over(document_bounds(all)).fit_ceiling(scheme.max_device());
     match st.doc.artboards.get(view.artboard).or(st.doc.artboards.first()) {
         Some(a) => target.artboard(a.rect),
         None => target,
     }
 }
 
-/// The size the view fits and an autoscroll stops at: the art and the artboards together (`all`), at least 1 × 1.
-pub(crate) fn document_size(all: Option<Rect>) -> Size {
-    all.map_or(Size::new(1.0, 1.0), |r| Size::new(r.width().max(1.0), r.height().max(1.0)))
+/// The bounds the view fits: the art and the artboards together (`all`), at least 1 × 1.
+/// They start wherever the topmost and leftmost of those are, which may be above or left of the first artboard.
+pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
+    all.map_or(Rect::new(0.0, 0.0, 1.0, 1.0), |r| Rect::from_origin_size(r.origin(), (r.width().max(1.0), r.height().max(1.0))))
 }
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_edge_scroll;
+#[cfg(test)]
+mod tests_path_ends;
 #[cfg(test)]
 mod tests_ui_scaling;

@@ -1,8 +1,9 @@
 use super::super::brush;
 use super::art::{element_name, join_and, sane};
 use super::containers::drop_commented_copies;
+use super::legacy_object::{is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
-use super::types::{FLIP, Kind, MAX_DEPTH};
+use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
     Structure, Swatch, Unit, V, obj,
@@ -102,6 +103,42 @@ fn display_options(ab: &Obj, board: &mut AiArtboard) {
     }
 }
 
+/// Entry `i` of a `CropAreaArray`, a `/String` of ten numbers that may be written across lines: a
+/// number that isn't read, whether the artboard shows video safe areas, cross hairs and the center
+/// mark, another number that isn't read, the pixel aspect ratio, and the left, top, right and bottom
+/// in art space. It holds no name. `None` for an entry of another form or an artboard without area.
+fn crop_area(entry: &[V], i: usize) -> Option<AiArtboard> {
+    let (V::Name(ty), parts) = entry.split_last()? else { return None };
+    if ty != "String" {
+        return None;
+    }
+    let mut text = Vec::new();
+    for part in parts {
+        let V::Str(s) = part else { return None };
+        text.extend_from_slice(s);
+    }
+    let text = std::str::from_utf8(&text).ok()?;
+    let numbers: Vec<f64> = text.split_ascii_whitespace().map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    let &[_, safe, cross, center, _, par, left, top, right, bottom] = numbers.as_slice() else { return None };
+    let r = Rect::new(left, top, right, bottom).abs();
+    if !sane(r) || r.area() <= 0.0 {
+        return None;
+    }
+    let mut board = AiArtboard::new(format!("Artboard {}", i + 1), r);
+    (board.center_mark, board.cross_hairs, board.safe_areas) = (center == 1.0, cross == 1.0, safe == 1.0);
+    if (0.1..=10.0).contains(&par) {
+        board.par = par;
+    }
+    Some(board)
+}
+
+/// Does the creator line `creator` name a version whose crop areas are its artboards: 14 or later?
+/// The crop areas of an earlier or an unnamed version aren't.
+pub(super) fn crops_are_artboards(creator: &[u8]) -> bool {
+    let last = creator.rsplit(|b| *b == b' ').next().and_then(|v| std::str::from_utf8(v).ok());
+    last.and_then(|v| v.split('.').next()?.parse::<u32>().ok()).is_some_and(|major| major >= 14)
+}
+
 /// The `AI Auto Rasterize` dictionary of the `/Document` (Document Raster Effects Settings) into
 /// `doc`: `dpi.` the resolution (`/Int`, 1 to 2400), `mask`, `alis` and `spot` the clipping mask,
 /// anti-aliasing and Preserve Spot Colors (`/Bool`), `padd` the room added around the object
@@ -162,7 +199,7 @@ pub(crate) const LOOK_SLOT: &str = "\u{0}text:look";
 /// reads their names and keeps the notes on them.
 pub fn artboards(data: &[u8], names: &mut obj::Names) -> (Vec<(String, Rect)>, Option<usize>) {
     let mut from_start = obj::Names::new(names.encoding);
-    let found = artboards_read(data, &mut from_start);
+    let found = artboards_read(data, false, &mut from_start);
     if !found.0.is_empty() && found.1.is_some() {
         names.absorb(from_start);
         return found;
@@ -207,17 +244,33 @@ fn artboard_array_read(data: &[u8], names: &mut obj::Names) -> Option<ArtboardsR
         alone.extend_from_slice(active);
     }
     alone.extend_from_slice(b"\n%_; /NotRecorded ,\n%_;\n");
-    Some(artboards_read(&alone, names))
+    // The entry has no creator line: [`artboards_end`] gives crop areas only after checking the
+    // file's.
+    Some(artboards_read(&alone, true, names))
 }
 
 /// The key that ends the `ArtboardArray` entry of the editing data.
 const ARTBOARD_ARRAY: &[u8] = b"%_; (ArtboardArray) ,";
+/// The key that ends the `CropAreaArray` entry, which holds the artboards of version 14 files.
+const CROP_AREA_ARRAY: &[u8] = b"%_; (CropAreaArray) ,";
 
-/// The `ArtboardArray` entry of the editing data `data`, from its `/Array :` to its key: found
-/// from the key back, counting the dictionaries its artboards open and close; and the
-/// `CropAreaActive` entry of the dictionary that holds it ([`crop_area_active`]).
+/// Where the entry of `data` that holds the artboards ends: the `ArtboardArray`'s key, else the
+/// `CropAreaArray`'s in a file whose crop areas are its artboards ([`crops_are_artboards`], as
+/// [`Reader::header_of`] reads its header).
+fn artboards_end(data: &[u8]) -> Option<usize> {
+    let end = |key: &[u8]| Some(data.windows(key.len()).rposition(|w| w == key)? + key.len());
+    end(ARTBOARD_ARRAY).or_else(|| {
+        let crops = end(CROP_AREA_ARRAY)?;
+        Reader::header_of(data, NameEncoding::default()).crops_are_artboards.then_some(crops)
+    })
+}
+
+/// The `ArtboardArray` entry of the editing data `data` (in a version 14 file, its
+/// `CropAreaArray`), from its `/Array :` to its key: found from the key back, counting the
+/// dictionaries its artboards open and close; and the `CropAreaActive` entry of the dictionary that
+/// holds it ([`crop_area_active`]).
 fn artboard_array(data: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
-    let end = data.windows(ARTBOARD_ARRAY.len()).rposition(|w| w == ARTBOARD_ARRAY)? + ARTBOARD_ARRAY.len();
+    let end = artboards_end(data)?;
     let head = data.get(..end)?;
     let mut depth = 0usize;
     let mut line_end = head.len();
@@ -400,8 +453,8 @@ pub struct Brushes {
     pub patterns: Vec<PatternDef>,
     /// The image blobs the art of `patterns` shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
-    /// The note for the brushes left out.
-    pub note: Option<String>,
+    /// The notes for the brushes left out and the Pattern brushes with settings that aren't read.
+    pub notes: Vec<String>,
 }
 
 /// The brushes of the editing data `data`, for a file whose layers aren't read (a brush library
@@ -416,7 +469,7 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> 
     r.defs_only = true;
     // The brushes come before the art, so an error in the art leaves them read.
     let _ = r.run();
-    let (mut lib, unread) = r.brush_library()?;
+    let (mut lib, notes) = r.brush_library()?;
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), patterns);
     if !renamed.is_empty() {
         for a in lib.iter_mut().flat_map(|b| b.art_mut()) {
@@ -454,17 +507,38 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> 
         .chain(art_names(lib.iter().flat_map(|b| b.art())))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(Brushes { brushes: lib, patterns: added, images, note: (unread > 0).then(|| brush::left_out_note(unread)) })
+    Some(Brushes { brushes: lib, patterns: added, images, notes })
+}
+
+#[derive(Default)]
+pub struct GraphicStyles {
+    pub styles: Vec<GraphicStyle>,
+    pub patterns: Vec<PatternDef>,
+    pub images: std::collections::BTreeMap<String, ImageBlob>,
+    /// The named inks the kept styles and patterns paint with.
+    pub swatches: Vec<Swatch>,
+    pub canvas_scale: f64,
+    pub warning: Option<String>,
 }
 
 /// The graphic styles of the editing data `data`, for a file whose layers aren't read (a graphic
 /// style library has none), as [`read`] makes them, with ids from 1, and the data's declared large
 /// canvas scale (1 when it declares none). `large_canvas`: as [`read`] takes it. The styles are
 /// those the list names before reading stops, and none when the data has no style list or lists no
-/// style this reads. `names` reads their names and keeps the notes on them.
-pub fn graphic_styles(data: &[u8], large_canvas: bool, names: &mut obj::Names) -> (Vec<GraphicStyle>, f64) {
+/// style this reads. `visible_space` is the transform to an EPS's interpreted page, when present.
+/// `pattern_placement_known` allows reusable patterns when the visible pages have a common basis.
+/// If a nonempty style list yields no styles, the result carries the reader's warning. `names`
+/// reads the style names and keeps the notes on them.
+pub fn graphic_styles(
+    data: &[u8],
+    large_canvas: bool,
+    page: &[PatternDef],
+    visible_space: Option<Affine>,
+    pattern_placement_known: bool,
+    names: &mut obj::Names,
+) -> GraphicStyles {
     if crate::import::ai::find(data, b"BeginArtStyleList").is_none() {
-        return (vec![], 1.0);
+        return GraphicStyles { canvas_scale: 1.0, ..Default::default() };
     }
     let mut r = Reader::with_names(data, names.encoding);
     r.defs_only = true;
@@ -473,10 +547,117 @@ pub fn graphic_styles(data: &[u8], large_canvas: bool, names: &mut obj::Names) -
     let _ = r.run();
     // No layer checks the symbols here: the heads of those defined after the styles.
     r.read_arrowheads();
-    let styles = r.graphic_styles().0;
-    let used: Vec<&str> = styles.iter().map(|s| s.name.as_str()).collect();
+    let space = match visible_space {
+        Some(page) => page * Affine::scale(r.large_canvas.unwrap_or(1.0)),
+        None => r.ensure_space(),
+    };
+    let (mut styles, _, mut warning) = r.graphic_styles(space);
+    if styles.is_empty() && warning.is_none() && r.style_list_filled.unwrap_or_else(|| style_list_has_content(data)) {
+        warning = Some(STYLES_UNREAD.to_string());
+    }
+    if !pattern_placement_known {
+        let mut rejected = Vec::new();
+        styles.retain(|style| {
+            if style.patterns().next().is_none() {
+                return true;
+            }
+            rejected.push(format!("`{}`", style.name));
+            false
+        });
+        if !rejected.is_empty() {
+            let loss =
+                format!("{} {}. The artboards use different orientations or scales.", crate::import::GRAPHIC_STYLE_LOOK_UNREAD, rejected.join(", "));
+            if let Some(notes) = &mut warning {
+                notes.push(' ');
+                notes.push_str(&loss);
+            } else {
+                warning = Some(loss);
+            }
+        }
+    }
+    let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), page);
+    let mut pending = Vec::new();
+    for paint in styles.iter_mut().flat_map(|style| style.appearance.items.iter_mut().map(|item| item.paint_mut())) {
+        if let Paint::Pattern { pattern, .. } = paint {
+            if let Some(new) = renamed.get(pattern) {
+                pattern.clone_from(new);
+            }
+            pending.push(pattern.clone());
+        }
+    }
+    let lookup: HashMap<&str, &PatternDef> = defined.iter().map(|p| (p.name.as_str(), p)).collect();
+    let mut kept = std::collections::HashSet::new();
+    while let Some(name) = pending.pop() {
+        if !kept.insert(name.clone()) {
+            continue;
+        }
+        if let Some(pattern) = lookup.get(name.as_str()) {
+            for art in &pattern.art {
+                vectorcraft_doc::swatches::walk_with_masks(art, &mut |node| {
+                    for paint in vectorcraft_doc::swatches::node_paints(node) {
+                        if let Paint::Pattern { pattern, .. } = paint {
+                            pending.push(pattern.clone());
+                        }
+                    }
+                });
+            }
+        }
+    }
+    let mut shown = Document::new(1.0, 1.0);
+    shown.patterns = defined.into_iter().filter(|p| kept.contains(&p.name)).collect();
+    let mut images = std::collections::BTreeMap::new();
+    let mut keep_blob = |key: &str| {
+        if let Some(blob) = r.doc.images.get(key) {
+            images.insert(key.to_string(), blob.clone());
+        }
+    };
+    shown.visit_images(|_, image| keep_blob(&image.key));
+    shown.visit_placed(|_, placed| keep_blob(&placed.key));
+    let mut linked = std::collections::HashSet::new();
+    let mut collect_links = |paint: &Paint| match paint {
+        Paint::Solid { swatch, .. } => linked.extend(swatch.iter().cloned()),
+        Paint::Gradient(g) => linked.extend(g.gradient.stops.iter().filter_map(|stop| stop.swatch.clone())),
+        Paint::None | Paint::Pattern { .. } => {}
+    };
+    shown.visit_paints(&mut collect_links);
+    styles.iter().flat_map(|style| style.appearance.items.iter().map(vectorcraft_doc::AppearanceItem::paint)).for_each(collect_links);
+    let swatches = r.referenced_file_swatches(linked);
+    let used: Vec<&str> = styles
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain(shown.patterns.iter().map(|p| p.name.as_str()))
+        .chain(swatches.iter().map(|s| s.name.as_str()))
+        .chain(pattern_names_read(&shown.patterns, &renamed))
+        .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    (styles, r.canvas_scale)
+    GraphicStyles { styles, patterns: shown.patterns, images, swatches, canvas_scale: r.canvas_scale, warning }
+}
+
+/// Does the style-list section contain something other than white space?
+fn style_list_has_content(data: &[u8]) -> bool {
+    let is_marker = |line: &[u8], expected: &str| {
+        let mut depth = 0_usize;
+        let mut bytes = line.iter().copied().enumerate();
+        while let Some((i, byte)) = bytes.next() {
+            match byte {
+                b'\\' => {
+                    bytes.next();
+                }
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b'%' if depth == 0 => {
+                    return line.get(i + 1..).is_some_and(|comment| super::marker(&String::from_utf8_lossy(comment)) == expected);
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+    data.split(|b| matches!(b, b'\n' | b'\r'))
+        .skip_while(|line| !is_marker(line, "BeginArtStyleList"))
+        .skip(1)
+        .take_while(|line| !is_marker(line, "EndArtStyleList"))
+        .any(|line| !line.trim_ascii().is_empty())
 }
 
 /// The symbols of a `.ai` file's editing data, as [`symbols`] reads them.
@@ -496,11 +677,10 @@ pub struct Symbols {
 
 /// The symbols of the editing data `data`, for a file whose layers aren't read (a symbol library
 /// has none), as [`read`] makes them: in the symbol list's order, without those that hold an
-/// instance of a symbol the data doesn't define, and with each object of their art that is linked
-/// to a listed graphic style linked to it by the id [`graphic_styles`] gives that style. The
-/// symbols are those defined before reading stops and before the first layer; `None` when there
+/// instance of a symbol the data doesn't define, and with links to graphic styles kept in `visible`.
+/// The symbols are those defined before reading stops and before the first layer; `None` when there
 /// are none. `names` reads their names and keeps the notes on those it brings in.
-pub fn symbols(data: &[u8], names: &mut obj::Names) -> Option<Symbols> {
+pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Option<Symbols> {
     crate::import::ai::find(data, b"BeginSymbol")?;
     let mut r = Reader::with_names(data, names.encoding);
     r.defs_only = true;
@@ -511,7 +691,9 @@ pub fn symbols(data: &[u8], names: &mut obj::Names) -> Option<Symbols> {
     if r.doc.symbols.is_empty() {
         return None;
     }
-    let (styles, ids) = r.graphic_styles();
+    let space = r.ensure_space();
+    let (styles, mut ids, _) = r.graphic_styles(space);
+    ids.retain(|name, id| visible.graphic_style_by_id(*id).is_some_and(|style| style.name == *name));
     let links: HashMap<NodeId, u32> = r.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
     if !links.is_empty() {
         for symbol in &mut r.doc.symbols {
@@ -534,13 +716,7 @@ pub fn symbols(data: &[u8], names: &mut obj::Names) -> Option<Symbols> {
             false
         });
     }
-    let mut swatches: Vec<Swatch> = vec![];
-    let colors = r.spots.iter().chain(&r.stop_spots).map(|n| (n, n.spot)).chain(r.custom_colors.iter().map(|n| (n, true)));
-    for (n, spot) in colors {
-        if linked.remove(&n.name) {
-            swatches.push(Swatch { name: n.name.clone(), paint: Paint::solid(n.color), global: true, spot });
-        }
-    }
+    let swatches = r.referenced_file_swatches(linked);
     let symbols = std::mem::take(&mut shown.symbols)
         .into_iter()
         .map(|s| {
@@ -558,9 +734,33 @@ pub fn symbols(data: &[u8], names: &mut obj::Names) -> Option<Symbols> {
     Some(Symbols { symbols, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
 }
 
+impl Reader<'_> {
+    /// Style-only ink definitions, in a stable order after artwork and header definitions.
+    fn style_colors(&self) -> impl Iterator<Item = &super::Named> {
+        let mut styles: Vec<_> = self.styles.iter().collect();
+        styles.sort_by_key(|(name, _)| *name);
+        styles.into_iter().flat_map(|(_, style)| &style.named)
+    }
+
+    /// The named inks defined by the file whose names the kept artwork links to.
+    fn referenced_file_swatches(&self, mut linked: std::collections::HashSet<String>) -> Vec<Swatch> {
+        let colors = self
+            .spots
+            .iter()
+            .chain(&self.stop_spots)
+            .map(|n| (n, n.spot))
+            .chain(self.custom_colors.iter().map(|n| (n, true)))
+            .chain(self.style_colors().map(|n| (n, n.spot)));
+        colors
+            .filter(|(n, _)| linked.remove(&n.name))
+            .map(|(n, spot)| Swatch { name: n.name.clone(), paint: Paint::solid(n.color), global: true, spot })
+            .collect()
+    }
+}
+
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
-/// variable library): it checks no envelope and no stroke with aligned dashes against its drawn
-/// look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
+/// variable library): it checks no envelope and no stroke with aligned dashes or a centered width
+/// array against its drawn look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
 /// [`super::MAX_DASH_CHECKS`]), which are the layers' reader's.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
@@ -570,8 +770,11 @@ fn reader_aside(data: &[u8]) -> Reader<'_> {
 
 /// [`artboards`] as far as reading `data` from its start gets: those read before an error, and
 /// those of a `/Document` still open when it stopped (its art can be what stopped it).
-fn artboards_read(data: &[u8], names: &mut obj::Names) -> (Vec<(String, Rect)>, Option<usize>) {
+/// `crops_are_artboards`: whether crop areas count as artboards ([`crops_are_artboards`]) while no
+/// creator line in `data` says.
+fn artboards_read(data: &[u8], crops_are_artboards: bool, names: &mut obj::Names) -> ArtboardsRead {
     let mut r = reader_aside(data);
+    r.crops_are_artboards = crops_are_artboards;
     r.names = obj::Names::new(names.encoding);
     let _ = r.run();
     let open: Vec<Obj> = r.frames.iter().filter_map(|f| if let Kind::Obj(o) = &f.kind { Some((**o).clone()) } else { None }).collect();
@@ -818,7 +1021,14 @@ impl<'a> Reader<'a> {
         {
             n.extras_mut().symbol_overrides = list.into_iter().filter(|s| !s.is_empty()).collect();
         }
+        if let Some(kind) = o.nums(crate::ai_editing::OPAQUE_INK_KEY).first().copied().filter(|v| *v == 1.0 || *v == 2.0)
+            && let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some())
+        {
+            n.extras_mut().colorize_opaque = true;
+            n.extras_mut().colorize_clear_on_screen = kind == 2.0;
+        }
         self.constraint_art(o);
+        self.asset_art(o);
         self.placed_page(o);
         // A blend's key object or spine.
         if let Some(kind) = o.text("ShapeBlendPathType")
@@ -835,12 +1045,34 @@ impl<'a> Reader<'a> {
             return;
         }
         if let Some(mask) = o.obj("AI9_Mask").or_else(|| o.obj("Mask")) {
-            if let Some(art) = &mask.art {
+            let enabled = mask.nums("Disabled").first().copied() != Some(1.0);
+            if enabled && self.legacy_mask_left_out() {
+                // It had no object to go to, and what it doesn't read matters to none.
+            } else if let Some(art) = &mask.art {
                 let on = |key: &str| mask.nums(key).first().copied() == Some(1.0);
-                let value =
+                let mut value =
                     OpacityMask { art: art.clone(), clip: on("Clipping"), invert: on("Inverted"), disabled: on("Disabled"), linked: on("Linked") };
+                if self.symbols_own_size
+                    && self.large_canvas.is_none()
+                    && self.symbol.is_none()
+                    && self.pattern.is_none()
+                    && self.canvas_scale > 1.0
+                    && !value.linked
+                    && on(crate::ai_editing::COMPACT_UNLINKED_MASK)
+                {
+                    Arc::make_mut(&mut value.art).extras_mut().compact_unlinked_mask = true;
+                }
+                // An image's alpha channel is its opacity mask already: that mask's art takes this one,
+                // so both cover the image.
+                let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
                 if let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })) {
-                    n.extras_mut().mask = Some(Box::new(value.clone()));
+                    {
+                        let mut extras = n.extras_mut();
+                        match &mut extras.mask {
+                            Some(alpha) if alpha_masked => Arc::make_mut(&mut alpha.art).extras_mut().mask = Some(Box::new(value.clone())),
+                            mask => *mask = Some(Box::new(value.clone())),
+                        }
+                    }
                     self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
                 } else if !on("Disabled") {
                     self.unreadable("opacity masks without an owning object", false);
@@ -855,7 +1087,7 @@ impl<'a> Reader<'a> {
                         self.unreadable(what, false);
                     }
                 }
-            } else if mask.nums("Disabled").first().copied() != Some(1.0) {
+            } else if enabled {
                 self.unreadable("opacity masks without readable art", false);
             }
         }
@@ -866,11 +1098,18 @@ impl<'a> Reader<'a> {
             n.extras_mut().wrap = Some(wrap);
             self.each_linked_frame(|n| n.extras_mut().wrap = Some(wrap));
         }
-        // The object's XML id, which the variable library's bindings name it by.
+        // The object's XML id, which the variable library's bindings name it by. One of an object that
+        // leaves the document names nothing, and stays free for another object.
         if let Some(uid) = o.obj("AI10_ArtUID").and_then(Obj::content_text).filter(|u| !u.is_empty())
             && let Some(id) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })).map(|n| n.id)
+            && !self.legacy_left_out.contains(&id)
         {
-            super::remember_xml_id(&mut self.xml_ids, &mut self.xml_id_bytes, uid, id);
+            if self.frames.iter().any(is_legacy_text) {
+                // The object may leave the document with the text it is in ([`Self::legacy_text`]).
+                self.legacy_xml_ids.push((uid, id));
+            } else {
+                super::remember_xml_id(&mut self.xml_ids, &mut self.xml_id_bytes, uid, id);
+            }
         }
         let name = match self.names.entry(o, "AIArtName") {
             Some(name) => name,
@@ -890,16 +1129,24 @@ impl<'a> Reader<'a> {
 
     /// The `/Document` dictionary: the artboards and their display options, the active artboard
     /// (`CropAreaActive`, `/Int`: its index in the `ArtboardArray`, next to it), Document Raster
-    /// Effects Settings, its variable library (the first one read), and its Objects on Path records.
+    /// Effects Settings, its variable library (the first one read), its Objects on Path records and its
+    /// Asset Export collection. The artboards of a version 14 file, which has no `ArtboardArray`, are
+    /// its `CropAreaArray` ([`crop_area`]).
     pub(super) fn document(&mut self, o: &Obj) {
         if !self.variables.present {
             self.variables = variable_library(o, &mut self.names);
         }
         self.constraint_data(o);
+        self.asset_data(o);
         if let Some(r) = find_entry(o, "AI Auto Rasterize", 0) {
             raster_settings(r, &mut self.doc);
         }
-        let Some(holder) = find_holder(o, "ArtboardArray", 0) else { return };
+        let Some(holder) = find_holder(o, "ArtboardArray", 0) else {
+            if self.crops_are_artboards {
+                self.crop_areas(o);
+            }
+            return;
+        };
         let Some(list) = holder.obj("ArtboardArray") else { return };
         let active = typed(holder, "CropAreaActive", "Int");
         for (i, ab) in list.items().enumerate().take(1000) {
@@ -912,6 +1159,20 @@ impl<'a> Reader<'a> {
             let name = self.names.entry(ab, "Name").unwrap_or_else(|| format!("Artboard {}", i + 1));
             let mut board = AiArtboard::new(name, r);
             display_options(ab, &mut board);
+            if active == Some(i as f64) {
+                self.active_board = Some(self.artboards.len());
+            }
+            self.artboards.push(board);
+        }
+    }
+
+    /// The artboards in the `CropAreaArray` of the `/Document` dictionary `o`, and the active one.
+    fn crop_areas(&mut self, o: &Obj) {
+        let Some(holder) = find_holder(o, "CropAreaArray", 0) else { return };
+        let Some(list) = holder.obj("CropAreaArray") else { return };
+        let active = typed(holder, "CropAreaActive", "Int");
+        for (i, (_, entry)) in list.entries.iter().enumerate().take(1000) {
+            let Some(board) = crop_area(entry, i) else { continue };
             if active == Some(i as f64) {
                 self.active_board = Some(self.artboards.len());
             }
@@ -1010,10 +1271,17 @@ impl<'a> Reader<'a> {
 
     /// The space an image's matrix is in → where the art being read goes: [`Self::space`], and in a
     /// symbol's art (outside a pattern's definition) the canvas's space turned y up about art space's
-    /// origin there, as an instance's matrix in it is; `None` there without a template box.
+    /// origin there, as an instance's matrix in it is; `None` there without a template box. In a
+    /// pattern's definition whose images are written that way ([`Self::tile_images_about_canvas`]),
+    /// the matrix is in that same space (as the pattern's gradients are written about that point),
+    /// taken on into the pattern's space; plain art space without a template box.
     pub(super) fn image_space(&mut self) -> Option<Affine> {
+        let about_origin = self.canvas_origin().map(|o| Affine::new([1.0, 0.0, 0.0, -1.0, o.x, o.y]));
+        if self.pattern.is_some() && self.tile_images_about_canvas {
+            return Some(about_origin.map_or(FLIP, |c| FLIP * c));
+        }
         if self.pattern.is_none() && self.symbol.is_some() {
-            return self.canvas_origin().map(|o| Affine::new([1.0, 0.0, 0.0, -1.0, o.x, o.y]));
+            return about_origin;
         }
         Some(self.space())
     }
@@ -1091,7 +1359,7 @@ impl<'a> Reader<'a> {
     ///
     /// The colour operators' definitions come first: a gradient, defined before the art, names a
     /// global process colour as a stop and would otherwise make it an ink (#1771). The header's
-    /// custom colors follow. The first definition of a name makes its swatch, and takes the place
+    /// custom colors follow, then definitions found only in styles. The first definition makes its swatch and takes the place
     /// of a default swatch of that name when the file has no palette of its own (`own_palette`; a
     /// reserved name in brackets, such as `[None]`, keeps its swatch). Then each pattern gets a
     /// swatch. A color whose name a gradient or pattern swatch of the palette has, and a pattern
@@ -1108,8 +1376,14 @@ impl<'a> Reader<'a> {
         // The names a swatch of another kind than a gradient or pattern has.
         let mut solid: std::collections::HashSet<String> =
             doc.swatches_iter().filter(|s| !matches!(s.paint, Paint::Gradient(_) | Paint::Pattern { .. })).map(|s| s.name.clone()).collect();
-        let colors =
-            self.spots.iter().chain(&self.stop_spots).chain(type_colors).map(|n| (n, n.spot)).chain(self.custom_colors.iter().map(|n| (n, true)));
+        let colors = self
+            .spots
+            .iter()
+            .chain(&self.stop_spots)
+            .chain(type_colors)
+            .map(|n| (n, n.spot))
+            .chain(self.custom_colors.iter().map(|n| (n, true)))
+            .chain(self.style_colors().map(|n| (n, n.spot)));
         for (n, spot) in colors {
             let first = defined.insert(n.name.clone());
             let swatch = Swatch { name: n.name.clone(), paint: Paint::solid(n.color), global: true, spot };
@@ -1167,14 +1441,16 @@ impl<'a> Reader<'a> {
         renamed
     }
 
-    /// The brushes read ([`brush::finish_brushes`]) and how many weren't; `None` when the file has
-    /// no brush objects (the document keeps the default brushes). The objects read as their drawn
-    /// look in the art the brushes use count toward the note on drawn looks, once for each art.
-    fn brush_library(&mut self) -> Option<(Vec<vectorcraft_brush::Brush>, usize)> {
+    /// The brushes read ([`brush::finish_brushes`]) and the notes for those that weren't and for the
+    /// settings that weren't; `None` when the file has no brush objects (the document keeps the
+    /// default brushes). The objects read as their drawn look in the art the brushes use count toward
+    /// the note on drawn looks, once for each art.
+    fn brush_library(&mut self) -> Option<(Vec<vectorcraft_brush::Brush>, Vec<String>)> {
         if !self.brush_objects {
             return None;
         }
         let drafts = std::mem::take(&mut self.brush_drafts);
+        let settings_unread = brush::settings_unread(&drafts, &self.brush_art);
         let (lib, left_out) = brush::finish_brushes(drafts, &self.brush_art, self.brush_order.as_deref());
         let used: std::collections::HashSet<NodeId> = lib.iter().flat_map(|b| b.art()).map(|a| a.id).collect();
         for (name, art) in &self.brush_art {
@@ -1182,7 +1458,15 @@ impl<'a> Reader<'a> {
                 self.drawn_looks += self.brush_art_looks.get(name).copied().unwrap_or(0);
             }
         }
-        Some((lib, left_out + self.brushes_unread))
+        let left_out = left_out + self.brushes_unread;
+        let mut notes = vec![];
+        if left_out > 0 {
+            notes.push(brush::left_out_note(left_out));
+        }
+        if settings_unread > 0 {
+            notes.push(brush::settings_unread_note(settings_unread));
+        }
+        Some((lib, notes))
     }
 
     /// Count the colors of the brush art that the brushes `lib` use after the colors read so far,
@@ -1210,6 +1494,7 @@ impl<'a> Reader<'a> {
             stops.push(colors.stop_spots);
             self.cmyk_colors += colors.cmyk;
             self.rgb_colors += colors.rgb;
+            self.mixed_inks |= colors.mixed_inks;
         }
         for n in stops.into_iter().flatten() {
             if brought.contains(&n.name) || brought.len() >= brush::MAX_BRUSH_ART_COLORS {
@@ -1222,17 +1507,43 @@ impl<'a> Reader<'a> {
 
     /// The graphic styles of the style list, in its order: each listed name the art styles define with
     /// an appearance [`appearance_from_art_style`] reads, once (a name listed again, empty or not
-    /// defined is left out), with ids from 1. Also the id of each kept name.
-    fn graphic_styles(&self) -> (Vec<GraphicStyle>, HashMap<String, u32>) {
+    /// defined is left out), with ids from 1. Also the id of each kept name and every unread patterned style.
+    fn graphic_styles(&self, space: Affine) -> (Vec<GraphicStyle>, HashMap<String, u32>, Option<String>) {
         let mut styles: Vec<GraphicStyle> = vec![];
         let mut ids = HashMap::new();
+        let mut notes = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for raw in &self.style_list {
             let name = self.names.quiet(raw);
-            if name.is_empty() || ids.contains_key(&name) {
+            if name.is_empty() || !seen.insert(name.clone()) {
                 continue;
             }
             let Some(st) = self.styles.get(&name) else { continue };
-            let Some(mut appearance) = appearance_from_art_style(st, &self.gradients, &self.arrowheads) else { continue };
+            let patterned = st.simple_pattern_fill
+                || st.pattern_stroke
+                || st.items.iter().any(|item| matches!(item, crate::import::ai::style::StyleItem::Pattern { .. }));
+            let scribbled =
+                patterned && st.effects.iter().chain(st.looks.iter().flat_map(|look| &look.effects)).any(|e| e.visible && e.id == "stylize.scribble");
+            if patterned && (scribbled || !st.plain) {
+                let detail = if scribbled { "Scribble on its pattern could not be recreated." } else { "Its pattern settings are unsupported." };
+                notes.push(format!("{} `{name}`. {detail}", crate::import::GRAPHIC_STYLE_LOOK_UNREAD));
+                continue;
+            }
+            let mut tile_unread = false;
+            let pattern = |tile: &str, matrix, controls: &[f64]| {
+                let paint = super::ops::style_pattern(tile, matrix, controls, &self.pattern_tiles, &self.v7_patterns, &self.global_names, space);
+                if paint.is_none() {
+                    tile_unread = true;
+                    notes.push(format!("{} `{name}`. Tile `{tile}` could not be restored.", crate::import::GRAPHIC_STYLE_TILE_UNREAD));
+                }
+                paint
+            };
+            let Some(mut appearance) = appearance_from_art_style(st, &self.gradients, &self.arrowheads, pattern) else {
+                if patterned && !tile_unread {
+                    notes.push(format!("{} `{name}`. Its appearance settings are unsupported.", crate::import::GRAPHIC_STYLE_LOOK_UNREAD));
+                }
+                continue;
+            };
             // A Large Canvas copy's styles are at its art's scale ([`Self::ensure_space`]).
             if let Some(s) = self.large_canvas.filter(|s| *s != 1.0) {
                 appearance.scale_strokes(s);
@@ -1246,7 +1557,7 @@ impl<'a> Reader<'a> {
             }
             styles.push(style);
         }
-        (styles, ids)
+        (styles, ids, (!notes.is_empty()).then(|| notes.join(" ")))
     }
 
     pub(super) fn finish(mut self) -> Result<Structure, String> {
@@ -1275,13 +1586,28 @@ impl<'a> Reader<'a> {
         // Before the artboards are taken below: the pages are the artboards' and the art's box.
         let pages = self.pages_in_doc();
         self.check_symbols();
+        // A large canvas scale given after the first layer: the symbols' instances are already made.
+        if self.scales_symbol_type() {
+            return Err("its large canvas scale comes after symbols that hold type".into());
+        }
         self.order_symbols();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
+        self.paint_slot_frames();
+        self.name_ungrouped_type();
         super::on_path::apply(&mut self.doc, &self.on_path);
+        let mut held = std::collections::HashSet::new();
+        fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {
+            held.insert(n.id);
+            n.children().into_iter().flatten().for_each(|c| hold(c, held));
+        }
+        self.typed_envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)).for_each(|n| hold(n, &mut held));
+        if super::assets::apply(&mut self.doc, &self.assets, &held) {
+            self.warn(super::assets::CUT);
+        }
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
         // in data VectorCraft wrote.
-        if let Some(s) = self.large_canvas.filter(|s| *s != 1.0 && !self.symbols_own_size) {
+        if let Some(s) = self.symbol_scale() {
             crate::import::scale_symbols(&mut doc, s);
         }
         // The active artboard, when it is not the first (the default).
@@ -1385,7 +1711,8 @@ impl<'a> Reader<'a> {
             doc.metadata.author = author;
         }
         // The file's graphic styles in place of the defaults, and the objects linked to them.
-        let (styles, ids) = self.graphic_styles();
+        let (styles, ids, warning) = self.graphic_styles(to_doc);
+        self.warnings.extend(warning);
         let styles_read = !styles.is_empty();
         if styles_read {
             let links: HashMap<NodeId, u32> = self.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
@@ -1398,7 +1725,13 @@ impl<'a> Reader<'a> {
                     link_styles(&mut pattern.art, &links, &styles, 0);
                 }
             }
+            self.dashed_type.iter_mut().for_each(|d| {
+                let links = ids.get(&d.style).map(|id| (d.slot, *id)).into_iter().collect();
+                link_styles(std::slice::from_mut(&mut d.styled), &links, &styles, 0);
+            });
             doc.graphic_styles = styles.into();
+        } else if self.style_list_filled == Some(true) && !self.warnings.iter().any(|w| w == STYLES_UNREAD) {
+            self.warnings.push(STYLES_UNREAD.to_string());
         }
         // The colors linked to a color that took a free name follow it.
         if !renamed.is_empty() {
@@ -1411,8 +1744,9 @@ impl<'a> Reader<'a> {
             for a in brushes.iter_mut().flat_map(|(lib, _)| lib.iter_mut().flat_map(|b| b.art_mut())) {
                 vectorcraft_doc::swatches::map_node_solid_paints(a, &mut follow);
             }
-            for w in &mut self.warped_type {
-                vectorcraft_doc::swatches::map_node_solid_paints(&mut w.look, &mut follow);
+            let dashed = self.dashed_type.iter_mut().map(|d| Arc::make_mut(&mut d.styled));
+            for look in self.warped_type.iter_mut().map(|w| &mut w.look).chain(dashed) {
+                vectorcraft_doc::swatches::map_node_solid_paints(look, &mut follow);
             }
             for e in &mut self.typed_envelopes {
                 for n in e.before.iter_mut().chain(e.inner.iter_mut()) {
@@ -1421,11 +1755,9 @@ impl<'a> Reader<'a> {
             }
         }
         let mut warnings = self.warnings;
-        if let Some((lib, unread)) = brushes {
+        if let Some((lib, notes)) = brushes {
             vectorcraft_brush::store(&mut doc, &lib);
-            if unread > 0 {
-                warnings.push(brush::left_out_note(unread));
-            }
+            warnings.extend(notes);
         }
         self.drawn_looks += self.pattern_looks.values().sum::<usize>();
         if self.drawn_looks > 0 {
@@ -1459,6 +1791,7 @@ impl<'a> Reader<'a> {
             })
             .chain(type_colors)
             .collect();
+        name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
         Ok(Structure {
             doc,
             to_doc,
@@ -1469,6 +1802,7 @@ impl<'a> Reader<'a> {
             unread: self.unread,
             unread_elsewhere: self.unread_elsewhere,
             slot_names: self.slot_names,
+            slot_frames: self.slot_frames,
             type_clips: self.type_clips.clone(),
             restyled: self.restyled,
             placeholders: self.placeholders,
@@ -1478,6 +1812,8 @@ impl<'a> Reader<'a> {
             envelopes_drawn: self.envelopes_drawn,
             warped_type: super::super::envelope::WarpedType {
                 looks: self.warped_type,
+                dashed: self.dashed_type,
+                dash_checks: self.dash_checks,
                 envelopes: self.typed_envelopes,
                 checks: self.envelope_checks,
                 spent: self.envelope_spent,
@@ -1490,10 +1826,13 @@ impl<'a> Reader<'a> {
             page_widths: Default::default(),
             canvas_scale: self.canvas_scale,
             symbols_own_size: self.symbols_own_size,
+            template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
+            type_left_plain: self.type_left_plain,
             bindings,
             bindings_skipped,
+            mixed_inks: self.mixed_inks,
             warnings,
         })
     }
@@ -1582,7 +1921,7 @@ fn take_ruler_guides(nodes: &mut [Arc<Node>], pick: &dyn Fn(NodeId) -> Option<Gu
         let mut guides = vec![];
         kids.retain(|k| match pick(k.id) {
             Some(g) => {
-                let mut n = Node::new(k.id, NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard });
+                let mut n = Node::new(k.id, NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, angle: g.angle, artboard: g.artboard });
                 n.name = k.name.clone();
                 n.locked = k.locked;
                 n.visible = k.visible;
@@ -2094,6 +2433,63 @@ fn read_variable_sets(sets: &Obj) -> VariableRead {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    /// A crop area's numbers may be split across strings anywhere, in a number too. An entry of
+    /// another form, without area or with numbers that aren't finite is no artboard, and a pixel
+    /// aspect ratio out of range is left at 1.
+    #[test]
+    fn a_crop_area_is_read_from_its_strings() {
+        let entry =
+            |parts: &[&str], ty: &str| -> Vec<V> { parts.iter().map(|p| V::Str(p.as_bytes().to_vec())).chain([V::Name(ty.into())]).collect() };
+        let board = crop_area(&entry(&["0 1 0 1 0 1.5 -10.25 20", "0.5 90 -40\n"], "String"), 3).unwrap();
+        assert_eq!((board.name.as_str(), board.rect, board.par), ("Artboard 4", Rect::new(-10.25, -40.0, 90.0, 200.5), 1.5));
+        assert!(board.safe_areas && !board.cross_hairs && board.center_mark);
+        assert_eq!(crop_area(&entry(&["0 0 0 0 0 50 0 100 100 0"], "String"), 0).unwrap().par, 1.0);
+        for (parts, ty) in [
+            ("0 0 0 0 0 1 0 100 100", "String"),
+            ("0 0 0 0 0 1 0 100 100 0", "Int"),
+            ("0 0 0 0 0 1 0 100 0 0", "String"),
+            ("0 0 0 0 0 1 0 inf 100 0", "String"),
+            ("0 0 0 0 0 1 0 1e300 100 0", "String"),
+            ("0 0 0 0 0 1 0 x 100 0", "String"),
+            ("", "String"),
+        ] {
+            assert!(crop_area(&entry(&[parts], ty), 0).is_none(), "{parts:?} {ty}");
+        }
+        assert!(crop_area(&[], 0).is_none());
+    }
+
+    /// Crop areas are the artboards from version 14 on, not in an earlier version's file or one
+    /// whose creator line has no version number.
+    #[test]
+    fn crop_areas_are_artboards_from_version_14() {
+        assert!(!crops_are_artboards(b"Some App 13.0.2"));
+        assert!(crops_are_artboards(b"Some App 14.0.2"));
+        // Read from the array alone, the creator is found after a long comment too.
+        let data = |version: &str, before: &str| {
+            format!(
+                "%!PS\n%%Title: {}\n%%Creator: Some App {version}\n%%EndComments\n%_/Document :\n%_/Dictionary :\n{before}%_/Array :\n\
+                 %_(0 0 0 0 0 1 0 100 100 0) /String ,\n%_; (CropAreaArray) ,\n%_0 /Int (CropAreaActive) ,\n%_; /Recorded ,\n%_;\n",
+                "x".repeat(10_000)
+            )
+        };
+        assert_eq!(active_artboard(data("13.0", "").as_bytes()), None);
+        assert_eq!(active_artboard(data("without a version", "").as_bytes()), None);
+        assert_eq!(active_artboard(data("14.0", "").as_bytes()), Some(0));
+        // A header that nothing closes ends before the program: a creator line after it isn't the file's.
+        let unclosed = data("14.0", "").replace("%%EndComments\n", "0 g\n%%BeginDocument: a\n%%Creator: Other App 6.0\n%%EndDocument\n");
+        assert_eq!(active_artboard(unclosed.as_bytes()), Some(0));
+        // Also when art in the document's own data stops the reading before the crop areas.
+        for before in ["", "%_/Array :\n%_/Dictionary :\nLB\n"] {
+            let boards = |version: &str| artboards(data(version, before).as_bytes(), &mut obj::Names::default());
+            assert_eq!(boards("13.0"), (vec![], None), "{before}");
+            let one = (vec![("Artboard 1".to_string(), Rect::new(0.0, 0.0, 100.0, 100.0))], Some(0));
+            assert_eq!(boards("14.0"), one, "{before}");
+            // Of two creator lines, the last one counts.
+            assert_eq!(boards("14.0\n%%Creator: Some App 13.0"), (vec![], None), "{before}");
+            assert_eq!(boards("13.0\n%%Creator: Some App 14.0"), one, "{before}");
+        }
+    }
 
     /// An XML node holding `child` (when given) and nothing else: no value, no type.
     fn node(child: Option<Obj>) -> Obj {

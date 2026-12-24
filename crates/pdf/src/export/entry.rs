@@ -1,3 +1,5 @@
+use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
 use super::writer::{Sheet, Writer, date_time};
 use super::{Affine, Document, ExportReport, Exporter, HashSet, PageBoxes, PdfError, PdfOptions, Rect, krilla, write};
 use crate::{ActiveProfiles, Compatibility, PdfSettings, Standard, page_bleed, printer_marks};
@@ -13,7 +15,18 @@ pub fn export(doc: &Document, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
 pub fn export_with_report(doc: &Document, opts: &PdfOptions) -> Result<ExportReport, PdfError> {
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    write::guard(|| leaving_out_undecodable(doc, |left_out| export_with_report_inner(doc, opts, left_out)))
+    let (report, fallback) = crate::output::in_document_spaces(doc, || {
+        with_lobe_fallback(|| {
+            write::guard(|| {
+                leaving_out_undecodable(doc, |left_out| grouping_masked_pages(|masked| export_with_report_inner(doc, opts, left_out, masked)))
+            })
+        })
+    });
+    let mut report = report?;
+    if fallback {
+        report.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(report)
 }
 
 /// Run `write` (a whole PDF written by a [`Writer`]), and run it again each time it fails on an
@@ -41,10 +54,30 @@ pub(crate) fn leaving_out_undecodable<T>(doc: &Document, mut write: impl FnMut(&
     }
 }
 
-fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut HashSet<String>) -> Result<ExportReport, PdfError> {
+/// Run `write` (a whole PDF written by a [`Writer`]), and run it again when it gives `None`: it drew its
+/// pages, found more of them to group ([`Writer::masked_pages`]), which it added to the set it is given,
+/// and didn't finish the file.
+pub(crate) fn grouping_masked_pages<T>(mut write: impl FnMut(&mut HashSet<usize>) -> Result<Option<T>, PdfError>) -> Result<T, PdfError> {
+    let mut masked = HashSet::new();
+    loop {
+        if let Some(done) = write(&mut masked)? {
+            return Ok(done);
+        }
+    }
+}
+
+fn export_with_report_inner(
+    doc: &Document,
+    opts: &PdfOptions,
+    left_out: &mut HashSet<String>,
+    masked: &mut HashSet<usize>,
+) -> Result<Option<ExportReport>, PdfError> {
     let set = &opts.settings;
     let profiles = ActiveProfiles::default();
     set.check(&profiles)?;
+    if opts.tagged {
+        crate::tags::check_tagged(set)?;
+    }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     // The pages come from the artboards, which baking leaves as they are. The version a long page
     // raises the file to decides whether the layers are written, so it is settled before baking.
@@ -60,7 +93,15 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
         non_printing: set.include_non_printing || set.create_layers,
         hidden_objects: false,
     };
-    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
+    // Geometry effects can expand meshes before the page walk. Keep their diagnostic sources
+    // on the baked pieces so only pieces that survive export report lost ink.
+    let scoped = (doc.has_placed() || doc.unknown.contains_key(vectorcraft_brush::DOC_KEY)).then(|| {
+        let mut scoped = doc.clone();
+        vectorcraft_brush::scope_placed_brushes(&mut scoped);
+        scoped
+    });
+    let doc = scoped.as_ref().unwrap_or(doc);
+    let baked = vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::bake_document_placing_symbols(doc, true, layers));
     // Baking stops early when cancelled, leaving a half-baked copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let doc = baked.as_ref().unwrap_or(doc);
@@ -74,6 +115,9 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     crate::pdfx::require_date(set.standard, created_at)?;
     let display_doc_title = opts.display_doc_title || opts.title.as_deref().is_some_and(|title| !title.trim().is_empty());
     let mut w = Writer::new(doc, set, &title, created_at, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)?;
+    w.masked_pages = masked.clone();
+    // The run that groups them follows one that reported every page: its progress would start over.
+    let reports = masked.is_empty();
     // Preserve Editing: the native document as an embedded file (`check` refused PDF/A with it).
     let mut warnings = vec![];
     let mut settings: Vec<String> = set.warnings(&profiles).into_iter().map(|w| w.message).collect();
@@ -84,8 +128,16 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
             "PDF 1.5 has no UserUnit, which a page longer than 14,400 pt (200 in) needs to keep its size: the file is written as PDF 1.6".into()
         });
     }
-    let native = opts.native.as_deref().filter(|_| set.preserve_editing);
-    if let Some(native) = native {
+    let given = opts.native.as_deref().filter(|_| set.preserve_editing);
+    // A native document the reader can't read back isn't embedded (nor its hash written).
+    let native = given.filter(|n| crate::editing::fits(n.len()));
+    if let Some(large) = given.filter(|_| native.is_none()) {
+        settings.push(format!(
+            "Preserve editing keeps a native document of at most {}, and this one is {}: the PDF reopens as plain artwork",
+            crate::pages::decoded_size(crate::streams::MAX_EDITING_DECODED),
+            crate::pages::decoded_size(large.len())
+        ));
+    } else if let Some(native) = native {
         w.pdf.document_mut().embed_file(crate::editing::embedded_file(native, set.compression.compress_text, now.map(date_time)));
     } else if set.preserve_editing {
         settings.push("Preserve editing needs the native document, which wasn't given: the PDF reopens as plain artwork".into());
@@ -101,6 +153,9 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
         settings.push("PDF layers can't be written with a knockout page group: every layer is plain page content".into());
     }
     ex.overprint = set.advanced.overprint == crate::Overprint::Preserve;
+    if opts.tagged {
+        ex.tagging = crate::tags::Tagging::On;
+    }
     let bleed = page_bleed(&set.bleed, doc);
     let marks = printer_marks(&set.marks);
     let scales = writes_user_units(set);
@@ -121,7 +176,10 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     for (written, (i, boxes)) in pages.into_iter().enumerate() {
         // The page count and the page being written, for a client that asked for progress.
         vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
-        vectorcraft_doc::cancel::progress(written as u64 + 1, total, &format!("Writing page {} of {total}", written + 1));
+        log::trace!(target: "vectorcraft_pdf::page", "Writing page {} of {total}", written + 1);
+        if reports {
+            vectorcraft_doc::cancel::progress(written as u64 + 1, total, &format!("Writing page {} of {total}", written + 1));
+        }
         let (m, r) = (boxes.media, boxes.bleed);
         let info = if marks.page_info { crate::marks::page_info(doc, name, i, now) } else { String::new() };
         let art = crate::marks::art(doc, &marks, &boxes, bleed, &info);
@@ -153,13 +211,24 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
         w.page(&mut ex, &sheet).map_err(|_| PdfError::BadArtboard(i))?;
     }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
+    if ex.translucent_contour {
+        let kind = if set.standard.flattens() { set.standard.label() } else { "PDF 1.3" };
+        return Err(crate::pdfx::transparency_error(kind, "translucent contour gradients"));
+    }
+    if w.masked_pages.len() > masked.len() {
+        *masked = w.masked_pages;
+        return Ok(None);
+    }
     let (layers, overprinted, invisible) = (ex.layers, ex.overprinted, ex.invisible);
+    let tags = std::mem::take(&mut ex.tags);
     w.absorb(ex);
     let (bytes, more, catalog) = match w.finish(left_out, display_doc_title) {
         Ok(done) => done,
         Err(e) => return Err(writer_error(doc, opts, left_out, &long, e)),
     };
     let bytes = crate::forms::finish(bytes, doc, set, layers, overprinted, invisible)?;
+    // After the layers' forms are marked as optional content, which artifacts stay inside.
+    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, &tags)? } else { bytes };
     // The writer gives the file its creation date as its modification date too.
     let bytes = match opts.modified.filter(|m| Some(*m) != created_at) {
         Some(modified) => crate::post::modification_date(bytes, modified)?,
@@ -174,7 +243,7 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     let bytes = crate::post::finish(bytes, opts, native.is_some(), &mut settings)?;
     warnings.dedup();
     settings.dedup();
-    Ok(ExportReport { bytes, warnings, setting_notes: settings })
+    Ok(Some(ExportReport { bytes, warnings, setting_notes: settings }))
 }
 
 /// The artboards `opts` exports, in page order, with the boxes of their pages: Marks and Bleeds
@@ -208,7 +277,7 @@ const MIN_PAGE_SIDE: f64 = 3.0;
 
 /// The largest real number the writer puts in a PDF 1.3 or 1.4 file: past it, krilla fails the
 /// file with `Limit(TooLargeFloat)`.
-const MAX_PDF14_REAL: f64 = 32_767.0;
+pub(super) const MAX_PDF14_REAL: f64 = 32_767.0;
 
 /// Pages with a side longer than [`MAX_PAGE_SIDE`] are written with a `UserUnit`: in PDF 1.6 and
 /// later files that aren't PDF/X files, unless `long_pages_in_points` applies. Other files have
@@ -244,6 +313,14 @@ fn user_unit(w: f64, h: f64) -> f64 {
 /// [`export`] gives for a page that the file's PDF version or standard can't hold.
 pub fn check_page_sizes(doc: &Document, opts: &PdfOptions) -> Result<(), PdfError> {
     for_long_pages(&opts.settings, &pages(doc, opts)?).map(|_| ())
+}
+
+/// Does the PDF of `doc` exported with `opts` hold its hidden layers (as PDF layers turned off)?
+/// Not in a version without PDF layers, unless a long page raises it, nor with a knockout page
+/// group, which draws the layers' objects one by one.
+pub fn writes_hidden_layers(doc: &Document, opts: &PdfOptions) -> Result<bool, PdfError> {
+    let raised = for_long_pages(&opts.settings, &pages(doc, opts)?)?;
+    Ok(raised.as_ref().unwrap_or(&opts.settings).writes_layers() && !doc.page_knockout)
 }
 
 /// The settings `set` is written with when one of `pages` has a side longer than
@@ -315,13 +392,15 @@ fn writer_error(doc: &Document, opts: &PdfOptions, left_out: &mut HashSet<String
                     artboards: Some(vec![*i]),
                     title: opts.title.clone(),
                     display_doc_title: opts.display_doc_title,
+                    tagged: opts.tagged,
                     created: opts.created,
                     modified: opts.modified,
                     native: None,
                     private_data: None,
                     thumbnails: vec![],
                 };
-                matches!(export_with_report_inner(doc, &alone, left_out), Err(PdfError::BadSetting(_)))
+                let written = grouping_masked_pages(|masked| export_with_report_inner(doc, &alone, left_out, masked));
+                matches!(written, Err(PdfError::BadSetting(_)))
             })
             .unwrap_or(*first),
     };
@@ -385,10 +464,9 @@ pub(crate) struct RgbInCmyk {
     pub(super) kept: HashSet<String>,
 }
 
-/// `n` `thing`s, in the plural unless `n` is 1.
-fn count(n: usize, thing: &str) -> String {
-    format!("{n} {thing}{}", if n == 1 { "" } else { "s" })
-}
+/// The start of the export's warning about a CMYK document's RGB colors and images
+/// ([`RgbInCmyk::warning`]).
+pub const CMYK_DOCUMENT: &str = "this CMYK document has ";
 
 impl RgbInCmyk {
     pub(super) fn merge(&mut self, other: RgbInCmyk) {
@@ -401,7 +479,11 @@ impl RgbInCmyk {
     pub(super) fn warning(&self) -> Option<String> {
         let (c, i, k) = (self.colours.len(), self.converted.len(), self.kept.len());
         let mut sentences = vec![];
-        let converted: Vec<_> = [(c, "RGB colour"), (i, "RGB image")].into_iter().filter(|(n, _)| *n > 0).map(|(n, t)| count(n, t)).collect();
+        let converted: Vec<_> = [(c, "RGB colour", "RGB colours"), (i, "RGB image", "RGB images")]
+            .into_iter()
+            .filter(|(n, _, _)| *n > 0)
+            .map(|(n, one, other)| format!("{n} {}", if n == 1 { one } else { other }))
+            .collect();
         if !converted.is_empty() {
             sentences.push(format!(
                 "{}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink",
@@ -409,12 +491,15 @@ impl RgbInCmyk {
             ));
         }
         if k > 0 {
-            let (it, is) = if k == 1 { ("it", "is") } else { ("them", "are") };
+            let kept_in_rgb = if k == 1 {
+                format!("{k} RGB image that is written in RGB, not CMYK: to write it in CMYK")
+            } else {
+                format!("{k} RGB images that are written in RGB, not CMYK: to write them in CMYK")
+            };
             sentences.push(format!(
-                "{} that {is} written in RGB, not CMYK: to write {it} in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset",
-                count(k, "RGB image")
+                "{kept_in_rgb}, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset"
             ));
         }
-        (!sentences.is_empty()).then(|| format!("this CMYK document has {}", sentences.join("; and ")))
+        (!sentences.is_empty()).then(|| format!("{CMYK_DOCUMENT}{}", sentences.join("; and ")))
     }
 }

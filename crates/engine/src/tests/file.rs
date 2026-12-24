@@ -62,7 +62,7 @@ fn serialize_and_reopen() {
 }
 
 #[test]
-fn export_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
+fn export_params_of_the_wrong_type_are_refused() {
     let mut s = session();
     s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Hello"})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 200, "y": 100, "width": 80, "height": 40})).unwrap();
@@ -77,6 +77,8 @@ fn export_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
         ("document.exportForOffice", json!({"ppi": "300"}), "`ppi` must be a number"),
         ("document.exportForOffice", json!({"transparent": "true"}), "`transparent` must be true or false"),
         ("document.exportForOffice", json!({"path": 5}), "`path` must be a string"),
+        ("document.serialize", json!({"format": null}), "`format` must be a string"),
+        ("document.exportForOffice", json!({"transparent": null}), "`transparent` must be true or false"),
     ] {
         let e = match s.execute(cmd, &p) {
             Ok(r) => panic!("{cmd} {p} gave {r}"),
@@ -84,10 +86,6 @@ fn export_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
         };
         assert!(e.contains(msg), "{cmd} {p}: {e}");
     }
-    let r = s.execute("document.serialize", &json!({"format": null, "selectedOnly": null})).unwrap();
-    assert_eq!(r, s.execute("document.serialize", &json!({})).unwrap());
-    let r = s.execute("document.exportForOffice", &json!({"ppi": null, "transparent": null, "path": null})).unwrap();
-    assert_eq!(r, s.execute("document.exportForOffice", &json!({})).unwrap());
 }
 
 #[test]
@@ -226,6 +224,150 @@ fn double_clicking_outside_the_draw_inside_object_returns_to_draw_normal() {
     assert_eq!(double(&mut s, 150.0, 150.0), (DrawMode::Normal, None));
 }
 
+/// Draw Inside ends when another document becomes current: a new one, a switch to another tab, or
+/// closing the current one. Node ids start again at 1 in every document, so the object drawn into
+/// would otherwise name the first object of the next document, and new art there would go inside
+/// it, making it a clipping path. Switching back brings Draw Inside back on its object, unless a
+/// drawing mode was picked meanwhile or the object is gone. Draw Behind stays on, and closing a
+/// tab in the back or another view of the document keeps Draw Inside on.
+#[test]
+fn draw_inside_ends_when_another_document_becomes_current() {
+    let inside_first = |s: &mut Session| {
+        let a = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [a]})).unwrap();
+        s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+        a
+    };
+    // Draws a rectangle then an ellipse over it in the current document; both stay on the layer.
+    let both_on_the_layer = |s: &mut Session, why: &str| {
+        let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        let e = s.execute("shape.ellipse", &json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        let d = &s.doc().unwrap().doc;
+        for id in [r, e] {
+            assert!(d.parent_of(NodeId(id)).and_then(|p| d.node(p)).is_some_and(|p| p.is_layer()), "{why}: object {id} went inside another");
+        }
+        assert!(matches!(d.node(NodeId(r)).unwrap().kind, NodeKind::Path { clipping: false, .. }), "{why}: not a clipping path");
+    };
+    // A new document.
+    let mut s = session();
+    let a = inside_first(&mut s);
+    // Another view of the same document keeps drawing into the same object.
+    s.reset_tool();
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(NodeId(a))), "another view");
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Normal, None), "new document");
+    both_on_the_layer(&mut s, "new document");
+    // Closing the new document, as a command that opens and closes documents on its way does,
+    // brings Draw Inside back on the first document's object.
+    s.execute("file.close", &json!({})).unwrap();
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(NodeId(a))), "new document closed");
+    // A switch to another open document. Switching back brings Draw Inside back on the same object.
+    let mut s = session();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let b = inside_first(&mut s);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Normal, None), "switch");
+    both_on_the_layer(&mut s, "switch");
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(NodeId(b))), "switch back");
+    // A drawing mode picked in the other document stays when switching back, Draw Normal too.
+    for (mode, expected) in [("behind", DrawMode::Behind), ("normal", DrawMode::Normal)] {
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        s.execute("view.drawMode", &json!({"mode": mode})).unwrap();
+        s.execute("document.activate", &json!({"index": 1})).unwrap();
+        assert_eq!((s.draw_mode, s.draw_inside), (expected, None), "{mode} picked meanwhile");
+        s.execute("view.drawMode", &json!({"mode": "normal"})).unwrap();
+        s.execute("select.set", &json!({"ids": [b]})).unwrap();
+        s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    }
+    // The object is no longer in its document: Draw Normal stays on.
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert_eq!(s.draw_inside, Some(NodeId(b)));
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Normal, None), "object deleted");
+    // Closing the current document.
+    let mut s = session();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    inside_first(&mut s);
+    s.execute("file.close", &json!({})).unwrap();
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Normal, None), "close");
+    both_on_the_layer(&mut s, "close");
+    // Closing a document in the back keeps Draw Inside on the current one's object.
+    let mut s = session();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let b = inside_first(&mut s);
+    s.execute("file.close", &json!({"index": 0})).unwrap();
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(NodeId(b))), "close in the back");
+    // Draw Behind names no object and stays on across a switch.
+    let mut s = session();
+    s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    assert_eq!(s.draw_mode, DrawMode::Behind);
+}
+
+/// A failed batch rolls back a Draw Normal pick and a switch that resumes Draw Inside, so the
+/// document left in Draw Inside still gets it back on its object when it is current again.
+#[test]
+fn draw_inside_resumes_after_a_failed_batch() {
+    for first_step in
+        [json!({"command": "view.drawMode", "params": {"mode": "normal"}}), json!({"command": "document.activate", "params": {"index": 1}})]
+    {
+        let mut s = session();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let target = super::rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+        s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+        s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+        let parked = Some((target, s.draw_mode_picks));
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        let error = s
+            .execute(
+                "command.batch",
+                &json!({"commands": [
+                    first_step,
+                    {"command": "view.drawMode", "params": {"mode": "invalid"}}
+                ]}),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("batch step 1"), "{error}");
+        assert_eq!(s.active_index(), Some(0));
+        assert_eq!(s.docs[1].draw_inside_left, parked);
+
+        s.execute("document.activate", &json!({"index": 1})).unwrap();
+        assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Inside, Some(target)));
+        let shape = s.execute("shape.ellipse", &json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        let d = &s.doc().unwrap().doc;
+        let parent = d.parent_of(NodeId(shape)).unwrap();
+        assert_eq!(d.parent_of(target), Some(parent));
+        assert!(matches!(d.node(parent).unwrap().kind, NodeKind::Group { clip: true, .. }));
+    }
+}
+
+/// File › Revert of the current document ends Draw Inside, even though the content read back has
+/// an object with the same id, and new art then goes on the layer.
+#[test]
+fn reverting_the_current_document_ends_draw_inside() {
+    let dir = vectorcraft_testkit::TempDir::new("draw-inside-revert");
+    let path = dir.join("saved.vectorcraft");
+    let mut s = session();
+    let target = super::rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let unsaved = super::rect(&mut s, 150.0, 10.0, 40.0, 40.0);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    s.execute("file.revert", &json!({})).unwrap();
+
+    assert_eq!((s.draw_mode, s.draw_inside), (DrawMode::Normal, None));
+    let st = s.doc().unwrap();
+    assert_eq!(st.draw_inside_left, None);
+    assert!(st.doc.node(target).is_some());
+    assert!(st.doc.node(unsaved).is_none());
+    let shape = super::rect(&mut s, 20.0, 20.0, 40.0, 40.0);
+    let d = &s.doc().unwrap().doc;
+    assert!(d.parent_of(shape).and_then(|p| d.node(p)).is_some_and(|p| p.is_layer()));
+}
+
 /// #3705: in Draw Inside, Paste, Paste in Place and Paste on All Artboards put the copies inside
 /// the object drawn into, as drawn art goes, each paste one undo step; the first one makes the
 /// clip group and the next ones add to it, with Paste Remembers Layers on and with the object
@@ -258,7 +400,8 @@ fn draw_inside_a_compound_path_makes_it_the_clipping_path() {
     // the same clip group.
     s.execute("view.drawMode", &json!({"mode": "normal"})).unwrap();
     let t = s.execute("text.create", &json!({"x": 100, "y": 250, "text": "Type", "size": 40})).unwrap()["id"].as_u64().unwrap();
-    let look = s.doc().unwrap().doc.node(NodeId(t)).unwrap().clone();
+    let mut look = s.doc().unwrap().doc.node(NodeId(t)).unwrap().clone();
+    look.set_clipping_path(true);
     s.execute("select.set", &json!({"ids": [t]})).unwrap();
     s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
     s.execute("shape.ellipse", &json!({"x": 100, "y": 220, "width": 30, "height": 30})).unwrap();
@@ -266,7 +409,7 @@ fn draw_inside_a_compound_path_makes_it_the_clipping_path() {
     let d = &s.doc().unwrap().doc;
     let g = d.node(d.parent_of(NodeId(t)).unwrap()).unwrap();
     assert_eq!((g.kind_label(), g.children().unwrap().len()), ("Clip Group", 3));
-    assert_eq!(**g.children().unwrap().first().unwrap(), look, "the type is the clipping path, as it was");
+    assert_eq!(**g.children().unwrap().first().unwrap(), look, "only the clipping mark changes");
     // An artboard alone on the clipboard: Paste on All Artboards adds nothing inside the object.
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300, "artboards": 2})).unwrap();

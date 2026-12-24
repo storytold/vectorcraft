@@ -79,6 +79,51 @@ fn isolation_allows_reading_surrounding_art_without_leaving_the_group() {
     }
 }
 
+/// #1234: a click on an empty part of an artboard gives the selection the artboard's color in one
+/// undo step, and on the transparency grid it does nothing.
+#[test]
+fn an_empty_part_of_an_artboard_gives_its_color_unless_the_transparency_grid_covers_it() {
+    let (mut s, _, target, layer) = fixture();
+    s.execute("artboard.setProps", &json!({"index": 0, "color": "#336699"})).unwrap();
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [target]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    s.execute("view.transparencyGrid", &json!({"on": true})).unwrap();
+    click(&mut s, Mods::default());
+    assert_eq!(json!(s.doc().unwrap().doc), json!(before), "the transparency grid has no paper color");
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+    s.execute("view.transparencyGrid", &json!({"on": false})).unwrap();
+    click(&mut s, Mods::default());
+    let st = s.doc().unwrap();
+    let vectorcraft_color::Paint::Solid { color, .. } = st.doc.node(target).unwrap().appearance.fill_paint() else {
+        panic!("the selection takes the artboard's color");
+    };
+    assert_eq!(color.to_hex(), "#336699");
+    assert_eq!(st.history.undo.len(), history + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(json!(s.doc().unwrap().doc), json!(before));
+}
+
+/// View Opacity Mask shows the mask alone, so a click beside its art has no paper to sample. With
+/// the view off, the same click gives the mask art the paper color.
+#[test]
+fn a_click_beside_a_mask_shown_alone_samples_no_paper() {
+    let (mut s, source, target, _) = fixture();
+    s.execute("select.set", &json!({"ids": [source, target]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("transparency.viewOpacityMask", &json!({"on": true})).unwrap();
+    s.select_tool("eyedropper", ViewInfo::default()).unwrap();
+    let history = s.doc().unwrap().history.undo.len();
+    for (shown, steps) in [(true, 0), (false, 1)] {
+        s.execute("transparency.viewOpacityMask", &json!({"on": shown})).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, 350.0, 250.0), ViewInfo::default()).unwrap();
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), history + steps, "mask shown alone: {shown}");
+    }
+}
+
 #[test]
 fn alt_reverse_still_respects_locks_and_isolation_and_hidden_sources_are_skipped() {
     for restriction in ["object", "layer", "isolation", "hidden"] {
@@ -96,11 +141,23 @@ fn alt_reverse_still_respects_locks_and_isolation_and_hidden_sources_are_skipped
                 s.execute("layer.setProps", &json!({"id": if restriction == "layer" { layer } else { source }, "locked": true})).unwrap();
             }
         }
-        let before = json!(s.doc().unwrap().doc);
+        let before_doc = s.doc().unwrap().doc.clone();
         let history = s.doc().unwrap().history.undo.len();
         click(&mut s, Mods { alt: restriction != "hidden", ..Default::default() });
-        assert_eq!(json!(s.doc().unwrap().doc), before);
-        assert_eq!(s.doc().unwrap().history.undo.len(), history);
+        if restriction == "hidden" {
+            // A hidden layer is not a hit. The click is still on the artboard, so the eyedropper
+            // samples the paper onto the selected target and leaves the source alone.
+            let st = s.doc().unwrap();
+            assert_eq!(json!(st.doc.node(source).unwrap()), json!(before_doc.node(source).unwrap()));
+            let vectorcraft_color::Paint::Solid { color, .. } = st.doc.node(target).unwrap().appearance.fill_paint() else {
+                panic!("a miss on the artboard paints the paper onto the selection");
+            };
+            assert_eq!(color.to_hex(), st.doc.setup.paper().to_hex());
+            assert_eq!(st.history.undo.len(), history + 1);
+        } else {
+            assert_eq!(json!(s.doc().unwrap().doc), json!(before_doc));
+            assert_eq!(s.doc().unwrap().history.undo.len(), history);
+        }
         s.select_tool("selection", ViewInfo::default()).unwrap();
         s.pointer(&PointerEvent::new(PointerKind::Down, 40.0, 40.0), ViewInfo::default()).unwrap();
         assert!(!s.doc().unwrap().selection.objects.contains(&source));
@@ -125,4 +182,49 @@ fn a_gradient_stop_can_read_a_locked_source_and_return_to_the_gradient_tool() {
     let paint = s.doc().unwrap().doc.node(target).unwrap().appearance.fill_paint();
     let vectorcraft_color::Paint::Gradient(g) = paint else { panic!("gradient retained") };
     assert_eq!(g.gradient.stops[1].color.to_hex(), "#e23355");
+}
+
+#[test]
+fn eyedropper_row_history_keeps_saved_documents_without_lookup_tables() {
+    let (mut s, source, target, _) = fixture();
+    s.execute("appearance.addStroke", &json!({})).unwrap();
+    s.execute("appearance.removeItem", &json!({"index": 0})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let history = s.doc().unwrap().history.undo.len();
+    let pick = json!({"source": source.0, "pickUp": {"appearance": {"stroke": {"weight": false}}}});
+    s.execute("appearance.copyFrom", &pick).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.node(target).unwrap().appearance.fill_paint(), st.doc.node(source).unwrap().appearance.fill_paint());
+    assert_eq!(st.history.undo.len(), history + 1);
+    assert!(!st.history.undo.last().unwrap().doc.has_lookup_cache(), "the row remap must not retain a lookup table on the saved document");
+    s.execute("appearance.copyFrom", &pick).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), history + 1);
+    assert!(!s.doc().unwrap().history.undo.last().unwrap().doc.has_lookup_cache());
+    assert!(s.execute("appearance.copyFrom", &json!({"source": u64::MAX})).is_err());
+    assert_eq!(s.doc().unwrap().history.undo.len(), history + 1);
+    assert!(!s.doc().unwrap().history.undo.last().unwrap().doc.has_lookup_cache());
+}
+
+/// More targets must not add separate root walks through the saved undo document.
+#[test]
+fn eyedropper_row_history_batches_saved_stack_lookups() {
+    fn walks(count: usize, append: bool) -> u64 {
+        let (mut s, source, target, _) = fixture();
+        let mut targets = vec![target.0];
+        for i in 1..count {
+            let value = s.execute("shape.rectangle", &json!({"x": 140 + i, "y": 100, "width": 60, "height": 60})).unwrap();
+            targets.push(value["id"].as_u64().unwrap());
+        }
+        s.execute("select.set", &json!({"ids": targets})).unwrap();
+        let before = vectorcraft_doc::tree_walks();
+        s.execute("appearance.copyFrom", &json!({"source": source.0, "append": append})).unwrap();
+        let walks = vectorcraft_doc::tree_walks() - before;
+        assert!(!s.doc().unwrap().history.undo.last().unwrap().doc.has_lookup_cache());
+        walks
+    }
+    for append in [false, true] {
+        let small = walks(4, append);
+        let large = walks(32, append);
+        assert!(large <= small * 2, "saved stack lookup walks grow with the selection: {small} -> {large}");
+    }
 }

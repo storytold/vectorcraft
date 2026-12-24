@@ -8,10 +8,12 @@
 //! it, Continue in Background.
 //!
 //! It waits while another dialog is open and for the first job's [`DELAY`], so a quick job doesn't
-//! flash it: never two modals at once.
+//! flash it: never two modals at once. It waits for an edit on the canvas to end too
+//! ([`waits_for_edit`]).
 
 use std::time::Duration;
 
+use craft::ui::contract::{Politeness, announce};
 use craft::ui::dialog::{JobAnswer, JobProgress};
 use serde_json::json;
 
@@ -19,6 +21,9 @@ use crate::VectorcraftApp;
 
 /// Seconds a job runs before the window opens.
 pub const DELAY: f64 = 0.4;
+
+/// Seconds between count announcements so the live region reads one count at a time.
+const COUNT_ANNOUNCE_EVERY: f64 = 1.0;
 
 /// What a job table shows of its first job in the progress window.
 pub(crate) struct Shown {
@@ -48,7 +53,7 @@ pub(crate) fn now(app: &VectorcraftApp) -> f64 {
 
 /// The window of the first table that has a job it shows. Opening and placing wait for the tables
 /// before them, as the windows never showed together.
-fn first(app: &VectorcraftApp) -> Option<Shown> {
+fn first(app: &mut VectorcraftApp) -> Option<Shown> {
     crate::background::shown(app)
         .or_else(|| crate::plugin_runs::shown(app))
         .or_else(|| crate::trace_runs::shown(app))
@@ -57,8 +62,20 @@ fn first(app: &VectorcraftApp) -> Option<Shown> {
         .or_else(|| crate::retype_runs::shown(app))
 }
 
-/// Draws the progress window of the first job that has one, once it has run [`DELAY`] seconds and
-/// no other dialog is open, and runs the command of the button pressed.
+/// Does the window of `shown` wait for an edit on the canvas to end (a drag, a preview, typing)?
+/// The window is modal: it would take the input that ends the edit, which the results of most jobs
+/// wait for. Over an edit that the Home screen covers it shows if it has Continue in Background,
+/// which leads back to the document; with Cancel only, the job could not be kept. The interaction a
+/// plug-in run that calls commands holds is not such an edit: that run ends it, and its window has
+/// the only Cancel.
+fn waits_for_edit(app: &VectorcraftApp, shown: &Shown) -> bool {
+    let leads_back = crate::menus::home_covers_document(app) && shown.hide.is_some();
+    crate::canvas::edit_in_progress(app) && !leads_back && !crate::plugin_runs::holds_documents(app)
+}
+
+/// Draws the progress window of the first job that has one, once it has run [`DELAY`] seconds, no
+/// other dialog is open and no edit is under way on the canvas, and runs the command of the button
+/// pressed.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let Some(shown) = first(app) else { return };
     let age = now(app) - shown.started;
@@ -68,10 +85,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         return;
     }
     // Progress is modal for input, but the window must not block itself on its next pass.
-    if app.asking_dialog_open() {
+    if app.asking_dialog_open() || waits_for_edit(app, &shown) {
         return;
     }
-    let Shown { title, step, fraction, counts, queued, cancel, hide, .. } = shown;
+    let Shown { title, step, fraction, counts, queued, started, cancel, hide } = shown;
+    let time = ui.ctx().input(|i| i.time);
+    announce_counts(ui.ctx(), &title, started, counts.as_deref(), time);
     let mut window = JobProgress::new(title, step).fraction(fraction).can_hide(hide.is_some());
     if let Some(counts) = counts {
         window = window.counts(counts);
@@ -92,6 +111,34 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Announces the first count of a job and changed counts at most once per second.
+fn announce_counts(ctx: &egui::Context, title: &str, started: f64, counts: Option<&str>, time: f64) {
+    #[derive(Clone)]
+    struct Announcement {
+        title: String,
+        started: u64,
+        counts: String,
+        time: f64,
+    }
+
+    let Some(counts) = counts else { return };
+    let id = egui::Id::unique("vectorcraft-job-progress-counts");
+    let started = started.to_bits();
+    let due = ctx.data_mut(|d| {
+        let last = d.get_temp_mut_or_default::<Option<Announcement>>(id);
+        let due = last
+            .as_ref()
+            .is_none_or(|last| last.title != title || last.started != started || (last.counts != counts && time - last.time >= COUNT_ANNOUNCE_EVERY));
+        if due {
+            *last = Some(Announcement { title: title.to_string(), started, counts: counts.to_string(), time });
+        }
+        due
+    });
+    if due {
+        announce(ctx, counts, Politeness::Polite);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -102,6 +149,24 @@ mod tests {
 
     use super::DELAY;
     use crate::{Services, VectorcraftApp, background};
+
+    #[test]
+    fn announce_counts_limits_changes_to_one_per_second() {
+        let ctx = crate::testing::ui_context();
+        let frame = |time, title, started, count| {
+            let raw = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| super::announce_counts(ui.ctx(), title, started, Some(count), time));
+            out.textures_delta.clear();
+            craft::ui::runtime::frame::take_output(&ctx).announcements
+        };
+        assert_eq!(frame(0.0, "Opening Pages.pdf", 0.0, "Page 2 of 40"), ["Page 2 of 40"]);
+        assert!(frame(0.125, "Opening Pages.pdf", 0.0, "Page 3 of 40").is_empty());
+        assert!(frame(0.5, "Opening Pages.pdf", 0.0, "Page 4 of 40").is_empty());
+        assert_eq!(frame(1.0, "Opening Pages.pdf", 0.0, "Page 5 of 40"), ["Page 5 of 40"]);
+        assert!(frame(2.0, "Opening Pages.pdf", 0.0, "Page 5 of 40").is_empty());
+        assert_eq!(frame(2.125, "Opening Other.pdf", 0.0, "Page 5 of 40"), ["Page 5 of 40"]);
+        assert_eq!(frame(2.25, "Opening Other.pdf", 2.0, "Page 5 of 40"), ["Page 5 of 40"]);
+    }
 
     /// An app whose background writer waits until `go` is set. Its clock stands still: a job is only
     /// old enough for its window after [`age`].
@@ -232,5 +297,52 @@ mod tests {
         let r = app.run("file.save", json!({"path": "/docs/c.vectorcraft"}));
         assert!(r.as_ref().is_ok_and(|r| r.get("background").is_none()), "{r:?}");
         assert!(app.background.jobs.is_empty() && !frame(&mut app, &ctx).contains("Saving"));
+    }
+
+    /// The window of a save stays away while an edit is under way: a tool pressed with no
+    /// interaction open (the Dimension tool's second point), then its preview. It shows between
+    /// the two, while the tool waits for its next click, and once the preview ends.
+    #[test]
+    fn the_window_waits_for_an_edit_on_the_canvas_to_end() {
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut app = app(go.clone());
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("file.save", json!({"path": "/docs/a.vectorcraft"})).unwrap();
+        age(&mut app);
+        app.select_tool("dimension");
+        let view = vectorcraft_engine::ViewInfo::default();
+        let pointer = |app: &mut VectorcraftApp, kind, x, y| crate::canvas::dispatch(app, &PointerEvent::new(kind, x, y), view);
+        // A new window measures itself unseen first.
+        let shows = |app: &mut VectorcraftApp| {
+            frame(app, &ctx);
+            frame(app, &ctx).contains("Saving a.vectorcraft")
+        };
+        pointer(&mut app, PointerKind::Down, 20.0, 20.0);
+        pointer(&mut app, PointerKind::Up, 20.0, 20.0);
+        pointer(&mut app, PointerKind::Down, 80.0, 20.0);
+        let pressed = (app.session.tool_busy(), app.session.pointer_held(), app.session.in_interaction());
+        let during_press = shows(&mut app);
+        pointer(&mut app, PointerKind::Up, 80.0, 20.0);
+        let between_clicks = shows(&mut app);
+        pointer(&mut app, PointerKind::Move, 50.0, 60.0);
+        let previewing = app.session.in_interaction();
+        let during_preview = shows(&mut app);
+        crate::menus::invoke(&mut app, "app.home", json!({}));
+        let covered = (crate::menus::home_covers_document(&app), app.session.in_interaction());
+        let on_home = shows(&mut app);
+        app.ui.home = None;
+        app.session.cancel_interaction().unwrap();
+        let after = shows(&mut app);
+        go.store(true, std::sync::atomic::Ordering::SeqCst);
+        background::wait_all(&mut app);
+        assert_eq!(pressed, (true, true, false), "the press opens no interaction");
+        assert!(previewing);
+        assert_eq!((during_press, during_preview), (false, false), "the window would block the input that ends the edit");
+        assert_eq!((between_clicks, after), (true, true), "it shows once no edit is under way");
+        assert_eq!(covered, (true, true), "Home covers the document with its preview open");
+        assert!(on_home, "Continue in Background leads back to the edit");
     }
 }

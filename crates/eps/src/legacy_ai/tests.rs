@@ -423,7 +423,7 @@ fn write_with(doc: &Document, o: LegacyAiOptions) -> LegacyAiOutput {
 
 /// `doc` as the prolog prints the file written from it with options `o`: without its layers that
 /// don't print, its type as its glyphs' outlines where the writer writes them (all type with
-/// [`LegacyAiOptions::outline_text`], else the type 8-bit text can't hold) and left out where it
+/// [`LegacyAiOptions::outline_text`], else the type text strings can't hold) and left out where it
 /// writes text objects, its
 /// hidden objects shown when `o` writes them visible, and its gradient fills and strokes painted
 /// in their first stop's color.
@@ -466,14 +466,20 @@ fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
         Node::group(vectorcraft_doc::NodeId(0), nodes)
     }
     fn plain(doc: &Document, nodes: &mut Vec<Arc<Node>>, o: &LegacyAiOptions, images: &mut std::collections::BTreeMap<String, ImageBlob>) {
+        // Type written as a text object prints its type path's fill and stroke alone.
         nodes.retain(|n| match &n.kind {
-            NodeKind::Text(t) => o.outline_text || !writable(doc, t),
+            NodeKind::Text(t) => o.outline_text || !writable(doc, t) || n.type_path_shape().is_some(),
             NodeKind::Layer { printable, .. } => *printable,
             _ => true,
         });
         for n in nodes {
             if let NodeKind::Text(t) = &n.kind {
-                *n = Arc::new(outlined(t, images));
+                let frame = n.type_path_shape().map(Arc::new);
+                *n = Arc::new(match (o.outline_text || !writable(doc, t), frame) {
+                    (true, Some(frame)) => Node::group(vectorcraft_doc::NodeId(0), vec![frame, Arc::new(outlined(t, images))]),
+                    (true, None) => outlined(t, images),
+                    (false, frame) => frame.map_or_else(|| outlined(t, images), |f| (*f).clone()),
+                });
             }
             let n = Arc::make_mut(n);
             if o.hidden == HiddenObjects::Visible && !matches!(n.kind, NodeKind::Layer { .. }) {
@@ -505,7 +511,8 @@ fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
 
 /// The legacy `.ai` `bytes` run as a PostScript program (VectorCraft's PostScript reader, with the
 /// file's prolog) draws as `doc`, written with options `o` (its first artboard the file's), prints
-/// ([`as_printed`]): the same art in the same places, in the same colours.
+/// ([`as_printed`]): the same art in the same places, in the same colours. Both are drawn in the
+/// color mode the program's page opens in, since a CMYK document draws its colors as inks.
 fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
     let text = String::from_utf8_lossy(bytes);
     let nums = |key: &str| -> Vec<f64> {
@@ -518,18 +525,21 @@ fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
     let board = doc.artboards[0].rect;
     let there = Rect::new(board.x0 + llx, board.y0 + top - ury, board.x0 + urx, board.y0 + top - lly);
     let scale = 300.0 / (urx - llx).max(ury - lly).max(1.0);
-    let want = vectorcraft_render::Renderer::new().render_region(&as_printed(doc, o), there, scale, true);
+    // Both the program and the expected artwork keep full black-and-white mask pixels hard.
+    let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), skip_templates: true, ..Default::default() };
+    let render = |d: &Document, r: Rect| vectorcraft_render::Renderer::new().render_region_with(d, r, scale, &opts);
+    let mut printed = as_printed(doc, o);
     let drew = match crate::import_with(bytes, false) {
         Ok(page) => {
             assert!(!page.preview, "read as its program");
-            vectorcraft_render::Renderer::new().render_region(&page.document, Rect::new(0.0, 0.0, urx - llx, ury - lly), scale, true)
+            printed.color_mode = page.document.color_mode;
+            render(&page.document, Rect::new(0.0, 0.0, urx - llx, ury - lly))
         }
         // A page that marks nothing (type alone): blank.
-        Err(e) if e.contains("draws nothing") => {
-            vectorcraft_render::Renderer::new().render_region(&Document::new(1.0, 1.0), Rect::new(0.0, 0.0, urx - llx, ury - lly), scale, true)
-        }
+        Err(e) if e.contains("draws nothing") => render(&Document::new(1.0, 1.0), Rect::new(0.0, 0.0, urx - llx, ury - lly)),
         Err(e) => panic!("the file doesn't run as PostScript: {e}"),
     };
+    let want = render(&printed, there);
     assert_eq!((drew.width, drew.height), (want.width, want.height));
     let differ = drew
         .pixels
@@ -1158,6 +1168,71 @@ fn image_masks_are_for_images_the_writer_draws_as_they_are() {
     assert!(writes_image_mask(&doc, &n));
     let big = colorized_image(&mut doc, (8193, 8193), vec![255; 8193 * 8193], &paint, (10.0, 10.0));
     assert!(!writes_image_mask(&doc, &big));
+}
+
+/// An opaque colorized image of black and white pixels is no image mask: it is written with its
+/// color over white in its pixels, which is how it draws, so no transparency warning comes with it.
+#[test]
+fn an_opaque_colorized_image_is_written_over_white() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.layers.clear();
+    let layer = doc.add_layer(Some("Art"));
+    let paint = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut n = colorized_image(&mut doc, (2, 1), vec![0, 255], &paint, (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    assert!(!writes_image_mask(&doc, &n));
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = write(&doc);
+    let text = String::from_utf8(out.bytes).unwrap();
+    let images = rasters(&text);
+    assert_eq!(images.len(), 1);
+    let xi = images[0].iter().find(|l| l.ends_with(" XI")).copied().unwrap_or_default();
+    assert!(xi.ends_with(" 0 0 2 1 2 1 8 3 0 0 0 0 XI"), "{xi}");
+    let data: Vec<&str> = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    assert_eq!(data.concat(), "FF0000FFFFFF");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
+/// An opaque colorized image in a CMYK color writes a midtone as the color at that tint, its inks
+/// scaled before the conversion to RGB, and paper for its white pixel.
+#[test]
+fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
+    let mut doc = Document::new(200.0, 100.0);
+    let color = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+    let mut n = colorized_image(&mut doc, (2, 1), vec![128, 255], &Paint::solid(color), (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, n).unwrap();
+    let out = write(&doc);
+    let text = String::from_utf8(out.bytes).unwrap();
+    let images = rasters(&text);
+    assert_eq!(images.len(), 1);
+    let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    let samples: Vec<u8> =
+        hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect();
+    let expected = color.tinted(127.0 / 255.0).to_rgb().map(|v| (v * 255.0).round() as u8);
+    assert_eq!(samples.len(), 6);
+    let close = (0..3).all(|c| samples[c].abs_diff(expected[c]) <= 1);
+    assert!(close, "{samples:?}, expected {expected:?}");
+    assert_eq!(samples[3..], [255; 3]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
+/// An opaque colorized image in a spot color is written in RGB, so the export warns that the
+/// spot color is left out.
+#[test]
+fn an_opaque_colorized_image_in_a_spot_color_warns_that_the_ink_is_left_out() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.layers.clear();
+    let layer = doc.add_layer(Some("Art"));
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    doc.swatches.push(vectorcraft_color::Swatch { name: "Spot Red".into(), paint: Paint::solid(red), global: true, spot: true });
+    let paint = Paint::Solid { color: red, swatch: Some("Spot Red".into()), tint: 1.0 };
+    let mut n = colorized_image(&mut doc, (2, 1), vec![0, 255], &paint, (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = write(&doc);
+    assert_eq!(out.warnings, [IMAGE_INK]);
 }
 
 #[test]
@@ -1962,6 +2037,59 @@ fn losses_are_warned() {
     assert!(matches!(&last.kind, NodeKind::Group { children, .. } if children.len() == 1), "{:?}", last.kind);
 }
 
+/// Fills, strokes, objects and layers at opacity 0 draw nothing, and the format has no opacity:
+/// none of them is painted (a path's own fill and stroke, an object in a group, the opaque art of
+/// a group at opacity 0, a layer's art), the opaque square beside them is, and the file prints as
+/// the canvas draws the document ([`write`] runs it).
+#[test]
+fn art_at_opacity_0_is_not_painted() {
+    let green = || Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), red(), Paint::None);
+    let mut items = shape(&mut doc, shapes::rectangle(Rect::new(60.0, 10.0, 90.0, 40.0)), green(), green());
+    for item in &mut items.appearance.items {
+        match item {
+            AppearanceItem::Fill(f) => f.opacity = 0.0,
+            AppearanceItem::Stroke(s) => s.opacity = 0.0,
+        }
+    }
+    let mut object = shape(&mut doc, shapes::rectangle(Rect::new(110.0, 10.0, 140.0, 40.0)), green(), Paint::None);
+    object.opacity = 0.0;
+    let group = Node::group(doc.alloc_id(), vec![Arc::new(object)]);
+    let opaque = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 50.0, 40.0, 80.0)), green(), Paint::None);
+    let mut clear_group = Node::group(doc.alloc_id(), vec![Arc::new(opaque)]);
+    clear_group.opacity = 0.0;
+    for n in [square, items, group, clear_group] {
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let clear = doc.add_layer(Some("Clear"));
+    let on_clear = shape(&mut doc, shapes::rectangle(Rect::new(160.0, 10.0, 190.0, 40.0)), green(), Paint::None);
+    doc.insert(Some(clear), usize::MAX, on_clear).unwrap();
+    if let Some(l) = doc.layers.iter_mut().find(|l| l.id == clear) {
+        Arc::make_mut(l).opacity = 0.0;
+    }
+    let text = String::from_utf8(write(&doc).bytes).unwrap();
+    assert!(text.contains("1 0 0 Xa\n"), "the opaque square is painted: {text}");
+    assert!(!text.contains("0 1 0 Xa") && !text.contains("0 1 0 XA"), "nothing at opacity 0 is painted: {text}");
+}
+
+/// A paint that isn't a color is written as a color, not black: a gradient as its stops' average
+/// color, a pattern and a gradient without stops as a middle gray.
+#[test]
+fn paints_that_are_not_colors_are_written_as_their_nearest_colors() {
+    let doc = Document::new(100.0, 100.0);
+    let w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+    let gradient = |stops| w.ink(&Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
+    let purple = gradient(vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))]);
+    assert!(
+        matches!(purple, encoding::Ink::Rgb(_, [r, g, b]) if (r - 0.5).abs() < 0.01 && g < 0.01 && (b - 0.5).abs() < 0.01),
+        "red and blue stops average to purple: {purple:?}"
+    );
+    assert_eq!(gradient(vec![]), encoding::Ink::Gray(0.5));
+    assert_eq!(w.ink(&Paint::Pattern { pattern: "none".into(), xf: Affine::IDENTITY }), encoding::Ink::Gray(0.5));
+}
+
 #[test]
 fn several_fills_and_odd_strokes_become_objects() {
     let mut doc = Document::new(100.0, 100.0);
@@ -2088,6 +2216,34 @@ fn type_is_written_as_text_objects() {
     assert!(!out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
 }
 
+/// Type whose font isn't available is written under that font's name, not the name of the fallback
+/// font that draws it. A family name without ASCII letters takes the fallback font's name.
+#[test]
+fn type_in_an_unavailable_font_names_that_font() {
+    let drawn = vectorcraft_text::FontDb::global().face("Nonexistent Sans Probe", "Bold").expect("a fallback font").postscript_name();
+    for (family, name) in [("Nonexistent Sans Probe", "NonexistentSansProbe-Bold"), ("不在書体", drawn.as_str())] {
+        let mut doc = typed();
+        let id = texts(&doc)[0].0.id;
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("type") };
+        (t.runs[0].style.font_family, t.runs[0].style.font_style) = (family.into(), "Bold".into());
+        let text = String::from_utf8(write(&doc).bytes).unwrap();
+        assert!(text.contains(&format!("\n/_{name} 18 ")), "{family}: {text}");
+        // The bundled fallback font is TrueType; the font that isn't available takes the file's encoding.
+        assert_eq!(text.contains(&format!("\n[/_{name}/{name} 0 0 1 TZ\n")), name != drawn, "{family}: {text}");
+    }
+}
+
+/// Accented Latin type in a font with a Chinese font's name that isn't installed is written in the
+/// file's encoding (`useDefault` 1), and reopens as the same characters, not as GBK.
+#[test]
+fn latin_type_in_an_unavailable_chinese_font_reopens_unchanged() {
+    let text = String::from_utf8(write(&typed_in("SimSun Unavailable Probe", "ÖÐÎÄ", |_| ())).bytes).unwrap();
+    assert!(text.contains("/_SimSunUnavailableProbe") && text.contains(" 0 0 1 TZ\n"), "{text}");
+    assert!(text.contains("(\\326\\320\\316\\304) Tx\n"), "{text}");
+    let back = crate::import(text.as_bytes()).unwrap().document;
+    assert_eq!(texts(&back).iter().map(|(_, t)| t.plain_text()).collect::<Vec<_>>(), ["ÖÐÎÄ"]);
+}
+
 /// A legacy `.ai` text object names a font, not a setting of its variation axes: type with
 /// Variable Font settings is written in the font's style, with the warning that they are left out.
 #[test]
@@ -2101,6 +2257,212 @@ fn variable_font_settings_are_warned_as_left_out() {
     let out = write(&doc);
     assert!(out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
     assert!(String::from_utf8(out.bytes).unwrap().contains("(H\\351llo \\2005\\r) Tx\n"), "still written as text");
+}
+
+/// Give the type path of text object `id` of `doc` the fills and strokes `ap`.
+fn paint_type_path(doc: &mut Document, id: vectorcraft_doc::NodeId, ap: Appearance) {
+    match doc.node_mut(id).map(|n| &mut n.kind) {
+        Some(NodeKind::Text(t)) => t.type_path_paint = Some(Box::new(ap)),
+        _ => panic!("no type {id:?}"),
+    }
+}
+
+/// The RGB of solid paint `p`, or None.
+fn rgb_of(p: &Paint) -> Option<[f32; 3]> {
+    match p {
+        Paint::Solid { color, .. } => Some(color.to_rgb()),
+        _ => None,
+    }
+}
+
+/// A type path's solid fill and plain stroke paint the frame or path of its text object (`f`, `s`,
+/// `b`, or `F`, `S`, `B` on an open path): read back, area type and type on a path keep them, the
+/// file prints them behind the characters ([`write`]), and point type has none.
+#[test]
+fn a_type_path_keeps_its_fill_and_stroke() {
+    let mut doc = typed();
+    let ids: Vec<_> = texts(&doc).iter().map(|(n, _)| n.id).collect();
+    let (yellow, blue) = (Color::rgb(1.0, 0.9, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    paint_type_path(&mut doc, ids[1], Appearance::basic(Paint::solid(yellow), Paint::solid(blue), 2.0));
+    let stroke_only =
+        Appearance { items: vec![AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(blue), 3.0))], ..Appearance::default() };
+    paint_type_path(&mut doc, ids[2], stroke_only);
+    let out = write(&doc);
+    let text = String::from_utf8(out.bytes.clone()).unwrap();
+    assert!(text.contains("\nb\nTP\n"), "the area's closed frame is filled and stroked: {text}");
+    assert!(text.contains("\nS\nTP\n"), "the open path is stroked: {text}");
+    let back = crate::import(&out.bytes).unwrap().document;
+    let read = texts(&back);
+    assert_eq!(read.len(), 3);
+    assert!(read[0].1.type_path_appearance().is_none(), "point type has no type path");
+    let area = read[1].1.type_path_appearance().unwrap_or_else(|| panic!("the area's frame lost its paint"));
+    let near = |a: Option<[f32; 3]>, b: Color| a.is_some_and(|a| a.iter().zip(b.to_rgb()).all(|(x, y)| (x - y).abs() < 2e-3));
+    assert!(near(rgb_of(&area.fill_paint()), yellow), "{area:?}");
+    assert!(near(rgb_of(&area.stroke_paint()), blue), "{area:?}");
+    assert!((area.stroke_width() - 2.0).abs() < 1e-6, "{area:?}");
+    let path = read[2].1.type_path_appearance().unwrap_or_else(|| panic!("the path lost its paint"));
+    assert!(path.fill().is_none(), "{path:?}");
+    assert!(near(rgb_of(&path.stroke_paint()), blue) && (path.stroke_width() - 3.0).abs() < 1e-6, "{path:?}");
+}
+
+/// A solid fill on a two-contour area frame survives as a separate compound path behind the type.
+#[test]
+fn a_compound_area_frame_keeps_both_painted_contours() {
+    let mut doc = typed();
+    let area = texts(&doc)[1].0.id;
+    let Some(NodeKind::Text(t)) = doc.node_mut(area).map(|n| &mut n.kind) else { panic!("area type is missing") };
+    let TextKind::Area { frame } = &mut t.kind else { panic!("expected area type") };
+    frame.subpaths.extend(shapes::rectangle(Rect::new(120.0, 0.0, 160.0, 50.0)).subpaths);
+    paint_type_path(&mut doc, area, Appearance::basic(red(), Paint::None, 0.0));
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    let back = crate::import(&out.bytes).unwrap().document;
+    let read = texts(&back);
+    let TextKind::Area { frame } = &read[1].1.kind else { panic!("expected area type after import") };
+    assert_eq!(frame.subpaths.len(), 1, "the text object still uses its first contour as its frame");
+    assert!(read[1].1.type_path_appearance().is_none(), "paint belongs to the separate compound path");
+    let mut painted_contours = 0;
+    back.walk(|n| {
+        if let NodeKind::Compound { children, .. } = &n.kind
+            && !n.appearance.fill_paint().is_none()
+        {
+            painted_contours += children.iter().filter_map(|c| c.path_data()).map(|p| p.subpaths.len()).sum::<usize>();
+            let [r, g, b] = n.appearance.fill_paint().color().expect("solid frame fill").to_rgb();
+            assert!(r > g && r > b, "the compound path keeps its red fill");
+        }
+    });
+    assert_eq!(painted_contours, 2, "both frame contours are painted after export and import");
+}
+
+/// A two-contour area frame whose only stroke has no width draws nothing, so no path is written
+/// for it beside the type.
+#[test]
+fn a_compound_area_frame_without_drawable_paint_writes_no_path() {
+    let mut doc = typed();
+    let area = texts(&doc)[1].0.id;
+    let Some(NodeKind::Text(t)) = doc.node_mut(area).map(|n| &mut n.kind) else { panic!("area type is missing") };
+    let TextKind::Area { frame } = &mut t.kind else { panic!("expected area type") };
+    frame.subpaths.extend(shapes::rectangle(Rect::new(120.0, 0.0, 160.0, 50.0)).subpaths);
+    paint_type_path(&mut doc, area, Appearance::basic(Paint::None, red(), 0.0));
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    let back = crate::import(&out.bytes).unwrap().document;
+    let mut shapes = 0;
+    back.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            shapes += 1;
+        }
+    });
+    assert_eq!(shapes, 0, "only the type objects come back");
+    assert_eq!(texts(&back).len(), texts(&doc).len());
+}
+
+/// A zero-width frame stroke stays absent after export and import, with or without a fill.
+#[test]
+fn zero_width_type_path_strokes_do_not_become_hairlines() {
+    let mut doc = typed();
+    let ids: Vec<_> = texts(&doc).iter().map(|(n, _)| n.id).collect();
+    paint_type_path(&mut doc, ids[1], Appearance::basic(red(), Paint::solid(Color::BLACK), 0.0));
+    paint_type_path(&mut doc, ids[2], Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0));
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    let back = crate::import(&out.bytes).unwrap().document;
+    let read = texts(&back);
+    let area = read[1].1.type_path_appearance().expect("the frame keeps its fill");
+    assert!(!area.fill_paint().is_none());
+    assert!(area.stroke_paint().is_none(), "a zero-width stroke must not become a hairline");
+    assert!(read[2].1.type_path_appearance().is_none(), "the unfilled path has no visible paint");
+}
+
+/// Attaching painted type to perspective suppresses both inline and separate frame paint,
+/// including when the characters are exported as outlines.
+#[test]
+fn perspective_type_does_not_export_its_stored_frame_paint() {
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(
+        GradientKind::Linear,
+        vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
+    ))));
+    for fill in [red(), gradient] {
+        for outline_text in [false, true] {
+            let mut doc = typed();
+            let ids: Vec<_> = texts(&doc).iter().skip(1).map(|(n, _)| n.id).collect();
+            for &id in &ids {
+                doc.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)));
+            }
+            let opts = LegacyAiOptions { outline_text, ..LegacyAiOptions::default() };
+            let before = export_legacy_ai(&doc, &opts).unwrap();
+            for &id in &ids {
+                paint_type_path(&mut doc, id, Appearance::basic(fill.clone(), Paint::solid(Color::BLACK), 2.0));
+                assert!(doc.node(id).unwrap().type_path_shape().is_none());
+            }
+            let after = export_legacy_ai(&doc, &opts).unwrap();
+            let before = crate::import(&before.bytes).unwrap().document;
+            let after = crate::import(&after.bytes).unwrap().document;
+            let paths = |doc: &Document| {
+                let mut count = 0;
+                doc.walk(|n| count += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+                count
+            };
+            assert_eq!(paths(&after), paths(&before), "stored frame paint must not add an unprojected path");
+            let read = texts(&after);
+            assert_eq!(read.len(), if outline_text { 0 } else { ids.len() + 1 }, "the type is written as text unless outlined");
+            assert!(read.iter().all(|(_, t)| t.type_path_appearance().is_none()), "no inline frame paint");
+        }
+    }
+}
+
+/// A type path's fill that a text object's frame can't hold (a gradient) is written as a path
+/// object of its own behind the text object, which prints it ([`write`]).
+#[test]
+fn a_type_path_gradient_is_written_as_a_path_behind_the_type() {
+    let mut doc = typed();
+    let area = texts(&doc)[1].0.id;
+    let g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::rgb(0.0, 0.6, 0.0)), GradientStop::new(1.0, Color::WHITE)]);
+    let fill = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    paint_type_path(&mut doc, area, Appearance::basic(fill, Paint::None, 0.0));
+    let paths = |d: &Document| {
+        let mut n = 0;
+        d.walk(|c| n += usize::from(matches!(c.kind, NodeKind::Path { .. })));
+        n
+    };
+    let back = crate::import(&write(&doc).bytes).unwrap().document;
+    assert_eq!(paths(&back), paths(&doc) + 1, "the frame's own path");
+    assert!(texts(&back)[1].1.type_path_appearance().is_none(), "the text object's frame is painted with nothing");
+}
+
+/// Hidden rows, row opacity, blend modes, row effects, and stack effects require a separate
+/// fallback path; none may become inline frame paint on the exported text object.
+#[test]
+fn type_path_appearance_guards_use_a_separate_fallback_path() {
+    for guard in ["hidden", "opacity", "blend", "row effect", "stack effect"] {
+        let mut doc = typed();
+        let area = texts(&doc)[1].0.id;
+        let mut ap = Appearance::basic(red(), Paint::None, 0.0);
+        let effect = vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 3}), visible: true };
+        match guard {
+            "hidden" => ap.fill_mut().unwrap().visible = false,
+            "opacity" => ap.fill_mut().unwrap().opacity = 0.4,
+            "blend" => ap.fill_mut().unwrap().blend = BlendMode::Multiply,
+            "row effect" => ap.fill_mut().unwrap().effects.push(effect),
+            "stack effect" => ap.effects.push(effect),
+            _ => panic!("unknown guard {guard}"),
+        }
+        paint_type_path(&mut doc, area, ap);
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        let text = String::from_utf8_lossy(&out.bytes);
+        assert!(text.contains("\nn\nTP\n"), "{guard}: the frame has no inline paint");
+        assert!(!text.contains("\nf\nTP\n"), "{guard}: no inline frame fill");
+        let back = crate::import(&out.bytes).unwrap().document;
+        assert!(texts(&back)[1].1.type_path_appearance().is_none(), "{guard}");
+        let mut paths = Vec::new();
+        back.walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                paths.push(n.appearance.fill_paint());
+            }
+        });
+        assert_eq!(paths.len(), 1, "{guard}: the fallback writes a separate path");
+        assert_eq!(paths[0].is_none(), guard == "hidden", "{guard}: hidden paint stays absent");
+        if matches!(guard, "opacity" | "blend") {
+            assert!(out.warnings.iter().any(|w| w == TRANSPARENCY), "{guard}: {:?}", out.warnings);
+        }
+    }
 }
 
 /// A legacy `.ai` text object has no Insert Aki (§15.4): type with Insert Aki Left or Right is
@@ -2615,6 +2977,235 @@ fn type_8_bit_text_cant_hold_and_type_asked_for_as_outlines_are_outlines() {
     assert!(!out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
 }
 
+/// A document with point type `t` in font family `family`.
+fn typed_in(family: &str, text: &str, change: impl FnOnce(&mut vectorcraft_doc::TextObject)) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let st = vectorcraft_doc::CharStyle { font_family: family.into(), ..style(12.0, red()) };
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 50.0), text, st);
+    change(&mut t);
+    let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    doc
+}
+
+/// Horizontal Japanese type is written as text in its font's Japanese form (`name-83pv-RKSJ-H`,
+/// specification §15.4.12), with é, which that encoding lacks, in the font's Windows-1252 form;
+/// it reads back as one run with its characters and paragraphs. 鍵 reads back with the
+/// variation selector that names the form of the glyph its code stands for, and is written the same
+/// with it.
+#[test]
+fn japanese_type_is_written_as_text_and_reads_back() {
+    let plain = typed_in("Missingmincho", "日本 key 鍵\nCafé", |_| ());
+    let out = write(&plain);
+    assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    let text = String::from_utf8(out.bytes.clone()).unwrap();
+    for needle in [
+        "%%DocumentFonts: Missingmincho-83pv-RKSJ-H\n%%+ Missingmincho\n",
+        "%%IncludeFont: Missingmincho-83pv-RKSJ-H\n",
+        "%AI3_BeginEncoding: _Missingmincho-83pv-RKSJ-H Missingmincho-83pv-RKSJ-H\n\
+         [/_Missingmincho-83pv-RKSJ-H/Missingmincho-83pv-RKSJ-H 0 1 0 TZ\n%AI3_EndEncoding AdobeType\n",
+        "(\\223\\372\\226{ key \\214\\256\\r) Tx\n",
+        "(Caf) Tx\n/_Missingmincho 12 9 3 Tf\n(\\351) Tx\n",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+    }
+    let imported = crate::import(&out.bytes).unwrap().document;
+    let back = texts(&imported);
+    assert_eq!(back.len(), 1);
+    assert_eq!((back[0].1.plain_text().as_str(), back[0].1.paragraph_count()), ("日本 key 鍵\u{e0100}\nCafé", 2));
+    let again = String::from_utf8(write(&imported).bytes).unwrap();
+    assert!(again.contains("(\\223\\372\\226{ key \\214\\256\\r) Tx\n"), "{again}");
+    assert_eq!(back[0].1.runs.len(), 1, "one font: {:?}", back[0].1.runs);
+    assert_eq!(back[0].1.runs[0].style.font_family, "Missingmincho");
+}
+
+/// Manual kerning stays with each character of Japanese type, across the switch to the font's
+/// Windows-1252 form, and a kanji and its variation selector stay in one run.
+#[test]
+fn japanese_type_keeps_its_manual_kerning() {
+    let kerned = typed_in("Missingmincho", "鍵é本鍵", |t| (t.runs[0].style.kerning, t.runs[0].style.kerning_before) = (Some(40.0), 20.0));
+    let imported = crate::import(&write(&kerned).bytes).unwrap().document;
+    let runs: Vec<_> = texts(&imported)[0].1.runs.iter().map(|r| (r.text.clone(), r.style.kerning, r.style.kerning_before)).collect();
+    assert_eq!(runs, [("鍵\u{e0100}".to_string(), Some(40.0), 20.0), ("é本鍵\u{e0100}".to_string(), Some(40.0), 0.0)]);
+    assert!(!write(&imported).warnings.iter().any(|w| w == TYPE), "written as text again");
+}
+
+/// A run split by kerning shares the missing font's Japanese encoding.
+#[test]
+fn japanese_type_with_greek_keeps_its_manual_kerning() {
+    let doc = typed_in("Missingmincho", "日Ω", |t| t.runs[0].style.kerning_before = 20.0);
+    let out = write(&doc);
+    assert!(!out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
+    let imported = crate::import(&out.bytes).unwrap().document;
+    let runs: Vec<_> = texts(&imported)[0].1.runs.iter().map(|r| (r.text.clone(), r.style.kerning_before)).collect();
+    assert_eq!(runs, [("日".to_string(), 20.0), ("Ω".to_string(), 0.0)]);
+    let again = write(&imported);
+    assert!(!again.warnings.iter().any(|w| w == TYPE), "{:?}", again.warnings);
+    assert_eq!(texts(&crate::import(&again.bytes).unwrap().document)[0].1.plain_text(), "日Ω");
+}
+
+/// Half-width kana, a tab, a yen sign and the characters ASCII codes stand for in the Japanese
+/// encoding read back from area type, whose `|` is in the font's Windows-1252 form.
+#[test]
+fn japanese_area_type_keeps_its_one_byte_characters() {
+    let doc = typed_in("Missingmincho", "ｱｲｳ\t¥100 ~|\\ …日本", |t| {
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 40.0)) };
+    });
+    let out = write(&doc);
+    let text = String::from_utf8_lossy(&out.bytes);
+    assert!(
+        text.contains(concat!(
+            "(\\261\\262\\263\\t\\\\100 ~) Tx\n",
+            "/_Missingmincho 12 9 3 Tf\n",
+            "(|) Tx\n",
+            "/_Missingmincho-83pv-RKSJ-H 12 9 3 Tf\n",
+            "(\\200 \\201c\\223\\372\\226{) Tx\n",
+        )),
+        "{text}"
+    );
+    let back = texts(&crate::import(&out.bytes).unwrap().document);
+    assert!(matches!(back[0].1.kind, TextKind::Area { .. }));
+    assert_eq!(back[0].1.plain_text(), "ｱｲｳ\t¥100 ~|\\ …日本");
+}
+
+/// Latin type in a font that isn't installed names that font, not the one it is drawn in.
+#[test]
+fn type_in_a_missing_font_names_that_font() {
+    let text = String::from_utf8(write(&typed_in("Missing Sans", "Latin", |_| ())).bytes).unwrap();
+    for needle in ["%%DocumentFonts: MissingSans\n", "\n/_MissingSans 12 9 3 Tf\n", "(Latin) Tx\n"] {
+        assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+    }
+}
+
+/// The PostScript name a file gives a font that isn't installed stays the same through a save, a
+/// reopen and another save, also when the family and style read from it don't give it back
+/// (`MissingkeptPS`, `Missingkept-Regular`).
+#[test]
+fn a_missing_font_keeps_its_postscript_name_through_a_reopen() {
+    let latin = |doc: &Document| String::from_utf8(write(doc).bytes).unwrap();
+    for (family, ps, kept) in [
+        ("MissingkeptPS", "MissingkeptPS", true),
+        ("Missingkept", "Missingkept", false),
+        ("Missingkept", "Missingkept-Regular", true),
+        ("Missingkept", "Missingkept-BoldMT", true),
+    ] {
+        for text in ["日本", "Latin"] {
+            let doc = typed_in(family, text, |t| t.runs[0].style.font_postscript = (family != ps).then(|| ps.into()));
+            let names = if text == "日本" { format!("%%DocumentFonts: {ps}-83pv-RKSJ-H\n") } else { format!("%%DocumentFonts: {ps}\n") };
+            let first = latin(&doc);
+            assert!(first.contains(&names), "missing {names:?} in\n{first}");
+            let back = crate::import(first.as_bytes()).unwrap().document;
+            let style = &texts(&back)[0].1.runs[0].style;
+            assert_eq!((style.font_family.as_str(), style.font_postscript.as_deref()), ("Missingkept", kept.then_some(ps)), "{ps}");
+            let again = latin(&back);
+            assert!(again.contains(&names), "missing {names:?} in\n{again}");
+        }
+    }
+}
+
+/// Type that keeps the name of a font that isn't installed, in the family and style of another
+/// font that is, names its own font, and its Japanese characters stay text when that other font
+/// lacks them. A kept name that the file can't name a font by, or that Variable Font settings
+/// replace, gives the installed font's name.
+#[test]
+fn a_kept_postscript_name_is_written_instead_of_the_installed_fonts() {
+    use vectorcraft_text::test_fonts::named_copy;
+    let family = "Keptlegacy Sans";
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(named_copy(false, (family, "Regular", "1.0", "KeptlegacySansRegular")).unwrap()), 1);
+    let named = |kept: &str, text: &str, axes: bool| {
+        let doc = typed_in(family, text, |t| {
+            t.runs[0].style.font_postscript = Some(kept.into());
+            if axes {
+                t.runs[0].style.font_axes.insert("wght".into(), 700.0);
+            }
+        });
+        let text = String::from_utf8(write(&doc).bytes).unwrap();
+        text.lines().find_map(|l| l.strip_prefix("%%DocumentFonts: ")).map(str::to_string)
+    };
+    assert_eq!(named("KeptlegacySans-Regular", "Latin", false).as_deref(), Some("KeptlegacySans-Regular"));
+    assert_eq!(named("KeptlegacySans-Regular", "日本", false).as_deref(), Some("KeptlegacySans-Regular-83pv-RKSJ-H"));
+    // 127 characters are the longest PostScript name: 114 with the `_` and `-83pv-RKSJ-H` written round it.
+    assert_eq!(named(&"K".repeat(114), "Latin", false), Some("K".repeat(114)));
+    let long = "K".repeat(115);
+    for (kept, axes) in [("Keptlegacy (Sans)", false), (&*long, false), ("KeptlegacySans-83pv-RKSJ-H", false), ("KeptlegacySans-Regular", true)] {
+        assert_eq!(named(kept, "Latin", axes).as_deref(), Some("KeptlegacySansRegular"), "{kept}");
+    }
+}
+
+/// An installed Japanese font is written by its own name for the characters it has.
+#[test]
+fn japanese_type_in_an_installed_font_reads_back_in_it() {
+    use vectorcraft_text::test_fonts::{REPEAT_MARK_FAMILY, repeat_mark_font};
+    vectorcraft_text::FontDb::global().add_font(repeat_mark_font().unwrap());
+    let out = write(&typed_in(REPEAT_MARK_FAMILY, "時々", |_| ()));
+    assert!(!out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
+    let text = String::from_utf8(out.bytes.clone()).unwrap();
+    assert!(text.contains("%%DocumentFonts: RepeattestSans-Regular-83pv-RKSJ-H\n"), "{text}");
+    assert!(text.contains(" 0 1 0 TZ\n%AI3_EndEncoding TrueType\n"), "{text}");
+    let back = texts(&crate::import(&out.bytes).unwrap().document);
+    assert_eq!(back[0].1.plain_text(), "時々");
+    assert_eq!(back[0].1.runs[0].style.font_family, REPEAT_MARK_FAMILY);
+    // 日 has no glyph in the font.
+    let out = write(&typed_in(REPEAT_MARK_FAMILY, "時日", |_| ()));
+    assert!(out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
+    assert!(!String::from_utf8_lossy(&out.bytes).contains(" To\n"));
+}
+
+/// Type stays outlines, with the warning, when the Japanese encoding lacks a character (髙) or the
+/// form a variation selector asks for (日 and U+E0100), when the encoding has the characters but
+/// the font isn't Japanese (Greek in a font that has it, or in one that isn't installed; 々 in a
+/// font without kana), and when the type is vertical.
+#[test]
+fn type_the_japanese_encoding_cant_hold_is_outlines() {
+    use vectorcraft_text::test_fonts::{RARE_REPEAT_MARK_FAMILY, rare_repeat_mark_font};
+    vectorcraft_text::FontDb::global().add_font(rare_repeat_mark_font().unwrap());
+    let latin = vectorcraft_doc::CharStyle::default().font_family;
+    for (family, text, vertical) in [
+        ("Missingmincho", "髙橋", false),
+        ("Missingmincho", "日\u{e0100}本", false),
+        (&latin, "Ωmega", false),
+        ("Missingmincho", "Ωmega", false),
+        (RARE_REPEAT_MARK_FAMILY, "々", false),
+        ("Missingmincho", "日本", true),
+    ] {
+        let doc = typed_in(family, text, |t| t.vertical = vertical);
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == TYPE), "{text} in {family}: {:?}", out.warnings);
+        assert!(!String::from_utf8_lossy(&out.bytes).contains(" To\n"), "{text} in {family}");
+    }
+}
+
+/// Mojikumi and Proportional Metrics give the warning that they are left out when the type is
+/// Japanese, and not when it is Latin, where they show nothing. Tsume and an East Asian glyph form
+/// change Latin type too, and give it in either.
+#[test]
+fn japanese_type_settings_are_warned_as_left_out() {
+    use vectorcraft_doc::{Burasagari, CharAlign, GlyphChoice, Kinsoku, KinsokuShoriType, LeadingModel, ParaStyle};
+    let warned = |doc: &Document| write(doc).warnings.iter().any(|w| w == TYPE_ATTRIBUTES);
+    let mojikumi = vectorcraft_doc::ParaStyle { mojikumi: vectorcraft_doc::Mojikumi::YakumonoHankaku, ..vectorcraft_doc::ParaStyle::default() };
+    assert!(warned(&typed_in("Missingmincho", "日本", |t| t.runs[0].style.proportional_metrics = true)));
+    assert!(warned(&typed_in("Missingmincho", "日本", |t| t.set_paragraph_styles(vec![mojikumi.clone()]))));
+    assert!(!warned(&typed_in("Missingmincho", "Latin", |t| t.set_paragraph_styles(vec![mojikumi.clone()]))));
+    assert!(warned(&typed_in("Missingmincho", "Latin", |t| t.runs[0].style.tsume = 50.0)));
+    assert!(warned(&typed_in("Missingmincho", "日本", |t| t.runs[0].style.glyph_form = vectorcraft_doc::GlyphForm::Traditional)));
+    assert!(warned(&typed_in("Missingmincho", "日本", |t| t.runs[0].style.char_align = CharAlign::EmBoxCenter)));
+    assert!(warned(&typed_in("Missingmincho", "日本", |t| {
+        t.runs[0].style.glyph_alternate = Some(GlyphChoice { ch: '日', gid: 42, font: "Missingmincho".into(), version: "1".into() });
+    })));
+    for para in [
+        ParaStyle { leading_model: LeadingModel::EmBoxTop, ..ParaStyle::default() },
+        ParaStyle { mojikumi_before_roman: Some(25), ..ParaStyle::default() },
+        ParaStyle { kinsoku: Kinsoku::None, ..ParaStyle::default() },
+        ParaStyle { kinsoku_type: KinsokuShoriType::PushInFirst, ..ParaStyle::default() },
+        ParaStyle { bunri_kinshi: true, ..ParaStyle::default() },
+        ParaStyle { burasagari: Burasagari::Standard, ..ParaStyle::default() },
+        ParaStyle { kurikaeshi_moji_shori: true, ..ParaStyle::default() },
+    ] {
+        assert!(warned(&typed_in("Missingmincho", "日本", |t| t.set_paragraph_styles(vec![para]))));
+    }
+}
+
 /// A legacy `.ai` text object has no character rotation: point type and area type with a rotated
 /// character between ordinary ones (turned either way, shifted off the baseline and scaled) are
 /// written as their outlines, with the warning, and read back as paths where the laid-out glyphs
@@ -2731,6 +3322,21 @@ fn with_hidden() -> Document {
         Arc::make_mut(l).visible = false;
     }
     doc
+}
+
+/// A hidden sublayer with nothing in it adds no hidden layer and no warning.
+#[test]
+fn an_empty_hidden_sublayer_needs_no_hidden_layer() {
+    let mut doc = sample();
+    let mut sub = Node::layer(doc.alloc_id(), "Empty", vectorcraft_doc::LayerColor::Preset(2));
+    sub.visible = false;
+    let holder = doc.layers[0].id;
+    let layers = write(&doc);
+    doc.insert(Some(holder), usize::MAX, sub).unwrap();
+    let out = write(&doc);
+    assert_eq!(out.warnings, layers.warnings);
+    let count = |bytes: &[u8]| crate::import(bytes).unwrap().document.layers.len();
+    assert_eq!(count(&out.bytes), count(&layers.bytes));
 }
 
 #[test]
@@ -2900,5 +3506,283 @@ fn graphs_the_records_cant_keep_are_written_as_their_art() {
             count
         };
         assert_eq!(paths(&read.document), paths(&doc), "{what}: the graph's art is kept");
+    }
+}
+
+/// A colorized image mask run as the program that prints it (as a PostScript printer, or a file
+/// placed in another, reads it) comes in colorized as it went out: the program paints it with
+/// `imagemask` in its color, and the PostScript reader brings that in as a grayscale image
+/// colorized by the color, with the overprint, not as an RGBA image in the color's display RGB.
+/// The program paints a spot color in its CMYK equivalent (`x`), as it fills a path in one, so
+/// that is the color that comes in.
+#[test]
+fn a_colorized_image_mask_run_as_its_program_keeps_its_color() {
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 0.5, 1.0, 0.0), swatch: Some("Spot Test".into()), tint: 1.0 };
+    for (paint, overprint) in [(Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)), false), (spot.clone(), true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        doc.layers.clear();
+        doc.swatches.push(vectorcraft_color::Swatch {
+            name: "Spot Test".into(),
+            paint: Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)),
+            global: true,
+            spot: true,
+        });
+        let layer = doc.add_layer(Some("Art"));
+        let mask: Vec<u8> = "1001011001101001".bytes().map(|b| if b == b'1' { 0 } else { 255 }).collect();
+        let mut bitmap = colorized_image(&mut doc, (8, 2), mask.clone(), &paint, (10.0, 10.0));
+        bitmap.extras_mut().colorize_overprint = overprint;
+        doc.insert(Some(layer), usize::MAX, bitmap).unwrap();
+        let out = write(&doc);
+        let page = crate::import_with(&out.bytes, false).unwrap();
+        assert!(!page.preview && page.warnings.is_empty(), "{:?}", page.warnings);
+        let mut found = vec![];
+        page.document.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                found.push((
+                    page.document.image_blob(im).and_then(ImageBlob::gray_source).is_some(),
+                    n.extras().colorize.as_deref().cloned(),
+                    n.colorize_overprints(),
+                ));
+            }
+        });
+        assert_eq!(found, [(true, Some(Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0))), overprint)]);
+    }
+}
+
+/// An earlier even-odd path cannot change the fill rule of an inline painted type frame.
+#[test]
+fn type_path_review_inline_fill_resets_inherited_rule() {
+    let mut doc = typed();
+    let area = texts(&doc)[1].0.id;
+    paint_type_path(&mut doc, area, Appearance::basic(red(), Paint::None, 0.0));
+    let layer = doc.layers[0].id;
+    let mut earlier = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(red(), Paint::None, 0.0));
+    let NodeKind::Path { rule, .. } = &mut earlier.kind else { panic!("the preceding artwork is a path") };
+    *rule = FillRule::EvenOdd;
+    doc.insert(Some(layer), 0, earlier).unwrap();
+    let output = String::from_utf8(write(&doc).bytes).unwrap();
+    let frame = output.split("1 To\n").nth(1).unwrap().split("TP\n").next().unwrap();
+    assert!(output.contains("1 XR"));
+    assert!(frame.contains("0 XR"), "{frame}");
+    assert!(frame.contains("\nf\n"));
+}
+
+/// Direct legacy export expands frame geometry effects and leaves editable type unpainted once.
+#[test]
+fn type_path_review_legacy_export_expands_frame_effects() {
+    let mut doc = typed();
+    let area = texts(&doc)[1].0.id;
+    let original = doc.node(area).unwrap().type_path_shape();
+    assert!(original.is_none());
+    let mut ap = Appearance::basic(red(), Paint::None, 0.0);
+    ap.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 12}), visible: true });
+    paint_type_path(&mut doc, area, ap);
+    let frame = doc.node(area).unwrap().type_path_shape().unwrap().geometric_bounds().unwrap();
+    let back = crate::import(&write(&doc).bytes).unwrap().document;
+    let mut red_bounds = None;
+    for layer in &back.layers {
+        layer.walk(&mut |n| {
+            if n.path_data().is_some() && rgb_of(&n.appearance.fill_paint()) == Some([1.0, 0.0, 0.0]) {
+                red_bounds = craft_geom::union_opt(red_bounds, n.geometric_bounds());
+            }
+        });
+    }
+    assert!(red_bounds.unwrap().width() > frame.width());
+    assert!(texts(&back)[1].1.type_path_paint.is_none());
+}
+
+/// Source alpha is scanned once per warped source, including after a failed source.
+#[test]
+fn opaque_warped_images_cache_alpha_and_reset_for_the_next_source() {
+    // GUARDS: each opaque warped piece rescanned all source pixels for transparency.
+    let mut doc = Document::new(400.0, 200.0);
+    let layer = doc.layers[0].id;
+    let paint = Paint::solid(Color::gray(1.0));
+    for (index, alpha) in [255, 96, 255].into_iter().enumerate() {
+        let mut photo = colorized_image(&mut doc, (16, 16), vec![0; 256], &paint, (10.0, 10.0));
+        photo.extras_mut().colorize_opaque = true;
+        if let NodeKind::Image(im) = &mut photo.kind {
+            im.key = format!("source-{index}");
+        }
+        let NodeKind::Image(im) = &photo.kind else { panic!("image") };
+        let mut png = vec![];
+        image::GrayAlphaImage::from_raw(16, 16, [0, alpha].repeat(256))
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        doc.images.insert(im.key.clone(), ImageBlob::png(png));
+        let warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, false);
+        doc.insert(Some(layer), usize::MAX, warped).unwrap();
+        if alpha == 96 {
+            let broken = colorized_image(&mut doc, (2, 1), vec![0, 255], &paint, (200.0, 10.0));
+            let NodeKind::Image(im) = &broken.kind else { panic!("image") };
+            doc.images.insert(im.key.clone(), ImageBlob::png(vec![1, 2, 3]));
+            doc.insert(Some(layer), usize::MAX, broken).unwrap();
+        }
+    }
+    super::writer::ALPHA_RUNS.with(|n| n.set(0));
+    let out = write(&doc);
+    assert_eq!(super::writer::ALPHA_RUNS.with(std::cell::Cell::get), 3, "one scan per consecutive source");
+    assert_eq!(out.warnings, [IMAGE_ALPHA, UNDECODED], "the broken source is reported and later sources still export");
+    assert!(rasters(std::str::from_utf8(&out.bytes).unwrap()).len() > 3, "each source has multiple pieces");
+}
+
+/// Flattening an opaque tint over white matches explicit RGB pixels of that tint and alpha.
+#[test]
+fn opaque_tint_alpha_flattens_after_rgb_conversion() {
+    // GUARDS: multiplying darkness by alpha before conversion changes nonlinear tint colors.
+    let color = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+    let samples = |doc: &Document| {
+        let text = String::from_utf8(write(doc).bytes).unwrap();
+        let images = rasters(&text);
+        assert_eq!(images.len(), 1);
+        let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+        hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect::<Vec<_>>()
+    };
+    for alpha in [0, 96, 255] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut node = colorized_image(&mut doc, (2, 1), vec![0, 128], &Paint::solid(color), (10.0, 10.0));
+        let NodeKind::Image(im) = &node.kind else { panic!("image") };
+        let key = im.key.clone();
+        let mut png = Vec::new();
+        image::GrayAlphaImage::from_raw(2, 1, vec![0, alpha, 128, alpha])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        doc.images.insert(key.clone(), ImageBlob::png(png));
+        node.extras_mut().colorize_opaque = true;
+        let id = node.id;
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        let actual = samples(&doc);
+        let rgba: Vec<_> = [255u8, 127]
+            .into_iter()
+            .flat_map(|dark| {
+                let [r, g, b] = color.tinted(f32::from(dark) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                [r, g, b, alpha]
+            })
+            .collect();
+        let mut png = Vec::new();
+        image::RgbaImage::from_raw(2, 1, rgba).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        doc.images.insert(key, ImageBlob::png(png));
+        doc.node_mut(id).unwrap().extras_mut().colorize = None;
+        let expected = samples(&doc);
+        assert_eq!(actual.len(), 6);
+        assert_eq!(actual, expected, "alpha {alpha}: tint pixels must flatten like explicit color pixels");
+    }
+}
+
+/// Baked frame strokes retain overprint through stroke-to-fill conversion.
+#[test]
+fn review6_baked_frame_preserves_printing() {
+    for overprint in [false, true] {
+        let mut doc = typed();
+        let id = texts(&doc)[1].0.id;
+        let mut ap = Appearance::basic(Paint::None, red(), 3.0);
+        ap.stroke_mut().unwrap().overprint = overprint;
+        ap.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 3}), visible: true });
+        paint_type_path(&mut doc, id, ap);
+        doc.node_mut(id).unwrap().locked = true;
+        let out = write_with(&doc, LegacyAiOptions { outline_text: true, ..LegacyAiOptions::default() });
+        let text = String::from_utf8(out.bytes).unwrap();
+        assert!(text.contains(&format!("\n{} O\n", u8::from(overprint))), "stroke conversion keeps overprint");
+    }
+}
+
+/// Fallback frame artwork preserves the effective lock before the following editable text.
+#[test]
+fn review6_baked_frame_preserves_lock() {
+    for locked in [false, true] {
+        let mut doc = typed();
+        let id = texts(&doc)[1].0.id;
+        let mut ap = Appearance::basic(red(), Paint::None, 0.0);
+        ap.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 3}), visible: true });
+        paint_type_path(&mut doc, id, ap);
+        doc.node_mut(id).unwrap().locked = locked;
+        let back = crate::import(&write(&doc).bytes).unwrap().document;
+        assert_eq!(texts(&back)[1].0.locked, locked);
+    }
+}
+
+/// The symbols and pattern tiles that a placed document's art uses are in that document, and the file
+/// holds them as their art.
+#[test]
+fn a_placed_documents_symbols_and_tiles_are_written() {
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    let frame = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let mut linked = Document::new(200.0, 100.0);
+    let cyan = shape(&mut linked, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None);
+    linked.patterns.push(vectorcraft_doc::PatternDef::new("Cyan", vec![Arc::new(cyan)]));
+    let disc = shape(&mut linked, shapes::rectangle(Rect::new(120.0, 20.0, 180.0, 80.0)), red(), Paint::None);
+    linked.symbols.push(vectorcraft_doc::Symbol { name: "Red".into(), art: Arc::new(disc), dynamic: false });
+    let tiled =
+        shape(&mut linked, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), vectorcraft_doc::pattern::pattern_paint("Cyan"), Paint::None);
+    let shown = Node::new(linked.alloc_id(), NodeKind::SymbolInstance { symbol: "Red".into(), xf: Affine::IDENTITY });
+    let art = Node::group(linked.alloc_id(), vec![Arc::new(tiled), Arc::new(shown)]);
+    let placed = PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("tiles.vectorcraft"),
+        key: "legacy-ai-tiles-and-symbols".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: frame.width(),
+        height: frame.height(),
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![48]);
+    prime(&placed, blob.bytes.clone(), (linked, art, frame));
+    let mut d = Document::new(200.0, 100.0);
+    d.images.insert(placed.key.clone(), blob);
+    let node = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+    d.insert(d.default_layer(), 0, node).unwrap();
+    let mut fills = vec![];
+    crate::import(&write(&d).bytes).unwrap().document.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { clipping: false, .. })
+            && let Some(color) = n.appearance.fill().and_then(|f| f.paint.color())
+            && !fills.contains(&color)
+        {
+            fills.push(color);
+        }
+    });
+    assert_eq!(fills, [Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(1.0, 0.0, 0.0)], "the tiles, then the symbol");
+}
+
+/// A foreign legacy file is checked against its printed page. Both process and spot
+/// image masks keep their editable color and layer, and the spot ink keeps its swatch.
+#[test]
+fn a_colorized_image_mask_from_another_app_comes_in_from_its_layers() {
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 0.5, 1.0, 0.0), swatch: Some("Spot Test".into()), tint: 1.0 };
+    for paint in [Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)), spot.clone()] {
+        let mut doc = Document::new(200.0, 100.0);
+        doc.layers.clear();
+        if paint == spot {
+            doc.swatches.push(vectorcraft_color::Swatch {
+                name: "Spot Test".into(),
+                paint: Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)),
+                global: true,
+                spot: true,
+            });
+        }
+        let layer = doc.add_layer(Some("Art"));
+        let mask: Vec<u8> = "1001011001101001".bytes().map(|b| if b == b'1' { 0 } else { 255 }).collect();
+        let bitmap = colorized_image(&mut doc, (8, 2), mask, &paint, (10.0, 10.0));
+        doc.insert(Some(layer), usize::MAX, bitmap).unwrap();
+        let text = String::from_utf8(write(&doc).bytes).unwrap();
+        let own = format!("%%DocumentSuppliedResources: procset {PROCSET}\n");
+        assert!(text.contains(&own), "{text}");
+        let read = crate::import(text.replace(&own, "").as_bytes()).unwrap();
+        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+        assert_eq!(read.document.layers.iter().map(|l| l.name.clone().unwrap_or_default()).collect::<Vec<_>>(), ["Art"]);
+        let mut found = vec![];
+        read.document.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                found.push((read.document.image_blob(im).and_then(ImageBlob::gray_source).is_some(), n.extras().colorize.as_deref().cloned()));
+            }
+        });
+        if paint == spot {
+            let swatch = read.document.swatch("Spot Test").unwrap();
+            assert!(swatch.spot && swatch.global);
+            assert_eq!(swatch.paint, Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)));
+        }
+        assert_eq!(found, [(true, Some(paint))]);
     }
 }

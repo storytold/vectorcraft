@@ -38,12 +38,12 @@
 //! given in the dialog the tool's `radius`, are off by default.
 
 use craft_geom::{BezPath, ParamCurve, Point};
+use craft_pathops::addons::pathtools::{SegmentCircle, circles_of_radius, circles_through};
 use kurbo::{CubicBez, ParamCurveNearest, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_pathops::addons::pathtools::{SegmentCircle, circles_of_radius, circles_through};
 
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// The tool's id.
 pub const ID: &str = "tangentCircle";
@@ -441,7 +441,8 @@ pub fn radius_circle(p: &Value, radius: f64) -> Option<Value> {
     if p.get("radius").and_then(Value::as_f64) == Some(radius) {
         let points = p.get("points")?;
         let [a, b, c] = points.as_array()?.as_slice() else { return None };
-        return [a, b, c].into_iter().all(|q| point_of(q).is_some()).then(|| json!({ "points": points }));
+        // The canvas may have become smaller since the click.
+        return crate::circle::circle_of(&[point_of(a)?, point_of(b)?, point_of(c)?]).map(|_| json!({ "points": points }));
     }
     let first = curve_of(p.get("first")?)?;
     // The second segment and at most one on either side of it.
@@ -622,7 +623,7 @@ impl Tool for TangentCircleTool {
                 // the tool (`notify`) to forget it.
                 let tol = cx.tol(DRAW_PX);
                 let Some(c) = self.found.take() else { return vec![] };
-                let Some(params) = circle_params(&c, tol) else { return vec![] };
+                let Some(mut params) = circle_params(&c, tol) else { return vec![] };
                 self.looked = false;
                 // Asked for: a click, not a drag (which set the radius), opens the radius dialog,
                 // which draws the circle. Until then the first segment stays picked, so Cancel
@@ -652,9 +653,17 @@ impl Tool for TangentCircleTool {
                     let ids: Vec<u64> = cx.selection.objects.iter().map(|id| id.0).collect();
                     commands.push(json!({ "command": "select.set", "params": { "ids": ids } }));
                 }
+                if !cx.select_new_art {
+                    params["select"] = json!(false);
+                }
                 commands.push(json!({ "command": CIRCLE, "params": params }));
                 // One undo step for the anchors and the circle, and none of them when a step fails.
-                vec![Action::Exec("command.batch".into(), json!({ "label": "Ellipse", "commands": commands })), Action::Notify(DRAWN.into())]
+                let mut actions = vec![Action::Exec("command.batch".into(), json!({ "label": "Ellipse", "commands": commands }))];
+                if !cx.select_new_art {
+                    actions.push(Action::Reselect(Box::new(DrawingSelection::new(cx.doc, cx.selection.clone()))));
+                }
+                actions.push(Action::Notify(DRAWN.into()));
+                actions
             }
             // The canvas sends a double-click after the second click's `Up`, which drew the circle.
             PointerKind::DoubleClick | PointerKind::TripleClick => vec![],

@@ -69,17 +69,23 @@ fn median_ms(runs: usize, mut f: impl FnMut()) -> f64 {
 /// Five measured runs follow one warmup; no filesystem or GPU window is involved.
 fn native_io(doc: &Document) -> Result<(), String> {
     for (label, compatible, preview) in [
-        ("default options", None, false),
-        ("PDF disabled", Some(false), false),
-        ("preview+gzip", None, true),
-        ("preview+gzip, PDF disabled", Some(false), true),
+        ("default options", None, None),
+        ("PDF and preview disabled", Some(false), Some(false)),
+        ("preview+gzip", None, Some(true)),
+        ("preview+gzip, PDF disabled", Some(false), Some(true)),
     ] {
         let mut session = vectorcraft_engine::Session::new();
         session.add_document(doc.clone(), None);
-        let mut params = json!({"format":"vectorcraft","modified":null,"preview":preview,"compress":preview});
+        let mut params = json!({"format":"vectorcraft","modified":null});
+        if let Some(value) = preview {
+            params["preview"] = json!(value);
+            params["compress"] = json!(value);
+        }
         if let Some(value) = compatible {
             params["pdfCompatible"] = json!(value);
         }
+        let expected_preview = preview.unwrap_or(true);
+        let expected_compression = preview.unwrap_or(session.prefs.use_compression);
         let (mut saves, mut opens) = (Vec::new(), Vec::new());
         let (mut size, mut has_pdf, mut compressed) = (0, false, false);
         for run in 0..6 {
@@ -94,7 +100,7 @@ fn native_io(doc: &Document) -> Result<(), String> {
                 return Err("native save ignored the explicit PDF opt-out".into());
             }
             compressed = vectorcraft_format::is_compressed(&bytes);
-            if compressed != preview || vectorcraft_format::preview(&bytes).is_some() != preview {
+            if compressed != expected_compression || vectorcraft_format::preview(&bytes).is_some() != expected_preview {
                 return Err("native save did not apply the requested preview/compression options".into());
             }
             let args = json!({"name":"perf.vectorcraft","dataBase64":data});
@@ -119,13 +125,27 @@ fn native_io(doc: &Document) -> Result<(), String> {
     Ok(())
 }
 
+/// The text of the `/proc` file at `path`. It is None when the system has no such file, and also
+/// when the file can't be read, which a message on `log` (stderr) then says.
+#[cfg(not(windows))]
+fn read_proc(path: &str, log: &mut impl std::io::Write) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            let _ = writeln!(log, "vectorcraft-cli: can't read {path}: {e}");
+            None
+        }
+    }
+}
+
 /// 1-minute load average (macOS / Linux), if available.
 #[cfg(not(windows))]
 fn load_average() -> Option<f64> {
     let out = std::process::Command::new("sysctl").args(["-n", "vm.loadavg"]).output().ok().filter(|o| o.status.success());
     let text = match out {
         Some(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        None => std::fs::read_to_string("/proc/loadavg").ok()?,
+        None => read_proc("/proc/loadavg", &mut std::io::stderr())?,
     };
     text.split_whitespace().map(|t| t.trim_matches(|c| c == '{' || c == '}')).find_map(|t| t.parse().ok())
 }
@@ -201,7 +221,7 @@ fn edit_drags(n: usize) -> Result<(f64, f64), String> {
 fn rss_mb() -> Option<(f64, Option<f64>)> {
     let pid = std::process::id().to_string();
     let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid]).output().ok().filter(|o| o.status.success())?;
-    let peak = std::fs::read_to_string("/proc/self/status").ok().and_then(|status| vm_hwm_mb(&status));
+    let peak = read_proc("/proc/self/status", &mut std::io::stderr()).and_then(|status| vm_hwm_mb(&status));
     String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok().map(|kb| (kb / 1024.0, peak))
 }
 
@@ -267,7 +287,7 @@ fn pointing(n: usize, rows: &mut Vec<(String, f64)>) -> Result<(), String> {
     let view_rect = Rect::new(0.0, 0.0, 1600.0, 1200.0);
     rows.push((
         format!("smart guide targets in view ({n} paths)"),
-        median_ms(5, || drop(vectorcraft_engine::tools::guides::Targets::collect(&doc, &[], Some(view_rect)))),
+        median_ms(5, || drop(vectorcraft_engine::tools::guides::Targets::collect(&*doc, &[], Some(view_rect)))),
     ));
     // Adding one more object to a selection of half the document: the command a shift-click ends
     // in, without the pointer handling and hit test before it.
@@ -659,6 +679,32 @@ mod tests {
             panic!("rss_mb gave no memory reading");
         };
         assert!(peak.is_some_and(|peak| peak > held - 16.0), "holding 64 MB: {held:.1} MB, after freeing it: {now:.1} MB, peak {peak:?}");
+    }
+
+    /// A missing file gives no message. One that can't be read as text gives None and a message
+    /// that names it, and still None when the message can't be written.
+    #[cfg(not(windows))]
+    #[test]
+    fn an_unreadable_system_file_is_reported_and_a_missing_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loadavg");
+        let path = path.to_str().unwrap();
+        let mut log = vec![];
+        assert_eq!(read_proc(path, &mut log), None);
+        assert!(log.is_empty(), "{}", String::from_utf8_lossy(&log));
+
+        std::fs::write(path, [0xff]).unwrap();
+        assert_eq!(read_proc(path, &mut log), None);
+        let text = String::from_utf8_lossy(&log);
+        assert!(text.starts_with(&format!("vectorcraft-cli: can't read {path}: ")), "{text}");
+        // An empty slice takes no bytes: every write to it fails.
+        let mut full: &mut [u8] = &mut [];
+        assert_eq!(read_proc(path, &mut full), None);
+
+        std::fs::write(path, "0.52 0.58 0.59 1/467 12345\n").unwrap();
+        log.clear();
+        assert_eq!(read_proc(path, &mut log).as_deref(), Some("0.52 0.58 0.59 1/467 12345\n"));
+        assert!(log.is_empty(), "{}", String::from_utf8_lossy(&log));
     }
 
     /// `vm_hwm_mb` reads the peak resident set size from the `VmHWM` line of a status text that

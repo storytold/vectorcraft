@@ -29,6 +29,9 @@ const CMD: &str = "livePaint.gapOptions";
 const WRONG_DOCUMENT: &str = "Gap Options can only be applied in the document this dialog was opened for.";
 /// The undo step the preview and OK make.
 const PREVIEW_LABEL: &str = "Gap Options";
+/// The status when the previewed options apply but the gap search passes its work limit, so the
+/// preview shows only some of the gaps.
+const GAPS_LIMITED: &str = "Live Paint: the paths have too many segments or pieces to show every gap";
 
 /// Paint Stops At: (value, label).
 const SIZES: [(&str, &str); 4] = [("small", "Small Gaps"), ("medium", "Medium Gaps"), ("large", "Large Gaps"), ("custom", "Custom")];
@@ -66,17 +69,21 @@ impl Open {
     }
 }
 
+/// Live Paint groups in the current object selection.
+fn selected_groups(active: &vectorcraft_engine::DocState) -> impl Iterator<Item = u64> + '_ {
+    active.selection.objects.iter().filter(|id| active.doc.node(**id).is_some_and(vectorcraft_tools::builder::is_live_paint)).map(|id| id.0)
+}
+
+/// Whether the menu can open Gap Options.
+pub(crate) fn can_open(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|active| selected_groups(active).next().is_some())
+}
+
 /// Open Gap Options on the selected Live Paint groups, filled in from the first one's options.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let active = app.session.active().ok_or("select a Live Paint group")?;
     let (document, reverts) = (active.uid, active.reverts);
-    let groups: Vec<u64> = active
-        .selection
-        .objects
-        .iter()
-        .filter(|id| active.doc.node(**id).is_some_and(vectorcraft_tools::builder::is_live_paint))
-        .map(|id| id.0)
-        .collect();
+    let groups: Vec<u64> = selected_groups(active).collect();
     let Some(&first) = groups.first() else { return Err("select a Live Paint group".into()) };
     let info = app.session.execute("livePaint.info", &json!({ "group": first })).map_err(|e| e.to_string())?;
     let o = &info["gapOptions"];
@@ -195,7 +202,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let ran = open.preview.run(app, on, PREVIEW_LABEL, CMD, &params);
     app.object_dialogs.gaps = Some(open);
     let found = match ran {
-        Some(Ok(done)) => Some(done["gaps"].clone()),
+        Some(Ok(done)) => {
+            if done["gapsLimited"].as_bool() == Some(true) {
+                app.status(GAPS_LIMITED);
+            }
+            Some(done["gaps"].clone())
+        }
         Some(Err(e)) => {
             app.status(e);
             // The failed preview rolled the groups back, so the gaps an earlier one found are gone too.
@@ -385,13 +397,23 @@ mod tests {
 
     #[test]
     fn the_menu_item_opens_gap_options_which_preview_the_gaps_and_ok_keeps_them() {
+        let available = |app: &VectorcraftApp| {
+            crate::menus::menu_entries(app)
+                .into_iter()
+                .find(|row| row.command.as_deref() == Some("ui.livePaintGapOptions"))
+                .expect("the Object menu's Gap Options entry")
+                .enabled
+        };
         let mut app = app();
+        assert!(!available(&app), "Gap Options is disabled without a Live Paint group");
         let anchors = [(0, 0), (100, 0), (100, 100), (0, 100), (0, 2)].map(|(x, y)| json!({"x": x, "y": y}));
         let p = app.run("path.create", json!({ "anchors": anchors })).unwrap();
         app.run("select.set", json!({"ids": [p["id"]]})).unwrap();
         // Without a Live Paint group the dialog does not open.
+        assert!(!available(&app), "a plain path cannot open Gap Options");
         assert!(app.run("ui.livePaintGapOptions", json!({})).is_err());
         let g = app.run("livePaint.make", json!({})).unwrap()["id"].as_u64().unwrap();
+        assert!(available(&app), "a selected Live Paint group enables Gap Options");
         // Object › Live Paint › Gap Options… runs the command that opens the dialog.
         let tree = crate::menus::menu_tree();
         let (_, object) = tree.iter().find(|(t, _)| *t == "Object").unwrap();
@@ -535,6 +557,31 @@ mod tests {
         set(&app, "custom", json!(100.0)).unwrap();
         pump_all(&mut app);
         assert!(overlays(&app).is_empty(), "{:?}", overlays(&app));
+    }
+
+    /// A preview that applies while the gap search passes its work limit says in the status bar
+    /// that the preview shows only some of the gaps.
+    #[test]
+    fn a_preview_past_the_gap_search_limit_says_so() {
+        let mut app = app();
+        app.run("paint.setFill", json!({"none": true})).unwrap();
+        // 80 circles a hair apart and a line that stops 0.04 pt short of the outermost one.
+        let mut ids: Vec<Value> = (0..80)
+            .map(|i| {
+                let r = 10.0 + f64::from(i) * 0.0001;
+                app.run("shape.ellipse", json!({"x": 100.0 - r, "y": 100.0 - r, "width": 2.0 * r, "height": 2.0 * r})).unwrap()["id"].clone()
+            })
+            .collect();
+        let x = 100.0 + 10.0 + 79.0 * 0.0001 + 0.04;
+        ids.push(app.run("shape.line", json!({"x1": x, "y1": 100.0, "x2": 120.0, "y2": 100.0})).unwrap()["id"].clone());
+        app.run("select.set", json!({ "ids": ids })).unwrap();
+        app.run("livePaint.make", json!({})).unwrap();
+        app.run("ui.livePaintGapOptions", json!({})).unwrap();
+        set(&app, "size", json!("custom")).unwrap();
+        set(&app, "custom", json!(0.05)).unwrap();
+        set(&app, "preview", json!(true)).unwrap();
+        pump_all(&mut app);
+        assert_eq!(app.ui.status, GAPS_LIMITED);
     }
 
     /// With Preview on, a Gap Preview Color with an alpha part is not previewed: the group keeps

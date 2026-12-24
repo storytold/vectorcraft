@@ -227,35 +227,26 @@ fn shift_changes_a_paint_that_has_no_form_in_between() {
     assert!(f.paint.color().is_some_and(|c| c.to_rgb()[0] > 0.99), "{:?}", f.paint);
 }
 
-/// A style name the document has no style for (the Styler's style from another document, or one
-/// since renamed or deleted) moves the fill toward the document's first style after the default
-/// one, as no name does, and the stain's amount stays.
+/// Shift with the Symbol Styler and no style chosen, or a style name the document has no style for
+/// (the Styler's style from another document, or one since renamed or deleted), is an error and
+/// leaves the stain as it is.
 #[test]
-fn the_styler_takes_the_first_style_for_a_name_the_document_lacks() {
-    use vectorcraft_color::{Color, Paint};
-    let styled = |style: Option<&str>| {
+fn shift_with_the_styler_needs_a_style_the_document_has() {
+    for (style, want) in
+        [(None, "no graphic style chosen: select one in the Graphic Styles panel"), (Some("No Such Style"), "unknown graphic style `No Such Style`")]
+    {
         let mut s = session();
-        let a = dot(&mut s, 100.0, 150.0);
-        s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
-        s.select(|_, sel| sel.clear()).unwrap();
+        dot(&mut s, 100.0, 150.0);
         adjust(&mut s, json!({"tool": "stain", "points": [[100, 150]], "radius": 5, "intensity": 10, "color": "#ff0000"}));
         let mut p = json!({"tool": "style", "points": [[100, 150]], "radius": 5, "intensity": 10, "shift": true});
         if let Some(n) = style {
             p["style"] = json!(n);
         }
-        let stained = node(&s, a).appearance.fill().map(|f| f.opacity);
-        adjust(&mut s, p);
-        let f = node(&s, a).appearance.fill().cloned().unwrap();
-        assert_eq!(Some(f.opacity), stained, "the amount stays");
-        let first = s.doc().unwrap().doc.graphic_styles[1].appearance.fill_paint();
-        (f.paint, first)
-    };
-    let (missing, first) = styled(Some("No Such Style"));
-    let (none, _) = styled(None);
-    assert_eq!(missing, none);
-    // The paint is the first style's, not the active fill color.
-    assert_eq!(none, first);
-    assert_ne!(none, Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
+        let before = state(&s);
+        let r = s.execute("symbol.adjust", &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{style:?}: {r:?}");
+        assert!(state(&s) == before, "{style:?} changed the document");
+    }
 }
 
 /// A `shift` that is not true, false or null is refused and changes nothing.

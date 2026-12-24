@@ -2,6 +2,9 @@
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 
+use crate::guides::level::LevelTurn;
+use crate::guides::ticks::TickSnap;
+
 /// The 8 handles, clockwise from top-left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handle {
@@ -120,6 +123,33 @@ pub fn rotate_for_drag(center: Point, from: Point, to: Point, snap: bool) -> (Af
         a = (a / step).round() * step;
     }
     (Affine::translate(center.to_vec2()) * Affine::rotate(a) * Affine::translate(-center.to_vec2()), -a.to_degrees())
+}
+
+/// [`rotate_for_drag`] that snaps to the angle ticks ([`crate::guides::ticks`]): without `snap`
+/// (Shift's 45° steps), a turn whose pointer lies near enough to a 5° tick by `ticks`
+/// ([`TickSnap::turn`]) takes that tick's turn. [`TickSnap::NONE`], as
+/// [`TickSnap::rotation`] gives with the ticks off, snaps to none. A turn near enough to a level
+/// of `level` ([`LevelTurn::turn`]) takes that level's turn first.
+pub(crate) fn rotate_for_drag_ticked(
+    center: Point,
+    from: Point,
+    to: Point,
+    snap: bool,
+    ticks: TickSnap,
+    level: Option<LevelTurn<'_>>,
+) -> (Affine, f64) {
+    let (a, deg) = rotate_for_drag(center, from, to, snap);
+    if snap {
+        return (a, deg);
+    }
+    let radius = (to - center).hypot();
+    match level.and_then(|l| l.turn(deg, radius)).or_else(|| ticks.turn(deg, radius)) {
+        Some(tick) => {
+            let a = (0.0 - tick).to_radians();
+            (Affine::translate(center.to_vec2()) * Affine::rotate(a) * Affine::translate(-center.to_vec2()), -a.to_degrees())
+        }
+        None => (a, deg),
+    }
 }
 
 /// Move constrained to 45° multiples when `shift`, counted from `base` degrees (General ›

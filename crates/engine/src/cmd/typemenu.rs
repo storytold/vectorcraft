@@ -2,6 +2,7 @@
 //! Options, Dynamic Text, Fill with Placeholder Text, Insert Special/Whitespace/Break characters)
 //! and the text commands of the Edit menu (Find and Replace, Find Next, Paste without Formatting).
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use craft_geom::{Affine, Rect, shapes};
@@ -9,10 +10,11 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun};
 
 use super::object::choice;
+use super::textedit::CharChange;
 use super::threads::ThreadIndex;
 use super::typecmd::{area_text, block_gaps, needed_room, refresh_bounds};
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, index_opt,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, index_opt, named_id,
     named_ids, number_or, object_param, switch_or, targets, text_param,
 };
 
@@ -23,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Case",
             ["Type", "Change Case"],
             None,
-            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?} → {ids}",
+            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused), selectedText?: {id, start, end}|{ids} (the journal records the Type tool's selection here, for a replay)} change the case of the named type. Without ids, id, start and end: of the characters the Type tool has selected, which stay selected, or of every frame of the story after Select All in threaded text, and with no characters selected of the selected type objects → {ids, end? (with a range: where the changed characters end)}",
             has_selection,
             change_case
         ),
@@ -41,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Area Type",
             ["Type"],
             None,
-            "{ids?|id?} point type → area type framed by its current layout bounds → {ids}",
+            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
             |s| has_selected_text_kind(s, |kind| matches!(kind, TextKind::Point), "select point type"),
             to_area
         ),
@@ -113,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Character",
             ["Type"],
             None,
-            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph",
+            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), font?: font family of the inserted text (default: the font of the text it goes into; without `style`, its closest style to that text's), style?: font style of the inserted text, ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. The inserted text takes the size, color and other formatting of the text it goes into, whatever `font` is. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph → {ids, warning?: text (the font or style isn't available: the inserted text is drawn in the fallback font or the family's closest style)}",
             has_selection,
             insert_char
         ),
@@ -198,18 +200,41 @@ fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
 }
 
-/// Rewrite every run of the given text objects with `f(run text, state)`. When no run changes, the
-/// document and its undo history stay as they are.
-fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], f: impl Fn(&str, &mut S) -> String) -> Result<usize> {
+/// Rewrite every run of the given text objects with `f(run text, its byte offset in the text
+/// object, state)`. The state starts afresh for each object, except that a frame given right after
+/// the frame before it in a threaded story goes on with that frame's state, so the frames of a story
+/// in thread order read as one text (#8521). `before`, the text read ahead of the first object, sets
+/// the state it starts with and is not rewritten. When no run changes, the document and its undo
+/// history stay as they are.
+fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], before: &str, f: impl Fn(&str, usize, &mut S) -> String) -> Result<usize> {
     super::overprint::edit_counted(s, label, |d| {
         let mut changed = 0;
+        let mut st = S::default();
+        f(before, 0, &mut st);
+        // Rewriting runs leaves the threads and the kinds of type as they are. The first object
+        // follows none, so only the stories of the others are looked up.
+        let links = match ids {
+            [_, rest @ ..] if !rest.is_empty() => super::threads::story_links(d, rest),
+            _ => Default::default(),
+        };
+        let mut last: Option<NodeId> = None;
         for id in ids {
+            let follows = last.is_none_or(|l| links.contains(&(l, *id)));
+            last = Some(*id);
+            if !follows {
+                st = S::default();
+            }
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
-            let mut st = S::default();
             let mut any = false;
-            // Inline graphics are art, not characters to rewrite.
-            for r in t.runs.iter_mut().filter(|r| r.inline.is_none()) {
-                let n = f(&r.text, &mut st);
+            let mut at = 0;
+            for r in t.runs.iter_mut() {
+                let start = at;
+                at += r.text.len();
+                // Inline graphics are art, not characters to rewrite.
+                if r.inline.is_some() {
+                    continue;
+                }
+                let n = f(&r.text, start, &mut st);
                 if n != r.text {
                     r.text = n;
                     any = true;
@@ -248,34 +273,76 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
     if !["upper", "uppercase", "lower", "lowercase", "title", "sentence"].contains(&case.as_str()) {
         return Err(bad(C, "case must be upper|lower|title|sentence"));
     }
+    let (named, kept) = case_text(s, p, C)?;
+    let p = named.as_ref().unwrap_or(p);
     let ids = texts(s, p, C)?;
-    edit_runs::<CaseState>(s, "Change Case", &ids, |text, st| {
+    // With `start`/`end` (the characters the Type tool selects) only those characters change; title
+    // and sentence case still read the words and sentences around them, in the frames of its
+    // threaded story before this one too (#8521). With a range the result's `end` is where the
+    // changed characters end now: a case can be longer or shorter in bytes (`ſ` upper case is `S`),
+    // and only those characters count, not the text a threaded story flows into or out of the frame.
+    let mut before = String::new();
+    let range = match super::typecmd::TextRange::parse(p, C)? {
+        None => None,
+        Some(range) => {
+            let [id] = ids[..] else { return Err(bad(C, "`start` and `end` take one text object")) };
+            let doc = &s.doc()?.doc;
+            let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind) else { return Err(bad(C, "no text objects selected")) };
+            for frame in doc.story_of(id).into_iter().take_while(|f| *f != id) {
+                if let Some(NodeKind::Text(f)) = doc.node(frame).map(|n| &n.kind) {
+                    f.runs.iter().filter(|r| r.inline.is_none()).for_each(|r| before.push_str(&r.text));
+                }
+            }
+            let (a, b) = range.bytes(t);
+            // An offset inside a character would change that character only in part.
+            let text: String = t.runs.iter().map(|r| r.text.as_str()).collect();
+            if !text.is_char_boundary(a) || !text.is_char_boundary(b) {
+                return Err(bad(C, "`start` and `end` must not fall inside a character"));
+            }
+            Some((a, b))
+        }
+    };
+    // The first call reads `before`, which only sets the state.
+    let seeding = std::cell::Cell::new(true);
+    let grown = std::cell::Cell::new(0isize);
+    edit_runs::<CaseState>(s, "Change Case", &ids, &before, |text, start, st| {
+        let seed = seeding.replace(false);
         if !st.started {
             st.started = true;
             st.sentence = true;
         }
         let mut out = String::with_capacity(text.len());
-        for c in text.chars() {
+        for (i, c) in text.char_indices() {
+            let changes = !seed && range.is_none_or(|(a, b)| (a..b).contains(&(start + i)));
+            let mut put = |cased: &mut dyn Iterator<Item = char>| {
+                if changes {
+                    let was = out.len();
+                    out.extend(cased);
+                    grown.set(grown.get() + (out.len() - was) as isize - c.len_utf8() as isize);
+                } else {
+                    out.push(c);
+                }
+            };
             match case.as_str() {
-                "upper" | "uppercase" => out.extend(c.to_uppercase()),
-                "lower" | "lowercase" => out.extend(c.to_lowercase()),
+                "upper" | "uppercase" => put(&mut c.to_uppercase()),
+                "lower" | "lowercase" => put(&mut c.to_lowercase()),
                 "title" => {
                     if capitalizes(c) && st.prev.is_none_or(|p| p.is_whitespace() || matches!(p, '-' | '(' | '"' | '“' | '/')) {
-                        out.extend(c.to_uppercase())
+                        put(&mut c.to_uppercase())
                     } else {
-                        out.extend(c.to_lowercase())
+                        put(&mut c.to_lowercase())
                     }
                 }
                 _ => {
                     if c.is_alphabetic() && st.sentence {
                         if capitalizes(c) {
-                            out.extend(c.to_uppercase());
+                            put(&mut c.to_uppercase());
                         } else {
-                            out.extend(c.to_lowercase());
+                            put(&mut c.to_lowercase());
                         }
                         st.sentence = false;
                     } else {
-                        out.extend(c.to_lowercase());
+                        put(&mut c.to_lowercase());
                     }
                     if matches!(c, '.' | '!' | '?' | '\n') {
                         st.sentence = true;
@@ -286,7 +353,70 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
         }
         out
     })?;
-    Ok(ids_json(&ids))
+    let mut out = ids_json(&ids);
+    if let Some((start, end)) = range {
+        let end = end.saturating_add_signed(grown.get());
+        out["end"] = json!(end);
+        if let Some(kept) = kept {
+            super::panelcmds::keep_changed_selection(s, kept.frame, kept.before + start, end.saturating_sub(start), kept.backward)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The Type tool's selection that Change Case changes and selects again.
+struct CaseSelection {
+    frame: NodeId,
+    /// The bytes of the story's text in the frames before `frame`.
+    before: usize,
+    /// The anchor is at the end of the selection.
+    backward: bool,
+}
+
+/// The type a Change Case call that names no `ids`, `id`, `start` or `end` changes, as the params that
+/// name it: `selectedText` (a replay of the journal), else the characters the Type tool has selected,
+/// or every frame of the story after Select All in threaded text. `None` leaves it to the call's own
+/// params, or to the selected objects. The journal records the Type tool's selection as `selectedText`,
+/// so a replay changes the same characters; an action leaves it out (`REPLAY_ONLY`). With selected
+/// characters, the selection to keep comes second.
+fn case_text(s: &mut Session, p: &Value, cmd: &str) -> Result<(Option<Value>, Option<CaseSelection>)> {
+    // A null `start` or `end` is the key left out.
+    let given = |k: &str| super::given(p, k);
+    if given("ids").or_else(|| given("id")).is_some() || ["start", "end"].iter().any(|k| given(k).is_some_and(|v| !v.is_null())) {
+        return Ok((None, None));
+    }
+    if let Some(recorded) = super::given(p, "selectedText") {
+        let shape = |keys: &[&str]| recorded.as_object().is_some_and(|o| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)));
+        let null_offset = ["start", "end"].iter().any(|k| recorded.get(*k).is_some_and(Value::is_null));
+        if (!shape(&["ids"]) && !shape(&["id", "start", "end"])) || null_offset || super::given_objects(s, recorded, cmd)?.is_none() {
+            return Err(bad(cmd, "`selectedText` must be {id, start, end} or {ids}"));
+        }
+        // A replay selects the frame the characters flow into, as the first run did.
+        let kept = named_id(recorded)?.map(|frame| CaseSelection { frame, before: story_bytes_before(s, frame), backward: false });
+        return Ok((Some(recorded.clone()), kept));
+    }
+    let Some((id, a, b)) = super::textedit::editing_range(s)? else { return Ok((None, None)) };
+    if s.doc()?.doc.node(id).is_none() {
+        return Ok((None, None));
+    }
+    let story = super::textedit::editing_story(s);
+    let (text, kept) = if !story.is_empty() {
+        (ids_json(&story), None)
+    } else if a == b {
+        return Ok((None, None));
+    } else {
+        let options = s.tool_options();
+        let backward = options["anchor"].as_u64() > options["caret"].as_u64();
+        let kept = CaseSelection { frame: id, before: story_bytes_before(s, id), backward };
+        (json!({"id": id.0, "start": a.min(b), "end": a.max(b)}), Some(kept))
+    };
+    s.note_journal("selectedText", text.clone());
+    Ok((Some(text), kept))
+}
+
+/// The bytes of the text in the frames before frame `id` of its story.
+fn story_bytes_before(s: &Session, id: NodeId) -> usize {
+    super::panelcmds::story_frames(s, id).iter().take_while(|(f, _)| *f != id).map(|(_, n)| n).sum()
 }
 
 // ---------- Smart Punctuation ----------
@@ -656,8 +786,16 @@ fn to_area(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Point type `t` turned into area type in a frame around its lines, with a little slack where its
-/// alignment leaves room, so the text stays where it is and does not rewrap.
+/// alignment leaves room, so the text stays where it is and does not rewrap. The frame's top is
+/// where area type measures the first line from, so letters taller than that reach out of it. The
+/// Area Type Options are the defaults but for how the frame and its text fit each other and Dynamic
+/// Text's gaps.
 pub(super) fn point_to_area(t: &mut TextObject) {
+    // Options point type kept from a frame it had before (columns, inset, alignment, first
+    // baseline) do not carry over to the new frame, where they would move the lines or leave some
+    // out. Auto Size and Shrink Text to Fit move no line that fits, and stay.
+    let vectorcraft_doc::AreaOptions { fit, word_gap, line_gap, .. } = t.area;
+    t.area = vectorcraft_doc::AreaOptions { fit, word_gap, line_gap, ..Default::default() };
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     // The frame is worked out in line space, where the lines are; vertical type turns it
     // into text space with the lines.
@@ -674,11 +812,24 @@ pub(super) fn point_to_area(t: &mut TextObject) {
     let trailing = lay.lines.iter().map(|l| l.trailing).filter(|t| t.is_finite()).fold(0.0, f64::max);
     let size = t.first_style().size;
     // A little slack on the right so the text doesn't rewrap.
-    let top = lay.lines.first().map(|l| l.baseline - l.ascent).unwrap_or(b.y0).min(b.y0);
     let slack = size * 0.5 + trailing;
     let (sl, sr) = slack_sides(t.para_at(0).justify, lay.lines.first().is_some_and(|l| l.rtl), slack);
-    let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0 - sl, top, b.x1 + sr, b.y1.max(top + 1.0)));
-    t.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+    let framed = |top: f64| {
+        let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0 - sl, top, b.x1 + sr, b.y1.max(top + 1.0)));
+        TextKind::Area { frame: shapes::rectangle(frame) }
+    };
+    let first = lay.lines.first();
+    let top = first.map_or(b.y0, |l| l.baseline - l.first_baseline);
+    t.kind = framed(top);
+    // Area type moves its first line on to make room for its ruby, which point type does not: the
+    // frame's top moves back by as much.
+    if let Some(first) = first.filter(|_| !t.ruby.is_empty()) {
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &TextObject { wrap: vec![], ..t.clone() });
+        let moved = laid.lines.first().map(|l| (lay.line_xf.inverse() * laid.line_xf * craft_geom::Point::new(l.x0, l.baseline)).y - first.baseline);
+        if let Some(moved) = moved.filter(|m| m.is_finite()) {
+            t.kind = framed(top - moved);
+        }
+    }
     refresh_bounds(t);
 }
 
@@ -725,7 +876,15 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     // A horizontal right-to-left list paragraph has its indents mirrored, as the layout sets them.
     let mirror = line.rtl && !t.vertical && para.list.is_some();
     let (left, right) = if mirror { (para.right_indent, start_indent) } else { (start_indent, para.right_indent) };
-    let (lo, hi) = (line.x0 - left, line.x1 - line.trailing + right);
+    // Spaces typed at the line's end, with no tab among them, count in its alignment (a negative
+    // `trailing`). They are left out, as `needed_room` leaves them out of the room: the frame is
+    // placed by the line as it is drawn. Any other line is placed as it is aligned, by its signed
+    // `trailing` (negative tracking after its last character).
+    let plain = t.plain_text();
+    let ending = plain.get(line.start..line.end).unwrap_or_default().trim_end_matches(['\n', '\u{2028}']);
+    let blanks = &ending[ending.trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')).len()..];
+    let typed = !blanks.is_empty() && !blanks.contains('\t') && line.trailing < 0.0;
+    let (lo, hi) = (line.x0 - left, line.x1 - if typed { 0.0 } else { line.trailing } + right);
     let top = lay.lines.iter().map(|l| l.baseline - l.ascent).fold(first.baseline - first.ascent, f64::min);
     let bottom = lay.lines.iter().map(|l| l.baseline + l.descent).fold(top, f64::max);
     if ![lo, hi, top, bottom, room].iter().all(|v| v.is_finite()) {
@@ -735,17 +894,22 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     // than the line with its indents, and the same split of the difference keeps the line's
     // aligned point (its start, center or end) where it was when Block makes the line fill it.
     let (sl, _) = slack_sides(para.justify, line.rtl, room - (hi - lo));
-    let frame = |depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
-    let start = frame(bottom - top);
-    let mut out = t.clone();
-    out.kind = TextKind::Area { frame: shapes::rectangle(start) };
-    out.dynamic_text = true;
-    refresh_bounds(&mut out);
+    let placed = |sl: f64, depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
+    let block = |frame: Rect| {
+        let mut out = t.clone();
+        out.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+        out.dynamic_text = true;
+        refresh_bounds(&mut out);
+        out
+    };
+    // Area type counts those spaces as far as the frame has room, with Block's word gap, which
+    // moves a centred or right-aligned line back by its share of them: the frame moves on by as
+    // much. The share counted is read from the line as Block sets it in a frame deep enough for
+    // every line.
     // The lines fitted in one cell from the frame's top deep enough for all of them (every line at
     // the largest size Block sets), around any wrap shapes, give the depth the frame takes.
-    let mut probe = out.clone();
     let points = t.style_scale().map_or(1.0, |s| s.points).max(1e-12);
-    let deep = (bottom - top) + (lay.lines.len() as f64 + 1.0) * 3.0 * (1296.0 + out.area.line_gap.abs()) / points;
+    let deep = (bottom - top) + (lay.lines.len() as f64 + 1.0) * 3.0 * (1296.0 + t.area.line_gap.abs()) / points;
     // Wrap shapes push lines on past them (an inverted one holds them inside it), so the cell also
     // reaches as far again as the farthest one reaches past the frame's top.
     let inv = lay.line_xf.inverse();
@@ -755,6 +919,18 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
             .filter_map(|w| w.path.bounds().map(|r| inv.transform_rect_bbox(r)).map(|r| (r.y1 - top).max(0.0) + 2.0 * w.wrap.offset.abs()))
             .filter(|d| d.is_finite())
             .fold(0.0, f64::max);
+    let counted = if typed {
+        let laid = vectorcraft_text::layout(db, &block(placed(sl, deep)));
+        laid.lines.iter().find(|l| l.start == widest).map_or(0.0, |l| (-l.trailing).max(0.0))
+    } else {
+        0.0
+    };
+    let (back, _) = slack_sides(para.justify, line.rtl, if counted.is_finite() { counted } else { 0.0 });
+    let sl = sl - back;
+    let frame = |depth: f64| placed(sl, depth);
+    let start = frame(bottom - top);
+    let mut out = block(start);
+    let mut probe = out.clone();
     probe.kind = TextKind::Area { frame: shapes::rectangle(frame(deep)) };
     if !wrap.is_empty() {
         refresh_bounds(&mut probe);
@@ -859,6 +1035,60 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             // converting back to area type does not turn it on again.
             t.dynamic_text = false;
             t.kind = TextKind::Point;
+            // Area type counts the spaces typed at a line's end only as far as its frame has room,
+            // point type counts all of them. Each line moves back by its paragraph's alignment share
+            // of what the frame left out: the type moves when every line moves alike, otherwise
+            // each such paragraph's right indent takes it, so a line with no typed spaces stays
+            // where it was. After the conversion every line starts a paragraph or follows a forced
+            // line break, so the lines of both layouts match one for one. A paragraph whose lines
+            // differ (a forced line break after clipped spaces) keeps its indent, so its line with
+            // clipped spaces still moves by its share of them.
+            let share = |j: Justify| match j {
+                Justify::Center | Justify::JustifyCenter => 0.5,
+                Justify::Right | Justify::JustifyRight => 1.0,
+                _ => 0.0,
+            };
+            let converted = t.plain_text();
+            let point_lines = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines;
+            // The paragraph of each line, counted on from the line before (the lines run in order).
+            let (mut para, mut counted_to) = (0, 0);
+            let moves: Vec<(usize, f64, f64)> = lay
+                .lines
+                .iter()
+                .zip(&point_lines)
+                .map(|(area, point)| {
+                    if let Some(between) = converted.get(counted_to..point.start) {
+                        para += between.matches('\n').count();
+                        counted_to = point.start;
+                    }
+                    let left_out = if area.trailing < 0.0 || point.trailing < 0.0 { area.trailing - point.trailing } else { 0.0 };
+                    let left_out = if left_out.is_finite() { left_out } else { 0.0 };
+                    (para, left_out, share(t.para_at(para).justify) * left_out)
+                })
+                .collect();
+            let first = moves.first().map_or(0.0, |m| m.2);
+            let alike = moves.iter().all(|m| (m.2 - first).abs() < 1e-9);
+            let ox = if alike { ox + first } else { ox };
+            if !alike {
+                let mut styles = t.paragraph_styles();
+                // A paragraph's lines are next to each other: each run of them, with its first
+                // line's difference and whether the others agree with it.
+                let mut runs: Vec<(usize, f64, f64, bool)> = Vec::new();
+                for &(para, left_out, moved) in &moves {
+                    match runs.last_mut() {
+                        Some(run) if run.0 == para => run.3 &= (left_out - run.1).abs() < 1e-9,
+                        _ => runs.push((para, left_out, moved, true)),
+                    }
+                }
+                for (para, left_out, moved, agree) in runs {
+                    // A paragraph whose lines (forced line breaks) differ keeps its indent: one
+                    // indent can't hold them all, and the lines without clipped spaces stay put.
+                    if let Some(style) = styles.get_mut(para).filter(|_| moved != 0.0 && agree) {
+                        style.right_indent -= left_out;
+                    }
+                }
+                t.set_paragraph_styles(styles);
+            }
             // The origin is in the area type's line space; point type's line space puts its own
             // origin there (vertical point type turns its lines about a different point).
             let point_xf = if lay.vertical { vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).line_xf } else { Affine::IDENTITY };
@@ -1050,8 +1280,8 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // On an open path the text may start before the path's start (below 0, see
     // `TextKind::path_text_start`); on a closed path a start below 0 is the path's start.
-    let start = match p.get("start") {
-        None | Some(Value::Null) => None,
+    let start = match crate::cmd::given(p, "start") {
+        None => None,
         Some(v) => Some(
             v.as_f64()
                 .filter(|x| x.is_finite())
@@ -1071,8 +1301,8 @@ fn path_options(s: &mut Session, p: &Value) -> Result<Value> {
         Some(a) => Some(vectorcraft_doc::PathAlign::parse(a).ok_or_else(|| bad(C, format!("unknown alignToPath `{a}`")))?),
         None => None,
     };
-    let spacing = match p.get("spacing") {
-        None | Some(Value::Null) => None,
+    let spacing = match crate::cmd::given(p, "spacing") {
+        None => None,
         Some(_) => Some(number_or(p, "spacing", 0.0, C)?.clamp(-1000.0, 1000.0)),
     };
     // Without a flip, when every object already has every value given, the document and its undo
@@ -1595,7 +1825,7 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
     // source ahead of it is given.
     let ch = text_param(p, "char", C)?;
     let txt = text_param(p, "text", C)?;
-    let code = match p.get("code").filter(|v| !v.is_null()) {
+    let code = match crate::cmd::given(p, "code") {
         Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, "`code` must be a whole number"))?),
         None => None,
     };
@@ -1607,8 +1837,9 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None, None, Some(u)) => unicode_char(u).ok_or_else(|| bad(C, format!("`{u}` is no Unicode character")))?.to_string(),
         (None, None, None, None) => return Err(bad(C, "give `char`, `text`, `code` or `unicode`")),
     };
+    let font = insert_font(s, p, C)?;
     if named_ids(p)?.is_none()
-        && let Some(r) = insert_at_type_caret(s, &text)?
+        && let Some(r) = insert_at_type_caret(s, &text, font.as_ref())?
     {
         return Ok(r);
     }
@@ -1623,30 +1854,71 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
     if text.is_empty() && ids.iter().all(ends_with_text) {
         return Ok(ids_json(&ids));
     }
+    let mut fonts = BTreeSet::new();
     s.edit("Typing", |d, _| {
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
-            match t.runs.last_mut() {
-                Some(r) if r.inline.is_none() => r.text.push_str(&text),
-                // After an inline graphic: a run of its own, in its style.
-                Some(r) => {
-                    let style = r.style.clone();
-                    t.runs.push(TextRun::new(text.clone(), style));
+            let own = t.runs.last().map_or_else(CharStyle::default, |r| r.style.clone());
+            if let Some(font) = &font {
+                let run = TextRun::new(text.clone(), in_font(font, own));
+                fonts.extend(super::fonts::run_fonts(&run));
+                t.runs.push(run);
+                vectorcraft_text::edit::normalize(&mut t.runs);
+            } else {
+                match t.runs.last_mut() {
+                    Some(r) if r.inline.is_none() => r.text.push_str(&text),
+                    // After an inline graphic: a run of its own, in its style.
+                    _ => t.runs.push(TextRun::new(text.clone(), own)),
                 }
-                None => t.runs.push(TextRun { text: text.clone(), style: CharStyle::default(), inline: None }),
             }
             refresh_bounds(t);
         }
         Ok(())
     })?;
-    Ok(ids_json(&ids))
+    Ok(inserted(&ids, fonts))
 }
 
-/// `type.insert` while the Type tool edits text: `text` replaces the tool's selection (inserts at
-/// its caret) as one undo step, and the caret goes after it. `None` when no text is being edited.
-fn insert_at_type_caret(s: &mut Session, text: &str) -> Result<Option<Value>> {
+/// The font change of `type.insert {font?, style?}`; `None` without either.
+fn insert_font(s: &Session, p: &Value, c: &str) -> Result<Option<CharChange>> {
+    let params = ["font", "style"].into_iter().filter_map(|key| p.get(key).map(|value| (key.to_owned(), value.clone()))).collect();
+    let change = CharChange::parse(&Value::Object(params), c, &s.doc()?.doc.setup)?;
+    Ok((!change.is_empty()).then_some(change))
+}
+
+/// `st` in the font of `change` ([`vectorcraft_text::edit::with_insert_font`]).
+fn in_font(change: &CharChange, st: CharStyle) -> CharStyle {
+    let mut fitted = st.clone();
+    change.apply(&mut fitted);
+    vectorcraft_text::edit::with_insert_font(st, fitted.font_family, fitted.font_style)
+}
+
+/// What `type.insert` returns: the objects it changed, and a warning when a font of `fonts`, which
+/// it set the text in, isn't available.
+fn inserted(ids: &[NodeId], fonts: BTreeSet<super::fonts::UsedFont>) -> Value {
+    let mut out = ids_json(ids);
+    if let Some(w) = super::fonts::set_font_warning(fonts) {
+        out["warning"] = json!(w);
+    }
+    out
+}
+
+/// `type.insert` while the Type tool edits text: `text` (in `font`, when given) replaces the
+/// tool's selection (inserts at its caret) as one undo step, and the caret goes after it. `None`
+/// when no text is being edited.
+fn insert_at_type_caret(s: &mut Session, text: &str, font: Option<&CharChange>) -> Result<Option<Value>> {
     let tool = s.tool_options();
     let Some(id) = tool.get("editing").and_then(Value::as_u64).map(NodeId) else { return Ok(None) };
+    if !matches!(s.doc()?.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+        return Ok(None);
+    }
+    // A typing session ends first: the insertion is a step of its own. Typing that Real-time
+    // Drawing off left unapplied is applied first, and the caret is read in the typed text.
+    let story_selected = tool.get("story").and_then(Value::as_array).is_some_and(|story| !story.is_empty());
+    let inserts = !text.is_empty() || tool.get("start") != tool.get("end") || story_selected;
+    if inserts && tool.get("typing").and_then(Value::as_bool) == Some(true) {
+        s.set_tool_option("commitTyping", &Value::Bool(true));
+        super::settle_interaction(s)?;
+    }
     let d = &s.doc()?.doc;
     let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind) else { return Ok(None) };
     let len = vectorcraft_text::edit::runs_len(&t.runs);
@@ -1665,19 +1937,19 @@ fn insert_at_type_caret(s: &mut Session, text: &str) -> Result<Option<Value>> {
     if text.is_empty() && a == b && clear.is_empty() {
         return Ok(Some(ids_json(&[id])));
     }
-    // A typing session ends first: the insertion is a step of its own.
-    if tool.get("typing").and_then(Value::as_bool) == Some(true) {
-        s.set_tool_option("commitTyping", &Value::Bool(true));
-        s.commit_interaction()?;
-    }
+    let run = font.filter(|_| !text.is_empty()).map(|font| TextRun::new(text, in_font(font, vectorcraft_text::edit::insertion_style(&t.runs, a, b))));
     // The frame's place in the story once the edit has cleared the frames in `clear`.
     let start: usize =
         super::panelcmds::story_frames(s, id).iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !clear.contains(&f.0)).map(|(_, n)| n).sum();
-    let r = super::textedit::edit_range(s, &json!({"id": id.0, "start": a, "end": b, "insert": text, "clear": clear}))?;
+    let mut params = json!({"id": id.0, "start": a, "end": b, "insert": text, "clear": clear});
+    if let Some(run) = &run {
+        params["runs"] = json!([run]);
+    }
+    let r = super::textedit::edit_range(s, &params)?;
     let caret = r.get("caret").and_then(Value::as_u64).map_or(a + text.len(), |c| c as usize);
     // Threaded text re-flows in the edit: the caret goes to the frame its place moved to.
     super::panelcmds::select_story_range(s, id, start + caret, start + caret)?;
-    Ok(Some(ids_json(&[id])))
+    Ok(Some(inserted(&[id], run.iter().flat_map(super::fonts::run_fonts).collect())))
 }
 
 // ---------- Find and Replace ----------
@@ -1811,7 +2083,7 @@ fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
     let q = Query::of(p, C)?;
     let rep = text_param(p, "replace", C)?.unwrap_or("").to_string();
     let (hidden, locked) = (switch_or(p, "hiddenLayers", false, C)?, switch_or(p, "lockedLayers", false, C)?);
-    let ids = match p.get("ids").filter(|v| !v.is_null()) {
+    let ids = match crate::cmd::given(p, "ids") {
         Some(_) => text_ids(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?),
         None => searched_texts(&s.doc()?.doc, hidden, locked),
     };
@@ -1995,7 +2267,9 @@ fn paste_plain(s: &mut Session, p: &Value) -> Result<Value> {
         strip_formatting(n);
     }
     let paste = find_command("edit.paste").map(|c| c.run).ok_or_else(|| EngineError::Other("paste unavailable".into()))?;
+    s.clipboard.unformatted = true;
     let r = paste(s, p);
+    s.clipboard.unformatted = false;
     s.clipboard.nodes = saved;
     if r.is_ok()
         && let Some(e) = s.active_mut().and_then(|d| d.history.undo.last_mut())

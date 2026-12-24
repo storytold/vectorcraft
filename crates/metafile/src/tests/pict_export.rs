@@ -11,7 +11,8 @@ fn pict(d: &Document) -> Output {
     export(d, d.artboards[0].rect, Kind::Pict).unwrap()
 }
 
-fn read(out: &Output) -> craft_metafile::Picture {
+/// Read a complete PICT export.
+pub(super) fn read(out: &Output) -> craft_metafile::Picture {
     let pic = craft_metafile::parse_pict(&out.bytes).unwrap();
     assert!(!pic.truncated && pic.skipped_records == 0 && pic.dropped_images == 0, "{pic:?}");
     pic
@@ -42,7 +43,7 @@ fn fills(pic: &craft_metafile::Picture) -> Vec<(BezPath, [u8; 4])> {
 }
 
 /// Is `p` painted by one of `pic`'s fills, each filled even-odd as QuickDraw fills polygons?
-fn painted(pic: &craft_metafile::Picture, p: (f64, f64)) -> bool {
+pub(super) fn painted(pic: &craft_metafile::Picture, p: (f64, f64)) -> bool {
     fills(pic).iter().any(|(bp, _)| bp.winding(p.into()) % 2 != 0)
 }
 

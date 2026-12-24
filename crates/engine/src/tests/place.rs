@@ -187,6 +187,41 @@ fn a_300_px_png_at_300_ppi_places_as_72_pt_centred_selected_and_undoable() {
     assert!(top_children(&s).is_empty(), "each Place is one undo step");
 }
 
+/// `parent` names the layer or group the art goes on top of, whatever is isolated; `replace`,
+/// `template` and an id that is no layer or group are refused with the document unchanged.
+#[test]
+fn parent_places_the_art_on_top_of_the_named_layer_or_group() {
+    let mut s = session();
+    let square = |s: &mut Session, x: f64| s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let inner = square(&mut s, 10.0);
+    s.execute("select.set", &json!({"ids": [inner]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+    let other = square(&mut s, 40.0);
+    s.execute("select.set", &json!({"ids": [other]})).unwrap();
+    let isolated = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+    s.execute("object.isolate", &json!({"id": isolated})).unwrap();
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#0000ff"/></svg>"##;
+    let layer = json!(s.doc().unwrap().doc.layers[0].id.0);
+    for parent in [&group, &layer] {
+        let r = place(&mut s, "art.svg", svg, json!({"parent": parent}));
+        let kids: Vec<u64> = node(&s, parent).children().unwrap().iter().map(|n| n.id.0).collect();
+        assert_eq!(kids.last(), r["ids"][0].as_u64().as_ref(), "{parent}");
+    }
+    assert_eq!(node(&s, &isolated).children().unwrap().len(), 1);
+    let before = s.doc().unwrap().doc.clone();
+    for (extra, message) in [
+        (json!({"parent": group, "template": true}), "drop parent"),
+        (json!({"parent": other}), "is not a layer or group"),
+        (json!({"parent": 999_999}), "no layer or group 999999"),
+    ] {
+        let mut p = file("art.svg", svg);
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let e = s.execute("file.place", &p).unwrap_err().to_string();
+        assert!(e.contains(message), "{extra}: {e}");
+        assert!(s.doc().unwrap().doc == before, "{extra}: the document changed");
+    }
+}
+
 #[test]
 fn rect_fits_the_art_inside_keeping_its_aspect() {
     let mut s = session();
@@ -245,6 +280,34 @@ fn replace_keeps_the_transform_and_the_stacking_place() {
     assert!(close(b.atan2(a).to_degrees(), -30.0), "{:?}", im.xf);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(top_children(&s)[0].id.0, first.as_u64().unwrap(), "one undo step brings the old image back");
+}
+
+/// Recoloring an image keeps the resolution its file declares, so replacing the recolored image
+/// with the same file keeps its size, whichever kind of file the recolored image is stored as.
+#[test]
+fn replacing_a_recolored_image_with_its_file_keeps_its_size() {
+    let source = png(60, 30, [200, 40, 90, 255], Some(300.0));
+    // An RGB PNG, a CMYK TIFF, a CMYK TIFF recolored from its inks, a gray PNG and a palette PNG.
+    let cases = [
+        &["edit.colors.invert"][..],
+        &["edit.colors.toCMYK"],
+        &["edit.colors.toCMYK", "edit.colors.invert"],
+        &["edit.colors.toGrayscale"],
+        &["edit.colors.toIndexed"],
+    ];
+    for commands in cases {
+        let mut s = session();
+        let first = place(&mut s, "a.png", &source, json!({"at": [150, 150]}))["ids"][0].clone();
+        s.execute("object.scale", &json!({"sx": 50})).unwrap();
+        let before = node(&s, &first).geometric_bounds().unwrap();
+        for command in commands {
+            assert_eq!(s.execute(command, &json!({})).unwrap()["changed"], 1, "{commands:?}: {command} recolors the image");
+        }
+        let r = place(&mut s, "a.png", &source, json!({"replace": true}));
+        let after = node(&s, &r["ids"][0]).geometric_bounds().unwrap();
+        assert!(close(after.width(), before.width()) && close(after.height(), before.height()), "{commands:?}: {after:?}, was {before:?}");
+        assert!(close(after.center().x, before.center().x) && close(after.center().y, before.center().y), "{commands:?}: {after:?}");
+    }
 }
 
 /// `image.info` reads a PNG's colour mode from its header without decoding its pixels: a grayscale
@@ -337,6 +400,9 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
     let saved = |name: &str, bytes: &[u8]| {
         let p = dir.join(name);
         std::fs::write(&p, bytes).unwrap();
+        // The two places compared below read the file at different times: with an old file time, the
+        // links of both keep the same time.
+        crate::tests_links::settle(&p);
         p.to_string_lossy().into_owned()
     };
     let (pdf_path, native_path) = (saved("page.pdf", &pdf), saved("art.vectorcraft", &native));
@@ -375,6 +441,9 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
             d.metadata.created = None;
             d
         };
+        let mut kept = true;
+        undated(&sa.doc).update_links(|link| kept &= link.modified.is_some());
+        assert!(kept, "{name}: each link keeps its file's time");
         assert!(undated(&sa.doc) == undated(&sb.doc), "{name}: the same document");
         assert_eq!(sa.selection.objects, sb.selection.objects, "{name}");
         assert_eq!(sa.history.undo.len(), sb.history.undo.len(), "{name}: one undo step");
@@ -542,6 +611,19 @@ fn files_read_for_the_place_cursor_apart_from_the_session_load_it_only_in_their_
     let before = snapshot(&s);
     assert!(s.place_queue_read(read).unwrap_err().to_string().contains(not_active));
     assert!(snapshot(&s) == before, "the document left open keeps its tool");
+}
+
+#[test]
+fn a_queue_read_for_an_old_canvas_limit_must_be_prepared_again() {
+    let p = json!({"files": [file("a.png", &png(40, 20, [9, 9, 9, 255], None))], "link": false});
+    let mut s = session();
+    let read = s.prepare_place_queue(&p).unwrap().read().unwrap();
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    let before = snapshot(&s);
+    assert!(s.place_queue_read(read).unwrap_err().to_string().contains("destination canvas changed"));
+    assert!(snapshot(&s) == before && s.tool_id() == "selection");
+    let read = s.prepare_place_queue(&p).unwrap().read().unwrap();
+    assert_eq!(s.place_queue_read(read).unwrap()["count"], 1);
 }
 
 /// A linked image keeps the preview its file was read with ([`cmd::place::PlaceJob::read`] makes
@@ -762,6 +844,39 @@ fn bounding_box_placement_measures_only_the_art_that_shows() {
         assert!(drawn_at(&s, want), "{name}: not {want:?}");
         assert_eq!(hidden_in(&node(&s, &r["ids"][0])), 1, "{name}: the hidden member is placed, hidden");
     }
+}
+
+/// A clip frame around hidden SVG artwork adds no size. An explicit viewBox crop still defines the
+/// frame of the placed art.
+#[test]
+fn svg_placement_ignores_a_clip_around_hidden_art() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">
+        <defs>
+            <clipPath id="window"><rect x="225" y="155" width="100" height="80"/></clipPath>
+            <clipPath id="inner"><rect x="230" y="160" width="60" height="50"/></clipPath>
+        </defs>
+        <rect x="10" y="10" width="10" height="20"/>
+        <g clip-path="url(#window)">
+            <g clip-path="url(#inner)"><rect x="240" y="170" width="30" height="40" style="display:none"/></g>
+        </g>
+    </svg>"#;
+    let mut zipped = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+    std::io::Write::write_all(&mut zipped, svg).unwrap();
+    let zipped = zipped.finish().unwrap();
+    for (name, bytes) in [("empty-clip.svg", svg.as_slice()), ("empty-clip.svgz", zipped.as_slice())] {
+        let mut s = session();
+        let natural = place(&mut s, name, bytes, json!({}));
+        assert_eq!((natural["width"].as_f64(), natural["height"].as_f64()), (Some(10.0), Some(20.0)), "{name}: {natural}");
+        assert_eq!(info_size(&mut s, name, bytes, json!({})), (10.0, 20.0));
+        assert_eq!(hidden_in(&node(&s, &natural["ids"][0])), 1, "{name}: editing can still reach the hidden rectangle");
+        let fitted = place(&mut s, name, bytes, json!({"crop": "bounding", "rect": [100, 100, 80, 80]}));
+        assert_eq!((fitted["width"].as_f64(), fitted["height"].as_f64()), (Some(40.0), Some(80.0)), "{name}: {fitted}");
+        let cropped = place(&mut s, name, bytes, json!({"crop": "crop"}));
+        assert_eq!((cropped["width"].as_f64(), cropped["height"].as_f64()), (Some(400.0), Some(300.0)), "{name}: {cropped}");
+    }
+    let shown = std::str::from_utf8(svg).unwrap().replace("display:none", "display:inline");
+    let live_clip = place(&mut session(), "visible-clip.svg", shown.as_bytes(), json!({}));
+    assert_eq!((live_clip["width"].as_f64(), live_clip["height"].as_f64()), (Some(315.0), Some(225.0)), "{live_clip}");
 }
 
 /// With crop "bounding", an effect's reach counts in the art's box, as in an export of the art.
@@ -989,6 +1104,73 @@ fn placed_art_does_not_share_a_symbol_whose_pattern_moves() {
         }))
     });
     assert_eq!(fills, ["Dots 2"]);
+}
+
+/// The fill, brush and 3D graphic of a type path follow the names that the resources a placed file
+/// brings take in the document.
+#[test]
+fn placed_type_paths_use_the_resources_their_file_brings() {
+    let define = |s: &mut Session, size: f64| {
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": size, "height": 8})).unwrap();
+        let tile = s.doc().unwrap().selection.objects[0].0;
+        s.execute("object.pattern.make", &json!({"ids": [tile], "edit": false, "name": "Dots"})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Star", "ids": [tile]})).unwrap();
+        s.execute("brush.new", &json!({"type": "calligraphic", "name": "Nib", "params": {"angle": 20, "roundness": 30, "size": size}})).unwrap();
+    };
+    let mut src = session();
+    define(&mut src, 8.0);
+    src.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let painted = src.doc().unwrap().selection.objects[0];
+    src.execute("paint.setFill", &json!({"swatch": "Dots"})).unwrap();
+    src.execute("brush.apply", &json!({"name": "Nib"})).unwrap();
+    src.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    src.execute("threeD.mapGraphic", &json!({"symbol": "Star"})).unwrap();
+    let area = json!({"x": 50, "y": 50, "area": {"width": 80, "height": 40}, "text": "Ink"});
+    let text = NodeId(src.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+    // The type path alone uses the resources: the file holds no other object.
+    let d = Arc::make_mut(&mut src.doc_mut().unwrap().doc);
+    let appearance = (*d.node(painted).unwrap().appearance).clone();
+    let NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("not text") };
+    t.type_path_paint = Some(Box::new(appearance));
+    for layer in &mut d.layers {
+        Arc::make_mut(layer).children_mut().unwrap().retain(|child| child.id == text);
+    }
+    let bytes = serialize(&mut src, "vectorcraft");
+
+    let used = |s: &Session, placed: &Value| {
+        let mut found = None;
+        node(s, &placed["ids"][0]).walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                found = t.type_path_paint.as_deref().cloned();
+            }
+        });
+        let appearance = found.expect("the type path's appearance");
+        let Paint::Pattern { pattern, .. } = appearance.fill_paint() else { panic!("a pattern fill") };
+        let brush = appearance.stroke().and_then(|stroke| stroke.brush.clone()).expect("a brush");
+        (pattern, brush, vectorcraft_render::effects::appearance_graphic_symbols(&appearance))
+    };
+    // A document that defines the three names differently.
+    let mut s = session();
+    define(&mut s, 30.0);
+    // A field and an entry that this version does not read stay in the stored brush library.
+    let entries = |s: &Session| s.doc().unwrap().doc.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().clone();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let stored = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    stored[0]["extra"] = json!(7);
+    stored.push(json!({"name": "Later", "type": "later"}));
+    let before = entries(&s);
+    let placed = place(&mut s, "label.vectorcraft", &bytes, json!({"crop": "bounding"}));
+    assert_eq!(used(&s, &placed), ("Dots 2".into(), "Nib 2".into(), vec!["Star 2".to_string()]));
+    let after = entries(&s);
+    assert_eq!(after[..before.len()], before[..], "the stored brushes stay as they were");
+    assert_eq!(after[before.len()..].iter().map(|b| &b["name"]).collect::<Vec<_>>(), ["Nib 2"]);
+    // A document without them gets the definitions.
+    let mut fresh = session();
+    let placed = place(&mut fresh, "label.vectorcraft", &bytes, json!({"crop": "bounding"}));
+    assert_eq!(used(&fresh, &placed), ("Dots".into(), "Nib".into(), vec!["Star".to_string()]));
+    let doc = &fresh.doc().unwrap().doc;
+    assert!(doc.pattern("Dots").is_some() && doc.symbols.iter().any(|symbol| symbol.name == "Star"));
+    assert_eq!(fresh.execute("brush.get", &json!({"name": "Nib"})).unwrap()["size"], json!(8.0));
 }
 
 #[test]
@@ -1475,6 +1657,38 @@ fn files_read_for_the_place_cursor_apart_from_the_session_load_it_as_file_place_
     assert_eq!(c.tool_id(), "selection");
 }
 
+#[test]
+fn canceling_the_place_queue_keeps_the_existing_cursor() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let mut s = session();
+    let png = png(40, 20, [9, 9, 9, 255], None);
+    let previous = json!({"files": [file("previous.png", &png)]});
+    s.execute("file.place.queue", &previous).unwrap();
+    let previous_options = s.tool_options();
+
+    let pdf = pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 10 10 re f")], None);
+    let params = json!({"files": [file("photo.png", &png), file("page.pdf", &pdf), file("notes.xyz", b"hello")]});
+    let token = CancelToken::new();
+    token.cancel();
+
+    let result = cancel::scope(&token, None, || s.execute("file.place.queue", &params));
+    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+    assert_eq!(s.tool_options(), previous_options);
+
+    let job = s.prepare_place_queue(&params).unwrap();
+    assert!(matches!(cancel::scope(&token, None, || job.read()), Err(EngineError::Cancelled)));
+    let read = s.prepare_place_queue(&params).unwrap().read().unwrap();
+    let result = cancel::scope(&token, None, || s.place_queue_read(read));
+    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+    assert_eq!(s.tool_options(), previous_options);
+
+    let result = s.execute("file.place.queue", &params).unwrap();
+    assert_eq!(s.tool_options()["names"], json!(["photo.png", "page.pdf"]));
+    assert_eq!(result["skipped"][0]["name"], "notes.xyz");
+}
+
 /// A file whose pixels `file.place` can't read (a PNG cut short) is skipped by the place cursor's
 /// queue, read with the session or apart from it.
 #[test]
@@ -1591,7 +1805,7 @@ fn bad_place_params_are_errors() {
 }
 
 #[test]
-fn place_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
+fn place_params_of_the_wrong_type_are_refused_and_one_left_out_keeps_the_default() {
     let mut s = session();
     let ok = png(2, 2, [0; 4], None);
     let with = |extra: Value| {
@@ -1626,12 +1840,16 @@ fn place_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
         assert_eq!(s.tool_id(), "selection", "{cmd}: the tool stays");
         assert!(top_children(&s).is_empty(), "{cmd}: nothing placed");
     }
-    let placed = s.execute("file.place", &with(json!({"link": null, "replace": null, "template": null}))).unwrap();
+    for (cmd, p) in [("file.place", with(json!({"replace": null}))), ("file.place.info", with(json!({"thumbnail": null})))] {
+        assert!(s.execute(cmd, &p).is_err(), "{cmd}: a null is refused");
+        assert!(top_children(&s).is_empty(), "{cmd}: nothing placed");
+    }
+    let placed = s.execute("file.place", &with(json!({}))).unwrap();
     assert_eq!(placed["ids"].as_array().unwrap().len(), 1);
     assert_eq!(top_children(&s).len(), 1, "placed on the current layer, not a template layer");
-    let info = s.execute("file.place.info", &with(json!({"link": null, "thumbnail": null}))).unwrap();
+    let info = s.execute("file.place.info", &with(json!({}))).unwrap();
     assert!(info.get("thumbnailBase64").is_none(), "{info}");
-    let r = s.execute("file.place.queue", &queue(json!({"link": null, "template": null, "thumbnail": null}))).unwrap();
+    let r = s.execute("file.place.queue", &queue(json!({}))).unwrap();
     assert_eq!(r["count"], 1, "{r}");
 }
 

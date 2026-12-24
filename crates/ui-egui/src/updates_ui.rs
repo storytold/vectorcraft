@@ -211,7 +211,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// Whether an update may install and close the app: no document holds unsaved work, no save,
-/// export, file opening, plug-in filter or Image Trace is running, no action is playing, no
+/// export, file opening, plug-in filter or Image Trace is running, no close waits, no action is playing, no
 /// dialog (the update's own aside) or file dialog is open, and no tool is in the middle of a drag
 /// or an edit it computes on another thread.
 #[cfg(not(target_arch = "wasm32"))]
@@ -222,7 +222,8 @@ fn safe_to_close(app: &VectorcraftApp) -> bool {
         d.with(|h| h.open_dialogs().len() > usize::from(h.is_open::<UpdatePromptDialog>()) + usize::from(h.is_open::<UpdateCheckDialog>()))
     });
     !crate::unsaved::any_dirty(app)
-        && app.background.jobs.is_empty()
+        && app.background.idle()
+        && !app.close_waits.any()
         && !crate::opening::long_operation_busy(app)
         && app.ui.action_playing.is_none()
         && !others_open
@@ -335,6 +336,23 @@ mod tests {
             name: "VectorCraft 99.0.0".into(),
             html_url: "https://github.com/storytold/vectorcraft/releases/tag/v99.0.0".into(),
             ..Default::default()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mac_updates_select_the_native_vectorcraft_installer() {
+        use craft::update::{Arch, Asset, Os, PackageKind, Platform, pick_asset};
+
+        let mut release = release_99();
+        let universal = "vectorcraft-99.0.0-macos-universal.dmg";
+        let intel = "vectorcraft-99.0.0-macos-x86_64.dmg";
+        let silicon = "vectorcraft-99.0.0-macos-aarch64.dmg";
+        release.assets = [universal, intel, silicon].map(|name| Asset { name: name.into(), ..Default::default() }).into();
+        let stems: Vec<_> = crate::UPDATE_APP.stems().collect();
+        for (arch, expected) in [(Arch::X64, intel), (Arch::Arm64, silicon)] {
+            let selected = pick_asset(&release, &stems, Platform { os: Os::MacOs, arch }, &[PackageKind::Dmg]);
+            assert_eq!(selected.map(|(asset, _)| asset.name.as_str()), Some(expected));
         }
     }
 
@@ -758,6 +776,6 @@ mod tests {
         app.session.pointer(&PointerEvent::new(PointerKind::Up, 15.0, 110.0), view).unwrap();
         assert!(app.session.tool_editing() && !crate::unsaved::any_dirty(&app), "the click starts a merge on another thread");
         assert!(!safe_to_close(&app), "a tool's edit");
-        crate::unsaved::finish_pending(&mut app);
+        crate::unsaved::finish_tool_edit(&mut app);
     }
 }

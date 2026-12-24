@@ -167,18 +167,24 @@ impl Writer<'_> {
     /// variables when `n` was written as a placed file (`placed`, see [`Self::placed`]), and text
     /// variables when `n` was written as type (`typed`, see [`Self::typed`]). Only objects of the
     /// document's own tree are bound, not copies of them (symbol art, live objects' art, opacity
-    /// masks' art, pattern tiles).
+    /// masks' art, pattern tiles). In a live envelope's contents only type directly in them is, to
+    /// text variables (not type in a group inside them): the reader binds them to the type it makes
+    /// the envelope's contents of again. Type written with an art style is bound on the `%_` lines
+    /// that hold it ([`Self::bound_type`]).
     /// The bindings left out are reported by [`Self::variable_library`].
     pub(super) fn bound_variables(&self, n: &Node, placed: bool, typed: bool) -> Vec<String> {
         let doc = self.doc;
         let Some(names) = doc.variables.bindings.get(&n.id) else { return vec![] };
-        if self.nest > 0 || self.hidden > 0 || !doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n)) {
+        let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
+        let in_contents = contents.is_some();
+        let own = (in_contents || (self.nest == 0 && self.hidden == 0)) && doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
+        if !own && self.bound_type != Some(n.id) {
             return vec![];
         }
         let fits = |name: &&String| match doc.variables.variable(name).map(|v| v.kind) {
-            Some(VariableKind::Visibility) => true,
-            Some(VariableKind::Image) => placed && matches!(n.kind, NodeKind::Image(_)),
-            Some(VariableKind::Text) => typed && matches!(n.kind, NodeKind::Text(_)),
+            Some(VariableKind::Visibility) => !in_contents,
+            Some(VariableKind::Image) => !in_contents && placed && matches!(n.kind, NodeKind::Image(_)),
+            Some(VariableKind::Text) => typed && matches!(n.kind, NodeKind::Text(_)) && contents.is_none_or(|contents| contents.member == n.id),
             _ => false,
         };
         names.iter().filter(fits).cloned().collect()

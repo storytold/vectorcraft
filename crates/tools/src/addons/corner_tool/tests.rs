@@ -23,6 +23,31 @@ fn doc_with_corner() -> (Document, NodeId) {
     (d, id)
 }
 
+#[test]
+fn nearby_cut_markers_choose_the_nearest_and_keep_the_first_tie() {
+    let (mut doc, id) = doc_with_corner();
+    let other_id = doc.alloc_id();
+    let mut other = doc.node(id).unwrap().clone();
+    other.id = other_id;
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 1, other).unwrap();
+    let nearby_id = doc.alloc_id();
+    let mut nearby = doc.node(id).unwrap().clone();
+    nearby.id = nearby_id;
+    nearby.transform(Affine::translate((4.0, 0.0)), false);
+    doc.insert(Some(layer), 2, nearby).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let cx = cx(&doc, &selection, &paint);
+    let tool = CornerTool::default();
+    let marks = tool.markers(&cx);
+    assert_eq!(marks.len(), 3);
+    let first = marks.iter().find(|spot| spot.id != nearby_id).unwrap();
+    let nearby = marks.iter().find(|spot| spot.id == nearby_id).unwrap();
+    assert_eq!(tool.spot_at(&cx, nearby.at()).unwrap().id, nearby_id);
+    assert_eq!(tool.spot_at(&cx, first.at()).unwrap().id, first.id);
+    assert!(tool.spot_at(&cx, Point::new(500.0, 500.0)).is_none());
+}
+
 fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
     PointerEvent::new(kind, x, y)
 }
@@ -158,4 +183,37 @@ fn locked_paths_are_left_alone_and_options_are_checked() {
     t.set_option("kind", &json!("spiky"));
     assert_eq!(t.options(), json!({"radius": RADIUS, "kind": "round"}));
     assert_eq!(t.cursor(&cx, Point::ZERO, Mods::default()), Cursor::CornerTool);
+}
+
+#[test]
+fn isolation_change_refreshes_corner_markers_without_geometry_change() {
+    let (d, id) = doc_with_corner();
+    let (sel, p) = (Selection::default(), paint());
+    let mut cx = cx(&d, &sel, &p);
+    let tool = CornerTool::default();
+    assert!(!tool.markers(&cx).is_empty());
+    cx.isolation = Some(NodeId(u64::MAX));
+    assert!(tool.markers(&cx).is_empty());
+    cx.isolation = Some(id);
+    assert!(tool.markers(&cx).iter().any(|mark| mark.id == id));
+    cx.isolation = None;
+    assert!(!tool.markers(&cx).is_empty());
+}
+
+#[test]
+fn retained_corner_hover_follows_isolation_and_deleted_paths() {
+    let (mut d, id) = doc_with_corner();
+    let (sel, p) = (Selection::default(), paint());
+    let mut c = cx(&d, &sel, &p);
+    let mut tool = CornerTool::default();
+    tool.pointer(&c, &ev(PointerKind::Move, 280.0, 120.0));
+    assert!(!tool.overlays(&c).is_empty());
+    c.isolation = Some(NodeId(u64::MAX));
+    assert!(tool.overlays(&c).is_empty());
+    c.isolation = Some(id);
+    assert!(!tool.overlays(&c).is_empty());
+    d.remove(id).unwrap();
+    let mut c = cx(&d, &sel, &p);
+    c.revision.0 += 1;
+    assert!(tool.overlays(&c).is_empty());
 }

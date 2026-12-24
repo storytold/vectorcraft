@@ -323,3 +323,68 @@ fn warp_options_edit_keeps_each_targets_map_version() {
     assert_eq!(params(second)["bend"].as_f64(), Some(25.0));
     assert!(params(second).get("version").is_none(), "{:?}", params(second));
 }
+
+/// A plug-in effect's parameters named as fields the dialog keeps for built-in effects (a Warp's `styleChosen`, a
+/// texture effect's `texturePath`) are the plug-in's: OK stores them, for a new effect and for an edit.
+#[test]
+fn a_plug_in_parameter_named_as_a_built_in_dialog_field_is_stored() {
+    use vectorcraft_plugins::wat as tpl;
+    let params = r#"{"styleChosen":{"type":"bool","default":false,"label":"Chosen"},
+        "texturePath":{"type":"string","default":"","label":"Path"},
+        "amount":{"type":"number","default":1,"min":0,"max":10,"label":"Amount"}}"#;
+    let src = tpl::module(&tpl::manifest("test.ui.dialogkeys", "effect", params), tpl::ECHO, "", 1);
+    let (mut app, id) = app();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wat::parse_str(src).unwrap())})).unwrap();
+    let stored = |app: &VectorcraftApp| app.session.doc().unwrap().doc.node(id).unwrap().appearance.effects[0].params.clone();
+
+    app.run("effect.dialog", json!({"effect": "plugin.test.ui.dialogkeys", "item": null})).unwrap();
+    let dialog = effect_dialog(&app);
+    set(&app, dialog, "styleChosen", json!(true));
+    set(&app, dialog, "texturePath", json!("a"));
+    set(&app, dialog, "amount", json!(2));
+    accept(&mut app, dialog);
+    let applied = stored(&app);
+
+    app.run("effect.setParams", json!({"item": null, "index": 0, "params": {"styleChosen": false, "texturePath": "", "amount": 1}})).unwrap();
+    app.run("effect.dialog", json!({"effect": "plugin.test.ui.dialogkeys", "item": null, "index": 0})).unwrap();
+    let dialog = effect_dialog(&app);
+    set(&app, dialog, "styleChosen", json!(true));
+    set(&app, dialog, "texturePath", json!("b"));
+    set(&app, dialog, "amount", json!(3));
+    accept(&mut app, dialog);
+    let edited = stored(&app);
+    app.run("plugin.remove", json!({"id": "test.ui.dialogkeys"})).unwrap();
+
+    assert_eq!((applied["amount"].as_f64(), edited["amount"].as_f64()), (Some(2.0), Some(3.0)), "{applied} {edited}");
+    let lost = |p: &Value, path: &str| (p["styleChosen"].clone(), p["texturePath"].clone()) != (json!(true), json!(path));
+    assert!(!lost(&applied, "a") && !lost(&edited, "b"), "applied: {applied}, edited: {edited}");
+}
+
+/// The same on a fill's own effect, and in the dialog's preview, which shows what OK will store.
+#[test]
+fn a_fill_s_plug_in_effect_previews_and_stores_such_a_parameter() {
+    use vectorcraft_plugins::wat as tpl;
+    let params = r#"{"styleChosen":{"type":"bool","default":false,"label":"Chosen"},
+        "texturePath":{"type":"string","default":"","label":"Path"}}"#;
+    let src = tpl::module(&tpl::manifest("test.ui.fillkeys", "effect", params), tpl::ECHO, "", 1);
+    let (mut app, id) = app();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wat::parse_str(src).unwrap())})).unwrap();
+    let of_fill = |app: &VectorcraftApp| {
+        let node = app.session.doc().unwrap().doc.node(id).unwrap().clone();
+        let fill = node.appearance.items.iter().position(|item| item.is_fill()).expect("a fill");
+        (fill, node.appearance.items[fill].effects().first().map(|e| e.params.clone()))
+    };
+    let (fill, _) = of_fill(&app);
+    app.run("effect.dialog", json!({"effect": "plugin.test.ui.fillkeys", "item": fill})).unwrap();
+    let dialog = effect_dialog(&app);
+    set(&app, dialog, "styleChosen", json!(true));
+    set(&app, dialog, "texturePath", json!("a"));
+    set(&app, dialog, "preview", json!(true));
+    frame(&mut app);
+    let previewed = of_fill(&app).1;
+    accept(&mut app, dialog);
+    let stored = of_fill(&app).1;
+    app.run("plugin.remove", json!({"id": "test.ui.fillkeys"})).unwrap();
+    let want = Some(json!({"styleChosen": true, "texturePath": "a"}));
+    assert_eq!((previewed, stored), (want.clone(), want));
+}

@@ -38,11 +38,14 @@ impl GlyphImage {
 
 /// Does `font` have colour bitmap strikes?
 pub(crate) fn has_colour_bitmaps(font: &skrifa::FontRef<'_>) -> bool {
-    strikes(font).is_some_and(|s| !s.is_empty())
+    strikes(font).is_some()
 }
 
 fn strikes<'a>(font: &skrifa::FontRef<'a>) -> Option<BitmapStrikes<'a>> {
-    BitmapStrikes::with_format(font, BitmapFormat::Sbix).or_else(|| BitmapStrikes::with_format(font, BitmapFormat::Cbdt))
+    [BitmapFormat::Sbix, BitmapFormat::Cbdt]
+        .into_iter()
+        .filter_map(|format| BitmapStrikes::with_format(font, format))
+        .find(|strikes| !strikes.is_empty())
 }
 
 /// Glyph `gid`'s image in its largest strike, if it is a PNG.

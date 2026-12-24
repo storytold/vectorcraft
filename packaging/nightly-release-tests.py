@@ -32,7 +32,7 @@ def security_bound_problem(maximum):
 APP_NAME = "vectorcraft"
 PRODUCER_WORKFLOW_NAME = "VectorCraft unsigned nightly"
 
-NIGHTLY_PLATFORMS = ("windows-x86_64", "linux-x86_64", "macos-aarch64")
+NIGHTLY_PLATFORMS = ("windows-x86_64", "linux-x86_64", "macos-aarch64", "macos-x86_64")
 # The pinned shared registry enables Windows, Linux and macOS for VectorCraft.
 SIGNER_SECRETS = {
     "AZURE_CERT_PROFILE", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_SIGNING_ACCOUNT",
@@ -45,6 +45,7 @@ NIGHTLY_TRUST = {
                        "CN=Learning Machines Inc, O=Learning Machines Inc, L=Atlanta, S=Georgia, C=US"),
     "linux-x86_64": ("fingerprint", "2B76741B414AAD6CD33E631213A005C0B9D7C3ED"),
     "macos-aarch64": ("apple_team_id", "DJ6XS33FX8"),
+    "macos-x86_64": ("apple_team_id", "DJ6XS33FX8"),
 }
 
 # Mirrors the storytold release-managers team (id 19837241) minus echelon-robot.
@@ -176,6 +177,8 @@ def producer_platforms(source):
         raise ValueError("platforms must be distinct known nightly targets")
     if "windows-x86_64" not in platforms:
         raise ValueError("the Windows row stays in the producer")
+    if ("macos-aarch64" in platforms) != ("macos-x86_64" in platforms):
+        raise ValueError("the producer must build both macOS architectures together")
     return platforms
 
 
@@ -213,7 +216,7 @@ class TrustedSourcePreparation(unittest.TestCase):
 
     def test_malformed_or_narrowed_platform_lists_are_rejected(self):
         source = (ROOT / ".github/workflows/nightly.yml").read_text()
-        current = "platforms: '[\"windows-x86_64\",\"linux-x86_64\",\"macos-aarch64\"]'"
+        current = "platforms: '[\"windows-x86_64\",\"linux-x86_64\",\"macos-aarch64\",\"macos-x86_64\"]'"
         self.assertIn(current, source)
         for new in ("platforms: '[\"linux-x86_64\"]'",
                     "platforms: '[\"linux-x86_64\",\"macos-aarch64\"]'",
@@ -612,9 +615,72 @@ def app_workflows():
     return {path.name: path.read_text() for path in sorted((ROOT / ".github/workflows").glob("*.y*ml"))}
 
 
-WORKFLOW_KEY = re.compile(
-    r'''((?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')[ \t]*|[^\s'"#{}\[\],:&*!|>%@`?-][^:#,{}]*|-[^\s:#][^:#,{}]*):(?:[ \t]+(.*))?$'''
-)
+PLAIN_KEY_FORBIDDEN_START = frozenset("'\"#{}[],:&*!|>%@`?-")
+PLAIN_KEY_STOP = frozenset(":#,{}")
+
+
+def _scan_double_quoted_key(text):
+    idx = 1
+    while idx < len(text):
+        ch = text[idx]
+        if ch == "\\":
+            idx += 2
+            continue
+        if ch == '"':
+            return idx + 1
+        idx += 1
+    return None
+
+
+def _scan_single_quoted_key(text):
+    idx = 1
+    while idx < len(text):
+        if text[idx] == "'":
+            if idx + 1 < len(text) and text[idx + 1] == "'":
+                idx += 2
+                continue
+            return idx + 1
+        idx += 1
+    return None
+
+
+def _scan_plain_key(text):
+    if text[0] == "-":
+        if len(text) < 2 or text[1].isspace() or text[1] in ":#":
+            return None
+        idx = 2
+    elif text[0].isspace() or text[0] in PLAIN_KEY_FORBIDDEN_START:
+        return None
+    else:
+        idx = 1
+    while idx < len(text) and text[idx] not in PLAIN_KEY_STOP:
+        idx += 1
+    return idx
+
+
+def _match_workflow_key(text):
+    """Parse one YAML mapping line into (raw_key, value) in linear time, or None."""
+    if not text:
+        return None
+    if text[0] == '"':
+        idx = _scan_double_quoted_key(text)
+    elif text[0] == "'":
+        idx = _scan_single_quoted_key(text)
+    else:
+        idx = _scan_plain_key(text)
+    if idx is None:
+        return None
+    if text[0] in "\"'":
+        while idx < len(text) and text[idx] in " \t":
+            idx += 1
+    if idx >= len(text) or text[idx] != ":":
+        return None
+    raw_key, rest = text[:idx], text[idx + 1:]
+    if not rest:
+        return raw_key, ""
+    if rest[0] not in " \t":
+        return None
+    return raw_key, rest.lstrip(" \t")
 
 
 def _workflow_key(text):
@@ -694,7 +760,7 @@ def workflow_entries(source):
             if not stripped or stripped.startswith("#"):
                 continue
             deeper = len(follow) - len(follow.lstrip(" ")) > indent
-            return deeper and not stripped.startswith("- ") and WORKFLOW_KEY.match(stripped) is None
+            return deeper and not stripped.startswith("- ") and _match_workflow_key(stripped) is None
         return False
 
     for index, raw in enumerate(lines):
@@ -718,10 +784,10 @@ def workflow_entries(source):
             body = body[2:].lstrip()
         if body == "?" or body.startswith("? "):
             refused.append(f"line {number}: explicit key"); continue
-        match = WORKFLOW_KEY.match(body)
+        match = _match_workflow_key(body)
         value = body
         if match is not None:
-            key, value = _workflow_key(match.group(1)), match.group(2) or ""
+            key, value = _workflow_key(match[0]), match[1]
             if key is None:
                 refused.append(f"line {number}: escaped double-quoted key"); continue
             if key == "<<":
@@ -745,14 +811,14 @@ def workflow_entries(source):
                 # The masked text only proves the shape: a quoted key ("uses", 'environment') keeps
                 # its identity, so the entries are read from the original mapping text, never ''.
                 for item in flow.group(1).split(","):
-                    entry = WORKFLOW_KEY.match(item.strip())
-                    key = _workflow_key(entry.group(1)) if entry else None
+                    entry = _match_workflow_key(item.strip())
+                    key = _workflow_key(entry[0]) if entry else None
                     if key is None:
                         refused.append(f"line {number}: unreadable flow mapping entry")
                     elif key in FLOW_FORBIDDEN_KEYS:
                         refused.append(f"line {number}: {key} in a flow mapping (must be block style)")
                     else:
-                        entries.append((number, key, _workflow_value(entry.group(2) or ""), False))
+                        entries.append((number, key, _workflow_value(entry[1]), False))
         if match is not None and is_block:
             block = indent
     return entries, refused

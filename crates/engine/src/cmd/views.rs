@@ -164,6 +164,10 @@ fn pixel_snap_options(s: &mut Session, p: &Value) -> Result<Value> {
 fn caps_lock(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(on) = p.get("on") {
         s.caps_lock = on.as_bool().ok_or_else(|| bad("view.capsLock", "on must be true or false"))?;
+        // A preview leaves the set flag as it was.
+        if !s.previewing {
+            s.caps_lock_set = true;
+        }
     }
     Ok(json!({ "on": s.caps_lock }))
 }

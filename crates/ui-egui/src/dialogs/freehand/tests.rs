@@ -390,6 +390,31 @@ fn the_blob_brush_and_eraser_size_can_follow_the_pen_pressure() {
     assert!(o.get("sizeMode").is_none() && o.get("sizeVariation").is_none());
 }
 
+/// The Blob Brush's and the Eraser's Size on Pressure with a Variation of 0 says under the Variation field that the
+/// size does not change, until a Variation above 0 is typed; Size on Fixed says nothing.
+#[test]
+fn a_pressure_size_with_no_variation_says_it_does_not_change() {
+    use crate::tests::panel_harness::Panel;
+    let help = "At a Variation of 0, the value does not change.";
+    for tool in ["blobBrush", "eraser"] {
+        for mode in ["fixed", "pressure"] {
+            let mut app = app();
+            app.run("tool.setOption", json!({"tool": tool, "values": {"sizeMode": mode, "sizeVariation": 0}})).unwrap();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1000.0, 1200.0));
+            crate::toolbar::open_options(&mut panel.app(), tool).unwrap();
+            panel.frame();
+            // One line: the Eraser's Angle and Roundness stay Fixed.
+            assert_eq!(panel.painted(help).len(), usize::from(mode == "pressure"), "{tool} {mode}");
+            if mode == "pressure" {
+                crate::dialogs::tests::set(&mut panel.app(), "sizeVariation", json!(3));
+                panel.frame();
+                assert!(panel.painted(help).is_empty(), "{tool}: a Variation above 0 takes the line away");
+            }
+        }
+    }
+}
+
 /// The names and values the window's access tree shows.
 fn shown_text(app: &mut VectorcraftApp) -> String {
     crate::dialogs::tests::settle(app);

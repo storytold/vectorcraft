@@ -1,0 +1,1 @@
+On Windows, the Print dialog's Setup… shows the printer driver's own dialog. The jobs printed through the driver on that printer for the rest of the session use the print quality, media type and other options chosen there, instead of the driver's defaults for a new job (#12444).

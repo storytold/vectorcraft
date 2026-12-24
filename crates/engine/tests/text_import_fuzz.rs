@@ -67,6 +67,7 @@ proptest! {
     fn any_docx_places_without_panics(
         body in prop_oneof![1 => prop::collection::vec(arb_docx_token(), 0..120), 3 => prop::collection::vec(arb_docx_paragraph(), 0..12)],
         styles in prop_oneof![1 => prop::collection::vec(arb_docx_token(), 0..40), 3 => prop::collection::vec(arb_docx_style(), 0..6)],
+        numbering in prop_oneof![1 => prop::collection::vec(arb_docx_token(), 0..40), 6 => prop::collection::vec(arb_docx_list(), 0..4)],
         changes in prop_oneof![
             3 => Just(vec![]),
             1 => prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..3),
@@ -77,7 +78,9 @@ proptest! {
         let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
         let document = format!("<w:document {w}><w:body>{}</w:body></w:document>", body.concat());
         let styles = format!("<w:styles {w}>{}</w:styles>", styles.concat());
-        let files = [("word/document.xml", document.as_bytes()), ("word/styles.xml", styles.as_bytes())];
+        let numbering = format!("<w:numbering {w}>{}</w:numbering>", numbering.concat());
+        let files =
+            [("word/document.xml", document.as_bytes()), ("word/styles.xml", styles.as_bytes()), ("word/numbering.xml", numbering.as_bytes())];
         let mut data = vectorcraft_engine::cmd::fileio::zip::store(&files).unwrap();
         // A changed byte anywhere: in a header, a size, the directory or the XML.
         for (at, byte) in changes {
@@ -100,6 +103,8 @@ proptest! {
         compressed in any::<bool>(),
         chpx in arb_grpprl(),
         papx in arb_grpprl(),
+        // The piece's properties: any Prm, or one that names a list of the Clx or the one past them.
+        (prm, prcs) in (prop_oneof![any::<u16>(), (0u16..4).prop_map(|i| i * 2 + 1)], prop::collection::vec(arb_grpprl(), 0..4)),
         istd in 0u16..4,
         stsh in prop_oneof![1 => prop::collection::vec(any::<u8>(), 0..120), 3 => arb_stsh()],
         ffn in prop::collection::vec(any::<u8>(), 0..80),
@@ -111,7 +116,7 @@ proptest! {
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
         let text: String = text.into_iter().collect();
-        let (mut wd, mut table) = word97(&text, compressed, &chpx, istd, &papx, &stsh, &ffn);
+        let (mut wd, mut table) = word97((&text, compressed, prm), &prcs, &chpx, istd, &papx, &stsh, &ffn);
         // A changed byte anywhere in either stream: in the FIB, the text, a property page or a
         // table.
         for (in_table, at, byte) in changes {
@@ -142,7 +147,7 @@ proptest! {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
         // A letter first, so that the undamaged document has text to place.
         let text: String = std::iter::once('a').chain(text).collect();
-        let (mut wd, table) = word97(&text, compressed, &[], 0, &[], &[], &[]);
+        let (mut wd, table) = word97((&text, compressed, 0), &[], &[], 0, &[], &[], &[]);
         // Past the mini stream cutoff (4,096 bytes) the WordDocument stream is kept in sectors the
         // FAT chains; below it, both streams are kept in the mini stream the mini FAT chains.
         if large {
@@ -355,6 +360,13 @@ fn arb_grpprl() -> impl Strategy<Value = Vec<u8>> {
             &[0x55, 0x08, 0x01],
             &[0x30, 0x4A, 0x0A, 0x00],
             &[0x30, 0x4A, 0xFF, 0xFF],
+            &[0x33, 0x2A, 0x00],
+            &[0x00, 0x46, 0x02, 0x00],
+            &[0x00, 0x46, 0xFF, 0xFF],
+            &[0x02, 0x26, 0x80],
+            &[0x01, 0xC6, 0x09, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00],
+            &[0x31, 0xCA, 0x07, 0x00, 0x0A, 0x00, 0x0A, 0x00, 0x02, 0x00],
+            &[0x47, 0xCA, 0x03, 0x35, 0x08, 0x01],
             &[0x43, 0x4A, 0xFF, 0xFF],
             &[0x4F, 0x4A, 0x07, 0x00],
             &[0x42, 0x2A, 0x63],
@@ -400,10 +412,19 @@ fn arb_stsh() -> impl Strategy<Value = Vec<u8>> {
     })
 }
 
-/// The WordDocument and table streams of a Word 97-2003 document whose main text is `text` in one
-/// piece, with one page of character properties `chpx` and one of paragraph properties `papx` of
-/// style `istd` covering it, and the style sheet `stsh` and font table `ffn`.
-fn word97(text: &str, compressed: bool, chpx: &[u8], istd: u16, papx: &[u8], stsh: &[u8], ffn: &[u8]) -> (Vec<u8>, Vec<u8>) {
+/// The WordDocument and table streams of a Word 97-2003 document last saved with fast save whose
+/// main text is one piece (its text, whether it is compressed, and its Prm), with the lists of
+/// piece properties `prcs`, one page of character properties `chpx` and one of paragraph properties
+/// `papx` of style `istd` covering it, and the style sheet `stsh` and font table `ffn`.
+fn word97(
+    (text, compressed, prm): (&str, bool, u16),
+    prcs: &[Vec<u8>],
+    chpx: &[u8],
+    istd: u16,
+    papx: &[u8],
+    stsh: &[u8],
+    ffn: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
     let mut wd = vec![0u8; 1024];
     let at = wd.len() as u32;
     if compressed {
@@ -433,8 +454,9 @@ fn word97(text: &str, compressed: bool, chpx: &[u8], istd: u16, papx: &[u8], sts
     wd.extend(page(papx_props.into_iter().take(400).collect(), true));
     let bte = |pn: u32| [at, end, pn].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
     let fc = if compressed { (at * 2) | 0x4000_0000 } else { at };
-    let plc = [&0u32.to_le_bytes()[..], &ccp.to_le_bytes(), &[0, 0], &fc.to_le_bytes(), &[0, 0]].concat();
-    let clx = [&[0x02][..], &(plc.len() as u32).to_le_bytes(), &plc].concat();
+    let plc = [&0u32.to_le_bytes()[..], &ccp.to_le_bytes(), &[0, 0], &fc.to_le_bytes(), &prm.to_le_bytes()].concat();
+    let prcs: Vec<u8> = prcs.iter().flat_map(|p| [&[0x01][..], &(p.len() as u16).to_le_bytes(), p].concat()).collect();
+    let clx = [&prcs[..], &[0x02], &(plc.len() as u32).to_le_bytes(), &plc].concat();
     let mut table = vec![];
     let mut pairs = vec![(0u32, 0u32); 0x5D];
     for (index, part) in [(1, stsh.to_vec()), (12, bte(chpx_page)), (13, bte(chpx_page + 1)), (15, ffn.to_vec()), (33, clx)] {
@@ -444,7 +466,8 @@ fn word97(text: &str, compressed: bool, chpx: &[u8], istd: u16, papx: &[u8], sts
     let words = |v: &[u16]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
     let mut put = |at: usize, bytes: &[u8]| wd[at..at + bytes.len()].copy_from_slice(bytes);
     put(0, &words(&[0xA5EC, 0x00C1]));
-    put(10, &words(&[0x0200, 0x00BF]));
+    // fWhichTblStm, fComplex and one fast save (cQuickSaves).
+    put(10, &words(&[0x0214, 0x00BF]));
     put(32, &words(&[14]));
     put(62, &words(&[22]));
     put(76, &ccp.to_le_bytes());
@@ -496,6 +519,32 @@ fn arb_docx_style() -> impl Strategy<Value = String> {
     ]
 }
 
+/// A list definition of up to four levels, and an instance of it that may start a level at a number
+/// of its own, their numbers in or out of range.
+fn arb_docx_list() -> impl Strategy<Value = String> {
+    let value = || prop::sample::select(vec!["0", "1", "2", "8", "9", "3999", "999999999", "4294967295", "99999999999", "-1", "x"]);
+    let format = prop::sample::select(vec!["decimal", "bullet", "none", "upperLetter", "lowerRoman", "decimalZero", "custom", "chicago"]);
+    let text = prop::sample::select(vec!["%1.", "%2.", "%1.%2.%3", "%9%0%", "", "o", "\u{F0B7}", "&#10;%1)&#9;", "\u{2713}"]);
+    let suffix = prop::sample::select(vec!["tab", "space", "nothing"]);
+    let leaves = || prop::collection::vec(arb_docx_leaf(), 0..3).prop_map(|l| l.concat());
+    let level = ((value(), value(), value()), format, text, suffix, any::<bool>(), leaves(), leaves()).prop_map(
+        |((index, start, restart), format, text, suffix, legal, ppr, rpr)| {
+            let legal = if legal { "<w:isLgl/><w:lvlJc w:val=\"right\"/>" } else { "" };
+            format!(
+                "<w:lvl w:ilvl=\"{index}\"><w:start w:val=\"{start}\"/><w:numFmt w:val=\"{format}\"/><w:lvlRestart w:val=\"{restart}\"/>\
+                 <w:pStyle w:val=\"S\"/>{legal}<w:suff w:val=\"{suffix}\"/><w:lvlText w:val=\"{text}\"/><w:pPr>{ppr}</w:pPr><w:rPr>{rpr}</w:rPr></w:lvl>"
+            )
+        },
+    );
+    (value(), value(), value(), value(), prop::collection::vec(level, 0..4)).prop_map(|(definition, num, index, start, levels)| {
+        format!(
+            "<w:abstractNum w:abstractNumId=\"{definition}\">{}</w:abstractNum><w:num w:numId=\"{num}\"><w:abstractNumId w:val=\"{definition}\"/>\
+             <w:lvlOverride w:ilvl=\"{index}\"><w:startOverride w:val=\"{start}\"/></w:lvlOverride></w:num>",
+            levels.concat()
+        )
+    })
+}
+
 /// Pieces of WordprocessingML the Word document reader knows (paragraphs, runs, properties,
 /// tables, fields, styles), a cut-off tag, entities and text.
 fn arb_docx_token() -> impl Strategy<Value = String> {
@@ -537,6 +586,7 @@ fn arb_docx_leaf() -> impl Strategy<Value = String> {
     prop_oneof![
         empty.prop_map(|e| format!("<w:{e}/>")),
         valued.prop_map(|(e, a, v)| format!("<w:{e} w:{a}=\"{v}\"/>")),
+        (0u8..10, 0u8..4).prop_map(|(level, num)| format!("<w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{num}\"/></w:numPr>")),
         Just("&amp;&#x1F600;&lt;".to_string()),
         "[a-z ]{0,6}",
     ]

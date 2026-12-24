@@ -30,6 +30,10 @@ fn saved_presets_come_back_in_the_next_session_and_renames_and_deletes_follow() 
 
     let mut b = Session::new();
     b.attach_pdf_preset_store(dir.clone());
+    let read = b.export_presets_revision();
+    assert_eq!(read, 1, "presets read from the store count as a change");
+    b.attach_pdf_preset_store(dir.clone());
+    assert_eq!(b.export_presets_revision(), read, "the same presets read again do not");
     assert_eq!(saved_names(&mut b), ["Press", "Screen"]);
     let press = b.prefs.pdf_presets.iter().find(|p| p.name == "Press").unwrap();
     assert_eq!(press.description, "for the printer");
@@ -239,6 +243,9 @@ fn icc_named(name: &str) -> Vec<u8> {
 
 #[test]
 fn stored_profiles_register_again_and_removing_one_removes_its_copy() {
+    if !super::in_own_process("tests::store::stored_profiles_register_again_and_removing_one_removes_its_copy") {
+        return;
+    }
     let root = fresh_dir("profiles");
     let dir = root.join("Color Profiles");
     std::fs::create_dir_all(&dir).unwrap();
@@ -269,4 +276,11 @@ fn stored_profiles_register_again_and_removing_one_removes_its_copy() {
     assert!(s.execute("color.removeProfile", &json!({"name": name})).is_err(), "already gone");
     assert!(s.execute("color.removeProfile", &json!({"name": cms::SRGB})).is_err(), "built-in profiles stay");
     s.execute("color.removeProfile", &json!({"name": other})).unwrap();
+}
+
+#[test]
+fn stored_profiles_preserve_parent_registry_generation() {
+    let before = cms::profiles_generation();
+    stored_profiles_register_again_and_removing_one_removes_its_copy();
+    assert_eq!(cms::profiles_generation(), before, "profile store tests must not mutate the parent registry");
 }

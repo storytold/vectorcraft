@@ -4,7 +4,7 @@
 use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::{Session, ViewInfo};
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 fn fixture(curved: bool) -> (Session, NodeId, NodeId, NodeId) {

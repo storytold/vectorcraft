@@ -1,16 +1,21 @@
 //! Type menu: Create Outlines, and the Character/Paragraph panel setters (`text.setText`,
 //! `text.setStyle`).
 
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Vec2};
 use serde_json::{Value, json};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, AreaFit, Document, Justify, Node, NodeId, NodeKind, RubyAlign, RubyPosition, RubySpan, TextObject,
+    Appearance, AppearanceItem, AreaFit, Document, Justify, Node, NodeId, NodeKind, PerspectiveAttachment, RubyAlign, RubyPosition, RubySpan,
+    TextObject,
 };
 
 use super::edit::selected_roots;
-use super::pathops::{length_given, number_given, shape_node};
+use super::flatten::Clips;
+use super::oncanvas::{holding, on_canvas, stored_offset};
+use super::pathops::{length_given, number_given, shape_node, with_trim_param};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, cmd, color_value, f64_req, has_doc, has_selection, index, index_opt, number_or,
     object_param, ok, switch_or, targets, text_param,
@@ -41,8 +46,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids}",
-            has_selection,
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once, and retains the type's hidden and locked states; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects of its own, by paths of its runs, letters and bars together, that paint nothing and keep the type's id and its effects live on non-projected type (in perspective and not outlined on its plane: by the region those effects make), what it paints (bars, strokes and frame included) becoming art of that group or layer. Clipping type stays editable when the geometry effects needed for its painted outlines cannot be applied in full; when geometry effects on a group in the clipping path or on the clipping group or layer itself reshape the type, its outlines are one path per run of characters, letters and bars together; geometry effects on the clipping container still use the clipping region as their reference box after the frame or stroke is separated; and a live object in a clipping path that holds type becomes a path of the region it clips to if every consumed text has complete ruby layout; type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or when the art of an inline graphic they reshape cannot be made in full; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
+            create_outlines_enabled,
             create_outlines
         ),
         cmd!(
@@ -50,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scale Text Attributes",
             ["Type"],
             None,
-            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine → {ids, changed}",
+            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), its paragraphs' indents, tab stops and spacing, and its area or path options, leaving rotation and position in the affine. Type on a path, area type with an inset and type with inline graphics keep an uneven stretch in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object → {ids, changed, skipped?: [{id, reason}], warning?}",
             scale_text_attributes_enabled,
             scale_text_attributes
         ),
@@ -104,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reshape Type Area",
             [],
             None,
-            "{id, anchors: [[subpath, anchor]…], dx, dy} or {items: [{id, anchors}…], dx, dy} move anchors of area type's frame (the type area) by dx, dy points, with their handles; the text reflows at its size, through its thread too (what Direct Selection does dragging a frame corner or edge, or the frame anchors its marquee selected, and the arrow keys nudging those); with items, every listed frame moves in one step; no undo step when no frame changes (dx and dy both 0)",
+            "{id, anchors: [[subpath, anchor]…], dx, dy, drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} or {items: [{id, anchors}…], dx, dy, drawn?} move anchors of area type's frame (the type area) by dx, dy points, with their handles; the text reflows at its size, through its thread too (what Direct Selection does dragging a frame corner or edge, or the frame anchors its marquee selected, and the arrow keys nudging those); with items, every listed frame moves in one step; no undo step when no frame changes (dx and dy both 0)",
             has_doc,
             reshape_area
         ),
@@ -113,18 +118,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reshape Type Path",
             [],
             None,
-            "{id, anchors: [[subpath, anchor]…], dx, dy} move anchors of type on a path's path by dx, dy points, with their handles; the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging an anchor of the path); no undo step when the path does not change (dx and dy both 0)",
+            "{id, anchors: [[subpath, anchor]…], dx, dy, drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} move anchors of type on a path's path by dx, dy points, with their handles; the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging an anchor of the path); no undo step when the path does not change (dx and dy both 0)",
             has_doc,
-            reshape_path
+            |s, p| on_canvas(s, p, "text.reshapePath", reshape_path)
         ),
         cmd!(
             "text.setPathHandle",
             "Move Type Path Handle",
             [],
             None,
-            "{id, subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool} move a direction handle of an anchor of type on a path's path to (x, y), as path.setHandle moves a path's (independent: that side only, the anchor becomes a corner; symmetric: mirror the other handle about the anchor without changing its kind, except at an open end of the path; independent and symmetric cannot both be true; both default false); the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging a handle of the path); no undo step when the handle is already there and the path does not change",
+            "{id, subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, proportional?: bool, drawn?: bool (false; true: as in path.moveAnchor)} move a direction handle of an anchor of type on a path's path to (x, y), as path.setHandle moves a path's (independent: that side only, the anchor becomes a corner; symmetric: mirror the other handle about the anchor without changing its kind, except at an open end of the path; proportional: keep the handle on its line, at the point nearest (x, y), and scale the other along its own by the same factor; no two of the three can be true; all default false); the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging a handle of the path); no undo step when the handle is already there and the path does not change",
             has_doc,
-            set_path_handle
+            |s, p| on_canvas(s, p, "text.setPathHandle", set_path_handle)
         ),
         cmd!(
             "text.fitHeadline",
@@ -140,7 +145,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Character",
             [],
             None,
-            "{ids?|id?, font?, style? (font alone: the style is kept when the new family has it, else its closest), size?: pt 0.1..1296 (outside it: an error), leading?: pt|\"auto\", keepLineGap?: bool = false (true: Dynamic Text (Block) keeps the frame's line gap, as Reset Panel does), tracking?: 1/1000 em, justify?: \"auto\" (the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\", fill?: colour|\"none\", stroke?: colour|\"none\" (characters without a stroke weight get 1 pt; #rrggbbaa and #rgba are refused in both), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt (the character stroke's weight, in document points as stroke.set), features?: [\"dlig\", \"-liga\", \"salt=2\", …] OpenType (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), start?: byte, end?: byte} (size/leading are document points after object scaling; on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap (text.areaOptions lineGap) to the new leading less the size of the first character changed, within -1296..1296 pt, so every line spreads or tightens by the change, unless keepLineGap is true; with a range: the character attributes style that range and justify the paragraphs it touches; without: all the text; no undo step when no character, paragraph or graph label style changes) → {ids, overflow?: [id…] (area type and type on a path whose text no longer fits; left out when all fits), warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style)}",
+            "{ids?|id?, font?, style? (font alone: the style is kept when the new family has it, else its closest), size?: pt 0.1..1296 (outside it: an error), leading?: pt|\"auto\", keepLineGap?: bool = false (true: Dynamic Text (Block) keeps the frame's line gap, as Reset Panel does), tracking?: 1/1000 em, justify?: \"auto\" (the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\", keepPosition?: bool = false (with justify, true: point type moves so the longest of all its lines stays where it is, instead of staying on its anchor; the other attributes of the call change the type about its anchor first; area type and type on a path are only aligned; the keepPointTypeInPlace preference is not read here), fill?: colour|\"none\", stroke?: colour|\"none\" (characters without a stroke weight get 1 pt; #rrggbbaa and #rgba are refused in both), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt (the character stroke's weight, in document points as stroke.set), features?: [\"dlig\", \"-liga\", \"salt=2\", …] OpenType (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), start?: byte, end?: byte} (size/leading are document points after object scaling; on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap (text.areaOptions lineGap) to the new leading less the size of the first character changed, within -1296..1296 pt, so every line spreads or tightens by the change, unless keepLineGap is true; with a range: the character attributes style that range and justify the paragraphs it touches; without: all the text; no undo step when no character, paragraph or graph label style changes) → {ids, overflow?: [id…] (area type and type on a path whose text no longer fits; left out when all fits), warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style)}",
             has_doc,
             set_style
         ),
@@ -149,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Ruby…",
             [],
             None,
-            "{ids?|id?, start?: byte, end?: byte, text?: reading, position?: above|below (vertical type: right|left), align?: start|center|end, size?: 1–100 (percent of the base text's size, default 50), overhang?: bool (default true), remove?: bool} set the ruby (furigana) over the selected text's bytes in `start..end` (without them: all its text): the reading over the base characters, above them in horizontal type and right of them in vertical type; `remove` takes the ruby off the range instead; no undo step when the ruby does not change (the same reading and options again, or `remove` where there is none) → {ids, ruby: [{start, end, text, position, align, sizePercent, overhang}…] (the first object's ruby)}",
+            "{ids?|id?, start?: byte, end?: byte, text?: reading, position?: above|below (vertical type: right|left), align?: start|center|end, size?: 1–100 (percent of the base text's size, default 50), overhang?: bool (default true), optionsOnly?: bool (set only the options given, on the readings the range touches, and no reading), remove?: bool} set the ruby (furigana) over the selected text's bytes in `start..end` (without them: all its text): the reading over the base characters, above them in horizontal type and right of them in vertical type; `remove` takes the ruby off the range instead; with `optionsOnly`, every reading the range touches keeps its reading and its range and takes the options given, so two that overlap stay apart (it takes no `text` and no `remove`); no undo step when the ruby does not change (the same reading and options again, `remove` where there is none, or no reading under the range) → {ids, ruby: [{start, end, text, position, align, sizePercent, overhang}…] (the first object's ruby)}",
             has_selection,
             ruby
         ),
@@ -264,27 +269,31 @@ fn fractional_widths(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"on": on, "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}))
 }
 
-/// Type › Ruby: set or remove the ruby (furigana) over a byte range of the selected type in one
-/// undo step (none when nothing changes). Without `start`/`end` the range is all the text; a new
-/// reading replaces the ruby over the range. The reply lists the first object's ruby (start/end in bytes of its plain text).
+/// Type › Ruby: set, re-option or remove the ruby (furigana) over a byte range of the selected type
+/// in one undo step (none when nothing changes). Without `start`/`end` the range is all the text; a
+/// new reading replaces the ruby over the range; `optionsOnly` sets the options given on every
+/// reading the range touches, each keeping its reading and its range, so readings that overlap
+/// stay apart. The reply lists the first object's ruby (start/end in bytes of its plain text).
 fn ruby(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "type.ruby";
     let ids = text_targets(s, p, C)?;
     let range = TextRange::parse(p, C)?;
     let remove = switch_or(p, "remove", false, C)?;
     let reading = text_param(p, "text", C)?.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
-    if !remove && reading.is_none() {
-        return Err(bad(C, "give `text` (the reading) or `remove`"));
-    }
+    // The four options are read once, as what the command gives: a new reading takes all of them
+    // (the defaults for those left out), `optionsOnly` only those it gives, and the others of each
+    // reading stay as they are.
     let position = match text_param(p, "position", C)?.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("above") | Some("right") => RubyPosition::Above,
-        Some("below") | Some("left") => RubyPosition::Below,
+        None => None,
+        Some("above") | Some("right") => Some(RubyPosition::Above),
+        Some("below") | Some("left") => Some(RubyPosition::Below),
         Some(_) => return Err(bad(C, "`position` is above or below")),
     };
     let align = match text_param(p, "align", C)?.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("center") | Some("centre") => RubyAlign::Center,
-        Some("start") | Some("left") | Some("top") => RubyAlign::Start,
-        Some("end") | Some("right") | Some("bottom") => RubyAlign::End,
+        None => None,
+        Some("center") | Some("centre") => Some(RubyAlign::Center),
+        Some("start") | Some("left") | Some("top") => Some(RubyAlign::Start),
+        Some("end") | Some("right") | Some("bottom") => Some(RubyAlign::End),
         Some(_) => return Err(bad(C, "`align` is start, center or end")),
     };
     let size = number_or(p, "size", 50.0, C)?;
@@ -292,6 +301,19 @@ fn ruby(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "`size` is a percentage of the base text's size, 1 to 100"));
     }
     let overhang = switch_or(p, "overhang", true, C)?;
+    // As the param helpers read them: a key that is left out or null is not given.
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+    let options_only = switch_or(p, "optionsOnly", false, C)?;
+    if options_only {
+        if remove || reading.is_some() {
+            return Err(bad(C, "`optionsOnly` takes no `text` or `remove`"));
+        }
+        if !["position", "align", "size", "overhang"].iter().any(|key| given(key)) {
+            return Err(bad(C, "`optionsOnly` sets `position`, `align`, `size` or `overhang`"));
+        }
+    } else if !remove && reading.is_none() {
+        return Err(bad(C, "give `text` (the reading) or `remove`"));
+    }
     let mut first: Option<Value> = None;
     // The same reading again, or a removal where there is no ruby, is no undo step.
     edit_if_nodes_changed(s, "Ruby", &ids, |d| {
@@ -303,17 +325,37 @@ fn ruby(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(r) => r.bytes(t),
                 None => (0, vectorcraft_text::edit::runs_len(&t.runs)),
             };
-            // The ruby over the range goes; a new reading takes its place.
-            t.ruby.retain(|r| r.end <= a || r.start >= b);
-            if let Some(text) = &reading
-                && a < b
-            {
-                let mut span = RubySpan::new(a, b, text.clone());
-                span.position = position;
-                span.align = align;
-                span.size_percent = size;
-                span.overhang = overhang;
-                t.ruby.push(span);
+            // The options given, on every reading the range touches; else the ruby over the range
+            // goes and a new reading takes its place.
+            if options_only {
+                // The options given, on every reading the range touches: each keeps its reading
+                // and its range, so no reading goes and two that overlap stay apart.
+                for r in t.ruby.iter_mut().filter(|r| r.start < b && a < r.end) {
+                    if let Some(position) = position {
+                        r.position = position;
+                    }
+                    if let Some(align) = align {
+                        r.align = align;
+                    }
+                    if given("size") {
+                        r.size_percent = size;
+                    }
+                    if given("overhang") {
+                        r.overhang = overhang;
+                    }
+                }
+            } else {
+                t.ruby.retain(|r| r.end <= a || r.start >= b);
+                if let Some(text) = &reading
+                    && a < b
+                {
+                    let mut span = RubySpan::new(a, b, text.clone());
+                    span.position = position.unwrap_or_default();
+                    span.align = align.unwrap_or_default();
+                    span.size_percent = if given("size") { size } else { 50.0 };
+                    span.overhang = if given("overhang") { overhang } else { true };
+                    t.ruby.push(span);
+                }
             }
             t.normalize_ruby();
             refresh_bounds(t);
@@ -332,19 +374,29 @@ fn ruby(s: &mut Session, p: &Value) -> Result<Value> {
 /// (`dynamic_text` on area type, [`block::block_fit`]) sizes each line to the frame: part of the
 /// same undo step as the edit.
 pub(crate) fn refresh_bounds(t: &mut TextObject) {
+    refresh_bounds_with_layout(t);
+}
+
+/// Refresh a text object's caches and let callers reuse the layout that produced them. While the
+/// Type tool edits, the tool and the next frame reuse it too ([`vectorcraft_text::shared_layout`]).
+pub(super) fn refresh_bounds_with_layout(t: &mut TextObject) -> Arc<vectorcraft_text::TextLayout> {
     // Edits that changed the paragraph count keep one paragraph style per paragraph.
     t.normalize_paras();
     block::block_fit(t);
-    refresh_fitted(t);
+    refresh_fitted(t)
 }
 
-/// The part of [`refresh_bounds`] after Block has fitted the lines.
-fn refresh_fitted(t: &mut TextObject) {
+/// The part of [`refresh_bounds_with_layout`] after Block has fitted the lines.
+fn refresh_fitted(t: &mut TextObject) -> Arc<vectorcraft_text::TextLayout> {
     auto_height(t);
-    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let stamp = vectorcraft_text::LayoutStamp::now();
+    let (lay, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
-    t.cached_ink = Some((lay.bounds, vectorcraft_render::effects::preview::laid_out_ink(&lay, t)));
+    t.cached_ink = Some((lay.bounds, ink));
+    let lay = Arc::new(lay);
+    vectorcraft_text::share_layout(t, stamp, &lay);
+    lay
 }
 
 /// [`refresh_bounds`] after a change that set the leading of the character at `at` to `leading`
@@ -384,16 +436,16 @@ pub(crate) fn refresh_bounds_for_first_frame(t: &mut TextObject) {
     block::block_fit(t);
     auto_height(t);
     let stamp = vectorcraft_text::LayoutStamp::now();
-    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (lay, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
-    t.cached_ink = Some((lay.bounds, vectorcraft_render::effects::preview::laid_out_ink(&lay, t)));
+    t.cached_ink = Some((lay.bounds, ink));
     vectorcraft_text::keep_layout(t, stamp, lay);
 }
 
 /// The text-space bounds of area type's frame, when Auto Size can fit it: a rectangle (one
 /// subpath, as large as its bounds) of horizontal type in one row, with some height.
-fn auto_height_frame(t: &TextObject) -> Option<craft_geom::Rect> {
+pub(super) fn auto_height_frame(t: &TextObject) -> Option<craft_geom::Rect> {
     use craft_geom::Shape;
     let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { return None };
     if t.area.fit != vectorcraft_doc::AreaFit::AutoHeight || t.vertical || t.area.rows > 1 || frame.subpaths.len() != 1 {
@@ -422,7 +474,7 @@ fn auto_height(t: &mut TextObject) -> bool {
     let Some(b) = auto_height_frame(t) else { return false };
     let db = vectorcraft_text::FontDb::global();
     // Lay out in a frame as tall as the canvas allows: everything the width lets through flows.
-    let tall = (crate::MAX_COORD - b.y0).min(1.0e5);
+    let tall = (crate::coord_limit() - b.y0).min(1.0e5);
     if tall <= 1.0 {
         return false;
     }
@@ -481,7 +533,7 @@ fn auto_height(t: &mut TextObject) -> bool {
     let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind else { return false };
     let mut next = frame.clone();
     next.transform(a);
-    if next.bounds().is_none_or(|nb| ![nb.x0, nb.y0, nb.x1, nb.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD)) {
+    if next.bounds().is_none_or(|nb| ![nb.x0, nb.y0, nb.x1, nb.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::coord_limit())) {
         return false;
     }
     *frame = next;
@@ -589,16 +641,44 @@ fn overflow_note(ids: &[NodeId], left_out: &str) -> Option<String> {
     }
 }
 
-/// Whether Create Outlines has a text object to convert in the selected roots.
+/// Whether Create Outlines can convert the text in the selected roots.
 pub fn can_create_outlines(s: &Session) -> bool {
-    use std::ops::ControlFlow::{Break, Continue};
+    create_outlines_enabled(s).is_ok()
+}
 
-    let Ok(roots) = selected_roots(s) else { return false };
-    let Some(st) = s.active() else { return false };
-    roots
-        .iter()
-        .filter_map(|id| st.doc.node(*id))
-        .any(|node| node.try_walk(&mut |child| if matches!(child.kind, NodeKind::Text(_)) { Break(()) } else { Continue(()) }).is_break())
+fn create_outlines_enabled(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    let roots = selected_roots(s).map_err(|err| err.to_string())?;
+    let st = s.doc().map_err(|err| err.to_string())?;
+    outline_texts(&st.doc, &roots).map(drop).map_err(|err| err.to_string())
+}
+
+/// The text Create Outlines can convert. One incompatible frame blocks the whole selection.
+fn outline_texts(d: &Document, roots: &[NodeId]) -> Result<Vec<NodeId>> {
+    let texts = text_ids(d, roots);
+    if texts.is_empty() {
+        return Err(EngineError::Other("Create Outlines: select text objects".into()));
+    }
+    if texts.iter().any(|id| {
+        d.node(*id).is_some_and(|n| n.extras().perspective.is_some() && matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some()))
+    }) {
+        return Err(bad("type.createOutlines", "detach text with stored frame paint from perspective before creating outlines"));
+    }
+    Ok(texts)
+}
+
+const RUBY_LAYOUT_OMITTED: &str = "Create Outlines: Ruby readings were omitted by bounded layout; text was left editable";
+
+fn require_complete_ruby_layout(layout: &vectorcraft_text::TextLayout) -> Result<()> {
+    if layout.ruby_omitted { Err(EngineError::Other(RUBY_LAYOUT_OMITTED.into())) } else { Ok(()) }
+}
+
+const INCOMPLETE_PLANE_OUTLINES: &str = "Create Outlines: Perspective geometry effects could not be applied in full; text was left editable";
+const INCOMPLETE_CLIPPING_OUTLINES: &str = "Create Outlines could not apply all clipping text effects. The text remains editable.";
+
+/// Expand propagates refusals when bounded layout or geometry would leave incomplete outlines.
+pub(super) fn is_incomplete_outline_refusal(error: &EngineError) -> bool {
+    matches!(error, EngineError::Other(message) if message == RUBY_LAYOUT_OMITTED || message == INCOMPLETE_PLANE_OUTLINES || message == INCOMPLETE_CLIPPING_OUTLINES)
 }
 
 /// Text objects among `ids` and their descendants.
@@ -646,21 +726,43 @@ fn scale_text_attributes_enabled(s: &Session) -> std::result::Result<(), String>
 fn scale_text_attributes(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "type.scaleTextAttributes";
     let ids = text_targets(s, p, C)?;
-    let changed = s.edit("Scale Text Attributes", |d, _| {
+    let (changed, skipped) = s.edit("Scale Text Attributes", |d, _| {
         let mut n = 0usize;
+        let mut skipped = Vec::new();
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|node| &mut node.kind) else { continue };
-            if t.scale_text_attributes() {
-                refresh_bounds(t);
-                n += 1;
+            // The box that fitted character gradients are measured on, and whether anything draws in it.
+            if t.ink().is_none() {
+                let (lay, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
+                t.cached_bounds = Some(lay.bounds);
+                t.cached_ink = Some((lay.bounds, ink));
+            }
+            match t.try_scale_text_attributes() {
+                Ok(true) => {
+                    refresh_bounds(t);
+                    n += 1;
+                }
+                Ok(false) => {}
+                Err(reason) => skipped.push((id.0, reason)),
             }
         }
         if n == 0 {
-            return Err(EngineError::Other("Scale Text Attributes: selected type has no scale to bake".into()));
+            let reason =
+                skipped.first().map_or("Scale Text Attributes: selected type has no scale that its attributes can take", |(_, reason)| *reason);
+            return Err(EngineError::Other(reason.into()));
         }
-        Ok(n)
+        Ok((n, skipped))
     })?;
-    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "changed": changed }))
+    Ok(with_contour_scale_warning(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "changed": changed }), &skipped))
+}
+
+/// Report the text whose character contour prevented a scale bake during a partial edit.
+pub(crate) fn with_contour_scale_warning(mut result: Value, skipped: &[(u64, &'static str)]) -> Value {
+    if !skipped.is_empty() {
+        result["warning"] = json!("Some text was skipped because scaling could not preserve its character contour.");
+        result["skipped"] = json!(skipped.iter().map(|(id, reason)| json!({ "id": id, "reason": reason })).collect::<Vec<_>>());
+    }
+    result
 }
 
 /// A path (or compound path) of `outline`, a piece of type `t`'s outline in text space, painted as
@@ -687,13 +789,458 @@ fn type_piece(d: &mut Document, t: &TextObject, bounds: kurbo::Rect, run: usize,
     out
 }
 
-fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
-    let roots = selected_roots(s)?;
-    let ids = s.edit("Create Outlines", |d, sel| {
-        let texts = text_ids(d, &roots);
-        if texts.is_empty() {
-            return Err(EngineError::Other("Create Outlines: select text objects".into()));
+/// Is this type drawn through its perspective projection when it is outlined?
+fn outline_on_plane(n: &mut Node) -> bool {
+    // Edit Text shows type in perspective flat; its outlines go on the plane.
+    if let Some(a) = n.extras_if_any().and_then(|e| e.perspective.as_deref_mut()) {
+        a.editing = false;
+    }
+    n.projection().is_some() && !vectorcraft_render::effects::has_solid(n) && !vectorcraft_render::effects::has_revolve(n)
+}
+
+/// Reject projected outline preparation that leaves a character stroke incomplete.
+fn complete_plane_strokes<T>(prepare: impl FnOnce() -> T) -> Result<T> {
+    vectorcraft_render::effects::try_live_outlines(prepare).map_err(|_| EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into()))
+}
+
+/// `outlines`, the flat outlines of type `n`, reshaped on its perspective plane
+/// ([`vectorcraft_render::effects::reshape_type_checked`]). Its inline graphics stay symbol
+/// instances while the type's geometry effects are all Transform effects, which place an instance
+/// as they move its letters; any other geometry effect bends them, so they become their art
+/// reshaped with the letters, as the canvas draws them. Type in a clipping path has no graphics in
+/// `outlines` ([`outline_children`]), so only its glyphs give the clipping region.
+/// The group keeps the type's name, transparency, opacity mask, raster effects and plane
+/// attachment. Returns an error when reshaping fails, its geometry effects cannot be applied in
+/// full, or a limit leaves the art of an inline graphic out.
+fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node> {
+    use vectorcraft_render::effects;
+
+    let incomplete = || EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into());
+    let has_instances = outlines.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. }));
+    let reshape_inline_art = has_instances && bends_inline_graphics(n);
+    let runs =
+        if !reshape_inline_art && effects::has_geometry(&n.appearance.effects) { complete_plane_strokes(|| effects::outline_text(n))? } else { None };
+    let mut g = if reshape_inline_art {
+        effects::reshape_type_with_inline_art_checked(d, n).ok_or_else(incomplete)?
+    } else if let Some(mut runs) = runs {
+        let mut letters = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
+        let instances: Vec<_> =
+            outlines.children().into_iter().flatten().filter(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })).cloned().collect();
+        if !instances.is_empty() {
+            let children = runs.children_mut().ok_or_else(incomplete)?;
+            // The upper appearance rows paint over the inline graphics.
+            let upper = !n.appearance.split_contents().1.is_empty() && children.last().is_some_and(|c| matches!(c.kind, NodeKind::Path { .. }));
+            let at = children.len() - usize::from(upper);
+            children.splice(at..at, instances);
+            let placed = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
+            if letters.geometric_bounds().is_none() && effects::outer_effects(n).len() != n.appearance.effects.len() {
+                // Without letters, only the graphics have copies, which carry raster effects of
+                // their own.
+                letters = placed;
+            } else {
+                take_instances(&mut letters, &placed);
+            }
         }
+        letters
+    } else {
+        effects::reshape_type_checked(Some(d), n, outlines).ok_or_else(incomplete)?
+    };
+    g.extras_mut().type_outlines = true;
+    g.set_clipping_path(n.is_clipping_path());
+    // Bake random Transform effects on fills and strokes with the original ids of the type and
+    // the symbols' art as seeds.
+    bake_random_transforms(d, &mut g)?;
+    if reshape_inline_art {
+        reid_inline_art(d, &mut g)?;
+        // The art becomes objects of the document, which does not save the mark.
+        effects::unmark_inlines(&mut g);
+    }
+    effects::fresh_ids(d, &mut g, &mut std::collections::HashSet::from([n.id]));
+    g.extras_mut().perspective = plane_attachment(n);
+    d.adopt_pixels(&mut g);
+    Ok(g)
+}
+
+/// Check that the visible geometry effects of every shown type on a perspective plane in the
+/// clipping path of live object `live` apply in full, before the region of that live object
+/// replaces it and its type.
+fn validate_live_clip_plane_outlines(d: &Document, live: NodeId) -> Result<()> {
+    use vectorcraft_render::effects;
+
+    let mut texts = vec![];
+    if let Some(n) = d.node(live) {
+        region_texts(n, &mut texts);
+    }
+    for id in texts {
+        let Some(n) = d.node(id).filter(|n| effects::has_geometry(&n.appearance.effects)) else { continue };
+        let mut n = n.clone();
+        if outline_on_plane(&mut n) {
+            complete_plane_strokes(|| effects::outline_text(&n))?
+                .and_then(|outlines| effects::reshape_type_checked(Some(d), &n, &outlines))
+                .ok_or_else(|| EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The type in `n` that gives shapes to the region `n` clips to, as [`Node::clip_outline`] walks
+/// it: shown members only, and of a clip group its clipping path alone.
+fn region_texts(n: &Node, out: &mut Vec<NodeId>) {
+    match &n.kind {
+        NodeKind::Text(_) => out.push(n.id),
+        NodeKind::Group { children, clip: true } => {
+            if let Some(c) = children.first() {
+                region_texts(c, out);
+            }
+        }
+        _ => {
+            for c in n.children().into_iter().flatten().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible) {
+                region_texts(c, out);
+            }
+        }
+    }
+}
+
+/// The attachment to the perspective plane of type `n` for art already drawn on that plane.
+fn plane_attachment(n: &Node) -> Option<Box<PerspectiveAttachment>> {
+    let plane = n.extras().perspective.as_deref().filter(|a| !a.plane.is_empty());
+    plane.map(|a| Box::new(PerspectiveAttachment::new(&a.plane, a.depth)))
+}
+
+/// The region that type `n` in a clipping path clips to, as a path with `id` (an empty one when it
+/// clips everything away), attached to the perspective plane of the type.
+fn region_path(n: &Node, id: NodeId) -> Node {
+    let mut path = vectorcraft_render::effects::clip_region_path(n).unwrap_or_else(|| {
+        let empty = Node::path(id, PathData::default(), Appearance::default());
+        Node { name: n.name.clone(), ..empty }
+    });
+    path.id = id;
+    path.set_clipping_path(n.is_clipping_path());
+    path.extras_mut().perspective = plane_attachment(n);
+    path
+}
+
+/// Clear the fills, strokes, frame paint, transparency and effects of clipping type `n`,
+/// including its characters' fills and strokes.
+fn without_paint(n: &Node) -> Node {
+    let mut m = Node { opacity: 1.0, blend: Default::default(), isolate: false, knockout_shape: false, appearance: Default::default(), ..n.clone() };
+    m.extras_mut().mask = None;
+    if let NodeKind::Text(t) = &mut m.kind {
+        t.type_path_paint = None;
+        for r in &mut t.runs {
+            (r.style.fill, r.style.stroke) = (Paint::None, Paint::None);
+        }
+    }
+    m
+}
+
+/// Glyph path `n` without fills, strokes, transparency or effects, as a piece of the region that
+/// type clips to.
+fn unpainted(n: Node) -> Arc<Node> {
+    Arc::new(without_paint(&n))
+}
+
+/// Insert the reshaped instances among matching siblings. When copies join into one path,
+/// append the instances in walk order.
+fn take_instances(letters: &mut Node, placed: &Node) {
+    let (Some(children), Some(placed_children)) = (letters.children_mut(), placed.children()) else { return };
+    if placed_children.iter().filter(|c| !matches!(c.kind, NodeKind::SymbolInstance { .. })).count() == children.len() {
+        for (i, c) in placed_children.iter().enumerate() {
+            if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
+                children.insert(i, c.clone());
+            } else if matches!(children[i].kind, NodeKind::Group { .. }) && matches!(c.kind, NodeKind::Group { .. }) {
+                take_instances(Arc::make_mut(&mut children[i]), c);
+            }
+        }
+    } else {
+        placed.walk(&mut |c| {
+            if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
+                children.push(Arc::new(c.clone()));
+            }
+        });
+    }
+}
+
+/// Does type `n` have a visible geometry effect other than Transform? Such an effect reshapes the
+/// art of its inline graphics, which a symbol instance cannot show.
+fn bends_inline_graphics(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| e.visible && vectorcraft_render::effects::is_geometry(&e.id) && e.id != "distort.transform")
+}
+
+/// Give each inline graphic in `n` and all its art new ids after baking any remaining random
+/// Transform effects, including those in opacity masks. [`INCOMPLETE_PLANE_OUTLINES`] when one of
+/// them cannot be applied in full.
+fn reid_inline_art(d: &mut Document, n: &mut Node) -> Result<()> {
+    if n.extras().inline_art {
+        let baked = vectorcraft_render::effects::try_whole_effects(|| super::expand::bake_seeded(d, n));
+        let art = baked.ok().flatten().ok_or_else(|| EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into()))?;
+        *n = d.reid(&art);
+        return Ok(());
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if c.extras().inline_art || c.children().is_some() || c.extras().mask.is_some() {
+            reid_inline_art(d, Arc::make_mut(c))?;
+        }
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        reid_inline_art(d, Arc::make_mut(&mut mask.art))?;
+    }
+    Ok(())
+}
+
+/// Apply the geometry effects of each path in `n` whose fills or strokes have a visible random
+/// Transform effect, which draws the path by its id. [`INCOMPLETE_PLANE_OUTLINES`] when one of them
+/// cannot be applied in full.
+fn bake_random_transforms(d: &mut Document, n: &mut Node) -> Result<()> {
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        if n.appearance.items.iter().any(|i| i.effects().iter().any(super::expand::seeded)) {
+            let baked = vectorcraft_render::effects::try_whole_effects(|| vectorcraft_render::effects::bake_art(d, n));
+            *n = baked.ok().flatten().ok_or_else(|| EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into()))?;
+        }
+        return Ok(());
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        bake_random_transforms(d, Arc::make_mut(c))?;
+    }
+    Ok(())
+}
+
+fn create_outlines(s: &mut Session, p: &Value) -> Result<Value> {
+    with_trim_param(s, p, "type.createOutlines", create_text_outlines)
+}
+
+/// Outline the selected type and any glyph strokes that require filled paths.
+fn create_text_outlines(s: &mut Session) -> Result<Value> {
+    let roots = selected_roots(s)?;
+    let texts = outline_texts(&s.doc()?.doc, &roots)?;
+    outline_selected_texts(s, roots, texts)
+}
+
+/// Outline projected type with visible object geometry effects before Expand Appearance can bake it.
+/// Expand Appearance bakes the region of type in a clipping path itself.
+pub(super) fn outline_plane_effects(s: &mut Session) -> Result<Value> {
+    let roots = selected_roots(s)?;
+    let d = &s.doc()?.doc;
+    let texts: Vec<_> = text_ids(d, &roots)
+        .into_iter()
+        .filter(|id| {
+            let Some(n) = d.node(*id) else { return false };
+            matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_none())
+                && vectorcraft_render::effects::has_geometry(&n.appearance.effects)
+                && !super::flatten::in_clipping_path(d, n.id)
+                && outline_on_plane(&mut n.clone())
+        })
+        .collect();
+    if texts.is_empty() {
+        return Ok(json!({"ids": []}));
+    }
+    outline_selected_texts(s, roots, texts)
+}
+
+/// Whether the first ancestor with visible geometry effects reshapes the type's run paths.
+/// An overlap in the clipping path is measured before its own effects. The container that
+/// uses the clipping path evaluates its members, including the clipping path.
+fn clipping_ancestor_reshapes_runs(d: &Document, id: NodeId) -> bool {
+    let mut child = id;
+    while let Some(parent) = d.parent_of(child) {
+        let Some(n) = d.node(parent) else { break };
+        let holder = n.clips() && matches!(super::flatten::clips_by(d, child), Clips::Holder(id) if id == parent);
+        if vectorcraft_render::effects::has_geometry(&n.appearance.effects) {
+            if holder {
+                return true;
+            }
+            if super::flatten::in_clipping_path(d, parent) {
+                return !n.clips_by_overlap();
+            }
+        }
+        if holder {
+            break;
+        }
+        child = parent;
+    }
+    false
+}
+
+/// Replace live object `live`, in a clipping path that holds type `tid`, by the region it clips to,
+/// since outlines would lay out its copies anew. An error when the geometry effects of type on a
+/// perspective plane that shapes that region cannot be applied in full, and `None` when the live
+/// object gives no region. An omitted ruby layout also prevents replacing the live object.
+/// Otherwise this returns the id of the region.
+fn outline_live_clip(d: &mut Document, tid: NodeId, live: NodeId) -> Result<Option<NodeId>> {
+    for id in text_ids_where(d, &[live], |t| !t.ruby.is_empty()) {
+        let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind) else { continue };
+        require_complete_ruby_layout(&vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t))?;
+    }
+    validate_live_clip_plane_outlines(d, live)?;
+    Ok(super::flatten::outline_text_in_place(d, tid, &|_| {}).map(|region| region.id))
+}
+
+/// Replace clipping type `n`, which its own geometry effects do not reshape, by its run paths,
+/// letters, bars and separate stroke contours together, when geometry effects of a group around it
+/// or of the clipping group or layer reshape them. `preserved` holds those paths when they were
+/// taken before the type's paint was separated. Visible type whose paint became art (in `pieces`)
+/// clips by its letters alone. The group keeps the type's name, transparency, opacity mask and
+/// effects. The id of the group, or `None` when the type stays for the caller to outline.
+fn outline_runs_in_place(d: &mut Document, n: &Node, pieces: &HashSet<NodeId>, preserved: Option<Node>) -> Result<Option<NodeId>> {
+    let runs = preserved.or_else(|| {
+        let reshapes = (!n.visible || !pieces.contains(&n.id)) && clipping_ancestor_reshapes_runs(d, n.id);
+        reshapes.then(|| vectorcraft_render::effects::clipping_text_outline(n)).flatten()
+    });
+    let Some(runs) = runs.filter(|runs| runs.children().is_some_and(|children| !children.is_empty())) else { return Ok(None) };
+    let mut g = super::flatten::carry(n, d.reid(&runs));
+    (g.visible, g.locked) = (n.visible, n.locked);
+    g.extras_mut().perspective = plane_attachment(n);
+    let gid = g.id;
+    let (par, idx, _) = d.position(n.id).ok_or(EngineError::NoNode(n.id))?;
+    d.remove(n.id)?;
+    d.insert(par, idx, g)?;
+    Ok(Some(gid))
+}
+
+/// Replace clipping type `n`, which its own geometry effects reshape, by the paths of its runs,
+/// letters and bars together and painting nothing, the shapes those effects reshape on the canvas.
+/// The group takes `seed`, the id of the type its paint was separated from, which seeds random
+/// effects, when no other object has it, and otherwise `n`'s id. It keeps the type's name,
+/// visibility, lock, transparency, opacity mask and effects, live. Type without letters or bars
+/// becomes an empty path with them. The id of the replacement.
+fn outline_reshaped_clip_in_place(d: &mut Document, n: &Node, seed: NodeId) -> Result<NodeId> {
+    let runs = vectorcraft_render::effects::clipping_text_runs(n).filter(|runs| runs.children().is_some_and(|c| !c.is_empty()));
+    let mut g = match runs {
+        Some(runs) => {
+            let mut g = d.reid(&runs);
+            clear_paint(&mut g);
+            g
+        }
+        None => Node::path(n.id, PathData::default(), Appearance::default()),
+    };
+    let (par, idx, _) = d.position(n.id).ok_or(EngineError::NoNode(n.id))?;
+    d.remove(n.id)?;
+    g.id = if d.node(seed).is_none() { seed } else { n.id };
+    let mut g = super::flatten::carry(n, g);
+    (g.visible, g.locked) = (n.visible, n.locked);
+    let gid = g.id;
+    d.insert(par, idx, g)?;
+    Ok(gid)
+}
+
+/// Clear the fills and strokes of `n` and everything in it.
+fn clear_paint(n: &mut Node) {
+    n.appearance.items.clear();
+    for c in n.children_mut().into_iter().flatten() {
+        clear_paint(Arc::make_mut(c));
+    }
+}
+
+/// The outlines of type `n` (`t`, laid out as `lay`) in the order the canvas paints them: its
+/// glyphs, inline graphics, colour glyphs, ruby, bars, the object's own fills and strokes and its
+/// frame. With `letters`, a path per letter and ruby glyph, without paint, and nothing else, as a
+/// region to clip by. Type in a clipping path (`clipping`) gives no inline graphics and no frame.
+fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout, letters: bool, clipping: bool) -> Vec<Arc<Node>> {
+    let mut children = vec![];
+    // Where each run's glyphs end among `children`: the canvas paints a run's ruby with the
+    // run, before the runs after it, so its outlines go there too.
+    let mut run_end: std::collections::BTreeMap<usize, usize> = Default::default();
+    for (gi, g) in lay.glyphs.iter().enumerate() {
+        'glyph: {
+            if letters {
+                children.extend(type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter().take(1).map(unpainted));
+                break 'glyph;
+            }
+            // Inline graphics become instances of their symbols, in place.
+            if let Some(ig) = lay.inlines.iter().find(|i| i.glyph == gi)
+                && let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref())
+            {
+                // No part of a region: they would only widen the box its effects fit.
+                if clipping {
+                    break 'glyph;
+                }
+                let id = d.alloc_id();
+                let xf = t.xf * ig.xf * d.symbol_natural_xf(&art.symbol);
+                children.push(Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf })));
+                break 'glyph;
+            }
+            // Colour bitmap glyphs (emoji) become embedded images, in place, their pixels
+            // taken into the document: glyphs that show the same image share them.
+            if let Some(image) = g.placed_image_node(t.xf) {
+                children.push(Arc::new(d.reid(&image)));
+                break 'glyph;
+            }
+            // COLR glyphs become groups of their layers, in place, with ids of the document's.
+            if let Some(art) = g.placed_colour(t.xf) {
+                children.push(Arc::new(d.reid(&art)));
+                break 'glyph;
+            }
+            children.extend(type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter().map(Arc::new));
+        }
+        run_end.insert(g.run, children.len());
+    }
+    // Ruby (furigana) glyphs, where the layout put them, in their base text's run's paint,
+    // right after that run's glyphs, as the canvas draws them (colour glyphs in ruby draw
+    // nothing there either).
+    let mut ruby: Vec<(usize, Arc<Node>)> = vec![];
+    for g in &lay.ruby {
+        // After the glyphs of its run and of the runs before it.
+        let at = run_end.range(..=g.run).map(|(_, end)| *end).max().unwrap_or(0);
+        let piece = type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter();
+        if letters {
+            ruby.extend(piece.take(1).map(|node| (at, unpainted(node))));
+        } else {
+            ruby.extend(piece.map(|node| (at, Arc::new(node))));
+        }
+    }
+    ruby.sort_by_key(|(at, _)| *at);
+    let mut ruby = ruby.into_iter().peekable();
+    let mut placed = Vec::with_capacity(children.len() + ruby.len());
+    for (i, c) in children.into_iter().enumerate() {
+        while let Some((_, r)) = ruby.next_if(|(at, _)| *at == i) {
+            placed.push(r);
+        }
+        placed.push(c);
+    }
+    placed.extend(ruby.map(|(_, r)| r));
+    let mut children = placed;
+    // The whole outline the object's own fills and strokes paint: every glyph, ruby glyph
+    // and bar, as the canvas paints them.
+    let mut all = kurbo::BezPath::new();
+    for g in lay.glyphs.iter().chain(&lay.ruby) {
+        all.extend(g.outline.iter());
+    }
+    // Underline and strikethrough bars become paths of their run's paint too (#847).
+    let bars = if letters { vec![] } else { vectorcraft_text::decorations(lay, vectorcraft_text::FontDb::global(), t) };
+    for (run, bar) in bars {
+        all.extend(bar.iter());
+        children.extend(type_piece(d, t, lay.bounds, run, &bar).into_iter().map(Arc::new));
+    }
+    // The object's own fills and strokes (not its characters') paint the whole outline:
+    // those below the Characters row under the characters, the others over them, with
+    // their unplaced gradients fixed to the layout's bounds in the document.
+    let all = PathData::from_bezpath(&all).transformed(t.xf);
+    if !letters && !n.appearance.items.is_empty() && !all.is_empty() {
+        let (below, above) = n.appearance.split_contents();
+        let tb = t.xf.transform_rect_bbox(lay.bounds);
+        let mut whole = |items: &[AppearanceItem]| {
+            let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
+            ap.pin_gradients(tb);
+            Arc::new(Node::path(d.alloc_id(), all.clone(), ap))
+        };
+        if !below.is_empty() {
+            children.insert(0, whole(below));
+        }
+        if !above.is_empty() {
+            children.push(whole(above));
+        }
+    }
+    if !clipping && let Some(mut path) = n.type_path_shape() {
+        path.id = d.alloc_id();
+        children.insert(0, Arc::new(path));
+    }
+    children
+}
+
+/// Outline `texts`, type among the selected `roots` and what they hold, in one undo step. The other
+/// roots stay selected, with the outlines in place of the type.
+fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<Value> {
+    let ids = s.edit("Create Outlines", |d, sel| {
         // Outlining a graph's labels does not move or scale its plot at the next redraw.
         let graphs = super::graph::graphs_holding(d, &texts);
         let before = (!super::dimension::reached(d, &roots).is_empty()).then(|| d.clone());
@@ -701,105 +1248,131 @@ fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
         let mut new_sel: Vec<NodeId> = roots.iter().copied().filter(|r| !texts.contains(r)).collect();
         let mut out = vec![];
         let threaded = super::threads::frames(d);
-        for tid in texts {
-            let Some(n) = d.node(tid).cloned() else { continue };
+        let mut selected: HashSet<NodeId> = roots.iter().copied().collect();
+        let mut pieces: HashSet<NodeId> = HashSet::new();
+        let mut queue: VecDeque<_> = texts.into_iter().map(|id| (id, id, None)).collect();
+        while let Some((tid, seed, preserved_runs)) = queue.pop_front() {
+            let Some(n) = d.node_mut(tid) else { continue };
+            let on_plane = outline_on_plane(n);
+            let mut n = n.clone();
             let NodeKind::Text(t) = &n.kind else { continue };
             let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-            let mut children = vec![];
-            // Where each run's glyphs end among `children`: the canvas paints a run's ruby with the
-            // run, before the runs after it, so its outlines go there too.
-            let mut run_end: std::collections::BTreeMap<usize, usize> = Default::default();
-            for (gi, g) in lay.glyphs.iter().enumerate() {
-                'glyph: {
-                    // Inline graphics become instances of their symbols, in place.
-                    if let Some(ig) = lay.inlines.iter().find(|i| i.glyph == gi)
-                        && let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref())
-                    {
-                        let id = d.alloc_id();
-                        let xf = t.xf * ig.xf * d.symbol_natural_xf(&art.symbol);
-                        children.push(Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf })));
-                        break 'glyph;
+            require_complete_ruby_layout(&lay)?;
+            let clips = super::flatten::clips_by(d, tid);
+            // Outlines would lay out the copies of a live object in a clipping path anew: the
+            // region it clips to takes its place.
+            if let Clips::Part { live: Some(live) } = clips
+                && let Some(region) = outline_live_clip(d, tid, live)?
+            {
+                let kept = new_sel.len();
+                new_sel.retain(|id| d.node(*id).is_some());
+                if selected.contains(&tid) || new_sel.len() < kept {
+                    new_sel.push(region);
+                }
+                out.push(region);
+                continue;
+            }
+            let clipping = !matches!(clips, Clips::Nothing);
+            let reshaped = vectorcraft_render::effects::has_geometry(&n.appearance.effects);
+            // Hidden clipping type can contribute separate stroke contours to a container effect.
+            // Check the original ancestors before separating paint can insert a new clip group.
+            let preserve_runs = !reshaped && !n.visible && matches!(clips, Clips::Holder(_)) && clipping_ancestor_reshapes_runs(d, tid);
+            // Separate the frame and character paint from the clipping region.
+            let mut separate = || super::flatten::separate_clipping_type(d, tid, on_plane);
+            let parts = if on_plane { complete_plane_strokes(separate)? } else { separate() }
+                .map_err(|_| EngineError::Other(if on_plane { INCOMPLETE_PLANE_OUTLINES } else { INCOMPLETE_CLIPPING_OUTLINES }.into()))?;
+            if let Some(parts) = parts {
+                let mut runs = if preserve_runs { vectorcraft_render::effects::clipping_text_outline(&n) } else { None };
+                // The type goes on clipping unpainted, outlined below; with geometry effects of
+                // its own, off a plane, it keeps them for its run paths to carry live.
+                if !reshaped {
+                    *d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))? = Node { id: parts.id, ..without_paint(&n) };
+                } else if !on_plane && n.projection().is_none() {
+                    let effects = n.appearance.effects.clone();
+                    let mut clip = Node { id: parts.id, ..without_paint(&n) };
+                    clip.appearance.effects = effects;
+                    *d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))? = clip;
+                }
+                for id in parts.painted.iter().map(|p| p.id).chain([parts.id]).rev() {
+                    if selected.contains(&tid) {
+                        selected.insert(id);
                     }
-                    // Colour bitmap glyphs (emoji) become embedded images, in place, their pixels
-                    // taken into the document: glyphs that show the same image share them.
-                    if let Some(image) = g.placed_image_node(t.xf) {
-                        children.push(Arc::new(d.reid(&image)));
-                        break 'glyph;
+                    pieces.insert(id);
+                    let piece = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+                    if matches!(piece.kind, NodeKind::Text(_)) {
+                        queue.push_front((id, seed, if id == parts.id { runs.take() } else { None }));
+                    } else {
+                        // Already outlined, where the plane shows it.
+                        piece.extras_mut().perspective = plane_attachment(&n);
+                        out.push(id);
+                        if selected.contains(&id) {
+                            new_sel.push(id);
+                        }
                     }
-                    // COLR glyphs become groups of their layers, in place, with ids of the document's.
-                    if let Some(art) = g.placed_colour(t.xf) {
-                        children.push(Arc::new(d.reid(&art)));
-                        break 'glyph;
-                    }
-                    children.extend(type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter().map(Arc::new));
                 }
-                run_end.insert(g.run, children.len());
+                continue;
             }
-            // Ruby (furigana) glyphs, where the layout put them, in their base text's run's paint,
-            // right after that run's glyphs, as the canvas draws them (colour glyphs in ruby draw
-            // nothing there either).
-            let mut ruby: Vec<(usize, Arc<Node>)> = vec![];
-            for g in &lay.ruby {
-                // After the glyphs of its run and of the runs before it.
-                let at = run_end.range(..=g.run).map(|(_, end)| *end).max().unwrap_or(0);
-                ruby.extend(type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter().map(|node| (at, Arc::new(node))));
-            }
-            ruby.sort_by_key(|(at, _)| *at);
-            let mut ruby = ruby.into_iter().peekable();
-            let mut placed = Vec::with_capacity(children.len() + ruby.len());
-            for (i, c) in children.into_iter().enumerate() {
-                while let Some((_, r)) = ruby.next_if(|(at, _)| *at == i) {
-                    placed.push(r);
+            if clipping
+                && !reshaped
+                && let Some(gid) = outline_runs_in_place(d, &n, &pieces, preserved_runs)?
+            {
+                out.push(gid);
+                if selected.contains(&tid) {
+                    new_sel.push(gid);
                 }
-                placed.push(c);
+                continue;
             }
-            placed.extend(ruby.map(|(_, r)| r));
-            let mut children = placed;
-            // The whole outline the object's own fills and strokes paint: every glyph, ruby glyph
-            // and bar, as the canvas paints them.
-            let mut all = kurbo::BezPath::new();
-            for g in lay.glyphs.iter().chain(&lay.ruby) {
-                all.extend(g.outline.iter());
-            }
-            // Underline and strikethrough bars become paths of their run's paint too (#847).
-            for (run, bar) in vectorcraft_text::decorations(&lay, vectorcraft_text::FontDb::global(), t) {
-                all.extend(bar.iter());
-                children.extend(type_piece(d, t, lay.bounds, run, &bar).into_iter().map(Arc::new));
-            }
-            // The object's own fills and strokes (not its characters') paint the whole outline:
-            // those below the Characters row under the characters, the others over them, with
-            // their unplaced gradients fixed to the layout's bounds in the document.
-            let all = PathData::from_bezpath(&all).transformed(t.xf);
-            if !n.appearance.items.is_empty() && !all.is_empty() {
-                let (below, above) = n.appearance.split_contents();
-                let tb = t.xf.transform_rect_bbox(lay.bounds);
-                let mut whole = |items: &[AppearanceItem]| {
-                    let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
-                    ap.pin_gradients(tb);
-                    Arc::new(Node::path(d.alloc_id(), all.clone(), ap))
-                };
-                if !below.is_empty() {
-                    children.insert(0, whole(below));
+            if clipping && reshaped && !on_plane && n.projection().is_none() {
+                let gid = outline_reshaped_clip_in_place(d, &n, seed)?;
+                out.push(gid);
+                if selected.contains(&tid) {
+                    new_sel.push(gid);
                 }
-                if !above.is_empty() {
-                    children.push(whole(above));
-                }
+                continue;
             }
+            let mut children = || outline_children(d, &n, t, &lay, clipping && !reshaped, clipping);
+            let children = if on_plane { complete_plane_strokes(children)? } else { children() };
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
             d.remove(tid)?;
-            if children.is_empty() {
+            // Preserve the clipping region when glyph paths would change its geometry.
+            let region = clipping && (children.is_empty() || (!on_plane && (reshaped || n.projection().is_some())));
+            if children.is_empty() && (!region || (!reshaped && n.projection().is_none())) {
+                if clipping {
+                    let mut empty = Node::path(tid, PathData::default(), Appearance::default());
+                    empty.set_clipping_path(true);
+                    (empty.name, empty.visible, empty.locked) = (n.name.clone(), n.visible, n.locked);
+                    empty.appearance.effects = n.appearance.effects.clone();
+                    d.insert(par, idx, empty)?;
+                    out.push(tid);
+                    if selected.contains(&tid) {
+                        new_sel.push(tid);
+                    }
+                }
                 continue;
             }
             // The group takes the object's name, transparency, opacity mask and effects, which
             // apply to the type as a whole: once, not to each glyph. It is marked as type's
             // outlines, so geometry effects move its placed gradients with the whole outline, as
             // they do on the type.
-            let gid = d.alloc_id();
-            let mut g = super::flatten::carry(&n, Node::group(gid, children));
+            let mut g = Node::group(d.alloc_id(), children);
             g.extras_mut().type_outlines = true;
+            let mut g = if region {
+                region_path(&n, g.id)
+            } else if on_plane {
+                // The separated paint still uses the original type's id for random effects.
+                n.id = seed;
+                outlines_on_plane(d, &n, &g)?
+            } else {
+                super::flatten::carry(&n, g)
+            };
+            (g.visible, g.locked) = (n.visible, n.locked);
+            if !clipping && pieces.contains(&tid) {
+                g.id = tid;
+            }
+            let gid = g.id;
             d.insert(par, idx, g)?;
             out.push(gid);
-            if roots.contains(&tid) {
+            if selected.contains(&tid) {
                 new_sel.push(gid);
             }
         }
@@ -820,7 +1393,12 @@ fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
 /// afterwards or `f` returns true for a change of its own elsewhere (a graph's kept label styles).
 /// When nothing changed, the document, its undo and redo steps and its saved state stay as they
 /// were. Only the objects are compared, not the whole document, whose embedded images can be large.
-fn edit_if_nodes_changed<T>(s: &mut Session, label: &str, ids: &[NodeId], f: impl FnOnce(&mut Document) -> Result<(T, bool)>) -> Result<T> {
+pub(crate) fn edit_if_nodes_changed<T>(
+    s: &mut Session,
+    label: &str,
+    ids: &[NodeId],
+    f: impl FnOnce(&mut Document) -> Result<(T, bool)>,
+) -> Result<T> {
     super::colorcmds::edit_if_changed(s, label, |before, d| {
         let (v, other) = f(d)?;
         let changed = other || ids.iter().any(|id| before.node(*id) != d.node(*id));
@@ -913,9 +1491,29 @@ pub(crate) fn style_chars(t: &mut TextObject, range: Option<TextRange>, mut f: i
         Some(r) => {
             let (a, b) = r.bytes(t);
             if a < b {
-                vectorcraft_text::edit::style_range(&mut t.runs, a, b, f);
+                vectorcraft_text::edit::restyle_range(&mut t.runs, a, b, f);
             }
         }
+    }
+}
+
+/// Set `st` in `font` and `style`, those given. With a family alone the style stays when the family
+/// has it, else the closest one it has (#4128). A new font has none of the old one's versions or
+/// Variable Font settings.
+pub(super) fn change_font(st: &mut vectorcraft_doc::CharStyle, font: Option<&str>, style: Option<&str>) {
+    if let Some(f) = font {
+        st.font_family = f.to_string();
+        if style.is_none() {
+            super::textedit::fit_font_style(st);
+        }
+    }
+    if let Some(f) = style {
+        st.font_style = f.to_string();
+    }
+    if font.is_some() || style.is_some() {
+        st.font_version = None;
+        st.font_postscript = None;
+        st.font_axes.clear();
     }
 }
 
@@ -953,7 +1551,7 @@ pub(crate) fn justify_param(v: &str) -> Option<Justify> {
     })
 }
 
-fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.setStyle";
     let font = text_param(p, "font", C)?.map(str::to_string);
     let style = text_param(p, "style", C)?.map(str::to_string);
@@ -1003,6 +1601,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "nothing to change"));
     }
     let keep_line_gap = switch_or(p, "keepLineGap", false, C)?;
+    let keep_position = switch_or(p, "keepPosition", false, C)?;
     let range = TextRange::parse(p, C)?;
     let ids = text_targets(s, p, C)?;
     let protect = s.prefs.missing_glyph_protection && (font.is_some() || style.is_some());
@@ -1015,24 +1614,10 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
             let size = size.map(|v| local_type_value(t, v, (0.1, 1296.0), false, C)).transpose()?;
             let leading = leading.map(|v| v.map(|v| local_type_value(t, v, (0.1, 5000.0), false, C)).transpose()).transpose()?;
             // The stroke weight is in document points, as stroke.set gives it; the character stroke is drawn in text space.
-            let k = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
-            let before = protect.then(|| t.runs.clone());
+            let k = stroke_weight.char_scale(t, C)?;
+            let before = protect.then(|| t.as_ref().clone());
             style_chars(t, range, |st| {
-                if let Some(f) = &font {
-                    st.font_family = f.clone();
-                    // Keep the style when the new family has it, else its closest match (#4128).
-                    if style.is_none() {
-                        super::textedit::fit_font_style(st);
-                    }
-                }
-                if let Some(f) = &style {
-                    st.font_style = f.clone();
-                }
-                // Another font: none of the old one's versions or Variable Font settings.
-                if font.is_some() || style.is_some() {
-                    st.font_version = None;
-                    st.font_axes.clear();
-                }
+                change_font(st, font.as_deref(), style.as_deref());
                 if let Some(v) = size {
                     st.size = v;
                 }
@@ -1062,7 +1647,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                     st.features = super::textedit::change_features(&st.features, c);
                 }
             });
-            let kept = before.map(|before| super::textedit::protect_missing_glyphs(&before, &mut t.runs)).unwrap_or_default();
+            let kept = before.map(|before| super::textedit::protect_missing_glyphs(&before, t)).unwrap_or_default();
             if font.is_some() || style.is_some() {
                 // All the text: every run, the one run of empty text included. Characters that kept their font aren't the
                 // command's.
@@ -1078,7 +1663,11 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(j) = justify {
                 let span = para_span(range, t);
-                t.edit_paras(span, |pa| pa.justify = j);
+                if keep_position {
+                    realign_in_place(t, span, j);
+                } else {
+                    t.edit_paras(span, |pa| pa.justify = j);
+                }
             }
             // With Block on, the leading goes to the frame's line gap; an empty range styles nothing.
             let changed = leading.filter(|_| !keep_line_gap).and_then(|l| {
@@ -1104,19 +1693,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 || features.is_some()
                 || feature_changes.as_ref().is_some_and(|c| !c.is_empty());
             let change = |st: &mut vectorcraft_doc::CharStyle| {
-                if let Some(f) = &font {
-                    st.font_family = f.clone();
-                    st.font_version = None;
-                    st.font_axes.clear();
-                    if style.is_none() {
-                        super::textedit::fit_font_style(st);
-                    }
-                }
-                if let Some(f) = &style {
-                    st.font_style = f.clone();
-                    st.font_version = None;
-                    st.font_axes.clear();
-                }
+                change_font(st, font.as_deref(), style.as_deref());
                 if let Some(v) = size {
                     st.size = v.clamp(0.1, 1296.0);
                 }
@@ -1163,12 +1740,13 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Reshape area type's frame with `f` ([`TextObject::transform_area`],
 /// [`TextObject::move_area_anchors`]) and lay its text out again. False, changing nothing, when
-/// `f` fails or the frame would reach past [`crate::MAX_COORD`] (the text flows over its height).
+/// `f` fails or the frame would reach past the active canvas's coordinate limit
+/// ([`crate::coord_limit`]). In the latter case, the text flows over its height.
 pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObject) -> bool) -> bool {
     let before = t.kind.clone();
     let within = |t: &TextObject| match &t.kind {
         vectorcraft_doc::TextKind::Area { frame } => {
-            frame.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD))
+            frame.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
         }
         _ => false,
     };
@@ -1178,6 +1756,13 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
         t.kind = before;
         return false;
     }
+    if let (vectorcraft_doc::TextKind::Area { frame: old }, vectorcraft_doc::TextKind::Area { frame: new }) = (&before, &t.kind)
+        && let Some(a) = area_frame_affine(old, new)
+    {
+        let changed = std::mem::replace(&mut t.kind, before.clone());
+        t.transform_type_path_paint(t.xf * a * t.xf.inverse(), &vectorcraft_doc::Scaling::default());
+        t.kind = changed;
+    }
     // Setting the height by hand turns Auto Size off (as in Illustrator); a new width keeps it.
     if let (Some(a), Some(b)) = (was, height(t))
         && (a - b).abs() > 1e-6
@@ -1186,6 +1771,25 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
     }
     refresh_bounds(t);
     true
+}
+
+/// Recover an axis-aligned affine only when it maps every frame anchor and handle.
+fn area_frame_affine(old: &craft_geom::PathData, new: &craft_geom::PathData) -> Option<Affine> {
+    let (a, b) = (old.bounds()?, new.bounds()?);
+    if a.width() <= 1e-9 || a.height() <= 1e-9 {
+        return None;
+    }
+    let xf = Affine::translate(b.origin().to_vec2())
+        * Affine::scale_non_uniform(b.width() / a.width(), b.height() / a.height())
+        * Affine::translate(-a.origin().to_vec2());
+    let mapped = old.transformed(xf);
+    let left: Vec<_> = mapped.anchors().collect();
+    let right: Vec<_> = new.anchors().collect();
+    let same = left.len() == right.len()
+        && left.iter().zip(right).all(|((si, ai, a), (sj, aj, b))| {
+            *si == sj && *ai == aj && a.p.distance(b.p) < 1e-6 && a.h_in.distance(b.h_in) < 1e-6 && a.h_out.distance(b.h_out) < 1e-6
+        });
+    same.then_some(xf)
 }
 
 /// Area type's text, if `n` is area type.
@@ -1450,17 +2054,28 @@ fn reshape_area(s: &mut Session, p: &Value) -> Result<Value> {
         items.push((id, refs));
     }
     let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    let drawn = switch_or(p, "drawn", false, C)?;
     // Anchors moved by no distance are no undo step.
     let ids: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
-    edit_if_nodes_changed(s, "Reshape Type Area", &ids, |doc| {
-        for (id, refs) in &items {
-            let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(*id)) };
-            if !reshape_area_with(t, |t| t.move_area_anchors(refs, d)) {
-                return Err(bad(C, "no such frame anchor, or the frame would reach past the canvas"));
+    let doc = &s.doc()?.doc;
+    // The move as each frame is stored.
+    let offsets: Vec<Vec2> = ids.iter().map(|id| if drawn { stored_offset(doc, *id, d) } else { d }).collect();
+    let edit = |s: &mut Session| {
+        edit_if_nodes_changed(s, "Reshape Type Area", &ids, |doc| {
+            for ((id, refs), by) in items.iter().zip(&offsets) {
+                let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(*id)) };
+                if !reshape_area_with(t, |t| t.move_area_anchors(refs, *by)) {
+                    return Err(bad(C, "no such frame anchor, or the frame would reach past the canvas"));
+                }
             }
-        }
-        Ok(((), false))
-    })?;
+            Ok(((), false))
+        })
+    };
+    if drawn {
+        holding(s, ids.iter().copied(), edit)?
+    } else {
+        edit(s)?
+    }
     ok()
 }
 
@@ -1484,7 +2099,7 @@ fn reshape_path(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
         let before = t.kind.clone();
         let within = |t: &TextObject| {
-            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD))
+            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
         };
         if !(t.move_path_anchors(&refs, d) && within(t)) {
             t.kind = before;
@@ -1508,24 +2123,37 @@ fn set_path_handle(s: &mut Session, p: &Value) -> Result<Value> {
     if symmetric && independent {
         return Err(bad(C, "`independent` and `symmetric` cannot both be true"));
     }
+    let proportional = super::path::is_proportional(p, pos, C)?;
     let node = s.doc()?.doc.node(id);
     let on_path = matches!(node.map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }));
     if !on_path || node.is_some_and(|n| n.extras().perspective.is_some()) {
         return Err(bad(C, "not type on a path outside perspective"));
     }
+    if proportional
+        && let Some(path) = node.and_then(|n| n.anchor_path())
+        && let Some(a) = path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai))
+        && !(if out { a.has_out() } else { a.has_in() })
+    {
+        return Err(super::path::no_handle_to_scale(C));
+    }
     // A handle moved to where it is is no undo step.
     edit_if_nodes_changed(s, "Reshape Type Path", &[id], |doc| {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
-        let before = t.kind.clone();
         let within = |t: &TextObject| {
-            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD))
+            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
         };
-        if !(t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric) && within(t)) {
-            t.kind = before;
-            return Err(bad(C, "no such path anchor, or the path would reach past the canvas"));
+        let placed = if proportional {
+            t.scale_path_handles((si, ai), out, pos)
+        } else {
+            t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric)
+        };
+        if placed && within(t) {
+            refresh_bounds(t);
+            if crate::sanity::objects_in_range(doc, &[id]) {
+                return Ok(((), false));
+            }
         }
-        refresh_bounds(t);
-        Ok(((), false))
+        Err(bad(C, "no such path anchor, or the path would reach past the canvas"))
     })?;
     ok()
 }
@@ -1540,6 +2168,8 @@ pub(crate) use block::needed_room;
 mod block_tests;
 #[cfg(test)]
 mod noop_tests;
+mod realign;
+pub(crate) use realign::realign_in_place;
 
 /// Width of the first line and of the space it can fill, with `tracking` on the first paragraph.
 /// The third value is where the first line ends in the plain text.
@@ -1642,6 +2272,16 @@ mod headline_tests {
 mod ruby_tests {
     use super::*;
 
+    #[test]
+    fn omitted_ruby_layout_refuses_outline_conversion_with_a_specific_signal() {
+        let mut layout = vectorcraft_text::TextLayout::default();
+        assert!(require_complete_ruby_layout(&layout).is_ok(), "complete ordinary output remains convertible");
+        layout.ruby_omitted = true;
+        let error = require_complete_ruby_layout(&layout).unwrap_err();
+        assert!(is_incomplete_outline_refusal(&error));
+        assert!(!is_incomplete_outline_refusal(&EngineError::Other("another outline refusal".into())));
+    }
+
     fn session_with_text() -> (Session, u64) {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
@@ -1695,6 +2335,39 @@ mod ruby_tests {
             assert!(s.execute("type.ruby", &p).is_err(), "{p}");
         }
         assert!(text_of(&s, id).ruby.is_empty());
+    }
+
+    /// #3458: `optionsOnly` sets the option on every reading the range touches, each keeping its
+    /// reading and its range, so two readings that overlap stay apart; the options it does not give
+    /// keep their values, and a new reading still replaces the ones it runs into.
+    #[test]
+    fn ruby_options_only_keeps_every_reading() {
+        let (mut s, id) = session_with_text();
+        // A file can carry readings that overlap; `type.ruby` with a reading would replace them.
+        {
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let NodeKind::Text(t) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text object") };
+            t.ruby = vec![RubySpan::new(0, 3, "かん"), RubySpan::new(0, 6, "かんじ")];
+        }
+        s.execute("type.ruby", &json!({"start": 0, "end": 6, "optionsOnly": true, "align": "end"})).unwrap();
+        let t = text_of(&s, id);
+        assert_eq!(t.ruby.len(), 2, "both readings stay: {:?}", t.ruby);
+        assert_eq!([t.ruby[0].align, t.ruby[1].align], [RubyAlign::End, RubyAlign::End]);
+        assert_eq!((t.ruby[0].start, t.ruby[0].end, t.ruby[0].text.as_str()), (0, 3, "かん"));
+        assert_eq!((t.ruby[1].start, t.ruby[1].end, t.ruby[1].text.as_str()), (0, 6, "かんじ"));
+        assert!(t.ruby.iter().all(|r| (r.size_percent - 50.0).abs() < 1e-9), "an option not given stays");
+        // Only the reading the range touches takes a size; one undo step puts it back.
+        s.execute("type.ruby", &json!({"start": 3, "end": 6, "optionsOnly": true, "size": 30})).unwrap();
+        let t = text_of(&s, id);
+        assert!((t.ruby[1].size_percent - 30.0).abs() < 1e-9);
+        assert!((t.ruby[0].size_percent - 50.0).abs() < 1e-9, "the reading outside the range keeps its size");
+        assert_eq!(t.ruby[0].align, RubyAlign::End, "the size edit keeps the alignment");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!((text_of(&s, id).ruby[1].size_percent - 50.0).abs() < 1e-9);
+        // A new reading still replaces the ones it runs into, and `optionsOnly` refuses a reading.
+        assert!(s.execute("type.ruby", &json!({"start": 0, "end": 6, "optionsOnly": true, "text": "あ"})).is_err());
+        s.execute("type.ruby", &json!({"start": 0, "end": 3, "text": "かん"})).unwrap();
+        assert_eq!(text_of(&s, id).ruby.len(), 1);
     }
 
     #[test]
@@ -1781,21 +2454,33 @@ mod ruby_tests {
     #[test]
     fn ruby_reaches_svg_and_pdf_exports() {
         let (mut s, _) = session_with_text();
-        let export = |s: &mut Session, format: &str| -> Vec<u8> {
-            let r = s.execute("document.export", &json!({"format": format})).unwrap();
+        let export = |s: &mut Session, params: Value| -> Vec<u8> {
+            let r = s.execute("document.export", &params).unwrap();
             vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
         };
+        let svg = |s: &mut Session| String::from_utf8(export(s, json!({"format": "svg"}))).unwrap();
+        // The lines of the PDF without its dates and file ID, and without the editing data, which
+        // hold the ruby whether the page draws it or not.
+        let pdf = |s: &mut Session| -> Vec<String> {
+            let file = export(s, json!({"format": "pdf", "compression": {"compressText": false}, "preserveEditing": false}));
+            let text = String::from_utf8_lossy(&file);
+            text.lines().filter(|line| !line.contains("Date") && !line.contains("/ID[")).map(str::to_owned).collect()
+        };
         s.execute("type.ruby", &json!({"text": "かんじ", "start": 0, "end": 6})).unwrap();
-        let svg_ruby = String::from_utf8(export(&mut s, "svg")).unwrap();
-        let pdf_ruby = export(&mut s, "pdf");
+        let (svg_ruby, pdf_ruby) = (svg(&mut s), pdf(&mut s));
         assert!(!svg_ruby.contains("<text"), "ruby type is outlined: {svg_ruby}");
         assert!(!pdf_ruby.is_empty());
         s.execute("type.ruby", &json!({"remove": true})).unwrap();
-        let svg_plain = String::from_utf8(export(&mut s, "svg")).unwrap();
-        let pdf_plain = export(&mut s, "pdf");
+        let (svg_plain, pdf_plain) = (svg(&mut s), pdf(&mut s));
         assert!(svg_plain.contains("<text"), "without ruby the type stays live text: {svg_plain}");
         assert_ne!(svg_ruby, svg_plain, "the SVG carries the ruby");
         assert_ne!(pdf_ruby, pdf_plain, "the PDF carries the ruby");
+        // Both files have outlined base text, so only the glyphs of the readings can differ.
+        let mut read = |ruby: &str| {
+            s.execute("type.ruby", &json!({"text": ruby, "start": 0, "end": 6})).unwrap();
+            pdf(&mut s)
+        };
+        assert_ne!(read("abc"), read("xyz"), "the PDF draws the ruby");
     }
 
     #[test]

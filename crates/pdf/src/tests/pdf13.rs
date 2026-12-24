@@ -61,3 +61,305 @@ fn pdf_1_3_files_are_encrypted_with_40_bit_rc4() {
     }
     assert_eq!(crate::encrypt::user_password(&r.bytes, "owner").as_deref(), Some("open"));
 }
+
+fn contour_art(d: &mut Document, count: u32, opacity: f32) -> Node {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let mut shape = shapes::rectangle(Rect::new(10.0, 10.0, 12.0, 12.0));
+    for i in 1..count {
+        let x = 10.0 + 2.5 * f64::from(i % 35);
+        let y = 10.0 + 2.5 * f64::from(i / 35);
+        shape.subpaths.extend(shapes::rectangle(Rect::new(x, y, x + 2.0, y + 2.0)).subpaths);
+    }
+    let mut first = GradientStop::new(0.0, Color::WHITE);
+    first.opacity = opacity;
+    let gradient = Gradient::new(GradientKind::Contour, vec![first, GradientStop::new(1.0, Color::WHITE)]);
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    Node::path(d.alloc_id(), shape, Appearance::basic(paint, Paint::None, 0.0))
+}
+
+#[test]
+fn pdf13_contour_raster_refuses_stop_transparency() {
+    let o = options(json!({"compatibility": "1.3"}));
+    for (first, last) in [(0.25, 1.0), (1.0, 0.25), (1.0, 1.0)] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut contour = contour_art(&mut d, 1, first);
+        let Paint::Gradient(g) = &mut contour.appearance.fill_mut().unwrap().paint else { panic!("expected a contour") };
+        g.gradient.stops[1].opacity = last;
+        d.insert(d.default_layer(), 0, contour).unwrap();
+        let result = export_with_report(&d, &o);
+        if first < 1.0 || last < 1.0 {
+            assert!(matches!(result, Err(PdfError::Unsupported(message)) if message.contains("translucent contour gradients")));
+            assert!(export_with_report(&d, &options(json!({"compatibility": "1.4"}))).is_ok());
+        } else {
+            let result = result.unwrap();
+            assert!(result.warnings.iter().any(|w| w.contains("hard raster edges")));
+            assert!(String::from_utf8_lossy(&result.bytes).contains("/Subtype/Image"));
+        }
+    }
+}
+
+#[test]
+fn pdf13_contour_ignores_transparency_outside_the_sampled_ramp() {
+    use vectorcraft_color::{ContourDirection, ContourGradient, GradientStop};
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut art = contour_art(&mut d, 1, 1.0);
+    let vectorcraft_doc::NodeKind::Path { path, .. } = &mut art.kind else { panic!("expected a path") };
+    *path = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let Paint::Gradient(g) = &mut art.appearance.fill_mut().unwrap().paint else { panic!("expected a contour") };
+    g.contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 100.0 });
+    g.gradient.stops[1].opacity = 0.25;
+    g.gradient.stops.insert(1, GradientStop::new(0.5, Color::BLACK));
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let result = export_with_report(&d, &options(json!({"compatibility": "1.3"}))).unwrap();
+    let pdf = String::from_utf8_lossy(&result.bytes);
+    assert!(pdf.contains("/Subtype/Image") && !pdf.contains("/SMask"));
+}
+
+#[test]
+fn pdf_contour_with_only_clear_samples_exports_without_an_image() {
+    use vectorcraft_color::{ContourDirection, ContourGradient, GradientStop};
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut art = contour_art(&mut d, 1, 0.0);
+    let Paint::Gradient(g) = &mut art.appearance.fill_mut().unwrap().paint else { panic!("expected a contour") };
+    g.contour = Some(ContourGradient { direction: ContourDirection::Inward, distance: 100.0 });
+    let mut clear = GradientStop::new(0.5, Color::WHITE);
+    clear.opacity = 0.0;
+    g.gradient.stops.insert(1, clear);
+    d.insert(d.default_layer(), 0, art).unwrap();
+    for compatibility in ["1.3", "1.4"] {
+        let result = export_with_report(&d, &options(json!({"compatibility": compatibility}))).unwrap();
+        assert!(!String::from_utf8_lossy(&result.bytes).contains("/Subtype/Image"));
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+}
+
+#[test]
+fn pdf13_contour_refuses_stop_transparency_below_the_clip_threshold() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut art = contour_art(&mut d, 1, 0.0);
+    let Paint::Gradient(g) = &mut art.appearance.fill_mut().unwrap().paint else { panic!("expected a contour") };
+    g.gradient.stops[1].opacity = 0.25;
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let result = export_with_report(&d, &options(json!({"compatibility": "1.3"})));
+    assert!(matches!(result, Err(PdfError::Unsupported(message)) if message.contains("translucent contour gradients")));
+}
+
+#[test]
+fn pdf13_invisible_contours_do_not_require_transparency() {
+    for canceled in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut art = contour_art(&mut d, 1, 0.0);
+        if canceled {
+            let vectorcraft_doc::NodeKind::Path { path, rule, .. } = &mut art.kind else { panic!("expected a path") };
+            path.subpaths.extend(path.subpaths.clone());
+            *rule = craft_geom::FillRule::EvenOdd;
+        } else {
+            let vectorcraft_color::Paint::Gradient(g) = &mut art.appearance.fill_mut().unwrap().paint else { panic!("expected a contour") };
+            g.gradient.stops[1].opacity = 0.0;
+        }
+        d.insert(d.default_layer(), 0, art).unwrap();
+        let result = export_with_report(&d, &options(json!({"compatibility": "1.3"}))).unwrap();
+        assert!(!String::from_utf8_lossy(&result.bytes).contains("/Subtype/Image"));
+        assert!(!result.warnings.iter().any(|w| w.contains("contour gradient")));
+    }
+}
+
+#[test]
+fn pdf13_contour_checks_the_opacity_of_its_fallback_stop() {
+    let o = options(json!({"compatibility": "1.3"}));
+    for opacity in [1.0, 0.5, 0.0] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut art = contour_art(&mut d, 1100, opacity);
+        let Paint::Gradient(g) = &mut art.appearance.fill_mut().unwrap().paint else { panic!("expected a contour") };
+        g.gradient.stops[1].opacity = 0.25;
+        d.insert(d.default_layer(), 0, art).unwrap();
+        let result = export_with_report(&d, &o);
+        if opacity == 0.5 {
+            assert!(matches!(result, Err(PdfError::Unsupported(message)) if message.contains("translucent contour gradients")));
+            continue;
+        }
+        let result = result.unwrap();
+        let pdf = String::from_utf8_lossy(&result.bytes);
+        assert!(!pdf.contains("/SMask") && !pdf.contains("/Subtype/Image"));
+        let warning = if opacity > 0.0 { "first color stop" } else { "was left out" };
+        assert!(result.warnings.iter().any(|w| w.contains(warning)), "{:?}", result.warnings);
+        let mut visible = false;
+        import(&result.bytes).unwrap().walk(|n| visible |= n.path_data().is_some() && n.appearance.has_drawn_fill());
+        assert_eq!(visible, opacity > 0.0);
+    }
+}
+
+#[test]
+fn pdf_contour_keeps_a_visible_first_stop_when_sampling_fails() {
+    let mut d = Document::new(100.0, 100.0);
+    let art = contour_art(&mut d, 1100, 0.5);
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let out = export_with_report(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+    assert!(out.warnings.iter().any(|w| w.contains("first color stop")), "{:?}", out.warnings);
+    let restored = import(&out.bytes).unwrap();
+    let mut visible = false;
+    restored.walk(|n| visible |= n.path_data().is_some() && n.appearance.has_drawn_fill());
+    assert!(visible, "the fill survives as a path");
+}
+
+#[test]
+fn pdf_contour_fallback_warns_about_mixed_inks() {
+    let mut d = Document::new(100.0, 100.0);
+    d.swatches.push(vectorcraft_color::Swatch { name: "Spot Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+    let mut art = contour_art(&mut d, 1100, 1.0);
+    let Paint::Gradient(g) = &mut art.appearance.fill_mut().unwrap().paint else { panic!("expected a contour") };
+    let first = &mut g.gradient.stops[0];
+    first.swatch = Some("Spot Ink".into());
+    first.tint = 0.5;
+    first.plates = Some([0.3, 0.0, 0.0, 0.0]);
+    d.insert(d.default_layer(), 0, art).unwrap();
+    let result = export_with_report(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+    assert!(result.warnings.iter().any(|w| w.contains("cannot preserve mixed inks")), "{:?}", result.warnings);
+}
+
+#[test]
+fn pdf_contour_failure_in_an_inverted_mask_rejects_the_incomplete_mask() {
+    for count in [1, 1100] {
+        let mut d = doc(1.0);
+        let art = contour_art(&mut d, count, 1.0);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+        mask.invert = true;
+        d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask));
+        let result = export_with_report(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+        let masked = String::from_utf8_lossy(&result.bytes).contains("/SMask");
+        assert_eq!(masked, count == 1, "{:?}", result.warnings);
+        if count > 1 {
+            assert!(result.warnings.iter().any(|w| w.contains("opacity mask")));
+            let restored = import(&result.bytes).unwrap();
+            let mut visible = false;
+            restored.walk(|n| visible |= n.path_data().is_some() && n.appearance.has_drawn_fill());
+            assert!(!visible, "the protected rectangle was omitted with its failed mask");
+        }
+    }
+}
+
+#[test]
+fn pdf_zero_opacity_contour_row_keeps_an_inverted_opacity_mask() {
+    let mut d = doc(1.0);
+    let mut art = contour_art(&mut d, 1100, 1.0);
+    art.appearance.fill_mut().unwrap().opacity = 0.0;
+    let id = d.layers[0].children().unwrap()[0].id;
+    let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+    mask.invert = true;
+    d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask));
+    let result = export_with_report(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+    assert!(String::from_utf8_lossy(&result.bytes).contains("/SMask"), "{:?}", result.warnings);
+    assert!(!result.warnings.iter().any(|w| w.contains("contour gradient")), "{:?}", result.warnings);
+}
+
+#[test]
+fn pdf_empty_contour_keeps_an_inverted_opacity_mask() {
+    let mut d = doc(1.0);
+    let mut art = contour_art(&mut d, 1, 1.0);
+    let vectorcraft_doc::NodeKind::Path { path, rule, .. } = &mut art.kind else { panic!("expected mask path") };
+    path.subpaths.extend(path.subpaths.clone());
+    *rule = craft_geom::FillRule::EvenOdd;
+    let id = d.layers[0].children().unwrap()[0].id;
+    let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+    mask.invert = true;
+    d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask));
+    let result = export_with_report(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+    assert!(String::from_utf8_lossy(&result.bytes).contains("/SMask"), "{:?}", result.warnings);
+    assert!(!result.warnings.iter().any(|w| w.contains("contour gradient")));
+}
+
+#[test]
+fn pdf_empty_profiled_contour_stroke_keeps_an_inverted_opacity_mask() {
+    use vectorcraft_doc::{AppearanceItem, WidthProfile};
+
+    let mut d = doc(1.0);
+    let mut art = contour_art(&mut d, 1, 1.0);
+    let path = art.path_data_mut().unwrap();
+    // The zero-width outline would contain enough coincident edges to exhaust the sweep.
+    let square = path.subpaths[0].clone();
+    path.subpaths.resize(2200, square);
+    let paint = art.appearance.fill().unwrap().paint.clone();
+    art.appearance = Appearance::basic(Paint::None, paint, 4.0).into();
+    let Some(AppearanceItem::Stroke(stroke)) = art.appearance.items.last_mut() else { panic!("expected a stroke") };
+    stroke.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)] });
+    let id = d.layers[0].children().unwrap()[0].id;
+    let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+    mask.invert = true;
+    d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask));
+
+    let result = export_with_report(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+    assert!(String::from_utf8_lossy(&result.bytes).contains("/SMask"), "{:?}", result.warnings);
+    assert!(!result.warnings.iter().any(|w| w.contains("contour gradient")));
+    let restored = import(&result.bytes).unwrap();
+    let mut visible = false;
+    restored.walk(|n| visible |= n.path_data().is_some() && n.appearance.has_drawn_fill());
+    assert!(visible, "the protected rectangle survives its empty inverted mask");
+}
+
+#[test]
+fn pdf_empty_aligned_dashes_keep_an_inverted_opacity_mask() {
+    use vectorcraft_doc::{Dash, StrokeAlign};
+
+    for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+        let mut d = doc(1.0);
+        let mut art = contour_art(&mut d, 1, 1.0);
+        let path = art.path_data_mut().unwrap();
+        // Overlapping copies make the alignment sweep exceed its pair budget.
+        let square = path.subpaths[0].clone();
+        path.subpaths.resize(2200, square);
+        let paint = art.appearance.fill().unwrap().paint.clone();
+        art.appearance = Appearance::basic(Paint::None, paint, 4.0).into();
+        let stroke = art.appearance.stroke_mut().unwrap();
+        stroke.align = align;
+        // Each closed 2 pt square starts and ends within the gap.
+        stroke.dash = Some(Dash { pattern: vec![5.0, 100.0], offset: 10.0, align_corners: false });
+        let id = d.layers[0].children().unwrap()[0].id;
+        let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+        mask.invert = true;
+        d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask));
+
+        let result = export_with_report(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+        assert!(String::from_utf8_lossy(&result.bytes).contains("/SMask"), "{align:?}: {:?}", result.warnings);
+        assert!(!result.warnings.iter().any(|w| w.contains("contour") || w.contains("opacity mask")), "{:?}", result.warnings);
+        let mut visible = false;
+        import(&result.bytes).unwrap().walk(|n| visible |= n.path_data().is_some() && n.appearance.has_drawn_fill());
+        assert!(visible, "{align:?}: the protected rectangle survives");
+    }
+}
+
+#[test]
+fn pdf_contour_stroke_outside_coordinate_limit_rejects_its_mask() {
+    use craft_geom::{PathData, Point, SubPath};
+    use vectorcraft_doc::{AppearanceItem, LineCap};
+
+    for (end, row_opacity, stop_opacity) in [(85.0, 1.0, 1.0), (1e9, 1.0, 1.0), (1e9, 0.0, 1.0), (1e9, 1.0, 0.0)] {
+        for masked in [false, true] {
+            let mut d = doc(1.0);
+            let mut paint = contour_art(&mut d, 1, stop_opacity).appearance.fill().unwrap().paint.clone();
+            let Paint::Gradient(g) = &mut paint else { panic!("expected a contour") };
+            for stop in &mut g.gradient.stops {
+                stop.opacity = stop_opacity;
+            }
+            let path = PathData::single(SubPath::polyline(&[Point::new(20.0, 50.0), Point::new(end, 50.0)], false));
+            let mut art = Node::path(d.alloc_id(), path, Appearance::basic(Paint::None, paint, 20.0));
+            let Some(AppearanceItem::Stroke(stroke)) = art.appearance.items.last_mut() else { panic!("expected a stroke") };
+            stroke.cap = LineCap::Square;
+            stroke.opacity = row_opacity;
+            if masked {
+                let id = d.layers[0].children().unwrap()[0].id;
+                let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+                mask.invert = true;
+                d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask));
+            } else {
+                d.insert(d.default_layer(), 0, art).unwrap();
+            }
+            let result = export_with_report(&d, &options(json!({"compatibility": "1.4"}))).unwrap();
+            let invalid = end > 100.0 && row_opacity > 0.0 && stop_opacity > 0.0;
+            assert_eq!(result.warnings.iter().any(|w| w.contains("stroke outline could not be written")), invalid, "{:?}", result.warnings);
+            assert_eq!(String::from_utf8_lossy(&result.bytes).contains("/SMask") && masked, masked && !invalid);
+        }
+    }
+}

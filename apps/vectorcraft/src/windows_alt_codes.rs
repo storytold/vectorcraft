@@ -93,13 +93,20 @@ impl AltCodes {
     /// Take the keypad digits typed with Alt held since the last frame out of the frame `events`.
     /// The characters the codes type stay in `events` as winit reported them. Returns whether it
     /// took any digit out.
+    #[cfg(test)]
     fn drain(&mut self, events: &mut Vec<Event>) -> bool {
+        self.drain_with_removed(events, |_| {})
+    }
+
+    fn drain_with_removed(&mut self, events: &mut Vec<Event>, mut removed: impl FnMut(usize)) -> bool {
         let mut keypad = std::mem::take(&mut self.keypad_events);
         if keypad.is_empty() {
             return false;
         }
         let before = events.len();
+        let mut indices = 0..;
         events.retain(|e| {
+            let index = indices.next().unwrap_or_default();
             let Event::Key { physical_key, modifiers, .. } = e else {
                 return true;
             };
@@ -113,6 +120,7 @@ impl AltCodes {
             match keypad.iter().position(on_key) {
                 Some(i) => {
                     keypad.remove(i);
+                    removed(index);
                     false
                 }
                 None => true,
@@ -147,8 +155,8 @@ pub fn msg_hook(msg: *const std::ffi::c_void) {
 /// Before egui reads the main window's frame: takes the keypad digits typed with Alt held out of
 /// it. When it takes any out, it tells the framework in `ctx` that the Alt hold had digits typed in
 /// it.
-pub fn raw_input_hook(ctx: &egui::Context, raw: &mut egui::RawInput) {
-    let taken = CODES.with(|c| c.try_borrow_mut().is_ok_and(|mut c| c.drain(&mut raw.events)));
+pub fn raw_input_hook(ctx: &egui::Context, raw: &mut egui::RawInput, removed: impl FnMut(usize)) {
+    let taken = CODES.with(|c| c.try_borrow_mut().is_ok_and(|mut c| c.drain_with_removed(&mut raw.events, removed)));
     if taken {
         craft::ui::runtime::egui::input::alt_code_digits_taken(ctx, raw.viewport_id);
     }
@@ -204,7 +212,9 @@ mod tests {
         // The characters as winit reports them after each Alt release.
         let mut events =
             vec![keypad(0, true, true), keypad(0, true, false), keypad(1, false, true), Event::Text("°".into()), Event::Text("—".into())];
-        assert!(c.drain(&mut events));
+        let mut removed = Vec::new();
+        assert!(c.drain_with_removed(&mut events, |index| removed.push(index)));
+        assert_eq!(removed, [0, 1]);
         // The keypad digits typed with Alt are gone (eight presses and eight releases, two here);
         // the digit typed without Alt and the characters stay, each once.
         assert_eq!(events, vec![keypad(1, false, true), Event::Text("°".into()), Event::Text("—".into())]);
@@ -338,7 +348,7 @@ mod tests {
             }
         });
         let mut raw = egui::RawInput { events, ..Default::default() };
-        raw_input_hook(&frames.ctx, &mut raw);
+        raw_input_hook(&frames.ctx, &mut raw, |_| {});
         frames.frame(raw.events, &mut *show);
     }
 

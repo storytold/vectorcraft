@@ -155,7 +155,7 @@ fn tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
     dxf_tags(bytes)
 }
 
-/// The tags of a DXF file and where it is damaged.
+/// The tags of a DXF file and any warning about incomplete input.
 fn dxf_tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
     let (tags, damaged) = craft_dxf::parse_recovering(bytes).map_err(|e| match e {
         craft_dxf::DxfError::TooLarge { .. } => "the drawing is too large to open".to_string(),
@@ -165,7 +165,13 @@ fn dxf_tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> 
     if tags.is_empty() {
         return Err("not a DXF drawing".into());
     }
-    Ok((tags, damaged.map(|line| format!("the file is damaged at line {line}: what follows is left out")).into_iter().collect()))
+    let has_eof = tags.last().is_some_and(|tag| tag.code == 0 && tag.str_ref().is_some_and(|value| value.trim_end() == "EOF"));
+    let warning = match damaged {
+        Some(line) => Some(format!("the file is damaged at line {line}: what follows is left out")),
+        None if !has_eof => Some("the DXF end-of-file marker is missing: the drawing may be incomplete".into()),
+        None => None,
+    };
+    Ok((tags, warning.into_iter().collect()))
 }
 
 /// The unit of `$INSUNITS` code `code` and the scale that shows the drawing 1:1 in it.
@@ -182,35 +188,37 @@ fn default_ratio(h: &reader::Header) -> (Unit, f64) {
 
 /// The name of `$INSUNITS` code `code`.
 fn units_name(code: i64) -> &'static str {
-    const NAMES: [&str; 25] = [
-        "Unitless",
-        "Inches",
-        "Feet",
-        "Miles",
-        "Millimeters",
-        "Centimeters",
-        "Meters",
-        "Kilometers",
-        "Microinches",
-        "Mils",
-        "Yards",
-        "Angstroms",
-        "Nanometers",
-        "Microns",
-        "Decimeters",
-        "Decameters",
-        "Hectometers",
-        "Gigameters",
-        "Astronomical units",
-        "Light years",
-        "Parsecs",
-        "US survey feet",
-        "US survey inches",
-        "US survey yards",
-        "US survey miles",
-    ];
-    usize::try_from(code).ok().and_then(|i| NAMES.get(i)).copied().unwrap_or("Unitless")
+    usize::try_from(code).ok().and_then(|i| UNITS_NAMES.get(i)).copied().unwrap_or("Unitless")
 }
+
+/// The names [`DxfInfo::units`] reports, indexed by `$INSUNITS` code.
+pub const UNITS_NAMES: [&str; 25] = [
+    "Unitless",
+    "Inches",
+    "Feet",
+    "Miles",
+    "Millimeters",
+    "Centimeters",
+    "Meters",
+    "Kilometers",
+    "Microinches",
+    "Mils",
+    "Yards",
+    "Angstroms",
+    "Nanometers",
+    "Microns",
+    "Decimeters",
+    "Decameters",
+    "Hectometers",
+    "Gigameters",
+    "Astronomical units",
+    "Light years",
+    "Parsecs",
+    "US survey feet",
+    "US survey inches",
+    "US survey yards",
+    "US survey miles",
+];
 
 /// Read what `bytes` holds: its version, units, layouts and layers.
 pub fn info(bytes: &[u8]) -> Result<DxfInfo, String> {

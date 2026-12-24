@@ -7,13 +7,13 @@
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, SubPath};
+use craft_pathops as po;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ShapeMode};
-use vectorcraft_pathops as po;
 use vectorcraft_render::effects;
 
 use super::edit::{roots_of, selected_roots};
-use super::pathops::{Style, pf_leaves, shape_node, style_of};
+use super::pathops::{Style, pf_leaves, shape_node, style_of, with_trim_param};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_multi};
 
 const MODE_NAMES: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Compound Shape",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection)} the selected compound shapes (and those holding the selected objects) become the path, or compound path, of the area they draw, painted as they are, selected → {ids}",
+            "{ids?: [id…] (selected first; default: the selection), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} the selected compound shapes (and those holding the selected objects) become the path, or compound path, of the area they draw, painted as they are, selected → {ids, warning?: a stroke outline was too complex to trim}",
             has_compound_shape,
             expand
         ),
@@ -90,12 +90,14 @@ fn selected_shapes(s: &Session) -> Result<Vec<NodeId>> {
     Ok(roots_of(&st.doc, shapes))
 }
 
-/// The members of compound shapes that the selected objects are or are in.
+/// The members of compound shapes that the selected objects are or are in, in selection order and
+/// each once. The panels read it on every redraw.
 fn selected_members(s: &Session) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     let mut members: Vec<NodeId> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for id in &st.selection.objects {
-        if let Some((_, member)) = holder(&st.doc, *id).filter(|(_, m)| !members.contains(m)) {
+        if let Some((_, member)) = holder(&st.doc, *id).filter(|(_, m)| seen.insert(*m)) {
             members.push(member);
         }
     }
@@ -300,7 +302,12 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(ids_json(&ids))
 }
 
-fn expand(s: &mut Session, _: &Value) -> Result<Value> {
+fn expand(s: &mut Session, p: &Value) -> Result<Value> {
+    with_trim_param(s, p, "object.compoundShape.expand", expand_shapes)
+}
+
+/// Replace selected compound shapes with the filled area their members draw.
+fn expand_shapes(s: &mut Session) -> Result<Value> {
     const LABEL: &str = "Expand Compound Shape";
     let shapes = selected_shapes(s)?;
     if shapes.is_empty() {

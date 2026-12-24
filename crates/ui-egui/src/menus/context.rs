@@ -86,9 +86,11 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
             v.push(c("Ungroup", "object.ungroup"));
         }
         let paths = any(|k| matches!(k, NodeKind::Path { .. }));
+        v.push(c("Join", "path.join"));
         if paths {
-            v.extend([c("Join", "path.join"), c("Average…", "path.average")]);
+            v.push(c("Average…", "path.average"));
         }
+        v.extend([c("Expand…", "ui.expandDialog"), c("Expand Appearance", "effect.expandAppearance")]);
         // Outline Stroke turns strokes into filled art: offered when the command has a stroke to outline in its roots.
         if vectorcraft_engine::can_outline_stroke(st) {
             v.push(c("Outline Stroke", "object.path.outlineStroke"));
@@ -118,8 +120,13 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         if any(|k| matches!(k, NodeKind::Compound { .. })) {
             v.push(c("Release Compound Path", "object.compoundPath.release"));
         }
+        // Pruning uses the same graph selection check as Object › Graph › Data….
+        v.push(c("Data…", "graph.setData"));
         if vectorcraft_engine::can_create_outlines(&app.session) {
             v.push(c("Create Outlines", "type.createOutlines"));
+        }
+        if enabled(app, "type.retypeFonts") {
+            v.push(c("Retype", "ui.retype"));
         }
         // The paragraphs of the selected type, or those the Type tool's selection touches.
         if crate::panels::character::text_style(app).is_some() {
@@ -243,7 +250,8 @@ fn artboard_items(app: &VectorcraftApp) -> Vec<Node> {
         v.push(c("Select All Artboards", "artboard.selectAll"));
     }
     // `artboard.setProps` with `locked` for each artboard it changes; an entry with none is left out.
-    let others: Vec<usize> = (0..n).filter(|i| !sel.contains(i)).collect();
+    // Picked artboards are sorted and deduplicated, including the single-artboard fallback.
+    let others: Vec<usize> = (0..n).filter(|i| sel.binary_search(i).is_err()).collect();
     let entry = |label, idx: Vec<usize>, locked: bool| {
         let list: Vec<Value> = idx.iter().filter(|i| is_locked(i) != locked).map(|i| json!({ "index": i, "locked": locked })).collect();
         (!list.is_empty()).then(|| cp(label, "artboard.setProps", json!({ "artboards": list })))

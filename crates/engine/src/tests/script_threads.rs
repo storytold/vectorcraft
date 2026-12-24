@@ -637,3 +637,87 @@ fn a_break_at_a_paragraph_start_numbers_the_later_story_from_one() {
     assert_eq!(later, expected, "the later story counts from 1");
     assert_eq!(numbers(&s, ids[0]), first);
 }
+
+#[test]
+fn pasted_ruby_follows_threaded_text_and_undo() {
+    for room in [false, true] {
+        let mut s = new_doc();
+        let a = area(&mut s, 10.0, 200.0, if room { 200.0 } else { 1.0 }, "");
+        let b = area(&mut s, 250.0, 200.0, 200.0, "");
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("text.thread.create", &json!({})).unwrap();
+        let ruby = vec![vectorcraft_doc::RubySpan::new(0, "漢".len(), "かん")];
+        s.execute("text.editRange", &json!({"id": a.0, "start": 0, "end": 0, "insert": "漢!", "ruby": ruby})).unwrap();
+        let (full, empty) = if room { (a, b) } else { (b, a) };
+        assert_eq!(plain(&s, full), "漢!");
+        let text = |s: &Session, id| match &s.active().unwrap().doc.node(id).unwrap().kind {
+            NodeKind::Text(t) => (**t).clone(),
+            _ => panic!("text"),
+        };
+        assert_eq!(text(&s, full).ruby, ruby);
+        assert!(text(&s, empty).ruby.is_empty());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(text(&s, full).ruby.is_empty());
+        assert!(story(&s, &[a, b]).is_empty());
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(text(&s, full).ruby, ruby);
+        let snapshot = s.active().unwrap().doc.clone();
+        assert!(s.execute("text.editRange", &json!({"id": a.0, "ruby": "invalid"})).is_err());
+        assert_eq!(s.active().unwrap().doc, snapshot);
+    }
+}
+
+#[test]
+fn threading_overflow_keeps_rebased_ruby() {
+    let mut s = new_doc();
+    let a = area(&mut s, 10.0, 200.0, 1.0, "漢!");
+    let ruby = vec![vectorcraft_doc::RubySpan::new(0, "漢".len(), "かん")];
+    s.execute("text.editRange", &json!({"id": a.0, "start": 0, "end": 0, "ruby": ruby})).unwrap();
+    let result = s.execute("text.thread.add", &json!({"from": a.0, "rect": [250, 10, 200, 200]})).unwrap();
+    let b = NodeId(result["id"].as_u64().unwrap());
+    assert!(plain(&s, a).is_empty());
+    assert_eq!(plain(&s, b), "漢!");
+    let frames: Vec<_> = [a, b]
+        .into_iter()
+        .map(|id| match &s.active().unwrap().doc.node(id).unwrap().kind {
+            NodeKind::Text(t) => t.as_ref(),
+            _ => panic!("text"),
+        })
+        .collect();
+    assert!(frames[0].ruby.is_empty());
+    assert_eq!(frames[1].ruby, ruby);
+    assert_eq!(vectorcraft_text::thread::story_ruby(&frames), ruby);
+}
+
+#[test]
+fn ruby_only_reflow_updates_an_unchanged_frame() {
+    let mut s = new_doc();
+    let a = area(&mut s, 10.0, 200.0, 110.0, "a\n");
+    let b = area(&mut s, 250.0, 200.0, 110.0, "a\n");
+    let c = area(&mut s, 500.0, 200.0, 600.0, "a");
+    // The first two frames fit one line, with room for ruby inside its leading.
+    for id in [a, b, c] {
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "leading": 100})).unwrap();
+    }
+    for (id, reading) in [(a, "first"), (b, "second")] {
+        s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": 0, "ruby": [vectorcraft_doc::RubySpan::new(0, 1, reading)]})).unwrap();
+    }
+    s.execute("select.set", &json!({"ids": [a.0, b.0, c.0]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let text = |s: &Session, id| match &s.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("text"),
+    };
+    let before = text(&s, b);
+    assert_eq!(before.plain_text(), "a\n");
+    assert_eq!(before.ruby, [vectorcraft_doc::RubySpan::new(0, 1, "second")]);
+    s.execute("text.reshapeArea", &json!({"id": a.0, "anchors": [[0, 2], [0, 3]], "dx": 0, "dy": -109})).unwrap();
+    let after = text(&s, b);
+    assert_eq!(after.runs, before.runs);
+    assert_eq!(after.paragraph_styles(), before.paragraph_styles());
+    assert_eq!(after.ruby, [vectorcraft_doc::RubySpan::new(0, 1, "first")]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(text(&s, b), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(text(&s, b), after);
+}

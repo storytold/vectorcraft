@@ -18,11 +18,19 @@
 //! - `layers.add()` on the document makes a layer above every top-level layer; on a layer it makes
 //!   a sublayer on top of that layer's contents. The new layer becomes the current one.
 //! - `locked` true means the layer is locked.
+//! - `sliced` is whether the layer is an object slice, as Object › Slice › Make on the targeted
+//!   layer makes it. Changing it on a layer that is hidden or locked, itself or by a layer it is in,
+//!   throws `Cannot edit`; the value the layer has changes nothing.
 //! - `clipped = true` makes the group's topmost object, which must be a path, a compound path or
 //!   type, its clipping path, as the Layers panel's clipping mask button does; `false` releases it.
 //! - A layer's `color` is an `RGBColor` object with values from 0 to 255.
 //! - `CompoundPathItems.add()` makes an empty compound path. The first path a script moves into it
 //!   gives it its paint, as Make Compound Path takes the paint of a path it joins.
+//! - `groupItems.createFromFile()` places the file as `file.place` does by default without a link: at its
+//!   own size, centered on the first artboard (a CAD drawing: laid out on it), and a multi-page file
+//!   by its first page (an HP-GL plot: by every page with art, each in its own place). The group goes on
+//!   top of the layer's or group's contents, and the document's on top of the current layer. An image
+//!   file, a text file, or a file whose first page or artboard shows no art is refused.
 //! - `artboards.add` and `artboards.insert` stop at [`super::MAX_ARTBOARDS`] artboards in a
 //!   document, the limit `Documents.add` uses. Two artboards may have the same name.
 //! - A layer's or artboard's `name` takes a number or a boolean as `String()` writes it.
@@ -41,9 +49,9 @@ use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, host_ref, host_ref_
 
 use super::{
     Answer, Described, Doc, Item, MAX_LISTED, MAX_TEXT_BYTES, NOT_FOUND, ON_LOCKED_ARTBOARD, Placement, STALE_DOCUMENT, STALE_ITEM, active_artboard,
-    arg, boolean, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, item_of, item_ref, later, method,
-    named, named_text, num, number, on_doc, on_doc_layer, page_items, placement_of, property, reported_opacity, returns, text, typed, typename,
-    whole, with_doc,
+    arg, boolean, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, is_sliced, item_of, item_ref,
+    later, method, named, named_text, num, number, on_doc, on_doc_layer, page_items, placement_of, property, reported_opacity, returns,
+    slice_command, text, typed, typename, whole, with_doc,
 };
 use crate::script::{Host, Link};
 use crate::{DocState, Document, NodeId, NodeKind};
@@ -188,7 +196,7 @@ fn layer_set_name(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Range(format!("a layer's name has at most {MAX_LAYER_NAME} characters")));
     }
     let params = json!({"name": &name});
-    set_layer(h, a, "layer.setProps", |n| n.name.as_deref() == Some(name.as_str()), params)
+    set_layer(h, a, "layer.setProps", |n| n.name.as_deref() == Some(name.as_str()) && n.extras().auto_layer_name.is_none(), params)
 }
 
 fn layer_visible(h: &Host, a: &[Data]) -> Answer {
@@ -248,6 +256,27 @@ fn layer_set_opacity(h: &Host, a: &[Data]) -> Answer {
     // The number the getter reports, or one that stores as the opacity the layer has, leaves the
     // layer as it is.
     set_layer(h, a, "object.setProps", |n| reported_opacity(n.opacity) == v || n.opacity == (v / 100.0) as f32, json!({"opacity": v}))
+}
+
+fn layer_sliced(h: &Host, a: &[Data]) -> Answer {
+    read_layer(h, a, |_, n| Ok(Data::Bool(is_sliced(n))))
+}
+
+/// `sliced = true` makes the layer an object slice, and `false` releases it. A change to a layer
+/// that is hidden or locked, itself or by a layer it is in, is refused.
+fn layer_set_sliced(h: &Host, a: &[Data]) -> Answer {
+    let on = boolean(arg(a, 1), "sliced")?;
+    let (doc, id) = this_layer(h, a)?;
+    let (same, open) = with_doc(h, doc, |_, st| (st.doc.node(id).is_some_and(|n| is_sliced(n) == on), editable(&st.doc, id)));
+    if same {
+        return Ok(Data::Undefined);
+    }
+    if !open {
+        return Err(HostError::Error(format!("Cannot edit Layer {}: it or a layer it is in is hidden or locked", id.0)));
+    }
+    let (command_id, params) = slice_command(id, on);
+    on_doc(h, doc.uid, true, |h| command(h, command_id, &params))?;
+    Ok(Data::Undefined)
 }
 
 fn layer_color(h: &Host, a: &[Data]) -> Answer {
@@ -422,8 +451,12 @@ fn put_layer(h: &Host, doc: Doc, id: NodeId, parent: Option<NodeId>, index: usiz
     if now.is_some_and(|(p, i, _)| p == parent && i == index) {
         return Ok(());
     }
-    let parent = parent.map_or(Value::Null, |p| json!(p.0));
-    on_doc(h, doc.uid, true, |h| command(h, "node.move", &json!({"id": id.0, "parent": parent, "index": index})))?;
+    // Left out, `parent` is the top level.
+    let mut p = json!({"id": id.0, "index": index});
+    if let Some(parent) = parent {
+        p["parent"] = json!(parent.0);
+    }
+    on_doc(h, doc.uid, true, |h| command(h, "node.move", &p))?;
     Ok(())
 }
 
@@ -879,16 +912,23 @@ pub(super) fn kept_clipping_paths(d: &Document, ids: &[NodeId]) -> Vec<u64> {
     }
     going.extend(emptied.iter().copied());
     ids.iter()
-        .chain(&emptied)
-        .filter(|i| {
+        .map(|id| (id, true))
+        .chain(emptied.iter().map(|id| (id, false)))
+        .filter(|(i, removes_mask)| {
             d.parent_of(**i).and_then(|p| d.node(p)).is_some_and(|p| {
                 let kids = p.children().map_or(&[][..], Vec::as_slice);
                 p.clips()
                     && kids.first().is_some_and(|f| f.id == **i)
-                    && kids.iter().any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
+                    && kids.iter().any(|k| {
+                        if *removes_mask {
+                            crate::cmd::has_remaining_clip_art(k, &|id| going.contains(&id))
+                        } else {
+                            !going.contains(&k.id) && !k.is_ruler_guide()
+                        }
+                    })
             })
         })
-        .map(|i| i.0)
+        .map(|(i, _)| i.0)
         .take(20)
         .collect()
 }
@@ -1018,6 +1058,49 @@ fn groups_add(h: &Host, a: &[Data]) -> Answer {
 
 fn compounds_add(h: &Host, a: &[Data]) -> Answer {
     container_add(h, a, Kind::Compound)
+}
+
+/// The error of a file that `groupItems.createFromFile` reads but that places no group of art: an
+/// image, or text.
+pub const NOT_VECTOR_ART: &str = "The file is not vector art";
+
+/// Runs `f`, which places a file with `file.place`, with the command refusing a file without vector
+/// art that shows before the document changes. The refusal of an image or text is
+/// [`NOT_VECTOR_ART`]; that of a file whose first page or artboard is empty or holds only hidden art
+/// is the command's own, which gives the read's warnings.
+fn vector_only<T>(h: &Host, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let kept = h.session.borrow().vector_only.replace(Some(true));
+    let r = f();
+    let refused = h.session.borrow().vector_only.replace(kept) == Some(false);
+    match r {
+        Err(HostError::Error(_)) if refused => Err(HostError::Error(NOT_VECTOR_ART.into())),
+        r => r,
+    }
+}
+
+/// `groupItems.createFromFile(imageFile)`: the vector art in the file, embedded with `file.place`, as
+/// a group on top of the layer's or group's contents (the document's: the current layer's), whatever
+/// is isolated. The script must be allowed to read the file, and its size limit is a placed image's
+/// ([`super::images::image_path`]). A file that gives no group of art, or one that shows nothing, is
+/// refused before the document changes ([`vector_only`]), so a script that catches the error uses no
+/// ids and its commands give the same document again. The selection, the current layer and the paint
+/// for new art stay as they are, and an error leaves the document unchanged. → the new group.
+fn groups_create_from_file(h: &Host, a: &[Data]) -> Answer {
+    let (doc, c) = art_scope(h, arg(a, 0), Kind::Group.class())?;
+    let parent = with_doc(h, doc, |_, st| c.or_else(|| st.current_layer()).or_else(|| st.doc.default_layer()));
+    let parent = parent.ok_or_else(|| HostError::Error("the document has no layer".into()))?;
+    let path = super::images::image_path(h, arg(a, 1), "imageFile")?;
+    let params = json!({"path": path, "link": false, "parent": parent.0});
+    let (group, result) = super::paths::keeping_paint(h, || {
+        on_doc(h, doc.uid, true, |h| {
+            let (result, placed) = vector_only(h, || super::save_open::exactly(h, || command_value(h, "file.place", &params)))?;
+            let group =
+                placed["ids"][0].as_u64().map(NodeId).filter(|id| with_doc(h, doc, |_, st| st.doc.node(*id).and_then(typename) == Some("GroupItem")));
+            Ok((group.ok_or_else(|| HostError::Error(NOT_VECTOR_ART.into()))?, result))
+        })
+    })?;
+    super::save_open::command_warnings(h, "createFromFile", &result);
+    with_doc(h, doc, |_, st| Ok(item_ref(h, st, group)))
 }
 
 // ---- The art collections of a document, a layer, a group and a compound path ----
@@ -1284,7 +1367,7 @@ fn rect_arg(h: &Host, st: &DocState, d: &Data, what: &str) -> Result<craft_geom:
     if rect.width() > super::MAX_SIZE || rect.height() > super::MAX_SIZE {
         return Err(HostError::Range(format!("{what} must be at most 3999856 points wide and tall")));
     }
-    if [rect.x0, rect.y0, rect.x1, rect.y1].iter().any(|v| v.abs() > crate::MAX_COORD) {
+    if [rect.x0, rect.y0, rect.x1, rect.y1].iter().any(|v| v.abs() > st.doc.coord_limit()) {
         return Err(HostError::Range(format!("{what} is outside the canvas")));
     }
     Ok(rect)
@@ -1433,12 +1516,8 @@ fn layers_to_string(h: &Host, a: &[Data]) -> Answer {
     Ok(text("[Layers]"))
 }
 fn groups_to_string(h: &Host, a: &[Data]) -> Answer {
-    check_groups(h, arg(a, 0))?;
+    art_scope(h, arg(a, 0), Kind::Group.class())?;
     Ok(text("[GroupItems]"))
-}
-/// Fails when `d` is not a `GroupItems` collection or the document, layer or group it lists is gone.
-pub(super) fn check_groups(h: &Host, d: &Data) -> Result<()> {
-    art_scope(h, d, Kind::Group.class()).map(|_| ())
 }
 fn compounds_to_string(h: &Host, a: &[Data]) -> Answer {
     art_scope(h, arg(a, 0), Kind::Compound.class())?;
@@ -1680,6 +1759,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("dimPlacedImages", property(l, layer_dim, layer_set_dim), typed("boolean")),
         ("opacity", property(l, layer_opacity, layer_set_opacity), MemberInfo { min: Some(0.0), max: Some(100.0), ..typed("number") }),
         ("color", property(l, layer_color, layer_set_color), typed("RGBColor")),
+        ("sliced", property(l, layer_sliced, layer_set_sliced), typed("boolean")),
         ("parent", get(l, layer_parent), typed("*")),
         ("layers", get(l, layers_of), listed("Layers")),
         ("pageItems", get(l, held_page_items), listed("PageItems")),
@@ -1695,7 +1775,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("zOrder", method(l, layer_z_order), returns("undefined", &[("zOrderCmd", "ZOrderMethod")])),
         ("toString", method(l, layer_to_string), returns("string", &[])),
     ]);
-    layer.extend(["symbolItems", "placedItems", "rasterItems", "blendingMode", "artworkKnockout", "sliced"].map(|m| later(l, "Layer", m)));
+    layer.extend(["symbolItems", "placedItems", "rasterItems", "blendingMode", "artworkKnockout"].map(|m| later(l, "Layer", m)));
     vec![
         class("Layer", None, layer, None),
         class(
@@ -1716,20 +1796,17 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         class(
             "GroupItems",
             None,
-            {
-                let mut m = named(vec![
-                    ("typename", get(l, groups_typename), typed("string")),
-                    ("length", get(l, groups_length), typed("number")),
-                    ("parent", get(l, groups_parent), typed("*")),
-                    ("index", method(l, groups_index), returns("GroupItem", &[("itemKey", "*")])),
-                    ("getByName", method(l, groups_by_name), returns("GroupItem", &[("name", "string")])),
-                    ("add", method(l, groups_add), returns("GroupItem", &[])),
-                    ("removeAll", method(l, groups_remove_all), returns("undefined", &[])),
-                    ("toString", method(l, groups_to_string), returns("string", &[])),
-                ]);
-                m.push(later(l, "GroupItems", "createFromFile"));
-                m
-            },
+            named(vec![
+                ("typename", get(l, groups_typename), typed("string")),
+                ("length", get(l, groups_length), typed("number")),
+                ("parent", get(l, groups_parent), typed("*")),
+                ("index", method(l, groups_index), returns("GroupItem", &[("itemKey", "*")])),
+                ("getByName", method(l, groups_by_name), returns("GroupItem", &[("name", "string")])),
+                ("add", method(l, groups_add), returns("GroupItem", &[])),
+                ("createFromFile", method(l, groups_create_from_file), returns("GroupItem", &[("imageFile", "File")])),
+                ("removeAll", method(l, groups_remove_all), returns("undefined", &[])),
+                ("toString", method(l, groups_to_string), returns("string", &[])),
+            ]),
             Some(super::function(l, groups_at)),
         ),
         class(

@@ -28,7 +28,7 @@ pub(crate) fn fill_hex(n: &Node) -> String {
 }
 
 /// A selected embedded 4×4 red image.
-fn red_image(s: &mut Session) -> NodeId {
+pub(crate) fn red_image(s: &mut Session) -> NodeId {
     let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
     let mut png = vec![];
     {

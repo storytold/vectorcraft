@@ -247,7 +247,11 @@ impl Mapper {
             let made = match self.paths.get(&key) {
                 Some((_, made)) => made.clone(),
                 None => {
-                    let bp = self.path(&c.segs);
+                    let mut bp = self.path(&c.segs);
+                    // A clip to the outside of a shape has a rectangle around the whole drawing, however far that reaches.
+                    if bp.bounding_box().contains_rect(self.frame) {
+                        craft_metafile::pull_in_boxes(&mut bp, LIMIT);
+                    }
                     if !sane(bp.bounding_box()) {
                         self.warn(FAR_AWAY);
                         return None;
@@ -758,7 +762,12 @@ impl Mapper {
         let was = |n: u32| if n == 1 { "was" } else { "were" };
         let n = lost.skipped;
         if n > 0 {
-            self.warnings.push(format!("{n} record{} of kinds VectorCraft doesn't read {} skipped", s(n), was(n)));
+            let skipped = if n == 1 {
+                format!("{n} record of kinds VectorCraft doesn't read was skipped")
+            } else {
+                format!("{n} records of kinds VectorCraft doesn't read were skipped")
+            };
+            self.warnings.push(skipped);
         }
         let n = lost.images;
         if n > 0 {

@@ -76,12 +76,12 @@ fn open_edited(s: &mut Session, id: &str) -> (usize, Option<usize>, usize, usize
     before
 }
 
-/// A fresh folder for files this test writes.
+/// Creates a fresh test folder and returns its ordinary absolute path.
 fn tmp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("vc-plugin-import-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    vectorcraft_engine::cmd::findfiles::plain(std::fs::canonicalize(&d).unwrap())
 }
 
 fn path_of(p: &std::path::Path) -> String {
@@ -258,6 +258,8 @@ fn file_open_lists_only_the_extensions_it_opens_with_an_importer() {
     assert!(fileio::open_extensions().contains(&"tcl"));
     let filters: Vec<_> = fileio::open_filters().collect();
     assert!(filters.contains(&("Test test.claimed", &["tcl"][..])), "{filters:?}");
+    let at = |label: &str| filters.iter().position(|f| f.0 == label);
+    assert!(at("Targa") < at("Test test.claimed") && at("Test test.claimed") < at("TIFF"), "sorted among the formats: {filters:?}");
     assert!(!filters.iter().any(|(label, _)| *label == "Test test.claimedonly"), "{filters:?}");
     assert!(filters.contains(&("Composite fonts", vectorcraft_engine::cmd::compositefonts::EXTS)), "{filters:?}");
     s.execute("plugin.remove", &json!({"id": "test.claimed"})).unwrap();
@@ -620,6 +622,56 @@ fn an_api_4_importer_opens_type_images_layers_and_artboards() {
     assert_eq!(structure(&s), opened, "saved and opened again");
 }
 
+#[test]
+fn an_importer_area_type_frame_stays_editable_after_save_and_open() {
+    use craft_geom::Rect;
+    use vectorcraft_doc::{NodeKind, TextKind};
+
+    let mut s = Session::new();
+    rich_echo(&mut s, "test.area-type", r#"["type"]"#);
+    let output = json!({"objects": [{
+        "type": "type", "text": "Editable text", "fontFamily": "No Such Family Q9617", "fontSize": 12,
+        "frame": [15, 20, 80, 40], "transform": [2, 0, 0, 1, 10, 40]
+    }]});
+    open(&mut s, "Area.trc", output.to_string().as_bytes(), json!({})).unwrap();
+    let check_frame = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let node = &doc.layers[0].children().unwrap()[0];
+        let NodeKind::Text(text) = &node.kind else { panic!("expected editable text") };
+        let TextKind::Area { frame } = &text.kind else { panic!("expected area type") };
+        assert_eq!(text.plain_text(), "Editable text");
+        assert_eq!(frame.bounds(), Some(Rect::new(15.0, 20.0, 95.0, 60.0)));
+        assert_eq!(node.geometric_bounds(), Some(Rect::new(40.0, 60.0, 200.0, 100.0)));
+    };
+    check_frame(&s);
+
+    let native = fileio::encode(&s.doc().unwrap().doc, "vectorcraft", &json!({})).unwrap();
+    open(&mut s, "Area.vectorcraft", &native, json!({})).unwrap();
+    check_frame(&s);
+}
+
+#[test]
+fn an_importer_opens_editable_type_on_a_path() {
+    use craft_geom::Rect;
+    use vectorcraft_doc::{NodeKind, TextKind};
+
+    let mut s = Session::new();
+    rich_echo(&mut s, "test.path-type", r#"["type"]"#);
+    let output = json!({"objects": [{
+        "type": "type", "text": "Editable path text", "fontFamily": "No Such Family Q9617", "fontSize": 12,
+        "onPath": {"path": {"subpaths": [{"closed": false, "anchors": [{"p": [0, 0]}, {"p": [200, 0]}]}]},
+                   "start": -0.25, "end": 0.75},
+        "transform": [1, 0, 0, 1, 5, 10]
+    }]});
+    open(&mut s, "Path.trc", output.to_string().as_bytes(), json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let node = &doc.layers[0].children().unwrap()[0];
+    let NodeKind::Text(text) = &node.kind else { panic!("expected editable text") };
+    assert!(matches!(&text.kind, TextKind::OnPath { start, end, .. } if (*start, *end) == (-0.25, Some(0.75))));
+    assert_eq!(text.plain_text(), "Editable path text");
+    assert_eq!(node.geometric_bounds(), Some(Rect::new(5.0, 10.0, 205.0, 10.0)));
+}
+
 /// An importer at API level 4 that lists only some kinds: output with another kind, a malformed
 /// image, a bad layer, or an image or type that reaches past the canvas opens nothing and leaves the open document as it was; a blank document of
 /// artboards alone opens.
@@ -636,12 +688,16 @@ fn rich_output_that_fails_its_checks_changes_nothing() {
     wide["objects"][1]["transform"] = json!([4000000, 0, 0, 1, 0, 0]);
     let mut far = rich_output();
     far["objects"][0]["transform"] = json!([1, 0, 0, 1, 4000000, 40]);
+    let mut far_frame = rich_output();
+    far_frame["objects"][0]["frame"] = json!([3999900, 0, 100, 40]);
+    far_frame["objects"][0]["transform"] = json!([1, 0, 0, 1, 10, 40]);
     let cases = [
         (rich_output(), "`artboard`"),
         (short, "= 8 bytes"),
         (twice, "exactly one layer"),
         (wide, "objects[1]: it reaches more than 4000000 pt"),
         (far, "objects[0]: it reaches more than 4000000 pt"),
+        (far_frame, "objects[0]: it reaches more than 4000000 pt"),
         (json!({"objects": [], "layers": [{"name": "A\u{202E}B"}]}), "text direction"),
     ];
     for (mut output, says) in cases {
@@ -673,4 +729,114 @@ fn an_older_importer_reads_paths_alone() {
     assert!(s.documents().is_empty());
     open(&mut s, "Shapes.tol", RECT.as_bytes(), json!({})).unwrap();
     assert_eq!((objects(&s), artboard(&s), s.doc().unwrap().doc.layers.len()), (1, (10.0, 20.0, 110.0, 70.0), 1));
+}
+
+/// Native layer structure, including the identities of every retained node.
+fn nested_structure(n: &vectorcraft_doc::Node) -> Value {
+    json!({
+        "id": n.id.0, "name": n.name, "visible": n.visible, "locked": n.locked,
+        "layer": matches!(n.kind, vectorcraft_doc::NodeKind::Layer { .. }),
+        "children": n.children().map(|kids| kids.iter().map(|c| nested_structure(c)).collect::<Vec<_>>()),
+    })
+}
+
+#[test]
+fn nested_import_keeps_native_layers_and_mixed_paint_order() {
+    use vectorcraft_doc::NodeKind;
+
+    let mut s = Session::new();
+    let entry = rich_echo(&mut s, "test.nested", r#"["layer"]"#);
+    assert_eq!(entry["permissions"], json!(["import.read"]));
+    let rect: Value = serde_json::from_str(RECT).unwrap();
+    let mut art = vec![rect["objects"][0].clone(); 4];
+    for (i, object) in art.iter_mut().enumerate() {
+        object["name"] = json!(format!("Art {i}"));
+    }
+    // The hidden nested path extends beyond all the visible paths.
+    art[2]["path"]["subpaths"][0]["anchors"][1]["p"] = json!([210, 20]);
+    let output = json!({"objects": art, "layers": [
+        {"name": "Outer", "children": [1, {"name": "Inside", "visible": false, "locked": true,
+            "children": [2, {"name": "Empty", "objects": []}]}, 0]},
+        {"name": "Top", "objects": [3]}
+    ]});
+    open(&mut s, "Nested.trc", output.to_string().as_bytes(), json!({"importer": "plugin.test.nested"})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let [outer, top] = d.layers.as_slice() else { panic!("wrong top-level layers") };
+    assert!(matches!(outer.kind, NodeKind::Layer { .. }) && matches!(top.kind, NodeKind::Layer { .. }));
+    assert_eq!(outer.name.as_deref(), Some("Outer"));
+    assert_eq!(top.name.as_deref(), Some("Top"));
+    let [first, inside, last] = outer.children().unwrap().as_slice() else { panic!("wrong outer members") };
+    assert_eq!((first.name.as_deref(), last.name.as_deref()), (Some("Art 1"), Some("Art 0")));
+    assert!(matches!(first.kind, NodeKind::Path { .. }) && matches!(last.kind, NodeKind::Path { .. }));
+    assert!(matches!(inside.kind, NodeKind::Layer { .. }));
+    assert_eq!((inside.name.as_deref(), inside.visible, inside.locked), (Some("Inside"), false, true));
+    let [middle, empty] = inside.children().unwrap().as_slice() else { panic!("wrong inner members") };
+    assert_eq!(middle.name.as_deref(), Some("Art 2"));
+    assert!(matches!(middle.kind, NodeKind::Path { .. }));
+    assert!(matches!(empty.kind, NodeKind::Layer { .. }) && empty.children().unwrap().is_empty());
+    assert_eq!(empty.name.as_deref(), Some("Empty"));
+    assert!(outer.visible && !outer.locked && empty.visible && !empty.locked);
+    let [top_art] = top.children().unwrap().as_slice() else { panic!("wrong legacy layer members") };
+    assert_eq!(top_art.name.as_deref(), Some("Art 3"));
+    assert!(matches!(top_art.kind, NodeKind::Path { .. }));
+    let hidden_bounds = middle.geometric_bounds().unwrap();
+    assert!(hidden_bounds.x1 > first.geometric_bounds().unwrap().x1);
+    assert!(d.artboards[0].rect.x1 >= hidden_bounds.x1);
+    let mut ids = std::collections::BTreeSet::new();
+    d.walk(|n| assert!(ids.insert(n.id), "duplicate id"));
+    let before: Vec<_> = d.layers.iter().map(|l| nested_structure(l)).collect();
+    let native = fileio::encode(d, "vectorcraft", &json!({})).unwrap();
+    open(&mut s, "Nested.vectorcraft", &native, json!({})).unwrap();
+    let after: Vec<_> = s.doc().unwrap().doc.layers.iter().map(|l| nested_structure(l)).collect();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn nested_import_rejects_invalid_partition_and_actual_tree_depth_atomically() {
+    let mut s = Session::new();
+    rich_echo(&mut s, "test.nested.depth", r#"["layer"]"#);
+    let before = open_edited(&mut s, "test.nested.edited");
+    let rect: Value = serde_json::from_str(RECT).unwrap();
+    let mut compound = rect["objects"][0].clone();
+    compound["type"] = json!("compound");
+    compound["path"]["subpaths"].as_array_mut().unwrap().push(json!({
+        "closed": true, "anchors": [{"p": [20, 30]}, {"p": [30, 30]}, {"p": [30, 40]}]
+    }));
+    let chain = |depth| {
+        let mut layer = json!({"name": "Leaf", "objects": [0]});
+        for _ in 1..depth {
+            layer = json!({"name": "Parent", "children": [layer]});
+        }
+        json!([layer])
+    };
+    let cap = vectorcraft_doc::MAX_DEPTH;
+    let cases = [
+        (json!([{"name": "A", "children": [0, {"name":"B", "objects":[0]}]}]), "exactly one layer"),
+        (json!([{"name": "A", "children": [{"name":"B", "objects":[]}]}]), "exactly one layer"),
+        (chain(cap + 1), "nested at most"),
+        (chain(cap - 1), "objects nested more than"),
+    ];
+    let params = json!({"importer": "plugin.test.nested.depth"});
+    for (layers, says) in cases {
+        let output = json!({"objects": [compound], "layers": layers});
+        let e = open(&mut s, "Depth.trc", output.to_string().as_bytes(), params.clone()).unwrap_err();
+        assert!(e.to_string().contains(says), "{says}: {e}");
+        assert_eq!(state(&mut s), before);
+    }
+    let output = json!({"objects": [compound], "layers": chain(cap - 2)});
+    open(&mut s, "Depth.trc", output.to_string().as_bytes(), params).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(!d.too_deep(None));
+    let mut leaf = d.layers[0].as_ref();
+    for _ in 0..cap - 2 {
+        assert!(matches!(leaf.kind, vectorcraft_doc::NodeKind::Layer { .. }));
+        let [child] = leaf.children().unwrap().as_slice() else { panic!("wrong depth chain") };
+        leaf = child;
+    }
+    assert!(matches!(leaf.kind, vectorcraft_doc::NodeKind::Compound { .. }));
+    assert!(!leaf.children().unwrap().is_empty());
+    let native = fileio::encode(d, "vectorcraft", &json!({})).unwrap();
+    let before = nested_structure(&d.layers[0]);
+    open(&mut s, "Depth.vectorcraft", &native, json!({})).unwrap();
+    assert_eq!(nested_structure(&s.doc().unwrap().doc.layers[0]), before);
 }

@@ -60,22 +60,40 @@ impl MirrorAxis {
             return None;
         }
         let axis = Self::of(cx.doc, cx.selection, cx.zoom)?;
-        if axis.ends.iter().any(|q| q.distance(p) <= cx.tol(f64::from(END_REACH))) {
-            return Some((axis, true));
+        let rotate = axis.hit_rotation(cx, p)?;
+        Some((axis, rotate))
+    }
+
+    fn hit_rotation(&self, cx: &ToolContext, p: Point) -> Option<bool> {
+        if !cx.show_bbox || !finite(p) {
+            return None;
+        }
+        if self.ends.iter().any(|q| q.distance(p) <= cx.tol(f64::from(END_REACH))) {
+            return Some(true);
         }
         // The center is its own move handle. Keep it ahead of bounding-box handles when the two
         // happen to overlap; the rest of the axis line yields to those handles below.
-        if axis.center.distance(p) <= cx.tol(f64::from(REACH)) {
-            return Some((axis, false));
+        if self.center.distance(p) <= cx.tol(f64::from(REACH)) {
+            return Some(false);
         }
-        let d = axis.ends[1] - axis.ends[0];
+        let d = self.ends[1] - self.ends[0];
         let length = d.hypot();
         if !length.is_finite() || length <= 0.0 {
             return None;
         }
         let unit = d / length;
-        let along = (p - axis.ends[0]).dot(unit).clamp(0.0, length);
-        ((axis.ends[0] + unit * along).distance(p) <= cx.tol(f64::from(REACH)) && !crate::select::bbox_handle_at(cx, p)).then_some((axis, false))
+        let along = (p - self.ends[0]).dot(unit).clamp(0.0, length);
+        ((self.ends[0] + unit * along).distance(p) <= cx.tol(f64::from(REACH)) && !crate::select::bbox_handle_at(cx, p)).then_some(false)
+    }
+
+    /// The cursor at `p` for this already measured axis.
+    pub fn cursor_at(&self, cx: &ToolContext, p: Point) -> Option<Cursor> {
+        let rotate = self.hit_rotation(cx, p)?;
+        Some(self.part_cursor(cx, p, rotate))
+    }
+
+    fn part_cursor(&self, cx: &ToolContext, p: Point, rotate: bool) -> Cursor {
+        if rotate { Cursor::rotate_about_in_view(self.center, p, cx.view_angle()) } else { Cursor::Move }
     }
 }
 
@@ -85,7 +103,7 @@ fn finite(p: Point) -> bool {
 
 pub fn cursor(cx: &ToolContext, p: Point) -> Option<Cursor> {
     let (axis, rotate) = MirrorAxis::hit(cx, p)?;
-    Some(if rotate { Cursor::rotate_about_in_view(axis.center, p, cx.view_angle()) } else { Cursor::Move })
+    Some(axis.part_cursor(cx, p, rotate))
 }
 
 #[derive(Clone, Debug)]
@@ -110,7 +128,7 @@ impl MirrorDrag {
     }
 
     pub fn cursor(&self, cx: &ToolContext, p: Point) -> Cursor {
-        if self.rotate { Cursor::rotate_about_in_view(self.axis.center, p, cx.view_angle()) } else { Cursor::Move }
+        self.axis.part_cursor(cx, p, self.rotate)
     }
 
     pub fn drag(&mut self, cx: &ToolContext, p: Point, mods: Mods) -> Vec<Action> {
@@ -173,8 +191,10 @@ mod tests {
             cx.zoom = zoom;
             let axis = MirrorAxis::of(&doc, &selection, zoom).unwrap();
             assert_eq!(cursor(&cx, axis.center), Some(Cursor::Move));
+            assert_eq!(axis.cursor_at(&cx, axis.center), cursor(&cx, axis.center));
             for end in axis.ends {
                 assert!(MirrorAxis::hit(&cx, end).unwrap().1);
+                assert_eq!(axis.cursor_at(&cx, end), cursor(&cx, end));
             }
             assert!(MirrorAxis::hit(&cx, axis.center + Vec2::new(6.0 / zoom, 0.0)).is_some());
             assert!(MirrorAxis::hit(&cx, axis.center + Vec2::new(10.0 / zoom, 0.0)).is_none());
@@ -183,6 +203,7 @@ mod tests {
             assert!(!drag.adjusting());
             cx.show_bbox = false;
             assert!(MirrorAxis::hit(&cx, axis.center).is_none());
+            assert!(axis.cursor_at(&cx, axis.center).is_none());
         }
         for zoom in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(MirrorAxis::of(&doc, &selection, zoom).is_none());

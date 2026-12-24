@@ -2,7 +2,7 @@
 //! items as the framework palette's entries, with their search index.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use craft::behavior::IconId;
 use craft::keymap::CommandRef;
@@ -15,6 +15,8 @@ use craft::ui::runtime::env::Env;
 
 use crate::i18n::{Lang, LangExt as _};
 use crate::{VectorcraftApp, menus};
+
+mod settings;
 
 /// Engine commands the palette leaves out, each with the UI command of the same name that runs it
 /// the way the panels and menus do: (engine id, UI command id). The Layers panel's Delete
@@ -47,10 +49,9 @@ const WRAPPED: &[(&str, &str)] = &[
 /// selection's gradient matches, the six Asset Export commands open the Asset Export panel (#4864),
 /// Rename Artboards opens the Rename dialog for the selected artboards, New
 /// Symbol makes a symbol of the selection, Gradient Vector gives the selection the default
-/// gradient, Define Perspective Grid makes the document's grid, Select Slice deselects the
-/// slices, and Find Next goes on from the last Find and Replace search or opens its dialog, as
-/// its menu item does.
-const PICK_RUNS: &[&str] = &[
+/// gradient, Define Perspective Grid makes the document's grid, and Find Next goes on from the last
+/// Find and Replace search or opens its dialog, as its menu item does. A key press runs them too.
+pub(crate) const PICK_RUNS: &[&str] = &[
     "script.stop",
     "script.console.clear",
     "plugin.clearCache",
@@ -75,7 +76,6 @@ const PICK_RUNS: &[&str] = &[
     "symbol.new",
     "paint.setGradientGeom",
     "perspective.grid.set",
-    "object.slice.select",
     "edit.findNext",
 ];
 
@@ -224,7 +224,7 @@ fn drafts() -> Vec<Draft> {
         let path = engine.map(|e| e.menu.join(" › ")).unwrap_or_default();
         out.push(Draft::new(&path, c.1, c.0.to_string()));
     }
-    for tool in vectorcraft_tools::catalog::all_tools() {
+    for tool in vectorcraft_tools::catalog::tools() {
         out.push(Draft::new("", tool.label, format!("tool:{}", tool.id)));
     }
     // A panel's result shows the panel, as `window.panel` does without `toggle`, under Window ›
@@ -568,7 +568,7 @@ fn tool_home(app: &VectorcraftApp, tool: &str) -> String {
 
 /// The home of each tool result, in the order [`drafts`] lists the tools.
 fn tool_homes(app: &VectorcraftApp) -> Vec<String> {
-    vectorcraft_tools::catalog::all_tools().map(|t| tool_home(app, t.id)).collect()
+    vectorcraft_tools::catalog::tools().map(|t| tool_home(app, t.id)).collect()
 }
 
 /// Whether `e` is a tool's result.
@@ -581,13 +581,19 @@ fn is_tool(e: &HelpEntry) -> bool {
 /// command with no params as its menu item does. An entry is found by its label, its English name,
 /// its menu path, its id (and the id of the engine command a UI command wraps) and its
 /// description, and shows its home ([`home_text`]) in place of its path. The homes name places in
-/// the menu bar as it is shown now.
+/// the menu bar as it is shown now. The Preferences pages follow the commands, and the settings
+/// inside windows ([`settings`]) follow the pages while the preference that lists them is on.
 fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
+    entries_with(app, lang, app.session.prefs.search_finds_settings)
+}
+
+/// [`entries`] with (`every`) or without what the preference that lists settings adds.
+fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> Vec<HelpEntry> {
     let homes = menu_homes(&home_bar(app));
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let drafts = named_drafts(lang);
     let params = params_texts(&drafts);
-    drafts
+    let commands = drafts
         .iter()
         .zip(params)
         .filter(|(d, _)| d.id != menus::TODO)
@@ -626,16 +632,48 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
             }
             if words.is_empty() { entry } else { entry.with_words(words) }
         })
-        .collect()
+        .collect::<Vec<_>>();
+    let preferences = crate::i18n::tr(lang, "Preferences");
+    let pages = crate::prefs_dialog::page_search_words(app, lang, every).map(|(page, words)| {
+        let shown_page = crate::i18n::tr(lang, page);
+        let entry = HelpEntry::new(
+            CommandRef::with_params("edit.preferences", serde_json::json!({"category": page})),
+            format!("{preferences} › {shown_page}"),
+        )
+        .with_english(format!("Preferences › {page}"))
+        .with_home(preferences)
+        .with_icon(IconSpec::svg(IconId::new("menu")))
+        .with_ids([format!("preferences:{page}")]);
+        if words.is_empty() { entry } else { entry.with_words(words) }
+    });
+    let mut entries: Vec<HelpEntry> = commands.into_iter().chain(pages).collect();
+    if every {
+        let settings = settings::entries(app, lang, &entries);
+        entries.extend(settings);
+    }
+    entries
 }
 
 /// What the palette's entries are built from besides the tool homes: the catalog's generation
-/// (the language, the plug-ins, the Scripts folder, the shortcuts and the fonts) and whether the
-/// homes follow the native menu bar.
+/// (the language, the plug-ins, the Scripts folder, the shortcuts and the fonts), whether the
+/// homes follow the native menu bar, and what the settings inside windows are listed from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BuildKey {
     catalog: u64,
     native: bool,
+    /// The host state the settings inside windows are listed by, while they are (`searchFindsSettings`).
+    settings: Option<crate::prefs_dialog::SettingsHost>,
+}
+
+impl BuildKey {
+    /// The key of the entries `app` shows now.
+    fn of(app: &VectorcraftApp) -> BuildKey {
+        BuildKey {
+            catalog: app.menus.catalog_generation(),
+            native: app.services.native_menu.is_some(),
+            settings: app.session.prefs.search_finds_settings.then(|| crate::prefs_dialog::settings_host(app)),
+        }
+    }
 }
 
 /// The palette's entries and their index, one pair in one order: the index names entries by
@@ -648,16 +686,35 @@ pub(crate) struct Built {
     tool_homes: Vec<String>,
     /// Where each result id is in `entries`.
     by_id: Arc<HashMap<String, usize>>,
+    /// The menu bar's items that a toolbar can hold and the palette does not list
+    /// ([`crate::custom_toolbars::items`]), with their index, made by the first [`command_matches`].
+    menu_items: Arc<OnceLock<(Vec<HelpEntry>, SearchIndex)>>,
+    /// The entries as they are while settings are not listed, with their index, made by the first [`command_matches`]
+    /// while they are: a setting that has a query's word would keep the search from finding a command by a near
+    /// spelling.
+    without_settings: Arc<OnceLock<(Vec<HelpEntry>, SearchIndex)>>,
 }
 
 /// The entries in the UI language and their index, which `ui`'s words fold and expand.
 fn build(app: &VectorcraftApp, ui: &egui::Ui) -> Built {
     let entries = entries(app, crate::i18n::current());
+    let index = index_of(ui, &entries);
+    let by_id = entries.iter().enumerate().filter_map(|(i, e)| Some((e.ids().first()?.clone(), i))).collect();
+    Built {
+        entries,
+        index: Arc::new(index),
+        tool_homes: tool_homes(app),
+        by_id: Arc::new(by_id),
+        menu_items: Arc::default(),
+        without_settings: Arc::default(),
+    }
+}
+
+/// The index of `entries`, which `ui`'s words fold and expand.
+fn index_of(ui: &egui::Ui, entries: &[HelpEntry]) -> SearchIndex {
     let env = Env::of(ui);
     let view = env.view();
-    let index = SearchIndex::new(&view, &entries, &Synonyms::of(&view.words::<SearchWords>()));
-    let by_id = entries.iter().enumerate().filter_map(|(i, e)| Some((e.ids().first()?.clone(), i))).collect();
-    Built { entries, index: Arc::new(index), tool_homes: tool_homes(app), by_id: Arc::new(by_id) }
+    SearchIndex::new(&view, entries, &Synonyms::of(&view.words::<SearchWords>()))
 }
 
 /// What a command button on a toolbar made with New Toolbar shows for the result `id`
@@ -696,34 +753,68 @@ pub(crate) fn button_texts(app: &mut VectorcraftApp, ui: &egui::Ui, ids: &[Strin
 
 /// [`ButtonText`] of the entry `e`.
 fn button_text_of(e: &HelpEntry) -> ButtonText {
-    let label = e.label().as_str().trim_end();
-    let label = label.rsplit(" › ").next().unwrap_or(label);
-    let label = label.strip_suffix('…').or_else(|| label.strip_suffix("...")).unwrap_or(label).trim_end();
+    ButtonText { label: last_segment(e.label().as_str()).to_string(), name: full_name(e), command: e.command().clone() }
+}
+
+/// The full name of the entry `e` in the interface language: its menu path and its label.
+fn full_name(e: &HelpEntry) -> String {
     let path: Vec<&str> = e.path().iter().map(|p| p.as_str()).collect();
     // A label that already starts with its menu path (a plug-in command's) is the full name.
     let joined = path.join(" › ");
     let full = e.label().as_str();
-    let name = if path.is_empty() || full.starts_with(&format!("{joined} › ")) { full.to_string() } else { format!("{joined} › {full}") };
-    ButtonText { label: label.to_string(), name, command: e.command().clone() }
+    if path.is_empty() || full.starts_with(&format!("{joined} › ")) { full.to_string() } else { format!("{joined} › {full}") }
 }
 
-/// The results a toolbar made with New Toolbar can hold as command buttons that the query `q`
-/// matches, best first, at most `most`: the results [`is_command`] allows. Each is its id and its
-/// name in the interface language ([`ButtonText::name`]).
+/// The label at the end of the full name `name`, without the menu path in front of it and without a closing ellipsis.
+fn last_segment(name: &str) -> &str {
+    let name = name.trim_end();
+    without_ellipsis(name.rsplit(" › ").next().unwrap_or(name))
+}
+
+/// `label` without the … or ... at its end.
+pub(crate) fn without_ellipsis(label: &str) -> &str {
+    label.strip_suffix('…').or_else(|| label.strip_suffix("...")).unwrap_or(label).trim_end()
+}
+
+/// What a toolbar made with New Toolbar can hold as command buttons that the query `q` matches, at
+/// most `most`: the results [`is_command`] allows, best first, then the menu bar's items that are
+/// no results of the palette, best first, which take up to half of the list. Each is its id and
+/// its name in the interface language ([`ButtonText::name`]).
 pub(crate) fn command_matches(app: &mut VectorcraftApp, ui: &egui::Ui, q: &str, most: usize) -> Vec<(String, String)> {
     if q.trim().is_empty() {
         return Vec::new();
     }
     let built = kept_build(app, ui);
-    let mut seen = std::collections::HashSet::new();
-    craft::ui::menu::rank(&built.index, q, &[], &|_| 0)
-        .into_iter()
-        .filter_map(|at| built.entries.get(at))
-        .filter_map(|e| Some((e.ids().first()?.clone(), e)))
-        .filter(|(id, _)| is_command(id) && seen.insert(id.clone()))
-        .take(most)
-        .map(|(id, e)| (id, button_text_of(e).name))
-        .collect()
+    let found = |entries: &[HelpEntry], index: &SearchIndex, allowed: fn(&str) -> bool, most: usize| -> Vec<(String, String)> {
+        let mut seen = std::collections::HashSet::new();
+        craft::ui::menu::rank(index, q, &[], &|_| 0)
+            .into_iter()
+            .filter_map(|at| entries.get(at))
+            .filter_map(|e| Some((e.ids().first()?.clone(), e)))
+            .filter(|(id, _)| allowed(id) && seen.insert(id.clone()))
+            .take(most)
+            .map(|(id, e)| (id, button_text_of(e).name))
+            .collect()
+    };
+    let (items, items_index) = built.menu_items.get_or_init(|| {
+        let items = crate::custom_toolbars::items::search_entries(crate::i18n::current());
+        let index = index_of(ui, &items);
+        (items, index)
+    });
+    let items = found(items, items_index, |_| true, most / 2);
+    let (entries, index) = if app.session.prefs.search_finds_settings {
+        let kept = built.without_settings.get_or_init(|| {
+            let entries = entries_with(app, crate::i18n::current(), false);
+            let index = index_of(ui, &entries);
+            (entries, index)
+        });
+        (&kept.0, &kept.1)
+    } else {
+        (&built.entries, &*built.index)
+    };
+    let mut out = found(entries, index, is_command, most - items.len());
+    out.extend(items);
+    out
 }
 
 /// Can a toolbar made with New Toolbar hold the result `id` as a command button now: is it a
@@ -758,7 +849,7 @@ pub(crate) fn is_command(id: &str) -> bool {
 /// toolbar's footer looks its command buttons up on every pass. Without a build for the key, it is
 /// [`kept_build`].
 fn kept_commands(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
-    let key = BuildKey { catalog: app.menus.catalog_generation(), native: app.services.native_menu.is_some() };
+    let key = BuildKey::of(app);
     if let Some((kept, built)) = &app.canvas.palette
         && *kept == key
     {
@@ -771,7 +862,7 @@ fn kept_commands(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
 /// as costly as production's, so not per pass or per open), with the tool entries re-homed in
 /// place when a toolbar changes. A home is shown and never searched, so the index stays.
 fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
-    let key = BuildKey { catalog: app.menus.catalog_generation(), native: app.services.native_menu.is_some() };
+    let key = BuildKey::of(app);
     // PLAN: assumed hub-w1 `CanvasCache::palette: Option<(BuildKey, Arc<Built>)>` (decision request)
     let mut built = match app.canvas.palette.take() {
         Some((kept, built)) if kept == key => built,
@@ -983,7 +1074,7 @@ mod tests {
     use vectorcraft_testkit::fixtures::Fixture;
 
     /// An app over `session` in a window of its own with its menu model built, in English.
-    fn app_on(session: Session) -> VectorcraftApp {
+    pub(super) fn app_on(session: Session) -> VectorcraftApp {
         crate::i18n::set_current(Lang::EN);
         let mut app = crate::testing::windowed(VectorcraftApp::new(session, crate::Services::default()));
         let ctx = app.ui_ctx.clone().unwrap();
@@ -992,7 +1083,7 @@ mod tests {
     }
 
     /// Fires `command` from `source` and runs it as the window runs a fired command.
-    fn fire(app: &mut VectorcraftApp, ctx: &egui::Context, command: CommandRef, source: FireSource) {
+    pub(super) fn fire(app: &mut VectorcraftApp, ctx: &egui::Context, command: CommandRef, source: FireSource) {
         let fired = Fired::new(command, source, FirePhase::Press, ctx.input(|i| i.time));
         crate::shortcuts::run_fired(app, ctx, &fired);
     }
@@ -1026,12 +1117,12 @@ mod tests {
     }
 
     /// The result id of entry `e`.
-    fn id_of(e: &HelpEntry) -> &str {
+    pub(super) fn id_of(e: &HelpEntry) -> &str {
         e.ids().first().map_or("", String::as_str)
     }
 
     /// The entry of result `id`.
-    fn entry<'a>(entries: &'a [HelpEntry], id: &str) -> &'a HelpEntry {
+    pub(super) fn entry<'a>(entries: &'a [HelpEntry], id: &str) -> &'a HelpEntry {
         entries.iter().find(|e| id_of(e) == id).unwrap_or_else(|| panic!("{id} is a result"))
     }
 
@@ -1052,7 +1143,7 @@ mod tests {
     }
 
     /// The entries and index [`show`] builds for `app` in the current language.
-    fn built_for(app: &VectorcraftApp) -> Built {
+    pub(super) fn built_for(app: &VectorcraftApp) -> Built {
         let ctx = crate::testing::ui_context();
         let mut built = None;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| built = Some(build(app, ui)));
@@ -1061,7 +1152,7 @@ mod tests {
     }
 
     /// The ids of the results `query` lists, best first, with no recent picks or pick counts.
-    fn ranked(built: &Built, query: &str) -> Vec<String> {
+    pub(super) fn ranked(built: &Built, query: &str) -> Vec<String> {
         rank(&built.index, query, &[], &|_| 0).into_iter().filter_map(|i| built.entries.get(i)).map(|e| id_of(e).to_string()).collect()
     }
 
@@ -1227,13 +1318,13 @@ mod tests {
     }
 
     /// A pick of a "…" command whose menu bar item gives params opens that item's dialog, Smart
-    /// Punctuation opens its dialog and Smooth opens its slider; nothing changes until the dialog
-    /// is confirmed.
+    /// Punctuation opens its dialog, Smooth opens its slider and Cut… opens Cut; nothing changes
+    /// until the dialog is confirmed.
     #[test]
     fn a_pick_opens_the_dialog_its_menu_item_opens() {
         type Opened = fn(&VectorcraftApp) -> bool;
         let any: Opened = |app| app.any_dialog_open();
-        let expected: [(&str, Opened); 6] = [
+        let expected: [(&str, Opened); 7] = [
             ("object.path.cleanUp", any),
             ("object.mesh.create", any),
             ("type.smartPunctuation", |app| {
@@ -1246,6 +1337,10 @@ mod tests {
             ("view.snapToPixel.options", |app| {
                 app.dialogs()
                     .is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::pixel_snap_options::KIND))))
+            }),
+            // File › Cut… stands in for Export Cut File, which is no result: its OK asks where to save.
+            ("ui.cutDialog", |app| {
+                app.dialogs().is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::cut::KIND))))
             }),
         ];
         for (id, opened) in expected {
@@ -1694,7 +1789,11 @@ mod tests {
         let app = app_on(Session::new());
         let entries = entries(&app, Lang::EN);
         for e in &entries {
-            assert_eq!(e.command(), &crate::keymap::command_of(id_of(e)), "{}", id_of(e));
+            if let Some(page) = id_of(e).strip_prefix("preferences:") {
+                assert_eq!(e.command(), &CommandRef::with_params("edit.preferences", json!({"category": page})));
+            } else {
+                assert_eq!(e.command(), &crate::keymap::command_of(id_of(e)), "{}", id_of(e));
+            }
         }
         let named = names(Lang::EN);
         let picks: Vec<(String, String)> =
@@ -1711,6 +1810,20 @@ mod tests {
                 assert_eq!(label(&app, other) != before, other == id, "{name}: {other}");
             }
         }
+    }
+
+    #[test]
+    fn searching_a_drawing_setting_opens_its_preferences_page() {
+        let mut app = app_on(Session::new());
+        let built = built_for(&app);
+        assert!(ranked(&built, "glyph").iter().any(|result| result == "preferences:Smart Guides"));
+        let id = "preferences:Guides & Grid";
+        assert!(ranked(&built, "Gridline Every").iter().any(|result| result == id));
+        let command = entry(&built.entries, id).command().clone();
+        let ctx = app.ui_ctx.clone().unwrap();
+        fire(&mut app, &ctx, command, FireSource::Palette);
+        let fields = crate::prefs_dialog::fields(&app).expect("Preferences opened");
+        assert_eq!(fields["__category"], json!("Guides & Grid"));
     }
 
     /// Each filter plug-in has one result, also when two share a name: its menu path translates,
@@ -1754,8 +1867,11 @@ mod tests {
     /// the menu bar, and commands that need a value no menu item gives, with a menu path of their own
     /// or without one. A pick of each one it leaves
     /// out (with no document, one object selected or several) changes neither the document, its
-    /// selection, history and layer state, the tool's state, nor the interface. Every [`PICK_RUNS`]
-    /// query is still listed.
+    /// selection, history and layer state, the tool's state, nor the interface. Select Slices and
+    /// Highlight Variable are the exceptions: without a slice or a variable they clear the choice
+    /// their names say they make. Every [`PICK_RUNS`] query is still listed.
+    /// These fixtures hold no remembered Export for Screens settings. On a document that holds
+    /// some, a bare Export for Screens replaces them with empty ones.
     #[test]
     fn the_palette_leaves_out_the_commands_a_pick_cannot_run() {
         let ui_ids: std::collections::HashSet<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).collect();
@@ -1813,7 +1929,9 @@ mod tests {
             }
             changed
         };
-        let changed: Vec<&str> = ids.iter().copied().filter(|id| acts(id)).collect();
+        let clears = ["object.slice.select", "variable.highlight"];
+        assert_eq!(ids.iter().filter(|id| clears.contains(id)).count(), clears.len(), "both are left out: {ids:?}");
+        let changed: Vec<&str> = ids.iter().copied().filter(|id| !clears.contains(id) && acts(id)).collect();
         assert!(changed.is_empty(), "a pick of these does something: {changed:?}");
         for c in &dropped {
             assert!(c.shortcut.is_none() && crate::shortcut_editor::menu_bar_path(c.id).is_none(), "{}", c.id);
@@ -1846,9 +1964,52 @@ mod tests {
         for id in PICK_RUNS.iter().filter(|id| !session_only.contains(id)) {
             assert!(acts(id), "a pick of {id} does something");
         }
-        for id in PICK_RUNS.iter().chain(&["object.group", "select.key", "view.preciseCursors"]) {
-            assert!(listed.contains(*id), "{id} stays");
+        assert_eq!(before.iter().filter(|c| PICK_RUNS.contains(&c.id)).count(), PICK_RUNS.len(), "each of PICK_RUNS is checked above");
+        for id in ["object.group", "select.key", "view.preciseCursors"] {
+            assert!(listed.contains(id), "{id} stays");
         }
+    }
+
+    /// The commands that write nothing when they run with no params (the library saves, Export for
+    /// Screens, Save Metadata Template, Save Color Table and Export Cut File), the ones that change
+    /// nothing (Automatic Plane Positioning without `at` or `clear`, Set New Art Appearance without
+    /// a setting), and Apply Repeater Geometry (which fails without a `name` or `data`) are no
+    /// results, and Add Command cannot add a toolbar button for them. The UI commands that open
+    /// the dialogs of the four library saves, of Export for Screens and of Cut stay results, and
+    /// toolbars hold them.
+    #[test]
+    fn commands_that_need_a_path_or_a_name_are_no_results() {
+        let listed: std::collections::HashSet<String> = items().into_iter().map(|(_, id)| id).collect();
+        for id in [
+            "appearance.setNewArt",
+            "symbol.saveLibrary",
+            "brush.saveLibrary",
+            "swatch.library.save",
+            "graphicStyle.saveLibrary",
+            "document.exportForScreens",
+            "file.info.saveTemplate",
+            "document.exportForWeb.saveColorTable",
+            "perspective.plane.infer",
+            "object.repeater.geometry.apply",
+            "cut.export",
+        ] {
+            assert!(crate::shortcut_editor::needs_a_value(id), "{id} needs a value");
+            assert!(!listed.contains(id), "{id} is no result");
+            assert!(!crate::custom_toolbars::items::can_hold(id), "a toolbar holds no {id} button");
+        }
+        for id in [
+            "ui.saveSymbolLibrary",
+            "ui.saveBrushLibrary",
+            "ui.saveSwatchLibrary",
+            "ui.saveGraphicStyleLibrary",
+            "file.exportForScreens",
+            "ui.cutDialog",
+        ] {
+            assert!(listed.contains(id), "{id} stays");
+            assert!(crate::custom_toolbars::items::can_hold(id), "a toolbar holds {id}");
+        }
+        // Paste Repeater Geometry pastes the session clipboard without params, so it stays.
+        assert!(listed.contains("object.repeater.geometry.paste"));
     }
 
     /// A pick of a query that changes the session runs it: Clear Script Console empties the Script
@@ -2171,6 +2332,34 @@ mod tests {
         let none =
             entries.iter().find(|e| !is_tool(e) && e.home().is_some_and(|h| h.as_str() == tl!("No menu item"))).expect("a command with no menu item");
         assert_eq!(none.label().as_str(), name_of(&names(Lang::EN), id_of(none)), "a row with no home keeps its whole name");
+    }
+
+    /// A Recent Fonts row the menu adds after the palette's results were built is found in Type › Recent Fonts.
+    #[test]
+    fn a_recent_font_row_added_later_has_its_menu_home() {
+        crate::i18n::set_current(Lang::EN);
+        let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+        let ctx = crate::testing::ui_context();
+        let home = |app: &mut VectorcraftApp, id: &str| {
+            let mut home = String::new();
+            let _ = crate::testing::part_frame(app, &ctx, egui::RawInput::default(), |app, ui| {
+                crate::menus::model::refresh(app, ui.ctx());
+                let built = kept_build(app, ui);
+                home = entry(&built.entries, id).home().map(|h| h.as_str().to_string()).unwrap_or_default();
+            });
+            home
+        };
+        let path = format!("{} › {}", tl!("Type"), tl!("Recent Fonts"));
+        app.ui.recent_fonts = vec!["Font A".into()];
+        let first = home(&mut app, "type.recentFont1");
+        assert!(first.starts_with(&path), "{first}");
+        assert_eq!(home(&mut app, "type.recentFont2"), tl!("No menu item"));
+        app.ui.recent_fonts.insert(0, "Font B".into());
+        let second = home(&mut app, "type.recentFont2");
+        assert!(second.starts_with(&path), "{second}");
+        app.ui.recent_fonts.swap(0, 1);
+        assert_eq!(home(&mut app, "type.recentFont1"), format!("{path} › Font A"));
+        assert_eq!(home(&mut app, "type.recentFont2"), format!("{path} › Font B"));
     }
 
     /// eval-menus must-fix 18: no two results' rows show the same kind, label and home, in any
@@ -2594,8 +2783,8 @@ mod tests {
     const WINDOW: egui::Vec2 = egui::vec2(1280.0, 900.0);
 
     /// The whole window, drawn a frame at a time in English with screen readers on.
-    struct Window {
-        app: VectorcraftApp,
+    pub(super) struct Window {
+        pub(super) app: VectorcraftApp,
         ctx: egui::Context,
         time: f64,
     }
@@ -2609,7 +2798,7 @@ mod tests {
 
     impl Window {
         /// A document whose rectangle is selected.
-        fn new() -> Window {
+        pub(super) fn new() -> Window {
             let mut window = Window::on(vectorcraft_engine::Session::new());
             window.app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
             window.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
@@ -2631,7 +2820,7 @@ mod tests {
         }
 
         /// One frame of the whole window with `events`: its screen-reader tree.
-        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<egui::accesskit::Node> {
+        pub(super) fn frame(&mut self, events: Vec<egui::Event>) -> Vec<egui::accesskit::Node> {
             self.time += 0.1;
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW);
             let input = egui::RawInput { time: Some(self.time), screen_rect: Some(screen), events, ..Default::default() };
@@ -2651,7 +2840,7 @@ mod tests {
         /// Opens the palette afresh (closed for a frame, so no earlier query stays), types
         /// `query`, presses Down `down` times and Enter, a frame each, and draws two more frames,
         /// in which the app runs what was picked.
-        fn pick_typed(&mut self, query: &str, down: usize) {
+        pub(super) fn pick_typed(&mut self, query: &str, down: usize) {
             self.app.ui.palette_open = false;
             self.frame(vec![]);
             self.app.ui.palette_open = true;

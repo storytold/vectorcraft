@@ -12,7 +12,7 @@ use crate::tests::panel_harness::Panel;
 
 /// The Cmd key on a Mac, Ctrl elsewhere.
 fn cmd() -> Modifiers {
-    if crate::keymap::platform().is_mac() { Modifiers::MAC_CMD | Modifiers::COMMAND } else { Modifiers::CTRL | Modifiers::COMMAND }
+    craft::keymap::Mods::CMD.to_egui(crate::keymap::platform())
 }
 
 /// Two documents, Alpha and Bravo, with nothing selected: Group is dimmed.

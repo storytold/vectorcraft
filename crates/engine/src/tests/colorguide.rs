@@ -52,12 +52,16 @@ fn harmony_query_returns_the_group_and_its_grid() {
 #[test]
 fn harmony_refuses_steps_or_amount_that_is_not_a_number() {
     let mut s = Session::new();
-    for p in [json!({"color": "#ff0000", "rule": "triad", "steps": "2"}), json!({"color": "#ff0000", "rule": "triad", "amount": "100"})] {
+    for p in [
+        json!({"color": "#ff0000", "rule": "triad", "steps": "2"}),
+        json!({"color": "#ff0000", "rule": "triad", "amount": "100"}),
+        json!({"color": "#ff0000", "rule": "triad", "steps": null}),
+    ] {
         let e = s.execute("color.harmony", &p).unwrap_err().to_string();
         assert!(e.contains("must be a number"), "{p}: {e}");
     }
-    let r = s.execute("color.harmony", &json!({"color": "#ff0000", "rule": "triad", "steps": null, "amount": null})).unwrap();
-    assert_eq!(r["grid"][0].as_array().unwrap().len(), 9, "a null is read as a key left out");
+    let r = s.execute("color.harmony", &json!({"color": "#ff0000", "rule": "triad"})).unwrap();
+    assert_eq!(r["grid"][0].as_array().unwrap().len(), 9, "left out, `steps` takes its default");
 }
 
 /// The Color Guide refuses a `rule` or `variation` that is not a string; a `variation` such as 5
@@ -65,11 +69,15 @@ fn harmony_refuses_steps_or_amount_that_is_not_a_number() {
 #[test]
 fn harmony_refuses_rule_or_variation_that_is_not_a_string() {
     let mut s = Session::new();
-    for p in [json!({"color": "#ff0000", "rule": 5}), json!({"color": "#ff0000", "rule": "triad", "variation": 5})] {
+    for p in [
+        json!({"color": "#ff0000", "rule": 5}),
+        json!({"color": "#ff0000", "rule": "triad", "variation": 5}),
+        json!({"color": "#ff0000", "rule": "triad", "variation": null}),
+    ] {
         let e = s.execute("color.harmony", &p).unwrap_err().to_string();
         assert!(e.contains("must be a string"), "{p}: {e}");
     }
-    s.execute("color.harmony", &json!({"color": "#ff0000", "rule": "triad", "variation": null})).unwrap();
+    s.execute("color.harmony", &json!({"color": "#ff0000", "rule": "triad"})).unwrap();
 }
 
 #[test]

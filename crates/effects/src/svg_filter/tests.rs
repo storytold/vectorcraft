@@ -262,6 +262,207 @@ fn axes_the_effect_cannot_measure_are_not_drawn() {
     assert_eq!(valid_axes(&json!([0, 1, -1, 0])), Some(Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0])));
 }
 
+/// The middle of the opacity of `data` (`w` wide), in pixels, and all of it, in opaque pixels.
+fn middle(data: &[u8], w: usize) -> (Point, f64) {
+    let (mut x, mut y, mut sum) = (0.0, 0.0, 0.0);
+    for (i, p) in data.as_chunks::<4>().0.iter().enumerate() {
+        let a = f64::from(p[3]) / 255.0;
+        (x, y, sum) = (x + a * ((i % w) as f64 + 0.5), y + a * ((i / w) as f64 + 0.5), sum + a);
+    }
+    (Point::new(x / sum, y / sum), sum)
+}
+
+/// #14051: in a user space that is turned, skewed or scaled unevenly, a filter that runs on pixels
+/// ten times as coarse as the view's moves the art by its offset, no further, and leaves it as large
+/// as it was, wherever the art's edges fall between them.
+#[test]
+fn a_coarse_filter_in_a_stretched_user_space_draws_the_art_in_its_place() {
+    let w = 200;
+    // Two units: resvg moves by whole pixels, rounded down.
+    let shift = r#"<filter id="Shift" x="-1" y="-1" width="3" height="3"><feOffset dx="2.1"/></filter>"#;
+    let (sin, cos) = 0.5f64.sin_cos();
+    for axes in [[1.0, 0.0, 0.0, 1.25], [0.5, 0.0, 0.0, 1.0], [cos, sin, -sin, cos], [1.0, 0.0, 0.4, 1.0]] {
+        for at in 60..70 {
+            let mut data = image(w, w, |x, y| if (at..at + 40).contains(&x) && (at + 3..at + 53).contains(&y) { [0, 0, 255, 255] } else { [0; 4] });
+            let (before, area) = middle(&data, w);
+            filter(json!({ "xml": shift, "axes": axes })).apply(&mut data, w, w, &space(w, w, 0.1, 1.0));
+            let (after, drawn) = middle(&data, w);
+            // Two units along the x axis, ten pixels a point. A coarse pixel is ten of these too.
+            let place = before + craft_geom::Vec2::new(axes[0], axes[1]) * 20.0;
+            assert!(after.distance(place) < 1.0, "{axes:?}, edge at {at}: drawn at {after:?}, not {place:?}");
+            assert!((drawn / area - 1.0).abs() < 0.05, "{axes:?}, edge at {at}: {area} pixels drawn as {drawn}");
+        }
+    }
+}
+
+/// #14051: a blur that runs on pixels five or ten times as coarse as the view's leaves the art in
+/// its place wherever the art's edges fall between them, whether its standard deviations are equal
+/// or not, and whether its region has room for the blur or cuts it.
+#[test]
+fn a_coarse_blur_keeps_the_art_in_its_place() {
+    let wide = r#" x="-2" y="-1" width="5" height="3""#;
+    for (k, deviation, region) in [5, 10].into_iter().flat_map(|k| [".6", ".6 .8"].into_iter().flat_map(move |d| [(k, d, wide), (k, d, "")])) {
+        let xml = format!(r#"<filter id="Blur"{region}><feGaussianBlur stdDeviation="{deviation}"/></filter>"#);
+        let w = 42 * k;
+        for from in 10 * k..11 * k {
+            let bar = |x: usize, y: usize| (from..from + 4 * k).contains(&x) && (from..from + 20 * k).contains(&y);
+            let mut data = image(w, w, |x, y| if bar(x, y) { [0, 0, 255, 255] } else { [0; 4] });
+            let (before, area) = middle(&data, w);
+            filter(json!({ "xml": xml })).apply(&mut data, w, w, &space(w, w, 1.0 / k as f64, 1.0));
+            let (after, drawn) = middle(&data, w);
+            assert!(after.distance(before) < 0.06 * k as f64, "{xml}, {k} pixels to one, edge at {from}: moved by {:?}", after - before);
+            // The default region cuts a part of the blur off.
+            let least = if region.is_empty() { 0.85 } else { 0.97 };
+            assert!((least..1.03).contains(&(drawn / area)), "{xml}, {k} pixels to one, edge at {from}: {area} pixels drawn as {drawn}");
+        }
+    }
+}
+
+/// #14051: on pixels four times as coarse as the view's, a flood fills the view's columns that its
+/// region covers and no others: with the region in the object's box (columns 5 to 11 here), in user
+/// space, in a user space stretched twice across, and with its edges between two coarse pixels.
+#[test]
+fn a_coarse_filter_is_cut_at_its_region() {
+    let w = 32;
+    let flood = |region: &str| format!(r##"<filter id="F" {region}><feFlood flood-color="#ff0000"/></filter>"##);
+    for (xml, axes, (from, to)) in [
+        (flood(r#"x="1" y="0" width="1" height="1""#), json!(null), (11, 17)),
+        (flood(r#"filterUnits="userSpaceOnUse" x="2.75" y="0" width="1.5" height="8""#), json!(null), (11, 17)),
+        (flood(r#"filterUnits="userSpaceOnUse" x="1.375" y="0" width="0.75" height="8""#), json!([2, 0, 0, 1]), (11, 17)),
+        (flood(r#"filterUnits="userSpaceOnUse" x="2" y="0" width="2" height="8""#), json!(null), (8, 16)),
+    ] {
+        let mut data = image(w, w, |x, _| if (5..11).contains(&x) { [0, 0, 255, 255] } else { [0; 4] });
+        filter(json!({ "xml": xml, "axes": axes })).apply(&mut data, w, w, &space(w, w, 0.25, 1.0));
+        let alpha = |x: usize| at(&data, w, x, 16)[3];
+        let (first, last) = (alpha(from), alpha(to - 1));
+        assert!(first > 250 && last > 250, "{xml}: the first and the last column of the region ({first}, {last})");
+        let (before, after) = (alpha(from - 1), alpha(to));
+        assert!(before < 5 && after < 5, "{xml}: the columns beside it ({before}, {after})");
+    }
+}
+
+/// In a view turned an eighth of a turn, a flood on coarser pixels fills the turned square of its
+/// region, not the upright box around that.
+#[test]
+fn a_coarse_filter_in_a_turned_view_is_cut_at_its_region() {
+    let w = 56;
+    let turned = Affine::rotate(std::f64::consts::FRAC_PI_4) * Affine::scale(0.25) * Affine::translate((-28.0, -28.0));
+    for (region, center, pixels) in [
+        // Four units at four pixels each way, around the user space's origin.
+        (r#"filterUnits="userSpaceOnUse" x="-2" y="-2" width="4" height="4""#, Point::new(28.0, 28.0), 256.0),
+        // The box around the turned art, twice as large as the art and as far right of it as it is
+        // wide: up and to the right in the view. The art's edges fall inside coarse pixels.
+        (r#"x="1" y="0" width="1" height="1""#, Point::new(33.0, 17.0), 512.0),
+    ] {
+        let xml = format!(r##"<filter id="F" {region}><feFlood flood-color="#ff0000"/></filter>"##);
+        let mut data = image(w, w, |x, y| if (9..25).contains(&x) && (25..41).contains(&y) { [0, 0, 255, 255] } else { [0; 4] });
+        filter(json!({ "xml": xml })).apply(&mut data, w, w, &PixelSpace { to_doc: turned, ..space(w, w, 0.25, 1.0) });
+        let (after, drawn) = middle(&data, w);
+        assert!(after.distance(center) < 0.5, "{xml}: drawn around {after:?}");
+        assert!((drawn / pixels - 1.0).abs() < 0.05, "{xml}: {drawn} pixels");
+    }
+}
+
+/// A region that usvg reads in its own way ends in the same place on coarser pixels as on the
+/// view's own: in the object's box (columns 8 to 24), `2px` is twice the box, and a length with a
+/// space in it is the default size.
+#[test]
+fn a_coarse_filter_reads_its_region_as_a_fine_one_does() {
+    let w = 48;
+    let art = image(w, w, |x, _| if (8..24).contains(&x) { [0, 0, 255, 255] } else { [0; 4] });
+    for (width, filled) in [("2px", true), ("2 ", false), ("200 %", false)] {
+        let xml = format!(r##"<filter id="U" x="0" y="0" width="{width}" height="1"><feFlood flood-color="#ff0000"/></filter>"##);
+        for line in [0.25, 1.0] {
+            let mut data = art.clone();
+            filter(json!({ "xml": xml })).apply(&mut data, w, w, &space(w, w, 0.25, line));
+            let alpha = at(&data, w, 34, 24)[3];
+            assert_eq!(alpha > 128, filled, "{xml}, raster effects pixels of {line} points: {alpha}");
+        }
+    }
+}
+
+/// A filter that takes a size from the region or the object's box, or whose region usvg reads in
+/// its own way, runs with both as they are; one that takes neither runs on the canvas's pixels.
+#[test]
+fn filters_sized_by_the_region_or_the_box_keep_them() {
+    let is_fitted =
+        |attributes: &str, primitive: &str| filter(json!({ "xml": format!(r#"<filter id="F" {attributes}>{primitive}</filter>"#) })).fitted;
+    for primitive in [
+        r#"<feFlood x="1"/>"#,
+        r#"<feFlood width="1"/>"#,
+        r#"<feFlood y="1"/>"#,
+        r#"<feFlood height="1"/>"#,
+        r#"<feTurbulence baseFrequency="0.2" stitchTiles="stitch"/>"#,
+    ] {
+        assert!(is_fitted("", primitive), "{primitive}");
+    }
+    assert!(is_fitted(r#"primitiveUnits="objectBoundingBox""#, "<feOffset/>"));
+    assert!(!is_fitted("", r#"<feFlood x="1" y="1" width="1" height="1"/>"#));
+    assert!(!is_fitted(r#"filterUnits="userSpaceOnUse" x="1px" y="0" width="2pt" height="3""#, "<feOffset/>"), "units in user space");
+}
+
+/// A primitive placed by `x` alone takes the region's width as it is: from -4, a region 10.2 units
+/// wide ends in the seventh coarse pixel, not in the eighth.
+#[test]
+fn a_coarse_primitive_takes_the_regions_own_width() {
+    let w = 48;
+    let xml =
+        r##"<filter id="P" filterUnits="userSpaceOnUse" x="0.9" y="0" width="10.2" height="12"><feFlood flood-color="#ff0000" x="-4"/></filter>"##;
+    let mut data = image(w, w, |_, _| [0, 0, 255, 255]);
+    filter(json!({ "xml": xml })).apply(&mut data, w, w, &space(w, w, 0.25, 1.0));
+    let (inside, outside) = (at(&data, w, 22, 24)[3], at(&data, w, 30, 24)[3]);
+    assert!(inside > 250 && outside < 5, "{inside} in the sixth coarse pixel, {outside} in the eighth");
+}
+
+/// An `feImage` is fitted to the region as it is, not to the coarse pixels around it: an image as
+/// wide as a region of 1.0625 coarse pixels has both its halves in the first one it is drawn on.
+#[test]
+fn a_coarse_filter_fits_an_image_to_its_region() {
+    let halves = png_of(&[255, 0, 0, 255, 0, 0, 255, 255], 2, 0, 0, 2, 1).unwrap();
+    let xml = format!(
+        r#"<filter id="I" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" x="0.9375" y="0" width="1.0625" height="4"><feImage preserveAspectRatio="none" href="data:image/png;base64,{}"/></filter>"#,
+        base64(&halves)
+    );
+    let w = 64;
+    let mut data = image(w, w, |_, _| [0, 255, 0, 255]);
+    filter(json!({ "xml": xml })).apply(&mut data, w, w, &space(w, w, 0.0625, 1.0));
+    // resvg draws the image from the whole pixel that the region starts in.
+    let [red, _, blue, _] = at(&data, w, 8, 32);
+    assert!(red > 60 && blue > 60, "both halves in the first coarse pixel: {:?}", at(&data, w, 8, 32));
+}
+
+/// At the raster effects resolution, and when the view is coarser than it, a filter that changes
+/// nothing leaves every pixel as it is, wherever the art's edges fall.
+#[test]
+fn a_filter_at_the_views_resolution_keeps_its_pixels() {
+    let w = 24;
+    let keep = r#"<filter id="Keep"><feOffset/></filter>"#;
+    let art = image(w, w, |x, y| if (5..14).contains(&x) && (3..18).contains(&y) && (x + y) % 3 > 0 { [0, 0, 255, 255] } else { [0; 4] });
+    for line in [0.3, 0.1] {
+        let mut data = art.clone();
+        filter(json!({ "xml": keep })).apply(&mut data, w, w, &space(w, w, 0.3, line));
+        assert_eq!(data, art, "raster effects pixels of {line} points");
+    }
+}
+
+/// Shrunk by a factor that isn't whole, art keeps its size and its place, and the canvas's last
+/// row and column are clear where they reach past the raster.
+#[test]
+fn shrinking_averages_the_pixels_under_each() {
+    let (w, h, cw, ch, across) = (37, 23, 12, 7, 1.0 / 0.3);
+    let art = image(w, h, |x, y| if (5..18).contains(&x) && (3..14).contains(&y) { [0, 0, 255, 255] } else { [0; 4] });
+    let small = shrunk(&art, w, cw, ch, across);
+    assert_eq!(small.len(), cw * ch * 4);
+    let ((before, area), (after, drawn)) = (middle(&art, w), middle(&small, cw));
+    assert!((drawn * across * across / area - 1.0).abs() < 0.01, "{area} pixels shrunk to {drawn}");
+    assert!((after.to_vec2() * across).to_point().distance(before) < 0.1, "at {after:?} of the canvas, not {before:?} of the raster");
+    let full = shrunk(&image(w, h, |_, _| [0, 0, 255, 255]), w, cw, ch, across);
+    assert_eq!(at(&full, cw, 5, 3), [0, 0, 255, 255]);
+    // The raster covers a tenth of the last column and nine tenths of the last row.
+    assert!((25..=26).contains(&at(&full, cw, 11, 3)[3]), "{:?}", at(&full, cw, 11, 3));
+    assert!((229..=230).contains(&at(&full, cw, 5, 6)[3]), "{:?}", at(&full, cw, 5, 6));
+}
+
 /// A region measured against the object's box is measured against its box in the turned user
 /// space: a diamond turned an eighth of a turn is a square there, and a flood over 0..100% of it
 /// covers the diamond alone.
@@ -384,6 +585,198 @@ fn runs_no_finer_than_the_raster_effects_resolution() {
     filter(json!({ "xml": keep })).apply(&mut coarse, w, w, &space(w, w, 0.25, 1.0));
     let (a, b) = (at(&coarse, w, 4, 4)[3], at(&coarse, w, 5, 4)[3]);
     assert!(a < 255 && b > 0, "four view pixels to a raster pixel: the stripes blend ({a}, {b})");
+}
+
+/// A glow from the object's own colors under the object: the blur of the source, then the source
+/// over it, as `feMerge`, `feComposite` and `feBlend` write it.
+const GLOWS: [&str; 3] = [
+    r#"<filter id="Glow" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#,
+    r#"<filter id="Glow" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feComposite in="SourceGraphic" in2="b"/></filter>"#,
+    r#"<filter id="Glow" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feBlend in="SourceGraphic" in2="b" mode="normal"/></filter>"#,
+];
+
+/// Columns one view pixel wide, alternately opaque blue and clear, after `xml` runs with four view
+/// pixels to a raster effects pixel: an opaque and a clear column's pixel.
+fn coarse_stripes(xml: &str) -> ([u8; 4], [u8; 4]) {
+    let w = 16;
+    let data = coarse_stripe_raster(&filter(json!({ "xml": xml })), w);
+    (at(&data, w, 4, 4), at(&data, w, 5, 4))
+}
+
+fn coarse_stripe_raster(f: &SvgFilterFx, w: usize) -> Vec<u8> {
+    let mut data = image(w, w, |x, _| if x % 2 == 0 { [0, 0, 255, 255] } else { [0; 4] });
+    f.apply(&mut data, w, w, &space(w, w, 0.25, 1.0));
+    data
+}
+
+#[test]
+fn the_object_drawn_over_a_coarse_filter_keeps_the_views_pixels() {
+    let w = 32;
+    let stripes = image(w, w, |x, _| if x < 12 && x % 2 == 0 { [0, 0, 255, 255] } else { [0; 4] });
+    let space = space(w, w, 0.25, 1.0);
+    for xml in GLOWS {
+        let xml = xml.replace(r#"width="1""#, r#"width="3""#).replace(r#"stdDeviation="0.5""#, r#"stdDeviation="1.5""#);
+        let control = xml.replace(r#"stdDeviation="1.5""#, r#"stdDeviation="0""#);
+        let mut blurred = stripes.clone();
+        let mut unblurred = stripes.clone();
+        filter(json!({ "xml": xml })).apply(&mut blurred, w, w, &space);
+        filter(json!({ "xml": control })).apply(&mut unblurred, w, w, &space);
+
+        let (opaque, clear) = (at(&blurred, w, 4, 4), at(&blurred, w, 5, 4));
+        assert_eq!(opaque, [0, 0, 255, 255], "{xml}: the object's own pixel");
+        assert!(clear[3] > 0 && clear[3] < 255, "{xml}: the coarse underlay shows between the object's columns ({clear:?})");
+        // This sample is more than one coarse pixel past the last stripe.
+        let (glow, control) = (at(&blurred, w, 18, 16)[3], at(&unblurred, w, 18, 16)[3]);
+        assert_eq!(control, 0, "{xml}: resampling alone leaves the sample clear");
+        assert!(glow > control + 5, "{xml}: blur reaches the sample ({glow} versus {control})");
+    }
+}
+
+#[test]
+fn a_coarse_filter_with_a_clear_underlay_keeps_the_object_sharp() {
+    let xml = r#"<filter id="E" x="0" y="0" width="1" height="1"><feFlood flood-opacity="0" result="n"/><feMerge><feMergeNode in="n"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#;
+    let f = filter(json!({ "xml": xml }));
+    let w = 16;
+    assert!(f.under.is_some());
+    let data = coarse_stripe_raster(&f, w);
+    assert_eq!(at(&data, w, 4, 4), [0, 0, 255, 255], "the opaque column keeps the object's own pixel");
+    assert_eq!(at(&data, w, 5, 4), [0; 4], "the clear column stays clear");
+}
+
+#[test]
+fn a_coarse_filter_with_a_clear_underlay_keeps_a_thin_column() {
+    // The region covers columns 3 through 6. With primitive lengths in the object's box, the coarse
+    // layer rounds down to x = 0 and is one pixel wide: it misses the source column at coarse x = 1.5.
+    let (w, column) = (32, 6);
+    let color = [0, 0, 255, 255];
+    for units in ["", r#" primitiveUnits="objectBoundingBox""#] {
+        let xml = format!(
+            r#"<filter id="E"{units} filterUnits="userSpaceOnUse" x="0.75" y="0" width="1" height="8"><feFlood flood-opacity="0" result="n"/><feMerge><feMergeNode in="n"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#
+        );
+        let mut data = image(w, w, |x, _| if x == column { color } else { [0; 4] });
+        filter(json!({ "xml": xml })).apply(&mut data, w, w, &space(w, w, 0.25, 1.0));
+        for y in 0..w {
+            assert_eq!(at(&data, w, column, y), color, "{xml}: the source column stays sharp at row {y}");
+        }
+    }
+}
+
+#[test]
+fn a_narrow_region_at_the_coarse_canvas_edge_keeps_the_source_column() {
+    // With the filter's origin, x spans [-0.0625, 0.25) on the coarse canvas, less than one of
+    // its pixels. In view pixels it spans [-0.25, 1), covering column 0.
+    let xml = r#"<filter id="E" filterUnits="userSpaceOnUse" x="0.9375" y="0" width="0.3125" height="4"><feFlood flood-opacity="0" result="n"/><feMerge><feMergeNode in="n"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#;
+    let mut f = filter(json!({ "xml": xml, "origin": [-1.0, 0.0] }));
+    let w = 16;
+    let color = [0, 0, 255, 255];
+    let mut data = image(w, w, |x, _| if x <= 1 { color } else { [0; 4] });
+    let mut whole = data.clone();
+    let space = space(w, w, 0.25, 1.0);
+    f.apply(&mut data, w, w, &space);
+    f.under = None;
+    f.apply(&mut whole, w, w, &space);
+
+    assert_eq!(at(&data, w, 0, 8), color, "the source column inside the region stays sharp");
+    assert_eq!(at(&data, w, 1, 8), [0; 4], "the source column outside the region is clipped");
+    assert!(at(&whole, w, 0, 8)[3] > 0, "the whole filter at the coarse resolution draws the column too");
+    assert_eq!(at(&whole, w, 1, 8), [0; 4], "and is cut to the region at the view's pixels");
+}
+
+#[test]
+fn a_coarse_filter_with_a_failed_underlay_stays_clear() {
+    // The flood's subregion is outside the working raster, so resvg fails when feTile copies it.
+    let xml = r#"<filter id="E" x="0" y="0" width="1" height="1"><feFlood x="20" y="0" width="1" height="1" result="n"/><feTile in="n" result="t"/><feMerge><feMergeNode in="t"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#;
+    let mut f = filter(json!({ "xml": xml }));
+    let w = 16;
+    assert!(f.under.is_some());
+    let data = coarse_stripe_raster(&f, w);
+    f.under = None;
+    assert_eq!(data, coarse_stripe_raster(&f, w));
+    assert_eq!(data, vec![0; w * w * 4], "the filter error clears the output");
+}
+
+#[test]
+fn a_filter_with_the_object_under_its_result_runs_coarse_as_a_whole() {
+    for xml in [
+        // The object under the glow.
+        r#"<filter id="Over" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="b"/></feMerge></filter>"#,
+        // Only the object.
+        r#"<filter id="Only" x="0" y="0" width="1" height="1"><feMerge><feMergeNode in="SourceGraphic"/></feMerge></filter>"#,
+        // A subregion on the last primitive clips the object.
+        r#"<filter id="Sub" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feMerge x="0" y="0" width="4" height="4"><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#,
+        // A composite other than over.
+        r#"<filter id="Xor" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feComposite in="SourceGraphic" in2="b" operator="xor"/></filter>"#,
+        // usvg stops at a primitive with an empty subregion, so the merge is never drawn.
+        r#"<filter id="Cut" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feOffset width="0"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#,
+        // A blend other than normal.
+        r#"<filter id="Mul" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feBlend in="SourceGraphic" in2="b" mode="multiply"/></filter>"#,
+    ] {
+        let (opaque, _) = coarse_stripes(xml);
+        assert!(opaque[3] < 255, "{xml}: blended at the raster effects resolution ({opaque:?})");
+    }
+    // A turned user space measures the object's box on the coarse canvas.
+    let w = 16;
+    let mut data = image(w, w, |x, _| if x % 2 == 0 { [0, 0, 255, 255] } else { [0; 4] });
+    filter(json!({ "xml": GLOWS[0], "axes": [0.0, 1.0, -1.0, 0.0] })).apply(&mut data, w, w, &space(w, w, 0.25, 1.0));
+    assert!(at(&data, w, 4, 4)[3] < 255, "turned: blended at the raster effects resolution");
+}
+
+#[test]
+fn the_object_drawn_over_mixes_colors_in_the_filters_color_space() {
+    // Half-transparent white over black.
+    let (white, black) = ([128, 128, 128, 128], [0, 0, 0, 255]);
+    let srgb = over(white, black, false);
+    let linear = over(white, black, true);
+    assert_eq!(srgb[3], 255);
+    assert!(linear[0] > srgb[0] + 40, "linear light mixes half white over black lighter: {linear:?} against {srgb:?}");
+    assert_eq!(over([0, 0, 255, 255], black, true), [0, 0, 255, 255], "an opaque pixel as it is");
+    assert_eq!(over([0; 4], [10, 20, 30, 40], false), [10, 20, 30, 40], "nothing over a pixel leaves it");
+    // The last primitive's color-interpolation-filters decides; the filter's own when it sets none.
+    let glow = |on_filter: &str, on_merge: &str| {
+        let xml = format!(
+            r#"<filter id="G"{on_filter}><feGaussianBlur stdDeviation="0.5" result="b"/><feMerge{on_merge}><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#
+        );
+        filter(json!({ "xml": xml })).under.map(|u| u.linear)
+    };
+    assert_eq!(glow("", ""), Some(true), "linear RGB by default");
+    assert_eq!(glow(r#" color-interpolation-filters="sRGB""#, ""), Some(false));
+    assert_eq!(glow(r#" color-interpolation-filters="sRGB""#, r#" color-interpolation-filters="linearRGB""#), Some(true));
+    assert_eq!(glow("", r#" color-interpolation-filters="auto""#), None, "a value the composite doesn't follow: the whole filter runs");
+    let spaced = r#"<filter id="G"><feGaussianBlur stdDeviation="0.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in=" SourceGraphic "/></feMerge></filter>"#;
+    assert!(filter(json!({ "xml": spaced })).under.is_none(), "an input usvg reads as a result name");
+}
+
+#[test]
+fn the_object_drawn_over_a_coarse_filter_stays_inside_its_region() {
+    let w = 16;
+    let half = r#"<filter id="Half" x="0" y="0" width="0.5" height="1"><feGaussianBlur stdDeviation="0.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#;
+    let mut data = image(w, w, |_, _| [0, 0, 255, 255]);
+    filter(json!({ "xml": half })).apply(&mut data, w, w, &space(w, w, 0.25, 1.0));
+    assert_eq!(at(&data, w, 2, 8), [0, 0, 255, 255], "inside the region");
+    assert_eq!(at(&data, w, 8, 8), [0; 4], "the first pixel outside the region");
+    assert_eq!(at(&data, w, 12, 8), [0; 4], "outside it: cut like the rest of the result");
+}
+
+#[test]
+fn clipping_a_projected_region_keeps_the_raster_corners_it_covers() {
+    let diamond = [(-92.0, 8.0), (8.0, -92.0), (108.0, 8.0), (8.0, 108.0)].map(|(x, y)| Point::new(x, y));
+    let polygon = clip_region(diamond, 16, 16);
+    assert!(polygon.len() >= 3);
+    for (x, y) in [(0.0, 0.0), (16.0, 0.0), (16.0, 16.0), (0.0, 16.0)] {
+        let corner = Point::new(x, y);
+        let mut edges = polygon.iter().copied().zip(polygon.iter().copied().cycle().skip(1));
+        assert!(edges.all(|(a, b)| (b - a).cross(corner - a) > 0.0), "{corner:?} lies inside the clipped diamond");
+    }
+    let outside = diamond.map(|p| p + craft_geom::Vec2::new(200.0, 0.0));
+    assert!(clip_region(outside, 16, 16).is_empty());
+}
+
+#[test]
+fn a_large_filter_region_keeps_the_object_drawn_over_it() {
+    let glow = r#"<filter id="Glow" filterUnits="userSpaceOnUse" x="-10000000" y="-10000000" width="10000020" height="10000020"><feGaussianBlur stdDeviation="0.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"#;
+    let (opaque, clear) = coarse_stripes(glow);
+    assert_eq!(opaque, [0, 0, 255, 255]);
+    assert!(clear[3] > 0, "the glow is visible between the source columns");
 }
 
 #[test]
@@ -617,7 +1010,7 @@ fn a_filter_at_the_size_limit_draws_with_its_measured_region() {
     assert_eq!(xml.len(), SvgFilter::MAX_XML);
     assert_eq!(check(&xml), Ok("r".into()));
     let f = filter(json!({ "xml": xml }));
-    let drawn = f.drawn_xml(Rect::new(0.123456789, 0.123456789, 1000.987654321, 1000.987654321)).unwrap();
+    let drawn = f.with_region(f.xml(), Rect::new(0.123456789, 0.123456789, 1000.987654321, 1000.987654321)).unwrap();
     assert!(drawn.len() > SvgFilter::MAX_XML, "the region written out is longer: {} bytes", drawn.len());
     assert!(with_id(&drawn, DRAWN_ID).is_some(), "the drawn form is read");
 }

@@ -34,6 +34,89 @@ fn geometry_from_measurement_only_frames_releases_old_node_versions() {
     assert!(oldest.upgrade().is_none(), "obsolete measured nodes must be released without a full draw");
 }
 
+/// Rectangle `r` filled with `color`, with no stroke.
+fn filled_rect(d: &mut Document, r: Rect, color: Color) -> Node {
+    Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+}
+
+/// Each frame of a moving clipped Repeater of 1,600 copies asks about each copy, a new group, while
+/// none of them blends with the art below. The frame looks once at the answers kept from earlier
+/// frames, not once for each new group. It draws what a new renderer draws, also after the source
+/// starts to blend, when the first copy settles the answer for them all.
+#[test]
+fn a_moved_repeater_looks_at_the_kept_blend_answers_once_a_frame() {
+    let _fonts = fonts_steady();
+    let mut d = Document::new(200.0, 200.0);
+    let l = d.layers[0].id;
+    let below = filled_rect(&mut d, Rect::new(0.0, 0.0, 200.0, 100.0), Color::rgb(0.2, 0.6, 0.9));
+    d.insert(Some(l), usize::MAX, below).unwrap();
+    let source = filled_rect(&mut d, Rect::new(0.0, 0.0, 3.0, 3.0), Color::rgb(0.9, 0.3, 0.1));
+    let boundary = filled_rect(&mut d, Rect::new(10.0, 10.0, 170.0, 170.0), Color::WHITE);
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.extent_w, grid.extent_h, grid.space_x, grid.space_y) = (3.0, 3.0, 1.0, 1.0);
+    assert!(grid.clipped, "a Repeater clips its copies by default");
+    let copies = spec.instances(Some(&d));
+    assert!(copies >= 1600, "{copies} copies");
+    let id = d.alloc_id();
+    d.insert(Some(l), usize::MAX, Node::new(id, NodeKind::Repeat(spec))).unwrap();
+    let opts = RenderOptions::default();
+    let mut r = Renderer::new();
+    for step in 0..6 {
+        let (kept, swept) = (r.blends.len(), r.blends_swept);
+        let drawn = r.render(&d, 200, 200, Affine::IDENTITY, &opts).pixels;
+        assert!(drawn == Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts).pixels, "step {step}");
+        if step <= 3 {
+            let stamp = r.stamp;
+            let asked = r.blends.values().filter(|e| e.2 == stamp).count();
+            assert!(asked >= copies, "step {step}: asked about {asked} groups for {copies} copies");
+        }
+        let looked_at = r.blends_swept - swept;
+        assert!(looked_at <= kept, "step {step}: looked {looked_at} times at {kept} answers");
+        let n = d.node_mut(id).unwrap();
+        n.transform(Affine::translate((2.0, 1.0)), false);
+        if step == 3
+            && let NodeKind::Repeat(spec) = &mut n.kind
+        {
+            Arc::make_mut(&mut spec.source[0]).blend = vectorcraft_color::BlendMode::Multiply;
+        }
+    }
+}
+
+/// A group in a clip group, moved in each frame: the frames let go of the versions they no longer
+/// draw. A frame that is started and never ended, as those of pattern tiles are, lets go of the
+/// answers kept for them too.
+#[test]
+fn kept_blend_answers_release_old_group_versions() {
+    let _fonts = fonts_steady();
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let clip = filled_rect(&mut d, Rect::new(10.0, 10.0, 90.0, 90.0), Color::WHITE);
+    let art = filled_rect(&mut d, Rect::new(20.0, 20.0, 40.0, 40.0), Color::BLACK);
+    let inner = d.alloc_id();
+    let members = vec![Arc::new(clip), Arc::new(Node::group(inner, vec![Arc::new(art)]))];
+    let oldest = Arc::downgrade(&members[1]);
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: members, clip: true });
+    d.insert(Some(l), 0, clipped).unwrap();
+    let opts = RenderOptions::default();
+    let mut r = Renderer::new();
+    r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(r.blends.values().any(|(n, ..)| n.id == inner), "the frame keeps the group's answer");
+    for _ in 0..6 {
+        // A new version of the group each time, as an edit makes with the last one in the history.
+        let mut next = d.clone();
+        next.node_mut(inner).unwrap().transform(Affine::translate((1.0, 0.0)), false);
+        d = next;
+        r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    }
+    assert!(oldest.upgrade().is_none(), "nothing keeps the version the first frame drew");
+    assert!(!r.blends.is_empty(), "the versions the last frames drew stay");
+    for _ in 0..4 {
+        r.begin_frame();
+    }
+    assert!(r.blends.is_empty(), "frames that never end let go of answers they do not use");
+}
+
 /// The canvas finishes a measurement in every frame that waits for another renderer's frame, also
 /// when it measured nothing (a zoom or a pan). Those frames keep the paths this renderer drew, so
 /// its next frame, the next step of a pan, does not build them all again.
@@ -146,16 +229,16 @@ fn renderers_share_one_decode_of_an_image() {
     // Another document holding the same image under another key (its own copy of the bytes).
     let b = doc_with_image("photo", bytes, 16, 16);
     let (mut r1, mut r2) = (Renderer::new(), Renderer::new());
-    let (k1, p1) = r1.image_pixmap(&a, "img", None, false, true).unwrap();
-    let (k2, p2) = r2.image_pixmap(&b, "photo", None, false, true).unwrap();
+    let (k1, p1) = r1.image_pixmap(&a, "img", None, false, false, true).unwrap();
+    let (k2, p2) = r2.image_pixmap(&b, "photo", None, false, false, true).unwrap();
     assert_eq!(k1, k2);
     assert!(Arc::ptr_eq(&p1, &p2), "decoded once for both renderers");
     // Drawing goes through the store too: the pixels stay the ones decoded.
     let _ = r2.render(&b, 16, 16, Affine::IDENTITY, &RenderOptions::default());
-    assert!(Arc::ptr_eq(&r1.image_pixmap(&b, "photo", None, false, true).unwrap().1, &p1));
+    assert!(Arc::ptr_eq(&r1.image_pixmap(&b, "photo", None, false, false, true).unwrap().1, &p1));
     // A document using the same key for other pixels gets its own.
     let c = doc_with_image("img", png(16, 16, 102), 16, 16);
-    let (k3, p3) = r1.image_pixmap(&c, "img", None, false, true).unwrap();
+    let (k3, p3) = r1.image_pixmap(&c, "img", None, false, false, true).unwrap();
     assert!(k3 != k1 && !Arc::ptr_eq(&p3, &p1));
     assert!(
         r1.render(&c, 16, 16, Affine::IDENTITY, &RenderOptions::default()).pixels
@@ -191,6 +274,70 @@ fn node_renders_sweep_stale_cache_entries() {
     assert!(r.geom.len() <= 1025, "{} geometry entries", r.geom.len());
 }
 
+#[test]
+fn flat_layer_culling_preserves_pan_reentry_and_releases_old_geometry() {
+    let _fonts = fonts_steady();
+    let mut d = Document::new(400.0, 100.0);
+    let layer = d.layers[0].id;
+    let shapes: Vec<_> = (0..2_050)
+        .map(|i| {
+            let x = if i < 2 { 5.0 + f64::from(i) * 6.0 } else { 205.0 + f64::from(i % 16) * 4.0 };
+            let y = 5.0 + f64::from(i % 16) * 4.0;
+            let path = craft_geom::shapes::rectangle(Rect::new(x, y, x + 7.0, y + 7.0));
+            let paint = Paint::solid(if i % 2 == 0 { Color::BLACK } else { Color::rgb(0.4, 0.6, 0.8) });
+            Arc::new(Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::basic(paint, Paint::None, 0.0)))
+        })
+        .collect();
+    let first = shapes[0].id;
+    let offscreen = Arc::as_ptr(&shapes[2]) as usize;
+    d.children_mut(Some(layer)).unwrap().extend(shapes);
+    let old_layer = Arc::downgrade(&d.layers[0]);
+
+    let opts = RenderOptions::default();
+    // A hidden ID with no node exercises the old traversal without changing what is drawn.
+    let mut fallback = opts.clone();
+    fallback.hidden.insert(d.alloc_id());
+    let mut compact = Renderer::new();
+    let mut ordinary = Renderer::new();
+    let compare = |compact: &mut Renderer, ordinary: &mut Renderer, doc: &Document, view: Affine| {
+        let actual = compact.render(doc, 100, 100, view, &opts);
+        let expected = ordinary.render(doc, 100, 100, view, &fallback);
+        assert!(actual.pixels == expected.pixels);
+        assert_eq!((compact.stats.drawn, compact.stats.culled), (ordinary.stats.drawn, ordinary.stats.culled));
+        actual.pixels
+    };
+    let original = compare(&mut compact, &mut ordinary, &d, Affine::IDENTITY);
+    for _ in 0..5 {
+        compare(&mut compact, &mut ordinary, &d, Affine::IDENTITY);
+    }
+    assert!(!compact.geom.contains_key(&offscreen) && ordinary.geom.contains_key(&offscreen));
+
+    let panned = compare(&mut compact, &mut ordinary, &d, Affine::translate((-200.0, 0.0)));
+    assert!(panned != original && compact.geom.contains_key(&offscreen));
+    for _ in 0..6 {
+        compare(&mut compact, &mut ordinary, &d, Affine::translate((-600.0, 0.0)));
+    }
+    assert!(!compact.geom.contains_key(&offscreen));
+    assert!(compare(&mut compact, &mut ordinary, &d, Affine::IDENTITY) == original);
+
+    let mut edited = d.clone();
+    edited.node_mut(first).unwrap().visible = false;
+    assert!(compare(&mut compact, &mut ordinary, &edited, Affine::IDENTITY) != original);
+    assert!(compact.flat_layer_bounds.as_ref().is_some_and(|entry| entry.children.is_none()));
+    assert!(compare(&mut compact, &mut ordinary, &d, Affine::IDENTITY) == original);
+    assert!(
+        compact.flat_layer_bounds.as_ref().is_some_and(|entry| entry.children.is_some()),
+        "undo restores compact bounds even when the old parent geometry is still warm"
+    );
+    assert!(compare(&mut compact, &mut ordinary, &edited, Affine::IDENTITY) != original);
+    drop(ordinary);
+    drop(d);
+    for _ in 0..5 {
+        compact.render(&edited, 100, 100, Affine::IDENTITY, &opts);
+    }
+    assert!(old_layer.upgrade().is_none());
+}
+
 /// With `image_mips` off (the default; exports) an image draws from its full pixels whatever the
 /// store holds; on, a reduced image draws from a box-filtered half (quarter…) instead, and at
 /// more than half size from the full pixels as before.
@@ -209,7 +356,7 @@ fn image_mips_are_opt_in_and_change_nothing_off() {
     // On, the quarter-size image samples the quarter-size mip: close to the full pixels' average
     // but not the same pixels.
     assert!(mipped.pixels != cold.pixels);
-    let (key, _) = warm.image_pixmap(&d, "img", None, false, true).unwrap();
+    let (key, _) = warm.image_pixmap(&d, "img", None, false, false, true).unwrap();
     let mip = images::store().peek(&images::ImageKey { mip: 2, ..key }).expect("quarter mip kept");
     assert_eq!((mip.width(), mip.height()), (16, 16));
     // Above half size, mips on draw the full pixels.
@@ -229,7 +376,7 @@ fn kept_mips_draw_without_decoding_the_full_pixels_again() {
     let quarter = Affine::scale(0.25);
     let mut r = Renderer::new();
     let _ = r.render(&d, 32, 16, quarter, &on);
-    let full = r.image_pixmap(&d, "img", None, false, false).unwrap().0;
+    let full = r.image_pixmap(&d, "img", None, false, false, false).unwrap().0;
     images::store().remove(&full);
     // The image dragged 4 pt (a device pixel) right.
     let mut moved = d.clone();
@@ -518,6 +665,101 @@ fn type_with_an_inline_graphic_draws_its_symbols_new_size() {
     }
 }
 
+/// Type with a Warp effect or in perspective, showing an inline graphic whose symbol holds a
+/// stretched instance of another: when the art of either symbol changes color, or the inner symbol
+/// gets 9-slice guides, the next frame draws the change, as a new renderer does.
+#[test]
+fn reshaped_type_draws_its_inline_graphics_new_art() {
+    for warped in [true, false] {
+        for edited in 0..3 {
+            reshaped_inline_edit(warped, edited);
+        }
+    }
+}
+
+/// [`reshaped_type_draws_its_inline_graphics_new_art`] with a Warp effect or in perspective, and
+/// edit `edited`: 0 recolors the inner symbol, 1 the outer one, 2 gives the inner one guides.
+fn reshaped_inline_edit(warped: bool, edited: usize) {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    let mut d = Document::new(200.0, 100.0);
+    let square = |d: &mut Document, x: f64, rgb: (f32, f32, f32)| {
+        let fill = Paint::solid(Color::rgb(rgb.0, rgb.1, rgb.2));
+        let square = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 20.0));
+        Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::basic(fill, Paint::None, 0.0))
+    };
+    // An ellipse, which 9-slice guides draw in another shape when the instance stretches it.
+    let oval = |d: &mut Document, rgb: (f32, f32, f32)| {
+        let fill = Paint::solid(Color::rgb(rgb.0, rgb.1, rgb.2));
+        let oval = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 20.0));
+        Node::path(d.alloc_id(), oval, vectorcraft_doc::Appearance::basic(fill, Paint::None, 0.0))
+    };
+    let inner = oval(&mut d, (0.0, 0.0, 1.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Inner".into(), art: Arc::new(inner) });
+    let outer = |d: &mut Document, rgb| {
+        let xf = Affine::scale_non_uniform(4.0, 1.0);
+        let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf });
+        // Over the left end of the stretched instance, nearest the letters: with the Warp the art
+        // farther right bends out of the frame.
+        let over = square(d, 0.0, rgb);
+        Node::group(d.alloc_id(), vec![Arc::new(inner), Arc::new(over)])
+    };
+    let art = outer(&mut d, (0.0, 0.0, 1.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
+    let style = CharStyle { size: 40.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 70.0), "A", style.clone());
+    t.runs.push(TextRun::inline(InlineArt::new("Outer"), style));
+    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    if warped {
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+    } else {
+        let mut plane = vectorcraft_doc::PerspectiveAttachment::new("right", 0.0);
+        plane.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+        n.extras_mut().perspective = Some(Box::new(plane));
+    }
+    let mut d = with_art(d, vec![n]);
+    d.resolve_inline_art();
+    edit_draws_as_new(d, |d| {
+        let red = (1.0, 0.0, 0.0);
+        match edited {
+            0 => d.symbols[0].art = Arc::new(oval(d, red)),
+            1 => d.symbols[1].art = Arc::new(outer(d, red)),
+            _ => d.set_symbol_nine_slice("Inner", vectorcraft_doc::SymbolNineSlice::new(0.25, 0.25, 0.25, 0.25)),
+        }
+    });
+}
+
+/// Giving the second name guides changes how its instance draws even when both names share art.
+#[test]
+fn reshaped_type_updates_guides_for_symbols_that_share_art() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+
+    let _fonts = fonts_steady();
+    let mut d = Document::new(200.0, 100.0);
+    let oval = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 20.0));
+    let blue = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let art = Arc::new(Node::path(d.alloc_id(), oval, blue));
+    let mut members = Vec::new();
+    for (name, x) in [("First", 0.0), ("Second", 45.0)] {
+        d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: art.clone(), dynamic: false });
+        let xf = Affine::translate((x, 0.0)) * Affine::scale_non_uniform(4.0, 1.0);
+        members.push(Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf })));
+    }
+    let holder = Arc::new(Node::group(d.alloc_id(), members));
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Holder".into(), art: holder, dynamic: false });
+    let style = CharStyle { size: 40.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 70.0), "A", style.clone());
+    t.runs.push(TextRun::inline(InlineArt::new("Holder"), style));
+    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    n.appearance.effects.push(vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+    let mut d = with_art(d, vec![n]);
+    d.resolve_inline_art();
+    assert!(Arc::ptr_eq(&d.symbols[0].art, &d.symbols[1].art));
+    let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    draws_as_new(&mut d, &opts, &opts, |d| {
+        d.set_symbol_nine_slice("Second", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    });
+}
+
 /// A symbol's art inside the 20 × 20 square around the origin: a group of a square filled blue
 /// with a 2 pt black stroke and a black line.
 fn symbol_art(d: &mut Document) -> Node {
@@ -617,6 +859,68 @@ fn nine_slice_instances_keep_their_placed_art_between_frames() {
     assert!(r.render(&moved, 200, 100, Affine::IDENTITY, &opts).pixels == want, "the moved guides place the art again");
     let placed = sliced_copies(&r);
     assert!(placed.len() == 1 && !Arc::ptr_eq(&placed[0], &kept[0]), "under the moved guides");
+}
+
+/// The art of a scaled 9-slice instance is a bar across the guides, painted with pattern `Tile`: it
+/// is placed as one piece while the tile holds a symbol instance, and in clip groups for the cells
+/// while it does not. After a frame, the next one draws as a new renderer does when the tile gains
+/// or loses the instance, and when `Tile` swaps names with a pattern that differs in it. A frame
+/// that changes no pattern draws the art kept from the one before.
+#[test]
+fn nine_slice_instances_follow_the_symbols_in_their_pattern_tiles() {
+    let _fonts = fonts_steady();
+    use craft_geom::shapes::rectangle;
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    // A green square, with an instance of `Dot` (a blue square) over it when `dotted`.
+    let tile = |d: &mut Document, dotted: bool| {
+        let mut art = vec![Arc::new(filled(d, rectangle(Rect::new(-6.0, -6.0, 6.0, 6.0)), Paint::solid(Color::rgb(0.0, 0.6, 0.0)), vec![]))];
+        if dotted {
+            art.push(Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY })));
+        }
+        art
+    };
+    let doc = |dotted: bool| {
+        let mut d = Document::new(200.0, 100.0);
+        let dot = filled(&mut d, rectangle(Rect::new(-3.0, -3.0, 3.0, 3.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), vec![]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+        for (name, dotted) in [("Tile", dotted), ("Spare", !dotted)] {
+            let mut def = PatternDef::new(name, tile(&mut d, dotted));
+            def.tile = Rect::new(-6.0, -6.0, 6.0, 6.0);
+            d.patterns.push(def);
+        }
+        let bar = filled(&mut d, rectangle(Rect::new(-40.0, -10.0, 40.0, 10.0)), pattern_paint("Tile"), vec![]);
+        let art = Node::group(d.alloc_id(), vec![Arc::new(bar)]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("S", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        // The cells place the bar between x = 20 and x = 180. As one piece it takes the center
+        // cell's scale, 3, and reaches past both sides of the page.
+        let xf = Affine::translate((100.0, 50.0)) * Affine::scale_non_uniform(2.0, 1.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        d.insert(Some(l), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "S".into(), xf })).unwrap();
+        d
+    };
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for dotted in [false, true] {
+        let edit_art = |d: &mut Document| {
+            let art = tile(d, !dotted);
+            d.pattern_mut("Tile").unwrap().art = art;
+        };
+        let swap_names = |d: &mut Document| {
+            d.patterns[0].name = "Spare".into();
+            d.patterns[1].name = "Tile".into();
+        };
+        for edit in [&edit_art as &dyn Fn(&mut Document), &swap_names] {
+            let mut d = doc(dotted);
+            let mut r = draws_as_new(&mut d, &opts, &opts, edit);
+            let kept = sliced_copies(&r);
+            assert_eq!(kept.len(), 1, "the instance's sliced art is kept");
+            let one_piece = matches!(kept[0].children().unwrap()[0].kind, NodeKind::Path { .. });
+            assert_eq!(one_piece, !dotted, "one piece only with an instance in the tile");
+            r.render(&d, 200, 100, Affine::IDENTITY, &opts);
+            let again = sliced_copies(&r);
+            assert!(again.len() == 1 && Arc::ptr_eq(&again[0], &kept[0]), "the next frame draws the art kept from this one");
+        }
+    }
 }
 
 /// A scaled 9-slice instance of a dynamic symbol with appearance changes of its own draws them
@@ -1267,6 +1571,15 @@ fn draws_as_new(d: &mut Document, before: &RenderOptions, after: &RenderOptions,
     assert!(second != first, "the edit changes the frame");
     assert!(second == Renderer::new().render(d, 200, 100, Affine::IDENTITY, after).pixels, "a new renderer draws the same");
     r
+}
+
+/// Gives the calligraphic brush "3 pt. Round" of `d` another size.
+fn resize_round_brush(d: &mut Document, size: f64) {
+    let mut lib = vectorcraft_brush::library(d);
+    let round = lib.iter_mut().find(|b| b.name == "3 pt. Round").unwrap();
+    let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut round.kind else { panic!("a calligraphic brush") };
+    c.size = size;
+    vectorcraft_brush::store(d, &lib);
 }
 
 /// `d` with symbol `Holder` (a group of `members`) shown by one instance at (100, 50).
@@ -2287,13 +2600,7 @@ fn pattern_tiles_draw_edits_to_what_their_art_shows() {
     let brushed = Node::path(d.alloc_id(), craft_geom::shapes::line((2.0, 10.0).into(), (18.0, 10.0).into()), stroke);
     d.patterns.push(tile("Brushed", brushed));
     let painted = filled(&mut d, rectangle(Rect::new(10.0, 10.0, 190.0, 90.0)), pattern_paint("Brushed"), vec![]);
-    edit_draws_as_new(with_art(d, vec![painted]), |d| {
-        let mut lib = vectorcraft_brush::library(d);
-        if let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut lib[0].kind {
-            c.size = 12.0;
-        }
-        vectorcraft_brush::store(d, &lib);
-    });
+    edit_draws_as_new(with_art(d, vec![painted]), |d| resize_round_brush(d, 12.0));
 }
 
 /// Raster effects are made again when a symbol shown inside another symbol changes (a group's drop
@@ -2328,13 +2635,7 @@ fn rasters_draw_symbol_brush_and_image_edits() {
     stroke.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
     let mut brushed = Node::path(d.alloc_id(), line((20.0, 50.0).into(), (180.0, 50.0).into()), stroke);
     brushed.appearance.effects.push(drop_shadow());
-    edit_draws_as_new(with_art(d, vec![brushed]), |d| {
-        let mut lib = vectorcraft_brush::library(d);
-        if let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut lib[0].kind {
-            c.size = 20.0;
-        }
-        vectorcraft_brush::store(d, &lib);
-    });
+    edit_draws_as_new(with_art(d, vec![brushed]), |d| resize_round_brush(d, 20.0));
     // A 16 × 16 image drawn 80 × 80, blurred.
     edit_draws_as_new(blurred_image_doc("swapped", 104), |d| {
         d.images.insert("swapped".into(), ImageBlob::new("image/png", png(16, 16, 105)));
@@ -2621,13 +2922,13 @@ fn proof_previews_draw_changes_as_a_new_renderer_does() {
         // The overprinting white square's swatch becomes a spot color, a white ink.
         let mut linked = proof_doc();
         let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
-        linked.swatches.push(vectorcraft_color::Swatch { name: "White".into(), paint: Paint::solid(white), global: true, spot: false });
+        linked.swatches.push(vectorcraft_color::Swatch { name: "White Ink".into(), paint: Paint::solid(white), global: true, spot: false });
         let square = linked.layers[0].children().unwrap()[2].id;
         if let Some(f) = linked.node_mut(square).unwrap().appearance.fill_mut() {
-            f.paint = Paint::Solid { color: white, swatch: Some("White".into()), tint: 1.0 };
+            f.paint = Paint::Solid { color: white, swatch: Some("White Ink".into()), tint: 1.0 };
         }
         draws_as_new(&mut linked, opts, opts, |d| {
-            if let Some(s) = d.swatch_mut("White") {
+            if let Some(s) = d.swatch_mut("White Ink") {
                 s.spot = true;
             }
         });
@@ -2808,6 +3109,57 @@ fn text_runs_draw_their_own_glyphs_from_the_shared_outlines() {
     assert!(g.run(7).elements().is_empty());
 }
 
+/// Drawing type finds each run's outlines and color glyphs without going through those of every
+/// other run: type of four times the runs reads about four times the items, where going through
+/// them all for each run would read 16 times as many. Color glyphs draw the same in many runs as
+/// in one.
+#[test]
+fn type_in_many_runs_is_drawn_without_searching_every_item_for_each() {
+    use vectorcraft_doc::text::{CharStyle, TextObject, TextRun};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font, colr_family, colr_font};
+    let _adding = crate::tests_fontchange::adding_fonts();
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(colr_font(false).unwrap());
+    db.add_font(colour_bitmap_font(false).unwrap());
+    let plain = CharStyle { size: 6.0, ..Default::default() };
+    let stroked = CharStyle { stroke: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), stroke_width: 0.5, ..plain.clone() };
+    let colr = CharStyle { font_family: colr_family(false).into(), ..plain.clone() };
+    let bitmap = CharStyle { font_family: colour_bitmap_family(false).into(), ..plain.clone() };
+    let draw = |text: &str, style: &CharStyle, chars: usize, runs: usize, opts: &RenderOptions| {
+        let mut t = TextObject::point(craft_geom::Point::new(5.0, 20.0), "", style.clone());
+        // Stroked type also has its paints grouped, which looks up each run's outlines.
+        t.anti_alias = if style.has_stroke() { TypeAntiAlias::Crisp } else { TypeAntiAlias::Sharp };
+        t.runs = (0..runs).map(|_| TextRun::new(text.repeat(chars / runs), style.clone())).collect();
+        let mut d = Document::new(400.0, 40.0);
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let before = text_geom::run_item_reads();
+        let pixels = Renderer::new().render(&d, 400, 40, Affine::IDENTITY, opts).pixels;
+        (text_geom::run_item_reads() - before, pixels)
+    };
+    let screen = RenderOptions::default();
+    let cyan = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let plate = RenderOptions { proof: Some(cyan), color_single_plate: true, ..Default::default() };
+    let emoji = COLOUR_CHAR.to_string();
+    for (name, text, style, opts) in [
+        ("filled", "n", &plain, &screen),
+        ("stroked", "n", &stroked, &screen),
+        ("COLR glyphs", &emoji, &colr, &screen),
+        ("COLR glyphs on a plate", &emoji, &colr, &plate),
+        ("bitmap glyphs", &emoji, &bitmap, &screen),
+    ] {
+        let (few, drawn) = draw(text, style, 64, 64, opts);
+        let (many, _) = draw(text, style, 256, 256, opts);
+        assert!(few >= 64, "{name}: each run's items are looked up: {few}");
+        assert!(many < 8 * few, "{name}: {few} reads in 64 runs, {many} in 256");
+        if text == emoji {
+            let blank = draw(" ", style, 64, 1, opts).1;
+            assert!(drawn != blank, "{name}: the glyphs draw");
+            assert!(drawn == draw(text, style, 64, 1, opts).1, "{name}: the same in 64 runs as in one");
+        }
+    }
+}
+
 /// A compound path is drawn from the path the renderer keeps for it, as a plain path is: the next
 /// frame draws the same path, and draws what a new renderer draws.
 /// Once the compound path changes (each frame of a drag makes a new one), the entries of the old
@@ -2942,7 +3294,7 @@ fn a_reduced_image_on_the_ink_planes_shows_its_average() {
     }
     .unwrap();
     let mut d = cmyk_doc_with("lines", ImageBlob::new("image/png", bytes), 64, 64);
-    // Transparency beside the image: the document blends in CMYK, drawing on its ink planes.
+    // A CMYK document draws on its ink planes; a translucent shape lies beside the image.
     let shape = craft_geom::shapes::rectangle(Rect::new(100.0, 0.0, 110.0, 10.0));
     let mut veil = Node::path(d.alloc_id(), shape, vectorcraft_doc::Appearance::basic(Paint::solid(Color::gray(0.5)), Paint::None, 0.0));
     veil.opacity = 0.5;
@@ -3044,4 +3396,32 @@ fn a_tiled_image_draws_what_the_whole_image_draws() {
         let want = &whole[(y * w as usize + x) * 4..][..4];
         assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= 1), "pixel ({x}, {y}): {got:?}, whole {want:?}");
     }
+}
+
+#[test]
+fn cached_text_effects_follow_discard_white_overprint_and_spot_inks() {
+    let _fonts = fonts_steady();
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let mut d = Document::new(200.0, 100.0);
+    let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    let swatch = "White ink";
+    d.swatches.push(vectorcraft_color::Swatch { name: swatch.into(), paint: Paint::solid(white), global: false, spot: false });
+    let red = filled(&mut d, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), vec![]);
+    let style = CharStyle {
+        size: 50.0,
+        fill: Paint::Solid { color: white, swatch: Some(swatch.into()), tint: 1.0 },
+        overprint_fill: true,
+        ..Default::default()
+    };
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(10.0, 70.0), "Hamburg", style))));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(red), Arc::new(text)]);
+    group.appearance.effects.push(effect("blur.gaussian", serde_json::json!({"radius": 1.0})));
+    let mut d = with_art(d, vec![group]);
+    let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+    d.setup.discard_white_overprint = false;
+    draws_as_new(&mut d, &opts, &opts, |d| d.setup.discard_white_overprint = true);
+    let mut renderer = draws_as_new(&mut d, &opts, &opts, |d| d.swatch_mut(swatch).unwrap().spot = true);
+    let render = |r: &mut Renderer| r.render(&d, 200, 100, Affine::IDENTITY, &opts).pixels;
+    assert!(render(&mut renderer) == render(&mut Renderer::new()), "reusing the same spot inputs keeps the correct effect");
 }

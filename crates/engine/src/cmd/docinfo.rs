@@ -322,6 +322,10 @@ fn repeat_entry(d: &Document, n: &Node, spec: &RepeatSpec) -> (Value, (String, S
             entry["type"] = json!("mirror");
             count(instances, "instance", "instances")
         }
+        RepeatKind::Repeater(_) => {
+            entry["type"] = json!("repeater");
+            count(instances, "copy", "copies")
+        }
         RepeatKind::Grid { rows, cols, .. } => {
             // `repeat_transforms` clamps the rows and columns the same way.
             let (rows, cols) = ((*rows).clamp(1, 500), (*cols).clamp(1, 500));
@@ -767,7 +771,7 @@ fn closed_path_area(path: &craft_geom::PathData, rule: craft_geom::FillRule) -> 
     if closed.subpaths.is_empty() {
         return 0.0;
     }
-    let a = vectorcraft_pathops::area(&closed, rule);
+    let a = craft_pathops::area(&closed, rule);
     if a.is_finite() && a > 0.0 { a } else { 0.0 }
 }
 
@@ -819,7 +823,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     // The paths' total length, as Document Info › Objects shows it (the length of a cut line, a
     // strip of LEDs along the letters, #1958).
-    let mut path_length = 0.0;
+    let path_length = super::object::paths_length(roots.iter().map(|(root, _)| *root));
     let mut path_area = 0.0;
     // The area normalizes every closed path's geometry, so it is worked out only for a request
     // that covers the Objects category and does not turn it off with `pathArea: false`.
@@ -905,10 +909,6 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
                 NodeKind::Group { .. } => Some("groups"),
                 NodeKind::Path { guide: true, .. } => Some("guides"),
                 NodeKind::Path { path, rule, .. } => {
-                    let l = path.length();
-                    if l.is_finite() {
-                        path_length += l;
-                    }
                     if want_area && !compound_members.contains(&std::ptr::from_ref(n)) {
                         path_area += closed_path_area(path, *rule);
                     }
@@ -1121,13 +1121,15 @@ fn snap_xf(b: Rect, half: bool) -> Affine {
 }
 
 fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids: Vec<NodeId> = if p.get("ids").is_some() || p.get("id").is_some() {
+    let mut ids: Vec<NodeId> = if p.get("ids").is_some() || p.get("id").is_some() {
         super::edit::outermost(&s.doc()?.doc, targets(s, p)?)
     } else {
         super::edit::selected_roots(s)?
     };
+    let mut seen = HashSet::new();
+    ids.retain(|id| seen.insert(*id));
     let n = ids.len();
-    s.edit("Make Pixel Perfect", |d, _| {
+    s.edit_with_mesh_transforms("Make Pixel Perfect", |d, _, record| {
         for id in &ids {
             let Some(node) = d.node_mut(*id) else { continue };
             // Whole-pixel stroke weights; odd ones centre on half pixels.
@@ -1141,7 +1143,9 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             if let Some(b) = node.geometric_bounds() {
-                node.transform(snap_xf(b, odd), false);
+                let xf = snap_xf(b, odd);
+                node.transform(xf, false);
+                record(*id, xf, Default::default());
             }
         }
         Ok(())

@@ -206,10 +206,10 @@ fn optical_pair_after_separate_combining_mark_uses_base_outline() {
         }
         layout(db(), &TextObject::point(Point::ZERO, text, style)).glyphs.iter().map(|g| (g.byte, g.advance)).collect::<Vec<_>>()
     };
-    let plain = advances("II", false);
-    let plain_zero = advances("II", true);
-    let accented = advances("I\u{30d}I", false);
-    let accented_zero = advances("I\u{30d}I", true);
+    let plain = advances("To", false);
+    let plain_zero = advances("To", true);
+    let accented = advances("T\u{30d}o", false);
+    let accented_zero = advances("T\u{30d}o", true);
     assert_eq!(accented.len(), 3, "the accent has its own glyph");
     assert_eq!(accented[0].0, accented[1].0, "the base and mark share a cluster");
     assert!((accented[0].1 - accented_zero[0].1).abs() < 0.01, "the base keeps its advance");
@@ -245,6 +245,33 @@ fn optical_pair_after_rtl_separate_mark_uses_base_outline() {
         plain.iter().filter(|g| g.0 == 2).map(|g| g.1).sum::<f64>() - plain_zero.iter().filter(|g| g.0 == 2).map(|g| g.1).sum::<f64>();
     assert!(plain_correction.abs() > 0.1, "Optical adjusts the unmarked pair");
     assert!((correction - plain_correction).abs() < 0.01, "the marked cluster uses the base outline");
+}
+
+/// Capitals with open sides (the arms of `E`, the bar of `T`, the curves of `S`) keep the font's
+/// spacing under Optical instead of closing almost to touching (#12811), while diagonal capital
+/// pairs still close up.
+#[test]
+fn optical_keeps_open_sided_capitals_at_the_fonts_spacing() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), size: 100.0, optical_kerning: true, ..CharStyle::default() };
+    let advances = |text: &str, kerning: Option<f64>| {
+        layout(db(), &TextObject::point(Point::ZERO, text, CharStyle { kerning, ..st.clone() })).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>()
+    };
+    for pair in ["KE", "ER", "RN", "TE", "ES", "ST", "EE", "II"] {
+        let (optical, zero) = (advances(pair, None), advances(pair, Some(0.0)));
+        assert!((optical[0] - zero[0]).abs() <= 2.0, "{pair} stays within 0.02 em of the font's spacing: {optical:?} {zero:?}");
+    }
+    for pair in ["LT", "FA"] {
+        let (optical, zero) = (advances(pair, None), advances(pair, Some(0.0)));
+        assert!(optical[0] < zero[0] - 1.0, "{pair} closes up: {optical:?} {zero:?}");
+    }
+    let (optical, zero) = (advances("KERN TEST", None), advances("KERN TEST", Some(0.0)));
+    let (optical_width, zero_width) = (optical.iter().sum::<f64>(), zero.iter().sum::<f64>());
+    assert!(optical_width >= zero_width * 0.99, "KERN TEST is not squeezed: {optical_width} against {zero_width}");
+    let cased =
+        |style: CharStyle| layout(db(), &TextObject::point(Point::ZERO, "kern test", style)).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
+    assert_eq!(cased(CharStyle { all_caps: true, ..st.clone() }), optical, "All Caps spaces its capitals as typed capitals");
+    let full_size = CharStyle { small_caps: Some(100.0), ..st.clone() };
+    assert_eq!(cased(full_size), optical, "Small Caps at full size spaces its capitals as typed capitals");
 }
 
 /// Optical spaces pairs by the face's own stem spacing (#5336): straight pairs like `nn` keep the
@@ -316,7 +343,7 @@ fn recurring_optical_pairs_have_equal_corrections() {
 #[test]
 fn metrics_pair_survives_transition_to_optical() {
     let st = CharStyle { font_family: "Source Sans 3".into(), size: 100.0, ..CharStyle::default() };
-    let mut text = TextObject::point(Point::ZERO, "AVV", st);
+    let mut text = TextObject::point(Point::ZERO, "AVl", st);
     let advances = |text: &TextObject| layout(db(), text).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
     let metrics = advances(&text);
     let mut unkerned = text.clone();
@@ -325,11 +352,33 @@ fn metrics_pair_survives_transition_to_optical() {
     edit::style_range(&mut text.runs, 1, 3, |s| s.optical_kerning = true);
     let mixed = advances(&text);
     assert!((mixed[0] - metrics[0]).abs() < 0.01, "the metrics AV pair crosses the mode change");
-    let mut optical = TextObject::point(Point::ZERO, "VV", text.runs[1].style.clone());
+    let mut optical = TextObject::point(Point::ZERO, "Vl", text.runs[1].style.clone());
     let optical_pair = advances(&optical)[0];
     optical.runs[0].style.kerning = Some(0.0);
     assert!((mixed[1] - optical_pair).abs() < 0.01, "the first Optical V keeps its next pair");
     assert!((mixed[1] - advances(&optical)[0]).abs() > 0.1, "Optical corrects the next pair");
+}
+
+/// The pair entering Optical keeps the font's kerning and the pairs after it lose it, also when
+/// the Optical text is only the last two letters: their pair is spaced as it is alone.
+#[test]
+fn last_optical_pair_after_metrics_text_is_spaced_as_it_is_alone() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), size: 100.0, ..CharStyle::default() };
+    let advance = |text: &TextObject, at: usize| layout(db(), text).glyphs[at].advance;
+    for text in ["HTo", "AVA"] {
+        let pair = TextObject::point(Point::ZERO, &text[1..], CharStyle { optical_kerning: true, ..st.clone() });
+        let metrics = TextObject::point(Point::ZERO, text, st.clone());
+        let unkerned = TextObject::point(Point::ZERO, text, CharStyle { kerning: Some(0.0), ..st.clone() });
+        assert!((advance(&metrics, 1) - advance(&unkerned, 1)).abs() > 0.1, "{text}: the font kerns the last pair");
+        let mut mixed = metrics.clone();
+        edit::style_range(&mut mixed.runs, 1, 3, |s| s.optical_kerning = true);
+        let (alone, last) = (advance(&pair, 0), advance(&mixed, 1));
+        assert!((last - alone).abs() < 0.01, "{text}: {last} after metrics text, {alone} alone");
+        assert!((advance(&mixed, 0) - advance(&metrics, 0)).abs() < 0.01, "{text}: the pair entering Optical keeps the font's kerning");
+        let mut last_only = metrics.clone();
+        edit::style_range(&mut last_only.runs, 2, 3, |s| s.optical_kerning = true);
+        assert!((advance(&last_only, 1) - advance(&metrics, 1)).abs() < 0.01, "{text}: one Optical letter keeps the font's pair before it");
+    }
 }
 
 #[test]
@@ -503,6 +552,84 @@ fn replace_range_takes_replaced_style_and_normalizes() {
     assert_eq!(runs.len(), 1);
     assert!(runs[0].text.is_empty());
     assert_eq!(runs[0].style.size, 12.0);
+}
+
+/// Type with `text`, its paragraphs' left indents counting up from `first`.
+fn indented(text: &str, first: f64) -> TextObject {
+    let mut t = TextObject::point(Point::ZERO, text, CharStyle::default());
+    let styles = (0..t.paragraph_count()).map(|i| vectorcraft_doc::ParaStyle { left_indent: first + i as f64, ..Default::default() }).collect();
+    t.set_paragraph_styles(styles);
+    t
+}
+
+#[test]
+fn a_pasted_paragraph_keeps_its_attributes_unless_it_joins_text() {
+    let copied = edit::copy_range(&indented("one\ntwo\nthree", 10.0), 0, 13);
+    // The target's text, the bytes replaced, does its last paragraph go on in the next frame, and
+    // the indents then.
+    for (text, at, continues, want) in [
+        ("", 0..0, false, vec![10.0, 11.0, 12.0]),
+        ("", 0..0, true, vec![10.0, 11.0, 1.0]),
+        ("old", 0..3, false, vec![10.0, 11.0, 12.0]),
+        ("old", 3..3, false, vec![1.0, 11.0, 12.0]),
+        ("old", 0..0, false, vec![10.0, 11.0, 1.0]),
+        ("old", 1..2, false, vec![1.0, 11.0, 1.0]),
+        ("a\nb\nc", 0..4, false, vec![10.0, 11.0, 3.0]),
+        ("a\nb\nc", 1..4, false, vec![1.0, 11.0, 3.0]),
+        ("a\n\nb", 2..2, false, vec![1.0, 10.0, 11.0, 12.0, 3.0]),
+    ] {
+        let mut t = indented(text, 1.0);
+        edit::paste_range(&mut t, at.start, at.end, &copied, continues);
+        let got: Vec<f64> = t.paragraph_styles().iter().map(|p| p.left_indent).collect();
+        assert_eq!(got, want, "{text:?} {at:?} {continues}");
+    }
+    // A word keeps its paragraph's attributes only where no other text is in the paragraph.
+    let word = edit::copy_range(&indented("one\ntwo", 10.0), 4, 6);
+    assert_eq!(word.paras.len(), 1);
+    for (text, at, want) in [("ab", 1..1, 1.0), ("ab", 2..2, 1.0), ("", 0..0, 11.0), ("a\nbc", 0..2, 2.0), ("a\nbc", 1..2, 1.0)] {
+        let mut t = indented(text, 1.0);
+        edit::paste_range(&mut t, at.start, at.end, &word, false);
+        assert_eq!(t.para.left_indent, want, "{text:?} at {at:?}");
+    }
+    // The paragraph after a copied line end is not copied with it.
+    let line = edit::copy_range(&indented("one\ntwo", 10.0), 0, 4);
+    let mut t = indented("", 1.0);
+    edit::paste_range(&mut t, 0, 0, &line, false);
+    assert_eq!(t.paragraph_styles().iter().map(|p| p.left_indent).collect::<Vec<_>>(), [10.0, 1.0]);
+}
+
+#[test]
+fn copied_ruby_goes_where_its_text_is_pasted() {
+    let mut source = TextObject::point(Point::ZERO, "x漢字y", CharStyle::default());
+    source.ruby = vec![vectorcraft_doc::RubySpan::new(1, 7, "かんじ")];
+    assert!(edit::copy_range(&source, 4, 8).ruby.is_empty(), "part of the base text takes no reading");
+    let copied = edit::copy_range(&source, 1, 7);
+    let mut t = TextObject::point(Point::ZERO, "abcd", CharStyle::default());
+    t.ruby = vec![
+        vectorcraft_doc::RubySpan::new(0, 1, "before"),
+        vectorcraft_doc::RubySpan::new(1, 3, "over"),
+        vectorcraft_doc::RubySpan::new(3, 4, "after"),
+    ];
+    edit::paste_range(&mut t, 1, 3, &copied, false);
+    assert_eq!(t.plain_text(), "a漢字d");
+    let ruby: Vec<_> = t.ruby.iter().map(|r| (r.start, r.end, r.text.as_str())).collect();
+    assert_eq!(ruby, [(0, 1, "before"), (1, 7, "かんじ"), (7, 8, "after")]);
+}
+
+#[test]
+fn copies_of_a_storys_frames_join_into_one() {
+    let mut all = vectorcraft_doc::TypeFragment::default();
+    // "two" goes on in the second frame; the third starts a paragraph.
+    for (text, first) in [("", 1.0), ("one\ntw", 10.0), ("o\n", 20.0), ("three", 30.0)] {
+        let mut t = indented(text, first);
+        if text == "three" {
+            t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 5, "3")];
+        }
+        all.append(edit::copy_range(&t, 0, usize::MAX));
+    }
+    assert_eq!(all.text(), "one\ntwo\nthree");
+    assert_eq!(all.paras.iter().map(|p| p.left_indent).collect::<Vec<_>>(), [10.0, 11.0, 30.0]);
+    assert_eq!((all.ruby[0].start, all.ruby[0].end), (8, 13));
 }
 
 /// #2119: deleting all of the text with no runs to insert (Backspace over a full selection, an IME
@@ -768,7 +895,7 @@ fn frames_and_wrap_shapes_beyond_a_billion_points_are_left_out() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
     let unwrapped = layout(db(), &t);
     let mut wrapped = |path: BezPath| {
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&path), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&path), wrap: Default::default() }];
         layout_soon(&t)
     };
     let half = wrapped(Rect::new(150.0, 0.0, 300.0, 200.0).to_path(0.1));
@@ -786,7 +913,7 @@ fn frames_and_wrap_shapes_beyond_a_billion_points_are_left_out() {
 fn a_frame_a_wrap_object_covers_overflows_and_a_complex_wrap_shape_is_laid_out() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
     let mut wrapped = |path: BezPath| {
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&path), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&path), wrap: Default::default() }];
         layout_soon(&t)
     };
     let covered = wrapped(Rect::new(-10.0, -10.0, 310.0, 210.0).to_path(0.1));
@@ -1034,6 +1161,38 @@ fn every_line_composer_balances_ragged_lines() {
         let forced = layout_with(db(), &t, &LayoutOptions { composer: Some(Composer::SingleLine), ..Default::default() });
         assert_eq!(line_texts(&t, &forced), greedy);
     }
+}
+
+/// The Balanced composers set ragged lines, the last one too, closer to the same length than
+/// Every-line does, with every line fitting, and in these rectangular frames in as many lines. Justified lines fill the measure
+/// already: they break as Every-line breaks them.
+#[test]
+fn balanced_composer_evens_out_the_line_lengths() {
+    const S: &str = "Destroy all creatures with toughness X or less.";
+    let w = natural_width("Destroy all creatures with toughness X or", 12.0) + 2.0;
+    let spread = |lines: &[String]| {
+        let widths: Vec<f64> = lines.iter().map(|line| natural_width(line.trim_end(), 12.0)).collect();
+        widths.iter().copied().fold(f64::NEG_INFINITY, f64::max) - widths.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    for (text, width) in [(S, w), (COPY, 190.0), (COPY, 310.0)] {
+        for (justify, composer) in [(Justify::Left, Composer::Balanced), (Justify::Center, Composer::StandardBalanced)] {
+            let mut t = area(text, style(12.0), Rect::new(0.0, 0.0, width, 4000.0), justify);
+            t.para.composer = Composer::EveryLine;
+            let every = line_texts(&t, &layout(db(), &t));
+            t.para.composer = composer;
+            let l = layout(db(), &t);
+            let balanced = line_texts(&t, &l);
+            assert_eq!(balanced.len(), every.len(), "as many lines: {balanced:?}");
+            assert_eq!(balanced.concat().replace(' ', ""), every.concat().replace(' ', ""), "nothing is lost");
+            assert!(spread(&balanced) < spread(&every), "{width}: {balanced:?} against {every:?}");
+            assert_eq!(l.lines.len(), balanced.len());
+            assert!(l.lines.iter().all(|line| line.x1 - line.x0 <= width + 1e-6), "every line fits");
+        }
+    }
+    let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 190.0, 4000.0), Justify::JustifyLeft);
+    let every = line_texts(&t, &layout(db(), &t));
+    t.para.composer = Composer::Balanced;
+    assert_eq!(line_texts(&t, &layout(db(), &t)), every, "justified");
 }
 
 /// Every-line evens the rag of a long ragged paragraph: the spread of the line ends is no worse
@@ -1596,7 +1755,7 @@ fn vertical_align_in_a_circle_reflows_and_stays_inside() {
 fn vertical_align_with_text_wrap_flows_again_around_the_object() {
     let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 400.0), Justify::Left);
     let obstacle = Rect::new(100.0, 250.0, 200.0, 330.0).to_path(0.1);
-    t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&obstacle), wrap: Default::default() }];
+    t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&obstacle), wrap: Default::default() }];
     let top = layout(db(), &t);
     let bottom = layout_with(db(), &t, &valign(VerticalAlign::Bottom));
     assert!(!bottom.overflow);
@@ -1853,6 +2012,83 @@ fn tracking_or_kerning_on_one_character_keeps_the_kerning_before_it() {
     assert_eq!((kerned[2].2, kerned[3].2), (plain[2].2, plain[3].2), "the A and V after it keep their kerning");
 }
 
+/// Checks that tracking on the first or second letter of the "AVAV" in `plain` (one run), just past
+/// the limit at which it drops standard ligatures, changes that letter's advance by the tracking
+/// and no other: the letter keeps the font's kerning on both of its sides.
+fn assert_tracking_past_the_ligature_limits_keeps_kerning(plain: &TextObject) {
+    let advances = |t: &TextObject| {
+        let mut advances: Vec<(usize, f64)> = layout(db(), t).glyphs.iter().map(|g| (g.byte, g.advance)).collect();
+        advances.sort_by_key(|a| a.0);
+        advances
+    };
+    let restyled = |byte: usize, restyle: &dyn Fn(&mut CharStyle)| {
+        let mut t = plain.clone();
+        edit::style_range(&mut t.runs, byte, byte + 1, restyle);
+        advances(&t)
+    };
+    let kerned = advances(plain);
+    let (tight, loose) = LIGATURE_TRACKING_LIMITS;
+    let first = plain.runs[0].text.find("AVAV").unwrap();
+    for byte in [first, first + 1] {
+        assert_ne!(restyled(byte, &|s| s.kerning = Some(0.0)), kerned, "the font kerns the letter at {byte} with the next");
+        for tracking in [tight - 1.0, loose + 1.0] {
+            let tracked = restyled(byte, &|s| s.tracking = tracking);
+            assert_eq!(tracked.len(), kerned.len());
+            for (own, before) in tracked.iter().zip(&kerned) {
+                let added = if own.0 == byte { tracking / 1000.0 * plain.runs[0].style.size } else { 0.0 };
+                assert_eq!(own.0, before.0);
+                assert!((own.1 - before.1 - added).abs() < 1e-9, "tracking {tracking} on byte {byte}: {tracked:?}, untracked {kerned:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_keeps_kerning() {
+    assert_tracking_past_the_ligature_limits_keeps_kerning(&TextObject::point(Point::ZERO, "AVAV", style(100.0)));
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_keeps_kerning_right_to_left() {
+    // A right-to-left override, which sets the letters after it right to left.
+    let t = TextObject::point(Point::ZERO, "\u{202E}AVAV", style(100.0));
+    let letters: Vec<bool> = layout(db(), &t).glyphs.iter().filter(|g| g.byte >= '\u{202E}'.len_utf8()).map(|g| g.rtl).collect();
+    assert_eq!(letters, [true; 4], "the letters are set right to left");
+    assert_tracking_past_the_ligature_limits_keeps_kerning(&t);
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_keeps_kerning_in_vertical_type() {
+    let mut t = TextObject::point(Point::ZERO, "AVAV", style(100.0));
+    t.vertical = true;
+    assert_tracking_past_the_ligature_limits_keeps_kerning(&t);
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_drops_the_ligatures_of_its_own_characters_only() {
+    let serif = CharStyle { font_family: "Source Serif 4".into(), ..style(20.0) };
+    // Each glyph's source byte and length, in "fifi" with `restyle` on the bytes `range`.
+    let set = |range: std::ops::Range<usize>, restyle: &dyn Fn(&mut CharStyle)| {
+        let mut t = TextObject::point(Point::ZERO, "fifi", serif.clone());
+        edit::style_range(&mut t.runs, range.start, range.end, restyle);
+        layout(db(), &t).glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>()
+    };
+    let (tight, loose) = LIGATURE_TRACKING_LIMITS;
+    for tracking in [tight - 1.0, loose + 1.0] {
+        let track = |s: &mut CharStyle| s.tracking = tracking;
+        assert_eq!(set(0..2, &track), [(0, 1), (1, 1), (2, 2)], "{tracking} on the first fi");
+        assert_eq!(set(2..4, &track), [(0, 2), (2, 1), (3, 1)], "{tracking} on the second fi");
+        assert_eq!(set(0..1, &track), [(0, 1), (1, 1), (2, 2)], "{tracking} on the first f: no ligature across its end");
+        assert_eq!(set(1..2, &track), [(0, 1), (1, 1), (2, 2)], "{tracking} on the first i: no ligature across its start");
+        let explicit = |s: &mut CharStyle| {
+            s.tracking = tracking;
+            s.features = vec!["liga".into()];
+        };
+        assert_eq!(set(0..2, &explicit), [(0, 2), (2, 2)], "{tracking} on the first fi with ligatures turned on");
+        assert_eq!(set(0..1, &explicit), [(0, 1), (1, 1), (2, 2)], "{tracking} on an f with ligatures turned on: none across its end");
+    }
+}
+
 #[test]
 fn manual_kerning_after_a_small_caps_break_replaces_the_fonts_kerning() {
     // Small Caps shapes the lowercase a apart from "AVA", which has manual kerning while the a has
@@ -1887,6 +2123,7 @@ fn manual_kerning_replaces_both_halves_of_the_fonts_pair_after_it() {
     assert_eq!(set("AV", 1..2), [kerned], "manual kerning on the V keeps the A-V pair");
     assert_eq!(set("HAV", 0..1), [kerned], "manual kerning on the H before them keeps the A-V pair");
     assert_eq!(set("AVAV", 1..4), [kerned, unkerned], "manual kerning from the first V on: the second pair is off");
+    assert_eq!(set("HAV", 1..3), [unkerned], "manual kerning on the last two letters turns off their pair");
     assert_eq!(set("AV\u{301}", 1..4), [kerned], "manual kerning on a V with a combining accent keeps the A-V pair");
     // An ß in All Caps is set as SS: with manual kerning on it, the font's S-S pair is off.
     let caps = |manual: std::ops::Range<usize>| {
@@ -2152,4 +2389,65 @@ fn glyph_forms_draw_the_fonts_east_asian_forms() {
     let ids: Vec<u32> = layout(db(), &t).glyphs.iter().map(|g| g.gid).collect();
     let (plain, traditional) = (gids("亜", GlyphForm::Default), gids("亜", GlyphForm::Traditional));
     assert_eq!(ids, [plain[0], traditional[0], plain[0]]);
+}
+
+/// Ruby moves by the actual replacement length when endpoints split UTF-8 characters.
+#[test]
+fn replace_text_normalizes_offsets_before_moving_ruby() {
+    for (start, end) in [(0, 0), (1, 1), (2, 1), (99, 99)] {
+        let mut t = TextObject::point(Point::ZERO, "漢字", CharStyle::default());
+        t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 3, "kan")];
+        edit::replace_text(&mut t, start, end, "\n", None);
+        assert_eq!(t.plain_text(), if start == 99 { "漢字\n" } else { "\n漢字" });
+        let ruby = &t.ruby[0];
+        assert_eq!(&t.plain_text()[ruby.start..ruby.end], "漢");
+    }
+}
+
+#[test]
+fn copied_ruby_ignores_invalid_and_partial_base_ranges() {
+    let mut t = TextObject::point(Point::ZERO, "abcd", CharStyle::default());
+    let valid = vectorcraft_doc::RubySpan::new(1, 3, "reading");
+    t.ruby = vec![valid.clone(), vectorcraft_doc::RubySpan::new(0, 2, "partial"), vectorcraft_doc::RubySpan::new(usize::MAX, 0, "invalid")];
+    let fragment = crate::edit::copy_range(&t, 1, 3);
+    assert_eq!(fragment.text(), "bc");
+    assert_eq!(fragment.ruby, [vectorcraft_doc::RubySpan { start: 0, end: 2, ..valid }]);
+    assert!(crate::edit::copy_range(&t, 2, 2).ruby.is_empty());
+}
+
+/// Copying scales the implicit grid, including the stops beyond an explicit stop.
+#[test]
+fn fragment_scaling_keeps_default_tab_positions() {
+    for explicit in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "\tb\tc\td", style(12.0));
+        if explicit {
+            t.para.tabs.push(vectorcraft_doc::TabStop { position: 20.0, align: Default::default(), leader: String::new(), align_on: '.' });
+        }
+        t.xf = Affine::scale(2.0);
+        let f = edit::copy_range(&t, 0, usize::MAX);
+        let shown = t.fragment_to_document(f.clone());
+        let mut pasted = TextObject::point(Point::ZERO, "", style(12.0));
+        pasted.runs = shown.runs.clone();
+        pasted.set_paragraph_styles(shown.paras.clone());
+        let positions = |t: &TextObject| {
+            layout(db(), t).glyphs.iter().filter(|g| g.len > 0 && (g.byte == 1 || g.byte == 3 || g.byte == 5)).map(|g| g.origin.x).collect::<Vec<_>>()
+        };
+        let original = positions(&t);
+        let copied = positions(&pasted);
+        assert_eq!(original.len(), 3);
+        assert_eq!(copied.len(), original.len());
+        for (a, b) in original.iter().zip(&copied) {
+            assert!((a * 2.0 - b).abs() < 1e-6, "{original:?} -> {copied:?}");
+        }
+        // The implicit interval also controls wrapping, not only final tab placement.
+        pasted.kind = TextKind::Area { frame: PathData::from_bezpath(&kurbo::Rect::new(0.0, 0.0, 140.0, 300.0).to_path(0.1)) };
+        let scaled_lines = layout(db(), &pasted).lines.len();
+        pasted.para.default_tab_interval = None;
+        assert!(scaled_lines > layout(db(), &pasted).lines.len(), "the larger implicit grid wraps sooner");
+        assert_eq!(t.fragment_from_document(shown), f);
+        t.xf = Affine::IDENTITY;
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+        t.xf = Affine::scale(0.0);
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+    }
 }

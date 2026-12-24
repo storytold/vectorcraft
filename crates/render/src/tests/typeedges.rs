@@ -930,3 +930,198 @@ fn a_pan_draws_the_type_from_the_kept_pixels() {
         assert!(pixels == Renderer::new().render(&crisp, W, H, Affine::IDENTITY, &other).pixels, "{smoothing:?}");
     }
 }
+
+#[test]
+fn discarded_white_character_overprints_keep_the_selected_type_edges() {
+    let with_ink = |anti_alias, stroke, color, overprint, discard| {
+        let mut d = page(anti_alias, None);
+        d.setup.discard_white_overprint = discard;
+        let art = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+        let NodeKind::Text(t) = &mut Arc::make_mut(&mut art[0]).kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        if stroke {
+            style.fill = Paint::None;
+            style.stroke = Paint::solid(color);
+            style.stroke_width = 2.0;
+            style.overprint_stroke = overprint;
+        } else {
+            style.fill = Paint::solid(color);
+            style.overprint_fill = overprint;
+        }
+        d
+    };
+    let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+    for stroke in [false, true] {
+        let white_crisp = |overprint, discard| with_ink(TypeAntiAlias::Crisp, stroke, Color::WHITE, overprint, discard);
+        let crisp = alphas(&white_crisp(false, true), &opts);
+        let sharp = alphas(&with_ink(TypeAntiAlias::Sharp, stroke, Color::WHITE, false, true), &opts);
+        assert_ne!(crisp, sharp, "the fixture distinguishes Crisp paint from Sharp");
+        assert_eq!(alphas(&white_crisp(true, true), &opts), crisp, "discarded white keeps Crisp");
+        assert_eq!(alphas(&white_crisp(true, false), &opts), sharp, "overprinting white uses Sharp");
+        let yellow = with_ink(TypeAntiAlias::Crisp, stroke, Color::rgb(1.0, 1.0, 0.0), true, true);
+        assert_eq!(alphas(&yellow, &opts), sharp, "overprinting ink uses Sharp");
+    }
+}
+
+/// The warm draw count and source reads on a cached separation redraw with stable font inputs.
+fn cached_separation_source_reads(doc: &Document) -> (usize, usize) {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), ..Default::default() };
+    let (drawn, redrawn, same_pixels, reads) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        let mut renderer = Renderer::new();
+        renderer.threads = 0;
+        let first = renderer.render(doc, W, H, Affine::IDENTITY, &opts);
+        let drawn = renderer.stats.type_edges;
+        let start = crate::frame::source_nodes_read();
+        let second = renderer.render(doc, W, H, Affine::IDENTITY, &opts);
+        let reads = crate::frame::source_nodes_read() - start;
+        (drawn, renderer.stats.type_edges, first.pixels == second.pixels, reads)
+    });
+    assert_eq!(redrawn, 0, "the redraw reuses cached edges");
+    assert!(same_pixels, "the cached edges render the same pixels");
+    (drawn, reads)
+}
+
+#[test]
+fn cached_separation_type_edges_bound_source_art_reads() {
+    let mut d = page(TypeAntiAlias::Crisp, None);
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    let template = layer.children_mut().unwrap().pop().unwrap();
+    let labels: Vec<_> = (0..24)
+        .map(|i| {
+            let mut label = (*template).clone();
+            label.id = d.alloc_id();
+            label.transform(Affine::translate((f64::from(i % 4) * 58.0, f64::from(i / 4) * 10.0)), true);
+            Arc::new(label)
+        })
+        .collect();
+    let count = labels.len();
+    let art = Arc::new(Node::group(d.alloc_id(), labels));
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Labels".into(), art, dynamic: false });
+    let placement = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Labels".into(), xf: Affine::translate((0.0, -38.0)) });
+    d.insert(d.default_layer(), 0, placement).unwrap();
+
+    let (drawn, reads) = cached_separation_source_reads(&d);
+    assert!(drawn >= count, "the first draw populates the type-edge cache");
+    assert!(reads <= 2 * (count + 1), "a cached redraw should read source art at most linearly ({reads} visits for {count} labels)");
+}
+
+#[test]
+fn separation_inline_symbols_share_first_definition_lookup() {
+    let mut doc = Document::new(f64::from(W), f64::from(H));
+    for i in 0..64 {
+        let path = Node::path(doc.alloc_id(), rectangle(Rect::new(0.0, -10.0, 10.0, 0.0)), Appearance::default());
+        doc.symbols.push(vectorcraft_doc::Symbol { name: format!("Unused {i}"), art: Arc::new(path), dynamic: false });
+    }
+    for color in [Color::BLACK, Color::WHITE] {
+        let ink = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        let path = Node::path(doc.alloc_id(), rectangle(Rect::new(0.0, -10.0, 10.0, 0.0)), ink);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art: Arc::new(path), dynamic: false });
+    }
+    let style = CharStyle { size: 16.0, ..Default::default() };
+    let mut text = TextObject::point(Point::new(10.0, 40.0), "", style.clone());
+    let count = 12;
+    text.runs.extend((0..count).map(|_| TextRun::inline(InlineArt::new("Mark"), style.clone())));
+    let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    doc.insert(doc.default_layer(), 0, node).unwrap();
+    let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), ..Default::default() };
+    let mut renderer = Renderer::new();
+    renderer.threads = 0;
+    let start = crate::frame::source_symbols_read();
+    let shown = renderer.render(&doc, W, H, Affine::IDENTITY, &opts);
+    let reads = crate::frame::source_symbols_read() - start;
+    assert!((count..=count + doc.symbols.len()).contains(&reads), "{reads} source symbol reads for {count} placements");
+    let duplicate = doc.symbols.pop().unwrap();
+    let first = renderer.render(&doc, W, H, Affine::IDENTITY, &opts);
+    assert!(shown.pixels == first.pixels, "the first definition supplies the ink");
+    doc.symbols.pop();
+    doc.symbols.push(duplicate);
+    let last = renderer.render(&doc, W, H, Affine::IDENTITY, &opts);
+    assert!(shown.pixels != last.pixels, "the two definitions differ on the black plate");
+}
+
+#[test]
+fn separation_source_lookup_stops_at_the_only_visible_label() {
+    let mut doc = page(TypeAntiAlias::Crisp, None);
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    let label = layer.children_mut().unwrap().pop().unwrap();
+    let mut children = vec![label];
+    for i in 0..128 {
+        let x = 1000.0 + f64::from(i) * 15.0;
+        let ink = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        children.push(Arc::new(Node::path(doc.alloc_id(), rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), ink)));
+    }
+    let art = Arc::new(Node::group(doc.alloc_id(), children));
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Label".into(), art, dynamic: false });
+    let placement = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Label".into(), xf: Affine::IDENTITY });
+    doc.insert(doc.default_layer(), 0, placement).unwrap();
+
+    let (drawn, reads) = cached_separation_source_reads(&doc);
+    assert_eq!(drawn, 1, "the label is visible");
+    assert!((1..=2).contains(&reads), "{reads} source nodes visited for the first child");
+}
+
+#[test]
+fn separation_generated_text_skips_source_art_searches() {
+    let mut doc = page(TypeAntiAlias::Sharp, None);
+    let label = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().pop().unwrap();
+    let kind = vectorcraft_doc::RepeatKind::Grid {
+        h_spacing: 4.0,
+        v_spacing: 4.0,
+        rows: 1,
+        cols: 4,
+        grid_type: vectorcraft_doc::TileType::Grid,
+        flip_rows: false,
+        flip_cols: false,
+    };
+    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source: vec![label] }));
+    doc.insert(doc.default_layer(), 0, repeat).unwrap();
+    let art = Node::path(doc.alloc_id(), rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Unused".into(), art: Arc::new(art), dynamic: false });
+    let opts =
+        RenderOptions { proof: Some(proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }), ..Default::default() };
+    let mut renderer = Renderer::new();
+    renderer.threads = 0;
+    let start = crate::frame::source_nodes_read();
+    let image = renderer.render(&doc, W, H, Affine::IDENTITY, &opts);
+    assert!(image.pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0 && px[0] < 128), "the repeated text paints the black plate");
+    assert_eq!(crate::frame::source_nodes_read() - start, 0, "generated text has no source ID to look up");
+}
+
+#[test]
+fn separation_pattern_tiles_reuse_source_character_art() {
+    let mut doc = Document::new(f64::from(W), f64::from(H));
+    let count = 24;
+    let labels: Vec<_> = (0..count)
+        .map(|i| {
+            let at = Point::new(4.0 + f64::from(i % 8) * 12.0, 12.0 + f64::from(i / 8) * 13.0);
+            let style = CharStyle { size: 10.0, overprint_fill: i % 2 == 0, ..Default::default() };
+            let text = TextObject::point(at, "H", style);
+            Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text))))
+        })
+        .collect();
+    let mut pattern = PatternDef::new("Labels", labels);
+    pattern.tile = Rect::new(0.0, 0.0, 100.0, 42.0);
+    doc.patterns.push(pattern);
+    let art = Node::path(
+        doc.alloc_id(),
+        rectangle(Rect::new(0.0, 0.0, f64::from(W), f64::from(H))),
+        Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Labels"), Paint::None, 0.0),
+    );
+    doc.insert(doc.default_layer(), 0, art).unwrap();
+    let render = |options: &RenderOptions| {
+        let mut renderer = Renderer::new();
+        renderer.threads = 0;
+        let start = crate::frame::source_nodes_read();
+        let image = renderer.render(&doc, W, H, Affine::IDENTITY, options);
+        (image, crate::frame::source_nodes_read() - start)
+    };
+    let opts =
+        RenderOptions { proof: Some(proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }), ..Default::default() };
+    let (image, reads) = render(&opts);
+    assert!(image.pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0 && px[0] < 128), "the tile paints the black plate");
+    assert!((count as usize..=2 * count as usize).contains(&reads), "one source traversal per tile, got {reads} visits for {count} labels");
+    assert_eq!(render(&RenderOptions::default()).1, 0, "without separation proof the tile needs no source lookups");
+}

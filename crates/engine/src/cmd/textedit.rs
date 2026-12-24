@@ -3,10 +3,12 @@
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
+use unicode_normalization::char::is_combining_mark;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_text::edit;
+use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_text::{FontDb, FontFace, edit};
 
+use super::fonts::font_unavailable;
 use super::menucmds::whole_or;
 use super::stroke::StrokeChange;
 use super::typecmd::refresh_bounds;
@@ -22,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Text",
             [],
             None,
-            "{id, start: byte, end: byte, insert?: string, runs?: [{text, style}], clear?: [id…] (other type objects whose whole text goes in the same edit, as when typing replaces a threaded story that Select All selected)} replace bytes start..end of the plain text (inserted text takes the replaced text's style unless styled `runs` are given) → {id, caret}",
+            "{id, start: byte, end: byte, insert?: string, runs?: [{text, style}], clear?: [id…] (other type objects whose whole text goes in the same edit, as when typing replaces a threaded story that Select All selected), paras?: [{…}…] (the attributes of the paragraphs the inserted text is in, one each, as a saved document's text object has them; default: the paragraph the range starts in and the ones the insertion starts keep its attributes), ruby?: [{start, end, text, position?, align?, sizePercent?, overhang?}…] (the object's ruby after the edit; default: the ruby it has moves with the text)} replace bytes start..end of the plain text (inserted text takes the replaced text's style unless styled `runs` are given) → {id, caret}",
             has_doc,
             edit_range
         ),
@@ -40,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Character",
             [],
             None,
-            "{id? (default: the one selected type object), start?: byte, end?: byte (default: all text), story?: bool = false (all the text of every frame of the threaded story `id` is a frame of, in one undo step; no `start` or `end`), font?, style?, size?: pt 0.1..1296 (outside it: an error), leading?: pt|\"auto\" (on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap to the new leading less the size of the first character changed, within -1296..1296 pt, as text.setStyle), keepLineGap?: bool = false (as text.setStyle), tracking?, kerning?: 1/1000 em|\"auto\"|\"optical\" (the space after each character), kerningBefore?: 1/1000 em -1000..10000 (the space before a character that starts a line by itself: the first character of the text, of a paragraph or after a forced line break; no effect elsewhere; 0 by default), baselineShift?: pt, hScale?: %, vScale?: %, rotation?: deg counter-clockwise (0: upright), fill?: colour|\"none\", stroke?: colour|\"none\" (#rrggbbaa and #rgba are refused in both), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt, strokeOptions?: {weight?, cap?, join?, miterLimit?, align?, dash?, dashOffset?, alignDashes?} (as stroke.set: the character stroke), underline?, strikethrough?, allCaps?: bool, smallCaps?: bool, position?: \"normal\"|\"superscript\"|\"subscript\" (sizes from Document Setup), features?: [\"dlig\", \"-liga\", \"salt=2\", …] (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only; the range is shaped with its word, so a letter's alternate keeps it joined to its neighbours), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\", proportionalMetrics?: bool (full-width glyphs on the font's proportional widths: `palt` in horizontal type, `vpal` in vertical type), tateChuYoko?: bool (Character panel menu › Tate-chu-yoko, with Show East Asian Options: in vertical type those characters stand side by side across one em of the column; kept on the characters and ignored in horizontal type), tcyUpDown?, tcyLeftRight?: pt -1296..1296 (Character panel menu › Tate-chu-yoko Settings: in vertical type a block of tate-chu-yoko characters moves up by a positive Up/Down and down by a negative one, right by a positive Left/Right and left by a negative one, as one piece with the values of its first character; on a vertical path a positive Up/Down moves it toward the path's start and a positive Left/Right to the path's left; 0 by default; automatic digit blocks and horizontal type do not move; neither turns tateChuYoko on), warichu?: bool (Character panel menu › Warichu, with Show East Asian Options: the characters are set at warichuScale percent of their size and stacked on warichuLines lines inside their line, one above the other in horizontal type and side by side in vertical type, the first line above or to the right; a stretch of them is one block with the settings of its first character that stays whole on one line and may run past its end; type on a path sets them at their own size), warichuLines?: 1..6 (default 2), warichuGap?: pt 0..100 (the space between the lines, default 0), warichuScale?: % 10..100 (default 50), warichuAlign?: \"auto\"|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\" (Warichu Settings: how the lines line up along the block, which is as long as its longest line; the justify values spread every line but the last, which is set left, centered or right, or spread with justifyAll; auto, the default, sets them as justifyLeft; left and right are top and bottom in vertical type; none of them turns warichu on), akiLeft?, akiRight?: 1/1000 em 0..1000 (Character panel › Insert Aki Left and Right, with Show East Asian Options: space before and after each character in reading order, on its left and right in left-to-right type, on its right and left in right-to-left type, above and below it in vertical type; a ligature or a letter with its marks takes the values of its first character; line wrapping counts it, alignment keeps it at a line's ends and justification does not stretch or narrow it; 0 by default; a value that is not a number or is outside the range is refused, naming the key), tsume?: % 0..100 (Character panel › Tsume, with Show East Asian Options: the share of the blank space on each side of each character's ink, inside its own width, that is taken away, the glyph keeping its shape; 100 sets the ink edge to edge; a color glyph's ink is its color art or bitmap; a character without ink, such as a space, keeps its width; a ligature or a letter with its marks takes the value of its first character; tracking, kerning and Insert Aki are added after it, and justification keeps it; in vertical type an upright character is measured above and below its ink inside its cell down the column, a character lying on its side along its own width, and a tate-chu-yoko block's characters across the column, the block keeping its one em; 0 by default; a value that is not a number or is outside the range is refused), diacriticHorizontal?, diacriticVertical?: 1/1000 em -1000..1000 (Character panel › Adjust Horizontal and Vertical Diacritic Position, with Show Indic Options: the font's mark glyphs among the characters, those its GDEF table classes as marks such as Arabic harakat and Hebrew points, move right by a positive horizontal value and up by a positive vertical one, relative to their letters, in thousandths of the size; a harakat or Hebrew point styled apart from its letter takes its own values and stays attached to it, and another mark takes its letter's; letters and fonts without mark classes do not move; 0 by default; a value that is not a number or is outside the range is refused, naming the key), standardVerticalRoman?: bool (Character panel menu › Standard Vertical Roman Alignment, with Show East Asian Options: in vertical type those half-width characters, such as Latin letters and digits, stand upright one below the other instead of being rotated; spaces and tate-chu-yoko blocks are not changed; kept on the characters and ignored in horizontal type; off by default), noBreak?: bool (Character panel menu › No Break: these characters stay on one line, including across a space inside the run), kashidas?: bool (Character panel menu › Kashidas: selected characters allow insertion only when both joined neighbors have it on; on by default), charDirection?: \"default\"|\"leftToRight\"|\"rightToLeft\" (Character panel menu › Character Direction: the characters are set left to right or right to left inside their paragraph, as a Unicode bidi embedding; default: as the bidi algorithm sets them), digits?: \"default\"|\"arabic\"|\"hindi\"|\"farsi\"|\"devanagari\"|\"bengali\"|\"gurmukhi\"|\"gujarati\"|\"odia\"|\"tamil\"|\"telugu\"|\"kannada\"|\"malayalam\" (Character panel menu › Digits: the numeral system every digit is drawn in, whatever was typed: Western, Arabic-Indic (hindi), Eastern Arabic-Indic (farsi) or an Indic script's own digits), glyphForm?: \"traditional\"|\"expert\"|\"jis04\"|\"jis90\"|\"jis78\"|\"jis83\"|\"fullWidth\"|\"halfWidth\"|\"thirdWidth\"|\"quarterWidth\"|\"default\" (Glyphs panel menu, with Show East Asian Options: the characters are drawn in that form of the font, the OpenType feature trad, expt, jp04, jp90, jp78, jp83, fwid, hwid, twid or qwid, one form at a time; a character the font has no such glyph for keeps its own; \"default\", Revert To Default Forms, draws the font's default glyphs; a form other than \"default\" takes away the characters' glyph choice (text.setGlyphAlternate); with fullWidth, halfWidth, thirdWidth or quarterWidth, proportionalMetrics is kept but `palt` is not applied, and the font's pair kerning is turned off; another value is refused), fontHeightReference?: \"emBox\"|\"capHeight\"|\"xHeight\"|\"icfBox\" (Character panel › Set Font Height Reference: the height of the font that size measures, the em box by default; with a font that has no such height, or one outside 0.1 to 2 em, the em box), language?: name|tag (Character panel › Language: one of Document Setup's languages by name or BCP 47 tag, case-insensitive, such as \"Turkish\" or \"tr\"; the characters are shaped in it, so the font uses that language's forms (OpenType `locl`); saved as the tag, English: USA, the default, as none; new type takes the document's language), fontAxes?: {\"wght\": 650, …} (Character panel › Variable Font: the setting of each variation axis named, in the axis's units and clamped to its range; null: back to the style's own setting; other axes keep theirs; tags the font has no axis for are left out; a font or style change clears them; text.fontList {family, style} lists the axes), glyphAlternate?: null (takes away the glyph choice text.setGlyphAlternate made on the characters, in the same undo step as the other attributes; any other value is refused)} style a character range (size/leading/baselineShift are document points and hScale includes the object transform; runs are split at the range ends) → {id, runs, warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style)}",
+            "{id? (default: the one selected type object), start?: byte, end?: byte (default: all text), story?: bool = false (all the text of every frame of the threaded story `id` is a frame of, in one undo step; no `start` or `end`), font?, style?, size?: pt 0.1..1296 (outside it: an error), leading?: pt|\"auto\" (on area type with Dynamic Text (Block) on, a leading change sets the frame's line gap to the new leading less the size of the first character changed, within -1296..1296 pt, as text.setStyle), keepLineGap?: bool = false (as text.setStyle), tracking?, kerning?: 1/1000 em|\"auto\"|\"optical\" (the space after each character), kerningBefore?: 1/1000 em -1000..10000 (the space before a character that starts a line by itself: the first character of the text, of a paragraph or after a forced line break; no effect elsewhere; 0 by default), baselineShift?: pt, hScale?: %, vScale?: %, rotation?: deg counter-clockwise (0: upright), fill?: colour|\"none\", stroke?: colour|\"none\" (#rrggbbaa and #rgba are refused in both), keepModel?: bool (fill and stroke, as paint.setFill), strokeWidth?: pt, strokeOptions?: {weight?, cap?, join?, miterLimit?, align?, dash?, dashOffset?, alignDashes?} (as stroke.set: the character stroke), underline?, strikethrough?, allCaps?: bool, smallCaps?: bool, position?: \"normal\"|\"superscript\"|\"subscript\" (sizes from Document Setup), features?: [\"dlig\", \"-liga\", \"salt=2\", …] (swsh, ss01–ss20, salt, titl, pnum, lnum, sups, subs, numr, dnom and aalt take the font's alternate number as `tag=N`, N 0–65535: \"salt=2\" draws the second alternate of each glyph that has one, \"salt\" is \"salt=1\", \"-salt\" and \"salt=0\" are off; \"hkna\" is H or V Style, kana in the font's forms for the writing direction, shaped as `vkna` in vertical type, and \"ital\" is Roman Italics, half-width alphanumerics in the font's italic forms, both on or off only; the range is shaped with its word, so a letter's alternate keeps it joined to its neighbours), featureChanges?: [\"tnum\", \"-onum\", \"salt=2\", …] (OpenType features turned on, or with - off, on top of each character's own, a value replacing the feature's last one; its other features are kept), charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\", proportionalMetrics?: bool (full-width glyphs on the font's proportional widths: `palt` in horizontal type, `vpal` in vertical type), tateChuYoko?: bool (Character panel menu › Tate-chu-yoko, with Show East Asian Options: in vertical type those characters stand side by side across one em of the column; kept on the characters and ignored in horizontal type), tcyUpDown?, tcyLeftRight?: pt -1296..1296 (Character panel menu › Tate-chu-yoko Settings: in vertical type a block of tate-chu-yoko characters moves up by a positive Up/Down and down by a negative one, right by a positive Left/Right and left by a negative one, as one piece with the values of its first character; on a vertical path a positive Up/Down moves it toward the path's start and a positive Left/Right to the path's left; 0 by default; automatic digit blocks and horizontal type do not move; neither turns tateChuYoko on), warichu?: bool (Character panel menu › Warichu, with Show East Asian Options: the characters are set at warichuScale percent of their size and stacked on warichuLines lines inside their line, one above the other in horizontal type and side by side in vertical type, the first line above or to the right; a stretch of them is one block with the settings of its first character that stays whole on one line and may run past its end; type on a path sets them at their own size), warichuLines?: 1..6 (default 2), warichuGap?: pt 0..100 (the space between the lines, default 0), warichuScale?: % 10..100 (default 50), warichuAlign?: \"auto\"|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\" (Warichu Settings: how the lines line up along the block, which is as long as its longest line; the justify values spread every line but the last, which is set left, centered or right, or spread with justifyAll; auto, the default, sets them as justifyLeft; left and right are top and bottom in vertical type; none of them turns warichu on), warichuCharsBefore?, warichuCharsAfter?: 1..10 (default 1; Warichu Settings › Line Breaking Options: the fewest characters a line of the block holds before a break to its next line and after one; a block too short for its warichuLines with them is set on fewer lines), akiLeft?, akiRight?: 1/1000 em 0..1000 (Character panel › Insert Aki Left and Right, with Show East Asian Options: space before and after each character in reading order, on its left and right in left-to-right type, on its right and left in right-to-left type, above and below it in vertical type; a ligature or a letter with its marks takes the values of its first character; line wrapping counts it, alignment keeps it at a line's ends and justification does not stretch or narrow it; 0 by default; a value that is not a number or is outside the range is refused, naming the key), tsume?: % 0..100 (Character panel › Tsume, with Show East Asian Options: the share of the blank space on each side of each character's ink, inside its own width, that is taken away, the glyph keeping its shape; 100 sets the ink edge to edge; a color glyph's ink is its color art or bitmap; a character without ink, such as a space, keeps its width; a ligature or a letter with its marks takes the value of its first character; tracking, kerning and Insert Aki are added after it, and justification keeps it; in vertical type an upright character is measured above and below its ink inside its cell down the column, a character lying on its side along its own width, and a tate-chu-yoko block's characters across the column, the block keeping its one em; 0 by default; a value that is not a number or is outside the range is refused), diacriticHorizontal?, diacriticVertical?: 1/1000 em -1000..1000 (Character panel › Adjust Horizontal and Vertical Diacritic Position, with Show Indic Options: the font's mark glyphs among the characters, those its GDEF table classes as marks such as Arabic harakat and Hebrew points, move right by a positive horizontal value and up by a positive vertical one, relative to their letters, in thousandths of the size; a harakat or Hebrew point styled apart from its letter takes its own values and stays attached to it, and another mark takes its letter's; letters and fonts without mark classes do not move; 0 by default; a value that is not a number or is outside the range is refused, naming the key), standardVerticalRoman?: bool (Character panel menu › Standard Vertical Roman Alignment, with Show East Asian Options: in vertical type those half-width characters, such as Latin letters and digits, stand upright one below the other instead of being rotated; spaces and tate-chu-yoko blocks are not changed; kept on the characters and ignored in horizontal type; off by default), noBreak?: bool (Character panel menu › No Break: these characters stay on one line, including across a space inside the run), kashidas?: bool (Character panel menu › Kashidas: selected characters allow insertion only when both joined neighbors have it on; on by default), charDirection?: \"default\"|\"leftToRight\"|\"rightToLeft\" (Character panel menu › Character Direction: the characters are set left to right or right to left inside their paragraph, as a Unicode bidi embedding; default: as the bidi algorithm sets them), digits?: \"default\"|\"arabic\"|\"hindi\"|\"farsi\"|\"devanagari\"|\"bengali\"|\"gurmukhi\"|\"gujarati\"|\"odia\"|\"tamil\"|\"telugu\"|\"kannada\"|\"malayalam\" (Character panel menu › Digits: the numeral system every digit is drawn in, whatever was typed: Western, Arabic-Indic (hindi), Eastern Arabic-Indic (farsi) or an Indic script's own digits), glyphForm?: \"traditional\"|\"expert\"|\"jis04\"|\"jis90\"|\"jis78\"|\"jis83\"|\"fullWidth\"|\"halfWidth\"|\"thirdWidth\"|\"quarterWidth\"|\"default\" (Glyphs panel menu, with Show East Asian Options: the characters are drawn in that form of the font, the OpenType feature trad, expt, jp04, jp90, jp78, jp83, fwid, hwid, twid or qwid, one form at a time; a character the font has no such glyph for keeps its own; \"default\", Revert To Default Forms, draws the font's default glyphs; a form other than \"default\" takes away the characters' glyph choice (text.setGlyphAlternate); with fullWidth, halfWidth, thirdWidth or quarterWidth, proportionalMetrics is kept but `palt` is not applied, and the font's pair kerning is turned off; another value is refused), fontHeightReference?: \"emBox\"|\"capHeight\"|\"xHeight\"|\"icfBox\" (Character panel › Set Font Height Reference: the height of the font that size measures, the em box by default; with a font that has no such height, or one outside 0.1 to 2 em, the em box), language?: name|tag (Character panel › Language: one of Document Setup's languages by name or BCP 47 tag, case-insensitive, such as \"Turkish\" or \"tr\"; the characters are shaped in it, so the font uses that language's forms (OpenType `locl`); saved as the tag, English: USA, the default, as none; new type takes the document's language), fontAxes?: {\"wght\": 650, …} (Character panel › Variable Font: the setting of each variation axis named, in the axis's units and clamped to its range; null: back to the style's own setting; other axes keep theirs; tags the font has no axis for are left out; a font or style change clears them; text.fontList {family, style} lists the axes), glyphAlternate?: null (takes away the glyph choice text.setGlyphAlternate made on the characters, in the same undo step as the other attributes; any other value is refused)} style a character range (size/leading/baselineShift are document points and hScale includes the object transform; runs are split at the range ends) → {id, runs, warning?: text (the font or style set isn't available: its type is drawn in the fallback font or the family's closest style)}",
             has_doc,
             set_range_style
         ),
@@ -58,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glyphs",
             [],
             None,
-            "{id, start: byte (a character of it), gid: glyph id|null} draw that one character with another glyph of its font as one undo step, what a double-click in the Glyphs panel's Show › Alternates for Current Selection does: gid is one of the glyphs text.glyphAlternates lists for it, a glyph no character maps and no feature reaches whose name is not another letter's (`a.salt` for a), its own default glyph, or null, puts the default glyph back. The text keeps the character, and its other attributes do not change. The choice is saved with the character's style and names the face it was made in (PostScript name and version): set in another font or version, or after the font goes missing, the character takes its default glyph; typed characters take their default glyphs. Choosing the glyph the character already draws is not an edit. An error when the character's font is not available, the glyph is not one of those, or the character's style does not draw it (All Caps, Small Caps, another numeral system) → {id, start, end (the character's bytes), gid (the glyph drawn)}",
+            "{id, start: byte (a character of it), gid: glyph id|null} draw that one character with another glyph of its font as one undo step, what a double-click in the Glyphs panel's Show › Alternates for Current Selection does: gid is one of the glyphs text.glyphAlternates lists for it, a glyph no character maps and no feature reaches whose name is not another letter's (`a.salt` for a), its own default glyph, or null, puts the default glyph back. The text keeps the character, and its other attributes do not change. The choice is saved with the character's style and names the face it was made in (PostScript name and version): set in another font or version, or after the font goes missing, the character takes its default glyph; typed characters take their default glyphs. Choosing the glyph the character already draws is not an edit. An error when the character's font is not available (including any font folder problems), the glyph is not one of those, or the character's style does not draw it (All Caps, Small Caps, another numeral system) → {id, start, end (the character's bytes), gid (the glyph drawn)}",
             has_doc,
             set_glyph_alternate
         ),
@@ -67,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glyphs",
             [],
             None,
-            "{id, start: byte (a character of it)} the alternate glyphs of that character in its font, what the Glyphs panel's Show › Alternates for Current Selection lists: from the font's OpenType GSUB table, the glyphs that single and alternate substitutions put in place of the character's default glyph, `aalt` first, then `salt`, `ss01` to `ss20`, `swsh`, `cv01` to `cv99`, `hist`, `jalt`, `nalt`, `ornm` and `titl`, each glyph once, the default glyph only when `aalt` lists it → {char, font: family, style: style, default: glyph id, chosen: glyph id (the glyph drawn now), alternates: [{gid, feature}]} (empty when the font has none for it; an error when the character's font is not available)",
+            "{id, start: byte (a character of it)} the alternate glyphs of that character in its font, what the Glyphs panel's Show › Alternates for Current Selection lists: from the font's OpenType GSUB table, the glyphs that single and alternate substitutions put in place of the character's default glyph, `aalt` first, then `salt`, `ss01` to `ss20`, `swsh`, `cv01` to `cv99`, `hist`, `jalt`, `nalt`, `ornm` and `titl`, each glyph once, the default glyph only when `aalt` lists it → {char, font: family, style: style, default: glyph id, chosen: glyph id (the glyph drawn now), alternates: [{gid, feature}]} (empty when the font has none for it; an error that includes any font folder problems when the character's font is not available)",
             has_doc,
             glyph_alternates
         ),
@@ -76,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Get Text Range",
             [],
             None,
-            "{id, start?, end?, effective?: bool = false, story?: bool = false (the whole text of the threaded story `id` is a frame of, its frames in thread order; no `start` or `end`)} → {text, runs: [{text, style}], length}; effective uses document-point size/leading/baseline shift and transformed horizontal scale; default returns stored local styles for rich-text copying",
+            "{id, start?, end?, effective?: bool = false, story?: bool = false (the whole text of the threaded story `id` is a frame of, its frames in thread order; no `start` or `end`)} → {text, runs: [{text, style, inline?}], length}; effective takes the type's scale into the runs: size, leading, baseline shift, stroke weight, dashes, contour gradient distance and the raise of an inline graphic are in document points, pattern tiles and placed gradients have the size they are drawn at, and the horizontal scale is the transformed one (under an uneven scale strokes, dashes and contour distances take the square root of the transform's absolute determinant, the geometric mean of the two scales when the type is not sheared; text.setRangeStyle takes stroke weights and dashes at the same scale), and characters with a collapsed transform, or with a length too large for a number at that size, are an error; default returns stored local styles for rich-text copying",
             has_doc,
             get_range
         ),
@@ -85,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area / Path Type",
             [],
             None,
-            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
+            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
             has_doc,
             create_in_path
         ),
@@ -166,7 +168,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Discard Empty Type",
             [],
             None,
-            "{id} remove text object `id` if it has no characters (what the Type tool does with point type it placed when editing ends). When nothing but that text changed since the step that created it, the steps since are dropped instead, leaving no trace in the history → {removed}",
+            "{id} remove text object `id` if it has no characters (what the Type tool does with point type it placed when editing ends). When nothing but that text changed since the step that created it, discard its creation and later undo steps and clear redo → {removed}",
             has_doc,
             discard_empty
         ),
@@ -252,23 +254,23 @@ fn byte_param(p: &Value, k: &str) -> Option<usize> {
     p.get(k).and_then(Value::as_u64).map(index)
 }
 
-/// The byte offset that `p` gives for `k`, or `default` when `p` leaves it out or gives null. Any
+/// The byte offset that `p` gives for `k`, or `default` when `p` leaves it out. Any
 /// other value that is not a whole number of at least 0, such as `"2"`, `-1` or `1.5`, is an error.
 fn offset_or(p: &Value, k: &str, default: usize, cmd: &str) -> Result<usize> {
     Ok(offset_given(p, k, cmd)?.unwrap_or(default))
 }
 
-/// The byte offset that `p` gives for `k`, or `None` when `p` leaves it out or gives null. Any
+/// The byte offset that `p` gives for `k`, or `None` when `p` leaves it out. Any
 /// other value that is not a whole number of at least 0, such as `"2"`, `-1` or `1.5`, is an error.
 fn offset_given(p: &Value, k: &str, cmd: &str) -> Result<Option<usize>> {
-    match p.get(k) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, k) {
+        None => Ok(None),
         Some(_) => Ok(Some(index(whole_or(p, k, 0, cmd)?))),
     }
 }
 
 /// The bytes `start..end` of `p` in text of `len` bytes, clamped and ordered (without them, all of
-/// it). A `start` or `end` that is not a whole number of at least 0 or null, such as `"2"`, `-1`
+/// it). A `start` or `end` that is not a whole number of at least 0, such as `"2"`, `-1`
 /// or `1.5`, is an error.
 fn range_of(p: &Value, len: usize, cmd: &str) -> Result<(usize, usize)> {
     let a = offset_or(p, "start", 0, cmd)?.min(len);
@@ -282,12 +284,40 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
     let t = text_ref(s, id)?;
     let len = edit::runs_len(&t.runs);
     let (a, b) = range_of(p, len, C)?;
-    let styled: Option<Vec<TextRun>> = match p.get("runs") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `runs`: {e}")))?),
+    let plain = t.plain_text();
+    let (a, b) = (edit::floor_char(&plain, a), edit::floor_char(&plain, b));
+    let styled: Option<Vec<TextRun>> = match crate::cmd::given(p, "runs") {
+        None => None,
+        Some(v) => {
+            for run in v.as_array().into_iter().flatten() {
+                // The reader also takes a run or a style as an array of its values, which has no keys to check.
+                if !run.is_object() || run.get("style").is_some_and(|s| !s.is_object()) {
+                    return Err(bad(C, "bad `runs`: each run must be an object {text, style}, with `style` an object"));
+                }
+                if let Some(style) = run.get("style").and_then(Value::as_object) {
+                    CharStyle::check_whole_numbers(style).map_err(|e| bad(C, format!("bad `runs`: {e}")))?;
+                }
+            }
+            Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `runs`: {e}")))?)
+        }
     };
     let insert = text_param(p, "insert", C)?.unwrap_or("").to_string();
     let clear = clear_param(s, p, id, C)?;
+    let paras: Option<Vec<ParaStyle>> = match p.get("paras") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `paras`: {e}")))?),
+    };
+    let ruby: Option<Vec<RubySpan>> = match p.get("ruby") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("bad `ruby`: {e}")))?),
+    };
+    if let Some(given) = paras.as_ref().map(Vec::len) {
+        let breaks = |s: &str| s.bytes().filter(|&b| b == b'\n').count();
+        let paragraphs = 1 + styled.as_ref().map_or_else(|| breaks(&insert), |r| r.iter().map(|r| breaks(&r.text)).sum());
+        if given != paragraphs {
+            return Err(bad(C, format!("`paras` must have one entry for each paragraph the inserted text is in ({paragraphs}), not {given}")));
+        }
+    }
     let caret = s.edit("Typing", |d, _| {
         for other in &clear {
             let t = text_mut(d, *other).ok_or(EngineError::NoNode(*other))?;
@@ -299,18 +329,22 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
         // Paragraph styles follow the edit: a split paragraph's new one continues its style, a
-        // merge keeps the first paragraph's.
-        let inserted: String = match &styled {
-            Some(r) => r.iter().map(|r| r.text.as_str()).collect(),
-            None => insert.clone(),
-        };
-        t.splice_paras(a, b, &inserted);
-        let caret = match &styled {
-            Some(r) => edit::replace_range_styled(&mut t.runs, a, b, r),
-            None => edit::replace_range(&mut t.runs, a, b, &insert),
-        };
-        // Ruby over the edited text moves with it (its ranges are plain-text bytes).
-        t.ruby_after_replace(a, b, inserted.len());
+        // merge keeps the first paragraph's. Ruby over the edited text moves with it (its ranges
+        // are plain-text bytes).
+        let caret = edit::replace_text(t, a, b, &insert, styled.as_deref());
+        if let Some(paras) = paras {
+            let first = t.paragraphs_in(a, a).start;
+            let mut styles = t.paragraph_styles();
+            for (own, mut given) in styles.iter_mut().skip(first).zip(paras) {
+                given.keep_spacing_in_range();
+                *own = given;
+            }
+            t.set_paragraph_styles(styles);
+        }
+        if let Some(ruby) = ruby {
+            t.ruby = ruby;
+            t.normalize_ruby();
+        }
         refresh_bounds(t);
         Ok(caret)
     })?;
@@ -320,8 +354,8 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
 /// The `clear` param of `text.editRange`: other type objects whose text the edit removes, each
 /// once. An error when it is not a list of ids of type objects other than `id`.
 fn clear_param(s: &Session, p: &Value, id: NodeId, c: &str) -> Result<Vec<NodeId>> {
-    let ids = match p.get("clear") {
-        None | Some(Value::Null) => return Ok(vec![]),
+    let ids = match crate::cmd::given(p, "clear") {
+        None => return Ok(vec![]),
         Some(Value::Array(ids)) => ids,
         Some(v) => return Err(bad(c, format!("`clear` must be a list of type object ids, not {v}"))),
     };
@@ -380,19 +414,56 @@ fn get_range(s: &mut Session, p: &Value) -> Result<Value> {
     let (a, b) = range_of(p, len, "text.getRange")?;
     let mut runs = edit::slice_runs(&t.runs, a, b);
     if switch_or(p, "effective", false, "text.getRange")? {
-        for run in &mut runs {
-            run.style = t.effective_char_style(&run.style).ok_or_else(|| bad("text.getRange", "text transform is collapsed or unrepresentable"))?;
-        }
+        runs = effective_runs(&t, runs)?;
     }
     let text: String = runs.iter().map(|r| r.text.as_str()).collect();
     Ok(json!({"text": text, "runs": runs, "length": len}))
+}
+
+/// `runs` of `t` as `text.getRange {effective: true}` reports them: sizes, strokes, paint placement
+/// and the raise of inline graphics at the size `t`'s transform draws them.
+fn effective_runs(t: &TextObject, runs: Vec<TextRun>) -> Result<Vec<TextRun>> {
+    let sizes: Option<Vec<CharStyle>> = runs.iter().map(|r| t.effective_char_style(&r.style)).collect();
+    let sizes = sizes.ok_or_else(|| bad("text.getRange", "text transform is collapsed or unrepresentable"))?;
+    let mut shown = t.fragment_to_document(TypeFragment { runs, ..Default::default() }).runs;
+    // The fragment rounds the sizes. `text.setRangeStyle` divides a size by the scale, which gives the
+    // stored one back more often from the product as it is.
+    for (run, exact) in shown.iter_mut().zip(sizes) {
+        let st = &mut run.style;
+        (st.size, st.leading, st.h_scale) = (exact.size, exact.leading, exact.h_scale);
+        (st.baseline_shift, st.warichu_gap) = (exact.baseline_shift, exact.warichu_gap);
+        (st.tcy_up_down, st.tcy_left_right) = (exact.tcy_up_down, exact.tcy_left_right);
+    }
+    if !shown.iter().all(lengths_finite) {
+        return Err(bad("text.getRange", "a stroke, dash, gradient or pattern length is too large at the size it is drawn at"));
+    }
+    Ok(shown)
+}
+
+/// Whether the lengths and placements of `run`'s strokes, paints and inline graphic are finite:
+/// JSON has no other numbers.
+fn lengths_finite(run: &TextRun) -> bool {
+    let paint_finite = |paint: &Paint| match paint {
+        Paint::Pattern { xf, .. } => xf.is_finite(),
+        Paint::Gradient(g) => {
+            g.geom.as_ref().is_none_or(|v| [Some(v.start), Some(v.end), v.focal].iter().flatten().all(|p| p.is_finite()) && v.aspect.is_finite())
+                && g.freeform.as_ref().is_none_or(|f| f.points.iter().all(|p| p.at.is_finite()))
+                && g.contour().is_none_or(|c| c.distance.is_finite())
+        }
+        Paint::None | Paint::Solid { .. } => true,
+    };
+    let st = &run.style;
+    st.stroke_width.is_finite()
+        && st.stroke_dash.as_ref().is_none_or(|d| d.offset.is_finite() && d.pattern.iter().all(|v| v.is_finite()))
+        && [&st.fill, &st.stroke].into_iter().all(paint_finite)
+        && run.inline.as_ref().is_none_or(|i| i.baseline_shift.is_finite())
 }
 
 /// `text.getRange {id, story: true}`: the whole text of the story `id` is a frame of, its thread's
 /// frames in order (`id` alone when it is in no thread).
 fn get_story(s: &mut Session, p: &Value, id: NodeId) -> Result<Value> {
     const C: &str = "text.getRange";
-    if ["start", "end"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if ["start", "end"].iter().any(|k| super::given(p, k).is_some()) {
         return Err(bad(C, "`story` takes the whole story: give no `start` or `end`"));
     }
     let effective = switch_or(p, "effective", false, C)?;
@@ -401,12 +472,8 @@ fn get_story(s: &mut Session, p: &Value, id: NodeId) -> Result<Value> {
     let mut runs = vec![];
     for f in frames {
         let t = text_ref(s, f)?;
-        for mut run in edit::slice_runs(&t.runs, 0, edit::runs_len(&t.runs)) {
-            if effective {
-                run.style = t.effective_char_style(&run.style).ok_or_else(|| bad(C, "text transform is collapsed or unrepresentable"))?;
-            }
-            runs.push(run);
-        }
+        let frame_runs = edit::slice_runs(&t.runs, 0, edit::runs_len(&t.runs));
+        runs.extend(if effective { effective_runs(&t, frame_runs)? } else { frame_runs });
     }
     let text: String = runs.iter().map(|r| r.text.as_str()).collect();
     let len = text.len();
@@ -466,11 +533,14 @@ pub(crate) struct CharChange {
     tcy_up_down: Option<f64>,
     tcy_left_right: Option<f64>,
     warichu: Option<bool>,
-    /// Warichu Settings › Lines, Line Gap (points), Scale (percent) and Alignment.
+    /// Warichu Settings › Lines, Line Gap (points), Scale (percent), Alignment and Line Breaking
+    /// Options (characters before and after a break).
     warichu_lines: Option<u8>,
     warichu_gap: Option<f64>,
     warichu_scale: Option<f64>,
     warichu_align: Option<vectorcraft_doc::WarichuAlign>,
+    warichu_chars_before: Option<u8>,
+    warichu_chars_after: Option<u8>,
     /// Insert Aki Left and Right, in 1/1000 em.
     aki_left: Option<f64>,
     aki_right: Option<f64>,
@@ -495,7 +565,7 @@ pub(crate) struct CharChange {
 /// inside: Default).
 pub(crate) fn char_direction_param(p: &Value, cmd: &str) -> Result<Option<Option<vectorcraft_doc::ParaDirection>>> {
     use vectorcraft_doc::ParaDirection;
-    let Some(v) = p.get("charDirection").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "charDirection") else { return Ok(None) };
     Ok(Some(match v.as_str() {
         Some("default") => None,
         Some("leftToRight") => Some(ParaDirection::LeftToRight),
@@ -507,7 +577,7 @@ pub(crate) fn char_direction_param(p: &Value, cmd: &str) -> Result<Option<Option
 /// `tcyUpDown` or `tcyLeftRight` (Tate-chu-yoko Settings): a number of points from -1296 to 1296.
 /// Any other value is an error.
 pub(crate) fn tcy_offset_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = (-1296.0, 1296.0);
     if (lo..=hi).contains(&v) { Ok(Some(v)) } else { Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}"))) }
@@ -516,10 +586,21 @@ pub(crate) fn tcy_offset_param(p: &Value, key: &str, cmd: &str) -> Result<Option
 /// `warichuLines` (Warichu Settings › Lines): a whole number within
 /// [`vectorcraft_doc::text::WARICHU_LINES`]. Any other value is an error.
 pub(crate) fn warichu_lines_param(p: &Value, cmd: &str) -> Result<Option<u8>> {
-    let Some(v) = p.get("warichuLines").filter(|v| !v.is_null()) else { return Ok(None) };
-    let range = vectorcraft_doc::text::WARICHU_LINES;
-    let error = || bad(cmd, format!("`warichuLines` must be a whole number from {} to {}", range.start(), range.end()));
-    let n = v.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|n| range.contains(n)).ok_or_else(error)?;
+    whole_param(p, "warichuLines", vectorcraft_doc::text::WARICHU_LINES, cmd)
+}
+
+/// `warichuCharsBefore` or `warichuCharsAfter` (Warichu Settings › Line Breaking Options): a whole
+/// number within [`vectorcraft_doc::text::WARICHU_BREAK_CHARS`]. Any other value is an error.
+pub(crate) fn warichu_break_param(p: &Value, key: &str, cmd: &str) -> Result<Option<u8>> {
+    whole_param(p, key, vectorcraft_doc::text::WARICHU_BREAK_CHARS, cmd)
+}
+
+/// `key`: a whole number within `range`. Any other value is an error naming the key and the range.
+fn whole_param(p: &Value, key: &str, range: std::ops::RangeInclusive<u8>, cmd: &str) -> Result<Option<u8>> {
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
+    let error = || bad(cmd, format!("`{key}` must be a whole number from {} to {}", range.start(), range.end()));
+    // A whole number may be written 3 or 3.0.
+    let n = v.as_f64().and_then(|v| range.clone().find(|n| f64::from(*n) == v)).ok_or_else(error)?;
     Ok(Some(n))
 }
 
@@ -527,7 +608,7 @@ pub(crate) fn warichu_lines_param(p: &Value, cmd: &str) -> Result<Option<u8>> {
 /// [`vectorcraft_doc::text::MAX_WARICHU_GAP`]) or `warichuScale` (Warichu Settings › Scale, percent
 /// within [`vectorcraft_doc::text::WARICHU_SCALE`]). Any other value is an error.
 pub(crate) fn warichu_number_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = match key {
         "warichuScale" => (*vectorcraft_doc::text::WARICHU_SCALE.start(), *vectorcraft_doc::text::WARICHU_SCALE.end()),
@@ -540,7 +621,7 @@ pub(crate) fn warichu_number_param(p: &Value, key: &str, cmd: &str) -> Result<Op
 /// ([`vectorcraft_doc::WarichuAlign::id`]) → the Warichu Settings Alignment.
 pub(crate) fn warichu_align_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::WarichuAlign>> {
     use vectorcraft_doc::WarichuAlign;
-    let Some(v) = p.get("warichuAlign").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "warichuAlign") else { return Ok(None) };
     let Some(a) = v.as_str().and_then(WarichuAlign::from_id) else {
         let ids: Vec<String> = WarichuAlign::ALL.iter().map(|a| format!("\"{}\"", a.id())).collect();
         return Err(bad(cmd, format!("`warichuAlign` must be one of {}", ids.join(", "))));
@@ -551,7 +632,7 @@ pub(crate) fn warichu_align_param(p: &Value, cmd: &str) -> Result<Option<vectorc
 /// `akiLeft` or `akiRight` (Insert Aki Left and Right): a number of thousandths of an em from 0 to
 /// [`vectorcraft_doc::text::MAX_AKI`]. Any other value is an error.
 pub(crate) fn aki_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = (0.0, vectorcraft_doc::text::MAX_AKI);
     if (lo..=hi).contains(&v) { Ok(Some(v)) } else { Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}"))) }
@@ -561,7 +642,7 @@ pub(crate) fn aki_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> 
 /// Position): a number of thousandths of an em within
 /// [`vectorcraft_doc::text::MAX_DIACRITIC_POSITION`] either way. Any other value is an error.
 pub(crate) fn diacritic_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = (-vectorcraft_doc::text::MAX_DIACRITIC_POSITION, vectorcraft_doc::text::MAX_DIACRITIC_POSITION);
     if (lo..=hi).contains(&v) { Ok(Some(v)) } else { Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}"))) }
@@ -571,7 +652,7 @@ pub(crate) fn diacritic_param(p: &Value, key: &str, cmd: &str) -> Result<Option<
 /// an error.
 pub(crate) fn tsume_param(p: &Value, cmd: &str) -> Result<Option<f64>> {
     let key = "tsume";
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let v = v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?;
     let (lo, hi) = (0.0, vectorcraft_doc::text::MAX_TSUME);
     if (lo..=hi).contains(&v) { Ok(Some(v)) } else { Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}"))) }
@@ -583,7 +664,7 @@ pub(crate) fn tsume_param(p: &Value, cmd: &str) -> Result<Option<f64>> {
 /// [`Digits::id`]: vectorcraft_doc::Digits::id
 pub(crate) fn digits_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::Digits>> {
     use vectorcraft_doc::Digits;
-    let Some(v) = p.get("digits").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "digits") else { return Ok(None) };
     let Some(d) = v.as_str().and_then(Digits::from_id) else {
         let ids: Vec<String> = Digits::ALL.iter().map(|d| format!("\"{}\"", d.id())).collect();
         return Err(bad(cmd, format!("`digits` must be one of {}", ids.join(", "))));
@@ -597,7 +678,7 @@ pub(crate) fn digits_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_do
 /// [`GlyphForm::id`]: vectorcraft_doc::GlyphForm::id
 pub(crate) fn glyph_form_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::GlyphForm>> {
     use vectorcraft_doc::GlyphForm;
-    let Some(v) = p.get("glyphForm").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "glyphForm") else { return Ok(None) };
     let Some(f) = v.as_str().and_then(GlyphForm::from_id) else {
         let ids: Vec<String> = GlyphForm::ALL.iter().map(|f| format!("\"{}\"", f.id())).collect();
         return Err(bad(cmd, format!("`glyphForm` must be one of {}", ids.join(", "))));
@@ -608,7 +689,7 @@ pub(crate) fn glyph_form_param(p: &Value, cmd: &str) -> Result<Option<vectorcraf
 /// `language: name|tag` (one of Document Setup's languages, case-insensitive) → the language to
 /// set ([`vectorcraft_doc::CharStyle::language`]: `None` inside for the default).
 pub(crate) fn language_param(p: &Value, cmd: &str) -> Result<Option<Option<String>>> {
-    let Some(v) = p.get("language").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "language") else { return Ok(None) };
     let l = v.as_str().ok_or_else(|| bad(cmd, "`language` must be a language name or tag, such as \"Turkish\" or \"tr\""))?;
     let tag = vectorcraft_doc::setup::char_language(l).map_err(|e| bad(cmd, e))?;
     Ok(Some(tag.map(str::to_string)))
@@ -621,7 +702,7 @@ pub(crate) type AxisChange = std::collections::BTreeMap<String, Option<f64>>;
 /// `fontAxes: {"wght": 650, "wdth": null, …}` → the Variable Font settings to change. A tag is four
 /// printable ASCII characters (`wght`); a value is a number, or null.
 pub(crate) fn font_axes_param(p: &Value, cmd: &str) -> Result<Option<AxisChange>> {
-    let Some(v) = p.get("fontAxes").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "fontAxes") else { return Ok(None) };
     let obj = v.as_object().ok_or_else(|| bad(cmd, "`fontAxes` must be an object of axis tags and values, such as {\"wght\": 650}"))?;
     let mut out = AxisChange::new();
     for (tag, value) in obj {
@@ -671,7 +752,7 @@ pub(crate) fn change_font_axes(st: &mut CharStyle, change: &AxisChange) {
 /// `features: ["dlig", "-liga", "salt=2", …]` → the canonical tag list (differences from the
 /// defaults; `salt=1` is written `salt`, `salt=0` and `-salt` leave it out).
 pub(crate) fn features_param(p: &Value, cmd: &str) -> Result<Option<Vec<String>>> {
-    let Some(v) = p.get("features").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "features") else { return Ok(None) };
     let not_tags = || bad(cmd, "features must be a list of tags");
     let tags: Vec<&str> = v.as_array().ok_or_else(not_tags)?.iter().map(|t| t.as_str().ok_or_else(not_tags)).collect::<Result<_>>()?;
     if let Some(t) = tags.iter().find(|t| !vectorcraft_text::OtFeatures::known_tag(t)) {
@@ -697,7 +778,7 @@ fn feature_name(tag: &str) -> &str {
 /// `featureChanges: ["tnum", "-onum", …]` → the features to turn on (or, with `-`, off) on top of
 /// each character's own, one change for each feature (the last one listed).
 pub(crate) fn feature_changes_param(p: &Value, cmd: &str) -> Result<Option<Vec<String>>> {
-    let Some(v) = p.get("featureChanges").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "featureChanges") else { return Ok(None) };
     let not_tags = || bad(cmd, "featureChanges must be a list of tags");
     let list = v.as_array().ok_or_else(not_tags)?;
     if list.len() > MAX_FEATURE_CHANGES {
@@ -728,6 +809,9 @@ pub(crate) fn change_features(features: &[String], changes: &[String]) -> Vec<St
     if changes.iter().any(|c| c == "liga" || c == "+liga") {
         made.push("liga".into());
     }
+    if features.iter().any(|tag| tag == vectorcraft_text::FILE_DISCRETIONARY_LIGATURE) && changes.iter().any(|tag| tag == "-dlig") {
+        made.push("-dlig".into());
+    }
     let mut kept: Vec<String> = features.iter().filter(|t| !named(t)).cloned().collect();
     if kept.len() + made.len() > vectorcraft_text::MAX_STYLE_FEATURES {
         let read = features.get(..vectorcraft_text::MAX_STYLE_FEATURES).unwrap_or(features);
@@ -746,7 +830,7 @@ pub(crate) fn change_features(features: &[String], changes: &[String]) -> Vec<St
 /// `charAlign: "romanBaseline"|"emBoxTop"|"emBoxCenter"|"emBoxBottom"|"icfTop"|"icfBottom"` (Character Alignment).
 pub(crate) fn char_align_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::CharAlign>> {
     use vectorcraft_doc::CharAlign;
-    let Some(v) = p.get("charAlign").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "charAlign") else { return Ok(None) };
     Ok(Some(match v.as_str() {
         Some("romanBaseline") => CharAlign::RomanBaseline,
         Some("emBoxTop") => CharAlign::EmBoxTop,
@@ -767,7 +851,7 @@ pub(crate) fn char_align_param(p: &Value, cmd: &str) -> Result<Option<vectorcraf
 /// Reference): the height of the font that the font size measures.
 pub(crate) fn font_height_reference_param(p: &Value, cmd: &str) -> Result<Option<vectorcraft_doc::FontHeightReference>> {
     use vectorcraft_doc::FontHeightReference;
-    let Some(v) = p.get("fontHeightReference").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "fontHeightReference") else { return Ok(None) };
     Ok(Some(match v.as_str() {
         Some("emBox") => FontHeightReference::EmBox,
         Some("capHeight") => FontHeightReference::CapHeight,
@@ -778,16 +862,16 @@ pub(crate) fn font_height_reference_param(p: &Value, cmd: &str) -> Result<Option
 }
 
 fn paint_param(p: &Value, k: &str, cmd: &str) -> Result<Option<Paint>> {
-    match p.get(k) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, k) {
+        None => Ok(None),
         Some(Value::String(n)) if n.eq_ignore_ascii_case("none") => Ok(Some(Paint::None)),
         Some(v) => Ok(Some(Paint::solid(color_value(v).ok_or_else(|| bad(cmd, format!("bad {k} colour")))?))),
     }
 }
 
 fn auto_or_num(p: &Value, k: &str, cmd: &str) -> Result<Option<Option<f64>>> {
-    match p.get(k) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, k) {
+        None => Ok(None),
         Some(Value::String(a)) if a.eq_ignore_ascii_case("auto") => Ok(Some(None)),
         Some(v) => Ok(Some(Some(v.as_f64().ok_or_else(|| bad(cmd, format!("{k} must be a number or \"auto\"")))?))),
     }
@@ -815,8 +899,8 @@ impl CharChange {
         let num = |k: &str| p.get(k).and_then(Value::as_f64);
         let (position, small_caps) = super::docsetup::script_params(p, setup, cmd)?;
         let flag = |k: &str| p.get(k).and_then(Value::as_bool);
-        let mut stroke_opts = match p.get("strokeOptions") {
-            None | Some(Value::Null) => StrokeChange::default(),
+        let mut stroke_opts = match crate::cmd::given(p, "strokeOptions") {
+            None => StrokeChange::default(),
             Some(o) if o.is_object() => StrokeChange::parse(o, cmd)?,
             Some(_) => return Err(bad(cmd, "strokeOptions must be an object of stroke.set options")),
         };
@@ -829,8 +913,8 @@ impl CharChange {
             size: num("size").map(|v| super::typecmd::given_type_size(v, cmd)).transpose()?,
             leading: auto_or_num(p, "leading", cmd)?,
             tracking: num("tracking"),
-            kerning: match p.get("kerning") {
-                None | Some(Value::Null) => None,
+            kerning: match crate::cmd::given(p, "kerning") {
+                None => None,
                 // Auto and Optical both clear manual pair values.
                 Some(Value::String(v)) if v.eq_ignore_ascii_case("optical") || v.eq_ignore_ascii_case("auto") => Some(None),
                 Some(v) => Some(Some(v.as_f64().ok_or_else(|| bad(cmd, "kerning must be a number, \"auto\", or \"optical\""))?)),
@@ -868,6 +952,8 @@ impl CharChange {
             warichu_gap: warichu_number_param(p, "warichuGap", cmd)?,
             warichu_scale: warichu_number_param(p, "warichuScale", cmd)?,
             warichu_align: warichu_align_param(p, cmd)?,
+            warichu_chars_before: warichu_break_param(p, "warichuCharsBefore", cmd)?,
+            warichu_chars_after: warichu_break_param(p, "warichuCharsAfter", cmd)?,
             aki_left: aki_param(p, "akiLeft", cmd)?,
             aki_right: aki_param(p, "akiRight", cmd)?,
             tsume: tsume_param(p, cmd)?,
@@ -899,6 +985,11 @@ impl CharChange {
                 *color = super::paint::new_color(s, p, *color);
             }
         }
+    }
+
+    /// Whether the change sets a font family or style.
+    pub(super) fn sets_font(&self) -> bool {
+        self.font.is_some() || self.style.is_some()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -936,6 +1027,8 @@ impl CharChange {
             && self.warichu_gap.is_none()
             && self.warichu_scale.is_none()
             && self.warichu_align.is_none()
+            && self.warichu_chars_before.is_none()
+            && self.warichu_chars_after.is_none()
             && self.aki_left.is_none()
             && self.aki_right.is_none()
             && self.tsume.is_none()
@@ -960,7 +1053,7 @@ impl CharChange {
         self.tcy_left_right = self.tcy_left_right.map(|v| local_type_value(t, v, (-1296.0, 1296.0), false, cmd)).transpose()?;
         self.warichu_gap = self.warichu_gap.map(|v| local_type_value(t, v, (0.0, vectorcraft_doc::text::MAX_WARICHU_GAP), false, cmd)).transpose()?;
         self.h_scale = self.h_scale.map(|v| local_type_value(t, v, (1.0, 10000.0), true, cmd)).transpose()?;
-        self.stroke_scale = Some(vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0));
+        self.stroke_scale = Some(self.stroke_opts.char_scale(t, cmd)?);
         Ok(())
     }
 
@@ -979,6 +1072,7 @@ impl CharChange {
         // Another font: none of the old one's versions or Variable Font settings.
         if self.font.is_some() || self.style.is_some() {
             st.font_version = None;
+            st.font_postscript = None;
             st.font_axes.clear();
         }
         if let Some(v) = &self.font_axes {
@@ -1024,6 +1118,12 @@ impl CharChange {
         }
         if let Some(v) = self.warichu_align {
             st.warichu_align = v;
+        }
+        if let Some(v) = self.warichu_chars_before {
+            st.warichu_chars_before = v;
+        }
+        if let Some(v) = self.warichu_chars_after {
+            st.warichu_chars_after = v;
         }
         if let Some(v) = self.aki_left {
             st.aki_left = v;
@@ -1132,51 +1232,119 @@ impl CharChange {
     }
 }
 
-/// Type › Enable Missing Glyph Protection: after a font change, the characters of `runs` their new
-/// font has no glyph for, but their font `before` the change had, keep that font: its family,
-/// style, version and Variable Font settings. Returns the byte ranges that kept their font, in order.
-pub(crate) fn protect_missing_glyphs(before: &[TextRun], runs: &mut Vec<TextRun>) -> Vec<(usize, usize)> {
-    fn chars(runs: &[TextRun]) -> impl Iterator<Item = (usize, char, &CharStyle)> {
+/// Restores the old font where it covers glyphs the new font lacks, including carried faces.
+/// Keeps letters and their marks together where possible and returns the protected byte ranges.
+pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject) -> Vec<(usize, usize)> {
+    type RunFont<'a> = (&'a CharStyle, Option<&'a FontFace>);
+    fn chars<'a>(runs: &'a [TextRun], file: &'a [Option<std::sync::Arc<FontFace>>]) -> impl Iterator<Item = (usize, char, RunFont<'a>)> {
         runs.iter()
-            .scan(0, |at, r| {
+            .enumerate()
+            .scan(0, move |at, (i, r)| {
                 let start = *at;
                 *at += r.text.len();
-                Some(r.text.char_indices().map(move |(i, c)| (start + i, c, &r.style)))
+                let font = (&r.style, file.get(i).and_then(Option::as_deref));
+                Some(r.text.char_indices().map(move |(i, c)| (start + i, c, font)))
             })
             .flatten()
     }
-    let db = vectorcraft_text::FontDb::global();
+    let db = FontDb::global();
+    let old_file = db.file_faces(before);
+    let new_file = db.file_faces(after);
     let mut faces = std::collections::HashMap::new();
-    let mut covers = |st: &CharStyle, c: char| {
-        let face = faces
-            .entry((st.font_family.clone(), st.font_style.clone(), st.font_version.clone()))
-            .or_insert_with(|| db.face_version(&st.font_family, &st.font_style, st.font_version.as_deref()));
-        face.as_ref().map(|f| f.covers(c))
+    let mut covers = |(st, carried): RunFont<'_>, first: char, drawn: &[char]| {
+        if let Some(face) = carried {
+            return Some(drawn.iter().all(|c| face.covers(*c)));
+        }
+        let part = st.file_font_id.is_none().then(|| db.composite_resolve(&st.font_family, first)).flatten();
+        if let Some((face, _)) = part {
+            return Some(drawn.iter().all(|c| face.covers(*c)));
+        }
+        // Use one lookup per run style while the source and edited runs are borrowed.
+        let face = faces.entry(std::ptr::from_ref(st)).or_insert_with(|| db.style_face(st));
+        face.as_ref().map(|f| drawn.iter().all(|c| f.covers(*c)))
     };
-    // Byte ranges that keep a font (family, style, version and Variable Font settings).
-    let font = |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone(), st.font_axes.clone());
-    let mut keep: Vec<(usize, usize, &CharStyle)> = vec![];
-    for ((at, c, old), (_, _, new)) in chars(before).zip(chars(runs)) {
-        let changed = (&old.font_family, &old.font_style) != (&new.font_family, &new.font_style);
-        if !changed || c.is_whitespace() || c.is_control() || covers(new, c) != Some(false) || covers(old, c) != Some(true) {
+    let runs = &mut after.runs;
+    let text: Vec<_> = chars(&before.runs, &old_file).zip(chars(runs, &new_file)).map(|((at, c, old), (_, _, new))| (at, c, old, new)).collect();
+    let mut rest = text.as_slice();
+    fn key((st, carried): RunFont<'_>) -> (&str, &str, Option<u32>) {
+        (&st.font_family, &st.font_style, carried.map(FontFace::id).or(st.file_font_id))
+    }
+    let same_face = |a: RunFont<'_>, b: RunFont<'_>| key(a) == key(b) && a.0.font_version == b.0.font_version;
+    let same_font = |a: RunFont<'_>, b: RunFont<'_>| {
+        same_face(a, b) && a.0.file_font_id == b.0.file_font_id && a.0.font_postscript == b.0.font_postscript && a.0.font_axes == b.0.font_axes
+    };
+    let is_composite = |(st, carried): RunFont<'_>| carried.is_none() && st.file_font_id.is_none() && db.composite_font(&st.font_family).is_some();
+    let mut keep: Vec<(usize, usize, RunFont<'_>)> = vec![];
+    for (len, capitals) in vectorcraft_text::drawn_clusters(runs) {
+        let earlier = text.get(..text.len() - rest.len()).unwrap_or_default();
+        let (cluster, after) = rest.split_at(len.min(rest.len()));
+        rest = after;
+        let Some(&(cluster_at, first, first_old, first_new)) = cluster.first() else { continue };
+        if cluster.iter().all(|(_, c, old, new)| c.is_whitespace() || c.is_control() || same_face(*old, *new)) {
             continue;
         }
-        let end = at + c.len_utf8();
-        match keep.last_mut() {
-            Some((_, e, st)) if *e == at && font(st) == font(old) => *e = end,
-            _ => keep.push((at, end, old)),
+        // A mark changed on its own joins its letter again when its old font makes their styles
+        // equal, and the letter then chooses the part of a composite font.
+        let letter = (is_combining_mark(first) && is_composite(first_old)).then(|| {
+            let mut restored = first_new.0.clone();
+            restore_font(&mut restored, first_old.0);
+            let mut joined = earlier.iter().rev().take_while(|(.., old, new)| std::ptr::eq(old.0, first_old.0) && *new.0 == restored);
+            joined.find(|(_, c, ..)| !is_combining_mark(*c)).map(|(_, c, ..)| *c)
+        });
+        let old_first = letter.flatten().unwrap_or(first);
+        // Both fonts are checked for the characters drawn after the change: the digit of the
+        // numeral system, and the capitals in All Caps and Small Caps.
+        let drawn = |piece: &[(usize, char, RunFont<'_>, RunFont<'_>)]| -> Vec<char> {
+            let typed: String = piece.iter().map(|(_, c, ..)| *c).collect();
+            let digits = piece.first().map(|(.., new)| new.0.digits).unwrap_or_default();
+            let drawn = vectorcraft_text::drawn_chars(&typed, digits);
+            if capitals { drawn.flat_map(char::to_uppercase).collect() } else { drawn.collect() }
+        };
+        // A composite font can select a different part at the start of each run.
+        let can_join = |first: RunFont<'_>, font: RunFont<'_>| std::ptr::eq(first.0, font.0) || (same_font(first, font) && !is_composite(font));
+        let keep_together = cluster.iter().all(|(_, _, old, new)| can_join(first_old, *old) && can_join(first_new, *new))
+            && covers(first_old, old_first, &drawn(cluster)) == Some(true);
+        // Composite layout splits each run into graphemes independently.
+        let (mut old_start, mut new_start) = ((first_old.0, old_first, cluster_at), (first_new.0, first));
+        for piece in cluster.chunks(if keep_together { len.max(1) } else { 1 }) {
+            let ([(at, c, old, new), ..], [.., (last_at, last, ..)]) = (piece, piece) else { continue };
+            if !std::ptr::eq(old_start.0, old.0) {
+                old_start = (old.0, *c, *at);
+            }
+            if !std::ptr::eq(new_start.0, new.0) {
+                new_start = (new.0, *c);
+            }
+            let blank = piece.iter().all(|(_, c, ..)| c.is_whitespace() || c.is_control());
+            let drawn = drawn(piece);
+            if blank || covers(*new, new_start.1, &drawn) != Some(false) || covers(*old, old_start.1, &drawn) != Some(true) {
+                continue;
+            }
+            // A mark restored on its own to the old composite font can select a different part.
+            if *at != old_start.2 && is_composite(*old) {
+                continue;
+            }
+            let (at, end) = (*at, last_at + last.len_utf8());
+            match keep.last_mut() {
+                Some((_, e, st)) if *e == at && same_font(*st, *old) => *e = end,
+                _ => keep.push((at, end, *old)),
+            }
         }
     }
     let kept = keep.iter().map(|(a, b, _)| (*a, *b)).collect();
-    for (a, b, old) in keep {
-        edit::style_range(runs, a, b, |st| {
-            st.font_family.clone_from(&old.font_family);
-            st.font_style.clone_from(&old.font_style);
-            st.font_version.clone_from(&old.font_version);
-            st.font_axes.clone_from(&old.font_axes);
-        });
+    for (a, b, (old, _)) in keep {
+        edit::style_range(runs, a, b, |st| restore_font(st, old));
     }
     kept
+}
+
+/// Gives `st` the font of `old`, and keeps the rest of its style.
+fn restore_font(st: &mut CharStyle, old: &CharStyle) {
+    st.font_family.clone_from(&old.font_family);
+    st.font_style.clone_from(&old.font_style);
+    st.file_font_id = old.file_font_id;
+    st.font_version.clone_from(&old.font_version);
+    st.font_postscript.clone_from(&old.font_postscript);
+    st.font_axes.clone_from(&old.font_axes);
 }
 
 /// The runs of `runs` from byte `a` to `b`, leaving out the ranges `kept` (in order) that Missing
@@ -1205,7 +1373,7 @@ pub(crate) fn unprotected_runs(runs: &[TextRun], a: usize, b: usize, kept: &[(us
 fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.setRangeStyle";
     // The type object given, else the one selected (#785).
-    let id = match p.get("id").filter(|v| !v.is_null()) {
+    let id = match crate::cmd::given(p, "id") {
         Some(v) => v.as_u64().map(NodeId).ok_or_else(|| bad(C, format!("`id` must be an object id, not {v}")))?,
         None => match super::typecmd::text_targets(s, &json!({}), C)?.as_slice() {
             [one] => *one,
@@ -1214,7 +1382,7 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let story = switch_or(p, "story", false, C)?;
     let keep_line_gap = switch_or(p, "keepLineGap", false, C)?;
-    if story && ["start", "end"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if story && ["start", "end"].iter().any(|k| super::given(p, k).is_some()) {
         return Err(bad(C, "`story` styles the whole story: give no `start` or `end`"));
     }
     let frames = match super::threads::story_of(&s.doc()?.doc, id) {
@@ -1239,7 +1407,9 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     let protect = s.prefs.missing_glyph_protection && sets_font;
     // The fonts the styled characters are set in, for the warning.
     let mut set = std::collections::BTreeSet::new();
-    let n = s.edit("Character", |d, _| {
+    let styled: Vec<NodeId> = parts.iter().map(|(f, ..)| *f).collect();
+    // Attributes the characters already have are no undo step.
+    let n = super::typecmd::edit_if_nodes_changed(s, "Character", &styled, |d| {
         let mut n = 0;
         for (f, change, a, b) in &parts {
             let (a, b) = (*a, *b);
@@ -1249,9 +1419,9 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
                 n = if *f == id { t.runs.len() } else { n };
                 continue;
             }
-            let before = protect.then(|| t.runs.clone());
-            edit::style_range(&mut t.runs, a, b, |st| change.apply(st));
-            let kept = before.map(|before| protect_missing_glyphs(&before, &mut t.runs)).unwrap_or_default();
+            let before = protect.then(|| t.clone());
+            edit::restyle_range(&mut t.runs, a, b, |st| change.apply(st));
+            let kept = before.map(|before| protect_missing_glyphs(&before, t)).unwrap_or_default();
             if sets_font {
                 // Empty text has one run, which the empty range styles. Characters that kept their font aren't the command's.
                 let styled = if a == b { t.runs.clone() } else { unprotected_runs(&t.runs, a, b, &kept) };
@@ -1264,7 +1434,7 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
             }
             n = if *f == id { t.runs.len() } else { n };
         }
-        Ok(n)
+        Ok((n, false))
     })?;
     let mut out = json!({"id": id.0, "runs": n});
     if let Some(w) = super::fonts::set_font_warning(set) {
@@ -1278,7 +1448,8 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The em a laid-out glyph's kerning and tracking are measured in, in text space: the size it
 /// was shaped at (superscript, small caps and Shrink Text to Fit included), in horizontal type
-/// as its Horizontal Scale draws it ([`vectorcraft_text::spacing_scale`]).
+/// as its Horizontal Scale draws it ([`vectorcraft_text::spacing_scale`]), and standing upright in
+/// vertical type as its Vertical Scale does ([`vectorcraft_text::upright_spacing_scale`]).
 fn glyph_em(db: &vectorcraft_text::FontDb, t: &TextObject, g: &vectorcraft_text::PositionedGlyph) -> Option<f64> {
     let face = db.face_by_id(g.font_id)?;
     let runs = edit::slice_runs(&t.runs, g.byte, g.byte + g.len);
@@ -1286,7 +1457,8 @@ fn glyph_em(db: &vectorcraft_text::FontDb, t: &TextObject, g: &vectorcraft_text:
     // The glyph's own scale takes in the Horizontal Scale.
     let h_scale = style.h_scale / 100.0;
     let [a, b, ..] = g.xf.as_coeffs();
-    Some(a.hypot(b) * face.units_per_em() / h_scale * vectorcraft_text::spacing_scale(style, t.vertical)).filter(|em| em.is_finite() && *em > 0.0)
+    let spacing = if g.upright { vectorcraft_text::upright_spacing_scale(style) } else { vectorcraft_text::spacing_scale(style, t.vertical) };
+    Some(a.hypot(b) * face.units_per_em() / h_scale * spacing).filter(|em| em.is_finite() && *em > 0.0)
 }
 
 /// The current pair correction in thousandths of an em, including an automatic correction.
@@ -1340,7 +1512,7 @@ fn glyph_target(t: &TextObject, p: &Value, c: &str) -> Result<(char, std::ops::R
                 Some((face, m)) => (m != vectorcraft_text::FontMatch::Missing).then_some(face),
                 None => db.style_face(&run.style).filter(|_| db.has_family(&run.style.font_family)),
             };
-            let face = face.ok_or_else(|| bad(c, format!("the font {} is not available", run.style.font_family)))?;
+            let face = face.ok_or_else(|| font_unavailable(c, format!("the font {} is not available", run.style.font_family)))?;
             return Ok((ch, start..start + ch.len_utf8(), face));
         }
         at = end;
@@ -1569,22 +1741,22 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.touchType";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
     let start = offset_given(p, "start", C)?.ok_or_else(|| bad(C, "missing `start` (the byte offset of a character)"))?;
-    if !["dx", "dy", "hScale", "vScale", "rotation"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if !["dx", "dy", "hScale", "vScale", "rotation"].iter().any(|k| super::given(p, k).is_some()) {
         return Err(bad(C, "nothing to change: give dx, dy, hScale, vScale or rotation"));
     }
-    let num = |k: &str| match p.get(k) {
-        None | Some(Value::Null) => Ok(0.0),
+    let num = |k: &str| match crate::cmd::given(p, k) {
+        None => Ok(0.0),
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(C, format!("`{k}` must be a number"))),
     };
     let (dx, dy) = (num("dx")?, num("dy")?);
-    let look = json!({"hScale": p.get("hScale"), "vScale": p.get("vScale"), "rotation": p.get("rotation")});
+    let look = super::passed_on(p, &["hScale", "vScale", "rotation"]);
     let mut change = CharChange::parse(&look, C, &s.doc()?.doc.setup)?;
     let t = text_ref(s, id)?;
     change.localize(&t, C)?;
     let points = t.style_scale().ok_or_else(|| bad(C, "text transform is collapsed or unrepresentable"))?.points;
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let holds = |g: &&vectorcraft_text::PositionedGlyph| g.byte <= start && start < g.byte + g.len;
-    lay.glyphs.iter().find(holds).ok_or_else(|| bad(C, format!("no character at byte {start}")))?;
+    let first = lay.glyphs.iter().find(holds).ok_or_else(|| bad(C, format!("no character at byte {start}")))?;
     // A character before an open path's start is not drawn; one whose glyphs straddle the start
     // is changed by its first drawn glyph.
     let g = lay
@@ -1609,7 +1781,8 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     let prev = lay.glyphs.iter().find(|h| h.line == g.line && h.len > 0 && h.byte + h.len == a && h.rtl == g.rtl);
     let pr = prev.map(|h| (h.byte, h.byte + h.len));
     let db = vectorcraft_text::FontDb::global();
-    let em = glyph_em(db, &t, g).ok_or_else(|| bad(C, "the character's size can't be measured"))?;
+    // A combining mark has no cell of its own in vertical type: the letter it is set on has the em.
+    let em = glyph_em(db, &t, first).ok_or_else(|| bad(C, "the character's size can't be measured"))?;
     let em_prev = match prev {
         Some(h) => Some(glyph_em(db, &t, h).ok_or_else(|| bad(C, "the character's size can't be measured"))?),
         None if dx != 0.0 => return Err(bad(C, "the first character of a line has no character before it to kern: it moves only up and down (dy)")),
@@ -1694,7 +1867,7 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Scaling or rotation in the same call may intentionally turn the glyph's font placement
     // about its pen. Keep that change while compensating placement lost to manual kerning.
-    let intrinsic_delta = if drawn_move && ["hScale", "vScale", "rotation"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null())) {
+    let intrinsic_delta = if drawn_move && ["hScale", "vScale", "rotation"].iter().any(|key| super::given(p, key).is_some()) {
         let mut trial = t.clone();
         touch(&mut trial, None, None, 0.0);
         let l = vectorcraft_text::layout(db, &trial);
@@ -1825,15 +1998,15 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
     super::color_param(p, "color", C)?;
     let style = super::create::new_type_style(s, p, C)?;
     let text = text_param(p, "text", C)?.unwrap_or("").to_string();
-    let at = match p.get("at").filter(|v| !v.is_null()) {
+    let at = match crate::cmd::given(p, "at") {
         None => None,
         Some(v) => Some(finite_numbers::<2>(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be a point: [x, y]"))?),
     };
-    let start = match at {
-        Some(at) if on_path => craft_geom::ArcPath::new(path).fraction_at(at).unwrap_or(0.0),
-        _ => 0.0,
-    };
-    let kind = if on_path { TextKind::OnPath { path: path.clone(), start, end: None } } else { TextKind::Area { frame: path.clone() } };
+    let flip = switch_or(p, "flip", false, C)?;
+    if flip && !on_path {
+        return Err(bad(C, "`flip` is for type along a path: it needs `mode` onPath"));
+    }
+    let kind = if on_path { TextKind::OnPath { path: path.clone(), start: 0.0, end: None } } else { TextKind::Area { frame: path.clone() } };
     let mut t = TextObject {
         vertical: switch_or(p, "vertical", false, C)?,
         kind,
@@ -1857,10 +2030,18 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         list_count: 0,
         file_fonts: None,
         list_level_counts: Vec::new(),
+        type_path_paint: None,
         cached_bounds: None,
         cached_baselines: Vec::new(),
         cached_ink: None,
     };
+    // The type starts at the point of the path nearest `at` as the path runs, flipped or not.
+    if flip {
+        t.flip_on_path();
+    }
+    if let (Some(at), TextKind::OnPath { path, start, .. }) = (at, &mut t.kind) {
+        *start = craft_geom::ArcPath::new(path).fraction_at(at).unwrap_or(0.0);
+    }
     super::create::new_type_alignment(s, p, C, &mut t)?;
     if !on_path {
         super::create::new_area_fit(s, p, C, &mut t)?;
@@ -1898,7 +2079,7 @@ enum Step {
 }
 
 /// The Type tool's selected text while it edits (its typing session ends first: one undo step,
-/// with typing that Real-time Drawing off left unapplied applied first).
+/// with typing that isn't in the document yet applied first).
 pub(crate) fn editing_range(s: &mut Session) -> Result<Option<(NodeId, usize, usize)>> {
     let Some(range) = selected_range(s) else { return Ok(None) };
     if super::edit::typing_in_progress(s) {
@@ -1911,20 +2092,31 @@ pub(crate) fn editing_range(s: &mut Session) -> Result<Option<(NodeId, usize, us
 /// The Type tool's selected text while it edits, as [`editing_range`] reads it, with its typing
 /// session left running.
 pub(crate) fn selected_range(s: &Session) -> Option<(NodeId, usize, usize)> {
+    selection_scope(s).map(|(id, start, end, _)| (id, start, end))
+}
+
+/// The current character range, with the flag for Select All across a threaded story. None when an
+/// earlier step of a batch took the edited type out of the selection: the tool ends the edit when the
+/// batch ends. Type that is no longer in the document is still named, so a reader can report it.
+pub(crate) fn selection_scope(s: &Session) -> Option<(NodeId, usize, usize, bool)> {
+    if !s.tool_has_text_selection() {
+        return None;
+    }
     let o = s.tool_options();
     let id = o.get("editing").and_then(Value::as_u64).map(NodeId)?;
+    let st = s.active()?;
+    if st.doc.node(id).is_some() && !std::iter::successors(Some(id), |id| st.doc.parent_of(*id)).any(|id| st.selection.contains(id)) {
+        return None;
+    }
     let at = |k: &str| byte_param(&o, k).unwrap_or(0);
-    Some((id, at("start"), at("end")))
+    let story = o.get("story").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty());
+    Some((id, at("start"), at("end"), story))
 }
 
 /// The frames of the story whose whole text the Type tool has selected after Select All in a
 /// frame of threaded text, in thread order; empty when its selection is in one type object.
 pub(crate) fn editing_story(s: &Session) -> Vec<NodeId> {
-    let o = s.tool_options();
-    let Some(id) = o.get("editing").and_then(Value::as_u64).map(NodeId) else { return vec![] };
-    if !o.get("story").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty()) {
-        return vec![];
-    }
+    let Some((id, _, _, true)) = selection_scope(s) else { return vec![] };
     s.active().map(|st| super::threads::story_of(&st.doc, id)).unwrap_or_default()
 }
 
@@ -1946,7 +2138,7 @@ pub(crate) fn type_ranges(s: &mut Session, p: &Value, c: &str, at_caret: impl Fn
         }
         Some(id) => vec![(id, Some(range_of(p, edit::runs_len(&text_ref(s, id)?.runs), c)?))],
         None => {
-            let editing = editing_range(s)?.filter(|_| p.get("ids").filter(|v| !v.is_null()).is_none());
+            let editing = editing_range(s)?.filter(|_| crate::cmd::given(p, "ids").is_none());
             let story = if editing.is_some() { editing_story(s) } else { vec![] };
             match editing {
                 // Select All in threaded text: every frame's text.
@@ -2177,6 +2369,7 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
             list_count: 0,
             file_fonts: None,
             list_level_counts: Vec::new(),
+            type_path_paint: None,
             cached_bounds: None,
             cached_baselines: Vec::new(),
             cached_ink: None,
@@ -2234,18 +2427,24 @@ fn discard_empty(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"removed": false}));
     }
     // The newest step whose document lacks the text created it: when the document now is that one
-    // plus the text (and its id), roll back to it without a trace.
+    // plus the text (and its id), roll back to it without a trace. Intervening identity edits
+    // keep their history even when the palette's final values match the earlier snapshot.
     let st = s.doc_mut()?;
     if st.interaction.is_none()
         && let Some(k) = st.history.undo.iter().rposition(|e| e.doc.node_uncached(id).is_none())
         && let Some(created) = st.history.undo.get(k)
+        && st.history.undo[k..].iter().all(|e| e.swatch_edits.is_empty())
     {
         let mut now = (*st.doc).clone();
         let mut before = (*created.doc).clone();
         before.alloc_id();
         if now.remove(id).is_ok() && now == before {
+            let previous_next_id = st.doc.peek_next_id();
             st.doc = created.doc.clone();
+            st.take_freed_svg_source_targets(previous_next_id);
             st.history.undo.truncate(k);
+            st.history.clear_redo(None);
+            st.prune_bookmarks();
             st.selection.prune(&st.doc);
             super::globaledit::follow_history(st);
             st.revision += 1;

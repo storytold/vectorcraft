@@ -19,6 +19,7 @@
     <string>es</string>
     <string>fi</string>
     <string>fr</string>
+    <string>he</string>
     <string>hu</string>
     <string>id</string>
     <string>it</string>
@@ -121,6 +122,12 @@
     <dict>
       <key>CFBundleTypeName</key><string>Affinity</string>
       <key>CFBundleTypeExtensions</key><array><string>af</string><string>afdesign</string><string>afpub</string></array>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>FreeHand</string>
+      <key>CFBundleTypeExtensions</key><array><string>fh</string><string>fh3</string><string>fh4</string><string>fh5</string><string>fh7</string><string>fh8</string><string>fh9</string><string>fh10</string><string>fh11</string><string>ft8</string><string>ft9</string><string>ft10</string><string>ft11</string></array>
       <key>CFBundleTypeRole</key><string>Viewer</string>
       <key>LSHandlerRank</key><string>Alternate</string>
     </dict>

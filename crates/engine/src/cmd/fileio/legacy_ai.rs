@@ -11,27 +11,30 @@
 //! editable layers are what this format is saved for. Transparent objects are written opaque (a
 //! warning says so).
 //!
-//! Images are the exception (`transparentImages`): an image with see-through pixels, opacity or a
-//! blending mode written opaque is a box hiding the art under it (version 7 images have no alpha
-//! channel, §8.1). With `flatten` (the default) each becomes an opaque image of itself and the art
-//! under it, rendered from the document as it is, clipped to the area where it changes what shows
-//! (a smooth outline of its rendered pixels, not a staircase of them);
-//! the art under it stays as it was. An image in a group with opacity or a blending mode is
-//! flattened the same way, and a pattern fill that paints a transparent image (see-through
-//! pixels, or opacity or a blending mode on the image, the fill, the shape or a group it is in) is
-//! expanded into its tiles first so its images flatten too. With `omit` the images with
-//! see-through pixels, opacity or a blending mode of their own are left out, and pattern fills stay
-//! as the writer draws them (their tiles opaque over white). A colorized image is flattened or
-//! left out the same way, unless its pixels are all black or white: the writer writes that one as
-//! a 1-bit image mask in its color, which keeps its white pixels clear. An image that can't be decoded is
-//! missing from the images that flattening and expanding raster effects draw, and the warnings
-//! then carry the raster exports' note once.
+//! Images are the exception (`transparentImages`): an image with see-through pixels, an enabled
+//! opacity mask, opacity or a blending mode written opaque is a box hiding the art under it
+//! (version 7 images have no alpha channel, §8.1). With `flatten` (the default) each becomes an
+//! opaque image of itself and the art under it, rendered from the document as it is, clipped to
+//! the area where it changes what shows (a smooth outline of its rendered pixels, not a staircase
+//! of them); the art under it stays as it was. An image in a group with an enabled opacity mask,
+//! opacity or a blending mode is flattened the same way, and a pattern fill that paints a
+//! transparent image (see-through pixels, or opacity or a blending mode on the image, the fill,
+//! the shape or a group it is in) is expanded into its tiles first so its images flatten too.
+//! With `omit` the images with see-through pixels, an enabled opacity mask, opacity or a blending
+//! mode of their own are left out, and pattern fills stay as the writer draws them (their tiles
+//! opaque over white). A black-and-white image colorized with clear white pixels and no other
+//! transparency is written as a 1-bit mask in its color. Other images with clear white pixels follow the
+//! transparency policy. Opaque colorized images can be written directly when they have no other
+//! transparency. An image that can't be decoded is missing from the images that flattening and
+//! expanding raster effects draw, and the warnings then carry the raster exports' note once.
 //!
 //! The format can't hide objects, only layers (`hiddenObjects`): with `layer` (the default) each
 //! layer's hidden objects go to a hidden layer of their own just above it, with `omit` they are
 //! left out, with `visible` they show where they are. Type is written as text the format's reader
-//! lays out again, in the fonts it names; `outlineText` writes its outlines instead (as type that
-//! 8-bit text can't hold and type with rotated characters always are).
+//! lays out again, in the fonts it names; `outlineText` writes its outlines instead. Type that
+//! text strings can't hold (characters outside Windows-1252 and the Japanese encoding, Japanese
+//! characters in a font without kana or without their glyphs, vertical type, ruby, inline graphics,
+//! gradient or pattern fills) and type with rotated characters are always outlines.
 
 use std::sync::Arc;
 
@@ -43,20 +46,51 @@ use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 use super::super::{Affine, EngineError, NodeId, Result, bad};
 use super::{ArtboardPick, Encoded, Format};
 
-/// Does `p` ask a save in `f` for a legacy `.ai` file of version 7 (`aiVersion: "7"`)? An unknown
-/// version is an error, and so is version 7 for a `.ait` template, which is never a legacy file.
-pub(super) fn wanted(cmd: &str, f: &Format, p: &Value) -> Result<bool> {
-    let legacy = match p.get("aiVersion") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(v)) if v.trim().is_empty() || v.eq_ignore_ascii_case("pdf") => false,
-        Some(Value::String(v)) if v.trim() == "7" => true,
-        Some(Value::Number(n)) if n.as_f64() == Some(7.0) => true,
-        Some(v) => return Err(bad(cmd, format!("aiVersion {v}: \"pdf\" (PDF-compatible, the default) or \"7\" (legacy .ai, version 7)"))),
+/// The versions `aiVersion` names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Version {
+    /// `"pdf"`, the default: PDF-compatible, with the newest editing data.
+    Pdf,
+    /// `"14"`: PDF-compatible, with the editing data of version 14 files.
+    V14,
+    /// `"7"`: a legacy file.
+    V7,
+}
+
+/// The version `p` asks a save in `f` for. An unknown version is an error, and so is an older one
+/// for a `.ait` template.
+fn version(cmd: &str, f: &Format, p: &Value) -> Result<Version> {
+    let version = match p.get("aiVersion") {
+        None | Some(Value::Null) => Version::Pdf,
+        Some(Value::String(v)) if v.trim().is_empty() || v.eq_ignore_ascii_case("pdf") => Version::Pdf,
+        Some(Value::String(v)) if v.trim() == "14" => Version::V14,
+        Some(Value::Number(n)) if n.as_f64() == Some(14.0) => Version::V14,
+        Some(Value::String(v)) if v.trim() == "7" => Version::V7,
+        Some(Value::Number(n)) if n.as_f64() == Some(7.0) => Version::V7,
+        Some(v) => {
+            return Err(bad(
+                cmd,
+                format!("aiVersion {v}: \"pdf\" (PDF-compatible, the default), \"14\" (PDF-compatible, version 14) or \"7\" (legacy .ai, version 7)"),
+            ));
+        }
     };
-    if legacy && f.id == "ait" {
-        return Err(bad(cmd, "aiVersion 7 writes legacy .ai files, not .ait templates"));
+    match version {
+        Version::V7 if f.id == "ait" => Err(bad(cmd, "aiVersion 7 writes legacy .ai files, not .ait templates")),
+        Version::V14 if f.id == "ait" => Err(bad(cmd, "aiVersion 14 writes .ai files, not .ait templates")),
+        version => Ok(version),
     }
-    Ok(legacy)
+}
+
+/// Does `p` ask a save in `f` for a legacy `.ai` file of version 7 (`aiVersion: "7"`)? An unknown
+/// version is an error, and so is an older one for a `.ait` template ([`version`]).
+pub(super) fn wanted(cmd: &str, f: &Format, p: &Value) -> Result<bool> {
+    Ok(version(cmd, f, p)? == Version::V7)
+}
+
+/// The form of the editing data that a PDF-compatible save in `f` with options `p` carries for
+/// other apps: version 14's with `aiVersion: "14"`, else the newest.
+pub(super) fn editing_version(cmd: &str, f: &Format, p: &Value) -> Result<vectorcraft_eps::AiVersion> {
+    Ok(if version(cmd, f, p)? == Version::V14 { vectorcraft_eps::AiVersion::V14 } else { vectorcraft_eps::AiVersion::Current })
 }
 
 /// `f` (the `.ai` format, whose label names the PDF-compatible file) named, in its errors, as the
@@ -116,14 +150,15 @@ fn see_through(cmd: &str, p: &Value) -> Result<SeeThrough> {
 
 /// What the format loses against a VectorCraft document, reported with every save.
 const FIDELITY: &str = "a legacy .ai (version 7) keeps layers, groups, compound paths, clipping groups, type, colours, gradients and images, not the rest: save as VectorCraft to keep everything editable";
-const FLATTENED: &str =
-    "transparent images (see-through pixels, opacity or a blending mode) are flattened with the art under them into opaque images";
-const OMITTED: &str = "transparent images (see-through pixels, opacity or a blending mode) are left out";
+const FLATTENED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are flattened with the art under them into opaque images";
+const OMITTED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are left out";
 const SEPARATE: &str = "legacy .ai files have one artboard: each artboard is saved to a file of its own";
 
-/// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
-/// `range`; default all).
-pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+pub(super) fn check_save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<()> {
+    save_options(cmd, f, doc, p).map(drop)
+}
+
+fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(SeeThrough, vectorcraft_eps::HiddenObjects, bool, Vec<usize>)> {
     let n = doc.artboards.len();
     if n == 0 {
         return Err(bad(cmd, "the document has no artboard"));
@@ -132,18 +167,46 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     let (hidden, outline_text) = (hidden_objects(cmd, p)?, outline_text(cmd, p)?);
     let picked: ArtboardPick = super::encode::options(&named(f), p)?;
     let boards = picked.resolve(n).map_err(|e| bad(cmd, e))?.unwrap_or_else(|| (0..n).collect());
+    Ok((mode, hidden, outline_text, boards))
+}
+
+/// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
+/// `range`; default all).
+pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
+    use super::super::rasterfx::rasterize_band_warning;
+    use vectorcraft_render::addons::halftone::uncut_strokes;
+
+    let (mode, hidden, outline_text, boards) = save_options(cmd, f, doc, p)?;
     let mut enc = Encoded { warnings: vec![FIDELITY.to_string()], ..Encoded::default() };
     if boards.len() > 1 {
         enc.warnings.push(SEPARATE.to_string());
     }
     let created = vectorcraft_doc::metadata::output_time();
     let failed = vectorcraft_render::decode_failures();
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let mut uncut = None;
     for b in boards {
+        let uncut_before = uncut_strokes();
         let one = super::save::artboard_doc(doc, b);
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
-        let mut d = full.into_owned();
-        if expand_appearances(&mut d) {
+        let _reads = full.use_prepared_placed_reads();
+        let source = full.into_owned();
+        let mut d = source.clone();
+        let (raster, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d));
+        if raster.left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::RASTER_EFFECTS_LEFT);
+        }
+        if raster.strokes_left > 0 {
+            note(&mut enc.warnings, super::super::effectcmd::STROKES_LEFT);
+        }
+        if raster.patterns_left > 0 {
+            note(&mut enc.warnings, super::super::effectcmd::PATTERNS_LEFT);
+        }
+        if raster.effects_left > 0 {
+            note(&mut enc.warnings, super::super::effectcmd::EFFECTS_LEFT);
+        }
+        if fallback {
+            note(&mut enc.warnings, vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES);
         }
         if mode == SeeThrough::Flatten {
             expand_image_patterns(&mut d)?;
@@ -168,18 +231,65 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         }
         enc.add_setting_notes(out.setting_notes);
         enc.files.push((Some(b), out.bytes));
+        uncut = written_strokes_warning(source, hidden, uncut_before).or(uncut);
     }
     // Expanding raster effects and flattening images draw the art, and an image the renderer
     // couldn't decode drew nothing there.
     if let Some(w) = super::super::rasterfx::undecoded_warning(failed) {
         note(&mut enc.warnings, w);
     }
+    for w in rasterize_band_warning(band_fallbacks).into_iter().chain(uncut) {
+        note(&mut enc.warnings, w);
+    }
     Ok(enc)
 }
 
-/// Expand Appearance of every layer's art whose appearance the format can't hold. Returns whether
-/// objects kept raster effects whose images would go past Expand Appearance's limits.
-fn expand_appearances(d: &mut Document) -> bool {
+/// The warning for white strokes left in halftone dots since the count was `before`, in the art of
+/// `d` that its file holds. Expanding appearances also makes the dots of the hidden objects that
+/// `hidden` leaves out and of the objects at opacity 0.
+fn written_strokes_warning(mut d: Document, hidden: vectorcraft_eps::HiddenObjects, before: u64) -> Option<&'static str> {
+    super::super::rasterfx::uncut_strokes_warning(before)?;
+    let omit = matches!(hidden, vectorcraft_eps::HiddenObjects::Omit);
+    d.layers.retain(|l| paints(l));
+    for layer in &mut d.layers {
+        // A hidden layer is written with the hidden objects in it.
+        let omit = omit && layer.visible;
+        drop_unwritten(Arc::make_mut(layer), omit, false);
+    }
+    super::export::uncut_strokes_warning_over(&d, &[], super::export::HiddenArtwork::Included, before)
+}
+
+/// Whether `n` is not at opacity 0, where the writer leaves it out.
+fn paints(n: &Node) -> bool {
+    n.opacity > 0.0
+}
+
+/// Take the members the writer leaves out ([`paints`], and hidden ones with `omit`) out of layer or
+/// group `n`. The fills, strokes and effects of a layer or group (`n`'s own, or with `shaping` those
+/// of one around it) can take in the shapes of members at opacity 0, which stay then.
+fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool) {
+    let shaping = shaping || !n.appearance.items.is_empty() || !n.appearance.effects.is_empty();
+    let clips = n.clips();
+    let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &mut n.kind else { return };
+    let mut at = 0;
+    children.retain(|c| {
+        // The clipping path always stays first.
+        let clipping = clips && at == 0;
+        at += 1;
+        clipping || ((shaping || paints(c)) && (c.visible || !omit))
+    });
+    // One that paints nothing in the file still clips.
+    if let Some(clip) = children.first_mut().filter(|c| clips && (!c.visible && omit || !paints(c))) {
+        super::export::keep_clip_outline(Arc::make_mut(clip));
+    }
+    for c in children {
+        drop_unwritten(Arc::make_mut(c), omit, shaping);
+    }
+}
+
+/// Expand Appearance of every layer's art whose appearance the format can't hold.
+/// The budget counts objects left as they are.
+fn expand_appearances(d: &mut Document) -> super::super::effectcmd::RasterBudget {
     let brushes = vectorcraft_brush::library(d);
     let layers: Vec<NodeId> = d.layers.iter().map(|l| l.id).collect();
     let mut out = vec![];
@@ -187,7 +297,7 @@ fn expand_appearances(d: &mut Document) -> bool {
     for id in layers {
         super::super::effectcmd::expand_node(d, id, &brushes, &mut out, &mut raster);
     }
-    raster.left > 0
+    raster
 }
 
 /// Expand every layer's pattern fills that paint an image with see-through pixels, a colorize paint,
@@ -203,10 +313,11 @@ fn expand_image_patterns(d: &mut Document) -> Result<()> {
 
 /// The images of `d` a legacy `.ai` can't hold, in paint order with their places in it (as
 /// [`Document::walk`] counts). These have see-through pixels (a color-masked image's masked pixels
-/// counted as its own) or a colorize paint (except the
-/// colorized images the writer writes as image masks, clear pixels included,
+/// counted as its own) or a colorize paint that is not opaque ([`vectorcraft_doc::Node::colorize_opaque`])
+/// (except the colorized images the writer writes as image masks, clear pixels included,
 /// [`vectorcraft_eps::writes_image_mask`]), or
-/// have opacity or a blending mode of their own or, with `flatten`, of a group they are in.
+/// have an enabled opacity mask, opacity or a blending mode of their own or, with `flatten`,
+/// of a group they are in.
 /// With `flatten` only visible images are returned, because a hidden one (which the hidden objects
 /// option may write) is written over white. With `omit` all of them are returned.
 fn see_through_images(d: &Document, mode: SeeThrough) -> Vec<(usize, NodeId)> {
@@ -215,8 +326,9 @@ fn see_through_images(d: &Document, mode: SeeThrough) -> Vec<(usize, NodeId)> {
     let mut at = 0;
     d.walk(|n| {
         if let NodeKind::Image(im) = &n.kind
-            && (((keys.contains(&im.key) || keys.contains(&d.shown_image(n, im).key) || n.extras().colorize.is_some())
+            && (((keys.contains(&im.key) || keys.contains(&d.shown_image(n, im).key) || (n.extras().colorize.is_some() && !n.colorize_opaque()))
                 && !vectorcraft_eps::writes_image_mask(d, n))
+                || n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
                 || n.opacity < 1.0
                 || n.blend != BlendMode::Normal
                 || (mode == SeeThrough::Flatten && transparent(d, n.id)))
@@ -231,10 +343,14 @@ fn see_through_images(d: &Document, mode: SeeThrough) -> Vec<(usize, NodeId)> {
     out
 }
 
-/// Whether node `id` or a group it is in has opacity or a blending mode. [`Document::ancestry`]
-/// lists `id` itself last, so its own opacity and blending mode count too.
+/// Whether node `id` or a group it is in has opacity, a blending mode or an enabled opacity mask. [`Document::ancestry`]
+/// lists `id` itself last, so its own transparency counts too.
 fn transparent(d: &Document, id: NodeId) -> bool {
-    d.ancestry(id).unwrap_or_default().iter().filter_map(|a| d.node(*a)).any(|n| n.opacity < 1.0 || n.blend != BlendMode::Normal)
+    d.ancestry(id)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|a| d.node(*a))
+        .any(|n| n.opacity < 1.0 || n.blend != BlendMode::Normal || n.extras().mask.as_ref().is_some_and(|m| !m.disabled))
 }
 
 /// Replace each of `images` (from [`see_through_images`]) with an opaque image of what shows
@@ -310,8 +426,9 @@ fn flattened(src: &Document, at: usize, id: NodeId) -> Result<Option<Flat>> {
     let mut without = with.clone();
     without.remove(id)?;
     let mut r = vectorcraft_render::Renderer::new();
-    let shown = r.render_region(&with, region, scale, true);
-    let under = r.render_region(&without, region, scale, true);
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    let shown = r.render_region_with(&with, region, scale, &opts);
+    let under = r.render_region_with(&without, region, scale, &opts);
     let (w, h) = (shown.width as usize, shown.height as usize);
     if w == 0 || h == 0 || shown.pixels.len() != w * h * 4 || under.pixels.len() != shown.pixels.len() {
         return Ok(None);

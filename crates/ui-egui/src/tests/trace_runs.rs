@@ -10,6 +10,9 @@ use vectorcraft_engine::{EngineError, Session};
 use crate::export_progress::{self, DELAY};
 use crate::{VectorcraftApp, trace_runs};
 
+/// How long a test waits for a trace to end.
+const WAIT: Duration = Duration::from_secs(60);
+
 /// An app with a 100 × 100 pt document and a 40 × 40 px image placed in it, selected; traces run
 /// off the UI thread.
 fn app() -> VectorcraftApp {
@@ -130,7 +133,7 @@ fn a_trace_from_the_panel_in_a_flyout_is_applied_while_the_flyout_shows() {
     let (mut app, mut frame) = in_flyout();
     let before = undos(&app);
     trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Default"}), true).unwrap();
-    trace_runs::wait_until_done(&mut app);
+    assert!(trace_runs::wait_until_done(&mut app, WAIT), "the trace ended");
     frame(&mut app);
     assert!(app.trace_runs.running.is_empty(), "the trace was applied");
     assert_eq!(undos(&app), before + 1, "one undo step");
@@ -145,7 +148,7 @@ fn a_dialog_over_the_flyout_still_holds_the_trace() {
     let before = undos(&app);
     trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Default"}), true).unwrap();
     crate::menus::invoke(&mut app, "view.rotate", json!({}));
-    trace_runs::wait_until_done(&mut app);
+    assert!(trace_runs::wait_until_done(&mut app, WAIT), "the trace ended");
     frame(&mut app);
     assert_eq!((app.trace_runs.running.len(), undos(&app)), (1, before), "held while the Rotate View dialog asks");
     let dialog = super::picks::open_dialogs(&app).pop().expect("the Rotate View dialog").id;
@@ -344,4 +347,27 @@ fn the_progress_window_shows_a_trace() {
     let before = undos(&app);
     wait(&mut app);
     assert_eq!(undos(&app), before + 1, "it went on");
+}
+
+/// A trace that ended waits for an edit under way to end, and its progress window stays away
+/// meanwhile, so the edit can end.
+#[test]
+fn the_progress_window_of_a_trace_waits_for_an_edit() {
+    let mut app = app();
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
+    let before = undos(&app);
+    crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
+    app.trace_runs.running[0].started -= DELAY;
+    assert!(trace_runs::wait_until_done(&mut app, WAIT), "the trace ended");
+    app.session.begin_interaction("Preview").unwrap();
+    trace_runs::poll(&mut app);
+    assert_eq!((app.trace_runs.running.len(), undos(&app)), (1, before), "held while the edit is under way");
+    progress(&mut app, &ctx, 0.0); // a new window measures itself unseen first
+    assert_eq!(progress(&mut app, &ctx, 0.05), "", "the window would block the input that ends the edit");
+    app.session.cancel_interaction().unwrap();
+    progress(&mut app, &ctx, 0.1);
+    assert!(progress(&mut app, &ctx, 0.15).contains("Tracing the image…"), "shown once the edit ended");
+    wait(&mut app);
+    assert_eq!(undos(&app), before + 1);
 }

@@ -1,0 +1,1 @@
+Repeater Grid defaults preserve the source's proportions for small cells down to a minimum side of 0.01 pt. If the default grid reaches the copy limit or runs out of layout work, VectorCraft tries a minimum cell side of 1 pt and gaps of a quarter of each side.

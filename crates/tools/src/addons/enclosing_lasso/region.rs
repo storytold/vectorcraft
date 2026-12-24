@@ -2,7 +2,7 @@
 
 use craft_geom::kurbo::{Line, ParamCurveNearest, PathSeg};
 use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Shape};
-use vectorcraft_pathops::try_normalize;
+use craft_pathops::try_normalize;
 
 pub(super) struct Region {
     pub(super) path: BezPath,

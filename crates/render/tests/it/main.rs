@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod conic;
+mod contour;
 mod dash_align;
 mod diamond;
 mod golden;

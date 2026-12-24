@@ -1,11 +1,15 @@
 //! The rows of an effect's dialog: [`effect_params`] dispatches to the effect's own builder or to
 //! [`generic`], and the tables of the values the rows pick from live here.
 
+use std::ops::RangeInclusive;
+
 use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamKind};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value};
 use vectorcraft_color::Color;
 
+use super::color_context::OwnerProfiles;
 use super::{duotone, effect_adjust, effect_rows, form, free_distort, halftone, raster_effects, warp_effect};
 use crate::VectorcraftApp;
 use crate::canvas::general_lengths;
@@ -24,8 +28,10 @@ pub(crate) struct EffectCx {
     pub editing: bool,
     /// The width over the height of the selection (Free Distort's box).
     pub aspect: f64,
-    /// The global and spot swatches a Duotone tone can be: (name, colour).
-    pub swatches: Vec<(String, Color)>,
+    /// The global swatches a Duotone tone can be: (name, color, whether it is a spot ink).
+    pub swatches: Vec<(String, Color, bool)>,
+    /// The profiles the rows show the document's colors through.
+    pub profiles: OwnerProfiles,
 }
 
 impl EffectCx {
@@ -34,7 +40,7 @@ impl EffectCx {
         let swatches = app
             .session
             .active()
-            .map(|st| st.doc.swatches_iter().filter_map(|w| Some((w.name.clone(), st.doc.global_color(&w.name)?))).collect())
+            .map(|st| st.doc.swatches_iter().filter_map(|w| Some((w.name.clone(), st.doc.global_color(&w.name)?, w.spot))).collect())
             .unwrap_or_default();
         EffectCx {
             id: id.to_string(),
@@ -43,6 +49,7 @@ impl EffectCx {
             editing,
             aspect: f64::from(free_distort::aspect(app)),
             swatches,
+            profiles: OwnerProfiles::of_active(app),
         }
     }
 }
@@ -53,6 +60,13 @@ pub(super) const GLASS: &str = "distort.glass";
 pub(super) const TEXTURIZER: &str = "texture.texturizer";
 /// The Rough Pastels effect (Effect › Artistic › Rough Pastels…).
 pub(super) const ROUGH_PASTELS: &str = "artistic.roughPastels";
+
+/// Does effect `id` have Load Texture…? Its `texturePath` row is the dialog's and no parameter of the effect: any other
+/// effect's `texturePath` (a plug-in's) is a parameter like its others.
+pub(crate) fn loads_texture(id: &str) -> bool {
+    matches!(id, GLASS | TEXTURIZER | ROUGH_PASTELS)
+}
+
 /// The Transform effect (Effect › Distort & Transform › Transform…).
 pub(super) const TRANSFORM: &str = "distort.transform";
 /// Scribble (Effect › Stylize › Scribble…).
@@ -67,6 +81,10 @@ pub(super) const PUCKER_BLOAT: &str = "distort.puckerBloat";
 pub(super) const TWEAK: &str = "distort.tweak";
 /// Drop Shadow (Effect › Stylize › Drop Shadow…).
 pub(super) const DROP_SHADOW: &str = "stylize.dropShadow";
+/// The Gaussian Blur effect (Effect › Blur › Gaussian Blur…).
+pub(super) const GAUSSIAN_BLUR: &str = "blur.gaussian";
+/// The radii of Gaussian Blur's slider, in points.
+const GAUSSIAN_BLUR_TRACK: RangeInclusive<f64> = 0.1..=250.0;
 /// The Radial Blur effect (Effect › Blur › Radial Blur…).
 pub(super) const RADIAL_BLUR: &str = "blur.radial";
 /// Film Grain (Effect › Artistic › Film Grain…).
@@ -100,6 +118,59 @@ pub(crate) fn effect_params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> 
         vectorcraft_effects::RASTERIZE => raster_effects::params(cx, true),
         _ if vectorcraft_effects::takes_pathfinder_options(id) => effect_rows::pathfinder(cx, fields),
         _ => generic(cx, fields),
+    }
+}
+
+/// Search labels from the rows [`effect_params`] builds from each effect's default values, outside any document.
+pub(crate) struct RowNames(EffectCx);
+
+impl RowNames {
+    pub(crate) fn new(app: &VectorcraftApp) -> RowNames {
+        RowNames(EffectCx {
+            id: String::new(),
+            lengths: general_lengths(app),
+            cmyk: false,
+            editing: false,
+            aspect: 1.0,
+            swatches: Vec::new(),
+            profiles: OwnerProfiles::default(),
+        })
+    }
+
+    /// The labels of effect `id`'s dialog in English and in `lang`, including those inside a row that holds several
+    /// settings and those of rows shown only for some values, which the dialog may open on.
+    /// A row without a label has an empty one. [`super::three_d::setting_names`] supplies the labels of 3D effects. SVG filters and effects with no default
+    /// values return an empty list here.
+    pub(crate) fn of(&mut self, lang: crate::i18n::Lang, id: &str) -> Vec<(String, String)> {
+        if vectorcraft_effects::is_three_d(id) || id == vectorcraft_effects::SVG_FILTER {
+            return Vec::new();
+        }
+        let Some(Value::Object(defaults)) = vectorcraft_effects::default_params(id) else { return Vec::new() };
+        self.0.id = id.to_string();
+        let plugin = vectorcraft_plugins::effect::installed(id).is_some();
+        let fields = form::fields_of(&effect_params(&self.0, &DialogFields::new()), &defaults);
+        let labels = |lang| -> Vec<String> {
+            crate::i18n::in_language(lang, || {
+                let mut labels = Vec::new();
+                for row in effect_params(&self.0, &fields) {
+                    // A row with no label is kept, so the two languages' lists pair up.
+                    if !row.shown || matches!(row.kind, ParamKind::Section) {
+                        continue;
+                    }
+                    // A plug-in's parameter may have the key of one of the app's own rows.
+                    let custom = !plugin && matches!(row.kind, ParamKind::Custom(_));
+                    if custom && row.key == effect_adjust::SLIDERS_ROW {
+                        labels.extend(effect_adjust::slider_labels(id).map(str::to_owned));
+                    } else if custom && let Some(inside) = effect_rows::labels_inside(&row.key) {
+                        labels.extend(inside);
+                    } else {
+                        labels.push(row.label.as_str().to_string());
+                    }
+                }
+                labels
+            })
+        };
+        labels(crate::i18n::Lang::EN).into_iter().zip(labels(lang)).collect()
     }
 }
 
@@ -147,10 +218,16 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Opt
         Value::Bool(on) => Param::new(key, label, ParamKind::bool(*on)),
         Value::Number(n) => {
             let n = n.as_f64()?;
-            if vectorcraft_effects::is_length(id, key, relative) {
+            if (id, key) == (GAUSSIAN_BLUR, "radius") {
+                blur_radius_row(key, label, n).length(cx.lengths)
+            } else if let (RADIAL_BLUR, "amount", Some(track)) = (id, key, vectorcraft_effects::number_range(id, key)) {
+                Param::new(key, label, ParamKind::range(*track.start(), *track.end(), n, SliderScale::Linear)).decimals(2).arrow_step(1.0)
+            } else if vectorcraft_effects::is_length(id, key, relative) {
                 Param::number(key, label, n, 1.0, 2).length(cx.lengths)
             } else if let Some(range) = vectorcraft_effects::raster_px_range(id, key) {
                 Param::number(key, label, n, 1.0, 0).bounds(Some(*range.start()), Some(*range.end())).unit(UnitKind::Pixels)
+            } else if let Some(track) = vectorcraft_effects::texture_surface_range(id, key) {
+                texture_surface_row(key, label, n, &track)
             } else if default.is_i64() || default.is_u64() {
                 Param::new(key, label, ParamKind::int(None, None, n as i64))
             } else {
@@ -164,13 +241,43 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Opt
         }
         Value::String(text) => match options() {
             Some(list) => Param::new(key, label, ParamKind::choice(list, Some(text.clone()))),
-            None if text.starts_with('#') => Param::new(key, label, ParamKind::color(None)),
+            None if text.starts_with('#') => Param::new(key, label, ParamKind::color(color_numbers(default))),
             None if text.contains('\n') => Param::new(key, label, ParamKind::text(text.clone())).multiline(6),
             None => Param::new(key, label, ParamKind::text(text.clone())),
         },
-        Value::Object(_) => Param::new(key, label, ParamKind::color(None)),
+        Value::Object(_) => Param::new(key, label, ParamKind::color(color_numbers(default))),
         _ => return None,
     })
+}
+
+/// Gaussian Blur's Radius row, in points: a slider over [`GAUSSIAN_BLUR_TRACK`] on a logarithmic scale, whose low end
+/// moves by less than a point, and a number field that takes every radius the effect draws.
+fn blur_radius_row(key: &str, label: String, default: f64) -> Param {
+    let (low, high) = GAUSSIAN_BLUR_TRACK.into_inner();
+    Param::new(key, label, ParamKind::range(low, high, default, SliderScale::Log)).numeric_range(0.0..=vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS)
+}
+
+/// The Scaling or Relief row of a texture surface: a slider over `track`, the range the effect draws, and a number field
+/// that also shows and takes the numbers outside it, which the effect stores.
+fn texture_surface_row(key: &str, label: String, default: f64, track: &RangeInclusive<f64>) -> Param {
+    let row = Param::new(key, label, ParamKind::range(*track.start(), *track.end(), default, SliderScale::Linear))
+        .decimals(2)
+        .arrow_step(1.0)
+        .numeric_range(f64::MIN..=f64::MAX);
+    if key == "scaling" { row.unit(UnitKind::Percent) } else { row }
+}
+
+/// The RGB numbers a color row holds for the parameter `value`. A row writes its numbers as `#rrggbb`, so hex text and
+/// RGB objects keep theirs under any working RGB space. Other models give the numbers of the RGB color that shows them.
+pub(super) fn color_numbers(value: &Value) -> Option<[f32; 3]> {
+    let color = match value {
+        Value::String(hex) => Color::from_hex(hex)?,
+        _ => vectorcraft_plugins::manifest::color_value(value)?,
+    };
+    match color {
+        Color::Rgb { r, g, b } => Some([r, g, b]),
+        other => Some(vectorcraft_color::cms::active().srgb_to_rgb(other.to_rgb())),
+    }
 }
 
 /// The title of effect `cx.id`'s dialog.
@@ -311,6 +418,28 @@ mod tests {
     use vectorcraft_engine::Session;
 
     use crate::VectorcraftApp;
+
+    /// A default color keeps its RGB numbers under a working space other than sRGB, as hex and as an RGB object. An ink
+    /// color starts at the RGB numbers that show it.
+    #[test]
+    fn a_color_row_starts_at_the_numbers_of_its_default() {
+        use super::color_numbers;
+        use vectorcraft_color::{Color, cms};
+
+        let settings = cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let hex = |default: &serde_json::Value| {
+                let [r, g, b] = color_numbers(default).unwrap();
+                craft::theme::Srgba::rgb(r, g, b).to_hex()
+            };
+            assert_ne!(Color::from_hex("#4da6ff").unwrap().to_hex(), "#4da6ff", "the working space changes how the numbers show");
+            assert_eq!(hex(&json!("#4da6ff")), "#4da6ff");
+            assert_eq!(hex(&serde_json::to_value(Color::rgb8(77, 166, 255)).unwrap()), "#4da6ff");
+            let ink = Color::gray(0.25);
+            assert_eq!(Color::from_hex(&hex(&serde_json::to_value(ink).unwrap())).unwrap().to_hex(), ink.to_hex());
+            assert_eq!(color_numbers(&json!("#zz")), None);
+        });
+    }
 
     #[test]
     fn gallery_cutout_setting_uses_its_localized_label() {

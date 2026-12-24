@@ -319,7 +319,7 @@ fn folder(name: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("vc-script-vars-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
-    std::fs::canonicalize(&base).unwrap()
+    crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap())
 }
 
 /// Runs `main/main.jsx` in `base` with `text`, on `s`.
@@ -378,6 +378,13 @@ fn import_variables_takes_only_a_file_the_script_may_read() {
 
 #[test]
 fn import_variables_refuses_hostile_libraries_before_any_edit() {
+    // One of them is nested 300 deep.
+    vectorcraft_testkit::with_stack(2 << 20, || {
+        refuse_hostile_libraries();
+    });
+}
+
+fn refuse_hostile_libraries() {
     let base = folder("import-hostile");
     let external = r#"<?xml version="1.0"?><!DOCTYPE v [<!ENTITY x SYSTEM "file:///etc/hosts">]><variableSets><variableSet><variables><variable varName="a" trait="textcontent"/></variables></variableSet></variableSets>"#;
     std::fs::write(base.join("main/external.xml"), external).unwrap();

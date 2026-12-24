@@ -272,7 +272,7 @@ fn jpeg_size_grows_with_quality() {
     // `image` crate misreads some optimised Huffman tables).
     let st = cmd::webexport::WebSettings { format: cmd::webexport::WebFormat::Jpg, quality: 90, matte: "#ffff00".into(), ..Default::default() };
     let doc = &t.doc().unwrap().doc;
-    let r = cmd::webexport::render(doc, &st).unwrap();
+    let r = cmd::webexport::render(doc, &st, false).unwrap();
     let o = cmd::webexport::preview_image(doc, &r.rgba, r.width, r.height, &st).unwrap();
     assert_eq!(o.bytes, cmd::webexport::optimize(doc, &r.rgba, r.width, r.height, &st).unwrap().bytes, "the file is the one Save writes");
     let (px, w, h) = cmd::webexport::decode(&o).unwrap();
@@ -384,6 +384,40 @@ fn slices_give_one_image_each_and_a_page() {
     assert!(html.contains(">A&amp;B<br>C</div>"), "{html}");
 }
 
+/// An image of the art's bounds holds the slice of an object in a template sublayer of a filled layer,
+/// blank, as the image leaves the object out.
+#[test]
+fn a_slice_on_template_art_is_in_the_image() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{LayerColor, Node, NodeKind};
+
+    let mut s = session(300.0, 200.0);
+    rect(&mut s, [0.0, 0.0, 10.0, 10.0], "#ff8800");
+    let notes = rect(&mut s, [200.0, 0.0, 30.0, 20.0], "#336699");
+    run(&mut s, "object.slice.make", json!({"ids": [notes]}));
+    s.edit("Template", |d, _| {
+        let id = d.alloc_id();
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+        let children = layer.children_mut().unwrap();
+        let at = children.iter().position(|c| c.id.0 == notes).unwrap();
+        let mut sublayer = Node::layer(id, "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { children: held, template, .. } = &mut sublayer.kind {
+            *template = true;
+            held.push(children.remove(at));
+        }
+        children.push(Arc::new(sublayer));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "object.slice.select", json!({"slices": [notes]}));
+    let f = files(&run(&mut s, "document.exportForWeb", json!({"slices": "selected", "clipToArtboard": false, "format": "png24"})));
+    assert_eq!(f.len(), 1);
+    let image = pixels(&f[0].1);
+    assert_eq!(image.dimensions(), (30, 20));
+    assert_eq!(image.pixels().filter(|p| p.0[3] != 0).count(), 0, "the slice shows no template art");
+}
+
 /// Save for Web writes the image of a slice named after a Windows device (`aux`, `NUL`, `COM1`…)
 /// with a `-` after the device name, on every platform.
 #[test]
@@ -430,6 +464,16 @@ fn files_are_written_beside_the_path() {
     assert_eq!(r["bytes"].as_u64().unwrap(), std::fs::metadata(&page).unwrap().len() + std::fs::metadata(dir.join("images/page.png")).unwrap().len());
 }
 
+/// A Flatpak file chooser's answer in the document portal keeps only that one name: a page whose
+/// images go beside it is refused before anything is written.
+#[test]
+fn a_page_with_images_into_a_document_portal_folder_is_refused() {
+    let mut s = two_colours();
+    let page = "/run/user/1000/doc/a1b2c3d4/page.html";
+    let error = s.execute("document.exportForWeb", &json!({"path": page, "output": "html", "format": "png24"})).unwrap_err().to_string();
+    assert!(error.contains("only “page.html”") && error.contains("1 other file "), "{error}");
+}
+
 #[test]
 fn an_export_says_when_an_image_could_not_be_decoded() {
     let undecoded =
@@ -473,6 +517,103 @@ fn explicit_artboards_and_unclipped_art_keep_their_pixels_and_dimensions() {
     assert_eq!(full.get_pixel(8, 8).0, [255, 0, 0, 255]);
     assert_eq!(full.get_pixel(108, 8).0, [0, 0, 255, 255]);
     assert_eq!(full.get_pixel(80, 8).0, [0, 0, 0, 0]);
+}
+
+/// An image of an artboard draws the artboard's background color behind the art, as
+/// `document.export` does; `includeArtboardFill: false` and an image of the art alone leave it out.
+#[test]
+fn an_artboard_is_drawn_with_its_background_color() {
+    let mut s = session(60.0, 40.0);
+    rect(&mut s, [10.0, 10.0, 10.0, 10.0], "#0000ff");
+    rect(&mut s, [40.0, 20.0, 10.0, 10.0], "#0000ff");
+    run(&mut s, "artboard.new", json!({"x": 100, "y": 0, "width": 32, "height": 24}));
+    run(&mut s, "artboard.setProps", json!({"index": 0, "color": "#ff0000"}));
+    for format in ["gif", "png8", "png24"] {
+        let img = pixels(&one(&mut s, json!({"format": format})));
+        assert_eq!(img.get_pixel(2, 2).0, [255, 0, 0, 255], "{format}: the color");
+        assert_eq!(img.get_pixel(15, 15).0, [0, 0, 255, 255], "{format}: the art over it");
+        let img = pixels(&one(&mut s, json!({"format": format, "includeArtboardFill": false})));
+        assert_eq!(img.get_pixel(2, 2)[3], 0, "{format}: left out");
+    }
+    let jpg = pixels(&one(&mut s, json!({"format": "jpg", "quality": 100, "optimized": false}))).get_pixel(2, 2).0;
+    assert!(jpg[0] > 240 && jpg[1] < 16 && jpg[2] < 16, "the color, not the matte: {jpg:?}");
+    let table = run(&mut s, "document.exportForWeb.preview", json!({"format": "gif"}));
+    assert!(table["colors"].as_array().unwrap().iter().any(|c| c["source"] == "#ff0000"), "{table}");
+    // The artboard without a color, and the art's own bounds.
+    let plain = pixels(&one(&mut s, json!({"format": "png24", "artboard": 1})));
+    assert_eq!(plain.get_pixel(2, 2)[3], 0);
+    let art = pixels(&one(&mut s, json!({"format": "png24", "clipToArtboard": false})));
+    assert_eq!(art.dimensions(), (40, 20));
+    assert_eq!(art.get_pixel(20, 15)[3], 0);
+    assert!(s.execute("document.exportForWeb", &json!({"includeArtboardFill": "no"})).is_err());
+    assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "the document gains no layer");
+}
+
+/// Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black draws the pure CMYK
+/// black of the art and of the artboard's background color as RGB black in the files, the preview
+/// and the color table file. `richBlack` overrides the preference for one call.
+#[test]
+fn black_output_rich_draws_pure_cmyk_black_as_rgb_black() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 40, "height": 20, "colorMode": "cmyk"}));
+    s.paint.stroke = vectorcraft_color::Paint::None;
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}}));
+    run(&mut s, "artboard.setProps", json!({"index": 0, "color": {"c": 0, "m": 0, "y": 0, "k": 100}}));
+    // The art's color and the background's, which are the same black.
+    let black = |s: &mut Session, p: Value| {
+        let img = pixels(&one(s, p));
+        assert_eq!(img.get_pixel(10, 10), img.get_pixel(30, 10));
+        img.get_pixel(10, 10).0
+    };
+    let rgb_black = [0, 0, 0, 255];
+    let accurate = black(&mut s, json!({"format": "png24"}));
+    assert!(accurate[0] > 10, "a dark gray, not RGB black: {accurate:?}");
+    run(&mut s, "prefs.set", json!({"key": "blackOnScreen", "value": "rich"}));
+    assert_eq!(black(&mut s, json!({"format": "png24"})), accurate, "blackOnScreen does not change the files");
+    assert_eq!(black(&mut s, json!({"format": "png24", "richBlack": true})), rgb_black, "asked for in the call");
+    let gray = cmd::webexport::hex([accurate[0], accurate[1], accurate[2]]);
+    for (value, shown, other) in [("accurate", gray.as_str(), "#000000"), ("rich", "#000000", gray.as_str())] {
+        run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": value}));
+        let v = run(&mut s, "document.exportForWeb.preview", json!({"format": "gif"}));
+        let listed: Vec<&str> = v["colors"].as_array().unwrap().iter().filter_map(|c| c["source"].as_str()).collect();
+        assert!(listed.contains(&shown) && !listed.contains(&other), "{value}: {listed:?}");
+        let (_, table) = color_table_file(&mut s, json!({"format": "gif", "transparency": false}));
+        assert_eq!(cmd::webexport::hex([table[0], table[1], table[2]]), shown, "{value}: the color table file");
+    }
+    for format in ["gif", "png8", "png24"] {
+        assert_eq!(black(&mut s, json!({"format": format})), rgb_black, "{format}");
+    }
+    assert_eq!(black(&mut s, json!({"format": "png24", "richBlack": false})), accurate, "turned off in the call");
+    for id in ["document.exportForWeb", "document.exportForWeb.preview", "document.exportForWeb.saveColorTable", "webExport.optimizeToFileSize"] {
+        let e = s.execute(id, &json!({"richBlack": "yes", "desiredK": 100})).unwrap_err().to_string();
+        assert!(e.contains("`richBlack` must be true or false"), "{id}: {e}");
+    }
+}
+
+/// `document.exportForWeb` and `document.exportForWeb.saveColorTable` record the `richBlack` they
+/// used, so a replay writes the same file after the `blackOutput` preference has changed.
+#[test]
+fn a_replay_keeps_the_black_output_the_export_used() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 20, "height": 20, "colorMode": "cmyk"}));
+    s.paint.stroke = vectorcraft_color::Paint::None;
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}}));
+    for id in ["document.exportForWeb", "document.exportForWeb.saveColorTable"] {
+        for (before, after, rich) in [("rich", "accurate", true), ("accurate", "rich", false)] {
+            run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": before}));
+            let written = run(&mut s, id, json!({"format": "gif"}));
+            let (cmd, recorded) = s.journal.last().unwrap().clone();
+            assert_eq!((cmd.as_str(), &recorded["richBlack"]), (id, &json!(rich)), "{before}");
+            run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": after}));
+            assert_ne!(run(&mut s, id, json!({"format": "gif"})), written, "{id}: the preference changes the file");
+            assert_eq!(s.replay(id, &recorded).unwrap(), written, "{id}: {before}");
+            // A value the call gives is recorded as given.
+            run(&mut s, id, json!({"format": "gif", "richBlack": rich}));
+            assert_eq!(s.journal.last().unwrap().1["richBlack"], rich, "{id}");
+        }
+    }
 }
 
 #[test]
@@ -703,6 +844,42 @@ fn colour_table_fixed_palette_keeps_an_opaque_color() {
     assert_eq!(v["colors"].as_array().unwrap().len(), 2, "{v}");
     let img = pixels(&one(&mut t, p));
     assert_eq!((img.get_pixel(5, 5).0[3], img.get_pixel(15, 5).0[3], img.get_pixel(25, 5).0), (0, 0, [0, 0, 255, 255]));
+}
+
+/// With diffusion, the pixels of a color mapped to transparent pass no dither error on, so the
+/// opaque pixels beside them keep their own color, with a fixed palette that leaves that color out
+/// and with the reduction's own palette.
+#[test]
+fn pixels_mapped_to_transparent_pass_no_dither_error_on() {
+    // 30×10: light gray, a dark red, and 10 px with nothing (transparent). The fixed palette leaves
+    // the gray out, and without the fix its error turned the dark red beside it black.
+    let mut s = session(30.0, 10.0);
+    rect(&mut s, [0.0, 0.0, 10.0, 10.0], "#c8c8c8");
+    rect(&mut s, [10.0, 0.0, 10.0, 10.0], "#0a0000");
+    let p = json!({"format": "png8", "dither": "diffusion", "colors": 5, "colorTable": {
+        "customPalette": ["#000000", "#0a0000", "#ffffff", "#c8c8c8"], "transparent": ["#c8c8c8"],
+    }});
+    let img = pixels(&one(&mut s, p.clone()));
+    for y in 0..10 {
+        for x in 0..10 {
+            assert_eq!((img.get_pixel(x, y).0[3], img.get_pixel(x + 10, y).0), (0, [10, 0, 0, 255]), "({x}, {y}) {p}");
+        }
+    }
+    // Grays 0, 85, 170 and 255 with 170 mapped to transparent: the 200 gray becomes transparent, and
+    // the 120 gray beside it stays opaque in 85 and 255. Without the fix the dither took some of its
+    // pixels to 170, which then became transparent.
+    let mut g = session(20.0, 10.0);
+    rect(&mut g, [0.0, 0.0, 10.0, 10.0], "#c8c8c8");
+    rect(&mut g, [10.0, 0.0, 10.0, 10.0], "#787878");
+    let p = json!({"format": "png8", "reduction": "gray", "dither": "diffusion", "colors": 4, "colorTable": {"transparent": ["#aaaaaa"]}});
+    let img = pixels(&one(&mut g, p.clone()));
+    for y in 0..10 {
+        for x in 0..10 {
+            let gray = img.get_pixel(x + 10, y).0;
+            assert_eq!(img.get_pixel(x, y).0[3], 0, "({x}, {y}) {p}");
+            assert!([[85, 85, 85, 255], [255; 4]].contains(&gray), "({}, {y}) is {gray:?}: {p}", x + 10);
+        }
+    }
 }
 
 /// With transparent pixels, the colors of a fixed palette mapped to transparent share the

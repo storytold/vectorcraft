@@ -85,6 +85,48 @@ fn pdf_clipboard_paste_keeps_live_text_on_the_selected_page() {
 }
 
 #[test]
+fn pdf_clipboard_editing_data_probe_reports_no_page_steps() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let data = vectorcraft_format::base64_encode(&live_text_pdf());
+    let params = json!({"dataBase64": data, "editingData": true, "page": 2});
+    let page_steps = Rc::new(Cell::new(0));
+    let sink: ProgressSink = {
+        let page_steps = page_steps.clone();
+        Rc::new(move |_, _, what| {
+            if what == vectorcraft_pdf::PAGE_STEP {
+                page_steps.set(page_steps.get() + 1);
+            }
+        })
+    };
+    cancel::scope(&CancelToken::new(), Some(sink), || s.execute("clipboard.importPdf", &params)).unwrap();
+    assert_eq!(page_steps.get(), 0);
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(live_texts(&s), ["Second page"]);
+}
+
+#[test]
+fn pdf_clipboard_import_returns_canceled_from_either_read() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+
+    let data = vectorcraft_format::base64_encode(&live_text_pdf());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let token = CancelToken::new();
+    token.cancel();
+    // The editing-data read sees cancellation first. Falling back to page 3 gives a page error.
+    for (editing, page) in [(false, 2), (true, 3)] {
+        let params = json!({"dataBase64": data, "editingData": editing, "page": page});
+        let result = cancel::scope(&token, None, || s.execute("clipboard.importPdf", &params));
+        assert!(matches!(result, Err(crate::EngineError::Cancelled)), "{result:?}");
+    }
+}
+
+#[test]
 fn pdf_place_honors_explicit_text_outlines() {
     let bytes = live_text_pdf();
     let mut s = Session::new();
@@ -252,9 +294,22 @@ fn type_in_a_font_the_pdf_carries_keeps_its_look_until_edited() {
     let id = id.unwrap();
     let preflight = |s: &mut Session| s.execute("document.preflight", &json!({})).unwrap()["findings"].clone();
     assert!(!preflight(&mut s).to_string().contains(&family), "carried font is not substituted");
+    // SVG viewers can't find the carried font by its name: outlines and a warning, on export and on
+    // the clipboard.
+    let svg = |s: &mut Session| s.execute("document.serialize", &json!({"format": "svg", "outlineText": false})).unwrap();
+    let outlined = svg(&mut s);
+    let file = outlined["text"].as_str().unwrap();
+    assert!(!file.contains("<text") && !file.contains(&family), "{file}");
+    assert_eq!(outlined["warnings"].to_string().matches("only the document carries").count(), 1, "{outlined}");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap()["svg"].as_str().unwrap().to_string();
+    assert!(copied.contains("<path") && !copied.contains("<text"), "{copied}");
     s.execute("text.setText", &json!({"id": id, "text": "Hamburg Zoo!"})).unwrap();
     assert_eq!(glyphs(&s).1, 0, "edited: no glyph from the file's font");
     assert!(warned(&mut s), "edited: substituted");
+    let live = svg(&mut s);
+    assert!(live["text"].as_str().unwrap().contains("<text") && !live["warnings"].to_string().contains("only the document carries"), "{live}");
     let findings = preflight(&mut s);
     assert!(
         findings.as_array().unwrap().iter().any(|f| f["code"] == "missingFont"

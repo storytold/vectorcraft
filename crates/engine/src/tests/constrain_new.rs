@@ -147,8 +147,10 @@ fn constrain_angle_turns_the_base_orientation_of_polygons_and_stars() {
     assert_eq!(path(&s, flat_star).subpaths[0].anchors[0].p, Point::new(100.0, 50.0));
     let id = draw(&mut s, "star", 90.0);
     assert_eq!(path(&s, id).subpaths[0].anchors[0].p, Point::new(50.0, 100.0));
-    // Without Shift the drag turns them, whatever the preference.
+    // Without Shift the drag turns them, whatever the preference. Nothing selected: the star drawn
+    // last shows its center point at (100, 100), where the press would grab it (#5477).
     set_angle(&mut s, 30.0);
+    s.execute("select.none", &json!({})).unwrap();
     s.select_tool("polygon", ViewInfo::default()).unwrap();
     gesture(&mut s, Mods::default(), &[(Down, 100.0, 100.0), (Drag, 150.0, 100.0), (Up, 150.0, 100.0)]);
     assert!(close(polygon_turn(&s, last_id(&s)), -90.0), "the drag points the polygon right");
@@ -428,6 +430,7 @@ fn first_handle_angle(s: &Session, id: NodeId) -> f64 {
     let NodeKind::Path { path, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a path") };
     let a = &path.subpaths[0].anchors[0];
     let v = a.h_out - a.p;
+    assert!(v.hypot() > 1e-6, "the first handle has a length: {a:?}");
     (-v.y).atan2(v.x).to_degrees()
 }
 
@@ -454,6 +457,144 @@ fn constrain_angle_draws_a_dragged_arc_along_the_turned_axes() {
         } else {
             assert!(close(bbox_angle(&s, id), 30.0), "{}", bbox_angle(&s, id));
         }
+    }
+}
+
+/// The Arc tool drags from the press at (200, 200) to `to`, pressing `keys` part way, and returns
+/// the arc's anchor points, its first anchor's outgoing handle and whether it is closed.
+fn drag_arc(s: &mut Session, mods: Mods, to: (f64, f64), keys: &[char]) -> (Vec<Point>, Point, bool) {
+    let before = s.doc().unwrap().selection.objects.first().copied();
+    s.select_tool("arc", ViewInfo::default()).unwrap();
+    let mid = ((200.0 + to.0) / 2.0, (200.0 + to.1) / 2.0);
+    gesture(s, mods, &[(Down, 200.0, 200.0), (Drag, mid.0, mid.1)]);
+    for &k in keys {
+        s.tool_key(vectorcraft_tools::ToolKey::Letter(k), Mods::default(), ViewInfo { smart_guides: false, ..ViewInfo::default() }).unwrap();
+    }
+    gesture(s, mods, &[(Drag, to.0, to.1), (Up, to.0, to.1)]);
+    let id = last_id(s);
+    assert_ne!(Some(id), before, "the drag to {to:?} drew a new arc");
+    let NodeKind::Path { path, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a path") };
+    (path_points(s, id), path.subpaths[0].anchors[0].h_out, path.subpaths[0].closed)
+}
+
+/// An arc dragged out at the tool's default slope of 50 starts at the press and ends at the
+/// pointer whichever way the drag goes: right and down, left and down, left and up, right and up,
+/// with its base along x or y (F) and open or closed (C). Along x it leaves the press horizontally
+/// and along y vertically, toward the pointer's side, and a closed arc closes through the corner
+/// on the other side.
+#[test]
+fn a_dragged_arc_ends_at_the_pointer_in_every_direction() {
+    let a = Point::new(200.0, 200.0);
+    for to in [(260.0, 240.0), (140.0, 240.0), (140.0, 160.0), (260.0, 160.0)] {
+        let b = Point::new(to.0, to.1);
+        for (keys, base_x, closed) in [(&[][..], true, false), (&['f'][..], false, false), (&['c'][..], true, true), (&['f', 'c'][..], false, true)] {
+            let mut s = new_doc();
+            let (pts, h, is_closed) = drag_arc(&mut s, Mods::default(), to, keys);
+            assert_eq!(is_closed, closed, "to {to:?}, keys {keys:?}");
+            let case = format!("to {to:?}, keys {keys:?}: {pts:?}");
+            assert!(near(pts[0], a.x, a.y) && near(pts[1], b.x, b.y), "{case}");
+            let v = h - a;
+            if base_x {
+                assert!(close(v.y, 0.0) && v.x * (b.x - a.x) > 0.0, "leaves along x toward the pointer, {v:?}, {case}");
+            } else {
+                assert!(close(v.x, 0.0) && v.y * (b.y - a.y) > 0.0, "leaves along y toward the pointer, {v:?}, {case}");
+            }
+            if closed {
+                let corner = if base_x { (a.x, b.y) } else { (b.x, a.y) };
+                assert!(pts.len() == 3 && near(pts[2], corner.0, corner.1), "{case}");
+            } else {
+                assert_eq!(pts.len(), 2, "{case}");
+            }
+        }
+    }
+}
+
+/// Shift drags an arc to the corner of the square on the pointer's side, and Alt draws it from
+/// the point opposite its end across the press, its end still at the pointer; with both, the arc
+/// runs from the point opposite the square's corner to that corner. At a turned
+/// Constrain Angle the end is at the pointer whichever way the drag goes, with Alt, and with its
+/// base along y. The first handle follows the turned base axis toward the pointer's side.
+#[test]
+fn a_dragged_arc_keeps_its_direction_with_shift_alt_and_a_turned_constrain_angle() {
+    let mut s = new_doc();
+    let shift = Mods { shift: true, ..Mods::default() };
+    let (pts, ..) = drag_arc(&mut s, shift, (140.0, 230.0), &[]);
+    assert!(near(pts[0], 200.0, 200.0) && near(pts[1], 140.0, 260.0), "Shift: {pts:?}");
+    let alt = Mods { alt: true, ..Mods::default() };
+    let (pts, ..) = drag_arc(&mut s, alt, (140.0, 160.0), &[]);
+    assert!(near(pts[0], 260.0, 240.0) && near(pts[1], 140.0, 160.0), "Alt: {pts:?}");
+    let both = Mods { shift: true, alt: true, ..Mods::default() };
+    let (pts, ..) = drag_arc(&mut s, both, (170.0, 140.0), &[]);
+    assert!(near(pts[0], 260.0, 260.0) && near(pts[1], 140.0, 140.0), "Alt and Shift: {pts:?}");
+    set_angle(&mut s, 30.0);
+    let r = 30f64.to_radians();
+    let x_axis = Point::new(r.cos(), -r.sin());
+    let y_axis = Point::new(r.sin(), r.cos());
+    let press = Point::new(200.0, 200.0);
+    for to in [(260.0, 240.0), (140.0, 240.0), (140.0, 160.0), (260.0, 160.0)] {
+        let run = Point::new(to.0, to.1) - press;
+        let (pts, h, _) = drag_arc(&mut s, Mods::default(), to, &[]);
+        assert!(near(pts[0], 200.0, 200.0) && near(pts[1], to.0, to.1), "30°, to {to:?}: {pts:?}");
+        let v = h - press;
+        assert!(close(v.x * x_axis.y - v.y * x_axis.x, 0.0), "30° along x, to {to:?}: {v:?}");
+        assert!((v.x * x_axis.x + v.y * x_axis.y) * (run.x * x_axis.x + run.y * x_axis.y) > 0.0, "30° along x toward the pointer, to {to:?}: {v:?}");
+        // Alt reflects the first end across the press, opposite the pointer; the arc turns about
+        // that first end and leaves it along the turned x axis.
+        let (pts, h, _) = drag_arc(&mut s, alt, to, &[]);
+        assert!(near(pts[0], 400.0 - to.0, 400.0 - to.1) && near(pts[1], to.0, to.1), "30° with Alt, to {to:?}: {pts:?}");
+        let v = h - pts[0];
+        assert!(close(v.x * x_axis.y - v.y * x_axis.x, 0.0), "30° with Alt along x, to {to:?}: {v:?}");
+        assert!((v.x * x_axis.x + v.y * x_axis.y) * (run.x * x_axis.x + run.y * x_axis.y) > 0.0, "30° with Alt toward the pointer, to {to:?}: {v:?}");
+        // F switches the base to y and back, so each drag starts from base x.
+        let (pts, h, _) = drag_arc(&mut s, Mods::default(), to, &['f']);
+        assert!(near(pts[0], 200.0, 200.0) && near(pts[1], to.0, to.1), "30° along y, to {to:?}: {pts:?}");
+        let v = h - press;
+        assert!(close(v.x * y_axis.y - v.y * y_axis.x, 0.0), "30° along y, to {to:?}: {v:?}");
+        assert!((v.x * y_axis.x + v.y * y_axis.y) * (run.x * y_axis.x + run.y * y_axis.y) > 0.0, "30° along y toward the pointer, to {to:?}: {v:?}");
+        drag_arc(&mut s, Mods::default(), (260.0, 240.0), &['f']);
+    }
+}
+
+/// `shape.arc` with `x1`, `y1`, `x2`, `y2` runs from the first point to the second with either
+/// base: at its default slope of 100, along x it leaves the first point horizontally (as it did
+/// before `baseAlong` applied to this form) and along y vertically, and a closed arc closes through
+/// the corner on the other side. A negative slope leaves along the other axis, and a slope of 0
+/// draws the straight chord.
+#[test]
+fn arc_by_its_ends_takes_its_base_axis() {
+    let mut s = new_doc();
+    let arc = |s: &mut Session, base: &str, slope: f64| {
+        let p = json!({"x1": 10, "y1": 20, "x2": 100, "y2": 50, "baseAlong": base, "slope": slope, "closed": true});
+        NodeId(s.execute("shape.arc", &p).unwrap()["id"].as_u64().unwrap())
+    };
+    for (base, slope, handle, corner) in [
+        ("x", 100.0, 0.0, Point::new(10.0, 50.0)),
+        ("y", 100.0, -90.0, Point::new(100.0, 20.0)),
+        ("x", -50.0, -90.0, Point::new(10.0, 50.0)),
+        ("y", -50.0, 0.0, Point::new(100.0, 20.0)),
+    ] {
+        let id = arc(&mut s, base, slope);
+        let NodeKind::Path { path, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a path") };
+        assert!(path.subpaths[0].closed, "{base} {slope}");
+        assert_eq!(path_points(&s, id), vec![Point::new(10.0, 20.0), Point::new(100.0, 50.0), corner], "{base} {slope}");
+        assert!(close(first_handle_angle(&s, id), handle), "{base} {slope}: {}", first_handle_angle(&s, id));
+    }
+    for (base, corner) in [("x", Point::new(10.0, 50.0)), ("y", Point::new(100.0, 20.0))] {
+        let explicit = arc(&mut s, base, 100.0);
+        let p = json!({"x1": 10, "y1": 20, "x2": 100, "y2": 50, "baseAlong": base, "closed": true});
+        let default = NodeId(s.execute("shape.arc", &p).unwrap()["id"].as_u64().unwrap());
+        assert_eq!(path_points(&s, default), path_points(&s, explicit), "{base}: default slope is 100");
+        let NodeKind::Path { path: explicit, .. } = &s.doc().unwrap().doc.node(explicit).unwrap().kind else { panic!("a path") };
+        let NodeKind::Path { path: default, .. } = &s.doc().unwrap().doc.node(default).unwrap().kind else { panic!("a path") };
+        for (a, b) in default.subpaths[0].anchors.iter().zip(&explicit.subpaths[0].anchors) {
+            assert_eq!((a.h_in, a.h_out), (b.h_in, b.h_out), "{base}: default handles match slope 100");
+        }
+        let id = arc(&mut s, base, 0.0);
+        assert_eq!(path_points(&s, id), vec![Point::new(10.0, 20.0), Point::new(100.0, 50.0), corner], "{base}: slope 0");
+        let NodeKind::Path { path, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a path") };
+        assert!(path.subpaths[0].closed, "{base}: slope 0 stays closed");
+        let (a, b) = (&path.subpaths[0].anchors[0], &path.subpaths[0].anchors[1]);
+        assert!(a.h_out == a.p && b.h_in == b.p, "{base}: a straight chord, {a:?} {b:?}");
     }
 }
 
@@ -566,6 +707,63 @@ fn constrain_angle_turns_a_click_made_spiral() {
     let end = spiral_outer_end(&s, id);
     assert!(near(end, 200.0 + 50.0 * r.cos(), 200.0 - 50.0 * r.sin()), "{end:?}");
     assert!(close(bbox_angle(&s, id), 30.0), "{}", bbox_angle(&s, id));
+}
+
+/// The anchors of the rays of the flare `id`.
+fn flare_rays(s: &Session, id: NodeId) -> Vec<Point> {
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    let rays = n.children().unwrap().iter().find(|c| c.name.as_deref() == Some("Rays")).unwrap().id;
+    path_points(s, rays)
+}
+
+/// A flare drawn with the Flare tool has its rays turned by the Constrain Angle about its center,
+/// and its bounding box and its parts' turned with them; the rings still end at the second click.
+/// `shape.editFlare` keeps the turned boxes. A whole turn draws it as 0° does, and a flare whose
+/// rays the drag turned on from the Constrain Angle has an upright box.
+#[test]
+fn constrain_angle_turns_a_new_flare() {
+    let draw = |deg: f64, to: Point| {
+        let mut s = new_doc();
+        set_angle(&mut s, deg);
+        s.select_tool("flare", ViewInfo::default()).unwrap();
+        gesture(&mut s, Mods::default(), &[(Down, 200.0, 200.0), (Drag, to.x, to.y), (Up, to.x, to.y), (Down, 300.0, 250.0), (Up, 300.0, 250.0)]);
+        let id = last_id(&s);
+        (s, id)
+    };
+    let level = Point::new(240.0, 200.0);
+    let part_angles =
+        |s: &Session, id: NodeId| -> Vec<f64> { s.doc().unwrap().doc.node(id).unwrap().children().unwrap().iter().map(|c| c.bbox_angle).collect() };
+    let (flat, flat_id) = draw(0.0, level);
+    let upright = flare_rays(&flat, flat_id);
+    assert!(!upright.is_empty());
+    assert_eq!(bbox_angle(&flat, flat_id).to_bits(), 0.0f64.to_bits());
+    let (whole, whole_id) = draw(360.0, level);
+    assert_eq!(flare_rays(&whole, whole_id), upright);
+    assert_eq!(bbox_angle(&whole, whole_id).to_bits(), 0.0f64.to_bits());
+
+    let (mut s, id) = draw(30.0, level);
+    let c = Point::new(200.0, 200.0).to_vec2();
+    let turn = craft_geom::Affine::translate(c) * craft_geom::rotate_deg(-30.0) * craft_geom::Affine::translate(-c);
+    let rays = flare_rays(&s, id);
+    assert_eq!(rays.len(), upright.len());
+    for (p, q) in rays.iter().zip(&upright) {
+        let want = turn * *q;
+        assert!(near(*p, want.x, want.y), "{p:?} is not {want:?}");
+    }
+    let spec = flare_settings(&s.doc().unwrap().doc, id).unwrap();
+    assert_eq!((spec.center(), spec.end()), (Some(Point::new(200.0, 200.0)), Some(Point::new(300.0, 250.0))));
+    for rings in [10, 13] {
+        s.execute("shape.editFlare", &json!({"ids": [id.0], "rings": rings})).unwrap();
+        let angles = part_angles(&s, id);
+        // The halo, the rays, the center and the rings.
+        assert_eq!(angles.len(), 3 + rings);
+        for a in angles.into_iter().chain([bbox_angle(&s, id)]) {
+            assert!(close(a, 30.0), "{rings} rings: {a}");
+        }
+    }
+    // Dragged 10 points down, the rays are 10° on from the Constrain Angle.
+    let (s, id) = draw(30.0, Point::new(240.0, 210.0));
+    assert_eq!(bbox_angle(&s, id).to_bits(), 0.0f64.to_bits());
 }
 
 /// `shape.spiral` turns by an explicit `rotation` (clockwise) about its center; 0 and a whole

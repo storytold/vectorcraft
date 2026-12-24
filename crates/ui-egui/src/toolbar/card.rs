@@ -22,6 +22,7 @@ use crate::VectorcraftApp;
 use crate::icons;
 
 /// The tool cards of one pass: the preferences they follow.
+#[derive(Hash)]
 pub(crate) struct Cards {
     /// General › Show Tool Cards, which shows only with Show Tool Tips on.
     on: bool,

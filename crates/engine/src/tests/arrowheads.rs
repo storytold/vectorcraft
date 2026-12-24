@@ -26,6 +26,35 @@ fn filled() -> Appearance {
     Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0)
 }
 
+fn symbol_with_complex_stroke(opacity: f32) -> Document {
+    let (s, id) = super::outlinestroke::filled_path_with_complex_stroke();
+    let mut stroked = s.doc().unwrap().doc.node(id).unwrap().clone();
+    stroked.appearance.items.retain(|item| !item.is_fill());
+    stroked.appearance.stroke_mut().unwrap().opacity = opacity;
+    // Use a separate fill whose contours are simple enough to form an arrowhead on their own.
+    let fill = polygon(&[(0.0, -10.0), (20.0, 0.0), (0.0, 10.0)], filled());
+    let mut d = Document::new(100.0, 100.0);
+    add_symbol(&mut d, "Complex", Node::group(NodeId(0), vec![Arc::new(fill), Arc::new(stroked)]));
+    d
+}
+
+/// A symbol is refused as an arrowhead when one of its strokes cannot be outlined, instead of
+/// loading without that stroke.
+#[test]
+fn a_symbol_with_a_stroke_too_complex_to_outline_is_refused() {
+    let read = heads_of(&symbol_with_complex_stroke(1.0));
+    assert!(read.heads.is_empty());
+    assert_eq!(read.skipped, vec![("Complex".to_owned(), "its shapes could not be combined into one".to_owned())]);
+}
+
+/// A symbol with a complex stroke at 0% opacity loads as an arrowhead from its visible fill.
+#[test]
+fn a_symbol_with_a_transparent_complex_stroke_loads_as_an_arrowhead() {
+    let read = heads_of(&symbol_with_complex_stroke(0.0));
+    assert_eq!(read.heads.len(), 1);
+    assert!(read.skipped.is_empty());
+}
+
 /// A folder of its own for test `name`, emptied.
 fn folder(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("vectorcraft-arrowheads-{name}-{}", std::process::id()));
@@ -109,10 +138,8 @@ fn each_symbol_is_a_head_pointing_right_with_its_tip_at_the_registration_point()
     add_symbol(&mut d, "Gradient Band", band);
     // An 8 × 4 mesh of two patches whose right one is fully transparent: a 4 × 4 head.
     let corners = vectorcraft_doc::live::grid_points(craft_geom::Rect::new(0.0, 0.0, 8.0, 4.0), 1, 2);
-    let points = corners
-        .iter()
-        .map(|&p| vectorcraft_doc::MeshPoint { p, color: Color::BLACK, opacity: if p.x > 1.0 { 0.0 } else { 1.0 }, handles: Default::default() })
-        .collect();
+    let points =
+        corners.iter().map(|&p| vectorcraft_doc::MeshPoint::new(p, Color::BLACK, if p.x > 1.0 { 0.0 } else { 1.0 }, Default::default())).collect();
     let mesh = vectorcraft_doc::GradientMesh { rows: 1, cols: 2, points };
     add_symbol(&mut d, "Half Mesh", Node::new(NodeId(0), NodeKind::Mesh(mesh)));
     // An effect on the file's layer is not part of any symbol.

@@ -152,8 +152,10 @@ fn negate_json(v: &mut Value) {
     }
 }
 
-/// Negate every Twist angle of a graphic style library: its styles' and its patterns' art.
+/// Negate every Twist angle of a graphic style library: its styles', and those of its patterns'
+/// and brushes' art.
 pub(crate) fn negate_library(lib: &mut StyleLibrary) {
+    lib.brushes.iter_mut().for_each(negate_json);
     for g in &mut lib.styles {
         negate_appearance(&mut g.appearance);
     }

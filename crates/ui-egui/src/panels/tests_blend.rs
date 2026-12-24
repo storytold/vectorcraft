@@ -1,8 +1,8 @@
 //! The Blend panel drawn headless: its controls do nothing until the selection allows them. Make
 //! needs two or more objects, Spacing and Orientation need a blend or two or more objects, and the
 //! other buttons need a blend. Make blends the selection, Create Spine sets whether new blends get a
-//! spine, and Spacing, Orientation, Type, Ramp and Shift edit the selected blend through
-//! `object.blend.options`.
+//! spine, and Spacing, Orientation, Type, Ramp, Shift, Fill to Stroke as Rings and Blend Stroke Edges
+//! edit the selected blend through `object.blend.options`.
 
 use serde_json::{Value, json};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing};
@@ -223,6 +223,33 @@ fn spacing_and_orientation_edit_the_selected_blend() {
 }
 
 #[test]
+fn fill_to_stroke_as_rings_toggles_the_selected_blend_in_one_undo_step() {
+    let (app, id) = blended();
+    let depth = undo_depth(&app);
+    let mut p = Panel::new(app, show);
+    assert!(!spec(&p.app(), id).rings, "off by default");
+    p.click("Fill to Stroke as Rings");
+    assert!(spec(&p.app(), id).rings);
+    assert_eq!(info(&p)["rings"], json!(true));
+    assert_eq!(undo_depth(&p.app()), depth + 1, "one undo step");
+    p.click("Fill to Stroke as Rings");
+    assert!(!spec(&p.app(), id).rings, "a second click turns it off");
+}
+
+#[test]
+fn blend_stroke_edges_toggles_the_selected_blend_in_one_undo_step() {
+    let (app, id) = blended();
+    let depth = undo_depth(&app);
+    let mut p = Panel::new(app, show);
+    assert!(!spec(&p.app(), id).stroke_edges, "off by default");
+    p.click("Blend Stroke Edges");
+    assert!(spec(&p.app(), id).stroke_edges && !spec(&p.app(), id).rings);
+    assert_eq!(undo_depth(&p.app()), depth + 1, "one undo step");
+    p.click("Blend Stroke Edges");
+    assert!(!spec(&p.app(), id).stroke_edges, "a second click turns it off");
+}
+
+#[test]
 fn create_spine_sets_what_new_blends_get_whatever_is_selected() {
     let (app, id) = blended();
     let (before, depth) = (spec(&app, id), undo_depth(&app));
@@ -291,6 +318,72 @@ fn a_ramp_drag_is_one_undo_step() {
     assert_eq!(undo_depth(&p.app()), depth + 1, "the whole drag is one undo step");
     p.app().run("edit.undo", json!({})).unwrap();
     assert_eq!(spec(&p.app(), id), before);
+}
+
+/// The blend follows a wheel run over Steps or Distance before the run ends, and the run is one undo step.
+#[test]
+fn a_wheel_run_on_steps_or_distance_shows_on_the_blend_as_it_turns() {
+    for (field, start, turned) in [
+        ("Steps:", json!({"spacing": "steps", "steps": 5}), BlendSpacing::Steps(8)),
+        ("Distance:", json!({"spacing": "distance", "distance": 10}), BlendSpacing::Distance(13.0)),
+    ] {
+        let (mut app, id) = blended();
+        app.run("object.blend.options", start).unwrap();
+        let (before, depth) = (spec(&app, id).spacing, undo_depth(&app));
+        let mut p = Panel::new(app, show);
+        p.wheel_field(field, 3);
+        assert_eq!(spec(&p.app(), id).spacing, turned, "{field} shows before the run ends");
+        assert_eq!(undo_depth(&p.app()), depth, "{field}: the run is not over");
+        p.end_wheel();
+        assert_eq!(spec(&p.app(), id).spacing, turned, "{field} keeps the value");
+        assert_eq!(undo_depth(&p.app()), depth + 1, "{field} is one undo step");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(spec(&p.app(), id).spacing, before, "{field}");
+    }
+}
+
+/// Typing 0.5 over a Distance that previewed goes on past its "0", which the command refuses: the typing stays in the
+/// field, the blend stays at the last distance it showed, and Enter sets 0.5 pt.
+#[test]
+fn a_distance_under_one_types_over_a_previewed_one() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, id) = blended();
+    app.run("object.blend.options", json!({"spacing": "distance", "distance": 10})).unwrap();
+    let depth = undo_depth(&app);
+    let mut p = Panel::new(app, show);
+    p.click_role("Distance:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("20");
+    assert_eq!(spec(&p.app(), id).spacing, BlendSpacing::Distance(20.0));
+    let status = p.app().ui.status.clone();
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("0");
+    p.frame();
+    assert_eq!(spec(&p.app(), id).spacing, BlendSpacing::Distance(20.0), "the blend stays at the last value it showed");
+    assert_eq!(p.app().ui.status, status, "no refusal shows while typing");
+    p.type_text(".5");
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(spec(&p.app(), id).spacing, BlendSpacing::Distance(0.5));
+    assert_eq!(undo_depth(&p.app()), depth + 1);
+}
+
+/// With no blend selected, Steps sets what new blends start with once its edit ends: Escape leaves the setting alone.
+#[test]
+fn escape_in_steps_leaves_the_spacing_of_new_blends() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let mut app = app();
+    app.run("object.blend.options", json!({"spacing": "steps", "steps": 5})).unwrap();
+    let spacing = |p: &Panel| p.app().session.prefs.blend_options.unwrap().spacing;
+    let mut p = Panel::new(app, show);
+    p.click_role("Steps:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("9");
+    p.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(spacing(&p), BlendSpacing::Steps(5));
+    p.type_into("Steps:", "9");
+    assert_eq!(spacing(&p), BlendSpacing::Steps(9));
 }
 
 #[test]

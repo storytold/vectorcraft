@@ -68,6 +68,29 @@ fn clip_group(s: &mut Session, ids: &[NodeId]) -> NodeId {
     id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap())
 }
 
+#[test]
+fn releasing_separated_paint_keeps_it_out_of_clipping_bounds() {
+    for name_paint in [false, true] {
+        let mut s = session();
+        let contents = rect(&mut s, 10.0, 10.0);
+        let mask = rect(&mut s, 15.0, 15.0);
+        let clip = clip_group(&mut s, &[contents, mask]);
+        let paint = [rect(&mut s, 0.0, 0.0), rect(&mut s, 30.0, 30.0)];
+        let group = group(&mut s, &paint);
+        let holder = s.doc().unwrap().doc.layers[0].id;
+        change(&mut s, holder, |n| {
+            n.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip, paint: vec![group, group, paint[0]] }));
+        });
+
+        let root = if name_paint { group } else { holder };
+        s.execute(C, &json!({"ids": [root.0], "groups": true, "clipGroups": false, "compoundPaths": false})).unwrap();
+        let holder = node(&s, holder).unwrap();
+        let bounds = holder.clip_paint_bounds().unwrap();
+        assert_eq!(bounds.clip, clip);
+        assert_eq!(bounds.paint, paint);
+    }
+}
+
 fn counts(r: &Value) -> (u64, u64, u64) {
     (r["groups"].as_u64().unwrap(), r["clipGroups"].as_u64().unwrap(), r["compoundPaths"].as_u64().unwrap())
 }

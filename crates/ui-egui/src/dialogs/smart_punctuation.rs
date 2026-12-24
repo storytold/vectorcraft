@@ -58,7 +58,6 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         .into_iter()
         .map(|(key, _, label)| Param::new(key, label, ParamKind::bool(matches!(key, "quotes" | "dashes" | "ellipsis"))))
         .collect();
-    params.push(Param::section(tl!("Replace In")));
     let scope = ParamKind::radio(
         vec![("selection".to_owned(), Label::from(tl!("Selected Text Only"))), ("document".to_owned(), Label::from(tl!("Entire Document")))],
         Some("selection".to_owned()),

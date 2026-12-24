@@ -78,7 +78,7 @@ const MENU_ONLY_COMMANDS: [&str; 5] = ["imageTrace.make", "imageTrace.makeAndExp
 /// action ([`plays_in_app`]): Outline, Pixel Preview, Trim View, Presentation Mode and Screen Mode,
 /// the zoom, fit and rotate view items, and the items that show or hide or turn snapping on or off.
 /// The saved-view slots are not among them.
-const UI_STEP_COMMANDS: [&str; 31] = [
+const UI_STEP_COMMANDS: [&str; 32] = [
     "view.outline",
     "view.pixelPreview",
     "view.trimView",
@@ -110,6 +110,7 @@ const UI_STEP_COMMANDS: [&str; 31] = [
     "view.snapToPixel",
     "view.snapToPoint",
     "view.snapToGlyph",
+    super::snapping_presets::COMMAND,
 ];
 
 /// Whether a step that runs command `id` is a View menu command that the app runs itself
@@ -135,6 +136,7 @@ pub fn insertable(title: &str, label: &str, id: &str, p: &Value) -> bool {
         && !NOT_INSERTED_MENUS.contains(&title)
         && !matches!(id, "edit.undo" | "edit.redo" | "command.batch")
         && !MENU_ONLY_COMMANDS.contains(&id)
+        && (id != super::snapping_presets::COMMAND || p.get("preset").and_then(Value::as_str) != Some("custom"))
         && !id.starts_with("edit.paste")
         && !id.starts_with("prefs.")
         && !id.starts_with("action.")
@@ -144,17 +146,26 @@ pub fn insertable(title: &str, label: &str, id: &str, p: &Value) -> bool {
 
 /// Every menu item that can be a step of an action ([`insertable`]), in menu order. An item that
 /// shows in two places is listed in both. `english_names` and `listed` are as [`menu_tree_named`]
-/// takes them.
+/// takes them. Collect for Export inserts `assets.add` with the item's params; ordinary clicks
+/// use `ui.collectForExport` to also reveal the Asset Export panel.
 pub fn insertable_items(english_names: bool, listed: &Listed) -> Vec<InsertableItem> {
     fn walk(title: &'static str, path: &mut Vec<String>, nodes: &[Node], out: &mut Vec<InsertableItem>) {
         for node in nodes {
             match node {
-                Node::Item(it) if insertable(title, &it.label, &it.command.id, &it.command.params) => out.push(InsertableItem {
-                    path: path.clone(),
-                    label: it.label.clone(),
-                    command: it.command.id.clone(),
-                    params: if it.command.params.is_null() { serde_json::json!({}) } else { it.command.params.clone() },
-                }),
+                Node::Item(it) => {
+                    let id = match it.command.id.as_str() {
+                        "ui.collectForExport" => "assets.add",
+                        id => id,
+                    };
+                    if insertable(title, &it.label, id, &it.command.params) {
+                        out.push(InsertableItem {
+                            path: path.clone(),
+                            label: it.label.clone(),
+                            command: id.to_string(),
+                            params: if it.command.params.is_null() { serde_json::json!({}) } else { it.command.params.clone() },
+                        });
+                    }
+                }
                 // A submenu with a role is a piece of the Mac application menu, not a menu of the tree.
                 Node::Submenu { label, children, role: None, .. } => {
                     path.push(label.clone());

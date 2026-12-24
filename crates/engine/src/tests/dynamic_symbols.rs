@@ -877,8 +877,6 @@ fn commands_on_the_selection_leave_a_picked_objects_instance_alone() {
             json!({"name": "a.svg", "dataBase64": vectorcraft_format::base64_encode(b"<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><rect width='9' height='9'/></svg>"), "replace": true}),
         ),
         ("object.intertwine.arrange", json!({"at": [80, 30]})),
-        ("transparency.editOpacityMask", json!({"id": null})),
-        ("transparency.viewOpacityMask", json!({"on": true, "id": null})),
     ] {
         let (mut t, ..) = setup();
         let (doc, undo) = (t.doc().unwrap().doc.clone(), undo_steps(&t));
@@ -1141,6 +1139,20 @@ fn gradients_and_patterns_on_a_picked_object_are_taken() {
     assert_eq!((undo_steps(&s), &s.paint.fill), (undo, &fill), "nothing changes");
 }
 
+/// A picked object takes the fill of a compound shape from one of the shape's paths.
+#[test]
+fn a_picked_object_takes_a_compound_shapes_fill_from_its_member() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    let (a, b) = (square(&mut s, 150.0), square(&mut s, 160.0));
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundShape.make", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": a.0})).unwrap();
+    assert_eq!(pixel(&s, 80, 30), RED);
+}
+
 /// A stop selected on the whole instance's gradient is not selected once a part of its art is
 /// picked, so the Gradient tool does not take Delete for it, and is selected again when the whole
 /// instance is.
@@ -1175,6 +1187,10 @@ fn opacity_and_blend_on_a_picked_object_go_through_transparency_set() {
     let o = node(&s, inst).extras().symbol_overrides[0].clone();
     assert_eq!(o.opacity, Some(0.5));
     assert_eq!(o.blend, Some(vectorcraft_color::BlendMode::Multiply));
+    // A null opacity takes the override back and keeps the blend mode.
+    s.execute("transparency.set", &json!({"opacity": null})).unwrap();
+    let o = node(&s, inst).extras().symbol_overrides[0].clone();
+    assert_eq!((o.opacity, o.blend), (None, Some(vectorcraft_color::BlendMode::Multiply)));
     // A static symbol's instance refuses selectPart, so transparency.set acts on the instance whole.
     let mut t = session();
     let static_inst = pair(&mut t, "static");
@@ -1207,8 +1223,9 @@ fn transparency_info_reports_the_picked_object_that_transparency_set_edits() {
 }
 
 /// With an object of the art picked, the Attributes panel and `attributes.info` show the instance's note, URL and
-/// image map, and `attributes.set` without ids changes them on the instance in one undo step. Overprint, Show Center,
-/// the fill rule and the path direction belong to the picked object, so they show no value and are refused.
+/// image map, and `attributes.set` without ids changes them on the instance in one undo step. Overprint and Show Center
+/// belong to the picked object and are refused; its overprint values show, and Show Center, the fill rule and the path
+/// direction show no value.
 #[test]
 fn attributes_of_a_picked_object_are_the_instances_note_url_and_image_map() {
     let mut s = session();
@@ -1224,8 +1241,8 @@ fn attributes_of_a_picked_object_are_the_instances_note_url_and_image_map() {
     );
     assert_eq!(
         (panel.overprint_fill, panel.overprint_stroke, panel.show_center, panel.fill_rule, panel.reversed),
-        (None, None, None, None, None),
-        "the picked object's own attributes show no value"
+        (Some(false), Some(false), None, None, None),
+        "the picked object's overprint shows, its other attributes show no value"
     );
     let query = s.execute("attributes.info", &json!({})).unwrap();
     let read = |v: &Value| {
@@ -1233,7 +1250,7 @@ fn attributes_of_a_picked_object_are_the_instances_note_url_and_image_map() {
         keys.map(|k| v[k].clone())
     };
     let mut expected = vec![json!([inst.0]), json!("instance note"), json!("https://example.com/i"), json!("rectangle"), json!(true)];
-    expected.extend(std::iter::repeat_n(Value::Null, 5));
+    expected.extend([json!(false), json!(false), Value::Null, Value::Null, Value::Null]);
     assert_eq!(read(&query).to_vec(), expected, "attributes.info reads as the panel does");
 
     let undo = s.doc().unwrap().history.undo.len();
@@ -1264,6 +1281,38 @@ fn attributes_of_a_picked_object_are_the_instances_note_url_and_image_map() {
     // With the instance's id, the instance itself.
     let named = s.execute("attributes.info", &json!({"id": inst.0})).unwrap();
     assert_eq!((&named["showCenter"], &named["symbolPart"]), (&json!(true), &json!(false)));
+}
+
+/// The overprint values of the picked object are its own, not those of the other objects of the art, and a given `item`
+/// reads that fill or stroke of it.
+#[test]
+fn overprint_of_a_picked_object_is_its_own() {
+    let mut s = session();
+    let (a, b) = (square(&mut s, 10.0), square(&mut s, 60.0));
+    s.execute("object.setOverprint", &json!({"fill": true, "ids": [a.0]})).unwrap();
+    let inst = id(&s.execute("symbol.new", &json!({"name": "Pair", "ids": [a.0, b.0], "type": "dynamic"})).unwrap());
+    let overprint = |s: &mut Session| {
+        let info = s.execute("attributes.info", &json!({})).unwrap();
+        (info["overprintFill"].clone(), info["overprintStroke"].clone())
+    };
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [0]})).unwrap();
+    assert_eq!(overprint(&mut s), (json!(true), json!(false)), "its fill overprints");
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    assert_eq!(overprint(&mut s), (json!(false), json!(false)), "the other object does not overprint");
+
+    // Two fills, the lower one overprinting. The art of a symbol of one object is that object, at the empty path.
+    let c = square(&mut s, 110.0);
+    s.execute("appearance.addFill", &json!({"ids": [c.0]})).unwrap();
+    let items = node(&s, c).appearance.items.clone();
+    let fills: Vec<usize> = (0..items.len()).filter(|i| items[*i].is_fill()).collect();
+    s.execute("object.setOverprint", &json!({"fill": false, "ids": [c.0]})).unwrap();
+    s.execute("object.setOverprint", &json!({"fill": true, "item": fills[0], "ids": [c.0]})).unwrap();
+    let inst = id(&s.execute("symbol.new", &json!({"name": "Fills", "ids": [c.0], "type": "dynamic"})).unwrap());
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": []})).unwrap();
+    assert_eq!(overprint(&mut s).0, Value::Null, "its fills differ");
+    assert!(s.attributes_info().overprint_fill_differs);
+    let mut of = |item: usize| s.execute("attributes.info", &json!({"item": item})).unwrap()["overprintFill"].clone();
+    assert_eq!([of(fills[0]), of(fills[1]), of(items.len())], [json!(true), json!(false), Value::Null], "each item's own, none for no item");
 }
 
 #[test]

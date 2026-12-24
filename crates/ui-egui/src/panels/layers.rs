@@ -55,10 +55,11 @@ use std::sync::Arc;
 
 use craft::layers::ui::filter::{FilterBy, LayerFilter};
 use craft::layers::ui::options::LayersSettings;
-use craft::layers::ui::panel::{Groups, LayerRowLook, LayersPanel};
+use craft::layers::ui::panel::{Groups, LayerRowLook, LayersFooter, LayersPanel};
 use craft::layers::ui::thumbs::ThumbContents;
+use craft::layers::ui::tree::LayerRowKey;
 use craft::ui::contract::{Bind, PlainData, Tracked};
-use craft::ui::list::ThumbSize;
+use craft::ui::list::{ThumbPoints, ThumbSize};
 use egui::{Color32, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -76,8 +77,11 @@ mod thumbs;
 pub use controls::{delete, expand, set_filter};
 // PLAN: the sheet's `pub use` of these cannot work: document-panels-w8 declares them `pub(crate)`, which `pub use` cannot re-export.
 pub(crate) use controls::{menu_rows, menu_states, new_layer_unlisted, run};
-pub(crate) use model::shown_name;
 use model::{DocLayers, LayerRows, RowId, isolated_root};
+pub(crate) use model::{by_xml_id, rows_differ, shown_name};
+pub(crate) use rows::end_removed_sweep;
+#[cfg(test)]
+pub(crate) use thumbs::layer_thumbnails;
 pub(crate) use thumbs::{NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
 
 /// Layers panel options (≡ › Panel Options…), kept with the UI state.
@@ -91,9 +95,13 @@ pub struct PanelOptions {
     /// row, as after Locate Object, without highlighting the row. When Show Layers Only, a search or
     /// the filter leaves the object without a row, the panel opens no rows for it.
     pub locate_selected: bool,
-    /// Row Size: the thumbnail size, which sets the rows' height.
+    /// Row Size: the thumbnail size, which sets the rows' requested height.
     #[serde(deserialize_with = "saved_row_size")]
     pub row_size: RowSize,
+    /// The requested row height in points for [`RowSize::Other`], 12 to 100 ([`ThumbPoints`]).
+    /// Rows stay at least as tall as the theme's label line.
+    #[serde(deserialize_with = "saved_other_size")]
+    pub other_size: u16,
     /// Thumbnails on layer, group and object rows.
     pub thumb_layers: bool,
     pub thumb_groups: bool,
@@ -102,9 +110,20 @@ pub struct PanelOptions {
 
 impl Default for PanelOptions {
     fn default() -> Self {
-        Self { layers_only: false, locate_selected: false, row_size: RowSize::Medium, thumb_layers: true, thumb_groups: true, thumb_objects: true }
+        Self {
+            layers_only: false,
+            locate_selected: false,
+            row_size: RowSize::Medium,
+            other_size: OTHER_SIZE,
+            thumb_layers: true,
+            thumb_groups: true,
+            thumb_objects: true,
+        }
     }
 }
+
+/// The default requested Other row height, in points.
+pub const OTHER_SIZE: u16 = 26;
 
 /// Panel Options › Row Size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, PlainData)]
@@ -117,6 +136,8 @@ pub enum RowSize {
     Medium,
     /// Large rows.
     Large,
+    /// Rows [`PanelOptions::other_size`] points high, at least the theme's label height.
+    Other,
 }
 
 /// A saved Row Size: its name, or the row height in points that options saved before Row Size had
@@ -138,13 +159,21 @@ fn saved_row_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RowSize, D::
     })
 }
 
+/// A saved Other row height: a number, brought to the nearest whole height in the range. Anything else
+/// loads as the default, so the rest of the saved options still load.
+fn saved_other_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    let points = Value::deserialize(d)?.as_f64().unwrap_or(f64::from(OTHER_SIZE));
+    Ok(points.round().clamp(f64::from(ThumbPoints::MIN), f64::from(ThumbPoints::MAX)) as u16)
+}
+
 impl PanelOptions {
-    /// The rows' thumbnail size, which sets their height.
+    /// The rows' thumbnail size, which sets their requested height.
     pub fn thumb_size(&self) -> ThumbSize {
         match self.row_size {
             RowSize::Small => ThumbSize::Small,
             RowSize::Medium => ThumbSize::Medium,
             RowSize::Large => ThumbSize::Large,
+            RowSize::Other => ThumbSize::Custom(ThumbPoints::new(self.other_size)),
         }
     }
 
@@ -182,6 +211,7 @@ pub struct LayersUi {
     /// The selection square clicked last in each open document, by the document's `uid`: where a Shift-click on another
     /// square starts.
     pub art_anchors: HashMap<u64, NodeId>,
+    sweep: Option<rows::ToggleSweep>,
     /// The active document's rows with the [`LayerRows::key`] they were listed at and the document's `uid` and
     /// `reverts`.
     rows: Option<(u64, (u64, u64), Tracked<LayerRows>)>,
@@ -192,7 +222,7 @@ impl Default for LayersUi {
     fn default() -> Self {
         let mut filter = LayerFilter::default();
         filter.by = FilterBy::Objects;
-        Self { filter, rename: None, focused: false, target_anchor: None, art_anchors: HashMap::new(), rows: None }
+        Self { filter, rename: None, focused: false, target_anchor: None, art_anchors: HashMap::new(), sweep: None, rows: None }
     }
 }
 
@@ -211,7 +241,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let Some(uid) = app.session.active().map(|st| st.uid) else { return };
     // The reveal and the rename are requests: the pass that takes them sends them, and a second pass
-    // in the frame sends none, as the panel acts on each once.
+    // in the frame sends none, as the panel acts on each once. A measuring run neither scrolls nor
+    // opens the name field, so both go back after it for the run that shows the panel.
+    let request = app.session.active().and_then(|st| st.layers_reveal);
     let reveal = reveal_for(app);
     let rename = app.ui.layers_ui.rename.take();
     let mut filter = app.ui.layers_ui.filter.clone();
@@ -226,7 +258,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     refresh_rows(app);
     let (Some(st), Some((_, _, kept))) = (app.session.active(), &app.ui.layers_ui.rows) else { return };
     let tree = DocLayers::of(st, kept);
-    let source = thumbs::LayerThumbs { doc: &st.doc, paper: thumbs::layer_paper(st) };
+    let source = thumbs::LayerThumbs::new(ui.ctx(), &st.doc, thumbs::layer_paper(st));
     let mut panel = LayersPanel::new(kept)
         .settings(&settings)
         .thumbnails(&thumbnails, &source)
@@ -234,19 +266,27 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .filter_types([FilterBy::Objects])
         .row_look(LayerRowLook::ColorBar)
         .lock_column(true)
+        // No row lists its object's effects: the Appearance panel lists and edits them.
+        .effects_parts(false)
         .blend_rows(false)
         .deletable(true)
         .takes_drop::<cells::ArtDrag>(cells::accepts_art(&tree))
-        .trailing(|id, info| cells::build(&tree, id, info), |id, shown| cells::output(&mut picks, &mut target_click, &mut art_click, id, shown))
+        .trailing(
+            |row, info| match row {
+                LayerRowKey::Layer(id) => Some(cells::build(&tree, id, info)),
+                _ => None,
+            },
+            |row, shown| cells::output(&mut picks, &mut target_click, &mut art_click, row.layer(), shown),
+        )
         .row_menu(|target| controls::row_menu(&tree, target))
-        .footer(|ui| controls::footer(&tree, ui, &mut footer))
+        .footer(LayersFooter::Host(Box::new(|ui| controls::footer(&tree, ui, &mut footer))))
         // Revert keeps the UID but replaces the drawing that the row edits belonged to.
         .document((uid, st.reverts));
     if let Some(id) = reveal {
         panel = panel.reveal(RowId::Node(id), Groups::Open);
     }
     if let Some(row) = rename {
-        panel = panel.start_rename(row);
+        panel = panel.start_rename(LayerRowKey::Layer(row));
     }
     let output = panel.show(ui);
     // A Shift-click starts at the last circle clicked in this document, else at the targeted row.
@@ -267,6 +307,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         anchors.insert(uid, *id);
     }
     app.ui.layers_ui.focused = output.focused;
+    let pending = request.filter(|_| !output.requests_taken);
+    if !output.requests_taken {
+        app.ui.layers_ui.rename = rename;
+        if let Some(st) = app.session.active_mut() {
+            st.layers_reveal = pending;
+        }
+    }
     rows::apply(app, output.events);
     let clicks = art.into_iter().chain(target).map(|(_, (command, _))| command);
     for (c, p) in footer.into_iter().chain(picks).chain(clicks) {
@@ -277,7 +324,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(st) = app.session.active_mut()
         && matches!(st.layers_reveal, Some(LayersReveal::Selected(_)))
     {
-        st.layers_reveal = None;
+        st.layers_reveal = pending;
     }
 }
 
@@ -430,5 +477,7 @@ fn listed_when_opened(tree: &DocLayers<'_>, filter: &LayerFilter, id: NodeId) ->
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_drop;
 #[cfg(test)]
 mod tests_reveal;

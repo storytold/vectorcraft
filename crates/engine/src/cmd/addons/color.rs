@@ -161,7 +161,7 @@ fn is_of_kind(d: &Document, n: &Node, kind: &str) -> bool {
 
 /// Are the encoded image `bytes` grayscale or 1-bit? Reads only the header.
 fn is_gray(bytes: &[u8]) -> bool {
-    craft_image_codecs::decode(bytes)
+    vectorcraft_doc::decode::decode_stored(bytes, &Default::default())
         .is_ok_and(|img| matches!(img.layout(), craft_image_codecs::ChannelLayout::Gray | craft_image_codecs::ChannelLayout::GrayA))
 }
 
@@ -281,14 +281,10 @@ fn copy_paint(s: &mut Session, p: &Value, to_stroke: bool) -> Result<Value> {
     // The defaults for new art change the same way, as Swap Fill and Stroke changes them.
     let from = if to_stroke { s.paint.fill.clone() } else { s.paint.stroke.clone() };
     if !(skip_none && from.is_none()) {
-        if to_stroke {
-            if s.paint.stroke.is_none() && !from.is_none() && s.paint.stroke_width == 0.0 {
-                s.paint.stroke_width = 1.0;
-            }
-            s.paint.stroke = from;
-        } else {
-            s.paint.fill = from;
+        if to_stroke && s.paint.stroke.is_none() && !from.is_none() && s.paint.stroke_width == 0.0 {
+            s.paint.stroke_width = 1.0;
         }
+        s.paint.choose(!to_stroke, from);
     }
     Ok(json!({"objects": objects}))
 }

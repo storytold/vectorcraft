@@ -62,6 +62,15 @@ fn do_script_plays_every_step_as_one_undo_step_with_the_script() {
 }
 
 #[test]
+fn do_script_skips_a_batch_selection_restoration_with_a_missing_target() {
+    let restoration = json!({"command": "select.set", "params": {"ids": [999_999]}, "restoredSelection": true});
+    let actions = set(&[("Batch", vec![json!({"command": "command.batch", "params": {"commands": [restoration, rect(50)]}})])]);
+    let mut s = doc();
+    run_with(&mut s, "app.doScript('Batch', 'Set');", &actions).unwrap();
+    assert_eq!(objects(&s), 1);
+}
+
+#[test]
 fn a_later_throw_puts_back_what_the_action_did() {
     let mut s = doc();
     let before = (objects(&s), undo_labels(&s));
@@ -79,6 +88,18 @@ fn a_failed_step_is_put_back_and_the_steps_before_it_stay() {
     let m = caught(&mut s, "app.doScript('Bad', 'Set')", &actions);
     assert!(m.starts_with("Error: action step 2 of “Bad” (`object.move`) failed:"), "{m}");
     assert_eq!(objects(&s), 1, "the first step stays done and the third never runs");
+}
+
+#[test]
+fn a_save_step_that_writes_no_file_fails() {
+    let mut s = doc();
+    for (id, reason) in [("document.save", "the document has no file of its own to save to"), ("file.saveCopy", "no file to save to was given")] {
+        let before = objects(&s);
+        let actions = set(&[("Save", vec![rect(0), json!({"command": id, "params": {}}), rect(50)])]);
+        let m = caught(&mut s, "app.doScript('Save', 'Set')", &actions);
+        assert_eq!(m, format!("Error: action step 2 of “Save” (`{id}`) failed: {reason}"));
+        assert_eq!(objects(&s), before + 1, "the third step does not run");
+    }
 }
 
 #[test]
@@ -520,4 +541,33 @@ fn a_run_keeps_the_artboard_tools_selection_for_its_steps() {
     assert_eq!(add(&s, "artboard.fitToSelection"), json!({"index": 1}));
     s.execute("artboard.delete", &json!({"index": 2})).unwrap();
     assert_eq!(add(&s, "artboard.fitToArt"), json!({"index": 1}));
+}
+
+#[test]
+fn review_script_batch_restrictions_validate_before_playback() {
+    for key in ["fileAccess", "requireSavePath", "standalonePaints"] {
+        for outer in [false, true] {
+            for value in [json!(false), json!(true), json!(null), json!("invalid")] {
+                let mut batch = json!({"command": "command.batch", "params": {"commands": [rect(0)]}});
+                if outer {
+                    batch["params"][key] = value.clone();
+                } else {
+                    batch["params"]["commands"][0][key] = value.clone();
+                }
+                let actions = set(&[("Restricted", vec![batch])]);
+                let invalid = value.is_string() || (value.is_null() && key != "fileAccess");
+                assert_eq!(crate::script::actions::parse(Some(&actions)).is_err(), invalid, "{actions}");
+                let mut s = doc();
+                let before = objects(&s);
+                let result = run_with(&mut s, "app.doScript('Restricted', 'Set');", &actions);
+                if invalid {
+                    assert!(result.is_err());
+                    assert_eq!(objects(&s), before, "invalid restrictions run no drawing step");
+                } else {
+                    result.unwrap();
+                    assert!(objects(&s) > before, "file restrictions still allow drawing");
+                }
+            }
+        }
+    }
 }

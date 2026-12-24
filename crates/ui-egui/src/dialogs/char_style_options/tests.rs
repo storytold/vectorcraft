@@ -317,6 +317,18 @@ fn unchanged_basic_fields_preserve_original_keys() {
 }
 
 #[test]
+fn another_font_drops_the_old_fonts_selectors() {
+    let original = json!({"font_family": "Example", "font_style": "Regular", "font_version": "1",
+        "font_postscript": "Example-Custom", "fontAxes": {"wght": 650.0}});
+    let (mut fields, opening) = dialog_for(original.clone());
+    assert_eq!(Value::Object(edited_attrs(&fields, &opening).unwrap()), original, "the same font keeps them");
+    put(&mut fields, "font_family", json!("Example "));
+    assert_eq!(Value::Object(edited_attrs(&fields, &opening).unwrap()), original, "a space after the name is the same font");
+    put(&mut fields, "font_family", json!("Other"));
+    assert_eq!(Value::Object(edited_attrs(&fields, &opening).unwrap()), json!({"font_family": "Other", "font_style": "Regular"}));
+}
+
+#[test]
 fn unchanged_options_keep_local_small_caps_and_history() {
     for preview in [false, true] {
         let mut app = app();

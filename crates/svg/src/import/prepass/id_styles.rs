@@ -1,4 +1,4 @@
-use super::{Edits, XNode, css_transform, roxmltree};
+use super::{Edits, UNCLIPPED, XNode, css_transform, roxmltree};
 use crate::SvgError;
 
 struct Element<'a, 'input>(XNode<'a, 'input>);
@@ -27,12 +27,43 @@ impl simplecss::Element for Element<'_, '_> {
 
 fn append(out: &mut String, declaration: &simplecss::Declaration<'_>, remaining: &mut usize) -> Result<(), SvgError> {
     let transform = if declaration.name == "transform" { css_transform::to_svg(declaration.value) } else { None };
-    let value = transform.as_deref().unwrap_or(declaration.value);
+    let resolved = simplecss::Declaration { value: transform.as_deref().unwrap_or(declaration.value), ..*declaration };
+    append_resolved(out, &resolved, remaining)
+}
+
+/// Copy a declaration already passed through the artwork rewrite, escaping it for XML once.
+fn append_resolved(out: &mut String, declaration: &simplecss::Declaration<'_>, remaining: &mut usize) -> Result<(), SvgError> {
     let important = if declaration.important { "!important" } else { "" };
-    let text = crate::xml_escape(&format!("{}:{value}{important};", declaration.name));
+    let text = crate::xml_escape(&format!("{}:{}{important};", declaration.name, declaration.value));
     *remaining = remaining.checked_sub(text.len()).ok_or_else(|| SvgError::TooBig("expanded SVG styles exceed the import size limit".into()))?;
     out.push_str(&text);
     Ok(())
+}
+
+/// Only declarations that place root coordinates. Keep their order and importance for usvg
+/// to resolve, using the same selector adapter as the artwork pre-pass.
+pub(in crate::import) fn root_geometry_style(xml: &roxmltree::Document) -> Result<String, SvgError> {
+    let mut sheet = simplecss::StyleSheet::new();
+    // This XML has already passed through the artwork pre-pass. Read the same stylesheet
+    // text node as usvg, including its handling of comments within a style element.
+    for style in xml.descendants().filter(|n| n.has_tag_name("style") && n.attribute("type").is_none_or(|t| t == "text/css")) {
+        if let Some(text) = style.text() {
+            sheet.parse_more(text);
+        }
+    }
+    let root = xml.root_element();
+    let mut out = String::new();
+    let mut remaining = usize::try_from(crate::MAX_SVGZ).unwrap_or(usize::MAX);
+    let relevant = |name: &str| matches!(name, "transform" | "transform-origin" | "font" | "font-size");
+    for rule in sheet.rules.iter().filter(|r| r.selector.matches(&Element(root))) {
+        for declaration in rule.declarations.iter().filter(|d| relevant(d.name)) {
+            append_resolved(&mut out, declaration, &mut remaining)?;
+        }
+    }
+    for declaration in simplecss::DeclarationTokenizer::from(root.attribute("style").unwrap_or_default()).filter(|d| relevant(d.name)) {
+        append_resolved(&mut out, &declaration, &mut remaining)?;
+    }
+    Ok(out)
 }
 
 pub(super) fn preserve_matches(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, warnings: &mut Vec<String>) -> Result<(), SvgError> {
@@ -60,19 +91,23 @@ fn preserve_with_limit(
     }
     for node in xml.descendants().filter(XNode::is_element) {
         let mut declarations = String::new();
+        // The clip path that marks a group takes the place of its own: `none`, which may be `!important`.
+        let is_marked = edits.styles.get(&node.id()).is_some_and(|(_, _, written)| written.contains(UNCLIPPED));
+        let is_kept = |declaration: &simplecss::Declaration<'_>| !is_marked || declaration.name != "clip-path";
+        let style = node.attribute("style").unwrap_or_default();
         for rule in sheet.rules.iter().filter(|r| r.selector.matches(&Element(node))) {
-            for declaration in &rule.declarations {
+            for declaration in rule.declarations.iter().filter(|d| is_kept(d)) {
                 append(&mut declarations, declaration, &mut remaining)?;
             }
         }
-        if declarations.is_empty() {
+        if declarations.is_empty() && !(is_marked && style.contains("important")) {
             continue;
         }
-        for declaration in simplecss::DeclarationTokenizer::from(node.attribute("style").unwrap_or_default()) {
+        for declaration in simplecss::DeclarationTokenizer::from(style).filter(is_kept) {
             append(&mut declarations, &declaration, &mut remaining)?;
         }
         if let Some((_, _, previous)) = edits.styles.remove(&node.id()) {
-            declarations.push_str(&previous);
+            declarations.push_str(previous.strip_prefix(';').unwrap_or(&previous));
         }
         if let Some(attribute) = node.attributes().find(|a| a.name() == "style" && a.namespace().is_none()) {
             edits.list.push((attribute.range_value(), declarations));

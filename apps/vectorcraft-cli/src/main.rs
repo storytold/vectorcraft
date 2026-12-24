@@ -5,7 +5,7 @@
 //! vectorcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--automation-read-root DIR]... [--automation-write-root DIR]...
 //! vectorcraft-cli run [--in FILE] [--cmd id [--params '{json}'] | --commands FILE|-]... [--export out.svg]... [--scale 2] [--ppi 300] [--width 1920] [--height 1080] [--background transparent]
 //! vectorcraft-cli commands
-//! vectorcraft-cli convert IN OUT [--scale 2] [--ppi 300] [--width 1920] [--height 1080] [--background transparent] [--artboard 0 | --range 1-3,5] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
+//! vectorcraft-cli convert IN OUT [--scale 2] [--ppi 300] [--width 1920] [--height 1080] [--background transparent] [--artboard 0 | --range 1-3,5] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 14|7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
 //! vectorcraft-cli info FILE
 //! vectorcraft-cli thumbnail [--size 256] IN OUT
 //! vectorcraft-cli bench FILE [--size 2880x1800] [--iters 5]
@@ -36,6 +36,14 @@ macro_rules! out {
         if let Err(e) = write!(std::io::stdout(), $($arg)*) {
             $crate::stdout_failed(e);
         }
+    }};
+}
+/// `eprintln!` that drops the message when stderr can't be written (its reader has gone, its disk is
+/// full) instead of panicking, so the exit status stays the command's own.
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
     }};
 }
 
@@ -72,7 +80,7 @@ fn stdout_failed(e: std::io::Error) -> ! {
     if e.kind() == std::io::ErrorKind::BrokenPipe {
         std::process::exit(0);
     }
-    eprintln!("vectorcraft-cli: can't write to stdout: {e}");
+    errln!("vectorcraft-cli: can't write to stdout: {e}");
     std::process::exit(1);
 }
 
@@ -135,7 +143,7 @@ USAGE:
   vectorcraft-cli commands
       Print the command catalogue as JSON.
 
-  vectorcraft-cli convert IN OUT [--scale N] [--ppi N] [--width N] [--height N] [--background V] [--artboard I | --range R] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
+  vectorcraft-cli convert IN OUT [--scale N] [--ppi N] [--width N] [--height N] [--background V] [--artboard I | --range R] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--compress] [--ai-version 14|7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
       Open IN (any readable format) and export OUT in the format its extension picks (see Writable
       formats). Raster size: --width, else --height (pixels, the other side in proportion, within
       0.01 to 64 pixels per point), else --ppi, else 72 times --scale, else the document's raster
@@ -158,12 +166,15 @@ USAGE:
       given (the app's Save As PDF still defaults to keeping it). With --preserve-editing, when the
       attachment is written the result's warnings say so (it is left out, with its own warning, for
       --artboard or a --range without every artboard).
+      --compress writes native .vectorcraft or .drawcraft output as gzip. It reopens normally in
+      VectorCraft. Omit the flag to keep the output readable as text.
       The result has the export's warnings, and importWarnings for what reading IN left out.
       --ai-version 7 writes a .ai as the legacy version 7 (layers, groups and type kept; one file
       per artboard, OUT-<artboard>.ai when there are several; default pdf, PDF-compatible), with
       --hidden-objects (default layer: a hidden layer above each layer's hidden objects; omit;
       visible), --transparent-images (default flatten, with the art under them; omit) and
-      --outline-text (type as outlines instead of text).
+      --outline-text (type as outlines instead of text). --ai-version 14 writes a PDF-compatible
+      .ai whose editing copy for other apps is in the older form of version 14.
 
   vectorcraft-cli info FILE
       Print a JSON summary: the import warnings (what didn't come in as it was, such as an EPS
@@ -172,7 +183,9 @@ USAGE:
 
   vectorcraft-cli thumbnail [--size N] IN OUT
       Open IN (any readable format) and write OUT as a PNG of its first artboard (else the art),
-      N pixels on its longer side (1 to 1024, default 256), with a transparent background. Linux
+      N pixels on its longer side (1 to 1024, default 256), with a transparent background. A
+      VectorCraft document or template saved with the Preview option and a preview at least N
+      pixels on its longer side gets that preview scaled down, without opening the document. Linux
       file managers run it for .vectorcraft, .drawcraft and .vctemplate files through
       share/thumbnailers/ai.storyteller.vectorcraft.thumbnailer, and the Windows thumbnail
       handler (vectorcraft_thumbnail_handler.dll) runs it for Explorer. It exits with an error
@@ -219,6 +232,13 @@ fn help_requested(args: &[String], valued: &[&str]) -> bool {
     false
 }
 
+/// The arguments as text, or the error for the first one that is not valid Unicode, named by its
+/// position (1 for the first argument after the program name). Its value is not shown: it may be a
+/// script parameter or document text. `std::env::args` panics on such an argument.
+fn text_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    args.into_iter().enumerate().map(|(i, a)| a.into_string().map_err(|_| format!("argument {} is not valid Unicode", i + 1))).collect()
+}
+
 /// Prints the usage, for `help`, `--help` and `-h`.
 fn help() -> Result<(), String> {
     out!("{}", usage());
@@ -244,14 +264,21 @@ fn main() -> ExitCode {
     // The Language packs installed in the shared font store; `proof.installPack` returns once
     // installed.
     prefs_dir::use_language_packs();
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = match text_args(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(e) => {
+            errln!("vectorcraft-cli: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // Before any subcommand attaches the plug-in folder.
     let safe_mode = args.first().is_some_and(|a| a == "--safe-mode");
     if safe_mode {
         args.remove(0);
         vectorcraft_engine::cmd::plugin::start_in_safe_mode();
     }
-    let r = match args.first().map(String::as_str) {
+    let subcommand = args.first().map(String::as_str);
+    let r = match subcommand {
         // `commands` and `info` take no options, so `--help` or `-h` anywhere after them prints the
         // usage. The other subcommands check for it themselves.
         Some("commands" | "info") if help_requested(&args[1..], &[]) => help(),
@@ -270,10 +297,15 @@ fn main() -> ExitCode {
         }
         Some(other) => Err(format!("unknown subcommand `{other}`\n\n{}", usage())),
     };
+    if subcommand != Some("mcp") {
+        for warning in vectorcraft_text::font_folder_warnings() {
+            errln!("vectorcraft-cli: warning: {warning}");
+        }
+    }
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("vectorcraft-cli: {e}");
+            errln!("vectorcraft-cli: {e}");
             ExitCode::FAILURE
         }
     }
@@ -394,12 +426,12 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
     let backend: Box<dyn Backend> = if let Some(roots) = roots {
         // Every thread of this process, not only the server's: nothing reaches past the roots.
         file_access::confine_process(roots.clone());
-        eprintln!("vectorcraft-cli: files confined: {}", roots.describe());
+        errln!("vectorcraft-cli: files confined: {}", roots.describe());
         Box::new(accepting_grants(Headless::with_document().with_automation_roots(Some(roots)), allow_grants))
     } else if headless || safe_mode || allow_grants {
         Box::new(accepting_grants(with_stores(Headless::with_document()), allow_grants))
     } else if let Some(addr) = connect {
-        eprintln!("{CONNECT_DEPRECATED}");
+        errln!("{CONNECT_DEPRECATED}");
         // Explicit address: fail loudly if the app isn't there.
         let token = vectorcraft_mcp::control_token()?;
         Box::new(Remote::connect(&addr, &token).map_err(|e| format!("cannot connect to {addr}: {e}"))?)
@@ -414,7 +446,7 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
             None => Box::new(with_stores(Headless::with_document())),
         }
     };
-    eprintln!("vectorcraft-cli: MCP server on stdio ({})", backend.describe());
+    errln!("vectorcraft-cli: MCP server on stdio ({})", backend.describe());
     // The binary owns the logger, not the library: installing one here keeps an embedder that
     // uses `vectorcraft_mcp` free to bring its own. Silent until a client sends logging/setLevel.
     vectorcraft_mcp::logging::install();
@@ -456,6 +488,7 @@ fn convert(args: &[String]) -> Result<(), String> {
         (None::<u64>, None::<String>, false, false, false, false);
     let mut size = RasterSize::default();
     let mut decimals = None::<u64>;
+    let mut compress = false;
     // The encoding of a legacy `.ai`'s names that aren't UTF-8, passed on as `document.open`'s
     // `legacyNameEncoding`; the engine checks it.
     let mut legacy_names = None::<String>;
@@ -477,16 +510,21 @@ fn convert(args: &[String]) -> Result<(), String> {
             "--replace-lossy" => replace_lossy = true,
             "--editing-data" => editing_data = true,
             "--preserve-editing" => preserve_editing = true,
+            "--compress" => compress = true,
             "--legacy-name-encoding" => {
                 legacy_names = Some(it.next().cloned().ok_or("--legacy-name-encoding needs an encoding such as windows-949")?);
             }
-            "--ai-version" => legacy.push(("aiVersion", it.next().cloned().ok_or("--ai-version needs 7 or pdf")?)),
+            "--ai-version" => legacy.push(("aiVersion", it.next().cloned().ok_or("--ai-version needs 14, 7 or pdf")?)),
             "--hidden-objects" => legacy.push(("hiddenObjects", it.next().cloned().ok_or("--hidden-objects needs layer, omit or visible")?)),
             "--transparent-images" => legacy.push(("transparentImages", it.next().cloned().ok_or("--transparent-images needs flatten or omit")?)),
             f => files.push(f.to_string()),
         }
     }
     let [input, output] = <[String; 2]>::try_from(files).map_err(|_| "convert needs IN and OUT")?;
+    let format = vectorcraft_engine::cmd::fileio::format_for_name(&output);
+    if compress && !format.is_some_and(|f| f.id == "vectorcraft") {
+        return Err("--compress requires native VectorCraft output (.vectorcraft or .drawcraft)".into());
+    }
     let template = is_template(&output);
     if template && (artboard.is_some() || range.is_some()) {
         return Err("a .ait template holds every artboard: --artboard and --range don't apply".into());
@@ -523,7 +561,10 @@ fn convert(args: &[String]) -> Result<(), String> {
         if let Some(decimals) = decimals {
             params["decimals"] = json!(decimals);
         }
-        if vectorcraft_engine::cmd::fileio::format_for_name(&output).is_some_and(|f| f.id == "pdf") {
+        if compress {
+            params["compress"] = json!(true);
+        }
+        if format.is_some_and(|f| f.id == "pdf") {
             params["preserveEditing"] = json!(preserve_editing);
         }
         ("document.export", params)
@@ -538,7 +579,7 @@ fn convert(args: &[String]) -> Result<(), String> {
         out.insert("importWarnings".into(), w.clone());
     }
     if preserve_editing
-        && vectorcraft_engine::cmd::fileio::format_for_name(&output).is_some_and(|f| f.id == "pdf")
+        && format.is_some_and(|f| f.id == "pdf")
         && let Some(obj) = r.as_object_mut()
     {
         // The export leaves the attachment out (with this warning) for --artboard or a --range
@@ -682,12 +723,16 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
     // The process ends when the time is up, wherever the work is: OUT is written whole or not at all.
     std::thread::spawn(|| {
         std::thread::sleep(THUMBNAIL_TIME);
-        eprintln!("vectorcraft-cli: thumbnail: took longer than {} seconds", THUMBNAIL_TIME.as_secs());
+        errln!("vectorcraft-cli: thumbnail: took longer than {} seconds", THUMBNAIL_TIME.as_secs());
         std::process::exit(1);
     });
     let len = std::fs::metadata(input).map_err(|e| format!("{input}: {e}"))?.len();
     if len > THUMBNAIL_MAX_FILE {
         return Err(format!("{input}: larger than {} MiB", THUMBNAIL_MAX_FILE >> 20));
+    }
+    if let Some(png) = embedded_thumbnail(input, size) {
+        return write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out), &mut std::io::stderr())
+            .map_err(|e| format!("{output}: {e}"));
     }
     // Opened as the app opens it: the fonts it carries, its type measured, its linked files read.
     let mut h = Headless::new();
@@ -698,13 +743,31 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
         .filter(|img| img.pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0))
         .ok_or_else(|| format!("{input}: the document shows nothing"))?;
     let png = img.to_png().map_err(|e| format!("{input}: {e}"))?;
-    write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out)).map_err(|e| format!("{output}: {e}"))
+    write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out), &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
+}
+
+/// The PNG `thumbnail` writes for a native document or template at `input` from the preview it
+/// embeds (saved with the Preview option), scaled down to `size` pixels on its longer side without
+/// opening the document. `None` when the file isn't one of those, has no preview, has one smaller
+/// than `size` or without a visible pixel, or can't be read: `thumbnail` then opens the document.
+fn embedded_thumbnail(input: &str, size: u32) -> Option<Vec<u8>> {
+    let ext = Path::new(input).extension().and_then(|e| e.to_str())?;
+    if !(vectorcraft_format::is_native_ext(ext) || ext.eq_ignore_ascii_case("vctemplate")) {
+        return None;
+    }
+    let bytes = vectorcraft_quicklook::read_file(Path::new(input), THUMBNAIL_MAX_FILE).ok()?;
+    let picture = vectorcraft_quicklook::thumbnail_down_to(&bytes, size).ok()??;
+    if !picture.rgba.as_chunks::<4>().0.iter().any(|px| px[3] != 0) {
+        return None;
+    }
+    picture.to_png().ok()
 }
 
 /// Writes `bytes` to a temporary file beside `out` and moves it over `out` with `rename`. When the
 /// temporary file can't be written or `rename` fails, this returns the error, removes the temporary
-/// file and leaves `out` unchanged; it never copies into `out`.
-fn write_whole(out: &Path, bytes: &[u8], rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
+/// file and leaves `out` unchanged; it never copies into `out`. When the temporary file can't be
+/// removed, a message on `log` (stderr) names it, and the error returned is still the first one.
+fn write_whole(out: &Path, bytes: &[u8], rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>, log: &mut impl Write) -> std::io::Result<()> {
     let name = out.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file name"))?;
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(name);
@@ -717,7 +780,9 @@ fn write_whole(out: &Path, bytes: &[u8], rename: impl FnOnce(&Path, &Path) -> st
     let written = written.and_then(|()| rename(&tmp, out));
     if written.is_err() {
         // Best effort: the temporary file is all there is to clean up.
-        let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = std::fs::remove_file(&tmp) {
+            let _ = writeln!(log, "vectorcraft-cli: can't remove {}: {e}", tmp.display());
+        }
     }
     written
 }
@@ -1011,6 +1076,39 @@ mod live_config_tests {
     }
 }
 
+#[cfg(all(test, any(unix, windows)))]
+mod text_args_tests {
+    use std::ffi::OsString;
+
+    use super::text_args;
+
+    /// `a` + a byte (Unix) or an unpaired surrogate (Windows) that is not valid Unicode + `.svg`.
+    fn not_unicode() -> OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            OsString::from_vec(b"a\xff.svg".to_vec())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt as _;
+            OsString::from_wide(&[u16::from(b'a'), 0xD800, u16::from(b'.'), u16::from(b's'), u16::from(b'v'), u16::from(b'g')])
+        }
+    }
+
+    #[test]
+    fn an_argument_that_is_not_unicode_is_an_error_not_a_panic() {
+        let e = text_args([OsString::from("convert"), not_unicode(), OsString::from("out.png")]).unwrap_err();
+        assert_eq!(e, "argument 2 is not valid Unicode");
+    }
+
+    #[test]
+    fn unicode_arguments_pass_unchanged() {
+        let args = text_args(["info", "画像 é.svg"].map(OsString::from)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(args, ["info", "画像 é.svg"]);
+    }
+}
+
 #[cfg(test)]
 mod write_whole_tests {
     use super::write_whole;
@@ -1020,11 +1118,39 @@ mod write_whole_tests {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let out = dir.path().join("out.png");
         std::fs::write(&out, b"old").unwrap_or_else(|e| panic!("{e}"));
-        let refused = write_whole(&out, b"new picture", |_, _| Err(std::io::Error::other("refused")));
+        let mut log = vec![];
+        let refused = write_whole(&out, b"new picture", |_, _| Err(std::io::Error::other("refused")), &mut log);
         assert!(refused.is_err());
+        assert!(log.is_empty(), "{}", String::from_utf8_lossy(&log));
         assert_eq!(std::fs::read(&out).unwrap_or_else(|e| panic!("{e}")), b"old");
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap_or_else(|e| panic!("{e}")).flatten().map(|e| e.file_name()).collect();
         assert_eq!(names, ["out.png"]);
+    }
+
+    /// A temporary file that can't be removed is named in a message. The error returned stays the
+    /// rename's, also when the message can't be written.
+    #[test]
+    fn a_temporary_file_that_cannot_be_removed_is_reported() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let out = dir.path().join("out.png");
+        // Removing a folder as a file fails on every system.
+        let replace_with_a_folder = |tmp: &std::path::Path, _: &std::path::Path| {
+            std::fs::remove_file(tmp)?;
+            std::fs::create_dir(tmp)?;
+            Err(std::io::Error::other("refused"))
+        };
+        let mut log = vec![];
+        let refused = write_whole(&out, b"new picture", replace_with_a_folder, &mut log);
+        assert_eq!(refused.map_err(|e| e.to_string()), Err("refused".to_string()));
+        let tmp = dir.path().join(format!(".out.png.{}.tmp", std::process::id()));
+        let log = String::from_utf8_lossy(&log);
+        assert!(log.starts_with(&format!("vectorcraft-cli: can't remove {}: ", tmp.display())), "{log}");
+
+        std::fs::remove_dir(&tmp).unwrap_or_else(|e| panic!("{e}"));
+        // An empty slice takes no bytes: every write to it fails.
+        let mut full: &mut [u8] = &mut [];
+        let refused = write_whole(&out, b"new picture", replace_with_a_folder, &mut full);
+        assert_eq!(refused.map_err(|e| e.to_string()), Err("refused".to_string()));
     }
 
     #[test]
@@ -1033,7 +1159,10 @@ mod write_whole_tests {
         let out = dir.path().join("out.png");
         let tmp = dir.path().join(format!(".out.png.{}.tmp", std::process::id()));
         std::fs::write(&tmp, b"someone else's").unwrap_or_else(|e| panic!("{e}"));
-        assert!(write_whole(&out, b"new picture", |tmp, out| std::fs::rename(tmp, out)).is_err());
+        let mut log = vec![];
+        assert!(write_whole(&out, b"new picture", |tmp, out| std::fs::rename(tmp, out), &mut log).is_err());
+        // Nothing of this run's is there to remove, so there is no message.
+        assert!(log.is_empty(), "{}", String::from_utf8_lossy(&log));
         assert_eq!(std::fs::read(&tmp).unwrap_or_else(|e| panic!("{e}")), b"someone else's");
         assert!(!out.exists());
     }
@@ -1043,7 +1172,7 @@ mod write_whole_tests {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let out = dir.path().join("out.png");
         std::fs::write(&out, b"old").unwrap_or_else(|e| panic!("{e}"));
-        write_whole(&out, b"new picture", |tmp, out| std::fs::rename(tmp, out)).unwrap_or_else(|e| panic!("{e}"));
+        write_whole(&out, b"new picture", |tmp, out| std::fs::rename(tmp, out), &mut std::io::sink()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(std::fs::read(&out).unwrap_or_else(|e| panic!("{e}")), b"new picture");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap_or_else(|e| panic!("{e}")).count(), 1);
     }

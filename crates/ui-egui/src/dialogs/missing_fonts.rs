@@ -11,21 +11,29 @@
 //! `fontsNextToDocument` (or empty), `state` (empty, `searching`, `done`, `stopped` or `failed`),
 //! `search` (the search's `id`), `folder`, `found` (`text.findFontFiles`'s `fonts`, with the files
 //! found), `searched`, `skipped`, `unreadable`, `stopped`, `error`, `chosen` (the files to add; a
-//! font's first file is chosen when it is found), `searchFolder` (set it and confirm to search that
-//! folder) and `discard` (set it and confirm for Find Fonts; confirming without either adds the
-//! chosen files).
+//! font's first file is chosen when it is found), `searchFolder` (the folder to search),
+//! `discard` (asks for Find Fonts) and `pdfOutlines` (read only: the document is a PDF whose text opened as type, and
+//! a line says that it can open with its text as outlines, which keep the shapes of the fonts it
+//! embeds, and where the Import PDF Text As preference is).
 //!
-//! The dialog has no app, so what needs one (a search, Find Font, adding the files) is the answer
-//! it finishes with; [`open_next`] runs it, and opens the dialog again when it stays open.
+//! On the desktop, Download gets fonts from the internet using the built-in font list. See `download` for its fields.
+//!
+//! Confirming runs Find Fonts if `discard` is set. Otherwise it handles `download` or `stopDownload`, then checks
+//! `searchFolder` if neither action was requested. With none of those requests, confirming adds the chosen files if
+//! Add Fonts is enabled. Starting or stopping a download or starting a search keeps the dialog open. The dialog
+//! closes if no fonts are missing by the time the download would start.
+//!
+//! The dialog has no app, so what needs one (a search, a download, Find Font, adding the files) is
+//! the answer it finishes with; [`open_next`] runs it, and opens the dialog again when it stays open.
 // PLAN: assumed `crate::file_asks::Picked::first_path(&self) -> Option<PathBuf>` and `Owner::Document` (files-w5).
 
 use std::time::Duration;
 
-use craft::host::{PickKind, PickRequest};
+use craft::host::{PickKind, PickRequest, Picked};
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, clicked};
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
+use craft::ui::dialog::{DialogHost, DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::FormDialog;
@@ -37,6 +45,12 @@ use serde_json::{Map, Value, json};
 use crate::VectorcraftApp;
 use crate::caches::{FontsKey, MissingFontsCache};
 use crate::file_asks::{self, Owner};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod download;
+#[cfg(target_arch = "wasm32")]
+#[path = "missing_fonts/no_download.rs"]
+mod download;
 
 /// The dialog's key and kind: the fonts a document opened without.
 pub const KIND: &str = "missingFonts";
@@ -73,6 +87,11 @@ struct State {
     search_folder: String,
     /// Automation asked for Find Fonts.
     discard: bool,
+    /// The document is a PDF read from its PDF content with its text as type, so it can open with
+    /// its text as outlines.
+    pdf_outlines: bool,
+    /// The fonts that can be downloaded, and their download.
+    download: download::Part,
 }
 
 impl State {
@@ -82,12 +101,14 @@ impl State {
             fonts,
             next,
             can_pick,
+            pdf_outlines: false,
             search: None,
             found: Vec::new(),
             chosen: Vec::new(),
             status: Map::new(),
             search_folder: String::new(),
             discard: false,
+            download: Default::default(),
         }
     }
 
@@ -100,9 +121,10 @@ impl State {
         self.name() == "searching"
     }
 
-    /// Can Add Fonts run: files are chosen and no search is still finding more?
+    /// Can Add Fonts run: files are chosen, no search is still finding more, and no download runs, which
+    /// closing the dialog would stop?
     fn can_add(&self) -> bool {
-        !self.searching() && !self.chosen.is_empty()
+        !self.searching() && !self.download.running() && !self.chosen.is_empty()
     }
 
     /// The fields automation sees.
@@ -113,6 +135,7 @@ impl State {
             "fontsNextToDocument": self.next,
             "state": "",
             "chosen": self.chosen,
+            "pdfOutlines": self.pdf_outlines,
         });
         if let Some(id) = self.search {
             f["search"] = json!(id);
@@ -127,11 +150,15 @@ impl State {
         if self.discard {
             f["discard"] = json!(true);
         }
+        self.download.json(&mut f);
         f
     }
 
-    /// Set the field automation names: `searchFolder`, `discard` or `chosen`; the others are read only.
+    /// Set the field automation names: `searchFolder`, `discard`, `chosen` or a download's; the others are read only.
     fn set(&mut self, field: &str, value: Value) -> Result<(), String> {
+        if let Some(set) = self.download.set(field, &value) {
+            return set;
+        }
         match (field, &value) {
             ("searchFolder", Value::String(folder)) => self.search_folder = folder.clone(),
             ("discard", Value::Bool(on)) => self.discard = *on,
@@ -157,6 +184,8 @@ enum Act {
     Stop,
     /// Ask for a folder to search: the dialog closes, and comes back searching it.
     Pick,
+    /// Download fonts, stop doing so, or allow it, and stay open.
+    Download(download::Ask),
 }
 
 /// How the dialog finished: what to do, and the state to open the dialog again with.
@@ -177,6 +206,16 @@ impl MissingFontsDialog {
     }
 }
 
+/// Checks an automation confirm before the host takes the dialog's answer.
+pub(crate) fn check_confirm(app: &VectorcraftApp, host: &mut DialogHost, params: &Value) -> Result<(), String> {
+    let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Ok(()) };
+    let Some(dialog) = host.get_mut_by_id::<MissingFontsDialog>(id) else { return Ok(()) };
+    if dialog.state.discard {
+        return Ok(());
+    }
+    dialog.state.download.check_confirm(app)
+}
+
 impl StackDialog for MissingFontsDialog {
     type Result = Answer;
 
@@ -189,12 +228,15 @@ impl StackDialog for MissingFontsDialog {
     }
 
     /// Find Fonts (`discard`): Type › Find Font on the first font the document misses, to replace it;
-    /// this Missing Fonts dialog doesn't come back. Otherwise (agents), with `searchFolder`: search
-    /// that folder, and stay open; else Add Fonts, which needs chosen files.
+    /// this Missing Fonts dialog doesn't come back. Otherwise (agents), what the download's fields ask,
+    /// or with `searchFolder` search that folder, and stay open; else Add Fonts, which needs chosen
+    /// files.
     fn confirm(&mut self, _: &Context) -> Option<Answer> {
         let state = &self.state;
         let act = if state.discard {
             Act::Find
+        } else if let Some(ask) = state.download.asked() {
+            Act::Download(ask)
         } else if !state.search_folder.is_empty() {
             Act::Search
         } else if state.can_add() {
@@ -216,12 +258,13 @@ impl StackDialog for MissingFontsDialog {
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Answer>> {
         let searching = self.state.searching();
         let can_add = self.state.can_add();
+        let downloading = self.state.download.running();
         let state_name = self.state.name().to_string();
-        let lines = progress(&Value::Object(self.state.status.clone()));
+        let lines = progress(&self.state.status);
         let any_found = self.state.found.iter().any(|f| f["files"].as_array().is_some_and(|files| !files.is_empty()));
         let mut act = None;
         let MissingFontsDialog { state, .. } = &mut *self;
-        let State { fonts, next, found, chosen, can_pick, search_folder, .. } = state;
+        let State { fonts, next, found, chosen, can_pick, search_folder, pdf_outlines, download, .. } = state;
         let shown = FormDialog::new(tl!("Missing Fonts"), Bind::bound(chosen))
             .ok_label(tl!("Add Fonts"))
             .cancel_label(tl!("Close"))
@@ -230,6 +273,16 @@ impl StackDialog for MissingFontsDialog {
             .show(ui, |ui, _, chosen| {
                 Stack::new().show(ui, |ui, _| {
                     Text::new(tl!("These fonts aren't available. Their text shows in another font.")).shade(Shade::Muted).show(ui);
+                    if *pdf_outlines {
+                        Text::new(tl!(
+                            "This PDF can also open with its text as outlines, which keep the shapes of the fonts it embeds (Preferences › File Handling › Import PDF Text As)."
+                        ))
+                        .shade(Shade::Muted)
+                        .show(ui);
+                    }
+                    if let Some(ask) = download::consent(ui, download) {
+                        act = Some(Act::Download(ask));
+                    }
                     for f in fonts.iter() {
                         let (note, tone) = crate::find_font::font_note(f);
                         let name = format!("{} {}{note}", f["family"].as_str().unwrap_or_default(), f["style"].as_str().unwrap_or_default());
@@ -255,6 +308,12 @@ impl StackDialog for MissingFontsDialog {
                             let note = if searching { tl!("Searching…") } else { tl!("Not found") };
                             Text::new(note).shade(Shade::Muted).show(ui);
                         }
+                        if let Some(ask) = download::row(ui, download, f) {
+                            act = Some(Act::Download(ask));
+                        }
+                    }
+                    if let Some(ask) = download::foot(ui, download) {
+                        act = Some(Act::Download(ask));
                     }
                     Row::new().show(ui, |ui, _| {
                         if !next.is_empty()
@@ -263,8 +322,9 @@ impl StackDialog for MissingFontsDialog {
                             *search_folder = next.clone();
                             act = Some(Act::Search);
                         }
-                        // The app asks for the folder, as Type › Find Font's Find in Folder… does.
-                        if *can_pick && clicked(&Button::new(tl!("Find in Folder…")).id_salt("pick").enabled(!searching).show(ui)) {
+                        // The app asks for the folder, as Type › Find Font's Find in Folder… does. The dialog closes
+                        // for it, which would stop a download.
+                        if *can_pick && clicked(&Button::new(tl!("Find in Folder…")).id_salt("pick").enabled(!searching && !downloading).show(ui)) {
                             act = Some(Act::Pick);
                         }
                         if searching && clicked(&Button::new(tl!("Stop")).id_salt("stop").show(ui)) {
@@ -327,18 +387,26 @@ fn after_open_for(app: &mut VectorcraftApp, r: &Value, web: bool) {
     }
 }
 
-/// Whether an opened document's Missing Fonts dialog waits for the frame's pump to open it.
+/// Whether a Missing Fonts question waits to open or its answer waits for the frame's pump.
 pub(crate) fn waiting(app: &mut VectorcraftApp) -> bool {
+    let context = app.ui_ctx.as_ref().map(crate::graphics::context_tag);
+    if app.ui.pending_font_answer.is_some() && app.ui.pending_font_answer == context {
+        return true;
+    }
     let queued = app.ui.pending_fonts.clone();
     queued.into_iter().any(|uid| missing_rows(app, uid).is_some_and(|fonts| !fonts.is_empty()))
 }
 
 /// The Missing Fonts dialog of the open document `uid`, when fonts it uses aren't available.
 fn dialog_for(app: &mut VectorcraftApp, uid: u64) -> Option<MissingFontsDialog> {
-    let fonts = missing_rows(app, uid).filter(|f| !f.is_empty())?;
+    let fonts = missing_rows(app, uid).filter(|f| !f.is_empty())?.to_vec();
     let st = app.session.documents().iter().find(|d| d.uid == uid)?;
     let next = vectorcraft_engine::cmd::fontfiles::fonts_next_to_document(st, app.session.search_rules.as_ref()).unwrap_or_default();
-    Some(MissingFontsDialog::new(State::new(uid, fonts, next, file_asks::can(app, PickKind::Folder))))
+    // A PDF read from its PDF content with its text as type can open with its text as outlines.
+    let pdf_outlines = st.opened_from_pdf_content && st.opened_text_as == vectorcraft_pdf::TextAs::Text;
+    let mut state = State::new(uid, fonts, next, file_asks::can(app, PickKind::Folder));
+    state.pdf_outlines = pdf_outlines;
+    Some(MissingFontsDialog::new(state))
 }
 
 #[cfg(test)]
@@ -350,50 +418,62 @@ thread_local! {
 /// The `text.missingFonts` rows of the open document `uid` (`None` when it is closed), kept in
 /// [`crate::CanvasCache::missing_fonts`] and worked out again only for another version of its
 /// content or another font generation.
-fn missing_rows(app: &mut VectorcraftApp, uid: u64) -> Option<Vec<Value>> {
+fn missing_rows(app: &mut VectorcraftApp, uid: u64) -> Option<&[Value]> {
     let st = app.session.documents().iter().find(|d| d.uid == uid)?;
     // The generation is read first: fonts loaded while the rows are worked out leave the entry
     // under the older generation, so the next look works them out again.
     let key = FontsKey { uid, doc: std::sync::Arc::downgrade(&st.doc), generation: vectorcraft_text::FontDb::global().generation() };
-    if let Some(c) = app.canvas.missing_fonts.iter().find(|c| c.key == key) {
-        return Some(c.fonts.clone());
+    let cache = &mut app.canvas.missing_fonts;
+    if let Some(i) = cache.iter().position(|c| c.key == key) {
+        return Some(&cache[i].fonts);
     }
     #[cfg(test)]
     ROW_SCANS.set(ROW_SCANS.get() + 1);
     let fonts = vectorcraft_engine::cmd::fontfiles::missing_font_rows(&st.doc);
-    let cache = &mut app.canvas.missing_fonts;
     cache.retain(|c| c.key.uid != uid);
-    cache.push(MissingFontsCache { key, fonts: fonts.clone() });
-    Some(fonts)
+    cache.push(MissingFontsCache { key, fonts });
+    cache.last().map(|c| c.fonts.as_slice())
 }
 
 /// Once per frame: run what the finished dialog left to do, follow a running search, stop the search
-/// of a dialog that is gone, and with no dialog open open the dialog of the first queued document
+/// of a dialog that is gone, and with no modal dialog or popup open ([`VectorcraftApp::dialog_has_keys`]:
+/// a panel in an icon column's flyout does not count) open the dialog of the first queued document
 /// that is still open and still misses fonts.
 pub(crate) fn open_next(app: &mut VectorcraftApp) {
     let answered = app.dialogs().and_then(|d| d.with(|h| h.take::<MissingFontsDialog>()));
+    if answered.is_some()
+        && app.ui.pending_font_answer.take().is_some()
+        && let Some(ctx) = &app.ui_ctx
+    {
+        // Releasing a canceled question must wake reads even when it changed no document.
+        ctx.request_repaint();
+    }
     if let Some(answer) = answered.and_then(DialogResult::ok) {
         settle(app, answer);
     }
+    download::finish(app);
     follow_open(app);
     stop_when_closed(app);
-    while !app.any_dialog_open() && !app.ui.pending_fonts.is_empty() {
+    while !app.dialog_has_keys() && !app.ui.pending_fonts.is_empty() {
         let uid = app.ui.pending_fonts.remove(0);
         let Some(dialog) = dialog_for(app, uid) else { continue };
         let Some(dialogs) = app.dialogs() else { return };
         // One dialog at a time: a document that asks while another's is open waits its turn.
         if dialogs.with(|h| h.open_unless_open(dialog).is_err()) {
             queue_first(app, uid);
+        } else {
+            app.ui.pending_font_answer = app.ui_ctx.as_ref().map(crate::graphics::context_tag);
         }
         break;
     }
+    download::follow(app);
     // Only the documents that still wait keep their rows.
     let queued = &app.ui.pending_fonts;
     app.canvas.missing_fonts.retain(|c| queued.contains(&c.key.uid));
 }
 
-/// Run what `answer` asks, and open the dialog again when it stays open (a search starts, a search
-/// stops, or the action failed: the status bar says why).
+/// Run what `answer` asks, and open the dialog again when it stays open (a search or a download
+/// starts or stops, or the action failed: the status bar says why).
 fn settle(app: &mut VectorcraftApp, Answer { act, mut state }: Answer) {
     let search_folder = std::mem::take(&mut state.search_folder);
     state.discard = false;
@@ -414,13 +494,18 @@ fn settle(app: &mut VectorcraftApp, Answer { act, mut state }: Answer) {
             }
             true
         }),
+        // A folder set and not searched yet waits for the next confirm.
+        Act::Download(ask) => {
+            state.search_folder = search_folder;
+            download::settle(app, &mut state, ask)
+        }
     };
     let reopen = done.unwrap_or_else(|e| {
         app.status(e);
         true
     });
-    if reopen && let Some(dialogs) = app.dialogs() {
-        dialogs.with(|h| h.open(MissingFontsDialog::new(state)));
+    if reopen {
+        show_for(app, state.uid, MissingFontsDialog::new(state));
     }
 }
 
@@ -496,6 +581,8 @@ fn show_for(app: &mut VectorcraftApp, uid: u64, dialog: MissingFontsDialog) {
     let Some(dialogs) = app.dialogs() else { return };
     if dialogs.with(|h| h.open_unless_open(dialog).is_err()) {
         queue_first(app, uid);
+    } else {
+        app.ui.pending_font_answer = app.ui_ctx.as_ref().map(crate::graphics::context_tag);
     }
 }
 
@@ -514,6 +601,9 @@ fn find_in_folder_for(app: &mut VectorcraftApp, uid: u64, folder: Option<String>
     match folder {
         Some(folder) => open_searching(app, uid, &folder),
         None => Ok(file_asks::ask(app, PickRequest::folder("fonts"), Owner::Document, move |app, picked| {
+            if let Picked::Failed(error) = picked {
+                return Err(error);
+            }
             let folder = picked.first_path().ok_or("cancelled")?.to_string_lossy().into_owned();
             open_searching(app, uid, &folder)
         })),
@@ -544,15 +634,17 @@ fn files_for<'a>(found: &'a [Value], f: &Value) -> &'a [Value] {
 }
 
 /// A search's answer `r` into the dialog. A font that gets its first file has that file chosen; a
-/// file the user unchecked stays unchecked.
+/// file the user unchecked stays unchecked. A font that was downloaded since the search started is left out.
 fn update(state: &mut State, r: &Value) {
-    for font in r["fonts"].as_array().into_iter().flatten() {
+    let listed = |row: &&Value| state.fonts.iter().any(|f| f["family"] == row["family"] && f["style"] == row["style"]);
+    let found: Vec<Value> = r["fonts"].as_array().into_iter().flatten().filter(listed).cloned().collect();
+    for font in &found {
         let had = !files_for(&state.found, font).is_empty();
         if let Some(first) = font["files"].as_array().and_then(|f| f.first()).filter(|f| !had && !state.chosen.contains(f)) {
             state.chosen.push(first.clone());
         }
     }
-    state.found = r["fonts"].as_array().cloned().unwrap_or_default();
+    state.found = found;
     for k in PROGRESS_KEYS {
         match r.get(k) {
             Some(v) => state.status.insert(k.into(), v.clone()),
@@ -563,10 +655,10 @@ fn update(state: &mut State, r: &Value) {
 
 /// A folder search's progress under the dialog's buttons, from its `state` object (keys `state`,
 /// `folder`, `searched`, `skipped`, `unreadable`, `stopped` and `error`), in Find Linked Files too.
-pub(crate) fn progress(state: &Value) -> Vec<Label> {
+pub(crate) fn progress(state: &Map<String, Value>) -> Vec<Label> {
     let mut lines: Vec<Label> = Vec::new();
-    if state["state"] == "searching" {
-        lines.push(state["folder"].as_str().unwrap_or_default().to_string().into());
+    if state.get("state").and_then(Value::as_str) == Some("searching") {
+        lines.push(state.get("folder").and_then(Value::as_str).unwrap_or_default().to_string().into());
     }
     if let Some(e) = state.get("error").and_then(Value::as_str) {
         lines.push(crate::i18n::message(crate::i18n::current(), e).into());
@@ -611,27 +703,60 @@ fn add_fonts(app: &mut VectorcraftApp, chosen: &[Value]) -> Result<Value, String
         return Err("choose the font files to add".into());
     }
     let r = app.run("text.addFontFiles", json!({ "files": chosen }))?;
+    if let Some(status) = add_fonts_status(&r) {
+        app.status(status);
+    }
+    Ok(r)
+}
+
+/// Leave the warning that `app.run` reported visible, including it in the status when files were skipped.
+fn add_fonts_status(r: &Value) -> Option<String> {
+    let warning = r["warning"].as_str().filter(|w| !w.is_empty());
     let len = |k: &str| r[k].as_array().map_or(0, Vec::len);
     let n = len("copied") + len("kept");
     let folder = r["folder"].as_str().unwrap_or_default();
     match r["skipped"].as_array().and_then(|s| s.first()) {
-        None => {
-            app.status(crate::i18n::msg_n(n as u64, "{n} font file is now in {folder}", "{n} font files are now in {folder}", &[("folder", folder)]))
-        }
+        None if warning.is_some() => None,
+        None => Some(
+            crate::i18n::msg_n(n as u64, "{n} font file is now in {folder}", "{n} font files are now in {folder}", &[("folder", folder)]).to_string(),
+        ),
         Some(first) => {
             let failed = len("skipped");
             let file =
                 first["file"].as_str().map(std::path::Path::new).and_then(std::path::Path::file_name).map(|f| f.to_string_lossy().into_owned());
             let reason = format!("{}: {}", file.unwrap_or_default(), first["reason"].as_str().unwrap_or_default());
-            app.status(crate::i18n::msg_n(
+            let status = crate::i18n::msg_n(
                 n as u64,
                 "{n} font file is now in {folder}; {failed} couldn't be added: {reason}",
                 "{n} font files are now in {folder}; {failed} couldn't be added: {reason}",
                 &[("failed", &failed.to_string()), ("folder", folder), ("reason", &reason)],
-            ));
+            );
+            Some(match warning {
+                Some(w) => format!("{} {status}", crate::i18n::message(crate::i18n::current(), w)),
+                None => status.to_string(),
+            })
         }
     }
-    Ok(r)
+}
+
+#[cfg(test)]
+#[test]
+fn add_fonts_status_preserves_the_warning_and_skipped_file_details() {
+    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let mut result = json!({"folder": "Fonts", "copied": [{}], "kept": [], "skipped": []});
+    assert!(add_fonts_status(&result).is_some());
+    result["warning"] = json!("");
+    assert!(add_fonts_status(&result).is_some());
+    result["warning"] = json!(warning);
+    assert!(add_fonts_status(&result).is_none(), "keep the status already set by app.run");
+
+    result["skipped"] = json!([{"file": "B.ttf", "reason": "not a file"}]);
+    let status = add_fonts_status(&result).unwrap();
+    let translated = crate::i18n::message(crate::i18n::current(), warning);
+    assert_eq!(status.matches(&*translated).count(), 1);
+    assert!(status.contains("B.ttf: not a file"));
+    result["warning"] = Value::Null;
+    assert!(add_fonts_status(&result).unwrap().contains("B.ttf: not a file"));
 }
 
 #[cfg(test)]

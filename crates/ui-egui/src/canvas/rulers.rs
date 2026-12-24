@@ -22,19 +22,20 @@ mod tests;
 const PIXELS_PER_INCH: f64 = 72.0;
 
 /// The units a right click on the rulers offers, in the order of the document's units.
-const UNITS: [UnitKind; 9] = [
+const UNITS: [UnitKind; Unit::ALL.len()] = [
     UnitKind::Points,
     UnitKind::Picas,
     UnitKind::Inches,
     UnitKind::Millimetres,
     UnitKind::Centimetres,
     UnitKind::Pixels,
-    UnitKind::Feet,
+    UnitKind::FeetInches,
     UnitKind::Metres,
     UnitKind::Yards,
+    UnitKind::Feet,
 ];
 
-/// The framework's unit kind of a document unit. Feet and Feet-Inches both count feet.
+/// The framework's unit kind of a document unit.
 pub(crate) fn unit_kind(unit: Unit) -> UnitKind {
     match unit {
         Unit::Points => UnitKind::Points,
@@ -43,7 +44,8 @@ pub(crate) fn unit_kind(unit: Unit) -> UnitKind {
         Unit::Millimeters => UnitKind::Millimetres,
         Unit::Centimeters => UnitKind::Centimetres,
         Unit::Pixels => UnitKind::Pixels,
-        Unit::FeetInches | Unit::Feet => UnitKind::Feet,
+        Unit::FeetInches => UnitKind::FeetInches,
+        Unit::Feet => UnitKind::Feet,
         Unit::Yards => UnitKind::Yards,
         Unit::Meters => UnitKind::Metres,
         Unit::Q => UnitKind::Q,
@@ -54,6 +56,11 @@ pub(crate) fn unit_kind(unit: Unit) -> UnitKind {
 /// The document unit a ruler menu row stands for. Searched from the end so Feet, not Feet-Inches, answers Feet.
 fn unit_of(kind: UnitKind) -> Option<Unit> {
     Unit::ALL.iter().rev().copied().find(|unit| unit_kind(*unit) == kind)
+}
+
+/// Length fields use [`Unit::decimals`] for document units and the framework's maximum for other values of `kind`.
+pub(crate) fn length_decimals(kind: UnitKind) -> usize {
+    Unit::EAST_ASIAN.iter().rev().copied().find(|unit| unit_kind(*unit) == kind).map_or(*kind.decimals().end(), Unit::decimals)
 }
 
 /// The units the rulers' menu lists.
@@ -102,12 +109,20 @@ pub(crate) fn general_rulers(app: &VectorcraftApp) -> CanvasRulers {
     CanvasRulers::new(x, y, zero)
 }
 
-/// What the rulers count: the active artboard in video pixels from its top-left corner with Video Rulers on (a pixel
+/// What this window's rulers count: its artboard in video pixels from its top-left corner with Video Rulers on (a pixel
 /// as wide as the artboard's Video Ruler Pixel Aspect Ratio, a point tall), else the General unit from the ruler
 /// origin.
-fn scales(app: &VectorcraftApp) -> (RulerText, RulerText, Point) {
-    let board = app.ui.view.video_rulers.then(|| crate::dialogs::artboard_options::active_index(app));
-    match board.and_then(|i| app.session.active()?.doc.artboards.get(i)) {
+pub(super) fn coordinates(app: &VectorcraftApp, win: Win) -> (Unit, f64, Point) {
+    let document = app.session.documents().get(win.0).map(|st| &st.doc);
+    let artboard = crate::doc_windows::view(app, win).map_or(0, |view| view.artboard);
+    let board = app.ui.view.video_rulers.then(|| {
+        if crate::doc_windows::current(app) == Some(win) && app.session.tool_id() == "artboard" {
+            crate::dialogs::artboard_options::active_index(app)
+        } else {
+            artboard
+        }
+    });
+    match board.and_then(|i| document?.artboards.get(i)) {
         Some(ab) => {
             // A ratio read from a file may be anything.
             let ratio = if ab.video_ruler_pixel_aspect_ratio.is_finite() && ab.video_ruler_pixel_aspect_ratio > 0.0 {
@@ -115,16 +130,28 @@ fn scales(app: &VectorcraftApp) -> (RulerText, RulerText, Point) {
             } else {
                 1.0
             };
-            (axis(Unit::Pixels, 1.0 / ratio), axis(Unit::Pixels, 1.0), Point::new(ab.rect.x0, ab.rect.y0))
+            (Unit::Pixels, ratio, Point::new(ab.rect.x0, ab.rect.y0))
         }
-        None => document(app),
+        None => {
+            let unit = app
+                .session
+                .unit_overrides
+                .get(vectorcraft_engine::units::Measure::General)
+                .unwrap_or_else(|| document.map_or_else(|| app.session.general_unit(), |doc| doc.units));
+            (unit, 1.0, document.map_or(Point::ZERO, |doc| doc.ruler_origin_for(artboard)))
+        }
     }
 }
 
+#[cfg(test)]
+fn scales(app: &VectorcraftApp) -> (RulerText, RulerText, Point) {
+    texts(app, crate::doc_windows::current(app).unwrap_or((0, 1)))
+}
+
 /// The rulers' text for `Canvas::rulers`: the x axis, the y axis and the zero point of the window's document.
-// PLAN: the zero point is the active document's; a pane of another document reads its own through canvas-w29.
-pub(crate) fn texts(app: &VectorcraftApp, _win: Win) -> (RulerText, RulerText, Point) {
-    scales(app)
+pub(crate) fn texts(app: &VectorcraftApp, win: Win) -> (RulerText, RulerText, Point) {
+    let (unit, pixel_aspect, origin) = coordinates(app, win);
+    (axis(unit, 1.0 / (unit.points() * pixel_aspect)), axis(unit, 1.0 / unit.points()), origin)
 }
 
 /// The rulers are hidden: a zero-point drag they were showing for ends, so its snapping guides do not stay.

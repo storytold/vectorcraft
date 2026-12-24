@@ -492,10 +492,11 @@ fn texture_pixels_are_counted_across_one_export() {
     let node = d.node(d.asset(asset).unwrap().nodes[0]).unwrap();
     let parts = vectorcraft_render::effects::three_d_meshes_in(Some(d), node).unwrap();
     let mut pixels = 0;
-    let made = crate::cmd::fileio::textures(d, &parts, 128, &mut pixels).unwrap();
+    let reads = &mut crate::cmd::fileio::TextureReads::default();
+    let made = crate::cmd::fileio::textures(d, &parts, 128, &mut pixels, reads).unwrap();
     assert_eq!((made.iter().flatten().count(), pixels), (2, 2 * 128 * 128));
     let mut pixels = crate::cmd::fileio::MAX_TEXTURE_PIXELS - 128 * 128;
-    let e = crate::cmd::fileio::textures(d, &parts, 128, &mut pixels).unwrap_err();
+    let e = crate::cmd::fileio::textures(d, &parts, 128, &mut pixels, reads).unwrap_err();
     assert!(e.contains("textureSize"), "{e}");
 }
 

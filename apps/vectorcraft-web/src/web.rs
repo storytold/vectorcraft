@@ -19,12 +19,14 @@ use vectorcraft_ui_egui::graphics::GraphicsLoss;
 use vectorcraft_ui_egui::i18n;
 use vectorcraft_ui_egui::place::{DropTarget, PlaceArrival, PlaceInbox};
 use vectorcraft_ui_egui::print::{PrintJob, PrintService, Printer};
+use vectorcraft_ui_egui::sysclip::PasteOrigin;
 use vectorcraft_ui_egui::{Services, VectorcraftApp};
 use wasm_bindgen::JsCast as _;
 
 use crate::file_drops::{DragPosition, DropBatch, FileDrops};
 use crate::locks::WebLocks;
 use crate::pencil::SharedPointers;
+use crate::read_budget::{ReadBudget, UnreadFiles};
 
 pub(crate) type Inbox = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
@@ -46,7 +48,10 @@ type DragPos = Rc<Cell<Option<DragPosition>>>;
 /// held at the paste, and the context to wake for it (the current runner's).
 #[derive(Default)]
 struct Pasted {
-    flavour: Option<(Flavour, egui::Modifiers)>,
+    /// The pasted file, the modifiers held and where the paste went when it came.
+    flavour: Option<(Flavour, egui::Modifiers, PasteOrigin)>,
+    /// Rejections from completed paste batches waiting for a visible frame ([`crate::read_budget`]).
+    unread: UnreadFiles,
     ctx: Option<egui::Context>,
 }
 
@@ -65,6 +70,8 @@ struct Host {
     place_inbox: PlaceInbox,
     drag: DragPos,
     pasted: Rc<RefCell<Pasted>>,
+    /// The bytes that reads of dropped and pasted files hold while they run.
+    reads: ReadBudget,
     /// Pen and finger input read from the page's Pointer Events (`crate::pencil`).
     pointers: SharedPointers,
     /// The running app's context, for the page's key listener (`crate::keys`), which is installed
@@ -101,13 +108,14 @@ pub fn start() {
             place_inbox: Arc::default(),
             drag: DragPos::default(),
             pasted: Rc::default(),
+            reads: ReadBudget::default(),
             pointers: SharedPointers::default(),
             ctx: crate::keys::ContextSlot::default(),
             locks,
             restarts: 0,
             bridge,
         };
-        track_paste(&host.pasted);
+        track_paste(&host.pasted, &host.reads);
         crate::keys::keep_app_keys(host.ctx.clone());
         run(host, canvas, None).await;
     });
@@ -155,11 +163,16 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 // PLAN: assumed `SharedPointers::pen(&self) -> PenSource` (shell-w13's `pencil.rs`), in place of `stylus()`.
                 let pen = host.pointers.borrow().pen();
                 let mut services = services(host.inbox.clone(), host.place_inbox.clone(), host.locks.clone(), ctx.clone());
+                services.host_bridge = host.bridge.is_some();
+                if let Some(rs) = &cc.wgpu_render_state {
+                    services.invert_triangles = vectorcraft_overlay_gpu::invert_triangles(rs).map(|invert| Arc::new(invert) as _);
+                }
                 let spec =
                     vectorcraft_ui_egui::stylus::share_pen(InstallSpec::new(ShellInfo::current(), Arc::new(SystemWindows)), &mut services, Some(pen));
                 // The interface faces the page serves are fetched by the stack as text needs them.
                 let language = taken.borrow().as_ref().map_or_else(i18n::system_lang, VectorcraftApp::ui_language);
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, language, Some(Arc::new(crate::fonts::BrowserFetcher)));
+                vectorcraft_ui_egui::panels::properties::install_tool_draft_input(ctx);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
                 egui_extras::install_image_loaders(ctx);
                 let files = {
@@ -181,6 +194,7 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                     Some(mut app) => {
                         // The old services asked the old context for frames.
                         app.services = services;
+                        app.session.can_invert_text_selection = app.services.invert_triangles.is_some();
                         app.status("The graphics were lost and have been restarted");
                         crate::api::connect(None, host.inbox.page.clone(), ctx.clone());
                         app
@@ -285,10 +299,11 @@ fn track_drag(canvas: &web_sys::HtmlCanvasElement, pos: &DragPos) {
 
 /// Take pictures and files pasted into the page (egui reads a paste's text only): a paste without
 /// text hands the first of its files that is art (a bitmap, SVG, PDF, a metafile) to the next
-/// frame. Text, SVG markup among it, is left to egui.
-fn track_paste(pasted: &Rc<RefCell<Pasted>>) {
+/// frame. Text, SVG markup among it, is left to egui. A file is read only when its size fits under
+/// `reads`; rejected files are named together on the status line when the batch finishes.
+fn track_paste(pasted: &Rc<RefCell<Pasted>>, reads: &ReadBudget) {
     let Some(window) = web_sys::window() else { return };
-    let pasted = pasted.clone();
+    let (pasted, reads) = (pasted.clone(), reads.clone());
     let on_paste = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(move |e: web_sys::ClipboardEvent| {
         let Some(data) = e.clipboard_data() else { return };
         let Some(files) = data.files().filter(|f| f.length() > 0) else { return };
@@ -298,11 +313,19 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>) {
             return;
         }
         e.prevent_default();
-        let held = pasted.borrow().ctx.as_ref().map(|c| c.input(|i| i.modifiers)).unwrap_or_default();
+        let (held, origin) = pasted.borrow().ctx.as_ref().map(|c| (c.input(|i| i.modifiers), VectorcraftApp::paste_origin(c))).unwrap_or_default();
         let files: Vec<web_sys::File> = (0..files.length()).filter_map(|i| files.get(i)).collect();
-        let pasted = pasted.clone();
+        let (pasted, reads) = (pasted.clone(), reads.clone());
         wasm_bindgen_futures::spawn_local(async move {
+            let mut unread = UnreadFiles::default();
             for file in files {
+                let reserved = match reads.reserve(file.size()) {
+                    Ok(reserved) => reserved,
+                    Err(why) => {
+                        unread.push(&file.name(), why);
+                        continue;
+                    }
+                };
                 let bytes = match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
                     Ok(buf) => js_sys::Uint8Array::new(&buf).to_vec(),
                     Err(e) => {
@@ -310,14 +333,17 @@ fn track_paste(pasted: &Rc<RefCell<Pasted>>) {
                         continue;
                     }
                 };
+                drop(reserved);
                 if let Some(mime) = file_flavour(&file.name(), bytes.get(..FILE_HEAD).unwrap_or(&bytes), &PASTE_ORDER) {
                     let mut p = pasted.borrow_mut();
-                    p.flavour = Some((Flavour { mime, data: bytes }, held));
-                    if let Some(ctx) = &p.ctx {
-                        ctx.request_repaint();
-                    }
-                    return;
+                    p.flavour = Some((Flavour { mime, data: bytes }, held, origin));
+                    break;
                 }
+            }
+            let mut p = pasted.borrow_mut();
+            p.unread.append(unread);
+            if let Some(ctx) = &p.ctx {
+                ctx.request_repaint();
             }
         });
     });
@@ -397,10 +423,15 @@ fn notice(lines: &[&str]) {
     };
     el.set_text_content(None);
     for line in lines {
-        if let Ok(p) = document.create_element("p") {
-            p.set_text_content(Some(i18n::message(i18n::system_lang(), line).as_str()));
-            // Best effort: the log has the message too.
-            el.append_child(&p).ok();
+        let text = i18n::message(i18n::system_lang(), line);
+        match document.create_element("p") {
+            Ok(p) => {
+                p.set_text_content(Some(text.as_str()));
+                if let Err(e) = el.append_child(&p) {
+                    log::error!("couldn't show a message line ({text}): {e:?}");
+                }
+            }
+            Err(e) => log::error!("couldn't create a paragraph for a message line ({text}): {e:?}"),
         }
     }
 }
@@ -471,17 +502,32 @@ impl eframe::App for WebShell {
         let ctx = ui.ctx().clone();
         if let Some(app) = &mut self.app {
             // Deliver host input in a visible UI pass. Hidden tabs only run `logic`.
-            let pasted = self.host.pasted.borrow_mut().flavour.take();
-            if let Some((f, held)) = pasted {
-                app.paste_from_host(&ctx, f, held);
+            let (pasted, mut unread) = {
+                let mut p = self.host.pasted.borrow_mut();
+                (p.flavour.take(), std::mem::take(&mut p.unread))
+            };
+            if let Some((f, held, origin)) = pasted {
+                app.paste_from_host(&ctx, f, held, origin);
             }
             if let Some(DropBatch { files, pos, shift }) = self.dropped.take(&ctx, &self.host.drag) {
                 for f in files {
                     let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
+                    // The size the browser reports is checked before any byte is read; the files of a drop and the
+                    // reads still running share one cap.
+                    let size = f.web_file().map_or(f64::NAN, |file| file.size());
+                    let reserved = match self.host.reads.reserve(size) {
+                        Ok(reserved) => reserved,
+                        Err(why) => {
+                            unread.push(&name, why);
+                            continue;
+                        }
+                    };
                     let target = app.drop_target(&name, app.drop_spot(pos), shift);
                     let (inbox, place_inbox, repaint) = (self.host.inbox.dropped.clone(), self.host.place_inbox.clone(), ctx.clone());
                     wasm_bindgen_futures::spawn_local(async move {
-                        match f.bytes_async().await {
+                        let read = f.bytes_async().await;
+                        drop(reserved);
+                        match read {
                             Ok(bytes) => {
                                 match target {
                                     DropTarget::Place(d) => {
@@ -495,6 +541,9 @@ impl eframe::App for WebShell {
                         }
                     });
                 }
+            }
+            if let Some(text) = unread.take_text() {
+                app.status(text);
             }
             app.ui(ui);
             // The hosting page hears when unsaved changes appear or go away.

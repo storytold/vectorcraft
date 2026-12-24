@@ -24,6 +24,37 @@ fn select(s: &mut Session, ids: &[NodeId]) {
     run(s, "select.set", json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }));
 }
 
+/// A stroke option of the wrong type is refused, named, before anything changes: the options beside it, the
+/// weight for new art and the undo history stay as they were.
+#[test]
+fn stroke_options_of_the_wrong_type_are_refused_before_any_change() {
+    let mut s = session();
+    let r = rect(&mut s, 10.0);
+    run(&mut s, "stroke.set", json!({"weight": 3, "profile": "taperEnd"}));
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len(), s.paint.stroke_width);
+    let before = state(&s);
+    for (cmd, p, message) in [
+        ("stroke.set", json!({"weight": "7", "cap": "round"}), "`weight` must be a number"),
+        ("stroke.set", json!({"weight": 7, "cap": false}), "`cap` must be a string"),
+        ("stroke.set", json!({"weight": 7, "join": 1}), "`join` must be a string"),
+        ("stroke.set", json!({"weight": 7, "align": null}), "`align` must be a string"),
+        ("stroke.set", json!({"weight": 7, "miterLimit": [4]}), "`miterLimit` must be a number"),
+        ("stroke.set", json!({"weight": 7, "dash": [4, 2], "dashOffset": "1"}), "`dashOffset` must be a number"),
+        ("stroke.set", json!({"weight": 7, "dash": [4, 2], "alignDashes": 1}), "`alignDashes` must be true or false"),
+        ("stroke.set", json!({"weight": 7, "arrowAlign": true}), "`arrowAlign` must be a string"),
+        ("stroke.set", json!({"weight": 7, "profile": 2}), "`profile` must be a string"),
+        ("stroke.setAdvanced", json!({"arrowScale": [50, 50], "flipProfile": 42}), "`flipProfile` must be a string"),
+        ("stroke.setAdvanced", json!({"arrowScale": [50, 50], "swapArrows": "yes"}), "`swapArrows` must be true or false"),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains(message), "{cmd} {p}: {e}");
+        assert_eq!(state(&s), before, "{cmd} {p}");
+    }
+    // A saved step keeps a null as an option left out.
+    s.replay("stroke.set", &json!({"weight": 7, "cap": null})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(r).unwrap().appearance.stroke_width(), 7.0);
+}
+
 #[test]
 fn stroke_set_on_a_group_skips_images_and_symbol_instances() {
     let mut s = session();

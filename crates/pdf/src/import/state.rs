@@ -4,6 +4,8 @@ use super::{
     LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine, TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
+use crate::import_scan::ImageScope;
+use vectorcraft_doc::MAX_COORD;
 
 /// Decoded RGBA pixels, width, height and hayro's scale factors.
 pub(super) type Decoded = (Vec<u8>, u32, u32, (f32, f32));
@@ -14,6 +16,9 @@ pub(super) enum FrameKind {
     Clip(Box<Node>),
     /// A clip that was redundant (covers the page); children go straight to the parent.
     Skip,
+    /// A clip of a `.ai` page that covers the artboard. Art past the artboard opens there, so the
+    /// clip is kept round the art it cuts ([`Builder::pop_covering`]).
+    Covering(Box<(BezPath, FillRule)>),
     Group {
         opacity: f32,
         blend: BlendMode,
@@ -40,7 +45,7 @@ impl Frame {
 }
 
 /// A dissolving frame's `children`, each with the group it was drawn in (`groups`, else the
-/// frame's `group`).
+/// `group` of [`Builder::shown_group`]).
 pub(super) fn grouped(
     children: Vec<Arc<Node>>,
     groups: Vec<Option<usize>>,
@@ -106,6 +111,19 @@ pub(super) struct Builder<'p> {
     pub(super) root_groups: Vec<Option<usize>>,
     pub(super) blend: BlendMode,
     pub(super) page: Rect,
+    /// The boxes of a `.ai` page: a clip to one that covers the artboard states the page, not art.
+    /// Empty for a plain PDF.
+    pub(super) page_boxes: Vec<Rect>,
+    /// The area the interpreter draws ([`Builder::place_page`]).
+    pub(super) view: Rect,
+    /// For each clip open now, the area it and those around it leave of `view`, and whether it is a
+    /// clip to one of `page_boxes`, which has no frame.
+    pub(super) clips: Vec<(Rect, bool)>,
+    /// Several pages are read. Each page of a file with several artboards also draws the art of
+    /// its neighbors.
+    pub(super) shared_pages: bool,
+    /// The artboards take the bounds of their art ([`super::CropTo::Bounding`]), a clip's box included.
+    pub(super) fits_art: bool,
     pub(super) glyphs: Option<GlyphRun>,
     pub(super) type3_run: Option<Type3Run>,
     pub(super) text: Option<TextLine>,
@@ -132,22 +150,29 @@ pub(super) struct Builder<'p> {
     pub(super) embedded_fonts: bool,
     pub(super) actual: super::actual_text::ActualText,
     pub(super) images: HashMap<String, ImageBlob>,
+    /// The images made for the transfer functions of masks, and how many functions are left to read.
+    pub(super) mapped_images: crate::import_transfer::MappedImages,
+    pub(super) transfers_left: usize,
     pub(super) image_keys: HashMap<u128, (String, u32, u32)>,
     /// The scale factors of each decoded raster by its key: drawn again, it is placed from them
     /// without its pixels being decoded and converted again.
     pub(super) raster_scales: HashMap<u128, (f32, f32)>,
     /// The images kept with their CMYK samples ([`crate::import_image`]).
     pub(super) cmyk_keys: HashSet<u128>,
+    /// These keys identify retained gray and RGB JPEG images.
+    pub(super) jpeg_keys: HashSet<u128>,
     /// The file's PDF/X output intent profile of CMYK, which DeviceCMYK images are tagged with
     /// ([`crate::import_image::output_intent_cmyk`]).
     pub(super) intent_cmyk: Option<Vec<u8>>,
     /// Images in a Separation space, by key: the paint of their ink, or `None` when they open in
     /// RGB (an ink that can't be told, tints that can't be read).
     pub(super) separation_paints: HashMap<u128, Option<Paint>>,
+    /// Mixed DeviceN resources declined in ordinary or unsupported drawing contexts.
+    pub(super) mixed_raster_declines: HashSet<(u128, bool)>,
     /// The fill overprint (`/op`) and overprint mode (`/OPM`) the interpreter reported last. It
     /// reports them before each image it draws, and an image paints with the fill's overprint.
     pub(super) fill_overprint: (bool, u8),
-    /// Mask keys of CMYK images whose mask turned out to hide nothing.
+    /// These mask keys identify images whose decoded alpha is opaque.
     pub(super) opaque: HashSet<u128>,
     pub(super) warnings: Vec<String>,
     /// Fonts by cache key → base font name and whether the file carries its glyphs (from
@@ -189,10 +214,8 @@ pub(super) struct Builder<'p> {
     pub(super) function_budget: FunctionBudget,
     /// What is left of the import's objects ([`super::entry::max_objects`]).
     pub(super) objects_left: usize,
-    /// Swatch names in use.
-    pub(super) taken: Vec<String>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
-    pub(super) scan: Scan,
+    pub(super) scan: Scan<'p>,
     pub(super) tag_at: usize,
     /// The fills and strokes of paths drawn so far ([`Scan::paints`]).
     pub(super) paint_at: usize,
@@ -206,6 +229,8 @@ pub(super) struct Builder<'p> {
     /// at or around it (kept per level, so art drawn deep in sequences finds its group at once).
     pub(super) marked: Vec<(Option<usize>, Option<usize>)>,
     pub(super) nested: u32,
+    /// The active resource scope for diagnostics while importing nested artwork.
+    pub(super) image_scope: Option<ImageScope>,
     /// Reading an alpha soft mask's art: images are read white with their own alpha, so the
     /// mask's luminance is their alpha, as whitened vector art's is (cairo, and so Inkscape,
     /// rasterizes masks into such images).
@@ -318,16 +343,48 @@ pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scale: f
         offset: p.dash_offset as f64 * scale,
         align_corners: false,
     };
-    // An invalid dash array (a negative value, or all zeros) strokes solid.
-    st.dash = dash.is_dashed().then_some(dash);
+    // An invalid dash array (a negative value, or all zeros) strokes solid, and so does a phase
+    // too large for the reader's numbers: a document can't save an infinite one.
+    st.dash = (dash.offset.is_finite() && dash.is_dashed()).then_some(dash).and_then(dash_in_range);
     st
 }
 
-/// The stroke `p` draws type with in `paint` at `scale`: width, cap, join and miter limit as
-/// [`stroke_layer`] takes them (#7741).
+/// `dash` (a valid one) with its dashes, gaps and phase within [`MAX_COORD`], the most a
+/// character's stroke takes (a path's stroke can be given to type, too). A longer dash or gap is
+/// cut to it, and the stroke starts as far from the end of the same dash or gap as in the file, at
+/// most the cut length. A phase beyond the range becomes the equal one nearest 0. `None`, a solid
+/// stroke, when that one is beyond the range too, which takes a pattern longer than twice
+/// [`MAX_COORD`].
+fn dash_in_range(dash: Dash) -> Option<Dash> {
+    let in_range = |v: &f64| v.abs() <= MAX_COORD;
+    if in_range(&dash.offset) && dash.pattern.iter().all(in_range) {
+        return Some(dash);
+    }
+    // An odd number of entries repeats with dashes and gaps swapped.
+    let period = |pattern: &[f64]| pattern.iter().sum::<f64>() * if pattern.len().is_multiple_of(2) { 1.0 } else { 2.0 };
+    let pattern: Vec<f64> = dash.pattern.iter().map(|v| v.min(MAX_COORD)).collect();
+    let mut rest = dash.offset.rem_euclid(period(&dash.pattern));
+    let mut offset = 0.0;
+    for (full, cut) in dash.pattern.iter().zip(&pattern).cycle().take(2 * pattern.len()) {
+        if rest < *full {
+            offset += (cut - (full - rest)).max(0.0);
+            break;
+        }
+        rest -= full;
+        offset += cut;
+    }
+    let period = period(&pattern);
+    if offset > period / 2.0 {
+        offset -= period;
+    }
+    in_range(&offset).then_some(Dash { pattern, offset, ..dash })
+}
+
+/// The stroke `p` draws type with in `paint` at `scale`: width, cap, join, miter limit and dashes
+/// as [`stroke_layer`] takes them (#7741).
 pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, scale: f64) -> TypeStroke {
     let st = stroke_layer(paint, 1.0, p, scale);
-    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit }
+    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash }
 }
 
 /// The most entries of a dash array kept (an even count keeps it a pattern of dashes and gaps).
@@ -337,24 +394,37 @@ const MAX_OUTLINE_DASHES: f64 = 1e5;
 
 /// The area stroke `p` paints along `path` (in its own space, before `transform`), in the document:
 /// where a shading painting the stroke shows. Width, caps, joins and dashes as [`stroke_layer`]
-/// takes them. `None` when it paints nothing.
-pub(super) fn stroke_outline(path: &BezPath, transform: Affine, p: &StrokeProps) -> Option<BezPath> {
+/// takes them. `None` when it paints nothing or the requested dash fidelity exceeds the bound.
+pub(super) fn stroke_outline(path: &BezPath, transform: Affine, p: &StrokeProps, allow_solid_dash_fallback: bool) -> Option<BezPath> {
     let scale = mean_scale(transform);
     if !(scale.is_finite() && scale > 1e-9) {
         return None;
     }
     let mut style =
         kurbo::Stroke::new(line_width(p, scale) / scale).with_join(p.line_join).with_caps(p.line_cap).with_miter_limit(p.miter_limit as f64);
+    if !allow_solid_dash_fallback && p.dash_array.len() > MAX_DASH_ENTRIES {
+        return None;
+    }
     let dashes: Vec<f64> = p.dash_array.iter().take(MAX_DASH_ENTRIES).map(|v| *v as f64).collect();
     let dash = Dash { pattern: dashes.clone(), offset: p.dash_offset as f64, align_corners: false };
-    // A dash pattern far finer than the path would cut it into countless pieces: it strokes solid.
+    // A dash pattern far finer than the path would cut it into countless pieces. Preserve the
+    // existing solid approximation for shading meshes; an editable stroke can retain its dashes.
     let period: f64 = dashes.iter().sum();
-    if dash.is_dashed() && period > 0.0 && kurbo::Shape::perimeter(path, 1e-3) / period < MAX_OUTLINE_DASHES {
-        style = style.with_dashes(dash.offset, dashes);
+    if dash.offset.is_finite() && dash.is_dashed() {
+        // The outline expander skips zero-length dash segments. A live stroke preserves their
+        // round or square caps, including dots in an otherwise positive dash pattern.
+        if !allow_solid_dash_fallback && dashes.contains(&0.0) {
+            return None;
+        }
+        if period > 0.0 && kurbo::Shape::perimeter(path, 1e-3) / period < MAX_OUTLINE_DASHES {
+            style = style.with_dashes(dash.offset, dashes);
+        } else if !allow_solid_dash_fallback {
+            return None;
+        }
     }
     // To a hundredth of a point in the document, within reason at extreme scales.
     let tolerance = (0.01 / scale).clamp(1e-4, 1.0);
-    let mut out = kurbo::stroke(path.iter(), &style, &kurbo::StrokeOpts::default(), tolerance);
+    let mut out = vectorcraft_effects::stroke::expand(path, &style, tolerance);
     out.apply_affine(transform);
     (!out.elements().is_empty()).then_some(out)
 }
@@ -376,6 +446,11 @@ pub(super) fn paints(nodes: &[Arc<Node>]) -> Vec<Paint> {
     out
 }
 
+/// Does `b` overlap or touch `page`?
+pub(super) fn touches(b: Rect, page: Rect) -> bool {
+    b.x0 <= page.x1 && b.x1 >= page.x0 && b.y0 <= page.y1 && b.y1 >= page.y0
+}
+
 /// Visual bounds of `nodes`; `None` when one has none.
 pub(super) fn bounds(nodes: &[Arc<Node>]) -> Option<Rect> {
     nodes.iter().try_fold(None, |acc, n| n.visual_bounds().map(|b| Some(acc.map_or(b, |a: Rect| a.union(b)))))?
@@ -392,8 +467,9 @@ pub(super) fn rgba_png(rgba: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> {
     png(&img)
 }
 
-pub(super) fn rgb_png(rgb: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> {
-    let img = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, rgb).ok()?;
+/// 8-bit samples `px` of `w` × `h` pixels in channel layout `layout` as a PNG.
+pub(super) fn samples_png(px: Vec<u8>, w: u32, h: u32, layout: craft_image_codecs::ChannelLayout) -> Option<Vec<u8>> {
+    let img = craft_image_codecs::Image::from_raw(w, h, layout, craft_image_codecs::SampleType::U8, px).ok()?;
     png(&img)
 }
 
@@ -419,14 +495,22 @@ mod stroke_outline_tests {
     /// A dash pattern far finer than the path strokes it solid instead of cutting it into
     /// millions of pieces; one in reason dashes it.
     #[test]
+    fn a_raw_zero_length_dash_declines_lossy_outline_expansion() {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((0.0, 100.0));
+        let props = StrokeProps { line_width: 8.0, line_cap: kurbo::Cap::Round, dash_array: [0.0, 8.0, 4.0, 8.0].into(), ..StrokeProps::default() };
+        assert!(stroke_outline(&path, Affine::IDENTITY, &props, false).is_none());
+    }
+    #[test]
     fn a_dash_far_finer_than_the_path_strokes_solid() {
         let mut path = BezPath::new();
         path.move_to((0.0, 0.0));
         path.line_to((1000.0, 0.0));
         let props = |dash: f32| StrokeProps { line_width: 2.0, dash_array: [dash; 4].into(), ..StrokeProps::default() };
-        let solid = stroke_outline(&path, Affine::IDENTITY, &props(1e-6)).unwrap();
+        let solid = stroke_outline(&path, Affine::IDENTITY, &props(1e-6), true).unwrap();
         assert!(solid.elements().len() < 20, "{} elements", solid.elements().len());
-        let dashed = stroke_outline(&path, Affine::IDENTITY, &props(10.0)).unwrap();
+        let dashed = stroke_outline(&path, Affine::IDENTITY, &props(10.0), true).unwrap();
         assert!(dashed.elements().len() > 100, "dashed: {} elements", dashed.elements().len());
     }
 }

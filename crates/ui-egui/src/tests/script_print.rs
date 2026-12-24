@@ -13,6 +13,7 @@ use vectorcraft_engine::Session;
 use super::script_dialogs::{cancel, confirm, fields, is_open, pump, set};
 use crate::dialogs::script_run::{self, PRINT_BY_PERSON, PRINT_ENABLE_DELAY_SECS, PRINT_KIND, PRINTS_DROPPED, PrintAnswer, ScriptPrint};
 use crate::print::{PrintJob, PrintService, Printer};
+use crate::script_palettes::PaletteWindow;
 use crate::{Services, VectorcraftApp, menus, script_runs};
 
 /// What the service was sent: (printer, title, bytes).
@@ -184,6 +185,20 @@ fn a_scripts_print_job_is_sent_only_when_the_person_clicks_print() {
     }
     assert_eq!(sent.borrow().len(), 1, "a job is sent once");
     assert!(!asking(&app));
+}
+
+/// A palette an earlier run left open beside the documents does not keep the question from opening.
+#[test]
+fn the_question_opens_while_a_palette_is_open() {
+    let (mut app, sent, _) = print_app(true);
+    run(&mut app, "#targetengine tools\nvar p = new Window('palette', 'Tools'); p.add('button', undefined, 'Go'); p.show();");
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::script_palettes::show(&mut app, &ctx);
+    assert!(is_open::<PaletteWindow>(&app), "the palette stays open after its run");
+    run(&mut app, PRINT_TO_LAB);
+    assert!(asking(&app), "the question opens beside the palette");
+    assert!(is_open::<PaletteWindow>(&app), "the palette stays open");
+    assert!(sent.borrow().is_empty(), "nothing is sent before the person answers");
 }
 
 /// Enter does not print, and Print takes no click until [`PRINT_ENABLE_DELAY_SECS`] after the
@@ -508,7 +523,8 @@ fn a_spool_failure_does_not_hide_a_later_startup_script_failure() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.jsx"), PRINT_TO_LAB).unwrap();
-    std::fs::write(dir.join("b.jsx"), "throw new Error('The later startup script failed');").unwrap();
+    let authored = "a new document has no artboard";
+    std::fs::write(dir.join("b.jsx"), format!("throw new Error({authored:?});")).unwrap();
     app.session.attach_startup_scripts_dir(dir.clone());
     app.run("prefs.set", json!({"key": "runStartupScripts", "value": true})).unwrap();
     menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": "vc.log(1);", "name": "chosen" })).unwrap().unwrap();
@@ -528,7 +544,7 @@ fn a_spool_failure_does_not_hide_a_later_startup_script_failure() {
     }
     assert!(!app.session.script_running());
     assert!(app.ui.startup_notes.is_empty(), "the startup round ended");
-    assert!(app.ui.status.contains("The later startup script failed"), "{}", app.ui.status);
+    assert!(app.ui.status.contains(authored), "{}", app.ui.status);
     let startup_notes = app.ui.status_notes.as_ref().unwrap().1.clone();
     crate::background::wait_all(&mut app);
     assert!(app.ui.status.contains("The printer Lab is offline"), "{}", app.ui.status);
@@ -537,6 +553,13 @@ fn a_spool_failure_does_not_hide_a_later_startup_script_failure() {
     assert!(notes.len() > 1, "the hover lists both failures");
     assert!(notes.contains(status));
     assert!(startup_notes.iter().all(|note| notes.contains(note)), "{notes:?}");
+    use crate::i18n::LangExt as _;
+    let swedish = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    assert_ne!(crate::i18n::message(swedish, authored), authored);
+    let index = notes.iter().position(|note| note.contains(authored)).expect("the hover keeps the startup note");
+    let protected = app.ui.status_startup_note_text[index].as_ref().expect("the print failure keeps the retained note's metadata");
+    let displayed = protected.localized(swedish, &notes[index]);
+    assert!(displayed.contains(authored) && !displayed.contains("(thrown)"), "{displayed}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -678,4 +701,25 @@ fn space_on_the_focused_print_button_prints() {
     key(&mut app, later + 0.2, egui::Key::Space);
     assert!(!asking(&app));
     assert_eq!(sent.borrow().len(), 1);
+}
+
+/// The first Tab gives Print the keyboard focus on every OS the footer orders its buttons for:
+/// Enter on it leaves the question open, and Space on it prints.
+#[test]
+fn tab_reaches_print_first_on_every_os() {
+    use craft::host::target::Os;
+    for os in [Os::Windows, Os::Mac, Os::Linux] {
+        for (press, prints) in [(egui::Key::Enter, false), (egui::Key::Space, true)] {
+            let (mut app, sent, _) = print_app(true);
+            craft::ui::testing::windows::set_os(&app.ui_ctx.clone().unwrap(), os);
+            run(&mut app, PRINT_TO_LAB);
+            frame(&mut app, 10.0, vec![]);
+            let later = 10.0 + PRINT_ENABLE_DELAY_SECS + 0.1;
+            frame(&mut app, later, vec![]);
+            key(&mut app, later + 0.1, egui::Key::Tab);
+            key(&mut app, later + 0.2, press);
+            assert_eq!(asking(&app), !prints, "{press:?} after Tab on {os:?}");
+            assert_eq!(sent.borrow().len(), usize::from(prints), "{press:?} after Tab on {os:?}");
+        }
+    }
 }

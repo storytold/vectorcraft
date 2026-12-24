@@ -21,6 +21,17 @@
 //! with loops over the list, from the last control to the first for sizes and from the first to the
 //! last for places, so a description's nesting takes no native stack.
 //!
+//! A control's `graphics` part gives its brushes and pens (a solid color, or a theme color), its
+//! font, and what its `onDraw` drew ([`vectorcraft_js::scriptui`]). A static text's size estimate
+//! follows its font's size. Once the dialog is laid out, each drawn path becomes its figures, a
+//! rectangle or ellipse without a width or height reaching to the control's edge and an ellipse
+//! drawn with [`ELLIPSE_POINTS`] points, and a filled path becomes the pieces that cover it by the
+//! nonzero rule. Filling a dialog's paths may take at most [`MAX_FILL_WORK`] edge visits; a dialog
+//! whose crossing paths need more is refused with a `RangeError`. Each different error an
+//! `onDraw` throws, and a note for each element other than a static text whose `graphics` sets a
+//! text color or a font, goes once to the run's console, and the report's record of the dialog
+//! lists up to [`MAX_DRAW_ERRORS`] of them in `drawErrors`.
+//!
 //! A run with nobody to ask takes one answer from `answers` for each `show()`: `{kind: "window",
 //! value: [step, ...]}`, where a step is `{control, event: "click"}`, `{control, event: "change",
 //! value}` or `{event: "close"}`. `control` is a control's `name`, or else its text; `value` is an
@@ -36,7 +47,10 @@ use std::rc::Rc;
 use serde_json::{Map, Value, json};
 use vectorcraft_js::{Data, HostError, HostItem, Realm, RunError};
 
-pub use vectorcraft_js::scriptui::{MAX_CONTROLS, MAX_DEPTH, MAX_ITEMS, MAX_TEXT_BYTES};
+pub use vectorcraft_js::scriptui::{
+    DEFAULT_FONT_SIZE, ELLIPSE_POINTS, MAX_CONTROLS, MAX_DEPTH, MAX_DRAW_OPS, MAX_DRAW_POINTS, MAX_FONT_SIZE, MAX_ITEMS, MAX_PATH_POINTS,
+    MAX_TEXT_BYTES,
+};
 
 use super::Host;
 use super::palettes::Queued;
@@ -121,6 +135,105 @@ pub struct UiRect {
     pub h: f32,
 }
 
+/// A color a brush or pen paints with: red, green, blue and opacity from 0 to 1, or a theme color,
+/// which paints with the dialog's own background color (a brush) or text color (a pen).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiPaint {
+    Solid([f32; 4]),
+    Theme(String),
+}
+
+/// A font of a control's `graphics` object or of a drawn string.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiFont {
+    pub name: String,
+    pub bold: bool,
+    pub italic: bool,
+    /// The size in points.
+    pub size: f32,
+}
+
+impl Default for UiFont {
+    fn default() -> Self {
+        UiFont { name: "dialog".into(), bold: false, italic: false, size: DEFAULT_FONT_SIZE as f32 }
+    }
+}
+
+/// A point in a control, in pixels from its top left corner.
+pub type UiPoint = [f32; 2];
+
+/// One thing an `onDraw` drew, in pixels from its control's top left corner.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiShape {
+    /// A filled path, as the pieces that cover it: convex polygons that meet edge to edge.
+    Fill { paint: UiPaint, pieces: Vec<Vec<UiPoint>> },
+    /// A stroked path, as its figures, each with whether it is closed.
+    Stroke { paint: UiPaint, width: f32, figures: Vec<(Vec<UiPoint>, bool)> },
+    /// A string whose top left corner is at `at`.
+    Text { paint: UiPaint, text: String, at: UiPoint, font: UiFont },
+}
+
+/// What a control's `onDraw` drew.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiDrawing {
+    pub shapes: Vec<UiShape>,
+    /// How many shapes go under the control's own look, which `drawOSControl()` drew after them;
+    /// `None` when it was not called and the control shows only the drawing.
+    pub control_at: Option<usize>,
+    /// The error the `onDraw` threw; the control then has its own look and no drawing.
+    pub error: Option<String>,
+    /// The drawing as the description gave it, made into `shapes` once the dialog is laid out.
+    ops: Vec<DrawOp>,
+}
+
+/// The colors, font and drawing of a control's `graphics` object.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiGraphics {
+    pub background: Option<UiPaint>,
+    pub foreground: Option<UiPaint>,
+    pub disabled_background: Option<UiPaint>,
+    pub disabled_foreground: Option<UiPaint>,
+    pub font: UiFont,
+    pub drawing: Option<UiDrawing>,
+}
+
+impl UiGraphics {
+    /// The background a control fills its place with, enabled or not.
+    pub fn background(&self, enabled: bool) -> Option<&UiPaint> {
+        if enabled { self.background.as_ref() } else { self.disabled_background.as_ref().or(self.background.as_ref()) }
+    }
+
+    /// The color a control's text takes, enabled or not.
+    pub fn foreground(&self, enabled: bool) -> Option<&UiPaint> {
+        if enabled { self.foreground.as_ref() } else { self.disabled_foreground.as_ref().or(self.foreground.as_ref()) }
+    }
+
+    /// Does the control show its own look: with no `onDraw`, one that called `drawOSControl()`,
+    /// or one that threw?
+    pub fn shows_control(&self) -> bool {
+        self.drawing.as_ref().is_none_or(|d| d.control_at.is_some() || d.error.is_some())
+    }
+}
+
+/// One part of a drawn path; a side of a rectangle or ellipse that is `None` reaches to the
+/// control's edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PathPart {
+    Move(f64, f64),
+    Line(f64, f64),
+    Rect(f64, f64, Option<f64>, Option<f64>),
+    Ellipse(f64, f64, Option<f64>, Option<f64>),
+    Close,
+}
+
+/// A drawing operation as the description gives it.
+#[derive(Clone, Debug, PartialEq)]
+enum DrawOp {
+    Fill(UiPaint, Vec<PathPart>),
+    Stroke(UiPaint, f32, Vec<PathPart>),
+    Text(UiPaint, String, UiPoint, UiFont),
+}
+
 /// One element of a [`ScriptUiDialog`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiNode {
@@ -153,6 +266,9 @@ pub struct UiNode {
     pub multiline: bool,
     pub readonly: bool,
     pub rect: UiRect,
+    /// Its `graphics` object's colors and font and what its `onDraw` drew; `None` when the script
+    /// set none of them.
+    pub graphics: Option<Box<UiGraphics>>,
     orientation: Orientation,
     align_children: (Option<Align>, Option<Align>),
     alignment: (Option<Align>, Option<Align>),
@@ -300,6 +416,66 @@ fn label(n: &UiNode) -> String {
     super::dialogs::cut_to(shown, 64).to_string()
 }
 
+impl ScriptUiDialog {
+    /// The error each control's `onDraw` threw, after the control's name or text, and a note for
+    /// each element whose `graphics` sets what the element is not drawn with: a text color or a
+    /// font on an element other than a static text, a background on an edit field or a list,
+    /// whose own look covers the background where it is drawn, and a font family other than the
+    /// default one on a shown static text or a drawn string, since every font is drawn in the
+    /// interface's face.
+    pub fn draw_errors(&self) -> Vec<String> {
+        let error = |n: &UiNode| n.graphics.as_ref()?.drawing.as_ref()?.error.clone();
+        let styled = |n: &UiNode, g: &UiGraphics| {
+            !matches!(n.kind, UiKind::StaticText) && (g.foreground.is_some() || g.disabled_foreground.is_some() || g.font != UiFont::default())
+        };
+        let covered = |n: &UiNode, g: &UiGraphics| {
+            matches!(n.kind, UiKind::EditText | UiKind::ListBox | UiKind::DropDownList) && (g.background.is_some() || g.disabled_background.is_some())
+        };
+        let mut out: Vec<String> = self.nodes.iter().filter_map(|n| error(n).map(|e| format!("onDraw of {:?}: {e}", label(n)))).collect();
+        // A control that is hidden, or inside a hidden group or panel, draws nothing to note.
+        let shown = |mut i: usize| {
+            for _ in 0..=self.nodes.len() {
+                let Some(n) = self.nodes.get(i) else { return false };
+                if !n.visible && i != 0 {
+                    return false;
+                }
+                if i == 0 {
+                    return true;
+                }
+                i = n.parent;
+            }
+            false
+        };
+        for (i, n) in self.nodes.iter().enumerate() {
+            let Some(g) = n.graphics.as_deref().filter(|_| shown(i)) else { continue };
+            if styled(n, g) {
+                out.push(format!("graphics of {:?}: its own label is not drawn in its text color and font; only static text takes them", label(n)));
+            }
+            if covered(n, g) {
+                out.push(format!("graphics of {:?}: its background shows only around the field; edit fields and lists keep their own", label(n)));
+            }
+            let default = UiFont::default().name;
+            let drawn = g.drawing.as_ref().map_or(&[][..], |d| d.shapes.as_slice());
+            let family = std::iter::once(&g.font)
+                .filter(|_| matches!(n.kind, UiKind::StaticText) && g.shows_control())
+                .chain(drawn.iter().filter_map(|s| match s {
+                    UiShape::Text { font, .. } => Some(font),
+                    _ => None,
+                }))
+                .map(|f| f.name.as_str())
+                .find(|name| *name != default);
+            if let Some(name) = family {
+                let name = super::dialogs::cut_to(name, 64);
+                out.push(format!(
+                    "graphics of {:?}: text in the font {name:?} is drawn in the interface's face, at the font's size and style",
+                    label(n)
+                ));
+            }
+        }
+        out
+    }
+}
+
 /// A step of a `window` answer in `script.run`'s `answers`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiStep {
@@ -442,6 +618,317 @@ fn numbers<const N: usize>(d: &Data) -> Result<Option<[f64; N]>, HostError> {
     }
 }
 
+/// The longest theme or font name, and the longest `onDraw` error a description gives.
+const MAX_NAME_BYTES: usize = 256;
+const MAX_DRAW_ERROR_BYTES: usize = 1024;
+/// The work filling a dialog's drawn paths may take, in edge visits: VectorCraft's own limit.
+pub const MAX_FILL_WORK: u64 = 1 << 26;
+
+/// What the drawings of one description have used of their limits.
+#[derive(Default)]
+struct DrawCount {
+    ops: usize,
+    points: usize,
+}
+
+/// A brush's or pen's color.
+fn paint(d: &Data) -> Result<UiPaint, HostError> {
+    let Data::Object(f) = d else { return Err(bad("has a color that is not a brush or pen")) };
+    match field(f, "type") {
+        Data::String(t) if t == "solid" => {
+            let Data::Array(c) = field(f, "color") else { return Err(bad("has a solid color without its numbers")) };
+            if !(3..=4).contains(&c.len()) {
+                return Err(bad("has a solid color without three or four numbers"));
+            }
+            let mut rgba = [1.0f32; 4];
+            for (o, v) in rgba.iter_mut().zip(c) {
+                *o = number(v).filter(|n| (0.0..=1.0).contains(n)).ok_or_else(|| bad("has a color number outside 0 to 1"))? as f32;
+            }
+            Ok(UiPaint::Solid(rgba))
+        }
+        Data::String(t) if t == "theme" => match field(f, "theme") {
+            Data::String(name) if !name.is_empty() && name.len() <= MAX_NAME_BYTES => Ok(UiPaint::Theme(name.clone())),
+            _ => Err(bad("has a theme color without a name")),
+        },
+        _ => Err(bad("has a color of a type that does not exist")),
+    }
+}
+
+fn optional_paint(d: &Data) -> Result<Option<UiPaint>, HostError> {
+    match d {
+        Data::Null | Data::Undefined => Ok(None),
+        d => paint(d).map(Some),
+    }
+}
+
+fn font(d: &Data) -> Result<UiFont, HostError> {
+    let Data::Object(f) = d else { return Err(bad("has a font that is not a font")) };
+    let name = match field(f, "name") {
+        Data::String(s) if s.len() <= MAX_NAME_BYTES => s.clone(),
+        _ => return Err(bad("has a font without a name")),
+    };
+    let (bold, italic) = match field(f, "style") {
+        Data::String(s) => match s.as_str() {
+            "REGULAR" => (false, false),
+            "BOLD" => (true, false),
+            "ITALIC" => (false, true),
+            "BOLDITALIC" => (true, true),
+            _ => return Err(bad("has a font of a style that does not exist")),
+        },
+        _ => return Err(bad("has a font without a style")),
+    };
+    let size = number(field(f, "size")).filter(|s| *s > 0.0 && *s <= MAX_FONT_SIZE).ok_or_else(|| bad("has a font size out of range"))?;
+    Ok(UiFont { name, bold, italic, size: size as f32 })
+}
+
+/// A drawn path's parts, counted against `count`.
+fn path(d: &Data, count: &mut DrawCount) -> Result<Vec<PathPart>, HostError> {
+    let Data::Array(parts) = d else { return Err(bad("has a drawn path that is not a list")) };
+    let mut out = Vec::with_capacity(parts.len().min(MAX_PATH_POINTS));
+    let mut points = 0usize;
+    for p in parts {
+        let Data::Array(a) = p else { return Err(bad("has a path part that is not a list")) };
+        let n = |k: usize| a.get(k).and_then(number).ok_or_else(|| bad("has a path part without its numbers"));
+        let side = |k: usize| match a.get(k) {
+            Some(Data::Null) => Ok(None),
+            Some(d) => number(d).filter(|s| *s >= 0.0).map(Some).ok_or_else(|| bad("has a path part with a negative or missing side")),
+            None => Err(bad("has a path part without its numbers")),
+        };
+        let (part, cost) = match a.first() {
+            Some(Data::String(s)) if s == "moveto" => (PathPart::Move(n(1)?, n(2)?), 1),
+            Some(Data::String(s)) if s == "lineto" => (PathPart::Line(n(1)?, n(2)?), 1),
+            Some(Data::String(s)) if s == "rect" => (PathPart::Rect(n(1)?, n(2)?, side(3)?, side(4)?), 4),
+            Some(Data::String(s)) if s == "ellipse" => (PathPart::Ellipse(n(1)?, n(2)?, side(3)?, side(4)?), ELLIPSE_POINTS),
+            Some(Data::String(s)) if s == "close" => (PathPart::Close, 0),
+            _ => return Err(bad("has a path part of a kind that does not exist")),
+        };
+        points = points.saturating_add(cost);
+        if points > MAX_PATH_POINTS {
+            return Err(HostError::Range(format!("show: a path holds at most {MAX_PATH_POINTS} points")));
+        }
+        out.push(part);
+    }
+    count.points = count.points.saturating_add(points);
+    if count.points > MAX_DRAW_POINTS {
+        return Err(HostError::Range(format!("show: a dialog's drawings hold at most {MAX_DRAW_POINTS} path points")));
+    }
+    Ok(out)
+}
+
+/// One drawing operation.
+fn draw_op(d: &Data, count: &mut DrawCount) -> Result<DrawOp, HostError> {
+    let Data::Object(f) = d else { return Err(bad("has a drawing operation that is not an object")) };
+    count.ops += 1;
+    if count.ops > MAX_DRAW_OPS {
+        return Err(HostError::Range(format!("show: a dialog's drawings hold at most {MAX_DRAW_OPS} operations")));
+    }
+    let p = paint(field(f, "paint"))?;
+    Ok(match field(f, "op") {
+        Data::String(s) if s == "fill" => DrawOp::Fill(p, path(field(f, "path"), count)?),
+        Data::String(s) if s == "stroke" => {
+            let width = match field(field_object(f, "paint"), "width") {
+                Data::Undefined => 1.0,
+                w => number(w).filter(|w| *w >= 0.0).ok_or_else(|| bad("has a pen width that is negative or not a number"))?,
+            };
+            DrawOp::Stroke(p, extent(width), path(field(f, "path"), count)?)
+        }
+        Data::String(s) if s == "text" => {
+            let at = [
+                extent(number(field(f, "x")).ok_or_else(|| bad("has a string without its place"))?),
+                extent(number(field(f, "y")).ok_or_else(|| bad("has a string without its place"))?),
+            ];
+            DrawOp::Text(p, text(field(f, "text"), "a drawn string")?, at, font(field(f, "font"))?)
+        }
+        _ => return Err(bad("has a drawing operation of a kind that does not exist")),
+    })
+}
+
+/// The fields of the object `name` of `fields`; none when it is not an object.
+fn field_object<'a>(fields: &'a [(String, Data)], name: &str) -> &'a [(String, Data)] {
+    match field(fields, name) {
+        Data::Object(f) => f,
+        _ => &[],
+    }
+}
+
+/// A control's `graphics` part.
+fn graphics(d: &Data, count: &mut DrawCount) -> Result<Option<Box<UiGraphics>>, HostError> {
+    let f = match d {
+        Data::Undefined | Data::Null => return Ok(None),
+        Data::Object(f) => f,
+        _ => return Err(bad("has a graphics object that is not an object")),
+    };
+    let drawing = match field(f, "drawing") {
+        Data::Undefined | Data::Null => None,
+        Data::Object(dr) => {
+            let Data::Array(list) = field(dr, "ops") else { return Err(bad("has a drawing without its operations")) };
+            let ops = list.iter().map(|op| draw_op(op, count)).collect::<Result<Vec<_>, _>>()?;
+            let control_at = number(field(dr, "control")).filter(|n| *n >= 0.0 && n.fract() == 0.0).map(|n| (n as usize).min(ops.len()));
+            let error = match field(dr, "error") {
+                Data::String(e) => Some(super::dialogs::cut_to(e, MAX_DRAW_ERROR_BYTES).to_string()),
+                _ => None,
+            };
+            Some(UiDrawing { shapes: Vec::new(), control_at, error, ops })
+        }
+        _ => return Err(bad("has a drawing that is not an object")),
+    };
+    let font = match field(f, "font") {
+        Data::Undefined | Data::Null => UiFont::default(),
+        d => font(d)?,
+    };
+    Ok(Some(Box::new(UiGraphics {
+        background: optional_paint(field(f, "background"))?,
+        foreground: optional_paint(field(f, "foreground"))?,
+        disabled_background: optional_paint(field(f, "disabledBackground"))?,
+        disabled_foreground: optional_paint(field(f, "disabledForeground"))?,
+        font,
+        drawing,
+    })))
+}
+
+/// The figures of `parts` in a control `w` by `h` pixels, each with whether it is closed.
+fn figures(parts: &[PathPart], w: f32, h: f32) -> Vec<(Vec<UiPoint>, bool)> {
+    let mut out: Vec<(Vec<UiPoint>, bool)> = Vec::new();
+    let mut open: Vec<UiPoint> = Vec::new();
+    let mut start: Option<UiPoint> = None;
+    let at = |x: f64, y: f64| [extent(x), extent(y)];
+    let area = |x: f64, y: f64, sw: Option<f64>, sh: Option<f64>| {
+        let (x, y) = (extent(x), extent(y));
+        (x, y, sw.map_or((w - x).max(0.0), extent), sh.map_or((h - y).max(0.0), extent))
+    };
+    let flush = |open: &mut Vec<UiPoint>, out: &mut Vec<(Vec<UiPoint>, bool)>, closed: bool| {
+        if !open.is_empty() {
+            out.push((std::mem::take(open), closed));
+        }
+    };
+    for part in parts {
+        match *part {
+            PathPart::Move(x, y) => {
+                flush(&mut open, &mut out, false);
+                open.push(at(x, y));
+                start = Some(at(x, y));
+            }
+            PathPart::Line(x, y) => {
+                if open.is_empty() {
+                    open.extend(start);
+                }
+                open.push(at(x, y));
+            }
+            PathPart::Rect(x, y, sw, sh) => {
+                flush(&mut open, &mut out, false);
+                let (x, y, rw, rh) = area(x, y, sw, sh);
+                out.push((vec![[x, y], [x + rw, y], [x + rw, y + rh], [x, y + rh]], true));
+                start = Some([x, y]);
+            }
+            PathPart::Ellipse(x, y, sw, sh) => {
+                flush(&mut open, &mut out, false);
+                let (x, y, ew, eh) = area(x, y, sw, sh);
+                let (cx, cy, rx, ry) = (x + ew / 2.0, y + eh / 2.0, ew / 2.0, eh / 2.0);
+                let ring = (0..ELLIPSE_POINTS)
+                    .map(|k| {
+                        let t = std::f32::consts::TAU * k as f32 / ELLIPSE_POINTS as f32;
+                        [cx + rx * t.cos(), cy + ry * t.sin()]
+                    })
+                    .collect();
+                out.push((ring, true));
+                start = Some([x, y]);
+            }
+            PathPart::Close => flush(&mut open, &mut out, true),
+        }
+    }
+    flush(&mut open, &mut out, false);
+    out
+}
+
+/// The pieces that cover `figures`, each closed, by the nonzero rule: quadrilaterals between
+/// horizontal lines through every corner and every crossing of two edges. `work` counts the edge
+/// visits against [`MAX_FILL_WORK`].
+fn fill_pieces(figures: &[(Vec<UiPoint>, bool)], work: &mut u64) -> Result<Vec<Vec<UiPoint>>, HostError> {
+    // Each edge from its top end to its bottom end, as x at y = top, the top and bottom y, the x
+    // per y, and +1 for an edge drawn downwards.
+    let mut edges: Vec<(f64, f64, f64, f64, i32)> = Vec::new();
+    for (points, _) in figures {
+        let n = points.len();
+        if n < 3 {
+            continue;
+        }
+        for k in 0..n {
+            let (a, b) = (points[k], points[(k + 1) % n]);
+            let (ax, ay, bx, by) = (f64::from(a[0]), f64::from(a[1]), f64::from(b[0]), f64::from(b[1]));
+            if ay == by {
+                continue;
+            }
+            let (top, bottom, dir) = if ay < by { ((ax, ay), (bx, by), 1) } else { ((bx, by), (ax, ay), -1) };
+            edges.push((top.0, top.1, bottom.1, (bottom.0 - top.0) / (bottom.1 - top.1), dir));
+        }
+    }
+    let x_at = |e: &(f64, f64, f64, f64, i32), y: f64| e.0 + (y - e.1) * e.3;
+    let pairs = (edges.len() as u64).saturating_mul(edges.len() as u64) / 2;
+    *work = work.saturating_add(pairs);
+    if *work > MAX_FILL_WORK {
+        return Err(HostError::Range("show: the dialog's drawn paths are too complex to fill".into()));
+    }
+    let mut ys: Vec<f64> = edges.iter().flat_map(|e| [e.1, e.2]).collect();
+    for (k, e) in edges.iter().enumerate() {
+        for f in &edges[k + 1..] {
+            let (lo, hi) = (e.1.max(f.1), e.2.min(f.2));
+            if hi <= lo {
+                continue;
+            }
+            let (d0, d1) = (x_at(e, lo) - x_at(f, lo), x_at(e, hi) - x_at(f, hi));
+            if d0 * d1 < 0.0 {
+                ys.push(lo + (hi - lo) * d0 / (d0 - d1));
+            }
+        }
+    }
+    ys.sort_by(f64::total_cmp);
+    ys.dedup();
+    *work = work.saturating_add((ys.len() as u64).saturating_mul(edges.len() as u64));
+    if *work > MAX_FILL_WORK {
+        return Err(HostError::Range("show: the dialog's drawn paths are too complex to fill".into()));
+    }
+    let mut pieces = Vec::new();
+    for band in ys.windows(2) {
+        let (y0, y1) = (band[0], band[1]);
+        let mid = (y0 + y1) / 2.0;
+        let mut active: Vec<(f64, f64, f64, i32)> =
+            edges.iter().filter(|e| e.1 <= mid && e.2 >= mid).map(|e| (x_at(e, mid), x_at(e, y0), x_at(e, y1), e.4)).collect();
+        active.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut winding = 0;
+        let mut left = (0.0, 0.0);
+        for (_, x0, x1, dir) in active {
+            let was = winding;
+            winding += dir;
+            if was == 0 && winding != 0 {
+                left = (x0, x1);
+            } else if was != 0 && winding == 0 {
+                let p = |x: f64, y: f64| [x as f32, y as f32];
+                pieces.push(vec![p(left.0, y0), p(x0, y0), p(x1, y1), p(left.1, y1)]);
+            }
+        }
+    }
+    Ok(pieces)
+}
+
+/// Makes the shapes of each control's drawing, now that the dialog is laid out.
+fn draw(d: &mut ScriptUiDialog) -> Result<(), HostError> {
+    let mut work = 0u64;
+    for n in &mut d.nodes {
+        let (w, h) = (n.rect.w, n.rect.h);
+        let Some(drawing) = n.graphics.as_mut().and_then(|g| g.drawing.as_mut()) else { continue };
+        let mut shapes = Vec::with_capacity(drawing.ops.len());
+        for op in &drawing.ops {
+            shapes.push(match op {
+                DrawOp::Fill(p, parts) => UiShape::Fill { paint: p.clone(), pieces: fill_pieces(&figures(parts, w, h), &mut work)? },
+                DrawOp::Stroke(p, width, parts) => UiShape::Stroke { paint: p.clone(), width: *width, figures: figures(parts, w, h) },
+                DrawOp::Text(p, t, at, font) => UiShape::Text { paint: p.clone(), text: t.clone(), at: *at, font: font.clone() },
+            });
+        }
+        drawing.shapes = shapes;
+    }
+    Ok(())
+}
+
 /// Reads, checks and lays out a dialog's description.
 pub fn parse(d: &Data) -> Result<ScriptUiDialog, HostError> {
     let Data::Object(top) = d else { return Err(bad("is not an object")) };
@@ -455,6 +942,7 @@ pub fn parse(d: &Data) -> Result<ScriptUiDialog, HostError> {
     let mut nodes: Vec<UiNode> = Vec::with_capacity(list.len());
     let mut depth: Vec<usize> = Vec::with_capacity(list.len());
     let mut items_total = 0usize;
+    let mut count = DrawCount::default();
     for (i, n) in list.iter().enumerate() {
         let Data::Object(f) = n else { return Err(bad("has a control that is not an object")) };
         let kind = match field(f, "kind") {
@@ -544,12 +1032,14 @@ pub fn parse(d: &Data) -> Result<ScriptUiDialog, HostError> {
             bounds,
             // At most as many characters as the longest text holds.
             characters: number(field(f, "characters")).filter(|c| *c > 0.0).map(|c| (c as f32).min(MAX_TEXT_BYTES as f32)),
+            graphics: graphics(field(f, "graphics"), &mut count)?,
         });
     }
     let target = |name: &str| number(field(top, name)).map(|k| k as usize).filter(|k| nodes.get(*k).is_some_and(|n| n.kind == UiKind::Button));
     let (default_element, cancel_element) = (target("defaultElement"), target("cancelElement"));
     let mut dialog = ScriptUiDialog { nodes, default_element, cancel_element, shown: 0 };
     layout(&mut dialog);
+    draw(&mut dialog)?;
     Ok(dialog)
 }
 
@@ -562,7 +1052,11 @@ fn own_size(n: &UiNode) -> [f32; 2] {
     // `characters` reserves room for that many characters, however long the text is now.
     let reserved = n.characters.unwrap_or(0.0);
     match n.kind {
-        UiKind::StaticText => [widest(&mut n.text.lines()).max(reserved) * CHAR + 4.0, lines(&n.text) * LINE + 4.0],
+        UiKind::StaticText => {
+            // A font set on the graphics object scales the estimate from its 12 points.
+            let scale = n.graphics.as_ref().map_or(1.0, |g| g.font.size / DEFAULT_FONT_SIZE as f32);
+            [widest(&mut n.text.lines()).max(reserved) * CHAR * scale + 4.0, lines(&n.text) * LINE * scale + 4.0]
+        }
         UiKind::Button => [(chars(&n.text) * CHAR + 24.0).max(80.0), 24.0],
         UiKind::CheckBox | UiKind::RadioButton => [chars(&n.text) * CHAR + 24.0, 20.0],
         UiKind::EditText if n.multiline => {
@@ -699,9 +1193,30 @@ pub(crate) struct Showing {
     pub(crate) dialog: ScriptUiDialog,
     pub(crate) steps: Option<std::collections::VecDeque<UiStep>>,
     pub(crate) events: u64,
+    /// The different errors the controls' `onDraw` handlers threw, at most [`MAX_DRAW_ERRORS`].
+    pub(crate) draw_errors: Vec<String>,
+}
+
+/// The most different `onDraw` errors the report keeps for one dialog: VectorCraft's own limit.
+pub const MAX_DRAW_ERRORS: usize = 16;
+
+/// Keep up to the diagnostic limit, returning only messages added since the previous drawing.
+pub(crate) fn retain_draw_errors(kept: &mut Vec<String>, errors: Vec<String>) -> Vec<String> {
+    let mut new = Vec::new();
+    for e in errors {
+        if kept.len() < MAX_DRAW_ERRORS && !kept.contains(&e) {
+            kept.push(e.clone());
+            new.push(e);
+        }
+    }
+    new
 }
 
 impl Showing {
+    pub(crate) fn add_draw_errors(&mut self, errors: Vec<String>) -> Vec<String> {
+        retain_draw_errors(&mut self.draw_errors, errors)
+    }
+
     /// The report's record of the dialog, with its `answer`: the result of `show()`, `"stop"`,
     /// `"missing"` or `"error"`.
     pub(crate) fn record(&self, answer: Value) -> Value {
@@ -710,6 +1225,9 @@ impl Showing {
         r.insert("title".into(), json!(super::dialogs::cut_to(self.dialog.title(), super::dialogs::MAX_TITLE_BYTES)));
         r.insert("controls".into(), json!(self.dialog.nodes.len().saturating_sub(1)));
         r.insert("events".into(), json!(self.events));
+        if !self.draw_errors.is_empty() {
+            r.insert("drawErrors".into(), json!(self.draw_errors));
+        }
         r.insert("answer".into(), answer);
         Value::Object(r)
     }
@@ -767,18 +1285,63 @@ fn palette_show(host: &Host, args: &[Data]) -> Result<Data, HostError> {
     let dialog = described(host, args)?;
     let id = palette_id(args.get(1));
     let grants = host.disk.borrow().own().to_string();
-    let shown = host.session.borrow_mut().script_palettes.show(id, &engine, (host.file.clone(), grants, &host.actions), dialog);
-    shown.map(|id| Data::Number(id as f64)).map_err(HostError::Range)
+    let errors = dialog.draw_errors();
+    let id =
+        host.session.borrow_mut().script_palettes.show(id, &engine, (host.file.clone(), grants, &host.actions), dialog).map_err(HostError::Range)?;
+    report_palette_draw_errors(host, id, &engine, errors);
+    Ok(Data::Number(id as f64))
+}
+
+/// Extracts onDraw exceptions from a temporary palette description without validating or laying out controls.
+fn palette_description_errors(description: &Data) -> Vec<String> {
+    let Data::Object(root) = description else { return Vec::new() };
+    let Data::Array(nodes) = field(root, "nodes") else { return Vec::new() };
+    nodes
+        .iter()
+        .take(MAX_CONTROLS + 1)
+        .filter_map(|node| {
+            let Data::Object(node) = node else { return None };
+            let drawing = field_object(field_object(node, "graphics"), "drawing");
+            let Data::String(error) = field(drawing, "error") else { return None };
+            let label = match field(node, "name") {
+                Data::String(name) if !name.is_empty() => name.as_str(),
+                _ => match field(node, "text") {
+                    Data::String(text) => text.as_str(),
+                    _ => "",
+                },
+            };
+            let label = super::dialogs::cut_to(label, 64);
+            let error = super::dialogs::cut_to(error, MAX_DRAW_ERROR_BYTES);
+            Some(format!("onDraw of {label:?}: {error}"))
+        })
+        .collect()
 }
 
 /// The palette `id`'s controls as a handler, `add()` or `update()` left them.
 fn palette_update(host: &Host, args: &[Data]) -> Result<Data, HostError> {
     let engine = palette_engine(host)?.to_string();
+    if matches!(args.get(2), Some(Data::Bool(true))) {
+        host.charge_call(args.iter().map(super::data_size).sum())?;
+        if let (Some(description), Some(id)) = (args.first(), palette_id(args.get(1))) {
+            report_palette_draw_errors(host, id, &engine, palette_description_errors(description));
+        }
+        return Ok(Data::Undefined);
+    }
     let dialog = described(host, args)?;
     if let Some(id) = palette_id(args.get(1)) {
-        host.session.borrow_mut().script_palettes.update(id, &engine, dialog);
+        let errors = dialog.draw_errors();
+        if host.session.borrow_mut().script_palettes.update(id, &engine, dialog) {
+            report_palette_draw_errors(host, id, &engine, errors);
+        }
     }
     Ok(Data::Undefined)
+}
+
+fn report_palette_draw_errors(host: &Host, id: u64, engine: &str, errors: Vec<String>) {
+    let new = host.session.borrow_mut().script_palettes.draw_errors(id, engine, errors);
+    for e in new {
+        host.write(&e, true);
+    }
 }
 
 /// A palette's `update()` in the script's own code asks whether the app draws the palette now
@@ -856,14 +1419,23 @@ fn described(host: &Host, args: &[Data]) -> Result<ScriptUiDialog, HostError> {
     parse(args.first().unwrap_or(&Data::Undefined))
 }
 
+/// Keeps the `onDraw` errors of `errors` in the report's record of the dialog that is showing,
+/// and writes each one it did not have yet to the run's console.
+fn report_draw_errors(host: &Host, errors: Vec<String>) {
+    for e in host.dialogs.window_draw_errors(errors) {
+        host.write(&e, true);
+    }
+}
+
 fn open(host: &Host, args: &[Data]) -> Result<Data, HostError> {
     let dialog = described(host, args)?;
-    host.dialogs.window_open(dialog)?;
+    host.dialogs.window_open(dialog, &|e| host.write(e, true))?;
     Ok(Data::Undefined)
 }
 
 fn wait(host: &Host, args: &[Data]) -> Result<Data, HostError> {
     let dialog = described(host, args)?;
+    report_draw_errors(host, dialog.draw_errors());
     host.dialogs.window_wait(dialog)
 }
 

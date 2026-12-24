@@ -30,24 +30,38 @@ use crate::output::ColorOut;
 use crate::surface::Surface;
 use crate::{Compatibility, ExportReport, PdfError, PdfOptions, Standard};
 
+mod clip;
 mod entry;
 mod exporter;
 mod images;
 mod links;
+mod long_stroke;
 mod nodes;
 mod paint;
 mod text;
+mod transparency;
 mod writer;
 
-pub(crate) use entry::{RgbInCmyk, leaving_out_undecodable};
-pub use entry::{check_page_sizes, export, export_with_report, page_areas};
+pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, writes_hidden_layers};
+pub(crate) use entry::{RgbInCmyk, grouping_masked_pages, leaving_out_undecodable};
 #[cfg(test)]
 use exporter::{MAX_COORD, writable, xf};
 #[cfg(test)]
-use images::{png_8_bit, png_16_bit};
+use images::png_16_bit;
 #[cfg(test)]
-pub(crate) use nodes::{KNOCKOUT_BRUSHES, KNOCKOUT_SHAPES, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
+pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
+#[cfg(test)]
+pub(crate) use paint::INK_COVERAGE;
 pub(crate) use writer::{Sheet, Writer};
+
+/// Layout against the document's current inline symbol dimensions.
+pub(crate) fn text_layout<'a>(doc: &Document, text: &'a TextObject) -> (Cow<'a, TextObject>, TextLayout) {
+    let text = doc.inline_resolved(text);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+    (text, layout)
+}
+
+pub(crate) use vectorcraft_doc::MAX_INLINE_DEPTH;
 
 pub(crate) struct Exporter<'a> {
     doc: &'a Document,
@@ -60,20 +74,43 @@ pub(crate) struct Exporter<'a> {
     images: HashMap<String, Option<Image>>,
     /// `Some` while opacity mask art is written: whether an image in it was left out.
     image_left_out: Option<bool>,
+    /// While a part a clipping path paints is drawn: the opacity masks its parts share
+    /// ([`vectorcraft_doc::OpacityMask::shared_by`]). Empty while mask art is drawn.
+    shared_masks: nodes::SharedMasks,
     /// While the pieces of a distorted image whose opacity mask is its own pixel grid are written:
-    /// its image key and the image written with the mask as its alpha, which each piece draws.
-    piece_image: Option<(String, Image)>,
+    /// its image key, the image written with the mask as its alpha, which each piece draws, and that
+    /// alpha.
+    piece_image: Option<images::PieceImage>,
+    /// Soft masks for seam checks on distorted images, keyed by the cached image. An opaque mask
+    /// has a `None` entry.
+    mask_alphas: HashMap<String, crate::images::WrittenAlpha>,
     /// While the pieces of a mesh-warped image are written: the size its pixels are resampled for
     /// ([`Exporter::warp_image_size`]).
     warp_size: Option<images::SharedSize>,
-    /// The brush library, parsed when the first brushed stroke is written.
-    brushes: Option<Vec<vectorcraft_brush::Brush>>,
+    /// Brush definitions resolved as they are used.
+    brushes: vectorcraft_brush::BrushLookup,
+    /// Separates brush colors after evaluating the stroke, outside opacity masks.
+    brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
+    /// Source offset removed from the geometry of the current linked file.
+    mounted_origin: craft_geom::Vec2,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
     /// Spot colours written with a Lab alternate ([`crate::lab_spot`]): colorant name, Lab values.
     lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
+    /// Spot colors written with an RGB alternate ([`crate::rgb_spot`]).
+    rgb_spots: Vec<crate::rgb_spot::RgbSpot>,
     /// Images may ask viewers to smooth them (not in PDF/A).
     interpolate: bool,
+    /// PDF 1.3 page images must be opaque. Raster edge coverage uses a clipping path.
+    pdf13: bool,
+    /// The transparency flattener ran on the document: a long path is not written through a soft mask of
+    /// its parts, which would put transparency back in the file ([`Self::masks_parts`]). While
+    /// [`Writer::page`] draws art, this is false on a page the flattener left some transparency on.
+    pub flattened: bool,
+    /// Whether a long path was drawn through a soft mask of its parts since [`Writer::page`] started
+    /// drawing the art of a page.
+    masked: bool,
+    translucent_contour: bool,
     /// Conic gradients may be written as sweep shadings, whose PostScript calculator functions
     /// PDF/A forbids; otherwise they are drawn as images ([`Self::area_paint`]).
     sweeps: bool,
@@ -86,8 +123,15 @@ pub(crate) struct Exporter<'a> {
     pub non_printing: bool,
     /// How colours are separated into CMYK (the colour settings' intent unless print sets one).
     pub intent: vectorcraft_color::cms::Intent,
-    /// Whether a layer shows transparency (found out on the first page that asks).
-    transparent: Option<bool>,
+    /// Whether each image looked at for [`Self::shows_transparency`] has see-through pixels, by the
+    /// address of its bytes, which the kept image holds, and whether it is written at 16 bits.
+    see_through: HashMap<(usize, bool), (vectorcraft_doc::ImageBlob, bool)>,
+    /// Whether each image looked at for [`Self::clipped_in_parts`] is opaque, by the address of its
+    /// bytes, which the kept image holds.
+    opaque_images: HashMap<usize, (vectorcraft_doc::ImageBlob, bool)>,
+    /// While [`Self::clipped_in_parts`] draws art for each part of a clipping path: how many more
+    /// objects the clipping paths in that art may draw for their parts.
+    repeats_left: Option<usize>,
     /// How colours are written (the Output settings; print writes them as they are).
     pub out: Arc<ColorOut>,
     /// Colours are converted to the destination (printer's marks aren't).
@@ -109,6 +153,10 @@ pub(crate) struct Exporter<'a> {
     /// The paper of the page being drawn, in its drawing space: the box of each layer's form
     /// covers it ([`crate::forms::layer_form`]).
     paper: Rect,
+    /// The size in points of a unit of the page being drawn ([`writer::Sheet::unit`]).
+    page_unit: f64,
+    /// The height of the page being drawn, in its units.
+    page_height: f64,
     /// Overprinting fills and strokes are drawn as forms marked to overprint.
     pub overprint: bool,
     /// Overprinting characters' fills and strokes are drawn with Darken, as a separation's plate
@@ -122,6 +170,10 @@ pub(crate) struct Exporter<'a> {
     /// Characters with neither fill nor stroke, or whose fill is drawn as art (outlines filled
     /// with an image or pattern), were written as text in forms marked invisible.
     pub invisible: bool,
+    /// Whether type objects are marked for the structure tree ([`crate::tags`]).
+    pub tagging: crate::tags::Tagging,
+    /// The type objects marked so far.
+    pub tags: Vec<crate::tags::Tag>,
     /// Inline graphics being drawn inside inline graphics (text in a symbol shown inline in
     /// text…): deeper ones are left out.
     inline_depth: u32,
@@ -142,7 +194,11 @@ pub(crate) struct Exporter<'a> {
     /// Whether a knockout mask is being drawn: [`Self::symbol_nodes`] then counts
     /// [`Self::mask_symbol_nodes`].
     in_knockout_mask: bool,
-    /// Whether a knockout mask left out symbol art because the objects its copies may hold ran out.
+    /// Objects the masks of the knockout group being drawn hold, those of the knockout groups
+    /// inside the art they draw included.
+    mask_objects: usize,
+    /// Whether a knockout mask left out symbol art, or drew a knockout group without its masks,
+    /// because the objects its copies may hold ran out.
     mask_art_left_out: bool,
 }
 
@@ -181,14 +237,38 @@ mod tests {
         src.icc = Some(icc.clone());
         let png = craft_image_codecs::encode(&src, Format::Png, &EncodeOptions::default()).unwrap();
         assert!(png_16_bit(&png));
-        let out = png_8_bit(&png).unwrap();
-        assert!(!png_16_bit(&out));
-        let decoded = craft_image_codecs::decode_as_with(Format::Png, &out, &craft_image_codecs::DecodeOptions::default()).unwrap();
-        assert_eq!(decoded.icc, Some(icc));
-        assert_eq!(decoded.layout(), ChannelLayout::Gray);
-        assert_eq!(decoded.sample_type(), SampleType::U8);
+        let image = crate::images::decoded_image(&png, false, false, crate::images::SourceProfiles::Keep).unwrap();
+        // The fixture's profile version is supported by PDF 1.5; the pixels are explicitly packed at 8 bits.
+        let mut pdf = krilla::Document::new_with(krilla::SerializeSettings {
+            configuration: write::configuration(PdfVersion::Pdf15, None).unwrap(),
+            ..Default::default()
+        });
+        let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(10.0, 10.0).unwrap());
+        let mut surface = page.surface();
+        surface.draw_image(image, krilla::geom::Size::from_wh(4.0, 2.0).unwrap());
+        surface.finish();
+        page.finish();
+        let file = craft::pdf::syntax::Pdf::new(std::sync::Arc::new(pdf.finish().unwrap())).unwrap();
+        use craft::pdf::syntax::object::{Array, Name, Object, Stream};
+        let images: Vec<_> = file
+            .objects()
+            .into_iter()
+            .filter_map(|o| match o {
+                Object::Stream(s) if s.dict().get::<Name<'_>>(b"Subtype").is_some_and(|n| n.as_ref() == b"Image") => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 1);
+        let written = &images[0];
+        assert_eq!(written.dict().get::<u8>(b"BitsPerComponent"), Some(8));
+        let colors = written.dict().get::<Array<'_>>(b"ColorSpace").unwrap();
+        let mut colors = colors.flex_iter();
+        assert_eq!(colors.next::<Name<'_>>().unwrap().as_ref(), b"ICCBased");
+        let profile = colors.next::<Stream<'_>>().unwrap();
+        assert_eq!(profile.dict().get::<u8>(b"N"), Some(1));
+        assert_eq!(profile.decoded().unwrap().as_ref(), icc.as_slice());
         // Rounded to the nearest 8-bit level, as the 8-bit copy is made.
         let want: Vec<u8> = u16_samples.into_iter().map(|v| ((u32::from(v) * 255 + 32_767) / 65_535) as u8).collect();
-        assert_eq!(decoded.data(), want);
+        assert_eq!(written.decoded().unwrap().as_ref(), want.as_slice());
     }
 }

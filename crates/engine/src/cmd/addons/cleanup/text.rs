@@ -9,12 +9,12 @@ mod tests;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject};
+use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, FontMatch, TextLayout, edit};
 
-use crate::cmd::fonts::{art_texts_of, edit_art_texts_of};
+use crate::cmd::fonts::{art_texts_of, edit_art_texts_of, font_unavailable};
 use crate::cmd::textedit::{editing_range, editing_story};
-use crate::cmd::typecmd::refresh_bounds;
+use crate::cmd::typecmd::{realign_in_place, refresh_bounds, with_contour_scale_warning};
 use crate::cmd::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_selection, switch_or, text_param};
 use crate::{EngineError, Result, Session};
 
@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Break Text",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{by?: \"lines\"|\"paragraphs\"|\"words\"|\"glyphs\" (lines), ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} each horizontal point or area type object becomes point type objects, one per line, paragraph, word or glyph, each where its characters were and with their character styles, as one undo step; spaces between pieces go, a paragraph's lines stay lines (a wrapped line ends in a line break), justified lines close up, and a paragraph broken out whole keeps its bullet (not its number; other pieces have no list markers). Type on a path, vertical type, threaded type and area type whose text doesn't fit stay as they are → {ids (the pieces, selected), skipped}",
+            "{by?: \"lines\"|\"paragraphs\"|\"words\"|\"glyphs\" (lines), ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} each horizontal point or area type object becomes point type objects, one per line, paragraph, word or glyph, each where its characters were and with their character styles (pattern tiles and placed gradients stay where they were), as one undo step; spaces between pieces go, a paragraph's lines stay lines (a wrapped line ends in a line break), justified lines close up, and a paragraph broken out whole keeps its bullet (not its number; other pieces have no list markers). Type on a path, vertical type, threaded type and area type whose text doesn't fit stay as they are → {ids (the pieces, selected), skipped}",
             has_selection,
             break_text
         ),
@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Combine Point Text",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} merge one-line horizontal point type into as few objects as it can, every glyph staying where it was: pieces turned and sheared alike, as visible and as locked (their groups and layers included), whose baselines line up (within 0.4 em; the difference becomes baseline shift) join left to right, a space goes between pieces at least half a space apart, and tracking on the character before each piece keeps the spacing; each object keeps its character styles, and the leftmost piece of each run its place and paint, as one undo step → {ids (the objects made, selected), combined (pieces merged into them)}",
+            "{ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} merge one-line horizontal point type into as few objects as it can, every glyph staying where it was: pieces turned and sheared alike, as visible and as locked (their groups and layers included), whose baselines line up (within 0.4 em; the difference becomes baseline shift) join left to right, a space goes between pieces at least half a space apart, and tracking on the character before each piece keeps the spacing; each object keeps its character styles, their pattern tiles and placed gradients staying where they were, and the leftmost piece of each run its place and paint, as one undo step → {ids (the objects made, selected), combined (pieces merged into them), warning?, skipped?: [{id, reason}] (character contour scale refusals)}",
             has_selection,
             combine_text
         ),
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Join Point Text",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} join one-line horizontal point type into one point type object, as one undo step: pieces turned and sheared like the top-left one, and as visible and as locked (their groups and layers included), are read as lines (baselines within 0.4 em of each other), top to bottom, each line's pieces left to right with a space between them; each line becomes a paragraph, left aligned, and keeps the distance between baselines as its leading. The text keeps its character styles; the object takes the top-left piece's place and paint, and the other pieces go → {id (selected), joined (pieces merged into it), lines}",
+            "{ids?: [id…] (default: the selection; the type they name is taken locked or hidden too)} join one-line horizontal point type into one point type object, as one undo step: pieces turned and sheared like the top-left one, and as visible and as locked (their groups and layers included), are read as lines (baselines within 0.4 em of each other), top to bottom, each line's pieces left to right with a space between them; each line becomes a paragraph, left aligned, and keeps the distance between baselines as its leading. The text keeps its character styles, and the pattern tiles and placed gradients of each piece move with its characters; the object takes the top-left piece's place and paint, and the other pieces go → {id (selected), joined (pieces merged into it), lines, warning?, skipped?: [{id, reason}] (character contour scale refusals)}",
             has_selection,
             join_text
         ),
@@ -81,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Split Text at Cursor",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{} while a Type tool edits horizontal point or area type: the text before the selected characters, they and the text after become point type objects of their own (at a cursor: before and after it), each where its characters were, as one undo step; spaces at the ends of each piece go, and editing ends with the pieces selected → {ids}",
+            "{} while a Type tool edits horizontal point or area type: the text before the selected characters, they and the text after become point type objects of their own (at a cursor: before and after it), each where its characters and their pattern tiles and placed gradients were, as one undo step; spaces at the ends of each piece go, and editing ends with the pieces selected → {ids}",
             editing_text,
             split_text
         ),
@@ -108,7 +108,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Missing Fonts…",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{font?: family (default: the default type font, Source Sans 3; any of its names)} set every character of the document's type (the type in its opacity masks and in the art of its symbols and patterns included, hidden or locked type and disabled masks too) whose font family isn't available in `font`, in the style it has closest to the one each had, as one undo step → {runs (style runs changed), font}",
+            "{font?: family (default: the default type font, Source Sans 3; any of its names)} set every character of the document's type (the type in its opacity masks and in the art of its symbols and patterns included, hidden or locked type and disabled masks too) whose font family is unavailable or whose retained PostScript name differs from the displayed face in `font`, in the style it has closest to the one each had, as one undo step; an unavailable replacement font is an error that includes any font folder problems → {runs (style runs changed), font}",
             has_doc,
             replace_fonts
         ),
@@ -347,7 +347,8 @@ impl Source {
 
     /// Move `p` (cut from byte `a`) so the glyph of its first character lands where it was drawn.
     /// A piece of several lines that starts inside a left-aligned line takes a first-line indent,
-    /// so its later lines stay where they were too.
+    /// so its later lines stay where they were too. The pattern tiles and placed gradients of its
+    /// characters, which are in the object's space, stay where they were drawn.
     fn place(&self, p: &mut TextObject, a: usize) -> Option<()> {
         let lay = layout(p);
         let mut shift: Vec2 = glyph_at(&self.lay, a)? - glyph_at(&lay, 0)?;
@@ -365,6 +366,7 @@ impl Source {
             }
         }
         p.xf = self.t.xf * Affine::translate(shift);
+        p.runs.iter_mut().for_each(|r| r.style.transform_placed_paints(Affine::translate(-shift)));
         Some(())
     }
 }
@@ -473,6 +475,8 @@ struct Piece {
     turn: [f64; 4],
     /// Where its first character's glyph starts on its baseline, in that frame.
     at: Point,
+    /// Its first character's pen position in its own text space.
+    pen: Point,
     /// Where its last glyph ends along the line, in that frame.
     end: f64,
     /// Its first character's size.
@@ -482,15 +486,19 @@ struct Piece {
 }
 
 impl Piece {
-    fn of(d: &Document, id: NodeId) -> Option<(Self, &Node)> {
-        let node = d.node(id)?;
-        let NodeKind::Text(t) = &node.kind else { return None };
+    fn of(d: &Document, id: NodeId) -> std::result::Result<Option<(Self, &Node)>, &'static str> {
+        let Some(node) = d.node(id) else { return Ok(None) };
+        let NodeKind::Text(t) = &node.kind else { return Ok(None) };
         let text = t.plain_text();
         if t.vertical || !matches!(t.kind, TextKind::Point) || text.trim().is_empty() || text.contains(['\n', '\u{2028}']) {
-            return None;
+            return Ok(None);
         }
         let mut t = (**t).clone();
-        t.scale_text_attributes();
+        t.try_scale_text_attributes_to_join()?;
+        Ok(Self::from_scaled(d, id, t).map(|piece| (piece, node)))
+    }
+
+    fn from_scaled(d: &Document, id: NodeId, t: TextObject) -> Option<Self> {
         t.style_scale()?;
         let lay = layout(&t);
         let line = lay.lines.first().filter(|l| !l.rtl && lay.lines.len() == 1)?;
@@ -507,7 +515,7 @@ impl Piece {
             return None;
         }
         let state = d.ancestry(id)?.iter().filter_map(|i| d.node(*i)).fold((true, true), |(v, u), n| (v && n.visible, u && !n.locked));
-        Some((Self { id, t, state, turn: [a, b, c, dd], at, end: at.x + end, size, pens }, node))
+        Some(Self { id, t, state, turn: [a, b, c, dd], at, pen: first, end: at.x + end, size, pens })
     }
 
     /// Whether `o` is turned and sheared alike.
@@ -519,6 +527,23 @@ impl Piece {
     fn joins(&self, o: &Piece) -> bool {
         self.turned_like(o) && self.state == o.state
     }
+}
+
+type ContourRefusals = Vec<(u64, &'static str)>;
+
+fn cleanup_pieces(d: &Document, ids: Vec<NodeId>) -> (Vec<(Piece, &Node)>, ContourRefusals) {
+    let mut skipped = Vec::new();
+    let pieces = ids
+        .into_iter()
+        .filter_map(|id| match Piece::of(d, id) {
+            Ok(piece) => piece,
+            Err(reason) => {
+                skipped.push((id.0, reason));
+                None
+            }
+        })
+        .collect();
+    (pieces, skipped)
 }
 
 /// Whether two objects look alike apart from their text (paint, opacity, blending, effects).
@@ -537,11 +562,25 @@ fn space_width(style: &CharStyle) -> f64 {
     layout(&probe).glyphs.first().map_or(style.size * 0.25, |g| g.advance)
 }
 
+/// Give the pattern tiles and placed gradients of each run the exact places of the run before it
+/// where they are within rounding of them, so that runs painted alike become one.
+fn snap_paints(runs: &mut [TextRun]) {
+    for i in 1..runs.len() {
+        if let Some([before, run]) = runs.get_mut(i - 1..=i) {
+            run.style.snap_placed_paints(&before.style);
+        }
+    }
+}
+
 /// `chain` (pieces left to right on one line) as one point type object whose glyphs land where
-/// theirs were, or the index of the first piece that can't join the ones before it so.
+/// theirs were, with their pattern tiles and placed gradients, or the index of the first piece that
+/// can't join the ones before it so.
 fn merge(chain: &[&Piece]) -> std::result::Result<TextObject, usize> {
     let Some(first) = chain.first() else { return Err(0) };
-    let mut runs = vec![];
+    let [a, b, c, d] = first.turn;
+    let base = Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::translate(first.at.to_vec2());
+    let to_base = base.inverse();
+    let mut runs: Vec<TextRun> = vec![];
     // Each piece's first byte, and the byte range of the character before it (whose tracking sets
     // the gap).
     let (mut starts, mut before) = (vec![], vec![]);
@@ -549,8 +588,9 @@ fn merge(chain: &[&Piece]) -> std::result::Result<TextObject, usize> {
     for (k, p) in chain.iter().enumerate() {
         if let Some(prev) = k.checked_sub(1).and_then(|i| chain.get(i)) {
             let starts_blank = p.t.plain_text().starts_with(char::is_whitespace);
-            let last = prev.t.runs.iter().rev().find(|r| !r.text.is_empty()).map(|r| r.style.clone()).unwrap_or_default();
+            let mut last = prev.t.runs.iter().rev().find(|r| !r.text.is_empty()).map(|r| r.style.clone()).unwrap_or_default();
             if !text.ends_with(char::is_whitespace) && !starts_blank && p.at.x - prev.end >= 0.5 * space_width(&last) {
+                last.transform_placed_paints(to_base * prev.t.xf);
                 runs.push(vectorcraft_doc::TextRun::new(" ", last));
                 text.push(' ');
             }
@@ -563,14 +603,14 @@ fn merge(chain: &[&Piece]) -> std::result::Result<TextObject, usize> {
         for r in &p.t.runs {
             let mut r = r.clone();
             r.style.baseline_shift += shift;
+            r.style.transform_placed_paints(to_base * p.t.xf);
             text.push_str(&r.text);
             runs.push(r);
         }
     }
+    snap_paints(&mut runs);
     let mut m = first.t.clone();
     m.set_all_paras(ParaStyle { justify: Justify::Left, ..first.t.para.clone() });
-    let [a, b, c, d] = first.turn;
-    let base = Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::translate(first.at.to_vec2());
     m.xf = base;
     m.runs = runs;
     m.ruby.clear();
@@ -614,13 +654,14 @@ fn merge(chain: &[&Piece]) -> std::result::Result<TextObject, usize> {
         }
     }
     m.xf = base * Affine::translate((-x0, 0.0));
+    m.runs.iter_mut().for_each(|r| r.style.transform_placed_paints(Affine::translate((x0, 0.0))));
     Ok(m)
 }
 
 fn combine_text(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.cleanup.combineText";
     let d = &s.doc()?.doc;
-    let mut pieces: Vec<(Piece, &Node)> = target_texts(s, p, C)?.into_iter().filter_map(|id| Piece::of(d, id)).collect();
+    let (mut pieces, skipped) = cleanup_pieces(d, target_texts(s, p, C)?);
     // Lines: pieces turned alike, as visible and as locked and looking alike, by baseline, then left
     // to right.
     pieces.sort_by(|x, y| x.0.at.y.total_cmp(&y.0.at.y).then(x.0.at.x.total_cmp(&y.0.at.x)));
@@ -682,7 +723,8 @@ fn combine_text(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if made.is_empty() {
-        return Err(EngineError::Other("Select two or more one-line point type objects on one baseline to combine".into()));
+        let reason = skipped.first().map_or("Select two or more one-line point type objects on one baseline to combine", |(_, reason)| *reason);
+        return Err(EngineError::Other(reason.into()));
     }
     let combined: usize = made.iter().map(|m| m.2.len()).sum();
     let ids: Vec<u64> = made.iter().map(|m| m.0.0).collect();
@@ -700,21 +742,21 @@ fn combine_text(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set(ids.iter().map(|i| NodeId(*i)).filter(|id| editable(*id)));
         Ok(())
     })?;
-    Ok(json!({ "ids": ids, "combined": combined }))
+    Ok(with_contour_scale_warning(json!({ "ids": ids, "combined": combined }), &skipped))
 }
 
 fn join_text(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.cleanup.joinText";
     let d = &s.doc()?.doc;
-    let pieces: Vec<Piece> = target_texts(s, p, C)?.into_iter().filter_map(|id| Piece::of(d, id).map(|p| p.0)).collect();
+    let (pieces, skipped) = cleanup_pieces(d, target_texts(s, p, C)?);
     // The piece top-left on the page sets the turn; the others turned like it, and as visible and as
     // locked, are read in that frame.
     let on_page = |p: &Piece| Affine::new([p.turn[0], p.turn[1], p.turn[2], p.turn[3], 0.0, 0.0]) * p.at;
-    let first = pieces.iter().min_by(|x, y| {
+    let first = pieces.iter().map(|(piece, _)| piece).min_by(|x, y| {
         let (a, b) = (on_page(x), on_page(y));
         a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))
     });
-    let mut kept: Vec<&Piece> = first.map(|f| pieces.iter().filter(|p| f.joins(p)).collect()).unwrap_or_default();
+    let mut kept: Vec<&Piece> = first.map(|f| pieces.iter().map(|(piece, _)| piece).filter(|p| f.joins(p)).collect()).unwrap_or_default();
     kept.sort_by(|x, y| x.at.y.total_cmp(&y.at.y).then(x.at.x.total_cmp(&y.at.x)));
     // Lines, top to bottom, by baseline; each line's pieces left to right.
     let mut lines: Vec<Vec<&Piece>> = vec![];
@@ -729,9 +771,12 @@ fn join_text(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let joined: usize = lines.iter().map(Vec::len).sum();
     let (Some(top), true) = (lines.first().and_then(|l| l.first()).copied(), joined >= 2) else {
-        return Err(EngineError::Other("Select two or more one-line point type objects to join".into()));
+        let reason = skipped.first().map_or("Select two or more one-line point type objects to join", |(_, reason)| *reason);
+        return Err(EngineError::Other(reason.into()));
     };
     let mut runs: Vec<vectorcraft_doc::TextRun> = vec![];
+    // Each piece's first run, and where its first glyph is in its own text space.
+    let mut heads: Vec<(usize, Point)> = vec![];
     let mut prev_y = None;
     for line in &lines {
         let y = line.first().map_or(top.at.y, |p| p.at.y);
@@ -748,6 +793,7 @@ fn join_text(s: &mut Session, p: &Value) -> Result<Value> {
             if k > 0 && !blank {
                 runs.push(vectorcraft_doc::TextRun::new(" ", last(&runs)));
             }
+            heads.push((runs.len(), piece.pen));
             runs.extend(piece.t.runs.iter().cloned());
         }
         if let Some(l) = leading {
@@ -758,15 +804,34 @@ fn join_text(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut m = top.t.clone();
     m.set_all_paras(ParaStyle { justify: Justify::Left, ..top.t.para.clone() });
-    m.runs = runs;
+    m.runs.clone_from(&runs);
     edit::normalize(&mut m.runs);
     m.ruby.clear();
     // The top-left piece's first glyph stays where it was.
     let [a, b, c, dd] = top.turn;
     let base = Affine::new([a, b, c, dd, 0.0, 0.0]) * Affine::translate(top.at.to_vec2());
     m.xf = base;
-    let x0 = glyph_starting(&layout(&m), 0).map_or(0.0, |g| g.x);
+    let lay = layout(&m);
+    let x0 = glyph_starting(&lay, 0).map_or(0.0, |g| g.x);
     m.xf = base * Affine::translate((-x0, 0.0));
+    // Each piece's pattern tiles and placed gradients move with its characters; a space or return
+    // added after it takes them as they are on its last character.
+    let mut pens = std::collections::BTreeMap::new();
+    for g in lay.glyphs.iter().filter(|g| g.len > 0) {
+        pens.entry(g.byte).or_insert(g.origin);
+    }
+    let mut heads = heads.into_iter().peekable();
+    let (mut byte, mut moved) = (0, Vec2::ZERO);
+    for (i, r) in runs.iter_mut().enumerate() {
+        if let Some((_, was)) = heads.next_if(|(run, _)| *run == i) {
+            moved = pens.range(..=byte).next_back().map_or(Vec2::ZERO, |(_, now)| *now - was);
+        }
+        r.style.transform_placed_paints(Affine::translate(moved));
+        byte += r.text.len();
+    }
+    snap_paints(&mut runs);
+    edit::normalize(&mut runs);
+    m.runs = runs;
     refresh_bounds(&mut m);
     let id = top.id;
     let gone: Vec<NodeId> = lines.iter().flatten().map(|p| p.id).filter(|g| *g != id).collect();
@@ -779,7 +844,7 @@ fn join_text(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set([id].into_iter().filter(|id| d.is_editable(*id)));
         Ok(())
     })?;
-    Ok(json!({ "id": id.0, "joined": joined, "lines": count }))
+    Ok(with_contour_scale_warning(json!({ "id": id.0, "joined": joined, "lines": count }), &skipped))
 }
 
 /// The breaks `brk` in bytes `a..b` of `text`, each with whether it becomes a space (it is between
@@ -959,15 +1024,11 @@ fn align_in_place(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let mut changed = vec![];
     for id in ids {
-        let Some(t) = text_of(d, id).filter(|t| !t.vertical && t.para_styles().any(|para| para.justify != justify)) else { continue };
-        let was = layout(t);
-        // The longest line stays where it is.
-        let Some((i, line)) = was.lines.iter().enumerate().max_by(|a, b| (a.1.x1 - a.1.x0).total_cmp(&(b.1.x1 - b.1.x0))) else { continue };
+        let Some(t) = text_of(d, id).filter(|t| !t.vertical) else { continue };
         let mut n = t.clone();
-        n.edit_paras(None, |para| para.justify = justify);
-        let Some(now) = layout(&n).lines.get(i).map(|l| l.x0) else { continue };
-        n.xf *= Affine::translate((line.x0 - now, 0.0));
-        changed.push((id, n));
+        if realign_in_place(&mut n, None, justify) {
+            changed.push((id, n));
+        }
     }
     if changed.is_empty() {
         return Err(EngineError::Other("The point type is aligned that way already".into()));
@@ -1022,9 +1083,20 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
     let db = FontDb::global();
     // Any name of the family is stored as its own name, and a composite font as its own name.
     let composite = db.composite_font(wanted).is_some();
-    let family = db.stored_family(wanted, "Regular").ok_or_else(|| bad(C, "the replacement font is not available"))?;
-    let missing = |st: &CharStyle| db.resolve(&st.font_family, &st.font_style).is_none_or(|(_, m)| m == FontMatch::Missing);
-    let lacks = |t: &TextObject| t.runs.iter().any(|r| missing(&r.style));
+    let family = db.stored_family(wanted, "Regular").ok_or_else(|| font_unavailable(C, "the replacement font is not available"))?;
+    let missing = |run: &TextRun| {
+        if run.text.is_empty() || (run.inline.is_some() && edit::is_inline_text(&run.text)) {
+            return false;
+        }
+        let st = &run.style;
+        let Some((face, matched)) = db.resolve(&st.font_family, &st.font_style) else { return true };
+        matched == FontMatch::Missing
+            || st.font_postscript.as_ref().is_some_and(|name| {
+                let face = db.face_version(&st.font_family, &st.font_style, st.font_version.as_deref()).unwrap_or(face);
+                !face.postscript_names().iter().any(|alias| alias.eq_ignore_ascii_case(name))
+            })
+    };
+    let lacks = |t: &TextObject| t.runs.iter().any(missing);
     let d = &s.doc()?.doc;
     let mut ids = vec![];
     for l in &d.layers {
@@ -1044,7 +1116,7 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
     let runs = s.edit("Replace Missing Fonts", |d, _| {
         let mut runs = 0;
         let mut replace = |t: &mut TextObject| {
-            for r in t.runs.iter_mut().filter(|r| missing(&r.style)) {
+            for r in t.runs.iter_mut().filter(|r| missing(r)) {
                 // The style the font has closest to the one the character had (a composite font's
                 // parts name their own styles: the character keeps its style).
                 if !composite {
@@ -1052,6 +1124,7 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 r.style.font_family = family.clone();
                 r.style.font_version = None;
+                r.style.font_postscript = None;
                 r.style.font_axes.clear();
                 runs += 1;
             }

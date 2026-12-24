@@ -2,26 +2,32 @@
 //! (unknown keys are ignored, so one params object can carry the options of several formats).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::Rect;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use vectorcraft_doc::{Artboard, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
+use vectorcraft_doc::{Artboard, CanvasKind, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
 use vectorcraft_render::AntiAlias;
+use vectorcraft_render::addons::halftone::uncut_strokes;
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 use vectorcraft_render::encode::jpeg::{self, JpegOptions};
 use vectorcraft_render::encode::quantize::{Dither, PaletteOptions, Reduction};
 use vectorcraft_render::encode::tiff::{ByteOrder, TiffOptions};
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat, bmp, psd, tga};
 
+use super::super::links::LinkBase;
 use super::super::{EngineError, Result, bad, color_value, parse_range};
 use super::Format;
 use super::imagemap::{self, MapKind};
 use super::screens::ScreenSize;
 
 const C: &str = "document.export";
+
+/// The most characters of an object's name that a PSD export's warning quotes.
+const MAX_NOTE_NAME: usize = 40;
 
 /// The params that pick artboards (the fields of [`ArtboardPick`]).
 pub const ARTBOARD_PARAMS: [&str; 3] = ["artboard", "artboards", "range"];
@@ -86,6 +92,9 @@ pub struct Encoded {
     /// What joins the file's stem and the artboard name when there is a file per artboard
     /// (default `-`; EPS uses `_`, as the reference app names them).
     pub joiner: Option<&'static str>,
+    /// The areas of the document the files show, for the check of their type's fonts; `None`: the
+    /// whole of it.
+    pub(super) areas: Option<Vec<Rect>>,
 }
 
 /// What a note an export gives with its file is about.
@@ -354,11 +363,14 @@ impl RasterOptions {
     }
 
     /// The render and encoder settings: `ppi`, else 72 × `scale`, else the document's resolution,
-    /// within 0.01–64 pixels per point;
+    /// within 0.01–64 pixels per point (a `ppi` or `scale` that isn't positive is an error);
     /// `background`, else `page` (the document's background).
     fn settings(&self, page: Option<[u8; 3]>, document_ppi: f64) -> Result<RasterExportOptions> {
         if let Some(ppi) = self.ppi.filter(|p| !(p.is_finite() && *p > 0.0)) {
             return Err(bad(C, format!("ppi must be a positive number, not {ppi}")));
+        }
+        if let Some(scale) = self.scale.filter(|s| !(s.is_finite() && *s > 0.0)) {
+            return Err(bad(C, format!("scale must be a positive number, not {scale}")));
         }
         let ppi = self.ppi.unwrap_or_else(|| self.scale.map_or(document_ppi, |scale| 72.0 * scale));
         let color_model = parse(self.color_model.as_deref(), jpeg::ColorModel::from_id, "colorModel", "rgb, cmyk or gray")?;
@@ -493,7 +505,8 @@ pub(super) fn use_artboards(cmd: &str, p: &Value) -> Result<Option<bool>> {
 /// with one artboard, the bounds of its visible art, and `p` without the artboard choice. `None`
 /// when `useArtboards` is absent, null or true. The objects that `left_out` picks (layers or
 /// objects the format leaves out, see [`hidden_nodes`]) are not measured, and a document with no
-/// other visible art is refused.
+/// other visible art is refused. A format that draws no template sublayers passes `doc` without them
+/// ([`Document::without_template_sublayers`]).
 pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, left_out: impl Fn(&Node) -> bool) -> Result<Option<(Document, Value)>> {
     if use_artboards(cmd, p)? != Some(false) {
         return Ok(None);
@@ -510,17 +523,19 @@ pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, left_out: impl Fn(&
 /// The bounds of the visible art of `doc` that a `format` file of the art's bounds draws, as
 /// [`art_page`] measures it with that format's default options: for HP-GL without what a plot
 /// leaves out ([`vectorcraft_cad::hpgl::write::plots_nothing`]), for other formats all of it (the
-/// non-printing layers a PDF leaves out depend on options chosen after the save panel). `None`
-/// when there is none, which such an export refuses.
+/// non-printing layers a PDF leaves out depend on options chosen after the save panel). A native
+/// template file keeps its template sublayers, so they count for it. `None` when there is none,
+/// which such an export refuses.
 pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     let doc = &*doc.without_edit_modes();
+    let doc = &*if format == "template" { Cow::Borrowed(doc) } else { doc.without_template_sublayers() };
     bounds_without(doc, &|n| format == "hpgl" && vectorcraft_cad::hpgl::write::plots_nothing(doc, n))
 }
 
 /// The bounds of the visible art of `doc` with the objects that `left_out` picks hidden
 /// ([`hidden_nodes`]) and the ones in the art of the symbols that instances show taken out
 /// ([`without_nodes`]: symbol art is measured with its hidden objects). An instance of a symbol
-/// whose art is all picked or hidden is hidden too. The drawn instances of a dynamic symbol that
+/// whose art is all picked or hidden inside its root is hidden too. The drawn instances of a dynamic symbol that
 /// make the same appearance changes to its art are measured on a copy of the symbol of their own,
 /// in which each object is judged with those changes ([`as_drawn`]); the objects taken out of
 /// a dynamic symbol's art leave empty groups in their places, by which instances find the objects
@@ -586,10 +601,13 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
         .chain(copies.iter().map(|(i, c)| (*i, Some(*c))))
         .collect();
     // The symbols whose art `left_out` leaves nothing of, those that only hold instances of such
-    // symbols included.
+    // symbols included. An instance draws the art whatever the visibility of its root.
     let mut empty: HashSet<&str> = HashSet::new();
     while let Some(s) = entries.iter().find_map(|(i, c)| {
-        src.symbols.get(*i).filter(|s| !empty.contains(s.name.as_str()) && all_left_out(&s.art, left_out, &empty, *c, &mut Vec::new()))
+        src.symbols.get(*i).filter(|s| {
+            !empty.contains(s.name.as_str())
+                && all_left_out(&vectorcraft_doc::symbol_overrides::root_shown(&s.art), left_out, &empty, *c, &mut Vec::new())
+        })
     }) {
         empty.insert(&s.name);
     }
@@ -618,7 +636,7 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
         })
         .collect();
     if layers.is_none() && symbols.is_empty() {
-        return vectorcraft_render::encode::art_bounds(src);
+        return vectorcraft_render::encode::art_bounds_as_held(src);
     }
     let mut d = remapped_doc.unwrap_or_else(|| doc.clone());
     if let Some(layers) = layers {
@@ -629,7 +647,7 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
             s.art = art;
         }
     }
-    vectorcraft_render::encode::art_bounds(&d)
+    vectorcraft_render::encode::art_bounds_as_held(&d)
 }
 
 /// Give symbol `to` of `d` the 9-slice guides and the natural size that symbol `from` has.
@@ -698,9 +716,10 @@ const MAX_PLACED_DEPTH: usize = 32;
 /// stain) as `doc` places it, through the symbol's 9-slice guides when it has them, without the
 /// objects `picked` picks ([`without_nodes`]; hidden when it picks the whole art); `None` when `n`
 /// holds no such instance, or is hidden. An instance on a perspective grid, one
-/// [`MAX_PLACED_DEPTH`] instances deep, one in another kind of object (a blend, for example), and
-/// one whose art would take the objects placed in all (`budget`) past
-/// [`vectorcraft_doc::MAX_SYMBOL_NODES`] stay instances.
+/// [`MAX_PLACED_DEPTH`] instances deep, one in another kind of object (a blend, for example), one in
+/// a clipping path, where instances add nothing to the region ([`Node::clip_shapes`]), and one whose
+/// art would take the objects placed in all (`budget`) past [`vectorcraft_doc::MAX_SYMBOL_NODES`]
+/// stay instances.
 /// Their symbols' art is measured whole, as taking objects out of it would change the box the
 /// guides cut, and the page can come out larger than the plot.
 fn placed_instances(
@@ -742,7 +761,7 @@ fn placed_instances(
         }
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
             let mut out: Option<Vec<Arc<Node>>> = None;
-            for (i, c) in children.iter().enumerate() {
+            for (i, c) in children.iter().enumerate().skip(usize::from(n.clips())) {
                 if let Some(new) = placed_instances(doc, c, placing, picked, budget, depth)
                     && let Some(slot) = out.get_or_insert_with(|| children.clone()).get_mut(i)
                 {
@@ -890,11 +909,11 @@ fn has_effects(n: &Node) -> bool {
 
 /// `n` without the objects that `left_out` picks in it, when it is a layer or a group, and in the
 /// layers and groups in it at any depth; `None` when it picks none of them. A clipping layer or
-/// group keeps its clipping path, its first object, and a Shaper group and a layer or group with
-/// effects, fills or strokes of its own keep all they hold. In the art of a dynamic symbol
-/// (`changed`, the changes an instance makes to it, as for [`all_left_out`]; `n` is at place
-/// `at`), each object is judged with those changes ([`as_drawn`]), and an object taken out leaves
-/// an empty group in its place.
+/// group keeps its clipping path, its first object, with all but the sublayers `left_out` picks in
+/// it, and a Shaper group and a layer or group with effects, fills or strokes of its own keep all
+/// they hold. In the art of a dynamic symbol (`changed`, the changes an instance makes to it, as
+/// for [`all_left_out`]; `n` is at place `at`), each object is judged with those changes
+/// ([`as_drawn`]), and an object taken out leaves an empty group in its place.
 fn without_nodes(n: &Arc<Node>, left_out: &dyn Fn(&Node) -> bool, changed: Option<&[&SymbolOverride]>, at: &mut Vec<u32>) -> Option<Arc<Node>> {
     let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { return None };
     if has_effects(&as_drawn(n, changed, at)) || n.extras().shaper.is_some() {
@@ -905,8 +924,13 @@ fn without_nodes(n: &Arc<Node>, left_out: &dyn Fn(&Node) -> bool, changed: Optio
         .iter()
         .enumerate()
         .filter_map(|(i, c)| {
+            let clipping = *clip && i == 0;
             at.push(i as u32);
-            let out = if left_out(&as_drawn(c, changed, at)) && !(*clip && i == 0) {
+            let out = if clipping {
+                // An object that paints nothing still shapes the region.
+                let sublayers = |n: &Node| n.is_layer() && left_out(n);
+                Some(without_nodes(c, &sublayers, changed, at).inspect(|_| taken = true).unwrap_or_else(|| c.clone()))
+            } else if left_out(&as_drawn(c, changed, at)) {
                 taken = true;
                 changed.map(|_| Arc::new(Node::group(c.id, Vec::new())))
             } else {
@@ -951,13 +975,42 @@ pub(super) fn page_rect(f: &Format, p: &Value) -> Result<Option<Rect>> {
     Ok(Some(Rect::new(x, y, x1, y1)))
 }
 
-/// A copy of `doc` with one artboard, `rect` (exports of the art's or the selection's bounds).
+/// The artboards a raster export writes of a document with `count` of them: with `use_artboards` on,
+/// the ones `pick` names (default all), one file each; else the one it names (default the first).
+fn raster_boards(pick: &ArtboardPick, use_artboards: Option<bool>, count: usize) -> std::result::Result<Vec<usize>, String> {
+    match use_artboards {
+        Some(true) => Ok(pick.resolve(count)?.unwrap_or_else(|| (0..count).collect())),
+        _ => Ok(vec![pick.one(count)?]),
+    }
+}
+
+/// The areas of the page that an export of `doc` in the raster format `f` with the params `p` draws:
+/// its `rect`, else its artboards. `None` when it draws the bounds of all visible art
+/// (`useArtboards: false`) and when the params do not read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn raster_regions(doc: &Document, f: &Format, p: &Value) -> Option<Vec<Rect>> {
+    let use_artboards = use_artboards(C, p).ok()?;
+    if use_artboards == Some(false) {
+        return None;
+    }
+    if let Some(rect) = page_rect(f, p).ok()? {
+        return Some(vec![rect]);
+    }
+    let pick: ArtboardPick = options(f, p).ok()?;
+    let chosen = raster_boards(&pick, use_artboards, doc.artboards.len()).ok()?;
+    chosen.into_iter().map(|b| doc.artboards.get(b).map(|board| board.rect)).collect()
+}
+
+/// A copy of `doc` with one artboard, `rect`(exports of the art's or the selection's bounds).
 pub(super) fn single_artboard(doc: &Document, rect: Rect, name: &str) -> Document {
     with_single_artboard(doc.clone(), rect, name)
 }
 
 /// `d` with one artboard, `rect`.
 pub(crate) fn with_single_artboard(mut d: Document, rect: Rect, name: &str) -> Document {
+    if !CanvasKind::Standard.contains_rect(rect) {
+        d.canvas = CanvasKind::Infinite;
+    }
     d.artboards = vec![Artboard {
         id: 1,
         name: name.into(),
@@ -975,7 +1028,9 @@ pub(crate) fn with_single_artboard(mut d: Document, rect: Rect, name: &str) -> D
 
 /// `nodes` with the visible objects that `left_out` picks hidden, in layers, sublayers and groups
 /// that don't clip, at any depth (what an object it picks holds is not looked at); `None` when it
-/// picks none of them. Clipping layers are looked in too, as their sublayers can be picked.
+/// picks none of them. Clipping layers are looked in too, as their sublayers can be picked. In
+/// their clipping paths only layers are hidden: a hidden member does not shape the region
+/// ([`Node::clip_shapes`]), and an object that paints nothing does.
 pub(super) fn hidden_nodes(nodes: &[Arc<Node>], left_out: &dyn Fn(&Node) -> bool) -> Option<Vec<Arc<Node>>> {
     let mut out: Option<Vec<Arc<Node>>> = None;
     for (i, l) in nodes.iter().enumerate() {
@@ -987,10 +1042,14 @@ pub(super) fn hidden_nodes(nodes: &[Arc<Node>], left_out: &dyn Fn(&Node) -> bool
             })
         } else {
             let (NodeKind::Layer { children, .. } | NodeKind::Group { children, clip: false }) = &l.kind else { continue };
-            hidden_nodes(children, left_out).map(|c| {
+            let (clip, members) = children.split_at(usize::from(l.clips()).min(children.len()));
+            let shown_clip = hidden_nodes(clip, &|n| n.is_layer() && left_out(n));
+            let shown = hidden_nodes(members, left_out);
+            (shown_clip.is_some() || shown.is_some()).then(|| {
+                let (clip, members) = (shown_clip.as_deref().unwrap_or(clip), shown.as_deref().unwrap_or(members));
                 let mut n = (**l).clone();
                 if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &mut n.kind {
-                    *children = c;
+                    *children = clip.iter().chain(members).cloned().collect();
                 }
                 Arc::new(n)
             })
@@ -1051,8 +1110,12 @@ pub fn encode_with_warnings(doc: &Document, format: &str, p: &Value) -> Result<(
 
 /// Like [`encode_with_warnings`], with each note's kind ([`Encoded::kinded_notes`]).
 pub fn encode_with_notes(doc: &Document, format: &str, p: &Value) -> Result<(Vec<u8>, Vec<Note>)> {
+    encode_with_notes_and_base(doc, format, p, LinkBase::default())
+}
+
+pub(crate) fn encode_with_notes_and_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<(Vec<u8>, Vec<Note>)> {
     let f = super::writable(C, Some(format), None)?;
-    let enc = encode_all(doc, f.id, p)?;
+    let enc = encode_all_with_base(doc, f.id, p, base)?;
     // The error for a version 7 .ai of several artboards names the legacy .ai.
     let legacy = f.id == "ai" && super::legacy_ai::wanted(C, f, p)?;
     enc.single(&if legacy { super::legacy_ai::named(f) } else { *f })
@@ -1060,31 +1123,42 @@ pub fn encode_with_notes(doc: &Document, format: &str, p: &Value) -> Result<(Vec
 
 /// [`encode`], with every file the export writes.
 pub fn encode_all(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
+    encode_all_with_base(doc, format, p, LinkBase::default())
+}
+
+pub(super) fn encode_all_with_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let format = super::writable(C, Some(format), None)?.id;
     // Formats with editing data prepare their drawn output separately from their original
     // document. Other formats only need the placed files' art.
     if !matches!(format, "vectorcraft" | "template" | "ai" | "pdf" | "eps" | "svg" | "svgz") {
         let (full, warnings) = crate::cmd::place::document::full_documents(doc);
+        let _reads = full.use_prepared_placed_reads();
         if !warnings.is_empty() {
-            let mut enc = encode_all_of(&full, format, p)?;
+            let mut enc = encode_all_of(&full, format, p, base)?;
             enc.warnings.extend(warnings);
             return Ok(enc);
         }
-        return encode_all_of(&full, format, p);
+        return encode_all_of(&full, format, p, base);
     }
-    encode_all_of(doc, format, p)
+    encode_all_of(doc, format, p, base)
 }
 
 /// [`encode_all`] of `doc` as it is.
-fn encode_all_of(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
+fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let f = super::writable(C, Some(format), None)?;
     if let Some(plugin) = vectorcraft_plugins::export::by_format(f.id) {
         return plugin_file(doc, &plugin, f, p);
     }
     let failed = vectorcraft_render::decode_failures();
-    let mut enc = encode_files(doc, f, p)?;
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = uncut_strokes();
+    let (encoded, fallback) = with_lobe_fallback(|| encode_files(doc, f, p, base));
+    let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
     vectorcraft_doc::cancel::check()?;
+    if fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
+        enc.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
     // An image the renderer couldn't decode draws nothing: say so rather than write a picture
     // that silently lacks it.
     if f.raster
@@ -1092,10 +1166,20 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
     {
         enc.warnings.push(w.into());
     }
-    // Formats that draw type: missing fonts come out in the fallback font (PDF and SVG say so
-    // themselves: SVG only when it outlines or embeds fonts).
-    if (f.raster || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
-        && let Some(w) = crate::cmd::fonts::substitution_warning(doc)
+    if let Some(w) = crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks)
+        && !enc.warnings.iter().any(|note| note.as_str() == w)
+    {
+        enc.warnings.push(w.into());
+    }
+    if let Some(w) = crate::cmd::rasterfx::uncut_strokes_warning(uncut_before)
+        && !enc.warnings.iter().any(|note| note == w)
+    {
+        enc.warnings.push(w.into());
+    }
+    // Formats that draw type: missing fonts come out in the fallback font. PSD, PDF and SVG
+    // check their own layer options (SVG warns only when it outlines or embeds fonts).
+    if ((f.raster && f.id != "psd") || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
+        && let Some(w) = crate::cmd::fonts::substitution_warning(doc, &doc.layers, enc.areas.as_deref(), super::export::HiddenArtwork::Omitted)
     {
         enc.warnings.push(w);
     }
@@ -1108,20 +1192,27 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
 /// ([`super::access::with_readable_settings_folder`]), and `p`'s `params`, for the file `p`'s `path`
 /// names (else one named after the document) with that path's extension when the plug-in lists it,
 /// else its first. Its warnings come back with the file, as losses (the plug-in gives them no kind).
+/// A document too large to hand over with its parameters is refused before the plug-in runs
+/// ([`vectorcraft_plugins::export::TOO_LARGE`], [`too_large`]); an export
+/// a limit stops names the plug-in and the limit, with its size for this export ([`stopped`]).
 fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format, p: &Value) -> Result<Encoded> {
     use vectorcraft_plugins::{Error, export};
     let doc = doc.without_edit_modes();
     let doc = &*super::access::with_readable_settings_folder(&doc);
-    let file = vectorcraft_format::save_with(doc, &vectorcraft_format::SaveOptions::default()).map_err(|e| EngineError::Other(e.to_string()))?;
+    let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
+    let file = vectorcraft_format::save_with(doc, &options).map_err(|e| EngineError::Other(e.to_string()))?;
     let path = p.get("path").and_then(Value::as_str);
     let listed = path.map(super::extension).and_then(|e| f.extensions.iter().copied().find(|x| *x == e));
     let extension = listed.or(f.extensions.first().copied()).unwrap_or_default();
     let name = super::file_stem(path.unwrap_or(&super::default_name(doc, extension)));
     let params = p.get("params").cloned().unwrap_or(Value::Null);
     let target = export::Target { extension, name: &name };
-    let out = export::run(plugin, vectorcraft_format::json_part(&file), &params, target).map_err(|e| match e {
+    let input = vectorcraft_format::json_part(&file);
+    let out = export::run(plugin, input, &params, target).map_err(|e| match e {
         Error::Cancelled => EngineError::Cancelled,
         Error::Params(why) => bad(C, why),
+        Error::Limit(what) if what == export::TOO_LARGE => too_large(plugin),
+        Error::Limit(what) => stopped(plugin, &what, input.len()),
         e => EngineError::Other(e.to_string()),
     })?;
     // The plug-in's output, so reported as its other output errors are.
@@ -1130,9 +1221,70 @@ fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format,
     Ok(Encoded { warnings: out.warnings, ..Encoded::one(bytes) })
 }
 
-/// [`encode_all`] without the font substitution warning.
-fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
+/// The error of an export by `plugin` of `input_bytes` of document that the limit `what` stopped
+/// ([`vectorcraft_plugins::Error::Limit`]): the plug-in by its name, the limit, and for the
+/// instruction and time budgets what this export had of them. Nothing is written then. The
+/// instructions are those `vc_run` gets ([`vectorcraft_plugins::Limits::run_fuel`]), "up to" them
+/// because a `vc_alloc` call that runs out first had the base alone.
+fn stopped(plugin: &vectorcraft_plugins::Plugin, what: &str, input_bytes: usize) -> EngineError {
+    use vectorcraft_plugins::{INSTRUCTION_BUDGET, TIME_BUDGET, export};
+    let name = exporter_name(plugin);
+    let limits = export::limits(plugin);
+    match what {
+        INSTRUCTION_BUDGET => EngineError::Other(format!(
+            "the exporter “{name}” stopped at its instruction budget (up to {} instructions for this export): no file was written",
+            limits.run_fuel(input_bytes)
+        )),
+        TIME_BUDGET => EngineError::Other(format!(
+            "the exporter “{name}” stopped at its time budget ({} s for this export): no file was written",
+            seconds(limits.wall_time_ms)
+        )),
+        _ => EngineError::Other(format!("the exporter “{name}” stopped at its {what}: no file was written")),
+    }
+}
+
+/// The error of an export by `plugin` of a document that, with its parameters, is larger than it
+/// takes ([`vectorcraft_plugins::export::TOO_LARGE`]), which it is not handed. Nothing is written then.
+fn too_large(plugin: &vectorcraft_plugins::Plugin) -> EngineError {
+    let name = exporter_name(plugin);
+    EngineError::Other(format!("the document is too large for the exporter “{name}”: no file was written"))
+}
+
+/// Exporter `plugin`'s name as errors show it.
+fn exporter_name(plugin: &vectorcraft_plugins::Plugin) -> String {
+    use vectorcraft_plugins::permissions;
+    permissions::display_text(&plugin.manifest().name, permissions::MAX_SHOWN_NAME)
+}
+
+/// `ms` milliseconds as exact seconds, without trailing zeros: 300,000 reads `300`, 1,500 reads `1.5`.
+fn seconds(ms: u64) -> String {
+    let (whole, rest) = (ms / 1000, ms % 1000);
+    if rest == 0 {
+        return whole.to_string();
+    }
+    let rest = format!("{rest:03}");
+    format!("{whole}.{}", rest.trim_end_matches('0'))
+}
+
+#[cfg(test)]
+mod seconds_tests {
+    /// Milliseconds read as exact seconds: whole ones without a point, the rest without trailing
+    /// zeros, under one second with a leading zero.
+    #[test]
+    fn milliseconds_read_as_exact_seconds() {
+        for (ms, read) in [(1_500, "1.5"), (300_000, "300"), (500, "0.5"), (1_001, "1.001")] {
+            assert_eq!(super::seconds(ms), read, "{ms} ms");
+        }
+    }
+}
+
+/// [`encode_all`], with format-specific font substitution warnings.
+fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let doc = &*doc.without_edit_modes();
+    // Formats that only draw the art leave out template sublayers before any layer's own fills,
+    // strokes and effects read them. EPS and SVG do so after taking their editing data.
+    let drawn = f.raster || matches!(f.id, "dxf" | "dwg" | "emf" | "wmf" | "pict" | "hpgl" | "cmx");
+    let doc = &*if drawn { doc.without_template_sublayers() } else { Cow::Borrowed(doc) };
     let n = doc.artboards.len();
     // SVG reads its own `useArtboards` (an SVG option).
     let use_artboards =
@@ -1144,7 +1296,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
             o.remove("rect");
             o.remove("useArtboards");
         }
-        return encode_files(&single_artboard(doc, rect, "Rect"), f, &q);
+        return encode_files(&single_artboard(doc, rect, "Rect"), f, &q, base);
     }
     // A PDF of the art's bounds carries no editing data (it would replace the artboards).
     if use_artboards == Some(false)
@@ -1164,7 +1316,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
     if use_artboards == Some(false)
         && let Some((art, q)) = art_page(C, doc, p, left_out)?
     {
-        return encode_files(&art, f, &q);
+        return encode_files(&art, f, &q, base);
     }
     let bytes = match f.id {
         "vectorcraft" => super::native::encode(C, f, doc, p)?,
@@ -1175,7 +1327,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
             super::native::encode(C, f, &d, p)?
         }
         "txt" => super::text::encode(doc, p)?,
-        "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz").map_err(|e| bad(C, e)),
+        "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz", base).map_err(|e| bad(C, e)),
         "dxf" | "dwg" => return super::dxf::encode(doc, p, use_artboards, f.id == "dwg"),
         // EPS reads its own `useArtboards` (the art's bounds unless asked).
         "eps" => return super::eps::encode(doc, p),
@@ -1217,10 +1369,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
             }
             check_options(format, &settings)?;
             // Use Artboards: one file per chosen artboard (default all); else the one chosen.
-            let chosen = match use_artboards {
-                Some(true) => boards(o.boards.resolve(n))?.unwrap_or_else(|| (0..n).collect()),
-                _ => vec![boards(o.boards.one(n))?],
-            };
+            let chosen = boards(raster_boards(&o.boards, use_artboards, n))?;
             // JPEG Options → Image Map.
             let map = match (format, o.image_map.as_deref()) {
                 (RasterFormat::Jpeg, Some(m)) => MapKind::from_id(m).ok_or_else(|| bad(C, format!("imageMap `{m}`: none, client or server")))?,
@@ -1231,7 +1380,17 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
             let doc = &*filled;
             let mut enc = Encoded::default();
             let mut renderer = vectorcraft_render::Renderer::new();
+            // The objects whose blending with the art below the PSD layers don't keep, once each.
+            let (mut lost_blends, mut seen_blends) = (vec![], HashSet::new());
+            // The fonts of the type in the PSD files.
+            let mut psd_fonts = BTreeSet::new();
             let total = chosen.len() as u64;
+            // `ppi`, else `scale`, asking for more than the limit (`width` and `height` win over both).
+            let over_limit = match (size, o.ppi, o.scale) {
+                (None, Some(ppi), _) if ppi / 72.0 > 64.0 => Some(("ppi", ppi)),
+                (None, None, Some(scale)) if scale > 64.0 => Some(("scale", scale)),
+                _ => None,
+            };
             for (done, b) in chosen.into_iter().enumerate() {
                 vectorcraft_doc::cancel::check()?;
                 vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
@@ -1260,8 +1419,21 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
                         )]);
                     }
                 }
+                if let Some((key, requested)) = over_limit {
+                    enc.add_setting_notes([format!(
+                        "{key} {requested} needs more than 64 pixels per point: artboard {} was written {width} × {height} px",
+                        b + 1
+                    )]);
+                }
                 enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
-                let bytes = renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?;
+                let bytes = if format == RasterFormat::Psd {
+                    let (bytes, report) = renderer.export_psd(doc, region, &settings).map_err(EngineError::Other)?;
+                    psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, region, &report.art));
+                    lost_blends.extend(report.lost.into_iter().filter(|l| seen_blends.insert(l.id)).map(|l| l.name));
+                    bytes
+                } else {
+                    renderer.export_region(doc, region, format, &settings).map_err(EngineError::Other)?
+                };
                 // File Info as PNG text chunks.
                 let bytes = if matches!(format, RasterFormat::Png | RasterFormat::Png8) {
                     vectorcraft_render::encode::png::with_text(bytes, &doc.metadata.png_text(doc.info_title()))
@@ -1278,6 +1450,24 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
             }
             let regions: Vec<Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
             enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+            if !lost_blends.is_empty() {
+                // On one line, whatever the names hold.
+                let names: Vec<String> = lost_blends
+                    .iter()
+                    .map(|n| {
+                        let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+                        let mut short: String = n.chars().take(MAX_NOTE_NAME).map(|c| if breaks(c) { ' ' } else { c }).collect();
+                        if n.chars().nth(MAX_NOTE_NAME).is_some() {
+                            short.push('…');
+                        }
+                        short
+                    })
+                    .collect();
+                let what = super::losses_summary(&names);
+                enc.warnings.push(format!("blend modes were lost in the PSD layers: art in {what} no longer blends with the layers below it"));
+            }
+            enc.warnings.extend(crate::cmd::fonts::substitution_warning_of(psd_fonts));
+            enc.areas = Some(regions);
             return Ok(enc);
         }
         _ => return Err(bad(C, format!("no encoder for {} yet", f.label))),

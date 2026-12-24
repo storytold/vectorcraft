@@ -93,6 +93,85 @@ fn the_default_stays_pdf_compatible_and_other_versions_are_refused() {
     assert_eq!(v["options"]["aiVersion"]["value"], "pdf", "{v}");
 }
 
+/// The file a save without a path answers.
+fn base64(r: &Value) -> Vec<u8> {
+    vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
+}
+
+/// The editing copy for other apps that the `.ai` file `bytes` carries, read on its own, and its
+/// program.
+fn editing_copy(bytes: &[u8]) -> (vectorcraft_doc::Document, String) {
+    let data = vectorcraft_pdf::illustrator_data(bytes, None).expect("an editing copy");
+    let program = vectorcraft_eps::decode_ai_private(data.as_slice()).unwrap();
+    (vectorcraft_eps::ai_alone(&data).unwrap().0, String::from_utf8_lossy(&program).into_owned())
+}
+
+/// `aiVersion: "14"` (or the number) saves one PDF-compatible file of every artboard, whose editing
+/// copy has the version 14 form and holds the layers; the document it carries opens unchanged, and
+/// a save that names no version writes that one again.
+#[test]
+fn version_14_is_a_pdf_with_the_older_editing_copy() {
+    let dir = Folder::new("ai14");
+    let mut s = three_boards();
+    let before = layer_names(&s.doc().unwrap().doc);
+    let path = dir.file("Poster.ai");
+    let r = s.execute("file.saveAs", &json!({"path": path, "format": "ai", "aiVersion": 14})).unwrap();
+    assert!(r["files"].is_null(), "{r}");
+    assert!(warnings(&r).iter().any(|w| w.contains("artboard names")), "{r}");
+    let is_14 = |bytes: &[u8]| {
+        assert!(bytes.starts_with(b"%PDF"));
+        let (copy, program) = editing_copy(bytes);
+        assert_eq!((copy.artboards.len(), layer_names(&copy)), (3, before.clone()));
+        program.contains("(CropAreaArray)") && !program.contains("(ArtboardArray)")
+    };
+    assert!(is_14(&std::fs::read(&path).unwrap()));
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 50, "width": 30, "height": 30})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    assert!(is_14(&std::fs::read(&path).unwrap()));
+    let mut opened = Session::new();
+    opened.execute("document.open", &json!({"path": path})).unwrap();
+    let names: Vec<&str> = opened.doc().unwrap().doc.artboards.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["A", "B", "C"]);
+    // Without PDF content the copy is there too; the default keeps the newest form.
+    let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "14", "pdfCompatible": false})).unwrap();
+    assert!(is_14(&base64(&r)));
+    let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "pdf"})).unwrap();
+    assert!(!is_14(&base64(&r)));
+}
+
+/// Version 14 is the form of the editing copy: options that leave the copy out are refused, and so
+/// are templates and versions that aren't written.
+#[test]
+fn version_14_needs_the_editing_copy() {
+    let mut s = three_boards();
+    for (p, why) in [
+        (json!({"editingData": false}), "editingData can't be false"),
+        (json!({"useArtboards": false}), "needs the artboards"),
+        (json!({"range": "2"}), "needs every artboard"),
+    ] {
+        let mut params = json!({"format": "ai", "aiVersion": "14"});
+        params.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+        let e = s.execute("document.export", &params).unwrap_err().to_string();
+        assert!(e.contains(why), "{params}: {e}");
+    }
+    let e = s.execute("file.saveAsTemplate", &json!({"format": "ait", "aiVersion": "14"})).unwrap_err().to_string();
+    assert!(e.contains("aiVersion 14 writes .ai files"), "{e}");
+    let e = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "13"})).unwrap_err().to_string();
+    assert!(e.contains("\"14\"") && e.contains("\"7\""), "{e}");
+}
+
+/// Artboards that version 14 can't hold are refused with the save's options, before its job starts.
+#[test]
+fn version_14_artboards_are_checked_before_the_save_starts() {
+    use crate::cmd::fileio::{SaveMode, save_plan};
+    let mut s = three_boards();
+    let params = json!({"path": "/tmp/boards.ai", "format": "ai", "options": {"aiVersion": "14"}});
+    save_plan(&s, SaveMode::Copy, &params).unwrap().validate(&s).unwrap();
+    s.execute("artboard.new", &json!({"x": 16_000, "y": 0, "width": 1000, "height": 100})).unwrap();
+    let e = save_plan(&s, SaveMode::Copy, &params).unwrap().validate(&s).unwrap_err().to_string();
+    assert!(e.contains("16,381 pt"), "{e}");
+}
+
 #[test]
 fn errors_name_the_legacy_ai_not_the_pdf_compatible_one() {
     let mut s = three_boards();
@@ -560,6 +639,18 @@ fn an_image_that_cant_be_decoded_with_an_expanded_effect_is_noted() {
     // Left out rather than flattened: only expanding the blur draws it.
     let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "7", "transparentImages": "omit"})).unwrap();
     assert_eq!(undecoded_notes(&r), 1, "{r}");
+}
+
+#[test]
+fn a_stroke_too_complex_to_expand_is_noted() {
+    use crate::cmd::effectcmd::{STROKES_LEFT, tests::path_with_a_missing_brush};
+
+    let (mut s, id) = path_with_a_missing_brush();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "cropMarks", "params": {}})).unwrap();
+
+    let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "7"})).unwrap();
+
+    assert!(warnings(&r).iter().any(|w| w == STROKES_LEFT), "{r}");
 }
 
 #[test]
@@ -1433,5 +1524,71 @@ fn flattening_skips_pattern_tile_images_on_hidden_and_template_layers() {
         }
         let d = &s.doc().unwrap().doc;
         assert!(crate::cmd::flatten::flatten_document(d, &crate::cmd::FlattenOptions::default()).unwrap().is_none(), "template {template}");
+    }
+}
+
+/// Enabled opacity masks need flattening or omission even when their source tint is opaque.
+#[test]
+fn opaque_colorized_images_with_opacity_masks_follow_the_transparency_policy() {
+    // GUARDS: opaque colorized images with node masks bypassed flatten and omit.
+    use vectorcraft_doc::{Appearance, Node, OpacityMask};
+    for (enabled, ancestor) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (mut s, _) = colorized_bitmap_over_square();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let id = d.layers[0].children().unwrap().last().unwrap().id;
+        let mask_art = Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 10.0, 70.0, 30.0)),
+            Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)), vectorcraft_color::Paint::None, 0.0),
+        );
+        let mut mask = OpacityMask::new(mask_art, true);
+        mask.disabled = !enabled;
+        let n = d.node_mut(id).unwrap();
+        n.extras_mut().colorize = Some(Box::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0))));
+        n.extras_mut().colorize_opaque = true;
+        n.extras_mut().mask = Some(Box::new(mask));
+        if ancestor {
+            let mask = d.node_mut(id).unwrap().extras_mut().mask.take();
+            let image = d.remove(id).unwrap();
+            let mut group = Node::group(d.alloc_id(), vec![image]);
+            group.extras_mut().mask = mask;
+            d.insert(Some(d.layers[0].id), usize::MAX, group).unwrap();
+        }
+        let before = colour_at(d, 35.0, 15.0);
+        for mode in ["flatten", "omit"] {
+            // Omission concerns an image's own transparency; flattening also honors ancestors.
+            if ancestor && mode == "omit" {
+                continue;
+            }
+            let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "7", "transparentImages": mode})).unwrap();
+            if mode == "flatten" {
+                let flattened = warnings(&r).iter().any(|w| w.contains("flattened with the art under them"));
+                assert_eq!(flattened, enabled, "disabled masks must preserve direct export: {r}");
+            }
+            let mut opened = Session::new();
+            opened.execute("document.open", &json!({"name": "masked.ai", "dataBase64": r["dataBase64"]})).unwrap();
+            let d = &opened.doc().unwrap().doc;
+            if enabled && mode == "omit" {
+                assert_eq!(images(d).0, 0, "the masked image is omitted");
+                assert_eq!(colour_at(d, 35.0, 15.0), [255, 0, 0]);
+            } else {
+                assert!(images(d).0 > 0, "the image remains: {r}");
+                let after = colour_at(d, 35.0, 15.0);
+                for (a, b) in after.into_iter().zip(before) {
+                    assert!(a.abs_diff(b) <= 5, "{enabled} {mode}: {before:?} to {after:?}");
+                }
+            }
+        }
+        if enabled && !ancestor {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let vectorcraft_doc::NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("image") };
+            let key = im.key.clone();
+            d.images.insert(key, vectorcraft_doc::ImageBlob::png(vec![1, 2, 3]));
+            let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "7", "transparentImages": "flatten"})).unwrap();
+            assert_eq!(undecoded_notes(&r), 1, "the unreadable masked image is reported: {r}");
+            let mut opened = Session::new();
+            opened.execute("document.open", &json!({"name": "broken.ai", "dataBase64": r["dataBase64"]})).unwrap();
+            assert_eq!(images(&opened.doc().unwrap().doc).0, 0, "the unreadable image is absent");
+        }
     }
 }

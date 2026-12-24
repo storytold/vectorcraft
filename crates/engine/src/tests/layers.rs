@@ -903,6 +903,29 @@ fn new_layers_go_below_the_current_one_and_sublayers_under_the_contents() {
     assert_eq!(children(&s, layer), vec![front, under, back]);
 }
 
+#[test]
+fn clearing_a_layers_clipping_path_releases_its_mask_when_sublayers_are_empty() {
+    for with_art in [false, true] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let mask = rect(&mut s, 0.0);
+        run(&mut s, "layer.clippingMask.toggle", json!({"id": layer.0}));
+        let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+        let nested = id(&run(&mut s, "layer.newSublayer", json!({"parent": sub.0})));
+        run(&mut s, "layer.setCurrent", json!({"id": nested.0}));
+        run(&mut s, "guide.add", json!({"vertical": true, "pos": 120}));
+        if with_art {
+            let art = rect(&mut s, 40.0);
+            assert_eq!(parent(&s, art), Some(nested));
+        }
+        run(&mut s, "edit.clear", json!({"ids": [mask.0]}));
+        assert_eq!(children(&s, layer), vec![sub]);
+        assert_eq!(children(&s, sub), vec![nested]);
+        assert!(children(&s, nested).iter().any(|&id| node(&s, id).is_ruler_guide()));
+        assert_eq!(node(&s, layer).clips(), with_art);
+    }
+}
+
 /// In Draw Behind a new layer goes directly below the current layer, at its level, in one undo
 /// step; `top` and `below` keep their meaning, Draw Inside and Draw Normal keep it above, and new
 /// sublayers are not affected.
@@ -1047,7 +1070,7 @@ fn node_move_keeps_a_clip_groups_clipping_path_at_the_bottom() {
 
 /// The Layers panel's commands refuse a switch given as text or as another value that is not true
 /// or false, and leave the document, the selection, the highlighted rows and the undo history as
-/// they were; true, false and null still work.
+/// they were; so does a null. True and false still work.
 #[test]
 fn layer_commands_refuse_a_switch_given_as_text() {
     let fixture = || {
@@ -1061,6 +1084,7 @@ fn layer_commands_refuse_a_switch_given_as_text() {
     for (cmd, p, key) in [
         ("layer.new", json!({"top": "true"}), "top"),
         ("layer.new", json!({"top": 1, "name": "Top"}), "top"),
+        ("layer.new", json!({"top": null}), "top"),
         ("layer.newSublayer", json!({"top": "false"}), "top"),
         ("layer.selectAll", json!({"id": layer.0, "add": "true"}), "add"),
         ("layer.target", json!({"id": layer.0, "add": 1}), "add"),
@@ -1085,18 +1109,18 @@ fn layer_commands_refuse_a_switch_given_as_text() {
     }
     assert!(unexpected.is_empty(), "not refused: {}", unexpected.join("; "));
     let (mut s, layer, sub, a, g, c) = fixture();
-    // A null reads as the key left out.
-    let n = id(&run(&mut s, "layer.new", json!({"top": null})));
+    // A key left out takes its default.
+    let n = id(&run(&mut s, "layer.new", json!({})));
     assert_eq!(parent(&s, n), Some(layer), "beside the current sublayer");
-    run(&mut s, "layer.selectAll", json!({"id": sub.0, "add": null}));
+    run(&mut s, "layer.selectAll", json!({"id": sub.0}));
     run(&mut s, "layer.selectAll", json!({"id": c.0, "add": true}));
     assert_eq!(s.doc().unwrap().selection.objects, vec![a, g, c]);
     run(&mut s, "layer.move", json!({"ids": [a.0], "target": g.0, "copy": false}));
     assert_eq!(parent(&s, a), Some(g));
-    assert_eq!(run(&mut s, "layer.template", json!({"ids": [layer.0], "on": null}))["on"], true);
+    assert_eq!(run(&mut s, "layer.template", json!({"ids": [layer.0]}))["on"], true);
     assert_eq!(run(&mut s, "layer.template", json!({"ids": [layer.0], "on": false}))["on"], false);
-    assert_eq!(run(&mut s, "layer.pasteRemembersLayers", json!({"on": null}))["on"], true, "null toggles");
-    assert_eq!(ids(&run(&mut s, "layer.releaseToLayers", json!({"id": g.0, "build": null}))).len(), 2);
+    assert_eq!(run(&mut s, "layer.pasteRemembersLayers", json!({}))["on"], true, "left out, it toggles");
+    assert_eq!(ids(&run(&mut s, "layer.releaseToLayers", json!({"id": g.0}))).len(), 2);
 }
 
 /// `node.move` into a hidden or locked layer deselects the object it moves, here the key object.

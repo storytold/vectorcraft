@@ -15,9 +15,9 @@
 pub mod plan;
 
 use craft_geom::{BezPath, PathData, Point, Rect};
+use craft_pathops::addons::pathtools as pt;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
-use vectorcraft_pathops::addons::pathtools as pt;
 
 use self::plan::{Limits, Pick, Stretches};
 use crate::builder::HIGHLIGHT_RED;
