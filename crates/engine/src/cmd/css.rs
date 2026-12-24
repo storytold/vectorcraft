@@ -4,11 +4,14 @@
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeId;
+use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_svg::{CssOptions, CssSheet, css_rules_with};
 
-use super::fileio::{Note, ObjectCrops, OutputCrops, default_name, encode_with_notes, note_texts, write_file};
-use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, targets};
+use super::fileio::{
+    Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, default_name, encode_with_notes, lossy_source, note_texts, write_export_file,
+    write_file,
+};
+use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, switch_or, targets};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -27,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export CSS",
             [],
             None,
-            "{path?: string, scope?: selection|all (default selection when left out; ids? picks the objects), …options as css.selection, id?: object id (default: the selection)} a path or scope given as anything but a string, null included, is an error, and so is a malformed ids or id with scope all, which does not use them; write the CSS (css.selection, or css.generate for all) to path and, with rasterize, each picture its rules refer to next to it (PNG of what the object draws, with the clips, masks and effects of the groups and layers that hold it, 1 px per point) → {path, bytes, rules: n, images: [path…], warnings}; no path → {data: the CSS, name: <document>.css, rules, images: [{name, dataBase64}], warnings}; warnings are css.selection's and the pictures' as document.export gives them (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame), each once",
+            "{path?: string, scope?: selection|all (default selection when left out; ids? picks the objects), …options as css.selection, id?: object id (default: the selection), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written)} a path or scope given as anything but a string, null included, is an error, and so is a malformed ids or id with scope all, which does not use them; write the CSS (css.selection, or css.generate for all) to path and, with rasterize, each picture its rules refer to next to it (PNG of what the object draws, with the clips, masks and effects of the groups and layers that hold it, 1 px per point) → {path, bytes, rules: n, images: [path…], warnings}; no path → {data: the CSS, name: <document>.css, rules, images: [{name, dataBase64}], warnings}; warnings are css.selection's and the pictures' as document.export gives them (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame), each once",
             has_doc,
             export
         ),
@@ -60,14 +63,21 @@ fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssShee
     }
     let output = OutputCrops::of(d, &pictures);
     let sheet = output.measure(&pictures, |full| {
-        let drawn = full.without_template_sublayers();
-        let crops = ObjectCrops::new(full, &drawn);
-        css_rules_with(d, &ids, &opts, &|n| match output.own(&[n.id]) {
-            Some(own) => own.crop(&[n.id]),
-            None => crops.get(n.id),
+        with_crops(full, |crops| {
+            css_rules_with(d, &ids, &opts, &|n| match output.own(&[n.id]) {
+                Some(own) => own.measure(&[n.id], |full| with_crops(full, |crops| crops.get(n.id, opts.position))),
+                None => crops.get(n.id, opts.position),
+            })
         })
     });
     Ok((sheet, Some(output)))
+}
+
+/// What `measure` finds with the crops of the objects of `doc`.
+fn with_crops<T>(doc: &Document, measure: impl FnOnce(&ObjectCrops) -> T) -> T {
+    let apart = doc.with_read_symbols_apart();
+    let drawn = apart.without_template_sublayers();
+    measure(&ObjectCrops::new(&apart, &drawn))
 }
 
 /// Every object of the active document: its layers.
@@ -120,6 +130,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "css.export";
     let scope = given_text(p, "scope", C)?;
     let path = given_text(p, "path", C)?;
+    switch_or(p, "acknowledgeLoss", false, C)?;
     let ids = match scope.unwrap_or("selection") {
         "selection" => targets(s, p)?,
         "all" => {
@@ -158,13 +169,17 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let n = sheet.rules.len();
     match path {
         Some(path) => {
-            write_file(path, css.as_bytes())?;
             let folder = std::path::Path::new(path).parent();
-            let mut written = Vec::new();
-            for (name, bytes) in &images {
-                let at = folder.map_or_else(|| name.to_string(), |f| f.join(name).to_string_lossy().into_owned());
-                write_file(&at, bytes)?;
-                written.push(at);
+            let beside = |name: &String| folder.map_or_else(|| name.clone(), |f| f.join(name).to_string_lossy().into_owned());
+            let written: Vec<String> = images.iter().map(|(name, _)| beside(name)).collect();
+            let lossy = lossy_source(s.doc()?, p);
+            if let Some(source) = &lossy {
+                check_files_not_lossy_overwrite(source, std::iter::once(path).chain(written.iter().map(String::as_str)), C)?;
+            }
+            write_file(path, css.as_bytes())?;
+            for (at, (_, bytes)) in written.iter().zip(&images) {
+                // An image's path may have come to lead to that file since.
+                write_export_file(at, bytes, None, lossy.as_ref().map(|source| (source, C)))?;
             }
             Ok(json!({ "path": path, "bytes": css.len(), "rules": n, "images": written, "warnings": warnings }))
         }

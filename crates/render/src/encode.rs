@@ -24,6 +24,8 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, Node, NodeKind, SliceArea, SymbolBoxes};
 
+use crate::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+use crate::effects::stroke::without_lobe_fallback;
 use crate::{AntiAlias, RenderOptions, Rendered, Renderer, fx};
 
 /// A raster file format.
@@ -354,22 +356,32 @@ fn template_sublayers_drawn(doc: &Document) -> Cow<'_, Document> {
 }
 
 /// The slices of `doc` as laid out and numbered ([`Document::slice_layout`]). With Clip to Artboard
-/// off, the auto slices cover what web output draws: [`output_bounds`] of the document without its
-/// opacity-mask or symbol editing layer. A placed file counts with its brush art once it is read:
-/// [`output_slice_layout`] reads the files first.
+/// off, the auto slices cover what web output draws ([`slice_reach`]). A placed file counts with its
+/// brush art once it is read: [`output_slice_layout`] reads the files first.
 pub fn slice_layout(doc: &Document) -> Vec<SliceArea> {
-    doc.slice_layout(|d| output_bounds(&d.without_edit_modes()))
+    doc.slice_layout(slice_reach)
+}
+
+/// The art of `doc` that the auto slices of [`slice_layout`] cover with Clip to Artboard off:
+/// [`output_bounds`] of the document without its opacity-mask or symbol editing layer.
+pub fn slice_reach(doc: &Document) -> Option<Rect> {
+    measured_for_slices(doc, output_bounds)
 }
 
 /// [`slice_layout`] of `doc` as web output cuts it: the placed files its art shows are read before
 /// the art is measured, as drawing the output reads them, so the slices are the same before and
-/// after the document is drawn. A stroke that keeps its lobes while it is measured is not reported
-/// to the output's [`crate::effects::stroke::with_lobe_fallback`]: the output may not draw it.
+/// after the document is drawn.
 pub fn output_slice_layout(doc: &Document) -> Vec<SliceArea> {
-    doc.slice_layout(|d| {
-        let d = d.without_edit_modes();
-        crate::effects::stroke::without_lobe_fallback(|| read_output_bounds(&d))
-    })
+    doc.slice_layout(|d| measured_for_slices(d, read_output_bounds))
+}
+
+/// `measure` of `doc` without its opacity-mask or symbol editing layer. Strokes met while measuring
+/// count for no export warning: what is written may not show them.
+fn measured_for_slices(doc: &Document, measure: impl FnOnce(&Document) -> Option<Rect>) -> Option<Rect> {
+    let uncut = uncut_strokes();
+    let bounds = without_lobe_fallback(|| measure(&doc.without_edit_modes()));
+    restore_uncut_strokes(uncut);
+    bounds
 }
 
 /// The first artboard (else the art, [`read_output_bounds`]) rendered with a transparent background, its

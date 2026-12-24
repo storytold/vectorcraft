@@ -276,8 +276,13 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     art
 }
 
-/// [`drafted_art`] made: `n` sampled, its dots built and its white strokes put around them.
+/// [`drafted_art`] made: `n` sampled, its dots built and its white strokes put around them. The dots
+/// are of all `n` draws, for a measurement without brush art too: the art is kept.
 fn make(doc: &Document, n: &Node, ht: &Halftone, draft: bool) -> Option<Node> {
+    crate::brush_fx::with_brush_art(|| make_dots(doc, n, ht, draft))
+}
+
+fn make_dots(doc: &Document, n: &Node, ht: &Halftone, draft: bool) -> Option<Node> {
     #[cfg(test)]
     SAMPLED.with(|c| c.set(c.get() + 1));
     let (object, mut group) = split(n);

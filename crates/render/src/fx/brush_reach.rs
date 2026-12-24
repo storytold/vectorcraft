@@ -27,8 +27,8 @@ const PLACEMENTS: usize = 4096;
 /// geometry effects. Hidden and fully transparent objects, guides and template layers draw none,
 /// and a clip group or clipping layer only its clipping path's. Inline graphics are measured by
 /// their placed symbol art. Blends, envelopes and repeats are measured by their evaluated art,
-/// with cull bounds grown by the source members' brush reach as a fallback when
-/// evaluation fails or the budget runs out. An object with a 3D effect gives the bounds of the
+/// with cull bounds grown by the brush reach of the source members and of a blend's steps as a
+/// fallback when evaluation fails or the budget runs out. An object with a 3D effect gives the bounds of the
 /// effect's art. `None` when no brush art is drawn.
 pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let left = Cell::new(PLACEMENTS);
@@ -39,6 +39,8 @@ pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> 
         reach: Cell::new(0.0),
         depth: 0,
         inline_depth: Cell::new(0),
+        in_step: Cell::new(false),
+        nested_blends: Cell::new(PLACEMENTS),
         symbol_brushes: Default::default(),
         file_brushes: &RefCell::new(HashMap::new()),
     }
@@ -70,6 +72,10 @@ struct Measure<'a, 'd> {
     depth: usize,
     /// How many inline graphics enclose the measured art.
     inline_depth: Cell<u32>,
+    /// Whether the measured art is a step of a blend.
+    in_step: Cell<bool>,
+    /// The remaining blends inside steps whose painted keys count.
+    nested_blends: Cell<usize>,
     /// Source brush bounds and reach, one per symbol and set of appearance changes in this document.
     symbol_brushes: RefCell<HashMap<String, Vec<SymbolBrushBounds>>>,
     /// Source brush bounds and reach of placed files, shared across documents at each placed document and inline nesting depth.
@@ -118,6 +124,30 @@ impl Measure<'_, '_> {
             }
             let previous = self.reach.replace(0.0);
             let mut scale = 1.0_f64;
+            // The steps of a blend can draw brush art that its keys do not, or draw it wider: a step
+            // takes the brush of the nearer key, and its opacity, stroke weight and shape lie between
+            // those of both keys. A step copies the blends in its keys: painted keys count in the first
+            // `PLACEMENTS` blends met inside steps, as each level of nested blends multiplies the steps.
+            if let NodeKind::Blend { children, spec } = &n.kind {
+                let in_step = self.in_step.replace(true);
+                let undrawn = |n: &Node| {
+                    let faint =
+                        |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && (s.opacity <= 0.0 || s.width <= 0.0));
+                    !n.visible || n.opacity <= 0.0 || n.appearance.items.iter().any(faint)
+                };
+                let left = self.nested_blends.get();
+                if in_step {
+                    self.nested_blends.set(left.saturating_sub(1));
+                }
+                let painted = |n: &Node| {
+                    (!in_step || left > 0)
+                        && (vectorcraft_brush::has_brush(n) || effects::has_painted_effects(n) || n.children().is_none() && self.may_draw_brush(n))
+                };
+                vectorcraft_doc::blend::blend_steps_from_undrawn(children, spec, undrawn, painted, |step| {
+                    let _ = self.object(&step);
+                });
+                self.in_step.set(in_step);
+            }
             for c in n.children().into_iter().flatten() {
                 let _ = self.object(c);
                 if let NodeKind::Repeat(r) = &n.kind
@@ -138,7 +168,9 @@ impl Measure<'_, '_> {
             return self.members(art.as_ref().unwrap_or(n)).map(|b| with_own_raster_reach(self.symbols, n, b));
         }
         if let Some(art) = painted_art(self.symbols, n) {
-            return self.pieces(&art).map(|b| with_raster_reach(self.symbols, n, b));
+            // `art` carries the raster effects of `n`, which `with_raster_reach` adds once.
+            let b = art.children().into_iter().flatten().fold(None, |acc, c| union_opt(acc, self.pieces(c)));
+            return b.map(|b| with_raster_reach(self.symbols, n, b));
         }
         if has_object_fx(n)
             && !matches!(n.kind, NodeKind::SymbolInstance { .. })
@@ -198,7 +230,7 @@ impl Measure<'_, '_> {
                 };
                 self.reach.set(self.reach.get().max(reach * geometric_scale(place)));
                 let b = b.map(|b| with_own_raster_reach(self.symbols, n, place.transform_rect_bbox(b)));
-                if exact { b } else { union_opt(crate::brush_fx::cull_bounds(self.symbols, n), b) }
+                if exact || b.is_none() { b } else { union_opt(crate::brush_fx::cull_bounds(self.symbols, n), b) }
             }
             _ => None,
         }
@@ -286,7 +318,10 @@ impl Measure<'_, '_> {
             let mut art = dynamic_art(source, &instance);
             art.visible = true;
             let previous = self.reach.replace(0.0);
+            // The entry also counts for instances outside a blend's steps.
+            let in_step = self.in_step.replace(false);
             let b = self.object(&art);
+            self.in_step.set(in_step);
             let reach = self.reach.replace(previous);
             if let Some(entry) = self.symbol_brushes.borrow_mut().get_mut(symbol).and_then(|entries| entries.get_mut(index)) {
                 entry.bounds = b;
@@ -309,6 +344,8 @@ impl Measure<'_, '_> {
             reach: Cell::new(0.0),
             depth: self.depth + 1,
             inline_depth: Cell::new(self.inline_depth.get()),
+            in_step: Cell::new(false),
+            nested_blends: Cell::new(PLACEMENTS),
             symbol_brushes: Default::default(),
             file_brushes: self.file_brushes,
         };
@@ -337,17 +374,19 @@ impl Measure<'_, '_> {
         }
     }
 
-    /// The brush art of the pieces in `art`, the art [`painted_art`] makes. A plug-in can return a
-    /// piece at 0% opacity, which draws none.
-    fn pieces(&self, art: &Node) -> Option<Rect> {
-        if !art.visible || art.opacity <= 0.0 {
+    /// The brush art of `piece`, a piece or a group of pieces in the art [`painted_art`] makes, with
+    /// the raster effects the plug-in gives it. A plug-in can return a piece at 0% opacity, which
+    /// draws none.
+    fn pieces(&self, piece: &Node) -> Option<Rect> {
+        if !piece.visible || piece.opacity <= 0.0 {
             return None;
         }
-        match &art.kind {
+        let b = match &piece.kind {
             NodeKind::Group { children, .. } => children.iter().fold(None, |acc, c| union_opt(acc, self.pieces(c))),
-            _ if vectorcraft_brush::has_brush(art) => self.strokes(art, art, &node_bezpath(art)?),
+            _ if vectorcraft_brush::has_brush(piece) => self.strokes(piece, piece, &node_bezpath(piece)?),
             _ => None,
-        }
+        };
+        b.map(|b| spread(self.symbols, effects::outer_effects(piece), b))
     }
 
     /// The brush art of the members of group or layer `n`: those a clip leaves whole, which is its
@@ -487,6 +526,8 @@ mod tests {
             reach: Cell::new(0.0),
             depth: 0,
             inline_depth: Cell::new(vectorcraft_doc::MAX_INLINE_DEPTH),
+            in_step: Cell::new(false),
+            nested_blends: Cell::new(PLACEMENTS),
             symbol_brushes: Default::default(),
             file_brushes: &RefCell::new(HashMap::new()),
         };

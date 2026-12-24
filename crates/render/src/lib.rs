@@ -274,7 +274,8 @@ pub struct Renderer {
     /// Set while the CMY and K passes are drawn again: kept rasters draw only at the current
     /// sampling phase, as in an exact frame, and the rasters made are stored as the frame's own.
     ink_retry: bool,
-    /// Set while a transparent Bitmap effect paints its paired ink passes.
+    /// Set while an effect that reads whole colors, such as a transparent Bitmap, paints its paired
+    /// ink passes.
     bitmap_ink_pass: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
@@ -510,8 +511,8 @@ mod text_geom;
 mod threads;
 
 pub use bounds::{
-    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, output_bounds, painted_bounds, painted_bounds_with,
-    rasterize_stage,
+    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art, output_bounds, painted_bounds,
+    painted_bounds_with, rasterize_stage,
 };
 pub use frame::FrameStats;
 use frame::{

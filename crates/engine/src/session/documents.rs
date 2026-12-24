@@ -234,6 +234,7 @@ impl Session {
             sampled_preview: None,
             tool_drag: None,
             ended_gesture: false,
+            press_drag: None,
             press_options: None,
             press_options_stored: false,
             press_type_selection: None,
@@ -743,7 +744,8 @@ impl Session {
     }
 
     /// Replace the document in tab `index` (File → Revert): new content, cleared history and
-    /// selection, saved state. The tab keeps its place, path, format and view.
+    /// selection, saved state. The tab keeps its place, path, format, view and character settings for
+    /// new type.
     /// Replacing the current document ends Draw Inside.
     pub fn replace_document(&mut self, index: usize, mut doc: Document) -> bool {
         if index >= self.docs.len() {
@@ -802,6 +804,7 @@ impl Session {
         st.imported_from = old.imported_from.clone();
         st.import_losses = old.import_losses.clone();
         st.view = old.view.clone();
+        st.new_type_attrs.clone_from(old.chosen_new_type_attrs());
         st.layers_open = old.layers_open.clone();
         let old = std::mem::replace(&mut self.docs[index], st);
         if let Some(stash) = &mut self.batch_stash {

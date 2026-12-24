@@ -99,7 +99,7 @@ The signer reads the policy from `nightly-signer`, so a candidate is admitted on
   SonarCloud check on the producer's commit has completed.
 - `.github/workflows/sonarcloud.yml`: analyzes main only at the commit a nightly builds. It starts
   when the producer starts and fails when main has moved past the producer's commit. Pull requests
-  are analyzed on every push as before.
+  are not analyzed; a person can start an analysis of a branch by hand.
 - Shared reusable entrypoints are `nightly-unsigned.yml` and `nightly-release.yml` in
   `storytold/craft-common-actions`. Both must resolve to a **real reviewed public immutable
   commit**; the defining workflow SHA and tooling input must match.

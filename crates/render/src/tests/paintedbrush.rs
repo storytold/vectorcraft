@@ -144,6 +144,22 @@ fn a_piece_at_no_opacity_adds_no_brush_art_to_the_output_bounds() {
     }
 }
 
+/// The bounds an export crops to hold the shadow of a piece's brush art, 100 pt to the right of the
+/// art from 70 to 190, also when the shadow is on the group made for the piece's Offset Path effect.
+#[test]
+fn a_piece_s_own_shadow_is_in_the_output_bounds() {
+    const ID: &str = "test.render.paintedbrush.shadow";
+    let shadow = json!({"id": "stylize.dropShadow", "params": {"x": 100.0, "y": 0.0, "blur": 0.0}});
+    for effects in [json!([shadow]), json!([{"id": "path.offsetPath", "params": {"offset": 1.0}}, shadow])] {
+        install_dressed(ID, 1.0, &effects);
+        let mut d = document();
+        let n = source(&mut d, ID, false, true);
+        let output = crate::encode::output_bounds(&with(d, n)).unwrap();
+        vectorcraft_plugins::registry::remove(ID);
+        assert!(output.x0 < 75.0 && output.x1 > 285.0 && output.x1 < 340.0, "effects {effects}: {output:?}");
+    }
+}
+
 /// An instance of a symbol whose art is the path, and a one-by-one grid repeat of it, are drawn
 /// where the piece's brush art reaches.
 #[test]

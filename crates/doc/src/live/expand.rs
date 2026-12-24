@@ -837,6 +837,21 @@ pub fn expanded_repeat_group_charged(n: &Node, doc: &crate::Document, left: &mut
     })
 }
 
+/// [`expanded_repeat_group_charged`] with each copy drawing `drawn` in place of the repeated art:
+/// one node for each repeated source ([`crate::RepeatSpec::repeated`]), in the same order. The
+/// copies go where the repeated art places them. `None` for another number of nodes too.
+pub fn expanded_repeat_group_drawing(n: &Node, doc: &crate::Document, drawn: Vec<Arc<Node>>, left: &mut usize) -> Option<(Node, usize)> {
+    let NodeKind::Repeat(repeat) = &n.kind else { return None };
+    if drawn.len() != repeat.repeated().len() {
+        return None;
+    }
+    with_placement_work(left, || {
+        let group = expanded_group_from(n, || repeat.expand_drawing_bounded(Some(doc), drawn, PlacementBudget::reserve).unwrap_or_default());
+        let used = group.count_with_masks();
+        (group, used)
+    })
+}
+
 /// Evaluate placed art with a work limit. Charge the greater of the work reserved by hooks
 /// and the caller's count of newly constructed nodes, even when placement is refused.
 pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
@@ -1422,6 +1437,27 @@ mod tests {
         let ordinary = expand_live(&envelope);
         let actual = expand_live_hooks(&envelope, Hooks { reserve: Some(&|_| true), ..Default::default() });
         assert_eq!(actual, ordinary[1..]);
+    }
+
+    /// The nodes to draw go where the repeated art is placed, within the limit, and only one for each repeated source.
+    #[test]
+    fn a_repeat_draws_other_nodes_where_its_art_is_placed() {
+        let square =
+            |side| Arc::new(Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art()));
+        let doc = crate::Document::new(100.0, 100.0);
+        let repeat = Node::new(NodeId(3), NodeKind::Repeat(crate::RepeatSpec::grid(vec![square(10.0)], 2.0, 2.0)));
+        let drawing = |drawn, mut left| expanded_repeat_group_drawing(&repeat, &doc, drawn, &mut left);
+        let corners = |group: &Node| -> Vec<_> {
+            let copies = group.children().into_iter().flatten().flat_map(|copy| copy.children().into_iter().flatten());
+            copies.filter_map(|art| art.geometric_bounds()).map(|b| (b.x0, b.y0)).collect()
+        };
+        let (plain, _) = expanded_repeat_group_charged(&repeat, &doc, &mut MAX_GENERATED.clone()).unwrap();
+        let (drawn, used) = drawing(vec![square(4.0)], MAX_GENERATED).unwrap();
+        assert!(corners(&plain).len() > 1);
+        assert_eq!(corners(&drawn), corners(&plain), "a smaller square is not packed closer");
+        assert!(drawing(vec![square(4.0)], used - 2).is_none(), "past the limit");
+        assert!(drawing(vec![], MAX_GENERATED).is_none(), "no node for the source");
+        assert!(drawing(vec![square(4.0), square(4.0)], MAX_GENERATED).is_none(), "two nodes for one source");
     }
 
     /// An envelope bends the unlinked opacity mask of a graph's copy of a design with the copy, also

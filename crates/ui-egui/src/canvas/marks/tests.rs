@@ -580,7 +580,7 @@ fn a_plug_in_change_lays_the_slices_out_again() {
     let mut app = app();
     app.session.execute("object.slice.create", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
     app.session.execute("object.slice.clipToArtboard", &json!({"on": false})).unwrap();
-    let inputs = |app: &VectorcraftApp| app.canvas.slices.as_ref().unwrap().0.1.0;
+    let inputs = |app: &VectorcraftApp| app.canvas.slices.as_ref().unwrap().0.inputs[1];
     let before = kept_slices(&mut app);
     let inputs_before = inputs(&app);
     let id = "test.canvas.slices-again";
@@ -650,6 +650,147 @@ fn ppd_tiling_refreshes_after_external_edits_and_failed_reads() {
     std::fs::write(&path, ppd(900)).unwrap();
     assert_eq!(marks_of(&mut app, &view()).tile_boxes, changed);
     std::fs::remove_file(path).unwrap();
+}
+
+/// With Clip to Artboard off, the auto slices on the canvas hold the brush art, as `slice.list` gives
+/// them. The brush art is not measured again for a selection change or during an interaction: the
+/// layout then uses a reach planted in the memo. An edit outside an interaction measures it again.
+#[test]
+fn auto_slices_hold_brush_art_measured_once_for_each_document() {
+    let mut app = app();
+    let mut run = |id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
+    run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50}));
+    run("brush.apply", json!({"name": "Charcoal"}));
+    run("object.slice.create", json!({"x": 110, "y": 110, "width": 10, "height": 10}));
+    run("object.slice.clipToArtboard", json!({"on": false}));
+    let list = run("slice.list", json!({}))["slices"].as_array().unwrap().clone();
+    let shown = |app: &mut VectorcraftApp| {
+        marks_of(app, &view());
+        app.canvas.slices.as_ref().unwrap().1.clone()
+    };
+    let plain = app.session.active().unwrap().doc.slice_layout(vectorcraft_doc::Document::art_bounds);
+    let kept = shown(&mut app);
+    assert_ne!(*kept, plain, "the brush art reaches past the stroke");
+    let listed: Vec<_> = list.iter().map(|v| ["x", "y", "width", "height"].map(|k| v[k].as_f64().unwrap())).collect();
+    let on_canvas: Vec<_> = kept.iter().map(|a| [a.rect.x0, a.rect.y0, a.rect.width(), a.rect.height()]).collect();
+    assert_eq!(on_canvas, listed);
+
+    // Changes the document as a step of a drag does, without moving the art.
+    let step = |app: &mut VectorcraftApp| {
+        let st = app.session.active_mut().unwrap();
+        Arc::make_mut(&mut st.doc).title.push('x');
+        st.revision += 1;
+    };
+    let right = |layout: &[vectorcraft_doc::SliceArea]| layout.iter().map(|a| a.rect.x1).fold(f64::MIN, f64::max);
+    app.session.begin_interaction("Move").unwrap();
+    step(&mut app);
+    assert_eq!(*shown(&mut app), *kept, "the layout stays when an interaction starts");
+    app.canvas.slice_reach.as_mut().unwrap().reach = Some(Rect::new(0.0, 0.0, 999.0, 200.0));
+    step(&mut app);
+    assert_eq!(right(&shown(&mut app)), 999.0, "a step of an interaction does not measure");
+    app.session.commit_interaction().unwrap();
+    step(&mut app);
+    assert_eq!(right(&shown(&mut app)), right(&kept), "an edit measures again");
+}
+
+/// The reach of the slices is kept for one document and one set of inputs, and an interaction in
+/// another document does not use it.
+#[test]
+fn the_reach_of_the_slices_is_kept_for_its_document_and_inputs() {
+    let app = app();
+    let doc = app.session.active().unwrap().doc.clone();
+    let planted = Rect::new(0.0, 0.0, 999.0, 200.0);
+    let inputs = [1, 2, 3, 4];
+    let mut kept = Some(crate::SliceReach { uid: 7, doc: Arc::downgrade(&doc), inputs, art: None, reach: Some(planted) });
+    assert_eq!(slice_reach(&mut kept, 7, &doc, inputs, false), Some(planted), "the same document and inputs");
+    assert_eq!(slice_reach(&mut kept, 8, &doc, inputs, true), None, "an interaction in another document uses none of it");
+    assert_eq!(kept.as_ref().map(|k| (k.uid, k.reach)), Some((8, None)), "it is measured and kept instead");
+    assert_eq!(slice_reach(&mut kept, 7, &doc, [1, 2, 3, 5], false), None, "a file read since: an empty document reaches nowhere");
+    let kept = kept.unwrap();
+    assert_eq!((kept.reach, kept.inputs), (None, [1, 2, 3, 5]));
+}
+
+/// During an interaction the auto slices follow the art, as far past it as the brush art reached
+/// before: art dragged inward leaves no slice where it was.
+#[test]
+fn the_reach_of_the_slices_follows_a_drag() {
+    let mut app = app();
+    app.session.execute("shape.rectangle", &json!({"x": 400, "y": 100, "width": 50, "height": 50})).unwrap();
+    let before = app.session.active().unwrap().doc.clone();
+    let art = before.art_bounds().unwrap();
+    let inputs = [0; 4];
+    let mut kept = Some(crate::SliceReach { uid: 7, doc: Arc::downgrade(&before), inputs, art: Some(art), reach: Some(art.inflate(10.0, 10.0)) });
+    app.session.execute("object.move", &json!({"dx": -300, "dy": 0})).unwrap();
+    let after = app.session.active().unwrap().doc.clone();
+    let reach = slice_reach(&mut kept, 7, &after, inputs, true).unwrap();
+    let wanted = art.inflate(10.0, 10.0) - craft_geom::Vec2::new(300.0, 0.0);
+    assert!((reach.x0 - wanted.x0).abs() < 1e-6 && (reach.x1 - wanted.x1).abs() < 1e-6, "{reach:?}, not {wanted:?}");
+    // Nothing was measured for this document: the first step of the interaction measures.
+    let measured = slice_reach(&mut kept, 8, &after, inputs, true);
+    assert_eq!(measured, vectorcraft_render::encode::slice_reach(&after));
+    assert!(measured.is_some());
+}
+
+/// During an interaction the auto slices leave out the art of template and hidden layers, as they do
+/// before and after it: they follow art dragged over a larger layer of that kind, and cover nothing
+/// where its art is all there is.
+#[test]
+fn the_reach_of_the_slices_during_a_drag_leaves_out_template_and_hidden_layers() {
+    for props in [json!({"template": true}), json!({"visible": false})] {
+        let mut app = app();
+        app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 1000, "height": 600})).unwrap();
+        let mut set = props.clone();
+        set["id"] = json!(app.session.active().unwrap().doc.layers[0].id.0);
+        app.session.execute("layer.setProps", &set).unwrap();
+        let unshown = app.session.active().unwrap().doc.clone();
+        let inputs = [0; 4];
+        assert_eq!(slice_reach(&mut None, 7, &unshown, inputs, true), None, "{props}");
+
+        app.session.execute("layer.new", &json!({})).unwrap();
+        app.session.execute("shape.rectangle", &json!({"x": 400, "y": 100, "width": 50, "height": 50})).unwrap();
+        let mut kept = None;
+        let before = app.session.active().unwrap().doc.clone();
+        let settled = slice_reach(&mut kept, 7, &before, inputs, false).unwrap();
+        assert!(settled.x0 > 390.0 && settled.x1 < 460.0, "{props}: {settled:?}");
+        app.session.execute("object.move", &json!({"dx": 300, "dy": 0})).unwrap();
+        let after = app.session.active().unwrap().doc.clone();
+        let dragged = slice_reach(&mut kept, 7, &after, inputs, true).unwrap();
+        assert!((dragged.x0 - settled.x0 - 300.0).abs() < 1e-6, "{props}: {dragged:?} after {settled:?}");
+    }
+}
+
+/// Where an effect draws the art away from its object, the reach does not move with the art, so each
+/// step of an interaction measures it.
+#[test]
+fn the_reach_of_the_slices_is_measured_during_a_drag_when_it_does_not_hold_the_art() {
+    let mut app = app();
+    app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    let inputs = [0; 4];
+    // The art was 100 pt wide, and its effect drew the middle 10 pt of it.
+    let (was, reach) = (Rect::new(0.0, 0.0, 100.0, 20.0), Rect::new(45.0, 0.0, 55.0, 20.0));
+    let mut kept = Some(crate::SliceReach { uid: 7, doc: std::sync::Weak::new(), inputs, art: Some(was), reach: Some(reach) });
+    let dragged = slice_reach(&mut kept, 7, &doc, inputs, true);
+    assert!(dragged.is_some());
+    assert_eq!(dragged, vectorcraft_render::encode::slice_reach(&doc));
+}
+
+/// The first member of a Shaper group is its source art, which draws nothing, so the bounds of the art
+/// shown leave it out.
+#[test]
+fn the_art_shown_leaves_out_the_source_of_a_shaper_group() {
+    let mut app = app();
+    for x in [0, 300] {
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+    }
+    app.session.execute("select.all", &json!({})).unwrap();
+    let group = app.session.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let mut doc = (*app.session.active().unwrap().doc).clone();
+    let whole = shown_art_bounds(&doc).unwrap();
+    assert!(whole.x0 < 1.0 && whole.x1 > 319.0, "{whole:?}");
+    doc.node_mut(NodeId(group)).unwrap().extras_mut().shaper = Some(Default::default());
+    let shown = shown_art_bounds(&doc).unwrap();
+    assert!(shown.x0 > 290.0 && shown.x1 > 319.0, "without the first member: {shown:?}");
 }
 
 #[test]

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Justify, LineCap, LiveShape, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, TextKind};
 use vectorcraft_effects::RasterFx;
+use vectorcraft_text::CssFaceGap;
 
 use crate::export::sanitize_id;
 use crate::fmt_num;
@@ -93,14 +94,57 @@ pub(crate) fn transparency(n: &Node) -> Props {
     p
 }
 
-/// The weight and italic of the face style `st` asks for: what embedded fonts' `@font-face`
-/// rules and the characters using them say, so each face is told apart (Semibold from Bold). A
-/// Variable Font `wght` setting is the weight.
-pub(crate) fn font_descriptor(st: &CharStyle) -> (u16, bool) {
-    let fs = st.font_style.to_ascii_lowercase();
-    let weight =
-        st.font_axes.get("wght").copied().filter(|w| w.is_finite()).unwrap_or_else(|| f64::from(vectorcraft_text::style_weight(&st.font_style)));
-    (weight.round().clamp(1.0, 1000.0) as u16, fs.contains("italic") || fs.contains("oblique"))
+/// How a character style's face is named: what embedded fonts' `@font-face` rules and the
+/// characters using them say, so each face is told apart (Semibold from Bold).
+pub(crate) struct FaceNames {
+    /// The weight of its style name, or its Variable Font `wght` setting.
+    pub(crate) weight: u16,
+    pub(crate) italic: bool,
+    /// The families to list, the first one first: the face's own names when the weight, slant and
+    /// width don't lead to it in its family ([`vectorcraft_text::FontDb::css_face`]), then the family.
+    pub(crate) families: Vec<String>,
+    /// The warning for a face that viewers can take another face of the family for.
+    pub(crate) warning: Option<String>,
+    /// Whether SVG records the family and style beside the families ([`crate::import::FACE`]). It
+    /// does when a face's own name is listed, which says neither once the face isn't installed, and
+    /// when only the family is listed and import would read another of its styles.
+    pub(crate) recorded: bool,
+}
+
+impl FaceNames {
+    /// The names of the face style `st` asks for.
+    pub(crate) fn of(st: &CharStyle) -> Self {
+        let style = st.font_style.to_ascii_lowercase();
+        let weight =
+            st.font_axes.get("wght").copied().filter(|w| w.is_finite()).unwrap_or_else(|| f64::from(vectorcraft_text::style_weight(&st.font_style)));
+        let weight = weight.round().clamp(1.0, 1000.0) as u16;
+        let face = vectorcraft_text::FontDb::global().css_face(st, weight, style.contains("italic") || style.contains("oblique"));
+        let mut families = face.names;
+        if !families.iter().any(|n| n.eq_ignore_ascii_case(&st.font_family)) {
+            families.push(st.font_family.clone());
+        }
+        let name = format!("{} {}", st.font_family, st.font_style);
+        let warning = face.gap.map(|gap| match gap {
+            CssFaceGap::Shared => {
+                format!("the font {name} has no name that tells it from another style of its family: viewers can draw its type in that style")
+            }
+            CssFaceGap::PostscriptOnly => {
+                format!("the font {name} is told from another style of its family only by its PostScript name: viewers that don't use that name can draw its type in that style")
+            }
+            CssFaceGap::NotInstalled => {
+                format!(
+                    "the font {name} isn't installed, so only its family, weight and slant are written: viewers can draw its type in another style"
+                )
+            }
+        });
+        let recorded = families.len() > 1 || face.style_unsaid;
+        Self { weight, italic: face.italic, families, warning, recorded }
+    }
+
+    /// The first family listed: the name an embedded copy of the face goes by.
+    pub(crate) fn first(&self) -> &str {
+        self.families.first().map_or("", String::as_str)
+    }
 }
 
 /// The width character style `st` asks for, in percent of the normal width: its Variable Font
@@ -127,38 +171,43 @@ fn generic_fallback(family: &str, own: Option<&str>) -> &'static str {
     }
 }
 
-/// The font of character style `st`: family, size (the vertical scale; writers stretch the
-/// horizontal one), weight and style, and its Variable Font settings, lengths written by `len`.
-/// The weight is the style's number (600 for Semibold, 300 for Light) or the `wght` setting,
-/// `bold` for 700 and left out for 400. The settings are `font-variation-settings` (`"wght" 650`),
-/// and the `wdth` setting is `font-stretch` too ([`font_stretch`]).
-pub(crate) fn font_props(st: &CharStyle, len: &dyn Fn(f64) -> String) -> Props {
+/// A family name in a `font-family` list. Only a plain identifier (no leading digit) can be written
+/// bare; anything else is quoted, with `\`, `'` and line breaks, which would otherwise end the
+/// string early, escaped. A name that CSS gives a meaning of its own (`initial`) is quoted too: bare,
+/// it would make the list invalid. So is a generic family's (`serif`) unless type asks for that
+/// generic family (`generic`), as a face's own name can read the same.
+fn family_css(family: &str, generic: bool) -> String {
+    const CSS_WIDE: [&str; 7] = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule", "default"];
+    let reserved = CSS_WIDE.iter().any(|word| family.eq_ignore_ascii_case(word)) || (!generic && vectorcraft_text::is_generic_family(family));
+    let bare = !reserved
+        && family.chars().next().is_some_and(|c| !c.is_ascii_digit() && c != '-')
+        && family.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
+    if bare { family.to_string() } else { craft_svg::simple_css::quote_css_string(family, '\'') }
+}
+
+/// The font of character style `st`, whose face `face` names: families, size (the vertical scale;
+/// writers stretch the horizontal one), weight and style, and its Variable Font settings, lengths
+/// written by `len`. The weight is the style's number (600 for Semibold, 300 for Light) or the
+/// `wght` setting, `bold` for 700 and left out for 400. The settings are `font-variation-settings`
+/// (`"wght" 650`), and the `wdth` setting is `font-stretch` too ([`font_stretch`]).
+pub(crate) fn font_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> String) -> Props {
     let mut p = Props::new();
-    // A quoted family escapes `\`, `'` and line breaks, which would otherwise end the string early.
-    // Only a plain identifier (no leading digit) can be written bare; anything else is quoted.
-    let written = |family: &str| {
-        let bare = family.chars().next().is_some_and(|c| !c.is_ascii_digit() && c != '-')
-            && family.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
-        if bare { family.to_string() } else { craft_svg::simple_css::quote_css_string(family, '\'') }
-    };
+    let generic = vectorcraft_text::is_generic_family(&st.font_family);
+    let mut families: Vec<String> = face.families.iter().map(|f| family_css(f, generic)).collect();
     // A viewer compares a family's name as written: another spelling of an installed font's name is
     // followed by the font's own.
     let own = vectorcraft_text::FontDb::global().respelled_family(&st.font_family);
-    let mut families = written(&st.font_family);
-    if let Some(own) = &own {
-        families.push_str(", ");
-        families.push_str(&written(own));
+    if let Some(own) = own.as_deref().filter(|own| !face.families.iter().any(|f| f.eq_ignore_ascii_case(own))) {
+        families.push(family_css(own, generic));
     }
-    families.push_str(generic_fallback(&st.font_family, own.as_deref()));
-    p.push(("font-family", families));
+    p.push(("font-family", format!("{}{}", families.join(", "), generic_fallback(&st.font_family, own.as_deref()))));
     p.push(("font-size", len(st.size * st.v_scale / 100.0)));
-    let (weight, italic) = font_descriptor(st);
-    match weight {
+    match face.weight {
         400 => {}
         700 => p.push(("font-weight", "bold".into())),
         w => p.push(("font-weight", w.to_string())),
     }
-    if italic {
+    if face.italic {
         p.push(("font-style", "italic".into()));
     }
     if let Some(w) = font_stretch(st) {
@@ -377,11 +426,13 @@ impl CssSheet {
 /// paragraph's alignment; shadows and glows give `box-shadow` (`text-shadow`), a Gaussian blur
 /// `filter: blur()`. Other art is described as its box (see [`CssOptions::rasterize`]).
 pub fn css_rules(doc: &Document, ids: &[NodeId], opts: &CssOptions) -> CssSheet {
-    css_rules_with(doc, ids, opts, &Node::visual_bounds)
+    css_rules_with(doc, ids, opts, &|n| n.visual_bounds().map(|b| (b, b)))
 }
 
-/// As [`css_rules`], using `picture` for the bounds of the pictures the caller writes for rasterized art.
-pub fn css_rules_with(doc: &Document, ids: &[NodeId], opts: &CssOptions, picture: &dyn Fn(&Node) -> Option<Rect>) -> CssSheet {
+/// As [`css_rules`], using `picture` for the pictures the caller writes for rasterized art: the
+/// bounds of the object's picture, and those of its art without brush art, whose center picks the
+/// artboard the rule is positioned from.
+pub fn css_rules_with(doc: &Document, ids: &[NodeId], opts: &CssOptions, picture: &dyn Fn(&Node) -> Option<(Rect, Rect)>) -> CssSheet {
     let mut w = Rules { doc, opts, picture, sheet: CssSheet::default(), seen: HashSet::new(), names: HashSet::new(), next_suffix: HashMap::new() };
     for n in ids.iter().filter_map(|id| doc.node(*id)) {
         w.object(n);
@@ -392,7 +443,7 @@ pub fn css_rules_with(doc: &Document, ids: &[NodeId], opts: &CssOptions, picture
 struct Rules<'a> {
     doc: &'a Document,
     opts: &'a CssOptions,
-    picture: &'a dyn Fn(&Node) -> Option<Rect>,
+    picture: &'a dyn Fn(&Node) -> Option<(Rect, Rect)>,
     sheet: CssSheet,
     /// Objects written (an object and a group holding it may both be asked for).
     seen: HashSet<NodeId>,
@@ -473,9 +524,11 @@ impl Rules<'_> {
         let class = self.class_name(&name);
         let art = self.art(n);
         let image = art.unsupported.filter(|_| self.opts.rasterize).map(|_| format!("{class}.png"));
-        // The rule's box matches the bounds of the picture the caller writes.
-        let bounds = if image.is_some() { (self.picture)(n).or_else(|| n.visual_bounds()) } else { n.geometric_bounds() };
-        let mut props = self.box_props(bounds);
+        // The rule's box matches the bounds of the picture the caller writes. Brush art can take that
+        // box's center to another artboard than the object's.
+        let own = |b: Rect| (b, b);
+        let boxes = if image.is_some() { (self.picture)(n).or_else(|| n.visual_bounds().map(own)) } else { n.geometric_bounds().map(own) };
+        let mut props = boxes.map(|(b, art)| self.box_props(b, art.center())).unwrap_or_default();
         match &image {
             Some(file) => {
                 props.push(("background-image", format!("url({file})")));
@@ -493,13 +546,12 @@ impl Rules<'_> {
         self.sheet.rules.push(CssRule { id: n.id, selector: format!(".{class}"), props, unsupported: art.unsupported, image });
     }
 
-    /// Position and dimensions of a box (as the options ask), from its artboard's top-left.
-    fn box_props(&self, b: Option<Rect>) -> Props {
+    /// Position and dimensions of a box (as the options ask), from the top-left of the artboard that
+    /// holds `center`, the center of the object's art.
+    fn box_props(&self, b: Rect, center: Point) -> Props {
         let mut p = Props::new();
-        let Some(b) = b else { return p };
         if self.opts.position {
-            let c = b.center();
-            let ab = self.doc.artboard_holding(c, false).and_then(|i| self.doc.artboards.get(i)).or_else(|| self.doc.artboards.first());
+            let ab = self.doc.artboard_holding(center, false).and_then(|i| self.doc.artboards.get(i)).or_else(|| self.doc.artboards.first());
             let origin = ab.map_or(Point::ZERO, |a| Point::new(a.rect.x0, a.rect.y0));
             p.push(("position", "absolute".into()));
             p.push(("left", self.len(b.x0 - origin.x)));
@@ -744,8 +796,12 @@ impl Rules<'_> {
         if t.runs.iter().any(|r| r.style != st) {
             self.warn("type with several character styles is written in its first one");
         }
+        let face = FaceNames::of(&st);
+        if let Some(warning) = &face.warning {
+            self.warn(warning);
+        }
         let len = |v: f64| self.len(v);
-        art.props.extend(font_props(&st, &len));
+        art.props.extend(font_props(&st, &face, &len));
         match &st.fill {
             Paint::Solid { color, .. } => art.props.push(("color", color.to_hex())),
             Paint::None => art.props.push(("color", "transparent".into())),
@@ -885,7 +941,7 @@ mod tests {
 
     fn family(name: &str) -> String {
         let st = CharStyle { font_family: name.into(), ..CharStyle::default() };
-        let p = font_props(&st, &|v| format!("{v}px"));
+        let p = font_props(&st, &FaceNames::of(&st), &|v| format!("{v}px"));
         p.into_iter().find(|(k, _)| *k == "font-family").unwrap().1
     }
 
@@ -896,6 +952,16 @@ mod tests {
         assert!(family("a\"b").starts_with("'a\"b'"));
         assert!(family("a(b").starts_with("'a(b'"));
         assert!(family("Arial").starts_with("Arial,"));
+    }
+
+    /// A word CSS gives a meaning of its own is quoted as a font's name; type that asks for a
+    /// generic family names it bare.
+    #[test]
+    fn font_names_that_are_css_words_are_quoted() {
+        assert_eq!(family_css("serif", false), "'serif'");
+        assert_eq!(family_css("Revert-Layer", false), "'Revert-Layer'");
+        assert_eq!(family("monospace"), "monospace");
+        assert!(family("Initial").starts_with("'Initial',"), "{}", family("Initial"));
     }
 
     /// A viewer does not know an installed font by another spelling of its name: the font's own
@@ -920,7 +986,7 @@ mod tests {
         let mut w = Rules {
             doc: &doc,
             opts: &opts,
-            picture: &Node::visual_bounds,
+            picture: &|_| None,
             sheet: CssSheet::default(),
             seen: HashSet::new(),
             names: HashSet::new(),

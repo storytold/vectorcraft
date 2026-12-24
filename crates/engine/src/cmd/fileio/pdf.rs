@@ -385,6 +385,8 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
     if !check_short && !check_neighbours {
         return (0, false);
     }
+    // As the pages draw the art.
+    let doc = &*doc.without_template_sublayers();
     let trims: Vec<craft_geom::Rect> = match artboards {
         Some(picked) => picked.iter().filter_map(|&i| doc.artboards.get(i)).map(|a| a.rect).collect(),
         None => doc.artboards.iter().map(|a| a.rect).collect(),
@@ -472,11 +474,11 @@ fn paints(n: &Node) -> bool {
 /// What `n` draws on a page, by its visual bounds (strokes included): a group without a clipping
 /// path by the members that draw, and a clip group by the part of them inside its clipping path
 /// together with what the clipping path paints itself ([`clip_paint_drawn`]).
-/// Hidden objects, guides, objects at 0% opacity and paths that paint nothing draw nothing. Art
-/// with a brushed stroke that draws, in `n` or (outside groups) in the objects it holds, art with
-/// an opacity mask, and area type and type on a path are [`Drawn::Unknown`].
+/// Hidden objects, guides, template layers, objects at 0% opacity and paths that paint nothing draw
+/// nothing. Art with a brushed stroke that draws, in `n` or (outside groups) in the objects it
+/// holds, art with an opacity mask, and area type and type on a path are [`Drawn::Unknown`].
 fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
-    if !n.visible || n.is_guide() || n.opacity <= 0.0 || !paints(n) {
+    if !n.visible || n.is_guide() || n.is_template() || n.opacity <= 0.0 || !paints(n) {
         return Drawn::Nothing;
     }
     // An opacity mask decides what shows of the object, and the bounds of area type and type on a
@@ -511,6 +513,9 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
                 Drawn::Nothing => art,
             }
         }
+        // Symbol art that is empty, at any depth of symbols, draws nothing: its instance would
+        // measure as a default square.
+        NodeKind::SymbolInstance { symbol, .. } if symbols.is_empty(symbol) => None,
         _ if vectorcraft_brush::reach_within(n) > 0.0 => return Drawn::Unknown,
         _ => n.visual_bounds_with(symbols),
     };
@@ -603,7 +608,7 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
         if !has_pasteboard_art(&art) {
             return Ok(None);
         }
-        let (mut data, lost) = editor_data(cmd, &art)?;
+        let (mut data, lost) = editor_data(cmd, &art, vectorcraft_eps::AiVersion::Current)?;
         data.editable_pdf = true;
         Ok(Some((data, lost)))
     };
@@ -678,11 +683,13 @@ pub(super) fn encode_carrying(
     encode_carrying_at(cmd, doc, p, None, false, native, |_| private())
 }
 
-/// The editing copy for compatible editors, with any losses reported by its writer.
-pub(super) fn editor_data(cmd: &str, doc: &Document) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
+/// The editing copy for compatible editors in the form of `version`, with any losses reported by
+/// its writer.
+pub(super) fn editor_data(cmd: &str, doc: &Document, version: vectorcraft_eps::AiVersion) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
     let options = vectorcraft_eps::AiEditingOptions {
         title: doc.info_title().to_owned(),
         created: doc.metadata.created.or_else(vectorcraft_doc::metadata::output_time),
+        version,
     };
     vectorcraft_eps::ai_private_data(doc, &options).map_err(|e| bad(cmd, e))
 }

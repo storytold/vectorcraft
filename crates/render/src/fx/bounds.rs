@@ -468,17 +468,11 @@ fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     if let Some(art) = painted_art(symbols, n) {
         let mut b = art.visual_bounds_with(symbols);
         each_brushed_piece(&art, &mut |p| {
-            let brushed = vectorcraft_brush::expand(symbols.document(), p).and_then(|a| a.visual_bounds_with(symbols));
-            b = craft_geom::union_opt(b, brushed);
+            b = craft_geom::union_opt(b, crate::brush_fx::art_bounds(symbols, p));
         });
         return b;
     }
-    let b = shape_bounds(symbols, n);
-    let brushed = vectorcraft_brush::has_brush(n)
-        .then(|| vectorcraft_brush::expand(symbols.document(), n))
-        .flatten()
-        .and_then(|art| art.visual_bounds_with(symbols));
-    let b = craft_geom::union_opt(b, brushed)?;
+    let b = craft_geom::union_opt(shape_bounds(symbols, n), crate::brush_fx::art_bounds(symbols, n))?;
     let pad = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { crate::brush_fx::pad(symbols, n) } else { 0.0 };
     Some(b.inflate(pad, pad))
 }
@@ -1262,13 +1256,7 @@ pub(crate) fn three_d_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Re
                 children.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, pieces(symbols, c)))
             }
             // The art its brushed strokes draw, not the room culling leaves for it.
-            _ => {
-                let brushed = vectorcraft_brush::has_brush(n)
-                    .then(|| vectorcraft_brush::expand(symbols.document(), n))
-                    .flatten()
-                    .and_then(|art| art.visual_bounds_with(symbols));
-                craft_geom::union_opt(cull_bounds(symbols, n), brushed)
-            }
+            _ => craft_geom::union_opt(cull_bounds(symbols, n), crate::brush_fx::art_bounds(symbols, n)),
         }
     }
     let mut art = art.clone();

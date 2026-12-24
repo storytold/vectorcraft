@@ -22,7 +22,7 @@ use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
 use craft_geom::{BezPath, Point, Rect};
 use egui::{Color32, Pos2, Response, Vec2};
-use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 use vectorcraft_engine::DocState;
 use vectorcraft_pdf::TilingPage;
 use vectorcraft_plugins::overlay::Overlay as PluginOverlay;
@@ -261,10 +261,19 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
     }
     if slices_gate {
         // How far the auto slices reach follows what the art draws, which can change without a
-        // document revision: with the fonts, the hyphenation exceptions, the plug-ins and stroke
-        // trimming, and when a placed file is read.
-        let inputs = (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision());
-        let layout = cached(&mut app.canvas.slices, (key, inputs), || vectorcraft_render::encode::slice_layout(&st.doc));
+        // document revision.
+        let inputs = [
+            vectorcraft_render::effects::stroke::trim_key(),
+            vectorcraft_render::effects::plugin_revision(),
+            vectorcraft_text::shared_layout_inputs(),
+            vectorcraft_doc::placed_document::reads_revision(),
+        ];
+        let interaction = st.interaction.is_some();
+        let layout = cached(&mut app.canvas.slices, crate::SliceKey { doc: key, inputs, interaction }, || {
+            // Plug-in effects are measured as the canvas draws them: a deferred one by its input art.
+            let reach = || slice_reach(&mut app.canvas.slice_reach, st.uid, &st.doc, inputs, interaction);
+            st.doc.slice_layout(|_| st.plugin_effects.view(reach))
+        });
         // A single explicit slice needs only one membership check. For multiple slices, index the
         // selection once rather than scanning it separately for each slice (auto slices have no id).
         let selected = layout
@@ -360,6 +369,54 @@ fn cached<K: PartialEq, T>(slot: &mut Option<(K, Arc<T>)>, key: K, make: impl Fn
     let v = Arc::new(make());
     *slot = Some((key, v.clone()));
     v
+}
+
+/// The art that the auto slices of `doc` cover, brush art and effects included
+/// ([`crate::SliceReach`]), measured again when `doc` or `inputs` changed. During an `interaction`
+/// they reach as far past the art by its stroke widths ([`shown_art_bounds`]) as when last measured
+/// for the document `uid`. They are measured again when nothing was, or when they did not hold that art.
+fn slice_reach(kept: &mut Option<crate::SliceReach>, uid: u64, doc: &Arc<Document>, inputs: [u64; 4], interaction: bool) -> Option<Rect> {
+    let last = kept.as_ref().filter(|k| k.uid == uid);
+    if let Some(k) = last
+        && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(doc))
+        && k.inputs == inputs
+    {
+        return k.reach;
+    }
+    let art = shown_art_bounds(doc);
+    if interaction && let Some((was, reach, now)) = last.and_then(|k| Some((k.art?, k.reach?, art?))) {
+        // An effect can draw art away from its object: the reach then does not move with the art.
+        let room = reach.inflate(1e-3, 1e-3);
+        if room.union(was) == room {
+            return Some(Rect::new(
+                reach.x0 + (now.x0 - was.x0),
+                reach.y0 + (now.y0 - was.y0),
+                reach.x1 + (now.x1 - was.x1),
+                reach.y1 + (now.y1 - was.y1),
+            ));
+        }
+    }
+    let reach = vectorcraft_render::encode::slice_reach(doc);
+    *kept = Some(crate::SliceReach { uid, doc: Arc::downgrade(doc), inputs, art, reach });
+    reach
+}
+
+/// The bounds of the art of `doc` by its stroke widths, without effects and brush art, which take
+/// longer to measure, and without the paint of the layers and groups that hold it. Hidden objects,
+/// guides, template layers and the opacity-mask or symbol editing layer are left out.
+fn shown_art_bounds(doc: &Document) -> Option<Rect> {
+    fn shown(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+        if !n.visible || n.is_guide() || n.is_template() {
+            return None;
+        }
+        if matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && !n.clips() {
+            return n.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c, symbols)));
+        }
+        n.visual_bounds_with(symbols)
+    }
+    let doc = doc.without_edit_modes();
+    let symbols = doc.symbol_boxes();
+    doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, shown(l, &symbols)))
 }
 
 /// The text objects in `layers`, depth first in paint order, leaving out hidden objects and what

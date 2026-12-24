@@ -60,6 +60,7 @@ mod import_profile;
 pub use import_profile::is_cmyk_profile_note;
 mod import_scan;
 mod import_shading;
+mod import_syllables;
 mod import_text;
 mod lab_spot;
 mod linearize;

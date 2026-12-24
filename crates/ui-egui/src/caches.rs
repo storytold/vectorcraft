@@ -130,6 +130,8 @@ pub struct CanvasCache {
     /// The slices as laid out for the document revision and what the art draws with from outside
     /// the document: the canvas draws them every frame.
     pub slices: Option<SliceCache>,
+    /// The art the auto slices of [`Self::slices`] cover, brush art and effects included.
+    pub slice_reach: Option<SliceReach>,
     /// The print tiling's pages for the document revision, PPD file stamp and stroke trimming key (View → Show Print Tiling).
     pub print_tiling: Option<PrintTilingCache>,
     /// When the cached tiling last failed, for bounded retries of an unchanged PPD.
@@ -431,11 +433,35 @@ pub struct PlacedKey {
     pub before: (u64, u64),
 }
 
-/// [`CanvasCache::slices`]: the layout of the slices of (document uid, revision), for what its art
-/// draws with from outside the document: the fonts, hyphenation exceptions, plug-ins and stroke
-/// trimming ([`vectorcraft_doc::hit::live_inputs`]), and the placed files read
-/// ([`vectorcraft_doc::placed_document::reads_revision`]).
-pub type SliceCache = (((u64, u64), (u64, u64)), std::sync::Arc<Vec<vectorcraft_doc::SliceArea>>);
+/// What [`SliceCache`] was laid out for.
+#[derive(Clone, Copy, PartialEq)]
+pub struct SliceKey {
+    /// The document's uid and revision.
+    pub doc: (u64, u64),
+    /// [`SliceReach::inputs`].
+    pub inputs: [u64; 4],
+    /// Whether an interaction was running.
+    pub interaction: bool,
+}
+
+/// [`CanvasCache::slice_reach`]: [`vectorcraft_render::encode::slice_reach`] of a document, which
+/// measures all of its art. A selection change keeps it, and an interaction, whose every step is a
+/// new document, measures it again when it ends; its steps measure only when nothing was measured
+/// before it or when the reach did not hold the art.
+pub struct SliceReach {
+    pub uid: u64,
+    pub doc: std::sync::Weak<vectorcraft_doc::Document>,
+    /// What it was measured with besides the document: the stroke trimming
+    /// ([`vectorcraft_render::effects::stroke::trim_key`]), the plug-ins, the fonts and the placed
+    /// files read.
+    pub inputs: [u64; 4],
+    /// The art shown at the time by its stroke widths, without effects and brush art.
+    pub art: Option<craft_geom::Rect>,
+    pub reach: Option<craft_geom::Rect>,
+}
+
+/// [`CanvasCache::slices`]: the layout of the slices.
+pub type SliceCache = (SliceKey, std::sync::Arc<Vec<vectorcraft_doc::SliceArea>>);
 
 /// [`CanvasCache::live_paint_gaps`]: the gap lines of the selected Live Paint groups of (document
 /// uid, revision).

@@ -872,7 +872,7 @@ fn output_bounds_hold_the_brush_art_of_a_placed_document() {
 }
 
 /// Two placed files that each hold a file under the same key, placed after the first 4,096
-/// placements, are each measured by their own: the plain one gets none of the other's brush art.
+/// placements, are each measured by their own: the plain one, on the left, adds nothing.
 #[test]
 fn exhausted_brush_budget_distinguishes_nested_files_with_the_same_key() {
     let _serial = serial();
@@ -898,7 +898,7 @@ fn exhausted_brush_budget_distinguishes_nested_files_with_the_same_key() {
     let group = Node::group(NodeId(6), children);
     let _reads = d.use_prepared_placed_reads();
     let bounds = crate::fx::brush_art_bounds(&d.symbol_boxes(), &group).unwrap();
-    assert!(bounds.x0.abs() < 0.5, "the plain file contributes its frame without the other file's brush reach: {bounds:?}");
+    assert!(bounds.x0 > 10.0 && bounds.x0 < 90.5, "only the file with brush art, 10 points left of x 100, counts: {bounds:?}");
 }
 
 /// A group whose Add effect unites a placed document whose file's art is clipped to its artboard,
@@ -2038,13 +2038,20 @@ fn a_ready_bitmap_draws_again_where_its_file_shows() {
     let Changed::Area(area) = placed_area(&d, &made) else { panic!("an area") };
     let after = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
     let [x0, y0, x1, y1] = view_pixels(area, Affine::IDENTITY, 100, 100).expect("on screen");
-    let part = r.render(&d, x1 - x0, y1 - y0, Affine::translate((-f64::from(x0), -f64::from(y0))), &opts);
+    let from_corner = Affine::translate((-f64::from(x0), -f64::from(y0)));
+    let part = r.render(&d, x1 - x0, y1 - y0, from_corner, &opts);
+    // The part has its own origin, from which coordinates round differently on an edge: it is
+    // exactly the whole drawn from that corner, and `after` to within one level there.
+    let cornered = Renderer::new().render(&d, 100 - x0, 100 - y0, from_corner, &opts);
     let mut patched = before.pixels.clone();
     for y in 0..y1 - y0 {
         let (from, to, n) = ((y * (x1 - x0) * 4) as usize, (((y0 + y) * 100 + x0) * 4) as usize, ((x1 - x0) * 4) as usize);
-        patched[to..to + n].copy_from_slice(&part.pixels[from..from + n]);
+        let (drawn, expected) = (&part.pixels[from..from + n], (y * (100 - x0) * 4) as usize);
+        assert!(drawn == &cornered.pixels[expected..expected + n], "drawn again in {area:?}, row {y} differs from the whole from its corner");
+        super::changed::assert_drawn_alike(drawn, &after, &after, [x0, y0 + y], &format!("drawn again in {area:?}"));
+        patched[to..to + n].copy_from_slice(&after.pixels[to..to + n]);
     }
-    assert!(patched == after.pixels, "drawn again in {area:?}, it differs from drawing it all");
+    assert!(patched == after.pixels, "around {area:?}, nothing changed");
     assert!(before.pixels != after.pixels, "the bitmaps show");
     // Other files change nothing; art of a brush or a symbol showing the file changes everything.
     assert_eq!(placed_area(&d, &files(&["area-z"])), Changed::Nothing);

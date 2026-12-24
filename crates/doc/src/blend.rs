@@ -7707,31 +7707,55 @@ fn step_position(spec: &BlendSpec, railed: bool, j: usize, n: usize) -> (f64, f6
 /// The steps are not placed on the spine, and their objects keep the ids of the objects of the keys
 /// they are made from ([`Lerp::step`]). A pair without hidden objects gives none: its steps draw
 /// only what its keys show.
-pub fn blend_steps_from_hidden(keys: &[Arc<Node>], spec: &BlendSpec, mut each: impl FnMut(Node)) {
-    // Whether each key holds a hidden object, and type that can overflow.
-    let (hides, flows): (Vec<bool>, Vec<bool>) = keys
+pub fn blend_steps_from_hidden(keys: &[Arc<Node>], spec: &BlendSpec, each: impl FnMut(Node)) {
+    blend_steps_from_undrawn(keys, spec, |n| !n.visible, |_| false, each);
+}
+
+/// [`blend_steps_from_hidden`] for the pairs of keys that hold an object `undrawn` picks, such as one
+/// at 0% opacity: its steps draw above 0% next to a key that is not. A pair without one that holds an
+/// object `drawn` picks gives only the first and the last step for each combination of its keys, with
+/// area type or type on a path too: the steps between them interpolate the strokes and shapes of
+/// these, but a run can fit in one of them only.
+pub fn blend_steps_from_undrawn(
+    keys: &[Arc<Node>],
+    spec: &BlendSpec,
+    undrawn: impl Fn(&Node) -> bool,
+    drawn: impl Fn(&Node) -> bool,
+    mut each: impl FnMut(Node),
+) {
+    /// What a key holds.
+    #[derive(Default)]
+    struct Holds {
+        undrawn: bool,
+        drawn: bool,
+        /// Type that can overflow.
+        flows: bool,
+    }
+    let holds: Vec<Holds> = keys
         .iter()
         .map(|key| {
-            let (mut hidden, mut flows) = (false, false);
+            let mut holds = Holds::default();
             key.walk(&mut |n| {
-                hidden |= !n.visible;
-                flows |= matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, crate::TextKind::Point));
+                holds.undrawn |= undrawn(n);
+                holds.drawn |= drawn(n);
+                holds.flows |= matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, crate::TextKind::Point));
             });
-            (hidden, flows)
+            holds
         })
-        .unzip();
-    if keys.len() < 2 || !hides.contains(&true) {
+        .collect();
+    if keys.len() < 2 || !holds.iter().any(|h| h.undrawn || h.drawn) {
         return;
     }
     let CountedBlend { rail, steps, mut pairs } = CountedBlend::new(keys, spec);
     let stored = stored_matches(keys, spec);
-    for (i, (pair, hides)) in keys.windows(2).zip(hides.windows(2)).enumerate() {
+    for (i, (pair, holds)) in keys.windows(2).zip(holds.windows(2)).enumerate() {
         let n = steps.get(i).copied().unwrap_or(0);
         let [a, b] = pair else { continue };
-        if n == 0 || !hides.contains(&true) {
+        let undrawn = holds.iter().any(|h| h.undrawn);
+        if n == 0 || !undrawn && !holds.iter().any(|h| h.drawn) {
             continue;
         }
-        let every = flows.iter().skip(i).take(2).any(|f| *f);
+        let every = undrawn && holds.iter().any(|h| h.flows);
         let mut lerp = pairs.remove(&i);
         // The keys that step `j` copies from; `None` past the ends.
         let sides = |j: usize| {
@@ -7819,6 +7843,31 @@ mod tests {
         let shown = frames(steps_from_hidden(&keys, &spec));
         assert_eq!(shown.len(), 9);
         assert_eq!(shown, frames(blend_expand(&keys, &spec).into_iter().filter(|s| s.id == NodeId(0)).collect()));
+    }
+
+    /// Area type picked as drawn gives the first and the last step nearer each key, however many
+    /// steps the blend has; area type picked as undrawn gives every step.
+    #[test]
+    fn steps_from_drawn_area_type_are_the_outer_ones() {
+        let key = |id, width| {
+            let mut t = crate::TextObject::point(Point::ZERO, "Hi", crate::CharStyle::default());
+            t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, width, 20.0)) };
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        let keys = [key(1, 10.0), key(2, 110.0)];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(9), ..Default::default() };
+        let widths = |undrawn: bool, drawn: bool| -> Vec<f64> {
+            let mut out = vec![];
+            let each = |s: Node| {
+                let NodeKind::Text(t) = &s.kind else { panic!("a type step") };
+                out.push(t.area_frame().unwrap().bounds().unwrap().width().round());
+            };
+            blend_steps_from_undrawn(&keys, &spec, |_| undrawn, |_| drawn, each);
+            out
+        };
+        assert_eq!(widths(false, true), [20.0, 50.0, 60.0, 100.0]);
+        assert_eq!(widths(true, true).len(), 9);
+        assert!(widths(false, false).is_empty());
     }
 
     #[test]
