@@ -64,6 +64,9 @@ const MAX_STEPS: usize = 1000;
 /// The most objects (keys and steps) one blend may lay out to be read live; more keep their
 /// drawn steps.
 pub(crate) const MAX_BLEND_OBJECTS: usize = 5_000;
+
+/// How many objects [`keep_rescaled_steps`] lays out for the symbols of a document.
+pub(crate) const MAX_RESCALED_OBJECTS: usize = 500_000;
 /// How far (pt) a step laid out here may be from where the file draws it.
 const PLACE_TOLERANCE: f64 = 0.5;
 /// How far a step's colour (each channel, 0 to 1) may be from the drawn one.
@@ -173,29 +176,56 @@ pub(crate) fn same_steps_scaled(blend: &NodeKind, k: f64) -> bool {
 
 /// Make each live blend in `n` (opacity masks included) that would make another number of steps when
 /// it is drawn `k` times as large ([`same_steps_scaled`]) a group of the steps it makes now, each
-/// copied by `reid`. Whether there is one. Only the objects on the way to a blend are copied.
-pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, reid: &mut dyn FnMut(&Node) -> Node) -> bool {
+/// copied by `reid`; its keys keep their ids. Whether there is one. A blend that would lay out more
+/// objects than are `left` stays live, with all it holds: the steps of blends in keys are blends
+/// again. Only the objects on the way to a blend are copied.
+pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, left: &mut usize, reid: &mut dyn FnMut(&Node) -> Node) -> bool {
     let mut blends = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| blends |= matches!(c.kind, NodeKind::Blend { .. }));
     if !blends || !(k.is_finite() && k > 0.0) {
         return false;
     }
     let n = Arc::make_mut(n);
-    let steps = match &n.kind {
-        NodeKind::Blend { children, spec } if !same_steps_scaled(&n.kind, k) => Some(blend_expand(children, spec)),
-        _ => None,
-    };
-    let mut kept = steps.is_some();
-    if let Some(steps) = steps {
-        n.kind = NodeKind::Group { children: steps.iter().map(|s| Arc::new(reid(s))).collect(), clip: false };
-    }
+    let mut kept = false;
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        kept |= keep_rescaled_steps(&mut mask.art, k, reid);
+        kept |= keep_rescaled_steps(&mut mask.art, k, left, reid);
+    }
+    if let NodeKind::Blend { children: keys, spec } = &n.kind
+        && !same_steps_scaled(&n.kind, k)
+    {
+        let counts = blend_steps(keys, spec);
+        let sizes: Vec<usize> = keys.iter().map(|key| key.count_with_masks()).collect();
+        // A step holds no more objects than the keys on both sides of it.
+        let between = sizes.windows(2).zip(&counts).map(|(pair, &steps)| steps.saturating_mul(pair.iter().sum()));
+        let cost = sizes.iter().copied().chain(between).fold(0, usize::saturating_add);
+        if !spend_from(left, cost) {
+            return kept;
+        }
+        // The keys' places among the steps.
+        let mut next = 0usize;
+        let places: HashSet<usize> = (0..keys.len())
+            .map(|i| {
+                let at = next;
+                next = at.saturating_add(1).saturating_add(counts.get(i).copied().unwrap_or(0));
+                at
+            })
+            .collect();
+        let step = |(i, s): (usize, Node)| Arc::new(if places.contains(&i) { s } else { reid(&s) });
+        let children = blend_expand(keys, spec).into_iter().enumerate().map(step).collect();
+        n.kind = NodeKind::Group { children, clip: false };
+        kept = true;
     }
     for c in n.children_mut().into_iter().flatten() {
-        kept |= keep_rescaled_steps(c, k, reid);
+        kept |= keep_rescaled_steps(c, k, left, reid);
     }
     kept
+}
+
+/// Takes `cost` from `left`, where it is there.
+fn spend_from(left: &mut usize, cost: usize) -> bool {
+    let rest = left.checked_sub(cost);
+    *left = rest.unwrap_or(*left);
+    rest.is_some()
 }
 
 /// The keys' ids in a blend's record `words`, in its order; `None` when they aren't there.
@@ -1818,12 +1848,18 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
 }
 
 /// Are the objects `laid` that overlap painted in the order of their numbers in `order`? Each pair
-/// painted the other way takes one from `pairs`; past them, the order isn't kept.
+/// painted the other way takes one from `pairs`; past them, the order isn't kept. An object that holds
+/// a symbol instance counts as over every other: the symbol's art isn't at hand to measure.
 fn keeps_order(laid: &[Drawn], order: &[usize], pairs: &Cell<usize>) -> bool {
     if order.is_sorted() {
         return true;
     }
-    let placed: Vec<(usize, Option<craft_geom::Rect>)> = order.iter().map(|&i| (i, laid.get(i).and_then(|l| l.node.visual_bounds()))).collect();
+    let bounds = |n: &Node| {
+        let mut instances = false;
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+        if instances { None } else { n.visual_bounds() }
+    };
+    let placed: Vec<(usize, Option<craft_geom::Rect>)> = order.iter().map(|&i| (i, laid.get(i).and_then(|l| bounds(l.node)))).collect();
     let apart = |a: Option<craft_geom::Rect>, b: Option<craft_geom::Rect>| {
         a.zip(b).is_some_and(|(a, b)| a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0)
     };
@@ -2341,6 +2377,65 @@ mod tests {
             drawn.reverse();
             assert_eq!(drawn_alike(&laid, &drawn), alike, "{what}, the other way");
         }
+        // The art of a symbol can reach farther than the box its instance has without it.
+        let instance = |x: f64| {
+            let xf = kurbo::Affine::translate((1_000.0 + x, 50.0));
+            Node::new(NodeId(100), NodeKind::SymbolInstance { symbol: "Wide".into(), xf })
+        };
+        let laid = [instance(0.0), instance(300.0)];
+        let mut drawn = laid.clone();
+        assert!(drawn_alike(&laid, &drawn), "instances");
+        drawn.reverse();
+        assert!(!drawn_alike(&laid, &drawn), "instances, the other way");
+    }
+
+    /// The steps a blend keeps have its keys under their ids, and are laid out only while the objects
+    /// they hold are left: the blend in a key is laid out again in each step.
+    #[test]
+    fn rescaled_steps_keep_their_keys_and_a_limit() {
+        let blend = |id: u64, spacing: BlendSpacing, keys: [Arc<Node>; 2]| {
+            let spec = BlendSpec { spacing, ..BlendSpec::default() };
+            Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) }))
+        };
+        let key = |id: u64, x: f64, c: Color| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 20.0, 20.0));
+            Arc::new(Node::path(NodeId(id), path, vectorcraft_doc::Appearance::basic(Paint::solid(c), Paint::None, 0.0)))
+        };
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let simple = blend(10, BlendSpacing::SmoothColor, [key(1, 0.0, red), key(2, 20.0, blue)]);
+        let NodeKind::Blend { children, spec } = &simple.kind else { panic!("a blend") };
+        let steps = blend_steps(children, spec)[0];
+        assert!(steps > 0 && !same_steps_scaled(&simple.kind, 0.1), "{steps}");
+        let run = |n: &Arc<Node>, mut left: usize| {
+            let (mut n, mut next) = (n.clone(), 1_000u64);
+            let kept = keep_rescaled_steps(&mut n, 0.1, &mut left, &mut |s| {
+                next += 1;
+                Node { id: NodeId(next), ..s.clone() }
+            });
+            (n, kept, left)
+        };
+        // The keys, and for each step the objects of the two keys beside it.
+        let cost = 2 + 2 * steps;
+        let (n, kept, left) = run(&simple, cost);
+        let ids: Vec<u64> = n.children().expect("steps").iter().map(|s| s.id.0).collect();
+        assert_eq!((ids.len(), ids[0], ids[steps + 1]), (steps + 2, 1, 2), "{ids:?}");
+        assert!(ids[1..=steps].iter().all(|id| *id > 1_000), "{ids:?}");
+        assert_eq!((kept, left), (true, 0));
+        let (n, kept, left) = run(&simple, cost - 1);
+        assert!(matches!(n.kind, NodeKind::Blend { .. }) && !kept, "one object short");
+        assert_eq!(left, cost - 1);
+
+        // Blends in the keys of a blend, laid out while there is room.
+        let inner = |id: u64, x: f64| {
+            let keys = [key(id, x, red), key(id + 1, x + 20.0, blue)];
+            Arc::new(Node::group(NodeId(id + 3), vec![blend(id + 2, BlendSpacing::SmoothColor, keys)]))
+        };
+        let nested = blend(10, BlendSpacing::Distance(0.05), [inner(20, 0.0), inner(30, 4.0)]);
+        assert!(!same_steps_scaled(&nested.kind, 0.1));
+        let limit = 2_000;
+        let (n, kept, left) = run(&nested, limit);
+        assert!(kept && matches!(n.kind, NodeKind::Group { .. }), "the outer blend has room");
+        assert!(n.count_with_masks() <= limit + nested.count_with_masks(), "{left} left");
     }
 
     /// In a blend with type, the outline of every step is compared, however many steps there are and

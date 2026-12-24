@@ -939,9 +939,10 @@ fn use_symbols(
         LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas_scale, boards, trim.and_then(|t| t.sizes.as_deref())),
     };
     if let Some(k) = k {
+        let mut left = ai::MAX_RESCALED_OBJECTS;
         for symbol in &mut symbols {
             // The art takes new ids below.
-            blends_drawn |= ai::keep_rescaled_steps(&mut symbol.art, k, &mut Node::clone);
+            blends_drawn |= ai::keep_rescaled_steps(&mut symbol.art, k, &mut left, &mut Node::clone);
         }
         scale_symbol_art(&mut symbols, k);
     }
