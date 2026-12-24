@@ -3111,7 +3111,8 @@ fn flatten_expanded_with(
     note_regions: Option<&[Rect]>,
 ) -> Result<Option<Document>> {
     // Template layers are not written, but regions made from one and the objects around it would be.
-    let doc = &*doc.without_template_layers();
+    // The symbol boxes that place other art stay, since the flattened document is written.
+    let doc = &*doc.without_template_layers_for_output();
     let outlining = o.text_to_outlines || o.strokes_to_outlines || !o.preserve_overprints;
     let needs_flatten = outlining
         || doc.layers.iter().any(|l| {
