@@ -951,9 +951,10 @@ pub(crate) fn end_point(cx: &ToolContext, (id, si, at_first): (NodeId, usize, bo
     end.map(|a| a.p)
 }
 
-/// Where the anchor that a press at `raw`, which the snap puts at `snapped`, takes is, within `tol`: a
-/// path end ([`end_under`]), with Alt an anchor the Anchor Point tool converts ([`alt_converts`]),
-/// before the ends while no path is drawn (`active`), or while none is drawn a point of a selected
+/// Where the anchor that a press at `raw`, which the snap puts at `snapped`, takes is, within `tol`, in
+/// the order the press looks: the first anchor of the path being drawn (`active`), which closes it;
+/// with Alt an anchor the Anchor Point tool converts, or none when it takes a handle end or a segment
+/// ([`alt_converts`]); a path end ([`end_under`]); or while no path is drawn a point of a selected
 /// blend's spine ([`spine_click`]) or an anchor Auto Add/Delete deletes ([`auto_add_delete`]).
 fn anchor_under(
     cx: &ToolContext,
@@ -963,15 +964,22 @@ fn anchor_under(
     tol: f64,
 ) -> Option<Point> {
     let at = |(id, si, ai)| crate::drawn::anchor(cx.doc, id, si, ai).map(|a| a.p);
-    let converted = m.alt.then(|| crate::draw2::anchor_in(cx, shown_anchor_owners(cx), raw, cx.point_tol())).flatten().and_then(at);
-    if active.is_none() && converted.is_some() {
-        return converted;
+    if let Some((id, si, first, last, _)) = active {
+        let closing_end = last_anchor(cx, id, Some(si)).filter(|(_, ai)| *ai > 0).map(|_| first);
+        if pick_endpoint(closing_end, last, raw, tol, Endpoint::First) == Some(Endpoint::First) {
+            return Some(first);
+        }
+    }
+    if alt_converts(cx, raw, m) {
+        let point = cx.point_tol();
+        let anchor = || crate::draw2::anchor_in(cx, shown_anchor_owners(cx), raw, point).and_then(at);
+        return if hit_handle_over(cx, raw, point, || shown_anchor_owners(cx)).is_some() { None } else { anchor() };
     }
     if let Some(end) = [raw, snapped].into_iter().find_map(|at| end_under(cx, active, at, tol)) {
         return Some(end);
     }
     if active.is_some() {
-        return converted;
+        return None;
     }
     for (_, spine) in crate::direct::selected_spines(cx) {
         if let Some((_, _, a)) = spine.anchors().find(|(_, _, a)| a.p.distance(snapped) <= tol) {

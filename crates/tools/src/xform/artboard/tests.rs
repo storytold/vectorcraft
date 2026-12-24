@@ -372,6 +372,47 @@ fn an_artboard_on_whole_pixels_shows_the_guides_of_what_it_lines_up_with() {
     }
 }
 
+/// An artboard resized to less than 1 pt is 1 pt wide from its left edge, so its right edge does not
+/// lie where the resize put it: a guide shows for the left edge dragged to another artboard's edge,
+/// but not for the right one, with Snap to Pixel on or off.
+#[test]
+fn an_artboard_at_its_smallest_size_shows_the_guides_of_edges_that_stay_put() {
+    let (s, p) = (Selection::default(), paint());
+    for snap_to_pixel in [true, false] {
+        for (rect, from, x, shown) in
+            [(Rect::new(600.4, 0.0, 800.4, 100.0), 800.4, 600.4, false), (Rect::new(400.0, 0.0, 601.4, 100.0), 400.0, 601.0, true)]
+        {
+            let mut d = two_boards();
+            d.artboards[0].rect = Rect::new(0.0, 300.0, 601.0, 500.0);
+            d.artboards[1].rect = rect;
+            let c = ToolContext { snap_to_pixel, smart_guides: true, ..cx(&d, &s, &p) };
+            let mut t = ArtboardTool { active: 1, ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, from, 50.0));
+            let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 601.2, 50.0)));
+            let there = |o: &Overlay| match o {
+                Overlay::Line { a, b, .. } => a.x == b.x && (a.x - 601.0).abs() < 1e-6,
+                Overlay::Label { p, .. } => (p.x - 601.0).abs() < 1e-6,
+                _ => false,
+            };
+            assert_eq!(t.guides.iter().any(there), shown, "snap_to_pixel={snap_to_pixel} {rect:?}: {:?}", t.guides);
+            let is = |key: &str, want: f64| (v[key].as_f64().unwrap() - want).abs() < 1e-9;
+            assert!(is("x", x) && is("width", 1.0), "snap_to_pixel={snap_to_pixel}: {v}");
+        }
+        // The bottom right corner: 1 pt high, its right edge still on the other artboard's edge.
+        let mut d = two_boards();
+        d.artboards[0].rect = Rect::new(0.0, 300.0, 700.0, 500.0);
+        d.artboards[1].rect = Rect::new(600.0, 0.4, 800.0, 100.4);
+        let c = ToolContext { snap_to_pixel, smart_guides: true, ..cx(&d, &s, &p) };
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 800.0, 100.4));
+        let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 700.2, 1.0)));
+        assert!((v["height"].as_f64().unwrap() - 1.0).abs() < 1e-9, "{v}");
+        let upright = t.guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if (a.x - 700.0).abs() < 1e-6 && (b.x - 700.0).abs() < 1e-6));
+        let label = t.guides.iter().any(|o| matches!(o, Overlay::Label { p, .. } if p.distance(Point::new(700.0, 1.4)) < 1e-6));
+        assert!(upright && label, "snap_to_pixel={snap_to_pixel}: {:?}", t.guides);
+    }
+}
+
 /// Artboards moved together leave each other's old places out of the Smart Guides targets, with Snap
 /// to Pixel on or off: the first one dragged to where the second one was neither snaps there nor shows
 /// its guides. A copy leaves both originals, so it does.

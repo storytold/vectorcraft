@@ -505,6 +505,13 @@ fn keep_min_side(r: Rect, anchor: Point) -> Rect {
     (Affine::translate(anchor.to_vec2()) * Affine::scale(k) * Affine::translate(-anchor.to_vec2())).transform_rect_bbox(r)
 }
 
+/// `r` with each side at least [`MIN_SIDE`], as `artboard.setProps` lengthens a shorter one: from the
+/// top left.
+fn lengthen_short_sides(r: Rect) -> Rect {
+    let end = |start: f64, end: f64| if end - start < MIN_SIDE { start + MIN_SIDE } else { end };
+    Rect::new(r.x0, r.y0, end(r.x0, r.x1), end(r.y0, r.y1))
+}
+
 /// Where the bleed edge lies beyond a handle, along the axes the handle moves.
 fn bleed_offset(cx: &ToolContext, rect: Rect, handle: Handle) -> Vec2 {
     let d = handle.pos(cx.doc.setup.bleed_rect(rect)) - handle.pos(rect);
@@ -630,18 +637,32 @@ impl ArtboardTool {
         Some(vec![Action::Exec(id.into(), v), Action::Notify("created".into())])
     }
 
-    /// Retain grid feedback only for edges that remain snapped after applying the artboard's minimum size.
-    fn keep_proportional_minimum(&mut self, cx: &ToolContext, rect: Rect, origin: Point) -> Rect {
-        let minimum = keep_min_side(rect, origin);
-        if minimum != rect {
-            let tolerance = cx.grid_step() * 1e-8;
-            self.guides.retain(|guide| {
-                let Overlay::GridSnapGuide { a, b, .. } = guide else { return true };
-                let (at, edges) = if a.x == b.x { (a.x, [minimum.x0, minimum.x1]) } else { (a.y, [minimum.y0, minimum.y1]) };
-                edges.into_iter().any(|edge| (at - edge).abs() <= tolerance)
-            });
+    /// A resize by `handle` came to `scaled`, and the artboard's smallest size makes it `landed`: keep
+    /// only the guides that hold there, the lines and gridline marks an edge of the artboard or of its
+    /// bleed lies on, with their "align" label moved along with `handle`, and the label of a point on
+    /// the edges that `handle` moves.
+    fn keep_guides_on(&mut self, cx: &ToolContext, handle: Handle, scaled: Rect, landed: Rect) {
+        if scaled == landed {
+            return;
         }
-        minimum
+        let bleed = cx.doc.setup.bleed_rect(landed);
+        let on = |edges: [f64; 4], at: f64, slack: f64| edges.into_iter().any(|edge| (at - edge).abs() <= slack);
+        let on_x = |x, slack| (scaled.x0, scaled.x1) == (landed.x0, landed.x1) || on([landed.x0, landed.x1, bleed.x0, bleed.x1], x, slack);
+        let on_y = |y, slack| (scaled.y0, scaled.y1) == (landed.y0, landed.y1) || on([landed.y0, landed.y1, bleed.y0, bleed.y1], y, slack);
+        let line = |a: &Point, b: &Point, slack| if a.x == b.x { on_x(a.x, slack) } else { on_y(a.y, slack) };
+        let (moves_x, moves_y) = handle.axes();
+        let shift = handle.pos(landed) - handle.pos(scaled);
+        let lined_up = self.guides.iter().any(|guide| matches!(guide, Overlay::Line { a, b, .. } if line(a, b, PIXEL_ALIGNED)));
+        self.guides.retain_mut(|guide| match guide {
+            Overlay::GridSnapGuide { a, b, .. } => line(a, b, cx.grid_step() * 1e-8),
+            Overlay::Line { a, b, .. } => line(a, b, PIXEL_ALIGNED),
+            Overlay::Label { p, text, .. } if text == "align" => {
+                *p += shift;
+                lined_up
+            }
+            Overlay::Label { p, .. } => (!moves_x || on_x(p.x, PIXEL_ALIGNED)) && (!moves_y || on_y(p.y, PIXEL_ALIGNED)),
+            _ => false,
+        });
     }
 }
 
@@ -779,20 +800,22 @@ impl Tool for ArtboardTool {
                     let h = self.snap_handle(cx, p + grab, bleed_offset(cx, rect, handle));
                     scale_for_drag(rect, handle, h, proportional, m.alt)
                 };
-                let mut nr = scale.transform_rect_bbox(rect);
+                let scaled = scale.transform_rect_bbox(rect);
+                let mut nr = scaled;
                 if proportional {
                     let origin = if m.alt { rect.center() } else { handle.opposite().pos(rect) };
-                    nr = self.keep_proportional_minimum(cx, nr, origin);
+                    nr = keep_min_side(nr, origin);
                 }
-                // The guides of a size on whole pixels; the smallest size may lie between them.
+                nr = lengthen_short_sides(nr);
+                // The guides of a size on whole pixels.
                 if cx.snaps_to_pixel(PixelOp::Scaling) {
-                    let kept = nr == scale.transform_rect_bbox(rect);
-                    let guides = self.targets.as_ref().filter(|_| cx.smart_guides && kept).map(|t| {
+                    let guides = self.targets.as_ref().filter(|_| cx.smart_guides).map(|t| {
                         let bounds = OrientedBox { rect, angle: 0.0 };
                         snap_resize(cx, (&t.of(cx).on_pixels(), PIXEL_ALIGNED), &bounds, handle, scale, proportional, m.alt).1
                     });
                     self.guides = guides.unwrap_or_default();
                 }
+                self.keep_guides_on(cx, handle, scaled, nr);
                 self.preview = Some(nr);
                 let mut v = rect_json(index, nr);
                 if self.scale_art {
