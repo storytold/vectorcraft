@@ -129,20 +129,28 @@ impl<'a> Values<'a> {
     }
 }
 
+/// Whether `flag` of `step`, a step of `actionSet.read`'s answer, is there and true.
+fn set(step: &Value, flag: &str) -> bool {
+    step.get(flag).and_then(Value::as_bool) == Some(true)
+}
+
+/// Whether `step`, a step of `actionSet.read`'s answer recorded with or without values, opens its
+/// dialog during playback (`showDialog`). Change Case has no dialog to open, and its published source
+/// writes the flag on every step, so there it says nothing.
+pub(super) fn opens_dialog(step: &Value) -> bool {
+    set(step, "showDialog") && step.get("name").and_then(Value::as_str) != Some(CHANGE_CASE)
+}
+
 /// The step that `step`, a step of `actionSet.read`'s answer that was recorded with values, stands
 /// for, if it is one of those the module describes. `menu_label` gives the command a menu item's
-/// label stands for, and `may_run` tells whether a menu item's command may be a step. A step that opens
-/// its dialog during playback (`showDialog`) stands for nothing: its command would run with the
-/// recorded values without asking. Change Case has no dialog to open, and its published source writes
-/// the flag on every step, so there it says nothing.
+/// label stands for, and `may_run` tells whether a menu item's command may be a step.
 pub(super) fn recorded_step(step: &Value, menu_label: impl Fn(&str) -> Option<&'static str>, may_run: impl Fn(&str) -> bool) -> Option<ActionStep> {
-    let set = |flag: &str| step.get(flag).and_then(Value::as_bool) == Some(true);
     let name = step.get("name").and_then(Value::as_str)?;
-    let v = &Values::of(step).filter(|_| name == CHANGE_CASE || !set("showDialog"))?;
+    let v = &Values::of(step)?;
     let (command, params) = match name {
         SET_SELECTION => (super::SELECT_OBJECT_STEP, select_object(v)?),
         MENU_ITEM => (menu_item(v, menu_label, may_run)?, json!({})),
-        MOVE => ("object.move", move_by(v, set("firstQuadrant"))?),
+        MOVE => ("object.move", move_by(v, set(step, "firstQuadrant"))?),
         SCALE => ("object.scale", scale(v)?),
         PATHFINDER => (pathfinder(v)?, json!({})),
         ALIGN => ("object.align", align(v)?),

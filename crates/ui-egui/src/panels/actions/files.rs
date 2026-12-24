@@ -421,9 +421,13 @@ fn step_name(step: &Value) -> String {
 /// The step that `step`, a step of `actionSet.read`'s answer, stands for. A step recorded with values
 /// goes by its internal name and its values ([`super::recorded::recorded_step`]), and a menu item among
 /// them by its menu command string or its label. A Set Selection step goes by its internal name with or
-/// without values. Another step recorded without values goes by its label. `commands` is
-/// [`step_commands`].
+/// without values. Another step recorded without values goes by its label. A step that opens its dialog
+/// during playback ([`super::recorded::opens_dialog`]) stands for nothing: its command would run
+/// without asking. `commands` is [`step_commands`].
 fn aia_step(step: &Value, commands: &std::collections::HashMap<String, Option<&'static str>>) -> Option<ActionStep> {
+    if super::recorded::opens_dialog(step) {
+        return None;
+    }
     let command = |label: &str| commands.get(&bare_label(label)).copied().flatten();
     let set_selection = step.get("name").and_then(Value::as_str) == Some(super::recorded::SET_SELECTION);
     if set_selection || step.get("params").and_then(Value::as_u64) != Some(0) {

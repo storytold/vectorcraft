@@ -24227,8 +24227,8 @@ load.
 
 A step recorded with values is found by its `/internalName`, whatever its label, and each value by its key (four
 characters read as a number). It comes in only when it has exactly the values listed, each once, with its type, its unit
-and a value in the range given. Otherwise it is left out, and no value is filled in. A step recorded with values that
-opens its dialog during playback (`/showDialog 1`), a Set Selection step too, is left out, because its command would run
+and a value in the range given. Otherwise it is left out, and no value is filled in. Any step, with or without
+recorded values, that opens its dialog during playback (`/showDialog 1`) is left out, because its command would run
 without asking. Change Case has no dialog, so it comes in either way. A Scale step does not record `symbolArtStrokes` or
 `repeaterExtent`, so it plays with both off, whatever the General preferences say.
 

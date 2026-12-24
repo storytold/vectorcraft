@@ -211,8 +211,8 @@ fn a_recorded_step_with_other_values_is_left_out() {
 
 /// A value out of its range, in another unit, or that no published source explains leaves its step
 /// out, and so does a step with an unknown internal name, a Move step recorded with rulers in the first
-/// quadrant or a step that opens its dialog during playback (but not Change Case, which has none). The
-/// values at the edge of each range come in.
+/// quadrant or a step, with or without values, that opens its dialog during playback (but not Change
+/// Case, which has none). The values at the edge of each range come in.
 #[test]
 fn recorded_values_are_bounded() {
     let stroke = |values: Vec<String>| ("ai_plugin_setStroke", "Out", values);
@@ -285,7 +285,10 @@ fn recorded_values_are_bounded() {
 
     let moved: Step = ("adobe_move", "Move", move_values("1", "1", 0));
     let upper: Step = ("ai_plugin_changeCase", "Change Case", vec![choice("type", 0)]);
+    let group: Step = ("sample_group", "Group", vec![]);
     for (step, flags, left_out) in [
+        (&group, "/useRulersIn1stQuadrant 0 /showDialog 0", 0),
+        (&group, "/useRulersIn1stQuadrant 0 /hasDialog 1 /showDialog 1", 1),
         (&moved, "/useRulersIn1stQuadrant 0 /showDialog 0", 0),
         (&moved, "/useRulersIn1stQuadrant 1", 1),
         (&moved, "/useRulersIn1stQuadrant 0 /showDialog 1", 1),
