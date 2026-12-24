@@ -122,6 +122,93 @@ fn hidden_characters_off_and_a_closed_document_release_the_text_nodes() {
     assert!(app.canvas.text_nodes.list.is_none(), "no list of the closed document's text objects is kept");
 }
 
+/// A window shows the marks of its own document while another document is current: the hidden characters of its type and
+/// its print tiles. The document that is not current keeps memos of its own, which go when it closes. Draw Inside's arms
+/// belong to the edit in the current document.
+#[test]
+fn a_window_shows_the_marks_of_its_own_document() {
+    let mut app = app();
+    text(&mut app, 20, 60, "one two");
+    app.session.active_mut().unwrap().print_tiling = true;
+    let first = crate::doc_windows::current(&app).unwrap();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = NodeId(app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 90, "height": 60})).unwrap()["id"].as_u64().unwrap());
+    let second = crate::doc_windows::current(&app).unwrap();
+    assert_ne!(first.0, second.0);
+    app.run("window.arrange.floatInWindow", json!({"index": first.0})).unwrap();
+    app.run("document.activate", json!({"index": second.0})).unwrap();
+    app.ui.view.hidden_chars = true;
+    app.session.draw_mode = vectorcraft_engine::DrawMode::Inside;
+    app.session.draw_inside = Some(id);
+    let shown = |app: &mut VectorcraftApp, win: Win| {
+        let mut marks = Marks::default();
+        with_memos_of(app, win, |app| marks = marks_in(app, &view(), win));
+        (!marks.hidden.is_empty(), !marks.tiles.is_empty(), !marks.arms.is_empty())
+    };
+    assert_eq!(shown(&mut app, first), (true, true, false), "the first document's window");
+    assert_eq!(shown(&mut app, second), (false, false, true), "the current document's window");
+    let kept = |app: &VectorcraftApp| app.canvas.pane_memos.values().next().unwrap().print_tiling.as_ref().unwrap().1.clone();
+    let tiles = kept(&app);
+    shown(&mut app, first);
+    assert!(Arc::ptr_eq(&tiles, &kept(&app)), "the first document's print tiles are kept from pass to pass");
+    assert!(app.canvas.print_tiling.is_none(), "the current document has no print tiles");
+    app.session.execute("file.close", &json!({"index": first.0})).unwrap();
+    let left = crate::doc_windows::current(&app).unwrap();
+    shown(&mut app, left);
+    assert!(app.canvas.pane_memos.is_empty(), "the closed document's memos are dropped");
+}
+
+/// The memos of a pane go when its document becomes the current one or has no window left to show it.
+#[test]
+fn a_document_without_a_pane_keeps_no_pane_memos() {
+    let mut app = app();
+    let first = crate::doc_windows::current(&app).unwrap();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let second = crate::doc_windows::current(&app).unwrap();
+    let draw = |app: &mut VectorcraftApp, win: Win| with_memos_of(app, win, |app| _ = marks_in(app, &view(), win));
+    let uids = |app: &VectorcraftApp| app.canvas.pane_memos.keys().copied().collect::<Vec<_>>();
+    let uid = |app: &VectorcraftApp, win: Win| app.session.documents()[win.0].uid;
+    app.run("window.arrange.floatInWindow", json!({"index": first.0})).unwrap();
+    app.run("document.activate", json!({"index": second.0})).unwrap();
+    draw(&mut app, first);
+    draw(&mut app, second);
+    assert_eq!(uids(&app), [uid(&app, first)], "the floating window shows a pane");
+    app.run("document.activate", json!({"index": first.0})).unwrap();
+    draw(&mut app, second);
+    draw(&mut app, first);
+    assert_eq!(uids(&app), [uid(&app, second)], "the main window shows a pane behind the floating current document");
+    app.run("window.arrange.consolidateAllWindows", json!({})).unwrap();
+    draw(&mut app, first);
+    assert!(uids(&app).is_empty(), "the second document is only under its tab");
+}
+
+/// The type in a pane is laid out with its own document's composite fonts, not with the ones of the same name in the
+/// current document.
+#[test]
+fn a_pane_places_its_marks_with_its_own_composite_fonts() {
+    const FAMILY: &str = "Canvas Marks Pane Composite Font";
+    let font = |size| json!({"name": FAMILY, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Source Sans 3", "size": size}}});
+    let db = vectorcraft_text::FontDb::global();
+    let fonts = |app: &VectorcraftApp| app.session.active().unwrap().doc.composite_fonts.clone();
+    let mut app = app();
+    app.ui.view.auto_spell_check = true;
+    app.run("type.compositeFonts.set", json!({"fonts": [font(50)]})).unwrap();
+    app.run("text.create", json!({"x": 20, "y": 90, "text": "qzxv", "font": FAMILY, "size": 40})).unwrap();
+    let own = fonts(&app);
+    let first = crate::doc_windows::current(&app).unwrap();
+    let current = {
+        let _lent = db.lend_document_composite_fonts(&own);
+        marks_of(&mut app, &view()).spelling
+    };
+    assert!(!current.is_empty(), "the unknown word is underlined");
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("type.compositeFonts.set", json!({"fonts": [font(150)]})).unwrap();
+    let _lent = db.lend_document_composite_fonts(&fonts(&app));
+    let mut pane = vec![];
+    with_memos_of(&mut app, first, |app| pane = marks_in(app, &view(), first).spelling);
+    assert_eq!(pane, current, "the pane's underline is as long as the word in its document's font");
+}
+
 /// Closing the last document drops the memos' text nodes on the canvas's next frame, whether it
 /// shows the Home screen or, with Show The Home Screen When No Documents Are Open off, an empty window.
 #[test]

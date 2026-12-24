@@ -531,6 +531,20 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, w: Win, cell: egui::Rect, ki
     super::show_document(app, &mut child, w, kind)
 }
 
+/// Whether a pane shows the open document `uid` while another document is current: a pane of Tile, a floating window, or
+/// the main window behind a floating current one.
+pub(super) fn shows_pane_of(app: &VectorcraftApp, uid: u64) -> bool {
+    let at = |i: usize| app.session.documents().get(i).is_some_and(|st| st.uid == uid);
+    let Some(open) = (0..app.session.documents().len()).find(|i| at(*i)) else { return false };
+    if app.session.active_index() == Some(open) {
+        return false;
+    }
+    let tiled = &app.canvas.panes.last_slots;
+    app.ui.floating.iter().any(|w| w.uid == uid)
+        || tiled.iter().flatten().any(|slot| slot.0 == uid)
+        || (tiled.is_empty() && crate::doc_windows::tab_window(app).is_some_and(|(i, _)| i == open))
+}
+
 /// The pane of window `w` (document `i`'s view `n`), not the current one, in `cell`: its picture
 /// with the rulers, guides and selection the body draws over it. True when a press in the pane asks
 /// for its window to become the current one. A floating window shows its view with this too

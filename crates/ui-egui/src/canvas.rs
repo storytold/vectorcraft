@@ -80,6 +80,11 @@ pub(crate) enum BodyKind {
     Pane,
 }
 
+/// Whether window `win` shows the current document. Another view of that document does too.
+pub(crate) fn shows_current(app: &VectorcraftApp, win: Win) -> bool {
+    app.session.active_index() == Some(win.0)
+}
+
 /// Performance › Animated Zoom, which needs GPU Performance.
 pub(crate) fn animated_zoom(p: &vectorcraft_engine::Prefs) -> bool {
     p.animated_zoom && p.gpu_performance
@@ -127,6 +132,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Release the closed document's marks before drawing Home or the empty window.
     if app.session.active().is_none() {
         app.canvas.selection_marks = None;
+        app.canvas.pane_memos.clear();
         marks::release_text_marks(app);
         crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
     }
@@ -259,7 +265,8 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
         rulers::hidden(app);
         None
     };
-    let pasteboard = app.session.documents().get(win.0).map(|st| artboards::pasteboard_color(app, st, app.outline_view()));
+    let outline = doc_windows::view(app, win).is_some_and(|view| view.outline);
+    let pasteboard = app.session.documents().get(win.0).map(|st| artboards::pasteboard_color(app, st, outline));
     let layers = move || bounds;
     let host_caps_lock = craft::ui::runtime::lock_keys::caps_lock(ui.ctx());
     app.follow_caps_lock(host_caps_lock);
@@ -558,12 +565,16 @@ fn show_body(
     if live {
         find_shown_tool(app, ui.ctx(), space);
     }
-    marks::show(app, ui, space, win, kind);
+    marks::with_memos_of(app, win, |app| marks::show(app, ui, space, win));
     // Invert the artwork and page marks before painting the canvas controls.
     let text_inversion = PaintSlot::reserve(&ui.painter().with_clip_rect(space.view.rect));
     if !presenting {
-        crate::panels::tabs::stop_guide(app, ui, space);
-        crate::dialogs::simplify_slider::show(app, ui, &space.view);
+        if shows_current(app, win) {
+            crate::panels::tabs::stop_guide(app, ui, space);
+        }
+        if live {
+            crate::dialogs::simplify_slider::show(app, ui, &space.view);
+        }
     }
     guides::show(app, ui, space, win, kind);
     // The hollow Live Corners, the selection's marks, and the bounding box, Live Corners and shape widgets paint here
@@ -572,7 +583,7 @@ fn show_body(
     let hollow = PaintSlot::reserve(ui.painter());
     let marks = PaintSlot::reserve(ui.painter());
     let shown_widgets = PaintSlot::reserve(ui.painter());
-    if !presenting && !revolve_editing(app) {
+    if live && !presenting && !revolve_editing(app) {
         crate::panels::three_d::handles::show(app, ui, space);
     }
     if live {
@@ -644,8 +655,10 @@ fn show_body(
     }
     paint_into(ui, hollow, |ui| widgets::show_hollow_corners(app, ui, space, kind));
     paint_into(ui, marks, |ui| {
-        selection::show_outline_registrations(app, ui, space);
-        selection::show(app, ui, space, win, kind);
+        marks::with_memos_of(app, win, |app| {
+            selection::show_outline_registrations(app, ui, space, win);
+            selection::show(app, ui, space, win, kind);
+        });
     });
     paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     drops::show(app, ui, win, kind);
