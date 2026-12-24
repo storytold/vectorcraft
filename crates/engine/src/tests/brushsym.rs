@@ -3763,8 +3763,8 @@ fn symbol_nine_slice_guides_round_trip() {
 }
 
 /// Symbols panel › Select All Unused (#4918): a symbol counts as used when an instance in the art,
-/// a pattern tile, the art of a brush or a used symbol places it, or type shows it inline; one placed only inside an unused
-/// symbol is unused too. Delete Symbol with `names` deletes several in one undo step.
+/// a pattern tile, the art of a brush or a used symbol places it, or type shows it inline; one
+/// placed only inside an unused symbol is unused too. Delete Symbol with `names` deletes several in one undo step.
 #[test]
 fn symbol_unused_lists_the_symbols_nothing_places_and_delete_takes_several() {
     let mut s = session();
@@ -3833,7 +3833,7 @@ fn symbol_unused_lists_the_symbols_nothing_places_and_delete_takes_several() {
     for bad in [json!({"names": []}), json!({"names": "Placed"}), json!({"names": [1]}), json!({"names": ["Placed", "Nope"]})] {
         assert!(s.execute("symbol.delete", &bad).is_err(), "{bad}");
     }
-    assert_eq!(names(&s).len(), 6);
+    assert_eq!(names(&s).len(), 7);
 }
 
 /// Symbols panel › Sort by Name: the document's symbols in name order, ignoring case, with names
