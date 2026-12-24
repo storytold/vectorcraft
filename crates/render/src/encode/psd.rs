@@ -8,8 +8,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Point, Rect};
+use craft_geom::{PathData, Point, Rect};
 use vectorcraft_color::{BlendMode, cms};
+use vectorcraft_doc::open_fills::fills_only_closed;
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{
     AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, SymbolBoxes, TextObject,
@@ -444,6 +445,8 @@ pub(crate) fn export_within(
     opts: &RasterExportOptions,
     layer_bytes: u64,
 ) -> Result<(Vec<u8>, LayerReport), String> {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let o = &opts.psd;
     let scale = opts.scale();
     let (width, height) = crate::region_pixels(region, scale);
@@ -1073,15 +1076,20 @@ fn type_layer(c: &Node, by: Blending, hidden: bool) -> bool {
     (c.visible || hidden) && (psd_type::editable(c).is_some() || holds_type(c, by, hidden))
 }
 
-/// Do the own fills and strokes of layer or group `n` have a shape to paint? Its Pathfinder and
+/// Does own fill or stroke `i` of layer or group `n` have a shape to paint? Its Pathfinder and
 /// geometry effects are applied first, as [`effects::evaluate_container`] applies them, and the
 /// shapes are the ones it paints ([`effects::member_shapes`]): images, symbol instances and guides
 /// give none, and a clipping path gives its outline. Raster effects, color adjustments, Crop Marks
 /// and Vector Halftone work on what the fills and strokes have painted, and add no shape. A 3D
-/// effect builds its own.
-fn has_shape(doc: &Document, n: &Node) -> bool {
+/// effect builds its own. A fill that Don't Fill Open Paths limits to closed subpaths
+/// ([`fills_only_closed`]) needs one among the members.
+fn has_shape(doc: &Document, n: &Node, i: &AppearanceItem) -> bool {
     if effects::has_solid(n) || effects::has_revolve(n) {
         return true;
+    }
+    let closed = |(path, _): &(PathData, _)| path.subpaths.iter().any(|sp| sp.closed);
+    if fills_only_closed(i) && !effects::member_shapes(Some(doc), n).iter().any(closed) {
+        return false;
     }
     let reshaped = effects::has_pathfinder(n) || effects::has_geometry(&n.appearance.effects);
     let art = reshaped.then(|| effects::evaluate_container(Some(doc), n)).flatten();
@@ -1127,7 +1135,7 @@ fn blends_through(n: &Node, by: Blending) -> bool {
             let mut members = children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| drawn(c));
             let outlined = |c: &Node| effects::outline_object(Some(by.doc), c);
             members.any(|c| inside(c)) && effects::compound_shape_area(Some(by.doc), n, Some(&outlined)).is_none()
-                || items().any(effects::paints) && has_shape(by.doc, n)
+                || items().any(|i| effects::paints(i) && has_shape(by.doc, n, i))
         }
         // Their art is made from these: a blend's steps from two of them, whatever each one paints.
         _ => n.children().is_some_and(|children| children.iter().any(|c| c.visible && inside(c))),
