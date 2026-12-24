@@ -4528,34 +4528,123 @@ fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
     }
 }
 
+/// Room for more pieces than the tests make.
+const AMPLE: PieceRoom = PieceRoom { objects: 1_000_000, copied: 1_000_000, points: 1_000_000 };
+
+/// Five straight subpaths, each 1000 pt long.
+fn five_lines() -> BezPath {
+    let mut bp = BezPath::new();
+    for i in 0..5 {
+        bp.extend(line(0.0, 20.0 * f64::from(i), 1000.0, 20.0 * f64::from(i)));
+    }
+    bp
+}
+
+/// An art, a scatter and a pattern brush made of `art`, with their names.
+fn brushes_of(art: &Node) -> [(&'static str, Brush); 3] {
+    let mut scatter = scatter_brush(100.0);
+    if let BrushKind::Scatter(s) = &mut scatter.kind {
+        s.art = art.clone();
+    }
+    let mut pattern = scaled_pattern(PatternFit::Stretch, false, 100.0, None, None);
+    if let BrushKind::Pattern(p) = &mut pattern.kind {
+        p.side = art.clone();
+    }
+    [("art", art_brush(art.clone(), ArtScale::Stretch)), ("scatter", scatter), ("pattern", pattern)]
+}
+
 /// Pieces made within a number of objects stop with the piece that uses the last of them, whatever
 /// their anchors. Pieces that use fewer are all made.
 #[test]
 fn pieces_within_a_number_of_objects_stop_there() {
     let doc = Document::new(1.0, 1.0);
-    let mut bp = BezPath::new();
-    for i in 0..5 {
-        bp.extend(line(0.0, 20.0 * f64::from(i), 100.0, 20.0 * f64::from(i)));
-    }
-    for (name, brush) in [
-        ("art", art_brush(rect_art(10.0, 4.0), ArtScale::Stretch)),
-        ("scatter", scatter_brush(100.0)),
-        ("pattern", scaled_pattern(PatternFit::Stretch, false, 100.0, None, None)),
-    ] {
+    let bp = five_lines();
+    for (name, brush) in brushes_of(&rect_art(10.0, 4.0)) {
         let all = stroke_pieces(&doc, &brush, &bp, &stroke(1.0)).len();
         assert!(all >= 5, "{name}: {all} pieces");
-        let within = |mut left: usize| {
+        let within = |objects: usize| {
+            let mut left = PieceRoom { objects, ..AMPLE };
             let made = stroke_pieces_within_objects(&doc, &brush, &bp, &stroke(1.0), &mut left);
-            (made.len(), made.iter().map(Node::count_with_masks).sum::<usize>(), left)
+            (made.len(), made.iter().map(Node::count_with_masks).sum::<usize>(), left.objects, AMPLE.copied - left.copied)
         };
-        assert_eq!(within(0), (0, 0, 0), "{name}");
-        assert_eq!(within(3), (3, 3, 0), "{name}");
-        assert_eq!(within(all + 1), (all, all, 1), "{name}");
+        assert_eq!(within(0), (0, 0, 0, 0), "{name}");
+        assert_eq!(within(3), (3, 3, 0, 3), "{name}");
+        assert_eq!(within(all + 1), (all, all, 1, all), "{name}");
     }
 }
 
+/// Every object of a brush's art comes off the room for copies each time a piece is made of it: those
+/// left out for drawing a brushed stroke, those that don't bend along a path, and those of art that
+/// makes no piece at all.
+#[test]
+fn copies_of_brush_art_stop_at_their_own_limit() {
+    // GUARDS: a piece of one square and thousands of left out instances counted as two objects.
+    let mut doc = Document::new(1.0, 1.0);
+    let mut brushed = rect_art(10.0, 4.0);
+    brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    brushed.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    for (name, art) in [("Brushed", brushed), ("Plain", rect_art(10.0, 4.0))] {
+        doc.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+    let instance = |symbol: &str| Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }));
+    let bp = five_lines();
+    let within = |brush: &Brush, copied: usize| {
+        let mut left = PieceRoom { copied, ..AMPLE };
+        let made = stroke_pieces_within_objects(&doc, brush, &bp, &stroke(1.0), &mut left);
+        (made.len(), AMPLE.objects - left.objects, left.copied)
+    };
+    // Eleven objects, of which a piece keeps the group and the square.
+    let mut members = vec![Arc::new(rect_art(10.0, 4.0))];
+    members.extend((0..9).map(|_| instance("Brushed")));
+    for (name, brush) in brushes_of(&Node::group(NodeId(0), members)) {
+        assert_eq!(within(&brush, 0), (0, 0, 0), "{name}");
+        assert_eq!(within(&brush, 34), (3, 6, 0), "{name}");
+        assert_eq!(within(&brush, 33), (2, 4, 0), "{name}");
+    }
+    // A piece of more nodes than the anchor count of a stroke looks at takes only its own four anchors.
+    let mut members = vec![Arc::new(rect_art(10.0, 4.0))];
+    members.extend(std::iter::repeat_n(instance("Brushed"), 10_001));
+    let [_, (_, many), _] = brushes_of(&Node::group(NodeId(0), members));
+    let mut left = AMPLE;
+    let made = stroke_pieces_within_objects(&doc, &many, &line(0.0, 0.0, 100.0, 0.0), &stroke(1.0), &mut left);
+    assert_eq!((made.len(), left), (1, PieceRoom { objects: AMPLE.objects - 2, copied: AMPLE.copied - 10_003, points: AMPLE.points - 4 }));
+    // Instances don't bend, so these brushes make no piece. Each try still copies the art.
+    for (name, brush) in brushes_of(&Node::group(NodeId(0), vec![instance("Plain")])).into_iter().filter(|(name, _)| *name != "scatter") {
+        assert_eq!(within(&brush, 6), (0, 0, 0), "{name}");
+    }
+}
+
+/// Anchors of the pieces and the bytes of type and mesh points copied for them have a limit apart from
+/// the objects.
+#[test]
+fn points_of_brush_pieces_stop_at_their_own_limit() {
+    let doc = Document::new(1.0, 1.0);
+    let bp = five_lines();
+    let within = |brush: &Brush, points: usize| {
+        let mut left = PieceRoom { points, ..AMPLE };
+        (stroke_pieces_within_objects(&doc, brush, &bp, &stroke(1.0), &mut left).len(), left.points)
+    };
+    for (name, brush) in brushes_of(&rect_art(10.0, 4.0)) {
+        let all = stroke_pieces(&doc, &brush, &bp, &stroke(1.0));
+        assert!(all.len() >= 5, "{name}: {} pieces", all.len());
+        let three: usize = all[..3].iter().map(|n| anchors_and_curved(n).0).sum();
+        assert!(three >= 12, "{name}: {three} anchors");
+        assert_eq!(within(&brush, three), (3, 0), "{name}");
+    }
+    // Two bytes come off for each copy, and the fourth finds one left.
+    let text = vectorcraft_doc::TextObject::point(Point::ZERO, "Ag", Default::default());
+    let [_, (name, scatter), _] = brushes_of(&Node::new(NodeId(0), NodeKind::Text(Box::new(text))));
+    assert_eq!(within(&scatter, 7), (3, 0), "{name}");
+    // The four points of a mesh of one patch.
+    let corners = [(0.0, 0.0), (10.0, 0.0), (0.0, 4.0), (10.0, 4.0)];
+    let points = corners.map(|p| vectorcraft_doc::MeshPoint::new(p.into(), Color::BLACK, 1.0, [Vec2::ZERO; 4])).to_vec();
+    let mesh = vectorcraft_doc::GradientMesh { rows: 1, cols: 1, points };
+    let [_, (name, scatter), _] = brushes_of(&Node::new(NodeId(0), NodeKind::Mesh(mesh)));
+    assert_eq!(within(&scatter, 13), (3, 0), "{name}");
+}
+
 /// What brush pieces leave out for drawing a brushed stroke doesn't count, in an opacity mask's art
-/// either. No piece is made, or counted, of a brush whose art is left out whole.
+/// either. No art is copied for a brush whose art is left out whole.
 #[test]
 fn left_out_art_of_pieces_takes_no_objects() {
     let mut doc = Document::new(1.0, 1.0);
@@ -4578,9 +4667,11 @@ fn left_out_art_of_pieces_takes_no_objects() {
     let mut brush = scatter_brush(100.0);
     let BrushKind::Scatter(scatter) = &mut brush.kind else { panic!("scatter brush") };
     scatter.art = again;
-    let mut left = 1;
-    let made = stroke_pieces_within_objects(&doc, &brush, &line(0.0, 0.0, 1000.0, 0.0), &stroke(1.0), &mut left);
-    assert_eq!((made.len(), left), (0, 1));
+    let bp = line(0.0, 0.0, 1000.0, 0.0);
+    assert!(scatter_places_copy(&brush, 200.0, &bp, &stroke(1.0)));
+    let mut left = AMPLE;
+    let made = stroke_pieces_within_objects(&doc, &brush, &bp, &stroke(1.0), &mut left);
+    assert_eq!((made.len(), left), (0, AMPLE));
 }
 
 #[test]

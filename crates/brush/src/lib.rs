@@ -1495,8 +1495,7 @@ pub fn drawing_pieces_with_budget(
     budget: &mut BrushSymbolBudget<'_>,
 ) -> (Vec<Node>, BlendMode) {
     let source = plate.and(stroke.plate_source.as_deref()).map(|paint| StrokeLayer { paint: paint.clone(), ..stroke.clone() });
-    let mut room = warp::Room { left: &mut { usize::MAX }, cost: None };
-    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, (budget, &mut room))
+    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, (budget, &mut warp::Room::All))
 }
 
 /// Filled art for one brushed stroke along `bp`, in `doc`. Pieces are in document space with id
@@ -1522,23 +1521,43 @@ pub fn type_size(t: &vectorcraft_doc::TextObject) -> usize {
 pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
-    let mut room = warp::Room { left, cost: None };
+    let mut room = warp::Room::Size(left);
     stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
 }
 
-/// [`stroke_pieces_within`] for a caller that looks at no more than `left` objects, however many
-/// anchors and bytes of type they hold. Each piece takes the objects it draws off `left`, those of its
-/// opacity masks' art included and those left out for drawing a brushed stroke ([`draws_brushed`])
-/// excluded. None is made of a brush whose art is left out whole.
-pub fn stroke_pieces_within_objects(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
+/// What [`stroke_pieces_within_objects`] may still make. No piece is made once any of it is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PieceRoom {
+    /// Objects the pieces draw, those of their opacity masks' art included and those left out for
+    /// drawing a brushed stroke ([`draws_brushed`]) excluded.
+    pub objects: usize,
+    /// Objects of the brush's art copied to make the pieces, whether or not a piece keeps them.
+    pub copied: usize,
+    /// Anchors of the pieces' paths, and the points of the meshes and envelopes, the bytes of type
+    /// ([`type_size`]) and the anchors of type paths and blend spines in the art copied.
+    pub points: usize,
+}
+
+impl PieceRoom {
+    /// Whether there is no room for another piece.
+    pub fn spent(&self) -> bool {
+        self.objects == 0 || self.copied == 0 || self.points == 0
+    }
+}
+
+/// [`stroke_pieces_within`] for a caller that limits the objects drawn apart from the work of making
+/// them. The brush's art comes off `left` before each piece is made of it, and what the piece draws
+/// after. The last piece can hold more than was left. None is made of a brush whose art is left out
+/// whole.
+pub fn stroke_pieces_within_objects(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut PieceRoom) -> Vec<Node> {
     let mut known = Known::new();
     if brush.has_art() && brush.art().into_iter().all(|art| kept_objects(doc, art, &mut known) == 0) {
         return vec![];
     }
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
-    let mut cost = |n: &Node| kept_objects(doc, n, &mut known);
-    let mut room = warp::Room { left, cost: Some(&mut cost) };
+    let mut kept = |n: &Node| kept_objects(doc, n, &mut known);
+    let mut room = warp::Room::Objects(left, &mut kept);
     stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
 }
 

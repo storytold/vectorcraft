@@ -11,7 +11,9 @@ use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point,
 use kurbo::ParamCurveNearest;
 use vectorcraft_doc::overprint::reshapes_only;
 use vectorcraft_doc::pattern::MaskScope;
-use vectorcraft_doc::{Appearance, AppearanceItem, ArrowAlign, Effect, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, WidthProfile};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, ArrowAlign, Effect, EnvelopeKind, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, TextKind, WidthProfile,
+};
 
 use crate::track::{Rng, Track, normal, tracks, tracks_at};
 use crate::{ArtBrush, ArtScale, CornerSource, Direction, PatternBrush, PatternFit, PenAt, Scatter, Variation, tolerance};
@@ -1314,7 +1316,7 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
         };
         let runs = if a.overlap { art_runs(&t) } else { vec![(0.0, l)] };
         for run in runs {
-            if room.spent() {
+            if !room.start(&art) {
                 return out;
             }
             if let Some(n) = art_on_run(&t, run, a, (&art, b), cross, &variation) {
@@ -1414,10 +1416,12 @@ pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLa
             // Page rotation is counter-clockwise on screen (y-down), like the calligraphic angle.
             let base = if sc.rotation_relative_to_path { tg.y.atan2(tg.x) } else { 0.0 };
             let xf = Affine::translate(place.to_vec2()) * Affine::rotate(base - rot) * Affine::scale(size) * Affine::translate(-b.center().to_vec2());
-            let mut n = sc.art.clone();
-            n.transform(xf, true);
-            out.take(Some(n));
-            if out.full() {
+            let copy = || {
+                let mut n = sc.art.clone();
+                n.transform(xf, true);
+                Some(n)
+            };
+            if !out.place(&sc.art, copy) {
                 break;
             }
         }
@@ -1449,38 +1453,89 @@ fn anchors_of(n: &Node) -> usize {
     total
 }
 
+fn path_anchors(path: &PathData) -> usize {
+    path.subpaths.iter().map(|s| s.anchors.len()).sum()
+}
+
+/// The points `n` itself holds other than the anchors of a path it draws: the points of its mesh, the
+/// size of its type ([`crate::type_size`]), and the anchors of the paths type runs in, along or
+/// around, of a blend's spine and of an envelope.
+fn held_points(n: &Node) -> usize {
+    match &n.kind {
+        NodeKind::Mesh(m) => m.points.len(),
+        NodeKind::Text(t) => {
+            let frame = match &t.kind {
+                TextKind::Area { frame } | TextKind::OnPath { path: frame, .. } => path_anchors(frame),
+                TextKind::Point => 0,
+            };
+            t.wrap.iter().map(|w| path_anchors(&w.path)).fold(crate::type_size(t).saturating_add(frame), usize::saturating_add)
+        }
+        NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, path_anchors),
+        NodeKind::Envelope { kind, .. } => match &**kind {
+            EnvelopeKind::Mesh { points, .. } => points.len(),
+            EnvelopeKind::TopObject { path, .. } => path_anchors(path),
+            EnvelopeKind::Warp { .. } => 0,
+        },
+        _ => 0,
+    }
+}
+
 /// How much of a stroke's pieces the caller still wants made. None is made once it is spent.
-pub(crate) struct Room<'a> {
-    /// What is left (`usize::MAX`: all of the pieces).
-    pub(crate) left: &'a mut usize,
-    /// What a piece takes off `left`. `None`: its objects, their anchors and the size of
-    /// their type ([`crate::type_size`]).
-    pub(crate) cost: Option<&'a mut dyn FnMut(&Node) -> usize>,
+pub(crate) enum Room<'a> {
+    /// All of the pieces.
+    All,
+    /// Pieces of this many objects, their anchors and the size of their type ([`crate::type_size`]).
+    Size(&'a mut usize),
+    /// Pieces within this room, and how many objects are kept of a piece.
+    Objects(&'a mut crate::PieceRoom, &'a mut dyn FnMut(&Node) -> usize),
 }
 
 impl Room<'_> {
     fn spent(&self) -> bool {
-        *self.left == 0
+        match self {
+            Room::All => false,
+            Room::Size(left) => **left == 0,
+            Room::Objects(left, _) => left.spent(),
+        }
     }
 
-    /// Take piece `n`, whose paths hold `anchors` anchors, off what is left.
-    fn charge(&mut self, n: &Node, anchors: impl FnOnce() -> usize) {
-        if *self.left == usize::MAX {
-            return;
+    /// Take a copy of `art` off what is left before a piece is made of it, whatever the piece keeps
+    /// of the art. False when nothing is left for the piece.
+    fn start(&mut self, art: &Node) -> bool {
+        if let Room::Objects(left, _) = self
+            && !left.spent()
+        {
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+                left.copied = left.copied.saturating_sub(1);
+                left.points = left.points.saturating_sub(held_points(n));
+            });
         }
-        let size = match &mut self.cost {
-            Some(cost) => cost(n),
-            None => {
+        !self.spent()
+    }
+
+    /// Take piece `n`, whose paths hold `anchors` anchors ([`anchors_of`]), off what is left.
+    fn charge(&mut self, n: &Node, anchors: impl FnOnce() -> usize) {
+        match self {
+            Room::All => {}
+            Room::Size(left) => {
                 let mut size = n.count_with_masks().saturating_add(anchors());
                 vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
                     if let NodeKind::Text(t) = &n.kind {
                         size = size.saturating_add(crate::type_size(t));
                     }
                 });
-                size
+                **left = left.saturating_sub(size);
             }
-        };
-        *self.left = self.left.saturating_sub(size);
+            Room::Objects(left, kept) => {
+                // Every anchor of a piece of any size, where [`anchors_of`] gives up past [`MAX_WALK`] nodes.
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+                    if let NodeKind::Path { path, .. } = &n.kind {
+                        left.points = left.points.saturating_sub(path_anchors(path));
+                    }
+                });
+                left.objects = left.objects.saturating_sub(kept(n));
+            }
+        }
     }
 }
 
@@ -1499,7 +1554,32 @@ impl<'a, 'r> Budget<'a, 'r> {
         Self { out: vec![], anchors: 0, room }
     }
 
-    /// Take a piece if there is room. `None` (art that could not be placed) costs nothing.
+    /// Whether there is room for a piece made of `art`, whose copy comes off it ([`Room::start`]).
+    fn start(&mut self, art: &Node) -> bool {
+        !self.full() && self.room.start(art)
+    }
+
+    /// Whether there is room for the pieces [`auto_corner`] makes of `side`, one on each side of the
+    /// corner unless one is centered on it.
+    fn start_corner(&mut self, source: CornerSource, side: &Node) -> bool {
+        let copies = match source {
+            CornerSource::None => 0,
+            CornerSource::AutoCentered => 1,
+            CornerSource::AutoBetween | CornerSource::AutoSliced | CornerSource::AutoOverlap => 2,
+        };
+        (0..copies).all(|_| self.start(side))
+    }
+
+    /// Take the piece `make` makes of `art`. False, with nothing made, when there is no room.
+    fn place(&mut self, art: &Node, make: impl FnOnce() -> Option<Node>) -> bool {
+        let room = self.start(art);
+        if room {
+            self.take(make());
+        }
+        room
+    }
+
+    /// Take a piece if there is room. `None` (art that could not be placed) costs nothing more.
     fn take(&mut self, n: Option<Node>) {
         let Some(n) = n else { return };
         if self.full() {
@@ -1792,8 +1872,7 @@ fn varied_side_tiles(
     let mut s0 = a + lead;
     for &(w, g) in &tiles {
         let w = w * stretch;
-        out.take(tile_scaled(t, side, s0, s0 + w, k, Some(marks)));
-        if out.full() {
+        if !out.place(&side.0, || tile_scaled(t, side, s0, s0 + w, k, Some(marks))) {
             break;
         }
         s0 += w + space.unwrap_or(g * stretch);
@@ -2051,7 +2130,7 @@ fn place_end_tile(
         return 0.0;
     }
     let next = edge + direction * length;
-    out.take(paint(art, edge.min(next), edge.max(next)));
+    out.place(&art.0, || paint(art, edge.min(next), edge.max(next)));
     length
 }
 
@@ -2200,6 +2279,9 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             let (art, bb) = match tile {
                 Some(Corner::Art(tile)) => tile,
                 Some(Corner::Source(source)) => {
+                    if !out.start_corner(source, &side.0) {
+                        break;
+                    }
                     let (pieces, trim) =
                         auto_corner(&t, i, source, &side, base_scale, corner_room(&corners, ci, l, t.closed), profile_width.as_ref());
                     for n in pieces {
@@ -2235,9 +2317,11 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                 * Affine::rotate(angle)
                 * Affine::scale(kc)
                 * Affine::translate(-bb.center().to_vec2());
-            let mut n = art.clone();
-            n.transform(xf, true);
-            out.take(Some(n));
+            out.place(art, || {
+                let mut n = art.clone();
+                n.transform(xf, true);
+                Some(n)
+            });
         }
         let trim = |c: Option<usize>| c.and_then(|c| trims.get(c).copied()).map_or((0.0, 0.0), |t| t.unwrap_or((corner_half, corner_half)));
         let runs = pattern_runs(&corners, l, t.closed);
@@ -2300,8 +2384,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                     let (w, g) = (tw * f, gap * f);
                     for i in 0..n.min(20000) {
                         let s0 = a + i as f64 * (w + g);
-                        out.take(tile(&side, s0, s0 + w, k));
-                        if out.full() {
+                        if !out.place(&side.0, || tile(&side, s0, s0 + w, k)) {
                             break;
                         }
                     }
@@ -2312,8 +2395,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                     let lead = if n == 1 { (avail - tw) / 2.0 } else { 0.0 };
                     for i in 0..n.min(20000) {
                         let s0 = a + lead + i as f64 * (tw + g.max(0.0));
-                        out.take(tile(&side, s0, s0 + tw, k));
-                        if out.full() {
+                        if !out.place(&side.0, || tile(&side, s0, s0 + tw, k)) {
                             break;
                         }
                     }
@@ -2324,8 +2406,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                     let lead = (avail - used) / 2.0;
                     for i in 0..n.min(20000) {
                         let s0 = a + lead + i as f64 * unit;
-                        out.take(tile(&side, s0, s0 + tw, k));
-                        if out.full() {
+                        if !out.place(&side.0, || tile(&side, s0, s0 + tw, k)) {
                             break;
                         }
                     }
