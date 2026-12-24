@@ -206,7 +206,7 @@ private editing data. VectorCraft:
   stroke changes to type, which the copy holds as outlines, are not reproduced (opacity and blend changes are), and
   when the copy leaves out an earlier part, such as an empty path, a change applies to a different part or to none. When an instance's
   changes together take more than 1 MiB, none of them is written, without a warning. Paths, compound paths and groups with live effects keep them as art styles: the drawn look, the object
-  itself and the style it names, for a fill and a stroke at most in solid colors or the object's gradient (a stroke
+  itself and the style it names, for fills and strokes in solid colors and at most one gradient fill (a stroke
   with its variable-width profile), filled by the non-zero or the even-odd rule, with Drop Shadow, Inner Glow, Outer Glow, Feather,
   Round Corners, Scribble, Convert to Shape, Offset Path, Outline Object or Outline Stroke, and groups with a
   [Pathfinder effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)
@@ -305,10 +305,30 @@ private editing data. VectorCraft:
   or across a stroke and gradients without stops, with more than 256 stops or without extent as their average
   color, each with a warning. Gradients that dither are written without dither's noise, Perceptual gradients and
   gradients mixed around the hue wheel as classic gradients of the stops on their curve in process colors (at most
-  256), and gradient stops linked to global process colors as their colors, each with a warning. The opacity
-  and blending mode of single fills and strokes, opacity masks on layers, the placement of pattern swatches that
+  256), and gradient stops linked to global process colors as their colors, each with a warning. Opacity masks on
+  layers, the placement of pattern swatches that
   move, turn or scale their pattern, and the effects of objects written without an art style, other than geometry
-  effects, are left out.
+  effects, are left out. A path or compound path keeps several fills or strokes, opaque or not, and the opacity and
+  blending mode of each of its fills and strokes, in
+  an art style when they are solid colors, or solid colors and one gradient fill that is shown, without brushes or
+  effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
+  stack with a gradient fill also needs an outline that the object's effects don't leave empty. Other
+  paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
+  clipping paths, those on a large canvas, and an object with one shown fill or stroke that type wraps around are written
+  with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and
+  strokes have its opacity mask and visibility variables too. Area type that wraps around an object with both a shown fill and a
+  shown stroke, one of which has an opacity or a blending mode of its own, is written as outlines. A dynamic symbol's
+  instance is written as its art when it changes the fill or stroke of a part written as several paths or of a part with a
+  stroke written as its outline, anything of a part whose one shown fill or stroke has an opacity or a blending mode of
+  its own, anything in a clipping group whose clipping path's fills are paths of their own, or a clipping path whose
+  strokes are paths of their own. A group with a Pathfinder effect is
+  written as its drawn look when a path whose paint the effect uses is written as several paths, or has an opacity or a
+  blending mode both of its own and on its one shown fill or stroke. Subtract uses the paint of the back member, Add,
+  Intersect, Exclude and Minus Back that of the front member, and the other Pathfinder effects that of every member.
+  A group within the limits of a live Pathfinder effect is also written as its drawn look when its paths, counted as
+  they are written, pass them. So is a group with Hard Mix or Soft Mix and a fill or stroke with an opacity or a blending
+  mode of its own, and one whose effect takes its paint from a path without points or from a clipping group whose
+  clipping path's fills and strokes are paths of their own.
   The editing copy also holds the document's variables, data sets, the data set shown and the variables' lock as
   the variable library the reader reads, with the objects bound to visibility variables, the type bound to text
   variables and the linked images bound to image variables. Bindings to layers, to type written as outlines and to

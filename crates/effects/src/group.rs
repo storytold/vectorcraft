@@ -788,7 +788,7 @@ impl Counts {
 /// [`PATHFINDER_MAX_OVERLAPS`]? The overlapping pairs of bounds are counted exactly by a sweep
 /// in x that keeps the active boxes in two Fenwick trees over their y extents, so the check costs
 /// O(n log n) however the boxes are laid out.
-fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
+pub fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
     let mut segments = 0usize;
     let mut boxes: Vec<Rect> = vec![];
     for l in leaves {

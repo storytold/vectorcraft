@@ -69,18 +69,19 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
         let [r, g, b] = s.rgb;
         shading_stop(colors, space, s.stop_components(at).as_deref(), offset, Color::rgb(r, g, b))
     };
-    let c = |x: f32, y: f32| m * Point::new(x as f64, y as f64);
+    let p = |x: f32, y: f32| Point::new(x as f64, y as f64);
     // A radial shading's start circle (`circle(0)`) and end circle (`circle(3)`).
-    let circle = |i: usize| (Point::new(coords[i] as f64, coords[i + 1] as f64), coords[i + 2].max(0.0) as f64);
+    let circle = |i: usize| (p(coords[i], coords[i + 1]), coords[i + 2].max(0.0) as f64);
     let (kind, geom, stops) = if *axial {
-        let geom = GradientGeom { start: c(coords[0], coords[1]), end: c(coords[2], coords[3]), aspect: 1.0, focal: None };
+        // Its lines of one color are square to its axis in its own space, not after an uneven scale.
+        let mut geom = GradientGeom { start: p(coords[0], coords[1]), end: p(coords[2], coords[3]), aspect: 1.0, focal: None };
+        geom.transform(m, GradientKind::Linear);
         (GradientKind::Linear, geom, kept.iter().map(|s| stop_at(s, s.offset)).collect::<Vec<_>>())
     } else if let Some(mut geom) = GradientGeom::along_cone(circle(0), circle(3), *extend) {
         geom.transform(m, GradientKind::Linear);
         (GradientKind::Linear, geom, kept.iter().map(|s| stop_at(s, s.offset)).collect::<Vec<_>>())
     } else {
         let (r0, r1) = (coords[2].max(0.0), coords[5].max(0.0));
-        let p = |x: f32, y: f32| Point::new(x as f64, y as f64);
         let (c0, c1) = (p(coords[0], coords[1]), p(coords[3], coords[4]));
         let decreasing = r0 > r1;
         let (inner_c, inner_r, outer_c, outer_r) = if decreasing { (c1, r1, c0, r0) } else { (c0, r0, c1, r1) };

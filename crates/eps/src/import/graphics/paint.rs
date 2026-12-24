@@ -455,7 +455,10 @@ impl Interp<'_> {
             geom.transform(m, GradientKind::Linear);
             (GradientKind::Linear, geom)
         } else {
-            (GradientKind::Linear, GradientGeom { start: m * c0, end: m * Point::new(c(2), c(3)), aspect: 1.0, focal: None })
+            // Its lines of one color are square to its axis in its own space, not after an uneven scale.
+            let mut geom = GradientGeom { start: c0, end: Point::new(c(2), c(3)), aspect: 1.0, focal: None };
+            geom.transform(m, GradientKind::Linear);
+            (GradientKind::Linear, geom)
         };
         let mut g = GradientPaint::new(Gradient::new(gk, stops));
         g.geom = Some(geom);

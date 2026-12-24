@@ -206,6 +206,7 @@ impl Session {
             reading: false,
             place_hand_off: None,
             image_only: std::cell::Cell::new(None),
+            vector_only: std::cell::Cell::new(None),
             queue_hand_off: None,
             place_queue_roots: None,
             place_queue_loads: 0,
