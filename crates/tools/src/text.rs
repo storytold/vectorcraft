@@ -302,7 +302,7 @@ pub struct TypeTool {
     loaded_over_caret: Option<Point>,
     /// The next press edits the type under it, even on a port (the `editAtPress` option).
     edit_at_press: bool,
-    /// This saves the edit target, caret, anchor and loaded text until the press ends.
+    /// This saves the edit target, caret, anchor, selected story and loaded text until the press ends.
     before_press: Option<BeforePress>,
     /// Click counting for double/triple click (position of the last click, count).
     clicks: (Option<Point>, u8),
@@ -349,6 +349,7 @@ struct BeforePress {
     before_new: Option<DrawingSelection>,
     caret: usize,
     anchor: usize,
+    story: Vec<NodeId>,
     loaded: Option<LoadedText>,
 }
 

@@ -2117,6 +2117,30 @@ fn a_dropped_press_on_a_port_goes_back_to_the_editing() {
     assert_eq!(click(&mut tool, &c, EMPTY.x, EMPTY.y), threads(json!({"from": id.0, "at": [EMPTY.x, EMPTY.y]})));
 }
 
+/// A press dropped after Select All in threaded text leaves the whole story selected, whether it
+/// was on a port, in the edited frame's text or in another frame's.
+#[test]
+fn a_dropped_press_keeps_the_whole_story_selected() {
+    let (mut d, ids) = area_frames(&["First", "Second"]);
+    d.text_threads = vec![ids.clone()];
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([ids[0]]);
+    let c = cx(&d, &sel, &p);
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(ids[0], 0);
+    tool.set_option("selectAll", &json!({"story": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
+    let selected = tool.options();
+    assert!(tool.story_selected(&c));
+    for (at, editing) in [(OUT_PORT, None), (Point::new(100.0, 60.0), Some(ids[0])), (Point::new(100.0, 120.0), Some(ids[1]))] {
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        assert_eq!(tool.editing, editing, "pressed at {at:?}");
+        assert!(!tool.story_selected(&c), "pressed at {at:?}");
+        tool.drop_press(&c);
+        assert_eq!(tool.options(), selected, "pressed at {at:?}");
+        assert!(tool.story_selected(&c), "pressed at {at:?}");
+    }
+}
+
 const DOUBLE_CLICK: [PointerKind; 5] = [PointerKind::Down, PointerKind::Up, PointerKind::Down, PointerKind::Up, PointerKind::DoubleClick];
 
 /// A double-click on a port breaks the thread there, and does nothing on a side with no thread;

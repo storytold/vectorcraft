@@ -45,8 +45,9 @@ impl Tool for TypeTool {
     fn claims_key(&self, _: &ToolContext, key: ToolKey) -> bool {
         key == ToolKey::Escape && (self.editing.is_some() || self.loaded.is_some())
     }
-    /// If the original text still exists, a dropped press restores its edit target, caret, and anchor.
-    /// It loads no text from a port, and text loaded before it stays loaded.
+    /// If the original text still exists, a dropped press restores its edit target, caret, and anchor,
+    /// and the whole story when Select All had selected it. It loads no text from a port, and text
+    /// loaded before it stays loaded.
     fn drop_press(&mut self, cx: &ToolContext) -> Vec<Action> {
         let mut out = vec![];
         if let Some(before) = self.before_press.take() {
@@ -60,6 +61,7 @@ impl Tool for TypeTool {
             self.fresh = before.fresh.filter(|id| self.editing == Some(*id));
             self.before_new = before.before_new.filter(|_| self.editing == before.editing);
             (self.caret, self.anchor) = (before.caret, before.anchor);
+            self.story = if self.editing == before.editing { before.story } else { vec![] };
             self.loaded = before.loaded;
         }
         self.selecting = false;
@@ -79,6 +81,7 @@ impl Tool for TypeTool {
                     before_new: self.before_new.clone(),
                     caret: self.caret,
                     anchor: self.anchor,
+                    story: self.story.clone(),
                     loaded: self.loaded.map(LoadedText::unpressed),
                 };
                 let edit = std::mem::take(&mut self.edit_at_press);
