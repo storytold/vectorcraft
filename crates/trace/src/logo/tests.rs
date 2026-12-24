@@ -887,6 +887,35 @@ fn a_flat_area_is_no_mix_with_a_thin_color() {
     }
 }
 
+/// Thin dark red rings in an uneven image get their color, and a speckled disc well away from them stays
+/// one color, although white and the dark red mix to the lighter spot in its middle.
+#[test]
+fn a_speckled_area_away_from_a_thin_color_is_no_mix_with_it() {
+    const SKIN: [u8; 3] = [226, 186, 176];
+    const SPOT: [u8; 3] = [216, 193, 191];
+    const DARK: [u8; 3] = [98, 6, 0];
+    let plain = render(200, 130, 0.0, |x, y| {
+        let (disc, ring) = ((x - 45.0).hypot(y - 65.0), (x - 145.0).hypot(y - 65.0));
+        Some(match () {
+            () if disc <= 8.0 => SPOT,
+            () if disc <= 36.0 => SKIN,
+            () if [20.0, 32.0, 44.0].iter().any(|r| (ring - r).abs() <= 1.2) => DARK,
+            () => WHITE,
+        })
+    });
+    let img = Raster::from_fn(200, 130, |x, y| {
+        let at = 4 * (y * 200 + x) as usize;
+        let [r, g, b] = [0, 1, 2].map(|k| plain.rgba[at + k].saturating_sub(3 * ((x + y) % 2) as u8));
+        [r, g, b, 255]
+    });
+    let res = trace(&img, &crate::preset("Flat Logo").unwrap());
+    assert!(res.palette.iter().any(|c| near(*c, DARK, 24)), "palette {:?}", res.palette);
+    for (x, y) in [(45.5, 65.5), (41.5, 65.5), (45.5, 70.5), (45.5, 45.5), (20.5, 65.5)] {
+        let color = top_color(&res, Point::new(x, y)).unwrap();
+        assert!(near(color, SKIN, 12), "{color:?} at {x}, {y}; palette {:?}", res.palette);
+    }
+}
+
 /// Thin colors fill the palette up to the number of colors asked for, and no further.
 #[test]
 fn thin_colors_stay_within_the_colors_setting() {

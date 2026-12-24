@@ -88,8 +88,8 @@ rules and their numbers are VectorCraft's own.
 Tests (code-drawn): `thin_rings_beside_solid_art_keep_their_colors`, `thin_rings_in_a_jpeg_keep_their_colors`,
 `edges_faint_strokes_and_jpeg_speckle_add_no_color`, `hairlines_gaps_and_subpixel_stems_add_no_color`,
 `hard_edged_lines_a_pixel_wide_keep_their_color`, `a_flat_area_is_no_mix_with_a_thin_color`,
-`thin_colors_stay_within_the_colors_setting`, `only_a_wide_opaque_area_gives_up_a_stroke_color` and the
-unit tests in `crates/trace/src/logo/thin.rs`, such as `a_known_color_that_rings_beside_an_edge_is_no_color`.
+`a_speckled_area_away_from_a_thin_color_is_no_mix_with_it`, `thin_colors_stay_within_the_colors_setting`,
+`only_a_wide_opaque_area_gives_up_a_stroke_color` and the unit tests in `crates/trace/src/logo/thin.rs`, such as `a_known_color_that_rings_beside_an_edge_is_no_color`.
 
 Measured on 998 pictures used locally and not committed (icons, logos, text, line art, code-drawn
 shapes and photos at 128 to 512 px, clean, as JPEGs of quality 75 and 40, and enlarged), median and
@@ -98,9 +98,10 @@ and 4.7% to 0.23% and 2.9%, colors of the art missing 0.47 to 0.30 per picture, 
 0.22 to 0.27. A median trace has 107 paths (was 101) and 1,144 points (was 1,074). On 1,956 pictures
 of other icons, logos and flags at 96 to 720 px, the mean color difference went from 0.99
 to 0.94, the pixels of a clearly wrong color from 1.8% to 1.2%, the colors missing from 0.47 to 0.34
-and the colors not in the art from 0.03 to 0.08. A trace takes about 5% more processor time. A thin
-black outline beside white and a strong color can be left out in a JPEG, or in a picture made smaller
-with a filter that sharpens, because a color that rings looks the same there. On small JPEGs and photos
+and the colors not in the art from 0.03 to 0.08. A trace takes about 5% to 8% more processor
+time. A thin outline in black or another dark color, beside white and a strong color, can be left out in
+a JPEG, or in a picture made smaller with a filter that sharpens, because a color that rings looks the
+same there. On small JPEGs and photos
 some pictures still gain a dark color that is not in the art.
 
 ## Large images
