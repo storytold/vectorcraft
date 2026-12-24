@@ -8245,6 +8245,29 @@ fn a_character_style_keeps_its_font_over_a_missing_normal_one() {
     assert_eq!((font("font_family"), font("font_style"), font("font_postscript")), (json!("Source Sans 3"), json!("Bold"), json!(null)));
 }
 
+/// The Variable Font settings of the Normal character style are in the font that new type starts in and
+/// in the font of a style that names the same one, and a Normal style that sets nothing else is
+/// written. The reader takes no such setting back, so the save reports them, as it does for type.
+#[test]
+fn normals_variable_font_settings_are_in_the_fonts_of_the_styles() {
+    use serde_json::json;
+    use vectorcraft_text::test_fonts::{VARIABLE_FAMILY, variable_font};
+    vectorcraft_text::FontDb::global().add_font(variable_font().unwrap());
+    let normal = json!({"font_family": VARIABLE_FAMILY, "font_style": "Bold", "fontAxes": {"wght": 650.0}});
+    let styles = [(NORMAL_CHARACTER, normal), ("Body", json!({"font_family": VARIABLE_FAMILY}))];
+    let doc = in_character_styles((200.0, 100.0), &styles, vec![]);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::CHARACTER_STYLES]);
+    let decoded = text_document(&program(&doc));
+    // 650 × 65536, and not Bold's own 700 × 65536.
+    assert!(decoded.contains("VaritestSans-Bold) /2 1 /4 [ 42598400 ]"), "{decoded}");
+    assert!(!decoded.contains("[ 45875200 ]"), "no style is in Bold's own weight: {decoded}");
+
+    let doc = in_character_styles((200.0, 100.0), &[(NORMAL_CHARACTER, json!({"fontAxes": {"wght": 650.0}}))], vec![]);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::CHARACTER_STYLES]);
+    assert!(String::from_utf8_lossy(&out.program).contains("%AI11_BeginTextDocument"), "a Normal style of the document's own is written");
+}
+
 /// Type of a large canvas document in the canvas's units, drawn larger by its matrix, as it is once
 /// such a file is opened beside its page, has its styles in those units: they are written at the
 /// size of the type in them, which has no overrides, and come back at the size they had. The Normal

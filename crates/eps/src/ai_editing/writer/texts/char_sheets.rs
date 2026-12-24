@@ -184,9 +184,10 @@ impl TextDoc {
             ..drawn(style.clone())
         };
         held &= attrs.len() == set && kept == rest && (!sets_font || self.resolved.kept(&style));
-        // The font record holds Variable Font settings, as a run's does.
-        let written = CharStyle { font_axes: style.font_axes.clone(), ..kept.clone() };
-        let V::Dict(mut own) = self.char_features(&written, scale) else { return (kept, vec![], false) };
+        // The font record holds Variable Font settings, as a run's does. The reader takes none from
+        // it, so they count as lost above, but a style over this one writes its font with them.
+        kept.font_axes = style.font_axes.clone();
+        let V::Dict(mut own) = self.char_features(&kept, scale) else { return (kept, vec![], false) };
         own.extend(unset(&own));
         own.retain(|(k, _)| sets(&attrs, *k));
         own.sort_by_key(|(k, _)| *k);
