@@ -39,8 +39,6 @@ Native saves on Unix flush the destination directory after writing or replacing 
 
 > **Gujarati status (2026-11-14, #6613):** 4,673 catalog rows: the original 4,286 remain unchanged; all 387 additions are contributor-reviewed and approved, with 11 wording corrections. Status and error messages: 4,946 `@msg` and 56 `@msgplural` rows (2026-12-02); with 155 menu, label and undo rows added the same day the catalog has 10,890 rows; all machine-assisted, native review pending; `gu` is in `COMPLETE_MESSAGES`. The pinned CI/release fonts include Noto Sans Gujarati as an optional `Gujr` fallback, and since 2026-12-02 the web build fetches it when the interface needs it (`crates/text/web-fonts.txt`, `demand`), so a web build made with `CRAFT_FONTS_DIR` pointing at a craft-fonts checkout that has Noto Sans Gujarati offers Gujarati; a web build without it does not. Scores and estimates unchanged.
 
-> Live blend isolation update (2026-11-12): with Double Click To Isolate enabled, the Selection tool enters live blend isolation on double-click (#6618). Scores and estimates unchanged.
-
 ## Feature submission evidence
 
 - Command dialogs can keep the uid of the document they edit. Their preview, confirmation, and cancellation do not change another active document. Tests cover confirmation in the original and another document, unscoped dialogs, and invalid document ids.
@@ -4571,7 +4569,7 @@ While a corner widget is pressed or dragged with the Selection or Direct Selecti
 
 ## Blends: enter isolation by double-click (2026-11-12)
 
-With Double Click To Isolate enabled, a Selection-tool double-click on a live blend enters isolation to edit its existing keys (#6618; [isolate objects](https://helpx.adobe.com/illustrator/desktop/manage-objects/select-objects/isolate-objects.html)). A click selects a key independently, Select All takes the keys, and surrounding art cannot be selected. On the default straight spine, moving a key updates the drawn key and intermediate steps and supports Undo/Redo. After Replace Spine, entry and selection are covered, while source-object movement was fixed separately in #6809 and is outside this change. Entry and selection preserve spacing, orientation and a curved spine; double-clicking empty canvas or Exit Isolation Mode leaves the blend selected. Regression coverage: `select::tests::double_click_isolates_a_live_blend_when_enabled` and `crates/engine/tests/blend_isolation.rs`. Scores and estimates unchanged.
+With Double Click To Isolate enabled, a Selection-tool double-click on a live blend enters isolation to edit its existing keys (#6618; [isolate objects](https://helpx.adobe.com/illustrator/desktop/manage-objects/select-objects/isolate-objects.html)). A click selects a key independently, Select All takes the keys, and surrounding art cannot be selected. On the default straight spine, moving a key updates the drawn key and intermediate steps and supports Undo/Redo. After Replace Spine, entry and selection are covered, while source-object movement was fixed separately in #6809 and is outside this change. Entry and selection preserve spacing, orientation and a curved spine; double-clicking empty canvas or Exit Isolation Mode leaves the blend selected. Regression coverage: `select::tests::double_click_isolates_a_live_blend_when_enabled` and `crates/engine/tests/it/blend_isolation.rs`. Scores and estimates unchanged.
 
 ## Repeat: edit the source art in isolation mode (2026-11-01)
 
@@ -4762,7 +4760,6 @@ These entries record earlier assessment revisions. Use [Progress notes](progress
 | 2026-11-12 | minor | Live Paint Bucket fills faces crossed in one drag (#6373). Scores and estimates unchanged. |
 | 2026-11-12 | minor | Save refusal follow-up (#6146): changed format opens its Save options; unchanged format retains original options. Focused UI regressions passed, including the format-change case that failed before the fix; native panel acceptance pending. Scores and estimates unchanged. |
 | 2026-11-11 | minor | SVG physical dimensions retain scale independently of coordinate precision, including tiny sizes (#5450 review); consumer-rendered extent regression added. Clarify that physical output requires Responsive off and a physical unit; legacy bare numeric output is unchanged and CSS pixels are 96/in. Scores and estimates unchanged. |
-| 2026-11-12 | minor | G1/M8: with Double Click To Isolate on, a Selection-tool double-click isolates a live blend to edit its existing keys; spacing, orientation and a curved spine are kept (#6618). Scores and estimates unchanged. |
 | 2026-11-11 | minor | Rulers: the zero point dragged out of the rulers' corner snaps as a drawn point does (Smart Guides, Snap to Point and the ruler guides, pixels, the grid); evidence updated; scores unchanged. |
 | 2026-11-11 | minor | Interim macOS canvas cursor delivery (#2292): the tool's cursor stays after the pointer moves (#6362); tool cursors evidence updated; scores and hours unchanged. |
 | 2026-11-11 | minor | Eyedropper copies effective character dimensions between transformed text objects (#6404); scores and estimates unchanged. |

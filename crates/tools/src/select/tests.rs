@@ -8,9 +8,9 @@ mod turned;
 /// subject to Double Click To Isolate, without expanding the blend.
 #[test]
 fn double_click_isolates_a_live_blend_when_enabled() {
+    use craft_geom::shapes;
     use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
     use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
-    use craft_geom::shapes;
 
     let mut d = Document::new(600.0, 400.0);
     let layer = d.layers[0].id;

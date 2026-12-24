@@ -12,6 +12,7 @@ mod affinity_local;
 mod align_automatic_reference;
 mod artboard_click;
 mod beyond_canvas;
+mod blend_isolation;
 mod blend_render_consistency;
 mod bounds_global_edit;
 mod clear_commands;

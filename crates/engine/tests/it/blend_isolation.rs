@@ -1,10 +1,9 @@
 //! #6618: double-click entry to live blend isolation and editing its existing keys.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::{Session, ViewInfo};
-use craft_geom::Point;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 fn fixture(curved: bool) -> (Session, NodeId, NodeId, NodeId) {
