@@ -6,6 +6,7 @@
 //! along its bent outlines at their own weight ([`bake_type_appearance`], #6644); with Distort
 //! Pattern Fills the pattern tiles do; the effects in a placed document's art follow its placement.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
@@ -39,21 +40,30 @@ pub(crate) fn outline_object_within(doc: Option<&Document>, n: &Node, fits: Opti
         NodeKind::SymbolInstance { symbol, xf } => {
             let doc = doc?;
             let sym = doc.symbols.iter().find(|s| s.name == *symbol)?;
-            let mut source_count = 0;
-            if !live::reserve_placement_work(|| {
-                source_count = sym.art.count_with_masks();
-                source_count.saturating_add(1)
-            }) {
+            let counted = OnceCell::new();
+            let source_count = || *counted.get_or_init(|| sym.art.count_with_masks());
+            let shown = || vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+            // Art that `fits` turns down is not placed, so it takes no placement work. The instance's
+            // own colors can change how many pieces the guides make.
+            let fitting = match fits {
+                Some(fits) => {
+                    if !live::reserve_placement_work(|| 0) || !fits(source_count() as u64) {
+                        return None;
+                    }
+                    let art = shown();
+                    if doc.symbol_slice_map(symbol, *xf).is_some_and(|map| !fits(map.most_placed(&art, doc))) {
+                        return None;
+                    }
+                    Some(art)
+                }
+                None => None,
+            };
+            if !live::reserve_placement_work(|| source_count().saturating_add(1)) {
                 return None;
             }
-            // Without a placement limit, the art is not counted above.
-            let counted = || if source_count > 0 { source_count } else { sym.art.count_with_masks() };
-            if fits.is_some_and(|fits| !fits(counted() as u64)) {
-                return None;
-            }
-            let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+            let art = fitting.unwrap_or_else(shown);
             let mut art = doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, |most| {
-                fits.is_none_or(|fits| fits(most)) && live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize)
+                fits.is_none_or(|fits| fits(most)) && live::reserve_placement_work(|| most.saturating_sub(source_count() as u64) as usize)
             })?;
             // The instance draws the definition's root even when the definition is hidden.
             art.visible = true;
