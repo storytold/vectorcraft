@@ -5,7 +5,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathEl, Point};
 
 pub(crate) use craft_ps::write::{
     LineCap, LineJoin, ShadingKind, bytes, deflate, inflate, matrix, num, push_image_array_ref, push_inline_image, push_line_style, push_num,
-    push_num_places, push_nums, push_reusable_image_ref, push_reusable_image_resource, push_shading, string, written,
+    push_nums, push_reusable_image_ref, push_reusable_image_resource, push_shading, string, written,
 };
 
 /// The procedures the page uses, in `VCdict`.
@@ -26,11 +26,24 @@ end
 pub(crate) const PLACES: u32 = 4;
 
 /// Decimals of the numbers of art drawn `stretch` times its size: enough to place it on the page to
-/// about a thousandth of a point, up to the nine that can be written.
+/// about a thousandth of a point.
 pub(crate) fn places_at(stretch: f64) -> u32 {
     let more = (stretch / 10.0).log10().ceil();
     // Not a number for a stretch that isn't one.
-    if more > 0.0 { PLACES + more.min(5.0) as u32 } else { PLACES }
+    if more > 0.0 { PLACES + more.min(300.0) as u32 } else { PLACES }
+}
+
+/// `v` with at most `places` decimals, past the nine that [`craft_ps::write::push_num_places`]
+/// writes too: as many of them as an `f64` holds.
+pub(crate) fn push_num_places(s: &mut String, v: f64, places: u32) {
+    if places <= 9 || !v.is_finite() || v == 0.0 {
+        return craft_ps::write::push_num_places(s, v, places);
+    }
+    let held = (15.0 - v.abs().log10().floor()).max(0.0);
+    let places = f64::from(places).min(held) as usize;
+    let digits = format!("{v:.places$}");
+    let digits = if places > 0 { digits.trim_end_matches('0').trim_end_matches('.') } else { &digits };
+    s.push_str(if digits == "-0" { "0" } else { digits });
 }
 
 /// `vs` as numbers of at most `places` decimals separated by spaces, then a space.
@@ -75,11 +88,11 @@ pub(crate) fn push_path(s: &mut String, bp: &BezPath, places: u32) {
     }
 }
 
-/// Append the matrix operand of the placement `m` of a pattern's tile, to nine decimals: a tile
-/// drawn at a small scale keeps its size and place. A scale or slant too small for those keeps nine
-/// digits, unless it is what rounding left of a turn. One without which the tile would be flat is
-/// always kept.
-pub(crate) fn push_placement(s: &mut String, m: Affine) {
+/// Append the matrix operand of the placement `m` of a pattern's tile or of type, to nine decimals,
+/// or to `places` where the art around it needs more: a tile drawn at a small scale keeps its size
+/// and place. A scale or slant too small for nine keeps nine digits, unless it is what rounding left
+/// of a turn. One without which the tile would be flat is always kept.
+pub(crate) fn push_placement(s: &mut String, m: Affine, places: u32) {
     let coeffs = m.as_coeffs();
     let largest = coeffs.iter().take(4).fold(0.0_f64, |most, v| most.max(v.abs()));
     let [a, b, c, d, ..] = coeffs.map(|v| v / largest);
@@ -96,7 +109,7 @@ pub(crate) fn push_placement(s: &mut String, m: Affine) {
             let digits = format!("{v:.places$}");
             s.push_str(digits.trim_end_matches('0').trim_end_matches('.'));
         } else {
-            push_num_places(s, v, 9);
+            push_num_places(s, v, places.max(9));
         }
     }
     s.push(']');
@@ -260,12 +273,18 @@ mod tests {
         assert_eq!(places(f64::from(0.4f32), 7), "0.4");
         assert_eq!(places(2.5, 7), "2.5");
         assert_eq!(places(f64::NAN, 7), "0");
+        // Past nine decimals, the digits an `f64` holds and no others.
+        for (v, n, text) in [(5e-11, 15, "0.00000000005"), (-1e-20, 15, "0"), (12.5, 15, "12.5"), (0.1, 30, "0.1"), (0.3, 30, "0.3")] {
+            assert_eq!(places(v, n), text, "{v} to {n} decimals");
+        }
+        assert_eq!(places(1e17, 12), "100000000000000000");
+        assert_eq!(places(f64::NAN, 12), "0");
     }
 
-    /// Art that is drawn enlarged is written with the decimals that place it on the page, up to nine.
+    /// Art that is drawn enlarged is written with the decimals that place it on the page.
     #[test]
     fn enlarged_art_is_written_with_more_decimals() {
-        for (stretch, places) in [(0.0, 4), (1.0, 4), (10.0, 4), (11.0, 5), (1e5, 8), (1e6, 9), (1e30, 9), (f64::INFINITY, 9), (f64::NAN, 4)] {
+        for (stretch, places) in [(0.0, 4), (1.0, 4), (10.0, 4), (11.0, 5), (1e5, 8), (1e6, 9), (4e11, 15), (f64::INFINITY, 304), (f64::NAN, 4)] {
             assert_eq!(super::places_at(stretch), places, "{stretch}");
         }
         let mut path = craft_geom::BezPath::new();
@@ -287,9 +306,13 @@ mod tests {
     fn a_placement_keeps_tiny_scales() {
         let written = |coeffs: [f64; 6]| {
             let mut s = String::new();
-            super::push_placement(&mut s, craft_geom::Affine::new(coeffs));
+            super::push_placement(&mut s, craft_geom::Affine::new(coeffs), super::PLACES);
             s
         };
+        // In an enlarged tile its place keeps as many decimals as the art there.
+        let mut nested = String::new();
+        super::push_placement(&mut nested, craft_geom::Affine::translate((3e-11, 8e-11)), 15);
+        assert_eq!(nested, "[1 0 0 1 0.00000000003 0.00000000008]");
         assert_eq!(written([1e-10, 0.0, 0.0, 1000.0, 5.0, 0.123_456_789_123]), "[0.0000000001 0 0 1000 5 0.123456789]");
         assert_eq!(written([-1.234_567_891_2e-7, 0.0, 2.5e-5, 3.0, 0.0, 0.0]), "[-0.000000123456789 0 0.000025 3 0 0]");
         assert_eq!(written([6e-17, 1.0, -1.0, 6e-17, 0.0, 0.0]), "[0 1 -1 0 0 0]");
