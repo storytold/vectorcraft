@@ -982,13 +982,26 @@ impl<'a> Reader<'a> {
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends
     /// and checking envelopes, aligned dashes and outlines ([`Reader::take_back_budgets`] takes back
-    /// what is left).
+    /// what is left), with the scale to compare the outlines at.
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
         sub.outlines.left = self.outlines.left;
+        sub.outlines.scale = if self.pattern.is_some() || self.symbol.is_some() {
+            self.outlines.scale
+        } else if sub.symbol.is_some() && self.symbols_own_size {
+            1.0
+        } else if sub.symbol.is_some() && self.defs_only {
+            // The caller draws symbols read alone at the scale the data declares, where it fits the
+            // page (`Symbols::canvas_scale`).
+            self.canvas_scale
+        } else {
+            // A pattern's tile is placed at this scale, and a brush's art is drawn by the weight of
+            // its stroke, which has it too.
+            self.large_canvas.unwrap_or(1.0)
+        };
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
@@ -1434,6 +1447,18 @@ mod tests {
         format!("({name})\n0 A\n0 Xw\n0 Ae\nu\n{art}U\n")
     }
 
+    /// The art style `Bent`: a Zig Zag of 3 pt with one ridge in each segment and corner points, over
+    /// a blue fill.
+    fn zig_zag_style() -> String {
+        let keys = "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n";
+        crate::import::ai::tests::distort_styles("Adobe Zigzag", keys, Some("0 0 0 0 0 0 1 Xa\n"))
+    }
+
+    /// Whether `n` or an object in it has a Zig Zag.
+    fn zig_zags(n: &Node) -> bool {
+        n.appearance.effects.iter().any(|e| e.id == "distort.zigZag") || n.children().is_some_and(|c| c.iter().any(|k| zig_zags(k)))
+    }
+
     /// Whether `n` or an object in it is a live blend.
     fn holds_blend(n: &Node) -> bool {
         matches!(n.kind, NodeKind::Blend { .. }) || n.children().is_some_and(|c| c.iter().any(|k| holds_blend(k)))
@@ -1490,12 +1515,7 @@ mod tests {
     #[test]
     fn outlines_in_symbol_definitions_spend_the_imports_total() {
         use super::super::ops::OutlineWork;
-        /// Whether `n` or an object in it has a Zig Zag.
-        fn zig_zags(n: &Node) -> bool {
-            n.appearance.effects.iter().any(|e| e.id == "distort.zigZag") || n.children().is_some_and(|c| c.iter().any(|k| zig_zags(k)))
-        }
-        let keys = "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n";
-        let styles = crate::import::ai::tests::distort_styles("Adobe Zigzag", keys, Some("0 0 0 0 0 0 1 Xa\n"));
+        let styles = zig_zag_style();
         // A definition's art is read y down, so the ridges stand the other way than on a layer.
         let art = "0 Ae\nu\n0 0 1 0 0 0 1 Xa\n20 17 m\n40 23 L\n60 17 L\nF\nU\n%_0 Ae\n%_20 20 m\n%_60 20 L\n%_F\n1 (Bent) XW\n";
         // What a reader with `left` to spend has left after the definitions, and which are live.
@@ -1516,5 +1536,47 @@ mod tests {
         assert!(one.lines > 0 && one.pairs > 0, "{one:?}");
         let (_, left, live) = define(Some(one), &["One", "Two"]);
         assert_eq!((left, live), (OutlineWork::default(), vec![true, false]));
+    }
+
+    /// Outlines in the definitions of a Large Canvas file, which are read at the file's size, are
+    /// compared at the size the document draws them: a look 0.1 pt from what its Zig Zag draws is
+    /// 1 pt away in a file at 1/10 scale, so it stays, and the exact look is live there. The
+    /// symbols of data VectorCraft wrote are drawn at the size they have in the file.
+    #[test]
+    fn outlines_in_a_large_canvas_files_definitions_are_checked_at_the_documents_scale() {
+        // GUARDS: the outlines in definitions were compared at the file's size, so an object there
+        // opened live with outlines up to the file's scale times the tolerance away from its look.
+        let styles = zig_zag_style();
+        let object = "%_0 Ae\n%_20 20 m\n%_60 20 L\n%_F\n1 (Bent) XW\n";
+        // Its look drawn `off` to the right, with ridges `up` at the ends and down in the middle.
+        let art = |off: f64, up: f64| {
+            let (x0, x1, x2) = (20.0 + off, 40.0 + off, 60.0 + off);
+            format!("0 Ae\nu\n0 0 1 0 0 0 1 Xa\n{x0} {} m\n{x1} {} L\n{x2} {} L\nF\nU\n{object}", 20.0 + up, 20.0 - up, 20.0 + up)
+        };
+        // Whether the Zig Zag is live in a symbol (read y down) and in a pattern (read y up), with
+        // `set` done to the reader first.
+        let live = |off: f64, set: &dyn Fn(&mut Reader<'_>)| {
+            let mut reader = Reader::new(b"");
+            reader.styles = crate::import::ai::style::art_styles(styles.as_bytes());
+            set(&mut reader);
+            reader.define_symbol(symbol_section("One", &art(off, -3.0)).as_bytes());
+            reader.define_pattern(format!("(P) 0 0 200 100\n0 A\n0 Xw\n0 Ae\n{}E\n", art(off, 3.0)).as_bytes());
+            let ([symbol], [pattern]) = (reader.doc.symbols.as_slice(), reader.doc.patterns.as_slice()) else {
+                panic!("a symbol and a pattern: {:?} {:?}", reader.doc.symbols, reader.doc.patterns)
+            };
+            (zig_zags(&symbol.art), pattern.art.iter().any(|n| zig_zags(n)))
+        };
+        let large = |r: &mut Reader<'_>| (r.canvas_scale, r.large_canvas) = (10.0, Some(10.0));
+        assert_eq!(live(0.1, &|_| {}), (true, true), "at the file's own size");
+        assert_eq!(live(0.1, &large), (false, false), "a look 1 pt away in the document");
+        assert_eq!(live(0.0, &large), (true, true), "the exact look");
+        let own = |r: &mut Reader<'_>| {
+            large(r);
+            r.symbols_own_size = true;
+        };
+        assert_eq!(live(0.1, &own), (true, false), "a symbol drawn at the file's size");
+        // The definitions alone, whose symbols the caller scales and whose patterns stay as read.
+        let alone = |r: &mut Reader<'_>| (r.canvas_scale, r.defs_only) = (10.0, true);
+        assert_eq!(live(0.1, &alone), (false, true), "definitions read alone");
     }
 }

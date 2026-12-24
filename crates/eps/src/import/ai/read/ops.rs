@@ -1868,18 +1868,28 @@ pub(super) struct OutlineWork {
 
 /// The outline comparisons of one import: what they may still spend, and what the objects they
 /// accepted draw.
-#[derive(Default)]
 pub(super) struct OutlineChecks {
     pub(super) left: OutlineWork,
+    /// How many times as large as it is read the document draws the art: a Large Canvas file's
+    /// scale in a definition, which is read at the file's size, and 1 on the layers, which are read
+    /// at the document's. Outlines are compared at that size.
+    pub(super) scale: f64,
     /// The art that accepted objects draw, their effects applied, by id: a group around such an
     /// object is checked with it, and doesn't work it out again ([`Self::object_done`]).
     drawn: HashMap<NodeId, Node>,
 }
 
+/// Comparisons that may spend nothing.
+impl Default for OutlineChecks {
+    fn default() -> Self {
+        Self { left: OutlineWork::default(), scale: 1.0, drawn: HashMap::new() }
+    }
+}
+
 impl OutlineChecks {
     /// The comparisons of a new import, with all they may spend.
     pub(super) fn new() -> Self {
-        Self { left: OutlineWork { lines: MAX_FILE_OUTLINE_LINES, pairs: MAX_FILE_OUTLINE_PAIRS }, drawn: HashMap::new() }
+        Self { left: OutlineWork { lines: MAX_FILE_OUTLINE_LINES, pairs: MAX_FILE_OUTLINE_PAIRS }, ..Self::default() }
     }
 
     /// An object with an art style has been read, on `%_` lines when `hidden`. What it draws is
@@ -1904,13 +1914,20 @@ struct Makes {
     times: usize,
     /// How many segments there are whatever the path has, after a Convert to Shape.
     shape: Option<usize>,
+    /// What the effects before the first Convert to Shape make of the path, which that shape
+    /// replaces: `split` and `times` of theirs. `None` without such effects.
+    replaced: Option<(Option<f64>, usize)>,
+    /// How many segments each later Convert to Shape replaces, over them all.
+    reshaped: usize,
+    /// A Convert to Shape replaces what an effect whose result isn't counted made.
+    uncounted: bool,
     /// No effect changes the path.
     kept: bool,
 }
 
 impl Makes {
     /// No effects.
-    const NONE: Self = Self { split: None, times: 1, shape: None, kept: true };
+    const NONE: Self = Self { split: None, times: 1, shape: None, replaced: None, reshaped: 0, uncounted: false, kept: true };
 
     /// The shown effects of `effects`, and whether they are all counted: one whose result isn't
     /// bounded by the segments it is given counts as leaving their number.
@@ -1929,7 +1946,9 @@ impl Makes {
                 }
                 "distort.freeDistort" => Self { split: Some(16.0), ..times(1) },
                 // A shape has at most eight segments, whatever path it stands for.
-                "convertToShape.rectangle" | "convertToShape.roundedRectangle" | "convertToShape.ellipse" => Self { shape: Some(8), ..times(1) },
+                "convertToShape.rectangle" | "convertToShape.roundedRectangle" | "convertToShape.ellipse" => {
+                    Self { shape: Some(8), uncounted: !known, ..times(1) }
+                }
                 "distort.puckerBloat" | "distort.tweak" | "path.outlineObject" => times(1),
                 id if vectorcraft_effects::is_geometry(id) || vectorcraft_effects::is_pathfinder(id) => return (made.then(times(1)), false),
                 _ => return (made, known),
@@ -1940,26 +1959,50 @@ impl Makes {
 
     /// These effects, and `next` on what they draw.
     fn then(self, next: Self) -> Self {
-        if self.kept || next.shape.is_some() {
+        if self.kept {
             return next;
         }
         // How long the segments are by then isn't known.
-        let times = next.times.saturating_mul(if next.split.is_some() { MAX_SPLIT } else { 1 });
-        Self { times: self.times.saturating_mul(times), shape: self.shape.map(|n| n.saturating_mul(times)), ..self }
+        let more = |split: Option<f64>, times: usize| times.saturating_mul(if split.is_some() { MAX_SPLIT } else { 1 });
+        if next.shape.is_none() {
+            let times = more(next.split, next.times);
+            return Self { times: self.times.saturating_mul(times), shape: self.shape.map(|n| n.saturating_mul(times)), ..self };
+        }
+        // The shape in `next` replaces what these effects make, and what `next`'s before it make of
+        // that.
+        let times = next.replaced.map_or(1, |(split, times)| more(split, times));
+        let (replaced, reshaped) = match self.shape {
+            Some(n) => (self.replaced, n.saturating_mul(times)),
+            None => (Some((self.split, self.times.saturating_mul(times))), 0),
+        };
+        Self {
+            replaced,
+            reshaped: self.reshaped.saturating_add(reshaped).saturating_add(next.reshaped),
+            uncounted: self.uncounted || next.uncounted,
+            ..next
+        }
     }
 
     /// Do they start from the lengths of the path's segments?
     fn measures(self) -> bool {
-        self.split.is_some() && self.shape.is_none()
+        (self.split.is_some() && self.shape.is_none()) || matches!(self.replaced, Some((Some(_), _)))
     }
 
     /// At most how many segments they make of `path`, which has `segments`.
     fn segments(self, path: &PathData, segments: usize) -> usize {
-        match (self.shape, self.split) {
-            (Some(n), _) => n,
-            (None, Some(split)) => pieces(path, split).saturating_mul(self.times),
-            (None, None) => segments.saturating_mul(self.times),
-        }
+        self.shape.unwrap_or_else(|| Self::made(path, segments, self.split, self.times))
+    }
+
+    /// At most how many segments they make of `path`, which has `segments`, that a Convert to Shape
+    /// then replaces.
+    fn lost(self, path: &PathData, segments: usize) -> usize {
+        self.replaced.map_or(0, |(split, times)| Self::made(path, segments, split, times)).saturating_add(self.reshaped)
+    }
+
+    /// `times` segments of each segment of `path`, which has `segments`, or of each piece `split`
+    /// makes of them.
+    fn made(path: &PathData, segments: usize, split: Option<f64>, times: usize) -> usize {
+        split.map_or(segments, |split| pieces(path, split)).saturating_mul(times)
     }
 }
 
@@ -2060,9 +2103,12 @@ fn live_outlines(object: &Node, appearance: &Appearance, drawn: &mut HashMap<Nod
 /// drawn look `look`, as `look` draws its own (each within [`OUTLINE_TOLERANCE`] of the other), and
 /// does `look` show and paint every outline that `object` paints (a hidden `object`'s look is hidden
 /// with it, and need only paint them)? `false` for anything else: a look holding other than paths or
-/// a path with a reshaping effect of its own, outlines too detailed to compare. The work is taken
-/// from what `checks` has left before it is done, and `false` once that runs out. `checks` keeps
-/// what an accepted object draws, for a group around it.
+/// a path with a reshaping effect of its own, outlines too detailed to compare, and paths that one
+/// has in a compound path and the other as separate ones (a compound path's fill has holes where
+/// its paths overlap, by its fill rule, and separate paths cover each other). The outlines are
+/// compared at the size the document draws them ([`OutlineChecks::scale`]). The work is taken from
+/// what `checks` has left before it is done, and `false` once that runs out. `checks` keeps what an
+/// accepted object draws, for a group around it.
 fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, checks: &mut OutlineChecks) -> bool {
     /// An outline of the object, flattened.
     struct Live {
@@ -2098,16 +2144,17 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
             && depth < MAX_DEPTH
             && n.children().into_iter().flatten().all(|c| leaves(c, visible, shown, out, left, depth + 1))
     }
-    /// The segments of `path` flattened, taken from the `left` that the object's outlines and its
-    /// look's share: `None` without any, or with more than are left or than
-    /// [`MAX_OUTLINE_PAIRS`] lets two outlines have. Flattening stops at the curve that passes
-    /// that number, and what it made until then is taken too.
-    fn segments(path: &PathData, left: &mut usize) -> Option<Vec<kurbo::Line>> {
+    /// The segments of `path`, drawn `scale` times as large, flattened, taken from the `left` that
+    /// the object's outlines and its look's share: `None` without any, or with more than are left
+    /// or than [`MAX_OUTLINE_PAIRS`] lets two outlines have. Flattening stops at the curve that
+    /// passes that number, and what it made until then is taken too.
+    fn segments(path: &PathData, scale: f64, left: &mut usize) -> Option<Vec<kurbo::Line>> {
         use kurbo::PathEl;
         let max = MAX_OUTLINE_PAIRS.isqrt().min(*left);
         let mut out: Vec<kurbo::Line> = vec![];
         let (mut start, mut last) = (kurbo::Point::ZERO, kurbo::Point::ZERO);
         for el in path.to_bezpath() {
+            let el = kurbo::Affine::scale(scale) * el;
             let from = last;
             // `flatten` gives a curve as lines, and a line as itself.
             craft_geom::flatten([PathEl::MoveTo(from), el], OUTLINE_FLATNESS, |el| {
@@ -2172,12 +2219,13 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
         Some(lines.iter().fold(kurbo::Rect::from_points(first, first), |r, l| r.union_pt(l.p0).union_pt(l.p1)))
     }
     /// Does the look with outlines `theirs` draw each of them as one of the object's, `ours`, and
-    /// show every one of `ours` that it must, with the segments and distances taken from `left`?
-    fn same_outlines(ours: &[(PathData, bool)], theirs: &[(PathData, bool)], left: &mut OutlineWork) -> bool {
+    /// show every one of `ours` that it must, both drawn `scale` times as large, with the segments
+    /// and distances taken from `left`?
+    fn same_outlines(ours: &[(PathData, bool)], theirs: &[(PathData, bool)], scale: f64, left: &mut OutlineWork) -> bool {
         let mut live = vec![];
         // Lone anchors draw no outline.
         for (path, needed) in ours.iter().filter(|(p, _)| p.subpaths.iter().any(|s| s.segment_count() > 0)) {
-            let Some(lines) = segments(path, &mut left.lines) else { return false };
+            let Some(lines) = segments(path, scale, &mut left.lines) else { return false };
             let Some(bounds) = bounds(&lines) else { return false };
             live.push(Live { lines, bounds, needed: *needed, shown: false });
         }
@@ -2190,7 +2238,7 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
             |a: kurbo::Rect, b: kurbo::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() <= OUTLINE_TOLERANCE);
         // Each of the look's outlines (a fill and a stroke draw the same one) is one of the object's.
         for (t, draws) in theirs {
-            let Some(t) = segments(t, &mut left.lines) else { return false };
+            let Some(t) = segments(t, scale, &mut left.lines) else { return false };
             let Some(r) = bounds(&t) else { return false };
             let mut drawn = false;
             for o in &mut live {
@@ -2215,13 +2263,16 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
         left: usize,
         /// The objects and subpaths looked at, and the segments measured.
         seen: usize,
+        /// The segments taken that a Convert to Shape replaces ([`Makes::lost`]).
+        lost: usize,
     }
     impl Count<'_> {
         /// Take `n`, the objects in it and the segments of their paths, or those that `effects`,
-        /// their own effects and then `outer` make of them where that is more, from what is left:
-        /// `false` once that runs out, for a member with an effect that isn't counted
-        /// ([`Makes::of`]), or for groups nested too deeply. An object in `drawn` (`art` when this is
-        /// in one) counts as its art does, where it draws that ([`drawn_reshaped`]).
+        /// their own effects and then `outer` make of them where that is more, from what is left,
+        /// with those the effects make on the way that a Convert to Shape replaces: `false` once that
+        /// runs out, for a member with an effect that isn't counted ([`Makes::of`]), or for groups
+        /// nested too deeply. An object in `drawn` (`art` when this is in one) counts as its art
+        /// does, where it draws that ([`drawn_reshaped`]).
         fn take(&mut self, n: &Node, effects: &[Effect], outer: Makes, art: bool, depth: usize) -> bool {
             let (segments, subpaths) = path_size(n);
             self.seen = self.seen.saturating_add(subpaths).saturating_add(1);
@@ -2234,8 +2285,10 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
                 self.seen = self.seen.saturating_add(segments);
             }
             let made = n.path_data().map_or(0, |p| makes.segments(p, segments)).max(segments);
-            let Some(rest) = self.left.checked_sub(made.saturating_add(1)) else { return false };
+            let lost = n.path_data().map_or(0, |p| makes.lost(p, segments));
+            let Some(rest) = self.left.checked_sub(made.saturating_add(lost).saturating_add(1)) else { return false };
             self.left = rest;
+            self.lost += lost;
             let saved = self.drawn;
             depth < MAX_DEPTH
                 && n.children().into_iter().flatten().all(|c| match saved.get(&c.id) {
@@ -2247,17 +2300,18 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
     // Each path segment flattens to one line or more, so an object with more of them than lines
     // allowed is given up before its effects run, having spent what looking at it took. What its
     // effects may make is taken before they run (all that one object may, with an effect whose
-    // result isn't counted), and what they made in its place once they have.
-    let work = &mut checks.left;
+    // result isn't counted), and what they made in its place once they have, except for what they
+    // made that a Convert to Shape replaced: that stays taken.
+    let (scale, work) = (checks.scale, &mut checks.left);
     let most = MAX_OUTLINE_LINES.min(work.lines);
-    let (_, known) = Makes::of(&appearance.effects);
-    let mut count = Count { drawn: &checks.drawn, left: most, seen: 0 };
+    let (makes, known) = Makes::of(&appearance.effects);
+    let mut count = Count { drawn: &checks.drawn, left: most, seen: 0, lost: 0 };
     let counted = count.take(object, &appearance.effects, Makes::NONE, false, 0);
     if !counted {
         work.lines = work.lines.saturating_sub(count.seen);
         return false;
     }
-    let taken = most - count.left;
+    let (taken, lost) = (most - count.left, count.lost);
     work.lines -= taken;
     let mut theirs = vec![];
     let most = MAX_OUTLINE_LINES.min(work.lines);
@@ -2273,13 +2327,20 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node, check
     }
     let Some((ours, art)) = live_outlines(object, appearance, &mut checks.drawn) else { return false };
     let work = &mut checks.left;
-    let mut made = Count { drawn: &HashMap::new(), left: usize::MAX, seen: 0 };
+    let mut made = Count { drawn: &HashMap::new(), left: usize::MAX, seen: 0, lost: 0 };
     if made.take(&art, &[], Makes::NONE, true, 0) {
-        work.lines = (work.lines + if known { taken } else { MAX_OUTLINE_LINES }).saturating_sub(usize::MAX - made.left);
+        let back = if known {
+            taken - lost
+        } else if makes.uncounted {
+            0
+        } else {
+            MAX_OUTLINE_LINES
+        };
+        work.lines = (work.lines + back).saturating_sub(usize::MAX - made.left);
     }
     let most = OutlineWork { lines: MAX_OUTLINE_LINES.min(work.lines), pairs: MAX_OUTLINE_PAIRS.min(work.pairs) };
     let mut left = most;
-    let alike = same_outlines(&ours, &theirs, &mut left);
+    let alike = same_outlines(&ours, &theirs, scale, &mut left);
     work.lines -= most.lines - left.lines;
     work.pairs -= most.pairs - left.pairs;
     if alike && appearance.effects.iter().all(reshapes) {
@@ -2821,6 +2882,26 @@ mod tests {
         assert!(draws_look_outline(&object, &appearance, &look(&[[Point::new(0.0, 0.1), Point::new(0.25, 0.1)]]), checks));
     }
 
+    /// Outlines are matched path for path. A look with a group's two nested squares in one compound
+    /// path has a hole in place of the inner one, so it isn't the group's look, though its outlines
+    /// are the same. The two as separate paths are.
+    #[test]
+    fn a_compound_path_is_not_the_look_of_a_groups_separate_paths() {
+        let black = || Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0);
+        let square = |id: u64, from: f64, to: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(from, from, to, to)), black()));
+        let squares = [square(2, 0.0, 40.0), square(3, 10.0, 30.0)];
+        let object = Node::group(NodeId(1), squares.to_vec());
+        let effects = vec![zig_zag(1)];
+        let look = look_of(&object, &effects);
+        let appearance = Appearance { effects, ..Appearance::default() };
+        let mut ring = Node::new(NodeId(98), NodeKind::Compound { children: look.children().unwrap().to_vec(), rule: FillRule::EvenOdd });
+        ring.appearance = black().into();
+        let ring = Node::group(NodeId(99), vec![Arc::new(ring)]);
+        let checks = &mut OutlineChecks::new();
+        assert!(draws_look_outline(&object, &appearance, &look, checks), "separate paths");
+        assert!(!draws_look_outline(&object, &appearance, &ring, checks), "a compound path");
+    }
+
     /// Effect `id` with `params`, shown.
     fn effect(id: &str, params: serde_json::Value) -> Effect {
         Effect { id: id.into(), params, visible: true }
@@ -2916,6 +2997,25 @@ mod tests {
         let rectangle = effect("convertToShape.rectangle", serde_json::json!({}));
         let (read, spent, made) = check(&fine, vec![rectangle, zig_zag(100)]);
         assert!(!read && made > 0 && spent < 2000, "a rectangle around 2,000 segments: {spent} spent, {made} made");
+        // What the effects before a rectangle make is spent though the rectangle replaces it: 101 ×
+        // 101 segments of a line, and 101 of each of a rectangle's 8 before a second one. With three
+        // such effects before it that would pass the limit, and nothing runs.
+        let rectangle = || effect("convertToShape.rectangle", serde_json::json!({}));
+        let single = line(1, 0.0, 40.0, vec![]);
+        let (read, spent, made) = check(&single, vec![zig_zag(100), zig_zag(100), rectangle()]);
+        assert!(!read && made > 0 && (101 * 101..101 * 101 + 100).contains(&spent), "{spent} spent, {made} made");
+        let (_, twice, _) = check(&single, vec![zig_zag(100), zig_zag(100), rectangle(), zig_zag(100), rectangle()]);
+        assert_eq!(twice, spent + 8 * 101);
+        assert_eq!(check(&single, vec![zig_zag(100), zig_zag(100), zig_zag(100), rectangle()]), (false, 2, 0));
+        // So is what a member's Twist and the group's Zig Zag make of it: 16 × 101 for each member.
+        let twist_first = effect("distort.twist", serde_json::json!({"angle": 45.0}));
+        let two = (0..2).map(|i| Arc::new(line(10 + i, 0.0, 40.0, vec![twist_first.clone()]))).collect();
+        let (read, spent, _) = check(&Node::group(NodeId(1), two), vec![zig_zag(100), rectangle()]);
+        assert!(!read && (2 * 16 * 101..2 * 16 * 101 + 100).contains(&spent), "{spent} spent");
+        // And one object's worth where a rectangle replaces what an effect that isn't counted made.
+        let grown = effect("path.offsetPath", serde_json::json!({"offset": 2.0}));
+        let (read, spent, _) = check(&single, vec![grown, rectangle()]);
+        assert!(!read && (MAX_OUTLINE_LINES..MAX_OUTLINE_LINES + 100).contains(&spent), "{spent} spent");
         // What the effects made is spent, not the most they could: Twist after Zig Zag counts as 64
         // pieces of each of 101 short segments until it has run.
         let (read, spent, made) = check(&line(1, 0.0, 40.0, vec![]), vec![zig_zag(100), twist]);
