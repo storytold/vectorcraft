@@ -40,15 +40,11 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
                 return None;
             }
             let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
-            let mut art = doc.place_symbol_art_reserving(symbol, &art, *xf, |most| {
+            let mut art = doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, |most| {
                 live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize)
             })?;
             // The instance draws the definition's root even when the definition is hidden.
             art.visible = true;
-            let turn = vectorcraft_doc::orient::placed_turn(n.bbox_angle, *xf);
-            if turn != 0.0 {
-                art.turn_boxes(turn);
-            }
             let mut out = Node::group(n.id, vec![Arc::new(art)]);
             out.bbox_angle = n.bbox_angle;
             Some(out)
