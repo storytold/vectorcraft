@@ -240,6 +240,7 @@ impl VectorcraftApp {
                 transparency_state: None,
                 nav_region: None,
                 doc_info: None,
+                status_bar_path_info: None,
                 map_surfaces: None,
                 palette: None,
             },

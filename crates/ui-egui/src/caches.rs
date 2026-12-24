@@ -352,6 +352,8 @@ pub struct CanvasCache {
     pub nav_region: Option<((u64, u64, bool), craft_geom::Rect)>,
     /// The Document Info panel's values, for (document uid, revision, selection only, options).
     pub doc_info: Option<DocInfoCache>,
+    /// The selection's path metrics shown in the status bar, for (document uid, revision, selection).
+    pub(crate) status_bar_path_info: Option<StatusBarPathInfoCache>,
     /// The Variables panel's rows, for the panel's key.
     pub(crate) variable_rows: Option<(crate::panels::variables::RowsKey, Rc<crate::panels::variables::Rows>)>,
     /// The Map Art surfaces of the 3D dialog's object.
@@ -379,6 +381,9 @@ pub type SelectionBoxKey = (u64, u64, vectorcraft_effects::preview::Measure, Opt
 /// (and so the paths' area asked for), the Artboard tool's options) and the `document.info` result
 /// fetched for them.
 pub type DocInfoCache = ((u64, u64, bool, bool, Value), Arc<Value>);
+
+/// [`CanvasCache::status_bar_path_info`]: the document, revision and selected nodes its metrics cover.
+pub(crate) type StatusBarPathInfoCache = ((u64, u64, Vec<NodeId>), Arc<Value>);
 
 /// [`CanvasCache::map_surfaces`]: the surfaces and what they were computed for.
 pub type MapSurfacesCache = (MapSurfacesKey, Arc<Vec<vectorcraft_effects::MapSurface>>);

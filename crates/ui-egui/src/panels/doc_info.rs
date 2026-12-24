@@ -207,6 +207,30 @@ pub(crate) fn info(app: &mut VectorcraftApp) -> Option<Arc<Value>> {
     Some(info)
 }
 
+/// Reads the cached metrics for the active document, revision and selection.
+pub(crate) fn cached_selection_path_metrics(app: &VectorcraftApp) -> Option<&Arc<Value>> {
+    let st = app.session.active()?;
+    let ((uid, revision, selection), info) = app.canvas.status_bar_path_info.as_ref()?;
+    (*uid == st.uid && *revision == st.revision && selection.iter().copied().eq(st.selection.objects.iter().copied())).then_some(info)
+}
+
+/// The path metrics for the Status Bar's explicit combined readout. Keep this cache separate from
+/// the Document Info panel: its category and scope choices must not evict or trigger this value.
+pub(crate) fn status_bar_path_metrics(app: &mut VectorcraftApp) -> Option<Arc<Value>> {
+    if let Some(info) = cached_selection_path_metrics(app) {
+        return Some(Arc::clone(info));
+    }
+    let st = app.session.active()?;
+    if st.selection.objects.is_empty() {
+        return None;
+    }
+    let info = Arc::new(app.session.execute("document.info", &json!({ "selectionOnly": true, "category": "objects", "pathArea": true })).ok()?);
+    let st = app.session.active()?;
+    let key = (st.uid, st.revision, st.selection.objects.to_vec());
+    app.canvas.status_bar_path_info = Some((key, Arc::clone(&info)));
+    Some(info)
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(i) = info(app) else {
         app.ui.doc_info.localized = None;

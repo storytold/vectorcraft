@@ -91,6 +91,13 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
     if app.ui.status_bar_show == StatusBarShow::DateTime || app.ui.status == crate::troubleshooting::EARLIER_SESSION_ERROR {
         return None;
     }
+    // Run the slot that fills the cache before using its text as a replay version.
+    if app.ui.status_bar_show == StatusBarShow::SelectionPathMetrics
+        && app.session.active().is_some_and(|doc| !doc.selection.objects.is_empty())
+        && crate::panels::doc_info::cached_selection_path_metrics(app).is_none()
+    {
+        return None;
+    }
     let held = crate::canvas::held_mods(ctx);
     let lang = crate::i18n::current();
     let busy = busy_labels(app);
@@ -169,6 +176,9 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         tests::BAR_RUNS.with(|n| n.set(n.get() + 1));
     }
     let held = crate::canvas::held_mods(ui.ctx());
+    if app.ui.status_bar_show == StatusBarShow::SelectionPathMetrics {
+        let _ = crate::panels::doc_info::status_bar_path_metrics(app);
+    }
     let (info, next) = info_text(app, &held);
     if let Some(secs) = next {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(secs));
@@ -780,6 +790,134 @@ mod tests {
         panel
     }
 
+    #[test]
+    fn selection_path_metrics_are_opt_in_cached_and_show_no_selection_clearly() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let mut panel = Panel::new(app, status_bar);
+        panel.room(egui::vec2(1600.0, 300.0));
+
+        let rect = panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 10})).unwrap();
+        panel.app().run("select.set", json!({"ids": [rect["id"].clone()]})).unwrap();
+        panel.frame();
+        assert!(panel.app().canvas.status_bar_path_info.is_none(), "Current Tool does not measure selected paths");
+
+        panel.app().run("view.statusBarShow", json!({"show": "selectionPathMetrics"})).unwrap();
+        panel.frame();
+        let texts = panel.texts();
+        let metrics = texts.iter().find(|(text, _)| text.contains("Path Length:") && text.contains("Path Area:")).map(|(text, _)| text);
+        assert!(metrics.is_some_and(|text| !text.contains("Path Area: –")), "a closed path has a measurable area: {texts:?}");
+        let cached = panel.app().canvas.status_bar_path_info.as_ref().unwrap().1.clone();
+        panel.frame();
+        let repeated = panel.app().canvas.status_bar_path_info.as_ref().unwrap().1.clone();
+        assert!(std::sync::Arc::ptr_eq(&cached, &repeated), "an unchanged document and selection reuse the metrics");
+
+        let line = panel.app().run("shape.line", json!({"x1": 0, "y1": 0, "x2": 30, "y2": 0})).unwrap();
+        panel.app().run("select.set", json!({"ids": [line["id"].clone()]})).unwrap();
+        panel.frame();
+        let texts = panel.texts();
+        assert!(
+            texts.iter().any(|(text, _)| text.contains("Path Length:") && text.contains("Path Area: –")),
+            "open path has no enclosed area: {texts:?}"
+        );
+
+        let text = panel.app().run("text.create", json!({"x": 0, "y": 20, "text": "Label"})).unwrap();
+        panel.app().run("select.set", json!({"ids": [text["id"].clone()]})).unwrap();
+        panel.frame();
+        assert!(panel.texts().iter().any(|(text, _)| text == "No selected paths"));
+
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.frame();
+        assert!(panel.texts().iter().any(|(text, _)| text == "No artwork selected"));
+    }
+
+    #[test]
+    fn consecutive_cold_path_selections_refresh_metrics_before_the_status_bar_replays() {
+        for width in [1600.0_f32, 700.0] {
+            let mut panel = settled_status_bar();
+            panel.room(egui::vec2(width, 300.0));
+            let first = panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 10})).unwrap();
+            let second = panel.app().run("shape.rectangle", json!({"x": 70, "y": 10, "width": 30, "height": 20})).unwrap();
+            panel.app().run("view.statusBarShow", json!({"show": "selectionPathMetrics"})).unwrap();
+
+            let mut last_text = None;
+            for (id, length, area) in [(first["id"].clone(), 60.0, 200.0), (second["id"].clone(), 100.0, 600.0)] {
+                panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+                assert!(crate::panels::doc_info::cached_selection_path_metrics(&panel.app()).is_none(), "the prepared selection starts cold");
+
+                panel.frame();
+                let text = {
+                    let app = panel.app();
+                    let info = crate::panels::doc_info::cached_selection_path_metrics(&app)
+                        .unwrap_or_else(|| panic!("the new selection's {length} pt length and {area} pt² area were not computed"));
+                    assert!((info["pathLength"].as_f64().unwrap() - length).abs() < 1e-6);
+                    assert!((info["pathArea"].as_f64().unwrap() - area).abs() < 1e-6);
+                    info_text(&app, &crate::canvas::held_mods(panel.ctx())).0
+                };
+                if width == 1600.0 {
+                    assert!(panel.texts().iter().any(|(painted, _)| painted == &text), "{text:?} was not painted");
+                }
+                assert_ne!(last_text.as_ref(), Some(&text), "the second path has different metrics");
+                last_text = Some(text);
+            }
+
+            // Give the freshly cached readout its normal replay version, then verify an unchanged pass replays.
+            panel.frame();
+            panel.frame();
+            let cached = panel.app().canvas.status_bar_path_info.as_ref().unwrap().1.clone();
+            let before = bar_runs();
+            panel.frame();
+            let repeated = panel.app().canvas.status_bar_path_info.as_ref().unwrap().1.clone();
+            assert!(std::sync::Arc::ptr_eq(&cached, &repeated), "a warm selection keeps its computed metrics");
+            assert_eq!(bar_runs(), before, "the warm status bar replays at width {width}");
+            // The narrow slot can omit text, but its replay must still match a fresh drawing.
+            craft::ui::testing::audit_replays(panel.ctx(), true);
+            panel.frame();
+            panel.frame();
+            craft::ui::testing::audit_replays(panel.ctx(), false);
+        }
+    }
+
+    #[test]
+    fn status_path_metrics_refresh_after_an_edit_to_the_same_selection() {
+        let mut panel = settled_status_bar();
+        let rect = panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 10})).unwrap();
+        panel.app().run("select.set", json!({"ids": [rect["id"].clone()]})).unwrap();
+        panel.app().run("view.statusBarShow", json!({"show": "selectionPathMetrics"})).unwrap();
+        panel.frame();
+        panel.frame();
+        let (selection, original) = {
+            let app = panel.app();
+            let doc = app.session.active().unwrap();
+            let cache = app.canvas.status_bar_path_info.as_ref().unwrap();
+            (doc.selection.objects.clone(), cache.1.clone())
+        };
+        assert!((original["pathLength"].as_f64().unwrap() - 60.0).abs() < 1e-6);
+        assert!((original["pathArea"].as_f64().unwrap() - 200.0).abs() < 1e-6);
+
+        for (command, params, length, area) in [("object.scale", json!({"sx": 200, "sy": 200}), 120.0, 800.0), ("edit.undo", json!({}), 60.0, 200.0)]
+        {
+            let before = panel.app().session.active().unwrap().revision;
+            panel.app().run(command, params).unwrap();
+            {
+                let app = panel.app();
+                let doc = app.session.active().unwrap();
+                assert_eq!(doc.selection.objects, selection);
+                assert_ne!(doc.revision, before, "{command} changes the document");
+            }
+            panel.frame();
+            let text = {
+                let app = panel.app();
+                let cache = app.canvas.status_bar_path_info.as_ref().unwrap();
+                assert_eq!(cache.0.1, app.session.active().unwrap().revision, "{command} must refresh the rendered metrics");
+                assert!((cache.1["pathLength"].as_f64().unwrap() - length).abs() < 1e-6);
+                assert!((cache.1["pathArea"].as_f64().unwrap() - area).abs() < 1e-6);
+                info_text(&app, &crate::canvas::held_mods(panel.ctx())).0
+            };
+            assert!(panel.texts().iter().any(|(painted, _)| painted == &text), "{command}: {text:?} was not painted");
+        }
+    }
+
     /// Frames that change nothing the trailing readouts show replay the pointer readout, the timings and the snapping
     /// controls.
     #[test]
@@ -1302,12 +1440,20 @@ pub enum StatusBarShow {
     Undos,
     /// The profile the active document's colors use.
     ColorProfile,
+    /// The selected paths' total length and area.
+    SelectionPathMetrics,
 }
 
 impl StatusBarShow {
     /// Every choice, in the Show menu's order.
-    pub const ALL: [StatusBarShow; 5] =
-        [StatusBarShow::ArtboardName, StatusBarShow::CurrentTool, StatusBarShow::DateTime, StatusBarShow::Undos, StatusBarShow::ColorProfile];
+    pub const ALL: [StatusBarShow; 6] = [
+        StatusBarShow::ArtboardName,
+        StatusBarShow::CurrentTool,
+        StatusBarShow::DateTime,
+        StatusBarShow::Undos,
+        StatusBarShow::ColorProfile,
+        StatusBarShow::SelectionPathMetrics,
+    ];
 
     /// The `show` param of `view.statusBarShow`.
     pub fn param(self) -> &'static str {
@@ -1317,6 +1463,7 @@ impl StatusBarShow {
             StatusBarShow::DateTime => "dateTime",
             StatusBarShow::Undos => "undos",
             StatusBarShow::ColorProfile => "colorProfile",
+            StatusBarShow::SelectionPathMetrics => "selectionPathMetrics",
         }
     }
 
@@ -1333,6 +1480,7 @@ impl StatusBarShow {
             StatusBarShow::DateTime => tl!("Date and Time"),
             StatusBarShow::Undos => tl!("Number of Undos"),
             StatusBarShow::ColorProfile => tl!("Document Color Profile"),
+            StatusBarShow::SelectionPathMetrics => tl!("Selection Path Length and Area"),
         }
     }
 }
@@ -1391,6 +1539,26 @@ pub(super) fn info_text(app: &VectorcraftApp, held: &vectorcraft_tools::Mods) ->
             (text.unwrap_or_default(), None)
         }
         StatusBarShow::ColorProfile => (st.map(|d| color_profile_name(&d.doc)).unwrap_or_default(), None),
+        StatusBarShow::SelectionPathMetrics => {
+            let Some(st) = st else {
+                return (tl!("No document").to_string(), None);
+            };
+            if st.selection.objects.is_empty() {
+                return (tl!("No artwork selected").to_string(), None);
+            }
+            let Some(metrics) = crate::panels::doc_info::cached_selection_path_metrics(app) else {
+                return (tl!("Path metrics unavailable").to_string(), None);
+            };
+            let paths = metrics["objects"]["paths"].as_u64().unwrap_or(0).saturating_add(metrics["objects"]["compoundPaths"].as_u64().unwrap_or(0));
+            if paths == 0 {
+                return (tl!("No selected paths").to_string(), None);
+            }
+            let unit = app.session.general_unit();
+            let length_value = unit.format(metrics["pathLength"].as_f64().unwrap_or(0.0));
+            let area_value = metrics["pathArea"].as_f64().filter(|area| *area > 0.0).map(|area| unit.format_area(area)).unwrap_or_else(|| "–".into());
+            let (length_label, area_label) = (crate::i18n::colon(tl!("Path Length")), crate::i18n::colon(tl!("Path Area")));
+            (format!("{length_label} {length_value}  {area_label} {area_value}"), None)
+        }
     }
 }
 

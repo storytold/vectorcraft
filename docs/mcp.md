@@ -15863,10 +15863,13 @@ field shows, with `show` set to one of these values:
 - `colorProfile`: the profile the active document's colors use. That is the profile assigned for its color mode
   (Edit › Assign Profile), or that mode's working space (Edit › Color Settings) when none is assigned or the
   assigned one is not available.
+- `selectionPathMetrics` shows the total length and area of the selected paths in the document’s units.
+  A dash in the area field means there is no positive enclosed area. The field distinguishes an empty selection
+  from a selection with no paths.
 
 It returns the value set. The choice is kept with the UI state. A missing or other `show` fails with
-``` `show` must be one of artboardName, currentTool, dateTime, undos, colorProfile ``` and leaves the choice as it was.
-Without a document, the readouts that need one show a dash.
+``` `show` must be one of artboardName, currentTool, dateTime, undos, colorProfile, selectionPathMetrics ``` and leaves the choice as it was.
+Without a document, the path readout shows `No document`.
 
 The Smart Guides preferences (Preferences › Smart Guides) apply to `pointer_gesture` with Smart Guides on (the
 default view) and to the mouse; they change what the tools show, how far a target pulls and what moved or drawn art
