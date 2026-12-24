@@ -4,11 +4,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect};
-use serde_json::json;
+use craft_geom::{Affine, Rect, shapes};
+use serde_json::{Value, json};
 
-use super::{RESOURCE_PREFIX, each_mut};
-use crate::{Document, GraphDesign, Node, NodeKind, SYMBOL_HALF, SYMBOL_SIZES, Symbol};
+use super::{RESOURCE_PREFIX, each_mut, roots, walk_all};
+use crate::{Appearance, Document, GraphDesign, Node, NodeKind, SYMBOL_HALF, SYMBOL_SIZES, Symbol};
 
 /// In each graph design of `d` past [`GraphDesign::MAX_NODES`] objects, put the art of each placed
 /// document into a symbol of its own and show an instance of that symbol, which counts as one
@@ -24,13 +24,15 @@ pub(super) fn fit_designs(d: &mut Document, before: &Document) {
         // A later save drops the symbols whose names start with the prefix.
         let name = if was.name.is_empty() || was.name.starts_with(RESOURCE_PREFIX) { "Design" } else { &was.name };
         let names = names.get_or_insert_with(|| FreeNames::of(d));
-        placements_as_symbols(&mut art, &was.art, d, names, name);
+        placements_as_symbols(&mut art, &was.art, d, names, name, false);
         d.graph_designs[i].art = art;
     }
 }
 
 /// The names [`Document::unique_symbol_name`] gives to one new symbol after another, found without
-/// looking at every symbol and every number for each of them.
+/// looking at every symbol and every number for each of them. A name by which art, a graphic style
+/// or a stored brush shows a symbol counts as taken without a symbol of that name too: these must
+/// not show the new symbol.
 struct FreeNames {
     taken: HashSet<String>,
     /// The next number to try after each name.
@@ -39,7 +41,26 @@ struct FreeNames {
 
 impl FreeNames {
     fn of(d: &Document) -> Self {
-        Self { taken: d.symbols.iter().map(|s| s.name.clone()).collect(), next: HashMap::new() }
+        let mut taken: HashSet<String> = d.symbols.iter().map(|s| s.name.clone()).collect();
+        let mut take = |symbol: &str| {
+            if !taken.contains(symbol) {
+                taken.insert(symbol.into());
+            }
+        };
+        for root in roots(d) {
+            walk_all(root, &mut |n| {
+                match &n.kind {
+                    NodeKind::SymbolInstance { symbol, .. } => take(symbol),
+                    NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| take(&i.symbol)),
+                    _ => {}
+                }
+                effect_symbols(&n.appearance, &mut take);
+            });
+        }
+        d.graphic_styles.iter().for_each(|s| effect_symbols(&s.appearance, &mut take));
+        // The brushes, whose art names its symbols the same way.
+        d.unknown.values().for_each(|v| symbols_in(v, &mut take));
+        Self { taken, next: HashMap::new() }
     }
 
     fn take(&mut self, base: &str) -> String {
@@ -56,9 +77,32 @@ impl FreeNames {
     }
 }
 
+/// Give `f` the name of each symbol that the 3D effects of `a` show on their surfaces.
+fn effect_symbols(a: &Appearance, f: &mut impl FnMut(&str)) {
+    a.effects.iter().chain(a.items.iter().flat_map(|i| i.effects())).for_each(|e| symbols_in(&e.params, f));
+}
+
+/// Give `f` each string that an object at any depth of `v` holds as its `symbol`.
+fn symbols_in(v: &Value, f: &mut impl FnMut(&str)) {
+    let mut todo = vec![v];
+    while let Some(v) = todo.pop() {
+        match v {
+            Value::Array(a) => todo.extend(a),
+            Value::Object(o) => {
+                if let Some(symbol) = o.get("symbol").and_then(Value::as_str) {
+                    f(symbol);
+                }
+                todo.extend(o.values());
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Show the art of each placed document of `was` in `n`, the same art with a group in place of each
-/// of them, as an instance of a new symbol of `d` named after `name`.
-fn placements_as_symbols(n: &mut Arc<Node>, was: &Arc<Node>, d: &mut Document, names: &mut FreeNames, name: &str) {
+/// of them, as an instance of a new symbol of `d` named after `name`. An instance has no shape to
+/// clip with, so with `clips`, where `n` is a clipping path, one becomes the frame it clips to.
+fn placements_as_symbols(n: &mut Arc<Node>, was: &Arc<Node>, d: &mut Document, names: &mut FreeNames, name: &str, clips: bool) {
     // Art without a placed document is shared with `was`.
     if Arc::ptr_eq(n, was) {
         return;
@@ -67,10 +111,13 @@ fn placements_as_symbols(n: &mut Arc<Node>, was: &Arc<Node>, d: &mut Document, n
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && let Some(w) = &was.extras().mask
     {
-        placements_as_symbols(&mut m.art, &w.art, d, names, name);
+        placements_as_symbols(&mut m.art, &w.art, d, names, name, false);
     }
     if let NodeKind::PlacedDocument(p) = &was.kind {
-        if let Some(children) = n.children_mut().filter(|c| !c.is_empty()) {
+        if clips {
+            n.appearance.items.clear();
+            n.kind = Node::path(n.id, shapes::rectangle(p.natural()).transformed(p.xf), Appearance::default()).kind;
+        } else if let Some(children) = n.children_mut().filter(|c| !c.is_empty()) {
             let mut art = Node::group(d.alloc_id(), std::mem::take(children));
             // A group's own fills and strokes paint its paths but not the instances in it, so they
             // go into the symbol with the art.
@@ -80,8 +127,10 @@ fn placements_as_symbols(n: &mut Arc<Node>, was: &Arc<Node>, d: &mut Document, n
         return;
     }
     let old = was.children().into_iter().flatten();
-    for (c, w) in n.children_mut().into_iter().flatten().zip(old) {
-        placements_as_symbols(c, w, d, names, name);
+    for (i, (c, w)) in n.children_mut().into_iter().flatten().zip(old).enumerate() {
+        // Of a clipping group, only its clipping path gives a shape.
+        let clips = if was.clips() { i == 0 } else { clips };
+        placements_as_symbols(c, w, d, names, name, clips);
     }
 }
 
@@ -89,7 +138,9 @@ fn placements_as_symbols(n: &mut Arc<Node>, was: &Arc<Node>, d: &mut Document, n
 /// made in the app, the art's box `b` is the 20 × 20 square around the origin that instances are
 /// measured by, and strokes keep their weight.
 fn symbol_instance(art: &Node, b: Rect, d: &mut Document, name: String) -> NodeKind {
-    let (w, h) = (b.width().max(1.0), b.height().max(1.0));
+    // A graph fits a design by its box, so a thin one keeps its size. One without a size takes 1 pt.
+    let side_of = |v: f64| if v >= 1e-6 { v } else { 1.0 };
+    let (w, h) = (side_of(b.width()), side_of(b.height()));
     let side = 2.0 * SYMBOL_HALF;
     let center = b.center().to_vec2();
     let mut art = GraphDesign::plain_art(art);
@@ -112,12 +163,11 @@ fn symbol_instance(art: &Node, b: Rect, d: &mut Document, name: String) -> NodeK
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::shapes;
     use vectorcraft_color::{Color, Paint};
 
     use super::*;
     use crate::placed_document::PageBox;
-    use crate::{Appearance, ImageBlob, LinkInfo, NodeId, OpacityMask, PlacedDocument};
+    use crate::{ImageBlob, LinkInfo, NodeId, OpacityMask, PlacedDocument};
 
     fn square(id: u64, r: Rect) -> Node {
         Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0))
@@ -328,5 +378,69 @@ mod tests {
         assert_eq!((filled.id, &*filled.appearance), (NodeId(10), &Appearance::default()));
         let symbol = older.symbols.iter().find(|s| s.name == instance_of(filled).0).unwrap();
         assert_eq!((symbol.name.as_str(), &symbol.art.appearance), ("Design 2", &look));
+    }
+
+    /// An instance has no shape to clip with, so a placed document that is a clipping path becomes
+    /// its frame, which it clips to. One in the clipping path's opacity mask becomes a symbol.
+    #[test]
+    fn a_placed_clipping_path_becomes_its_frame() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut clip = placement(&mut d, 7, GraphDesign::MAX_NODES);
+        clip.appearance.set_fill(Paint::solid(Color::WHITE));
+        clip.extras_mut().mask = Some(Box::new(OpacityMask::new(placement(&mut d, 9, GraphDesign::MAX_NODES), true)));
+        let region = clip.clip_shapes(None);
+        let path = Node::group(NodeId(11), vec![Arc::new(clip)]);
+        let children = vec![Arc::new(path), Arc::new(placement(&mut d, 10, GraphDesign::MAX_NODES))];
+        design(&mut d, "Coin", Node::new(NodeId(8), NodeKind::Group { children, clip: true }));
+
+        let older = saved_for_older_apps(&d);
+        let [path, art] = &older.graph_designs[0].art.children().unwrap()[..] else { panic!("two objects") };
+        let clip = &path.children().unwrap()[0];
+        assert_eq!((clip.id, clip.clip_shapes(None)), (NodeId(7), region));
+        assert!(clip.appearance.items.is_empty(), "the placed document's paint did not show there");
+        assert_eq!(instance_of(&clip.extras().mask.as_ref().unwrap().art).0, "Coin");
+        assert_eq!(instance_of(art).0, "Coin 2");
+    }
+
+    /// Art that names a symbol that is gone, for example after a rename, keeps showing nothing.
+    #[test]
+    fn a_name_that_the_art_shows_is_not_given_to_a_new_symbol() {
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Coin".into(), xf: Affine::IDENTITY });
+        let mut text = crate::TextObject::point(craft_geom::Point::new(0.0, 0.0), "a", Default::default());
+        text.runs[0].inline = Some(crate::InlineArt { symbol: "Coin".into(), scale: 1.0, baseline_shift: 0.0, bounds: None });
+        let text = Node::new(NodeId(5), NodeKind::Text(Box::new(text)));
+        let mut solid = square(5, Rect::new(0.0, 0.0, 5.0, 5.0));
+        let graphics = json!({"graphics": [{"symbol": "Coin", "face": "front"}]});
+        solid.appearance.effects.push(crate::Effect { id: "threeD.extrude".into(), params: graphics, visible: true });
+        for gone in [instance, text, solid] {
+            let mut d = Document::new(200.0, 200.0);
+            design(&mut d, "Bar", gone);
+            let placed = placement(&mut d, 7, GraphDesign::MAX_NODES);
+            design(&mut d, "Coin", placed);
+            let older = saved_for_older_apps(&d);
+            let names: Vec<_> = older.symbols.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["Coin 2"], "{:?}", d.graph_designs[0].art);
+        }
+        // A graphic style's 3D effect, and a brush's art.
+        let mut d = Document::new(200.0, 200.0);
+        let effect = crate::Effect { id: "threeD.extrude".into(), params: json!({"graphics": [{"symbol": "Coin"}]}), visible: true };
+        let appearance = Appearance { effects: vec![effect], ..Default::default() };
+        d.graphic_styles.push(crate::GraphicStyle::new("Solid", appearance));
+        d.unknown.insert("brushes".into(), json!([{"art": [{"kind": {"symbolInstance": {"symbol": "Coin 2"}}}]}]));
+        assert_eq!(FreeNames::of(&d).take("Coin"), "Coin 3");
+    }
+
+    /// A graph fits the design by the instance's box, so a thin placed document keeps its size.
+    #[test]
+    fn a_thin_placed_document_keeps_its_box() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut n = placement(&mut d, 7, GraphDesign::MAX_NODES);
+        let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+        p.height = 0.25;
+        let frame = n.geometric_bounds().unwrap();
+        design(&mut d, "Coin", n);
+        let older = saved_for_older_apps(&d);
+        let shown = older.graph_designs[0].art.geometric_bounds().unwrap();
+        assert!((shown.height() - 0.25).abs() < 1e-9 && (shown.y0 - frame.y0).abs() < 1e-9, "{shown:?} for {frame:?}");
     }
 }

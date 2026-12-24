@@ -18344,7 +18344,9 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   brush's art shows embedded keeps its pixels either way. A `version` older than the current one saves the placed
   documents in a brush's art as groups of the art they show. In a graph design that this art takes past 2,000 objects,
   each placed document is saved as an instance of a new symbol that holds its art with the fills, strokes and effects
-  of the placed document, so the design has as many objects as before the save.
+  of the placed document, so the design has as many objects as before the save. The fills and strokes of a group around
+  the placed document then no longer paint its art. A placed document that is a clipping path is saved as the rectangle
+  it clips to.
 - `embedProfiles` (default true) carries the ICC profiles the document is tagged with that were loaded from files;
   opening the file installs them where they are missing (a warning names one that can't be used).
 - `pdfCompatible`: native files (default true) also carry a PDF of every artboard (`pdf` in the file). This makes saves
