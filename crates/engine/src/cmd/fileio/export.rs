@@ -121,7 +121,8 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         let files = enc.named(doc, path);
         super::check_files_not_lossy_overwrite(source, files.iter().map(|(name, _)| name.as_str()), "document.export")?;
     }
-    write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }))
+    let lossy = lossy.as_ref().map(|source| (source, "document.export"));
+    write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }), lossy)
 }
 
 /// Prepares the document to export in format `f` (see [`export_source`]). For TXT,
@@ -254,9 +255,12 @@ pub(super) fn raster_art_over_any<'a>(doc: &'a Document, regions: &[craft_geom::
 
 /// Which hidden objects the exported artwork can contain.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum HiddenArtwork {
+pub(crate) enum HiddenArtwork {
+    /// Hidden objects are left out.
     Omitted,
+    /// PDF writes hidden layers and leaves out other hidden objects.
     PdfLayers,
+    /// Every hidden object is written.
     Included,
 }
 
@@ -800,8 +804,9 @@ impl<'a> ObjectCrops<'a> {
         Self { doc, symbols: drawn.symbol_boxes(), holders: RefCell::new(HashMap::new()) }
     }
 
-    /// The [`export_crop`] of object `id` alone.
-    pub(crate) fn get(&self, id: NodeId) -> Option<craft_geom::Rect> {
+    /// The [`export_crop`] of object `id` alone, and with `art` the same bounds without brush art,
+    /// else the crop again.
+    pub(crate) fn get(&self, id: NodeId, art: bool) -> Option<(craft_geom::Rect, craft_geom::Rect)> {
         let doc = self.doc;
         let mut part = Arc::new(doc.node(id)?.clone());
         let mut holders = self.holders.borrow_mut();
@@ -814,7 +819,9 @@ impl<'a> ObjectCrops<'a> {
         }
         Document::empty_template_sublayers(std::slice::from_mut(&mut part));
         // Each crop has its own measurement limits, as in `isolated`.
-        vectorcraft_render::output_bounds(&self.symbols.unmeasured(), &part)
+        let crop = vectorcraft_render::output_bounds(&self.symbols.unmeasured(), &part)?;
+        let plain = if art { vectorcraft_render::effect_bounds_without_brush_art(&self.symbols, &part) } else { None };
+        Some((crop, plain.unwrap_or(crop)))
     }
 }
 

@@ -590,7 +590,8 @@ fn holding(mut d: Document, n: Node) -> Document {
 }
 
 /// The bounds an export crops to hold the brush art of a path, of a path in a group and in a symbol
-/// instance, and brush art that a Transform effect moves; [`art_bounds`] measures the 1 pt stroke.
+/// instance, and brush art that a Transform effect moves. [`art_bounds`] leaves the brush art out: it
+/// measures the 1 pt stroke, with up to 5 pt a side for its miter limit on a path with a geometry effect.
 #[test]
 fn output_bounds_hold_brush_art() {
     let black = || Paint::solid(Color::BLACK);
@@ -621,7 +622,8 @@ fn output_bounds_hold_brush_art() {
         let off = [b.x0 - x, b.y0 - 30.0, b.x1 - (x + 20.0), b.y1 - 70.0];
         assert!(off.iter().all(|o| o.abs() < 0.5), "{what}: {b:?}");
         let stroke = art_bounds(&d).unwrap();
-        assert!(stroke.x0 > x + 8.0 && stroke.x1 < x + 12.0, "{what}: the stroke's width, {stroke:?}");
+        // The brush art starts at `x` and ends at `x + 20`.
+        assert!(stroke.x0 > x + 4.0 && stroke.x1 < x + 16.0, "{what}: the stroke without its brush art, {stroke:?}");
     }
 }
 
@@ -763,6 +765,63 @@ fn output_bounds_hold_brush_art_after_the_placement_budget() {
     let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
     let b = output_bounds(&holding(d, repeat)).unwrap();
     assert!(b.x0 <= 0.5, "the repeat's brush art after the placement budget: {b:?}");
+}
+
+/// Past the first 4,096 placements, a blend between two hidden keys counts the brush art of the
+/// step it draws between them.
+#[test]
+fn output_bounds_hold_the_brush_art_of_hidden_blend_keys_after_the_placement_budget() {
+    let mut d = wide_nib_doc();
+    let art = nib_line(&mut d, Paint::solid(Color::BLACK));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(art) });
+    let mut key = |x: f64| {
+        let mut n = nib_line(&mut d, Paint::solid(Color::BLACK));
+        n.transform(craft_geom::Affine::translate((x, 0.0)), false);
+        n.visible = false;
+        Arc::new(n)
+    };
+    let keys = vec![key(0.0), key(100.0)];
+    let spec = vectorcraft_doc::live::BlendSpec { spacing: vectorcraft_doc::live::BlendSpacing::Steps(1), ..Default::default() };
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+    // The instances take the placement budget, and their brush art starts 990 points down.
+    let xf = craft_geom::Affine::translate((0.0, 1000.0));
+    let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf }));
+    let mut children = vec![instance; 4096];
+    children.push(Arc::new(blend));
+    let group = Node::group(d.alloc_id(), children);
+    let b = output_bounds(&holding(d, group)).unwrap();
+    assert!(b.y0 <= -9.5, "the step's 100 pt nib paints 50 pt above y 40: {b:?}");
+}
+
+/// Past the first 4,096 placements, a blend leaves out the brush art of a hidden key that none of
+/// its steps draw: a group and a clipping group don't pair, so the one step copies the clipping
+/// group, which has no brushed stroke.
+#[test]
+fn output_bounds_leave_out_the_brush_art_of_a_hidden_blend_key_no_step_copies() {
+    let mut d = wide_nib_doc();
+    let art = nib_line(&mut d, Paint::solid(Color::BLACK));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(art) });
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let mut hidden = Node::group(d.alloc_id(), vec![Arc::new(line)]);
+    hidden.visible = false;
+    let mut rect = |look: Appearance| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(140.0, 40.0, 160.0, 60.0)), look);
+    let mut clip = rect(Appearance::basic(Paint::None, Paint::None, 0.0));
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let filled = rect(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(filled)], clip: true });
+    let spec = vectorcraft_doc::live::BlendSpec { spacing: vectorcraft_doc::live::BlendSpacing::Steps(1), ..Default::default() };
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(hidden), Arc::new(clipped)], spec: Box::new(spec) });
+    // The instances take the placement budget, and their brush art starts 990 points down.
+    let xf = craft_geom::Affine::translate((0.0, 1000.0));
+    let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf }));
+    let mut children = vec![instance; 4096];
+    children.push(Arc::new(blend));
+    let group = Node::group(d.alloc_id(), children);
+    let b = output_bounds(&holding(d, group)).unwrap();
+    // The room culling leaves for a 1 pt brushed stroke is 24 pt; the hidden nib reaches 50 pt.
+    assert!(b.y0 >= 10.0, "no step draws the hidden key's 100 pt nib: {b:?}");
 }
 
 /// Brushed strokes that draw no brush art leave the bounds an export crops to as they are: a hidden

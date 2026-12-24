@@ -384,7 +384,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     // The options are remembered once the file is known (a save panel answers later); a panel that closes without
     // a file shows the dialog again (`export_host::pump`), and the options remembered before stay.
     app.export_dialogs.1 = Some(Asked { doc: *doc, selection: open.selection, fields: fields.clone() });
-    let r = io::export_path(app, path, f, move |app, path| {
+    let r = io::export_path(app, path, f, None, move |app, path| {
         app.export_dialogs.1 = None;
         let before = std::mem::replace(&mut app.ui.hpgl_options, remembered);
         let r = io::export(app, Some("hpgl"), Some(path), &exported);
