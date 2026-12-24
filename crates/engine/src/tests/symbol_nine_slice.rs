@@ -400,6 +400,7 @@ fn break_link_turns_the_cells_of_a_sliced_instance_with_its_box() {
         let (angles, clips) = expanded_angles(&s, NodeId(r["ids"][0].as_u64().unwrap()));
         assert!(clips, "the frame is drawn in clip groups");
         let want = if reset { 0.0 } else { 20.0 };
+        assert!(angles.len() > 1, "the art and the cells in it");
         assert!(angles.iter().all(|a| (a - want).abs() < 1e-6), "reset {reset}: {angles:?}");
     }
 }
