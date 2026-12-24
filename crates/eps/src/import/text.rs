@@ -2053,7 +2053,7 @@ const MAX_TYPE42: usize = 16;
 fn code_char(f: &Dict, code: u8) -> char {
     match &*glyph_name(f, code) {
         ".notdef" => char::from(code),
-        name => glyph_char(name),
+        name => named_char(code, name).or_else(|| super::symbol::char_named(name)).unwrap_or('\u{2022}'),
     }
 }
 

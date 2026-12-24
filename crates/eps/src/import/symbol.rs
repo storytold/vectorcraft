@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use vectorcraft_text::{FontDb, FontMatch};
+use vectorcraft_text::{FontDb, FontFace, FontMatch};
 
 use super::obj::Obj;
 use super::text::{bare_name, document_font_kept, split_name};
@@ -55,10 +55,12 @@ fn codes(table: &'static str) -> impl Iterator<Item = Option<(&'static str, char
 
 /// The table of the font of PostScript name `font`, when it is Symbol or ITC Zapf Dingbats.
 fn table(font: &str) -> Option<&'static str> {
-    if bare_name(font).to_ascii_lowercase().contains("zapfdingbats") {
+    // `SymbolMT,Italic`: a style after a comma, as TrueType fonts are named in PostScript.
+    let name = bare_name(font).split(',').next()?;
+    if name.to_ascii_lowercase().contains("zapfdingbats") {
         return Some(ZAPF_DINGBATS);
     }
-    split_name(bare_name(font)).0.split(',').next().is_some_and(|family| family.eq_ignore_ascii_case("Symbol")).then_some(SYMBOL)
+    split_name(name).0.eq_ignore_ascii_case("Symbol").then_some(SYMBOL)
 }
 
 /// Has the font of PostScript name `font` an encoding here?
@@ -76,7 +78,8 @@ pub(super) fn encoding(font: &str) -> Option<Obj> {
     if table == ZAPF_DINGBATS {
         let (family, style, ..) = document_font_kept(font, None, None);
         let found = FontDb::global().resolve(&family, &style);
-        if found.is_some_and(|(face, found)| found != FontMatch::Missing && face.covers('a') && !face.covers('❁')) {
+        let by_code = |face: &FontFace| !face.covers('❁') && ('!'..='~').any(|c| face.covers(c));
+        if found.is_some_and(|(face, found)| found != FontMatch::Missing && by_code(&face)) {
             return None;
         }
     }
