@@ -8,9 +8,11 @@
 //! panel. Release and Expand are the Repeat commands (`object.repeat.release`,
 //! `object.repeat.expand`): Release gives the shapes and the boundary back, Expand turns the
 //! Repeater into a clip group when clipped, otherwise a group of whole copies.
+//! `object.repeater.toSymbolSet` turns it into a symbol set, which the symbolism tools change.
 //! [`last`] keeps the Repeater made, changed or released last, whose settings a new Repeater can
 //! start from.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -37,6 +39,7 @@ use super::{CommandSpec, Result, Session, bad, check_numbers, check_switches, cm
 pub(crate) mod last;
 mod sources;
 mod stores;
+mod symbol_set;
 
 /// The number options, in the order the panel shows them.
 const NUMBERS: [&str; 12] =
@@ -96,6 +99,7 @@ pub fn specs() -> Vec<CommandSpec> {
     ];
     specs.extend(sources::specs());
     specs.extend(stores::specs());
+    specs.extend(symbol_set::specs());
     specs
 }
 
@@ -284,16 +288,38 @@ impl<'a> BackdropSampler<'a> {
         let view =
             Affine::scale_non_uniform(f64::from(w) / region.width(), f64::from(h) / region.height()) * Affine::translate(-region.origin().to_vec2());
         let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, ..Default::default() };
-        let sampled_doc = self.isolated.get_or_insert_with(|| self.source.clone());
         let mut layer = Node::layer(NodeId(u64::MAX), "Backdrop", vectorcraft_doc::LayerColor::Preset(0));
         layer.children_mut()?.push(Arc::new(boundary.clone()));
-        sampled_doc.layers = vec![Arc::new(layer)];
+        let layers = vec![Arc::new(layer)];
+        // The opacity mask of the boundary holds art of its own, whose appearances can read symbol art
+        // that nothing else reads.
+        let mut masked;
+        let sampled_doc = if boundary.extras().mask.is_some() {
+            masked = without_read_templates(self.source, layers);
+            &mut masked
+        } else {
+            let art = self.isolated.get_or_insert_with(|| without_read_templates(self.source, vec![]));
+            art.layers = layers;
+            art
+        };
         let sampled = vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(self.source), || {
             vectorcraft_render::Renderer::new().render(sampled_doc, u32::from(w), u32::from(h), view, &opts)
         });
         let pixels = sampled.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
         BackdropSample::new(w as usize, h as usize, view.inverse(), pixels)
     }
+}
+
+/// `source` with only `layers`, without the template sublayers that an appearance in them, or in the
+/// art of its symbols and patterns, would read.
+fn without_read_templates(source: &Document, layers: Vec<Arc<Node>>) -> Document {
+    let mut art = source.clone();
+    art.layers = layers;
+    let filtered = match art.without_template_sublayers() {
+        Cow::Owned(filtered) => Some(filtered),
+        Cow::Borrowed(_) => None,
+    };
+    filtered.unwrap_or(art)
 }
 
 fn sample_backdrop(doc: &Document, boundary: &Node) -> Option<BackdropSample> {

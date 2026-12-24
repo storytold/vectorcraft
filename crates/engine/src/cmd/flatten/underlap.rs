@@ -241,7 +241,7 @@ impl SharedPixels {
                 sum += (a - fade).max(0.0);
                 n += 1.0;
             }
-            (n > 0.0).then(|| sum / n)
+            (n > 0.0).then_some(sum / n)
         };
         mean([(-1, 0), (1, 0), (0, -1), (0, 1)]).or_else(|| mean([(-1, -1), (1, -1), (-1, 1), (1, 1)]))
     }
