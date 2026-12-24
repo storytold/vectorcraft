@@ -53,10 +53,11 @@ pub fn register_formats() {
 pub const CLIPBOARD_LIMITS: ClipboardLimits = ClipboardLimits::DEFAULT;
 
 /// What a Copy of `clip` offers, best first: VectorCraft's own copy ([`VECTORCRAFT_CLIP`]), the
-/// Craft apps' objects ([`CRAFT_OBJECTS`]), then SVG, PDF, PNG and EMF as Include SVG Code (`svg`),
-/// On Copy: PDF (`pdf`) and the system clipboard (`emf`) offer them
-/// ([`InternalClipboard::flavour_types`]), and text last: type's text, or the SVG markup. The
-/// encoders' notes go to `notes`, each once.
+/// Craft apps' objects ([`CRAFT_OBJECTS`]), then the engine's types in the engine's order
+/// ([`InternalClipboard::flavour_types`]: SVG, PDF, EMF and PNG, as Include SVG Code (`svg`), On
+/// Copy: PDF (`pdf`) and the system clipboard (`emf`) offer them), and text last: type's text, or
+/// the SVG markup. An app that pastes the first format it knows gets vector art before a picture.
+/// The encoders' notes go to `notes`, each once.
 pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, emf: bool, notes: &Arc<Mutex<Vec<String>>>) -> Vec<CopyPart> {
     let (private, objects) = (Arc::clone(clip), Arc::clone(clip));
     // The limit is a `u64`; where it does not fit a `usize`, no copy can reach it.
@@ -65,10 +66,12 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
         CopyPart::later(VECTORCRAFT_CLIP.mime, move || private.to_private_bounded(app_max)),
         CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle_bounded(app_max)),
     ];
-    let types = clip.flavour_types(svg, pdf, emf);
+    let mut types = clip.flavour_types(svg, pdf, emf);
+    // A stable sort: only the text moves.
+    types.sort_by_key(|mime| *mime == TEXT);
     // The SVG markup is made once, for the SVG and the text.
     let markup = Arc::new(OnceLock::new());
-    for mime in [SVG, PDF, PNG, EMF, TEXT].into_iter().filter(|m| types.contains(m)) {
+    for mime in types {
         if mime == TEXT
             && let Some(text) = clip.text()
         {

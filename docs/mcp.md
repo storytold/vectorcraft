@@ -17720,6 +17720,10 @@ They are kept across restarts, in the desktop app and in `vectorcraft-cli` alike
 
 Besides SVG, Copy offers other apps PNG and PDF of the copied objects, and their text when they are all type. In the
 Windows app it also offers an enhanced metafile (EMF), the format Windows office and drawing apps paste as vector art.
+On Windows, Copy and Cut put the SVG, PDF, EMF and PNG on the clipboard in that order and the text last, after
+VectorCraft's own copy and the Craft apps' objects. A program that pastes the first format it knows finds the EMF
+before the bitmap. The EMF writes transparent solid fills and strokes opaque and leaves out blending modes and opacity
+masks, which the PNG keeps; Copy and Cut show a note in the status bar when it does.
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
 preferences: `text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it
 embeds total at most 1 MiB, so a paste never reads a photo back as text, #2213), `image/svg+xml`

@@ -852,7 +852,7 @@ fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
     copy_rect(&mut app);
     drop(hold);
     background::wait_all(&mut app);
-    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PNG, EMF, TEXT]);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, EMF, PNG, TEXT]);
     let emf = board.lock().unwrap().flavours.iter().find(|f| f.mime == EMF).map(|f| f.data.clone()).expect("an EMF");
     copy_elsewhere(&board, vec![(EMF, emf)]);
     run(&mut app, "edit.paste", json!({}));
@@ -866,6 +866,23 @@ fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
         });
     }
     assert!(paths > 0 && images == 0, "the rectangle as paths, not a picture: {paths} paths, {images} images");
+}
+
+/// The metafile stays between the PDF and the PNG when On Copy: PDF is on, and comes first of the
+/// formats other apps read when both preferences are off, for Copy and for Cut.
+#[test]
+fn the_metafile_comes_before_the_picture_with_any_clipboard_preferences() {
+    let (mut app, board) = app();
+    app.session.clipboard_metafile = true;
+    run(&mut app, "prefs.set", json!({"key": "copyAsPdf", "value": true}));
+    copy_rect(&mut app);
+    background::wait_all(&mut app);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PDF, EMF, PNG, TEXT]);
+    run(&mut app, "prefs.set", json!({"key": "copyAsPdf", "value": false}));
+    run(&mut app, "prefs.set", json!({"key": "copyAsSvg", "value": false}));
+    run(&mut app, "edit.cut", json!({}));
+    background::wait_all(&mut app);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, EMF, PNG]);
 }
 
 /// A PNG whose header reads but whose pixel data is cut short, which the renderer can't decode.
