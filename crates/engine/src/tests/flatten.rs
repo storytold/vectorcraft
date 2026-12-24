@@ -813,7 +813,7 @@ fn a_file_without_transparency_keeps_the_fill_of_a_group_or_layer() {
         let flat = crate::cmd::flatten::flatten_document(doc, &o).unwrap().unwrap();
         let flat = Renderer::new().render_region(&flat, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
         let shown = pixel(&flat, Point::new(40.5, 40.5));
-        assert!(shown.iter().zip([0, 0, 255]).all(|(a, b)| a.abs_diff(b) <= 2), "layer {by_layer}: the fill draws {shown:?}");
+        assert!(shown[0] <= 2 && shown[1] <= 2 && shown[2] >= 253, "layer {by_layer}: the fill draws {shown:?}");
     }
 }
 

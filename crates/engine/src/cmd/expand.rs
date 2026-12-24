@@ -1698,6 +1698,7 @@ fn may_blend_through(n: &Node) -> bool {
             || matches!(c.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
             || matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
             || shown(&c.appearance.effects)
+            || frame.is_some_and(|a| shown(&a.effects))
             || items.any(|i| {
                 let brushed = matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
                 shown(i.effects()) || (!i.paint().is_none() && (brushed || i.blend() != BlendMode::Normal))
@@ -1709,7 +1710,7 @@ fn may_blend_through(n: &Node) -> bool {
 /// Make `tiles`, the placed art of pattern `def`, overprint what is under them as the pattern fill
 /// does. A fill overprints as one, so the colors of the tiles don't mix with each other: a paint
 /// over a different paint of its tile keeps knocking out, unless it would look the same ([`hides`]).
-/// Where the art of a tile reaches the next tile, so does each paint that differs from another one
+/// Where the art of a tile can reach the next tile, so does each paint that differs from another one
 /// of the tile. Every tile gets the same overprints.
 fn overprint_tiles(tiles: &mut [Node], def: &PatternDef) {
     let (first, others) = tiles.split_at_mut(def.art.len().min(tiles.len()));
@@ -1717,9 +1718,10 @@ fn overprint_tiles(tiles: &mut [Node], def: &PatternDef) {
         return;
     }
     let mut under = vec![];
-    // The instance at no offset draws the art moved by the tile's origin.
+    // The instance at no offset draws the art moved by the tile's origin. Brushes and effects, which
+    // can be plain art in `tiles` already, reach past the box of what they are on.
     let art = def.art.iter().filter_map(|a| a.visual_bounds()).reduce(|a, b| a.union(b)).map(|b| b - def.tile.origin().to_vec2());
-    if art.is_none_or(|art| def.offsets_covering(art).len() != 1) {
+    if def.art.iter().any(|a| may_blend_through(a)) || art.is_none_or(|art| def.offsets_covering(art).len() != 1) {
         for n in first.iter() {
             overprint_art(&mut n.clone(), &mut under);
         }
