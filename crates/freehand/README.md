@@ -133,8 +133,9 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 * **Blends of groups.** The reference gives `MultiBlend` no parent id and does not say what its
   lists hold. Both come from a FreeHand 9 file with two such blends: the parent is the layer they
   are on, and the record after each blend lines up only with that id. In those blends and in the
-  66 `NewBlend` records of two more FreeHand 9 files, the last two lists repeat the paths of the
-  first and the last object, with the same boxes and paint.
+  69 `NewBlend` records of two more FreeHand 9 files and a FreeHand 10 file, the last two lists
+  repeat the paths of the first and the last object, with the same boxes and paint. No version 8
+  or MX file with a blend was available to check.
 
 ## Validation
 
