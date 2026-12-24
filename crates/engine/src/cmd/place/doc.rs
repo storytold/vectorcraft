@@ -78,9 +78,10 @@
 //! more than [`MAX_PARAGRAPHS`] paragraphs (hidden and deleted ones and those in field
 //! instructions included), and placed type of more than [`MAX_RUNS`] runs are refused, and so are
 //! a structure that lies outside its stream, property pages whose runs are listed twice or
-//! overlap, and styles based on each other in a loop. Text boxes or notes of one kind whose own
-//! structures or text are damaged are left out instead, and ones whose lists are missing or damaged
-//! don't count toward the characters.
+//! overlap, and styles based on each other in a loop. Text boxes or notes of one kind, or headers
+//! and footers, whose own structures or text are damaged are left out instead, and ones whose lists
+//! are missing or damaged don't count toward the characters. A header or footer that no section uses
+//! does.
 
 use std::borrow::Cow;
 
@@ -170,12 +171,12 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let mut text = main_text(&wd, &pieces, fib.ccp_text, cmd)?;
     let main = text.len();
     let anchors = boxes::anchor_places(&text, boxes::Owner::MainText, &fib);
-    let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors), (&wd, &table), &pieces, &fib, cmd)?;
+    let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors, 0), (&wd, &table), &pieces, &fib, cmd)?;
     let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, cmd)?;
     let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, &mut prl_left, cmd)?;
     // Without the headers and footers, their text boxes are left out with them.
     let header_boxes = match &headers {
-        Some(h) => boxes::append(&mut text, (boxes::Owner::Headers, &h.anchors), (&wd, &table), &pieces, &fib, cmd)?,
+        Some(h) => boxes::append(&mut text, (boxes::Owner::Headers, &h.anchors, h.left_out), (&wd, &table), &pieces, &fib, cmd)?,
         None => Some(vec![]),
     };
     let chpx = match fib.part(&table, PLCF_BTE_CHPX, cmd)? {

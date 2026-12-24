@@ -2477,6 +2477,28 @@ fn doc_headers_count_toward_the_limits_of_the_main_text() {
     let left_out = json!(["the Word document's headers and footers were left out"]);
     let within = place_doc(&mut s, &long(most - 5));
     assert_eq!(within, Ok(("Main".into(), left_out)), "one character less is within the limit, and this header can't be read");
+    // A header that no section uses counts too, and so does the footnotes' separator: 12 characters
+    // of a header document that places nothing, then a text box of `len` in it, whose piece lies
+    // outside the stream.
+    let boxed = |len: u32| {
+        let doc = with_headers("Main\r", &[["", "", "", "", "First\r", ""]]);
+        let ends = [0, 18, 18 + len + 1].map(u32::to_le_bytes).concat();
+        let pcd = |fc: u32| [&[0, 0][..], &fc.to_le_bytes(), &[0, 0]].concat();
+        // The builder stores the first piece at 900, in 16-bit text.
+        let plc = [ends, pcd(900), pcd(0x00FF_0000)].concat();
+        Word97 {
+            stories: [0, 13, 0, 0, 0, len + 1],
+            header_box_cps: vec![0, len, len + 1],
+            header_boxes: vec![(0, 9), (1, 0)],
+            clx: Some([&[0x02][..], &(plc.len() as u32).to_le_bytes(), &plc].concat()),
+            ..doc
+        }
+    };
+    let e = place_doc(&mut s, &boxed(most - 16)).unwrap_err();
+    assert!(e.contains("too much text to place as type (at most 4 MB)"), "{e}");
+    let left_out = json!([HEADERS_UNUSED, "the Word document's text boxes in headers and footers were left out"]);
+    let within = place_doc(&mut s, &boxed(most - 17));
+    assert_eq!(within, Ok(("Main".into(), left_out)), "one character less is within the limit, and this text box can't be read");
     // 60,000 paragraphs in the main text and 40,000 or 40,001 in a header, all but the last of each
     // hidden. The mark that guards the header is not a paragraph of it, and it ends the last one when
     // that has no mark of its own.

@@ -99,11 +99,11 @@ pub(super) fn anchor_places(text: &[Char], owner: Owner, fib: &Fib) -> Vec<(u32,
 /// one is. The WordDocument stream is `wd`, and the tables are in the stream `table`. `places` are
 /// the owner's anchors, by character position: their places in `text`, or None for one in a header
 /// or footer that is not placed, whose text box is not placed either. None, and `text` as it was,
-/// when the text boxes are damaged. The characters of `text` and the text boxes together may be
-/// [`text::MAX_TEXT`].
+/// when the text boxes are damaged. The characters of `text` and the text boxes, and the `left_out`
+/// ones of the owner's text that `text` doesn't hold, together may be [`text::MAX_TEXT`].
 pub(super) fn append(
     text: &mut Vec<Char>,
-    (owner, places): (Owner, &[(u32, Option<usize>)]),
+    (owner, places, left_out): (Owner, &[(u32, Option<usize>)], usize),
     (wd, table): (&[u8], &[u8]),
     pieces: &[Piece],
     fib: &Fib,
@@ -113,7 +113,7 @@ pub(super) fn append(
     if boxes.is_empty() {
         return Ok(Some(vec![]));
     }
-    let used: u64 = text.iter().map(|c| c.0.len_utf16() as u64).sum();
+    let used = left_out as u64 + text.iter().map(|c| c.0.len_utf16() as u64).sum::<u64>();
     let total = boxes.iter().fold(used, |n, b| n + u64::from(b.cps.end - b.cps.start));
     if total > text::MAX_TEXT as u64 {
         return Err(too_long(cmd));
