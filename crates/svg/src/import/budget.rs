@@ -42,6 +42,7 @@ use std::collections::{HashMap, HashSet};
 
 use usvg::roxmltree;
 
+use super::circles::Listed;
 use super::{MAX_NODES, SVG_NS, XNode, css};
 use crate::{MAX_ELEMENT_DEPTH, SvgError};
 
@@ -81,9 +82,9 @@ fn too_many_elements() -> SvgError {
 const MAX_CONVERTED: u64 = MAX_NODES as u64;
 
 /// Most elements usvg may read in the patterns, masks, clip paths, filters and markers of an SVG
-/// and the SVG images it shows, all together, each at every use: VectorCraft's own limit, the same
-/// as [`MAX_SELECTOR_TESTS`].
-const MAX_WALKED: u64 = MAX_SELECTOR_TESTS;
+/// and the SVG images it shows, all together, each at every use, with what counts as reading
+/// elements (`circles`): VectorCraft's own limit, the same as [`MAX_SELECTOR_TESTS`].
+pub(super) const MAX_WALKED: u64 = MAX_SELECTOR_TESTS;
 
 /// Most bytes of style values usvg may copy into the elements of an SVG and the SVG images it
 /// shows, all together: VectorCraft's own limit.
@@ -329,6 +330,9 @@ pub(crate) struct Cost {
     pub(crate) converted: u64,
     /// The elements read in them, at each use.
     pub(crate) walked: u64,
+    /// The patterns, gradients, clip paths, masks and filters usvg lists, which count as elements
+    /// read once all are known.
+    pub(crate) listed: Listed,
 }
 
 impl Cost {
@@ -341,6 +345,7 @@ impl Cost {
             rule_tests: MAX_RULE_TESTS,
             converted: MAX_CONVERTED,
             walked: MAX_WALKED,
+            listed: Listed::MOST,
         }
     }
 
@@ -352,10 +357,11 @@ impl Cost {
             rule_tests: self.rule_tests.saturating_add(other.rule_tests),
             converted: self.converted.saturating_add(other.converted),
             walked: self.walked.saturating_add(other.walked),
+            listed: self.listed.with(other.listed),
         }
     }
 
-    /// What is left of `self` after `spent`.
+    /// What is left of `self` after `spent`: `listed`, which has no limit of its own, stays.
     pub(crate) fn less(self, spent: Cost) -> Cost {
         Cost {
             elements: self.elements.saturating_sub(spent.elements),
@@ -364,6 +370,7 @@ impl Cost {
             rule_tests: self.rule_tests.saturating_sub(spent.rule_tests),
             converted: self.converted.saturating_sub(spent.converted),
             walked: self.walked.saturating_sub(spent.walked),
+            listed: self.listed,
         }
     }
 
@@ -374,7 +381,7 @@ impl Cost {
         if self.converted > MAX_CONVERTED {
             return Err(SvgError::TooLarge(MAX_CONVERTED as usize));
         }
-        if self.walked > MAX_WALKED {
+        if self.walked.saturating_add(self.listed.compared()) > MAX_WALKED {
             return Err(SvgError::TooLarge(MAX_WALKED as usize));
         }
         match memory.filter(|&m| m > 0) {
@@ -722,8 +729,15 @@ mod tests {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">{body}</svg>"#)
     }
 
-    const NO_LIMITS: Cost =
-        Cost { elements: u64::MAX, bytes: u64::MAX, tests: u64::MAX, rule_tests: u64::MAX, converted: u64::MAX, walked: u64::MAX };
+    const NO_LIMITS: Cost = Cost {
+        elements: u64::MAX,
+        bytes: u64::MAX,
+        tests: u64::MAX,
+        rule_tests: u64::MAX,
+        converted: u64::MAX,
+        walked: u64::MAX,
+        listed: Listed::MOST,
+    };
 
     /// What [`measure`] makes of `text` with no limits, as (elements, bytes).
     fn cost(text: &str) -> (u64, u64) {
