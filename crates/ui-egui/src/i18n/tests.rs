@@ -359,7 +359,8 @@ fn a_missing_glyph_warning_uses_the_catalogs_count_only_plural_forms() {
 
 /// On the web a language is offered only when a face draws each of its scripts: Latin, Cyrillic
 /// and Greek always, any other script only with a face tagged with it (the union tags `Jpan` and
-/// `Kore` count for their parts). Every other build offers every language.
+/// `Kore` count for their parts). Chinese needs a Chinese face: Simplified a `Hans` one, Traditional
+/// a `Hant` or `Hans` one. Every other build offers every language.
 #[test]
 fn web_offers_a_language_only_when_its_scripts_have_a_face() {
     let codes = |web, faces: &[&[&str]]| {
@@ -378,8 +379,19 @@ fn web_offers_a_language_only_when_its_scripts_have_a_face() {
     let gujarati = codes(true, &[&["Gujr"]]);
     assert!(has(&gujarati, "gu") && !has(&gujarati, "hi"), "{gujarati:?}");
     let japanese = codes(true, &[&["Jpan", "Latn"]]);
-    assert!(has(&japanese, "ja") && has(&japanese, "zh-hans") && !has(&japanese, "ko"), "Korean needs Hangul too: {japanese:?}");
-    assert!(has(&codes(true, &[&["Hang", "Kore"]]), "ko"));
+    assert!(has(&japanese, "ja") && !has(&japanese, "ko"), "Korean needs Hangul too: {japanese:?}");
+    let korean = codes(true, &[&["Hang", "Kore"]]);
+    assert!(has(&korean, "ko"));
+    for code in ["zh-hans", "zh-hant"] {
+        assert!(!has(&japanese, code), "{code}: a Japanese face lacks Chinese characters: {japanese:?}");
+        assert!(!has(&korean, code), "{code}: so does a Korean one: {korean:?}");
+    }
+    let simplified = codes(true, &[&["Hans", "Latn"]]);
+    assert!(has(&simplified, "zh-hans") && has(&simplified, "zh-hant") && !has(&simplified, "ja"), "Japanese needs kana too: {simplified:?}");
+    for tag in ["Hant", "Hant-HK"] {
+        let traditional = codes(true, &[&[tag]]);
+        assert!(has(&traditional, "zh-hant") && !has(&traditional, "zh-hans"), "{tag}: {traditional:?}");
+    }
     let native = codes(false, &[]);
     for code in ["gu", "hi", "ja"] {
         assert!(has(&native, code), "{code}: the desktop falls back to installed fonts: {native:?}");
@@ -391,8 +403,8 @@ fn web_offers_a_language_only_when_its_scripts_have_a_face() {
 
 /// The web build embeds only its Japanese interface face and serves the rest (the `startup` and
 /// `demand` lines of `crates/text/web-fonts.txt`): with those, it offers every language the
-/// craft-fonts checkout has faces for, and it has a face for Gujarati, Lao and Hebrew where the
-/// checkout has one. An older checkout that lacks a face leaves that language out on the web only.
+/// craft-fonts checkout has faces for, and it has a face for Gujarati, Lao, Hebrew and Chinese where
+/// the checkout has one. An older checkout that lacks a face leaves that language out on the web only.
 #[test]
 fn web_serves_a_face_for_every_offered_language() {
     let has = |script: &str| vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script));
@@ -402,7 +414,7 @@ fn web_serves_a_face_for_every_offered_language() {
     }
     let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
     web.push(&["Jpan"]);
-    for (code, script) in [("gu", "Gujr"), ("lo", "Laoo"), ("he", "Hebr")] {
+    for (code, script) in [("gu", "Gujr"), ("lo", "Laoo"), ("he", "Hebr"), ("zh-hans", "Hans"), ("zh-hant", "Hans")] {
         if has(script) {
             assert!(has_face_for(code, &web), "{code}: the checkout has a {script} face, but the web does not serve it");
         }
@@ -531,6 +543,63 @@ fn web_stops_offering_a_language_whose_face_failed_to_load() {
     assert!(!drawable(ar, true, &faces), "another failed face stays unavailable");
     assert_eq!(pref_language("gu", |l| drawable(l, true, &faces)), gu);
     note_served_face(ARAB, true);
+}
+
+/// When the Chinese face fails to load on the web, a saved Chinese preference opens in English
+/// rather than with the Japanese face's part of the characters, and Japanese stays available.
+#[test]
+fn web_chinese_waits_for_the_chinese_face_beside_a_japanese_one() {
+    let (hans, hant, ja) = (lang("zh-hans"), lang("zh-hant"), lang("ja"));
+    const HANS: &str = "test://served/chinese-face";
+    const JPAN: &str = "test://served/japanese-face";
+    let served: [(&str, &[&str]); 2] = [(JPAN, &["Jpan", "Latn"]), (HANS, &["Hans", "Latn"])];
+    let resolved = |pref: &str| {
+        let faces = loaded_served(served);
+        pref_language(pref, |l| drawable(l, true, &faces))
+    };
+    assert_eq!([resolved("zh-hans"), resolved("zh-hant"), resolved("ja")], [hans, hant, ja]);
+    note_served_face(HANS, false);
+    assert_eq!([resolved("zh-hans"), resolved("zh-hant"), resolved("ja")], [Lang::EN, Lang::EN, ja]);
+    note_served_face(HANS, true);
+    assert_eq!([resolved("zh-hans"), resolved("zh-hant")], [hans, hant]);
+}
+
+/// A failed face is retried through a text of each language that needs it: a failed Korean face
+/// does not ask for the Chinese one, nor the other way round. While the Korean face fails, Korean
+/// counts as drawn once the Chinese face, which has Hangul, has loaded in this context.
+#[test]
+fn a_failed_korean_or_chinese_face_is_retried_alone() {
+    use craft::ui::fonts::ServedFace;
+    const KORE: &str = "test://retried/korean-face";
+    const HANS: &str = "test://retried/chinese-face";
+    // U+4E00 to U+9FFF and U+AC00 to U+D7A3, and the latter alone: each range as the gap before it
+    // and its length less one, in unsigned LEB128.
+    const HAN_AND_HANGUL: &[u8] = &[0x80, 0x9C, 0x01, 0xFF, 0xA3, 0x01, 0x80, 0x18, 0xA3, 0x57];
+    const HANGUL: &[u8] = &[0x80, 0xD8, 0x02, 0xA3, 0x57];
+    let face = |url, scripts, coverage| ServedFace { family: "Test", style: "Regular", scripts, index: 0, url, size: 0, integrity: "", coverage };
+    let served = [face(KORE, &["Hang", "Kore"], HANGUL), face(HANS, &["Hans", "Latn"], HAN_AND_HANGUL)];
+    let (ko, hans, hant) = (lang("ko"), lang("zh-hans"), lang("zh-hant"));
+    assert!(!loaded_face_draws(ko, &served), "nothing has loaded yet");
+
+    note_served_face(KORE, false);
+    let texts = retry_language_texts(&served);
+    assert!(texts.contains(&retry_text(ko)) && !texts.contains(&retry_text(hans)), "{texts:?}");
+    assert!(!loaded_face_draws(ko, &served), "the Chinese face has not been fetched");
+
+    note_served_face(HANS, true);
+    assert!(loaded_face_draws(ko, &served) && !loaded_face_draws(lang("gu"), &served));
+    let context = face_context();
+    new_face_context();
+    assert_ne!(face_context(), context);
+    assert!(!loaded_face_draws(ko, &served), "a new context has no files yet");
+    assert!(retry_language_texts(&served).contains(&retry_text(ko)), "the failure stays known");
+
+    note_served_face(KORE, true);
+    note_served_face(HANS, false);
+    let texts = retry_language_texts(&served);
+    assert!(texts.contains(&retry_text(hans)) && texts.contains(&retry_text(hant)) && !texts.contains(&retry_text(ko)), "{texts:?}");
+    note_served_face(HANS, true);
+    assert!(retry_language_texts(&served).is_empty());
 }
 
 /// The web build serves Noto Sans Arabic before the first frame (a `startup` line of
