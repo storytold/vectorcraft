@@ -1268,8 +1268,9 @@ impl StylePaints<'_> {
 /// style does, and draws nothing but paths, compound paths and groups in their own fills and strokes:
 /// an image's or type's colors aren't compared. What the look doesn't draw is left out: hidden
 /// members (unless the look is hidden itself), hidden fills and strokes, members, fills and strokes
-/// with an opacity of 0, guides and the copies on `%_` lines, `copies`. No, once the import has spent `left`
-/// ([`super::super::brush::MAX_LOOK_COMPARISONS`]). [`styled`] takes a style with such a stroke only
+/// with an opacity of 0, guides, what a point's fills and strokes don't draw
+/// ([`super::super::brush::shown_paints`]) and the copies on `%_` lines, `copies`. No, once the import
+/// has spent `left` ([`super::super::brush::MAX_LOOK_COMPARISONS`]). [`styled`] takes a style with such a stroke only
 /// where it is the style's one stroke, so the colors are those of one brush and a fill.
 fn shaded_as_look(
     object: &Node,
@@ -1330,8 +1331,9 @@ fn shaded_as_look(
         if !paints_alone(n) || slot_of(n.name.as_deref()).is_some() {
             return ControlFlow::Break(());
         }
-        let shows = !points_alone(n);
-        for p in shown_paints(n) {
+        // What a point's stroke may draw is none of the brush's art, which is filled.
+        let point = points_alone(n);
+        for p in shown_paints(n, point) {
             let Some((rgb, swatch)) = solid(p) else {
                 if swatched {
                     continue;
@@ -1344,7 +1346,7 @@ fn shaded_as_look(
             let mut any = false;
             for (((want, linked), _), found) in painted.iter().zip(&mut found) {
                 if rgb.iter().zip(want).all(|(a, b)| (a - b).abs() <= 0.02) && swatch == linked.as_deref() {
-                    (*found, any) = (*found || shows, true);
+                    (*found, any) = (*found || !point, true);
                 }
             }
             if !any {
