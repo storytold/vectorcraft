@@ -14843,16 +14843,20 @@ reach. A symbol instance is measured with the raster effects in its symbol's art
 when the instance is scaled. A blend, envelope or repeat is measured with the raster effects on the steps, bent art
 and copies it draws, and area type and type on a path with those on the type's frame or path, also
 when the type clips a group and in a symbol's art. A raster effect on a fill or stroke of type in a blend or repeat
-adds reach only where the type is drawn as outlines: under a geometry effect, or when the blend or repeat has an
-effect of its own such as a Drop Shadow. An envelope always draws its type as outlines. An Intertwine group is
-measured with its raster effects only in an envelope, which draws them. The copies of a Repeater that clips them add no reach past its boundary, and the Repeater's own effects, such as a
-Drop Shadow, still do. In one object, evaluating blends, envelopes and
-repeats for this makes at most 131,072 objects, not counting those with a geometry or 3D effect or a perspective of
-their own. An object that holds Rasterize images on white, SVG filters or Radial Blurs is measured in several passes,
-and all of them together make at most 16 times as many. In that total a symbol instance whose art is measured counts
-as 32 objects and a pass as 1. Past either limit the others are measured without the raster
-effects in them, and `object.setBounds` with a `width` or `height` returns an error. With only `x` or `y` it moves
-the object by the box measured without those effects.
+adds reach where the type is drawn as outlines: on type with a geometry effect, a 3D effect other than Revolve or a
+perspective, in a group with a geometry effect, a 3D effect or a Pathfinder effect that cuts its members, in a
+Repeater with a distorted boundary, and when the blend or repeat has a perspective or an effect of its own other than
+Crop Marks and Vector Halftone. An envelope always draws its type as outlines. An Intertwine group is
+measured with its raster effects in an envelope, which draws them, and outside one only when it has Vector Halftone, a
+color adjustment or a 3D effect, which draw the group with its other effects. The copies of a Repeater that clips them
+add no reach past its boundary, and the Repeater's own effects, such as a Drop Shadow, still do. An object that holds
+Rasterize images on white, SVG filters or Radial Blurs is measured in several passes. In one pass, evaluating blends,
+envelopes and repeats makes at most 131,072 objects, not counting those with a geometry or 3D effect or a perspective
+of their own, and the art of at most 4,096 symbol instances is measured. All the passes together take at most
+2,097,152 units of work: 1 for each pass, for each blend, envelope or repeat evaluated and for each object that one
+makes, and 32 for each symbol instance whose art is measured. Past any of these limits the others are measured without
+the raster effects in them, and `object.setBounds` with a `width` or `height` returns an error. With only `x` or `y` it
+moves the object by the box measured without those effects.
 Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
 the ink of its glyphs without the reach of its raster effects. Shadows and glows are cast by the art and the shadows
 and glows before them. Blurs and filters change the art separately. A 100 pt square with
@@ -14860,9 +14864,8 @@ a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur dis
 [Drop Shadow options](https://helpx.adobe.com/illustrator/using/drop-shadows-glows-feathering.html) describe it as
 the distance from the shadow's edge where blurring occurs. The members of a clipping group with effects of its own
 are cut to the filled area of the clipping path, or to its box when comparing them takes more than 1,048,576 edges
-of the path. In one object, the art of at
-most 4,096 symbol instances is measured with its geometry, 3D or raster effects, and the other instances are measured
-without them. Instances of a symbol that have the same scale, angle and shear count once for its shadows, glows and blurs,
+of the path. The limit of 4,096 symbol instances also holds for those measured with geometry or 3D effects, and the
+other instances are measured without them. Instances of a symbol that have the same scale, angle and shear count once for its shadows, glows and blurs,
 and not at all when another object of the selection was measured with one like them before.
 An instance counts separately when it or the art has geometry or 3D effects, when the art has a Rasterize or an SVG
 filter, when the instance has paint overrides, scaled art strokes or a perspective projection, or when it or an
