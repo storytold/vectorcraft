@@ -17391,7 +17391,8 @@ The footnotes and then the endnotes follow the text, each from a new paragraph. 
 the reference and in the note, 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through the document; a note
 without an automatic number keeps the mark its text has. `warnings` says when notes in hidden text, in other notes or in
 groups nested more than 512 deep were left out, and when the file numbers its notes in another way. The limits of
-100,000 paragraphs and 100,000 runs of one formatting count the notes too. `file.place` answers `format: "rtf"`.
+100,000 paragraphs and 100,000 runs of one formatting count the notes too, and a file whose automatic numbers take more
+than 4 MB is refused. `file.place` answers `format: "rtf"`.
 
 A Word document (a ZIP package named `.docx`, or one that holds `word/document.xml`, except a `.txt` file) is placed
 the same way and keeps the same formatting, taken from the document defaults, the paragraph style and the character
