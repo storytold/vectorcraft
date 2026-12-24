@@ -73,15 +73,26 @@ struct Keep {
     style: Style,
 }
 
+/// A build this drawing installed.
+#[derive(Clone, Debug)]
+struct Recorded {
+    /// The [`Build::fingerprint`].
+    build: String,
+    /// The [`Install::records`] when it was recorded, which tells it from an earlier record of the same build.
+    number: u64,
+}
+
 /// The installed font of one drawing.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Install {
     /// `None` while the updates that follow the drawing are off.
     keep: Option<Keep>,
     known: Option<Known>,
-    /// The [`Build::fingerprint`] of what this drawing installed last under each family name and style: an update that
-    /// nobody asked for leaves any other build alone.
-    last: HashMap<(String, Style), String>,
+    /// What this drawing installed last under each family name and style: an update that nobody asked for leaves any
+    /// other build alone.
+    last: HashMap<(String, Style), Recorded>,
+    /// How many builds were recorded in `last`.
+    records: u64,
     running: Option<Running>,
     /// The color settings and the state of the color profiles at the last look: color layers are built in them.
     colors: Option<(vectorcraft_color::cms::ColorSettings, u64)>,
@@ -127,6 +138,12 @@ impl Install {
     pub(super) fn window_closed(&mut self) {
         self.cancel_update();
         self.known = None;
+    }
+
+    /// The store has `build` as this drawing's `font`.
+    fn record(&mut self, font: (String, Style), build: String) {
+        self.records += 1;
+        self.last.insert(font, Recorded { build, number: self.records });
     }
 
     /// Who turned the updates of `style` of `family` on.
@@ -292,7 +309,8 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
     let font = studio.font();
     let last = studio.install.last.get(&font).cloned();
     let (generation, store) = (fonts.generation(), fonts.clone());
-    let report = Report { uid, ticket: Arc::downgrade(&ticket), automatic, font, last: last.clone(), updated, generation, fonts: store };
+    let recorded = last.as_ref().map(|last| last.number);
+    let report = Report { uid, ticket: Arc::downgrade(&ticket), automatic, font, recorded, updated, generation, fonts: store };
     studio.install.due = None;
     studio.install.running = Some(Running { ticket, automatic });
     if job == Asked::Install {
@@ -316,7 +334,7 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
                 let canceled = || report.canceled();
                 let installed = match (automatic, &last) {
                     (false, _) => fonts.install(caller, &build, &canceled),
-                    (true, Some(last)) => fonts.update(caller, &build, last, &canceled),
+                    (true, Some(last)) => fonts.update(caller, &build, &last.build, &canceled),
                     (true, None) => Ok(Installed::Gone),
                 };
                 let in_store = match &installed {
@@ -363,8 +381,8 @@ struct Report {
     automatic: bool,
     /// The family name and style of the job.
     font: (String, Style),
-    /// The font's [`Install::last`] before the job.
-    last: Option<String>,
+    /// The [`Recorded::number`] of the font's [`Install::last`] before the job.
+    recorded: Option<u64>,
     /// The font was installed before the job.
     updated: bool,
     /// The store's generation before the job.
@@ -414,11 +432,12 @@ impl Report {
         let running = |running: &mut Running| Weak::ptr_eq(&Arc::downgrade(&running.ticket), &self.ticket);
         let Some(studio) = studio else { return };
         let current = studio.install.running.take_if(running).is_some();
-        // A click on Update can take over from an update that still writes. A build recorded since is newer.
+        // A click on Update can take over from an update that still writes. A build recorded since is newer, also when it
+        // is the same build as the one before the job.
         if let Some(stored) = stored
-            && (current || studio.install.last.get(&self.font) == self.last.as_ref())
+            && (current || studio.install.last.get(&self.font).map(|last| last.number) == self.recorded)
         {
-            studio.install.last.insert(self.font.clone(), stored);
+            studio.install.record(self.font.clone(), stored);
         }
         if !current {
             return;
@@ -765,7 +784,7 @@ mod tests {
             ticket: Arc::downgrade(&ticket),
             automatic: false,
             font: ("Proof".into(), Style::Regular),
-            last: None,
+            recorded: None,
             updated: true,
             generation: fonts.generation(),
             fonts,
@@ -785,13 +804,14 @@ mod tests {
         let uid = app.session.active().unwrap().uid;
         let font = ("Proof".to_owned(), Style::Regular);
         let old = app.ui.font_studio.as_ref().unwrap().install.last[&font].clone();
+        let before = Some(old.number);
         let ticket = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let report = |automatic, last: Option<&String>| super::Report {
+        let report = |automatic, recorded: Option<u64>| super::Report {
             uid,
             ticket: Arc::downgrade(&ticket),
             automatic,
             font: font.clone(),
-            last: last.cloned(),
+            recorded,
             updated: true,
             generation: fonts.generation(),
             fonts: fonts.clone(),
@@ -801,24 +821,29 @@ mod tests {
         let running = |automatic| Some(super::Running { ticket: ticket.clone(), automatic });
 
         // A click on Update took over from an update that then wrote the font: its build is this drawing's.
-        report(true, Some(&old)).finish(&mut app, done(Installed::Changed), Some("written".into()));
-        assert_eq!(app.ui.font_studio.as_ref().unwrap().install.last[&font], "written");
+        report(true, before).finish(&mut app, done(Installed::Changed), Some("written".into()));
+        assert_eq!(app.ui.font_studio.as_ref().unwrap().install.last[&font].build, "written");
         // A build recorded since stays.
-        report(true, Some(&old)).finish(&mut app, done(Installed::Changed), Some("older".into()));
-        assert_eq!(app.ui.font_studio.as_ref().unwrap().install.last[&font], "written");
+        report(true, before).finish(&mut app, done(Installed::Changed), Some("older".into()));
+        assert_eq!(app.ui.font_studio.as_ref().unwrap().install.last[&font].build, "written");
+        // So does the build from before the update, when a click on Update installed it again since.
+        app.ui.font_studio.as_mut().unwrap().install.running = running(false);
+        report(false, None).finish(&mut app, done(Installed::Changed), Some(old.build.clone()));
+        report(true, before).finish(&mut app, done(Installed::Changed), Some("older".into()));
+        assert_eq!(app.ui.font_studio.as_ref().unwrap().install.last[&font].build, old.build);
 
         // A canceled update that found another build turns the updates off and says so.
         ticket.store(true, super::Ordering::Release);
         let install = &mut app.ui.font_studio.as_mut().unwrap().install;
         (install.keep, install.running, install.error) = (keep("Proof"), running(true), None);
-        report(true, Some(&old)).finish(&mut app, done(Installed::Gone), None);
+        report(true, before).finish(&mut app, done(Installed::Gone), None);
         let install = &mut app.ui.font_studio.as_mut().unwrap().install;
         assert!(install.keep.is_none());
         assert_eq!(install.error.as_deref(), Some(super::NOT_THIS_DRAWING));
 
         // The updates of another family stay on.
         (install.keep, install.running, install.error) = (keep("Another"), running(true), None);
-        report(true, Some(&old)).finish(&mut app, done(Installed::Gone), None);
+        report(true, before).finish(&mut app, done(Installed::Gone), None);
         let install = &mut app.ui.font_studio.as_mut().unwrap().install;
         assert!(install.keep.is_some() && install.error.is_none());
 
@@ -861,6 +886,37 @@ mod tests {
         let_go(held);
         crate::background::wait_lookups(&mut panel.app());
         assert_eq!(fonts.generation(), installed);
+    }
+
+    /// So does the frame that shows another drawing, and the update starts again when the first one is shown.
+    #[test]
+    fn showing_another_drawing_cancels_an_update() {
+        let (mut panel, fonts, _dir) = window();
+        click(&mut panel, "Install");
+        panel.click(KEEP);
+        settle(&mut panel);
+        let installed = fonts.generation();
+
+        let held = hold(&fonts, build(&panel));
+        edit(&mut panel, |studio| studio.baseline = Some(700));
+        wait_for_the_update(&mut panel);
+        assert!(updating(&panel));
+        let uid = panel.app().session.active().unwrap().uid;
+        panel.app().session.add_document(vectorcraft_doc::Document::new(300., 500.), None);
+        for _ in 0..2 {
+            if !panel.app().ui.font_drafts.contains_key(&uid) {
+                panel.frame();
+            }
+        }
+        let canceled = panel.app().ui.font_drafts[&uid].install.running.as_ref().map(|running| running.ticket.load(super::Ordering::Acquire));
+        assert_eq!(canceled, Some(true));
+        let_go(held);
+        crate::background::wait_lookups(&mut panel.app());
+        assert_eq!(fonts.generation(), installed);
+
+        assert!(panel.app().session.set_active(0));
+        settle(&mut panel);
+        assert_eq!(fonts.generation(), installed + 1);
     }
 
     /// Where all parts of the window scroll together, what an install did scrolls into view.

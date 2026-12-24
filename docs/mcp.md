@@ -499,7 +499,12 @@ in the other apps that read the store. It is a TTF, or an OTF when the drawing k
   off. An update replaces only the build that Create Font installed for this drawing since the drawing was opened: when
   another drawing or app has replaced or removed the font since, the checkbox turns off and the store stays as it is.
   Click **Update** before the checkbox for a font that was replaced, or that Create Font has not installed for this
-  drawing since it was opened.
+  drawing since it was opened. Builds are compared by their contents, apart from the times in the file, so a font that
+  another drawing or app removed and installed again unchanged still counts as this drawing's.
+- The updates follow every change of the drawing, also one that a script or automation makes, with automation roots
+  too. After you turned the checkbox on, they install the font as your own click on **Update** does, the copies for
+  other programs included. Turn the checkbox off before you let automation change a drawing whose installed font must
+  stay as it is.
 - **Remove Installed Font** takes the font out of the store.
 - Type set in the font is laid out again after an install, an update or a removal, without an undo step and without
   marking the document as changed.
