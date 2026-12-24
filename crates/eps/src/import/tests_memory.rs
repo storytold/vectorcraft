@@ -165,8 +165,8 @@ fn copying_a_gradient_is_charged() {
         "100 { 0 0 moveto 9 9 lineto strokepath newpath } repeat",
         "100 { (A) stringwidth pop pop } repeat",
         // The state an open `save` saved stays saved: each of these copies it.
-        "save 100 { grestore } repeat pop",
-        "save 100 { grestoreall } repeat pop",
+        "save 200 { grestore } repeat pop",
+        "save 200 { grestoreall } repeat pop",
     ] {
         let copying = count(copies) - without;
         assert!(copying > 60_000, "{copies}: {copying} operations");

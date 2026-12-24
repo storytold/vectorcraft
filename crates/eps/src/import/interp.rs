@@ -565,10 +565,16 @@ impl<'a> Interp<'a> {
     /// from operands are counted where they are held ([`super::obj::live_bytes`]), not by
     /// [`Self::alloc`].
     fn tick(&mut self) -> Res {
-        if super::obj::live_bytes().saturating_sub(self.live_before) > max_live() {
+        let most = if self.sparing { max_live() / 2 } else { max_live() };
+        if self.held() > most {
             return Err(PsError::Limit("the program uses too much memory"));
         }
         self.spend(1)
+    }
+
+    /// The memory (bytes) of what the program holds now.
+    fn held(&self) -> usize {
+        super::obj::live_bytes().saturating_sub(self.live_before)
     }
 
     /// Charge for work on `n` bytes or objects in one operator: one operation per 256, as `search`
@@ -607,7 +613,9 @@ impl<'a> Interp<'a> {
     /// Would work the program can do without, which takes `cost` ([`Self::used`]), leave it half of
     /// what it may use?
     pub fn affords(&self, cost: (usize, u64)) -> bool {
-        self.allocated.saturating_add(cost.0) <= MAX_MEMORY / 2 && self.ops.saturating_add(cost.1) <= self.max_ops / 2
+        self.allocated.saturating_add(cost.0) <= MAX_MEMORY / 2
+            && self.ops.saturating_add(cost.1) <= self.max_ops / 2
+            && self.held() <= max_live() / 2
     }
 
     /// Count the half of the operations that work the program can do without may take as used, so it
