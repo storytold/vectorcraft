@@ -606,6 +606,40 @@ fn outlining_type_in_a_clipping_repeat_refuses_too_many_objects() {
     }
 }
 
+/// With strokes kept, Flatten Transparency leaves a clipping repeat that makes too many objects
+/// live when the art it clips is at 0% opacity and knocks nothing out. The opacity of the repeat
+/// itself does not change what it clips to.
+#[test]
+fn flattening_type_in_a_clipping_repeat_of_unpainted_art_keeps_it_past_the_object_limit() {
+    use vectorcraft_doc::Knockout;
+    use vectorcraft_doc::live::with_generation_budget;
+
+    let _fonts = adding_fonts();
+    for (case, art, repeat, knockout, strokes, kept) in [
+        ("unpainted art", 0.0, 1.0, false, false, true),
+        ("repeat at 0%", 1.0, 0.0, false, false, false),
+        ("unpainted art that knocks out", 0.0, 1.0, true, false, false),
+        ("unpainted art with strokes to outlines", 0.0, 1.0, false, true, false),
+    ] {
+        let (mut s, mask) = type_clip(bars, false, Some("repeat.grid"), false);
+        let text = the_type(&s.doc().unwrap().doc);
+        s.edit("Opacity", |d, _| {
+            let layer = d.ancestry(mask).unwrap()[0];
+            d.node_mut(layer).unwrap().knockout = if knockout { Knockout::On } else { Knockout::Neutral };
+            let mask = d.node_mut(mask).unwrap();
+            mask.opacity = art;
+            Arc::make_mut(&mut mask.children_mut().unwrap()[0]).opacity = repeat;
+            Ok(())
+        })
+        .unwrap();
+        let params = json!({"ids": [text.0], "textToOutlines": true, "strokesToOutlines": strokes});
+        let error = with_generation_budget(1, || s.execute("object.flattenTransparency", &params)).err().map(|e| e.to_string());
+        let refusal = "Flatten Transparency: the blends, envelopes and repeats make too many objects";
+        assert_eq!(error.as_deref(), (!kept).then_some(refusal), "{case}");
+        assert!(s.doc().unwrap().doc.node(text).is_some(), "{case}: the repeat keeps its type");
+    }
+}
+
 /// A clipping container's geometry effect keeps the bars of a hidden or unpainted mask and the
 /// separate stroke contours of an unevenly scaled hidden mask. A visible painted mask clips by
 /// its letters alone.
@@ -759,6 +793,48 @@ fn grouping_separated_clipping_paint_keeps_the_reference_bounds() {
         assert!(restored.excludes(original));
         assert!(!restored.excludes(grouped));
         assert!(!restored.excludes(ordinary), "ungrouped ordinary art must count");
+    }
+}
+
+/// Offset Path of a clip group whose clipping type paints: the offsets of the separated paint stay
+/// outside the bounds the group's effect measures, as that paint does, also when the paint is in a
+/// see-through group, which takes the offsets inside it, and when only the paint is selected.
+#[test]
+fn offsets_of_separated_clipping_paint_keep_the_reference_bounds() {
+    let _fonts = adding_fonts();
+    for (grouped, direct) in [(false, false), (false, true), (true, false), (true, true)] {
+        let name = format!("grouped {grouped}, selected directly {direct}");
+        let (mut s, holder) = type_clip(painted, false, None, false);
+        let text = the_type(&s.doc().unwrap().doc);
+        let params = json!({"moveV": 15.0, "scaleV": 120.0});
+        s.execute("effect.apply", &json!({"ids": [holder.0], "effect": "distort.transform", "params": params, "item": null})).unwrap();
+        create_outlines(&mut s, text, "outlined clipping paint");
+        let mut paint = s.doc().unwrap().doc.node(holder).unwrap().clip_paint_bounds().unwrap().paint[0];
+        if grouped {
+            s.execute("select.set", &json!({"ids": [paint.0]})).unwrap();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            s.edit("See-through paint", |d, _| {
+                d.node_mut(group).unwrap().opacity = 0.5;
+                Ok(())
+            })
+            .unwrap();
+            paint = group;
+        }
+        let selected = if direct { paint } else { holder };
+        s.execute("select.set", &json!({"ids": [selected.0]})).unwrap();
+        s.execute("object.path.offsetPath", &json!({"offset": 2})).unwrap();
+        let st = s.doc().unwrap();
+        let node = st.doc.node(holder).unwrap();
+        let bounds = node.clip_paint_bounds().unwrap();
+        // Everything beside the clip group is separated paint or an offset of it.
+        let beside: Vec<_> = node.children().unwrap().iter().filter(|c| c.id != bounds.clip).collect();
+        let mut new = 0;
+        for c in &beside {
+            c.walk(&mut |n| new += usize::from(st.selection.objects.contains(&n.id)));
+        }
+        assert!(new > 0, "{name}: the separated paint has offsets");
+        let measured: Vec<_> = beside.iter().filter(|c| !bounds.excludes_node(c)).map(|c| c.id).collect();
+        assert_eq!(measured, [], "{name}");
     }
 }
 

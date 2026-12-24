@@ -5,6 +5,7 @@ mod automation;
 mod autosave;
 pub(super) mod background;
 mod clipboard;
+mod close_waits;
 mod contextmenu;
 mod cut;
 mod dialog_backdrop;
@@ -21,6 +22,8 @@ mod home;
 pub(super) mod labels;
 mod last_filter;
 mod lifecycle;
+#[cfg(not(target_arch = "wasm32"))]
+mod lossy_exports;
 mod nativemenu;
 mod nativeoptions;
 mod numfields;
