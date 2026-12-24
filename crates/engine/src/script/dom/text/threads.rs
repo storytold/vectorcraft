@@ -219,7 +219,7 @@ fn story_of_data(h: &Host, d: &Data) -> std::result::Result<Item, HostError> {
     }
 }
 
-fn this_story(h: &Host, a: &[Data]) -> std::result::Result<Item, HostError> {
+pub(super) fn this_story(h: &Host, a: &[Data]) -> std::result::Result<Item, HostError> {
     story_of_data(h, arg(a, 0))
 }
 
@@ -234,7 +234,7 @@ fn story_parent(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The story's one frame, or `None` for a story of two or more frames.
-fn single(h: &Host, story: Item) -> std::result::Result<Option<Item>, HostError> {
+pub(super) fn single(h: &Host, story: Item) -> std::result::Result<Option<Item>, HostError> {
     with_doc(h, story.doc, |_, st| {
         let frames = charged_frames(h, st, story.id)?;
         Ok(match frames[..] {
@@ -752,7 +752,8 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("words", get(l, story_words), collection("*")),
         ("paragraphs", get(l, story_paragraphs), collection("*")),
     ]);
-    story.extend(["lines", "insertionPoints", "textRanges", "textSelection"].into_iter().map(|m| story_later(l, m)));
+    story.push(super::selection::story_member(l));
+    story.extend(["lines", "insertionPoints", "textRanges"].into_iter().map(|m| story_later(l, m)));
     let mut range = named(vec![
         ("typename", get(l, span_typename), typed("string")),
         ("parent", get(l, span_story), typed("Story")),
@@ -769,6 +770,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("remove", method(l, span_remove), returns("undefined", &[])),
     ]);
     range.extend(super::edits::members(l));
+    range.extend(super::selection::range_members(l));
     range.extend(
         [
             "lines",
@@ -779,9 +781,6 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "kerning",
             "characterStyles",
             "paragraphStyles",
-            "textSelection",
-            "select",
-            "deSelect",
             "getTextRunLength",
             "getLocalCharOverridesJSON",
             "getLocalParaOverridesJSON",

@@ -36,28 +36,28 @@ use super::{How, Index, STALE_RANGE, range_ref, refuse_protected, text_of, text_
 use crate::NodeId;
 
 /// The text of a text frame, or of a story of two or more frames, as it is now.
-struct Whole {
+pub(super) struct Whole {
     /// The text frame, or the frame the story was read from.
-    item: Item,
+    pub(super) item: Item,
     /// Whether it is the text of the story, not of one frame.
-    story: bool,
+    pub(super) story: bool,
     /// The frames of the story `item` is a frame of, in thread order.
-    frames: Vec<NodeId>,
-    index: Rc<Index>,
+    pub(super) frames: Vec<NodeId>,
+    pub(super) index: Rc<Index>,
     /// The generation of the ranges made of it now.
     stamp: u64,
     /// The bytes of the story's text before this text.
-    before: usize,
+    pub(super) before: usize,
 }
 
 /// A range of a [`Whole`], as bytes of the story's text.
-struct Place {
-    whole: Whole,
-    start: usize,
-    end: usize,
+pub(super) struct Place {
+    pub(super) whole: Whole,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
-fn whole(h: &Host, item: Item, story: bool) -> std::result::Result<Whole, HostError> {
+pub(super) fn whole(h: &Host, item: Item, story: bool) -> std::result::Result<Whole, HostError> {
     with_doc(h, item.doc, |_, st| {
         let (index, stamp) = if story { threads::observe(h, st, item.id)? } else { super::observe(h, st, item.id)? };
         let frames = charged_frames(h, st, item.id)?;
@@ -67,7 +67,7 @@ fn whole(h: &Host, item: Item, story: bool) -> std::result::Result<Whole, HostEr
 }
 
 /// The place of the text range `d`, or of all the text of the text frame `d`.
-fn place_of(h: &Host, d: &Data) -> std::result::Result<Place, HostError> {
+pub(super) fn place_of(h: &Host, d: &Data) -> std::result::Result<Place, HostError> {
     let (item, story, (index, s, e, _)) = if handle_of(d, "StoryRange").is_some() {
         let r = threads::span_of(h, d, &["StoryRange"])?;
         (r.story, true, threads::resolve(h, r)?)
@@ -81,7 +81,7 @@ fn place_of(h: &Host, d: &Data) -> std::result::Result<Place, HostError> {
 }
 
 /// The place of the text range `this`.
-fn this_place(h: &Host, a: &[Data]) -> std::result::Result<Place, HostError> {
+pub(super) fn this_place(h: &Host, a: &[Data]) -> std::result::Result<Place, HostError> {
     match arg(a, 0) {
         d if handle_of(d, "TextFrame").is_some() => Err(HostError::Type("this is not a TextRange".into())),
         d => place_of(h, d),
@@ -128,7 +128,7 @@ fn note(h: &Host, w: &Whole, at: usize, removed: usize, inserted: &str, how: How
 
 /// A new range of bytes `a..b` of the story's text: a range of `w`'s text when it holds them now,
 /// else one of its story.
-fn range_at(h: &Host, w: &Whole, a: usize, b: usize) -> Answer {
+pub(super) fn range_at(h: &Host, w: &Whole, a: usize, b: usize) -> Answer {
     let mut now = whole(h, w.item, w.story)?;
     if !now.story && (a < now.before || b > now.before + now.index.text.len()) {
         now = whole(h, w.item, true)?;

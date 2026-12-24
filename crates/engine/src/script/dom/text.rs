@@ -58,6 +58,7 @@ use super::{
 use crate::{DocState, Document, NodeId, NodeKind};
 
 mod edits;
+pub(super) mod selection;
 pub(super) mod styles;
 pub(super) mod threads;
 
@@ -292,6 +293,10 @@ pub(in crate::script) struct TextState {
     table_bytes: Cell<usize>,
     /// The styles the run's style objects name.
     styles: styles::StyleState,
+    /// The text the script selected.
+    selected: RefCell<Option<selection::Held>>,
+    /// The selected text at the end of the script, as [`selection::for_tool`] gives it.
+    pub(in crate::script) tool_selection: RefCell<Option<(u64, Value)>>,
 }
 
 /// Puts `index` in the log of frame `key` and keeps the offset tables of all the frames within
@@ -1905,6 +1910,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     ]);
     frame.extend(super::variables::item_members(l, "TextFrame"));
     frame.extend(threads::frame_members(l));
+    frame.push(selection::member(l));
     frame.extend(
         [
             "lines",
@@ -1921,7 +1927,6 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "endTValue",
             "opticalAlignment",
             "matrix",
-            "textSelection",
         ]
         .into_iter()
         .map(|m| super::later(l, "TextFrame", m)),
@@ -1945,23 +1950,14 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     ]);
     range.extend(attr_members(l));
     range.extend(edits::members(l));
+    range.extend(selection::range_members(l));
     range.push(threads::range_member(l));
     range.extend(para_members(l));
     range.extend(styles::range_members(l));
     range.extend(
-        [
-            "lines",
-            "insertionPoints",
-            "textRanges",
-            "kerning",
-            "textSelection",
-            "select",
-            "deSelect",
-            "getLocalCharOverridesJSON",
-            "getLocalParaOverridesJSON",
-        ]
-        .into_iter()
-        .map(|m| super::later(l, "TextRange", m)),
+        ["lines", "insertionPoints", "textRanges", "kerning", "getLocalCharOverridesJSON", "getLocalParaOverridesJSON"]
+            .into_iter()
+            .map(|m| super::later(l, "TextRange", m)),
     );
     let part = |name: &'static str| {
         class(

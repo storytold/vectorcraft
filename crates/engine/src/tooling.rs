@@ -182,6 +182,11 @@ pub(crate) enum HeldInput {
     Key(ToolKey, Mods),
 }
 
+/// Whether the tool `id` can hold a text selection: a type tool or the Eyedropper.
+pub(crate) fn holds_text_selection(id: &str) -> bool {
+    matches!(id, "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" | "eyedropper")
+}
+
 impl Session {
     pub fn tool_id(&self) -> &'static str {
         self.tool.id()
@@ -189,7 +194,7 @@ impl Session {
 
     /// Whether the active tool can carry a text selection, including one held by the Eyedropper.
     pub fn tool_has_text_selection(&self) -> bool {
-        matches!(self.tool_id(), "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" | "eyedropper")
+        holds_text_selection(self.tool_id())
     }
 
     /// The selection tool chosen last (Selection, Direct Selection or Group Selection), which

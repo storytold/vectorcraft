@@ -4,7 +4,8 @@
 //! transaction.
 //!
 //! VectorCraft's own rules, which the help page does not state: with nothing selected, or no
-//! document open, `copy` and `cut` do nothing; with the clipboard empty `paste` does nothing; and
+//! document open, `copy` and `cut` do nothing; while the script has text selected
+//! (`TextRange.select`) they throw, since they copy objects; with the clipboard empty `paste` does nothing; and
 //! `paste` with no document open throws `No active document`. `paste` takes the session's
 //! clipboard, not art another app copied since. A run that finishes after a Copy or Cut, by any
 //! command, with the clipboard still holding what it copied, reports `copied`, and the desktop app
@@ -26,6 +27,7 @@ pub(super) fn app_members(link: &Link) -> Vec<Described> {
 
 /// Runs `id` when the active document has something it acts on.
 fn on_selection(h: &Host, id: &str) -> Answer {
+    super::text::selection::check_copy(h)?;
     let ready = crate::cmd::has_selection_guides_or_artboard_tool(&h.session.borrow()).is_ok();
     if ready {
         command(h, id, &json!({}))?;

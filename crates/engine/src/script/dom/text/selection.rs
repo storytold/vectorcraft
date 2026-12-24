@@ -1,0 +1,356 @@
+//! The text a script selects: `TextRange.select` and `deSelect`, and `textSelection` of a text
+//! frame, a text range and a story, as the help pages
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/>,
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItem/> and
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/Story/> describe them. While text is selected,
+//! `selection` of its document gives the text range, as
+//! <https://ai-scripting.docsforadobe.dev/jsobjref/Document/> describes it.
+//!
+//! VectorCraft's own rules, which the help pages do not state:
+//! - One text range is selected at a time in a run: a run of characters in one text frame, or the
+//!   whole text of a story of two or more frames, which is what the Type tool can select. A range
+//!   that reaches over several frames and is not the whole story is refused.
+//! - `select()` makes the range's text frame the only selected object. A frame that cannot be
+//!   selected, such as a hidden or locked one, is refused. An empty range is an insertion point.
+//! - `select(true)` joins the range to the selected text when they overlap or touch, and throws
+//!   when they do not. With no characters selected in the document, it selects the range and keeps
+//!   the other selected objects selected.
+//! - `deSelect()` takes the range's characters out of the selected text. When it takes all of them,
+//!   no text is selected and the text frame stays selected as an object. Taking characters out of
+//!   the middle, which would leave two ranges, is refused.
+//! - `textSelection` lists the part of the selected text that is in the text it is read from: one
+//!   text range, or none.
+//! - The selected text keeps its place through the script's edits as a text range does. No text is
+//!   selected any more when its range is stale, when its characters come to be in several frames,
+//!   when objects of its document are selected or deselected, the text frame itself included, and
+//!   after `app.selectTool` with a tool that cannot hold a text selection.
+//! - Selecting text changes no document and makes no undo step. The Type tool selects the text when
+//!   the run ends without an error, when the text's document is the active one then.
+//! - The text that was selected before the run is not selected in it.
+
+use serde_json::{Value, json};
+use vectorcraft_js::{Data, HostError};
+
+use super::super::{
+    Answer, Described, Doc, Host, Item, Link, arg, boolean, command, ends_run, get, handle_of, method, named, on_doc, returns, typed, with_doc,
+};
+use super::edits::{Place, Whole, place_of, range_at, this_place, whole};
+use super::{text_of, threads};
+use crate::{NodeId, Selection};
+
+/// The error for a range the Type tool cannot select.
+const SEVERAL_FRAMES: &str = "a text selection is in one text frame or is the whole story: this range is part of the text of several frames";
+/// The error for a range that does not touch the selected text it is added to.
+const APART: &str = "addToDocument: the range does not touch the selected text, and only one range of text can be selected";
+/// The error for `deSelect` on the middle of the selected text.
+const MIDDLE: &str = "deSelect: the range is in the middle of the selected text, and only one range of text can be selected";
+/// The error of Copy and Cut while text is selected.
+const COPY_TEXT: &str = "copying selected text is not available yet; select the text frame to copy it";
+
+/// The text a script selected.
+#[derive(Clone)]
+pub(super) struct Held {
+    /// The text range, an object the script does not have.
+    range: Data,
+    /// The uid of its document and the document's revert count.
+    uid: u64,
+    reverts: u64,
+    /// The text frame the text is in, or the first one that holds text of a whole story.
+    frame: NodeId,
+    /// Whether selecting the text is what selected `frame`.
+    own: bool,
+    /// The document's selection since the text was selected.
+    objects: Selection,
+}
+
+/// The selected text as it is now.
+struct Picked {
+    place: Place,
+    reach: Reach,
+}
+
+/// Where the Type tool selects a range of text.
+enum Reach {
+    /// Bytes `start..end` of one frame's text.
+    Frame { frame: NodeId, start: usize, end: usize },
+    /// The whole text of a story, with the first frame that holds text and the bytes it holds.
+    Story { frame: NodeId, end: usize },
+}
+
+impl Reach {
+    fn frame(&self) -> NodeId {
+        match self {
+            Self::Frame { frame, .. } | Self::Story { frame, .. } => *frame,
+        }
+    }
+}
+
+/// Where bytes `start..end` of the story's text are, charged to the run by the length of the text
+/// `w` holds and the frames of its story. An insertion point is in the frame `w` is the text of,
+/// or, for the text of a story, in the frame of the character before it.
+fn reach(h: &Host, w: &Whole, start: usize, end: usize) -> std::result::Result<Option<Reach>, HostError> {
+    h.charge_call(w.index.text.len() as u64 + w.frames.len() as u64)?;
+    if start == end && !w.story {
+        return Ok(start.checked_sub(w.before).map(|at| Reach::Frame { frame: w.item.id, start: at, end: at }));
+    }
+    let spans = with_doc(h, w.item.doc, |_, st| threads::frame_spans(st, &w.frames));
+    let found = if start == end {
+        spans.iter().find(|(_, x, y)| *x < start && start <= *y).or(spans.first())
+    } else {
+        spans.iter().find(|(_, x, y)| *x <= start && end <= *y)
+    };
+    if let Some(&(frame, x, _)) = found {
+        return Ok(Some(Reach::Frame { frame, start: start - x, end: end - x }));
+    }
+    let total = spans.last().map_or(0, |(_, _, y)| *y);
+    let first = spans.iter().find(|(_, x, y)| x < y);
+    Ok(first.filter(|_| start == 0 && end == total).map(|&(frame, x, y)| Reach::Story { frame, end: y - x }))
+}
+
+/// The objects, anchor points and segments `s` lists, which a comparison reads.
+fn size(s: &Selection) -> u64 {
+    let anchors: usize = s.anchors.values().map(|a| a.len()).sum();
+    let segments: usize = s.segments.values().map(|a| a.len()).sum();
+    (s.objects.len() + anchors + segments) as u64
+}
+
+/// Forgets the selected text when its document was closed or reverted, its frame is gone, or the
+/// document's selection is another one than when the text was selected. It does not look at the
+/// text, which an edit through the object model records after its command.
+pub(in crate::script) fn follow(h: &Host) -> std::result::Result<(), HostError> {
+    let gone = {
+        let held = h.dom.text.selected.borrow();
+        let Some(held) = held.as_ref() else { return Ok(()) };
+        h.charge_call(size(&held.objects))?;
+        let s = h.session.borrow();
+        let st = s.documents().iter().find(|d| d.uid == held.uid);
+        !st.is_some_and(|st| st.reverts == held.reverts && text_of(st, held.frame).is_some() && st.selection == held.objects)
+    };
+    if gone {
+        end(h);
+    }
+    Ok(())
+}
+
+/// [`follow`] after the command `id` ran on the active document. A command that selects objects
+/// leaves no text selected there, also when the objects were selected already.
+pub(in crate::script) fn after(h: &Host, id: &str) -> std::result::Result<(), HostError> {
+    const KEEP: [&str; 8] = [
+        "select.save",
+        "select.savedList",
+        "select.globalEditExclude",
+        "select.update",
+        "select.editSaved",
+        "select.markSizeReference",
+        "select.clearSizeReference",
+        "select.globalEditOptions",
+    ];
+    if id.starts_with("select.") && !KEEP.contains(&id) {
+        let uid = h.session.borrow().active().map(|st| st.uid);
+        if let Some(uid) = uid {
+            end_in(h, uid);
+        }
+    }
+    follow(h)
+}
+
+/// No text is selected from here on.
+pub(in crate::script::dom) fn end(h: &Host) {
+    *h.dom.text.selected.borrow_mut() = None;
+}
+
+/// No text of the document `uid` is selected from here on.
+pub(in crate::script::dom) fn end_in(h: &Host, uid: u64) {
+    h.dom.text.selected.borrow_mut().take_if(|held| held.uid == uid);
+}
+
+/// The selected text of the document `uid` as it is now.
+fn current(h: &Host, uid: u64) -> std::result::Result<Option<Picked>, HostError> {
+    follow(h)?;
+    let Some(held) = h.dom.text.selected.borrow().clone().filter(|held| held.uid == uid) else { return Ok(None) };
+    let place = match place_of(h, &held.range) {
+        Ok(place) => place,
+        Err(e) if ends_run(&e) => return Err(e),
+        // The range is stale.
+        Err(_) => {
+            end(h);
+            return Ok(None);
+        }
+    };
+    let Some(reach) = reach(h, &place.whole, place.start, place.end)? else {
+        end(h);
+        return Ok(None);
+    };
+    Ok(Some(Picked { place, reach }))
+}
+
+/// Selects bytes `start..end` of the story's text `w` is of. The text frame is selected with the
+/// objects that are selected already when `add` is true, else alone. It takes the place of the
+/// frame that was selected for the text selected until now.
+fn hold(h: &Host, w: &Whole, start: usize, end: usize, add: bool) -> std::result::Result<(), HostError> {
+    let doc = w.item.doc;
+    let Some(reach) = reach(h, w, start, end)? else { return Err(HostError::Error(SEVERAL_FRAMES.into())) };
+    let range = range_at(h, w, start, end)?;
+    let frame = reach.frame();
+    let item = with_doc(h, doc, |_, st| super::super::item_ref(h, st, frame));
+    let mut own = true;
+    if !add {
+        let ids = super::super::selection_ids(h, doc, &item)?;
+        super::super::set_selection(h, doc, ids)?;
+    } else {
+        let last = h.dom.text.selected.borrow().as_ref().filter(|held| held.uid == doc.uid).map(|held| (held.frame, held.own));
+        if with_doc(h, doc, |_, st| st.selection.objects.contains(&frame)) {
+            own = last.is_some_and(|(f, own)| f == frame && own);
+        } else {
+            super::super::selection_ids(h, doc, &item)?;
+            on_doc(h, doc.uid, false, |h| command(h, "select.add", &json!({"ids": [frame.0]})))?;
+        }
+        if let Some((f, true)) = last.filter(|(f, _)| *f != frame) {
+            on_doc(h, doc.uid, false, |h| command(h, "select.remove", &json!({"ids": [f.0]})))?;
+        }
+    }
+    let (objects, reverts) = with_doc(h, doc, |_, st| (st.selection.clone(), st.reverts));
+    h.charge_call(size(&objects))?;
+    *h.dom.text.selected.borrow_mut() = Some(Held { range, uid: doc.uid, reverts, frame, own, objects });
+    Ok(())
+}
+
+/// Selects the text of `p`, or with `add` joins it to the selected text of its document.
+fn choose(h: &Host, p: &Place, add: bool) -> Answer {
+    let held = if add { current(h, p.whole.item.doc.uid)? } else { None };
+    // An insertion point has no characters to keep selected.
+    let (start, end) = match held.map(|q| q.place).filter(|q| q.start < q.end) {
+        None => (p.start, p.end),
+        Some(q) if q.whole.frames != p.whole.frames || p.start > q.end || q.start > p.end => return Err(HostError::Error(APART.into())),
+        Some(q) => (p.start.min(q.start), p.end.max(q.end)),
+    };
+    hold(h, &p.whole, start, end, add)?;
+    Ok(Data::Undefined)
+}
+
+/// `select(addToDocument?)`.
+fn select(h: &Host, a: &[Data]) -> Answer {
+    let add = match arg(a, 1) {
+        Data::Undefined => false,
+        d => boolean(d, "addToDocument")?,
+    };
+    choose(h, &this_place(h, a)?, add)
+}
+
+/// `deSelect()`.
+fn deselect(h: &Host, a: &[Data]) -> Answer {
+    let p = this_place(h, a)?;
+    let Some(Picked { place: q, .. }) = current(h, p.whole.item.doc.uid)? else { return Ok(Data::Undefined) };
+    if q.whole.frames != p.whole.frames {
+        return Ok(Data::Undefined);
+    }
+    if p.start <= q.start && q.end <= p.end {
+        end(h);
+        return Ok(Data::Undefined);
+    }
+    if p.start == p.end || p.end <= q.start || q.end <= p.start {
+        return Ok(Data::Undefined);
+    }
+    let (start, end) = match (p.start <= q.start, q.end <= p.end) {
+        (true, _) => (p.end, q.end),
+        (_, true) => (q.start, p.start),
+        _ => return Err(HostError::Error(MIDDLE.into())),
+    };
+    hold(h, &q.whole, start, end, true)?;
+    Ok(Data::Undefined)
+}
+
+/// The part of the selected text that is in `p`, as a list of one text range or none.
+fn part_in(h: &Host, p: &Place) -> Answer {
+    let Some(Picked { place: q, reach }) = current(h, p.whole.item.doc.uid)? else { return Ok(Data::Array(Vec::new())) };
+    let (start, end) = (p.start.max(q.start), p.end.min(q.end));
+    // An insertion point between two frames is in one of them.
+    let here = if q.start == q.end { start == end && (p.whole.story || p.whole.item.id == reach.frame()) } else { start < end };
+    if q.whole.frames != p.whole.frames || !here {
+        return Ok(Data::Array(Vec::new()));
+    }
+    Ok(Data::Array(vec![range_at(h, &p.whole, start, end)?]))
+}
+
+/// `TextFrame.textSelection` and `TextRange.textSelection`.
+fn text_selection(h: &Host, a: &[Data]) -> Answer {
+    part_in(h, &place_of(h, arg(a, 0))?)
+}
+
+/// `Story.textSelection`.
+fn story_selection(h: &Host, a: &[Data]) -> Answer {
+    let story: Item = threads::this_story(h, a)?;
+    let long = threads::single(h, story)?.is_none();
+    let whole = whole(h, story, long)?;
+    let (start, end) = (whole.before, whole.before + whole.index.text.len());
+    part_in(h, &Place { whole, start, end })
+}
+
+/// The selected text of the document `uid`, which its `selection` gives, when some is selected.
+pub(in crate::script::dom) fn selected_range(h: &Host, uid: u64) -> std::result::Result<Option<Data>, HostError> {
+    match current(h, uid)? {
+        Some(Picked { place: q, .. }) => range_at(h, &q.whole, q.start, q.end).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// `selection = range` of `doc`: selects the text range `d` as `select()` does. `None` when `d` is
+/// not a text range.
+pub(in crate::script::dom) fn assign(h: &Host, doc: Doc, d: &Data) -> Option<Answer> {
+    if ["TextRange", "StoryRange"].iter().all(|c| handle_of(d, c).is_none()) {
+        return None;
+    }
+    Some(place_of(h, d).and_then(|p| {
+        if p.whole.item.doc.uid != doc.uid {
+            return Err(HostError::Error("Cannot select text of another document".into()));
+        }
+        choose(h, &p, false)
+    }))
+}
+
+/// Refuses Copy and Cut while text of the active document is selected: they act on the selected
+/// objects.
+pub(in crate::script::dom) fn check_copy(h: &Host) -> std::result::Result<(), HostError> {
+    let uid = h.session.borrow().active().map(|st| st.uid);
+    match uid {
+        Some(uid) if current(h, uid)?.is_some() => Err(HostError::Error(COPY_TEXT.into())),
+        _ => Ok(()),
+    }
+}
+
+/// The selected text at the end of the run, as the uid of its document and the `textSelection`
+/// option the Type tool takes.
+pub(in crate::script) fn for_tool(h: &Host) -> std::result::Result<Option<(u64, Value)>, HostError> {
+    let Some(uid) = h.dom.text.selected.borrow().as_ref().map(|held| held.uid) else { return Ok(None) };
+    let Some(Picked { place, reach }) = current(h, uid)? else { return Ok(None) };
+    Ok(Some((
+        uid,
+        match reach {
+            Reach::Frame { frame, start, end } => json!({"editing": frame.0, "anchor": start, "caret": end}),
+            Reach::Story { frame, end } => {
+                let story: Vec<u64> = place.whole.frames.iter().map(|f| f.0).collect();
+                json!({"editing": frame.0, "anchor": 0, "caret": end, "story": story})
+            }
+        },
+    )))
+}
+
+/// `textSelection` of `TextFrame`, `TextRange` and the range of a story.
+pub(super) fn member(l: &Link) -> Described {
+    ("textSelection".into(), get(l, text_selection), typed("Array"))
+}
+
+/// `Story.textSelection`.
+pub(super) fn story_member(l: &Link) -> Described {
+    ("textSelection".into(), get(l, story_selection), typed("Array"))
+}
+
+/// The members of a text range this module adds.
+pub(super) fn range_members(l: &Link) -> Vec<Described> {
+    let mut members = named(vec![
+        ("select", method(l, select), returns("undefined", &[("addToDocument", "boolean")])),
+        ("deSelect", method(l, deselect), returns("undefined", &[])),
+    ]);
+    members.push(member(l));
+    members
+}

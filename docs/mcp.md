@@ -4929,7 +4929,8 @@ through `$`:
   documents follow from the one active most recently to the one active longest ago, and a change a script
   makes to a document in the back does not move it in the list; page items are listed with the objects inside groups and compound paths after their group and without layers and ruler guides (the layers
   paragraph below gives the order of a layer's, a group's and a compound path's lists). A document's
-  `selection`, and `app.selection` while a document is open, is an empty list when nothing is selected. Script coordinates
+  `selection`, and `app.selection` while a document is open, is an empty list when nothing is selected, and a text
+  range while the script has text selected. Script coordinates
   are points with Y up from the bottom-left corner of the first artboard, or, with
   `CoordinateSystem.ARTBOARDCOORDINATESYSTEM`, Y down from the top-left corner of the active artboard. `typename`
   is `TextFrame` for type, and `BlendItem`, `EnvelopeItem`, `RepeatItem`, `PlacedDocumentItem` and `IntertwineItem`
@@ -4966,7 +4967,7 @@ through `$`:
   the page's axes, so a rotated object then reads back the size that was set. `index` and `getByName` throw
   `Not found`; and
   `app.activeDocument` with no document open throws `No active document`. `Document.selection` takes one page item,
-  a list of at most 10,000, `null` or `[]`. Any other value, `undefined` included (such as an index past the end
+  a list of at most 10,000, `null`, `[]`, or a text range of the document, which is selected as its `select()` does. Any other value, `undefined` included (such as an index past the end
   of `pageItems`), throws a `TypeError`, and an object that cannot be selected throws `Cannot select`, each with
   nothing changed. While View › Guides › Lock Guides is on, a path made into a guide cannot be selected this way or
   with `selected`. Assigning a page item's `selected` leaves the direct-selected anchors and segments of the other
@@ -5162,7 +5163,7 @@ through `$`:
   number, and at that point or past it the call throws a `RangeError`.
 - `app.copy()`, `app.cut()` and `app.paste()` (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) run
   `edit.copy`, `edit.cut` and `edit.paste` on the active document inside the run's transaction. With nothing selected
-  `copy` and `cut` do nothing, and with the clipboard empty `paste` does nothing; `paste` with no document open throws
+  `copy` and `cut` do nothing, while the script has text of the active document selected they throw, and with the clipboard empty `paste` does nothing; `paste` with no document open throws
   `No active document`. VectorCraft's own rules: `paste` takes what VectorCraft's clipboard holds (a Copy or Cut in
   VectorCraft, or what the last Paste took from another app), not art another app copied since. A run that finishes
   after a Copy or Cut (these functions, or `edit.copy`, `edit.cut`, `artboard.copy` or `artboard.cut` through
@@ -5780,9 +5781,31 @@ through `$`:
   paragraph after the place, and the one after the text a move takes away, keep their own attributes. When an edit
   makes text flow into or out of a threaded frame, the ranges made of that frame before throw `Stale text range`.
   Moving a range to its own start or end changes nothing, and moving it to a place inside itself throws. Each call is one step for `app.undo()`, and one that throws changes nothing. Members
-  the help pages list that are not here, such as `TextFrame.lines`,
-  `TextFrame.textPath` and `TextRange.select`, throw an error that says they are not available yet, and `start`,
+  the help pages list that are not here, such as `TextFrame.lines` and
+  `TextFrame.textPath`, throw an error that says they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
+- Selected text: `TextRange.select(addToDocument?)` selects the range's text and `TextRange.deSelect()` takes the
+  range out of the selected text (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/). `textSelection` of a
+  `TextRange`, a `TextFrame` (https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItem/) and a `Story`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Story/) is an array of the selected text ranges in it.
+  While text is selected, its document's `selection`, and `app.selection` when that document is active, is the
+  `TextRange` and not a list (https://ai-scripting.docsforadobe.dev/jsobjref/Document/).
+  VectorCraft's own rules: a run has at most one text range selected, in one text frame or over the whole text of a
+  threaded story; a range over part of the text of several frames throws. So `textSelection` holds one range or none.
+  `select()` makes the range's text frame the only selected object, a frame that cannot be selected, such as a hidden
+  or locked one, throws `Cannot select`, and an empty range is an insertion point. `select(true)` joins the range to
+  the selected text when the two overlap or touch and throws when they do not; when no characters are selected in the
+  document it selects the range and keeps the other selected objects. An `addToDocument` that is not true or false
+  throws a `TypeError`. `deSelect()` of characters in the middle of the selected text throws, `deSelect()` of all of
+  them leaves the text frame selected as an object, and a range that has no selected text changes nothing. A call that
+  throws leaves the selected text as it was. The selected text keeps its place through the script's edits as a text
+  range does, and no text is selected any more once its range is stale, its characters are in several frames,
+  objects of the document are selected or deselected (the text frame itself too), or `app.selectTool` chooses a tool that cannot hold selected text.
+  Selecting text changes no document and adds no undo step. When the run ends without an error and the document with
+  the selected text is the active one, the text is selected in the current tool, or in the tool `app.selectTool` chose,
+  when that is a type tool or the Eyedropper Tool, and otherwise in the Type Tool. A run that fails selects no text, and
+  text selected before the run is not selected in the script. Commands run with `vc.run` act on the selected objects,
+  and `app.copy()` and `app.cut()` throw while text of the active document is selected.
 - `Document.characterStyles` and `Document.paragraphStyles`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyles/,
   https://ai-scripting.docsforadobe.dev/jsobjref/ParagraphStyles/) list the document's styles with `length`, `[i]`,
@@ -5821,7 +5844,7 @@ through `$`:
   after `baseFrame`, or before it when `postFix` is false, with `text.thread.add`; `startTValue` and `endTValue` are
   not available yet. `Document.stories` lists the stories with `length`, `[i]` and `index(key)`. A `Story` has
   `parent` (its document), `length`, `textFrames` (an array of its frames in thread order), `textRange`, `characters`,
-  `words` and `paragraphs`; `lines`, `insertionPoints`, `textRanges` and `textSelection` are not available yet.
+  `words`, `paragraphs` and `textSelection`; `lines`, `insertionPoints` and `textRanges` are not available yet.
   VectorCraft's own rules: point type, a frame of another document, the frame itself, a frame inside a story, a link
   that would make a loop and a story with a hidden or locked frame are refused with nothing changed, and assigning the
   link that is already there, or `null` where there is none, runs no command. `postFix` is true when it is left out,

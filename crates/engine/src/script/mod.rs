@@ -1652,6 +1652,9 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
     }
     // The resource names the command's steps compared are charged whoever ran it.
     dom::charge_scanned(host)?;
+    if crossed.is_ok() {
+        dom::follow_text_selection(host, id)?;
+    }
     crossed.map(|data| (data, value))
 }
 
@@ -3016,7 +3019,13 @@ impl Session {
             o.insert("unhandledRejectionCount".into(), json!(job.realm.unhandled_rejection_count()));
         }
         close_run(self, host, &mut report, console::Ending::Finished);
-        let tool = host.dom.chosen_tool();
+        let mut tool = host.dom.chosen_tool();
+        let text = host.dom.tool_selection().filter(|(uid, _)| self.active().is_some_and(|st| st.uid == *uid));
+        // Text the script selected needs a tool that can hold it: the tool chosen for the run, the
+        // current one, or else the Type tool.
+        if text.is_some() && !tool.is_some_and(crate::tooling::holds_text_selection) {
+            tool = (!self.tool_has_text_selection()).then_some("type");
+        }
         self.end_job(job, false);
         self.plugin_events_script_ended(true);
         // The tool `app.selectTool` chose last becomes the current tool, as a choice on the
@@ -3025,6 +3034,8 @@ impl Session {
             && let Err(e) = self.select_tool(id, self.last_view)
         {
             report["toolError"] = json!(e.to_string());
+        } else if let Some((_, selection)) = text {
+            self.set_tool_option("textSelection", &selection);
         }
         self.script_report = Some(report.clone());
         Ok(report)
@@ -3266,7 +3277,7 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
             if !matches!(progress, Ok(Progress::Paused)) {
                 *host.palette_actions.borrow_mut() = None;
             }
-            match progress {
+            let progress = match progress {
                 // The palettes of a named engine show the controls as the run left them. A getter
                 // the refresh reads may change points, which are written before the run ends.
                 Ok(Progress::Done(v)) if named => realm.refresh_script_ui().and_then(|()| {
@@ -3281,7 +3292,11 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
                     Err(e)
                 }
                 r => r,
+            };
+            if matches!(progress, Ok(Progress::Done(_))) {
+                dom::end_text_selection(host).map_err(end_flush_error)?;
             }
+            progress
         })
     });
     if let Some(started) = started {
