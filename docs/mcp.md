@@ -16070,7 +16070,8 @@ preference `holdToolKeys` also needs the desktop app. It is on by default: a sin
 or more, or held while its tool is used, chooses the tool until the key is let go and then returns to the tool active
 before, after any drag in progress; a quicker press chooses the tool for good. With it off, every press and every key
 repeat chooses the tool. While `holdShortcuts` is on, a tool key that also has a hold shortcut runs the hold shortcut
-when held, and a quick press chooses its tool for good. `escapeDeselects` (off by default) acts on Escape
+when held, and a quick press chooses its tool for good. A tool that a hold shortcut chooses stays chosen when the key is
+let go. `escapeDeselects` (off by default) acts on Escape
 pressed in the app's window, on the desktop and on the web: on, a plain Escape that no tool, drag, mode, rotated view
 or full screen mode takes runs `select.none` if something is selected and no mouse button is held or released in that
 frame. A rotated view takes an Escape with the Rotate View tool. With another tool, the second of two Escape presses
