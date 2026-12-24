@@ -5617,9 +5617,9 @@ through `$`:
   from an action, and refuses new geometry whose bounds reach past the document's coordinate limit (4000000 points
   from the origin on either axis, 1000000000 on an infinite canvas), whether or not the path is selected. It takes area
   type and type on a path outside perspective too, and replaces their type path: each subpath then needs at least two
-  anchors, a new height turns Auto Size off, and subpaths equal to the ones the type has record no undo step. With
-  Global Edit on, the change is passed on to the other members from what is still selected after the lost points are
-  deselected.
+  anchors, a new height along the frame's own axes turns Auto Size off, and subpaths equal to the ones the type has
+  record no undo step. With Global Edit on, the change is passed on to the other members from what is still selected
+  after the lost points are deselected.
   `PathPoint.remove()` keeps the rest of the direct selection: selected anchors after the removed point are renumbered and stay
   selected, except that a selected segment that starts or ends at the removed point is deselected, and so is its other
   anchor unless another selected segment still uses it. When every anchor left is selected and no segment is, the
@@ -5831,14 +5831,17 @@ through `$`:
   - `parent` (the frame's), `editable` and `typename`.
 
   These are VectorCraft's own rules: `textPath` of point type and of type in perspective throws. A width or height is more
-  than 0 and at most the canvas width, and one the path does not have, such as the height of a level line, cannot be
-  set. Setting `height` turns Auto Size off. A type path keeps at least two points in each subpath: `setEntirePath()`
-  with fewer throws, and so does writing the points of a path left with fewer, which keeps the points it had. Opening a
-  closed path removes an end bracket at or before the start. A `TextPath` stops working (`Stale page item`) when its
-  frame is deleted or becomes point type. A hidden or locked frame can be read, and a change to its path throws
-  `Cannot edit`. `blendingMode`, `clipping`, `evenodd`, `guides`, `note`, `opacity`,
-  `polarity`, `resolution` and `selectedPathPoints` throw an error that says they are not available yet, and so does
-  `selected` of a point of a type path.
+  than 0 and at most 3,999,856 points, on an infinite canvas too. A size or position in range still throws when the path
+  would reach past the document's coordinate limit (4,000,000 points from the origin on either axis, 1,000,000,000 on an
+  infinite canvas). A size the path does not have, such as the height of a level line, cannot be set. A change to the
+  height of an area type frame along the frame's own axes turns Auto Size off. For a frame turned by 90 degrees, a new
+  `width` makes that change and a new `height` does not. Setting the height the path already has leaves Auto Size on. A
+  type path keeps at least two points in each subpath: `setEntirePath()` with fewer throws, and so does writing the
+  points of a path left with fewer, which keeps the points it had. Opening a closed path removes an end bracket at or
+  before the start. A `TextPath` stops working (`Stale page item`) when its frame is deleted or becomes point type. A
+  hidden or locked frame can be read, and a change to its path throws `Cannot edit`. `blendingMode`, `clipping`,
+  `evenodd`, `guides`, `note`, `opacity`, `polarity`, `resolution` and `selectedPathPoints` throw an error
+  that says they are not available yet, and so does `selected` of a point of a type path.
 
   A `TextRange`
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has

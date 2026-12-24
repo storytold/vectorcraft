@@ -18,7 +18,10 @@
 //! - `position`, `left`, `top`, `width` and `height` are those of the type path without its stroke.
 //!   Setting one changes the path alone: the characters keep their size and flow again. `width` and
 //!   `height` scale the path along the page's axes about its top-left corner.
-//! - A new height of area type's rectangle turns Auto Size off, as resizing the frame does.
+//! - A size is at most [`MAX_SIZE`], on an infinite canvas too, and the path stays within the
+//!   document's coordinate limit.
+//! - A new height of area type's frame along the frame's own axes turns Auto Size off, as resizing
+//!   the frame does. The height it has already leaves Auto Size on.
 //! - Opening a closed path removes an end bracket at or before the start, which leaves an open path
 //!   no room for text.
 //! - `PathPoint.selected` throws an error that says it is not available yet.

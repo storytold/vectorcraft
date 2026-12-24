@@ -193,6 +193,8 @@ fn position_and_size_change_the_path_alone() {
     let all = format!("{PATH} vc.log([p.left, p.top, p.width, p.height].concat(p.position));");
     reads(&mut s, &all, &[10.0, 390.0, 120.0, 90.0, 10.0, 390.0]);
     let runs = type_of(&s, id).runs;
+    no_step(&mut s, &format!("{PATH} p.height = p.height;"));
+    assert_eq!(type_of(&s, id).area.fit, AreaFit::AutoHeight);
     one_step(&mut s, &format!("{PATH} p.height = 45;"));
     assert_eq!(type_of(&s, id).area.fit, AreaFit::None);
     one_step(&mut s, &format!("{PATH} p.width = 240;"));
@@ -212,6 +214,35 @@ fn position_and_size_change_the_path_alone() {
     run(&mut s, &format!("{PATH} p.setEntirePath([[0, 100], [100, 100]]);")).unwrap();
     refused(&mut s, &format!("{PATH} p.height = 20;"), "the path has no height to scale");
     boxed(&s, id, Rect::new(0.0, 300.0, 100.0, 300.0));
+}
+
+/// The largest size is the same on an infinite canvas, whose coordinates reach further.
+#[test]
+fn an_infinite_canvas_keeps_the_largest_size() {
+    let mut s = new_doc();
+    let id = area_type(&mut s);
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    refused(&mut s, &format!("{PATH} p.width = 4000000;"), "width must be more than 0 and at most 3999856 points");
+    one_step(&mut s, &format!("{PATH} p.width = 3999856; p.left = 3999000;"));
+    boxed(&s, id, Rect::new(3999000.0, 10.0, 7998856.0, 100.0));
+}
+
+/// Auto Size follows the height along the frame's own axes: for a frame turned by a quarter, that is
+/// the width of the path on the page.
+#[test]
+fn auto_size_of_a_turned_frame_ends_with_the_height_along_its_own_axes() {
+    let mut s = new_doc();
+    let area = json!({"x": 200, "y": 100, "text": "Area", "size": 12, "rotation": 90, "area": {"width": 120, "height": 90}});
+    let id = made(&s.execute("text.create", &area).unwrap());
+    change(&mut s, id, |n| {
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.area.fit = AreaFit::AutoHeight;
+        }
+    });
+    one_step(&mut s, &format!("{PATH} p.height = 60;"));
+    assert_eq!(type_of(&s, id).area.fit, AreaFit::AutoHeight);
+    one_step(&mut s, &format!("{PATH} p.width = 200;"));
+    assert_eq!(type_of(&s, id).area.fit, AreaFit::None);
 }
 
 /// Reading `p.top` between two changes writes the points, so the frame is not a rectangle in
