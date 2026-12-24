@@ -3,14 +3,16 @@ use super::{
     Appearance, AppearanceItem, BezPath, Effect, FillRule, Node, NodeKind, PathData, Rect, StrokeLayer, Value, WarpStyle, distort, stroke, stylize,
     util, warp,
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use vectorcraft_doc::{Document, open_fills};
 use vectorcraft_plugins::effect::{Overlay, Paints};
 
-/// Whether a visible effect uses the object's ID as its random seed.
+/// Whether a visible effect uses the object's ID as its random seed: a Transform effect with Random
+/// on, or one whose stored effects hold such a Transform effect.
 pub fn is_id_seeded(e: &Effect) -> bool {
-    e.visible && e.id == "distort.transform" && util::flag(&e.params, "random", false)
+    e.visible && e.id == "distort.transform" && (util::flag(&e.params, "random", false) || crate::raster::stores_random(e))
 }
 
 /// Context the geometry effects may need from the object's appearance.
@@ -45,6 +47,9 @@ pub struct GeomContext<'a> {
     pub source: Option<&'a Node>,
     /// The subpaths that the fill of [`Self::item`] paints, where it holds them itself.
     pub part: Option<&'a open_fills::FillPart>,
+    /// For the effects of a fill or stroke, what the object's own Transform effects that ran do to
+    /// its raster effects, once the pass left one of them out ([`Self::after`]). `None`: they all ran.
+    pub ran: Option<craft_geom::Affine>,
 }
 
 impl<'a> GeomContext<'a> {
@@ -61,7 +66,17 @@ impl<'a> GeomContext<'a> {
             _ => FillRule::NonZero,
         };
         let stroke = n.appearance.stroke().filter(|s| !s.paint.is_none() && s.width > 0.0);
-        Self { stroke, rule, seed: n.id.0, appearance: Some(&n.appearance), item: None, doc: None, stage: None, source: Some(n), part: None }
+        Self { stroke, rule, seed: n.id.0, appearance: Some(&n.appearance), source: Some(n), ..Self::default() }
+    }
+
+    /// The context of the effects on the object's fills and strokes, once `carry`'s pass applied
+    /// the object's own: they measure their raster effects as the Transform effects that ran left
+    /// them ([`Carry::hide_skipped`]).
+    pub fn after(self, carry: &Carry) -> Self {
+        let Some(appearance) = self.appearance.filter(|_| carry.skipped()) else { return self };
+        let mut effects = appearance.effects.clone();
+        carry.hide_skipped(&mut effects);
+        Self { ran: Some(crate::raster::contents_step(&effects, self.seed).unwrap_or(craft_geom::Affine::IDENTITY)), ..self }
     }
 
     /// The context of effect `e`, one of `list`: unless [`Self::stage`] is set, a live-effect
@@ -141,9 +156,10 @@ impl Budget {
 
 /// Evaluate the visible geometry effects of `effects` on `path`, in order. `bounds` is the
 /// reference box of the first effect (usually the object's geometric bounds); each later effect
-/// uses the bounds of its input. Raster and unknown effects are skipped, and so is an effect
-/// whose result would pass 2 million anchors or 8 million lines drawn (or the path's own counts,
-/// when they are more).
+/// uses the bounds of its input. The reference point of a Transform effect lies on that box with the
+/// room the raster effects listed before it add ([`crate::raster::geometry_params`]). Raster and
+/// unknown effects are otherwise skipped, and so is an effect whose result would pass 2 million
+/// anchors or 8 million lines drawn (or the path's own counts, when they are more).
 pub fn apply_geometry(effects: &[Effect], path: &PathData, bounds: Rect) -> PathData {
     apply_geometry_with(effects, path, bounds, &GeomContext::default())
 }
@@ -380,12 +396,11 @@ impl Carry {
 
     /// Hide each Transform effect of `effects`, the list the pass was given, that it left out (its
     /// result past the budget): the art stays where it was, so the raster effects listed before it
-    /// do not follow it ([`crate::raster::followed`]). Other effects stay as they are.
+    /// do not follow it ([`crate::raster::followed`]), and neither do those stored on the Transform
+    /// effects after it. Other effects stay as they are.
     pub fn hide_skipped(&self, effects: &mut [Effect]) {
         for &i in &self.1 {
-            if let Some(e) = effects.get_mut(i).filter(|e| e.id == "distort.transform") {
-                e.visible = false;
-            }
+            crate::raster::leave_out(effects, i);
         }
     }
 
@@ -503,7 +518,8 @@ pub(crate) fn chain(
 }
 
 /// [`apply_geometry_carrying_within`] with, for a fill that paints a [`Part`] of its path, the whole
-/// path as the effects leave it, which the effects after them measure.
+/// path as the effects leave it, which the effects after them measure, and the [`Places`] of the part
+/// in it when they are known.
 pub(crate) fn apply_geometry_measured_within(
     effects: &[Effect],
     path: &PathData,
@@ -511,12 +527,51 @@ pub(crate) fn apply_geometry_measured_within(
     ctx: &GeomContext,
     budget: Budget,
     carry: &mut Carry,
-) -> (PathData, Option<PathData>) {
+) -> (PathData, Option<(PathData, Option<Places>)>) {
     match run(effects, path, bounds, ctx, budget, None, (Some(carry), None)) {
-        Some((whole, Some(part))) => (part.path, Some(whole)),
+        Some((whole, Some(part))) => {
+            let places = part.at.map(|at| Places { at, count: whole.subpaths.len() });
+            (part.path, Some((whole, places)))
+        }
         Some((whole, None)) => (whole, None),
         // Without overlays to show, the chain always comes to its end.
         None => (path.clone(), None),
+    }
+}
+
+/// The places of the subpaths of a [`Part`] among the `count` subpaths of its whole path.
+#[derive(Clone, Debug)]
+pub(crate) struct Places {
+    at: Vec<usize>,
+    count: usize,
+}
+
+impl Places {
+    /// Does the geometry effect `id` go by the place of a subpath in its path (the noise of Roughen and
+    /// Tweak)?
+    fn counts(id: &str) -> bool {
+        matches!(id, "distort.roughen" | "distort.tweak")
+    }
+
+    /// These places once effect `id` ran on the part: `None` when it does not keep them.
+    pub(crate) fn after(self, id: &str) -> Option<Self> {
+        open_fills::keeps_places(id).then_some(self)
+    }
+
+    /// What `make`, the effect `id`, makes of `part`, the subpaths at these places or whole copies of
+    /// them. An effect that goes by the places of the subpaths finds each at its own, with a single
+    /// point at every other place.
+    pub(crate) fn apply(&self, id: &str, part: &PathData, make: impl FnOnce(&PathData) -> Option<PathData>) -> Option<PathData> {
+        let copies = if self.at.is_empty() { 0 } else { part.subpaths.len() / self.at.len() };
+        let made = copies * self.count;
+        let places = followed_places(Some(&self.at), self.count, made).filter(|places| Self::counts(id) && places.len() == part.subpaths.len());
+        let (Some(places), Some(point)) = (places, part.subpaths.iter().find_map(|sp| sp.anchors.first())) else { return make(part) };
+        let mut whole = vec![craft_geom::SubPath::polyline(&[point.p], false); made];
+        for (&place, sp) in places.iter().zip(&part.subpaths) {
+            whole.get_mut(place)?.clone_from(sp);
+        }
+        let out = make(&PathData::new(whole))?;
+        Some(PathData::new(places.iter().filter_map(|&place| out.subpaths.get(place).cloned()).collect()))
     }
 }
 
@@ -805,10 +860,15 @@ fn run(
     let style_safe = ctx.rule == FillRule::NonZero && !has_stroke;
     let visible_fx: Vec<&Effect> = effects.iter().filter(|e| e.visible && is_geometry(&e.id)).collect();
     let fx = optimize_geometry_effects(&visible_fx, style_safe);
+    // What the object's own Transform effects do to the raster effects of the fill or stroke.
+    let owner = ctx.item.and(ctx.appearance).and_then(|a| ctx.ran.or_else(|| crate::raster::contents_step(&a.effects, ctx.seed)));
     let mut limit = None;
     let mut cur = path.clone();
     let mut b = bounds;
     let mut first = true;
+    // `effects` with the Transform effects left out so far hidden: a later one's reference point
+    // counts the raster effects as they are then drawn.
+    let mut ran = Cow::Borrowed(effects);
     for (at, e) in fx.into_iter().enumerate() {
         if part.as_ref().map_or(&cur, |p| &p.path).is_empty() {
             break;
@@ -825,7 +885,8 @@ fn run(
             b = cur.bounds().unwrap_or(b);
         }
         first = false;
-        let p = merged_params(&e.id, &e.params);
+        let index = effects.iter().position(|x| std::ptr::eq(x, e));
+        let p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
         let place = StepAt { list: ctx.item, again, part: false, effect: at };
         let link = Link { e, p: &p, bounds: b, limit, ctx: &ctx.at(effects, e), at: place };
@@ -838,13 +899,15 @@ fn run(
                 c.push(Carry::of(&e.id, &p, b, cur.bounds(), next.bounds(), ctx.seed));
             }
             (cur, part) = (next, made);
-        } else if let Some(c) = carry.as_deref_mut()
-            && e.id == "distort.transform"
+        } else if e.id == "distort.transform"
             && !crate::raster::holds_back(e)
-            && let Some(i) = effects.iter().position(|x| std::ptr::eq(x, e))
+            && let Some(i) = index
         {
             // The raster effects before it stay as the art does.
-            c.skip(i);
+            crate::raster::leave_out(ran.to_mut(), i);
+            if let Some(c) = carry.as_deref_mut() {
+                c.skip(i);
+            }
         }
     }
     Some((cur, part))
