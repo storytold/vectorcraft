@@ -9,7 +9,7 @@ use std::sync::Arc;
 use craft_cdr::model::{self as cd, Pixels, Raster};
 use kurbo::{Affine, Point};
 use vectorcraft_color::Color;
-use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
+use vectorcraft_doc::{ImageObject, Node, NodeKind};
 
 use super::shapes::{Builder, affine, blend};
 use crate::Result;
