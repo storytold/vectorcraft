@@ -308,6 +308,13 @@ pub(super) struct Writer<'a> {
     /// The document symbols are defined from: on a large canvas, the document at its own size
     /// (symbols' art is in its own space, which the canvas's scale doesn't change).
     pub(super) symbol_doc: &'a Document,
+    /// The art of a symbol of the document holds type ([`Self::define_mask_symbols`]).
+    typed_symbols: bool,
+    /// What the art of each symbol written as its art in a mask places ([`Self::define_mask_symbols`]).
+    placed_symbols: HashMap<&'a str, symbols::PlacedSymbols<'a>>,
+    /// The same of each symbol that type in a symbol's art has as an inline graphic, whose instances
+    /// all ask for definitions ([`Self::define_symbol`]).
+    inline_symbols: HashMap<&'a str, symbols::PlacedSymbols<'a>>,
     /// A symbol's art is being written ([`Self::define_symbol`]).
     in_symbol: bool,
     /// The document → the space an instance's `RTransformMatrix` takes its symbol's art to: art
@@ -477,6 +484,9 @@ impl<'a> Writer<'a> {
             symbol_nodes: 0,
             symbols_live: true,
             symbol_doc: doc,
+            typed_symbols: doc.symbols.iter().any(|s| holds_text(&s.art)),
+            placed_symbols: HashMap::new(),
+            inline_symbols: HashMap::new(),
             in_symbol: false,
             instance_space: to_art,
             symbol_defs: vec![],
@@ -1288,22 +1298,22 @@ impl<'a> Writer<'a> {
         art
     }
 
-    /// Writes the definitions of the symbols that the instances in mask art `art` ask for, when it has
-    /// type. They outlive a mask that is left out, so they are written before its type's stories,
-    /// which go with it ([`Self::mask`]).
+    /// Writes the definitions of the symbols that mask art `art` asks for ([`symbols::asked_symbols`]),
+    /// when it or a symbol has type. They outlive a mask that is left out, so they are written before
+    /// its type's stories, which go with it ([`Self::mask`]).
     fn define_mask_symbols(&mut self, art: &Node) {
         // The art of a pattern's tile, and of a large canvas's layers, holds no live instances. A
         // symbol's definition has written those of the symbols in its art's masks already.
         if self.in_symbol || !self.symbols_live || !self.defining.is_empty() {
             return;
         }
-        let (mut typed, mut used) = (false, vec![]);
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| match &n.kind {
-            NodeKind::Text(_) => typed = true,
-            NodeKind::SymbolInstance { symbol, xf } if self.needs_definition(n, symbol, *xf) => used.push(symbol.as_str()),
-            _ => {}
-        });
-        for symbol in used.into_iter().filter(|_| typed) {
+        if !self.typed_symbols && !holds_text(art) {
+            return;
+        }
+        let mut placed = std::mem::take(&mut self.placed_symbols);
+        let asked = symbols::asked_symbols(self.symbol_doc, art, &|n, symbol, xf| self.needs_definition(n, symbol, xf), &mut placed);
+        self.placed_symbols = placed;
+        for symbol in asked {
             self.define_symbol(symbol);
         }
     }
@@ -1342,7 +1352,7 @@ impl<'a> Writer<'a> {
         let (state, gs, clip) = (self.state, self.gs, self.clip.take());
         let shown_by = std::mem::take(&mut self.shown);
         let (charges, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
-        let (texts, defined) = (self.texts.written(), self.defined_symbols.len());
+        let texts = self.texts.written();
         (self.state, self.gs) = (Some((false, false)), Some(Xy::OPAQUE));
         // The canvas draws the art's root even when it is hidden, and the reader puts a hidden object
         // in a group that doesn't draw it, so a hidden root is written shown.
@@ -1383,10 +1393,7 @@ impl<'a> Writer<'a> {
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
-            // A committed definition may still refer to stories written after the mark.
-            if self.defined_symbols.len() == defined {
-                self.texts.take_back(texts);
-            }
+            self.texts.take_back(texts);
             (self.state, self.gs, self.clip, self.block_end) = (state, gs, clip, usize::MAX);
             return false;
         }
@@ -2317,6 +2324,13 @@ fn walk_placed<'a>(doc: &'a Document, mut art: Vec<&'a Node>, f: &mut dyn FnMut(
             }
         });
     }
+}
+
+/// Is `art`, an object in it or one in its opacity masks type?
+fn holds_text(art: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= matches!(n.kind, NodeKind::Text(_)));
+    found
 }
 
 /// `n`'s geometric bounds, when they are finite.

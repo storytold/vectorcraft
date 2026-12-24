@@ -385,7 +385,6 @@ impl Writer<'_> {
         let start = self.body.len();
         let (state, gs, charges, bound, assets) = (self.state, self.gs, self.charges(), self.bound.len(), self.asset_order.len());
         let (outlined, texts, warnings) = (self.outlined, self.texts.written(), self.warnings.len());
-        let defined = self.defined_symbols.len();
         self.nest += 1;
         self.hidden += 1;
         // The group before the dictionary: the grid, or the contents while they are edited.
@@ -438,10 +437,7 @@ impl Writer<'_> {
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
-            // A committed definition may still refer to stories written after the mark.
-            if self.defined_symbols.len() == defined {
-                self.texts.take_back(texts);
-            }
+            self.texts.take_back(texts);
             // The warnings of art written as its art again are that art's.
             if !self.left_out_since(charges) {
                 self.warnings.truncate(warnings);

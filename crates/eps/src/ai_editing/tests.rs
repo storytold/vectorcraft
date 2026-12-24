@@ -8773,16 +8773,52 @@ fn an_envelope_with_type_in_its_opacity_mask_is_read_back_live() {
 
 /// A mask that doesn't fit within the object limit takes the story of its type out of the text
 /// document with it: the document holds the story at most once, and only with a stub that names it.
-/// So does a mask that is the first to use a symbol, whose definition stays.
+/// So does a mask that is the first to use a symbol, whose definition stays with the story of its own
+/// type: an instance of it in the mask, in a symbol written as its art there, or in a brush's art.
 #[test]
 fn a_mask_left_out_for_the_object_limit_leaves_no_story() {
-    for symbol in [false, true] {
+    let cases = [
+        ("no symbol", false),
+        ("an instance", false),
+        ("an instance in an isolated one", false),
+        ("an instance in an isolated one", true),
+        ("an instance in a brush", false),
+    ];
+    for (what, typed) in cases {
+        let symbol = what != "no symbol";
         let mut doc = Document::new(200.0, 100.0);
         let mut art = vec![black_type(&mut doc, (12.0, 40.0), "Masked words")];
         if symbol {
-            let boxed = square(&mut doc, Rect::new(0.0, 0.0, 8.0, 6.0), Color::BLACK);
+            let boxed = if typed { black_type(&mut doc, (0.0, 6.0), "Badge") } else { square(&mut doc, Rect::new(0.0, 0.0, 8.0, 6.0), Color::BLACK) };
             doc.symbols.push(Symbol { dynamic: false, name: "Box".into(), art: Arc::new(boxed) });
-            art.push(instance(&mut doc, "Box", Affine::translate((60.0, 42.0))));
+            let placed = instance(&mut doc, "Box", Affine::translate((60.0, 42.0)));
+            art.push(match what {
+                "an instance in an isolated one" => {
+                    // An instance with isolation of its own is written as its symbol's art.
+                    doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(placed) });
+                    let mut isolated = instance(&mut doc, "Holder", Affine::IDENTITY);
+                    isolated.isolate = true;
+                    isolated
+                }
+                "an instance in a brush" => {
+                    let dot = square(&mut doc, Rect::new(50.0, 42.0, 68.0, 48.0), Color::BLACK);
+                    let kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter {
+                        art: group(&mut doc, vec![dot, placed], false),
+                        size: (100.0, 100.0),
+                        spacing: (100.0, 100.0),
+                        scatter: (0.0, 0.0),
+                        rotation: (0.0, 0.0),
+                        colorization: vectorcraft_brush::Colorization::None,
+                        ..Default::default()
+                    });
+                    vectorcraft_brush::store(&mut doc, &[vectorcraft_brush::Brush { name: "Scattered".into(), kind }]);
+                    let line = shapes::line((10.0, 50.0).into(), (40.0, 50.0).into());
+                    let mut line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
+                    line.appearance.stroke_mut().unwrap().brush = Some("Scattered".into());
+                    line
+                }
+                _ => placed,
+            });
         }
         for i in 0..6 {
             let x = f64::from(i) * 10.0;
@@ -8800,12 +8836,14 @@ fn a_mask_left_out_for_the_object_limit_leaves_no_story() {
             limited += usize::from(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT));
             let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
             let stubs = text.matches("/AI11Text :").count();
-            defined_alone += usize::from(stubs == 0 && text.contains("%AI14_BeginSymbol\n(Box)"));
             let decoded = text_document(&text);
-            assert!(decoded.matches("Masked words").count() <= stubs.min(1), "symbol {symbol}, room for {max}: {stubs} stubs, {decoded}");
+            // Each text object names a story of its own, that of the symbol's type included.
+            let (masked, own) = (decoded.matches("Masked words").count(), decoded.matches("Badge").count());
+            defined_alone += usize::from(masked == 0 && text.contains("%AI14_BeginSymbol\n(Box)"));
+            assert!(masked <= 1 && masked + own <= stubs, "{what}, typed {typed}, room for {max}: {stubs} stubs, {decoded}");
         }
-        assert!(limited > 0);
-        assert_eq!(defined_alone > 0, symbol, "a mask left out after its symbol is defined");
+        assert!(limited > 0, "{what}, typed {typed}");
+        assert_eq!(defined_alone > 0, symbol, "{what}, typed {typed}: a mask left out after its symbol is defined");
     }
 }
 

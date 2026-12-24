@@ -1646,7 +1646,7 @@ impl TextDoc {
     }
 
     /// The stories added since `m` are those of a definition that stays written whatever is left out
-    /// around it (a pattern's): [`Self::take_back`] to a mark before them takes nothing out.
+    /// around it (a pattern's or a symbol's): [`Self::take_back`] to a mark before them takes nothing out.
     pub(in crate::ai_editing) fn keep(&mut self, m: TextMark) {
         self.kept += usize::from(self.stories.len() > m.at.1);
     }

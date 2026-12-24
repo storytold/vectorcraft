@@ -2644,16 +2644,27 @@ fn type_a_patterns_tile_has_twice_comes_in_once() {
 }
 
 /// With type asked for as outlines, a pattern whose tile holds type leaves the layers unread where it
-/// paints an object that shows, as only the page draws its type. Where it paints none, or a hidden one,
-/// it doesn't.
+/// paints an object that shows, as only the page draws its type. Where it paints none, a hidden one, or
+/// the art of a symbol that no instance that shows draws, it doesn't.
 #[test]
 fn type_in_a_patterns_tile_asked_for_as_outlines_is_the_pages_where_it_paints() {
     let doc = document_of(&[point_frame(30.0, 40.0)], &[story("Point\\r", &[0], "/0 0", "/1 8.0")]);
     let shown = |art: &str| layer("Art", true, art);
+    let place = |symbol: &str| format!("/SymbolInstance :\n({symbol}) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
+    // Badge is painted with the pattern, in the space its definition declares, and Holder places Badge.
+    let space = format!("%_1 /Int ({}) ,\n%_;\n%_\n9 () XW\n", crate::ai_editing::PATTERN_SPACE_KEY);
+    let badge = symbol_def("Badge", &words_square(20, 20), 5).replace("%_;\n%_\n9 () XW\n", &space);
+    let holder = symbol_def("Holder", &place("Badge"), 5);
+    let symbols = format!("%AI5_Begin_NonPrinting\n{badge}{holder}%AI5_End_NonPrinting--\n");
+    let hidden = |art: &str| layer("Spare", false, art);
     for (what, layers, unread) in [
         ("painted", shown(&words_square(10, 10)), true),
         ("not painted", shown(&square(10, 10)), false),
-        ("painted on a hidden layer", shown(&square(10, 10)) + &layer("Spare", false, &words_square(20, 20)), false),
+        ("painted on a hidden layer", shown(&square(10, 10)) + &hidden(&words_square(20, 20)), false),
+        ("painted in a symbol that nothing places", format!("{symbols}{}", shown(&square(10, 10))), false),
+        ("painted in a symbol placed on a hidden layer", format!("{symbols}{}{}", shown(&square(10, 10)), hidden(&place("Holder"))), false),
+        ("painted in a symbol that is placed", format!("{symbols}{}", shown(&(square(10, 10) + "\n" + &place("Badge")))), true),
+        ("painted in a symbol that a placed one places", format!("{symbols}{}", shown(&(square(10, 10) + "\n" + &place("Holder")))), true),
     ] {
         let art = native_with_text(&format!("{}{layers}", typed_tile(&text_object(0))), &doc);
         let (d, w, read) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], true, false, 1.0).unwrap();

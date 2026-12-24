@@ -144,23 +144,66 @@ fn tile_holds_type(pattern: &PatternDef) -> bool {
     pattern.art.iter().any(|a| holds_slot(a, 0) || masks_hold_type(a))
 }
 
-/// Is an object that shows, on `doc`'s layers, in the art of its symbols or in a mask there that isn't
-/// disabled, painted with a pattern whose tile holds type, or stroked with a brush whose art is?
-pub(super) fn tiles_show_type(doc: &Document) -> bool {
-    fn shows(n: &Node, typed: &HashSet<&str>, brushes: &HashSet<String>) -> bool {
-        n.visible
-            && (node_paints(n).chain(override_paints(n)).any(|p| matches!(p, Paint::Pattern { pattern, .. } if typed.contains(pattern.as_str())))
-                || n.appearance.painted_strokes().any(|s| s.brush.as_ref().is_some_and(|b| brushes.contains(b)))
-                || n.extras().mask.as_deref().is_some_and(|m| !m.disabled && shows(&m.art, typed, brushes))
-                || n.children().into_iter().flatten().any(|c| shows(c, typed, brushes)))
+/// The art that an object which shows can draw, looked through once each for paint with a pattern whose
+/// tile holds type ([`tiles_show_type`]).
+struct ShownArt<'a> {
+    /// The patterns whose tiles hold type.
+    typed: HashSet<&'a str>,
+    /// The art of the symbols and brushes that nothing looked through so far draws, by name.
+    symbols: HashMap<&'a str, &'a Node>,
+    brushes: HashMap<&'a str, Vec<&'a Node>>,
+    /// The art still to look through.
+    todo: Vec<&'a Node>,
+}
+
+impl ShownArt<'_> {
+    /// Is an object in `n` that shows painted with a pattern whose tile holds type? Adds the art of the
+    /// symbols and brushes that those objects draw to the art to look through.
+    fn typed_paint(&mut self, n: &Node) -> bool {
+        n.visible && self.typed_paint_in(n)
     }
+
+    /// [`Self::typed_paint`] of `n` as if it isn't hidden.
+    fn typed_paint_in(&mut self, n: &Node) -> bool {
+        let typed = |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if self.typed.contains(pattern.as_str()));
+        if node_paints(n).chain(override_paints(n)).any(typed) {
+            return true;
+        }
+        for brush in n.appearance.painted_strokes().filter_map(|s| s.brush.as_deref()) {
+            self.todo.extend(self.brushes.remove(brush).into_iter().flatten());
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            self.todo.extend(self.symbols.remove(symbol.as_str()));
+        }
+        n.extras().mask.as_deref().is_some_and(|m| !m.disabled && self.typed_paint(&m.art))
+            || n.children().into_iter().flatten().any(|c| self.typed_paint(c))
+    }
+}
+
+/// Is an object that shows painted with a pattern whose tile holds type: one on `doc`'s layers, in the
+/// art of a symbol or brush that such an object draws, or in a mask there that isn't disabled?
+pub(super) fn tiles_show_type(doc: &Document) -> bool {
     let typed: HashSet<&str> = doc.patterns.iter().filter(|p| tile_holds_type(p)).map(|p| p.name.as_str()).collect();
     if typed.is_empty() {
         return false;
     }
-    let paints_typed = |art: &Node| patterns_painting(art).iter().any(|p| typed.contains(p.as_str()));
-    let brushes = vectorcraft_brush::library(doc).into_iter().filter(|b| b.art().into_iter().any(paints_typed)).map(|b| b.name).collect();
-    doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).any(|art| shows(art, &typed, &brushes))
+    let library = vectorcraft_brush::library(doc);
+    let mut art = ShownArt {
+        typed,
+        symbols: doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art)).collect(),
+        brushes: library.iter().map(|b| (b.name.as_str(), b.art())).collect(),
+        todo: vec![],
+    };
+    if doc.layers.iter().any(|l| art.typed_paint(l)) {
+        return true;
+    }
+    // The canvas draws a symbol's art even when its root is hidden.
+    while let Some(root) = art.todo.pop() {
+        if art.typed_paint_in(root) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Is the type of every slot in the masks of `layers` made, with story sizes and frame path elements of
