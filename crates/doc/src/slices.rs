@@ -6,6 +6,11 @@
 //! User slice ids come from the document's id counter, so a slice id never names an object and
 //! one id list can hold both kinds (an object slice goes by its object's id).
 //!
+//! A layer can have an object slice too. It follows the art the layer shows, its sublayers' art
+//! included: hidden objects and sublayers, guides and template sublayers, in groups too, add nothing
+//! to it. A layer that is hidden, is a template, is inside such a layer or shows no art has no slice
+//! area, and keeps its slice options.
+//!
 //! Slices are numbered left to right, top to bottom, auto slices included.
 
 use std::sync::Arc;
@@ -13,7 +18,7 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 
-use crate::{Document, Node, NodeId};
+use crate::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 
 /// Below this a slice edge or size is no edge or size (points).
 const EPS: f64 = 1e-6;
@@ -167,6 +172,43 @@ pub fn valid_rect(r: Rect) -> bool {
     [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) && r.width() > EPS && r.height() > EPS
 }
 
+/// The box an object slice of `n` covers: its visual bounds, and for a layer those of the art it
+/// shows (see the module docs). A clipping layer is measured by its clipping path, as its bounds are,
+/// and a symbol instance by its symbol's art.
+fn sliced_box(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    match n.is_layer().then(|| shown_art(n)).flatten() {
+        Some(shown) => shown.visual_bounds_with(symbols),
+        None => n.visual_bounds_with(symbols),
+    }
+}
+
+/// `n`, a layer or group that doesn't clip or an Intertwine group, without the hidden objects, guides
+/// and template layers in it and in such layers and groups in it, or `None` when it holds none of them
+/// or is anything else. A Shaper group keeps its original shapes first, so it stays as it is.
+fn shown_art(n: &Node) -> Option<Node> {
+    let children = match &n.kind {
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Intertwine { children } => children,
+        NodeKind::Group { children, clip: false } if n.extras().shaper.is_none() => children,
+        _ => return None,
+    };
+    let mut kept = Vec::with_capacity(children.len());
+    let mut changed = false;
+    for c in n.drawn_children().filter(|c| !c.is_guide() && !c.is_template()) {
+        if let Some(shown) = shown_art(c) {
+            changed = true;
+            kept.push(Arc::new(shown));
+        } else {
+            kept.push(c.clone());
+        }
+    }
+    if !changed && kept.len() == children.len() {
+        return None;
+    }
+    let mut out = n.clone();
+    *out.children_mut()? = kept;
+    Some(out)
+}
+
 impl Document {
     /// The user slice `id`.
     pub fn slice(&self, id: NodeId) -> Option<&Slice> {
@@ -187,29 +229,40 @@ impl Document {
         }
     }
     /// The rectangle of slice `id` before clipping: a user slice's own, an object slice's object's
-    /// visual bounds.
+    /// visual bounds, and a sliced layer's shown art's (`None` when it has no slice area, see the
+    /// module docs).
     pub fn slice_bounds(&self, id: NodeId) -> Option<Rect> {
-        match self.slice(id) {
-            Some(s) => Some(s.rect),
-            None => self.node(id).filter(|n| n.extras().slice.is_some())?.visual_bounds(),
+        if let Some(s) = self.slice(id) {
+            return Some(s.rect);
         }
+        let n = self.node(id).filter(|n| n.extras().slice.is_some())?;
+        let shown = |i: &NodeId| self.node(*i).is_some_and(|n| n.visible && !n.is_template());
+        if n.is_layer() && !self.ancestry(id)?.iter().all(shown) {
+            return None;
+        }
+        sliced_box(n, &self.kept_symbol_boxes())
     }
-    /// The visible objects with slice options and their visual bounds, in paint order.
+    /// The visible objects with slice options and their visual bounds, in paint order, with symbol
+    /// instances measured by their symbol's art. A layer comes with the box of the art it shows, and
+    /// is left out when it has no slice area (see the module docs).
     pub fn object_slices(&self) -> Vec<(NodeId, Rect)> {
-        fn walk(nodes: &[Arc<Node>], out: &mut Vec<(NodeId, Rect)>) {
+        /// `template`: the nodes are in a template layer.
+        fn walk(nodes: &[Arc<Node>], template: bool, symbols: &SymbolBoxes, out: &mut Vec<(NodeId, Rect)>) {
             for n in nodes.iter().filter(|n| n.visible) {
+                let template = template || n.is_template();
                 if n.extras().slice.is_some()
-                    && let Some(b) = n.visual_bounds()
+                    && !(template && n.is_layer())
+                    && let Some(b) = sliced_box(n, symbols)
                 {
                     out.push((n.id, b));
                 }
                 if let Some(ch) = n.children() {
-                    walk(ch, out);
+                    walk(ch, template, symbols, out);
                 }
             }
         }
         let mut out = vec![];
-        walk(&self.layers, &mut out);
+        walk(&self.layers, false, &self.kept_symbol_boxes(), &mut out);
         out
     }
     /// Every slice id: the user slices, then the object slices.
