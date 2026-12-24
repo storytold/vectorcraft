@@ -1,6 +1,6 @@
 //! The PostScript objects the interpreter works with, its operators and its errors.
 
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
@@ -11,15 +11,140 @@ use super::graphics::GState;
 /// A dictionary (keys are names; strings and integral reals are keyed as their name or number).
 pub(crate) type Dict = HashMap<Key, Obj>;
 
+/// About how many bytes a string, an array or a dictionary takes besides its values.
+const OBJECT_BYTES: usize = 64;
+
+thread_local! {
+    /// The bytes of the objects alive on this thread (see [`live_bytes`]).
+    static LIVE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// About how many bytes the strings, arrays, dictionaries and graphics state objects alive on this
+/// thread take. One the program can no longer reach stops counting when it is dropped.
+pub(crate) fn live_bytes() -> usize {
+    LIVE.try_with(Cell::get).unwrap_or_default()
+}
+
+fn count_live(bytes: usize) {
+    let _ = LIVE.try_with(|n| n.set(n.get().saturating_add(bytes)));
+}
+
+fn uncount_live(bytes: usize) {
+    let _ = LIVE.try_with(|n| n.set(n.get().saturating_sub(bytes)));
+}
+
+/// Bytes counted in [`live_bytes`] for as long as this lives; a clone counts them again.
+#[derive(Debug, Default)]
+pub(crate) struct Live(usize);
+
+impl Live {
+    pub fn new(bytes: usize) -> Self {
+        count_live(bytes);
+        Self(bytes)
+    }
+
+    /// Count `bytes` more.
+    pub fn grow(&mut self, bytes: usize) {
+        count_live(bytes);
+        self.0 = self.0.saturating_add(bytes);
+    }
+}
+
+impl Clone for Live {
+    fn clone(&self) -> Self {
+        Self::new(self.0)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        uncount_live(self.0);
+    }
+}
+
+/// The bytes the values of an array or a string take, with the room it has for more.
+fn value_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+/// A dictionary's entries, and the bytes counted for them in [`live_bytes`].
+#[derive(Debug)]
+pub(crate) struct Storage {
+    dict: RefCell<Dict>,
+    counted: Cell<usize>,
+}
+
+impl Storage {
+    /// Count the table of a dictionary with room for `capacity` entries, when it has grown. A table
+    /// keeps its size when entries are removed (`capacity` may then be less than its room).
+    fn count(&self, capacity: usize) {
+        // Each entry has a byte of its own besides its key and value, and an eighth of a table
+        // stays free.
+        let bytes = (capacity.saturating_mul(8) / 7).saturating_mul(std::mem::size_of::<(Key, Obj)>() + 1);
+        if let Some(grown) = bytes.checked_sub(self.counted.get()) {
+            count_live(grown);
+            self.counted.set(bytes);
+        }
+    }
+}
+
+impl std::ops::Deref for Storage {
+    type Target = RefCell<Dict>;
+    fn deref(&self) -> &Self::Target {
+        &self.dict
+    }
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        uncount_live(self.counted.get().saturating_add(OBJECT_BYTES));
+    }
+}
+
+/// A dictionary borrowed to be changed ([`DictRef::borrow_mut`]): what it grew by is counted when
+/// the borrow ends.
+pub(crate) struct DictMut<'a> {
+    dict: RefMut<'a, Dict>,
+    storage: &'a Storage,
+}
+
+impl std::ops::Deref for DictMut<'_> {
+    type Target = Dict;
+    fn deref(&self) -> &Self::Target {
+        &self.dict
+    }
+}
+
+impl std::ops::DerefMut for DictMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.dict
+    }
+}
+
+impl Drop for DictMut<'_> {
+    fn drop(&mut self) {
+        self.storage.count(self.dict.capacity());
+    }
+}
+
 /// A shared, mutable dictionary.
 #[derive(Clone, Debug)]
-pub(crate) struct DictRef(Rc<RefCell<Dict>>);
+pub(crate) struct DictRef(Rc<Storage>);
 
 impl DictRef {
     pub fn new(d: Dict) -> Self {
-        let d = Rc::new(RefCell::new(d));
+        let capacity = d.capacity();
+        let d = Rc::new(Storage { dict: RefCell::new(d), counted: Cell::new(0) });
+        count_live(OBJECT_BYTES);
+        d.count(capacity);
         note(Made::Dict(Rc::downgrade(&d)));
         Self(d)
+    }
+
+    /// The dictionary, to change it. Every operator that adds entries comes through here, so the
+    /// entries count in [`live_bytes`].
+    pub fn borrow_mut(&self) -> DictMut<'_> {
+        DictMut { dict: self.0.dict.borrow_mut(), storage: &self.0 }
     }
 
     /// Is `o` this very dictionary?
@@ -31,7 +156,7 @@ impl DictRef {
 /// An array or a dictionary a program made.
 enum Made {
     Array(Weak<RefCell<Vec<Obj>>>),
-    Dict(Weak<RefCell<Dict>>),
+    Dict(Weak<Storage>),
 }
 
 /// The arrays and dictionaries made on this thread since [`track`], for [`release_tracked`].
@@ -100,8 +225,9 @@ pub(crate) fn release_tracked(owner: u64) {
         // What it holds is taken out first and dropped with nothing borrowed.
         match m {
             Made::Array(a) => {
-                let held = a.upgrade().and_then(|a| a.try_borrow_mut().ok().map(|mut values| std::mem::take(&mut *values)));
-                drop_held(held.unwrap_or_default().into_iter());
+                let held = a.upgrade().and_then(|a| a.try_borrow_mut().ok().map(|mut values| std::mem::take(&mut *values))).unwrap_or_default();
+                uncount_live(value_bytes(&held));
+                drop_held(held.into_iter());
             }
             Made::Dict(d) => {
                 let held = d.upgrade().and_then(|d| d.try_borrow_mut().ok().map(|mut d| std::mem::take(&mut *d)));
@@ -114,7 +240,7 @@ pub(crate) fn release_tracked(owner: u64) {
 }
 
 impl std::ops::Deref for DictRef {
-    type Target = Rc<RefCell<Dict>>;
+    type Target = Rc<Storage>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
@@ -335,6 +461,7 @@ impl<T: Held> Drop for Shared<T> {
         if Rc::strong_count(&self.buf) == 1
             && let Ok(mut values) = self.buf.try_borrow_mut()
         {
+            uncount_live(value_bytes(&values).saturating_add(OBJECT_BYTES));
             T::release(std::mem::take(&mut *values));
         }
     }
@@ -342,6 +469,7 @@ impl<T: Held> Drop for Shared<T> {
 
 impl<T: Clone + Held> Shared<T> {
     pub fn new(v: Vec<T>) -> Self {
+        count_live(value_bytes(&v).saturating_add(OBJECT_BYTES));
         let (len, buf) = (v.len(), Rc::new(RefCell::new(v)));
         T::made(&buf);
         Self { len, buf, at: 0 }

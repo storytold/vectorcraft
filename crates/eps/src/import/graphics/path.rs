@@ -30,6 +30,8 @@ impl Interp<'_> {
         if self.saved.len() >= MAX_GSAVE {
             return Err(PsError::Limit("too many saved graphics states"));
         }
+        // The copy saved counts what its paint takes for as long as it is there (`GState::live`).
+        self.spend_bytes(super::paint_bytes(&self.g.paint))?;
         self.alloc(std::mem::size_of_val(self.g.path.elements()))?;
         self.saved.push(self.g.clone());
         Ok(())
@@ -208,6 +210,8 @@ impl Interp<'_> {
         if self.g.paint.is_none() {
             return Ok(());
         }
+        // Each object drawn has a copy of its paint: a gradient's stops can take far more than its path.
+        self.keep(super::paint_bytes(&self.g.paint))?;
         let (paint, overprint) = (self.g.paint.clone(), self.g.overprint);
         self.out.fill(bp, rule, paint, overprint, &self.g.clips);
         Ok(())
@@ -218,14 +222,16 @@ impl Interp<'_> {
             return Ok(());
         }
         let st = self.stroke_layer()?;
+        self.keep(super::paint_bytes(&st.paint))?;
         self.out.stroke(bp, st, &self.g.clips);
         Ok(())
     }
 
     /// The stroke the graphics state draws, in document space. Each entry of the dash pattern it
-    /// copies counts as an operation.
+    /// copies counts as an operation, and its paint by the bytes copied.
     pub(super) fn stroke_layer(&mut self) -> Res<StrokeLayer> {
         self.spend(self.g.dash.len() as u64)?;
+        self.spend_bytes(super::paint_bytes(&self.g.paint))?;
         let k = self.scale();
         let w = self.g.width * k;
         let mut st = StrokeLayer::new(self.g.paint.clone(), if w > 0.0 && w.is_finite() { w } else { HAIRLINE });

@@ -67,6 +67,8 @@ mod tests_illustrator;
 #[cfg(test)]
 mod tests_images;
 #[cfg(test)]
+mod tests_memory;
+#[cfg(test)]
 mod tests_native;
 #[cfg(test)]
 mod tests_page_fonts;

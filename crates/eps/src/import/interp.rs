@@ -50,6 +50,40 @@ pub(crate) fn with_ops_limit<R>(limit: u64, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The most memory the objects a program holds take at one time on this thread ([`MAX_MEMORY`]
+    /// unless a test lowered it).
+    static LIVE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_MEMORY) };
+}
+
+/// The most memory (bytes) the strings, arrays, dictionaries and graphics states a program holds
+/// take at one time: [`MAX_MEMORY`].
+#[cfg(not(test))]
+const fn max_live() -> usize {
+    MAX_MEMORY
+}
+
+/// The most memory (bytes) the strings, arrays, dictionaries and graphics states a program holds
+/// take at one time: [`LIVE_LIMIT`] of this thread.
+#[cfg(test)]
+fn max_live() -> usize {
+    LIVE_LIMIT.get()
+}
+
+/// Runs `f` with [`max_live`] set to `limit` on this thread, and restores it afterwards.
+#[cfg(test)]
+pub(crate) fn with_live_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LIVE_LIMIT.set(self.0);
+        }
+    }
+    let _restore = Restore(LIVE_LIMIT.replace(limit));
+    f()
+}
+
 /// More operations a file may run for each byte of its program: a large file that draws a lot
 /// runs proportionally more, and stays bounded by its length.
 const OPS_PER_BYTE: u64 = 64;
@@ -66,8 +100,11 @@ pub(crate) const MAX_GSAVE: usize = 1000;
 /// Most read-only procedures remembered (see `Interp::readonly`); each keeps its procedure.
 const MAX_READONLY: usize = 1 << 16;
 /// Most memory (bytes) a program may ask for in all: strings, arrays, decoded data, images,
-/// saved paths.
+/// saved paths. The strings, arrays and dictionaries a program holds at one time have a limit of
+/// their own, as large ([`max_live`]).
 const MAX_MEMORY: usize = 1 << 30;
+/// About how many bytes a name takes besides its text.
+const NAME_BYTES: usize = 32;
 
 /// The entries of shading, function, pattern, form and image dictionaries that hold an array of
 /// numbers (see [`Interp::spend_numbers`]).
@@ -76,6 +113,14 @@ const NUMBER_ARRAYS: [&str; 12] = ["Domain", "Range", "Size", "Encode", "Decode"
 pub(crate) struct Interp<'a> {
     /// The list of the arrays and dictionaries made since this started ([`super::obj::track`]).
     made: u64,
+    /// The bytes of the strings, arrays and dictionaries alive on this thread when this started
+    /// ([`super::obj::live_bytes`]).
+    live_before: usize,
+    /// The bytes of the names the scanner made that the program can keep ([`Interp::count_name`]). A
+    /// name isn't counted where it is held, so these stay counted when it is dropped.
+    names_scanned: super::obj::Live,
+    /// The program's own file, one object whatever number of times `currentfile` gives it.
+    pub own_file: Rc<RefCell<Stream>>,
     pub lex: Lexer<'a>,
     /// The files being run (`cvx exec`), innermost last: the program reads from the last one, and
     /// it is `currentfile` while it runs.
@@ -190,6 +235,7 @@ const CATEGORIES: &str = "Category Generic Font CIDFont CMap FontSet Encoding Fo
 impl<'a> Interp<'a> {
     pub fn new(src: &'a [u8], g: GState, out: Out) -> Self {
         let made = super::obj::track();
+        let live_before = super::obj::live_bytes();
         let system = new_dict();
         // The standard encodings are also instances of the Encoding category, the same arrays
         // (PLRM 3rd ed., §3.9.2 and `findencoding`, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>).
@@ -251,6 +297,9 @@ impl<'a> Interp<'a> {
         }
         Self {
             made,
+            live_before,
+            names_scanned: super::obj::Live::default(),
+            own_file: Rc::new(RefCell::new(Stream::Current)),
             lex: Lexer::new(src),
             running: vec![],
             stack: vec![],
@@ -293,7 +342,9 @@ impl<'a> Interp<'a> {
     /// Run the program to its end, its first `showpage` or `quit`.
     pub fn run(&mut self) -> Res {
         loop {
-            let Some(o) = self.lex.next()? else { return Ok(()) };
+            // The end counts as an operation, so a limit that the last one went past, or that an image
+            // left out hid, ends the program with its error.
+            let Some(o) = self.lex.next()? else { return self.tick() };
             let o = self.scanned(o, self.lex.immediate)?;
             // A group begins before its `u` runs (`Some(true)`) and ends after its `U`
             // has (`Some(false)`).
@@ -511,7 +562,13 @@ impl<'a> Interp<'a> {
         self.allocated = self.allocated.saturating_sub(bytes);
     }
 
+    /// Count one operation, and check what the program holds by then: the entries and elements made
+    /// from operands are counted where they are held ([`super::obj::live_bytes`]), not by
+    /// [`Self::alloc`].
     fn tick(&mut self) -> Res {
+        if super::obj::live_bytes().saturating_sub(self.live_before) > max_live() {
+            return Err(PsError::Limit("the program uses too much memory"));
+        }
         self.spend(1)
     }
 
@@ -692,9 +749,30 @@ impl<'a> Interp<'a> {
         r
     }
 
+    /// Count a name the scanner made and the program can keep: one text can run again and again, and
+    /// each run makes its names anew. They don't count by [`Self::alloc`], which refuses every byte
+    /// once an image left out has used up the memory, while the program goes on.
+    pub fn count_name(&mut self, name: &str) -> Res {
+        self.names_scanned.grow(name.len().saturating_add(NAME_BYTES));
+        self.spend_bytes(name.len())
+    }
+
+    /// [`Self::count_name`] for scanned object `o`, or for the names in the procedure it is.
+    fn count_names(&mut self, o: &Obj, depth: usize) -> Res {
+        match o {
+            // It runs and isn't kept, so a long program can have any number of them. `token`, which
+            // gives it to the program, counts it.
+            Obj::Exec(_) if depth == 0 => Ok(()),
+            Obj::Name(name) | Obj::Exec(name) => self.count_name(name),
+            Obj::Array { items, .. } if depth < MAX_DEPTH as usize => items.borrow().iter().try_for_each(|i| self.count_names(i, depth + 1)),
+            _ => Ok(()),
+        }
+    }
+
     /// An object as the scanner gives it: with `immediate`, its `//name`s replaced by their
     /// values (down through procedures), as they are when read.
     pub fn scanned(&mut self, o: Obj, immediate: bool) -> Res<Obj> {
+        self.count_names(&o, 0)?;
         // Every scan builds a fresh string or procedure, so a loop that rescans one text is charged
         // for each copy it keeps, not only for the text.
         self.charge_scanned(&o, 0)?;

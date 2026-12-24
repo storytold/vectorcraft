@@ -1,7 +1,7 @@
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer, FillRule, Hash,
-    HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData, Point, Rc,
-    Rect, Shared, StrokeLayer, TOO_MUCH,
+    HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData, Point,
+    Rc, Rect, Shared, StrokeLayer, TOO_MUCH,
 };
 
 /// A colour space.
@@ -56,8 +56,26 @@ pub(crate) fn process(space: &Space, c: &[f64]) -> Option<Color> {
     })
 }
 
+/// The bytes a copy of `paint` takes besides [`Paint`] itself: a gradient with its stops, and the
+/// names of swatches.
+pub(crate) fn paint_bytes(paint: &Paint) -> usize {
+    let name = |swatch: &Option<String>| swatch.as_ref().map_or(0, String::len);
+    match paint {
+        Paint::None => 0,
+        Paint::Solid { swatch, .. } => name(swatch),
+        Paint::Gradient(g) => {
+            let stops = g.gradient.stops.as_slice();
+            std::mem::size_of_val(&**g) + std::mem::size_of_val(stops) + name(&g.swatch) + stops.iter().map(|s| name(&s.swatch)).sum::<usize>()
+        }
+        Paint::Pattern { pattern, .. } => pattern.len(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct GState {
+    /// What this copy counts for: all of it when it is a graphics state object's
+    /// ([`GState::to_object`]), otherwise its paint ([`GState::set_paint`]).
+    pub live: Live,
     /// User space → PostScript's default space.
     pub ctm: Affine,
     pub space: Rc<Space>,
@@ -91,6 +109,7 @@ pub(crate) struct GState {
 impl Default for GState {
     fn default() -> Self {
         Self {
+            live: Live::default(),
             ctm: Affine::IDENTITY,
             space: Rc::new(Space::Gray),
             space_obj: Obj::name("DeviceGray"),
@@ -112,6 +131,33 @@ impl Default for GState {
             null: false,
             mesh: None,
         }
+    }
+}
+
+impl GState {
+    /// Paint in `paint`, which counts for as long as this state or a copy of it has it.
+    pub fn set_paint(&mut self, paint: Paint) {
+        self.live = Live::new(paint_bytes(&paint));
+        self.paint = paint;
+    }
+
+    /// A copy of this state for a graphics state object, counted for as long as the object lives:
+    /// a program can keep millions of them in arrays and dictionaries.
+    pub fn to_object(&self) -> Obj {
+        let bytes = std::mem::size_of::<Self>()
+            + std::mem::size_of_val(self.comps.as_slice())
+            + paint_bytes(&self.paint)
+            + std::mem::size_of_val(self.path.elements())
+            + std::mem::size_of_val(self.clips.as_slice())
+            + std::mem::size_of_val(self.saved_clips.as_slice());
+        let mut copy = self.clone();
+        copy.live = Live::new(bytes);
+        Obj::GState(Rc::new(copy))
+    }
+
+    /// A copy of a graphics state object's state, to draw with.
+    pub fn from_object(object: &Self) -> Self {
+        Self { live: Live::new(paint_bytes(&object.paint)), ..object.clone() }
     }
 }
 
