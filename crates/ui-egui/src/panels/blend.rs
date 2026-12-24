@@ -1,12 +1,12 @@
 //! Blend panel (Window → Blend): Make, Create Spine (whether new blends get a spine), the Spacing,
-//! Orientation and Fill to Stroke as Rings of the selected blend (with no blend selected, the
-//! options new blends start with), Reverse Front to Back, Reverse Spine, Replace Spine, Expand and
+//! Orientation, Fill to Stroke as Rings and Blend Stroke Edges of the selected blend (with no blend
+//! selected, the options new blends start with), Reverse Front to Back, Reverse Spine, Replace Spine, Expand and
 //! Release. Each control runs its Object → Blend command (`object.blend.make`,
 //! `object.blend.createSpine`, `object.blend.options` and the others), so a change of the selected
 //! blend's spacing or orientation shows on the canvas at once as one undo step. Make is dimmed until
-//! two or more objects are selected. Create Spine is always available. Spacing, Orientation and Fill
-//! to Stroke as Rings are dimmed until a blend or two or more objects are selected, and the other
-//! buttons are dimmed until a blend is selected. Easing and Reverse Spine are dimmed for a blend
+//! two or more objects are selected. Create Spine, Fill to Stroke as Rings and Blend Stroke Edges are
+//! always available. Spacing and Orientation are dimmed until a blend or two or more objects are
+//! selected, and the other buttons are dimmed until a blend is selected. Easing and Reverse Spine are dimmed for a blend
 //! made without a spine.
 
 use std::ops::RangeInclusive;
@@ -289,6 +289,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let picked = Checkbox::new(Bind::given(rings)).label(tl!("Fill to Stroke as Rings")).show(ui).events.landed().cloned();
     if let Some(next) = picked.filter(|next| *next != rings) {
         app.run("object.blend.options", json!({ "rings": next })).ok();
+    }
+    let edges = info["strokeEdges"].as_bool().unwrap_or(false);
+    let picked = Checkbox::new(Bind::given(edges)).label(tl!("Blend Stroke Edges")).show(ui).events.landed().cloned();
+    if let Some(next) = picked.filter(|next| *next != edges) {
+        app.run("object.blend.options", json!({ "strokeEdges": next })).ok();
     }
     FieldGroup::new(tl!("Blend Options")).enabled(blend || selection_len(app) >= 2).show(ui, |ui, _| settings(app, ui, &info));
     // The button keeps its own name: the label says what it changes.
