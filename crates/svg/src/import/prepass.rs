@@ -129,12 +129,15 @@ impl Edits {
     /// Add the declaration `decl` (XML-escaped already) to the `style` of element `n` (in `svg`),
     /// after the ones already there (so it wins over them and over style sheet rules).
     fn style(&mut self, svg: &str, n: XNode, decl: &str) {
-        let (_, _, decls) =
-            self.styles.entry(n.id()).or_insert_with(|| match n.attributes().find(|a| a.name() == "style" && a.namespace().is_none()) {
-                Some(a) => (a.range_value().end, true, String::new()),
-                None => (tag_name_end(svg, n), false, String::new()),
-            });
-        decls.push(';');
+        let written = n.attributes().find(|a| a.name() == "style" && a.namespace().is_none());
+        let (_, _, decls) = self.styles.entry(n.id()).or_insert_with(|| match written {
+            Some(a) => (a.range_value().end, true, String::new()),
+            None => (tag_name_end(svg, n), false, String::new()),
+        });
+        // usvg reads nothing of a `style` that starts with a `;`.
+        if !decls.is_empty() || written.is_none_or(|a| !a.value().trim().is_empty()) {
+            decls.push(';');
+        }
         decls.push_str(decl);
     }
 

@@ -107,7 +107,7 @@ fn preserve_with_limit(
             append(&mut declarations, &declaration, &mut remaining)?;
         }
         if let Some((_, _, previous)) = edits.styles.remove(&node.id()) {
-            declarations.push_str(&previous);
+            declarations.push_str(previous.strip_prefix(';').unwrap_or(&previous));
         }
         if let Some(attribute) = node.attributes().find(|a| a.name() == "style" && a.namespace().is_none()) {
             edits.list.push((attribute.range_value(), declarations));
