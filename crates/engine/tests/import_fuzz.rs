@@ -5971,6 +5971,36 @@ proptest! {
         survive("hostile .ai type beside a page", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
+    /// A `.ai` whose perspective grid, or the plane its art is on, is damaged or hostile. A grid that
+    /// opens is one the app can draw.
+    #[test]
+    fn ai_perspective_grid_never_panics(
+        kind in prop::sample::select(vec!["1", "2", "3", "0", "1e308", "nan"]),
+        key in prop::sample::select(vec!["StationPoint", "LeftVanishingPoint", "RightVanishingPoint", "LeftPlaneBottomPoint", "LeftPlaneTopPoint", "LeftPlaneCellExtent", "FloorVanishingPoint"]),
+        (x, y) in (prop::sample::select(vec![-1e308, -1e6, 0.0, 30.0, 80.0, 100.0, 1e6, 1e308]), prop::sample::select(vec![-1e308, -1e6, 0.0, 30.0, 80.0, 180.0, 1e6, 1e308])),
+        (length, value) in (prop::sample::select(vec!["LeftFaceAngle", "HorizonHeight", "CellSize", "CellCount", "FloorOffset", "LeftOpacity"]), prop::sample::select(vec!["0", "-1", "1e-300", "45", "1e6", "1e308", "-1e308", "nan"])),
+        moved in prop::sample::select(vec![0.0, 50.0, -50.0, 1e7, 1e308, -1e308]),
+        cut in 0usize..4_000,
+        edits in prop::collection::vec((0usize..4_000, prop::sample::select(vec!['0', '9', '-', ' ', '\n', '(', ')', '/', ':', ';', ',', '%', '_', 'u', 'U'])), 0..8),
+    ) {
+        use vectorcraft_testkit::ai;
+        use vectorcraft_tools::distort::perspective::PerspectiveGrid;
+        let mut grid = ai::two_point_grid();
+        grid.retain(|(k, _)| *k != "Type" && *k != key && *k != length);
+        grid.extend([("Type", format!("{kind} /Int")), (key, ai::grid_point(x, y)), (length, format!("{value} /Real"))]);
+        let square = format!("0 g\n{}f\n", ai::rect(20.0, 20.0, 40.0, 40.0));
+        let art: String = (0..3).map(|plane| format!("u\n{square}{}U\n", ai::on_plane(plane, moved))).collect();
+        let text = mutate_text(&ai::perspective_file(&grid, &art), cut, &edits);
+        let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
+        let mut invalid = None;
+        survive("hostile .ai perspective grid", || {
+            let doc = vectorcraft_eps::ai_alone(&private).ok().map(|r| r.0);
+            invalid = doc.as_ref().and_then(PerspectiveGrid::from_doc).and_then(|g| g.validate().err());
+            doc
+        })?;
+        prop_assert!(invalid.is_none(), "{invalid:?}");
+    }
+
     /// A `.ai` whose variable library is damaged or hostile: the library is counted for the warning
     /// whether the layers are read or not (an inserted `Z` can make an operator the reader doesn't
     /// handle, and then the layers aren't read).

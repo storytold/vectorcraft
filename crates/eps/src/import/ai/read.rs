@@ -37,6 +37,8 @@
 //!   `/Document` dictionary naming them, read by [`on_path`].
 //! - Image Trace: a source image on `%_` lines with the tracing's options in its dictionary, the
 //!   drawn tracing, and the plug-in's `XP`, read by [`trace`].
+//! - Perspective: the grid in the `/Document` dictionary and the plane an object's dictionary puts it
+//!   on, read by [`perspective`].
 //! - Images: `%AI5_BeginRaster`, the colour space `XN`, `[matrix] bounds w h bits type alpha …`
 //!   and the samples after `XI`. 8-bit CMYK samples keep their ink amounts in a CMYK TIFF, and
 //!   an alpha channel that hides part of such an image becomes its opacity mask; other samples
@@ -165,6 +167,7 @@ mod legacy_object;
 mod masks;
 mod on_path;
 mod ops;
+mod perspective;
 mod raster;
 mod trace;
 mod types;
@@ -184,6 +187,7 @@ pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
 pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
+pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
@@ -596,6 +600,8 @@ struct Reader<'a> {
     /// The linked images whose pixels aren't in the data (`XF`), in reading order: they show a
     /// placeholder.
     placeholder_images: Vec<NodeId>,
+    /// The perspective grid of the `/Document` dictionary.
+    perspective: perspective::Perspective,
     /// The Asset Export collection of the `/Document` dictionary and the ids of the objects.
     assets: assets::Assets,
     gradients: HashMap<String, Gradient>,
@@ -1020,6 +1026,7 @@ impl<'a> Reader<'a> {
             trace: None,
             trace_name: None,
             placeholder_images: vec![],
+            perspective: perspective::Perspective::default(),
             assets: assets::Assets::default(),
             gradients: HashMap::new(),
             global_names: ShownNames::default(),

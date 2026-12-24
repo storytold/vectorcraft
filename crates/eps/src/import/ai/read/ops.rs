@@ -527,6 +527,8 @@ impl<'a> Reader<'a> {
                         self.end_envelope();
                     } else if name == super::trace::PLUGIN {
                         self.end_trace();
+                    } else if name == super::perspective::PLUGIN {
+                        self.end_perspective_group();
                     }
                     if ended {
                         self.plugin_group_ended();
@@ -1136,6 +1138,7 @@ impl<'a> Reader<'a> {
         look.visible = object.visible;
         look.locked = object.locked;
         take_attributes(look, &object);
+        super::perspective::take_plane(look, &object);
         if !hidden {
             self.drawn_looks += 1;
         }

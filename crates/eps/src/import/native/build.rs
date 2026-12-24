@@ -1774,6 +1774,7 @@ fn replace_unread(
         replacement.visible = visible;
         replacement.locked = locked;
         let Some(target) = doc.node_mut(*id) else { return Err("an unread object is missing from its layer".into()) };
+        ai::take_plane(&mut replacement, target);
         *target = replacement;
         for kind in kinds {
             *counts.entry(kind.clone()).or_default() += 1;
@@ -2639,8 +2640,8 @@ fn drop_guides_off_boards(doc: &mut Document) {
     doc.retain_guides(&mut vectorcraft_doc::Selection::default(), |g| g.artboard.is_none_or(|id| kept.contains(&id)));
 }
 
-/// Draw `doc`'s layers, artboards and guides `k` times as large, from the origin, with their
-/// strokes, effects and pattern tiles, and with `styles` the strokes and effects of its graphic
+/// Draw `doc`'s layers, artboards, guides and perspective grid `k` times as large, from the origin,
+/// with their strokes, effects and pattern tiles, and with `styles` the strokes and effects of its graphic
 /// styles.
 pub(crate) fn scale_document(doc: &mut Document, k: f64, styles: bool) {
     let a = Affine::scale(k);
@@ -2655,6 +2656,7 @@ pub(crate) fn scale_document(doc: &mut Document, k: f64, styles: bool) {
     for board in &mut doc.artboards {
         board.rect = a.transform_rect_bbox(board.rect);
     }
+    ai::scale_perspective(doc, k);
     if styles {
         for g in doc.graphic_styles.iter_mut() {
             scale_style(g, k);

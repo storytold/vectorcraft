@@ -1255,6 +1255,7 @@ impl<'a> Reader<'a> {
         }
         self.constraint_art(o);
         self.asset_art(o);
+        self.perspective_art(o);
         self.placed_page(o);
         self.trace_dictionary(o);
         // A blend's key object or spine.
@@ -1360,15 +1361,16 @@ impl<'a> Reader<'a> {
 
     /// The `/Document` dictionary: the artboards and their display options, the active artboard
     /// (`CropAreaActive`, `/Int`: its index in the `ArtboardArray`, next to it), Document Raster
-    /// Effects Settings, its variable library (the first one read), its Objects on Path records and its
-    /// Asset Export collection. The artboards of a version 14 file, which has no `ArtboardArray`, are
-    /// its `CropAreaArray` ([`crop_area`]).
+    /// Effects Settings, its variable library (the first one read), its Objects on Path records, its
+    /// Asset Export collection and its perspective grid. The artboards of a version 14 file, which has
+    /// no `ArtboardArray`, are its `CropAreaArray` ([`crop_area`]).
     pub(super) fn document(&mut self, o: &Obj) {
         if !self.variables.present {
             self.variables = variable_library(o, &mut self.names);
         }
         self.constraint_data(o);
         self.asset_data(o);
+        self.perspective_data(o);
         if let Some(r) = find_entry(o, "AI Auto Rasterize", 0) {
             raster_settings(r, &mut self.doc);
         }
@@ -1831,6 +1833,7 @@ impl<'a> Reader<'a> {
         self.paint_symbol_frames();
         self.name_ungrouped_type();
         super::on_path::apply(&mut self.doc, &self.on_path);
+        self.finish_perspective();
         let mut held = std::collections::HashSet::new();
         fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {
             held.insert(n.id);
