@@ -14,16 +14,18 @@
 //!   selected, such as a hidden or locked one, is refused. An empty range is an insertion point.
 //! - `select(true)` joins the range to the selected text when they overlap or touch, and throws
 //!   when they do not. With no characters selected in the document, it selects the range and keeps
-//!   the other selected objects selected.
+//!   the other selected objects selected, the text frame of an insertion point included.
 //! - `deSelect()` takes the range's characters out of the selected text. When it takes all of them,
-//!   no text is selected and the text frame stays selected as an object. Taking characters out of
-//!   the middle, which would leave two ranges, is refused.
+//!   or an insertion point is in the range or at an end of it, no text is selected and the text
+//!   frame stays selected as an object. Taking characters out of the middle, which would leave two
+//!   ranges, is refused.
 //! - `textSelection` lists the part of the selected text that is in the text it is read from: one
 //!   text range, or none.
 //! - The selected text keeps its place through the script's edits as a text range does. No text is
-//!   selected any more when its range is stale, when its characters come to be in several frames,
-//!   when objects of its document are selected or deselected, the text frame itself included, and
-//!   after `app.selectTool` with a tool that cannot hold a text selection.
+//!   selected any more when its range is stale, when its characters come to be in several frames
+//!   and are not the whole text of the story, when a command or a step of a batch selects or
+//!   deselects objects of its document, the text frame itself included, and after `app.selectTool`
+//!   with a tool that cannot hold a text selection.
 //! - Selecting text changes no document and makes no undo step. The Type tool selects the text when
 //!   the run ends without an error, when the text's document is the active one then.
 //! - The text that was selected before the run is not selected in it.
@@ -132,9 +134,12 @@ pub(in crate::script) fn follow(h: &Host) -> std::result::Result<(), HostError> 
     Ok(())
 }
 
-/// [`follow`] after the command `id` ran on the active document. A command that selects objects
-/// leaves no text selected there, also when the objects were selected already.
-pub(in crate::script) fn after(h: &Host, id: &str) -> std::result::Result<(), HostError> {
+/// Whether the command `id` with `params`, which gave `reply`, is one that chooses the selected
+/// objects and can pick a text frame that is the only selected object already. [`follow`] sees a
+/// command that changes the selection. A command that edits the objects its `ids` name is not one,
+/// so an edit of the text frame keeps the text selected.
+pub(in crate::script) fn selects_objects(id: &str, params: &Value, reply: &Value) -> bool {
+    // The `select.` commands that keep the selected objects.
     const KEEP: [&str; 8] = [
         "select.save",
         "select.savedList",
@@ -145,13 +150,36 @@ pub(in crate::script) fn after(h: &Host, id: &str) -> std::result::Result<(), Ho
         "select.clearSizeReference",
         "select.globalEditOptions",
     ];
-    if id.starts_with("select.") && !KEEP.contains(&id) {
+    let on = |key: &str| params.get(key).and_then(Value::as_bool) == Some(true);
+    match id {
+        "layer.selectAll" | "layer.selectHighlighted" | "appearance.targetContents" | "addon.select.byArtboards" | "addon.color.select" => true,
+        "object.clippingMask.editContents" | "object.clippingMask.editMask" => true,
+        "object.envelope.editContents" => reply["editing"] == true,
+        "layer.target" => !on("preserveSelection"),
+        "document.find" => on("select"),
+        "edit.findNext" => reply["selected"] == true,
+        // It selects nothing for issues that are artboards.
+        "addon.cleanup.show" => reply["ids"].as_array().is_some_and(|ids| !ids.is_empty()),
+        _ => id.starts_with("select.") && !KEEP.contains(&id),
+    }
+}
+
+/// [`follow`] after the command `id` ran with `params` on the active document and gave `reply`. A
+/// command that selects objects leaves no text selected there, also when the objects were selected
+/// already.
+pub(in crate::script) fn after(h: &Host, id: &str, params: &Value, reply: &Value) -> std::result::Result<(), HostError> {
+    if selects_objects(id, params, reply) {
         let uid = h.session.borrow().active().map(|st| st.uid);
         if let Some(uid) = uid {
             end_in(h, uid);
         }
     }
     follow(h)
+}
+
+/// The uid of the document text is selected in and that document's selection since then.
+pub(in crate::script::dom) fn rests_on(h: &Host) -> Option<(u64, Selection)> {
+    h.dom.text.selected.borrow().as_ref().map(|held| (held.uid, held.objects.clone()))
 }
 
 /// No text is selected from here on.
@@ -184,17 +212,27 @@ fn current(h: &Host, uid: u64) -> std::result::Result<Option<Picked>, HostError>
     Ok(Some(Picked { place, reach }))
 }
 
-/// Selects bytes `start..end` of the story's text `w` is of. The text frame is selected with the
-/// objects that are selected already when `add` is true, else alone. It takes the place of the
-/// frame that was selected for the text selected until now.
-fn hold(h: &Host, w: &Whole, start: usize, end: usize, add: bool) -> std::result::Result<(), HostError> {
+/// What selecting text does with the objects selected already.
+#[derive(Clone, Copy, PartialEq)]
+enum Others {
+    /// They are deselected.
+    Drop,
+    /// They stay selected.
+    Keep,
+    /// They stay selected, without the frame that only the text selected until now selected.
+    Follow,
+}
+
+/// Selects bytes `start..end` of the story's text `w` is of and the text frame, and does what
+/// `others` says with the objects selected already.
+fn hold(h: &Host, w: &Whole, start: usize, end: usize, others: Others) -> std::result::Result<(), HostError> {
     let doc = w.item.doc;
     let Some(reach) = reach(h, w, start, end)? else { return Err(HostError::Error(SEVERAL_FRAMES.into())) };
     let range = range_at(h, w, start, end)?;
     let frame = reach.frame();
     let item = with_doc(h, doc, |_, st| super::super::item_ref(h, st, frame));
     let mut own = true;
-    if !add {
+    if others == Others::Drop {
         let ids = super::super::selection_ids(h, doc, &item)?;
         super::super::set_selection(h, doc, ids)?;
     } else {
@@ -205,7 +243,7 @@ fn hold(h: &Host, w: &Whole, start: usize, end: usize, add: bool) -> std::result
             super::super::selection_ids(h, doc, &item)?;
             on_doc(h, doc.uid, false, |h| command(h, "select.add", &json!({"ids": [frame.0]})))?;
         }
-        if let Some((f, true)) = last.filter(|(f, _)| *f != frame) {
+        if let Some((f, true)) = last.filter(|(f, _)| others == Others::Follow && *f != frame) {
             on_doc(h, doc.uid, false, |h| command(h, "select.remove", &json!({"ids": [f.0]})))?;
         }
     }
@@ -219,12 +257,12 @@ fn hold(h: &Host, w: &Whole, start: usize, end: usize, add: bool) -> std::result
 fn choose(h: &Host, p: &Place, add: bool) -> Answer {
     let held = if add { current(h, p.whole.item.doc.uid)? } else { None };
     // An insertion point has no characters to keep selected.
-    let (start, end) = match held.map(|q| q.place).filter(|q| q.start < q.end) {
-        None => (p.start, p.end),
+    let (start, end, others) = match held.map(|q| q.place).filter(|q| q.start < q.end) {
+        None => (p.start, p.end, if add { Others::Keep } else { Others::Drop }),
         Some(q) if q.whole.frames != p.whole.frames || p.start > q.end || q.start > p.end => return Err(HostError::Error(APART.into())),
-        Some(q) => (p.start.min(q.start), p.end.max(q.end)),
+        Some(q) => (p.start.min(q.start), p.end.max(q.end), Others::Follow),
     };
-    hold(h, &p.whole, start, end, add)?;
+    hold(h, &p.whole, start, end, others)?;
     Ok(Data::Undefined)
 }
 
@@ -256,7 +294,7 @@ fn deselect(h: &Host, a: &[Data]) -> Answer {
         (_, true) => (q.start, p.start),
         _ => return Err(HostError::Error(MIDDLE.into())),
     };
-    hold(h, &q.whole, start, end, true)?;
+    hold(h, &q.whole, start, end, Others::Follow)?;
     Ok(Data::Undefined)
 }
 

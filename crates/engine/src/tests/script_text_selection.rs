@@ -181,6 +181,20 @@ fn select_with_add_to_document_joins_touching_text_and_refuses_the_rest() {
     assert_eq!(out, [json!(["one", true, true])]);
     assert_eq!(selected(&s), vec![NodeId(other), id]);
     assert_eq!(in_tool(&s), (json!(id.0), json!(0), json!(3)));
+    // An insertion point has no selected characters, so its text frame stays selected too.
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, r = d.textFrames[0].characters[1]; r.length = 0; r.select(); d.textFrames[1].words[0].select(true);\
+         vc.log([d.selection.contents, d.textFrames[0].selected, d.textFrames[1].selected]);",
+    );
+    assert_eq!(out, [json!(["one", true, true])]);
+    assert_eq!(selected(&s), vec![NodeId(other), id]);
+    // `undefined` is false, as leaving the argument out is.
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, t = d.textFrames[1]; t.words[0].select(); t.words[1].select(undefined); vc.log(d.selection.contents);",
+    );
+    assert_eq!(out, [json!("two")]);
 }
 
 #[test]
@@ -334,15 +348,64 @@ fn the_tool_chosen_with_select_tool_keeps_or_ends_the_text_selection() {
 fn selecting_the_text_frame_as_an_object_ends_the_text_selection() {
     let (mut s, id) = doc_with("one two three");
     let set = format!("vc.run('select.set', {{ids: [{}]}});", id.0);
-    for select in ["t.selected = true;", "d.selection = t;", "d.selection = [t];", "app.executeMenuCommand('selectall');", set.as_str()] {
+    let batch = |steps: &str| format!("vc.run('command.batch', {{commands: [{steps}]}});");
+    let step = format!("{{command: 'select.set', params: {{ids: [{}]}}}}", id.0);
+    let in_batch = batch(&step);
+    let find = "vc.run('document.find', {text: 'two', select: true});";
+    let find_in_batch = batch("{command: 'document.find', params: {text: 'two', select: true}}");
+    // The second step selects the frame again.
+    let hide_and_show = batch("{command: 'object.hide', params: {}}, {command: 'object.showAll', params: {}}");
+    let art = format!("vc.run('layer.selectAll', {{id: {}}});", id.0);
+    let target = format!("vc.run('layer.target', {{id: {}}});", id.0);
+    for select in [
+        "t.selected = true;",
+        "d.selection = t;",
+        "d.selection = [t];",
+        "app.executeMenuCommand('selectall');",
+        set.as_str(),
+        in_batch.as_str(),
+        find,
+        find_in_batch.as_str(),
+        hide_and_show.as_str(),
+        art.as_str(),
+        target.as_str(),
+        "vc.run('edit.findNext', {find: 'three'});",
+        "vc.run('addon.select.byArtboards', {artboards: [0]});",
+    ] {
         s.select_tool("selection", ViewInfo::default()).unwrap();
         let out = log(&mut s, &format!("{FRAME} t.words[1].select(); {select} vc.log([d.selection.length, t.textSelection.length]); app.copy();"));
         assert_eq!(out, [json!([1, 0])], "{select}");
         assert_eq!(s.tool_id(), "selection", "{select}");
     }
-    // A command that selects nothing keeps the text selected.
-    let out = log(&mut s, &format!("{FRAME} t.words[1].select(); vc.run('select.savedList', {{}}); vc.log(d.selection.contents);"));
-    assert_eq!(out, [json!("two")]);
+    // A command that selects nothing keeps the text selected, on its own and in a batch, and so do a
+    // batch that fails after it selected the frame and a canceled preview that selected it.
+    let failing = batch(&format!("{step}, {{command: 'select.set', params: {{ids: [999999]}}}}"));
+    let failed = format!("try {{ {failing} }} catch (e) {{ vc.log('failed'); }}");
+    let list = "{command: 'select.savedList', params: {}}";
+    let preview = format!("{{command: 'command.batch', params: {{commands: [{step}]}}}}");
+    let canceled = format!("vc.run('command.batch', {{discard: true, preview: {preview}, commands: [{list}]}});");
+    let front = format!("vc.run('object.arrange.bringToFront', {{ids: [{}]}});", id.0);
+    for (keep, logged) in [
+        (front.as_str(), vec![json!("two")]),
+        ("vc.run('select.savedList', {});", vec![json!("two")]),
+        ("vc.run('document.find', {text: 'two'});", vec![json!("two")]),
+        ("vc.run('edit.findNext', {find: 'four'});", vec![json!("two")]),
+        (batch(list).as_str(), vec![json!("two")]),
+        (canceled.as_str(), vec![json!("two")]),
+        (failed.as_str(), vec![json!("failed"), json!("two")]),
+    ] {
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        let out = log(&mut s, &format!("{FRAME} t.words[1].select(); {keep}vc.log(d.selection.contents);"));
+        assert_eq!(out, logged, "{keep}");
+    }
+    // The text frame is all that a clipping path clips.
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    let path = s.execute("shape.rectangle", &json!({"x": 10, "y": 80, "width": 100, "height": 40})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id.0, path]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let edit = "vc.run('object.clippingMask.editContents', {});";
+    let out = log(&mut s, &format!("{FRAME} t.words[1].select(); {edit} vc.log([d.selection.length, t.selected, t.textSelection.length]);"));
+    assert_eq!(out, [json!([1, true, 0])]);
 }
 
 /// Copy and Cut take objects, so they do not run in place of a copy of the selected characters.

@@ -11,10 +11,11 @@
 //!   puts the copy directly after the range. No space or paragraph break is added.
 //! - Both give the range of the text in its new place. The range they were called on keeps its text
 //!   after `duplicate`, and is empty, where the text was, after `move`. A range that starts or ends
-//!   at the place does not take the text in. When the new text flows out of the text frame it was
-//!   put into, the result is a range of the frame's story. As after other edits, a frame's ranges
-//!   are stale once text flows into or out of the frame, and a story's ranges once its text is
-//!   edited through a frame's range, or the other way around.
+//!   at the place does not take the text in, and a range the place is inside does, also the range
+//!   that is duplicated. When the new text flows out of the text frame it was put into, the result
+//!   is a range of the frame's story. As after other edits, a frame's ranges are stale once text
+//!   flows into or out of the frame, and a story's ranges once its text is edited through a frame's
+//!   range, or the other way around.
 //! - The paragraph after the place, and the one after the text a move takes away, keep their own
 //!   attributes.
 //! - Moving a range to its own start or end changes nothing, and a place inside it is refused.
