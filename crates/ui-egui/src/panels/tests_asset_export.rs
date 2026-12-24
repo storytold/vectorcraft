@@ -1348,6 +1348,36 @@ fn tile_menu_rename_opens_the_clicked_assets_inline_field() {
     assert_eq!(assets(&mut p.app())[0]["name"], "Renamed");
 }
 
+/// A rename that a double click started ends without a focus ring around the assets (#14275). The next arrow key shows
+/// the ring.
+#[test]
+fn a_rename_a_double_click_started_leaves_no_ring_around_the_assets() {
+    use craft::ui::contract::Role;
+    let (mut app, _, [a, b]) = app(true);
+    app.run("assets.add", json!({"ids": [a], "name": "Badge"})).unwrap();
+    app.run("assets.add", json!({"ids": [b], "name": "Other"})).unwrap();
+    let mut p = panel(app);
+    // Whether a focus ring, a stroke at least two points wide, is drawn around the whole grid.
+    let ringed = |p: &mut Panel| {
+        let shapes = p.clipped_shapes();
+        let grid = p.rect_role("Assets", Role::LIST_BOX);
+        shapes
+            .iter()
+            .any(|(_, shape)| matches!(shape, egui::Shape::Rect(ring) if ring.stroke.width >= 2.0 && ring.rect.expand(1.0).contains_rect(grid)))
+    };
+    p.double_click("Badge");
+    p.frame();
+    assert!(p.focused_role("Badge", Role::TEXT_INPUT), "the double click opens the asset's name field");
+    p.key(egui::Key::A, egui::Modifiers::COMMAND);
+    p.type_text("Renamed");
+    p.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let names: Vec<Value> = assets(&mut p.app()).iter().map(|asset| asset["name"].clone()).collect();
+    assert_eq!(names, ["Renamed", "Other"]);
+    assert!(!ringed(&mut p), "the rename leaves no ring around the assets");
+    p.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert!(ringed(&mut p), "the assets have the focus, and an arrow key shows the ring");
+}
+
 #[test]
 fn save_as_preset_scrolls_to_its_name_field_in_a_short_panel() {
     let (app, _, _) = app(true);
