@@ -10416,10 +10416,260 @@ fn type_keeps_dashes_aligned_to_corners() {
     }
 }
 
+/// How many of `doc`'s objects, those in opacity masks' and symbols' art included, have a stroke with
+/// dashes aligned to corners.
+fn corner_dashed(doc: &Document) -> usize {
+    let mut found = 0;
+    for root in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| found += usize::from(crate::import::aligns_dashes(&n.appearance)));
+    }
+    found
+}
+
+/// An appearance of a stroke alone, with dashes aligned to corners.
+fn dashed_alone(width: f64, pattern: &[f64]) -> Appearance {
+    Appearance { items: vec![AppearanceItem::Stroke(corner_dashes(width, pattern))], ..Appearance::default() }
+}
+
+/// A path or compound path with a stroke whose dashes are aligned to corners comes back as the same
+/// object with the same appearance, each by one of the reader's checks: a rectangle, an open path, a
+/// compound path, a list that repeats itself, dashes longer than half an edge, the stroke among other
+/// fills and strokes, over a gradient, beside another like it and beside a hidden one like it, with a
+/// width profile, moved out by Offset Path, and on an object that is see-through or hidden or has an
+/// opacity mask, whose art has such a stroke too.
+#[test]
+fn paths_keep_dashes_aligned_to_corners() {
+    let mut doc = one_swatch_document(400.0, 300.0);
+    let dashed = |pattern: &[f64]| AppearanceItem::Stroke(corner_dashes(2.0, pattern));
+    let line = || AppearanceItem::Stroke(StrokeLayer::new(solid(SKY), 1.0));
+    let faded = || AppearanceItem::Fill(FillLayer { opacity: 0.5, blend: BlendMode::Multiply, ..FillLayer::new(solid(SKY)) });
+    let wide = AppearanceItem::Stroke(corner_dashes(6.0, &[9.0, 5.0]));
+    let unseen = AppearanceItem::Stroke(StrokeLayer { visible: false, ..corner_dashes(4.0, &[5.0, 2.0]) });
+    let profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.5), (0.5, 0.25, 0.75), (1.0, 0.0, 1.0)] });
+    let tapered = AppearanceItem::Stroke(StrokeLayer { profile, ..corner_dashes(6.0, &[6.0, 4.0]) });
+    let offset = fx("path.offsetPath", serde_json::json!({"offset": 4.0, "joins": "miter", "miterLimit": 6.0}));
+    let cases = [
+        ("Alone", vec![dashed(&[6.0, 4.0])], vec![]),
+        ("Four", vec![dashed(&[6.0, 3.0, 2.0, 3.0])], vec![]),
+        ("Twice", vec![dashed(&[6.0, 4.0, 6.0, 4.0])], vec![]),
+        ("Long", vec![dashed(&[30.0, 10.0])], vec![]),
+        ("Among", vec![faded(), dashed(&[6.0, 4.0]), line()], vec![]),
+        ("Graded", vec![graded_fill(sunset()), dashed(&[6.0, 4.0])], vec![]),
+        ("Two", vec![wide, dashed(&[4.0, 2.0])], vec![]),
+        ("Hidden too", vec![unseen, line()], vec![]),
+        ("Tapered", vec![tapered], vec![]),
+        ("Offset", vec![dashed(&[6.0, 4.0])], vec![offset]),
+    ];
+    for (i, (name, items, effects)) in cases.into_iter().enumerate() {
+        let (x, y) = (10.0 + 70.0 * (i % 5) as f64, 60.0 + 60.0 * (i / 5) as f64);
+        let n = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(x, y, x + 40.0, y + 30.0)),
+            Appearance { items, effects, ..Appearance::default() },
+        );
+        put(&mut doc, named(n, name));
+    }
+    let own = || dashed_alone(2.0, &[6.0, 4.0]);
+    let bent = PathData::single(craft_geom::SubPath::polyline(&[(10.0, 10.0).into(), (50.0, 10.0).into(), (50.0, 40.0).into()], false));
+    let open = Node::path(doc.alloc_id(), bent, own());
+    let compound = ring(&mut doc, own());
+    let at = |x: f64| shapes::rectangle(Rect::new(x, 200.0, x + 40.0, 230.0));
+    let pale = see_through(Node::path(doc.alloc_id(), at(10.0), own()), 0.5, BlendMode::Multiply);
+    let mut hidden = Node::path(doc.alloc_id(), at(80.0), own());
+    hidden.visible = false;
+    let mut art = square(&mut doc, Rect::new(145.0, 195.0, 195.0, 235.0), Color::WHITE);
+    art.appearance.items.push(AppearanceItem::Stroke(corner_dashes(3.0, &[6.0, 4.0])));
+    let masked = with_mask(Node::path(doc.alloc_id(), at(150.0), own()), art);
+    for (name, n) in [("Open", open), ("Compound", compound), ("Pale", pale), ("Unseen", hidden), ("Masked", masked)] {
+        put(&mut doc, named(n, name));
+    }
+    let objects = doc.layers[0].children().unwrap().len();
+    assert_eq!((objects, corner_dashed(&doc)), (15, 16), "one of them in an opacity mask");
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::STROKES), "{:?}", out.warnings);
+    crate::import::DASH_CHECKS_MADE.set(0);
+    let (back, notes) = crate::ai_alone(&out.program).unwrap();
+    assert_eq!(crate::import::DASH_CHECKS_MADE.get(), 16, "{notes:?}");
+    // No drawn look is left beside its object.
+    same_styles(&back, &doc);
+    assert_eq!(corner_dashed(&back), 16);
+    // A list that repeats itself keeps its length, which is what fits between corners.
+    let twice = back.layers[0].children().unwrap().iter().find(|n| n.name.as_deref() == Some("Twice")).unwrap();
+    assert_eq!(twice.appearance.stroke().and_then(|s| s.dash.as_ref()).map(|d| d.pattern.len()), Some(4));
+}
+
+/// A path's stroke of dashes aligned to corners is written as its filled outline, with a warning,
+/// where the reader would keep the drawn look or an art style doesn't hold the object: under a shadow
+/// or Zig Zag, beside a brushed stroke, with an arrowhead, inside the path, overprinted, painted with a
+/// gradient, with a list of five or eight lengths, on a knockout shape and in a symbol's own art.
+#[test]
+fn paths_whose_aligned_dashes_a_style_cant_hold_are_written_as_outlines() {
+    type Make = fn(&mut Document) -> Node;
+    fn with(doc: &mut Document, items: Vec<AppearanceItem>, effects: Vec<vectorcraft_doc::Effect>) -> Node {
+        let path = shapes::rectangle(Rect::new(60.0, 30.0, 120.0, 70.0));
+        Node::path(doc.alloc_id(), path, Appearance { items, effects, ..Appearance::default() })
+    }
+    fn only(doc: &mut Document, stroke: StrokeLayer) -> Node {
+        with(doc, vec![AppearanceItem::Stroke(stroke)], vec![])
+    }
+    const LIST: [f64; 2] = [6.0, 4.0];
+    let cases: [(&str, Make); 11] = [
+        ("a shadow", |doc| with(doc, dashed_alone(2.0, &LIST).items, vec![drop_shadow()])),
+        ("Zig Zag", |doc| with(doc, dashed_alone(2.0, &LIST).items, vec![fx("distort.zigZag", serde_json::json!({}))])),
+        ("a brushed stroke", |doc| {
+            vectorcraft_brush::store(doc, &nibs());
+            with(doc, vec![AppearanceItem::Stroke(corner_dashes(2.0, &LIST)), AppearanceItem::Stroke(brush_line("Nib", 1.0))], vec![])
+        }),
+        ("an arrowhead", |doc| {
+            let bent = PathData::single(craft_geom::SubPath::polyline(&[(60.0, 30.0).into(), (120.0, 30.0).into(), (120.0, 70.0).into()], false));
+            let stroke = StrokeLayer { start_arrow: Some(vectorcraft_doc::Arrowhead::Triangle), ..corner_dashes(2.0, &LIST) };
+            painted(doc, bent, vec![AppearanceItem::Stroke(stroke)])
+        }),
+        ("inside the path", |doc| only(doc, StrokeLayer { align: vectorcraft_doc::StrokeAlign::Inside, ..corner_dashes(2.0, &LIST) })),
+        ("overprint", |doc| only(doc, StrokeLayer { overprint: true, ..corner_dashes(2.0, &LIST) })),
+        ("a gradient", |doc| only(doc, StrokeLayer { paint: gradient_paint(sunset(), None, None), ..corner_dashes(2.0, &LIST) })),
+        ("five lengths", |doc| only(doc, corner_dashes(2.0, &[6.0, 4.0, 5.0, 3.0, 7.0]))),
+        ("eight lengths", |doc| only(doc, corner_dashes(2.0, &[6.0, 4.0, 5.0, 3.0, 7.0, 2.0, 8.0, 3.0]))),
+        ("a knockout shape", |doc| {
+            let mut n = only(doc, corner_dashes(2.0, &LIST));
+            n.knockout_shape = true;
+            n
+        }),
+        ("a symbol's art", |doc| {
+            let art = only(doc, corner_dashes(2.0, &LIST));
+            doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+            instance(doc, "S", Affine::translate((10.0, 10.0)))
+        }),
+    ];
+    for (what, make) in cases {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        doc.symbols.clear();
+        let n = make(&mut doc);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::STROKES), "{what}: {:?}", out.warnings);
+        assert!(!shown(&out.program).contains("BSDashAdj"), "{what}: no style is left behind");
+        crate::import::DASH_CHECKS_MADE.set(0);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        assert_eq!((corner_dashed(&back), crate::import::DASH_CHECKS_MADE.get()), (0, 0), "{what}");
+        assert_eq!(back.layers[0].children().unwrap().len(), 1, "{what}: the outline is written");
+    }
+}
+
+/// The opacity mask art of an image in a symbol keeps a stroke of dashes aligned to corners.
+#[test]
+fn a_symbols_mask_art_keeps_dashes_aligned_to_corners() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    doc.symbols.clear();
+    let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 15.0, 60.0, 45.0)), dashed_alone(3.0, &[6.0, 4.0]));
+    let image = masked_image_node(&mut doc, named(art, "Dashed"));
+    doc.symbols.push(Symbol { dynamic: false, name: "Picture".into(), art: Arc::new(image) });
+    let n = instance(&mut doc, "Picture", Affine::translate((40.0, 20.0)));
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::STROKES), "{:?}", out.warnings);
+    assert_eq!(corner_dashed(&read_back(&doc)), 1);
+}
+
+/// Paths and type share the reader's checks ([`crate::import::MAX_DASH_CHECKS`]): as many objects of
+/// both as it checks come back with their dashes aligned to corners, whichever come first, and the next
+/// one is written as its outlines, with a warning. A path that takes the last check keeps it from its
+/// own opacity mask's art, which is written before the path.
+#[test]
+fn paths_and_type_share_the_checks_of_aligned_dashes() {
+    let most = crate::import::MAX_DASH_CHECKS;
+    // One object past the checks, of which `is_type` tells the type.
+    let made = |is_type: &dyn Fn(usize) -> bool| {
+        let mut doc = one_swatch_document(400.0, 600.0);
+        let mut ids = vec![];
+        for i in 0..=most {
+            let (x, y) = (10.0 + 22.0 * (i % 17) as f64, 30.0 + 30.0 * (i / 17) as f64);
+            let mut n = if is_type(i) { label(&mut doc, x, y, "L") } else { square(&mut doc, Rect::new(x, y - 14.0, x + 14.0, y), SKY) };
+            n.appearance = dashed_alone(1.5, &[3.0, 2.0]).into();
+            ids.push(n.id);
+            put(&mut doc, n);
+        }
+        (doc, ids)
+    };
+    // The objects that come back with the dashes, the checks they took, and the warnings of the save.
+    let saved = |doc: &Document| {
+        let out = export_ai_editing(doc, &opts()).unwrap();
+        crate::import::DASH_CHECKS_MADE.set(0);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        assert_eq!(back.layers[0].children().unwrap().len(), doc.layers[0].children().unwrap().len());
+        let warned = |what: &str| out.warnings.iter().any(|w| w == what);
+        (corner_dashed(&back), crate::import::DASH_CHECKS_MADE.get(), warned(writer::STROKES), warned(writer::TYPE))
+    };
+    let half = most / 2;
+    // Which objects are type, and whether the last one is.
+    type Case<'a> = (&'static str, &'a dyn Fn(usize) -> bool, bool);
+    let cases: [Case; 4] = [
+        ("paths alone", &|_| false, false),
+        ("type first", &|i| i < half, false),
+        ("paths first", &|i| i >= half, true),
+        ("by turns", &|i| i % 2 == 0, true),
+    ];
+    for (what, is_type, last_is_type) in cases {
+        let (mut doc, ids) = made(is_type);
+        let (live, checks, strokes, type_outlined) = saved(&doc);
+        assert_eq!((live, checks, type_outlined), (most, most as u64, last_is_type), "{what}");
+        assert!(strokes || last_is_type, "{what}: the path past the checks warns");
+        doc.remove(ids[most]).unwrap();
+        assert_eq!(saved(&doc), (most, most as u64, false, false), "{what}");
+    }
+
+    let (mut doc, ids) = made(&|_| false);
+    doc.remove(ids[most]).unwrap();
+    let mut art = square(&mut doc, Rect::new(0.0, 0.0, 400.0, 600.0), Color::WHITE);
+    art.appearance.items.push(AppearanceItem::Stroke(corner_dashes(3.0, &[6.0, 4.0])));
+    let last = doc.node_mut(ids[most - 1]).unwrap();
+    *last = with_mask(last.clone(), art);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::STROKES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let objects = back.layers[0].children().unwrap();
+    assert_eq!(objects.iter().filter(|n| crate::import::aligns_dashes(&n.appearance)).count(), most);
+    assert_eq!(corner_dashed(&back), most, "the mask's art is its outline");
+    assert!(objects.last().unwrap().extras().mask.is_some());
+}
+
+/// A side halfway between two counts of periods, whose length moves by less than the file's numbers
+/// are rounded to, opens with the dashes the save drew: the paths stay live.
+#[test]
+fn aligned_dashes_halfway_between_two_counts_stay_live() {
+    let mut doc = one_swatch_document(400.0, 792.0);
+    // The vertical sides of the first measure 24.999999999999996 here and 25 in the file.
+    for (x, y) in [(10.0, 7.3), (60.1, 40.7), (110.123456, 80.654321)] {
+        let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, y, x + 25.0, y + 25.0)), dashed_alone(2.0, &[6.0, 4.0]));
+        put(&mut doc, n);
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::STROKES), "{:?}", out.warnings);
+    assert_eq!(corner_dashed(&read_back(&doc)), 3);
+}
+
+/// Dashes and lines finer than a comparison shows are written on a path as the reader opens them: a
+/// save warns exactly when the path doesn't come back with its stroke.
+#[test]
+fn fine_aligned_dashes_on_a_path_warn_only_when_they_are_lost() {
+    for (width, list) in [(0.05, [0.1, 0.1]), (0.25, [0.5, 0.25]), (2.0, [0.2, 0.2]), (0.1, [6.0, 4.0])] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(60.0, 30.0, 120.0, 70.0)), dashed_alone(width, &list));
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        crate::import::DASH_CHECKS_MADE.set(0);
+        let (back, _) = crate::ai_alone(&out.program).unwrap();
+        let kept = corner_dashed(&back);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::STROKES), kept == 0, "{width} {list:?}: {:?}", out.warnings);
+        assert_eq!(crate::import::DASH_CHECKS_MADE.get(), kept as u64, "{width} {list:?}");
+    }
+}
+
 /// Type is written with dashes aligned to corners for as many objects as the reader checks
 /// ([`crate::import::MAX_DASH_CHECKS`]); the next one is written as its outlines, with a warning, so
-/// none opens as its drawn look. Paths with such strokes, which are written as their outlines, take none
-/// of those checks, nor does type with plain dashes.
+/// none opens as its drawn look. Paths with such strokes and a shadow, which are written as their
+/// outlines, take none of those checks, nor does type with plain dashes.
 #[test]
 fn type_past_the_checks_of_aligned_dashes_is_written_as_its_outlines() {
     let most = crate::import::MAX_DASH_CHECKS;
@@ -10482,8 +10732,8 @@ fn type_with_dashes_too_fine_to_compare_leaves_room_for_other_type() {
     assert_eq!(kept.name.as_deref(), Some("Kept"));
 }
 
-/// A graphic style with dashes aligned to corners is written in the panel with them, and type linked to
-/// it comes back linked. A path linked to it is written as its outlines, without the link, with a warning.
+/// A graphic style with dashes aligned to corners is written in the panel with them, and type and a path
+/// linked to it come back linked.
 #[test]
 fn a_graphic_style_keeps_dashes_aligned_to_corners() {
     let mut doc = one_swatch_document(200.0, 100.0);
@@ -10497,14 +10747,14 @@ fn a_graphic_style_keeps_dashes_aligned_to_corners() {
         put(&mut doc, n);
     }
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
-    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
-    assert_eq!(program(&doc).matches("1 (Corners) XW\n").count(), 1);
+    let lost = [writer::STYLE_LINKS, writer::TYPE, writer::STROKES];
+    assert!(!out.warnings.iter().any(|w| lost.contains(&w.as_str())), "{:?}", out.warnings);
+    assert_eq!(program(&doc).matches("1 (Corners) XW\n").count(), 2);
     let back = read_back(&doc);
     let style = back.graphic_style("Corners").expect("the panel's style");
     assert!(writer::same_appearance(&style.appearance, &ap), "{:?}", style.appearance);
     let linked: Vec<bool> = back.layers[0].children().unwrap().iter().map(|n| n.extras().graphic_style == Some(style.id)).collect();
-    assert_eq!(linked, [true, false]);
+    assert_eq!(linked, [true, true]);
 }
 
 /// Type linked to a graphic style names it and comes back linked. Type whose appearance is no
@@ -19201,6 +19451,36 @@ fn an_envelope_of_type_in_a_symbol_or_a_thread_is_written_as_its_art() {
     assert!(warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
 }
 
+/// An envelope that is written as its art after all, as type in it is written as its outlines (mirrored
+/// type), takes the reader's checks of aligned dashes for that art only: with a path in its opacity
+/// mask's art, as many paths as the checks that are left keep their dashes.
+#[test]
+fn an_envelope_written_as_its_art_gives_back_the_checks_of_aligned_dashes() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let kind = EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] };
+    let mut doc = one_swatch_document(400.0, 600.0);
+    let mut envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 40.0), "Back", style(12.0, Color::BLACK));
+    t.xf = Affine::new([-1.0, 0.0, 0.0, 1.0, 50.0, 40.0]);
+    let mirrored = text_node(&mut doc, t);
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    content.push(Arc::new(mirrored));
+    let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(30.0, 10.0, 170.0, 90.0)), dashed_alone(3.0, &[6.0, 4.0]));
+    put(&mut doc, with_mask(envelope, art));
+    let most = crate::import::MAX_DASH_CHECKS;
+    for i in 1..most {
+        let (x, y) = (10.0 + 22.0 * (i % 17) as f64, 130.0 + 25.0 * (i / 17) as f64);
+        let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, y, x + 14.0, y + 14.0)), dashed_alone(1.5, &[3.0, 2.0]));
+        put(&mut doc, n);
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    let warned = |what: &str| out.warnings.iter().any(|w| w == what);
+    assert!(warned(writer::ENVELOPES) && !warned(writer::STROKES), "{:?}", out.warnings);
+    crate::import::DASH_CHECKS_MADE.set(0);
+    let (back, _) = crate::ai_alone(&out.program).unwrap();
+    assert_eq!((corner_dashed(&back), crate::import::DASH_CHECKS_MADE.get()), (most, most as u64));
+}
+
 /// A top object with a top side of 50 segments over a bottom side of one is written live with a grid
 /// of 50 columns, the most the reader reads.
 #[test]
@@ -19589,7 +19869,13 @@ fn area_type_wrapped_by_plain_objects_stays_type() {
         n.appearance.fill_mut().unwrap().opacity = 0.5;
         n
     }
-    let cases: [(&str, Make); 9] = [
+    let cases: [(&str, Make); 10] = [
+        ("a path with a hidden stroke of dashes aligned to corners", |doc| {
+            let mut n = square(doc, Rect::new(100.0, 40.0, 160.0, 120.0), Color::gray(0.5));
+            let hidden = StrokeLayer { visible: false, ..corner_dashes(2.0, &[8.0, 4.0]) };
+            n.appearance.items.push(AppearanceItem::Stroke(hidden));
+            vec![wrapped(n, 4.0, false)]
+        }),
         ("a path whose half opaque fill is hidden", |doc| {
             let mut n = half(square(doc, Rect::new(100.0, 40.0, 160.0, 120.0), Color::gray(0.5)));
             n.appearance.fill_mut().unwrap().visible = false;

@@ -99,6 +99,23 @@ fn open_paths_start_and_end_mid_dash_and_runs_hold_whole_periods() {
     assert!(near(length(&d.path), 2.0, 1e-6));
 }
 
+/// A run halfway between two counts of periods holds the larger one, and so does a run that is shorter
+/// only by the rounding of its ends: the sides of a square that measure alike have as many dashes each.
+#[test]
+fn runs_that_differ_by_rounding_hold_as_many_periods() {
+    // 2.5 periods of 6/4.
+    for run in [25.0, 25.0 - 4e-15, 24.9999] {
+        let d = dash(&line(run), &fitted(&[6.0, 4.0], 0.0)).unwrap();
+        assert_eq!(moves(&d.path), 4, "{run}");
+    }
+    let d = dash(&line(24.99), &fitted(&[6.0, 4.0], 0.0)).unwrap();
+    assert_eq!(moves(&d.path), 3);
+    // The vertical sides measure 24.999999999999996 from these corners.
+    let square = Rect::new(10.0, 7.3, 35.0, 32.3).to_path(0.1);
+    let d = dash(&square, &fitted(&[6.0, 4.0], 0.0)).unwrap();
+    assert_eq!(moves(&d.path), 4 * 2 + 4, "two inner dashes a side and one at each corner");
+}
+
 #[test]
 fn fitted_dashes_ignore_the_offset_and_keep_exact_dashes_unchanged() {
     let r = Rect::new(0.0, 0.0, 100.0, 50.0).to_path(0.1);

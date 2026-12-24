@@ -69,7 +69,7 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 /// [`vectorcraft_doc::MAX_DEPTH`].
 pub(super) const MAX_NEST: u32 = 8;
 
-pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted type in a symbol's definition or an envelope's contents or with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (patterns that can't be written as patterns or placed, lie at more than one place or are moved by an effect, Art, Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic brushes the Brushes panel is written without or that a stroke has other settings for, gradients, patterns, dashes, arrowheads, width profiles and alignments inside or outside the path on brushed strokes, dashes aligned to corners that are on several strokes, on a hidden stroke alone, on a frame of a thread, too fine to compare with the outlines, of five or more than six lengths, beside a brushed stroke, shadow, glow or feather, in version 14 data or past 256 such type objects, Warps, gradients on strokes in version 14 data, and gradients that are freeform or contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke, lie at more than one place, are moved by an effect or are hidden and placed by hand among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted type in a symbol's definition or an envelope's contents or with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (patterns that can't be written as patterns or placed, lie at more than one place or are moved by an effect, Art, Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic brushes the Brushes panel is written without or that a stroke has other settings for, gradients, patterns, dashes, arrowheads, width profiles and alignments inside or outside the path on brushed strokes, dashes aligned to corners that are on several strokes, on a hidden stroke alone, on a frame of a thread, too fine to compare with the outlines, of five or more than six lengths, beside a brushed stroke, shadow, glow or feather, in version 14 data or past 256 objects with such dashes, paths among them, Warps, gradients on strokes in version 14 data, and gradients that are freeform or contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke, lie at more than one place, are moved by an effect or are hidden and placed by hand among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERNS: &str = "pattern fills whose tiles aren't a grid or whose art reaches past the tile, pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills nested more than 8 deep are written as their tiles cut to the shape in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
@@ -80,7 +80,7 @@ pub(super) const LIVE: &str =
     "repeats, placed documents, intertwines and distorted images are written as their art in the editing data for other apps";
 pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort nested 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
 pub(super) const GRAPHS: &str = "graphs are written as their art, without their data or settings, in the editing data for other apps";
-pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, dashes fitted to corners, gradients, patterns, arrowheads) are written as filled outlines, and brushed strokes as their brush's art, in the editing data for other apps";
+pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, gradients, patterns, arrowheads, and dashes fitted to corners on objects that an art style doesn't hold with them) are written as filled outlines (dashes fitted to corners in lists of five or more than six lengths, on strokes that are arrowed, overprinted, inside or outside the path or painted with a gradient or a pattern, beside such strokes, brushed strokes, pattern fills, several gradients or fills and strokes with effects of their own, on objects with a shadow, glow, feather, Warp, Distort & Transform or Blur effect or with a knockout shape, on clipping paths, in graphs, live objects, symbols' and pattern tiles' own art, groups with effects and art cut to a clipping object, on a large canvas, in version 14 data, where the object would not draw as its outlines, and past 256 objects with such dashes, type among them), and brushed strokes as their brush's art, in the editing data for other apps";
 pub(super) const LAYER_MASKS: &str = "opacity masks on layers are left out of the editing data for other apps";
 pub(super) const DEEP_MASKS: &str =
     "opacity masks more than 8 deep in opacity masks, symbols, live objects and pattern tiles are left out of the editing data for other apps";
@@ -182,6 +182,9 @@ struct Charges {
     painted: usize,
     undistorted: usize,
     kept_undistorted: usize,
+    /// [`Writer::dash_checks_left`], and the checks taken in the definitions written.
+    dash_checks_left: usize,
+    kept_dash_checks: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -251,6 +254,8 @@ pub(super) struct Writer<'a> {
     definition_links: usize,
     /// The Repeaters in those definitions written without their distortion ([`Self::undistorted`]).
     definition_undistorted: usize,
+    /// How many of [`Self::dash_checks_left`] the definitions written took.
+    definition_dash_checks: usize,
     /// The most objects written ([`Self::take_objects`]): the most the reader reads,
     /// [`crate::import::MAX_EDITING_OBJECTS`].
     pub(super) max_objects: usize,
@@ -395,11 +400,12 @@ pub(super) struct Writer<'a> {
     /// How many more envelopes and images with a Warp may be written live: as many as the reader
     /// checks in one file ([`crate::import::ENVELOPE_CHECKS`]), which it spends on both.
     checks_left: usize,
-    /// How many more objects of type with dashes aligned to corners may be written as type: as many as
-    /// the reader checks in one file ([`crate::import::MAX_DASH_CHECKS`]).
+    /// How many more objects (type, paths and compound paths) with dashes aligned to corners may be
+    /// written with those strokes in their art style: as many as the reader checks in one file
+    /// ([`crate::import::MAX_DASH_CHECKS`]), which it spends on all of them.
     dash_checks_left: usize,
-    /// How many more such objects of type may be drawn to compare them with their drawn looks, written
-    /// as type or not ([`Self::dashes_read`]).
+    /// How many more such objects may be drawn to compare them with their drawn looks, written
+    /// so or not ([`Self::dashes_read`], [`Self::dashed_style`]).
     dash_compares_left: usize,
     /// The images read so far and their pixels: an image placed again, and each piece of a warped
     /// image, is read once.
@@ -536,6 +542,7 @@ impl<'a> Writer<'a> {
             definition_objects: 0,
             definition_links: 0,
             definition_undistorted: 0,
+            definition_dash_checks: 0,
             definition_symbol_nodes: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
             read_samples: images::SampleCache::default(),
@@ -614,6 +621,8 @@ impl<'a> Writer<'a> {
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
+            dash_checks_left: self.dash_checks_left,
+            kept_dash_checks: self.definition_dash_checks,
         }
     }
 
@@ -629,12 +638,13 @@ impl<'a> Writer<'a> {
         self.definition_symbol_nodes = c.kept_symbol_nodes + (self.symbol_nodes - c.symbol_nodes);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
+        self.definition_dash_checks = c.kept_dash_checks + (c.dash_checks_left - self.dash_checks_left);
         self.painted = c.painted;
     }
 
-    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, and
-    /// the objects counted as written with their graphic style, are given back, except those of the
-    /// definitions written since, and the images `lines` marks
+    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, the
+    /// checks of aligned dashes taken since and the objects counted as written with their graphic
+    /// style are given back, except those of the definitions written since, and the images `lines` marks
     /// are emptied (the others keep their indices). An image whose whole copy is among them is no
     /// longer written whole ([`Self::whole_images`]). The warning of [`Self::note_undistorted`] goes
     /// when no Repeater it is about is left.
@@ -643,6 +653,7 @@ impl<'a> Writer<'a> {
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
+        self.dash_checks_left = c.dash_checks_left - (self.definition_dash_checks - c.kept_dash_checks);
         self.painted = c.painted;
         if self.undistorted == 0 {
             self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);

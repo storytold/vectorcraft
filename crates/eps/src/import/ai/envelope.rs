@@ -756,17 +756,29 @@ pub(crate) fn aligns_dashes(appearance: &Appearance) -> bool {
 /// ([`dashed_stroke`], before `look` is made) and leave the look, and without a look.
 pub(crate) fn dashed_type_opens_live(doc: &Document, text: &Node, look: impl FnOnce() -> Option<Node>) -> Option<bool> {
     let stroke = dashed_stroke(text, &text.appearance)?;
-    let (mut live, mut drawn) = (text.clone(), look()?);
+    Some(opens_as_look(doc, text, look()?, Some(&stroke)))
+}
+
+/// [`dashed_type_opens_live`] for a path or compound path `object`, which is compared with its look
+/// when the file's reader comes to it, however fine its dashes are and on however many strokes.
+pub(crate) fn dashed_path_opens_live(doc: &Document, object: &Node, look: Node) -> bool {
+    opens_as_look(doc, object, look, None)
+}
+
+/// Does `object` of `doc` draw as `drawn`, the look a file has for it, without the effects of the
+/// look ([`warped_alike`] with `weighed`)?
+fn opens_as_look(doc: &Document, object: &Node, mut drawn: Node, weighed: Option<&WeighedStroke>) -> bool {
+    let mut live = object.clone();
     strip_effects(&mut drawn);
     for n in [&mut live, &mut drawn] {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
-        // The file writes the opacity mask on the type, not on its look.
+        // The file writes the opacity mask on the object, not on its look.
         if n.extras().mask.is_some() {
             n.extras_mut().mask = None;
         }
     }
     let shared = Shared { patterns: &doc.patterns, images: &doc.images };
-    Some(warped_alike(&live, &drawn, Some(&stroke), NodeId(u64::MAX), &shared, &[], &mut Spent::default()))
+    warped_alike(&live, &drawn, weighed, NodeId(u64::MAX), &shared, &[], &mut Spent::default())
 }
 
 /// Take the effects off `n`, off its fills and strokes and off what is in it.

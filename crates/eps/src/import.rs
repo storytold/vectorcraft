@@ -107,7 +107,7 @@ pub(crate) use ai::{
     read_parsed_style, read_style_list, symbol_art_member, turn_brush_art_over, warp_number,
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
-pub(crate) use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_type_opens_live};
+pub(crate) use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
 pub(crate) use ate::{
     MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_SPACING_NUMBER, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, STRAIGHT_TURN,
     record_version, spacing_share, turn_under,

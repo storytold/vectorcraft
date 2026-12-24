@@ -1491,7 +1491,8 @@ fn image_warps(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
 /// Does `object` with `appearance` (an image's Warp, or a stroke with dashes aligned to corners or
 /// one centered width array) draw as `look`, its drawn look, compared over all that it draws,
 /// effects included ([`crate::import::ai::envelope::warped_alike`]), on `layer`, a layer id no
-/// other node has? Both are drawn shown, opaque and in the Normal mode; a hidden look is drawn with
+/// other node has? Both are drawn shown, opaque, in the Normal mode and without the object's opacity
+/// mask, which a file holds on the object and not on its look; a hidden look is drawn with
 /// every object in it shown, as the hidden object's look holds them. The differences of an object
 /// with a centered width array are weighed against its stroke `varied`. Unless the look is on `%_`
 /// lines itself (`hidden`), the copies in it that are on `%_` lines (`hidden_ids`) are left out, but
@@ -1517,6 +1518,10 @@ fn look_alike(
     }
     if !plain.visible {
         show_members(&mut plain);
+    }
+    // The object's opacity mask is the live object's too, so neither is drawn with it.
+    if live.extras().mask.is_some() {
+        (live.extras_mut().mask, plain.extras_mut().mask) = (None, None);
     }
     for n in [&mut live, &mut plain] {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);

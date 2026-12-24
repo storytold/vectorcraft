@@ -293,8 +293,8 @@ private editing data. VectorCraft:
   is written without or that a stroke has other settings for, gradients, patterns, dashes, arrowheads, width profiles
   and alignments inside or outside the path on brushed strokes, dashes aligned to corners (`BSDashAdj`) that are
   on several strokes, on a hidden stroke alone, on a frame of a thread, too fine to compare with the outlines, of five
-  or more than six lengths, beside a brushed stroke, shadow, glow or feather, in version 14 data or past 256 such type
-  objects, Warps, gradients on strokes in version 14 data, and gradients that are freeform or contour gradients, have no
+  or more than six lengths, beside a brushed stroke, shadow, glow or feather, in version 14 data or past 256 objects
+  with such dashes, paths among them, Warps, gradients on strokes in version 14 data, and gradients that are freeform or contour gradients, have no
   stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke, lie at more
   than one place, are moved by an effect or are hidden and placed by hand among them) or that has
   attributes the text document leaves out (underlines and a painted type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
@@ -309,7 +309,14 @@ private editing data. VectorCraft:
   blending mode of each of its fills and strokes, in
   an art style when they are solid colors, or solid colors and one gradient fill that is shown, without brushes or
   effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
-  stack with a gradient fill also needs an outline that the object's effects don't leave empty. Other
+  stack with a gradient fill also needs an outline that the object's effects don't leave empty. A path or compound
+  path keeps a stroke of dashes aligned to corners and path ends (`BSDashAdj`), alone or in such a stack, with its
+  variable-width profile, in an art style of the same kind. VectorCraft opens it with that stroke only where it draws
+  as its drawn look, for up to 256 paths and type objects in all in a file; the save makes the same comparison and
+  keeps the same count, and writes the stroke as its filled outline, with a warning, on an object that would not open
+  so: with a brushed stroke, shadow, glow or feather beside it, an arrowhead, overprint, a gradient, a pattern or an
+  alignment inside or outside the path on it, a list of five or more than six lengths, in version 14 data, or past the
+  256. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
   clipping paths, those on a large canvas, and an object with one shown fill or stroke that type wraps around are written
   with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and

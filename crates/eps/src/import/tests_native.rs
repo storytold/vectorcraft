@@ -11375,6 +11375,21 @@ fn dashes_aligned_to_corners_that_draw_as_the_look_come_in_live() {
     assert!(!notes.iter().any(|w| w.contains("drawn look")), "{notes:?}");
 }
 
+/// A file holds an object's opacity mask on the object, after its drawn look, which has none: the path
+/// is compared with the look without the mask, and comes in with its stroke and its mask.
+#[test]
+fn dashes_aligned_to_corners_under_an_opacity_mask_come_in_live() {
+    let own = "%_0 0 0 1 0 0 0 XA\n%_2 w\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_S\n";
+    let art: String = symbol_square(0.0, 0.0, 50.0, 90.0).replace("0 1 1 0 1 0 0 Xa", "1 g").lines().map(|l| format!("%_{l}\n")).collect();
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n");
+    let one = format!("u\n{}\nU\n9 () XW\n{own}{mask}1 (Dashed) XW\n", aligned_dash_look(true));
+    let (d, notes) = crate::ai_alone(&private(&native(&(aligned_dash_style() + &layer("Art", true, &one))))).unwrap();
+    assert_eq!(dashed_paths(&d), [true], "{notes:?}");
+    let mut masked = 0;
+    d.walk(|n| masked += usize::from(n.extras().mask.is_some() && matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(masked, 1, "{notes:?}");
+}
+
 /// Where the look draws the dashes elsewhere (here, not fitted), the path keeps its drawn look.
 #[test]
 fn dashes_aligned_to_corners_that_draw_apart_from_the_look_keep_it() {
