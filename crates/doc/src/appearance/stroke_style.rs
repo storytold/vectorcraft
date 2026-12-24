@@ -46,6 +46,12 @@ impl Dash {
     pub fn is_dashed(&self) -> bool {
         self.pattern.iter().all(|v| v.is_finite() && *v >= 0.0) && self.pattern.iter().any(|v| *v > 0.0)
     }
+    /// Whether the canvas draws the dashes ([`Self::is_dashed`]): it draws the line solid when all of
+    /// them are too short ([`crate::stroke_geometry::MIN_DASH_ENTRY`]), also where a placement
+    /// enlarges it.
+    pub fn is_drawn(&self) -> bool {
+        self.is_dashed() && self.pattern.iter().any(|v| *v > crate::stroke_geometry::MIN_DASH_ENTRY)
+    }
     /// Scale the dash and gap lengths and the offset by `s`.
     pub fn scale(&mut self, s: f64) {
         self.pattern.iter_mut().for_each(|v| *v *= s);

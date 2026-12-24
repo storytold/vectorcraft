@@ -11,7 +11,7 @@
 use std::cell::{OnceCell, RefCell};
 
 use crate::image_quad::max_stretch;
-use crate::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
+use crate::{Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer};
 use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_boolean, try_unite_all};
@@ -334,7 +334,9 @@ pub(super) fn enlarged(path: &BezPath, st: &StrokeLayer, placed: Affine) -> Opti
         if least > weight && raised.is_finite() { raised } else { scale }
     };
     let arrow_scale = (head(false, st.arrow_scale.0), head(true, st.arrow_scale.1));
-    let mut st = StrokeLayer { width: st.width * k, arrow_scale, ..st.clone() };
+    // Dashes too short to draw at their own size stay a solid line.
+    let dash = st.dash.clone().filter(Dash::is_drawn);
+    let mut st = StrokeLayer { width: st.width * k, arrow_scale, dash, ..st.clone() };
     if let Some(dash) = &mut st.dash {
         dash.scale(k);
     }

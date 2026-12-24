@@ -271,31 +271,79 @@ fn a_symbol_with_far_art_in_a_tile_is_drawn_where_its_art_is() {
     }
 }
 
-/// The Compression settings resample an image in a pattern written as tile instances for its size
-/// under the pattern's transform: half an inch here, at 150 ppi.
-#[test]
-fn an_image_in_tile_instances_is_resampled_for_its_placed_size() {
+/// An image of 600 × 600 gray pixels, one inch large, whose file `d` takes as "pic".
+fn gray_inch(d: &mut Document) -> Node {
     use image::ImageEncoder;
     let gray: Vec<u8> = (0..600u32 * 600).map(|i| ((i % 600 + i / 600) % 200) as u8).collect();
     let mut png = vec![];
     image::codecs::png::PngEncoder::new(&mut png).write_image(&gray, 600, 600, image::ExtendedColorType::L8).unwrap();
-    let mut d = Document::new(36.0, 36.0);
     d.images.insert("pic".into(), ImageBlob::png(png));
     let xf = Affine::scale(72.0 / 600.0);
     let im = ImageObject { key: "pic".into(), width: 600, height: 600, xf, link: None, placement: Default::default(), pixels: None };
-    let mut pic = PatternDef::new("Pic", vec![Arc::new(Node::new(NodeId(0), NodeKind::Image(Box::new(im))))]);
+    Node::new(NodeId(0), NodeKind::Image(Box::new(im)))
+}
+
+/// The widths in pixels of the images in the PDF of `d` with gray images resampled to 150 ppi.
+fn widths_at_150_ppi(d: &Document) -> Vec<String> {
+    let mut settings: PdfSettings =
+        serde_json::from_value(serde_json::json!({"compression": {"gray": {"downsample": "bicubic", "ppi": 150}}})).unwrap();
+    settings.compression.compress_text = false;
+    let out = export_with_report(d, &PdfOptions { settings, ..Default::default() }).unwrap().bytes;
+    let text = String::from_utf8_lossy(&out);
+    text.split("/Width ").skip(1).map(|t| t.chars().take_while(char::is_ascii_digit).collect()).collect()
+}
+
+/// The Compression settings resample an image in a pattern written as tile instances for its size
+/// under the pattern's transform: half an inch here, at 150 ppi.
+#[test]
+fn an_image_in_tile_instances_is_resampled_for_its_placed_size() {
+    let mut d = Document::new(36.0, 36.0);
+    let image = gray_inch(&mut d);
+    let mut pic = PatternDef::new("Pic", vec![Arc::new(image)]);
     pic.tile = Rect::new(0.0, 0.0, 72.0, 72.0);
     d.patterns.push(pic);
     // A placement past the PDF number limits, a whole number of 36 pt tiles away.
     let xf = Affine::translate((3.6e9, 0.0)) * Affine::scale(0.5);
     add(&mut d, filled(Rect::new(0.0, 0.0, 36.0, 36.0), Paint::Pattern { pattern: "Pic".into(), xf }));
-    let mut settings: PdfSettings =
-        serde_json::from_value(serde_json::json!({"compression": {"gray": {"downsample": "bicubic", "ppi": 150}}})).unwrap();
-    settings.compression.compress_text = false;
-    let out = export_with_report(&d, &PdfOptions { settings, ..Default::default() }).unwrap().bytes;
-    let text = String::from_utf8_lossy(&out);
-    let widths: Vec<&str> = text.split("/Width ").skip(1).map(|t| t.split(|c: char| !c.is_ascii_digit()).next().unwrap()).collect();
-    assert_eq!(widths, ["75"]);
+    assert_eq!(widths_at_150_ppi(&d), ["75"]);
+}
+
+/// They resample an image in a linked file for its size in the frame the file is placed in: half an
+/// inch here, on the page and in a tile that is drawn twice as large.
+#[test]
+fn an_image_in_a_linked_file_is_resampled_for_its_placed_size() {
+    use vectorcraft_doc::{LinkInfo, PlacedDocument, placed_document};
+    let page = Rect::new(0.0, 0.0, 36.0, 36.0);
+    for (key, side, scale) in [("scaled-file", 36.0, 1.0), ("scaled-file-in-a-tile", 18.0, 2.0)] {
+        let mut source = Document::new(72.0, 72.0);
+        let art = Node::group(NodeId(0), vec![Arc::new(gray_inch(&mut source))]);
+        let placed = PlacedDocument {
+            link: LinkInfo::new("/art/placed.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: placed_document::PageBox::Crop,
+            width: side,
+            height: side,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![]);
+        placed_document::prime(&placed, blob.bytes.clone(), (source, art, Rect::new(0.0, 0.0, 72.0, 72.0)));
+        let mut d = Document::new(36.0, 36.0);
+        d.images.insert(placed.key.clone(), blob);
+        let file = Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed)));
+        if scale == 1.0 {
+            add(&mut d, file);
+        } else {
+            let mut def = PatternDef::new("File", vec![Arc::new(file)]);
+            def.tile = Rect::new(0.0, 0.0, side, side);
+            d.patterns.push(def);
+            // A placement past the PDF number limits, a whole number of 36 pt tiles away.
+            let xf = Affine::translate((3.6e9, 0.0)) * Affine::scale(scale);
+            add(&mut d, filled(page, Paint::Pattern { pattern: "File".into(), xf }));
+        }
+        assert_eq!(widths_at_150_ppi(&d), ["75"], "{key}");
+    }
 }
 
 /// A 40 × 40 document filled with a pattern of `art` in a tile that is 40 pt large on the page at

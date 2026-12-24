@@ -90,7 +90,7 @@ fn draws_art(n: &Node) -> bool {
 }
 
 fn transparent_gradient(p: &Paint) -> bool {
-    matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 1.0))
+    vectorcraft_doc::coverage::paint_shows_below(p)
 }
 
 fn transparent_run(r: &vectorcraft_doc::TextRun) -> bool {
@@ -865,7 +865,8 @@ impl<'s, 'a> Search<'s, 'a> {
         let expanded = form != Tiles::Cell;
         self.named(std::ptr::from_ref(def).addr(), at, Some(form), |search| {
             search.pattern_depth += u32::from(!expanded);
-            let found = def.art.iter().any(|art| {
+            // Hidden objects of a tile are not written.
+            let found = def.art.iter().filter(|art| art.visible).any(|art| {
                 // Each object of a tile is drawn about its own origin, whatever origin the art around
                 // the tile is rebased to: its pattern paints keep their transforms unless it is moved.
                 let origin = tile_origin(def.tile, art, &search.ex.symbols);
@@ -875,7 +876,7 @@ impl<'s, 'a> Search<'s, 'a> {
                 // searched as it is drawn there.
                 let moved = (!expanded && origin != Vec2::ZERO).then(|| drawn_about(Node::clone(art), origin));
                 let page = (!expanded).then_some(TILE_PAGE);
-                search.with_origin(origin, |search| !search.charge(art) || search.root(moved.as_ref().unwrap_or(art), page, at))
+                search.with_origin(origin, |search| !search.charge(art) || search.node(moved.as_ref().unwrap_or(art), page, at))
             });
             search.pattern_depth -= u32::from(!expanded);
             found

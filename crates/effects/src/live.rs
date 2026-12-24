@@ -14,7 +14,8 @@ use vectorcraft_doc::live::{self, Hooks, Outliner};
 use vectorcraft_doc::placed_document::rebase_materialized_art;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use crate::{bake_appearance, bake_type_appearance, outline_text};
+use crate::bake::bake_appearance_for_effects;
+use crate::{bake_appearance, bake_type_appearance, clipping_text_runs, outline_text, separate_clipping_text_paint};
 
 /// The text outliner live evaluation uses: type as its glyph outlines, one path per run in the
 /// run's paint ([`outline_text`]).
@@ -62,6 +63,13 @@ pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
     }
 }
 
+/// Clip group or clipping layer `n` with what its clipping type paints as art of its own, before an
+/// envelope bends it ([`Hooks::separate_clip`]). The type stays type, so its effects reshape the
+/// region and the paint alike.
+pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
+    separate_clipping_text_paint(n, true)
+}
+
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
 /// document, symbol instances and pattern tiles stay as they are).
 fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
@@ -79,11 +87,53 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);
     f(Hooks {
         outline: Some(&outline),
+        outline_clip: Some(&clipping_text_runs),
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&bake_clip_appearance),
+        separate_clip: Some(&separate_type_paint),
+        separate_clip_paint: Some(&crate::reshape::separate_clip),
         pattern: Some(&tiles),
         symbols: doc,
+        ..Default::default()
+    })
+}
+
+/// Run `f` with the hooks for what an envelope bends with its art, when effects are then applied to
+/// that art: strokes, geometry effects and pattern tiles, as [`with_hooks`] gives them, except that
+/// a stroke with a gradient along or across it stays a stroke ([`bake_appearance_for_effects`]).
+/// What a clipping path paints is taken out of it first, so its region keeps its shape. `doc` gives
+/// the patterns and the swatches that live-effect plug-ins name (without one, pattern fills stay as
+/// they are).
+///
+/// Nothing is baked once `reserve` refuses, nor for art whose shapes something else takes
+/// ([`crate::reshape::PathShapes`]). When the caller requires complete outlines
+/// ([`crate::try_live_outlines`]), a stroke too complex to outline in art that does not draw stays a
+/// stroke and is not reported ([`crate::HiddenArt`]). While strokes are marked for the effects of a
+/// symbol instance's fill and stroke, pattern fills stay as they are, so that each takes those
+/// effects as one fill.
+pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn Fn(usize) -> bool>, f: impl FnOnce(Hooks) -> R) -> R {
+    // Envelopes map type from its glyphs here too, without an engine session.
+    vectorcraft_text::register_envelope_ink();
+    let open = || !crate::reshape::PathShapes::on() && reserve.is_none_or(|reserve| reserve(0));
+    let bake = |bake: &dyn Fn() -> Option<Node>| open().then(|| crate::HiddenArt::bake(bake)).flatten();
+    let appearance = |n: &Node| bake(&|| bake_appearance_for_effects(doc, n));
+    let type_appearance = |n: &Node| bake(&|| bake_type_appearance(doc, n));
+    let clip_appearance = |n: &Node| bake(&|| bake_clip_appearance(n));
+    let separate_clip_paint = |n: &Node| bake(&|| crate::reshape::separate_clip(n));
+    let tiles = |name: &str, xf: Affine, region: Rect| {
+        if !open() {
+            return None;
+        }
+        doc?.pattern(name)?.instances_in_for_warp(xf, region)
+    };
+    f(Hooks {
+        appearance: Some(&appearance),
+        type_appearance: Some(&type_appearance),
+        clip_appearance: Some(&clip_appearance),
+        separate_clip_paint: Some(&separate_clip_paint),
+        pattern: if crate::reshape::marks_strokes() { None } else { Some(&tiles) },
+        enter_hidden: Some(&|| Box::new(crate::HiddenArt::enter())),
         ..Default::default()
     })
 }
@@ -146,30 +196,40 @@ pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
 /// pattern's tile that scales it): the distorted images in it are cut as finely on the page as
 /// ones placed directly.
 pub fn expand_live_deep_placed(doc: &Document, n: &Node, placed: Affine) -> Node {
-    for_page(placed, |density| with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { density, ..h })))
+    for_page(placed, 1, |density| with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { density, ..h })))
 }
 
 /// [`expand_live_deep_placed`], with the groups that hold the copies of distorted Repeaters marked
 /// ([`vectorcraft_doc::NodeExtras::repeater_copies`]).
 pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node, placed: Affine) -> Node {
-    for_page(placed, |density| with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, density, ..h })))
+    for_page(placed, 1, |density| {
+        with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, density, ..h }))
+    })
 }
 
 /// The art `expand` makes, with images cut as finely as art drawn on the page under `placed` needs.
-/// When that many pieces do not fit the budget of an evaluation, which then leaves art out, the
-/// images are cut as in art of its own size instead, where that leaves nothing out. A budget the
-/// caller set is then charged for that art only.
-fn for_page(placed: Affine, expand: impl Fn(Option<Density>) -> Node) -> Node {
+/// When that many pieces do not fit the budget of an evaluation, which then leaves art out, or the art
+/// takes more than one part in `share` of what is left of a budget the caller set, the images are cut
+/// as in art of its own size instead. That budget is then charged for that art only. Where it leaves
+/// nothing out, what the finer cut left out is not counted ([`live::generation_refusals`]).
+fn for_page(placed: Affine, share: usize, expand: impl Fn(Option<Density>) -> Node) -> Node {
     let density = Density::page_at(max_stretch(placed));
     let (before, left) = (live::generation_refusals(), live::generation_left());
     let art = expand(Some(density));
+    if density.tolerance >= Density::PAGE.tolerance {
+        return art;
+    }
     let refused = live::generation_refusals();
-    if refused == before || density.tolerance >= Density::PAGE.tolerance {
+    let (all, after) = (left.unwrap_or(0), live::generation_left().unwrap_or(0));
+    if refused == before && after >= all - all / share {
         return art;
     }
     live::restore_generation(left);
     let coarse = expand(Some(Density::PAGE));
-    if live::generation_refusals() == refused { coarse } else { art }
+    if live::generation_refusals() == refused {
+        live::forget_generation_refusals(before);
+    }
+    coarse
 }
 
 /// Recursively evaluate live objects for drawing, checking only drawn appearance when outlines must be complete.
@@ -178,17 +238,297 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
 }
 
 /// Evaluate live objects for a writer that draws mounted placements rebased to `origin`, under
-/// `placed` as [`expand_live_deep_placed`] does.
+/// `placed` as [`expand_live_deep_placed`] does. Images cut finely leave three quarters of the budget
+/// around the caller, which the writer charges for the mounted placements when it draws them.
 pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2, placed: Affine) -> Node {
-    for_page(placed, |density| with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { density, ..h })))
+    for_page(placed, 4, |density| with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { density, ..h })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::shapes;
+    use craft_geom::{Point, shapes};
+    use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
-    use vectorcraft_doc::{Appearance, ImageObject, NodeId, PatternDef, Symbol};
+    use vectorcraft_doc::{Appearance, CharStyle, ImageObject, NodeId, PatternDef, Symbol, TextKind, TextObject};
+
+    /// `n` bent by an arc envelope whose contents span the same box whatever `n` is.
+    fn bent(doc: &Document, n: Node, options: EnvelopeOptions) -> Node {
+        (*expanded_live_group(Some(doc), &enveloped(n, options)).children().unwrap()[1]).clone()
+    }
+
+    /// The envelope of [`bent`]: a frame, then `n`.
+    fn enveloped(n: Node, options: EnvelopeOptions) -> Node {
+        let frame = shapes::rectangle(Rect::new(-20.0, -20.0, 60.0, 60.0));
+        let frame = Node::path(NodeId(900), frame, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        Node::new(
+            NodeId(901),
+            NodeKind::Envelope {
+                content: vec![Arc::new(frame), Arc::new(n)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 40.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options,
+                fidelity: 50.0,
+                editing: false,
+            },
+        )
+    }
+
+    /// Area type "H" with a red fill, a black stroke and a yellow frame.
+    fn painted_type() -> Node {
+        let solid = |r, g, b| Paint::solid(Color::rgb(r, g, b));
+        let mut text = TextObject::point(Point::ZERO, "H", CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(2.0, 2.0, 38.0, 38.0)) };
+        let style = &mut text.runs[0].style;
+        style.fill = solid(1.0, 0.0, 0.0);
+        (style.stroke, style.stroke_width) = (solid(0.0, 0.0, 0.0), 1.0);
+        text.type_path_paint = Some(Box::new(Appearance::basic(solid(1.0, 1.0, 0.0), Paint::None, 0.0)));
+        Node::new(NodeId(10), NodeKind::Text(Box::new(text)))
+    }
+
+    fn unpainted(mut text: Node) -> Node {
+        crate::reshape::clear_clipping_text_paint(&mut text);
+        text
+    }
+
+    fn square(id: u64, look: Appearance) -> Node {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(5.0, 5.0, 30.0, 30.0)), look)
+    }
+
+    /// `clip` clipping a black square that covers it.
+    fn clipping(clip: Node) -> Node {
+        let shown = Node::path(
+            NodeId(20),
+            shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        Node::new(NodeId(21), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true })
+    }
+
+    fn paths(n: &Node) -> Vec<craft_geom::PathData> {
+        let mut out = vec![];
+        n.walk(&mut |c| {
+            if let NodeKind::Path { path, .. } = &c.kind {
+                out.push(path.clone());
+            }
+        });
+        out
+    }
+
+    /// Whether any object in `n` has a pattern fill, and whether any has a stroke that paints.
+    fn unbent_paint(n: &Node) -> (bool, bool) {
+        let (mut pattern, mut stroke) = (false, false);
+        n.walk(&mut |c| {
+            for item in &c.appearance.items {
+                pattern |= matches!(item.paint(), Paint::Pattern { .. });
+                stroke |= matches!(item, vectorcraft_doc::AppearanceItem::Stroke(s) if !s.paint.is_none());
+            }
+        });
+        (pattern, stroke)
+    }
+
+    fn doc_with_tiles() -> Document {
+        let mut doc = Document::new(100.0, 100.0);
+        let art =
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 3.0, 3.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut pattern = PatternDef::new("Tiles", vec![Arc::new(art)]);
+        pattern.tile = Rect::new(0.0, 0.0, 5.0, 5.0);
+        doc.patterns.push(pattern);
+        doc
+    }
+
+    #[test]
+    fn envelopes_bend_the_pattern_fill_and_stroke_of_a_clipping_path() {
+        let doc = doc_with_tiles();
+        let tiles = || vectorcraft_doc::pattern::pattern_paint("Tiles");
+        let line = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+        let look = Appearance::basic(tiles(), line(), 4.0);
+        let mut fill_only = look.clone();
+        fill_only.items.truncate(1);
+        let fill = paths(&bent(&doc, square(10, fill_only), options));
+        let stroke = paths(&bent(&doc, square(10, Appearance::basic(Paint::None, line(), 4.0)), options));
+        let region = bent(&doc, square(10, Appearance::default()), options).geometric_bounds().unwrap();
+        assert!(fill.len() > 2 && !stroke.is_empty());
+
+        let mut marked = square(10, look.clone());
+        marked.set_clipping_path(true);
+        // The pieces that geometry effects on a clipping path's fill and stroke leave.
+        let piece = |item: usize| {
+            let mut one = look.clone();
+            one.items = vec![look.items[item].clone()];
+            Arc::new(square(10, one))
+        };
+        let mut pieces = Node::group(NodeId(10), vec![piece(0), piece(1)]);
+        pieces.extras_mut().clip_pieces = true;
+        let mut layer = Node::layer(NodeId(22), "Clipping layer", vectorcraft_doc::LayerColor::Preset(0));
+        *layer.children_mut().unwrap() = clipping(square(10, look.clone())).children().unwrap().clone();
+        layer.set_clips(true);
+        for source in [clipping(square(10, look.clone())), clipping(marked), clipping(pieces), layer] {
+            let art = bent(&doc, source, options);
+            assert!(!art.clips(), "the stroke paints outside the clip");
+            let [inner, over] = art.children().unwrap().as_slice() else { panic!("the clip group and the stroke: {art:?}") };
+            let [clip, behind, _shown] = inner.children().unwrap().as_slice() else { panic!("the region, the tiles and the art: {inner:?}") };
+            assert!(inner.clips() && clip.is_clipping_path() && !crate::clip_paints(clip));
+            let clipped = clip.geometric_bounds().unwrap();
+            assert!((clipped.x0 - region.x0).abs() < 0.01 && (clipped.y1 - region.y1).abs() < 0.01, "{clipped:?} {region:?}");
+            assert_eq!(paths(behind), fill, "the tiles bend as those of a path that does not clip");
+            assert_eq!(paths(over), stroke, "the stroke bends as that of a path that does not clip");
+        }
+
+        let mut compound = Node::new(
+            NodeId(11),
+            NodeKind::Compound { children: vec![Arc::new(square(10, Appearance::default()))], rule: craft_geom::FillRule::EvenOdd },
+        );
+        compound.appearance = look.clone().into();
+        assert_eq!(unbent_paint(&bent(&doc, clipping(compound), options)), (false, false));
+
+        // The tiles follow Distort Pattern Fills alone, and without Distort Appearance nothing is taken apart.
+        let art = bent(&doc, clipping(square(10, look.clone())), EnvelopeOptions { distort_pattern_fills: false, ..options });
+        assert_eq!(unbent_paint(&art), (true, false));
+        let art = bent(&doc, clipping(square(10, look.clone())), EnvelopeOptions { distort_appearance: false, ..options });
+        assert!(art.clips() && unbent_paint(&art) == (true, true));
+    }
+
+    #[test]
+    fn envelopes_take_only_drawn_paint_out_of_a_clipping_path() {
+        let doc = doc_with_tiles();
+        let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+        let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiles"), Paint::solid(Color::BLACK), 4.0);
+        let mut hidden = square(10, look.clone());
+        hidden.visible = false;
+        // The clipping path of `group` is still one path that holds its fill and stroke as they are.
+        let holds_its_paint = |group: &Node, paint| {
+            assert!(group.clips() && group.children().unwrap().len() == 2, "nothing is taken out: {group:?}");
+            let clip = &group.children().unwrap()[0];
+            assert!(matches!(clip.kind, NodeKind::Path { .. }), "{clip:?}");
+            assert_eq!(unbent_paint(clip), paint);
+        };
+        // A hidden clipping path paints nothing.
+        holds_its_paint(&bent(&doc, clipping(hidden), options), (true, true));
+
+        // A clip group that is a clipping path itself gives only its region.
+        let nested = bent(&doc, clipping(clipping(square(10, look))), options);
+        assert!(nested.clips());
+        holds_its_paint(&nested.children().unwrap()[0], (true, true));
+
+        // Distort Appearance does not outline a brushed stroke, so it stays on the clipping path.
+        let mut brushed = square(10, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+        brushed.appearance.stroke_mut().unwrap().brush = Some("Test brush".into());
+        holds_its_paint(&bent(&doc, clipping(brushed.clone()), options), (false, true));
+
+        // A pattern fill that bends takes the brushed stroke out too: it stays a stroke with its brush, over the clip group.
+        brushed.appearance = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiles"), Paint::solid(Color::BLACK), 4.0).into();
+        brushed.appearance.stroke_mut().unwrap().brush = Some("Test brush".into());
+        let group = bent(&doc, clipping(brushed), options);
+        let [clipped, stroke] = group.children().unwrap().as_slice() else { panic!("a clip group and its stroke: {group:?}") };
+        assert!(!group.clips() && clipped.clips(), "{group:?}");
+        assert!(matches!(stroke.kind, NodeKind::Path { .. }), "{stroke:?}");
+        assert_eq!(stroke.appearance.stroke().unwrap().brush.as_deref(), Some("Test brush"));
+    }
+
+    /// An Outline Stroke effect on a clipping path or its fill outlines the path's own stroke, 8 pt
+    /// wide here, also when that stroke is taken out to bend.
+    #[test]
+    fn envelopes_outline_the_stroke_of_a_clipping_path_in_its_fill() {
+        let doc = Document::new(100.0, 100.0);
+        let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+        let outline = vectorcraft_doc::Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true };
+        let plain = square(10, Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 8.0));
+        let mut on_fill = plain.clone();
+        on_fill.appearance.items[0].effects_mut().push(outline.clone());
+        let mut on_path = plain;
+        on_path.appearance.effects.push(outline);
+        for (what, clip) in [("the fill", on_fill), ("the path", on_path)] {
+            let art = bent(&doc, clipping(clip), options);
+            let [inner, _stroke] = art.children().unwrap().as_slice() else { panic!("{what}: the clip group and the stroke: {art:?}") };
+            let [region, fill, _shown] = inner.children().unwrap().as_slice() else { panic!("{what}: the region, the fill and the art: {inner:?}") };
+            let (region, fill) = (region.geometric_bounds().unwrap(), fill.geometric_bounds().unwrap());
+            assert!((region.width() - fill.width()).abs() < 1.0, "{what}: the fill reaches the edge of its region: {fill:?} {region:?}");
+        }
+    }
+
+    /// An envelope around a clip group whose clipping path, `clip`, has an opacity mask that holds
+    /// another such clip group, `depth` clip groups in all.
+    fn nested_through_masks(clip: &Node, depth: usize) -> Node {
+        let art = square(40, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        let mask = |art| Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
+        let nested = (0..depth).fold(art, |art, _| clipping(clip.clone().with_mask(mask(art))));
+        enveloped(nested, EnvelopeOptions { distort_appearance: true, ..Default::default() })
+    }
+
+    /// The copies of a mask that taking apart `clip` makes count as generated objects, so masks
+    /// nested in masks are refused before all of their copies are mapped.
+    fn assert_nested_masks_are_charged(clip: &Node, expand: &dyn Fn(&Node) -> Node) {
+        let within = |limit, envelope: &Node| {
+            live::with_generation_budget(limit, || {
+                let refusals = live::generation_refusals();
+                (expand(envelope), live::generation_refusals() - refusals)
+            })
+        };
+        let one = nested_through_masks(clip, 1);
+        let (art, refusals) = within(200, &one);
+        assert_eq!((art.children().unwrap().len(), refusals), (2, 0));
+        assert_eq!(art, expand(&one), "a mask within the budget maps as without one");
+
+        // Each level at least doubles the copies of the levels inside it.
+        let deep = nested_through_masks(clip, 6);
+        assert!(deep.count_with_masks() < 30);
+        let (art, refusals) = within(200, &deep);
+        assert!(refusals > 0 && art.children().unwrap().is_empty(), "the copies do not fit: {refusals}");
+    }
+
+    #[test]
+    fn envelopes_charge_the_masks_of_separated_clipping_paths() {
+        let doc = Document::new(100.0, 100.0);
+        let clip = square(10, Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::WHITE), 4.0));
+        assert_nested_masks_are_charged(&clip, &|n| expanded_live_group(Some(&doc), n));
+        // The placement budget pays for each copy once, when it is mapped.
+        let one = nested_through_masks(&clip, 1);
+        let (art, _) = expanded_live_group_bounded(Some(&doc), &one, 200).unwrap();
+        assert_eq!(art, expanded_live_group(Some(&doc), &one));
+    }
+
+    /// An enabled opacity mask draws its root also when that is hidden, so the root's stroke and
+    /// pattern fill bend as those of a visible root, for a caller that evaluates only drawn appearance too.
+    #[test]
+    fn envelopes_bend_the_hidden_root_of_an_opacity_mask() {
+        let doc = doc_with_tiles();
+        let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+        let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiles"), Paint::solid(Color::WHITE), 4.0);
+        let bake = |n: &Node| bake_appearance(Some(&doc), n);
+        let bent_mask = |visible: bool| {
+            let mask = vectorcraft_doc::OpacityMask::new(Node { visible, ..square(40, look.clone()) }, true);
+            let masked = square(10, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)).with_mask(Some(Box::new(mask)));
+            let (art, _) = expanded_live_group_charged_with(Some(&doc), &enveloped(masked, options), &bake, &mut 10_000).unwrap();
+            (*art.children().unwrap()[1].extras().mask.as_ref().unwrap().art).clone()
+        };
+        let (shown, hidden) = (bent_mask(true), bent_mask(false));
+        assert_eq!(unbent_paint(&shown), (false, false));
+        assert!(shown.visible && !hidden.visible, "the root stays hidden");
+        assert_eq!(Node { visible: true, ..hidden }, shown);
+    }
+
+    /// Live art in an opacity mask that makes more objects than live evaluation takes stays as it is,
+    /// and [`crate::draw_mask_art`] tells the caller.
+    #[test]
+    fn live_art_refused_in_an_opacity_mask_is_reported() {
+        let mut doc = Document::new(100.0, 100.0);
+        let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(square(50, black())), dynamic: false });
+        let clip = square(10, Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::WHITE), 4.0));
+        for (depth, fits) in [(1, true), (6, false)] {
+            let mut envelope = nested_through_masks(&clip, depth);
+            let NodeKind::Envelope { content, .. } = &mut envelope.kind else { panic!("an envelope: {envelope:?}") };
+            content.push(Arc::new(Node::new(NodeId(60), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY })));
+            let mut masked = square(70, black()).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(envelope, false))));
+
+            let drawn = live::with_generation_budget(200, || crate::draw_mask_art(&doc, &mut masked, &mut 10_000, false, &|_| true));
+
+            assert_eq!(drawn, fits, "{depth} clip groups");
+            assert_eq!(live::is_live(&masked.extras().mask.as_ref().unwrap().art), !fits, "{depth} clip groups");
+        }
+    }
 
     /// In art drawn ten times its size, the pieces of a distorted image overlap by as much on the
     /// page as those of an image placed directly, so by a tenth of it in the art, and an image in
@@ -226,12 +566,13 @@ mod tests {
     }
 
     /// Images whose pieces do not all fit an evaluation at the size on the page are cut as in art
-    /// of its own size, unless that leaves art out too.
+    /// of its own size, which leaves no more art out.
     #[test]
     fn art_too_fine_for_one_evaluation_is_cut_coarser() {
         // Art of one object for each cut whose evaluation leaves art out, and of two for the others.
         let expanded = |scale: f64, refused: &dyn Fn(Density) -> bool| {
-            let art = for_page(Affine::scale(scale), |density| {
+            let before = live::generation_refusals();
+            let cut = |density: Option<Density>| {
                 let density = density.unwrap();
                 let partial = refused(density);
                 if partial {
@@ -239,14 +580,16 @@ mod tests {
                 }
                 let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, density.min_cell)), Appearance::default());
                 Node::group(NodeId(2), (0..if partial { 1 } else { 2 }).map(|_| Arc::new(square.clone())).collect())
-            });
+            };
+            let art = for_page(Affine::scale(scale), 1, cut);
             let children = art.children().unwrap();
+            assert_eq!(live::generation_refusals() == before, children.len() == 2, "only art that is left out counts, at {scale}");
             (children.len(), children[0].geometric_bounds().unwrap().height())
         };
         let fine = |d: Density| d.tolerance < Density::PAGE.tolerance;
         assert_eq!(expanded(4.0, &|_| false), (2, 0.5), "cut for the page");
         assert_eq!(expanded(4.0, &fine), (2, 2.0), "cut as in art of its own size");
-        assert_eq!(expanded(4.0, &|_| true), (1, 0.5), "no cut fits");
+        assert_eq!(expanded(4.0, &|_| true), (1, 2.0), "no cut fits");
         assert_eq!(expanded(1.0, &|_| true), (1, 2.0), "no finer cut to give up");
     }
 
@@ -256,17 +599,35 @@ mod tests {
     fn the_coarser_cut_fits_the_budget_the_finer_one_used_up() {
         live::with_generation_budget(10, || {
             let made = |pieces: usize| {
-                let art = for_page(Affine::scale(4.0), |density| {
+                let cut = |density: Option<Density>| {
                     let pieces = if density.unwrap().tolerance < Density::PAGE.tolerance { 20 } else { pieces };
                     let kept = if live::charge_generated(pieces) { pieces } else { 1 };
                     let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
                     Node::group(NodeId(2), (0..kept).map(|_| Arc::new(square.clone())).collect())
-                });
-                art.children().unwrap().len()
+                };
+                for_page(Affine::scale(4.0), 1, cut).children().unwrap().len()
             };
             assert_eq!((made(6), live::generation_left()), (6, Some(4)));
             assert_eq!((made(5), live::generation_left()), (1, Some(0)), "neither cut fits what is left");
         });
+    }
+
+    /// A finer cut that takes more than its share of the budget around it makes way for the coarser
+    /// one, so that what is charged after it has room.
+    #[test]
+    fn the_finer_cut_takes_no_more_than_its_share_of_the_budget() {
+        for (share, fine, pieces) in [(1, 20, 20), (4, 5, 5), (4, 6, 2)] {
+            live::with_generation_budget(20, || {
+                let cut = |density: Option<Density>| {
+                    let pieces = if density.unwrap().tolerance < Density::PAGE.tolerance { fine } else { 2 };
+                    assert!(live::charge_generated(pieces));
+                    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+                    Node::group(NodeId(2), (0..pieces).map(|_| Arc::new(square.clone())).collect())
+                };
+                let art = for_page(Affine::scale(4.0), share, cut);
+                assert_eq!((art.children().unwrap().len(), live::generation_left()), (pieces, Some(20 - pieces)), "{fine} pieces of 1/{share}");
+            });
+        }
     }
 
     /// An envelope of an instance draws its symbol's art whatever the visibility of the art's
@@ -362,6 +723,74 @@ mod tests {
         assert_eq!(patterned, bent(1e-3, false).0);
         let (patterned, solid) = bent(1.0, true);
         assert!(patterned.is_empty() && solid > 0, "{patterned:?}, {solid}");
+    }
+
+    #[test]
+    fn envelopes_charge_the_masks_of_separated_clipping_type() {
+        let doc = Document::new(100.0, 100.0);
+        let clip = painted_type();
+        assert_nested_masks_are_charged(&clip, &|n| expanded_live_group(Some(&doc), n));
+        // The evaluation for effects on an envelope takes the paint apart too.
+        assert_nested_masks_are_charged(&clip, &|n| crate::reshape::evaluated(Some(&doc), n));
+        let one = nested_through_masks(&clip, 1);
+        let (art, _) = expanded_live_group_bounded(Some(&doc), &one, 1000).unwrap();
+        assert_eq!(art, expanded_live_group(Some(&doc), &one));
+    }
+
+    #[test]
+    fn envelopes_keep_what_clipping_type_paints() {
+        let doc = Document::new(100.0, 100.0);
+        let mut moved = painted_type();
+        moved.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 6.0}), visible: true });
+        for text in [painted_type(), moved] {
+            for distort_appearance in [false, true] {
+                let options = EnvelopeOptions { distort_appearance, ..Default::default() };
+                let paint = text.clip_paint();
+                let [frame, fill, stroke] = [paint.background, paint.fill, paint.stroke].map(|part| bent(&doc, part.unwrap(), options));
+                let region = crate::clip_outline(&bent(&doc, unpainted(text.clone()), options)).unwrap();
+
+                let art = bent(&doc, clipping(text.clone()), options);
+                assert!(!art.clips(), "the frame and the stroke paint outside the clip");
+                let [behind, inner, over] = art.children().unwrap().as_slice() else { panic!("the frame, the clip group and the stroke: {art:?}") };
+                let [clip, filled, _shown] = inner.children().unwrap().as_slice() else { panic!("the letters, their fill and the art: {inner:?}") };
+                assert!(inner.clips() && !crate::clip_paints(clip));
+                assert_eq!(crate::clip_outline(clip).unwrap(), region, "the letters clip without the frame");
+                assert_eq!(paths(filled), paths(clip), "the fill covers what the letters clip to");
+                assert_eq!(filled.appearance.effects, clip.appearance.effects);
+                assert_eq!((paths(behind), paths(filled), paths(over)), (paths(&frame), paths(&fill), paths(&stroke)));
+                assert!(unbent_paint(over).1, "the stroke paints along the bent letters");
+
+                // The art that an effect on the envelope reshapes has the same paint.
+                let evaluated = crate::reshape::evaluated(Some(&doc), &enveloped(clipping(text.clone()), options));
+                let art = &evaluated.children().unwrap()[1];
+                assert!(!art.clips() && art.children().unwrap().len() == 3, "{art:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn envelopes_give_type_in_a_nested_or_hidden_clipping_path_as_its_letters() {
+        let doc = Document::new(100.0, 100.0);
+        let options = EnvelopeOptions::default();
+        // The strokes of type scaled unevenly are outlined to shapes of their own.
+        let mut uneven = painted_type();
+        if let NodeKind::Text(t) = &mut uneven.kind {
+            t.xf = Affine::scale_non_uniform(1.0, 1.5);
+        }
+        for text in [painted_type(), uneven] {
+            let region = crate::clip_outline(&bent(&doc, unpainted(text.clone()), options)).unwrap();
+            let mut hidden = text.clone();
+            hidden.visible = false;
+            for clip in [clipping(text.clone()), Node::group(NodeId(30), vec![Arc::new(text)]), hidden] {
+                let source = enveloped(clipping(clip), options);
+                for art in [expanded_live_group(Some(&doc), &source), crate::reshape::evaluated(Some(&doc), &source)] {
+                    let art = &art.children().unwrap()[1];
+                    assert!(art.clips() && art.children().unwrap().len() == 2, "nothing is taken out: {art:?}");
+                    let clipped = crate::clip_outline(&art.children().unwrap()[0]).unwrap();
+                    assert_eq!(clipped, region, "the frame and the strokes are no part of the region");
+                }
+            }
+        }
     }
 
     #[test]

@@ -716,8 +716,10 @@ impl Exporter<'_> {
         // Whether this container's children knock each other out (a knockout group is written as a group).
         let knockout = n.knocks_out(self.knockout);
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
-        let (mut pushes, isolated_children) = transparency(s, n, page, container, knockout);
-        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
+        // A reader can leave out a transparency group in which nothing is painted.
+        let unpainted = self.doc.hides_open_fills() && vectorcraft_doc::open_fills::holds_only_outlines(n);
+        let (mut pushes, isolated_children) = if unpainted { (0, false) } else { transparency(s, n, page, container, knockout) };
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
         let masked = match (&n.kind, mask) {
             // The mask's image shares the pixel grid only when it has the same corners (or none).
             (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => Some(self.image_with_mask(n, im, m)),
@@ -976,9 +978,10 @@ impl Exporter<'_> {
             {
                 let local_page = transform.inverse().transform_rect_bbox(page);
                 s.push_transform(&xf(transform));
-                let outer_origin = std::mem::replace(&mut self.mounted_origin, origin);
+                let outer = (self.mounted_origin, self.tile_placement);
+                (self.mounted_origin, self.tile_placement) = (origin, self.tile_placement * transform);
                 self.node(s, &art, local_page, false);
-                self.mounted_origin = outer_origin;
+                (self.mounted_origin, self.tile_placement) = outer;
                 s.pop();
             }
         });
@@ -1082,6 +1085,9 @@ impl Exporter<'_> {
     /// Paint the shape's fill and stroke rows. Callers handle object-level effects and compositing.
     pub(super) fn shape(&mut self, s: &mut Surface, n: &Node, bp: &BezPath, r: FillRule, page: Rect) {
         let Some(path) = to_path(s, bp) else { return };
+        if n.appearance.keeps_outline() && !self.in_knockout_mask {
+            unpainted_path(s, bp, r);
+        }
         let bounds = bp.bounding_box();
         let source = n.extras().mounted_stroke_path.as_deref().filter(|(_, rebased)| rebased.elements() == bp.elements()).map(|(source, _)| source);
         for item in &n.appearance.items {
@@ -1648,7 +1654,7 @@ impl Exporter<'_> {
         }
         match &w.shape {
             WrittenShape::Stroke { width } => {
-                let dash = st.dash.as_ref().filter(|d| d.is_dashed()).map(|d| {
+                let dash = st.dash.as_ref().filter(|d| d.is_drawn()).map(|d| {
                     let mut pat: Vec<f32> = d.pattern.iter().map(|v| *v as f32).collect();
                     if pat.len() % 2 == 1 {
                         pat.extend(pat.clone());
@@ -1830,6 +1836,15 @@ fn transparency(s: &mut Surface, n: &Node, page: Rect, container: bool, knockout
         }
     }
     (pushes, isolated_children)
+}
+
+/// Write `path`, filled under `r`, without painting it ([`crate::unpainted`]).
+fn unpainted_path(s: &mut Surface, path: &BezPath, r: FillRule) {
+    let Some(clip) = to_path(s, &crate::unpainted::written(path)) else { return };
+    s.push_clip_path(&clip, &rule(r));
+    s.push_clip_path(&clip, &rule(r));
+    s.pop();
+    s.pop();
 }
 
 /// The warning for a knockout group whose elements are too many to draw through soft masks: it is
@@ -2211,11 +2226,12 @@ fn shape_is_coverage(c: &Node) -> bool {
     own && paints_opaque(c)
 }
 
-/// Whether `p` is a solid color, a gradient with opaque stops, or no paint.
+/// Whether `p` is a solid color, a gradient with opaque stops (opaque points, for a freeform one that
+/// has its own), or no paint.
 pub(super) fn opaque_paint(p: &Paint) -> bool {
     match p {
         Paint::None | Paint::Solid { .. } => true,
-        Paint::Gradient(g) => g.gradient.stops.iter().all(|s| s.opacity >= 1.0),
+        Paint::Gradient(_) => !vectorcraft_doc::coverage::paint_shows_below(p),
         _ => false,
     }
 }

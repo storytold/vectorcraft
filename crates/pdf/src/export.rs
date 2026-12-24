@@ -87,9 +87,9 @@ pub(crate) struct Exporter<'a> {
     /// While the pieces of a mesh-warped image are written: the size its pixels are resampled for
     /// ([`Exporter::warp_image_size`]).
     warp_size: Option<images::SharedSize>,
-    /// The placement of the pattern tile instance and the type being written, which places the art in
-    /// it: images are resampled, distorted images are cut and strokes are outlined for their size
-    /// under it.
+    /// The placement of the pattern tile instance, the linked file and the type being written, which
+    /// places the art in it: images are resampled, distorted images are cut and strokes are outlined
+    /// for their size under it.
     tile_placement: craft_geom::Affine,
     /// Brush definitions resolved as they are used.
     brushes: vectorcraft_brush::BrushLookup,
