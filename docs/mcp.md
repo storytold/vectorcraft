@@ -3814,9 +3814,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   it asks when the document has no profile of its color mode (leave it, assign the working space, or assign a
   profile). Each question starts on what the model's policy does, and Cancel leaves the file closed. Files opened
   together ask one at a time, each opening only after its own answer. When Color Settings change the question
-  while it is open (another working space), OK asks the new question instead of opening. `document.open` never
-  asks: `profileChoice` (`useEmbedded`, `convert`, `discard`; `leave`, `assignWorking`, `assign` with
-  `assignProfile`) states the answer, else the policy applies. The reply's `profileChoice` names the choice given
+  while it is open (another working space), OK asks the new question instead of opening. A document that had no
+  question when it was read asks too when Color Settings change before it opens so that it has one and the policies
+  would change it. `document.open` never asks: `profileChoice` (`useEmbedded`, `convert`, `discard`; `leave`,
+  `assignWorking`, `assign` with `assignProfile`) states the answer, else the policy applies. The reply's `profileChoice` names the choice given
   for the document's question, not what it did: `convert` from a profile that is not available keeps the profile,
   and a warning says the colors were not converted. Copy remembers the profiles the colors showed through (a
   document's assigned profile that was removed since counts as the working space it draws through); pasting them

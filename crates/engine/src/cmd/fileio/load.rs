@@ -1670,8 +1670,17 @@ impl ReadFile {
     }
 
     /// [`Self::question`], kept as the question asked: [`Self::answer`] takes an answer only while
-    /// the question is still the same. The app calls it when it shows the question.
+    /// the question is still the same. The app calls it when it shows the question. A document read
+    /// through without a question is asked about too, as it was decoded, once Color Settings changed
+    /// so that they ask one and its policies can do otherwise with the document. A template asks none.
     pub fn ask(&mut self) -> Option<crate::cmd::colormgmt::ProfileQuestion> {
+        let asks = |tagged: &TaggedDocument| {
+            let st = vectorcraft_color::cms::working_settings();
+            crate::cmd::colormgmt::ProfileQuestion::of(&tagged.doc, &st).is_some_and(|q| q.asked(&st))
+        };
+        if !self.as_template && self.choice.is_none() && self.tagged.as_ref().is_some_and(asks) {
+            self.apply_policies_again();
+        }
         self.asked = self.question();
         self.asked.clone()
     }

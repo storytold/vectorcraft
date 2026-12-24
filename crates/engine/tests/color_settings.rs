@@ -1540,7 +1540,8 @@ fn a_read_waits_for_the_profile_answer() {
 /// A document tagged with a profile, read to open or to make a new document from, opens as the
 /// policies and working spaces in force when it opens say, with their notes alone. The work of
 /// Color Settings changed since it was read is left to do again, and a canceled one still is. A
-/// document whose question was answered stays as chosen.
+/// document whose question was answered stays as chosen, and one that has a question only since the
+/// change is asked about first.
 #[test]
 fn a_read_document_follows_policies_changed_before_it_opens() {
     use vectorcraft_engine::cancel::{CancelToken, scope};
@@ -1592,6 +1593,22 @@ fn a_read_document_follows_policies_changed_before_it_opens() {
     assert!(!waiting.read_left(), "the answer stands");
     open_read(&mut s, waiting).unwrap();
     assert_eq!(doc_profiles(&s.doc().unwrap().doc).0.as_deref(), Some(cms::WIDE_GAMUT_RGB));
+
+    // Read without a question, in the file's own working space: another one asks before the policy
+    // converts anything, and the answer is followed. A template asks nothing.
+    exec(&mut s, "edit.colorSettings", json!({"rgb": cms::WIDE_GAMUT_RGB, "rgbPolicy": "convert"}));
+    let mut asked = read_for_open_asking(name, &bytes, Some(name.into()), &json!({}), false, false, true).unwrap();
+    let mut template = read_for_template(name, &bytes, Some(name), false, false, false).unwrap();
+    assert!(asked.ask().is_none() && !asked.read_left(), "read through");
+    exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB}));
+    assert_eq!(asked.ask().unwrap().working, cms::canonical_name(cms::SRGB));
+    asked.answer(ProfileChoice::UseEmbedded).unwrap();
+    asked.finish_read().unwrap();
+    open_read(&mut s, asked).unwrap();
+    assert_eq!(doc_profiles(&s.doc().unwrap().doc).0.as_deref(), Some(cms::WIDE_GAMUT_RGB));
+    assert!(template.ask().is_none() && template.read_left());
+    open_read(&mut s, template).unwrap();
+    assert_eq!(doc_profiles(&s.doc().unwrap().doc).0, None, "converted");
 }
 
 /// An answer is taken only while the question it answers stands: once Color Settings change the
