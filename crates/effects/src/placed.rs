@@ -10,7 +10,7 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Effect, Node, NodeId, NodeKind, Scaling, SymbolBoxes, symbol_overrides};
 
 use crate::OutlineHook;
-use crate::reshape::{SymbolNodes, instance_as_art};
+use crate::reshape::{SymbolNodes, instance_as_art, reserve_slices};
 
 /// The largest absolute row sum of the placement's linear part bounds effect reach along both
 /// document axes. For axis-aligned scales, reflections and quarter turns, it equals the larger axis scale.
@@ -243,10 +243,23 @@ fn members_as_art(
 }
 
 /// The art symbol instance `n` draws, with its transparency, opacity mask and raster effects;
-/// `None` for other objects and for an instance of a symbol the document doesn't hold.
+/// `None` for other objects and for an instance of a symbol the document doesn't hold. In bounded
+/// placement ([`vectorcraft_doc::live::with_placement_work`]), the symbol's art and the pieces its
+/// 9-slice guides can cut it into are reserved before they are made. `None` when they do not fit.
 fn drawn_instance(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
-    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    let art = symbol_overrides::instance_art(&symbols.symbol(symbol)?.art, n);
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
+    let source = &symbols.symbol(symbol)?.art;
+    let mut count = 0;
+    if !vectorcraft_doc::live::reserve_placement_work(|| {
+        count = source.count_with_masks();
+        count
+    }) {
+        return None;
+    }
+    let art = symbol_overrides::instance_art(source, n);
+    if !reserve_slices(symbols.document(), symbol, *xf, &art, count) {
+        return None;
+    }
     instance_as_art(Some(symbols.document()), n, Some(&art))
 }
 
@@ -372,5 +385,36 @@ mod mask_tests {
         let (mut short, mut left) = (source.clone(), made - 1);
         assert!(!draw_mask_art(&doc, &mut short, &mut left, false, &|_| true));
         assert_eq!((objects(&short), left), (objects(&source) + made / 3 * 2, 0), "the last mask stays as it is");
+    }
+
+    /// In bounded placement, an instance in a placed file is drawn only when its symbol's art and the
+    /// pieces that 9-slice guides cut the art into fit in the limit.
+    #[test]
+    fn art_of_an_instance_in_a_file_is_reserved_before_it_is_made() {
+        use vectorcraft_doc::color::{Gradient, GradientPaint, Paint};
+        let xf = Affine::scale_non_uniform(2.0, 1.0);
+        for (guides, limit, fits) in [(false, 100, false), (false, 500, true), (true, 500, false), (true, 65_536, true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            // The guides cut a square with a gradient into nine clip groups.
+            let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+            let mut member = square(11);
+            member.appearance = Appearance::basic(gradient, Paint::None, 0.0).into();
+            let member = Arc::new(member);
+            let many = Node::group(NodeId(10), vec![member; 120]);
+            assert_eq!(many.count_with_masks(), 121);
+            doc.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+            doc.set_symbol_nine_slice("Many", guides.then(vectorcraft_doc::SymbolNineSlice::default));
+            if guides {
+                let most = doc.symbol_slice_map("Many", xf).unwrap().most_placed(&doc.symbols[0].art, &doc);
+                assert!((501..65_536).contains(&most), "{most} pieces");
+            }
+            let instance = Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Many".into(), xf });
+            let (mut left, mut drawn) = (limit, false);
+            vectorcraft_doc::live::with_placement_work(&mut left, || {
+                drawn = drawn_instance(&doc.symbol_boxes(), &instance).is_some();
+                ((), 0)
+            });
+            assert_eq!(drawn, fits, "guides: {guides}, limit: {limit}, {left} left");
+        }
     }
 }

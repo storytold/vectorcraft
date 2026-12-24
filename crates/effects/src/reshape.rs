@@ -1132,6 +1132,21 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, symbol: &vectorcraft_doc::Sy
     Some(graphic)
 }
 
+/// Reserve, in bounded placement ([`vectorcraft_doc::live::with_placement_work`]), the most objects
+/// that the 9-slice guides of `symbol` can cut `art` into when an instance places it by `xf`, less
+/// the `source` objects of the art that the caller has reserved. `false` when they do not fit, and,
+/// with nothing reserved, when they are past [`vectorcraft_doc::MAX_SYMBOL_NODES`]: such an instance
+/// is never placed, and the art around it still is.
+pub(crate) fn reserve_slices(doc: &Document, symbol: &str, xf: Affine, art: &Node, source: usize) -> bool {
+    let mut placeable = true;
+    let fits = vectorcraft_doc::live::reserve_placement_work(|| {
+        let most = doc.symbol_slice_map(symbol, xf).map_or(0, |map| map.most_placed(art, doc));
+        placeable = most <= vectorcraft_doc::MAX_SYMBOL_NODES;
+        if placeable { usize::try_from(most).unwrap_or(usize::MAX).saturating_sub(source) } else { 0 }
+    });
+    fits && placeable
+}
+
 /// Give `m` as art when evaluating an inline graphic ([`placed_inline`]). Outline type, including
 /// its inline graphics as deep as [`InlineFrame`] allows. For a symbol instance that passes fill
 /// or stroke effects to art with nested instances, use [`instance_as_art`] so the instance's own
@@ -1159,8 +1174,8 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, symbol: &vectorcraft_doc::Sy
 /// art to `nodes` once. If the local counter is spent, mark `nodes` spent and return `None`.
 /// On both paths, charge the source art, including masks, to `frame` when it holds a nested
 /// instance or a live object with geometry effects. This bounds the work even if little art
-/// remains after evaluation. When placing first, reserve any additional 9-slice work against
-/// the shared placement budget before building the pieces.
+/// remains after evaluation. On both paths, reserve any additional 9-slice work against the
+/// shared placement budget before building the pieces.
 /// `shown` holds the graphic's own symbol and the symbols around `m` in it, outermost first.
 /// Return `None` for a missing symbol or a symbol already in `shown`.
 /// A symbol nested more than [`vectorcraft_doc::depth::MAX_DEPTH`] deep below the graphic's own
@@ -1217,6 +1232,10 @@ fn inline_member_art(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes, shown
                     && (has_live_geometry_effects(&art) || art.children().into_iter().flatten().any(|c| visible_live_geometry_effects(c)))
                 {
                     INLINES_DROPPED.set(true);
+                }
+                if !reserve_slices(symbols.document(), symbol, *xf, &art, source_count) {
+                    INLINES_DROPPED.set(true);
+                    return None;
                 }
                 shown.borrow_mut().push(symbol.clone());
                 let art = instance_as_art(doc, m, Some(&art));
@@ -6643,6 +6662,44 @@ mod inline_frame_tests {
             n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
             assert!(reshape(Some(&doc), &n, None).is_some(), "side {side}");
             assert_eq!(reshape_with_complete_inlines(Some(&doc), &n, None).is_some(), complete, "side {side}");
+            // Leaving the instance out does not use up a placement limit, so the rest is still drawn.
+            let mut left = 16_000_000;
+            let drawn = vectorcraft_doc::live::with_placement_work(&mut left, || (outline_art(Some(&doc), &n, None).is_some(), 0));
+            assert!(drawn.is_some_and(|(drawn, _)| drawn), "side {side}, {left} left");
+        }
+    }
+
+    /// The pieces that 9-slice guides cut an instance in an inline graphic into are reserved before
+    /// the art is cut, so a graphic whose art fits in the placement limit but whose pieces do not is
+    /// left out.
+    #[test]
+    fn nine_slice_pieces_in_an_inline_graphic_are_reserved_before_they_are_made() {
+        use vectorcraft_doc::color::{Gradient, GradientPaint, Paint};
+        for (guides, limit, graphics) in [(false, 500, 1), (true, 500, 0), (true, 65_536, 1)] {
+            let mut doc = Document::new(100.0, 100.0);
+            // The guides cut a square with a gradient into nine clip groups.
+            let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            let square = Arc::new(Node::path(doc.alloc_id(), square, Appearance::basic(gradient, Paint::None, 0.0)));
+            let many = Node::group(doc.alloc_id(), vec![square; 120]);
+            doc.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+            doc.set_symbol_nine_slice("Many", guides.then(vectorcraft_doc::SymbolNineSlice::default));
+            let xf = Affine::scale_non_uniform(2.0, 1.5);
+            if guides {
+                let most = doc.symbol_slice_map("Many", xf).unwrap().most_placed(&doc.symbols[0].art, &doc);
+                assert!((501..60_000).contains(&most), "{most} pieces");
+            }
+            let holder = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Many".into(), xf });
+            doc.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(holder), dynamic: false });
+            let mut text = TextObject::point(Point::new(10.0, 28.0), "H", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new("Holder"), CharStyle::default()));
+            let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            let (mut left, mut placed) = (limit, 0);
+            vectorcraft_doc::live::with_placement_work(&mut left, || {
+                each_inline(&outline_art(Some(&doc), &n, None).unwrap(), &mut |_| placed += 1);
+                ((), 0)
+            });
+            assert_eq!(placed, graphics, "guides: {guides}, limit: {limit}, {left} left");
         }
     }
 
