@@ -15,8 +15,8 @@
 //!   arrow keys with the canvas, where they nudge the art. Any other click on a row gives them to the
 //!   rows, or leaves them with the canvas too while the preference `arrowKeysNudgeAfterLayersClick` is
 //!   on. After a click that left them with the canvas, one on the square or circle of a row with no art
-//!   to select leaves them there. The last of the other clicks decides whether Delete deletes the
-//!   selected art or the highlighted rows (`hand_over`).
+//!   to select leaves them there, unless Tab gave them to the rows in between. The last of the other
+//!   clicks decides whether Delete deletes the selected art or the highlighted rows (`hand_over`).
 //! - The eye and lock columns toggle a row (`layer.setProps`), a ruler guide's row included;
 //!   dragging down a column sets every row it passes to the same state, in one undo step.
 //!   Ctrl/Cmd-click a layer's eye switches it between Preview and Outline. Alt-click an eye hides

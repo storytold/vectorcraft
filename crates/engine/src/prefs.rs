@@ -283,7 +283,8 @@ pub struct Prefs {
     /// Selection & Anchor Display › Arrow Keys Nudge Artwork After a Click in the Layers Panel (VectorCraft's own, off
     /// by default): a click on a row of the Layers panel leaves the arrow keys with the canvas, where they nudge the
     /// selected art. Off, they move the highlight through the rows. A click there that selects art leaves them with the
-    /// canvas either way, and a click after it on the square or circle of a row with no art to select leaves them there.
+    /// canvas either way, and a click after it on the square or circle of a row with no art to select leaves them there
+    /// unless Tab gave them to the rows in between.
     pub arrow_keys_nudge_after_layers_click: bool,
     pub move_locked_with_artboard: bool,
     /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
