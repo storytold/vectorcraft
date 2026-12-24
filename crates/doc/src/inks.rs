@@ -321,11 +321,11 @@ mod tests {
     use craft_geom::Affine;
     use vectorcraft_color::{Freeform, FreeformPoint, GradientKind, GradientStop, Swatch, SwatchGroup};
 
-    /// A document with spot swatch `Gold` and process swatch `Teal`.
+    /// A document with spot swatch `Gold` and process swatch `Teal`, before the default `Teal`.
     fn gold_doc() -> Document {
         let mut d = Document::new(100.0, 100.0);
         d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
-        d.swatches.push(Swatch { name: "Teal".into(), paint: Paint::solid(Color::cmyk(0.8, 0.0, 0.3, 0.0)), global: true, spot: false });
+        d.swatches.insert(0, Swatch { name: "Teal".into(), paint: Paint::solid(Color::cmyk(0.8, 0.0, 0.3, 0.0)), global: true, spot: false });
         d
     }
 

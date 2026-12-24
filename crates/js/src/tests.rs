@@ -35,6 +35,11 @@ fn strict_err(src: &str) -> SyntaxError {
     }
 }
 
+/// What `f` returns on a thread with a stack of `bytes`.
+pub(crate) fn with_stack<T: Send>(bytes: usize, f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| std::thread::Builder::new().stack_size(bytes).spawn_scoped(s, f).unwrap().join().unwrap())
+}
+
 fn with_preprocessor() -> Options {
     Options { preprocessor_lines: true, ..Options::default() }
 }
@@ -844,11 +849,9 @@ fn nesting_to_the_default_limit_fits_a_small_stack() {
         format!("{}x{};", "f(".repeat(n), ")".repeat(n)),
         format!("{}x{};", "a[".repeat(n), "]".repeat(n)),
     ];
-    let handle = std::thread::Builder::new()
-        .stack_size(1 << 20)
-        .spawn(move || cases.iter().map(|src| parse(src, &Options::default()).map(|_| ()).map_err(|e| e.message)).collect::<Vec<_>>())
-        .unwrap();
-    for result in handle.join().unwrap() {
+    let parsed =
+        with_stack(1 << 20, || cases.iter().map(|src| parse(src, &Options::default()).map(|_| ()).map_err(|e| e.message)).collect::<Vec<_>>());
+    for result in parsed {
         // Each either parses or stops at the limit; neither overflows the stack.
         assert!(result.is_ok() || result == Err(TOO_DEEP.to_string()), "{result:?}");
     }

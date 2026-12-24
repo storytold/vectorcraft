@@ -1,11 +1,12 @@
 use super::bidi::{is_rtl, para_bidi_with, visual_order};
 use super::breaking::{
     CustomGap, KinsokuRules, Metrics, PUSH_IN_SQUEEZE, Pen, break_line_with_mojikumi, candidates, drawn_after_tab, drawn_width, hangs,
-    leader_outline, optical_hangs, optical_hangs_rtl, optical_punct, optical_share, roman_share, squeeze_em, tab_advance, word_width,
+    leader_outline, optical_hangs, optical_hangs_rtl, optical_punct, optical_share, roman_share, tab_advance, word_width,
 };
 use super::region::Region;
 use super::vertical::{
-    EM_CENTER, MojikumiRules, align_shift, compress_punctuation, dot_quarter, glyph_em, halve_punctuation, punct_half, space_japanese_and_latin,
+    EM_CENTER, MojikumiRules, align_shift, compress_punctuation, dot_quarter, em_along, glyph_em, halve_punctuation, punct_half,
+    space_japanese_and_latin,
 };
 use super::{
     Affine, BidiInfo, Burasagari, CharStyle, Ctx, EPS, Flex, Justify, KinsokuShoriType, LeadingModel, LineFit, LineInfo, ListMarker, ParaStyle,
@@ -45,14 +46,16 @@ fn constant_width(regions: Option<&[Region]>) -> bool {
 }
 
 /// Advance removed at the start of the current line. A custom gap can add space instead.
-fn line_start_credit(para: &ParaStyle, glyph: &SGlyph, rtl: bool) -> f64 {
+/// `vertical`: the line is a column of vertical type ([`punct_half`]).
+fn line_start_credit(para: &ParaStyle, glyph: &SGlyph, rtl: bool, vertical: bool) -> f64 {
     if rtl {
         return 0.0;
     }
-    if let Some(credit) = para.mojikumi_set.as_ref().and_then(|set| mojikumi::start_credit(set, glyph)) {
+    if let Some(credit) = para.mojikumi_set.as_ref().and_then(|set| mojikumi::start_credit(set, glyph, vertical)) {
         return credit;
     }
-    if MojikumiRules::of(para.mojikumi).flush_start && glyph.lead <= 0.0 { punct_half(glyph, Punct::Opening).unwrap_or(0.0) } else { 0.0 }
+    let flush = MojikumiRules::of(para.mojikumi).flush_start && glyph.lead <= 0.0;
+    if flush { punct_half(glyph, Punct::Opening, vertical).unwrap_or(0.0) } else { 0.0 }
 }
 
 /// Every-line composition of paragraph glyphs `sg` if applicable (area text, justified or ragged,
@@ -112,7 +115,7 @@ fn compose_para(
     let total: f64 = sg.iter().map(|g| g.adv).sum();
     // The same rule as the line loop below: an opening bracket starting a wrapped line gives up
     // the space before it.
-    let start_credit = |i: usize| sg.get(i).map_or(0.0, |glyph| line_start_credit(para, glyph, rtl));
+    let start_credit = |i: usize| sg.get(i).map_or(0.0, |glyph| line_start_credit(para, glyph, rtl, cx.vertical));
     let mut sim = pen.clone();
     let mut widths = vec![];
     let mut acc = 0.0;
@@ -331,9 +334,9 @@ fn prepare_paragraph<'a, 'text>(
     let (before_roman, after_roman) = para.mojikumi_roman_spacing();
     let rules = MojikumiRules { wakan: before_roman != 0 || after_roman != 0, ..MojikumiRules::of(para.mojikumi) };
     let mut compressed = if rules.half {
-        halve_punctuation(&mut sg)
+        halve_punctuation(&mut sg, cx.vertical)
     } else if rules.share {
-        compress_punctuation(&mut sg)
+        compress_punctuation(&mut sg, cx.vertical)
     } else {
         vec![]
     };
@@ -347,7 +350,7 @@ fn prepare_paragraph<'a, 'text>(
     for (w, f) in wakan.iter_mut().zip(&flex) {
         *w *= f.scale;
     }
-    let mut custom_pairs = para.mojikumi_set.as_ref().map(|set| mojikumi::space_pairs(set, &mut sg, &compressed, &wakan));
+    let mut custom_pairs = para.mojikumi_set.as_ref().map(|set| mojikumi::space_pairs(set, &mut sg, &compressed, &wakan, cx.vertical));
     // Threaded text: a first paragraph that continues from the frame before has its first
     // line, first-line indent and list marker there.
     let continued = pi == 0 && t.first_para_continues;
@@ -397,12 +400,12 @@ fn prepare_paragraph<'a, 'text>(
                 let lost = compressed.get(k).copied().unwrap_or(false);
                 let wakan = wakan.get(k).copied().unwrap_or(0.0);
                 let change = pair.map_or(0.0, |pair| pair.change);
-                let trim = preset_end_trim(glyph, lost, wakan, end_rules, glyph.adv - change);
-                mojikumi::end_credit(set, glyph, lost, wakan, trim, change)
+                let trim = preset_end_trim(glyph, lost, wakan, end_rules, glyph.adv - change, cx.vertical);
+                mojikumi::end_credit(set, glyph, lost, wakan, trim, change, cx.vertical)
             })
             .collect()
     } else if end_rules.trims_line_end() {
-        (0..sg.len()).map(|k| line_end_trim(&sg, &compressed, &wakan, end_rules, k)).collect()
+        (0..sg.len()).map(|k| line_end_trim(&sg, &compressed, &wakan, end_rules, k, cx.vertical)).collect()
     } else {
         vec![]
     };
@@ -504,7 +507,7 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
     // space before it goes), and the line has that much more room. At a paragraph's start
     // that is the first-line indent: JIS X 4051's principle (JLREQ 3.1.5, Figure 71 ①).
     if let Some(glyph) = sg.get_mut(*i) {
-        let credit = line_start_credit(para, glyph, *rtl);
+        let credit = line_start_credit(para, glyph, *rtl, cx.vertical);
         glyph.adv -= credit;
         glyph.lead += credit;
     }
@@ -798,15 +801,16 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
 /// is set half width, and with [`MojikumiRules::dot_end`] a middle dot loses the quarter em after
 /// it, unless the glyph already lost that space (`compressed`); no Japanese–Latin space (`wakan`)
 /// is left after the line's last character. Never more than the glyph's advance, and 0 for an
-/// advance or a space that is not finite.
-pub(super) fn line_end_trim(sg: &[SGlyph], compressed: &[bool], wakan: &[f64], rules: MojikumiRules, k: usize) -> f64 {
+/// advance or a space that is not finite. `vertical`: the line is a column of vertical type
+/// ([`punct_half`]).
+pub(super) fn line_end_trim(sg: &[SGlyph], compressed: &[bool], wakan: &[f64], rules: MojikumiRules, k: usize, vertical: bool) -> f64 {
     let Some(g) = sg.get(k) else { return 0.0 };
-    preset_end_trim(g, compressed.get(k).copied().unwrap_or(false), wakan.get(k).copied().unwrap_or(0.0), rules, g.adv)
+    preset_end_trim(g, compressed.get(k).copied().unwrap_or(false), wakan.get(k).copied().unwrap_or(0.0), rules, g.adv, vertical)
 }
 
-fn preset_end_trim(g: &SGlyph, lost: bool, wakan: f64, rules: MojikumiRules, advance: f64) -> f64 {
-    let half = (!lost && rules.half_end).then(|| punct_half(g, Punct::Closing)).flatten();
-    let half = half.or_else(|| (!lost && rules.dot_end).then(|| dot_quarter(g)).flatten());
+fn preset_end_trim(g: &SGlyph, lost: bool, wakan: f64, rules: MojikumiRules, advance: f64, vertical: bool) -> f64 {
+    let half = (!lost && rules.half_end).then(|| punct_half(g, Punct::Closing, vertical)).flatten();
+    let half = half.or_else(|| (!lost && rules.dot_end).then(|| dot_quarter(g, vertical)).flatten());
     let trim = half.unwrap_or(0.0) + wakan;
     if trim.is_finite() && advance.is_finite() { trim.min(advance).max(0.0) } else { 0.0 }
 }
@@ -842,7 +846,7 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
         if para.mojikumi_set.is_some() {
             line_end_credit(&paragraph.line_end, paragraph.custom_pairs.as_deref(), k, hyphen.is_some())
         } else if rules.trims_line_end() {
-            line_end_trim(sg, &paragraph.compressed, &paragraph.wakan, rules, k)
+            line_end_trim(sg, &paragraph.compressed, &paragraph.wakan, rules, k, cx.vertical)
         } else {
             0.0
         }
@@ -1210,7 +1214,7 @@ fn may_squeeze(g: &SGlyph) -> bool {
 
 // How much a pushed-in line's `squeeze` adds to the CJK gap after `g`.
 fn squeeze_after(g: &SGlyph, squeeze: f64, vertical: bool) -> f64 {
-    if may_squeeze(g) { squeeze * squeeze_em(g, vertical) } else { 0.0 }
+    if may_squeeze(g) { squeeze * em_along(g, vertical) } else { 0.0 }
 }
 
 // What justification may change of glyph `j`: nothing of a `held` glyph, and no glyph
@@ -1358,7 +1362,7 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
     let pushed_in = pushed_in && (cjk_gaps > 0 || custom_gaps.iter().any(Option::is_some));
     if pushed_in {
         let ems: f64 =
-            (line.index..line.body).filter(|&j| is_cjk(j) && !controlled(j) && may_squeeze(&sg[j])).map(|j| squeeze_em(&sg[j], cx.vertical)).sum();
+            (line.index..line.body).filter(|&j| is_cjk(j) && !controlled(j) && may_squeeze(&sg[j])).map(|j| em_along(&sg[j], cx.vertical)).sum();
         if ems > EPS && width > room {
             squeeze = ((room - width) / ems).max(-PUSH_IN_SQUEEZE);
         }

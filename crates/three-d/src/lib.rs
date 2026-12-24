@@ -15,7 +15,7 @@ mod visibility;
 pub use solid::{
     Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, FaceMap, Facet, Inflate, MapCell, MeshFace, PlanarFace, SolidSurface, SurfaceKind,
     TOO_COMPLEX_SOLID, View, extrude, extrude_face_map, extrude_mesh_face, extrude_side_size, extrude_surfaces, inflate, inflate_each,
-    inflate_together, plane, plane_face_map, plane_mesh_face,
+    inflate_together, plane, plane_face_map, plane_lines, plane_mesh_face,
 };
 pub use visibility::{VisibleFace, visible_faces};
 mod shading;
@@ -557,7 +557,7 @@ fn along_profile(profile: &[Point], axis: f64, closed: bool) -> Vec<[f64; 2]> {
             .find_map(|k| {
                 let [a, b] = *out.get(k)?;
                 let (p, q) = (profile.get(k)?, profile.get(k + 1)?);
-                (b >= middle).then(|| p.y + (q.y - p.y) * if b > a { (middle - a) / (b - a) } else { 0.0 })
+                (b >= middle).then_some(p.y + (q.y - p.y) * if b > a { (middle - a) / (b - a) } else { 0.0 })
             })
             .unwrap_or(first)
     } else {

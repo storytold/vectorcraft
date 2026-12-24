@@ -41,15 +41,19 @@ fn nested_clip_masks(d: &mut Document, clip: &Node, levels: usize) -> Node {
 }
 
 /// Masks nested through painted clipping paths are drawn once each: at any zoom, with the clip
-/// groups in a group drawn offscreen, and with parts that blend with what is below them.
+/// groups in a group drawn offscreen, with parts that blend with what is below them, and with a
+/// stroke drawn wider than its weight, whose miters reach past the box of the clipping path.
 #[test]
 fn masks_nested_through_painted_clipping_paths_are_drawn_once_each() {
     let path = Node::path(NodeId(0), shapes::rectangle(SQUARE), fill_and_stroke());
     let mut multiply = path.clone();
     multiply.opacity = 0.5;
     multiply.blend = Blend::Multiply;
+    let mut hairline = path.clone();
+    let stroke = hairline.appearance.stroke_mut().unwrap();
+    (stroke.width, stroke.join, stroke.miter_limit) = (0.01, vectorcraft_doc::LineJoin::Miter, 40.0);
     let views = [Affine::IDENTITY, Affine::translate((-13.3, 4.7)) * Affine::scale(1.7)];
-    for (what, clip) in [("path", &path), ("multiply", &multiply)] {
+    for (what, clip) in [("path", &path), ("multiply", &multiply), ("hairline", &hairline)] {
         for levels in 1..=5 {
             for in_group in [false, true] {
                 let d = in_document(|d| {

@@ -1030,14 +1030,22 @@ impl<'a> Scene<'a> {
         name
     }
 
-    /// A path's fills and strokes, in paint order.
+    /// A path's fills and strokes, in paint order. One without a paint draws nothing, not even its
+    /// brush art.
     fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule) {
         if bp.elements().is_empty() {
             return;
         }
+        // An open path that Document Setup leaves unfilled, with no stroke: the drawing keeps it as
+        // plain lines, which stay open.
+        if n.appearance.keeps_outline() {
+            let style = self.style([0; 3], 1.0, None, None);
+            self.lines(bp, &style, 0.0, None);
+            return;
+        }
         for item in &n.appearance.items {
             match item {
-                i if self.left_out(i.opacity()) => {}
+                i if i.paint().is_none() || self.left_out(i.opacity()) => {}
                 AppearanceItem::Fill(f) if f.visible => {
                     if let Some(rgb) = self.paint_rgb(&f.paint) {
                         let style = self.style(rgb, f.opacity, None, None);
@@ -1632,7 +1640,7 @@ impl<'a> Scene<'a> {
         if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
             return Err("an image is too large for DXF and was left out".to_string());
         }
-        let decoded = craft_image_codecs::decode(&blob.bytes).map_err(|_| UNDECODED.to_string())?;
+        let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).map_err(|_| UNDECODED.to_string())?;
         let size = decoded.dimensions();
         let mut rgba = decoded.to_rgba8();
         let bytes = match self.o.raster {

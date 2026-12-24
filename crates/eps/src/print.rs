@@ -88,10 +88,9 @@ fn to_binary(program: &str) -> (Vec<u8>, bool) {
         let converted = tail.find(SOURCE_END).filter(|_| starts_line).and_then(|end| {
             let header = &tail[..end];
             let data_at = end + SOURCE_END.len();
-            let close = tail.get(data_at..)?.find("~>")?;
-            let bytes = ps::ascii85_decode(tail.get(data_at..data_at + close + 2)?)?;
+            let after = data_at + ps::ascii85_end(tail.as_bytes().get(data_at..)?)?.end;
+            let bytes = ps::ascii85_decode(tail.get(data_at..after)?)?;
             // The line end the ASCII85 writer puts after `~>`.
-            let after = data_at + close + 2;
             let after = after + usize::from(tail.as_bytes().get(after) == Some(&b'\n'));
             // `count string /SubFileDecode`, as Level 2 takes it: the next `count` bytes.
             let mut block = format!("{{ /VCsrc currentfile {} () /SubFileDecode filter def\n", bytes.len()).into_bytes();

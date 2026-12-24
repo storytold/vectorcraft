@@ -1819,8 +1819,8 @@ mod tests {
         cms::set_active(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap();
         let (ctx, mut app) = setup();
         let (_, near) = lime_and_near();
-        app.run("swatch.new", json!({"name": "Lime", "color": crate::panels::color_json(&near)})).unwrap();
-        open(&mut app, "Lime").unwrap();
+        app.run("swatch.new", json!({"name": "Near lime", "color": crate::panels::color_json(&near)})).unwrap();
+        open(&mut app, "Near lime").unwrap();
         let draft = |app: &VectorcraftApp| with_dialog(app, dialog_id(KIND), |d| color_of(d.fields())).unwrap();
         set(&app, &ctx, &[("hex", json!("#336699")), ("preview", json!(false))]);
         crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
@@ -1830,7 +1830,7 @@ mod tests {
         assert_eq!(stored_hex(&draft(&app)), "#99cc33");
         app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog_id(KIND)));
         crate::dialogs::host::pump(&mut app, &ctx);
-        assert_eq!(swatch(&app, "Lime").0.map(|c| stored_hex(&c)).as_deref(), Some("#99cc33"));
+        assert_eq!(swatch(&app, "Near lime").0.map(|c| stored_hex(&c)).as_deref(), Some("#99cc33"));
     }
 
     /// The colour a click on the web warning gives is the working-space web colour, whatever mode it is edited in.

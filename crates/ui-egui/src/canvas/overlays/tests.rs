@@ -535,6 +535,27 @@ fn the_text_caret_stays_on_without_the_keys_or_motion() {
     steady(&mut frames, "with motion off");
 }
 
+/// With the app's root values the caret stays on while the system asks for reduced motion, and blinks again when the
+/// system stops asking.
+#[test]
+fn the_text_caret_stays_on_under_the_systems_reduced_motion() {
+    use craft::ui::testing::style::report_os_reduced_motion;
+
+    let marks = split_caret();
+    let mut frames = MarkFrames::new();
+    frames.frames.root(crate::app::root_env(&vectorcraft_engine::Prefs::default(), 1.0, None));
+    assert!(frames.wait(&marks, 1).is_some(), "it blinks while the system gives no motion setting");
+
+    report_os_reduced_motion(&frames.frames.ctx, true);
+    for _ in 0..4 {
+        assert!(!frames.frame(0.4, vec![], &marks, 1).is_empty(), "on under reduced motion");
+        assert_eq!(frames.wait(&marks, 1), None, "nothing to wait for under reduced motion");
+    }
+
+    report_os_reduced_motion(&frames.frames.ctx, false);
+    assert!(frames.wait(&marks, 1).is_some(), "it blinks again with full motion");
+}
+
 /// A fully clipped caret or a caret with coincident ends asks for no pass.
 #[test]
 fn a_text_caret_off_the_canvas_asks_for_no_pass() {
