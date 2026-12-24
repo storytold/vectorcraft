@@ -568,22 +568,25 @@ fn a_shadow_after_the_transform_stays_a_filter_around_the_placed_image_in_svg() 
     assert!(blurred != alone, "blurred");
 }
 
-/// A long list of Rasterize effects, each followed by a Transform effect, exports as the image that
-/// the last one places.
+/// A list of nine Rasterize effects, each followed by a Transform effect, which nests eight placed
+/// images in the last one, and a longer list export as the image that the last one places.
 #[test]
 fn a_long_list_of_placed_images_exports_one_image() {
     let mut s = session();
     let r = red_rectangle(&mut s);
-    let mut d = (*s.doc().unwrap().doc).clone();
     let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
     let raster = || effect("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white"}));
-    let pairs = std::iter::repeat_with(|| [raster(), effect("distort.transform", json!({"moveH": 1}))]).take(39).flatten();
-    d.node_mut(r).unwrap().appearance.effects = pairs.collect();
-    let flat = crate::flatten_raster_effects(&d).unwrap();
-    let (w, h, xf, ..) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
-    let b = xf.transform_rect_bbox(craft_geom::Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
-    // The rectangle and its stroke, over 50..91 by 49.75..80.75 pt, moved by 39 pt.
-    assert!((b.x0 - 89.0).abs() < 1.5 && (b.y0 - 49.75).abs() < 1.5 && (b.x1 - 130.0).abs() < 1.5, "{b:?}");
+    for n in [9, 39] {
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let pairs = std::iter::repeat_with(|| [raster(), effect("distort.transform", json!({"moveH": 1}))]).take(n).flatten();
+        d.node_mut(r).unwrap().appearance.effects = pairs.collect();
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let (w, h, xf, ..) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
+        let b = xf.transform_rect_bbox(craft_geom::Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
+        // The rectangle and its stroke, over 50..91 by 49.75..80.75 pt, moved by `n` pt.
+        let x = 50.0 + n as f64;
+        assert!((b.x0 - x).abs() < 1.5 && (b.y0 - 49.75).abs() < 1.5 && (b.x1 - x - 41.0).abs() < 1.5, "{n}: {b:?}");
+    }
 }
 
 /// Object › Rasterize and Expand Appearance make the image the canvas draws: for an object with a

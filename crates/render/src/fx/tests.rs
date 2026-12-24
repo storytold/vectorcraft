@@ -2760,8 +2760,8 @@ fn moved_rasters_name_the_image_there_was_no_room_to_decode_now() {
 }
 
 /// The outline of the images on white that Transform effects place holds each place inside every
-/// place of the image around it. Past the limit on those places it is the box of the one image that
-/// Rasterize makes of the copies.
+/// place of the image around it. Past the limit on those places the image around them is made of the
+/// copied art, and only its own places count.
 #[test]
 fn the_outline_of_nested_placed_images_stays_within_the_limit() {
     let subpaths = |n: u32| {
@@ -2782,8 +2782,8 @@ fn the_outline_of_nested_placed_images_stays_within_the_limit() {
         outline.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count()
     };
     assert_eq!(subpaths(10), 11 * 11);
-    // 61 places of an image that holds 61 are 3721, drawn twice.
-    assert_eq!(subpaths(60), 1);
+    // 61 places of an image that holds 61 are 3721, drawn twice: 61 places of an image of 61 copies.
+    assert_eq!(subpaths(60), 61);
 }
 
 /// An export draws a Rasterize image over the pixel budget on its own grid in bands, and the

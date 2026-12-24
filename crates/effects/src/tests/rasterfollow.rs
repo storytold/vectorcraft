@@ -519,9 +519,8 @@ fn rasterize_before_a_transform_keeps_its_options() {
 
 /// The Transform effects at the end of the list move or copy the image of a Rasterize effect listed
 /// before them when none of them moves at random and the Transform effects after the last Rasterize
-/// effect ask for at most 1001 places in all, the original's included, that draw the images placed
-/// in it at most 4004 times. Hidden ones, and ones with Transform Objects off, leave the image where
-/// it is.
+/// effect ask for at most 1001 places in all, the original's included. Hidden ones, and ones with
+/// Transform Objects off, leave the image where it is.
 #[test]
 fn rasterize_following_ignores_hidden_and_objects_off() {
     let rasterize = || fx(crate::RASTERIZE, json!({}));
@@ -568,13 +567,7 @@ fn rasterize_following_ignores_hidden_and_objects_off() {
         (vec![scale(), rasterize(), rasterize(), scale()], Some(vec![3])),
         // A later Rasterize effect makes one image of all the copies before it.
         (vec![rasterize(), copies(1000), rasterize(), scale()], Some(vec![3])),
-        // The copies in that image are drawn in each of its own places, twice: 45 × 2 × 44 = 3960
-        // draws fit in 4004, and 45 × 2 × 45 = 4050 do not.
-        (vec![rasterize(), copies(44), rasterize(), copies(43)], Some(vec![3])),
-        (vec![rasterize(), copies(44), rasterize(), copies(44)], None),
-        (vec![rasterize(), copies(1000), rasterize(), copies(1000)], None),
-        (vec![rasterize(), copies(10), rasterize(), copies(10), rasterize(), copies(10)], None),
-        // Copies past the limits by themselves, or at random, go into the image as art.
+        (vec![rasterize(), copies(1000), rasterize(), copies(1000)], Some(vec![3])),
         (vec![rasterize(), copies(1000), rasterize(), copies(1000), rasterize(), copies(1000)], Some(vec![5])),
         (vec![rasterize(), copies(1000), copies(1), rasterize(), copies(1)], Some(vec![4])),
         (vec![rasterize(), copies(1000), transform(json!({"moveH": 10, "random": true})), rasterize(), copies(1000)], Some(vec![4])),
@@ -631,17 +624,65 @@ fn raster_effects_after_the_transform_split_the_list() {
         // 11 places drawn twice, in 91 places, drawn twice.
         (vec![rasterize(), copies(10), shadow(), copies(90), shadow()], Some(4)),
         (vec![rasterize(), copies(10), shadow(), copies(90), shadow(), shadow()], None),
-        // Eight placed images inside the last one, and nine.
-        (std::iter::repeat_with(|| [rasterize(), scale()]).take(9).flatten().chain([shadow()]).collect(), Some(18)),
-        (std::iter::repeat_with(|| [rasterize(), scale()]).take(10).flatten().chain([shadow()]).collect(), None),
-        // The image of an earlier Rasterize effect is drawn in its 1001 places again for the later
-        // Rasterize effect, and all of that again for each of the shadows around it.
-        (vec![rasterize(), copies(1000), rasterize(), scale(), shadow()], Some(4)),
-        (vec![rasterize(), copies(1000), rasterize(), scale(), shadow(), shadow()], None),
+        // The copies before a later Rasterize effect go into its image.
+        (vec![rasterize(), copies(1000), rasterize(), scale(), shadow(), shadow()], Some(4)),
+        (vec![rasterize(), copies(1000), rasterize(), scale(), shadow(), shadow(), shadow(), shadow()], Some(4)),
+        (vec![rasterize(), copies(1), rasterize(), copies(1000), shadow(), shadow(), shadow(), shadow()], None),
     ];
     for (effects, want) in cases {
         let ids: Vec<&str> = effects.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(crate::raster::placed_image_end(&effects), want, "{ids:?}");
+    }
+}
+
+/// The placed images that the image of a later Rasterize effect holds are drawn in each of its
+/// places: they are nested in it, up to 4004 draws and eight levels in all. Past either limit the
+/// later image is made of the art that the earlier Transform effects copy, with no images placed
+/// in it.
+#[test]
+fn placed_images_nest_within_the_limits_on_their_draws_and_depth() {
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let scale = || transform(json!({"scaleH": 200, "scaleV": 200}));
+    let copies = |n: u32| transform(json!({"moveH": 10, "copies": n}));
+    let random = || transform(json!({"moveH": 10, "random": true}));
+    let shadow = || shadow(5.0, 5.0, 2.0);
+    let pairs = |n: usize| std::iter::repeat_with(|| [rasterize(), scale()]).take(n).flatten();
+    // How many placed images are inside one another.
+    let nested = |effects: &[Effect]| {
+        let mut n = square(7, effects.to_vec());
+        let mut levels = 0;
+        loop {
+            if let Some(group) = crate::placed_image_group(&n) {
+                n = (*group.children().unwrap()[0]).clone();
+            }
+            let Some(at) = crate::rasterize_stage(&n.appearance.effects) else { return levels };
+            n.appearance.effects = crate::staged_effects(&n.appearance.effects, &at);
+            levels += 1;
+        }
+    };
+    let cases: Vec<(Vec<Effect>, usize)> = vec![
+        (vec![rasterize(), copies(1000)], 1),
+        (vec![rasterize(), copies(2), shadow(), copies(2)], 2),
+        // 45 × 2 × 44 = 3960 draws, and 45 × 2 × 45 = 4050.
+        (vec![rasterize(), copies(44), rasterize(), copies(43)], 2),
+        (vec![rasterize(), copies(44), rasterize(), copies(44)], 1),
+        (vec![rasterize(), copies(1000), rasterize(), copies(1000)], 1),
+        (vec![rasterize(), copies(10), rasterize(), copies(10), rasterize(), copies(10)], 1),
+        // 1001 × 2 places drawn twice, and three times.
+        (vec![rasterize(), copies(1000), rasterize(), scale(), shadow()], 2),
+        (vec![rasterize(), copies(1000), rasterize(), scale(), shadow(), shadow()], 1),
+        // An image does not follow art moved at random.
+        (vec![rasterize(), copies(1), random(), rasterize(), scale()], 1),
+        // Eight placed images inside the last one, and nine.
+        (pairs(9).collect(), 9),
+        (pairs(10).collect(), 1),
+        (pairs(9).chain([shadow()]).collect(), 9),
+        (pairs(10).chain([shadow()]).collect(), 1),
+        (pairs(39).chain([shadow()]).collect(), 1),
+    ];
+    for (effects, want) in cases {
+        let ids: Vec<&str> = effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(nested(&effects), want, "{ids:?}");
     }
 }
 

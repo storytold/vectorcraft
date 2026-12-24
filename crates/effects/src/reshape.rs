@@ -2812,7 +2812,8 @@ pub fn placed_image_group(n: &Node) -> Option<Node> {
     {
         return None;
     }
-    let (placed, around) = n.appearance.effects.split_at(end);
+    let effects = crate::raster::within_image_limits(&n.appearance.effects);
+    let (placed, around) = effects.split_at(end);
     let (around, on_the_art): (Vec<Effect>, Vec<Effect>) = around.iter().filter(|e| e.visible).cloned().partition(|e| crate::is_raster(&e.id));
     let mut group = one_piece(n);
     for piece in group.children_mut()?.iter_mut().map(Arc::make_mut) {

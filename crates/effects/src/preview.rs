@@ -1861,8 +1861,8 @@ mod tests {
     }
 
     /// Placed images inside the places of a later one are measured in every one of those places. The
-    /// limit on their draws counts them all, and past it Rasterize makes one image of the moved art,
-    /// which has no places to measure or to outline.
+    /// limit on their draws counts them all, and past it the later image is made of the copied art:
+    /// only its own places are measured and outlined.
     #[test]
     fn nested_placed_images_are_measured_within_the_limit_on_their_draws() {
         use serde_json::json;
@@ -1878,16 +1878,21 @@ mod tests {
         assert!(near(bounds, 60.0), "{bounds:?}");
         // 61 places of an image that holds 61 are 3721, drawn twice.
         let (bounds, measured, subpaths) = measured_stages(&grid(60));
-        assert_eq!((measured, subpaths), (0, 1));
+        assert!((61..=4 * 61).contains(&measured), "{measured}");
+        assert_eq!(subpaths, 61);
         assert!(near(bounds, 110.0), "{bounds:?}");
-        // Many more placed images, each in the next: at most eight are nested.
-        let mut long: Vec<_> = std::iter::repeat_with(|| [raster("white"), ("distort.transform", json!({"moveH": 1}))]).take(39).flatten().collect();
-        long.push(("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0})));
-        let (bounds, measured, subpaths) = measured_stages(&long);
-        assert!((1..=crate::MAX_IMAGE_DRAWS).contains(&measured), "{measured}");
-        assert_eq!(subpaths, 1);
-        // Moved by 39 pt, with its shadow.
-        assert!(bounds.inflate(1.0, 1.0).contains_rect(Rect::new(39.0, 0.0, 94.0, 55.0)), "{bounds:?}");
+        // Eight images nested in the last one, and a longer list.
+        for n in [9, 39] {
+            let pair = || [raster("white"), ("distort.transform", json!({"moveH": 1}))];
+            let mut long: Vec<_> = std::iter::repeat_with(pair).take(n).flatten().collect();
+            long.push(("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0})));
+            let (bounds, measured, subpaths) = measured_stages(&long);
+            assert!((1..=crate::MAX_IMAGE_DRAWS).contains(&measured), "{n}: {measured}");
+            assert_eq!(subpaths, 1, "{n}");
+            // Moved by `n` pt, with its shadow.
+            let moved = n as f64;
+            assert!(bounds.inflate(1.0, 1.0).contains_rect(Rect::new(moved, 0.0, moved + 55.0, 55.0)), "{n}: {bounds:?}");
+        }
     }
 
     #[test]

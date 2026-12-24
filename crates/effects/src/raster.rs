@@ -731,9 +731,10 @@ const MAX_IMAGE_PLACES: usize = 1001;
 /// it: once in each of its places ([`MAX_IMAGE_PLACES`]) for the art, and once more for each raster
 /// effect listed after a run of those Transform effects, which paints around all the places
 /// ([`placed_image_end`]). A later run draws all of that again in each of its own places, also when
-/// it moves the image a later Rasterize effect makes of it: that image is made, measured and
+/// it moves the image a later Rasterize effect makes of it: what that image holds is measured and
 /// outlined in each place. So no placed image is in more places than this, counted through the
-/// placed images around it.
+/// placed images around it: past it, the later image is made of the copied art
+/// ([`within_image_limits`]).
 pub const MAX_IMAGE_DRAWS: usize = 4 * MAX_IMAGE_PLACES;
 
 /// Most images that Transform effects place inside one another, each made by a Rasterize effect of
@@ -753,6 +754,22 @@ enum ImageStep {
     Image,
     /// An effect that reshapes or replaces the art the image is made of.
     Other,
+}
+
+/// A flag among the params of a Transform effect in the effects [`within_image_limits`] makes: it
+/// moves the art that a later Rasterize effect makes its image of, not the image of an earlier one.
+/// Documents do not hold it.
+const MOVES_ART: &str = "movesArt";
+
+/// The last run of Transform effects that moves a Rasterize image ([`last_image_run`]).
+struct ImageRun {
+    /// The indices of its effects.
+    at: Vec<usize>,
+    /// The visible effects after it.
+    tail: Vec<ImageStep>,
+    /// The indices of earlier Transform effects whose images would pass the limits inside the image
+    /// of this one: they move the art that image is made of ([`within_image_limits`]).
+    art: Vec<usize>,
 }
 
 /// How often the images of the Rasterize effects are drawn for the effects after them.
@@ -791,14 +808,31 @@ impl ImageDraws {
         self.depth <= MAX_IMAGE_DEPTH && self.places <= MAX_IMAGE_PLACES && self.drawn() <= MAX_IMAGE_DRAWS
     }
 
+    /// The draws for the effects `steps`. Those from `end` on are listed after the last run.
+    fn of(steps: &[(usize, ImageStep)], end: usize) -> Self {
+        let mut draws = Self::new();
+        for (i, (_, s)) in steps.iter().enumerate() {
+            match s {
+                ImageStep::Move(n) => draws.place(*n),
+                ImageStep::Random => draws.scatter(),
+                ImageStep::Paint => draws.paint(),
+                ImageStep::Image => draws.image(),
+                // From an effect that reshapes the art on, the image is made of the reshaped art.
+                ImageStep::Other if i < end => draws = Self::new(),
+                ImageStep::Other => {}
+            }
+        }
+        draws
+    }
+
     /// A Transform effect that moves the art follows. The first one of a run moves what the effects
     /// before it draw: one image that a Rasterize effect made of the images placed before, or of the
-    /// moved art when an earlier run moves at random or passes the limits by itself.
+    /// moved art when an earlier run moves at random.
     fn enter_run(&mut self) {
         if std::mem::replace(&mut self.in_run, true) {
             return;
         }
-        if self.random || (self.imaged && !self.fit()) {
+        if self.random {
             *self = ImageDraws { in_run: true, ..Self::new() };
         } else if std::mem::take(&mut self.imaged) {
             self.depth += 1;
@@ -851,6 +885,9 @@ fn image_steps(effects: &[Effect]) -> Option<Vec<(usize, ImageStep)>> {
         if !flag(&p, "objects", true) {
             return None;
         }
+        if flag(&p, MOVES_ART, false) {
+            return Some(ImageStep::Other);
+        }
         if flag(&p, "random", false) {
             return Some(ImageStep::Random);
         }
@@ -865,30 +902,40 @@ fn image_steps(effects: &[Effect]) -> Option<Vec<(usize, ImageStep)>> {
 /// other visible effect is listed between, and the visible effects after them. `None` when there is
 /// no such run, when one of its Transform effects moves at random, and when it takes more places or
 /// draws than [`ImageDraws::fit`] allows.
-fn last_image_run(effects: &[Effect]) -> Option<(Vec<usize>, Vec<ImageStep>)> {
+fn last_image_run(effects: &[Effect]) -> Option<ImageRun> {
     let mut steps = image_steps(effects)?;
     let is_run = |s: &ImageStep| matches!(s, ImageStep::Move(_) | ImageStep::Random);
     let end = 1 + steps.iter().rposition(|(_, s)| is_run(s))?;
-    let mut draws = ImageDraws::new();
-    for (i, (_, s)) in steps.iter().enumerate() {
-        match s {
-            ImageStep::Move(n) => draws.place(*n),
-            ImageStep::Random => draws.scatter(),
-            ImageStep::Paint => draws.paint(),
-            ImageStep::Image => draws.image(),
-            // From an effect that reshapes the art on, the image is made of the reshaped art.
-            ImageStep::Other if i < end => draws = ImageDraws::new(),
-            ImageStep::Other => {}
+    let start = steps[..end].iter().rposition(|(_, s)| !is_run(s)).map_or(0, |before| before + 1);
+    let mut art = vec![];
+    if !ImageDraws::of(&steps, end).fit() {
+        // The image that the last Rasterize effect before the run makes, without images placed in it.
+        let image = steps[..start].iter().rposition(|(_, s)| matches!(s, ImageStep::Image))?;
+        if !ImageDraws::of(&steps[image..], end - image).fit() {
+            return None;
         }
-    }
-    if !draws.fit() {
-        return None;
+        art = steps[..image].iter().filter(|(_, s)| matches!(s, ImageStep::Move(_))).map(|(i, _)| *i).collect();
     }
     let tail = steps.split_off(end).into_iter().map(|(_, s)| s).collect();
-    let start = steps.iter().rposition(|(_, s)| !is_run(s)).map_or(0, |before| before + 1);
     let run = steps.split_off(start);
     let at = run.iter().map(|(i, s)| matches!(s, ImageStep::Move(_)).then_some(*i)).collect::<Option<Vec<usize>>>()?;
-    Some((at, tail))
+    Some(ImageRun { at, tail, art })
+}
+
+/// `effects` for the image that their last run of Transform effects moves ([`last_image_run`]): past
+/// the limits on the images placed in it, the earlier Transform effects move the art the image is
+/// made of ([`MOVES_ART`]).
+pub(crate) fn within_image_limits(effects: &[Effect]) -> Vec<Effect> {
+    let mut out = effects.to_vec();
+    for i in last_image_run(effects).map(|run| run.art).unwrap_or_default() {
+        if let Some(e) = out.get_mut(i) {
+            if !e.params.is_object() {
+                e.params = Value::Object(Default::default());
+            }
+            e.params[MOVES_ART] = Value::Bool(true);
+        }
+    }
+    out
 }
 
 /// The Transform effects of `effects` that move the image of its Rasterize effect instead of the
@@ -900,9 +947,9 @@ fn last_image_run(effects: &[Effect]) -> Option<(Vec<usize>, Vec<ImageStep>)> {
 /// around the art included, with what the raster effects between the two paint; each copy, and each
 /// copy of a copy, carries the same image ([`stage_maps`]). `None` when there is no such Transform
 /// effect, when another visible effect is listed after them ([`placed_image_end`]), or when their
-/// copies pass that limit or, with the images placed in that image, [`MAX_IMAGE_DRAWS`].
+/// copies pass that limit.
 pub fn rasterize_stage(effects: &[Effect]) -> Option<Vec<usize>> {
-    last_image_run(effects).and_then(|(at, tail)| tail.is_empty().then_some(at))
+    last_image_run(effects).and_then(|run| run.tail.is_empty().then_some(run.at))
 }
 
 /// Where `effects` split when raster effects are listed after the Transform effects that move the
@@ -913,7 +960,7 @@ pub fn rasterize_stage(effects: &[Effect]) -> Option<Vec<usize>> {
 /// listed there reshapes the art, not its pixels, so the image is made of the reshaped art, as when
 /// no Transform effect is listed between the Rasterize effect and that one.
 pub(crate) fn placed_image_end(effects: &[Effect]) -> Option<usize> {
-    let (at, tail) = last_image_run(effects)?;
+    let ImageRun { at, tail, .. } = last_image_run(effects)?;
     (!tail.is_empty() && tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image))).then(|| at.last().map(|i| i + 1)).flatten()
 }
 
@@ -949,9 +996,9 @@ pub fn placed_outline(outline: &BezPath, maps: &[Affine]) -> BezPath {
 }
 
 /// `effects` with the Transform effects at `at` hidden ([`rasterize_stage`]): what the image of
-/// the Rasterize effect before them is made from.
+/// the Rasterize effect before them is made from ([`within_image_limits`]).
 pub fn staged_effects(effects: &[Effect], at: &[usize]) -> Vec<Effect> {
-    let mut out = effects.to_vec();
+    let mut out = within_image_limits(effects);
     for &i in at {
         if let Some(e) = out.get_mut(i) {
             e.visible = false;

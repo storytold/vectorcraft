@@ -710,10 +710,9 @@ impl Renderer {
     /// Draw `group`, a path's Rasterize image in the places the Transform effects after it put it,
     /// with the raster effects listed after those ([`effects::placed_image_group`]) painted around
     /// all of them, inside the transparency group of the path. With `kept`, `group` is kept across
-    /// frames and so are the rasters drawn for it.
+    /// frames and so are the rasters drawn for it. The image that a Rasterize effect of the group
+    /// makes is the one that the placements of the group share ([`Self::draw_staged`]).
     fn draw_placed_group(&mut self, ctx: &mut RenderContext, f: &Frame, group: &Arc<Node>, kept: bool) {
-        // The images the placements of an outer image share are not this group's.
-        self.fx_placement = None;
         self.draw_object_fx_art(ctx, f, group, kept);
     }
 
@@ -837,6 +836,9 @@ impl Renderer {
         {
             return self.draw_staged(ctx, f, stage, &bp, *rule);
         }
+        // One of several placements of the image that a group's Rasterize effect makes
+        // ([`Self::draw_placed_group`]). What the group holds is not one of them.
+        let placement = self.fx_placement.take();
         let separations = f.opts.proof.as_ref().filter(|proof| proof.separations.is_some());
         let key = Arc::as_ptr(a) as usize;
         let previous = (cache && separations.is_some()).then(|| self.fx_arts.get(&key, self.stamp).map(|entry| entry.1.clone())).flatten();
@@ -942,7 +944,7 @@ impl Renderer {
                     object: reach,
                     outline: region.as_deref().map(|r| (&r.0, r.1)),
                     bounds,
-                    kept: None,
+                    kept: placement.as_deref().filter(|_| rasterizes),
                     split: None,
                 };
                 self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.draw_fx_art(c, fr, a, &art));
