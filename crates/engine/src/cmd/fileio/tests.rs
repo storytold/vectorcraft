@@ -886,7 +886,8 @@ fn pictures_and_bounds_leave_template_sublayers_out_of_a_layers_appearance() {
             let drawn = template.0.without_template_sublayers();
             let expected = super::export::export_crop(&template.0, &[id]);
             assert!(expected.is_some(), "{look}: {id:?}");
-            assert_eq!(super::export::ObjectCrops::new(&template.0, &drawn).get(id), expected, "{look}: {id:?}");
+            let crop = super::export::ObjectCrops::new(&template.0, &drawn).get(id, false).map(|(crop, _)| crop);
+            assert_eq!(crop, expected, "{look}: {id:?}");
         }
         let exported = |doc: &vectorcraft_doc::Document, id| super::isolated(doc, &[id], "Part").unwrap().0;
         assert!(exported(&template.0, template.1).node(template.2).is_some(), "{look}: the layer keeps its template for editing");

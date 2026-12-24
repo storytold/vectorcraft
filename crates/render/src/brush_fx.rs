@@ -11,6 +11,7 @@
 //! the art of a symbol or pattern changes, the pieces of brushes and strokes that can show one are
 //! made again.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
@@ -218,8 +219,11 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
 /// the brushed strokes in the art of symbol instance `n` ([`vectorcraft_brush::instance_reach`])
 /// and in the pieces live-effect plug-ins paint for that art
 /// ([`crate::fx::instance_painted_brush`]), and 0 when none has one. The exports leave the room for
-/// `n`'s own strokes and for its symbol's art too.
+/// `n`'s own strokes and for its symbol's art too. 0 while [`without_brush_art`] measures.
 pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    if BRUSH_ART_LEFT_OUT.get() {
+        return 0.0;
+    }
     let own = vectorcraft_brush::reach(symbols, n);
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return own };
     let pieces = crate::fx::instance_painted_brush(symbols, n).map_or(0.0, |(width, room)| room.reach(width));
@@ -239,6 +243,43 @@ pub(crate) fn measures_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
         });
     }
     measures
+}
+
+thread_local! {
+    /// Set while [`without_brush_art`] measures.
+    static BRUSH_ART_LEFT_OUT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What `measure` returns when [`pad`] and [`art_bounds`] leave out brush art, so each brushed stroke
+/// is measured by its width. [`SymbolBoxes`] keep what they measure: `measure` needs its own.
+pub(crate) fn without_brush_art<T>(measure: impl FnOnce() -> T) -> T {
+    leaving_brush_art_out(true, measure)
+}
+
+/// What `make` returns with brush art in every measure, also when [`without_brush_art`] measures: for
+/// art that is kept for drawing.
+pub(crate) fn with_brush_art<T>(make: impl FnOnce() -> T) -> T {
+    leaving_brush_art_out(false, make)
+}
+
+fn leaving_brush_art_out<T>(out: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BRUSH_ART_LEFT_OUT.set(self.0);
+        }
+    }
+    let _restore = Restore(BRUSH_ART_LEFT_OUT.replace(out));
+    run()
+}
+
+/// The visual bounds of `n` with the art its brushed strokes draw ([`vectorcraft_brush::expand`]).
+/// `None` when it draws none, and while [`without_brush_art`] measures.
+pub(crate) fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if BRUSH_ART_LEFT_OUT.get() || !vectorcraft_brush::has_brush(n) {
+        return None;
+    }
+    vectorcraft_brush::expand(symbols.document(), n)?.visual_bounds_with(symbols)
 }
 
 pub use vectorcraft_brush::instance_art;
