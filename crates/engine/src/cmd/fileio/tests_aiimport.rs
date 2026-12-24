@@ -151,6 +151,24 @@ fn ai_private_data_cut_anywhere_opens_with_its_layers() {
     }
 }
 
+/// Only bytes stored directly in the PDF can justify growth. The same Zstandard
+/// program inside PDF FlateDecode streams must stay under the ordinary limit.
+#[test]
+fn deflated_private_streams_cannot_extend_the_editing_data_limit() {
+    let data = ai::sample_data();
+    let packed = ruzstd::encoding::compress_to_vec(data.as_slice(), ruzstd::encoding::CompressionLevel::Fastest);
+    let private = [&b"%AI24_ZStandard_Data"[..], &packed].concat();
+    let raw = ai::ai(&private, ai::page_pdf());
+    let filtered = deflated_streams(&private, 37, "");
+    let size = data.len() as u64;
+    let read = |bytes: &[u8]| vectorcraft_eps::AiLayers::read_data(&vectorcraft_pdf::open_pdf(bytes, None).unwrap()).unwrap();
+    vectorcraft_eps::with_ai_decode_limits(size / 2, size, || {
+        assert_eq!(read(&raw).unwrap(), data);
+        assert!(read(&filtered).unwrap_err().contains("decompresses to more than"));
+    });
+    assert_eq!(read(&filtered).unwrap(), data);
+}
+
 /// A `.ai` whose private data streams hold more than 256 MiB, once their own compression is undone,
 /// opens with its layers when the editing data they hold is within the limit on it, also when its
 /// PDF part can't be read (#4366): the streams are read one after the other as the data is
@@ -280,6 +298,21 @@ fn a_restored_ai_file_opens_on_the_artboard_active_when_saved() {
     let r = open(&mut s, "again.ai", &bytes, json!({})).unwrap();
     assert_eq!(r["restored"], json!(true), "{r}");
     assert_eq!(s.doc().unwrap().doc.opened_artboard, Some(7), "{r}");
+    // A restored file reads the editing copy only for its active artboard. A copy
+    // that fits the layer allowance alone must not get that allowance for this lookup.
+    let pdf = vectorcraft_pdf::open_pdf(&bytes, None).unwrap();
+    let size = vectorcraft_eps::AiLayers::read_data(&pdf).unwrap().unwrap().len() as u64;
+    vectorcraft_eps::with_ai_decode_limits(size - 1, size, || {
+        assert!(vectorcraft_eps::AiLayers::read_data(&pdf).unwrap().is_ok());
+        // The command switches native restoration off with editingData. Exercise
+        // the loader directly so the two options can vary independently.
+        for editing_data in [true, false] {
+            let opts = LoadOptions { native: true, editing_data, ..Default::default() };
+            let loaded = load_with("again.ai", &bytes, &opts).unwrap();
+            assert!(loaded.restored);
+            assert_eq!(loaded.doc.opened_artboard, None);
+        }
+    });
     // Without the editing copy, the file reopens on the first artboard.
     s.add_document(doc.clone(), None);
     s.doc_mut().unwrap().active_artboard = Some(7);
@@ -1856,7 +1889,9 @@ fn an_ai_file_whose_pdf_part_is_only_text_opens_from_it_when_its_editing_data_ca
     let unreadable = b"%AI24_ZStandard_Data\0\0\0\0\0\0\0\0";
     for boxed in ["/ArtBox [0 0 200 100]", "/TrimBox [0 0 200 100]", "/BleedBox [0 0 200 100]"] {
         let mut s = Session::new();
+        let before = vectorcraft_eps::ai_decodes();
         let r = open(&mut s, "text.ai", &ai::ai_with(unreadable, TEXT_ART, boxed), json!({})).unwrap();
+        assert_eq!(vectorcraft_eps::ai_decodes() - before, 1, "the text-only fallback reuses the layer read");
         // Then a note on the font, where the machine lacks it.
         assert_eq!(r["warnings"][0], json!(vectorcraft_pdf::OFF_ARTBOARD_NOTE), "{boxed}: {r}");
         assert_eq!(text_and_others(&s), (1, 0), "{boxed}");
