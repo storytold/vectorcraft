@@ -54,6 +54,29 @@ fn a_transform_effect_follows_reflections_and_quarter_turns_of_its_art() {
     }
 }
 
+/// The reference point keeps its place in the art, or turns and flips with it, when the placement
+/// stretches one axis far more than the other.
+#[test]
+fn a_reference_point_follows_an_extreme_stretch() {
+    let far = 1e10;
+    let quarter = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    let cases = [
+        (Affine::scale_non_uniform(1.0, far), [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        (Affine::scale_non_uniform(far, 1.0), [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        (Affine::scale_non_uniform(-1.0, far), [2, 1, 0, 5, 4, 3, 8, 7, 6]),
+        (Affine::new([0.0, far, -1.0, 0.0, 0.0, 0.0]), [2, 5, 8, 1, 4, 7, 0, 3, 6]),
+        // The cosine of a right angle is not exactly 0.
+        (quarter * Affine::scale_non_uniform(far, 1.0), [2, 5, 8, 1, 4, 7, 0, 3, 6]),
+        (quarter * Affine::scale_non_uniform(1.0, far), [2, 5, 8, 1, 4, 7, 0, 3, 6]),
+        // A slight skew moves no point to another one.
+        (Affine::new([1.0, 0.0, 1e-7, 1000.0, 0.0, 0.0]), [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+    ];
+    for (a, want) in cases {
+        let got: [Option<f64>; 9] = std::array::from_fn(|at| placed(json!({"reference": at}), a)["reference"].as_f64());
+        assert_eq!(got, want.map(|at| Some(f64::from(at))), "{a:?}");
+    }
+}
+
 fn transform(params: Value) -> Effect {
     fx("distort.transform", params)
 }
@@ -97,7 +120,10 @@ fn follow(effects: &mut [Effect], a: Affine) {
 }
 
 fn assert_same_paths(got: &[PathData], want: &[PathData], what: &str) {
-    let points = |paths: &[PathData]| paths.iter().flat_map(|p| &p.subpaths).flat_map(|s| &s.anchors).map(|a| a.p).collect::<Vec<Point>>();
+    // Each anchor's point and the ends of its handles.
+    let points = |paths: &[PathData]| {
+        paths.iter().flat_map(|p| &p.subpaths).flat_map(|s| &s.anchors).flat_map(|a| [a.p, a.h_in, a.h_out]).collect::<Vec<Point>>()
+    };
     let (got, want) = (points(got), points(want));
     assert!(!want.is_empty(), "{what}: no art");
     let close = got.len() == want.len() && got.iter().zip(&want).all(|(g, w)| (*g - *w).hypot() < 1e-6);
@@ -106,12 +132,12 @@ fn assert_same_paths(got: &[PathData], want: &[PathData], what: &str) {
 
 /// In art turned by any angle or skewed, a Transform effect that needs no skew draws what it draws
 /// in the file, placed: about each of its nine reference points, with copies, and after another
-/// Transform effect.
+/// Transform effect. Curves keep their handles.
 #[test]
 fn a_transform_effect_keeps_its_reference_point_in_turned_art() {
-    let file = triangle(10.0);
     let draw = |effects: &[Effect], path: &PathData| crate::apply_geometry(effects, path, path.bounds().unwrap());
-    for (a, params) in turned_transforms() {
+    let files = [("triangle", triangle(10.0)), ("ellipse", shapes::ellipse(Rect::new(10.0, 20.0, 70.0, 50.0)))];
+    for ((what, file), (a, params)) in files.iter().flat_map(|file| turned_transforms().into_iter().map(move |t| (file, t))) {
         for reference in 0..9 {
             let mut copies = with_reference(&params, reference);
             copies["copies"] = json!(2);
@@ -120,11 +146,11 @@ fn a_transform_effect_keeps_its_reference_point_in_turned_art() {
                 vec![transform(copies)],
                 vec![transform(with_reference(&params, 0)), transform(with_reference(&params, reference))],
             ] {
-                let want = draw(&effects, &file).transformed(a);
+                let want = draw(&effects, file).transformed(a);
                 let mut placed = effects.clone();
                 follow(&mut placed, a);
                 let got = draw(&placed, &file.transformed(a));
-                assert_same_paths(&[got], &[want], &format!("{a:?}, {effects:?}"));
+                assert_same_paths(&[got], &[want], &format!("{what}, {a:?}, {effects:?}"));
             }
         }
     }
@@ -162,13 +188,103 @@ fn a_random_part_of_a_full_turn_keeps_its_reference_point() {
     }
 }
 
+/// A Transform effect keeps its reference point in art that a placement turned after it stretched
+/// one axis billions of times more than the other: the map has a small determinant and an inverse.
+#[test]
+fn a_reference_point_stays_in_art_turned_after_an_extreme_stretch() {
+    let file = triangle(10.0);
+    let draw = |effects: &[Effect], path: &PathData| crate::apply_geometry(effects, path, path.bounds().unwrap());
+    for (x, y) in [(1e-10, 1.0), (1.0, 1e-10), (1e-14, -1.0)] {
+        let a = Affine::rotate(std::f64::consts::FRAC_PI_4) * Affine::scale_non_uniform(x, y);
+        for reference in 0..9 {
+            let effects = [transform(json!({"rotate": 180, "reference": reference}))];
+            let mut placed = effects.clone();
+            follow(&mut placed, a);
+            let want = draw(&effects, &file).transformed(a);
+            assert_same_paths(&[draw(&placed, &file.transformed(a))], &[want], &format!("{x} by {y}, reference {reference}"));
+        }
+    }
+}
+
+/// An object that takes a look whose Transform effects are in another order keeps the map that its
+/// placement gave each of them. An effect that also changed takes the map of the one it was, unless
+/// it is about another point now.
+#[test]
+fn transform_effects_in_another_order_keep_their_maps() {
+    let (turned, skewed) = (json!([0.8, 0.6, -0.6, 0.8]), json!([1.0, 0.0, 0.7, 1.0]));
+    // Each effect is its angle, its reference point and its map.
+    let look = |effects: &[(i32, usize, Option<&Value>)]| {
+        let effect = |(rotate, reference, map): &(i32, usize, Option<&Value>)| {
+            let mut params = json!({"rotate": rotate, "reference": reference});
+            if let Some(map) = map {
+                params["referenceMap"] = (*map).clone();
+            }
+            transform(params)
+        };
+        Appearance { effects: effects.iter().map(effect).collect(), ..Default::default() }
+    };
+    // Effects B and A are about one point, and only A has a map.
+    let (a, b, c) = ((10, 0, Some(&turned)), (20, 0, None), (30, 8, Some(&skewed)));
+    for (was, now, want) in [
+        (vec![a, c], vec![(30, 8), (10, 0)], vec![Some(&skewed), Some(&turned)]),
+        (vec![a, b, c], vec![(30, 8), (10, 0), (20, 0)], vec![Some(&skewed), Some(&turned), None]),
+        (vec![a, b, c], vec![(20, 0), (10, 0), (30, 8)], vec![None, Some(&turned), Some(&skewed)]),
+        // One of them turns by another angle too.
+        (vec![a, b, c], vec![(30, 8), (15, 0), (20, 0)], vec![Some(&skewed), Some(&turned), None]),
+        // Two effects are about other points now: one about the point that the other was about.
+        (vec![a, c], vec![(10, 8), (30, 2)], vec![None, None]),
+        (vec![a, c], vec![(10, 0), (30, 0)], vec![Some(&turned), None]),
+        // One of them is gone.
+        (vec![a, b, c], vec![(30, 8), (20, 0)], vec![Some(&skewed), None]),
+    ] {
+        let mut taken = look(&now.iter().map(|(rotate, at)| (*rotate, *at, None)).collect::<Vec<_>>());
+        // The new look may write the same numbers as decimals, and defaults out.
+        for (e, (rotate, _)) in taken.effects.iter_mut().zip(&now) {
+            e.params["rotate"] = json!(f64::from(*rotate));
+            e.params["copies"] = json!(0);
+        }
+        crate::keep_reference_maps(&look(&was), &mut taken);
+        let got: Vec<_> = taken.effects.iter().map(|e| e.params.get("referenceMap")).collect();
+        assert_eq!(got, want, "{was:?} to {now:?}");
+    }
+}
+
+/// Of effects with the same params, the shown one and the hidden one each keep their own map when the
+/// new look has them the other way round. An effect that is only shown or hidden keeps its map too.
+#[test]
+fn shown_and_hidden_transform_effects_keep_their_own_maps() {
+    let (turned, skewed) = (json!([0.8, 0.6, -0.6, 0.8]), json!([1.0, 0.0, 0.7, 1.0]));
+    // Each effect is its angle, whether it is shown, and its map.
+    let effect = |rotate: i32, visible: bool, map: Option<&Value>| {
+        let mut e = transform(json!({"rotate": rotate, "reference": 0}));
+        if let Some(map) = map {
+            e.params["referenceMap"] = map.clone();
+        }
+        Effect { visible, ..e }
+    };
+    for (was, now, want) in [
+        ([(10, true), (10, false)], [(10, false), (10, true)], [&skewed, &turned]),
+        ([(10, true), (10, false)], [(10, false), (10, false)], [&turned, &skewed]),
+        ([(10, true), (20, true)], [(20, false), (10, false)], [&skewed, &turned]),
+    ] {
+        let maps = [&turned, &skewed];
+        let look = |effects: Vec<Effect>| Appearance { effects, ..Default::default() };
+        let old = look(was.iter().zip(maps).map(|((rotate, visible), map)| effect(*rotate, *visible, Some(map))).collect());
+        let mut taken = look(now.iter().map(|(rotate, visible)| effect(*rotate, *visible, None)).collect());
+        crate::keep_reference_maps(&old, &mut taken);
+        let got: Vec<_> = taken.effects.iter().map(|e| e.params.get("referenceMap")).collect();
+        assert_eq!(got, want.map(Some), "{was:?} to {now:?}");
+    }
+}
+
 /// A map for the reference point that a file brings and that has no inverse is left out.
 #[test]
 fn a_reference_map_without_an_inverse_is_left_out() {
     let file = triangle(10.0);
     let draw = |params: Value| crate::apply_geometry(&[transform(params)], &file, file.bounds().unwrap());
     let want = draw(json!({"rotate": 30, "reference": 0}));
-    for map in [json!([1, 1, 1, 1]), json!([0, 0, 0, 0]), json!([1, 2]), json!("x")] {
+    // The products of [0.1, 0.2, 0.3, 0.6] differ by rounding only.
+    for map in [json!([1, 1, 1, 1]), json!([0.1, 0.2, 0.3, 0.6]), json!([0, 0, 0, 0]), json!([1, 2]), json!("x")] {
         let got = draw(json!({"rotate": 30, "reference": 0, "referenceMap": map}));
         assert_same_paths(&[got], std::slice::from_ref(&want), &map.to_string());
     }

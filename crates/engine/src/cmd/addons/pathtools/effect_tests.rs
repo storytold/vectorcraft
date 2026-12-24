@@ -117,6 +117,13 @@ fn picking_a_reference_point_drops_the_map_of_a_placement() {
         s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"reference": reference}})).unwrap();
         assert_eq!(node(&s, id).appearance.effects[0].params.get("referenceMap"), map_after, "to {reference}");
     }
+    // The map given with another point is the same one when its numbers are, whole or decimal.
+    let skewed = json!([1.0, 0.0, 0.7, 1.0]);
+    for (reference, given, map_after) in [(8, json!([1, 0, 0.7, 1]), None), (0, map.clone(), Some(&map))] {
+        s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"referenceMap": skewed}})).unwrap();
+        s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"reference": reference, "referenceMap": given}})).unwrap();
+        assert_eq!(node(&s, id).appearance.effects[0].params.get("referenceMap"), map_after, "{given} to {reference}");
+    }
 }
 
 /// The look of an object placed at an angle, copied to another object or kept as a graphic style,

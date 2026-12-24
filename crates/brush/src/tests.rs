@@ -3649,6 +3649,25 @@ fn materialized_brush_stamp_keeps_symbols_beyond_structural_depth() {
     assert!(art.visible && art.path_data().is_some());
 }
 
+/// The group that replaces a symbol instance in a brush stamp takes its effects without its
+/// Pathfinder effect, which does nothing on an instance.
+#[test]
+fn materialized_brush_symbols_leave_out_an_instances_pathfinder_effect() {
+    let mut doc = Document::new(20.0, 20.0);
+    doc.setup.discard_white_overprint = true;
+    let symbols = std::collections::BTreeMap::from([("S".to_string(), Arc::new(rect_art(10.0, 4.0)))]);
+    let plate = vectorcraft_doc::BrushPlate::with_source_symbols(|_| {}, Some(vectorcraft_doc::overprint::DiscardWhite::of(&doc)), symbols);
+    let mut stamp = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    for id in ["pathfinder.add", "stylize.dropShadow"] {
+        stamp.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true });
+    }
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    materialize_brush_symbols(&mut stamp, &doc, &plate, &mut budget, 0);
+    assert!(matches!(stamp.kind, NodeKind::Group { .. }));
+    assert_eq!(stamp.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
+}
+
 /// A symbol instance at the root of an opacity mask is filtered like one among the children: when
 /// its symbol draws a brushed stroke the mask goes (it would run the brush again from inside the
 /// mask, without end), and a mask whose root symbol is plain stays.

@@ -368,13 +368,17 @@ pub(crate) fn reference(p: &Value) -> usize {
 }
 
 /// The [`REFERENCE_MAP`] of params `p`, scaled so that its largest coefficient is 1: the point it
-/// gives does not depend on its scale. `None` when there is none, or it has no inverse.
+/// gives does not depend on its scale. `None` when there is none, or it has no inverse: its
+/// determinant is no more than the rounding of the two products it is the difference of. A turn after
+/// a long stretch has a small determinant too, but its products do not cancel.
 pub(crate) fn reference_map(p: &Value) -> Option<Affine> {
+    const ROUNDING: f64 = 1.0e-12;
     let m: [f64; 4] = numbers(p.get(REFERENCE_MAP)?)?;
     let largest = m.iter().fold(0.0, |most: f64, v| most.max(v.abs()));
     let [a, b, c, d] = m.map(|v| v / largest);
     let map = Affine::new([a, b, c, d, 0.0, 0.0]);
-    (map.is_finite() && map.determinant().abs() > 1e-9).then_some(map)
+    let invertible = map.determinant().abs() > ROUNDING * ((a * d).abs() + (b * c).abs());
+    (map.is_finite() && invertible && map.inverse().is_finite()).then_some(map)
 }
 
 /// Finds the reference point of effect `id` with merged params `p` when it is a Transform effect in
@@ -405,11 +409,13 @@ fn pinned_reference(p: &Value) -> Option<Point> {
 /// Prepares the stored params `cur` of effect `id` for the values `new`: another reference point for
 /// a Transform effect is one of the nine on the object's own bounds, so the map that a placement
 /// gave the effect ([`REFERENCE_MAP`]) goes, unless `new` gives another map. Two numbers that draw
-/// about the same point ([`reference`]) are one point here too.
+/// about the same point ([`reference`]) are one point here too, and maps of equal numbers are one
+/// map, however the numbers are written (`1` and `1.0`).
 pub fn pick_reference(id: &str, cur: &mut Map<String, Value>, new: &mut Map<String, Value>) {
     let at = |p: &Map<String, Value>| reference(&serde_json::json!({ "reference": p.get("reference") }));
+    let map = |p: &Map<String, Value>| p.get(REFERENCE_MAP).and_then(numbers::<4>);
     if id == "distort.transform" && new.contains_key("reference") && at(new) != at(cur) {
-        if new.get(REFERENCE_MAP) == cur.get(REFERENCE_MAP) {
+        if map(new) == map(cur) {
             new.remove(REFERENCE_MAP);
         }
         cur.remove(REFERENCE_MAP);
@@ -434,21 +440,64 @@ pub fn has_reference_maps(look: &Appearance) -> bool {
 }
 
 /// Gives the Transform effects of `look`, which an object takes in place of `was`, the maps that a
-/// placement gave the object's own ([`REFERENCE_MAP`]), those of the fills and strokes apart: the
-/// first the map of the first, and so on, or, when their number changes, each the map of the first
-/// that has one. An effect about another reference point than that one's is left without a map, as
-/// in [`pick_reference`].
+/// placement gave the object's own ([`REFERENCE_MAP`]), those of the fills and strokes apart. An
+/// effect that `was` has with the same params keeps its own map, wherever it is in `look` now; when
+/// `was` has several, one that is shown or hidden alike comes before the others. Of the changed
+/// ones, the first takes the map of the first that is gone, and so on, or, when the number of
+/// effects changes, each the map of the first about its reference point that has one. A changed
+/// effect about another reference point than that one's is left without a map, as in
+/// [`pick_reference`].
 pub fn keep_reference_maps(was: &Appearance, look: &mut Appearance) {
     fn keep<'a>(was: impl Iterator<Item = &'a Effect>, now: impl Iterator<Item = &'a mut Effect>) {
         let is_transform = |e: &Effect| e.id == "distort.transform";
-        let was: Vec<_> = was.filter(|e| is_transform(e)).map(|e| (reference(&e.params), e.params.get(REFERENCE_MAP))).collect();
-        let now: Vec<_> = now.filter(|e| is_transform(e)).collect();
+        // The params a Transform effect draws with, without its map, and the map. Equal numbers are
+        // written alike, and defaults are written out.
+        let parts = |e: &Effect| {
+            fn alike(v: &mut Value) {
+                match v {
+                    Value::Number(n) => *v = serde_json::json!(n.as_f64()),
+                    Value::Array(all) => all.iter_mut().for_each(alike),
+                    _ => {}
+                }
+            }
+            let mut p = crate::merged_params(&e.id, &e.params);
+            p["reference"] = serde_json::json!(reference(&p));
+            let map = p.as_object_mut().and_then(|p| {
+                let map = p.remove(REFERENCE_MAP);
+                p.values_mut().for_each(alike);
+                map
+            });
+            ((p, e.visible), map)
+        };
+        let was: Vec<_> = was.filter(|e| is_transform(e)).map(parts).collect();
+        let now: Vec<_> = now.filter(|e| is_transform(e)).map(|e| (parts(e).0, e)).collect();
         let same_count = was.len() == now.len();
-        for (i, e) in now.into_iter().enumerate() {
-            let at = reference(&e.params);
-            let of = if same_count { was.get(i).filter(|w| w.0 == at) } else { was.iter().find(|w| w.0 == at && w.1.is_some()) };
+        // The index in `was` of each effect that did not change, in its place or in another, then of
+        // each that was only shown or hidden.
+        let mut free = vec![true; was.len()];
+        let mut same: Vec<Option<usize>> = (0..now.len()).map(|i| was.get(i).filter(|w| w.0 == now[i].0).map(|_| i)).collect();
+        for i in same.iter().flatten() {
+            free[*i] = false;
+        }
+        for shown_alike in [true, false] {
+            for (same, ((params, visible), _)) in same.iter_mut().zip(&now).filter(|(same, _)| same.is_none()) {
+                let is = |w: &(Value, bool)| w.0 == *params && (!shown_alike || w.1 == *visible);
+                *same = (0..was.len()).find(|i| free[*i] && is(&was[*i].0));
+                if let Some(i) = *same {
+                    free[i] = false;
+                }
+            }
+        }
+        let mut changed = was.iter().zip(free).filter(|(_, free)| *free).map(|(w, _)| w);
+        for (((params, _), e), same) in now.into_iter().zip(same) {
+            let there = |w: &&((Value, bool), Option<Value>)| reference(&w.0.0) == reference(&params);
+            let of = match same {
+                Some(i) => was.get(i),
+                None if same_count => changed.next().filter(there),
+                None => was.iter().filter(|w| w.1.is_some()).find(there),
+            };
             if let (Some((_, Some(map))), Some(p)) = (of, e.params.as_object_mut()) {
-                p.insert(REFERENCE_MAP.into(), (*map).clone());
+                p.insert(REFERENCE_MAP.into(), map.clone());
             }
         }
     }

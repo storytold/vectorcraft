@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Vec2};
+use craft_geom::{Affine, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
@@ -225,7 +225,7 @@ impl LiveInstances<'_> {
             shown.pop();
             art = crate::reshape::dressed(art, n);
             art.extras_mut().instance_art = true;
-            art.appearance.effects = n.appearance.effects.clone();
+            art.appearance.effects = symbol_overrides::art_effects(n);
             art.extras_mut().shape_mode = n.extras().shape_mode;
             art.extras_mut().attrs = n.extras_mut().attrs.take();
             *n = art;
@@ -423,10 +423,13 @@ fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
     let whole = crate::distort::reference_map(&p).map_or(a, |inner| a * inner);
     if keeps_axes(whole) || swaps_axes(whole) {
         let at = crate::distort::reference(&p);
-        let to = whole * Point::new((at % 3) as f64 - 1.0, (at / 3) as f64 - 1.0);
-        let near = SAME * largest(whole);
-        let step = |v: f64| if v.abs() <= near { 1 } else { usize::from(v > 0.0) * 2 };
-        let placed = step(to.y) * 3 + step(to.x);
+        let (x, y) = ((at % 3) as f64 - 1.0, (at / 3) as f64 - 1.0);
+        let [xx, yx, xy, yy, _, _] = whole.as_coeffs();
+        // Each axis goes by the sign of the one coefficient that scales it, however much more the
+        // placement stretches the other axis. The other coefficients are rounding or a slight skew.
+        let to = if keeps_axes(whole) { [xx * x, yy * y] } else { [xy * y, yx * x] };
+        let step = |v: f64| if v == 0.0 { 1 } else { usize::from(v > 0.0) * 2 };
+        let placed = step(to[1]) * 3 + step(to[0]);
         if placed != at {
             e.params["reference"] = serde_json::json!(placed);
         }

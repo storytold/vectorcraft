@@ -8662,7 +8662,8 @@ already walks Image Trace. Short agent entry points:
   symbol, the symbols it nests and the resources they use are added as `edit.dropSelection` adds them, in the same
   undo step, and a symbol with the same name but other art or Symbol Options is added under a free name; an error
   when that document is no longer open; plug-ins cannot call it), `symbol.breakLink {ids?}` (the art keeps the instance's opacity mask and its bounding box, square after
-  `object.resetBoundingBox`; a hidden or locked instance's
+  `object.resetBoundingBox`; it keeps the effects on the whole instance except a visible Pathfinder effect, which an instance
+  does not draw, and leaves out the effects on the instance's own fill or stroke; a hidden or locked instance's
   art stays hidden or locked and is not selected), `symbol.replace` (instances that already show the symbol do not
   change the document or its revision, and add no undo step),
   `symbol.update {name, ids?|id?, keepArt?: false}` (Redefine Symbol: the selection, or `ids`, becomes the symbol's art and an instance

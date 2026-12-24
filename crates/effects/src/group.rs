@@ -652,7 +652,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
                 carry.apply(&mut art.appearance);
             }
             (art.opacity, art.blend, art.isolate) = (n.opacity, n.blend, n.isolate);
-            art.appearance.effects = n.appearance.effects.clone();
+            art.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
             without_geometry_effects(&mut art, n.id.0);
             Some(art)
         }

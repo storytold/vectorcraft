@@ -621,7 +621,7 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
 /// guides when it has them. The art's bounding boxes turn with the instance's own box, so after
 /// Reset Bounding Box they stand as the instance's box does. The instance's opacity mask goes on
 /// the art or on a wrapper when the art already has a mask. The wrapper carries the instance's
-/// compositing, object effects and box angle.
+/// compositing, object effects ([`vectorcraft_doc::symbol_overrides::art_effects`]) and box angle.
 fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
@@ -629,16 +629,17 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let art = d.place_symbol_art_for_angle(symbol, &art, *xf, inst.bbox_angle)?;
     let mut art = d.reid_with_connectors(&art);
     let mask = &inst.extras().mask;
+    let effects = vectorcraft_doc::symbol_overrides::art_effects(inst);
     if inst.isolate
         || inst.knockout_shape
         || inst.opacity < 1.0
         || inst.blend != vectorcraft_color::BlendMode::Normal
-        || !inst.appearance.effects.is_empty()
+        || !effects.is_empty()
         || (mask.is_some() && art.extras().mask.is_some())
     {
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
         group.bbox_angle = inst.bbox_angle;
-        group.appearance.effects = inst.appearance.effects.clone();
+        group.appearance.effects = effects;
         group.opacity = inst.opacity;
         group.blend = inst.blend;
         group.isolate = inst.isolate;

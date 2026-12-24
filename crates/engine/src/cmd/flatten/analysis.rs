@@ -1782,7 +1782,8 @@ pub(crate) fn in_clipping_path(d: &Document, id: NodeId) -> bool {
     !matches!(clips_by(d, id), Clips::Nothing)
 }
 
-/// `to` (art made from `from`) with `from`'s name, transparency, opacity mask and effects.
+/// `to` (art made from `from`) with `from`'s name, transparency, opacity mask and effects
+/// ([`vectorcraft_doc::symbol_overrides::art_effects`]).
 pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
     to.set_clipping_path(from.is_clipping_path());
     to.name = from.name.clone();
@@ -1791,7 +1792,7 @@ pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
     to.isolate = from.isolate;
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
-    to.appearance.effects = from.appearance.effects.clone();
+    to.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(from);
     to
 }
 

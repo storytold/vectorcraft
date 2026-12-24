@@ -21,7 +21,7 @@ pub(crate) mod classic;
 pub use classic::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, ROTATE_SURFACES, SHADING_COLORS, classic_extrude_options, classic_shading};
 
 mod source;
-pub(crate) use source::{resolve, resolve_for};
+pub(crate) use source::{resolve, resolve_for, without_instance_pathfinder};
 
 pub(crate) mod graphics;
 pub use graphics::map_art::{
@@ -2967,9 +2967,10 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
     if !has_solid(n) {
         return None;
     }
+    let object = n;
     let n = &*resolve(doc, n, "").ok()?;
     if is_container(n) {
-        return group_solid_art(doc, n, build, warning);
+        return group_solid_art(doc, n, build, warning).map(|art| without_instance_pathfinder(object, art));
     }
     let (path, rule) = profile(n)?;
     let ctx = GeomContext::of(n);

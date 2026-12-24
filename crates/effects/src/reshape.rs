@@ -187,7 +187,8 @@ fn copied_row_raster_at(fx: &[Effect]) -> Option<usize> {
 /// ([`copied_raster_art`]): the index of the last visible Transform effect that makes copies, when
 /// a visible raster effect that follows a Transform effect ([`crate::raster::follows`]) is listed
 /// before it and every other visible effect before it is a geometry effect or such a raster effect.
-/// `None` otherwise, and for an object with a linked opacity mask, a 3D effect, Crop Marks, Vector
+/// The Pathfinder effects of a symbol instance do not count: they do nothing on it. `None`
+/// otherwise, and for an object with a linked opacity mask, a 3D effect, Crop Marks, Vector
 /// Halftone, a live-effect plug-in that paints what it returns, a fill or stroke that paints with
 /// geometry effects of its own. Type and symbol instances in perspective are copied flat, and the
 /// copies are then projected onto their plane ([`project_onto_plane`]).
@@ -209,8 +210,9 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
         e.visible && e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0
     })?;
     let before = effects.get(..t)?;
+    let unused = |e: &Effect| matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::is_pathfinder(&e.id);
     let carried = before.iter().any(|e| e.visible && crate::raster::follows(&e.id))
-        && before.iter().all(|e| !e.visible || is_geometry(&e.id) || crate::raster::follows(&e.id));
+        && before.iter().all(|e| !e.visible || is_geometry(&e.id) || crate::raster::follows(&e.id) || unused(e));
     let excluded = n.extras().mask.as_ref().is_some_and(|m| m.linked)
         || crate::has_solid(n)
         || crate::has_revolve(n)

@@ -1336,6 +1336,80 @@ fn placing_symbols_bakes_their_art_where_each_instance_places_it() {
     assert_eq!(out.symbols[0].art.appearance.effects.len(), 1, "the symbol's art keeps its effect");
 }
 
+/// A document with an instance, id 900, of a symbol with a red square over part of a blue one. The
+/// instance carries `before`, then Pathfinder › Add.
+fn doc_with_united_instance(before: Vec<Effect>) -> Document {
+    let mut n = instance(900, "Two", craft_geom::Affine::IDENTITY);
+    n.appearance.effects = before;
+    n.appearance.effects.push(fx("pathfinder.add", json!({})));
+    let mut d = doc_with(n);
+    let square = |id, x: f64, color| {
+        let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look))
+    };
+    let squares = vec![square(801, 0.0, Color::rgb(0.0, 0.0, 1.0)), square(802, 5.0, Color::rgb(1.0, 0.0, 0.0))];
+    add_symbol(&mut d, "Two", Node::group(NodeId(800), squares));
+    d
+}
+
+/// A Pathfinder effect on a symbol instance does nothing on the canvas, and nothing once the export
+/// gives the instance as its art: placed for the export, reshaped by a geometry effect, or copied
+/// with its shadow by a Transform effect. The art keeps its separate colors.
+#[test]
+fn an_instances_pathfinder_effect_does_not_combine_its_baked_art() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let mut d = doc_with_united_instance(vec![]);
+    // Only a symbol whose art has something to bake is placed.
+    Arc::make_mut(&mut d.symbols[0].art).appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
+    let placed = bake_document_placing_symbols(&d, true, ALL);
+    let bake = |before| bake_document(&doc_with_united_instance(before)).unwrap();
+    let copies = vec![fx("stylize.dropShadow", json!({})), fx("distort.transform", json!({"moveH": 30, "copies": 1}))];
+    let offset = vec![fx("path.offsetPath", json!({"offset": 1.0}))];
+    for (what, d, times) in [("placed", placed.unwrap(), 1), ("reshaped", bake(offset), 1), ("copied", bake(copies), 2)] {
+        assert_eq!(path_fills(&d), [blue, red].repeat(times), "{what}");
+    }
+}
+
+/// Each copy that a Transform effect makes of a symbol instance carries the shadow listed before
+/// it, also with a Pathfinder effect listed between the two.
+#[test]
+fn an_instances_copies_carry_its_shadow_past_a_pathfinder_effect() {
+    let mut d = doc_with_united_instance(vec![fx("stylize.dropShadow", json!({}))]);
+    let copying = fx("distort.transform", json!({"moveH": 30, "rotate": 90, "copies": 1}));
+    d.node_mut(NodeId(900)).unwrap().appearance.effects.push(copying);
+    let mut shadows = 0;
+    bake_document(&d).unwrap().walk(|n| shadows += n.appearance.effects.iter().filter(|e| e.id == "stylize.dropShadow").count());
+    assert_eq!(shadows, 2);
+}
+
+/// The art of an instance with a geometry and a Pathfinder effect, given to Pathfinder operations
+/// and compound shapes, and that of an instance with a Pathfinder effect bent by an envelope, holds
+/// no Pathfinder effect.
+#[test]
+fn an_instances_shape_art_and_bent_art_hold_no_pathfinder_effect() {
+    let united = |n: &Node| {
+        let mut found = false;
+        n.walk(&mut |n| found |= crate::has_pathfinder(n));
+        found
+    };
+    let d = doc_with_united_instance(vec![fx("path.offsetPath", json!({"offset": 1.0}))]);
+    let hook = |n: &Node| crate::outline_object(Some(&d), n);
+    let art = crate::shape_art(Some(&d), d.node(NodeId(900)).unwrap(), Some(&hook)).unwrap();
+    assert!(!united(&art), "{art:?}");
+
+    let d = doc_with_united_instance(vec![]);
+    let hook = |n: &Node| crate::outline_object(Some(&d), n);
+    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0)), corners: None };
+    let content = [Arc::new(d.node(NodeId(900)).unwrap().clone())];
+    let bent = vectorcraft_doc::live::envelope_expand(&content, &kind, 50.0, Some(&hook));
+    let mut paths = 0;
+    for n in &bent {
+        assert!(!united(n), "{n:?}");
+        n.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+    }
+    assert_eq!(paths, 2);
+}
+
 /// The art placed for an export of a symbol whose art's root is hidden is visible, as the canvas
 /// draws it, and the symbol keeps its own art as it is.
 #[test]

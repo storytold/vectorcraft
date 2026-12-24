@@ -4028,6 +4028,27 @@ fn symbols_given_as_their_art_in_live_art_keep_their_attributes() {
     assert_eq!(found, [want]);
 }
 
+/// The art that live evaluation gives in place of a symbol instance takes its effects without its
+/// Pathfinder effect, which does nothing on an instance and would unite the art.
+#[test]
+fn symbols_given_as_their_art_in_live_art_leave_out_the_instances_pathfinder_effect() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-symbol-pathfinder");
+    let mut d = Document::new(100.0, 50.0);
+    let mut instance = shaded_instance(&mut d);
+    for (id, params) in [("pathfinder.add", json!({})), ("distort.transform", json!({"moveH": 5}))] {
+        instance.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+    }
+    let src = dir.file("pathfinder.vectorcraft");
+    write_with_effect(&src, d, instance, "path");
+    let mut found = vec![];
+    live_art_placed_by(&src, craft_geom::Affine::scale(1.6)).walk(&mut |n| {
+        assert!(!matches!(n.kind, NodeKind::SymbolInstance { .. }), "an instance is left");
+        found.extend(n.appearance.effects.iter().map(|e| e.id.clone()));
+    });
+    assert_eq!(found, ["distort.transform", "stylize.dropShadow"]);
+}
+
 /// The art that live evaluation gives in place of a symbol instance combines with the objects
 /// around it as the instance does, by its shape mode in a compound shape. Under a Pathfinder
 /// effect, the art's effects follow the placement and the pieces take the opacity of the instance
