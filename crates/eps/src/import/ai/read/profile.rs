@@ -73,13 +73,14 @@ fn decode(text: &[u8]) -> Option<Vec<u8>> {
     if !lines.next()?.trim_ascii().is_empty() {
         return None;
     }
-    let mut encoded = vec![];
+    let mut encoded: Vec<u8> = vec![];
     for line in lines.filter(|line| !line.is_empty()) {
-        let characters = line.strip_prefix(b"%")?;
-        if encoded.len() + characters.len() > MAX_ENCODED {
+        // White space isn't data, so it doesn't count.
+        let characters = line.strip_prefix(b"%")?.iter().filter(|b| !b.is_ascii_whitespace());
+        if encoded.len() + characters.clone().count() > MAX_ENCODED {
             return None;
         }
-        encoded.extend_from_slice(characters);
+        encoded.extend(characters);
     }
     encoded.extend_from_slice(b"~>");
     crate::ps::ascii85_decode_within(std::str::from_utf8(&encoded).ok()?, MAX_ICC)
@@ -267,5 +268,13 @@ mod tests {
         // Four digits are three bytes.
         assert_eq!(decode(&text(MAX_PROFILE / 4 - 1, "!!!!")).map(|icc| icc.len()), Some(MAX_PROFILE - 1));
         assert_eq!(decode(&text(MAX_PROFILE / 4, "")), None);
+    }
+
+    /// White space between the characters of the data doesn't count toward the limit, however much
+    /// there is.
+    #[test]
+    fn white_space_in_the_data_isnt_counted() {
+        let blanks = " \t".repeat(MAX_ENCODED / 2 + 1);
+        assert_eq!(decode(format!("\r\n%zz{blanks}z\r\n%{blanks}z~>").as_bytes()), Some(vec![0; 16]));
     }
 }
