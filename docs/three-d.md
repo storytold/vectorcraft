@@ -418,7 +418,8 @@ them all. The members stay editable: moving or editing one reshapes the solids. 
   other effects in their listed order, and the effects of the group then reshape that art, its depth included. The
   order is VectorCraft's own rule. The effects of the group run before the 3D effect when the group has a fill or
   stroke of its own that paints, a Pathfinder effect, crop marks or a Vector Halftone, when it is a compound shape,
-  when the 3D art of its members would pass 262,144 objects, and when an effect cannot be applied in full to that art.
+  when the 3D art of its members would pass 262,144 objects, and when an effect of the group or of an object in it
+  cannot be applied in full.
 
 ## Clipping groups, blends and symbol instances
 

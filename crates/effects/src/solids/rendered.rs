@@ -49,14 +49,13 @@ pub fn rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<Str
 
 /// Why a member of `n`, a group or layer in `doc`, with a visible 3D effect in rendered mode draws shaded
 /// faces for the effects of `n` or of the groups and layers around it ([`rendered_warning`]). `None` when
-/// none does.
+/// none does. A hidden member, and one in a hidden member, draws nothing and does not count.
 pub fn members_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<String> {
-    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-        return None;
+    fn draws_faces(doc: &vectorcraft_doc::Document, n: &Node) -> bool {
+        let mut shown = n.children().into_iter().flatten().filter(|c| c.visible);
+        shown.any(|c| renders(c) && crate::group::has_paths_only_effects_around(doc, c) || draws_faces(doc, c))
     }
-    let mut faces = false;
-    n.walk(&mut |c| faces = faces || c.id != n.id && c.visible && renders(c) && crate::group::has_paths_only_effects_around(doc, c));
-    faces.then(|| PATHS_ONLY.into())
+    (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && draws_faces(doc, n)).then(|| PATHS_ONLY.into())
 }
 
 /// Does `n` or a fill or stroke of it have a visible 3D effect in rendered mode?

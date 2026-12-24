@@ -330,7 +330,7 @@ fn without_three_d(n: &mut Node) {
 /// do, without `doc`, which evaluates only the region that clipping art covers; when `n` is not one whose
 /// members' 3D art follows ([`reshapes_three_d_members`]); when the 3D art made since the outermost
 /// evaluation started has no room for a member, past [`crate::SYMBOL_ART_MAX_NODES`] objects, after which
-/// no more is built; and when an effect cannot be applied in full to the 3D art
+/// no more is built; and when an effect of `n` or of an object in it cannot be applied in full
 /// ([`crate::try_whole_effects`]) or a limit of [`super::members_as_drawn`] leaves a member as it is.
 /// `evaluate` then runs on `n` itself, without another try inside it, so nested groups and symbols do
 /// not multiply the work.
@@ -395,6 +395,16 @@ pub(crate) fn has_paths_only_effects_around(doc: &Document, n: &Node) -> bool {
 pub(super) fn with_three_d_room<T>(left: u64, f: impl FnOnce() -> T) -> T {
     let before = STATE.get();
     STATE.set(State { scopes: 1, nodes: crate::SYMBOL_ART_MAX_NODES - left, ..before });
+    let out = f();
+    STATE.set(before);
+    out
+}
+
+/// Run `f` as if the evaluation running had room for `left` more objects in the flat outlines for clicks.
+#[cfg(test)]
+pub(super) fn with_flat_room<T>(left: u64, f: impl FnOnce() -> T) -> T {
+    let before = STATE.get();
+    STATE.set(State { scopes: 1, flat: crate::SYMBOL_ART_MAX_NODES - left, ..before });
     let out = f();
     STATE.set(before);
     out

@@ -1,6 +1,6 @@
 //! The geometry effects of a group or layer reshape the art that its members' 3D effects draw.
 
-use super::super::three_d::{BUILT, keeping_three_d_members, with_three_d_room};
+use super::super::three_d::{BUILT, keeping_three_d_members, with_flat_room, with_three_d_room};
 use super::*;
 use crate::solids::Build;
 
@@ -57,20 +57,26 @@ fn assert_scaled(d: &Document, member: Node, source: Rect, scale: f64, what: &st
 #[test]
 fn a_groups_transform_scales_the_3d_art_of_its_members() {
     let d = doc();
-    let on_item = |appearance: Appearance| {
+    let on_item = |appearance: Appearance, item: usize| {
         let mut n = square_with(1, vec![]);
         n.appearance = appearance.into();
-        n.appearance.items[0].effects_mut().push(extrude());
+        n.appearance.items[item].effects_mut().push(extrude());
         n
     };
+    // The boxes of the square and of its 10 pt stroke: art without a 3D effect has one of them.
+    let flat = [Rect::new(100.0, 100.0, 200.0, 200.0), Rect::new(95.0, 95.0, 205.0, 205.0)];
+    let differs = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().any(|d| d.abs() > 1e-3);
     for (what, member) in [
         ("Extrude & Bevel", square_with(1, vec![extrude()])),
         ("Revolve", square_with(1, vec![effect(crate::REVOLVE, serde_json::json!({}))])),
         ("Inflate", square_with(1, vec![effect(crate::solids::INFLATE, serde_json::json!({"depth": 30, "rotationY": 40}))])),
-        ("on the fill", on_item(black())),
-        ("on the stroke", on_item(Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0))),
+        ("on the fill", on_item(black(), 0)),
+        ("on the stroke", on_item(Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0), 1)),
     ] {
         let source = own_box(&d, &member);
+        for flat in flat {
+            assert!(differs(source, flat), "{what}: the source is 3D art, not flat: {source:?}");
+        }
         assert_scaled(&d, member, source, 0.5, what);
     }
 }
@@ -288,6 +294,26 @@ fn the_art_for_clicks_copies_a_group_about_the_box_of_its_3d_art() {
     }
 }
 
+/// The flat outlines in the art for clicks keep to one total of objects. Once it is reached, the members after
+/// that keep their own effects past the group's.
+#[test]
+fn the_flat_outlines_in_the_art_for_clicks_keep_to_one_total() {
+    let d = doc();
+    let moved = effect("distort.transform", serde_json::json!({"moveH": 200}));
+    let members = [2, 3].map(|id| Arc::new(square_with(id, vec![extrude(), moved.clone()])));
+    let group = with_effect(Node::group(NodeId(10), members.to_vec()), scaled(50.0));
+    let symbols = d.symbol_boxes();
+    // The ids of the paths that still have their own Transform effect.
+    let keep_theirs = |room: u64| {
+        let art = with_flat_room(room, || crate::preview::drawn_own_art(&symbols, &group)).unwrap();
+        let mut ids = vec![];
+        art.walk(&mut |c| ids.extend(c.appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform").map(|_| c.id.0)));
+        ids
+    };
+    assert_eq!(keep_theirs(crate::SYMBOL_ART_MAX_NODES), Vec::<u64>::new());
+    assert_eq!(keep_theirs(1), vec![3_u64], "the first outline takes the room");
+}
+
 /// A 3D effect on a symbol instance builds from the outlines of the objects in the symbol, not from the
 /// faces that a 3D effect in it draws.
 #[test]
@@ -336,7 +362,8 @@ fn groups_that_take_their_members_geometry_keep_the_3d_effects_after_their_own()
 #[test]
 fn a_rendered_member_draws_its_image_under_a_transform_and_faces_under_a_path_effect() {
     let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
-    let member = square_with(1, vec![effect(crate::solids::EXTRUDE, params)]);
+    // The layer of a new document has the id 1.
+    let member = square_with(3, vec![effect(crate::solids::EXTRUDE, params)]);
     let mut d = doc();
     let images = |n: &Node| {
         let mut out = vec![];
@@ -362,8 +389,28 @@ fn a_rendered_member_draws_its_image_under_a_transform_and_faces_under_a_path_ef
     for (e, warning) in [(scaled(50.0), None), (offset_10(), Some(crate::rendered::PATHS_ONLY))] {
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, with_effect(Node::group(NodeId(10), vec![Arc::new(member.clone())]), e)).unwrap();
-        assert_eq!(crate::rendered_warning(&d, d.node(NodeId(1)).unwrap()).as_deref(), warning);
+        assert_eq!(crate::rendered_warning(&d, d.node(NodeId(3)).unwrap()).as_deref(), warning);
+        assert_eq!(crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap()).as_deref(), warning);
         d.remove(NodeId(10)).unwrap();
+    }
+}
+
+/// A group whose rendered member is hidden, or is in a hidden nested group, shows no faces of it and has no
+/// warning for them.
+#[test]
+fn hidden_rendered_members_give_their_group_no_warning() {
+    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    for (what, shown, member_shown, warning) in
+        [("shown", true, true, Some(crate::rendered::PATHS_ONLY)), ("a hidden group", false, true, None), ("a hidden member", true, false, None)]
+    {
+        let mut member = square_with(3, vec![effect(crate::solids::EXTRUDE, params.clone())]);
+        member.visible = member_shown;
+        let mut nested = Node::group(NodeId(5), vec![Arc::new(member)]);
+        nested.visible = shown;
+        let mut d = doc();
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, with_effect(Node::group(NodeId(10), vec![Arc::new(nested)]), offset_10())).unwrap();
+        assert_eq!(crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap()).as_deref(), warning, "{what}");
     }
 }
 
@@ -424,12 +471,14 @@ fn an_effect_that_cannot_be_applied_in_full_leaves_the_3d_effects_after_the_grou
 /// Transform copy, and type that the group's Transform only moves stays type.
 #[test]
 fn export_reshapes_the_3d_art_of_members() {
-    let member = square_with(1, vec![extrude()]);
+    // The layer of a new document has the id 1.
+    let member = square_with(2, vec![extrude()]);
     let source = own_box(&doc(), &member);
     let export = |g: Node| {
         let mut d = doc();
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, g).unwrap();
+        d.fix_next_id();
         crate::bake_document(&d).unwrap()
     };
     let ids_differ = |d: &Document| {
