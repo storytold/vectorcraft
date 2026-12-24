@@ -1,6 +1,7 @@
 use craft_geom::shapes;
 use serde_json::json;
 use vectorcraft_doc::Symbol;
+use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
 
 use super::super::super::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, MapSurface, map_surfaces_at, solid_art_in, validate_three_d_at_in, validate_three_d_in};
 use super::*;
@@ -704,23 +705,44 @@ fn invisible_geometry_refuses_maps_without_art_on_their_surface() {
         *rule = FillRule::EvenOdd;
     }
     d.symbols.push(Symbol { dynamic: false, name: "Twice".into(), art: Arc::new(twice) });
-    // One with a pattern whose tile holds a square without a paint, and one with a pattern whose
-    // tile has a square of that same pattern, which draws gray inside itself.
+    // Patterns whose tile holds a square without a paint, one with a gradient that is clear all
+    // over, a hidden one, and a group of a hidden one. And three that draw: a gradient with one
+    // clear end, a brush, whose art draws under a clear gradient, and a square of the pattern
+    // itself, which draws gray inside itself.
     let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
-    for (name, paint) in [("Blank", Paint::None), ("Nested", pattern("Nested"))] {
-        let tile = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(paint, Paint::None, 0.0));
+    let tile = |paint: Paint| Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(paint, Paint::None, 0.0));
+    let fade = |end: f32| {
+        let stops = [(0.0, 0.0), (1.0, end)].map(|(offset, opacity)| GradientStop { opacity, ..GradientStop::new(offset, RED) });
+        Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))))
+    };
+    let hidden = Node { visible: false, ..tile(Paint::solid(RED)) };
+    let line = Appearance::basic(Paint::None, fade(0.0), 1.0);
+    let mut brushed = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), line);
+    if let Some(AppearanceItem::Stroke(s)) = brushed.appearance.items.iter_mut().find(|i| !i.is_fill()) {
+        s.brush = Some("Leaves".into());
+    }
+    let tiles = [
+        ("Brushed", brushed),
+        ("Blank", tile(Paint::None)),
+        ("Veiled", tile(fade(0.0))),
+        ("Hidden", hidden.clone()),
+        ("Tucked", Node::group(NodeId(0), vec![Arc::new(hidden)])),
+        ("Fading", tile(fade(1.0))),
+        ("Nested", tile(pattern("Nested"))),
+    ];
+    for (name, tile) in tiles {
         d.patterns.push(vectorcraft_doc::PatternDef::new(name, vec![Arc::new(tile)]));
         let art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(pattern(name), Paint::None, 0.0));
         d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
     }
     let exported = |id: &str, maps: Value| crate::three_d_meshes_in(Some(&d), &object(id, json!({"mapInvisible": true, "mapArt": maps})));
     for id in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
-        let unseen = ["Clear", "Faint", "Twice", "Blank"].map(|symbol| json!({"surface": 1, "symbol": symbol}));
+        let unseen = ["Clear", "Faint", "Twice", "Blank", "Veiled", "Hidden", "Tucked"].map(|symbol| json!({"surface": 1, "symbol": symbol}));
         for map in [json!({"surface": 1, "symbol": "Mark", "x": 5000})].into_iter().chain(unseen) {
             let refused = exported(id, json!([map])).unwrap_err();
             assert!(refused.contains("Invisible Geometry"), "{id} {map}: {refused}");
         }
-        for symbol in ["Mark", "Nested"] {
+        for symbol in ["Mark", "Fading", "Brushed", "Nested"] {
             assert_eq!(mapped_surfaces(&exported(id, json!([{"surface": 1, "symbol": symbol}])).unwrap()), [Some(1)], "{id} {symbol}");
         }
     }

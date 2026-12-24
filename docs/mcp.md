@@ -19497,7 +19497,8 @@ gray for a pattern. These rules are VectorCraft's own:
 - The files hold no lights, so Shade Artwork is left out: the mapped art keeps the symbol's own colors.
 - With Invisible Geometry only the surfaces that a map's art overlaps are written, clear around the art. An object is
   refused when there are none. Art that lies past its surface or in a hole of a cap does not overlap it, and neither does
-  art that draws nothing, such as a fill with no opacity or contours that cancel each other.
+  art that draws nothing, such as a fill with no opacity or contours that cancel each other. The test of one surface
+  stops after 67,108,864 steps, and art still untested then counts as overlapping the surface when its bounds do.
 - The Wireframe surface exports the solid without mapped art. So do maps past the limits under
   [Map Art in three-d.md](three-d.md#map-art): 400,000 path elements on the caps, and 400,000 points on the walls, the
   bevels or Revolve's side, with at most 400,000 path elements on each of them. The file holds every surface, so the art

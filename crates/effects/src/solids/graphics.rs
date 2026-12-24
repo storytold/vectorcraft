@@ -31,7 +31,7 @@ use std::sync::Arc;
 use craft_geom::kurbo::{CubicBez, ParamCurve, PathEl, Shape};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::color::{BlendMode, Paint};
+use vectorcraft_doc::color::{BlendMode, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
 use vectorcraft_three_d::{DepthPlane, FaceMap, Facet, PlanarFace};
 
@@ -300,7 +300,7 @@ fn draws(doc: &Document, paint: &Paint, opacity: f32, blanks: &mut HashMap<Strin
         && match paint {
             Paint::None => false,
             Paint::Solid { .. } => true,
-            Paint::Gradient(g) => g.gradient.stops.is_empty() || vectorcraft_doc::coverage::gradient_has_positive_opacity(g),
+            Paint::Gradient(g) => !clear(g),
             Paint::Pattern { pattern, .. } => {
                 if let Some(blank) = blanks.get(pattern) {
                     return !blank;
@@ -312,13 +312,22 @@ fn draws(doc: &Document, paint: &Paint, opacity: f32, blanks: &mut HashMap<Strin
         }
 }
 
-/// Is `n`, art of a pattern's tile, plainly without anything to draw: at no opacity, or paths and
-/// plain groups of them without a fill or stroke that paints? Any other object counts as drawing,
-/// and so does one with an effect.
+/// Is `g` clear all over? One without stops is not.
+fn clear(g: &GradientPaint) -> bool {
+    !g.gradient.stops.is_empty() && !vectorcraft_doc::coverage::gradient_has_positive_opacity(g)
+}
+
+/// Is `n`, art of a pattern's tile, plainly without anything to draw: hidden, at no opacity, or
+/// paths and plain groups of them without a fill or stroke that paints? A gradient that is
+/// [`clear`] paints nothing, except on a stroke with a brush, whose own art draws under it, and any
+/// pattern counts as painting. Any other object counts as drawing, and so does one with an effect.
 fn blank(n: &Node) -> bool {
-    let unpainted =
-        || n.appearance.effects.is_empty() && n.appearance.items.iter().all(|i| i.effects().is_empty() && (!crate::paints(i) || i.opacity() <= 0.0));
-    n.opacity <= 0.0
+    let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+    let faded = |i: &AppearanceItem| !brushed(i) && matches!(i.paint(), Paint::Gradient(g) if clear(g));
+    let bare = |i: &AppearanceItem| !crate::paints(i) || i.opacity() <= 0.0 || faded(i);
+    let unpainted = || n.appearance.effects.is_empty() && n.appearance.items.iter().all(|i| i.effects().is_empty() && bare(i));
+    !n.visible
+        || n.opacity <= 0.0
         || match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => unpainted(),
             NodeKind::Group { children, clip: false } => unpainted() && children.iter().all(|c| blank(c)),
