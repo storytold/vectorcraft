@@ -1265,14 +1265,19 @@ impl<'a> Writer<'a> {
             let path = PathData::from_bezpath(&bp);
             let fill =
                 (!run.style.fill.is_none()).then(|| FillLayer { overprint: run.style.overprint_fill, ..FillLayer::new(run.style.fill.clone()) });
-            let stroke = run.style.has_stroke().then(|| {
-                let mut s = run.style.stroke_layer();
-                s.width *= scale;
-                s
-            });
+            let stroke = run.style.has_stroke().then(|| run.style.stroke_layer());
             let items: Vec<AppearanceItem> = fill.map(AppearanceItem::Fill).into_iter().chain(stroke.map(AppearanceItem::Stroke)).collect();
+            // The run's gradients are placed in text space, unplaced ones over the whole type.
+            let mut appearance = vectorcraft_doc::Appearance { items, ..vectorcraft_doc::Appearance::default() };
+            appearance.pin_gradients(layout.bounds);
+            appearance.transform_gradients(t.xf);
+            for item in &mut appearance.items {
+                if let AppearanceItem::Stroke(s) = item {
+                    s.width *= scale;
+                }
+            }
             let mut n = Node::path(vectorcraft_doc::NodeId(0), path.clone(), vectorcraft_doc::Appearance::default());
-            n.appearance = vectorcraft_doc::Appearance { items, ..vectorcraft_doc::Appearance::default() }.into();
+            n.appearance = appearance.into();
             self.shape(&n, &path, FillRule::NonZero);
         }
         self.line("U");

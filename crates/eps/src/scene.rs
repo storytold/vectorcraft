@@ -265,27 +265,35 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 /// The path that clips, by the even-odd rule, to what of `frame` lies outside `shape` filled by
 /// `rule`: the frame plus the shape. Where contours of a nonzero shape overlap (a strikethrough
 /// over a letter), even-odd would count the overlap as outside, so such a shape is united first.
-/// The flag is false when it could not be, and the clip then takes it as it is.
+/// The flag is false when the union could not be made or verified; the clip then takes the
+/// unverified union, or without one the shape as it is.
 pub(crate) fn outside_clip(shape: &BezPath, rule: FillRule, frame: Rect) -> (BezPath, bool) {
     let mut outside = frame.to_path(0.1);
-    let overlapping = rule == FillRule::NonZero && contours_overlap(shape, MAX_CONTOUR_PAIRS);
-    let united = overlapping.then(|| united(shape)).flatten();
-    outside.extend(united.as_ref().unwrap_or(shape).iter());
-    (outside, !overlapping || united.is_some())
+    if rule != FillRule::NonZero || !contours_overlap(shape, MAX_CONTOUR_PAIRS) {
+        outside.extend(shape.iter());
+        return (outside, true);
+    }
+    let united = united(shape);
+    outside.extend(united.as_ref().map_or(shape, |(path, _)| path).iter());
+    (outside, united.is_some_and(|(_, verified)| verified))
 }
 
-/// The outline of `shape` filled by the nonzero rule. Uniting drops contours thinner than a fixed
-/// width, so a small shape (type of a small size in a scaled text object) is united enlarged.
-fn united(shape: &BezPath) -> Option<BezPath> {
+/// The outline of `shape` filled by the nonzero rule, and whether it was verified. Uniting drops
+/// contours thinner than a fixed width, so a small shape (type of a small size in a scaled text
+/// object) is united enlarged.
+fn united(shape: &BezPath) -> Option<(BezPath, bool)> {
     let b = shape.bounding_box();
     let scale = (UNITED_SIZE / b.width().max(b.height())).max(1.0);
     if !scale.is_finite() {
         return None;
     }
     let large = PathData::from_bezpath(&(Affine::scale(scale) * shape));
-    let mut out = craft_pathops::try_normalize(&large, FillRule::NonZero).ok()?.to_bezpath();
+    let (rule, precision) = (FillRule::NonZero, craft_pathops::DEFAULT_PRECISION);
+    let checked = craft_pathops::try_boolean_checked(&large, rule, &PathData::default(), rule, craft_pathops::BoolOp::Union, precision).ok();
+    let verified = checked.is_some();
+    let mut out = checked.or_else(|| craft_pathops::try_normalize(&large, rule).ok())?.to_bezpath();
     out.apply_affine(Affine::scale(1.0 / scale));
-    (!out.elements().is_empty()).then_some(out)
+    (!out.elements().is_empty()).then_some((out, verified))
 }
 
 /// Do the boxes of two contours of `shape` that run in the same direction overlap? (A counter
@@ -1061,7 +1069,7 @@ impl<'a> Scene<'a> {
                 // Everything outside the path, in a frame around all the stroke reaches.
                 let (outside, exact) = outside_clip(bp, rule, reach.inflate(1.0, 1.0));
                 if !exact {
-                    self.warn("an outside stroke is drawn over its fill where parts of a complex path overlap");
+                    self.warn("an outside stroke may cover its fill, or stop short, where parts of a complex path overlap");
                 }
                 self.line("q");
                 push_path(&mut self.body, &outside);

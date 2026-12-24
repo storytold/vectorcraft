@@ -3451,6 +3451,31 @@ fn colr_glyphs_of_outlined_type_are_vector_art() {
     assert!(text.contains("1 0 0 Xa"), "the red layer: {text}");
 }
 
+/// A gradient without a set position on type written as outlines runs across the type's bounds, as
+/// on the canvas, not across an underline that reaches past them under trailing spaces.
+#[test]
+fn an_underline_does_not_stretch_the_gradient_of_outlined_type() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let across = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let t = TextObject::point(craft_geom::Point::new(20.0, 70.0), "I        ", CharStyle { underline: true, ..style(60.0, across) });
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    // The middle of the letter, clear of the underline.
+    let stem = t.xf * kurbo::Shape::bounding_box(&layout.glyphs[0].outline).center();
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = write_with(&doc, LegacyAiOptions { outline_text: true, ..LegacyAiOptions::default() });
+    let read = crate::import(&out.bytes).unwrap().document;
+    let at = |d: &Document| {
+        vectorcraft_testkit::raster::render_region(d, Rect::new(0.0, 0.0, 200.0, 100.0), 4.0).pixel((stem.x * 4.0) as u32, (stem.y * 4.0) as u32)
+    };
+    let (canvas, file) = (at(&doc), at(&read));
+    assert!(canvas[0] > 60 && canvas[2] > 60, "both colors mix in the middle of the letter: {canvas:?}");
+    assert!(vectorcraft_testkit::raster::channel_diff(canvas, file) < 24, "canvas {canvas:?}, file {file:?}");
+}
+
 /// The strikethrough of type written as outlines is drawn over its color bitmap glyphs, as the
 /// canvas draws it.
 #[test]
