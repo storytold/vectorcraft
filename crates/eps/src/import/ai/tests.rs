@@ -10434,7 +10434,7 @@ const BLUE_FILL: Option<&str> = Some("0 0 0 0 0 0 1 Xa\n");
 
 /// An art style section with style `Bent`: effect `name` with dictionary `keys` on the whole
 /// object, over a fill painting with `paint`, or over a fill and stroke that paint nothing.
-fn distort_styles(name: &str, keys: &str, paint: Option<&str>) -> String {
+pub(super) fn distort_styles(name: &str, keys: &str, paint: Option<&str>) -> String {
     let (paints, color) = match paint {
         Some(p) => ("0 1", p),
         None => ("0 0", ""),
@@ -10689,6 +10689,139 @@ fn an_object_with_pucker_bloat_comes_in_as_itself_where_its_look_has_that_outlin
         assert_eq!(a.len(), 1, "{what}: {a:#?}");
         assert!(a[0].appearance.effects.is_empty(), "{what}: the drawn look: {a:#?}");
         assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+    }
+}
+
+/// Zig Zag's keys for ridges of 3 pt with corner points, one ridge in each segment.
+const ONE_RIDGE: &str = "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n";
+
+/// An open path through `points`, filled with `color` without closing it.
+fn open_path(color: &str, points: &[[f64; 2]]) -> String {
+    let ops = points.iter().enumerate().map(|(i, [x, y])| format!("{x} {y} {}\n", if i == 0 { "m" } else { "L" }));
+    format!("{color}{}F\n", ops.collect::<String>())
+}
+
+/// `own` with style `style`, on plain lines, after its drawn look `look`.
+fn styled_with(style: &str, look: &str, own: &str) -> String {
+    format!("0 Ae\nu\n{look}U\n0 Ae\n{own}1 ({style}) XW\n")
+}
+
+/// [`styled_with`] with the object's own lines `%_` ones, as it is outside another such object.
+fn styled_shown(style: &str, look: &str, own: &str) -> String {
+    let hidden: String = own.lines().map(|l| format!("%_{l}\n")).collect();
+    format!("0 Ae\nu\n{look}U\n%_0 Ae\n{hidden}1 ({style}) XW\n")
+}
+
+#[test]
+fn a_group_with_zig_zag_comes_in_as_itself_where_its_look_has_that_outline() {
+    // GUARDS: a group with Zig Zag came in as its drawn look even where the live effect draws the
+    // same outlines, and so did one with a member that has a reshaping effect of its own.
+    const BLUE: &str = "0 0 1 0 0 0 1 Xa\n";
+    // By hand: 3 pt ridges on a line of 40 pt stand its ends 3 pt up the page and its middle 3 pt
+    // down. On that, the ridges stand square to the two sides, (6, 20) and (-6, 20) over 20.8806,
+    // and straight up at the corner between them.
+    let line = |y: f64| [[20.0, y], [60.0, y]];
+    let once = |y: f64| [[20.0, y + 3.0], [40.0, y - 3.0], [60.0, y + 3.0]];
+    let twice = [[20.8620, 25.8735], [29.1380, 17.1265], [40.0, 20.0], [50.8620, 17.1265], [59.1380, 25.8735]];
+    let other_way = |y: f64| [[20.0, y - 3.0], [40.0, y + 3.0], [60.0, y - 3.0]];
+
+    let (red, blue) = (open_path(RED, &line(20.0)), open_path(BLUE, &line(50.0)));
+    let (red_once, blue_once) = (open_path(RED, &once(20.0)), open_path(BLUE, &once(50.0)));
+    let red_twice = open_path(RED, &twice);
+    let looks = format!("{red_once}{blue_once}");
+    let group = format!("u\n{red}{blue}U\n");
+    // A group in a group, the inner one plain or with the same Zig Zag.
+    let plain_inner = format!("u\nu\n{red}U\n{blue}U\n");
+    let inner = styled_with("Bent", &red_once, &format!("u\n{red}U\n"));
+    let zigzag_inner = format!("u\n{inner}U\n");
+    // A blue path with a style of its own, `Own`, in a group.
+    let member = format!("u\n{}U\n", styled_with("Own", &blue_once, &open_path("", &line(50.0))));
+    let blue_twice = open_path(BLUE, &twice.map(|[x, y]| [x, y + 30.0]));
+
+    let zig = distort_styles("Adobe Zigzag", ONE_RIDGE, None);
+    let own = |name: &str, keys: &str| {
+        let own = distort_styles(name, keys, BLUE_FILL).replace("(Bent)", "(Own)");
+        zig.replace("%AI9_EndArtStyles\n", "") + &own.replace("%AI9_BeginArtStyles\n", "")
+    };
+    let zig_own = own("Adobe Zigzag", ONE_RIDGE);
+    let read = |styles: &str, look: &str, object: &str| read_ok(&format!("{GRADIENT_G}{styles}{}", layer(&styled_shown("Bent", look, object))));
+    let zig_zags = |n: &Node| n.appearance.effects.iter().filter(|e| e.id == "distort.zigZag").count();
+
+    for (what, styles, look, object, members, member_zig_zags) in [
+        ("a group", &zig, &looks, &group, 2, 0),
+        ("a group in a group", &zig, &looks, &plain_inner, 2, 0),
+        ("a group with Zig Zag in a group", &zig, &red_twice, &zigzag_inner, 1, 1),
+        ("a member with Zig Zag", &zig_own, &blue_twice, &member, 1, 1),
+    ] {
+        let r = read(styles, look, object);
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        let [e] = a[0].appearance.effects.as_slice() else { panic!("{what}: {:?}", a[0].appearance) };
+        assert_eq!(
+            (e.id.as_str(), &e.params),
+            ("distort.zigZag", &serde_json::json!({"size": 3.0, "relative": false, "ridges": 1, "points": "corner"})),
+            "{what}"
+        );
+        let held = a[0].children().unwrap();
+        assert_eq!((held.len(), zig_zags(&held[0])), (members, member_zig_zags), "{what}: {a:#?}");
+    }
+
+    let moved = own("Adobe Transform", "5 /Real (moveH_Pts) ,\n0 /Bool (transformPatterns) ,\n");
+    let moved_look = open_path(BLUE, &once(50.0).map(|[x, y]| [x + 5.0, y]));
+    let moved_member = member.replace(&blue_once, &open_path(BLUE, &[[25.0, 50.0], [65.0, 50.0]]));
+    let shaded = group.replace(BLUE, "Bb\n1 (G) 40 50 0 40 1 0 0 1 0 0 Bg\n").replace("F\nU\n", "F\n0 BB\nU\n");
+    let red_other = open_path(RED, &other_way(20.0));
+    for (what, styles, look, object) in [
+        ("ridges the other way", &zig, &format!("{red_other}{blue_once}"), &group),
+        ("a member left out", &zig, &red_once, &group),
+        ("a group in a group, ridges the other way", &zig, &format!("{red_other}{blue_once}"), &plain_inner),
+        ("the inner group's Zig Zag alone", &zig, &red_once, &zigzag_inner),
+        ("the member's Zig Zag alone", &zig_own, &blue_once, &member),
+        ("a member with another effect", &moved, &moved_look, &moved_member),
+        ("a gradient in a group", &zig, &looks, &shaded),
+    ] {
+        let r = read(styles, look, object);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        assert!(a[0].appearance.effects.is_empty(), "{what}: the drawn look: {a:#?}");
+        assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_member_kept_as_its_drawn_look_in_a_live_group_is_noted() {
+    // GUARDS: a group that came in live with a member kept as its drawn look inside it left that
+    // member out of the note on drawn looks.
+    const BLUE: &str = "0 0 1 0 0 0 1 Xa\n";
+    // The member has a Roughen, which isn't read; its look is the line itself.
+    let member = styled_with("Own", &open_path(BLUE, &[[20.0, 50.0], [60.0, 50.0]]), &open_path("", &[[20.0, 50.0], [60.0, 50.0]]));
+    let zig = distort_styles("Adobe Zigzag", ONE_RIDGE, None);
+    let own = distort_styles("Adobe Roughen", "", BLUE_FILL).replace("(Bent)", "(Own)");
+    let styles = zig.replace("%AI9_EndArtStyles\n", "") + &own.replace("%AI9_BeginArtStyles\n", "");
+    let look = open_path(BLUE, &[[20.0, 53.0], [40.0, 47.0], [60.0, 53.0]]);
+    let r = read_ok(&format!("{styles}{}", layer(&styled_shown("Bent", &look, &format!("u\n{member}U\n")))));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(a[0].appearance.effects.iter().any(|e| e.id == "distort.zigZag"), "{a:#?}");
+    assert!(r.warnings.iter().any(|w| w.contains("came in as their drawn look (1)")), "{:?}", r.warnings);
+}
+
+#[test]
+fn zig_zag_in_a_large_canvas_file_is_checked_at_the_documents_scale() {
+    // GUARDS: the outline check drew Zig Zag at the file's size on art scaled up to the document's,
+    // so an object with it always came in as its drawn look.
+    let look = open_path("0 0 1 0 0 0 1 Xa\n", &[[20.0, 23.0], [40.0, 17.0], [60.0, 23.0]]);
+    let object = styled_shown("Bent", &look, &open_path("", &[[20.0, 20.0], [60.0, 20.0]]));
+    let file = stream(&format!("{}{}", distort_styles("Adobe Zigzag", ONE_RIDGE, BLUE_FILL), layer(&object)));
+    let large = file.replacen("%%EndComments", "%AI24_LargeCanvasScale: 10\n%%EndComments", 1);
+    for (file, size) in [(&file, 3.0), (&large, 30.0)] {
+        let r = read(file.as_bytes()).unwrap();
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{size} pt: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{size} pt: {a:#?}");
+        let [e] = a[0].appearance.effects.as_slice() else { panic!("{size} pt: {:?}", a[0].appearance) };
+        assert_eq!((e.id.as_str(), e.params["size"].as_f64()), ("distort.zigZag", Some(size)));
     }
 }
 

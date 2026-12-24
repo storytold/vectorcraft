@@ -663,6 +663,9 @@ struct Reader<'a> {
     warnings: Vec<String>,
     /// Objects read as their drawn look (several fills or strokes, effects, brushes).
     drawn_looks: usize,
+    /// The objects on `%_` lines read as their drawn look: counted in [`Reader::drawn_looks`] once an
+    /// object around them comes in as itself with them in it.
+    inner_looks: HashSet<NodeId>,
     /// The objects read as their drawn look in the art of [`Reader::brush_art`], by name: counted in
     /// [`Reader::drawn_looks`] once a brush that is kept uses the art.
     brush_art_looks: HashMap<String, usize>,
@@ -696,6 +699,9 @@ struct Reader<'a> {
     /// How many more objects whose strokes have dashes aligned to corners or one centered width
     /// array this import may draw to check ([`super::MAX_DASH_CHECKS`]).
     dash_checks: usize,
+    /// What this import may still spend on comparing the outlines that Zig Zag and Pucker & Bloat
+    /// draw with the drawn looks', and what the compared objects draw.
+    outlines: ops::OutlineChecks,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
@@ -1026,6 +1032,7 @@ impl<'a> Reader<'a> {
             color_model: None,
             warnings: Vec::new(),
             drawn_looks: 0,
+            inner_looks: HashSet::new(),
             brush_art_looks: HashMap::new(),
             pattern_looks: HashMap::new(),
             hidden_ids: HashSet::new(),
@@ -1039,6 +1046,7 @@ impl<'a> Reader<'a> {
             envelope_spent: super::envelope::Spent::default(),
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
+            outlines: ops::OutlineChecks::new(),
             defs_only: false,
             warped_type: Vec::new(),
             typed_envelopes: Vec::new(),

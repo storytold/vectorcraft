@@ -981,13 +981,14 @@ impl<'a> Reader<'a> {
     }
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends
-    /// and checking envelopes and aligned dashes ([`Reader::take_back_budgets`] takes back what is
-    /// left).
+    /// and checking envelopes, aligned dashes and outlines ([`Reader::take_back_budgets`] takes back
+    /// what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
+        sub.outlines.left = self.outlines.left;
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
@@ -996,6 +997,7 @@ impl<'a> Reader<'a> {
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
+        self.outlines.left = sub.outlines.left;
     }
 
     /// In a pattern's definition, the operands of its first operator start with its head,
@@ -1442,5 +1444,38 @@ mod tests {
         reader.define_symbol(symbol_section("One", &envelope).as_bytes());
         reader.define_symbol(symbol_section("Two", &envelope).as_bytes());
         assert_eq!(reader.envelope_checks, 0);
+    }
+
+    /// Outlines in symbols' definitions are checked within the import's one total: with what one
+    /// object needs left, the first definition's Zig Zag is live and the next one keeps its look.
+    #[test]
+    fn outlines_in_symbol_definitions_spend_the_imports_total() {
+        use super::super::ops::OutlineWork;
+        /// Whether `n` or an object in it has a Zig Zag.
+        fn zig_zags(n: &Node) -> bool {
+            n.appearance.effects.iter().any(|e| e.id == "distort.zigZag") || n.children().is_some_and(|c| c.iter().any(|k| zig_zags(k)))
+        }
+        let keys = "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n";
+        let styles = crate::import::ai::tests::distort_styles("Adobe Zigzag", keys, Some("0 0 0 0 0 0 1 Xa\n"));
+        // A definition's art is read y down, so the ridges stand the other way than on a layer.
+        let art = "0 Ae\nu\n0 0 1 0 0 0 1 Xa\n20 17 m\n40 23 L\n60 17 L\nF\nU\n%_0 Ae\n%_20 20 m\n%_60 20 L\n%_F\n1 (Bent) XW\n";
+        // What a reader with `left` to spend has left after the definitions, and which are live.
+        let define = |left: Option<OutlineWork>, names: &[&str]| {
+            let mut reader = Reader::new(b"");
+            reader.styles = crate::import::ai::style::art_styles(styles.as_bytes());
+            let all = left.unwrap_or(reader.outlines.left);
+            reader.outlines.left = all;
+            for name in names {
+                reader.define_symbol(symbol_section(name, art).as_bytes());
+            }
+            let live: Vec<bool> = reader.doc.symbols.iter().map(|s| zig_zags(&s.art)).collect();
+            (all, reader.outlines.left, live)
+        };
+        let (all, left, live) = define(None, &["One"]);
+        assert_eq!(live, [true]);
+        let one = OutlineWork { lines: all.lines - left.lines, pairs: all.pairs - left.pairs };
+        assert!(one.lines > 0 && one.pairs > 0, "{one:?}");
+        let (_, left, live) = define(Some(one), &["One", "Two"]);
+        assert_eq!((left, live), (OutlineWork::default(), vec![true, false]));
     }
 }
