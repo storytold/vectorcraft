@@ -21,8 +21,8 @@
 //! - State: hidden `Xw`, locked `A`, transparency `mode opacity isolate knockout shape Xy`.
 //! - Names: an `/ArtDictionary` after an object, its `AI10_ArtUID` the name's XML id.
 //! - Artboards: the `ArtboardArray` of the `/Document` dictionary, with each one's display
-//!   options, else `%AI3_Cropmarks`, else the art size (`%AI5_ArtSize`; VectorCraft's own default,
-//!   US Letter, in a `.ai` of versions 3 and 4, which don't give it) around the template box's center (`%AI3_TemplateBox`,
+//!   options (in a version 14 file its `CropAreaArray`, which holds no names), else
+//!   `%AI3_Cropmarks`, else the art size (`%AI5_ArtSize`; VectorCraft's own default, US Letter, in a `.ai` of versions 3 and 4, which don't give it) around the template box's center (`%AI3_TemplateBox`,
 //!   `%%TemplateBox` in older files), which the version 7 specification (§2.2) puts at the
 //!   artboard's center, else (a file in the legacy format another app wrote) the bounding box.
 //! - Document settings: Document Raster Effects Settings from the `/Document` dictionary's
@@ -385,13 +385,16 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
 
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
 /// data): the program's header gives the author and the custom colors the editing data's header
-/// doesn't. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names that
-/// aren't UTF-8.
+/// doesn't, and the version that decides whether crop areas are artboards when the editing data has
+/// no creator line. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names
+/// that aren't UTF-8.
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     let header = Reader::header_of(ps, names);
     let mut r = Reader::boxed(data, names);
     r.large_canvas = large_canvas.then_some(1.0);
     r.page_art = page_art;
+    // A creator line of the editing data's own replaces this as it is read.
+    r.crops_are_artboards = header.crops_are_artboards;
     // The program's custom colors have swatches of their names, which no gradient or pattern takes.
     for n in &header.custom_colors {
         r.global_names.reserve(&n.name);
@@ -844,6 +847,8 @@ struct Reader<'a> {
     symbols_own_size: bool,
     /// The header's `%%Creator` names Illustrator.
     illustrator_creator: bool,
+    /// The header's `%%Creator` names a version whose crop areas are its artboards.
+    crops_are_artboards: bool,
     /// The header has [`crate::ai_editing::PATTERN_RASTER_CANVAS`].
     pattern_raster_canvas: bool,
     /// [`Structure::template_layers_flagged`].
@@ -1098,6 +1103,7 @@ impl<'a> Reader<'a> {
             canvas_scale: 1.0,
             symbols_own_size: false,
             illustrator_creator: false,
+            crops_are_artboards: false,
             pattern_raster_canvas: false,
             template_layers_flagged: false,
             tile_images_about_canvas: false,
