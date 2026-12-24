@@ -1227,26 +1227,39 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
 /// effect with everything in it. Calls nested in one another, through the
 /// groups and layers it walks and the art it evaluates (symbol art and Pathfinder members
 /// included), stop at [`vectorcraft_doc::depth::MAX_DEPTH`] deep, and together they replace at
-/// most [`crate::SYMBOL_ART_MAX_NODES`] members: past either limit, members stay as they are. One
-/// left with an effect this applies ([`is_undrawn`]) in an inline graphic makes that graphic
-/// incomplete ([`crate::reshape::note_inline_art_left`]).
+/// most [`crate::SYMBOL_ART_MAX_NODES`] members: past either limit, members stay as they are. Once
+/// a placement limit ([`vectorcraft_doc::live::reserve_placement_work`]) refuses art, the members
+/// left stay as they are too. One left with an effect this applies ([`is_undrawn`]) in an inline
+/// graphic makes that graphic incomplete ([`crate::reshape::note_inline_art_left`]). A limit on the
+/// work ([`vectorcraft_doc::live::counts_work`]) also takes the objects that each replacement adds
+/// and making it did not reserve.
 pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
-    let Some(_frame) = DrawnFrame::enter() else {
+    let refused = || !vectorcraft_doc::live::reserve_placement_work(|| 0);
+    let frame = if refused() { None } else { DrawnFrame::enter() };
+    let Some(_frame) = frame else {
         crate::reshape::note_inline_art_left(|| holds_undrawn(n));
         return;
     };
     let clip = usize::from(n.clips());
     let Some(ch) = n.children_mut() else { return };
+    // The art `make` gives in place of `was`; `None` as well when the placement limit refuses it.
+    let replaced = |was: &Node, make: &dyn Fn() -> Option<Node>| {
+        if !vectorcraft_doc::live::counts_work() {
+            return make();
+        }
+        let added = |art: &Option<Node>| art.as_ref().map_or(0, |a| a.count_with_masks().saturating_sub(was.count_with_masks()));
+        vectorcraft_doc::live::charging_unreserved(make, added).flatten()
+    };
     // The clipping path's own geometry effects shape it before the effects around it do.
     if clip == 1
         && let Some(first) = ch.first_mut()
-        && let Some(applied) = crate::clip::with_clip_effects_applied_while(first, DrawnFrame::take_member)
+        && let Some(applied) = replaced(first, &|| crate::clip::with_clip_effects_applied_while(first, DrawnFrame::take_member))
     {
         *first = Arc::new(applied);
     }
     let mut members = ch.iter_mut().skip(clip).filter(|c| c.visible);
     while let Some(c) = members.next() {
-        if !DrawnFrame::take_member() {
+        if refused() || !DrawnFrame::take_member() {
             crate::reshape::note_inline_art_left(|| is_undrawn(c) || members.any(|c| is_undrawn(c)));
             return;
         }
@@ -1255,13 +1268,15 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
         if is_container(c) && (crate::has_solid(c) || crate::has_revolve(c)) {
             continue;
         }
-        let art = if !is_container(c) {
-            crate::reshape::own_effects_art(doc, c)
-        } else if has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty() {
-            evaluate_container(doc, c)
-        } else {
-            None
-        };
+        let art = replaced(c, &|| {
+            if !is_container(c) {
+                crate::reshape::own_effects_art(doc, c)
+            } else if has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty() {
+                evaluate_container(doc, c)
+            } else {
+                None
+            }
+        });
         match art {
             Some(a) => *c = Arc::new(a),
             None if is_container(c) => members_as_drawn(doc, Arc::make_mut(c)),
