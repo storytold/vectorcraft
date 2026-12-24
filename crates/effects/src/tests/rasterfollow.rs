@@ -723,13 +723,14 @@ fn rasterize_before_a_transform_keeps_its_options() {
 }
 
 /// The Transform effects after the last Rasterize effect move or copy its image when, from the
-/// first of them on, every visible effect is a Transform effect that does not move at random and at
-/// most one of them makes copies. Hidden ones, and ones with Transform Objects off, leave the image
-/// where it is.
+/// first of them on, every visible effect is a Transform effect that does not move at random and
+/// they ask for at most 1001 places in all, the original's included. Hidden ones, and ones with
+/// Transform Objects off, leave the image where it is.
 #[test]
 fn rasterize_following_ignores_hidden_and_objects_off() {
     let rasterize = || fx(crate::RASTERIZE, json!({}));
     let scale = || transform(json!({"scaleH": 200, "scaleV": 200}));
+    let copies = |n: u32| transform(json!({"moveH": 10, "copies": n}));
     let mut hidden = scale();
     hidden.visible = false;
     let off = transform(json!({"scaleH": 200, "objects": false}));
@@ -750,7 +751,17 @@ fn rasterize_following_ignores_hidden_and_objects_off() {
         (vec![rasterize(), transform(json!({"copies": 2}))], Some(vec![1])),
         (vec![rasterize(), transform(json!({"moveH": 10, "copies": 2})), scale()], Some(vec![1, 2])),
         (vec![rasterize(), transform(json!({"moveH": 10, "copies": 2, "objects": false}))], None),
-        (vec![rasterize(), transform(json!({"moveH": 10, "copies": 2})), transform(json!({"moveV": 10, "copies": 3}))], None),
+        // Copies of copies carry it too, up to as many places as one Transform effect can ask for:
+        // 1001 = 11 × 91.
+        (vec![rasterize(), copies(2), copies(3)], Some(vec![1, 2])),
+        (vec![rasterize(), copies(1), scale(), copies(1), copies(1)], Some(vec![1, 2, 3, 4])),
+        (vec![rasterize(), copies(1000)], Some(vec![1])),
+        (vec![rasterize(), copies(10), copies(90)], Some(vec![1, 2])),
+        (vec![rasterize(), copies(10), copies(91)], None),
+        (vec![rasterize(), copies(1000), copies(1)], None),
+        (vec![rasterize(), copies(1000), copies(1000), copies(1000), copies(1000), copies(1000), copies(1000), copies(1000)], None),
+        (vec![rasterize(), copies(2), shadow.clone(), copies(2)], None),
+        (vec![rasterize(), copies(2), transform(json!({"moveH": 10, "copies": 2, "random": true}))], None),
         (vec![rasterize(), transform(json!({"moveH": 10, "copies": 2})), shadow], None),
         (vec![rasterize(), transform(json!({"scaleH": 200, "random": true}))], None),
         (vec![rasterize(), transform(json!({"scaleH": 200, "copies": 2, "random": true}))], None),
@@ -832,6 +843,24 @@ fn each_copy_carries_the_image() {
     assert_eq!(maps.len(), 100, "{}", maps.len());
 }
 
+/// A second Transform effect with copies repeats every place the first one made, about the bounds
+/// of all of them: its last copy of the last copy is lowest and the original is on top.
+#[test]
+fn copies_of_copies_carry_the_image() {
+    let staged = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    let rasterize = fx(crate::RASTERIZE, json!({}));
+    let effects = [rasterize.clone(), transform(json!({"moveH": 100, "copies": 2})), transform(json!({"moveV": 50, "copies": 1}))];
+    let maps = crate::stage_maps(&effects, &[1, 2], &staged).unwrap();
+    let want = [(200.0, 50.0), (100.0, 50.0), (0.0, 50.0), (200.0, 0.0), (100.0, 0.0), (0.0, 0.0)].map(Affine::translate);
+    assert!(same_maps(&maps, &want), "{maps:?}");
+    // The two copies span 10..130 pt, so the second effect turns both about (70, 20).
+    let effects = [rasterize, transform(json!({"moveH": 100, "copies": 1})), transform(json!({"rotate": 90, "copies": 1}))];
+    let maps = crate::stage_maps(&effects, &[1, 2], &staged).unwrap();
+    let turn = Affine::translate((70.0, 20.0)) * Affine::rotate(-90f64.to_radians()) * Affine::translate((-70.0, -20.0));
+    let moved = Affine::translate((100.0, 0.0));
+    assert!(same_maps(&maps, &[turn * moved, turn, moved, Affine::IDENTITY]), "{maps:?}");
+}
+
 /// An SVG filter keeps its options: it paints in its own user space.
 #[test]
 fn an_svg_filter_before_a_transform_keeps_its_options() {
@@ -897,6 +926,7 @@ fn a_fills_shadow_follows_the_fills_own_transform() {
         }
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, n).unwrap();
         let baked = bake_document(&d).unwrap();
         let b = baked.node(NodeId(11)).unwrap();
@@ -956,6 +986,7 @@ fn a_fills_own_transform_leaves_the_shadow_after_it() {
         assert!(!expanded.is_empty() && near(&expanded, &vec![(10.0, 0.0); expanded.len()]), "{effects:?}: expanded {expanded:?}");
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, n).unwrap();
         let baked = bake_document(&d).unwrap();
         let b = shadows_in(baked.node(NodeId(18)).unwrap());
@@ -1274,6 +1305,7 @@ fn nested_and_baked_directions_match_canvas() {
     // Baked for export: the Transform effect is applied and the filter keeps the turned light.
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, square(36, vec![relief(), turn()])).unwrap();
     d.insert(Some(layer), 1, g).unwrap();
     let baked = bake_document(&d).unwrap();
@@ -1297,6 +1329,7 @@ fn nested_group_turns_round_the_light_once() {
     assert_eq!(lights_in(&art), vec![Light::TopLeft; 2]);
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, outer).unwrap();
     let baked = bake_document(&d).unwrap();
     for id in [42, 43] {
@@ -1356,6 +1389,7 @@ fn expanded_and_exported_objects_keep_the_shadow_the_canvas_draws() {
     // A path and a group, baked for export.
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, square(8, effects.clone())).unwrap();
     let mut g = Node::group(NodeId(9), vec![std::sync::Arc::new(square(10, vec![]))]);
     g.appearance.effects = effects.clone();
@@ -1418,6 +1452,7 @@ fn a_groups_transform_moves_its_members_shadows() {
         assert!(near(&shadows_in(&art), &[want; 3]), "{params}: drawn {:?}", shadows_in(&art));
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, g).unwrap();
         let baked = bake_document(&d).unwrap();
         for id in [21, 22, 23] {
@@ -1684,6 +1719,7 @@ fn an_objects_transform_moves_its_fills_shadows() {
         }
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, n).unwrap();
         let baked = bake_document(&d).unwrap();
         let drawn = shadows_in(baked.node(NodeId(40)).unwrap());
@@ -2430,6 +2466,85 @@ fn baked_type_whose_transform_moves_its_copies_keeps_a_shadow_on_each() {
     let n = type_node(99, vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 150, "copies": 1}))]);
     let drawn = baked(n);
     assert!(near(&shadows_in(&drawn), &[(10.0, 0.0), (10.0, 0.0)]), "{:?}", shadows_in(&drawn));
+}
+
+/// `n`, type or a symbol instance, in perspective: drawn smaller the farther right it is.
+fn in_perspective(mut n: Node) -> Node {
+    let mut plane = vectorcraft_doc::PerspectiveAttachment::new("right", 0.0);
+    plane.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    n.extras_mut().perspective = Some(Box::new(plane));
+    n
+}
+
+/// Each copy that a Transform effect makes of type or a symbol instance in perspective carries the
+/// shadow listed before that effect at the offset and blur it has on a copy of the flat object, and
+/// the copies are on the plane where they are when the Transform effect stores that shadow
+/// ([`crate::pin_transforms`]) and none is drawn: drawn and expanded. A shadow listed after the
+/// Transform effect paints once around all the copies. Built without fonts, only the instance is
+/// checked.
+#[test]
+fn each_copy_of_type_or_a_symbol_instance_in_perspective_carries_the_shadow_listed_before_it() {
+    let fonts = fonts();
+    if !fonts {
+        eprintln!("type skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+    }
+    let objects = |effects: Vec<Effect>| {
+        let (inst, art) = instance(301, effects.clone());
+        let mut out = vec![("instance", in_perspective(inst), Some(art))];
+        if fonts {
+            out.push(("type", in_perspective(type_node(302, effects)), None));
+        }
+        out
+    };
+    for (params, want, blurs) in copying_cases() {
+        for (kind, n, symbol) in objects(vec![shadow(10.0, 0.0, 4.0), transform(params.clone())]) {
+            assert_eq!(crate::outer_effects(&n).len(), 1, "{kind} {params}");
+            let symbol = symbol.as_ref();
+            let mut plain = n.clone();
+            crate::pin_transforms(&mut plain);
+            plain.appearance.effects.retain(|e| !crate::is_raster(&e.id));
+            let placed = crate::reshape(None, &plain, symbol).unwrap().geometric_bounds().unwrap();
+            for (how, drawn) in [("drawn", crate::reshape(None, &n, symbol)), ("expanded", expand_outlined(None, &n, symbol))] {
+                let drawn = drawn.unwrap_or_else(|| panic!("{kind} {params}: {how}"));
+                let what = format!("{kind} {params}: {how}");
+                assert!(drawn.appearance.effects.is_empty(), "{what} {:?}", drawn.appearance.effects);
+                assert!(near(&shadows_in(&drawn), &want), "{what} {:?}", shadows_in(&drawn));
+                let b = shadow_blurs_in(&drawn);
+                assert!(b.len() == blurs.len() && b.iter().zip(&blurs).all(|(x, y)| (x - y).abs() < 1e-9), "{what} blurs {b:?}");
+                let at = drawn.geometric_bounds().unwrap();
+                let off = [at.x0 - placed.x0, at.y0 - placed.y0, at.x1 - placed.x1, at.y1 - placed.y1];
+                assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {at:?}, without the shadow {placed:?}");
+            }
+        }
+    }
+    let effects = vec![shadow(10.0, 0.0, 0.0), transform(json!({"rotate": 90, "copies": 1})), shadow(0.0, 5.0, 0.0)];
+    for (kind, n, symbol) in objects(effects) {
+        let drawn = crate::reshape(None, &n, symbol.as_ref()).unwrap();
+        assert!(near(&shadows_in(&drawn), &[(0.0, 5.0), (0.0, -10.0), (10.0, 0.0)]), "{kind}: {:?}", shadows_in(&drawn));
+    }
+}
+
+/// Area type in perspective does not draw the fill of its frame, with or without a shadow on each
+/// copy of its Transform effect. Built without fonts, nothing is checked.
+#[test]
+fn copies_of_area_type_in_perspective_leave_its_frame_out() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let painted = |effects: Vec<Effect>| {
+        let mut n = type_node(303, effects);
+        if let vectorcraft_doc::NodeKind::Text(t) = &mut n.kind {
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        }
+        let drawn = crate::reshape(None, &in_perspective(n), None).unwrap();
+        (paths_in(&drawn), shadows_in(&drawn).len())
+    };
+    let copies = || transform(json!({"moveH": 100, "copies": 1}));
+    let (plain, _) = painted(vec![copies()]);
+    assert!(plain > 0, "the letters");
+    assert_eq!(painted(vec![shadow(10.0, 0.0, 4.0), copies()]), (plain, 2), "the letters alone, with a shadow on each copy");
 }
 
 /// Type with a fill whose own geometry effects reshape it keeps one set of raster effects around

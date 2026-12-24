@@ -1017,6 +1017,53 @@ fn needs_shown(n: &Node, which: Which) -> bool {
             || (is_container(n) && n.children().is_some_and(|ch| ch.iter().any(|c| needs(c, which)))))
 }
 
+/// Whether [`flatten_pixel_effects_for`] without filters (SVG Tiny 1.2) draws visible object `n` of
+/// `doc`, all but its own opacity mask, into an image. With `baked` ([`bakes_whole`] of `n` or of an
+/// object around it) a live object counts when any of its members has effects for an image, because
+/// it is a group by then. Other live objects are written without looking at those effects.
+pub(crate) fn tiny_svg_image(doc: &Document, n: &Node, baked: bool) -> bool {
+    fn holds(n: &Node, which: Which) -> bool {
+        imaged(n, which) || n.children().is_some_and(|ch| ch.iter().any(|c| holds(c, which)))
+    }
+    let which = tiny_svg_effects(doc);
+    if !is_container(n) {
+        return imaged(n, which) || baked && holds(n, which);
+    }
+    // Baking takes a container's own fills and strokes apart from its members.
+    let mut unpainted = n.clone();
+    unpainted.appearance.items.clear();
+    imaged(&unpainted, which)
+}
+
+/// The part of visible object `n` that gets an image without the rest of `n` in it, as
+/// [`tiny_svg_image`] finds images: the frame or path of type, or a group's or layer's own fills and
+/// strokes, here on a group without members.
+pub(crate) fn tiny_svg_paint_image(doc: &Document, n: &Node) -> Option<Node> {
+    let paint = if is_container(n) {
+        let mut paint = Node::group(n.id, vec![]);
+        paint.appearance.items = n.appearance.items.clone();
+        paint
+    } else {
+        n.type_path_shape()?
+    };
+    imaged(&paint, tiny_svg_effects(doc)).then_some(paint)
+}
+
+/// Whether `n`'s own effects, not those of its members or of its fills and strokes, make baking
+/// evaluate all of `n`.
+pub(crate) fn bakes_whole(n: &Node) -> bool {
+    let mut own = n.clone();
+    own.appearance.items.clear();
+    if let Some(members) = own.children_mut() {
+        members.clear();
+    }
+    effects::needs_bake(&own)
+}
+
+fn tiny_svg_effects(doc: &Document) -> Which {
+    Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters: false }
+}
+
 pub(crate) fn has_raster_symbols(doc: &Document) -> bool {
     doc.symbols.iter().any(|s| needs_shown(&s.art, Which::All))
 }
