@@ -912,11 +912,8 @@ impl Files {
         };
         let Some(reuse) = circles::measure(edited.as_ref().unwrap_or(&xml)) else { return leave_out(&self.endless, true) };
         let usage = self.asked.lock().ok().and_then(|a| *a).unwrap_or(Usage::ONCE);
-        let mut again = reuse.cost(cost.elements, usage);
-        // usvg goes over the resources in the tree of each SVG around the image too, to list them.
         let around = self.within.lock().map_or(0, |w| w.len()) as u64 + 1;
-        again.walked = again.walked.saturating_mul(around);
-        let all = spent.add(cost).add(again);
+        let all = spent.add(cost).add(reuse.cost(cost.elements, usage).inside(around));
         match all.conversions_within(vectorcraft_render::installed_memory()) {
             Ok(all) => self.set_spent(all),
             Err(e) => {
@@ -951,10 +948,10 @@ impl Files {
         }
         self.depth.store(used, Ordering::Relaxed);
         let Ok(tree) = tree else {
-            // Keep only the selector tests of this image and the images inside it: usvg fails
-            // before it converts anything.
+            // Keep only the selector tests and the searches of this image and the images inside it:
+            // usvg fails before it converts anything.
             let after = self.spent();
-            self.set_spent(budget::Cost { tests: after.tests, rule_tests: after.rule_tests, ..spent });
+            self.set_spent(budget::Cost { tests: after.tests, rule_tests: after.rule_tests, searched: after.searched, ..spent });
             return None;
         };
         self.note_text(text);
@@ -1670,6 +1667,25 @@ mod tests {
         assert_eq!(converted(""), 0);
         // The mask and its circle, twice more.
         assert_eq!(converted(&format!(r#" {}="true""#, crate::export::MIXES)), 2 * 2);
+    }
+
+    /// usvg searches an SVG image for resources that use themselves before it finds out that the image
+    /// has no size, so the searches of one it doesn't show count too, and nothing else it would make.
+    #[test]
+    fn searches_in_svg_images_without_a_size_count() {
+        let spent = |width: usize| {
+            let rects = r##"<rect width="1" height="1" fill="url(#b)"/>"##.repeat(20);
+            let patterns = format!(r#"<pattern id="a">{rects}</pattern><pattern id="b">{rects}</pattern>"#);
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="2">{patterns}{rects}</svg>"#);
+            let files = Files::default();
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            (kind.is_some(), files.spent())
+        };
+        let ((shown, all), (left_out, searches)) = (spent(2), spent(0));
+        assert!(shown && !left_out && all.searched > 0 && all.walked > 0);
+        assert_eq!(searches.searched, all.searched);
+        assert_eq!((searches.elements, searches.converted, searches.walked), (0, 0, 0));
+        assert_eq!(searches.listed, budget::Cost::default().listed);
     }
 
     /// What usvg reads at each use in an SVG image counts once for each SVG around the image.

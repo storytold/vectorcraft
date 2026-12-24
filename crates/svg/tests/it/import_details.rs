@@ -987,6 +987,33 @@ fn resources_converted_or_read_past_the_limits_are_refused() {
     assert!(import_with(&filter_layers(5), &ImportOptions::default()).is_ok());
 }
 
+/// Patterns that name one another many times, and arcs and ellipses with very large radii, are
+/// refused before usvg goes through them, drawn or not. Fewer, and smaller, import.
+#[test]
+fn searches_and_curves_past_the_limits_are_refused() {
+    let refused = |body: &str| import_with(&svg(body), &ImportOptions::default()).unwrap_err();
+    let named = |n: usize| {
+        let tile = |id: &str, fill: &str| {
+            let rects = format!(r#"<rect width="9" height="9" fill="{fill}"/>"#).repeat(n);
+            format!(r#"<pattern id="{id}" width="9" height="9" patternUnits="userSpaceOnUse">{rects}</pattern>"#)
+        };
+        format!(r#"{}{}<rect width="60" height="60"/>"#, tile("a", "url(#b)"), tile("b", "red"))
+    };
+    let err = refused(&named(30_000));
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
+    let (d, _) = import_with(&svg(&named(300)), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), 1);
+
+    let arc = |r: &str| format!(r#"<path d="M-{r} 0A{r} {r} 0 0 0 {r} 0"/>"#);
+    let err = refused(&arc("1e30"));
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
+    let ellipses = |r: &str| format!(r#"<ellipse rx="{r}" ry="{r}"/>"#).repeat(200);
+    let err = refused(&ellipses("1e38"));
+    assert!(matches!(err, SvgError::TooLarge(n) if n == vectorcraft_svg::MAX_NODES), "{err:?}");
+    let (d, _) = import_with(&svg(&format!("{}{}", arc("1e3"), ellipses("1e3"))), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), 201);
+}
+
 /// An SVG image in a pattern counts each time the pattern is used, and one beside it once.
 #[test]
 fn an_svg_image_in_a_pattern_counts_at_each_use() {
