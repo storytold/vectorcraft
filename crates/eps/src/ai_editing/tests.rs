@@ -3544,6 +3544,66 @@ fn a_dynamic_instance_that_changes_clipped_art_under_a_fill_of_its_own_is_writte
     assert_eq!((count(LEAF), count(Color::rgb(1.0, 0.0, 0.0))), (1, 1), "one square has the changed fill: {fills:?}");
 }
 
+/// A dynamic symbol of a clipping group whose clipping path is stroked with `stroke` and that holds
+/// two squares filled with [`LEAF`], and an instance that fills child `i` of the group red.
+fn dynamic_clip_with_a_stroke(stroke: StrokeLayer, i: u32) -> Document {
+    dynamic_instance_doc(
+        |doc| {
+            let mut clip = clipping(doc, shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 10.0)));
+            clip.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
+            let a = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            let b = square(doc, Rect::new(20.0, 0.0, 30.0, 10.0), LEAF);
+            group(doc, vec![clip, a, b], true)
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![i], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+    )
+}
+
+/// Checks that the instance in `back` is live and that its change names the first of the two squares
+/// of [`dynamic_clip_with_a_stroke`].
+fn assert_changes_the_first_square(back: &Document) {
+    let got = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(got.kind, NodeKind::SymbolInstance { .. }), "{got:?}");
+    let [change] = got.extras().symbol_overrides.as_slice() else { panic!("{got:?}") };
+    let art = &back.symbols[0].art;
+    let left = |path: &[u32]| {
+        let part = vectorcraft_doc::symbol_overrides::part(art, path).unwrap();
+        assert_eq!(part.appearance.fill_paint(), solid(LEAF), "{part:?}");
+        part.geometric_bounds().unwrap().x0
+    };
+    assert!(left(&change.path) < left(&[2]), "{art:?}");
+}
+
+/// A clipping path's stroke written as an object of its own comes after the clipped art: an instance
+/// of a dynamic symbol that changes a member of the clipping group stays live, and one that changes
+/// the clipping path, which is written unpainted, is written as its art.
+#[test]
+fn a_dynamic_instance_that_changes_clipped_art_under_a_stroke_of_its_own_stays_live() {
+    let mut inside = StrokeLayer::new(solid(Color::BLACK), 2.0);
+    inside.align = vectorcraft_doc::StrokeAlign::Inside;
+    assert_changes_the_first_square(&read_back(&dynamic_clip_with_a_stroke(inside.clone(), 1)));
+    dynamic_instance_as_art(&dynamic_clip_with_a_stroke(inside, 0));
+}
+
+/// An instance of a dynamic symbol that changes the fill of a part whose stroke is written as its
+/// filled outline is written as its art: the part's data is a group, or the outline alone.
+#[test]
+fn a_dynamic_instance_that_changes_a_part_with_an_outlined_stroke_is_written_as_its_art() {
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut inside = StrokeLayer::new(solid(Color::BLACK), 2.0);
+    inside.align = vectorcraft_doc::StrokeAlign::Inside;
+    let stroke = AppearanceItem::Stroke(inside);
+    for items in [vec![clear_fill(solid(LEAF), 1.0, BlendMode::Normal), stroke.clone()], vec![stroke]] {
+        let doc = dynamic_instance_doc(
+            |doc| painted(doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), items),
+            vec![vectorcraft_doc::SymbolOverride { fill: Some(red.clone()), ..Default::default() }],
+        );
+        let (fills, _) = dynamic_instance_as_art(&doc);
+        assert!(fills.contains(&red) && fills.contains(&solid(Color::BLACK)), "{fills:?}");
+        assert!(!fills.contains(&solid(LEAF)), "{fills:?}");
+    }
+}
+
 // ---------- gradients and patterns ----------
 
 const INK: Color = Color::Cmyk { c: 0.0, m: 0.6, y: 1.0, k: 0.0 };

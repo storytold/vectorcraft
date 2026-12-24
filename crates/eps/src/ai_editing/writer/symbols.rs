@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use craft_geom::Affine;
-use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Knockout, Node, NodeKind, SymbolExportType};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{AppearanceItem, Knockout, Node, NodeKind, StrokeLayer, SymbolExportType};
 
 use super::{MAX_NEST, Writer, Xy};
 use crate::import::MAX_SYMBOLS;
@@ -107,16 +107,29 @@ impl OmissionFacts {
     }
 }
 
-/// Is clipping object `first`'s paint written as objects of its own beside it ([`Writer::clipped`]):
-/// the art cut to an object that isn't a path, or the fills and strokes one path can't paint? In
-/// version 14 data (`v14`) those include a stroke's gradient ([`Writer::direct_stroke`]), except one
-/// along or across the stroke, which is written as its average color ([`Writer::items`]).
-fn paints_apart(first: &Node, v14: bool) -> bool {
-    let outlined = |i: &AppearanceItem| {
+/// Has `n` a shown stroke that is written as its filled outline or its brush's art: one that a plain
+/// line can't draw, and in version 14 data (`v14`) one with a gradient ([`Writer::direct_stroke`])?
+/// A gradient along or across the stroke and one the data can't hold are written as their average
+/// color ([`Writer::items`]), which a plain line draws.
+fn outlines_a_stroke(n: &Node, v14: bool) -> bool {
+    super::visible_items(n).into_iter().any(|i| {
         let AppearanceItem::Stroke(s) = i else { return false };
-        !crate::ai_ops::plain_stroke(s) || (v14 && matches!(s.paint, Paint::Gradient(_)) && s.path_gradient().is_none())
-    };
-    super::clip_path(first).is_none() || super::splits(first) || super::visible_items(first).into_iter().any(outlined)
+        if s.path_gradient().is_some() {
+            let averaged = StrokeLayer { paint: Paint::solid(Color::BLACK), ..s.clone() };
+            return !crate::ai_ops::plain_stroke(&averaged);
+        }
+        !crate::ai_ops::plain_stroke(s) || (v14 && matches!(&s.paint, Paint::Gradient(g) if super::paints::writable_gradient(&g.gradient)))
+    })
+}
+
+/// Does child `i` of a clipping group of `count` children, the first one `first`, have another place
+/// or paint as the group is written ([`Writer::clipped`])? They all do when the art is cut to an
+/// object that isn't a path. When the clipping path can't paint its fills and strokes, they are paths
+/// of their own: its fills come before the other children and move them, and its strokes come after
+/// them. The clipping path itself is then unpainted.
+fn moved_in_clip(first: &Node, i: usize, count: usize, v14: bool) -> bool {
+    let apart = super::splits(first) || outlines_a_stroke(first, v14);
+    super::clip_path(first).is_none() || (apart && (i == 0 || i >= count || super::visible_items(first).iter().any(|i| i.is_fill())))
 }
 
 /// Returns serialized changes within the reader's limit when their targets remain safe after import.
@@ -143,8 +156,7 @@ fn changes_kept(
         let mut n = art;
         for &i in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
             let Some(kids) = group_kids(n) else { break };
-            // The paint of the clipping path in paths of its own moves the members after it.
-            if n.clips() && !o.is_empty() && kids.first().is_some_and(|first| paints_apart(first, v14)) {
+            if n.clips() && !o.is_empty() && kids.first().is_some_and(|first| moved_in_clip(first, i as usize, kids.len(), v14)) {
                 return None;
             }
             let Some(c) = kids.get(i as usize) else { break };
@@ -154,14 +166,17 @@ fn changes_kept(
             }
             n = c;
         }
-        // A part written as several objects is a group: it takes a change of its opacity or blending
-        // mode, but none of its fill or stroke, and a path past the part names an object in the
-        // group. A single fill's or stroke's own transparency is the part's, which a change sets.
+        // A part written as several objects is a group, and one with a stroke alone written as its
+        // outline is a filled path: it takes a change of its opacity or blending mode, but none of its
+        // fill or stroke, and a path past the part names an object in the group. A single fill's or
+        // stroke's own transparency is the part's, which a change sets.
         if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !o.is_empty() {
             let kept = match super::visible_items(n).as_slice() {
-                [] => true,
-                [one] => !super::translucent(one),
-                _ => !super::splits(n) || (o.fill.is_none() && o.stroke.is_none() && vectorcraft_doc::symbol_overrides::part(art, &o.path).is_some()),
+                [one] if super::translucent(one) => false,
+                _ if super::splits(n) || outlines_a_stroke(n, v14) => {
+                    o.fill.is_none() && o.stroke.is_none() && vectorcraft_doc::symbol_overrides::part(art, &o.path).is_some()
+                }
+                _ => true,
             };
             if !kept {
                 return None;
