@@ -628,6 +628,15 @@ fn an_eps_leaves_out_a_hidden_object_of_a_tile() {
     assert_wide_lines(&eps(&d), "the EPS");
 }
 
+/// A circle that clips a gradient gets more arcs in an enlarged tile, and no more than its radius
+/// needs in an extremely enlarged one.
+#[test]
+fn a_gradients_circle_is_split_into_a_bounded_number_of_arcs() {
+    let arcs = |stretch: f64| crate::scene::circle(Point::new(5.0, 5.0), 10.0, stretch).segments().count();
+    let (plain, large, extreme) = (arcs(1.0), arcs(1e4), arcs(1e100));
+    assert!(plain < large && large <= extreme && extreme < 100, "{plain}, {large} and {extreme} arcs");
+}
+
 /// An object hidden in a tile goes to the file's hidden layer at the size and place the pattern
 /// draws the tile's art.
 #[test]

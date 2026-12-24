@@ -1771,8 +1771,8 @@ impl<'a> Scene<'a> {
                 self.line("q");
                 self.push_matrix(squash);
                 // Its levels are circles from the focal point, at 1 the circle of radius `r`.
-                let tolerance = 0.01 / max_stretch(self.placed).max(1.0);
-                let level = |t: f64| (t > 0.0).then(|| kurbo::Circle::new(f + (c - f) * t, r * t).to_path(tolerance));
+                let stretch = max_stretch(self.placed);
+                let level = |t: f64| (t > 0.0).then(|| circle(f + (c - f) * t, r * t, stretch));
                 if spans.as_ref().is_none_or(|spans| self.clip_rings(spans, local.inflate(1.0, 1.0), level)) {
                     if smooth {
                         self.shading(3, space, &[f.x, f.y, 0.0, c.x, c.y, r], &stops);
@@ -2851,6 +2851,13 @@ fn polygon(pts: &[Point]) -> Vec<kurbo::PathEl> {
         pts.iter().enumerate().map(|(i, p)| if i == 0 { kurbo::PathEl::MoveTo(*p) } else { kurbo::PathEl::LineTo(*p) }).collect();
     els.push(kurbo::PathEl::ClosePath);
     els
+}
+
+/// The circle of radius `r` about `center`, within 0.01 pt of round once its placement enlarges it
+/// `stretch` times. The arcs get no finer than a billionth of the radius needs, so that an extreme
+/// placement does not split it into arcs without end.
+pub(crate) fn circle(center: Point, r: f64, stretch: f64) -> BezPath {
+    kurbo::Circle::new(center, r).to_path((0.01 / stretch.max(1.0)).max(r * 1e-9))
 }
 
 /// The square with corners (±`t`, 0) and (0, ±`t`).
