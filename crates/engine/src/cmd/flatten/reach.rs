@@ -9,7 +9,7 @@
 use std::ops::{Range, RangeInclusive};
 
 use craft_geom::kurbo::ParamCurveDeriv;
-use craft_geom::{BezPath, CubicBez, ParamCurve, PathData, Point, Rect, Vec2};
+use craft_geom::{BezPath, CubicBez, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
 
 /// How far an area goes under the ones over it, in points: a pixel at 72 ppi.
 pub(super) const REACH: f64 = 1.0;
@@ -357,29 +357,44 @@ struct Outline {
     outward: f64,
 }
 
+/// How many straight lines `cubic` is made into, to keep them within [`FLAT`] of it.
+fn steps(cubic: CubicBez) -> usize {
+    let bend = |a: Point, b: Point, c: Point| ((a - b) + (c - b)).hypot();
+    let most = bend(cubic.p0, cubic.p1, cubic.p2).max(bend(cubic.p1, cubic.p2, cubic.p3));
+    ((0.75 * most / FLAT).sqrt().ceil() as usize).max(1)
+}
+
 impl Outline {
     /// The outline of `path`. One with a coordinate that isn't finite has no lines. `None` when it
-    /// takes more than `most_lines`, and when the operation is cancelled.
+    /// takes more than `most_lines`, which are counted before any of them is made, and when the
+    /// operation is cancelled.
     fn new(path: &PathData, most_lines: usize) -> Option<Self> {
-        let (mut curves, mut lines, mut contours) = (vec![], vec![], vec![]);
+        let segments = |sp: &SubPath| 0..if sp.anchors.len() > 1 { sp.anchors.len() } else { 0 };
+        let mut needed = 0_usize;
         for sp in &path.subpaths {
-            let first = lines.len();
-            for i in 0..if sp.anchors.len() > 1 { sp.anchors.len() } else { 0 } {
-                let mut cubic = sp.segment(i);
-                let straight = sp.segment_is_line(i);
+            for i in segments(sp) {
+                let cubic = sp.segment(i);
                 if !cubic.is_finite() {
                     return Some(Self::default());
                 }
-                let mut steps = 1;
+                needed = needed.saturating_add(if sp.segment_is_line(i) { 1 } else { steps(cubic) });
+            }
+        }
+        if needed > most_lines {
+            return None;
+        }
+        let (mut curves, mut lines, mut contours) = (vec![], vec![], vec![]);
+        for sp in &path.subpaths {
+            let first = lines.len();
+            for i in segments(sp) {
+                if vectorcraft_doc::cancel::is_cancelled() {
+                    return None;
+                }
+                let mut cubic = sp.segment(i);
+                let straight = sp.segment_is_line(i);
+                let steps = if straight { 1 } else { steps(cubic) };
                 if straight {
                     (cubic.p1, cubic.p2) = (cubic.p0.lerp(cubic.p3, 1.0 / 3.0), cubic.p0.lerp(cubic.p3, 2.0 / 3.0));
-                } else {
-                    let bend = |a: Point, b: Point, c: Point| ((a - b) + (c - b)).hypot();
-                    let most = bend(cubic.p0, cubic.p1, cubic.p2).max(bend(cubic.p1, cubic.p2, cubic.p3));
-                    steps = ((0.75 * most / FLAT).sqrt().ceil() as usize).max(1);
-                }
-                if steps > most_lines.saturating_sub(lines.len()) || vectorcraft_doc::cancel::is_cancelled() {
-                    return None;
                 }
                 let mut from = (0.0, cubic.p0);
                 for k in 1..=steps {
@@ -476,8 +491,8 @@ enum Found {
         /// The cells they lie in when there are more than a [`FEW`].
         cells: Option<Cells>,
     },
-    /// It takes too much work to find them.
-    TooMany,
+    /// It takes more work to find them than there was, which was this much.
+    TooMany(usize),
 }
 
 /// A part of the new outline of an area.
@@ -529,9 +544,10 @@ enum Corner {
 
 impl Areas {
     /// The areas `paths`, in paint order, each with its line of type. Those from `first_opaque` on
-    /// hide what is under them. An area stays `margin` inside the outer edge of those over it. From
-    /// the last one, those that don't fit in [`MAX_LINES`] have an empty outline: they aren't
-    /// extended, and the others keep the margin from them.
+    /// hide what is under them. An area stays `margin` inside the outer edge of those over it. The
+    /// outlines are made from the last one on, in [`MAX_LINES`] lines at most. One that needs more
+    /// than are left is empty and takes none: it isn't extended, and the others keep the margin from
+    /// it.
     pub(super) fn new<'a>(paths: impl Iterator<Item = (&'a PathData, usize)>, first_opaque: usize, margin: f64) -> Self {
         Self::within(paths, first_opaque, margin, MAX_LINES)
     }
@@ -543,9 +559,9 @@ impl Areas {
             .into_iter()
             .rev()
             .map(|path| {
-                let outline = Outline::new(path, left);
-                left = outline.as_ref().map_or(0, |o| left - o.lines.len());
-                outline.unwrap_or_default()
+                let outline = Outline::new(path, left).unwrap_or_default();
+                left -= outline.lines.len();
+                outline
             })
             .collect();
         outlines.reverse();
@@ -558,7 +574,8 @@ impl Areas {
     /// `path`, the outline of area `k`, extended under the opaque areas painted after it: up to
     /// [`REACH`], and up to the margin before the outer edge they make with it. `None` when that
     /// adds nothing, when it takes more than there is of `work`, in comparisons, which is then used
-    /// up, and when finding the edges of an area near it took too much before.
+    /// up, and when finding the edges of an area near it took too much before, with more than half
+    /// as much work.
     pub(super) fn extended(&mut self, k: usize, path: &PathData, work: &mut usize) -> Option<PathData> {
         let first_opaque = self.first_opaque;
         let hides = |i: usize| i > k && i >= first_opaque;
@@ -568,7 +585,7 @@ impl Areas {
             return None;
         }
         let shared = |e: &Edge| e.beyond.is_some_and(hides);
-        // Finding the edges of an area is given up for good when it takes most of what there is.
+        // Finding the edges of an area that takes most of what there is waits for twice as much.
         let most = *work / 2;
         if !self.find_edges(k, most, work) || !self.edges_of(k).iter().any(shared) {
             return None;
@@ -673,12 +690,13 @@ impl Areas {
 
     /// Works out the edges of area `i`, if they aren't yet: what lies beyond its outline just past
     /// the gaps that count as closed. False when that takes more than there is of `work`, which is
-    /// then used up, and when the operation is cancelled. It isn't tried again when it took more than
-    /// `most`.
+    /// then used up, and when the operation is cancelled. When it took `most` or more, it is tried
+    /// again only with twice as much work. The last areas get larger parts of what is left.
     fn find_edges(&mut self, i: usize, most: usize, work: &mut usize) -> bool {
         let before = *work;
         match self.edges.get(i) {
             Some(Found::Open) => {}
+            Some(Found::TooMany(tried)) if before / 2 >= *tried => {}
             found => return matches!(found, Some(Found::Edges { .. })),
         }
         let near = &self.near(i, work);
@@ -745,7 +763,7 @@ impl Areas {
                 let cells = (edges.len() > FEW).then(|| Cells::new(&edges.iter().map(|e| (e.a, e.b)).collect::<Vec<_>>()));
                 Found::Edges { edges, cells }
             } else if before - *work >= most {
-                Found::TooMany
+                Found::TooMany(before)
             } else {
                 Found::Open
             };
@@ -1149,8 +1167,8 @@ impl Outline {
                 Some(Piece::Kept { curve, t }) => (*curve, *t),
                 Some(Piece::Under(s)) if s.gap > 0.0 => {
                     let base = s.base.iter().zip(&s.top).map(|(p, q)| Spot::new(*p + (q.p - *p) * (s.gap / p.distance(q.p)), s.gap));
-                    let mut around = simplified(&s.top);
-                    around.extend(simplified(&base.rev().collect::<Vec<_>>()));
+                    let mut around = simplified(&s.top, work);
+                    around.extend(simplified(&base.rev().collect::<Vec<_>>(), work));
                     lines(&around, &mut apart);
                     apart.close_path();
                     (s.curve, s.t)
@@ -1160,15 +1178,15 @@ impl Outline {
                     match corners.get(i) {
                         Some(Some(Corner::None)) => {}
                         Some(Some(Corner::Around(points))) => {
-                            continue_with(&std::mem::take(&mut top), &mut path);
-                            continue_with(points, &mut path);
+                            continue_with(&std::mem::take(&mut top), &mut path, work);
+                            continue_with(points, &mut path, work);
                         }
                         _ => {
-                            continue_with(&std::mem::take(&mut top), &mut path);
+                            continue_with(&std::mem::take(&mut top), &mut path, work);
                             // Back to the edge, unless the next strip goes on from here.
                             if !joined(pieces.get((i + 1) % n)) {
                                 let end = self.curves.get(s.curve).map(|c| Spot::new(c.cubic.eval(s.t.1), 0.0));
-                                continue_with(end.as_slice(), &mut path);
+                                continue_with(end.as_slice(), &mut path, work);
                             }
                         }
                     }
@@ -1182,7 +1200,7 @@ impl Outline {
             }
             c.draw(t, &mut path);
         }
-        continue_with(&top, &mut path);
+        continue_with(&top, &mut path, work);
         path.close_path();
         path.extend(apart);
         PathData::from_bezpath(&path)
@@ -1190,8 +1208,8 @@ impl Outline {
 }
 
 /// Continues the last contour of `path` with straight lines through `points`, or starts one.
-fn continue_with(points: &[Spot], path: &mut BezPath) {
-    for p in simplified(points) {
+fn continue_with(points: &[Spot], path: &mut BezPath, work: &mut usize) {
+    for p in simplified(points, work) {
         match path.elements().last().and_then(|e| e.end_point()) {
             None => path.move_to(p),
             Some(end) if end.distance(p) < 1e-9 => {}
@@ -1207,8 +1225,10 @@ fn lines(points: &[Point], path: &mut BezPath) {
     }
 }
 
-/// Those of `points` that straight lines need to go through to pass all of them near enough.
-fn simplified(points: &[Spot]) -> Vec<Point> {
+/// Those of `points` that straight lines need to go through to pass all of them near enough. Each
+/// one looked at takes one of `work`. Fewer are found when that runs out, and when the operation is
+/// cancelled.
+fn simplified(points: &[Spot], work: &mut usize) -> Vec<Point> {
     let Some(last) = points.len().checked_sub(1).filter(|n| *n > 1) else { return points.iter().map(|s| s.p).collect() };
     let mut kept = vec![false; points.len()];
     let mut open = vec![(0, last)];
@@ -1219,6 +1239,9 @@ fn simplified(points: &[Spot]) -> Vec<Point> {
     }
     while let Some((from, to)) = open.pop() {
         let (Some(a), Some(b)) = (points.get(from), points.get(to)) else { continue };
+        if !spend(work, to.saturating_sub(from + 1)) || vectorcraft_doc::cancel::is_cancelled() {
+            break;
+        }
         let inner = points.iter().enumerate().take(to).skip(from + 1).map(|(i, s)| (i, beside(s.p, a.p, b.p) / s.off));
         if let Some((i, _)) = inner.max_by(|a, b| a.1.total_cmp(&b.1)).filter(|(_, off)| *off > 1.0) {
             if let Some(k) = kept.get_mut(i) {
@@ -1232,7 +1255,7 @@ fn simplified(points: &[Spot]) -> Vec<Point> {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{SubPath, shapes};
+    use craft_geom::shapes;
 
     use super::*;
 
@@ -1349,6 +1372,33 @@ mod tests {
         assert_eq!(extended(7), (vec![0, 0, 4], false));
     }
 
+    /// An outline that takes more lines than are left uses none of them up, so the ones painted
+    /// before it still get theirs.
+    #[test]
+    fn an_outline_that_is_left_out_leaves_its_lines_to_the_others() {
+        let square = |x: f64| shapes::rectangle(Rect::new(x, 200.0, x + 10.0, 210.0));
+        let paths = [square(0.0), square(10.0), shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0))];
+        let mut areas = Areas::within(paths.iter().map(|path| (path, 0)), 0, 0.25, 8);
+        assert_eq!(areas.outlines.iter().map(|o| o.lines.len()).collect::<Vec<_>>(), [4, 4, 0]);
+        assert!(areas.extended(0, &paths[0], &mut 1_000_000).is_some());
+    }
+
+    /// An area whose edges took too much work to find is looked at again with twice as much, and
+    /// not with less.
+    #[test]
+    fn edges_are_looked_for_again_with_twice_the_work() {
+        let paths = [shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), shapes::rectangle(Rect::new(10.0, 0.0, 2010.0, 10.0))];
+        let mut areas = Areas::new(paths.iter().map(|path| (path, 0)), 1, 0.25);
+        let mut find = |given: usize| {
+            let mut work = given;
+            (areas.find_edges(1, given / 2, &mut work), given - work)
+        };
+        assert_eq!(find(1000), (false, 1000));
+        assert_eq!(find(1999), (false, 0));
+        assert_eq!(find(2000), (false, 2000));
+        assert!(find(10_000_000).0);
+    }
+
     /// The lines near a place are found among many short ones, a line across all of them included,
     /// without looking at the rest.
     #[test]
@@ -1430,16 +1480,22 @@ mod tests {
     }
 
     /// Points along a line need only its ends, those of a curve stay near what is left of them, and
-    /// a sharp turn stays. Those near the part of the outline that shows need more points.
+    /// a sharp turn stays. Those near the part of the outline that shows need more points. Without
+    /// the work to look at them, only the ends are left.
     #[test]
     fn points_are_left_out_where_the_line_stays_near_them() {
-        let simplified = |points: &[Point], depth: f64| super::simplified(&points.iter().map(|p| Spot::new(*p, depth)).collect::<Vec<_>>());
+        let within = |points: &[Point], depth: f64, work: &mut usize| {
+            super::simplified(&points.iter().map(|p| Spot::new(*p, depth)).collect::<Vec<_>>(), work)
+        };
+        let simplified = |points: &[Point], depth: f64| within(points, depth, &mut 100_000);
         let line: Vec<_> = (0..50).map(|i| Point::new(f64::from(i), 0.0)).collect();
         assert_eq!(simplified(&line, 0.0), [line[0], line[49]]);
         let arc: Vec<_> = (0..=200).map(|i| (Vec2::from_angle(f64::from(i) * 0.01) * 20.0).to_point()).collect();
         let kept = simplified(&arc, REACH);
         assert!(kept.len() < 50, "{} points", kept.len());
         assert!(simplified(&arc, 0.01).len() > kept.len());
+        let mut work = arc.len() - 3;
+        assert_eq!((within(&arc, REACH, &mut work), work), (vec![arc[0], arc[200]], 0));
         let off = |p: &Point| {
             kept.windows(2)
                 .map(|w| SubPath::polyline(w, false))
