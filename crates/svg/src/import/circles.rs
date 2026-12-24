@@ -16,7 +16,7 @@
 //! In a clip path only the `clip-path` of the shapes, text and `<use>`s directly in it counts. A
 //! marker is never drawn inside itself, so a circle of markers ends after each was drawn once; one
 //! is refused only when they nest too deep together, with the circles they lead to and the parts
-//! between. A pattern, mask, clip path or filter in a circle with markers is converted again for
+//! between. Art beside the element that uses the next one isn't around it. A pattern, mask, clip path or filter in a circle with markers is converted again for
 //! each of them, so such a circle is refused. A circle that nothing drawn leads to is never
 //! converted, so an SVG with one is read.
 //!
@@ -61,6 +61,9 @@ const PAINTS: usize = 2;
 const LINK_LOOKS: usize = 256;
 /// Most looks in one SVG: each link of one with many links gets fewer, but at least one.
 const LOOKS: usize = 200_000;
+
+/// The level of a link that any element in its part may make: counted as the deepest one.
+const ANYWHERE: usize = usize::MAX;
 
 /// The value an element gives a property itself.
 #[derive(Clone, Copy, Default)]
@@ -142,7 +145,9 @@ struct Reader<'a, 'i, 'm> {
     /// How deep the elements in each part read are, and the part itself.
     heights: Vec<usize>,
     index: HashMap<(roxmltree::NodeId, bool), usize>,
-    links: HashSet<Link>,
+    /// Each link, with how deep in its part, from 1 for the part itself, the deepest element is that
+    /// makes it: [`ANYWHERE`] when that isn't kept.
+    links: HashMap<Link, usize>,
     /// Each pattern, clip path or mask read, with one of its kind that some element inside it
     /// names, drawn or not, and the index of the property naming it.
     given: HashSet<(roxmltree::NodeId, roxmltree::NodeId, usize)>,
@@ -176,7 +181,7 @@ pub(super) fn endless(xml: &roxmltree::Document) -> bool {
         parts: vec![],
         heights: vec![],
         index: HashMap::new(),
-        links: HashSet::new(),
+        links: HashMap::new(),
         given: HashSet::new(),
     };
     for image in elements.into_iter().filter(|n| svg_name(*n) == Some("feImage")) {
@@ -321,22 +326,30 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         urls(prop, value).into_iter().filter_map(|id| self.ids.get(id).copied()).filter(|t| svg_name(*t) == SERVERS.get(prop).copied()).collect()
     }
 
-    /// Links part `from` to what `value` of the property at index `prop` names: `own` as in
-    /// [`Link::own`]. `giver` is the element that gives the value, when it is certain and the
-    /// element isn't a copy: usvg drops the value when it names a resource the element is in.
-    fn link(&mut self, from: usize, prop: usize, value: &str, own: bool, giver: Option<XNode<'a, 'i>>) {
+    /// Adds link `l`, which an element at `level` in its part makes ([`Reader::links`]).
+    fn add(&mut self, l: Link, level: usize) {
+        let deepest = self.links.entry(l).or_default();
+        *deepest = level.max(*deepest);
+    }
+
+    /// Links part `from`, by an element at `level` in it, to what `value` of the property at index
+    /// `prop` names: `own` as in [`Link::own`]. `giver` is the element that gives the value, when it is
+    /// certain and the element isn't a copy: usvg drops the value when it names a resource the element
+    /// is in.
+    fn link(&mut self, (from, level): (usize, usize), prop: usize, value: &str, own: bool, giver: Option<XNode<'a, 'i>>) {
         for target in self.named(prop, value) {
             if BREAKABLE.contains(&prop) && giver.is_some_and(|g| g.ancestors().any(|a| a == target)) {
                 continue;
             }
             let to = self.part(target, false);
-            self.links.insert(Link { from, to, own: own.then_some(prop) });
+            self.add(Link { from, to, own: own.then_some(prop) }, level);
         }
     }
 
-    /// Links part `from` to what the own `clip-path`, `mask` or `filter` of `n`, or of a copy of it
-    /// when `copied`, names. `inherit` takes the parent's.
-    fn link_own(&mut self, from: usize, n: XNode<'a, 'i>, prop: usize, copied: bool) {
+    /// Links a part, by `n` at a level in it (`from`, as for [`Reader::link`]), to what the own
+    /// `clip-path`, `mask` or `filter` of `n`, or of a copy of it when `copied`, names. `inherit` takes
+    /// the parent's.
+    fn link_own(&mut self, from: (usize, usize), n: XNode<'a, 'i>, prop: usize, copied: bool) {
         let mut next = Some(n);
         while let Some(e) = next {
             let own = self.own(e)[prop];
@@ -369,23 +382,27 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         let mut stack: Vec<Step> = self.contents(at, part).into_iter().map(first).collect();
         let mut deepest = 0;
         let mut seen = HashSet::new();
-        // The inherited properties some shape or text takes, by index, with what gives each.
-        let mut taken: HashSet<(usize, Giver)> = HashSet::new();
+        // The inherited properties some shape or text takes, by index, with what gives each, and the
+        // level of the deepest one that takes it.
+        let mut taken: HashMap<(usize, Giver), usize> = HashMap::new();
         while let Some(step) = stack.pop() {
             if seen.insert(step) {
                 deepest = deepest.max(step.depth);
-                taken.extend(self.element(at, step, clip, &mut stack));
+                for given in self.element(at, step, clip, &mut stack) {
+                    let level = taken.entry(given).or_default();
+                    *level = (step.depth + 1).max(*level);
+                }
             }
         }
         self.heights.push(deepest + 1);
-        for (prop, giver) in taken {
+        for ((prop, giver), level) in taken {
             match giver {
                 Some((n, copied)) => {
                     if let Some(value) = self.own(n).get(prop).and_then(|own| own.value) {
-                        self.link(at, prop, value, true, (!copied).then_some(n));
+                        self.link((at, level), prop, value, true, (!copied).then_some(n));
                     }
                 }
-                None => self.link_around(at, part, prop),
+                None => self.link_around((at, level), part, prop),
             }
         }
     }
@@ -399,13 +416,13 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
         self.note_given(node);
         match svg_name(node) {
-            Some("clipPath") => self.link_own(at, node, CLIP, false),
-            Some("mask") => self.link_own(at, node, MASK, false),
+            Some("clipPath") => self.link_own((at, 1), node, CLIP, false),
+            Some("mask") => self.link_own((at, 1), node, MASK, false),
             Some(name @ ("pattern" | "filter")) => {
                 let Some(holder) = self.holder(node) else { return vec![] };
                 if holder != node {
                     let to = self.part(holder, false);
-                    self.links.insert(Link { from: at, to, own: None });
+                    self.add(Link { from: at, to, own: None }, 1);
                     return vec![];
                 }
                 if name == "filter" {
@@ -440,7 +457,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         for image in node.children().filter(|c| svg_name(*c) == Some("feImage")) {
             if let Some(target) = shown_id(image).and_then(|id| self.ids.get(id)).copied() {
                 let to = self.part(target, true);
-                self.links.insert(Link { from: at, to, own: None });
+                self.add(Link { from: at, to, own: None }, 1);
             }
         }
     }
@@ -468,20 +485,22 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             "a" | "g" | "svg" | "switch" | "symbol" => (n.children().filter(is_part).map(|c| (c, Place::Child)).collect(), copied),
             _ => (vec![], copied),
         };
+        let from = (at, depth + 1);
         if place != Place::Text {
-            self.link_own(at, n, CLIP, copied);
+            self.link_own(from, n, CLIP, copied);
         }
         if place != Place::Text && !clip {
-            self.link_own(at, n, MASK, copied);
+            self.link_own(from, n, MASK, copied);
             // What inherits a `filter` usvg drops keeps it.
             let kept = |r: &mut Self| inside.iter().any(|(c, _)| svg_name(*c).is_some() && r.own(*c)[FILTER].inherits);
             if copied || !self.unfiltered.contains(&n.id()) || (name == "use" && inside.is_empty()) || kept(self) {
-                self.link_own(at, n, FILTER, copied);
+                self.link_own(from, n, FILTER, copied);
             }
         }
         for (prop, (own, giver)) in own.iter().zip(&mut around).enumerate().filter(|_| !clip) {
             match own.value {
-                Some(value) if own.inherits => self.link(at, prop, value, false, None),
+                // Whichever elements inside `n` take it.
+                Some(value) if own.inherits => self.link((at, ANYWHERE), prop, value, false, None),
                 Some(_) => *giver = Some((n, copied)),
                 None => {}
             }
@@ -503,9 +522,10 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         around.into_iter().enumerate().take(uses).collect()
     }
 
-    /// Links part `at` to what the inherited property at index `prop` names around its contents: in
-    /// the resource itself, or the nearest element around it that gives the property.
-    fn link_around(&mut self, at: usize, part: Part<'a, 'i>, prop: usize) {
+    /// Links `part`, by an element at a level in it (`from`, as for [`Reader::link`]), to what the
+    /// inherited property at index `prop` names around its contents: in the resource itself, or the
+    /// nearest element around it that gives the property.
+    fn link_around(&mut self, from: (usize, usize), part: Part<'a, 'i>, prop: usize) {
         let Part { node, shown } = part;
         let mut next = if shown { node.parent_element() } else { Some(node) };
         // An `inherit` holds a value of its own that usvg doesn't drop with the one it was taken from.
@@ -514,7 +534,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             let own = self.own(e)[prop];
             certain &= !own.inherits;
             if let Some(value) = own.value {
-                self.link(at, prop, value, certain && e == node, certain.then_some(e));
+                self.link(from, prop, value, certain && e == node, certain.then_some(e));
             }
             next = e.parent_element().filter(|_| own.value.is_none() || own.inherits);
         }
@@ -536,7 +556,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         // the other way instead.
         let twice = |p: &Part| id_of(p.node).is_some_and(|id| self.repeated.contains(id));
         let back =
-            self.given.contains(&(to.node.id(), from.node.id(), prop)) || self.links.contains(&Link { from: l.to, to: l.from, own: Some(prop) });
+            self.given.contains(&(to.node.id(), from.node.id(), prop)) || self.links.contains_key(&Link { from: l.to, to: l.from, own: Some(prop) });
         to.node.id().get() < from.node.id().get() && back && !(prop <= STROKE && (twice(from) || twice(to)))
     }
 
@@ -545,36 +565,43 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     fn has_circle(&self) -> bool {
         // The parts each part leads to, and those leading to it.
         let (mut to, mut back) = (vec![vec![]; self.parts.len()], vec![vec![]; self.parts.len()]);
-        for l in self.links.iter().filter(|l| !self.dropped(l)) {
+        // The level of the deepest element in the first part that leads to the second.
+        let mut levels = Levels::new();
+        for (l, level) in self.links.iter().filter(|(l, _)| !self.dropped(l)) {
             if let (Some(to), Some(back)) = (to.get_mut(l.from), back.get_mut(l.to)) {
-                to.push(l.to);
-                back.push(l.from);
+                let deepest = levels.entry((l.from, l.to)).or_insert_with(|| {
+                    to.push(l.to);
+                    back.push(l.from);
+                    0
+                });
+                *deepest = self.height(l.from).min(*level).max(*deepest);
             }
         }
         let is_marker = |at: usize| self.parts.get(at).is_some_and(|p| svg_name(p.node) == Some("marker"));
         // How deep the circles of markers, and the parts behind them, nest on the deepest way to each
         // part from the groups before it: `None` for a part none of them leads to. Circles that don't
-        // lead to each other don't nest in each other. What is around the first circle is left to
-        // `depth`.
+        // lead to each other don't nest in each other, nor does the art beside the element that leads
+        // to a part. What is around the first circle is left to `depth`.
         let mut around: Vec<Option<usize>> = vec![None; self.parts.len()];
         for circle in circles(&to, &back) {
+            // How deep what is around each part nests: `None` before the first circle.
             let nested = if let [only] = circle[..] {
                 // A marker isn't drawn in itself.
                 if !is_marker(only) && to.get(only).is_some_and(|to| to.contains(&only)) {
                     return true;
                 }
-                let before = around.get(only).copied().flatten().unwrap_or(0);
-                vec![(only, if before > 0 { before + self.height(only) } else { 0 })]
+                vec![(only, around.get(only).copied().flatten().filter(|before| *before > 0))]
             } else if circle.iter().all(|at| is_marker(*at)) {
-                self.marker_depths(&circle, &to, &around)
+                self.marker_depths(&circle, &to, &levels, &around).into_iter().map(|(at, before)| (at, Some(before))).collect()
             } else {
                 return true;
             };
-            if nested.iter().any(|(_, nested)| *nested > MAX_ELEMENT_DEPTH) {
-                return true;
-            }
-            for (at, nested) in nested {
+            for (at, before) in nested {
+                if before.is_some_and(|before| before + self.height(at) > MAX_ELEMENT_DEPTH) {
+                    return true;
+                }
                 for next in to.get(at).into_iter().flatten() {
+                    let nested = before.map_or(0, |before| before + level(&levels, at, *next));
                     if let Some(around) = around.get_mut(*next) {
                         *around = (*around).max(Some(nested));
                     }
@@ -589,12 +616,13 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         self.heights.get(at).copied().unwrap_or(0)
     }
 
-    /// How deep each marker of `circle` nests on the deepest way to it, with what is `around` the one
-    /// the way starts at. usvg draws no marker inside itself, so a way has each marker once. Stops at
-    /// the first way that is too deep. Once the looks at its links are used up ([`LINK_LOOKS`]), each
-    /// marker counts as nested in all the others. Each circle has looks of its own, because the order
-    /// the circles are read in isn't fixed.
-    fn marker_depths(&self, circle: &[usize], to: &[Vec<usize>], around: &[Option<usize>]) -> Vec<(usize, usize)> {
+    /// How deep what is around each marker of `circle` nests on the deepest way to it, with what is
+    /// `around` the one the way starts at. In each marker on the way, only what is around the element that
+    /// leads to the next counts (`levels`). usvg draws no marker inside itself, so a way has each marker
+    /// once. Stops at the first way that is too deep. Once the looks at its links are used up
+    /// ([`LINK_LOOKS`]), each marker counts as nested in all the others. Each circle has looks of its own,
+    /// because the order the circles are read in isn't fixed.
+    fn marker_depths(&self, circle: &[usize], to: &[Vec<usize>], levels: &Levels, around: &[Option<usize>]) -> Vec<(usize, usize)> {
         let members: HashSet<usize> = circle.iter().copied().collect();
         let inside = |at: &usize| {
             let next: HashSet<usize> = to.get(*at).into_iter().flatten().copied().filter(|next| next != at && members.contains(next)).collect();
@@ -614,10 +642,9 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             for left_behind in way.drain(markers..) {
                 drawn.remove(&left_behind);
             }
-            let nested = before + self.height(at);
             let deepest = depths.entry(at).or_default();
-            *deepest = nested.max(*deepest);
-            if nested > MAX_ELEMENT_DEPTH {
+            *deepest = before.max(*deepest);
+            if before + self.height(at) > MAX_ELEMENT_DEPTH {
                 break;
             }
             way.push(at);
@@ -625,14 +652,23 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             let Some(next) = links.get(&at) else { continue };
             let Some(fewer) = left.checked_sub(next.len()) else {
                 let before = circle.iter().filter_map(|at| around.get(*at).copied().flatten()).max().unwrap_or(0);
-                let all = before + circle.iter().map(|at| self.height(*at)).sum::<usize>();
-                return circle.iter().map(|at| (*at, all)).collect();
+                let leading = |at: &usize| links.get(at).into_iter().flatten().map(|next| level(levels, *at, *next)).max().unwrap_or(0);
+                let all = before + circle.iter().map(leading).sum::<usize>();
+                return circle.iter().map(|at| (*at, all - leading(at))).collect();
             };
             left = fewer;
-            stack.extend(next.iter().filter(|at| !drawn.contains(*at)).map(|at| (*at, nested, way.len())));
+            stack.extend(next.iter().filter(|at| !drawn.contains(*at)).map(|next| (*next, before + level(levels, at, *next), way.len())));
         }
         depths.into_iter().collect()
     }
+}
+
+/// The level of the deepest element in the first part that leads to the second, from 1 for the part
+/// itself.
+type Levels = HashMap<(usize, usize), usize>;
+
+fn level(levels: &Levels, from: usize, to: usize) -> usize {
+    levels.get(&(from, to)).copied().unwrap_or(0)
 }
 
 /// The groups of parts that lead to each other, among those the first part leads to; a part in no
@@ -848,6 +884,35 @@ mod tests {
         // The groups between the circles count too.
         assert!(!is_endless(&chain(4, MAX_ELEMENT_DEPTH / 4 - 6)));
         assert!(is_endless(&chain(4, MAX_ELEMENT_DEPTH / 4)));
+    }
+
+    /// A marker nests in what is around the element that uses it, not in the art beside that one: here
+    /// in circles, in the marker between two of them, and in one whose ways aren't all followed.
+    #[test]
+    fn art_beside_the_use_of_a_marker_does_not_nest() {
+        let (open, close) = ("<g>".repeat(MAX_ELEMENT_DEPTH / 2), "</g>".repeat(MAX_ELEMENT_DEPTH / 2));
+        let deep = |inside: &str| format!("{open}{inside}{close}");
+        let art = deep("<rect width='1' height='1'/>");
+        let using = |next: &str| format!("<path d='M0 0h1' marker-start='url(#{next})'/>");
+        let marker = |id: &str, inside: &str| format!("<marker id='{id}' markerWidth='3' markerHeight='3'>{art}{inside}</marker>");
+        let drawn = |markers: &[String]| format!("{}<path d='M0 0h9' marker-start='url(#a)'/>", markers.concat());
+        let pairs = |b: &str, between: &str| {
+            let first = [marker("a", &using("b")), marker("b", b), marker("c", between)];
+            drawn(&[first.concat(), marker("d", &using("e")), marker("e", &using("d"))])
+        };
+        let (back, on) = (format!("{}{}", using("a"), using("c")), using("d"));
+        assert!(!is_endless(&pairs(&back, &on)));
+        // Around the element that uses the next marker, the same groups count.
+        assert!(is_endless(&pairs(&format!("{}{}", using("a"), deep(&using("c"))), &on)));
+        assert!(is_endless(&pairs(&back, &deep(&on))));
+        // So they do when the paint comes from a group around the elements that take it.
+        let given = |inside: &str| format!("<g marker-start='url(#d)'>{inside}</g>");
+        assert!(!is_endless(&pairs(&back, &given("<path d='M0 0h1'/>"))));
+        assert!(is_endless(&pairs(&back, &given(&deep("<path d='M0 0h1'/>")))));
+        // Ten that all use each other, whose ways aren't all followed.
+        let ids: Vec<String> = ["a".to_string()].into_iter().chain((1..10).map(|i| format!("c{i}"))).collect();
+        let others = |id: &String| ids.iter().filter(|other| *other != id).map(|other| using(other)).collect::<String>();
+        assert!(!is_endless(&drawn(&ids.iter().map(|id| marker(id, &others(id))).collect::<Vec<_>>())));
     }
 
     /// Markers that use each other nest only along a way through them: one that uses many others, which
