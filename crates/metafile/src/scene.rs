@@ -85,6 +85,11 @@ pub(crate) enum Op {
         path: BezPath,
         pen: Pen,
     },
+    /// An open path that Document Setup leaves unfilled and nothing else paints: its outline, for
+    /// the formats that hold an unpainted path.
+    Unpainted {
+        path: BezPath,
+    },
     /// An image: its pixel space (0..w, 0..h) maps into the document by `xf`; its alpha times
     /// `opacity`.
     Image {
@@ -271,8 +276,11 @@ impl<'a> Scene<'a> {
             return;
         }
         if !n.is_layer() && !self.whole_tiles {
+            // Off the region, an object is still written when its type can paint past its box onto the
+            // region.
+            let off = |b: Rect, reach: f64| !overlaps(b.inflate(reach, reach), self.region);
             match n.visual_bounds_with(&self.symbols) {
-                Some(b) if !overlaps(b, self.region) => {
+                Some(b) if off(b, 0.0) && off(b, vectorcraft_effects::type_reach_within(&self.symbols, n)) => {
                     if self.raster && !self.warned(RASTER_FX) && !self.is_clear(n.opacity) {
                         let (doc, mut left) = (self.doc, self.look_left);
                         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
@@ -459,6 +467,9 @@ impl<'a> Scene<'a> {
     fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule) {
         if bp.elements().is_empty() {
             return;
+        }
+        if n.appearance.keeps_outline() {
+            self.ops.push(Op::Unpainted { path: bp.clone() });
         }
         let bounds = bp.bounding_box();
         for item in &n.appearance.items {
@@ -718,7 +729,7 @@ impl<'a> Scene<'a> {
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty());
         let img = blob
-            .and_then(|b| craft_image_codecs::decode(&b.bytes).ok())
+            .and_then(|b| vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok())
             .and_then(|i| image::RgbaImage::from_raw(i.width(), i.height(), i.to_rgba8()))
             .map(crate::dib::fitted)
             .filter(|i| i.width > 0 && i.height > 0)

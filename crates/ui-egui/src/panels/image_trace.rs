@@ -19,7 +19,8 @@ use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, IconButton, SplitButton, SplitMenu, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, BindMut, Common, Component, Container, ContainerProps, Cx, Entry, Props as _, Role, Scroll, Show as _, ShowContainer as _, Sizing,
+    Bind, BindMut, Common, Component, Container, ContainerProps, Cx, Entry, MemoProps, Props as _, Role, Scroll, Show as _, ShowContainer as _,
+    Sizing,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, SliderField, SliderFieldLayout};
@@ -27,7 +28,8 @@ use craft::ui::layout::BodyLayout;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
 use craft::ui::patterns::presets::{
-    NameCheck, NamedPresetEvent, NamedPresetRow, NamedPresetStyle, PickerField, PresetError, PresetPicker, PresetRow, PresetSource, PresetState,
+    NameCheck, NamedPresetEvent, NamedPresetRow, NamedPresetStyle, PickerField, PresetError, PresetEvent, PresetFns, PresetPicker, PresetRow,
+    PresetSource, PresetState,
 };
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
@@ -43,6 +45,7 @@ use super::first_node;
 use crate::VectorcraftApp;
 use crate::chrome::rank;
 use crate::edits::{self, EditPath};
+use crate::preset_keys::PresetKeys;
 
 pub(crate) mod rows;
 use rows::{RowsData, RowsHost, RowsOutput, Sampler};
@@ -103,20 +106,23 @@ pub(crate) struct TraceUi {
     /// The settings that wait for objects no longer selected, by document contents and object: the preset,
     /// the parameters, and the object's stored settings they were changed from.
     drafts: std::collections::HashMap<ObjectKey, (String, Value, Value)>,
+    /// The keys of the presets the Preset row lists.
+    keys: PresetKeys,
 }
 
 /// The Image Trace panel's run-only state: what it shows, and the view settings of its preset picker.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ImageTraceUi {
     pub(crate) shown: TraceUi,
-    pub(crate) picker: PresetState<String>,
+    pub(crate) picker: PresetState<u64>,
 }
 
 impl ImageTraceUi {
     /// Reset to Default: the settings go back to the Default preset's. Preview and Advanced are the
-    /// user's preferences and stay.
+    /// user's preferences and stay, and so do the keys of the presets, which an open name prompt
+    /// holds.
     pub(crate) fn reset(&mut self) {
-        self.shown = TraceUi::default();
+        self.shown = TraceUi { keys: std::mem::take(&mut self.shown.keys), revision: self.shown.revision, ..TraceUi::default() };
     }
 
     /// Release pending settings for drawings that have closed, even when the panel is hidden.
@@ -133,22 +139,37 @@ impl ImageTraceUi {
 /// whether it is built in (else the user saved it).
 pub(crate) type Preset = (String, Value, Value, bool);
 
-/// The presets as `imageTrace.presets` listed them at a revision of the saved presets, and the rows
-/// and select entries made from them.
+/// The presets as `imageTrace.presets` listed them at a revision of the saved presets, and the select
+/// entries made from them.
 #[derive(Debug)]
 pub(crate) struct PresetList {
     pub(crate) presets: Vec<Preset>,
-    pub(crate) rows: Vec<PresetRow<String>>,
     pub(crate) entries: Vec<Entry<String>>,
+}
+
+/// What the Preset row lists, and the keys of the saved presets among them, which alone can be renamed or deleted.
+#[derive(MemoProps)]
+struct ListedPresets<'a> {
+    rows: &'a [PresetRow<u64>],
+    saved: &'a [u64],
+}
+
+impl<'a> ListedPresets<'a> {
+    /// The Preset row's presets.
+    fn source(self) -> PresetSource<'a, u64> {
+        let fns = PresetFns::new(|listed: &ListedPresets<'_>, _| listed.rows.to_vec())
+            .can_rename(|listed, key| listed.saved.contains(key))
+            .can_delete(|listed, key| listed.saved.contains(key));
+        PresetSource::new(self, fns)
+    }
 }
 
 impl PresetList {
     fn new(presets: Vec<Preset>) -> Self {
         // A saved preset's name is the user's, shown as it is.
         let label = |p: &Preset| if p.3 { preset_label(&p.0).to_string() } else { p.0.clone() };
-        let rows = presets.iter().map(|p| PresetRow::item(p.0.clone(), label(p), 0)).collect();
         let entries = presets.iter().map(|p| Entry::new(p.0.clone(), label(p))).collect();
-        PresetList { presets, rows, entries }
+        PresetList { presets, entries }
     }
 }
 
@@ -792,7 +813,8 @@ fn sync_with_object(st: &mut TraceUi, target: &Target, all: &[Preset], changes: 
 
 /// Bring the panel's preset in `st`, and the preset of each setting that waits for an object no longer selected, in
 /// line with the saved presets made, changed, renamed or deleted since the last frame (Manage Presets, or
-/// imageTrace.presets.save and .delete), as the commands recorded them, with the presets `all`.
+/// imageTrace.presets.save and .delete), as the commands recorded them, with the presets `all`. The keys of the Preset
+/// row follow the same changes.
 fn follow_preset_changes(app: &VectorcraftApp, st: &mut TraceUi, all: &[Preset]) {
     let revision = app.session.trace_presets_revision();
     if let Some(seen) = st.revision.filter(|seen| *seen != revision) {
@@ -801,7 +823,15 @@ fn follow_preset_changes(app: &VectorcraftApp, st: &mut TraceUi, all: &[Preset])
         for (preset, params, _) in st.drafts.values_mut() {
             follow_preset(preset, params, &changes, all);
         }
+        for c in changes {
+            match &c.renamed_from {
+                Some(from) => st.keys.renamed(from, &c.name),
+                None if c.deleted => st.keys.removed(&c.name),
+                None => {}
+            }
+        }
     }
+    st.keys.list(all.iter().map(|p| p.0.as_str()));
     st.revision = Some(revision);
 }
 
@@ -851,13 +881,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let t = target(app);
     // The panel's state is taken out while the frame runs, so the rows borrow it apart from `app`.
     let mut st = std::mem::take(&mut app.ui.image_trace_panel.shown);
+    // The saved preset changes since the last frame apply to the panel's settings before the selected object's
+    // settings, which `sync_with_object` resolves against every change, are adopted.
+    follow_preset_changes(app, &mut st, &list.presets);
+    // After a reset, the Default preset stays, also when a preset saved meanwhile has its settings.
     if st.params.is_null() {
         st.preset = "Default".into();
         st.params = list.presets.first().map(|p| p.1.clone()).unwrap_or_default();
     }
-    // The saved preset changes since the last frame apply to the panel's settings before the selected object's
-    // settings, which `sync_with_object` resolves against every change, are adopted.
-    follow_preset_changes(app, &mut st, &list.presets);
     let restored = {
         let changes: Vec<&TracePresetChange> = app.session.trace_preset_changes_since(0).collect();
         sync_with_object(&mut st, &t, &list.presets, &changes)
@@ -990,6 +1021,22 @@ fn show_actions(ui: &mut Ui, preview: bool, target: &Target) -> (bool, bool, boo
     (value != preview, trace_clicked, expand_clicked)
 }
 
+/// Renames the saved preset `key` of the Preset row; a refused name goes to the status bar. The name prompt can still
+/// name a preset that has been deleted, and then the rename is refused.
+fn rename_preset(app: &mut VectorcraftApp, keys: &PresetKeys, key: u64, to: &str) {
+    match keys.name(key) {
+        Some(name) => run_reporting(app, "imageTrace.presets.save", json!({ "name": name, "newName": to })),
+        None => app.status("no such tracing preset"),
+    }
+}
+
+/// Deletes the saved preset `key` of the Preset row.
+fn delete_preset(app: &mut VectorcraftApp, keys: &PresetKeys, key: u64) {
+    if let Some(name) = keys.name(key) {
+        run_reporting(app, "imageTrace.presets.delete", json!({ "name": name }));
+    }
+}
+
 fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: &PresetList, t: &Target) -> (bool, bool) {
     let mut retrace = false;
 
@@ -1005,9 +1052,12 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
             }
         }
     });
-    let mut value = list.presets.iter().any(|p| p.0 == st.preset).then(|| st.preset.clone());
+    let mut value = st.keys.key(&st.preset);
     let session = &app.session;
-    let source = PresetSource::listed(&list.rows);
+    let listed = || st.keys.keys().zip(&list.presets).zip(&list.entries);
+    let rows: Vec<PresetRow<u64>> = listed().map(|((key, _), entry)| PresetRow::item(key, entry.label().as_str(), 0)).collect();
+    let saved: Vec<u64> = listed().filter(|((_, preset), _)| !preset.3).map(|((key, _), _)| key).collect();
+    let source = ListedPresets { rows: &rows, saved: &saved }.source();
     let taken = |name: &str| session.trace_preset_taken(name, None).then_some(PresetError::NameTaken);
     let preset_row = NamedPresetRow::new(
         tl!("Preset"),
@@ -1015,16 +1065,28 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
             .field(PickerField::Name),
     )
     .style(NamedPresetStyle::Menu)
-    .built_in(|name: &String| list.presets.iter().any(|p| p.3 && p.0 == *name))
+    .built_in(|key: &u64| !saved.contains(key))
     .check_name(NameCheck::of_host(&taken))
     .suggest_name(session.new_trace_preset_name())
     .show(ui);
     for event in preset_row.events {
         match event {
-            NamedPresetEvent::Apply(name) => retrace |= choose_preset(st, &list.presets, &name),
+            NamedPresetEvent::Apply(key) => {
+                if let Some(name) = st.keys.name(key).map(str::to_owned) {
+                    retrace |= choose_preset(st, &list.presets, &name);
+                }
+            }
             NamedPresetEvent::Create { name, .. } => run_reporting(app, "imageTrace.presets.save", json!({ "name": name, "params": st.params })),
-            NamedPresetEvent::Rename { key, text, .. } => run_reporting(app, "imageTrace.presets.save", json!({ "name": key, "newName": text })),
-            NamedPresetEvent::Delete(name) => run_reporting(app, "imageTrace.presets.delete", json!({ "name": name })),
+            NamedPresetEvent::Rename { key, text, .. } => rename_preset(app, &st.keys, key, &text),
+            NamedPresetEvent::Delete(key) => delete_preset(app, &st.keys, key),
+            _ => {}
+        }
+    }
+    // Rename and Delete on a row of the open list.
+    for event in preset_row.picker {
+        match event {
+            PresetEvent::Rename { key, text, .. } => rename_preset(app, &st.keys, key, &text),
+            PresetEvent::Delete(key) => delete_preset(app, &st.keys, key),
             _ => {}
         }
     }
