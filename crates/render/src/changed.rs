@@ -7,7 +7,8 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, Vec2};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ColorMode, Document, Knockout, MAX_INLINE_DEPTH, Node, NodeExtras, NodeId, NodeKind, StrokeLayer, SymbolBoxes,
+    Appearance, AppearanceItem, ColorMode, Document, Knockout, MAX_INLINE_DEPTH, Node, NodeExtras, NodeId, NodeKind, StrokeAlign, StrokeLayer,
+    SymbolBoxes,
 };
 
 use crate::placed_document::{LayerMode, enter_layer};
@@ -104,7 +105,8 @@ impl crate::Renderer {
     }
 
     /// [`Self::changed`] in a view of `px` points per output pixel, which draws thin strokes wider
-    /// than their weight: the area takes in what their miters, caps and arrowheads paint there.
+    /// than their weight: the area takes in what their miters and caps paint there. Arrowheads are
+    /// drawn at the stroke's own weight in every view.
     pub fn changed_at(&mut self, old: &Document, new: &Document, opts: &crate::RenderOptions, px: f64) -> Changed {
         // What is measured here is held to be drawn with `opts`.
         self.draft_three_d(opts.three_d_draft);
@@ -402,8 +404,8 @@ pub(crate) struct SymbolReach {
     /// Count every stroke as one that some zoom draws wider, with the reach in output pixels
     /// (`px` is 1).
     any_zoom: bool,
-    /// Count strokes without a paint or a weight: a symbol instance can paint them with its
-    /// overrides.
+    /// Count strokes without a paint or a weight, and a default stroke on art that has none: a
+    /// symbol instance can paint them with its overrides.
     unpainted: bool,
     /// The reach depends on brushes, inline graphics or 9-slice scaling of character strokes.
     outside: bool,
@@ -492,8 +494,8 @@ pub(crate) fn is_long_reach(past: f64, px: f64) -> bool {
 
 /// `bounds`, the cull bounds of `n`, grown by `past`, how far its strokes drawn wider at `px` points
 /// per output pixel can paint past them. A long reach of a path or compound path is cut to the box
-/// of the miters, caps and arrowheads its strokes paint at the drawn width, so that a large miter
-/// limit alone does not grow the box.
+/// of the miters and caps its strokes paint at the drawn width, so that a large miter limit alone
+/// does not grow the box. Other objects keep the whole reach ([`widened_box`]).
 pub(crate) fn grown_by_widened(n: &Node, bounds: Rect, past: f64, px: f64) -> Rect {
     let grown = bounds.inflate(past, past);
     if !is_long_reach(past, px) {
@@ -511,9 +513,13 @@ fn widened_box(n: &Node, px: f64) -> Option<Rect> {
         return None;
     }
     let (path, bounds) = (n.stroke_path()?, n.geometric_bounds()?);
+    // Every subpath is drawn by whether the path ends closed: if so, a stroke aligned to one side is
+    // drawn twice as wide and cut to that side, and if not, every subpath is stroked centered.
+    let closed = crate::effects::stroke::is_closed(&path);
     let painted = n.appearance.stroked_bounds_by(bounds, |st| {
-        let width = st.width.max(crate::renderer::min_display_width(st, px, Affine::IDENTITY));
-        StrokeLayer { width, ..st.clone() }.bounds_on(&path, bounds)
+        let width = crate::effects::stroke::aligned_width(st, closed).max(crate::renderer::min_display_width(st, px, Affine::IDENTITY));
+        let align = if closed && st.align == StrokeAlign::Inside { StrokeAlign::Inside } else { StrokeAlign::Center };
+        StrokeLayer { width, align, ..st.clone() }.bounds_on(&path, bounds)
     });
     // A stroke that does not need the path's shape is measured at its own weight, up to half an
     // output pixel less than it draws.
@@ -853,6 +859,10 @@ fn path_reach(appearance: &Appearance, stored: bool, doc: &Document, known: &mut
 
     let mut reach: f64 = 0.0;
     let px = known.px;
+    // An override paints art without a stroke with a new one.
+    if known.unpainted && appearance.stroke().is_none() {
+        reach = hairline_reach(&StrokeLayer::new(vectorcraft_color::Paint::None, 1.0), px);
+    }
     for item in &appearance.items {
         let AppearanceItem::Stroke(st) = item else { continue };
         if skips_stroke(st) && !(known.unpainted && st.visible) {
@@ -1033,6 +1043,30 @@ impl Diff<'_, '_> {
             let b = r.bounds_of(symbols, n)?;
             return Some(if *px > 0.0 { r.with_widened_strokes(symbols, *px, n, b) } else { b });
         }
+        let b = crate::brush_fx::cull_bounds(symbols, n)?;
+        let past = self.past(side, n);
+        // As `Renderer::with_widened_strokes` measures it: a long reach of a group or layer is cut by
+        // measuring its members.
+        if is_long_reach(past, self.px) && members(n).is_some() {
+            return Some(self.widened_bounds(side, n).map_or(b, |w| b.union(w)));
+        }
+        Some(grown_by_widened(n, b, past, self.px))
+    }
+
+    /// The cull bounds of `n` of the `side` version, measured without the renderer, grown by what its
+    /// strokes drawn wider than their weight paint past them; those of a group or layer are its
+    /// members' ([`members`]), at every depth.
+    fn widened_bounds(&mut self, side: Side, n: &Node) -> Option<Rect> {
+        if let Some(children) = members(n) {
+            return children.iter().filter(|c| c.visible).fold(None, |all, c| {
+                let _mode = enter_layer(c);
+                craft_geom::union_opt(all, self.widened_bounds(side, c))
+            });
+        }
+        let symbols = match side {
+            Side::Old => &self.old,
+            Side::New => &self.new,
+        };
         let b = crate::brush_fx::cull_bounds(symbols, n)?;
         Some(grown_by_widened(n, b, self.past(side, n), self.px))
     }

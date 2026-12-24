@@ -11,7 +11,7 @@ use craft_geom::{Anchor, PathData, Point, SubPath, Vec2, shapes};
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
-use vectorcraft_doc::{Appearance, LineJoin, Symbol};
+use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, LineJoin, StrokeAlign, Symbol, SymbolNineSlice};
 
 const PAGE: u32 = 100;
 
@@ -53,7 +53,9 @@ fn on_white() -> RenderOptions {
 }
 
 /// Checks each tile of the page in `view` drawn by `r` against `whole`, the page drawn at once. A
-/// tile has an origin of its own, which can round an edge pixel differently by a few levels.
+/// tile has an origin of its own, and each paint over an edge pixel can round it one level apart, so
+/// up to 8 levels are let by. A miter that is missing is at least 25 levels apart: the tests that use
+/// this check that the whole page has it at less than 230 of 255.
 fn assert_tiles_match(r: &mut Renderer, d: &Document, view: Affine, opts: &RenderOptions, whole: &Rendered, what: &str) {
     for (x0, y0) in (0..PAGE / TILE).flat_map(|y| (0..PAGE / TILE).map(move |x| (x * TILE, y * TILE))) {
         let tile = r.render(d, TILE, TILE, Affine::translate((-f64::from(x0), -f64::from(y0))) * view, opts);
@@ -68,9 +70,20 @@ fn assert_tiles_match(r: &mut Renderer, d: &Document, view: Affine, opts: &Rende
 type Make = fn(&mut Document) -> Node;
 
 /// Objects that draw the corner's miter outside their bounds.
-const HOLDERS: [(&str, Make); 6] = [
+const HOLDERS: [(&str, Make); 7] = [
     ("path", |d| corner(d, 100.0)),
     ("path with a short reach", |d| corner(d, 60.0)),
+    ("closed subpath aligned inside, before an open one", |d| {
+        // The path ends open, so all of its subpaths are stroked centered.
+        let mut n = corner(d, 100.0);
+        n.appearance.stroke_mut().unwrap().align = StrokeAlign::Inside;
+        if let NodeKind::Path { path, .. } = &mut n.kind {
+            path.subpaths[0].closed = true;
+            let open = [(80.0, 56.0), (90.0, 56.0)].map(|(x, y)| Anchor::corner(Point::new(x, y)));
+            path.subpaths.push(SubPath::new(open.to_vec(), false));
+        }
+        n
+    }),
     ("group", |d| {
         let n = corner(d, 100.0);
         Node::group(d.alloc_id(), vec![Arc::new(n)])
@@ -176,6 +189,28 @@ fn outline_view_measures_no_stroke_reach() {
     }
 }
 
+/// The area of an edit in Outline view is that of the objects' bounds, whatever the zoom.
+#[test]
+fn outline_view_leaves_no_room_for_miters_round_an_edit() {
+    let old = page(|d| {
+        let mut n = corner(d, 100.0);
+        if let NodeKind::Path { path, .. } = &mut n.kind {
+            path.subpaths[0].anchors.extend((1..=1_500).map(|i| Anchor::corner(Point::new(95.0, 51.3 + f64::from(i) * 0.03))));
+        }
+        n
+    });
+    let id = old.layers[0].children().unwrap()[0].id;
+    let edits = [("the path", moved_by(&old, &[id], (0.0, 12.0))), ("an anchor", move_anchor(&old, id, 0, Vec2::new(0.0, -1.0)))];
+    for (what, new) in &edits {
+        for overprint_preview in [false, true] {
+            let outline = RenderOptions { outline: true, overprint_preview, ..on_white() };
+            let bounds = Renderer::new().changed(&old, new, &outline);
+            assert!(matches!(bounds, Changed::Area(_)), "{what} moved: {bounds:?}");
+            assert_eq!(Renderer::new().changed_at(&old, new, &outline, 1.0), bounds, "{what} moved, Overprint Preview {overprint_preview}");
+        }
+    }
+}
+
 /// 100 squares, 8 pt wide and 20 pt apart, stroked `width` wide with miter limit `limit`.
 fn grid(width: f64, limit: f64) -> Document {
     let mut d = Document::new(200.0, 200.0);
@@ -212,6 +247,59 @@ fn culling_measures_a_stroke_once_and_a_large_miter_limit_draws_no_more_objects(
         });
         assert_eq!(culled, [96; 4], "a {width} pt stroke with miter limit {limit}");
         assert_eq!(reaches[1..], [measured; 3], "a {width} pt stroke with miter limit {limit}");
+    }
+}
+
+/// A page with a group in a group of two of the squares of [`grid`], at (0, 0) and (20, 0).
+fn grouped_squares(limit: f64) -> Document {
+    page(|d| {
+        let squares = [0.0, 20.0].map(|x| {
+            let square = shapes::rectangle(Rect::new(x, 0.0, x + 8.0, 8.0));
+            Arc::new(Node::path(d.alloc_id(), square, black_stroke(0.01, limit)))
+        });
+        let inner = Node::group(d.alloc_id(), squares.to_vec());
+        Node::group(d.alloc_id(), vec![Arc::new(inner)])
+    })
+}
+
+/// A miter limit far above what the corners of its members use does not keep a layer, or a group in
+/// it, from being culled as one object.
+#[test]
+fn a_large_miter_limit_in_a_group_does_not_keep_it_in_view() {
+    let _fonts = fonts_steady();
+    for limit in [4.0, 500.0, 1e9] {
+        let mut r = Renderer::new();
+        r.render(&grouped_squares(limit), TILE, TILE, Affine::translate((-60.0, -60.0)), &on_white());
+        assert_eq!((r.stats.drawn, r.stats.culled), (0, 1), "miter limit {limit}");
+    }
+}
+
+/// Deleting a group, or changing its opacity, redraws the group's box, and no more for a miter limit
+/// that its corners do not use: in the plain view and in the previews that are measured without the
+/// renderer.
+#[test]
+fn an_edit_of_a_group_with_a_large_miter_limit_redraws_the_group() {
+    let separations = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let views = [
+        ("plain", on_white()),
+        ("Overprint Preview", RenderOptions { overprint_preview: true, ..on_white() }),
+        ("Separations Preview", RenderOptions { proof: Some(separations), ..on_white() }),
+    ];
+    for limit in [500.0, 1e9] {
+        let old = grouped_squares(limit);
+        let id = old.layers[0].children().unwrap()[0].id;
+        let (mut deleted, mut faded) = (old.clone(), old.clone());
+        deleted.remove(id).unwrap();
+        faded.node_mut(id).unwrap().opacity = 0.5;
+        for (edit, new) in [("deleted", &deleted), ("faded", &faded)] {
+            for (view, opts) in &views {
+                let changed = Renderer::new().changed_at(&old, new, opts, 1.0);
+                let Changed::Area(area) = changed else { panic!("{edit}, {view}: {changed:?}") };
+                // The two squares are 28 pt by 8 pt together.
+                assert!(area.width() <= 38.0 && area.height() <= 18.0, "{edit}, {view}, miter limit {limit}: {area:?}");
+                assert!(area.contains(Point::new(0.0, 0.0)) && area.contains(Point::new(28.0, 8.0)), "{edit}, {view}: {area:?}");
+            }
+        }
     }
 }
 
@@ -333,6 +421,11 @@ fn the_reach_at_any_zoom_bounds_the_reach_at_each() {
     let mut overridden = instance_of(&mut d, "Overridden", unpainted, Affine::IDENTITY);
     overridden.extras_mut().symbol_overrides =
         vec![vectorcraft_doc::SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+    // The override adds a stroke to art that has only a fill.
+    let mut filled = path.clone();
+    filled.appearance = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))], ..Default::default() }.into();
+    let mut added = instance_of(&mut d, "Filled", filled, Affine::IDENTITY);
+    added.extras_mut().symbol_overrides.clone_from(&overridden.extras().symbol_overrides);
     let frame = Node::path(
         d.alloc_id(),
         shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
@@ -351,6 +444,7 @@ fn the_reach_at_any_zoom_bounds_the_reach_at_each() {
         ("type", typed),
         ("scaled strokes", scaled),
         ("override", overridden),
+        ("override that adds a stroke", added),
         ("9-slice scaling", sliced),
         ("inline graphic", inline),
     ];
@@ -432,4 +526,120 @@ fn an_object_out_of_view_follows_its_symbol_and_brush() {
     }
     // A quarter of a pixel times the miter limit, and two pixels more.
     assert_eq!(hairlines, [3.0, 102.0]);
+}
+
+/// The reach at any zoom that `r` keeps for the one object of `d` that `is` picks, after a frame
+/// whose view is far from everything.
+fn kept_reach(r: &mut Renderer, d: &Document, is: fn(&NodeKind) -> bool) -> f64 {
+    r.render(d, TILE, TILE, Affine::translate((-40.0, 200.0)), &on_white());
+    let kept: Vec<f64> = r.geom.values().filter(|e| is(&e.node.kind)).filter_map(|e| e.hairlines).collect();
+    assert_eq!(kept.len(), 1, "the object's reach is kept with its bounds: {kept:?}");
+    kept[0]
+}
+
+/// Type is measured again when the symbol that one of its inline graphics draws changes.
+#[test]
+fn type_out_of_view_follows_the_symbol_of_its_inline_graphic() {
+    let _fonts = fonts_steady();
+    let mut d = page(|d| {
+        let mut art = corner(d, 100.0);
+        art.appearance.stroke_mut().unwrap().join = LineJoin::Bevel;
+        d.symbols.push(Symbol { dynamic: false, name: "Corner".into(), art: Arc::new(art) });
+        let mut t = TextObject::point(Point::new(50.0, 50.0), "A", CharStyle::default());
+        t.runs.push(TextRun::inline(InlineArt::new("Corner"), CharStyle::default()));
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+    });
+    let mut r = Renderer::new();
+    let is_type = |k: &NodeKind| matches!(k, NodeKind::Text(_));
+    let beveled = kept_reach(&mut r, &d, is_type);
+    assert!(beveled < 3.0, "a bevel reaches less than a pixel, and two pixels more: {beveled}");
+    let mut art = Node::clone(&d.symbols[0].art);
+    art.appearance.stroke_mut().unwrap().join = LineJoin::Miter;
+    d.symbols[0].art = Arc::new(art);
+    // A quarter of a pixel times the miter limit, and two pixels more.
+    assert_eq!(kept_reach(&mut r, &d, is_type), 27.0);
+}
+
+/// A symbol instance is measured again when its symbol's 9-slice guides or natural size change, which
+/// scale the character strokes in it.
+#[test]
+fn an_instance_out_of_view_follows_the_guides_and_natural_size_of_its_symbol() {
+    let _fonts = fonts_steady();
+    let mut d = page(|d| {
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 0.4, stroke_join: LineJoin::Miter, ..Default::default() };
+        let mut typed = TextObject::point(Point::new(50.0, 50.0), "A", style);
+        typed.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &typed).ink_bounds().unwrap());
+        let typed = Node::new(d.alloc_id(), NodeKind::Text(Box::new(typed)));
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let frame = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), look);
+        let art = Node::group(d.alloc_id(), vec![Arc::new(frame), Arc::new(typed)]);
+        instance_of(d, "Sliced", art, Affine::scale_non_uniform(4.0, 1.0))
+    });
+    let mut kept = Renderer::new();
+    let mut last = None;
+    for step in ["no guides", "guides", "other guides", "natural size"] {
+        match step {
+            "guides" => d.set_symbol_nine_slice("Sliced", Some(SymbolNineSlice::default())),
+            "other guides" => d.set_symbol_nine_slice("Sliced", SymbolNineSlice::new(0.4, 0.4, 0.4, 0.4)),
+            "natural size" => _ = d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), serde_json::json!({ "Sliced": [40.0, 20.0] })),
+            _ => {}
+        }
+        let is_instance = |k: &NodeKind| matches!(k, NodeKind::SymbolInstance { .. });
+        let reach = kept_reach(&mut kept, &d, is_instance);
+        assert_eq!(reach, kept_reach(&mut Renderer::new(), &d, is_instance), "{step}: as a renderer that kept nothing measures it");
+        assert_ne!(Some(reach), last, "{step}: the reach changes");
+        last = Some(reach);
+    }
+}
+
+/// The corner with a brushed stroke, far below the page. Its brush is in `d`.
+pub(super) fn far_brushed_corner(d: &mut Document) -> Node {
+    let art = corner(d, 100.0);
+    vectorcraft_brush::store(d, &[Brush { name: "Hairline".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
+    let mut n = corner(d, 100.0);
+    n.appearance.stroke_mut().unwrap().brush = Some("Hairline".into());
+    n.transform(Affine::translate((0.0, 1_000.0)), false);
+    n
+}
+
+/// The brush library that what a renderer measured depends on is that of the document it draws. That
+/// of a placed file, which the next frame's document does not have, is left out.
+#[test]
+fn a_placed_files_brushes_are_not_the_documents_brush_library() {
+    let _fonts = fonts_steady();
+    let measured = |d: &Document| {
+        let mut r = Renderer::new();
+        r.render(d, PAGE, PAGE, Affine::IDENTITY, &on_white());
+        let reached = r.geom.values().filter(|e| matches!(e.node.kind, NodeKind::Path { .. })).filter_map(|e| e.hairlines).fold(0.0, f64::max);
+        assert_eq!(reached, 27.0, "the brushed path is measured to cull it");
+        r.brush_library.is_some()
+    };
+    assert!(measured(&page(far_brushed_corner)), "the document's own brush");
+    assert!(!measured(&super::placed_document::doc_with("widened-far-brush", b"far-brush")), "a placed file's brush");
+}
+
+/// The Split view of an Image Trace object draws the miter of a traced shape on the side that shows
+/// the shapes, also where it is past the shape's bounds and the image.
+#[test]
+fn the_split_view_of_an_image_trace_object_keeps_a_miter_past_the_shapes() {
+    let split = page(|d| {
+        let image = vectorcraft_doc::ImageObject {
+            key: "missing".into(),
+            width: 8,
+            height: 4,
+            xf: Affine::translate((60.0, 48.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut source = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+        source.visible = false;
+        let shape = corner(d, 100.0);
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(source), Arc::new(shape)]);
+        g.extras_mut().trace = Some(Box::new(serde_json::json!({ "view": "split", "split": 0.5 })));
+        g
+    });
+    let opts = RenderOptions { trace_views: true, ..on_white() };
+    let drawn = Renderer::new().render(&split, PAGE, PAGE, Affine::IDENTITY, &opts);
+    assert!(drawn.pixel(48, 50)[0] < 230, "the miter reaches pixel (48, 50): {:?}", drawn.pixel(48, 50));
 }

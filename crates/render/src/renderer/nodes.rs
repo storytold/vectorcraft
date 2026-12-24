@@ -351,9 +351,7 @@ impl Renderer {
             {
                 // Culling leaves room for brush art as for any object ([`brush_fx::cull_bounds`]);
                 // the measure is made again when the brush library changes ([`Self::check_symbols`]).
-                if self.brush_library.is_none() {
-                    self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
-                }
+                self.note_brush_library(symbols);
                 let pad = brush_fx::pad(symbols, a);
                 b.map(|b| fx::with_own_raster_reach(symbols, a, b).inflate(pad, pad))
             }
@@ -371,7 +369,7 @@ impl Renderer {
                 .unwrap_or_else(|| brush_fx::cull_bounds(symbols, a)),
         };
         if self.brush_library.is_none() && subtree_needs_three_d_bounds(symbols, a) {
-            self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
+            self.note_brush_library(symbols);
         }
         self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, hairlines: None, widened: None, stamp: self.stamp });
         b
@@ -515,6 +513,18 @@ impl Renderer {
             self.forget_wide_layers(brushed);
             self.brush_library = None;
         }
+    }
+
+    /// Keep the key of the brush library that something measured with `symbols` depends on, for
+    /// [`Self::check_symbols`] to compare. The library of a placed file drawn in a frame of another
+    /// document is left out: it does not change while the file's art stays the same, and it is not
+    /// the library that the next frame is checked with.
+    fn note_brush_library(&mut self, symbols: &SymbolBoxes) {
+        let doc = symbols.document();
+        if self.brush_library.is_some() || crate::placed_document::is_inside() && !self.measures_in(doc) {
+            return;
+        }
+        self.brush_library = Some(self.brushes.library_key_now(doc, self.stamp));
     }
 
     /// How frame `f` draws art ([`LayerMode`]).
@@ -1681,8 +1691,8 @@ impl Renderer {
             }
             None => {
                 let (most, outside) = self.reach_past(symbols, n, None);
-                if outside && self.brush_library.is_none() {
-                    self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
+                if outside {
+                    self.note_brush_library(symbols);
                 }
                 most
             }
@@ -1702,7 +1712,7 @@ impl Renderer {
         {
             self.reaches_measured += 1;
         }
-        if !self.reaches_of.contains(&(std::ptr::from_ref(symbols.document()) as usize)) {
+        if !self.measures_in(symbols.document()) {
             return SymbolReach::widened(px).past_bounds(symbols, n);
         }
         let at = self.reaches.iter().position(|r| r.is_at(px)).unwrap_or_else(|| {
@@ -1723,6 +1733,11 @@ impl Renderer {
     pub(crate) fn measure_reaches_in(&mut self, docs: &[&Document]) {
         self.reaches.clear();
         self.reaches_of = docs.iter().map(|doc| std::ptr::from_ref(*doc) as usize).collect();
+    }
+
+    /// Whether widened strokes are being measured in `doc` ([`Self::measure_reaches_in`]).
+    fn measures_in(&self, doc: &Document) -> bool {
+        self.reaches_of.contains(&(std::ptr::from_ref(doc) as usize))
     }
 
     /// Whether `n` with cull bounds `b` can paint in frame `f`: its bounds meet the view, or its
