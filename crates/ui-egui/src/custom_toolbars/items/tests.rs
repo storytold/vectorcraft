@@ -397,6 +397,50 @@ fn a_button_saved_before_its_item_was_built_is_the_items() {
     assert_eq!(left, json!(["object.lock"]));
 }
 
+/// A saved button for an export or a library save that writes no file without a path loads as the
+/// button that opens its dialog, with its label, and once when the toolbar holds both. A click on
+/// the one for Export Cut File opens the Cut dialog.
+#[test]
+fn a_saved_export_without_a_path_loads_as_its_dialogs_button() {
+    let moved = [
+        ("cut.export", "ui.cutDialog"),
+        ("document.exportForScreens", "file.exportForScreens"),
+        ("swatch.library.save", "ui.saveSwatchLibrary"),
+        ("graphicStyle.saveLibrary", "ui.saveGraphicStyleLibrary"),
+        ("brush.saveLibrary", "ui.saveBrushLibrary"),
+        ("symbol.saveLibrary", "ui.saveSymbolLibrary"),
+    ];
+    let mut app = app();
+    let saved = serde_json::to_value(&app.ui).unwrap();
+    let load = |commands: &[&str], labels: Value| {
+        let mut saved = saved.clone();
+        saved["custom_toolbars"] = json!([{"id": 1, "name": "Mine", "slots": [["pen"]], "commands": commands, "labels": labels}]);
+        serde_json::from_value::<UiState>(saved).unwrap().sanitized()
+    };
+    for (old, dialog) in moved {
+        assert!(!can_hold(old) && can_hold(dialog), "{old}");
+        app.ui = load(&["object.lock", old, "object.group"], json!({(old): "Mine"}));
+        assert_eq!(commands(&app), ["object.lock", dialog, "object.group"]);
+        assert_eq!(app.ui.custom_toolbars[0].labels, [(dialog.to_string(), "Mine".to_string())].into());
+        app.ui = load(&[dialog, old], json!({(old): "Old", (dialog): "New"}));
+        assert_eq!(commands(&app), [dialog], "{old} is there once");
+        assert_eq!(app.ui.custom_toolbars[0].labels[dialog], "New");
+        app.ui = load(&[dialog, old], json!({(old): "Old", (dialog): " "}));
+        assert_eq!(app.ui.custom_toolbars[0].labels[dialog], "Old", "an empty label does not keep it out");
+        app.ui = load(&[old], json!({(old): "Old", (dialog): "Stray"}));
+        assert_eq!(app.ui.custom_toolbars[0].labels[dialog], "Old", "nor does the label of no button");
+    }
+    app.ui = load(&["cut.export"], json!({}));
+    let mut panel = Panel::new(app, draw);
+    panel.room(vec2(1200.0, 5000.0));
+    panel.frame();
+    assert!(panel.enabled("Cut"));
+    panel.click("Cut");
+    panel.frame();
+    let open: Vec<_> = open_dialogs(&panel.app()).into_iter().map(|d| d.key).collect();
+    assert_eq!(open, [Some(crate::dialogs::cut::KIND.to_string())]);
+}
+
 /// Every item is held, under its own id, by its command's id and its params too.
 #[test]
 fn a_command_with_its_items_params_is_the_item() {
