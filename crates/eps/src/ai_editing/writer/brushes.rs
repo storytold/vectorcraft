@@ -398,7 +398,8 @@ impl Writer<'_> {
     }
 
     /// Brush `b` as it is written, with its art section's name, art and placement
-    /// ([`Self::brush_art_section`] writes it): `None` when the reader wouldn't read it back.
+    /// ([`Self::brush_art_section`] writes it): `None` when the reader wouldn't read it back, and for
+    /// an Art brush in version 14 data, whose older form holds fewer settings.
     fn brush_out(&mut self, b: &Brush) -> Option<BrushOut> {
         let plugin = crate::import::brush_plugin_name(&b.kind);
         let section = format!("Brush Art {}", self.brush_set.sections + 1);
@@ -408,6 +409,7 @@ impl Writer<'_> {
         let (params, art) = match &b.kind {
             BrushKind::Calligraphic(c) => (calligraphic_params(c), None),
             BrushKind::Scatter(s) => (scatter_params(s, &section)?, Some((s.art.clone(), Affine::IDENTITY))),
+            BrushKind::Art(_) if self.v14 => return None,
             BrushKind::Art(a) => (art_params(a, &section)?, Some((a.art.clone(), Affine::IDENTITY))),
             BrushKind::Pattern(_) | BrushKind::Bristle(_) => return None,
         };

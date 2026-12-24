@@ -447,7 +447,8 @@ impl Writer<'_> {
             return false;
         }
         self.keep_since(before);
-        let text = format!("%AI14_BeginSymbol\n{}\n0 A\n0 Xw\n0 Ae\n{art}%AI10_EndSymbol\n", ps::bytes(name.as_bytes()));
+        let ae = if self.v14 { "" } else { "0 Ae\n" };
+        let text = format!("%AI14_BeginSymbol\n{}\n0 A\n0 Xw\n{ae}{art}%AI10_EndSymbol\n", ps::bytes(name.as_bytes()));
         self.defined_symbols.insert(name.to_string());
         self.symbol_defs.push(text);
         true
@@ -476,18 +477,19 @@ impl Writer<'_> {
     }
 
     /// The symbol list, after the palette: the names of the symbols defined in the document's order
-    /// (the Symbols panel's), between `%AI24_BeginSymbolList` and `%AI24_EndSymbolList` in a
-    /// non-printing block.
+    /// (the Symbols panel's), between `%AI24_BeginSymbolList` and `%AI24_EndSymbolList`
+    /// (`%AI10_BeginSymbolList` and `%AI10_EndSymbolList` in version 14 data) in a non-printing block.
     pub(in crate::ai_editing) fn symbol_list(&self, s: &mut String) {
         if self.symbol_defs.is_empty() {
             return;
         }
-        s.push_str("%AI5_Begin_NonPrinting\nNp\n%AI24_BeginSymbolList\n");
+        let since = if self.v14 { 10 } else { 24 };
+        let _ = writeln!(s, "%AI5_Begin_NonPrinting\nNp\n%AI{since}_BeginSymbolList");
         for sym in &self.symbol_doc.symbols {
             if self.defined_symbols.contains(&sym.name) {
                 let _ = writeln!(s, "{}", ps::bytes(sym.name.as_bytes()));
             }
         }
-        s.push_str("%AI24_EndSymbolList\n%AI5_End_NonPrinting--\n");
+        let _ = writeln!(s, "%AI{since}_EndSymbolList\n%AI5_End_NonPrinting--");
     }
 }
