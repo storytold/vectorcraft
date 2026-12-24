@@ -793,6 +793,36 @@ fn output_bounds_hold_the_brush_art_of_hidden_blend_keys_after_the_placement_bud
     assert!(b.y0 <= -9.5, "the step's 100 pt nib paints 50 pt above y 40: {b:?}");
 }
 
+/// Past the first 4,096 placements, a blend counts the brush art of the step nearer a key at 0%
+/// opacity, or whose brushed stroke is at 0% opacity or 0 pt: the step takes that key's brush, and
+/// its opacity and weight lie between the keys'.
+#[test]
+fn output_bounds_hold_the_brush_art_of_transparent_blend_keys_after_the_placement_budget() {
+    let object: fn(&mut Node) = |n| n.opacity = 0.0;
+    let stroke: fn(&mut Node) = |n| n.appearance.stroke_mut().unwrap().opacity = 0.0;
+    let weight: fn(&mut Node) = |n| n.appearance.stroke_mut().unwrap().width = 0.0;
+    for (what, fade) in [("an object at 0%", object), ("a stroke at 0%", stroke), ("a stroke of 0 pt", weight)] {
+        let mut d = wide_nib_doc();
+        let art = nib_line(&mut d, Paint::solid(Color::BLACK));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(art) });
+        let mut faded = nib_line(&mut d, Paint::solid(Color::BLACK));
+        fade(&mut faded);
+        // The other key has a plain 3 pt stroke, so the first of the two steps draws at least 1 pt.
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 3.0);
+        let plain = Node::path(d.alloc_id(), shapes::line(Point::new(150.0, 40.0), Point::new(150.0, 60.0)), look);
+        let spec = vectorcraft_doc::live::BlendSpec { spacing: vectorcraft_doc::live::BlendSpacing::Steps(2), ..Default::default() };
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(faded), Arc::new(plain)], spec: Box::new(spec) });
+        // The instances take the placement budget, and their brush art starts 990 points down.
+        let xf = craft_geom::Affine::translate((0.0, 1000.0));
+        let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf }));
+        let mut children = vec![instance; 4096];
+        children.push(Arc::new(blend));
+        let group = Node::group(d.alloc_id(), children);
+        let b = output_bounds(&holding(d, group)).unwrap();
+        assert!(b.y0 <= -9.5, "{what}: the step's 100 pt nib paints 50 pt above y 40: {b:?}");
+    }
+}
+
 /// Past the first 4,096 placements, a blend leaves out the brush art of a hidden key that none of
 /// its steps draw: a group and a clipping group don't pair, so the one step copies the clipping
 /// group, which has no brushed stroke.
