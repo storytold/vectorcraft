@@ -71,16 +71,14 @@ pub(crate) fn has_layered_copies(n: &Node) -> bool {
 /// one path paints what the copies paint together. A fill and a stroke paint each copy's stroke
 /// under the fills of the copies above it, a second fill or stroke likewise, the even-odd rule
 /// leaves holes where copies overlap, and a partly transparent or blended fill or stroke paints
-/// overlapping copies twice (#5920). A stroke with arrowheads draws them on the first and last ends
-/// of the one path only, and on the ends of each copy that is an object.
+/// overlapping copies twice (#5920).
 fn paints_copies_apart(a: &Appearance, rule: FillRule) -> bool {
     let mut painting = a.items.iter().filter(|i| crate::paints(i));
     let (Some(one), None) = (painting.next(), painting.next()) else {
         // None paints (nothing to draw either way), or several do.
         return a.items.iter().any(crate::paints);
     };
-    let headed = matches!(one, AppearanceItem::Stroke(s) if s.start_arrow.is_some() || s.end_arrow.is_some());
-    headed || one.opacity() < 1.0 || one.blend() != Default::default() || (one.is_fill() && rule != FillRule::NonZero)
+    one.opacity() < 1.0 || one.blend() != Default::default() || (one.is_fill() && rule != FillRule::NonZero)
 }
 
 /// Is `n` a path or compound path with a visible Transform effect that makes copies? Expand
