@@ -1847,7 +1847,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
 // ---------- Trap ----------
 
 /// Pathfinder panel › Trap ([`vectorcraft_render::effects::trap`]): the traps between the selected
-/// objects' shown shapes ([`trap::TrapArt::sources`]; hidden ones do not print), as one group of
+/// objects' shown shapes ([`trap::TrapArt::scopes`]; hidden ones do not print), as one group of
 /// overprinting paths above the topmost selected object, or one inside each group that changes how it
 /// draws the shapes it traps ([`trap::TrapArt::put`]).
 fn trap(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1856,7 +1856,7 @@ fn trap(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// [`trap`] using the current trimming setting for the shapes that live effects draw.
 fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
-    use vectorcraft_render::effects::trap::{TRAP_LABEL, TrapOptions, try_traps};
+    use vectorcraft_render::effects::trap::{TRAP_LABEL, TrapFailure, TrapOptions};
     const ID: &str = "object.pathfinder.trap";
     let mut q = p.clone();
     if let Some(t) = length_given(p, "thickness", ID)? {
@@ -1886,24 +1886,27 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
     let inside_isolation = all_isolated(s.doc()?, &roots);
     let ids = s.edit(TRAP_LABEL, |d, sel| {
         let art = trap::TrapArt::of(d, &roots)?;
-        let (sources, objects) = art.sources()?;
-        if sources.is_empty() && roots.iter().any(|id| d.node(*id).is_some_and(|n| effect_leaves_nothing(d, n))) {
+        let scopes = art.scopes()?;
+        if scopes.iter().all(|s| s.sources.is_empty()) && roots.iter().any(|id| d.node(*id).is_some_and(|n| effect_leaves_nothing(d, n))) {
             let label = "Trap";
             return Err(EngineError::Other(format!("{label}: the Pathfinder effects of the selected art leave nothing")));
         }
-        if sources.iter().filter(|s| s.fill.color().is_some()).count() < 2 {
+        if trap::TrapArt::solid(&scopes) < 2 {
             return Err(EngineError::Other("Trap: select two or more objects filled with solid colours".into()));
         }
-        let Some(made) = try_traps(&sources, &options) else {
-            return Err(EngineError::Other(format!(
-                "Trap: more than {} pairs of objects lie close enough to trap, or too many objects share a horizontal range; trap fewer objects at a time",
-                vectorcraft_render::effects::trap::MAX_NEAR_PAIRS
-            )));
-        };
+        let made = art.traps(&scopes, &options).map_err(|failure| {
+            EngineError::Other(match failure {
+                TrapFailure::TooManyPairs => format!(
+                    "Trap: more than {} pairs of objects lie close enough to trap, or too many objects share a horizontal range; trap fewer objects at a time",
+                    vectorcraft_render::effects::trap::MAX_NEAR_PAIRS
+                ),
+                TrapFailure::NoAreas => "Trap: the visible areas of the shapes can't be found; trap fewer or simpler objects at a time".into(),
+            })
+        })?;
         if made.is_empty() {
             return Err(EngineError::Other("Trap: no edges of different colours meet among the selected objects".into()));
         }
-        let groups = art.put(d, made, &objects)?;
+        let groups = art.put(d, made)?;
         sel.set(groups.iter().copied());
         Ok(groups)
     })?;

@@ -11811,7 +11811,9 @@ takes the name of the member whose shape the effect leaves. These are VectorCraf
 `object.pathfinder.trap` puts its traps in one new group directly above the topmost selected object. Traps between
 shapes in the same clip group go inside that clip group, above the topmost selected art there, so its clipping path and
 opacity apply to them. The same goes for a clipping layer, and for a group or layer that has opacity, a blend mode, an
-opacity mask, isolated blending, raster effects or a Transform effect. The command then makes one group of traps in each
+opacity mask, isolated blending, raster effects or a Transform effect. The traps inside a clip group or clipping layer
+are made from the whole shapes in it, whatever else is selected, so they still fit after an edit of the clipping path.
+The command then makes one group of traps in each
 such place, and `ids` lists them back to front. A trap between art inside such a group and art outside it goes above
 both, follows only what the clipping path shows, and has the opacity of the groups around the shape it spreads from. That
 shape's own opacity does not change the trap.

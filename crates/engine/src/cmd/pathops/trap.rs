@@ -6,9 +6,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData};
 use vectorcraft_doc::{Document, Effect, Knockout, Node, NodeId, NodeKind};
 use vectorcraft_render::effects;
-use vectorcraft_render::effects::trap::{TrapPiece, TrapSource, trap_appearance};
+use vectorcraft_render::effects::trap::{TrapFailure, TrapOptions, TrapPiece, TrapSource, trap_appearance, try_traps_between};
 
 use super::{
     Clip, EngineError, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, leaves, node_path,
@@ -81,6 +82,18 @@ pub(super) struct TrapArt {
     topmost: HashMap<Option<usize>, usize>,
 }
 
+/// The shapes to make some of the traps from.
+pub(super) struct Scope {
+    /// The clip group or clipping layer that the traps go inside, if any.
+    clip: Option<usize>,
+    pub(super) sources: Vec<TrapSource>,
+    /// The place of each source in [`TrapArt::shapes`].
+    shapes: Vec<usize>,
+}
+
+/// The regions [`TrapArt::cut`] has found, each by its clip group and the outermost one that cuts it.
+type Regions = HashMap<(usize, usize), Arc<Clip>>;
+
 /// How many steps `a` and `b` share from the top.
 fn shared(a: &[usize], b: &[usize]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
@@ -126,11 +139,15 @@ impl TrapArt {
         } else if let Some(area) = effects::compound_shape_art(Some(d), n, Some(&hook)) {
             shapes.push(area);
         } else if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &n.kind {
+            let before = self.objects.len();
             for (_, c) in children.iter().enumerate().filter(|(i, c)| takes_offsets(n, *i, c, true)) {
                 self.add(d, c, place, root);
             }
-            place.pop();
-            return;
+            if self.objects.len() > before {
+                place.pop();
+                return;
+            }
+            // A group with nothing to trap can still be the topmost selected object.
         } else {
             leaves(n, &mut shapes);
         }
@@ -153,37 +170,94 @@ impl TrapArt {
         (from.max(1)..common.len()).find(|i| is(*i, |s| s.closed)).unwrap_or(common.len())
     }
 
-    /// The shapes as [`TrapSource`]s, each with its place in `objects`. A clip group shows only what
-    /// is inside its clipping path; one that holds every shape clips the traps as well, and leaves
-    /// the shapes whole. Shapes that don't show at all are left out.
-    pub(super) fn sources(&self) -> Result<(Vec<TrapSource>, Vec<usize>)> {
-        let mut places = self.shapes.iter().filter_map(|(_, o)| self.objects.get(*o)).map(|o| o.place.as_slice());
-        let first = places.next().unwrap_or_default();
-        let common = places.fold(first, |a, b| a.get(..shared(a, b)).unwrap_or_default());
-        let open = self.open(common);
-        let mut regions: HashMap<usize, Arc<Clip>> = HashMap::new();
-        let (mut sources, mut of) = (vec![], vec![]);
-        for (shape, object) in &self.shapes {
-            let Some((mut path, mut rule)) = node_path(shape) else { continue };
-            let mut clip: Option<Arc<Clip>> = None;
-            for s in self.objects.get(*object).and_then(|o| o.place.get(open..)).into_iter().flatten() {
-                let Some(first) = self.steps.get(*s).and_then(|s| s.clip.as_ref()) else { continue };
-                let region = match regions.get(s) {
-                    Some(region) => region.clone(),
-                    None => Arc::new(clip_region(first, clip.as_deref(), UNITE_RUN_PRECISION)?),
-                };
-                regions.insert(*s, region.clone());
-                clip = Some(region);
-            }
-            if let Some(clip) = clip {
-                (path, rule) = clipped(path, rule, &clip, false, UNITE_RUN_PRECISION)?;
-            }
-            if !path.is_empty() {
-                sources.push(TrapSource { path, rule, fill: style_of(shape).appearance.fill_paint() });
-                of.push(*object);
+    fn clips(&self, step: usize) -> bool {
+        self.steps.get(step).is_some_and(|s| s.clip.is_some())
+    }
+
+    /// The object that the shape at `shape` in `shapes` is of.
+    fn object(&self, shape: usize) -> Option<&Object> {
+        self.shapes.get(shape).and_then(|(_, o)| self.objects.get(*o))
+    }
+
+    fn place(&self, shape: usize) -> &[usize] {
+        self.object(shape).map(|o| o.place.as_slice()).unwrap_or_default()
+    }
+
+    /// The innermost clip group or clipping layer that traps between the shapes at `a` and `b` in
+    /// `shapes` can go inside, which clips them.
+    fn clip_around(&self, a: usize, b: usize) -> Option<usize> {
+        let (a, b) = (self.place(a), self.place(b));
+        let common = a.get(..shared(a, b)).unwrap_or_default();
+        common.get(..self.open(common))?.iter().rev().copied().find(|s| self.clips(*s))
+    }
+
+    /// The shapes to make the traps from: one [`Scope`] for each [`Self::clip_around`] a pair of them.
+    /// A clip group shows only what is inside its clipping path, but it clips the traps inside it as
+    /// well, so those are made from the whole shapes in it, whatever else is selected. Shapes that
+    /// don't show at all are left out.
+    pub(super) fn scopes(&self) -> Result<Vec<Scope>> {
+        let new = |clip| (clip, Scope { clip, sources: vec![], shapes: vec![] });
+        // In paint order, what any two shapes share is what two neighbors between them share.
+        let mut scopes: BTreeMap<Option<usize>, Scope> = (1..self.shapes.len()).map(|i| new(self.clip_around(i - 1, i))).collect();
+        if scopes.is_empty() {
+            scopes.extend([new(self.clip_around(0, 0))]);
+        }
+        let mut regions = Regions::new();
+        for (i, (shape, _)) in self.shapes.iter().enumerate() {
+            let Some(whole) = node_path(shape) else { continue };
+            let place = self.place(i);
+            let clips = place.iter().enumerate().map(|(depth, s)| (Some(*s), depth + 1));
+            for (clip, below) in [(None, 0)].into_iter().chain(clips) {
+                let Some(scope) = scopes.get_mut(&clip) else { continue };
+                let (path, rule) = self.cut(whole.clone(), place.get(below..).unwrap_or_default(), &mut regions)?;
+                if !path.is_empty() {
+                    scope.sources.push(TrapSource { path, rule, fill: style_of(shape).appearance.fill_paint() });
+                    scope.shapes.push(i);
+                }
             }
         }
-        Ok((sources, of))
+        Ok(scopes.into_values().collect())
+    }
+
+    /// `path` where the clip groups among `steps`, which hold it, show it.
+    fn cut(&self, (path, rule): (PathData, FillRule), steps: &[usize], regions: &mut Regions) -> Result<(PathData, FillRule)> {
+        let mut clips = steps.iter().copied().filter(|s| self.clips(*s)).peekable();
+        let Some(outermost) = clips.peek().copied() else { return Ok((path, rule)) };
+        let mut region: Option<Arc<Clip>> = None;
+        for s in clips {
+            let Some(first) = self.steps.get(s).and_then(|s| s.clip.as_ref()) else { continue };
+            let inner = match regions.get(&(s, outermost)) {
+                Some(known) => known.clone(),
+                None => Arc::new(clip_region(first, region.as_deref(), UNITE_RUN_PRECISION)?),
+            };
+            regions.insert((s, outermost), inner.clone());
+            region = Some(inner);
+        }
+        match region {
+            Some(region) => clipped(path, rule, &region, false, UNITE_RUN_PRECISION),
+            None => Ok((path, rule)),
+        }
+    }
+
+    /// How many of the shapes in `scopes` have a solid color.
+    pub(super) fn solid(scopes: &[Scope]) -> usize {
+        let solid = |s: &Scope| s.shapes.iter().zip(&s.sources).filter(|(_, s)| s.fill.color().is_some()).map(|(i, _)| *i).collect::<Vec<_>>();
+        scopes.iter().flat_map(solid).collect::<BTreeSet<_>>().len()
+    }
+
+    /// The traps between the shapes in `scopes`, `from` and `into` being places in `shapes`. One
+    /// failure of [`try_traps_between`] fails them all.
+    pub(super) fn traps(&self, scopes: &[Scope], options: &TrapOptions) -> std::result::Result<Vec<TrapPiece>, TrapFailure> {
+        let mut out = vec![];
+        for Scope { clip, sources, shapes } in scopes {
+            let shape = |source: usize| shapes.get(source).copied();
+            let here = |a, b| shape(a).zip(shape(b)).is_some_and(|(a, b)| self.clip_around(a, b) == *clip);
+            for piece in try_traps_between(sources, options, here)? {
+                let (Some(from), Some(into)) = (shape(piece.from), shape(piece.into)) else { continue };
+                out.push(TrapPiece { from, into, ..piece });
+            }
+        }
+        Ok(out)
     }
 
     /// The object that a trap from object `from` into object `into` goes above, and the steps around
@@ -205,16 +279,15 @@ impl TrapArt {
         Some((self.step_at(&top.place, at)?.id, top.place.get(..at)?))
     }
 
-    /// Adds `pieces`, the traps between shapes that `of` gives the objects of, as one group for each
-    /// place they go. A trap has the opacity of the groups around the shape it spreads from that it
-    /// is not inside. Gives the groups in paint order.
-    pub(super) fn put(&self, d: &mut Document, pieces: Vec<TrapPiece>, of: &[usize]) -> Result<Vec<NodeId>> {
-        let object = |source: usize| of.get(source).and_then(|o| self.objects.get(*o));
+    /// Adds `pieces`, which [`Self::traps`] gives, as one group for each place they go. A trap has the
+    /// opacity of the groups around the shape it spreads from that it is not inside. Gives the groups
+    /// in paint order.
+    pub(super) fn put(&self, d: &mut Document, pieces: Vec<TrapPiece>) -> Result<Vec<NodeId>> {
         // By how deep the objects they go above lie: none of one depth is inside another.
         let mut above: BTreeMap<Reverse<usize>, BTreeMap<NodeId, Vec<Arc<Node>>>> = BTreeMap::new();
         let mut paint_holders = BTreeSet::new();
         for piece in pieces {
-            let (Some(from), Some(into)) = (object(piece.from), object(piece.into)) else { continue };
+            let (Some(from), Some(into)) = (self.object(piece.from), self.object(piece.into)) else { continue };
             let Some((anchor, around)) = self.anchor(from, into) else { continue };
             let outside = from.place.get(shared(&from.place, around)..).unwrap_or_default();
             let opacity: f64 = outside.iter().filter_map(|s| self.steps.get(*s)).map(|s| s.opacity).product();

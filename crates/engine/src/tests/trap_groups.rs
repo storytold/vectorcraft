@@ -148,6 +148,9 @@ fn traps_across_the_edge_of_a_clip_group_follow_its_clipping_path() {
     assert_eq!(members(&s, group), [mask, yellow, red, new[0]]);
     assert_eq!(top(&s), [ground, group, new[1]]);
     assert_eq!(history(&s).0, undo + 1);
+    let inner = traps(&s, new[0]);
+    assert_eq!(inner.len(), 1, "the yellow spreads into the red once");
+    assert_whole(&inner[0]);
     let around = traps(&s, new[1]);
     assert_eq!(around.len(), 2, "the yellow and the red each spread into the blue");
     let reach = MASK.inflate(REACH + 0.02, REACH + 0.02);
@@ -157,6 +160,66 @@ fn traps_across_the_edge_of_a_clip_group_follow_its_clipping_path() {
         assert_eq!(b.union(reach), reach, "within the trap's reach of the clipping path: {b:?}");
         assert!(b.y0 < MASK.y0 && b.y1 > MASK.y1, "outside the clipping path: {b:?}");
     }
+}
+
+/// Is `t` a trap along the whole edge of a [`pair`], which a [`MASK`] hides the ends of?
+fn assert_whole(t: &Node) {
+    let b = t.geometric_bounds().unwrap();
+    assert!((b.y0 - 20.0).abs() < 0.1 && (b.y1 - 80.0).abs() < 0.1, "whole, so it follows an edit of the clipping path: {b:?}");
+}
+
+/// The traps inside a clip group are the same with selected art in front of it, which covers them.
+#[test]
+fn art_in_front_of_a_clip_group_leaves_the_traps_inside_it_whole() {
+    let mut s = session();
+    let art = pair(&mut s);
+    let [mask, group] = clipped(&mut s, &art);
+    let front = rect(&mut s, Rect::new(10.0, 50.0, 90.0, 90.0), RED);
+
+    let new = trap(&mut s, &[group, front]);
+    assert_eq!(members(&s, group), [mask, art[0], art[1], new[0]]);
+    let inner = traps(&s, new[0]);
+    assert_eq!(inner.len(), 1);
+    assert_whole(&inner[0]);
+}
+
+/// Traps in a clip group inside another one are whole, and those between its members and other
+/// members of the outer one follow the inner clipping path only.
+#[test]
+fn traps_in_nested_clip_groups_are_cut_by_the_clipping_paths_they_are_outside_of() {
+    let mut s = session();
+    let ground = rect(&mut s, Rect::new(10.0, 10.0, 90.0, 90.0), RED);
+    let art = pair(&mut s);
+    let [mask, inner] = clipped(&mut s, &art);
+    let window = rect(&mut s, Rect::new(45.0, 45.0, 55.0, 55.0), RED);
+    let outer = made(&mut s, "object.clippingMask.make", &[ground, inner, window]);
+
+    let new = trap(&mut s, &[outer]);
+    assert_eq!(new.len(), 2);
+    assert_eq!(top(&s), [outer]);
+    assert_eq!(members(&s, inner), [mask, art[0], art[1], new[0]]);
+    assert_eq!(members(&s, outer), [window, ground, inner, new[1]]);
+    let strip = traps(&s, new[0]);
+    assert_eq!(strip.len(), 1);
+    assert_whole(&strip[0]);
+    let around = traps(&s, new[1]).iter().map(|t| t.geometric_bounds().unwrap()).reduce(|a, b| a.union(b)).unwrap();
+    assert!(around.y0 < 45.0, "past the outer clipping path: {around:?}");
+    assert!(around.y0 > MASK.y0 - REACH - 0.1, "at the edge of the inner one: {around:?}");
+}
+
+/// An empty group makes no traps, but the traps go above it when it is the topmost selected object,
+/// so the art below it that isn't selected doesn't cover them.
+#[test]
+fn traps_go_above_a_selected_group_without_shapes() {
+    let mut s = session();
+    let [yellow, blue] = pair(&mut s);
+    let between = rect(&mut s, Rect::new(10.0, 10.0, 90.0, 90.0), RED);
+    let gone = rect(&mut s, Rect::new(0.0, 0.0, 5.0, 5.0), RED);
+    let empty = made(&mut s, "object.group", &[gone]);
+    change(&mut s, empty, |g| g.children_mut().unwrap().clear());
+
+    let new = trap(&mut s, &[yellow, blue, empty]);
+    assert_eq!(top(&s), [yellow, blue, between, empty, new[0]]);
 }
 
 /// A change to a group's settings.
