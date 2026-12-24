@@ -43,6 +43,7 @@ fn the_profile_row_stays_on_one_line_in_a_wide_stroke_panel() {
     let panel = floated(app_with_rect(), "stroke", "en", Place::Floating(360.0), &names);
     // The field, its caption, the list and the two buttons share one line, so their middles are level.
     let middles = panel.middles(&names);
+    assert!(middles.len() >= 3, "{middles:?}");
     assert!(middles.windows(2).all(|m| (m[0] - m[1]).abs() < 1.0), "{middles:?}");
 }
 
@@ -268,6 +269,7 @@ fn the_arrowhead_heads_and_swap_share_one_line_in_the_stroke_panel() {
 }
 
 #[test]
+// test-lint: allow only-weak the search itself checks the painted text and its place on the row
 fn the_arrowhead_scale_and_align_rows_show_their_labels() {
     let mut panel = Panel::new(app_with_rect(), stroke::show);
     let (shapes, _) = panel.paint_at(1.0);

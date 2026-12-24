@@ -33,7 +33,7 @@ use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints};
 use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
-    outline_nested_text, paint_type_clip, reshape_leaves,
+    outline_nested_text, paint_type_clip, reshape_leaves_carrying,
 };
 use crate::stroke::{TooComplex, try_outline_region};
 use crate::{
@@ -129,8 +129,8 @@ thread_local! {
     static NESTED_NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The objects in the baked art of the instances inside the art of other instances that
     /// [`bake_node`] baked for one export and then left as they are, counted with
-    /// [`NESTED_NODES`] against [`crate::SYMBOL_ART_MAX_NODES`] before more art is baked. Never
-    /// given back.
+    /// [`NESTED_NODES`] against [`crate::SYMBOL_ART_MAX_NODES`] before more art is baked. Given
+    /// back only with an attempt that is discarded and made again ([`restore_nested`]).
     static NESTED_DROPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the art that [`crate::group::members_as_drawn`] makes of instances inside the art of
     /// others counts in [`NESTED_NODES`]: while an export bakes, outside [`uncounted`].
@@ -1403,7 +1403,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     crate::group::members_as_drawn(Some(d), &mut m);
     drop(total);
     drop(later);
-    reshape_leaves(&mut m, &fx, &n.appearance.effects, Some(d));
+    reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, Some(d)).hide_skipped(&mut m.appearance.effects);
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     m.appearance.items.clear();
@@ -1452,7 +1452,7 @@ pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>
     // The raster effects of its fills and strokes follow its Transform effects, as on the canvas.
     crate::raster::follow_items(&mut m);
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
-    Some((g, rule, ctx, m))
+    Some((g, rule, ctx.after(&carry), m))
 }
 
 fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
@@ -1878,6 +1878,31 @@ pub(crate) fn nested_reaches(total: u64, made: bool) -> bool {
         NESTED_DROPPED.set(dropped.saturating_add(total - before));
     }
     fits
+}
+
+/// The objects of nested symbol art counted so far, in [`NESTED_NODES`] and [`NESTED_DROPPED`], before
+/// an attempt that may be discarded and made again.
+pub(crate) fn nested_counts() -> (u64, u64) {
+    (NESTED_NODES.get(), NESTED_DROPPED.get())
+}
+
+/// Go back to the counts [`nested_counts`] gave before an attempt that is discarded.
+pub(crate) fn restore_nested((nodes, dropped): (u64, u64)) {
+    NESTED_NODES.set(nodes);
+    NESTED_DROPPED.set(dropped);
+}
+
+/// Run `f` as an export that has counted no nested symbol art does; what `f` gives and the counts
+/// after it ([`nested_counts`]).
+#[cfg(test)]
+pub(crate) fn counting_nested<T>(f: impl FnOnce() -> T) -> (T, (u64, u64)) {
+    let (before, counting) = (nested_counts(), COUNTING.replace(true));
+    restore_nested((0, 0));
+    let out = f();
+    let counted = nested_counts();
+    restore_nested(before);
+    COUNTING.set(counting);
+    (out, counted)
 }
 
 /// Run `f` without counting the art it makes in [`NESTED_NODES`], for art that a limit of its own counts.

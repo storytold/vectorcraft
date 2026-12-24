@@ -1199,6 +1199,7 @@ fn literal_spans(code: &str) -> Vec<(usize, usize)> {
 #[test]
 #[ignore = "translator tool: writes the files VECTORCRAFT_I18N_DUMP and VECTORCRAFT_I18N_DUMP_MESSAGES name"]
 fn dump_source_strings() {
+    // test-lint: allow env-gate-unset a translator starts this by hand and names the file to write
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP") {
         let mut all = crate::menus::menu_strings();
         all.extend(tl_literals());
@@ -1215,6 +1216,7 @@ fn dump_source_strings() {
         assert!(missing.is_empty(), "the dump lacks run-time choice names: {missing:?}");
         std::fs::write(path, text).expect("write dump");
     }
+    // test-lint: allow env-gate-unset a translator starts this by hand and names the file to write
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP_MESSAGES") {
         let text: String = reported_messages().iter().map(|m| format!("{m}\n")).collect();
         std::fs::write(path, text).expect("write dump");
