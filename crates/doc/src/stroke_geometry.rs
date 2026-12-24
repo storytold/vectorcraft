@@ -42,6 +42,7 @@ pub use outline::{
     OUTLINE_TOL, TooComplex, Written, WrittenShape, contour_region, for_writer, is_plain, is_plain_along, outline_region, outline_region_untrimmed,
     trimmed_stroke_hit, trimmed_stroke_hit_segment, try_outline_region, written_region,
 };
+pub(crate) use outline::{loop_outline_hit, loop_outline_hit_segment};
 pub use width::round_cap_support;
 
 /// Export warning when a simpler filled outline keeps a stroke's inner lobes.

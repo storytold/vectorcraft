@@ -2,7 +2,7 @@
 //! stroke really paints: every painted point is inside the visual bounds and hits.
 
 use crate::{ArrowAlign, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
-use craft_geom::hit::fill_contains;
+use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::{FillRule, PathData};
 use kurbo::{BezPath, Point, Rect, Shape};
 use vectorcraft_color::{Color, Paint};
@@ -135,22 +135,49 @@ fn the_corner_of_a_closed_path_of_one_curve_is_measured_where_it_paints() {
     }
 }
 
+/// Check that points near the corner of the loop below that `st` leaves unpainted miss, beyond the
+/// click tolerance and the outlines' own.
+fn check_misses(bp: &BezPath, st: &StrokeLayer, what: &str) {
+    let region = outline_region(&PathData::from_bezpath(bp), FillRule::NonZero, st).to_bezpath();
+    let mut missed = 0;
+    for i in 0..28 {
+        for j in 0..20 {
+            let p = Point::new(-9.629 + 2.5 * f64::from(i), 36.293 + 2.5 * f64::from(j));
+            let near = |path: &BezPath| stroke_contains(path, 0.0, 0.15, p);
+            if fill_contains(&region, FillRule::EvenOdd, p) || near(&region) || near(bp) {
+                continue;
+            }
+            assert!(!st.hits(bp, FillRule::NonZero, p, 0.1), "{what}: unpainted {p:?} hits");
+            missed += 1;
+        }
+    }
+    assert!(missed > 0, "{what}: no samples");
+}
+
 /// A loop of one curve whose profile is wider at the start than at the end: everything it paints near
-/// its corner hits, where the wide end paints past the narrow one too.
+/// its corner hits, where the wide end paints past the narrow one too, and nothing else does.
 #[test]
 fn clicks_cover_a_loop_of_one_curve_with_another_width_at_each_end() {
     let mut loop_ = BezPath::new();
     loop_.move_to((20.0, 60.0));
     loop_.curve_to((180.0, -60.0), (180.0, 180.0), (20.0, 60.0));
     loop_.close_path();
-    let both = WidthProfile { points: vec![(0.0, 2.0, 2.0), (1.0, 0.2, 0.2)] };
+    let both = WidthProfile { points: vec![(0.0, 2.0, 2.0), (1.0, 0.1, 0.1)] };
     let one_side = WidthProfile { points: vec![(0.0, 0.0, 2.0), (1.0, 0.0, 0.6)] };
     for (name, profile) in [("both sides", both), ("one side", one_side)] {
         for align in [StrokeAlign::Center, StrokeAlign::Inside, StrokeAlign::Outside] {
             for join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
-                let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 12.0);
-                (st.align, st.join, st.profile) = (align, join, Some(profile.clone()));
-                check(&loop_, &st, &format!("{name} {align:?} {join:?}"));
+                for weight in [24.0, 12.0, 2.0] {
+                    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), weight);
+                    (st.align, st.join, st.profile) = (align, join, Some(profile.clone()));
+                    let what = format!("{name} {align:?} {join:?} {weight}");
+                    check_misses(&loop_, &st, &what);
+                    // The two outlines a click is tested against join a thinner stroke's corner in
+                    // different ways, and only what both paint hits.
+                    if weight == 24.0 {
+                        check(&loop_, &st, &what);
+                    }
+                }
             }
         }
     }

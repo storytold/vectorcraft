@@ -14,12 +14,12 @@ use crate::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_boolean, try_unite_all};
-use kurbo::{BezPath, Line, ParamCurve, PathEl, Rect, Shape};
+use kurbo::{BezPath, Line, ParamCurve, PathEl, PathSeg, Rect, Shape};
 
 use super::expand::expand_lobes;
 use super::{
     StrokePieces, aligned_width, is_closed, line_outline, line_outline_pieces, line_outline_untrimmed, lobe_outline, note_lobe_fallback,
-    note_trimmed_outline, outline_by, plain_outline, profile_outline, stroke_pieces, trim_key, trims_inner_lobes,
+    note_trimmed_outline, outline_by, plain_outline, profile_outline, stroke_pieces, trim_key, trims_inner_lobes, width_outline_untrimmed,
 };
 
 /// Flattening/fitting tolerance of written and outlined strokes (document points).
@@ -244,20 +244,99 @@ fn hit_outline(st: &StrokeLayer, bp: &BezPath, width: f64, probe: impl FnOnce(&H
                 untrimmed,
                 heads: pieces.heads.into_iter().map(|head| head.outline).collect(),
             };
-            let mut elements = entry.elements();
-            let kept = memo
-                .iter()
-                .take(HIT_OUTLINE_LIMIT - 1)
-                .take_while(|older| {
-                    elements += older.elements();
-                    elements <= HIT_OUTLINE_ELEMENT_LIMIT
-                })
-                .count();
-            memo.truncate(kept);
-            memo.insert(0, entry);
+            keep_recent(&mut memo, entry, HitOutline::elements);
         }
         probe(memo.first()?)
     })
+}
+
+/// Put `entry` first in `memo` and drop the oldest entries past [`HIT_OUTLINE_LIMIT`] or past
+/// [`HIT_OUTLINE_ELEMENT_LIMIT`] of what `elements` counts.
+fn keep_recent<T>(memo: &mut Vec<T>, entry: T, elements: impl Fn(&T) -> usize) {
+    let mut total = elements(&entry);
+    let kept = memo
+        .iter()
+        .take(HIT_OUTLINE_LIMIT - 1)
+        .take_while(|older| {
+            total += elements(older);
+            total <= HIT_OUTLINE_ELEMENT_LIMIT
+        })
+        .count();
+    memo.truncate(kept);
+    memo.insert(0, entry);
+}
+
+/// The tolerances of the two outlines a click on a closed path of one curve is tested against: the
+/// one strokes are written with and the one the canvas draws with at 100%. A corner's inner side
+/// joins the widths of its two ends in one of two ways, depending on how long the flattened pieces
+/// beside it are, and one of the ways paints more. A click hits what both outlines paint.
+const LOOP_TOLS: [f64; 2] = [OUTLINE_TOL, 0.25];
+
+/// The outlines of a stroke with a width profile along a closed path of one curve.
+struct LoopOutline {
+    seg: PathSeg,
+    layer: StrokeLayer,
+    /// One for each of [`LOOP_TOLS`].
+    bodies: [BezPath; 2],
+}
+
+impl LoopOutline {
+    /// The number of path elements and profile points retained by the key and the outlines.
+    fn elements(&self) -> usize {
+        self.bodies.iter().map(|body| body.elements().len()).sum::<usize>() + self.layer.profile.as_ref().map_or(0, |profile| profile.points.len())
+    }
+}
+
+thread_local! {
+    /// The outlines of recently probed closed paths of one curve, most recently probed first.
+    static LOOP_OUTLINE: RefCell<Vec<LoopOutline>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Run `probe` on the outlines of what `st`, a stroke with a width profile, paints along the closed
+/// path of the one curve `seg`: without its dashes, before an aligned stroke is kept on its side, and
+/// with the inner lobes of tight turns, which [`trimmed_stroke_hit`] takes out.
+fn with_loop_outline<R>(st: &StrokeLayer, seg: &PathSeg, probe: impl FnOnce(&[BezPath]) -> R) -> Option<R> {
+    LOOP_OUTLINE.with_borrow_mut(|memo| {
+        if let Some(index) = memo.iter().position(|entry| entry.seg == *seg && entry.layer == *st) {
+            memo[..=index].rotate_right(1);
+        } else {
+            let line = BezPath::from_vec(vec![PathEl::MoveTo(seg.start()), seg.as_path_el(), PathEl::ClosePath]);
+            let (width, profile) = (aligned_width(st, true), st.profile.as_ref()?);
+            let bodies = LOOP_TOLS.map(|tol| width_outline_untrimmed(&line, width, profile, st, tol));
+            keep_recent(memo, LoopOutline { seg: *seg, layer: st.clone(), bodies }, LoopOutline::elements);
+        }
+        Some(probe(&memo.first()?.bodies))
+    })
+}
+
+/// Does `st`, a stroke with a width profile along the closed path of the one curve `seg`, paint within
+/// `tol` of `p`? An aligned stroke counts on both sides of the path.
+pub(crate) fn loop_outline_hit(st: &StrokeLayer, seg: &PathSeg, p: Point, tol: f64) -> bool {
+    let paints = |body: &BezPath| fill_contains(body, FillRule::NonZero, p) || stroke_contains(body, 0.0, tol, p);
+    with_loop_outline(st, seg, |bodies| bodies.iter().all(paints)).unwrap_or(false)
+}
+
+/// Does the stroke of [`loop_outline_hit`] paint along part of `probe`? For an aligned stroke `side`
+/// is the whole path, its fill rule and whether the stroke paints inside it.
+pub(crate) fn loop_outline_hit_segment(st: &StrokeLayer, seg: &PathSeg, probe: Line, side: Option<(&BezPath, FillRule, bool)>) -> bool {
+    with_loop_outline(st, seg, |bodies| {
+        if !bodies.iter().all(|body| probe_bounds(body).overlaps(probe.bounding_box())) {
+            return false;
+        }
+        // Between these cuts the probe stays in or out of each outline and on one side of the path.
+        let crossings =
+            |path: &BezPath| -> Vec<f64> { path.segments().flat_map(|s| s.intersect_line(probe)).map(|x| x.line_t.clamp(0.0, 1.0)).collect() };
+        let mut cuts = vec![0.0, 1.0];
+        cuts.extend(bodies.iter().flat_map(crossings));
+        cuts.extend(side.map(|(path, ..)| crossings(path)).unwrap_or_default());
+        cuts.sort_unstable_by(f64::total_cmp);
+        cuts.windows(2).filter(|t| t[1] - t[0] > 1e-9).any(|t| {
+            let mid = probe.eval(0.5 * (t[0] + t[1]));
+            bodies.iter().all(|body| fill_contains(body, FillRule::NonZero, mid))
+                && side.is_none_or(|(path, rule, inside)| fill_contains(path, rule, mid) == inside)
+        })
+    })
+    .unwrap_or(false)
 }
 
 /// How a writer draws stroke `st` along `bp` (fill rule `rule`, brushes aside).
