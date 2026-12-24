@@ -1391,6 +1391,8 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     }
     // The members' raster effects then follow the Transform effects of `n` as well.
     let later = crate::raster::LaterGroups::enter(n);
+    // What the live members draw and the other members share one total of placed art.
+    let total = crate::group::PlacedTotal::enter();
     let mut m = crate::reshape::evaluated(Some(d), n);
     let mut kept = false;
     keep(d, &mut m, &moves, false, &mut kept);
@@ -1399,6 +1401,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     }
     // The members' own effects run first, as on the canvas.
     crate::group::members_as_drawn(Some(d), &mut m);
+    drop(total);
     drop(later);
     reshape_leaves(&mut m, &fx, &n.appearance.effects, Some(d));
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);

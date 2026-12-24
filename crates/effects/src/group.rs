@@ -240,10 +240,6 @@ fn instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &Sym
     let masked = RefCell::new(HashMap::new());
     let around: RefCell<Option<Arc<[String]>>> = RefCell::new(None);
     let draw = |m: &Node| {
-        // One that the art of a live object inside `art` left keeps the names it has.
-        if m.extras().inside_symbols.is_some() {
-            return Some(m.clone());
-        }
         // An instance inside the art of its own symbol ends here.
         let cycle = matches!(&m.kind, NodeKind::SymbolInstance { symbol, .. } if SHOWN.with_borrow(|shown| shown.contains(symbol)));
         if cycle || nodes.spent() || !stays_with_effects(doc, m, &mut masked.borrow_mut()) {
@@ -1208,7 +1204,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
             // The members' raster effects then follow the group's own Transform effects as well.
             let _later = crate::raster::LaterGroups::enter(n);
             // What the live members draw and the other members share one total of placed art.
-            let _total = DrawnFrame::total();
+            let _total = PlacedTotal::enter();
             // The live members with their own effects, then the other members with theirs.
             m = crate::reshape::outlined_members(doc, &m);
             members_as_drawn(doc, &mut m);
@@ -1287,6 +1283,8 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize) -> (Node,
     if crate::reshape::geometry_effects(&source).is_empty() {
         // The members' raster effects follow the group's own Transform effects as well.
         let _later = crate::raster::LaterGroups::enter(n);
+        // What the live members draw and the other members share one total of placed art.
+        let _total = PlacedTotal::enter();
         source = crate::reshape::outlined_members(doc, &source);
         members_as_drawn(doc, &mut source);
     }
@@ -1687,13 +1685,17 @@ thread_local! {
     /// ([`instance_members_as_drawn`]).
     static DRAWN_PLACED: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((0, false)) };
 
-    /// The count of [`DRAWN_PLACED`] that the outermost call starts from, and how much of the count is
-    /// symbol art that [`counted_in`] added to it, which leaves images their room.
+    /// Whether a [`PlacedTotal`] is held.
+    static PLACED_TOTAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// The count of [`DRAWN_PLACED`] that the outermost call or a [`PlacedTotal`] starts from, and how
+    /// much of the count is symbol art that [`counted_in`] added to it, which leaves images their room.
     static PLACED_START: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 
     /// How many of the objects counted in [`DRAWN_PLACED`] are the art of images that are not in the
     /// art of a symbol instance drawn there ([`drawn_instance`]). Only its growth means anything: it
-    /// never starts again.
+    /// never starts again, and [`PlacedTotal::restore`] takes back only what a discarded attempt
+    /// added.
     static DRAWN_IMAGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 
     /// The names of the symbols whose art is being made, outermost first ([`in_symbols`]). An instance
@@ -1707,7 +1709,7 @@ thread_local! {
 /// ([`crate::bake::uncounted`]).
 pub(crate) fn counted_in<T>(nodes: &SymbolNodes, f: impl FnOnce() -> T) -> T {
     let (made, stay) = DrawnPlaced::state();
-    let before = if DRAWN.with(|d| d.get()).0 > 0 { made } else { 0 };
+    let before = if DrawnPlaced::counting() { made } else { 0 };
     let start = (crate::SYMBOL_ART_MAX_NODES - nodes.left()).max(before);
     let added = start - before;
     DRAWN_PLACED.set((start, stay));
@@ -1744,25 +1746,18 @@ struct DrawnFrame;
 
 impl DrawnFrame {
     /// Count one more call; `None` when [`vectorcraft_doc::depth::MAX_DEPTH`] are running. The
-    /// outermost call starts the counts of members and of the objects in the art of images and symbol
-    /// instances again.
+    /// outermost call starts the count of members again, and outside a [`PlacedTotal`] that of the
+    /// objects in the art of images and symbol instances.
     fn enter() -> Option<Self> {
         let (frames, members) = DRAWN.with(|d| d.get());
         if frames >= vectorcraft_doc::depth::MAX_DEPTH {
             return None;
         }
-        if frames == 0 {
-            DRAWN_PLACED.set((PLACED_START.get().0, DrawnPlaced::state().1));
+        if !DrawnPlaced::counting() {
+            DrawnPlaced::start();
         }
         DRAWN.with(|d| d.set((frames + 1, if frames == 0 { 0 } else { members })));
         Some(DrawnFrame)
-    }
-
-    /// Outside any call, a frame that keeps the calls made while it lives from starting the count of
-    /// the objects in the art of images and symbol instances again. `None` inside a call, which keeps
-    /// that count already.
-    fn total() -> Option<Self> {
-        if DRAWN.get().0 == 0 { Self::enter() } else { None }
     }
 
     /// Count one more member visited; `false` once [`crate::SYMBOL_ART_MAX_NODES`] have been.
@@ -1776,13 +1771,57 @@ impl DrawnFrame {
     }
 }
 
-/// The total of the art that the [`members_as_drawn`] calls running make of images and symbol
-/// instances ([`DRAWN_PLACED`]).
+/// While it lives, the [`members_as_drawn`] calls made one after another share one total of the art of
+/// images and symbol instances ([`DrawnPlaced`]). Each of them still counts the members it visits apart.
+pub(crate) struct PlacedTotal(());
+
+impl PlacedTotal {
+    /// Start the total; `None` where one is counted already, which then goes on.
+    pub(crate) fn enter() -> Option<Self> {
+        if DrawnPlaced::counting() {
+            return None;
+        }
+        DrawnPlaced::start();
+        PLACED_TOTAL.set(true);
+        Some(Self(()))
+    }
+
+    /// How many objects the art of images and symbol instances has so far, and how many of them are the
+    /// art of images, before an attempt that may be discarded.
+    pub(crate) fn placed() -> (u64, u64) {
+        (DrawnPlaced::state().0, DRAWN_IMAGES.get())
+    }
+
+    /// Go back to the counts [`Self::placed`] gave before an attempt that is discarded.
+    pub(crate) fn restore((made, images): (u64, u64)) {
+        DRAWN_PLACED.set((made, DrawnPlaced::state().1));
+        DRAWN_IMAGES.set(images);
+    }
+}
+
+impl Drop for PlacedTotal {
+    fn drop(&mut self) {
+        PLACED_TOTAL.set(false);
+    }
+}
+
+/// The total of the art that the [`members_as_drawn`] calls running, or those in one [`PlacedTotal`],
+/// make of images and symbol instances ([`DRAWN_PLACED`]).
 struct DrawnPlaced;
 
 impl DrawnPlaced {
     fn state() -> (u64, bool) {
         DRAWN_PLACED.get()
+    }
+
+    /// Is a [`members_as_drawn`] call running or a [`PlacedTotal`] held?
+    fn counting() -> bool {
+        DRAWN.get().0 > 0 || PLACED_TOTAL.get()
+    }
+
+    /// Start the count again.
+    fn start() {
+        DRAWN_PLACED.set((PLACED_START.get().0, Self::state().1));
     }
 
     /// Does image or symbol instance `n` keep its own effects after those around it: for its mask
@@ -1855,6 +1894,16 @@ pub(crate) fn with_placed_room<T>(left: u64, f: impl FnOnce() -> T) -> T {
     let out = f();
     DRAWN.set(before.0);
     DRAWN_PLACED.set(before.1);
+    out
+}
+
+/// Run `f` with room for `left` more objects in the art of images and symbol instances each time a
+/// [`members_as_drawn`] call or a [`PlacedTotal`] outside any other starts the count.
+#[cfg(test)]
+pub(crate) fn starting_with_placed_room<T>(left: u64, f: impl FnOnce() -> T) -> T {
+    let before = PLACED_START.replace((crate::SYMBOL_ART_MAX_NODES - left, 0));
+    let out = f();
+    PLACED_START.set(before);
     out
 }
 

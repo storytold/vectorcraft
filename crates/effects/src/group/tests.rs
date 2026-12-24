@@ -2069,20 +2069,108 @@ fn an_instance_that_keeps_its_effect_for_a_mask_takes_no_room() {
     assert_eq!(left, [1, 0]);
 }
 
-/// The instances in the repeats with effects of a group with an effect share one total: once the group
-/// is evaluated, it holds the art of the instances in both.
+/// The instances in the repeats with effects of a group with an effect share one total: with room for
+/// the art of one of them, the other stays an instance. The same goes for a group whose Transform effect
+/// copies it with a raster effect, and for a repeat with an effect that holds both repeats.
 #[test]
 fn the_instances_in_a_groups_live_members_with_effects_share_one_total() {
     let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())]))]);
     let instance = |id: u64| with_effect(instance_of(id, "s"), offset_10());
     let nodes = crate::reshape::instance_art_nodes(&doc, &instance(6)).unwrap();
+    let made = crate::reshape::own_effects_art(Some(&doc), &instance(6)).unwrap().count_with_masks() as u64;
     assert!(nodes > 0);
-    let repeats = vec![with_effect(one_cell(instance(6)), scaled(50.0)), with_effect(one_cell(instance(7)), scaled(50.0))];
-    let art = drawn_group(&doc, repeats, scaled(50.0));
-    let (paths, instances, _) = paths_and_rest(&art);
-    assert_eq!((paths.len(), instances), (2, 0));
-    let made = DrawnPlaced::state().0;
-    assert!(made >= 2 * nodes, "{made} objects of two instances of {nodes}");
+    let repeats = || vec![with_effect(one_cell(instance(6)), scaled(50.0)), with_effect(one_cell(instance(7)), scaled(50.0))];
+    let group = || Node::group(NodeId(10), repeats().into_iter().map(Arc::new).collect());
+    let scaled_group = || drawn_group(&doc, repeats(), scaled(50.0));
+    let copied_group = || {
+        let feathered = with_effect(group(), effect("stylize.feather", serde_json::json!({"radius": 5})));
+        let copied = with_effect(feathered, effect("distort.transform", serde_json::json!({"moveH": 300, "copies": 1})));
+        let t = crate::reshape::copied_container_raster_at(&copied).expect("the copies carry the feather");
+        copied_container_source(Some(&doc), &copied, t).2
+    };
+    let repeat = || crate::reshape(Some(&doc), &with_effect(one_cell(group()), scaled(50.0)), None).unwrap();
+    let cases: [(&str, &dyn Fn() -> Node); 3] = [("scaled group", &scaled_group), ("copied group", &copied_group), ("repeat", &repeat)];
+    for (what, drawn) in cases {
+        // How many squares are drawn and how many instances are left.
+        let with_room = |room: u64| {
+            let (paths, instances, _) = paths_and_rest(&starting_with_placed_room(room, drawn));
+            (paths.len(), instances)
+        };
+        assert_eq!(with_room(crate::SYMBOL_ART_MAX_NODES), (2, 0), "{what}: room for both");
+        assert_eq!(with_room(made.max(nodes) + nodes - 1), (1, 1), "{what}: room for one");
+    }
+}
+
+/// The same goes for a repeat with an effect that holds both repeats in the art of an instance whose fill
+/// has an effect, on the canvas and in print.
+#[test]
+fn the_instances_in_live_objects_in_an_instances_art_share_one_total_on_the_canvas_and_in_print() {
+    let own = |id: u64| with_effect(instance_of(id, "s"), offset_10());
+    let repeats = [6, 7].map(|id| Arc::new(with_effect(one_cell(own(id)), scaled(50.0))));
+    let art = one_cell(with_effect(one_cell(Node::group(NodeId(10), repeats.into())), scaled(50.0)));
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])), ("outer", art.clone())]);
+    let mut host = instance_of(8, "outer");
+    let mut fill = FillLayer::new(Paint::None);
+    fill.effects = vec![offset_10()];
+    host.appearance.items.push(AppearanceItem::Fill(fill));
+    let canvas = || {
+        let mut art = art.clone();
+        crate::add_instance_row_effects(Some(&doc), &host, &mut art);
+        art
+    };
+    let symbols = doc.symbol_boxes().quick();
+    let print = || {
+        let mut art = art.clone();
+        let transfer = crate::InstanceEffectTransfer::new(&symbols);
+        assert!(transfer.transfer_instance(&host, &mut art, &|_| true, &|_, _, _, _| None, &std::collections::HashSet::new()).is_some());
+        art
+    };
+    let nodes = crate::reshape::instance_art_nodes(&doc, &own(6)).unwrap();
+    let made = crate::reshape::own_effects_art(Some(&doc), &own(6)).unwrap().count_with_masks() as u64;
+    assert!(nodes > 0);
+    let cases: [(&str, &dyn Fn() -> Node); 2] = [("canvas", &canvas), ("print", &print)];
+    for (what, drawn) in cases {
+        // How many squares are drawn and how many instances are left.
+        let with_room = |room: u64| {
+            let (paths, instances, _) = paths_and_rest(&starting_with_placed_room(room, drawn));
+            (paths.len(), instances)
+        };
+        assert_eq!(with_room(crate::SYMBOL_ART_MAX_NODES), (2, 0), "{what}: room for both");
+        assert_eq!(with_room(made.max(nodes) + nodes - 1), (1, 1), "{what}: room for one");
+    }
+}
+
+/// The images in the repeats of a repeat with an effect share one total too when an instance of the symbol
+/// that holds it takes part in a Pathfinder operation: with room for the art of one image, the other
+/// keeps its own effect.
+#[test]
+fn the_images_in_live_objects_in_a_symbol_share_one_total() {
+    let image = |id: u64| with_effect(image_node(id), offset_10());
+    let repeats = [6, 7].map(|id| Arc::new(with_effect(one_cell(image(id)), scaled(50.0))));
+    let repeat = with_effect(one_cell(Node::group(NodeId(10), repeats.into())), scaled(50.0));
+    let doc = doc_with_symbols(vec![("outer", Node::group(NodeId(20), vec![Arc::new(repeat)]))]);
+    let nodes = crate::reshape::image_art_nodes(&image(6));
+    let made = crate::reshape::own_effects_art(Some(&doc), &image(6)).unwrap().count_with_masks() as u64;
+    assert!(nodes > 0);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    // How many effects of the images are left.
+    let left = |room: u64| {
+        let draw = || plain_instance_art(Some(&doc), &instance_of(8, "outer"), &hook, &SymbolNodes::default()).unwrap();
+        paths_and_rest(&starting_with_placed_room(room, draw)).2
+    };
+    assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), 0, "room for both");
+    assert_eq!(left(made + nodes - 1), 1, "room for one");
+}
+
+/// Groups that share one total of placed art count the members they visit apart: a group drawn after
+/// others have visited as many members as one may still applies its member's own effect.
+#[test]
+fn groups_that_share_one_total_of_placed_art_count_their_members_apart() {
+    let _total = PlacedTotal::enter().unwrap();
+    DRAWN.with(|d| d.set((d.get().0, crate::SYMBOL_ART_MAX_NODES)));
+    let mut group = Node::group(NodeId(10), vec![Arc::new(with_effect(square_at_100(), offset_10()))]);
+    members_as_drawn(None, &mut group);
+    assert_eq!(paths_and_rest(&group).2, 0, "the member's own effect is applied");
 }
 
 /// The members of an instance's art do not count toward the members that a group's effects visit: with
@@ -2659,6 +2747,25 @@ fn a_symbol_in_itself_through_another_symbol_takes_part_once() {
             let widths: Vec<f64> = leaf_boxes(&doc, &instance_of(6, symbol)).iter().map(|b| b.width().round()).collect();
             assert_eq!(widths, [100.0, 30.0], "{what}: {symbol}");
         }
+    }
+}
+
+/// The same goes for "b" in a repeat with an effect, and in one inside another: the masked "x" that the
+/// effects of the repeats leave for later still ends at "b", so "b" adds nothing in it.
+#[test]
+fn an_instance_that_a_repeat_leaves_for_its_mask_ends_at_the_symbols_around_it() {
+    let moved = |n: Node| with_effect(n, effect("distort.transform", serde_json::json!({"moveH": 50})));
+    let masked = masked_by(with_effect(instance_of(7, "x"), offset_10()), image_node(4), true);
+    let once = moved(one_cell(instance_of(8, "b")));
+    let twice = moved(one_cell(once.clone()));
+    for (what, repeat) in [("one repeat", once), ("a repeat in a repeat", twice)] {
+        let doc = doc_with_symbols(vec![
+            ("x", Node::group(NodeId(20), vec![Arc::new(white_square(61)), Arc::new(instance_of(9, "b"))])),
+            ("b", Node::group(NodeId(21), vec![Arc::new(square_at_100()), Arc::new(masked.clone())])),
+            ("outer", Node::group(NodeId(22), vec![Arc::new(repeat)])),
+        ]);
+        let widths: Vec<f64> = leaf_boxes(&doc, &instance_of(6, "outer")).iter().map(|b| b.width().round()).collect();
+        assert_eq!(widths, [100.0, 30.0], "{what}");
     }
 }
 

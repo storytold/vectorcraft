@@ -1792,6 +1792,45 @@ fn an_instance_that_one_limit_refuses_takes_nothing_from_the_other() {
     assert!(next.0 && next.1 >= nodes, "the next instance has its room: {next:?}");
 }
 
+/// The instances in the repeats with effects of a group that keeps its type share one total: with room
+/// for the art of one of them, the other stays an instance, and the type stays type either way.
+#[test]
+fn the_instances_in_the_live_members_of_a_group_that_keeps_its_type_share_one_total() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut d = Document::new(400.0, 400.0);
+    let square = Node::path(NodeId(803), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    add_symbol(&mut d, "Inner", Node::group(NodeId(804), vec![Arc::new(square)]));
+    let inner = offset_instance(802, "Inner");
+    let nodes = crate::reshape::instance_art_nodes(&d, &inner).unwrap();
+    let made = crate::reshape::own_effects_art(Some(&d), &inner).unwrap().count_with_masks() as u64;
+    assert!(nodes > 0);
+    let repeat = |id: u64| {
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(inner.clone())], 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        let mut n = Node::new(NodeId(id), NodeKind::Repeat(grid));
+        n.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
+        Arc::new(n)
+    };
+    let mut group = Node::group(NodeId(950), vec![Arc::new(type_node(60)), repeat(951), repeat(952)]);
+    group.appearance.effects.push(fx("distort.transform", json!({"moveH": 200})));
+    // How many type objects and how many instances are left in the group.
+    let left = |room: u64| {
+        let art = crate::group::starting_with_placed_room(room, || container_keeping_type(&d, &group)).expect("the group keeps its type");
+        let (mut text, mut instances) = (0, 0);
+        art.walk(&mut |c| {
+            text += usize::from(matches!(c.kind, NodeKind::Text(_)));
+            instances += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. }));
+        });
+        (text, instances)
+    };
+    assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), (1, 0), "room for both");
+    assert_eq!(left(made.max(nodes) + nodes - 1), (1, 1), "room for one");
+}
+
 /// An instance baked inside another instance's art counts the art it bakes to, the copies its
 /// symbol's effects make included: art that fits exactly takes the last of the budget, and art
 /// whose symbol fits but whose baked art does not leaves the instance as it is and still counts.

@@ -605,6 +605,7 @@ fn row_member_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
         return None;
     }
     let empty = || Some(Node::group(n.id, vec![]));
+    let _total = live_total(n);
     let later = later_effects_of(n);
     let Some(evaluated) = evaluate_row_art(n, transfer) else { return empty() };
     drop(later);
@@ -613,6 +614,13 @@ fn row_member_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     let art = art_with_own_effects(transfer.doc, transfer.doc, n, Some(&evaluated), &outline_text, within);
     let growth = art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(evaluated.count_with_masks()));
     if reserve(growth) { art } else { empty() }
+}
+
+/// For a live object `n` with geometry effects, one total of the art of images and symbol instances for
+/// what the live objects in `n` draw and the other objects in it ([`crate::group::PlacedTotal`]).
+/// Held from before `n` is evaluated until the effects of the objects in it are applied.
+fn live_total(n: &Node) -> Option<crate::group::PlacedTotal> {
+    if vectorcraft_doc::live::is_live(n) && !geometry_effects(n).is_empty() { crate::group::PlacedTotal::enter() } else { None }
 }
 
 /// [`Hooks::enter_member`] for `n`: [`later_effects_of`], and while the live objects in a group or
@@ -1515,11 +1523,13 @@ fn inline_member_art_inside(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes
             if let NodeKind::SymbolInstance { xf, .. } = &mut in_place.kind {
                 *xf = Affine::IDENTITY;
             }
+            let before_placed = crate::group::PlacedTotal::placed();
             let mut complete = true;
             let result = as_art_opts(None, doc, &in_place, Some(&art), &outline_text, (nodes, &[], None), (false, Some(&mut complete)));
             if complete {
                 return result;
             }
+            crate::group::PlacedTotal::restore(before_placed);
             INLINES_DROPPED.set(true);
             as_art_with(None, doc, &in_place, Some(&art), &outline_text, nodes)
         }
@@ -1644,7 +1654,8 @@ fn visible_live_geometry_effects(n: &Node) -> bool {
 /// geometry effects, whether or not the outer object has effects of its own.
 /// When the checked effect pass reports incomplete artwork, record it to prevent Expand
 /// Appearance. Before rebuilding with [`as_art_with`], restore the previous symbol art count
-/// if it was within the limit and restore the previous object count for `frame`. Any limit
+/// if it was within the limit, the previous count of placed art
+/// ([`crate::group::PlacedTotal::placed`]) and the previous object count for `frame`. Any limit
 /// refusal recorded in [`INLINES_DROPPED`] stays recorded. If the unchecked pass returns `None`,
 /// keep the live object and charge for its source subtree, including masks. Deduct the frame
 /// charges from the pass used for drawing from the final count.
@@ -1667,12 +1678,14 @@ fn live_effects_as_drawn(
         }
         let before_expansion = INLINES.get().1;
         let before_nodes = nodes.count();
+        let before_placed = crate::group::PlacedTotal::placed();
         let mut complete = true;
         let art = as_art_opts(doc, doc, n, None, outline, (nodes, &[], None), (false, Some(&mut complete)));
         let art = if complete {
             art
         } else {
             nodes.restore(before_nodes);
+            crate::group::PlacedTotal::restore(before_placed);
             let (frames, _) = INLINES.get();
             INLINES.set((frames, before_expansion));
             INLINES_DROPPED.set(true);
@@ -2211,6 +2224,7 @@ fn live_member_art(
     if !n.appearance.effects.iter().any(|e| e.visible) {
         return None;
     }
+    let _total = live_total(n);
     let evaluated = draw.map(|draw| {
         let _later = later_effects_of(n);
         resolved_with(symbols, paint_doc, n, outline, (nodes, shown, reserve), InstanceEffects::Draw(draw))
@@ -3078,6 +3092,7 @@ fn as_art_opts(
         });
     }
     let fx = geometry_effects(n);
+    let total = live_total(n);
     let mut art = match &n.kind {
         NodeKind::Image(im) => {
             // A distorted image's frame joins its corners.
@@ -3166,6 +3181,7 @@ fn as_art_opts(
         // instances left in it.
         if symbols.is_none() { crate::group::counted_in(nodes, drawn) } else { drawn() }
     }
+    drop(total);
     reshape_leaves_checked(
         &mut art,
         &fx,
@@ -8660,6 +8676,41 @@ mod inline_member_tests {
         let mut paths = 0;
         graphic(&art).walk(&mut |c| paths += usize::from(matches!(c.kind, NodeKind::Path { .. })));
         assert_eq!(paths, squares);
+    }
+
+    /// The art of an image with an effect of its own in a live object of a graphic counts once toward the
+    /// total around the type, also when the live object is drawn a second time because its Warp cannot
+    /// bend the mask of the image beside it.
+    #[test]
+    fn placed_art_in_a_live_object_of_a_graphic_that_is_drawn_again_counts_once() {
+        let mut doc = Document::new(100.0, 100.0);
+        let image = |doc: &mut Document| {
+            let pixels =
+                ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+            Node::new(doc.alloc_id(), NodeKind::Image(Box::new(pixels)))
+        };
+        let mut masked = image(&mut doc);
+        let mask = (*square(&mut doc, 0.0)).clone();
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let mut offset = image(&mut doc);
+        offset.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 2}), visible: true });
+        let made = own_effects_art(Some(&doc), &offset).unwrap().count_with_masks() as u64;
+        assert!(made > 0);
+        let members = Node::group(doc.alloc_id(), vec![Arc::new(masked), Arc::new(offset)]);
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(members)], 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(grid));
+        repeat.appearance.effects.push(arc());
+
+        let frame = InlineFrame::enter().unwrap();
+        INLINES_DROPPED.set(false);
+        let _total = crate::group::PlacedTotal::enter();
+        let (before, _) = crate::group::PlacedTotal::placed();
+        assert!(live_effects_as_drawn(Some(&doc), &mut repeat, &outline_text, &SymbolNodes::default(), &frame, true));
+        assert!(INLINES_DROPPED.replace(false), "the Warp cannot bend the mask");
+        assert_eq!(crate::group::PlacedTotal::placed().0 - before, made);
     }
 
     /// The opacity mask art of a nested symbol counts against the allowance of the graphic that
