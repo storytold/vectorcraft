@@ -782,8 +782,7 @@ fn objects_of_different_opacities_in_a_clip_replace_the_art_of_a_knockout_group_
         assert_eq!(knockout_groups(&d), [3], "{case}");
         let drawn = vectorcraft_testkit::raster::render_artboard(&d);
         for (at, want) in colors {
-            let got = drawn.over_white(at, 50);
-            assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 4), "{case}, x = {at}: {got:?}, not {want:?}");
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
         }
     }
 }
@@ -806,11 +805,157 @@ fn a_masked_object_in_a_clip_replaces_the_art_of_a_knockout_group_below_it() {
         assert_eq!(masked, [(true, image)], "{state}: the clip group has the mask, and the object in it none");
         let [clipped, open] = [clipped, open].map(|d| vectorcraft_testkit::raster::render_artboard(&d));
         for at in [5, 20, 40, 60] {
-            let (got, want) = (clipped.over_white(at, 50), open.over_white(at, 50));
-            assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 4), "{state}, x = {at}: {got:?}, not {want:?}");
+            vectorcraft_testkit::raster::assert_rgb(&clipped, at, 50, open.over_white(at, 50), 4);
         }
         let half = clipped.over_white(20, 50);
         assert!(half[0].abs_diff(half[1]) <= 4, "{state}: blue on white, with no red: {half:?}");
+    }
+}
+
+/// How the knockout group of [`glyphs_in_a_knockout_group`] is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Round {
+    /// Straight on the page.
+    Page,
+    /// Over a green square in another knockout group.
+    Knockout,
+    /// The same, in a group between the two that does not knock out.
+    PlainInKnockout,
+    /// A group that does not knock out instead, in a knockout group with a black square beside it.
+    PlainAlone,
+}
+
+/// A page that draws a knockout group with `ops`, in `round`. /T3 is a Type 3 font whose glyphs a and b
+/// are a blue square and a green one of the font's size, and whose glyph c is a yellow one with a 50%
+/// white square of half its size on its middle. The graphics states /H and /Q are 50% and 25% opaque,
+/// and /M multiplies. The page draws `below` under it all.
+fn glyphs_in_a_knockout_group(below: &str, round: Round, ops: &str) -> Document {
+    let x = first_extra(1);
+    let group = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >>";
+    let own = if round == Round::PlainAlone { group.replace(" /K true", "") } else { group.to_string() };
+    let inner = stream(
+        &format!("{own} /Resources << /Font << /T3 {} 0 R >> /ExtGState << /H << /ca 0.5 >> /Q << /ca 0.25 >> /M << /BM /Multiply >> >> >>", x + 2),
+        ops,
+    );
+    let next = if round == Round::PlainInKnockout { x + 6 } else { x };
+    let square = if round == Round::PlainAlone { "0 g 90 90 5 5" } else { "0 0.5 0 rg 0 0 100 100" };
+    let outer = stream(&format!("{group} /Resources << /XObject << /X1 {next} 0 R >> >>"), &format!("{square} re f /X1 Do"));
+    let plain = stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> /Resources << /XObject << /X1 {x} 0 R >> >>"),
+        "/X1 Do",
+    );
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {} 0 R /b {} 0 R /c {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b /c] >> /FirstChar 97 /LastChar 99 /Widths [1000 1000 1000] /Resources << /ExtGState << /H << /ca 0.5 >> >> >> >>",
+        x + 3,
+        x + 4,
+        x + 5
+    );
+    let [a, b] = ["0 0 1", "0 1 0"].map(|color| stream("", &format!("1000 0 d0 {color} rg 0 0 1000 1000 re f")));
+    let c = stream("", "1000 0 d0 1 1 0 rg 0 0 1000 1000 re f /H gs 1 g 250 250 500 500 re f");
+    let drawn = if round == Round::Page { x } else { x + 1 };
+    open(&one_page(&format!("{below} /X0 Do"), &format!("/XObject << /X0 {drawn} 0 R >>"), &[&inner, &outer, &font, &a, &b, &c, &plain]))
+}
+
+/// The art of one glyph of a Type 3 font is one element of a knockout group: a see-through object in it
+/// shows the glyph's own art below it, and not that of the group.
+#[test]
+fn the_objects_of_one_type3_glyph_show_through_each_other_in_a_knockout_group() {
+    let (red, yellow, pale, green) = ([255, 0, 0], [255, 255, 0], [255, 255, 128], [0, 255, 0]);
+    // The glyph c is from x = 10 to 30, and its white square from 15 to 25.
+    let one = "BT /T3 20 Tf 10 40 Td (c) Tj ET";
+    let two = "BT /T3 20 Tf 10 40 Td [(c) 0 (b)] TJ ET";
+    for (below, beside) in [("", [255; 3]), ("1 0 0 rg 0 0 100 100 re f", red)] {
+        for (glyphs, next) in [(one, beside), (two, green)] {
+            let d = glyphs_in_a_knockout_group("", Round::Page, &format!("{below} {glyphs}"));
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            for (at, want) in [(5, beside), (12, yellow), (20, pale), (28, yellow), (40, next), (60, beside)] {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+            }
+        }
+    }
+}
+
+/// See-through glyphs of a Type 3 font in a group that does not knock out, in a knockout group, show
+/// through each other.
+#[test]
+fn type3_glyphs_in_a_plain_group_in_a_knockout_group_show_through_each_other() {
+    let d = glyphs_in_a_knockout_group("", Round::PlainAlone, "/H gs BT /T3 20 Tf 10 40 Td (a) Tj ET BT /T3 20 Tf 20 40 Td (b) Tj ET");
+    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+    // Half green over half blue on white.
+    for (at, want) in [(5, [255; 3]), (15, [128, 128, 255]), (25, [64, 191, 128]), (35, [128, 255, 128]), (60, [255; 3])] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+    }
+}
+
+/// See-through glyphs of a Type 3 font, which open as a group of their art, are elements of the
+/// knockout group they are drawn in: each replaces the art below it and the glyphs before it, whether a
+/// clip cuts them or not.
+#[test]
+fn see_through_type3_glyphs_replace_the_art_of_a_knockout_group_below_them() {
+    let (red, half_blue, half_green, light_green) = ([255, 0, 0], [128, 128, 255], [128, 255, 128], [191, 255, 191]);
+    // The first glyph is from x = 10 to 30, and the second from 20 to 40 or from 30 to 50.
+    let one_opacity = "/H gs BT /T3 20 Tf 10 40 Td [(a) 500 (b)] TJ ET";
+    let two = "BT /T3 20 Tf 10 40 Td /H gs (a) Tj /Q gs (b) Tj ET";
+    for clip in ["", CORNERS_CUT] {
+        for (glyphs, colors) in [
+            (one_opacity, [(5, red), (15, half_blue), (25, half_green), (35, half_green), (60, red)]),
+            (two, [(5, red), (20, half_blue), (40, light_green), (45, light_green), (60, red)]),
+        ] {
+            let d = glyphs_in_a_knockout_group("", Round::Page, &format!("1 0 0 rg 0 0 100 100 re f q {clip} {glyphs} Q"));
+            let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+            for (at, want) in colors {
+                vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+            }
+            if clip.is_empty() {
+                let mut groups = all(&d);
+                groups.retain(|n| n.name.as_deref() == Some("<g>"));
+                assert!(!groups.is_empty(), "{glyphs}");
+                for g in groups {
+                    assert!(g.passes_knockout_through(), "{glyphs}: the group of the glyphs stays neutral");
+                }
+            }
+        }
+    }
+}
+
+/// Glyphs of a Type 3 font that are all the art of a knockout group, or beside other art of it, replace
+/// each other, and the art of a knockout group round it.
+#[test]
+fn type3_glyphs_in_a_knockout_group_replace_each_other_and_the_art_round_it_below_them() {
+    let one_opacity = "/H gs BT /T3 20 Tf 10 40 Td [(a) 500 (b)] TJ ET";
+    let two = "BT /T3 20 Tf 10 40 Td /H gs (a) Tj /Q gs (b) Tj ET";
+    let (dark, white, half_blue, half_green, light_green) = ([0, 128, 0], [255; 3], [128, 128, 255], [128, 255, 128], [191, 255, 191]);
+    for (round, beside) in [(Round::Page, white), (Round::Knockout, dark), (Round::PlainInKnockout, dark)] {
+        for clip in ["", CORNERS_CUT] {
+            for (glyphs, colors) in [
+                (one_opacity, [(5, beside), (15, half_blue), (25, half_green), (35, half_green), (60, beside)]),
+                (two, [(5, beside), (20, half_blue), (40, light_green), (45, light_green), (60, beside)]),
+            ] {
+                for other in ["", "0 g 90 90 5 5 re f"] {
+                    let d = glyphs_in_a_knockout_group("", round, &format!("{other} q {clip} {glyphs} Q"));
+                    let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+                    for (at, want) in colors {
+                        vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Glyphs of a Type 3 font that are all the art of a knockout group blend with the page below it, also
+/// when it is in another knockout group, or in a group in one.
+#[test]
+fn blended_type3_glyphs_alone_in_a_knockout_group_blend_with_the_page() {
+    let (yellow, dark) = ([255, 255, 0], [0, 128, 0]);
+    for (round, elements, beside) in [(Round::Page, 1, yellow), (Round::Knockout, 2, dark), (Round::PlainInKnockout, 2, dark)] {
+        let d = glyphs_in_a_knockout_group("1 1 0 rg 0 0 100 100 re f", round, "/M gs BT /T3 20 Tf 10 40 Td [(a) 500 (b)] TJ ET");
+        assert_eq!(knockout_groups(&d), [elements], "{round:?}: the glyphs are one group");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        // Blue multiplied with yellow is black, and green stays.
+        for (at, want) in [(5, beside), (15, [0, 0, 0]), (25, [0, 255, 0]), (35, [0, 255, 0]), (60, beside)] {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
     }
 }
 

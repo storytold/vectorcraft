@@ -406,10 +406,22 @@ impl<'p> Builder<'p> {
         }
     }
 
-    /// Add nodes from an interpreted Type 3 glyph to the current Type 3 run.
-    pub(super) fn push_type3_nodes(&mut self, nodes: Vec<Arc<Node>>) {
+    /// Add nodes from an interpreted Type 3 glyph to the current Type 3 run. Straight in a knockout
+    /// group, the art of one glyph is one element, and goes in a group of [`Self::plain_groups`] when
+    /// its objects may show through each other.
+    pub(super) fn push_type3_nodes(&mut self, mut nodes: Vec<Arc<Node>>) {
         if nodes.is_empty() {
             return;
+        }
+        if self.open_groups.draws_elements()
+            && self.shows_through_itself(&nodes)
+            && let Some(left) = self.objects_left.checked_sub(1)
+        {
+            self.objects_left = left;
+            let mut glyph = Node::group(self.id(), nodes);
+            glyph.knockout = Knockout::Off;
+            self.plain_groups.insert(glyph.id, vec![None; glyph.children().map_or(0, Vec::len)]);
+            nodes = vec![Arc::new(glyph)];
         }
         let group = self.current_group();
         if let Some(run) = &mut self.type3_run {
@@ -526,19 +538,27 @@ impl<'p> Builder<'p> {
                 let (mut children, mut child_groups) = (f.children, f.child_groups);
                 // A group alone in a knockout group has nothing to knock out.
                 let knockout = knockout && !self.open_lone_group(&mut children, &mut child_groups);
-                // A clip round all of a knockout group's art (its form's box) goes round the group: the
-                // art in the clip is the group's elements.
-                let clips = if knockout { take_clips(&mut children) } else { vec![] };
                 // A constant alpha mask is opacity (of a group that isn't isolated).
                 let (opacity, mask) = match mask.as_deref() {
                     Some(MaskSpec::Opacity(a)) => (opacity * a, None),
                     Some(MaskSpec::Mask(m)) => (opacity, Some(m.clone())),
                     None => (opacity, None),
                 };
+                // The glyphs of a Type 3 font alone in it knock each other out. In a knockout group with
+                // nothing of its own, straight in another one, they do that as elements of the outer one.
+                // Blended ones go to the outer one from any depth: their blend modes do not reach the art
+                // below it from a group in it.
+                let own = opacity < 0.999 || blend != BlendMode::Normal || mask.is_some() || isolate;
+                let glyphs = own
+                    || !self.open_groups.in_knockout()
+                    || (knockout && !self.open_groups.draws_elements() && !Node::children_blend(&children, &mut |c| c.blends_through()));
+                // A clip round all of a knockout group's art (its form's box) goes round the group: the
+                // art in the clip is the group's elements.
+                let clips = if knockout { take_clips(&mut children, glyphs) } else { vec![] };
                 // Isolation only shows with blending or overprinting inside; knockout with several
                 // objects.
                 let isolate = isolate && (Node::children_blend(&children, &mut |c| c.blends_through()) || children_overprint(&children));
-                let knockout = knockout && children.len() > 1;
+                let knockout = knockout && several(&children, glyphs);
                 if knockout {
                     self.keep_groups(&children);
                     children = self.knockout_elements(children, 0);
@@ -741,8 +761,13 @@ impl<'p> Builder<'p> {
     /// those of a clip group ([`Self::clip_elements`]). They replace each other either way, and an
     /// opacity within an element lessens what it knocks out ([`lift_opacity`]). An opacity that all of
     /// them have goes to their group instead. `depth`: the clip groups of the knockout group that
-    /// `children` are in. In one, a plain neutral group knocks out as the knockout group does, and its
-    /// contents count as those of a knockout group. In none, the renderer draws them as elements.
+    /// `children` are in.
+    ///
+    /// The contents of a plain neutral group, such as the glyphs of a Type 3 font, are elements too. In
+    /// no clip group the renderer draws them so, and the group keeps them. In one, the neutral group
+    /// knocks out as a knockout group does, and its contents count as those of one. Such groups are the
+    /// glyphs of a Type 3 font, nested no deeper than the readings of glyphs ([`MAX_NESTED`]), and the
+    /// patches of a shading, which hold no group.
     ///
     /// The objects of a group of [`Self::plain_groups`] take its place, so that they replace the art
     /// below them, and each other too.
@@ -759,13 +784,20 @@ impl<'p> Builder<'p> {
                 continue;
             }
             lift_opacity(Arc::make_mut(&mut n));
-            let neutral = depth > 0 && n.passes_knockout_through();
+            let neutral = n.passes_knockout_through();
+            if neutral && let Some(art) = Arc::make_mut(&mut n).children_mut() {
+                *art = self.knockout_elements(std::mem::take(art), depth);
+                if depth == 0 {
+                    out.push(n);
+                    continue;
+                }
+            }
             let knocks_out = neutral || (n.knockout == Knockout::On && matches!(n.kind, NodeKind::Group { clip: false, .. }));
             if knocks_out {
                 let group = Arc::make_mut(&mut n);
                 if let Some(art) = group.children_mut() {
-                    if neutral {
-                        *art = self.knockout_elements(std::mem::take(art), depth);
+                    if !neutral && art.iter().any(holds_opacity) {
+                        *art = open_neutral_groups(std::mem::take(art));
                     }
                     let shared = take_shared_opacity(art);
                     group.opacity *= shared;
@@ -797,6 +829,11 @@ impl<'p> Builder<'p> {
                 }
                 if let Some(m) = mask {
                     c.extras_mut().mask = Some(Box::new(self.fresh_mask(m.clone())));
+                }
+                if !neutral && c.passes_knockout_through() {
+                    // All in it is opaque ([`open_neutral_groups`]), so it draws the same as one element,
+                    // which the knockout groups round this one do not look into again.
+                    c.knockout = Knockout::On;
                 }
                 out.push(Arc::new(c));
             }
@@ -869,9 +906,10 @@ impl<'p> Builder<'p> {
         true
     }
 
-    /// Gives `each` the objects of `art`, those in clip groups one by one, and how far each paints
-    /// within the clips and `within`, bottom first. A clip group in more of them than a document can
-    /// nest, or with transparency of its own, counts as one object. `depth`: the clip groups `art` is in.
+    /// Gives `each` the objects of `art`, those in clip groups and of the glyphs of a Type 3 font one by
+    /// one, and how far each paints within the clips and `within`, bottom first. A clip group with
+    /// transparency of its own, a group in more of them than a document can nest and the patches of a
+    /// shading count as one object. `depth`: the groups `art` is in.
     fn painted_objects(&self, art: &[Arc<Node>], within: Option<Rect>, depth: usize, each: &mut dyn FnMut(&Arc<Node>, Rect)) {
         let cut = |r: Rect| within.map_or(r, |w| w.intersect(r));
         for n in art {
@@ -881,6 +919,12 @@ impl<'p> Builder<'p> {
                 && depth < vectorcraft_doc::MAX_DEPTH
             {
                 self.painted_objects(art, path.geometric_bounds().map(cut).or(within), depth + 1, each);
+            } else if n.passes_knockout_through()
+                && depth < vectorcraft_doc::MAX_DEPTH
+                && let Some(art) = n.children()
+                && !art.iter().any(|c| matches!(c.kind, NodeKind::Mesh(_)))
+            {
+                self.painted_objects(art, within, depth + 1, each);
             } else if let Some(r) = self.reach(n).filter(|r| within.is_none_or(|w| w.overlaps(*r))) {
                 each(n, cut(r));
             }
@@ -967,11 +1011,13 @@ impl<'p> Builder<'p> {
         below
     }
 
-    /// Is a group of [`Self::plain_groups`] among `art`, or in the clip groups of it? `depth`: the clip
-    /// groups `art` is in.
+    /// Is a group of [`Self::plain_groups`] among `art`, or in the clip groups and the glyphs of Type 3
+    /// fonts of it? `depth`: the groups `art` is in.
     fn holds_plain_group(&self, art: &[Arc<Node>], depth: usize) -> bool {
         art.iter().any(|n| match &n.kind {
-            NodeKind::Group { children, clip: true } => depth < vectorcraft_doc::MAX_DEPTH && self.holds_plain_group(children, depth + 1),
+            NodeKind::Group { children, clip } if *clip || n.passes_knockout_through() => {
+                depth < vectorcraft_doc::MAX_DEPTH && self.holds_plain_group(children, depth + 1)
+            }
             _ => self.plain_groups.contains_key(&n.id),
         })
     }
@@ -2616,6 +2662,56 @@ fn take_shared_opacity(art: &mut [Arc<Node>]) -> f32 {
     shared
 }
 
+/// Does `n` have an opacity below 1, or an object in it if it is a plain neutral group?
+fn holds_opacity(n: &Arc<Node>) -> bool {
+    n.opacity < 1.0 || (n.passes_knockout_through() && n.children().is_some_and(|c| c.iter().any(holds_opacity)))
+}
+
+/// The art `art` of a knockout group with the plain neutral groups in it as elements: one whose objects
+/// all have the same opacity, no blend mode and no mask takes the opacity, and the objects of any other
+/// one take its place.
+fn open_neutral_groups(art: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+    let mut out = Vec::with_capacity(art.len());
+    for mut n in art {
+        if n.passes_knockout_through()
+            && let Some(children) = Arc::make_mut(&mut n).children_mut()
+        {
+            let mut inner = open_neutral_groups(std::mem::take(children));
+            let opacity = inner.first().map_or(1.0, |c| c.opacity);
+            if !inner.iter().all(|c| c.opacity == opacity && c.blend == BlendMode::Normal && c.extras().mask.is_none()) {
+                out.extend(inner);
+                continue;
+            }
+            let shared = take_shared_opacity(&mut inner);
+            *children = inner;
+            Arc::make_mut(&mut n).opacity = shared;
+        }
+        out.push(n);
+    }
+    out
+}
+
+/// Are there two objects or more in `art`? With `glyphs`, those of a plain neutral group alone in it
+/// count, such as the glyphs of a Type 3 font. The opaque patches of one shading have nothing to knock
+/// out. Neither do glyphs with a mask, whose knockout shapes would leave the mask out: such a glyph
+/// would also take away the art under what its mask hides.
+fn several(art: &[Arc<Node>], glyphs: bool) -> bool {
+    let patch = |n: &Arc<Node>| matches!(n.kind, NodeKind::Mesh(_)) && n.has_default_transparency();
+    match art {
+        [] => false,
+        [only] => {
+            let apart = |c: &Vec<Arc<Node>>| several(c, true) && !c.iter().all(patch) && !c.iter().any(holds_mask);
+            glyphs && only.passes_knockout_through() && only.children().is_some_and(apart)
+        }
+        _ => true,
+    }
+}
+
+/// Does `n`, or an object in it, have an opacity mask?
+fn holds_mask(n: &Arc<Node>) -> bool {
+    n.extras().mask.is_some() || n.children().is_some_and(|c| c.iter().any(holds_mask))
+}
+
 /// The clip group `id` of `path` round `art`, one element of a knockout group. It takes the opacity and
 /// the blend mode that all of `art` has, and the soft mask of an object alone in it. On the objects in
 /// it, an opacity and a mask lessen what the clip group knocks out, and a blend mode does not reach the
@@ -2651,11 +2747,11 @@ fn clip_chain(children: &[Arc<Node>]) -> (usize, &[Arc<Node>]) {
 }
 
 /// Takes the clip groups round all of the art of `children` ([`clip_chain`]) off it, when they hold two
-/// objects or more, and leaves that art in `children`. Gives them outermost first, each with its
-/// clipping path alone.
-fn take_clips(children: &mut Vec<Arc<Node>>) -> Vec<Node> {
+/// objects or more ([`several`]), and leaves that art in `children`. Gives them outermost first, each
+/// with its clipping path alone.
+fn take_clips(children: &mut Vec<Arc<Node>>, glyphs: bool) -> Vec<Node> {
     let (depth, art) = clip_chain(children);
-    if art.len() < 2 {
+    if !several(art, glyphs) {
         return vec![];
     }
     let mut clips = Vec::with_capacity(depth);
@@ -3018,6 +3114,102 @@ mod tests {
             assert_eq!(of(knockout, false, [0.5, 0.25]), (vec![(0.5, NORMAL, 1), (0.25, NORMAL, 1)], 0, 0), "{knockout:?}");
         }
         assert_eq!(of(Knockout::Off, false, [0.5, 0.5]), (vec![(1.0, NORMAL, 1)], 2, 3));
+    }
+
+    /// The neutral group of a Type 3 font's glyphs in a knockout group, in no clip, stays and its objects
+    /// take the opacities of their fills. In a knockout group in that one, the glyphs count as elements of
+    /// the inner group: it takes the opacity that all its art has, and gives its elements to the outer one
+    /// when their opacities differ. A group of glyphs of one opacity is one of these, and takes the opacity.
+    #[test]
+    fn the_glyphs_of_a_type3_font_are_elements_of_a_knockout_group() {
+        // The groups of glyphs in a knockout group, by the opacities of their fills, `inner` in a knockout
+        // group of their own. Of each element: how it knocks out, its opacity in percent, and its objects,
+        // those of a group in it one level down, by their opacities and those of their fills.
+        type Element = (Knockout, u32, Vec<(u32, u32)>);
+        let of = |inner: bool, groups: &[&[f32]]| -> Vec<Element> {
+            with_builder(100, usize::MAX, |b| {
+                let mut art = vec![];
+                for opacities in groups {
+                    let mut glyphs = vec![];
+                    for o in *opacities {
+                        let mut fill = FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+                        fill.opacity = *o;
+                        let mut ap = Appearance::default();
+                        ap.items.push(AppearanceItem::Fill(fill));
+                        glyphs.push(Arc::new(Node::path(b.id(), PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1)), ap)));
+                    }
+                    art.push(Arc::new(Node::group(b.id(), glyphs)));
+                }
+                let mut elements = b.knockout_elements(art, 0);
+                if inner {
+                    let mut group = Node::group(b.id(), elements);
+                    group.knockout = Knockout::On;
+                    elements = b.knockout_elements(vec![Arc::new(group)], 0);
+                }
+                let percent = |o: f32| (o * 100.0).round() as u32;
+                let fill = |n: &Node| n.appearance.fill().map_or(100, |f| percent(f.opacity));
+                elements
+                    .iter()
+                    .map(|e| {
+                        let mut objects = vec![];
+                        e.walk(&mut |n| {
+                            if !n.is_container() {
+                                objects.push((percent(n.opacity), fill(n)));
+                            }
+                        });
+                        (e.knockout, percent(e.opacity), objects)
+                    })
+                    .collect()
+            })
+        };
+        let (neutral, on) = (Knockout::Neutral, Knockout::On);
+        assert_eq!(of(false, &[&[0.5, 0.25]]), [(neutral, 100, vec![(50, 100), (25, 100)])]);
+        assert_eq!(of(true, &[&[0.5, 0.5]]), [(on, 50, vec![(100, 100); 2])], "one opacity");
+        assert_eq!(of(true, &[&[0.5, 0.25]]), [(neutral, 50, vec![(50, 100)]), (neutral, 25, vec![(25, 100)])], "the glyphs apart");
+        let apart = [(neutral, 50, vec![(100, 100); 2]), (neutral, 25, vec![(100, 100); 2])];
+        assert_eq!(of(true, &[&[0.5, 0.5], &[0.25, 0.25]]), apart, "two groups of one opacity each");
+        // Opaque glyphs become one element that the knockout groups round it do not look into.
+        assert_eq!(of(true, &[&[1.0, 1.0], &[0.5]]), [(on, 100, vec![(100, 100); 2]), (neutral, 50, vec![(100, 100)])]);
+        assert_eq!(of(true, &[&[1.0, 1.0], &[1.0]]), [(on, 100, vec![(100, 100); 3])], "nothing to move");
+    }
+
+    /// Glyphs in glyphs are looked into as deep as they are nested, each once.
+    #[test]
+    fn neutral_groups_in_each_other_count_by_their_objects() {
+        with_builder(100, usize::MAX, |b| {
+            let square = |b: &mut Builder<'_>, opacity: f32| {
+                let mut n = Node::path(b.id(), PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1)), Appearance::default());
+                n.opacity = opacity;
+                Arc::new(n)
+            };
+            let [a, c] = [0.5, 0.25].map(|o| square(b, o));
+            let mut art = vec![a.clone()];
+            for _ in 0..MAX_NESTED {
+                art = vec![Arc::new(Node::group(b.id(), art))];
+            }
+            assert!(!several(&art, true), "one object, however deep");
+            assert!(holds_opacity(&art[0]));
+            assert_eq!(open_neutral_groups(art.clone())[0].opacity, 0.5);
+            let two = vec![Arc::new(Node::group(b.id(), vec![a.clone(), c.clone()]))];
+            assert_eq!([true, false].map(|glyphs| several(&two, glyphs)), [true, false]);
+            assert_eq!(open_neutral_groups(two), [a.clone(), c.clone()]);
+            let mut masked = Node::clone(&c);
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::clone(&a), true)));
+            assert!(!several(&[Arc::new(Node::group(b.id(), vec![a, Arc::new(masked)]))], true), "a glyph with a mask");
+            assert_eq!([true, false].map(|glyphs| several(&[], glyphs)), [false, false]);
+            // The patches of one shading, opaque or not.
+            let patches = |b: &mut Builder<'_>, opacity: f32| {
+                let patch =
+                    vectorcraft_doc::live::GradientMesh::from_surface(1, 1, &|u, v| kurbo::Point::new(u, v), &|_, _| Color::rgb(1.0, 0.0, 0.0));
+                let art = [1.0, opacity].map(|o| {
+                    let mut n = Node::new(b.id(), NodeKind::Mesh(patch.clone()));
+                    n.opacity = o;
+                    Arc::new(n)
+                });
+                [Arc::new(Node::group(b.id(), art.to_vec()))]
+            };
+            assert_eq!([1.0, 0.5].map(|o| several(&patches(b, o), true)), [false, true]);
+        });
     }
 
     /// The path of the polygon of `corners`.
