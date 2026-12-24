@@ -336,6 +336,10 @@ fn pictures_of_a_doc_that_cant_be_read_are_left_out() {
         let (t, warnings) = place(&mut s, &doc);
         assert_eq!((t.plain_text().as_str(), warnings), ("ab", vec![warning.to_string()]), "{case}");
     }
+    // A picture character that has its place but not the mark of a special character is placed.
+    let unmarked = Word97 { chpx: vec![(1, 2, prls(&[(0x6A03, &[0; 4])]))], ..one(good.clone()) };
+    let (t, warnings) = place(&mut s, &unmarked);
+    assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), vec![]));
     // The embedded copy of a linked picture is the one placed.
     let (t, warnings) = place(&mut s, &one(Stored { mm: 0x66, name: "C:\\logo.png", ..good }));
     assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), vec![]));

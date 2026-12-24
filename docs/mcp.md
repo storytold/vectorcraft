@@ -17462,9 +17462,9 @@ stories the document has); a field with no result is left out with its own warni
 an embedded object shows, is an inline graphic as in a `.docx` document, with the same rules, limits and warnings; the
 stream that holds the document's pictures counts towards their 2 GB or 512 MB too. A picture both linked and embedded
 is placed from its embedded copy. A hidden picture, or one in hidden or deleted text or in a field's instructions, is
-left out without a warning of its own. A picture whose shape has more than 256 records, or whose file is past the first 256 after
-the shape, is left out as damaged, whatever its size. A document last saved with fast save places as it was last saved, with the formatting its piece table gives the
-changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
+left out without a warning of its own. A picture whose shape has more than 256 records, or whose file is past the first
+256 after the shape, is left out as damaged, whatever its size. A document last saved with fast save places as it was
+last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
 are refused, and so are a stream of text or formatting larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
 property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties

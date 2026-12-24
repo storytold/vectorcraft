@@ -338,7 +338,7 @@ fn load(kind: u16, body: &[u8], name: &str, drawings: &mut Drawings<'_>) -> Resu
     // The document isn't placed once Cancel is pressed.
     cancel::check().map_err(|_| broken)?;
     let bytes = match kind {
-        EMF | WMF | PICT => metafile(body, drawings)?,
+        EMF | WMF | PICT => return metafile(body, name, drawings),
         JPEG | JPEG_CMYK | PNG | TIFF | DIB => {
             // After a tag of one byte.
             let bytes = stored(body.get(1..).ok_or(broken)?, drawings)?;
@@ -364,14 +364,17 @@ fn stored<'d>(bytes: &'d [u8], drawings: &mut Drawings<'_>) -> Result<&'d [u8], 
 }
 
 /// The metafile after the OfficeArtMetafileHeader (\[MS-ODRAW\] §2.2.31) at the start of `body`,
-/// unpacked.
-fn metafile<'d>(body: &'d [u8], drawings: &mut Drawings<'_>) -> Result<Cow<'d, [u8]>, LeftOut> {
+/// called `name`.
+fn metafile(body: &[u8], name: &str, drawings: &mut Drawings<'_>) -> Result<Source, LeftOut> {
     let broken = LeftOut::Unreadable;
     // cbSize and cbSave: its size, and that of its bytes as they are stored.
     let (size, saved) = (u32_at(body, 0).ok_or(broken)? as usize, u32_at(body, 28).ok_or(broken)? as usize);
     let bytes = bytes_at(body, 34, saved).ok_or(broken)?;
     match body.get(32) {
-        Some(0xFE) => return stored(bytes, drawings).map(Cow::Borrowed),
+        Some(0xFE) => {
+            let bytes = stored(bytes, drawings)?;
+            return drawings.read_file(name, bytes);
+        }
         Some(0) => {}
         _ => return Err(broken),
     }
@@ -384,11 +387,11 @@ fn metafile<'d>(body: &'d [u8], drawings: &mut Drawings<'_>) -> Result<Cow<'d, [
     // A metafile that unpacks to more than the size it gives is damaged, and isn't unpacked further.
     let mut unpacked = vec![];
     let read = ZlibDecoder::new(bytes).take(size as u64 + 1).read_to_end(&mut unpacked);
-    if read.is_err() || unpacked.len() > size {
+    let read = if read.is_err() || unpacked.len() > size { Err(broken) } else { drawings.read_file(name, &unpacked) };
+    if read.is_err() {
         drawings.give_back(cost as u64);
-        return Err(broken);
     }
-    Ok(Cow::Owned(unpacked))
+    read
 }
 
 #[cfg(test)]
@@ -484,13 +487,12 @@ mod tests {
         let (shown, files, spent, warnings) = placed(&data, Limits::default(), &at);
         let taken = (data.len() + red.len()) as u64 + 40 * 40 * 4;
         assert_eq!((shown, files, spent, warnings), (vec![Some(0), Some(0)], 1, taken, vec![]));
-        // So are the copies of one that can't be placed. This one is compressed to more bytes than
-        // it has, which are the ones taken.
-        let packed = zlib(b"");
-        let empty = Stored::of(metafile_blip(EMF_BLIP, 0, 0, &packed));
-        let (data, at) = stream(&[empty.clone(), empty]);
+        // So are the copies of one that can't be placed.
+        let file = b"no metafile";
+        let other = Stored::of(metafile_blip(EMF_BLIP, file.len(), 0xFE, file));
+        let (data, at) = stream(&[other.clone(), other]);
         let (shown, files, spent, warnings) = placed(&data, Limits::default(), &at);
-        assert_eq!((shown, files, spent, warnings.len()), (vec![None, None], 0, (data.len() + packed.len()) as u64, 1));
+        assert_eq!((shown, files, spent, warnings.len()), (vec![None, None], 0, (data.len() + file.len()) as u64, 1));
         assert!(warnings[0].starts_with("2 pictures in the Word document were left out: in a format"), "{warnings:?}");
     }
 
@@ -514,6 +516,18 @@ mod tests {
             let (shown, spent, warnings) = read(size, left);
             assert_eq!((shown, spent, warnings.len()), (None, 0, 1), "{size}");
             assert!(warnings[0].contains("past the limits for a Word document"), "{warnings:?}");
+        }
+        // One that unpacks to something else gives back what it took: its size, or that of its
+        // compressed bytes when they are more.
+        for file in [&[7; 5000][..], b""] {
+            let packed = zlib(file);
+            let cost = file.len().max(packed.len());
+            let data = Stored::of(metafile_blip(EMF_BLIP, file.len(), 0, &packed)).bytes();
+            for (left, why) in [(cost, "in a format that isn't placed"), (cost - 1, "past the limits for a Word document")] {
+                let (shown, _, spent, warnings) = placed(&data, Limits { bytes: (data.len() + left) as u64, ..Limits::default() }, &[0]);
+                assert_eq!((shown, spent, warnings.len()), (vec![None], data.len() as u64, 1), "{} and {left}", file.len());
+                assert!(warnings[0].contains(why), "{warnings:?}");
+            }
         }
         // Bytes that aren't compressed as the header says, and a compression that there isn't.
         for (compression, bytes) in [(0, &emf), (1, &packed)] {

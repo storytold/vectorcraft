@@ -1526,7 +1526,7 @@ impl<'a> Reader<'a> {
             return;
         }
         let para = self.para;
-        let (location, data) = (chars.location.filter(|_| chars.special), chars.data);
+        let (location, data) = (chars.location, chars.data);
         // They are of no other character, whose run they would split.
         let chars = Chars { location: None, data: false, ..chars };
         match c {
