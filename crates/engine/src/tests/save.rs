@@ -754,6 +754,33 @@ fn eps_save_with_use_artboards_refuses_to_replace_the_file_read_from_before_writ
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// The refusal to write an artboard's file over the file read from names it by its file name when
+/// the client did not give the path and may not read there.
+#[test]
+fn a_refused_artboard_file_hides_the_folder_the_client_did_not_give() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let d = dir("artboards-lossy-hidden");
+    let (inside, outside) = (d.join("in"), d.join("kept-out"));
+    for folder in [&inside, &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let own = path(&outside, "doc.vectorcraft");
+    let sibling = s.execute("document.save", &json!({"path": own, "separateArtboards": true})).unwrap()["files"][1].as_str().unwrap().to_string();
+    let st = s.doc_mut().unwrap();
+    st.imported_from = Some(sibling.clone());
+    st.import_losses = vec!["hidden text".into()];
+    let roots = AutomationRoots::new(&[inside.as_path()], &[inside.as_path()]).unwrap();
+    for (p, given) in [(json!({"separateArtboards": true}), false), (json!({"path": own, "separateArtboards": true}), true)] {
+        let e = confine(roots.as_ref(), || s.execute("document.save", &p)).unwrap_err().to_string();
+        assert!(e.contains("is the file this document was read from"), "{e}");
+        assert_eq!(e.contains(&outside.to_string_lossy().to_string()), given, "{e}");
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 #[test]
 fn eps_save_with_use_artboards_writes_the_central_file_and_one_per_artboard() {
     let d = dir("eps-artboards");

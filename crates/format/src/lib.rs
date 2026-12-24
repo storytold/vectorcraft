@@ -365,12 +365,13 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
 
 /// Every placed document in `d`'s art, the art of its stored brushes included, replaced by a group
 /// of the art it shows, with the resources that art uses, as a save for a version older than
-/// [`PLACED_SINCE`] writes it. Without a placed document, the resources only exporting adds are dropped
-/// ([`Document::drop_placed_resources`]).
+/// [`PLACED_SINCE`] writes it. The groups and resources are editable copies: they hold the template
+/// sublayers that drawing leaves out ([`Document::with_editable_placed_art`]). Without a placed
+/// document, the resources only exporting adds are dropped ([`Document::drop_placed_resources`]).
 pub fn placed_as_groups(d: &mut Document) {
     with_brush_art(d, |d| {
         if d.has_placed() {
-            *d = d.with_placed_art().into_owned();
+            *d = d.with_editable_placed_art().into_owned();
             d.placed_as_groups();
         } else {
             d.drop_placed_resources();
@@ -731,21 +732,17 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         validate_type = validate_type || matches!(&n.kind, vectorcraft_doc::NodeKind::Text(_)) || extras.graph.is_some() || extras.mask.is_some();
         validate_tags = validate_tags || extras.mask.is_some() || extras.attrs.as_deref().is_some_and(|attrs| !attrs.tags.is_empty());
     });
-    // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
-    // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
+    // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents, paragraph
+    // spacing and tab stops, its ruby ranges, and the superscript, subscript and small caps
+    // proportions of the type, the graph labels and the character styles, each within its range
+    // (after the depth limit: the walk recurses).
     if validate_type {
         #[cfg(test)]
         tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
-        doc.keep_type_values_in_range();
+        doc.keep_values_in_range();
     }
     doc.dimensions = dimensions;
     doc.connectors = connectors;
-    // Untrusted: ruby ranges over the type's text, clamped to it (after the depth limit too).
-    if validate_type {
-        #[cfg(test)]
-        tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
-        doc.fix_ruby();
-    }
     // Untrusted: at most 64 tags an object, each name and value at most 64 KiB, with distinct ids
     // (after the depth limit too).
     if validate_tags {
@@ -755,14 +752,6 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     }
     // Untrusted: the raster effects resolution, within 1 to 2400 ppi (72 when it isn't finite).
     doc.raster_effects_ppi = Some(doc.raster_effects_ppi).filter(|v| v.is_finite()).unwrap_or(72.0).clamp(1.0, 2400.0);
-    // Untrusted: the superscript, subscript and small caps proportions of the type, the graph
-    // labels and the character styles, within the ranges `document.setup` takes (after the depth
-    // limit: the walk recurses).
-    if validate_type {
-        #[cfg(test)]
-        tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
-        doc.keep_scripts_in_range();
-    }
     // The conversions above bring an older document to today's version.
     doc.version = doc.version.max(vectorcraft_doc::FORMAT_VERSION);
     let profiles = f
@@ -1292,7 +1281,7 @@ mod tests {
     fn load_with_type_checks(doc: &Document) -> Document {
         TYPE_VALIDATION_PASSES.with(|n| n.set(0));
         let loaded = load(&save_file(doc)).unwrap();
-        assert_eq!(TYPE_VALIDATION_PASSES.with(std::cell::Cell::get), 3);
+        assert_eq!(TYPE_VALIDATION_PASSES.with(std::cell::Cell::get), 1);
         loaded
     }
 
