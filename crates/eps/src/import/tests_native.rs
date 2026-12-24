@@ -6531,6 +6531,27 @@ fn an_object_the_page_doesnt_draw_makes_the_file_come_in_as_its_page() {
     assert!(r.warnings.iter().any(|w| w.contains("layers weren't read") && w.contains("differs from the page's")), "{:?}", r.warnings);
 }
 
+/// An RGB file saved with its page in CMYK opens from its layers, in RGB, when they draw as the page
+/// with their transparency blended in inks: a green screened over a gray of black ink leaves no ink
+/// there. A note says that the document draws in screen colors. A page with a color that neither way
+/// of blending gives still takes the page's art.
+#[test]
+fn an_rgb_file_with_its_page_blended_in_cmyk_opens_from_its_layers() {
+    let gray = "0 0 0 0.6 k\n0 0 m\n100 0 L\n100 100 L\n0 100 L\nf";
+    let green = "2 1 0 0 0 Xy\n1 0 1 0 k\n20 20 m\n80 20 L\n80 80 L\n20 80 L\nf\n0 1 0 0 0 Xy";
+    let art = native(&layer("Art", true, &format!("{gray}\n{green}"))).replace("%AI5_NumLayers", "%AI9_ColorModel: 1\n%AI5_NumLayers");
+    let page = |middle: &str| format!("0 0 0 0.6 setcmykcolor 0 0 100 100 rectfill {middle} setcmykcolor 20 20 60 60 rectfill");
+    let r = import(&eps(&page("0 0 0 0"), &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(r.document.color_mode, vectorcraft_doc::ColorMode::Rgb);
+    let blends: Vec<_> = r.document.layers[0].children().unwrap().iter().map(|n| n.blend).collect();
+    assert_eq!(blends, [vectorcraft_color::BlendMode::Normal, vectorcraft_color::BlendMode::Screen]);
+    let [note] = &r.warnings[..] else { panic!("{:?}", r.warnings) };
+    assert!(note.starts_with("the file's own page is in CMYK, and the document opens in RGB") && !crate::is_loss(note), "{note}");
+    let r = import(&eps(&page("0 1 0 0.5"), &art)).unwrap();
+    assert!(r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
 /// The page sets "Hi there" in pieces, and the layers lay the line out again as one: the page and
 /// the layers differ only where the type is.
 fn page_in_pieces_and_layers(art: &str) -> Vec<u8> {

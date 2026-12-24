@@ -54,6 +54,9 @@ pub(crate) use load::{
     MAX_RASTER_ALLOC, file_clipped, has_dcs_identity, image_clip, pixels_png, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps,
     preview_with_clip, preview_with_dcs_key, preview_with_metadata, reflow_threads_keeping_file_fonts, size_note,
 };
+#[cfg(any(test, all(feature = "avif", not(target_arch = "wasm32"))))]
+mod avifbox;
+mod avifread;
 mod heifread;
 pub mod hpgl;
 mod jp2read;
@@ -96,7 +99,7 @@ pub use encode::{
 pub(crate) use encode::{anti_alias, background, with_single_artboard};
 pub(crate) use export::{EXPORT_PARAMS, HiddenArtwork, export_crop, isolated};
 pub use export::{expand_export_presets, export_doc, export_source, for_format, selection_doc, unused_option_notes};
-pub(crate) use export::{include_artboard_fill, rasterize_band_fallback_over, uncut_strokes_warning_over};
+pub(crate) use export::{include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over, uncut_strokes_warning_over};
 pub(crate) use load::decode_native_file;
 use load::err;
 pub(crate) use load::import_svg;
@@ -320,6 +323,8 @@ mod tests_psdread;
 #[cfg(test)]
 mod tests_psdslices;
 
+#[cfg(test)]
+mod tests_avifread;
 #[cfg(test)]
 mod tests_heifread;
 #[cfg(test)]
