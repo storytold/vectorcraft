@@ -1492,7 +1492,7 @@ mod tests {
 
         let large_presets = zoom_presets(None, None, CanvasKind::Standard, true);
         let large_labels: Vec<String> = large_presets.iter().filter(|e| e.is_item()).map(|e| e.label().as_str().to_owned()).collect();
-        assert_eq!(large_labels.iter().rev().take(3).rev().map(String::as_str).collect::<Vec<_>>(), ["0.31%", "Fit on Screen", "Fit All"]);
+        assert_eq!(large_labels.iter().rev().take(3).rev().map(String::as_str).collect::<Vec<_>>(), ["0.313%", "Fit on Screen", "Fit All"]);
     }
 
     /// With Display Print Size on, 100% is more or less than one screen point per document point, so the stops at

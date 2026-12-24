@@ -1679,8 +1679,9 @@ mod tests {
         let g = d.ruler_guide(canvas).unwrap();
         assert!(!g.vertical && g.slant().is_some_and(|a| close(a, 30.0)) && g.offset(center).abs() < 1e-9, "{g:?}");
         assert_eq!(d.guide_span(&g), None, "a canvas guide runs edge to edge");
-        let far = g.point_at(1e5);
+        let far = g.point_at(1000.0);
         assert!(d.guide_passes(&g, far, 0.5) && g.offset(far).abs() < 1e-6, "it runs past the artboards");
+        assert!(!d.guide_passes(&g, g.point_at(1e5), 0.5), "it stops at the drawing area");
         let b = d.ruler_guide(on_board).unwrap();
         let (lo, hi) = d.guide_span(&b).unwrap();
         let r = d.artboards[0].rect;

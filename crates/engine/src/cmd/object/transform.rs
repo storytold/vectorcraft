@@ -490,12 +490,20 @@ pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affi
 
 /// Returns the subset of `ids` whose nodes currently do not fall completely outside `doc.drawing_area()`.
 pub(crate) fn on_drawing_area(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
-    if doc.canvas.is_infinite() {
+    if doc.canvas.is_infinite() || ids.is_empty() {
         return Vec::new();
     }
     let da = doc.drawing_area();
     let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
-    ids.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| !Document::node_falls_off_rect(n, da, symbols.as_ref()))).collect()
+    if ids.len() == 1 {
+        let id = ids[0];
+        return doc.node(id).is_some_and(|n| !Document::node_falls_off_rect(n, da, symbols.as_ref())).then_some(id).into_iter().collect();
+    }
+    let paths = doc.index_paths(ids.iter().copied());
+    ids.iter()
+        .copied()
+        .filter(|id| paths.get(id).and_then(|p| node_arc(doc, p)).is_some_and(|n| !Document::node_falls_off_rect(&n, da, symbols.as_ref())))
+        .collect()
 }
 
 /// Rejects an edit when any node that started on the drawing area (`before`) now falls completely outside it.
@@ -505,9 +513,18 @@ pub(crate) fn ensure_stayed_on_drawing_area(doc: &Document, before: &[NodeId]) -
     }
     let da = doc.drawing_area();
     let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
-    for id in before {
-        if let Some(n) = doc.node(*id)
+    if before.len() == 1 {
+        if let Some(n) = doc.node(before[0])
             && Document::node_falls_off_rect(n, da, symbols.as_ref())
+        {
+            return Err(crate::EngineError::Other(crate::OFF_DRAWING_AREA_ERR.into()));
+        }
+        return Ok(());
+    }
+    let paths = doc.index_paths(before.iter().copied());
+    for id in before {
+        if let Some(n) = paths.get(id).and_then(|p| node_arc(doc, p))
+            && Document::node_falls_off_rect(&n, da, symbols.as_ref())
         {
             return Err(crate::EngineError::Other(crate::OFF_DRAWING_AREA_ERR.into()));
         }
