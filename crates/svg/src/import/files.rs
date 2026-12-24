@@ -18,7 +18,8 @@
 //! and the resolver decodes the URL once, the first time a key comes, within what the data URLs
 //! may decode to together ([`MAX_DATA_URL_BYTES`]); every later use of it gets the same image.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,8 @@ use vectorcraft_doc::LinkInfo;
 use vectorcraft_doc::links::missing_placeholder;
 
 use super::circles::{Images, Usage};
+use super::convert::clip_path_ids;
+use super::prepass::mixing_in_image;
 use super::{Edits, budget, circles, depth, href, variables};
 use crate::{ImportOptions, MAX_ELEMENT_DEPTH, MAX_SVGZ, SvgError};
 
@@ -107,6 +110,9 @@ pub(in crate::import) struct Files {
     /// Why an SVG image refused the whole SVG: what usvg would make of it is past [`budget`]'s
     /// limits. The first one.
     refused: Mutex<Option<SvgError>>,
+    /// What the import has to know of each SVG image shown, by where its tree keeps the root's children:
+    /// the tree itself moves, into the tree of the SVG around it.
+    groups: Mutex<HashMap<usize, Groups>>,
     /// The warnings about the custom properties of SVG images ([`variables`]).
     variables: Mutex<Vec<String>>,
 }
@@ -621,15 +627,6 @@ impl Files {
         self.images.lock().map(|mut i| std::mem::replace(&mut *i, images)).unwrap_or_default()
     }
 
-    /// `images`, by the keys of their hrefs where [`Files::take_data_urls`] gave them one.
-    fn by_key(&self, mut images: Images) -> Images {
-        if let Ok(data) = self.data.lock() {
-            let key = |href: String| data.numbers.get(href.as_str()).map(|n| format!("{DATA_URL_KEY}{n}")).unwrap_or(href);
-            images.by_href = images.by_href.into_iter().map(|(href, usage)| (key(href), usage)).collect();
-        }
-        images
-    }
-
     /// Notes that usvg asks for the image `href`.
     fn ask(&self, href: &str) {
         let usage = self.images.lock().ok().map(|mut i| i.ask(href));
@@ -837,6 +834,11 @@ impl Files {
         tree
     }
 
+    /// The groups of SVG image `tree`.
+    pub(in crate::import) fn groups(&self, tree: &usvg::Tree) -> Groups {
+        self.groups.lock().ok().and_then(|all| all.get(&children_at(tree)).cloned()).unwrap_or_default()
+    }
+
     /// [`Files::svg`]'s image once it is counted.
     fn svg_tree(&self, text: &str, file: Option<Arc<SvgFile>>, opts: &usvg::Options) -> Option<ImageKind> {
         // The SVG holding it is refused already: no more images are read.
@@ -892,9 +894,26 @@ impl Files {
         let Some(height) = depth::height(&xml, left) else { return leave_out(&self.too_deep, true) };
         // usvg's parser would overflow on it, as on the SVG holding it (`import`).
         super::convolve_matrices_ok(&xml).ok()?;
-        let Some(reuse) = circles::measure(&xml) else { return leave_out(&self.endless, true) };
+        let mut edits = Edits::default();
+        let groups = Groups { mixing: mixing_in_image(text, &xml, &mut edits)?, clip_paths: clip_path_ids(&xml) };
+        self.take_data_urls(&xml, &mut edits);
+        super::server_transform::write_inherited(text, &xml, &mut edits);
+        let keyed = edits.apply(text);
+        // What the edits add counts as text read. They leave the elements and styles measured above.
+        let read = self.svg_text.load(Ordering::Relaxed).saturating_add(keyed.len().saturating_sub(text.len()) as u64);
+        if read > MAX_NESTED_SVG_TEXT {
+            return leave_out(&self.too_much_svg_read, true);
+        }
+        self.svg_text.store(read, Ordering::Relaxed);
+        // In the text usvg gets: the edits can write what a style sheet gives where usvg drops the rule.
+        let edited = match &keyed {
+            Cow::Owned(edited) => Some(super::parse(edited).ok()?),
+            Cow::Borrowed(_) => None,
+        };
+        let Some(reuse) = circles::measure(edited.as_ref().unwrap_or(&xml)) else { return leave_out(&self.endless, true) };
         let usage = self.asked.lock().ok().and_then(|a| *a).unwrap_or(Usage::ONCE);
-        let all = spent.add(cost).add(reuse.cost(cost.elements, usage));
+        let around = self.within.lock().map_or(0, |w| w.len()) as u64 + 1;
+        let all = spent.add(cost).add(reuse.cost(cost.elements, usage).inside(around));
         match all.conversions_within(vectorcraft_render::installed_memory()) {
             Ok(all) => self.set_spent(all),
             Err(e) => {
@@ -902,10 +921,7 @@ impl Files {
                 return None;
             }
         }
-        let mut edits = Edits::default();
-        self.take_data_urls(&xml, &mut edits);
-        let inside = self.by_key(reuse.into_images(usage));
-        let keyed = edits.apply(text);
+        let inside = reuse.into_images(usage);
         self.depth.store(used + height, Ordering::Relaxed);
         let within = self.within.lock().ok().map(|mut w| w.push(file)).is_some();
         // usvg's `Tree::from_data_nested`, except that hrefs to files go to the resolver.
@@ -939,8 +955,25 @@ impl Files {
             return None;
         };
         self.note_text(text);
+        if let Ok(mut all) = self.groups.lock() {
+            all.insert(children_at(&tree), groups);
+        }
         Some(ImageKind::SVG(tree))
     }
+}
+
+/// Which groups of an SVG image SVG isolates ([`Importer::isolates`](super::Importer::isolates)).
+#[derive(Clone, Default)]
+pub(in crate::import) struct Groups {
+    /// The ids of the clip paths of those export marked as not isolated.
+    pub(in crate::import) mixing: HashSet<String>,
+    /// The ids of its own clip paths.
+    pub(in crate::import) clip_paths: HashSet<String>,
+}
+
+/// Where the children of the root of `tree` are.
+fn children_at(tree: &usvg::Tree) -> usize {
+    tree.root().children().as_ptr() as usize
 }
 
 /// How usvg holds a raster of `format`, for the formats it reads.
@@ -1613,6 +1646,63 @@ mod tests {
                 MAX_NESTED_SVG_TEXT >> 20
             )]
         );
+    }
+
+    /// What an SVG image uses is followed in the text usvg reads: with a group marked as not isolated
+    /// ([`crate::export::MIXES`]), the rules after a comment in the style sheet, which usvg doesn't read
+    /// there, go in the `style`s of the elements they match.
+    #[test]
+    fn masks_written_in_svg_images_count_at_each_use() {
+        let converted = |mark: &str| {
+            let sheet = "g{fill:red}<!-- -->rect{mask:url(#m)!important}";
+            let rects = r#"<rect width="1" height="1"/>"#.repeat(3);
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><style>{sheet}</style><mask id="m"><circle r="1"/></mask><g{mark}>{rects}</g></svg>"#
+            );
+            let files = Files::default();
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            assert!(matches!(kind, Some(ImageKind::SVG(_))));
+            files.spent().converted
+        };
+        assert_eq!(converted(""), 0);
+        // The mask and its circle, twice more.
+        assert_eq!(converted(&format!(r#" {}="true""#, crate::export::MIXES)), 2 * 2);
+    }
+
+    /// What usvg reads at each use in an SVG image counts once for each SVG around the image.
+    #[test]
+    fn reads_in_svg_images_count_for_each_svg_around_them() {
+        let read = |around: usize| {
+            let shapes = r##"<circle r="1" mask="url(#m)"/>"##.repeat(2);
+            let mut svg = doc(&format!(r#"<mask id="m" maskUnits="userSpaceOnUse" width="1" height="1"><circle r="1"/></mask>{shapes}"#));
+            for _ in 1..around {
+                svg = doc(&format!(r#"<image href="{}" width="1" height="1"/>"#, data("image/svg+xml", svg.as_bytes())));
+            }
+            let files = Files::default();
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            assert!(matches!(kind, Some(ImageKind::SVG(_))));
+            assert_eq!(files.svg_images.load(Ordering::Relaxed), around);
+            files.spent().walked
+        };
+        // The mask and its circle, for each of the two shapes.
+        assert_eq!(read(1), 2 * 2);
+        assert_eq!(read(3), 3 * read(1));
+    }
+
+    /// The transforms written for linked gradients ([`super::super::server_transform`]) count toward
+    /// the text cap.
+    #[test]
+    fn what_is_written_in_svg_images_counts_toward_the_text_cap() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><linearGradient id="a" gradientTransform="scale(2)"/><linearGradient href="#a"/><rect width="1" height="1"/></svg>"##;
+        for (room, shown) in [(1000, true), (0, false)] {
+            let files = Files::default();
+            files.svg_text.store(MAX_NESTED_SVG_TEXT - svg.len() as u64 - room, Ordering::Relaxed);
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+            assert_eq!(matches!(kind, Some(ImageKind::SVG(_))), shown, "{room}");
+            assert_eq!(files.left_out().is_empty(), shown, "{room}");
+            // The elements of an image left out leave room for others.
+            assert_eq!(files.spent().elements > 0, shown, "{room}");
+        }
     }
 
     /// SVG import's pixels through craft-image-codecs (#778) are those the image crate decoded:

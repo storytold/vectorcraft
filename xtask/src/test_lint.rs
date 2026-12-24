@@ -198,8 +198,12 @@
 //!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
 //! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
 //!   a texture ([`dropped_frame`]).
+//! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
+//!   it ([`held_wait`]).
 //! - `written-id`: an object looked up by an id the test wrote out, in a document that can give the id
 //!   to another object ([`written_id`]).
+//! - `empty-maximum`: an upper bound on the maximum of a collection that can be empty, which the start
+//!   value of the maximum passes ([`empty_maximum`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -237,6 +241,7 @@ mod default_swatch;
 mod document_date;
 mod dropped_frame;
 mod dropped_parse;
+mod empty_maximum;
 mod export_date;
 mod fitted_bounds;
 mod fixed_bytes;
@@ -244,6 +249,7 @@ mod flow;
 mod font_scan;
 mod font_skip;
 mod font_version;
+mod held_wait;
 mod link_time;
 mod memo;
 mod message_borrow;
@@ -362,11 +368,13 @@ pub enum Rule {
     DroppedParse,
     MessageBorrow,
     DroppedFrame,
+    HeldWait,
     WrittenId,
+    EmptyMaximum,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 52] = [
+    pub const ALL: [Rule; 54] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -418,7 +426,9 @@ impl Rule {
         Rule::DroppedParse,
         Rule::MessageBorrow,
         Rule::DroppedFrame,
+        Rule::HeldWait,
         Rule::WrittenId,
+        Rule::EmptyMaximum,
     ];
 
     pub fn id(self) -> &'static str {
@@ -474,7 +484,9 @@ impl Rule {
             Rule::DroppedParse => "dropped-parse",
             Rule::MessageBorrow => "message-borrow",
             Rule::DroppedFrame => "dropped-frame",
+            Rule::HeldWait => "held-wait",
             Rule::WrittenId => "written-id",
+            Rule::EmptyMaximum => "empty-maximum",
         }
     }
 
@@ -587,8 +599,14 @@ impl Rule {
             Rule::DroppedFrame => {
                 "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
             }
+            Rule::HeldWait => {
+                "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
+            }
             Rule::WrittenId => {
                 "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
+            }
+            Rule::EmptyMaximum => {
+                "also assert the number of entries, or that there are some: the maximum of an empty collection is the start value of the `fold`"
             }
         }
     }
@@ -2971,7 +2989,9 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(dropped_parse::hits(&file));
     hits.extend(message_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
+    hits.extend(held_wait::hits(&file));
     hits.extend(written_id::hits(&file));
+    hits.extend(empty_maximum::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };

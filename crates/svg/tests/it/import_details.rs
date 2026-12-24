@@ -1014,6 +1014,19 @@ fn an_svg_image_in_a_pattern_counts_at_each_use() {
     assert!(rects(&d) >= 3500, "{}", rects(&d));
 }
 
+/// A pattern that shows nothing is read once, however many objects it fills: read for each of
+/// them, the SVG image in it would pass the most SVG images an import reads.
+#[test]
+fn a_pattern_without_art_is_read_once() {
+    let hidden = image_of("image/svg+xml", &svg(r#"<rect width="9" height="9" visibility="hidden"/>"#));
+    let uses = MAX_NESTED_SVG_IMAGES + 1;
+    let filled = r#"<rect width="60" height="60" fill="url(#p)" stroke="red"/>"#.repeat(uses);
+    let body = format!(r#"<pattern id="p" width="20" height="10" patternUnits="userSpaceOnUse">{hidden}</pattern>{filled}"#);
+    let (d, _) = import_with(&svg(&body), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), uses);
+    assert!(d.patterns.is_empty());
+}
+
 /// A mask many objects use is read for each of them, whether usvg keeps it or not.
 #[test]
 fn a_mask_used_many_times_masks_each_object() {

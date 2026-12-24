@@ -330,6 +330,9 @@ pub(crate) struct Cost {
     pub(crate) converted: u64,
     /// The elements read in them, at each use.
     pub(crate) walked: u64,
+    /// The elements read searching the SVG for resources that use themselves, before anything is
+    /// converted.
+    pub(crate) searched: u64,
     /// The patterns, gradients, clip paths, masks and filters usvg lists, which count as elements
     /// read once all are known.
     pub(crate) listed: Listed,
@@ -345,6 +348,7 @@ impl Cost {
             rule_tests: MAX_RULE_TESTS,
             converted: MAX_CONVERTED,
             walked: MAX_WALKED,
+            searched: MAX_WALKED,
             listed: Listed::MOST,
         }
     }
@@ -357,6 +361,7 @@ impl Cost {
             rule_tests: self.rule_tests.saturating_add(other.rule_tests),
             converted: self.converted.saturating_add(other.converted),
             walked: self.walked.saturating_add(other.walked),
+            searched: self.searched.saturating_add(other.searched),
             listed: self.listed.with(other.listed),
         }
     }
@@ -370,8 +375,15 @@ impl Cost {
             rule_tests: self.rule_tests.saturating_sub(spent.rule_tests),
             converted: self.converted.saturating_sub(spent.converted),
             walked: self.walked.saturating_sub(spent.walked),
+            searched: self.searched.saturating_sub(spent.searched),
             listed: self.listed,
         }
+    }
+
+    /// `self`, of an SVG image in `svgs` SVGs, one inside the other: usvg goes over the resources in
+    /// the tree of each of them too, to list them.
+    pub(super) fn inside(self, svgs: u64) -> Cost {
+        Cost { walked: self.walked.saturating_mul(svgs), listed: self.listed.inside(svgs), ..self }
     }
 
     /// `self`, all that was spent, when what usvg makes of patterns, masks, clip paths, filters and
@@ -381,7 +393,7 @@ impl Cost {
         if self.converted > MAX_CONVERTED {
             return Err(SvgError::TooLarge(MAX_CONVERTED as usize));
         }
-        if self.walked.saturating_add(self.listed.compared()) > MAX_WALKED {
+        if self.walked.saturating_add(self.searched).saturating_add(self.listed.compared()) > MAX_WALKED {
             return Err(SvgError::TooLarge(MAX_WALKED as usize));
         }
         match memory.filter(|&m| m > 0) {
@@ -736,6 +748,7 @@ mod tests {
         rule_tests: u64::MAX,
         converted: u64::MAX,
         walked: u64::MAX,
+        searched: u64::MAX,
         listed: Listed::MOST,
     };
 
