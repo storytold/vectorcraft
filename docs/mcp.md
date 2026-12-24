@@ -18678,12 +18678,16 @@ documents every field:
   written as `All Spot` or `None Spot`, with a number after it when a spot swatch has that name. Overprints are always
   kept, so an overprinting process color is painted only in the inks it uses; paper white set to overprint puts no
   ink down, or knocks out with Document Setup's Discard White Overprint, while a tint above 0% of a spot swatch whose
-  color is white prints in its spot ink and still overprints. The rest is VectorCraft's own rule. The
+  color is white prints in its spot ink and still overprints. When `spotsToProcess` or that ink's
+  `convertToProcess` converts it, it is a process color, so the rule for paper white applies to it. The rest is
+  VectorCraft's own rule. The
   request's entries other than `Separations` are from LanguageLevel 3 and a Level 2 device can lack them, so at Level 2 a
   note says that the device might separate the inks set not to print too. PDF output has no such request: it prints the
-  composite page, with a note, and converts brush art as it does the other art. A freeform or contour gradient set to
-  overprint knocks out the process inks below it, and the spot plates of a placed DCS file print in process colors, each
-  with a warning. `print.preview` and `file.print` count one page a sheet.
+  composite page, with a note, and converts brush art as it does the other art. Without `color.preserveNumbers` it
+  separates CMYK images that carry no profile, or the page's own, again too. A placed DCS file keeps the amounts of its
+  plates, the images of an opacity mask keep their colors, and an image that carries another CMYK profile is converted
+  from it with or without `preserveNumbers`. A freeform or contour gradient set to overprint knocks out the process inks
+  below it, and the spot plates of a placed DCS file print in process colors, each with a warning. `print.preview` and `file.print` count one page a sheet.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,
   and its color prints on the Cyan, Magenta, Yellow and Black plates, while other spot inks keep their plates. The
   Print dialog's Document Ink Options list shows an icon before each spot ink's name, and a click on it switches that

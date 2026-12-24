@@ -233,6 +233,10 @@ impl Exporter<'_> {
         if !interpolate && self.interpolate {
             cache.push_str("\u{0}pixelated");
         }
+        let keep_inks = self.keeps_mask_inks();
+        if keep_inks {
+            cache.push_str("\u{0}mask art");
+        }
         if let Some(i) = self.images.get(&cache) {
             return i.clone();
         }
@@ -253,7 +257,7 @@ impl Exporter<'_> {
                 !cmyk_image && self.convert && doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !crate::images::is_grey(&blob.bytes);
             let to_cmyk = matches!(out.pixels(), Some(crate::output::Pixels::Cmyk(_)));
             let r = if cmyk_image {
-                out.recode_cmyk_image(blob, size, c, interpolate, None)
+                out.recode_cmyk_image(blob, size, c, interpolate, None, keep_inks)
             } else {
                 crate::images::recode(
                     &blob.bytes,
@@ -311,6 +315,12 @@ impl Exporter<'_> {
         img
     }
 
+    /// Whether opacity mask art is being written whose CMYK images are not separated again as those
+    /// of the page are ([`crate::output::ColorOut::separate_images`]): masks keep their source colors.
+    fn keeps_mask_inks(&self) -> bool {
+        self.image_left_out.is_some() && self.out.separates_cmyk_images()
+    }
+
     /// CMYK image `im` with the alpha of its opacity mask `m`, when the mask is a greyscale image
     /// on the image's own pixel grid (an image's soft mask as it opens): the alpha is written as the
     /// image's soft mask, as an RGBA image's is, rather than as a luminosity soft mask over it,
@@ -349,6 +359,10 @@ impl Exporter<'_> {
         if !interpolate && self.interpolate {
             cache.push_str("\u{0}pixelated");
         }
+        let keep_inks = self.keeps_mask_inks();
+        if keep_inks {
+            cache.push_str("\u{0}mask art");
+        }
         if let Some(i) = self.images.get(&cache) {
             if i.is_none() || !retain_alpha {
                 return i.clone().map(|i| (i, None));
@@ -373,7 +387,7 @@ impl Exporter<'_> {
                     *a = ((u32::from(*a) * u32::from(s) + 127) / 255) as u8;
                 }
             }
-            let r = self.out.recode_cmyk_image(blob, size, self.compression, interpolate, Some(alpha));
+            let r = self.out.recode_cmyk_image(blob, size, self.compression, interpolate, Some(alpha), keep_inks);
             for w in [r.warning, r.note].into_iter().flatten().filter(|_| r.image.is_some()) {
                 self.warn(w);
             }

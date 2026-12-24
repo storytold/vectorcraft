@@ -641,6 +641,89 @@ fn a_dcs_image_converts_only_the_spot_ink_chosen() {
     assert_eq!(get("Spot Orange"), Some(vec![128, 0]));
 }
 
+/// The composite PDF page of In-RIP Separations: without Preserve CMYK Numbers an untagged CMYK
+/// image and one in the page's own profile take the inks that a fill of their color takes, while an
+/// image that holds the plates of its file keeps its numbers.
+#[test]
+fn an_in_rip_pdf_page_separates_an_untagged_cmyk_image_as_it_does_a_fill() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    // Solid cyan, magenta and yellow without black, part of which separates into black.
+    let ink = [255u8, 255, 255, 0];
+    let settings = |preserve: bool, intent: &str| -> PrintSettings {
+        let color = json!({"profile": GENERIC_CMYK, "preserveNumbers": preserve, "intent": intent});
+        serde_json::from_value(json!({"color": color, "output": {"mode": "inRipSeparations"}})).unwrap()
+    };
+    let printed = |blob: ImageBlob, preserve: bool, intent: &str| {
+        let report = print(&image_doc(blob, 2, 1), &PrintOptions { settings: settings(preserve, intent), ..Default::default() }).unwrap();
+        let back = import(&report.bytes).unwrap();
+        let images = all_images(&back);
+        assert_eq!(images.len(), 1);
+        images[0].cmyk().unwrap().data
+    };
+    let filled = |preserve: bool, intent: &str| {
+        let mut d = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        let paint = Paint::solid(Color::cmyk(1.0, 1.0, 1.0, 0.0));
+        let square = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+        let n = Node::path(d.alloc_id(), square, Appearance::basic(paint, Paint::None, 0.0));
+        let n_id = n.id;
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let job = plan(&d, &PrintOptions { settings: settings(preserve, intent), ..Default::default() }).unwrap();
+        let Some(Color::Cmyk { c, m, y, k }) = job.doc.node(n_id).unwrap().appearance.fill_paint().color() else { panic!("a CMYK fill") };
+        flat([c, m, y, k].map(|v| (v * 255.0).round() as u8), 2)
+    };
+    let untagged = || ImageBlob::cmyk_tiff(&Inks::new(2, 1, flat(ink, 2)).unwrap()).unwrap();
+    for intent in ["relativeColorimetric", "perceptual"] {
+        assert_eq!((printed(untagged(), true, intent), filled(true, intent)), (flat(ink, 2), flat(ink, 2)), "{intent}: the numbers are kept");
+        let want = filled(false, intent);
+        assert!(want[3] > 0, "{intent}: the fill is separated again: {want:?}");
+        let got = printed(untagged(), false, intent);
+        assert!(close(&got, &want, 1), "{intent}: {got:?} vs {want:?}");
+    }
+    let own = cmyk_tiff_with(ink, 2, 1, &cms::icc_bytes(GENERIC_CMYK).unwrap());
+    let got = printed(own, false, "relativeColorimetric");
+    let want = filled(false, "relativeColorimetric");
+    assert!(close(&got, &want, 1), "in the page's own profile: {got:?} vs {want:?}");
+    let plate = |name: &str| InkPlate { name: name.into(), cmyk: [0.0; 4], data: vec![255; 2] };
+    let dcs = Separated::new(2, 1, ["Cyan", "Magenta", "Yellow"].map(plate).to_vec()).unwrap();
+    let dcs = ImageBlob::separated_tiff(&dcs, None, &[]).unwrap();
+    assert_eq!(printed(dcs, false, "relativeColorimetric"), flat(ink, 2), "its file's plates");
+}
+
+/// The CMYK images of an opacity mask keep their ink amounts on the composite PDF page of In-RIP
+/// Separations, although the same image on the page is separated again: other amounts would hide
+/// other parts of the masked object.
+#[test]
+fn an_in_rip_pdf_page_keeps_the_inks_of_an_opacity_mask_image() {
+    let ink = [255u8, 255, 255, 0];
+    let mut d = image_doc(ImageBlob::cmyk_tiff(&Inks::new(2, 1, flat(ink, 2)).unwrap()).unwrap(), 2, 1);
+    let NodeKind::Layer { children, .. } = &d.layers[0].kind else { panic!("a layer") };
+    let image = children[0].kind.clone();
+    let art = Node::new(d.alloc_id(), image);
+    let paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 15.0));
+    let mask = vectorcraft_doc::OpacityMask::new(art, true);
+    let n = Node::path(d.alloc_id(), square, Appearance::basic(paint, Paint::None, 0.0)).with_mask(Some(Box::new(mask)));
+    d.insert(d.default_layer(), 1, n).unwrap();
+    let color = json!({"profile": GENERIC_CMYK, "preserveNumbers": false});
+    let settings: PrintSettings = serde_json::from_value(json!({"color": color, "output": {"mode": "inRipSeparations"}})).unwrap();
+    let report = print(&d, &PrintOptions { settings, ..Default::default() }).unwrap();
+    let file = Pdf::new(Arc::new(report.bytes)).unwrap();
+    let mut images: Vec<Vec<u8>> = file
+        .objects()
+        .into_iter()
+        .filter_map(|o| match o {
+            Object::Stream(s) if s.dict().get::<Name<'_>>(b"Subtype").is_some_and(|n| n.as_ref() == b"Image") => {
+                Some(s.decoded().unwrap().into_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 2, "one on the page and one in the mask");
+    images.retain(|data| *data != flat(ink, 2));
+    assert_eq!(images.len(), 1, "the mask's keeps its amounts");
+    assert!(images[0][3] > 0, "the page's is separated again: {:?}", images[0]);
+}
+
 #[test]
 fn the_output_settings_convert_cmyk_images_and_compression_recompresses_them_in_cmyk() {
     let ink = [0u8, 102, 255, 0];

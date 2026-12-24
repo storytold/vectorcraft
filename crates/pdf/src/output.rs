@@ -161,6 +161,11 @@ pub(crate) struct ColorOut {
     tagged_pixels: OnceLock<Option<Pixels>>,
     /// The CMYK image transform, built when the first CMYK image needs it.
     cmyk_pixels: OnceLock<Option<CmykPixels>>,
+    /// CMYK images without a profile, or with the destination's, are separated again although CMYK
+    /// numbers are kept ([`Self::separate_images`]).
+    separates_cmyk_images: bool,
+    /// The transform of those images ([`Self::separated_cmyk_pixels`]).
+    separated_cmyk_pixels: OnceLock<Option<CmykPixels>>,
     /// What the CMYK profiles that images carry make of their inks, for a CMYK destination whose
     /// numbers are kept ([`Self::recode_cmyk_image`]). Each result is made on demand.
     own_cmyk_pixels: ByProfile<OwnCmyk>,
@@ -214,6 +219,8 @@ impl Default for ColorOut {
             pixels: OnceLock::new(),
             tagged_pixels: OnceLock::new(),
             cmyk_pixels: OnceLock::new(),
+            separates_cmyk_images: false,
+            separated_cmyk_pixels: OnceLock::new(),
             own_cmyk_pixels: Mutex::default(),
             intent_press: Mutex::default(),
             intent,
@@ -558,9 +565,26 @@ impl ColorOut {
             .as_ref()
     }
 
+    /// Convert images as a separations job does whose other colors are in its inks already: with its
+    /// intent, and with `cmyk` (no Preserve CMYK Numbers) CMYK images without a profile, or with the
+    /// destination's, too.
+    pub(crate) fn separate_images(&mut self, intent: Intent, cmyk: bool) {
+        self.intent = intent;
+        self.separates_cmyk_images = cmyk;
+    }
+
+    /// Whether CMYK images are separated again although CMYK numbers are kept
+    /// ([`Self::separate_images`]).
+    pub(crate) fn separates_cmyk_images(&self) -> bool {
+        self.separates_cmyk_images
+    }
+
     /// Recode both plain and masked CMYK images. When the destination keeps CMYK numbers, convert
-    /// images with a different embedded profile using the selected intent. A failed transform or
-    /// invalid profile keeps the samples and adds a warning if the image is written.
+    /// images with a different embedded profile using the selected intent, and separate the others
+    /// again after [`Self::separate_images`] asked for it, except those that hold the plates of
+    /// their file and, with `keep_inks`, those of opacity mask art. A failed transform or invalid
+    /// profile keeps the samples and adds a warning if the image is written. An image to convert
+    /// whose inks can't be read is left out ([`crate::images::Recoded::unconverted`]).
     pub(crate) fn recode_cmyk_image(
         &self,
         blob: &vectorcraft_doc::ImageBlob,
@@ -568,6 +592,7 @@ impl ColorOut {
         compression: &crate::CompressionSettings,
         interpolate: bool,
         alpha: Option<Vec<u8>>,
+        keep_inks: bool,
     ) -> crate::images::Recoded {
         use crate::images::{CmykTag, SourceProfiles};
         let preserve = self.dest.as_ref().filter(|d| d.keep && d.model == Model::Cmyk);
@@ -578,7 +603,9 @@ impl ColorOut {
             (Some(d), Some(icc)) => self.profile_cmyk_pixels(d, icc),
             _ => Ok(None),
         };
-        let cmyk = shared.or(own.as_ref().ok().and_then(Option::as_deref));
+        let separate = self.separates_cmyk_images && !keep_inks && own.is_ok() && !malformed && !blob.is_separated();
+        let separated = if separate { self.separated_cmyk_pixels() } else { None };
+        let cmyk = shared.or(own.as_ref().ok().and_then(Option::as_deref)).or(separated);
         let tag = self.cmyk_tag(icc.as_deref());
         let profile_lost = own.is_err() && matches!(tag, CmykTag::Profile(icc) if !supports_image_icc(self.compatibility, icc));
         let tag = if malformed || profile_lost { CmykTag::Removed } else { tag };
@@ -647,6 +674,19 @@ impl ColorOut {
                     [r, g, b, 0.0]
                 });
                 Some(CmykPixels { lut, cmyk })
+            })
+            .as_ref()
+    }
+
+    /// How ink amounts are separated again for the CMYK destination, from their appearance in its
+    /// profile, as a CMYK color of a separations job without Preserve CMYK Numbers is; `None`
+    /// without a CMYK destination.
+    fn separated_cmyk_pixels(&self) -> Option<&CmykPixels> {
+        self.separated_cmyk_pixels
+            .get_or_init(|| {
+                let d = self.dest.as_ref().filter(|d| d.model == Model::Cmyk)?;
+                let lut = CmykLut::build(|[c, m, y, k]| d.cms.lab_to_cmyk(d.cms.lab(&Color::Cmyk { c, m, y, k }), self.intent));
+                Some(CmykPixels { lut, cmyk: true })
             })
             .as_ref()
     }

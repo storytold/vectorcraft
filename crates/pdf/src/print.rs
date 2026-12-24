@@ -776,7 +776,8 @@ fn composite_overprints(doc: &mut Document, set: &PrintSettings) {
 /// their numbers with Preserve CMYK Numbers), overprints kept unless discarded or simulated. The
 /// page of [`OutputMode::InRip`] is in the CMYK numbers it separates into already
 /// ([`plates::in_rip_document`]): only its images are converted, to a CMYK profile, and its
-/// overprints are kept.
+/// overprints are kept. [`print_inner`] has its CMYK images separated again without Preserve CMYK
+/// Numbers.
 fn composite_pdf(set: &PrintSettings) -> (OutputSettings, AdvancedSettings) {
     let profile = set.color.profile.trim();
     if set.output.mode == OutputMode::InRip {
@@ -1214,6 +1215,11 @@ fn print_inner(
     let pdf = PdfSettings { compression, output, advanced, ..Default::default() };
     let mut w = Writer::new(doc, &pdf, &plan.title, plan.created, !separations && doc.color_mode == ColorMode::Cmyk)?;
     w.masked_pages = masked.clone();
+    if opts.settings.output.mode == OutputMode::InRip
+        && let Some(out) = Arc::get_mut(&mut w.out)
+    {
+        out.separate_images(opts.settings.color.intent, !opts.settings.color.preserve_numbers);
+    }
     // One exporter per ink (one for composite), each drawing its own document.
     let mut exporters: Vec<Exporter> =
         if separations { plan.plates.iter().map(|d| Exporter::new(d, &pdf)).collect() } else { vec![Exporter::new(doc, &pdf)] };
