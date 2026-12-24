@@ -26,6 +26,10 @@ const MAX_DEPTH: usize = 32;
 /// holding instances: past it, an estimate stands in ([`SymbolBoxes::effects_reach`]).
 const MAX_REACHES: usize = 4096;
 
+/// Most effect reaches one set of boxes measures without keeping them, inside another such measure,
+/// for the art of symbols holding instances ([`SymbolBoxes::measure_unkept_reach`]).
+const MAX_UNKEPT_REACHES: usize = 16_384;
+
 /// What an effect reach measures ([`SymbolBoxes::effects_reach`], [`SymbolBoxes::outline_reach`],
 /// [`SymbolBoxes::part_reach`]), and the name of the symbol it is measured for.
 type ReachKey = (&'static str, String);
@@ -213,6 +217,14 @@ pub struct SymbolBoxes<'a> {
     stroke_scaled: RefCell<HashMap<StrokeScaledPlacing, Option<Rect>>>,
     /// The most objects of symbol art [`Self::sliced_visual`] places: [`MAX_SYMBOL_NODES`].
     sliced_most: u64,
+    /// How many more objects of symbol art [`Self::place_for_reach`] can place, the art of opacity
+    /// masks included.
+    reach_left: Cell<u64>,
+    /// How many measures [`Self::measure_unkept_reach`] has run inside another one, for symbols
+    /// whose art holds instances.
+    unkept: Cell<usize>,
+    /// Whether such a measure is running.
+    in_unkept: Cell<bool>,
     /// The widths [`Self::measured_width`] has measured, by kind and symbol name.
     widths: RefCell<HashMap<(&'static str, String), Option<f64>>>,
     /// The boxes [`Self::outline_placement`] has measured, by the placement and whether layer
@@ -407,6 +419,9 @@ impl Document {
             sliced_placed: Cell::new(0),
             stroke_scaled: RefCell::default(),
             sliced_most: MAX_SYMBOL_NODES,
+            reach_left: Cell::new(MAX_SYMBOL_NODES),
+            unkept: Cell::new(0),
+            in_unkept: Cell::new(false),
             widths: RefCell::default(),
             outline_placements: RefCell::default(),
             consulted: RefCell::default(),
@@ -1334,6 +1349,38 @@ impl<'a> SymbolBoxes<'a> {
         let f = farthest.entry(key).or_insert(r);
         *f = f.max(r);
         r
+    }
+
+    /// Runs `measure` on the art of the symbol named `name` ([`Self::measure_art`]) for an effect
+    /// reach these boxes do not keep, such as that of an instance with overrides. Symbols whose art
+    /// holds instances can lie one inside the other, and each is measured again for every way down to
+    /// it, so the measures of these that run inside another one stop after [`MAX_UNKEPT_REACHES`]:
+    /// `None` past that limit, and when [`Self::measure_art`] is `None`.
+    pub fn measure_unkept_reach(&self, name: &str, measure: impl FnOnce(&Arc<Node>) -> f64) -> Option<f64> {
+        if self.depth(name)? == 0 {
+            return self.measure_art(name, measure);
+        }
+        let inside = self.in_unkept.get();
+        if inside {
+            let used = self.unkept.get();
+            if used >= MAX_UNKEPT_REACHES {
+                return None;
+            }
+            self.unkept.set(used + 1);
+        }
+        self.in_unkept.set(true);
+        let r = self.measure_art(name, measure);
+        self.in_unkept.set(inside);
+        r
+    }
+
+    /// Symbol art `art` placed through the 9-slice guides in `map` ([`NineSliceMap::place`]), to
+    /// measure how far its effects reach. `None` when the objects placed this way for these boxes
+    /// could pass [`MAX_SYMBOL_NODES`].
+    pub fn place_for_reach(&self, map: &NineSliceMap, art: &Node) -> Option<Node> {
+        let most = self.in_art(|| map.most_placed_with(art, self));
+        self.reach_left.set(self.reach_left.get().checked_sub(most)?);
+        Some(self.in_art(|| map.place_with(art, self)))
     }
 
     /// [`Self::part_reach`] of `key` with no transform, measured once for each symbol, also past
@@ -3164,6 +3211,23 @@ mod tests {
             assert!(s.symbol("Nowhere").is_none());
         }
         assert_eq!(read() - before, d.symbols.len());
+    }
+
+    #[test]
+    fn art_placed_for_reaches_shares_one_limit() {
+        // The guides cut a filled rectangle around them into one path, in the art's group.
+        let mut d = Document::new(200.0, 200.0);
+        let frame = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), 0.0);
+        symbol(&mut d, "Panel", vec![frame]);
+        d.set_symbol_nine_slice("Panel", Some(crate::SymbolNineSlice::default()));
+        let s = d.symbol_boxes();
+        let map = s.slice_map("Panel", Affine::scale_non_uniform(2.0, 1.0)).unwrap();
+        let art = &d.symbols[0].art;
+        s.reach_left.set(5);
+        assert_eq!(s.place_for_reach(&map, art).map(|n| n.count()), Some(2));
+        assert!(s.place_for_reach(&map, art).is_some());
+        assert!(s.place_for_reach(&map, art).is_none(), "2 objects do not fit in the 1 left");
+        assert_eq!(s.reach_left.get(), 1);
     }
 
     #[test]

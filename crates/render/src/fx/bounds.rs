@@ -2021,10 +2021,11 @@ fn art_type_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, bent: bool, bake
 
 /// How far `measure` finds that the effects in the art of symbol instance `n` reach, given that art
 /// as the linear part of the instance's transform places it, as in [`art_effects_reach`], or through
-/// the symbol's 9-slice guides when that reaches farther
-/// ([`vectorcraft_doc::Document::place_symbol_art`]). `symbols` keeps the reach of art without
-/// overrides as `kind` ([`SymbolBoxes::part_reach`]). 0 for art without effects and any other kind of
-/// object.
+/// the symbol's 9-slice guides when that reaches farther ([`SymbolBoxes::place_for_reach`]). `symbols`
+/// keeps the reach of art without overrides as `kind` ([`SymbolBoxes::part_reach`]). Past the limit of
+/// [`SymbolBoxes::measure_unkept_reach`], art with overrides takes that reach too, which leaves out
+/// what only its overrides show. Past the limit on placed objects the reach is estimated from the art
+/// as it is stored. 0 for art without effects and any other kind of object.
 fn placed_art_reach(symbols: &SymbolBoxes, n: &Node, kind: &'static str, measure: &dyn Fn(&Node) -> f64) -> f64 {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return 0.0 };
     if !symbols.has_effects(symbol) {
@@ -2032,25 +2033,32 @@ fn placed_art_reach(symbols: &SymbolBoxes, n: &Node, kind: &'static str, measure
     }
     let [m0, m1, m2, m3, _, _] = xf.as_coeffs();
     let past = |art: &Node, [m0, m1, m2, m3]: [f64; 4]| {
-        let (doc, linear) = (symbols.document(), Affine::new([m0, m1, m2, m3, 0.0, 0.0]));
+        let linear = Affine::new([m0, m1, m2, m3, 0.0, 0.0]);
         let reach = |mut placed: Node| {
             // An instance draws the root of its symbol's art even when that is hidden.
             placed.visible = true;
             measure(&placed)
         };
-        let mut whole = art.clone();
-        whole.transform(linear, false);
-        // The guides can leave a cell of art smaller than its natural size empty, so the reach that
-        // stands in for others past the limit takes in the art placed without them.
-        let sliced = doc.symbol_nine_slice(symbol).and_then(|_| doc.place_symbol_art(symbol, art, linear));
-        reach(whole).max(sliced.map_or(0.0, reach))
+        let whole = || {
+            let mut whole = art.clone();
+            whole.transform(linear, false);
+            reach(whole)
+        };
+        let Some(map) = symbols.slice_map(symbol, linear) else { return whole() };
+        match symbols.place_for_reach(&map, art) {
+            // The guides can leave a cell of art smaller than its natural size empty, so the reach
+            // that stands in for others past the limit takes in the art placed without them.
+            Some(sliced) => reach(sliced).max(whole()),
+            None => reach(art.clone()) * std::f64::consts::SQRT_2 * symbols.placed_stretch(symbol, linear).max(1.0),
+        }
     };
-    if n.extras().symbol_overrides.is_empty() {
-        let measure = |linear: [f64; 4]| symbols.measure_art(symbol, |art| past(art, linear)).unwrap_or(0.0);
-        symbols.part_reach(kind, symbol, [m0, m1, m2, m3], &measure) * n.art_stroke_scale().max(1.0)
-    } else {
-        symbols.measure_art(symbol, |art| past(&dynamic_art(art, n), [m0, m1, m2, m3])).unwrap_or(0.0)
+    if !n.extras().symbol_overrides.is_empty()
+        && let Some(reach) = symbols.measure_unkept_reach(symbol, |art| past(&dynamic_art(art, n), [m0, m1, m2, m3]))
+    {
+        return reach;
     }
+    let measure = |linear: [f64; 4]| symbols.measure_art(symbol, |art| past(art, linear)).unwrap_or(0.0);
+    symbols.part_reach(kind, symbol, [m0, m1, m2, m3], &measure) * n.art_stroke_scale().max(1.0)
 }
 
 /// [`art_effects_reach`] of symbol instance `n`, and when its own effects draw the type in its art as
@@ -3450,6 +3458,34 @@ mod tests {
             let estimated = art_type_reach(&full, &placed, culls, true, false);
             assert!(estimated >= measured, "culls {culls}: {estimated} past the limit, {measured} measured");
         }
+    }
+
+    /// Two instances with overrides in the art of each of 16 symbols, one inside the other, draw the
+    /// innermost art 2^16 times, and 2^17 measures would run without a limit. The reaches of art that
+    /// holds instances are measured at most 16,384 times with overrides and 4,096 times without, and
+    /// each of those measures the innermost art at most twice. A few more measures for each symbol make
+    /// the boxes and estimates. The shadow in that art still counts past the limits.
+    #[test]
+    fn nested_instances_with_overrides_measure_their_reach_within_the_limit() {
+        let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut art = Node::group(NodeId(2), vec![Arc::new(square)]);
+        art.appearance.effects.push(shadow(20.0));
+        let mut doc = Document::new(200.0, 200.0);
+        let instance = |id: u64, level: usize, scale: f64| {
+            let xf = Affine::scale_non_uniform(scale, 1.0);
+            let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: format!("Level {level}"), xf });
+            n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() });
+            n
+        };
+        for level in 0..=16 {
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: format!("Level {level}"), art: Arc::new(art) });
+            let id = 10 * (level as u64 + 1);
+            art = Node::group(NodeId(id), vec![Arc::new(instance(id + 1, level, 1.1)), Arc::new(instance(id + 2, level, 1.2))]);
+        }
+        let symbols = doc.symbol_boxes();
+        let reach = art_type_reach(&symbols, &instance(1000, 16, 1.1), true, true, false);
+        assert!(reach >= 19.999, "{reach}: the shadow reaches 20");
+        assert!(symbols.art_measured() < 70_000, "{} measures", symbols.art_measured());
     }
 
     #[test]
