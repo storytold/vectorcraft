@@ -7,6 +7,7 @@ use std::hash::Hash;
 use craft_geom::PathData;
 use craft_geom::bez::{has_length, subpaths, tangent};
 use craft_geom::kurbo::{self, Affine, BezPath, ParamCurve, ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest, PathSeg, Point, Rect, Vec2};
+use vectorcraft_brush::BrushLookup;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, Paint};
 use vectorcraft_cut::{Language, MM_PER_PT};
 use vectorcraft_doc::{
@@ -341,11 +342,12 @@ struct PatternPaint<'a> {
     doc: &'a Document,
     canvas: bool,
     tiles: HashMap<(&'a str, usize), bool>,
+    brushes: BrushLookup,
 }
 
 impl<'a> PatternPaint<'a> {
     fn new(doc: &'a Document, canvas: bool) -> Self {
-        Self { doc, canvas, tiles: HashMap::new() }
+        Self { doc, canvas, tiles: HashMap::new(), brushes: BrushLookup::default() }
     }
 
     fn stroke_can_draw(&mut self, owner: Option<&Node>, stroke: &StrokeLayer, depth: usize) -> bool {
@@ -388,18 +390,19 @@ impl<'a> PatternPaint<'a> {
         if def.art.is_empty() || !xf.inverse().is_finite() {
             return false;
         }
-        // The canvas and SVG draw one color for tiles nested deeper. The limit also bounds cyclic
-        // pattern references.
-        if depth >= vectorcraft_doc::pattern::MAX_TILE_DEPTH as usize {
-            // `None` is the gray for art whose color isn't looked up.
-            let found = def.stand_in_paint(false, &|st| st.brush.is_some());
-            return found.is_none_or(|found| !found.paint.is_none() && (self.canvas || exported_opacity(found.opacity) > 0.0));
-        }
         let key = (def.name.as_str(), depth);
         if let Some(&draws) = self.tiles.get(&key) {
             return draws;
         }
-        let draws = def.art.iter().any(|node| self.tile_art_can_draw(node, depth + 1, false));
+        // The canvas and SVG draw one color for tiles nested deeper. The limit also bounds cyclic
+        // pattern references.
+        let draws = if depth >= vectorcraft_doc::pattern::MAX_TILE_DEPTH as usize {
+            // `None` is the gray for art whose color isn't looked up.
+            let found = def.stand_in_paint(false, &|st| self.brushes.stroke(self.doc, st).is_some());
+            found.is_none_or(|found| !found.paint.is_none() && (self.canvas || exported_opacity(found.opacity) > 0.0))
+        } else {
+            def.art.iter().any(|node| self.tile_art_can_draw(node, depth + 1, false))
+        };
         self.tiles.insert(key, draws);
         draws
     }

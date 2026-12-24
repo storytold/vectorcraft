@@ -100,6 +100,7 @@ struct Tiles<'a> {
     depth: u32,
     /// Whether each pattern looked at so far draws, by its name and the tiles around it.
     draws: &'a RefCell<HashMap<(String, u32), bool>>,
+    brushes: &'a BrushLookup,
 }
 
 fn paint_can_draw(doc: &Document, paint: &Paint, tiles: Tiles) -> bool {
@@ -116,7 +117,7 @@ fn paint_can_draw(doc: &Document, paint: &Paint, tiles: Tiles) -> bool {
             }
             let inner = Tiles { depth: tiles.depth + 1, ..tiles };
             let draws = if tiles.depth >= vectorcraft_doc::pattern::MAX_TILE_DEPTH {
-                tile.stand_in_draws()
+                tile.stand_in_draws(&|st| tiles.brushes.stroke(doc, st).is_some())
             } else {
                 tile.art.iter().filter(|node| node.visible).any(|node| brush_art_can_draw(doc, node, BrushPlacement::Stamped, 0, inner))
             };
@@ -177,7 +178,7 @@ pub(super) struct BrushCoverage {
 impl BrushCoverage {
     /// Art outside any pattern's tile.
     fn page(&self) -> Tiles<'_> {
-        Tiles { depth: 0, draws: &self.patterns }
+        Tiles { depth: 0, draws: &self.patterns, brushes: &self.lookup }
     }
 }
 
@@ -675,6 +676,28 @@ mod tests {
         let brushes = BrushCoverage::default();
         assert!(!paint_can_draw(&doc, &pattern(1), brushes.page()));
         assert_eq!(ART_VISITS.get(), 12, "the three objects of the four patterns whose tiles are placed");
+    }
+
+    /// A pattern nested too deep whose only art is a clear stroke draws gray when the stroke has a
+    /// brush, and nothing when the document lacks that brush.
+    #[test]
+    fn optical_center_skips_a_missing_brush_in_a_pattern_nested_too_deep() {
+        let mut doc = Document::new(100.0, 100.0);
+        vectorcraft_brush::store(&mut doc, &[Brush { name: "Nib".into(), kind: BrushKind::Calligraphic(Default::default()) }]);
+        let pattern = |level: u32| Paint::Pattern { pattern: level.to_string(), xf: Affine::IDENTITY };
+        for (brush, draws) in [("Nib", true), ("Missing", false)] {
+            doc.patterns.clear();
+            for level in 1..=5 {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+                let mut look = Appearance::basic(pattern(level + 1), Paint::None, 0.0);
+                if level == 5 {
+                    look = Appearance::basic(Paint::None, transparent_paint(), 1.0);
+                    look.stroke_mut().unwrap().brush = Some(brush.into());
+                }
+                doc.patterns.push(vectorcraft_doc::PatternDef::new(&level.to_string(), vec![Arc::new(Node::path(NodeId(0), path, look))]));
+            }
+            assert_eq!(paint_can_draw(&doc, &pattern(1), BrushCoverage::default().page()), draws, "{brush}");
+        }
     }
 
     #[test]

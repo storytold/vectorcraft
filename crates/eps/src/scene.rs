@@ -640,6 +640,12 @@ impl<'a> Scene<'a> {
         self.body.push('\n');
     }
 
+    /// Can what is drawn here through `a` be seen on the page, under the placement of the tiles
+    /// around it?
+    fn drawable(&self, a: Affine) -> bool {
+        invertible(self.placed * a)
+    }
+
     /// Decimals the art drawn here is written with: more in a tile that its placement enlarges.
     fn places(&self) -> u32 {
         ps::places_at(max_stretch(self.placed))
@@ -657,8 +663,14 @@ impl<'a> Scene<'a> {
         ps::push_nums_places(&mut self.body, vs, places);
     }
 
-    /// Append the operator that draws what follows through `a` ([`Self::places`]).
+    /// Append the operator that draws what follows through `a` ([`Self::places`]). In a tile that its
+    /// placement enlarges, a tiny scale keeps its digits, as that of the tile does.
     fn push_matrix(&mut self, a: Affine) {
+        if self.places() > ps::PLACES {
+            ps::push_placement(&mut self.body, a);
+            self.line(" cm");
+            return;
+        }
         self.body.push('[');
         self.push_nums(&a.as_coeffs());
         self.body.pop();
@@ -1401,7 +1413,7 @@ impl<'a> Scene<'a> {
     /// Type as glyph outlines with their underline and strikethrough bars: the object's own fills
     /// and strokes below and above the characters, each run's fill and stroke in text space.
     fn text(&mut self, n: &Node, t: &TextObject) {
-        if !invertible(t.xf) {
+        if !self.drawable(t.xf) {
             return;
         }
         // The type path's own fills and strokes paint behind the characters.
@@ -1432,8 +1444,9 @@ impl<'a> Scene<'a> {
         self.line("q");
         self.push_matrix(t.xf);
         // Color glyphs' art and the tiles of character patterns are placed in text space.
-        let region = self.region;
+        let (region, placed) = (self.region, self.placed);
         self.region = t.xf.inverse().transform_rect_bbox(region);
+        self.placed = placed * t.xf;
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = vectorcraft_text::ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
@@ -1486,7 +1499,7 @@ impl<'a> Scene<'a> {
                 self.stroke(&bp, FillRule::NonZero, &run.style.stroke_layer(), layout.bounds);
             }
         }
-        self.region = region;
+        (self.region, self.placed) = (region, placed);
         self.line("Q");
         if let Some(bp) = &all {
             self.text_items(above, bp, tb);
@@ -2230,7 +2243,7 @@ impl<'a> Scene<'a> {
         }
         let b = raster.bounds;
         let place = Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(b.width(), b.height());
-        if !invertible(place) {
+        if !self.drawable(place) {
             return None;
         }
         let image = self.encode_image(&raster.rgba, raster.width.into(), raster.height.into())?;
@@ -2278,7 +2291,7 @@ impl<'a> Scene<'a> {
             return;
         }
         let place = Affine::translate(area.origin().to_vec2()) * Affine::scale_non_uniform(area.width(), area.height());
-        if !invertible(place) {
+        if !self.drawable(place) {
             return;
         }
         if self.size().saturating_add(64) > self.max_body {
@@ -2438,7 +2451,7 @@ impl<'a> Scene<'a> {
     /// by `xf` (each image file encoded once).
     fn image(&mut self, key: &str, blob: Option<&ImageBlob>, width: u32, height: u32, xf: Affine) {
         let place = xf * Affine::scale_non_uniform(f64::from(width.max(1)), f64::from(height.max(1)));
-        if !invertible(place) {
+        if !self.drawable(place) {
             return;
         }
         let encoded = match self.images.get(key) {
@@ -2495,7 +2508,7 @@ impl<'a> Scene<'a> {
     /// make it clear.
     fn colorized_image(&mut self, im: &vectorcraft_doc::ImageObject, blob: Option<&ImageBlob>, paint: &Paint, overprint: bool, opaque: bool) {
         let place = im.xf * Affine::scale_non_uniform(f64::from(im.width.max(1)), f64::from(im.height.max(1)));
-        if !invertible(place) {
+        if !self.drawable(place) {
             return;
         }
         match overprint.then(|| self.overprint_passes(paint)).flatten() {
@@ -2788,7 +2801,7 @@ impl<'a> Scene<'a> {
     /// Draw the image of `codes[i]` on the unit square mapped by `place`. Its operators go in when
     /// the page is finished ([`Self::page`]), once it is known how many placements draw it.
     fn place_image(&mut self, i: usize, place: Affine) -> bool {
-        if !invertible(place) {
+        if !self.drawable(place) {
             return false;
         }
         let Some(code) = self.codes.get(i) else { return false };

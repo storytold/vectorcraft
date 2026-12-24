@@ -953,6 +953,7 @@ fn pattern_color_at(s: &mut Sampler, levels: &mut [Option<Document>], name: &str
         return None;
     }
     if def.nests_too_deep(xf, s.patterns) {
+        s.spend(def.stand_in_work())?;
         let brushes = vectorcraft_brush::BrushLookup::default();
         let Some(found) = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some()) else { return Some(Color::rgb8(r, g, b)) };
         let Paint::Solid { color, .. } = found.paint else { return None };
@@ -3522,6 +3523,34 @@ mod tests {
         assert_eq!(at("P1", 157.5).as_deref(), Some("#00ff00"), "five patterns deep");
         assert_eq!(at("P0", 152.5).as_deref(), Some("#808080"), "six patterns deep");
         assert_eq!(at("Nope", 152.5).as_deref(), Some("#808080"), "missing");
+    }
+
+    /// The search for the one color of a pattern nested too deep counts the objects of its art.
+    #[test]
+    fn the_color_of_a_pattern_nested_too_deep_counts_its_art() {
+        use craft_geom::Rect;
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let blank = filled_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Paint::None);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Blank", vec![blank; 1_000]));
+        let (sel, p) = (Selection::default(), paint());
+        let cx = cx(&d, &sel, &p);
+        for (work, left, exhausted) in [(5_000, 3_999, false), (1_000, 0, true)] {
+            let mut s = Sampler {
+                doc: &d,
+                placed: &|_, pd| placed::read_cached(pd),
+                opts: sample_options(&cx),
+                raster_sample: cx.raster_sample,
+                symbol_nodes: 0,
+                work,
+                initial_hit: false,
+                exhausted: false,
+                coverage_unknown: false,
+                alpha: 1.0,
+                patterns: vectorcraft_doc::pattern::MAX_TILE_DEPTH,
+            };
+            assert!(pattern_color_at(&mut s, &mut [], "Blank", craft_geom::Affine::IDENTITY, Point::new(5.0, 5.0)).is_none());
+            assert_eq!((s.work, s.exhausted), (left, exhausted), "{work} units of work");
+        }
     }
 
     /// Art nested deeper than a sample follows gives no color, rather than the color of what lies

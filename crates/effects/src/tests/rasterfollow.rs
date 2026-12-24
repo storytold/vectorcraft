@@ -123,6 +123,28 @@ fn a_pattern_nested_too_deep_draws_as_its_one_color() {
     }
 }
 
+/// The search for the one color of a pattern nested too deep takes the objects of its art off those
+/// left to look at, and the pattern counts as drawing when they are more.
+#[test]
+fn the_color_of_a_pattern_nested_too_deep_is_looked_for_within_the_limit() {
+    let mut d = Document::new(100.0, 100.0);
+    let filled = |paint: Paint| {
+        let mut n = square(1, vec![]);
+        n.appearance.fill_mut().unwrap().paint = paint;
+        Arc::new(n)
+    };
+    let pattern = |level: u32| Paint::Pattern { pattern: level.to_string(), xf: Affine::IDENTITY };
+    for level in 1..=4 {
+        d.patterns.push(PatternDef::new(&level.to_string(), vec![filled(pattern(level + 1))]));
+    }
+    d.patterns.push(PatternDef::new("5", vec![filled(Paint::None); 100]));
+    for (limit, draws) in [(MAX_LOOKED_AT, false), (50, true)] {
+        let mut left = limit;
+        assert_eq!(art_draws(&d, &filled(pattern(1)), false, &mut left, &mut |_, _, _| None), draws, "{limit} objects");
+        assert!(limit - left >= 50, "{left} of {limit} left");
+    }
+}
+
 /// A pattern placed by a transform without an inverse draws nothing, as on the canvas.
 #[test]
 fn a_pattern_placed_without_an_inverse_does_not_draw() {

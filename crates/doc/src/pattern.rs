@@ -474,10 +474,16 @@ impl PatternDef {
     }
 
     /// Whether a fill whose tiles aren't placed draws anything: a color its art shows
-    /// ([`Self::stand_in_paint`]), or the gray for art whose color isn't looked up. `false` only for
-    /// art that paints nothing.
-    pub fn stand_in_draws(&self) -> bool {
-        self.stand_in_paint(false, &|st| st.brush.is_some()).is_none_or(|found| !found.paint.is_none())
+    /// ([`Self::stand_in_paint`], which `brushed` is for), or the gray for art whose color isn't looked
+    /// up. `false` only for art that paints nothing.
+    pub fn stand_in_draws(&self, brushed: &dyn Fn(&StrokeLayer) -> bool) -> bool {
+        self.stand_in_paint(false, brushed).is_none_or(|found| !found.paint.is_none())
+    }
+
+    /// How many objects a search of the tile's art for its color looks at at most
+    /// ([`Self::stand_in_paint`]), for callers that limit their work.
+    pub fn stand_in_work(&self) -> usize {
+        self.art.iter().map(|a| a.count_with_masks()).fold(1, usize::saturating_add)
     }
 
     /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded

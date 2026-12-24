@@ -251,7 +251,9 @@ impl<'a> Drawn<'a> {
                         return false;
                     }
                     if def.nests_too_deep(*xf, self.pattern_depth) {
-                        return def.stand_in_draws();
+                        // A brush without art of its own can't be told from one the document lacks:
+                        // both count as brushes, whose strokes draw.
+                        return !self.take(def.stand_in_work()) || def.stand_in_draws(&|st| st.brush.is_some());
                     }
                     let outer = std::mem::replace(&mut self.in_copies, true);
                     self.pattern_depth += 1;
