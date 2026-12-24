@@ -544,7 +544,8 @@ impl Session {
     /// Live Paint Bucket is the active tool: the fill and stroke are the colors it paints with. Nor
     /// after a command that changed only them (`defaultsOnly`), unless a later step of a batch
     /// changed what new art would take ([`Session::new_art_source`]). While the Shape Builder is
-    /// active, the fill it paints with stays ([`Session::tool_paints`]).
+    /// active, the fill it paints with stays ([`Session::tool_paints`]). A weight that Undo gave
+    /// back ([`Session::give_weight_back`]) stays beside the rest of the look Undo restored.
     pub(crate) fn inherit_new_art(&mut self) {
         let (fill, stroke) = (self.tool_paints(false), self.tool_paints(true));
         if self.prefs.new_art_basic || (fill && stroke) {
@@ -560,6 +561,8 @@ impl Session {
             return;
         }
         let before = self.paint.clone();
+        let given_back =
+            self.weight_given_back.as_ref().filter(|(weight, from)| *weight == before.stroke_width && *from == source).map(|(weight, _)| *weight);
         let NewArtSource { appearance, opacity, blend, style, .. } = source;
         let kept_fill = fill.then(|| self.paint.fill.clone());
         let kept_stroke = stroke.then(|| (self.paint.stroke.clone(), self.paint.stroke_width));
@@ -575,6 +578,11 @@ impl Session {
         }
         if let Some((s, w)) = kept_stroke {
             (p.stroke, p.stroke_width) = (s, w);
+        }
+        // Nor is new art with a weight of its own.
+        if let Some(w) = given_back.filter(|w| *w != p.stroke_width) {
+            p.stroke_width = w;
+            p.style = None;
         }
         // Inheriting the same look after another command does not count as a fresh choice.
         if *p != before {
@@ -599,22 +607,6 @@ impl Session {
     pub(crate) fn give_weight_back(&mut self, before: f64, after: f64) {
         if crate::history::turn_new_art_weight(&mut self.paint, after, before) && !self.prefs.new_art_basic {
             self.weight_given_back = self.new_art_source().map(|source| (before, source));
-        }
-    }
-
-    /// [`Session::inherit_new_art`] at the end of a top-level command. A weight that Undo gave back to new art in it
-    /// stays beside the rest of the look the selection gives, while that look is the one Undo restored.
-    pub(crate) fn inherit_new_art_after_command(&mut self) {
-        let width = self.paint.stroke_width;
-        self.inherit_new_art();
-        if let Some((weight, source)) = self.weight_given_back.take()
-            && width == weight
-            && self.paint.stroke_width != weight
-            && self.new_art_source() == Some(source)
-        {
-            self.paint.stroke_width = weight;
-            // New art with a weight of its own is not linked to the selection's graphic style.
-            self.paint.style = None;
         }
     }
 

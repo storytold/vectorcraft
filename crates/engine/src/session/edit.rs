@@ -1207,6 +1207,7 @@ impl Session {
     fn load_restored_selection_paints(&mut self, loads: bool) {
         // Match standalone playback, which starts without a preceding command's defaults-only marker.
         self.defaults_only_ran = None;
+        self.weight_given_back = None;
         self.inherit_new_art();
         if loads {
             self.load_selection_paints();

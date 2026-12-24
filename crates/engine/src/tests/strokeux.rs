@@ -489,6 +489,45 @@ fn undoing_a_weight_step_without_basic_appearance_keeps_the_weight_put_back() {
     }
 }
 
+/// With New Art Has Basic Appearance off, a weight that Undo puts back lasts as long as one set with `defaultsOnly`:
+/// through an interaction canceled without a change, until the next command gives new art the selection's look again.
+#[test]
+fn a_weight_put_back_by_undo_lasts_as_long_as_one_set_for_new_art() {
+    for undone in [false, true] {
+        let (mut s, a) = three_point_stroke();
+        run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+        run(&mut s, "stroke.set", json!({"weight": 1, "defaultsOnly": true}));
+        if undone {
+            run(&mut s, "stroke.weightUp", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_eq!(s.paint.stroke_width, 1.0, "undone: {undone}");
+        s.begin_interaction("Weight").unwrap();
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.paint.stroke_width, 1.0, "canceled, undone: {undone}");
+        select(&mut s, &[a]);
+        assert_eq!(s.paint.stroke_width, 3.0, "the next command, undone: {undone}");
+    }
+}
+
+/// An undo group does not record the weight of new art: undoing one leaves it, or, with New Art Has Basic Appearance
+/// off, gives new art the weight of the restored selection.
+#[test]
+fn undoing_a_group_with_a_weight_step_does_not_put_back_the_weight_of_new_art() {
+    for (basic, weight) in [(true, 4.0), (false, 3.0)] {
+        let (mut s, a) = three_point_stroke();
+        run(&mut s, "appearance.setNewArtBasic", json!({"on": basic}));
+        run(&mut s, "stroke.set", json!({"weight": 1, "defaultsOnly": true}));
+        run(&mut s, "edit.undoGroup.begin", json!({}));
+        run(&mut s, "stroke.weightUp", json!({}));
+        run(&mut s, "edit.undoGroup.end", json!({}));
+        assert_eq!(s.paint.stroke_width, 4.0, "stepped, basic: {basic}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width(), 3.0, "basic: {basic}");
+        assert_eq!(s.paint.stroke_width, weight, "undone, basic: {basic}");
+    }
+}
+
 /// With New Art Has Basic Appearance off, a step for new art beside a selected object whose stroke has no paint stays.
 #[test]
 fn a_weight_step_for_new_art_stays_without_basic_appearance() {

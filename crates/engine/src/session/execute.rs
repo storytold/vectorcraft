@@ -612,7 +612,7 @@ impl Session {
                 if keep_paints {
                     self.note_defaults_only();
                 }
-                self.inherit_new_art_after_command();
+                self.inherit_new_art();
                 if !keep_paints && selection_was.is_some_and(|was| self.active().is_some_and(|d| d.selection != was)) {
                     self.load_selection_paints();
                 }
