@@ -326,17 +326,17 @@ pub struct Renderer {
     /// entries kept at the last sweep, 1024). Until swept, an entry's weak pointer keeps the art's
     /// allocation (not its contents) alive.
     three_d_bounds: PtrMap<usize, ThreeDArt>,
+    /// By the art's address, the art made with one of its object's Transform effects left out past
+    /// the effect budget, held weakly, and the object's raster effects as they are drawn around it
+    /// ([`effects::drawn_outer_effects`]). Entries whose art is gone go when another is added and
+    /// when a frame ends (`let_go_of_measured`).
+    drawn_effects: PtrMap<usize, (std::sync::Weak<Node>, Vec<vectorcraft_doc::Effect>)>,
     /// How many entries `three_d_bounds` kept when it last let go of the art no longer held: it
     /// does so again when it holds twice as many.
     three_d_kept: usize,
     /// How many times `three_d_bounds` was swept for art no longer held between frames.
     #[cfg(test)]
     three_d_sweeps: usize,
-    /// The effects to draw around art that `fx_art` made of an object whose copies carry raster
-    /// effects, by the art's address, with the art (weakly), when they differ from the object's own
-    /// ([`effects::outer_effects_ran`]). Entries whose art is gone are swept when a frame ends
-    /// (`let_go_of_measured`) and when an entry is added.
-    outer_ran: PtrMap<usize, (std::sync::Weak<Node>, Vec<vectorcraft_doc::Effect>)>,
     /// Symbol art as instances and inline graphics draw it (see [`Self::placed_art`]).
     placed_arts: FrameCache<PlacedKey, PlacedEntry>,
     /// The bitmap clock of [`placed_document`] when this frame first drew a placed document from

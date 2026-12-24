@@ -8608,9 +8608,10 @@ already walks Image Trace. Short agent entry points:
   the replacement holds one group per copy, with its effects, its painted paths, its brush art, and hidden paths
   for its hidden fills and hidden strokes without a brush. Hidden brushed strokes are removed, and so are rows
   without a paint and strokes without a width. The command is refused when an effect of the shape or of its
-  members cannot be applied in full, for example when the effects budget leaves room for fewer copies than the Transform effect asks for
-  or leaves out a later effect, or when a live-effect plug-in is missing: make fewer copies or turn that effect off
-  first. When only the hidden paths take the effects past the budget, delete the hidden rows first.
+  members cannot be applied in full, for example when the effects budget leaves room for fewer copies than the
+  Transform effect asks for or leaves out a later effect, or when a live-effect plug-in is missing: make fewer
+  copies or turn that effect off first. When only the hidden paths take the effects past the budget, delete the
+  hidden rows first.
   Copies do not carry the effect when Rasterize or an SVG filter is also listed before the Transform effect, or
   on a shape with a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect
   plug-in that paints (also one on a painted row) or a perspective: one set of raster effects then goes around all the copies, as it does for Rasterize or an SVG filter alone. A row's own
@@ -17788,6 +17789,17 @@ and form a basis with a finite inverse. Keep this key when reapplying parameters
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"artistic.roughPastels","params":{"relief":12,"textureImage":{"path":"/tmp/texture.png"}}}}}
 ```
+
+A Transform effect (`distort.transform`) scales, rotates and reflects about the `reference` point of a box: the bounds
+of the art, grown by what the visible raster effects listed before it in the same list paint past the art. Rasterize,
+SVG filters and Radial Blur do not grow it, and after a Transform effect that makes copies the earlier effects count at
+their own distances. While the Transform effect stores no `_rasterEffects`, `effect.remove` and hiding a raster effect
+take it out of the box, so the art can move. Where export,
+Object › Expand Appearance or another command keeps what a raster effect paints and takes only the effect out of the list,
+it stores the effect, with the Transform effects between the two, on the Transform effect as
+`_rasterEffects: [{id, params, visible}, …]`, and the art keeps its place. The box then takes in what the stored
+effects paint in place of what the raster effects still listed paint, so removing or hiding a listed one does not change
+the box. Keep this key when reapplying parameters returned by `effect.list`.
 
 ## Linked images
 

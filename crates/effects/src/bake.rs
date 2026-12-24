@@ -33,7 +33,7 @@ use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints};
 use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
-    outline_nested_text, paint_type_clip, reshape_leaves,
+    outline_nested_text, paint_type_clip, reshape_leaves_carrying,
 };
 use crate::stroke::{TooComplex, try_outline_region};
 use crate::{
@@ -1341,7 +1341,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     // The members' own effects run first, as on the canvas.
     crate::group::members_as_drawn(Some(d), &mut m);
     drop(later);
-    reshape_leaves(&mut m, &fx, &n.appearance.effects, Some(d));
+    reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, Some(d)).hide_skipped(&mut m.appearance.effects);
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     m.appearance.items.clear();
@@ -1390,7 +1390,7 @@ pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>
     // The raster effects of its fills and strokes follow its Transform effects, as on the canvas.
     crate::raster::follow_items(&mut m);
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
-    Some((g, rule, ctx, m))
+    Some((g, rule, ctx.after(&carry), m))
 }
 
 fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {

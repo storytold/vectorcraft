@@ -166,10 +166,10 @@ impl Renderer {
             pass_pieces: PtrMap::default(),
             pass_result_art: PtrMap::default(),
             three_d_bounds: PtrMap::default(),
+            drawn_effects: PtrMap::default(),
             three_d_kept: 0,
             #[cfg(test)]
             three_d_sweeps: 0,
-            outer_ran: PtrMap::default(),
             placed_arts: FrameCache::new(lru::PLACED_ART_BUDGET, 256),
             placed_frame: None,
             nested: 0,
