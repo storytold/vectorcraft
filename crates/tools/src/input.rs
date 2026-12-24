@@ -175,6 +175,70 @@ impl PointerEvent {
     }
 }
 
+/// Keys tools care about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolKey {
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+    Up,
+    Down,
+    Left,
+    Right,
+    /// Illustrator: ↑/↓ while drawing a polygon/star change sides/points; `[`/`]` change sizes.
+    BracketLeft,
+    BracketRight,
+    Tab,
+    Home,
+    End,
+    /// A digit key 0–9 (5 while dragging with the Perspective Selection tool moves perpendicular
+    /// to the plane).
+    Digit(u8),
+    /// A letter key a–z, lowercase (E while dragging a Selection or Group Selection marquee makes it
+    /// select only the objects entirely inside it, and E again switches it back).
+    Letter(char),
+    /// Alt (Option on macOS) pressed and let go with no other key, click or wheel turn in between
+    /// (the Quick Pen tool switches to its next action).
+    AltTap,
+}
+
+/// What a tool asks the engine to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    /// Start an interaction (snapshot the document). The label becomes the undo name.
+    Begin(String),
+    /// Replace the current preview with this command, applied to the snapshot.
+    Preview(String, Value),
+    /// Finish the interaction: keep the last preview as one undo step.
+    Commit,
+    /// Finish the tool's interaction and select one mesh and its points when it is still open.
+    CommitMeshClick { id: NodeId, points: Vec<usize> },
+    /// Abort the interaction: restore the snapshot.
+    Cancel,
+    /// Execute a command immediately (its own undo step, if it edits).
+    Exec(String, Value),
+    /// Ask the UI to open a dialog (e.g. click with the Rectangle tool → size dialog).
+    Dialog(String, Value),
+    /// Ask the UI to show and select a panel (e.g. a double-click on a corner widget with a shape
+    /// tool → Transform).
+    Panel(String),
+    /// Switch to another tool (e.g. after placing a text frame).
+    SwitchTool(String),
+    /// Call the tool's `notify` after the preceding actions ran (e.g. to pick up a created object).
+    Notify(String),
+    /// Show this English message in the status bar (e.g. why a Shape Builder gesture built
+    /// nothing); an empty message clears the status bar. It changes nothing in the document and
+    /// records no undo step.
+    Status(String),
+    /// Restore a saved selection against the current document. Drop missing or uneditable
+    /// objects and picks on paths whose subpaths changed. Records no undo step.
+    Reselect(Box<DrawingSelection>),
+    /// Clear the status bar when it still shows this English message, which a [`Action::Status`]
+    /// put there; any other message stays.
+    ClearStatus(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,68 +306,4 @@ mod tests {
         assert_eq!(PenPose { wheel: Some(f32::NAN), ..PenPose::default() }.sanitized(), PenPose::default());
         assert_eq!(PenPose { wheel: Some(1.5), ..PenPose::default() }.sanitized().wheel, Some(1.0));
     }
-}
-
-/// Keys tools care about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ToolKey {
-    Enter,
-    Escape,
-    Backspace,
-    Delete,
-    Up,
-    Down,
-    Left,
-    Right,
-    /// Illustrator: ↑/↓ while drawing a polygon/star change sides/points; `[`/`]` change sizes.
-    BracketLeft,
-    BracketRight,
-    Tab,
-    Home,
-    End,
-    /// A digit key 0–9 (5 while dragging with the Perspective Selection tool moves perpendicular
-    /// to the plane).
-    Digit(u8),
-    /// A letter key a–z, lowercase (E while dragging a Selection or Group Selection marquee makes it
-    /// select only the objects entirely inside it, and E again switches it back).
-    Letter(char),
-    /// Alt (Option on macOS) pressed and let go with no other key, click or wheel turn in between
-    /// (the Quick Pen tool switches to its next action).
-    AltTap,
-}
-
-/// What a tool asks the engine to do.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Action {
-    /// Start an interaction (snapshot the document). The label becomes the undo name.
-    Begin(String),
-    /// Replace the current preview with this command, applied to the snapshot.
-    Preview(String, Value),
-    /// Finish the interaction: keep the last preview as one undo step.
-    Commit,
-    /// Finish the tool's interaction and select one mesh and its points when it is still open.
-    CommitMeshClick { id: NodeId, points: Vec<usize> },
-    /// Abort the interaction: restore the snapshot.
-    Cancel,
-    /// Execute a command immediately (its own undo step, if it edits).
-    Exec(String, Value),
-    /// Ask the UI to open a dialog (e.g. click with the Rectangle tool → size dialog).
-    Dialog(String, Value),
-    /// Ask the UI to show and select a panel (e.g. a double-click on a corner widget with a shape
-    /// tool → Transform).
-    Panel(String),
-    /// Switch to another tool (e.g. after placing a text frame).
-    SwitchTool(String),
-    /// Call the tool's `notify` after the preceding actions ran (e.g. to pick up a created object).
-    Notify(String),
-    /// Show this English message in the status bar (e.g. why a Shape Builder gesture built
-    /// nothing); an empty message clears the status bar. It changes nothing in the document and
-    /// records no undo step.
-    Status(String),
-    /// Restore a saved selection against the current document. Drop missing or uneditable
-    /// objects and picks on paths whose subpaths changed. Records no undo step.
-    Reselect(Box<DrawingSelection>),
-    /// Clear the status bar when it still shows this English message, which a [`Action::Status`]
-    /// put there; any other message stays.
-    ClearStatus(String),
 }

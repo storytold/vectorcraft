@@ -55,6 +55,10 @@ pub struct FillLayer {
     /// them out (Overprint Preview and Separations Preview show it).
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub overprint: bool,
+    /// What Don't Fill Open Paths did with this fill in a document as it is drawn
+    /// ([`crate::Document::with_open_fills_hidden`]). Never saved.
+    #[serde(skip)]
+    pub open: crate::open_fills::OpenFill,
 }
 
 impl FillLayer {
@@ -75,6 +79,7 @@ impl FillLayer {
             visible: true,
             effects: vec![],
             overprint: false,
+            open: Default::default(),
         }
     }
 }
