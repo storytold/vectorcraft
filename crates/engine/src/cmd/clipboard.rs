@@ -164,6 +164,10 @@ pub struct Clipboard {
     /// The units of the document the objects came from. The clipboard's SVG writes its size in
     /// them, as Save As SVG writes that document's.
     pub units: vectorcraft_doc::Unit,
+    /// Document Setup › Don't Fill Open Paths of the document the objects came from: what Copy
+    /// offers other apps draws their open paths without fills. The objects keep the fills, and a
+    /// paste follows the setting of the document it goes to.
+    pub dont_fill_open_paths: bool,
     /// The type a Copy or Cut in the Type tool took, at its size in the document, for a paste
     /// into type being edited; none for copied objects. [`Self::nodes`] then holds it as point
     /// type.
@@ -518,6 +522,7 @@ impl Clipboard {
     /// A standalone document holding the objects and their resources (SVG export).
     pub fn to_document(&self) -> Document {
         let mut d = Document::new(100.0, 100.0);
+        d.setup.dont_fill_open_paths = self.dont_fill_open_paths;
         d.images = self.images.clone();
         d.symbols = self.symbols.clone();
         d.patterns = self.patterns.clone();
@@ -614,6 +619,7 @@ impl Clipboard {
             colors_converted: self.colors_converted,
             unformatted: self.unformatted,
             units: self.units,
+            dont_fill_open_paths: self.dont_fill_open_paths,
             type_range: self.type_range.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
@@ -666,6 +672,7 @@ impl Clipboard {
         // documents keep bare numbers: they are pixels to web consumers too.
         d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
         let d = &*d.without_template_sublayers();
+        let d = &*d.with_open_fills_hidden();
         // SVG has no filters for the Photoshop-style effects: their objects go in as images.
         let flat = super::rasterfx::flatten_pixel_effects(d);
         Some(vectorcraft_svg::export(

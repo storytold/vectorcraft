@@ -198,6 +198,7 @@ impl Clipboard {
             source_profiles: side.source_profiles,
             colors_converted: side.colors_converted,
             units: side.units,
+            dont_fill_open_paths: d.setup.dont_fill_open_paths,
             type_range: side.type_range.map(Arc::new),
             normal_type: side.normal_type,
             type_measured: d.type_measured.clone(),

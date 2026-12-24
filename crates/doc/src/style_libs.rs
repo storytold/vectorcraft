@@ -420,22 +420,22 @@ fn painted_sketched() -> Vec<GraphicStyle> {
         ),
         style(
             "Charcoal Shade",
-            vec![F(fill("#666666"))],
+            vec![F(fill("#666666")), S(stroke("#1c1c1c", 6.0))],
             vec![fx("sketch.charcoal", json!({"thickness": 3.0, "detail": 3.0, "lightDarkBalance": 55.0}))],
         ),
         style(
             "Ink Contour",
-            vec![F(fill("#d9e2df")), S(stroke("#26323b", 1.0))],
-            vec![fx("brushStrokes.inkOutlines", json!({"strokeLength": 6.0, "darkIntensity": 24.0, "lightIntensity": 8.0}))],
+            vec![F(fill("#d9e2df")), S(stroke("#26323b", 2.0))],
+            vec![fx("brushStrokes.inkOutlines", json!({"strokeLength": 6.0, "darkIntensity": 0.0, "lightIntensity": 0.0}))],
         ),
         style(
             "Wet Ink",
-            vec![F(fill("#637b85"))],
-            vec![fx("brushStrokes.sumiE", json!({"strokeWidth": 7.0, "strokePressure": 5.0, "contrast": 20.0}))],
+            vec![F(fill("#637b85")), S(stroke("#c4d2d4", 8.0))],
+            vec![fx("brushStrokes.sumiE", json!({"strokeWidth": 7.0, "strokePressure": 5.0, "contrast": 0.0}))],
         ),
         style(
             "Fine Pen",
-            vec![F(fill("#d8d4c6"))],
+            vec![F(fill("#8f8b80"))],
             vec![fx("sketch.graphicPen", json!({"strokeLength": 6.0, "lightDarkBalance": 55.0, "strokeDirection": "rightDiagonal"}))],
         ),
     ]
@@ -492,8 +492,8 @@ fn textures() -> Vec<GraphicStyle> {
         ),
         style(
             "Damp Paper",
-            vec![F(fill("#4895ef")), S(stroke("#3f37c9", 1.0))],
-            vec![fx("sketch.waterPaper", json!({"fiberLength": 12.0, "brightness": 55.0, "contrast": 60.0}))],
+            vec![F(fill("#3a78c2")), S(stroke("#1f2f66", 4.0))],
+            vec![fx("sketch.waterPaper", json!({"fiberLength": 12.0, "brightness": 50.0, "contrast": 50.0}))],
         ),
     ]
 }
