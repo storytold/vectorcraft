@@ -56,11 +56,15 @@ pub const OBJECTS: &str = "application/x-craft-objects-v1";
 /// What Paste reads from the system clipboard when it doesn't hold this process's own copy (whose
 /// snapshot Paste takes without a read), best first: a copy another VectorCraft process made
 /// ([`PRIVATE`]), the Craft apps' objects ([`OBJECTS`]), then what other apps copy: vector art
-/// before text, text before bitmaps (word processors offer a picture of copied text too).
+/// before text, text before bitmaps (word processors offer a picture of copied text too). Two or
+/// more rows of cells copied from a spreadsheet are the exception: Paste takes their text
+/// ([`table_before_picture`]) in place of the PDF, EPS or EMF picture beside it.
 #[cfg(feature = "craft-objects")]
 pub const PASTE_ORDER: [&str; 8] = [PRIVATE, OBJECTS, SVG, PDF, EPS, EMF, TEXT, BITMAP];
 /// What Paste reads from the system clipboard when it doesn't hold this process's own copy, best
-/// first: a copy another VectorCraft process made ([`PRIVATE`]), then what other apps copy.
+/// first: a copy another VectorCraft process made ([`PRIVATE`]), then what other apps copy. Two or
+/// more rows of cells copied from a spreadsheet are the exception: Paste takes their text
+/// ([`table_before_picture`]) in place of the PDF, EPS or EMF picture beside it.
 #[cfg(not(feature = "craft-objects"))]
 pub const PASTE_ORDER: [&str; 7] = [PRIVATE, SVG, PDF, EPS, EMF, TEXT, BITMAP];
 /// How many of [`PASTE_ORDER`]'s types, from the first, are [`COPIES`].
@@ -74,6 +78,22 @@ pub const PUBLIC_ORDER: &[&str] = PASTE_ORDER.split_at(COPY_TYPES).1;
 /// The types Paste asks for that a copied CAD drawing or plot file ([`DXF`], [`DWG`], [`HPGL`])
 /// pastes as.
 const VECTOR_ART: [&str; 4] = [SVG, PDF, EPS, EMF];
+
+/// Does Paste take `text` in place of a PDF, EPS or EMF picture beside it: does
+/// `clipboard.importText` paste it as a table of two or more rows? One row of cells, or a line with
+/// a tab in it, leaves the picture. A line break at the end starts no row, nor does one in a cell in
+/// double quotes.
+pub fn table_before_picture(text: &str) -> bool {
+    text.len() <= MAX_TEXT && text.contains('\t') && super::table::parse(&import_lines(text)).is_some_and(|rows| rows.len() >= 2)
+}
+
+/// `text` as `clipboard.importText` reads it: every line break a `\n`, trailing ones dropped.
+fn import_lines(text: &str) -> String {
+    let mut text = text.replace("\r\n", "\n").replace('\r', "\n");
+    text.truncate(text.trim_end_matches('\n').len());
+    text
+}
+
 /// Is `text` only an address (a web page's, an image's, a file's)? A browser's Copy Image puts the
 /// image's address as text next to the picture: then the picture is what Paste takes (#597). An
 /// address alone pastes as text, and nothing is fetched.
@@ -755,8 +775,8 @@ fn import_text(s: &mut Session, p: &Value) -> Result<Value> {
     if raw.len() > MAX_TEXT {
         return Err(bad(C, format!("the text is over {} MB", MAX_TEXT >> 20)));
     }
-    let text = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let text = text.trim_end_matches('\n');
+    let text = import_lines(raw);
+    let text = text.as_str();
     if text.trim().is_empty() {
         return Err(bad(C, "the text is empty"));
     }
