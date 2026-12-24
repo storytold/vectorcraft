@@ -879,7 +879,8 @@ impl<'a> ObjectCrops<'a> {
         // Each crop has its own measurement limits, as in `isolated`.
         let keep = HashSet::from([id]);
         let crop = art_crop(&self.symbols.unmeasured(), &part, &keep)?;
-        let plain = if art { plot_crop(&self.symbols.unmeasured(), &part, &keep) } else { None };
+        let without_brush_art = |n: &Node| vectorcraft_render::effect_bounds_without_brush_art(&self.symbols, n);
+        let plain = if art { crop_of(&part, &keep, &without_brush_art) } else { None };
         Some((crop, plain.unwrap_or(crop)))
     }
 }

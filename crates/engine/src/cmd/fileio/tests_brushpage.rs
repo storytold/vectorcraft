@@ -187,6 +187,50 @@ fn object_crops_match_the_crop_of_an_isolated_object() {
     assert!(crop.width() > 19.0 && art.width() < 2.0, "{crop:?}, {art:?}");
 }
 
+/// The box that picks the artboard of a CSS rule leaves out brush art wherever it is drawn: by the
+/// brushed lines of a blend, by a line that a Transform effect moves and in the art of a symbol.
+#[test]
+fn the_box_that_picks_a_css_rules_artboard_leaves_out_all_brush_art() {
+    let (s, top, at) = nib_session();
+    let mut doc = Document::clone(&s.doc().unwrap().doc);
+    let layer = doc.layers[0].id;
+    let look = Appearance::clone(&doc.node(top).unwrap().appearance);
+    let line = |doc: &mut Document, x: f64| {
+        Node::path(doc.alloc_id(), shapes::line(Point::new(at.x + x, at.y + 40.0), Point::new(at.x + x, at.y + 60.0)), look.clone())
+    };
+    let blend = |doc: &mut Document| {
+        let children = vec![Arc::new(line(doc, 50.0)), Arc::new(line(doc, 60.0))];
+        Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Box::default() })
+    };
+
+    let blended = blend(&mut doc);
+    let mut moved = line(&mut doc, 50.0);
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let art = blend(&mut doc);
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib Blend".into(), art: Arc::new(art) });
+    let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib Blend".into(), xf: craft_geom::Affine::IDENTITY });
+
+    // Each object with a plain square from x 0 to 10. Without brush art they all end at x 60, plus
+    // the reach of a 1 pt stroke, up to 5 pt with its miter limit.
+    let cases = [("a blend", blended), ("a Transform effect", moved), ("a symbol", placed)].map(|(what, n)| {
+        let square = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(at.x, at.y + 40.0, at.x + 10.0, at.y + 60.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let group = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(n)]);
+        (what, doc.insert(Some(layer), 0, group).unwrap())
+    });
+    let drawn = doc.without_template_sublayers();
+    let crops = ObjectCrops::new(&doc, &drawn);
+    for (what, id) in cases {
+        let (crop, art) = crops.get(id, true).unwrap();
+        assert!(crop.x1 >= at.x + 69.5, "{what}: the crop holds the 20 pt nib: {crop:?}");
+        assert!(art.x0 == at.x && art.x1 >= at.x + 60.0 && art.x1 <= at.x + 65.5, "{what}: {art:?}");
+        assert!(art.y0 >= at.y + 34.5 && art.y1 <= at.y + 65.5, "{what}: {art:?}");
+    }
+}
+
 /// The picture of a brushed line in exported CSS has the size its rule gives, so the page shows the
 /// art where the rule puts it.
 #[test]
