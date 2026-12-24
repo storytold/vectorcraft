@@ -959,21 +959,67 @@ fn a_plot_of_the_arts_bounds_keeps_unnamed_template_sources_with_symbol_override
     }
 }
 
-/// A Template Repeater, and a Repeater that draws one of its sources in each cell, places an instance
-/// by the box of its symbol's whole art, so the bounds hold the plotted copies when the art also has
-/// objects that the plot leaves out. One whose sources plot nothing is left out.
+/// An unclipped Repeater of `sources` over a boundary 200 points on a side: a Template with one area
+/// named "Tile" the size of the boundary (`template`), one that draws the sources in turn (`cycle`)
+/// or one with a hex grid.
+fn plot_repeater(
+    d: &mut vectorcraft_doc::Document,
+    layout: &str,
+    sources: Vec<std::sync::Arc<vectorcraft_doc::Node>>,
+) -> vectorcraft_doc::RepeatSpec {
+    use vectorcraft_doc::repeater::{HexGrid, HexLayout, RepeaterGeometry};
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    let area = craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0);
+    let boundary = plot_rect(d, area, false);
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(sources, boundary);
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.clipped = false;
+    match layout {
+        "template" => {
+            grid.geometry = RepeaterGeometry::Template;
+            grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds: area }]).map(Box::new);
+        }
+        "cycle" => grid.source_selection = vectorcraft_doc::repeater_sources::SourceSelection::Cycle,
+        _ => grid.hex = Some(HexGrid { layout: HexLayout::Auto, gap: 0.0 }),
+    }
+    spec
+}
+
+/// The box of the squares, 10 points on a side at the origin of symbol "Tile", where the instances of
+/// that symbol in the copies of `spec` draw them.
+fn plotted_squares(d: &vectorcraft_doc::Document, spec: &vectorcraft_doc::RepeatSpec) -> craft_geom::Rect {
+    let mut squares: Option<craft_geom::Rect> = None;
+    for copy in spec.expand(Some(d)) {
+        copy.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
+                let square = xf.transform_rect_bbox(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+                squares = Some(squares.map_or(square, |all| all.union(square)));
+            }
+        });
+    }
+    squares.expect("the Repeater draws copies")
+}
+
+/// Whether the sides of `a` and `b` are the same up to rounding.
+fn same_box(a: craft_geom::Rect, b: craft_geom::Rect) -> bool {
+    [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// A Template Repeater, a Repeater that draws one of its sources in each cell and one with a hex grid
+/// place an instance by the box of its symbol's whole art. When the art also has objects that the
+/// plot leaves out, the bounds are those of the squares the plot draws at these places, on a layer and
+/// in the art of a static symbol. In the art of a dynamic symbol, and of a symbol that a hex grid
+/// repeats, they take in the whole copies. A Repeater whose sources plot nothing is left out.
 #[test]
 fn a_plot_of_the_arts_bounds_keeps_the_places_of_copies_that_a_repeater_fits_by_their_box() {
     use craft_geom::{Affine, Rect};
     use std::sync::Arc;
-    use vectorcraft_doc::repeater::RepeaterGeometry;
-    use vectorcraft_doc::repeater_sources::SourceSelection;
-    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
-    use vectorcraft_doc::{Document, Node, RepeatKind, RepeatSpec};
+    use vectorcraft_doc::{Document, Node, RepeatSpec};
 
-    for template in [true, false] {
+    let places = ["layer", "static symbol", "dynamic symbol", "hex grid"];
+    for layout in ["template", "cycle", "hex"] {
         for left_out in ["image", "repeat", "instance"] {
-            for plotted in [true, false] {
+            for (plotted, place) in [true, false].into_iter().flat_map(|p| places.map(|place| (p, place))) {
                 let mut d = Document::new(400.0, 400.0);
                 let far = match left_out {
                     "image" => plot_image(&mut d, 80.0, 0.0),
@@ -991,26 +1037,32 @@ fn a_plot_of_the_arts_bounds_keeps_the_places_of_copies_that_a_repeater_fits_by_
                 };
                 let square = plot_rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), plotted);
                 plot_symbol(&mut d, "Tile", vec![square, far], false);
-                let sources = (0..if template { 1 } else { 2 }).map(|_| Arc::new(plot_instance(&mut d, "Tile", Affine::IDENTITY))).collect();
-                let boundary = plot_rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), false);
-                let mut spec = RepeatSpec::repeater(sources, boundary);
-                let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
-                grid.clipped = false;
-                if template {
-                    let area = TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 200.0, 200.0) };
-                    grid.geometry = RepeaterGeometry::Template;
-                    grid.template = RepeaterTemplate::new(vec![area]).map(Box::new);
-                } else {
-                    grid.source_selection = SourceSelection::Cycle;
+                let count = if layout == "cycle" { 2 } else { 1 };
+                let sources = (0..count).map(|_| Arc::new(plot_instance(&mut d, "Tile", Affine::IDENTITY))).collect();
+                let spec = plot_repeater(&mut d, layout, sources);
+                let squares = plotted_squares(&d, &spec);
+                let mut n = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+                if place != "layer" {
+                    plot_symbol(&mut d, "Holder", vec![Arc::new(n)], place == "dynamic symbol");
+                    n = plot_instance(&mut d, "Holder", Affine::IDENTITY);
                 }
-                let n = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+                if place == "hex grid" {
+                    let outer = plot_repeater(&mut d, "hex", vec![Arc::new(n)]);
+                    n = Node::new(d.alloc_id(), NodeKind::Repeat(outer));
+                }
                 plot_on_layer(&mut d, n);
-                let context = format!("template: {template}, {left_out}, plotted: {plotted}");
+                let context = format!("{layout}, {left_out}, plotted: {plotted}, {place}");
                 let page = super::export_art_bounds(&d, "hpgl");
                 assert_eq!(page.is_some(), plotted, "{context}");
-                if plotted {
+                if let Some(page) = page {
                     // An SVG page leaves out nothing.
-                    assert_eq!(page, super::export_art_bounds(&d, "svg"), "{context}");
+                    let whole = super::export_art_bounds(&d, "svg").unwrap();
+                    if matches!(place, "dynamic symbol" | "hex grid") {
+                        assert!(same_box(page, whole), "{context}: {page:?}, {whole:?}");
+                    } else {
+                        assert!(whole.x1 > squares.x1 + 1.0, "{context}: {whole:?}, {squares:?}");
+                        assert!(same_box(page, squares), "{context}: {page:?}, {squares:?}");
+                    }
                     // An instance outside the Repeater is still measured by its square alone.
                     let plain = plot_instance(&mut d, "Tile", Affine::translate((1000.0, 0.0)));
                     plot_on_layer(&mut d, plain);
@@ -1018,6 +1070,38 @@ fn a_plot_of_the_arts_bounds_keeps_the_places_of_copies_that_a_repeater_fits_by_
                     assert!((b.x1 - 1010.0).abs() < 1e-6, "{context}: {b:?}");
                 }
             }
+        }
+    }
+}
+
+/// The copies that a Repeater places by the box of a dynamic symbol's whole art are measured without
+/// the square that the source instance takes the fill of.
+#[test]
+fn a_plot_of_the_arts_bounds_leaves_out_what_a_repeated_instance_makes_clear() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Document, Node, SymbolOverride};
+
+    for layout in ["template", "cycle", "hex"] {
+        for cleared in [false, true] {
+            let mut d = Document::new(400.0, 400.0);
+            let near = plot_rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), true);
+            let far = plot_rect(&mut d, Rect::new(90.0, 0.0, 100.0, 10.0), true);
+            plot_symbol(&mut d, "Tile", vec![near, far], true);
+            let mut source = plot_instance(&mut d, "Tile", Affine::IDENTITY);
+            if cleared {
+                source.extras_mut().symbol_overrides =
+                    vec![SymbolOverride { path: vec![1], fill: Some(vectorcraft_color::Paint::None), ..Default::default() }];
+            }
+            let count = if layout == "cycle" { 2 } else { 1 };
+            let sources = (0..count).map(|_| Arc::new(source.clone())).collect();
+            let spec = plot_repeater(&mut d, layout, sources);
+            let squares = plotted_squares(&d, &spec);
+            let n = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+            plot_on_layer(&mut d, n);
+            let page = super::export_art_bounds(&d, "hpgl").unwrap();
+            assert_eq!(same_box(page, squares), cleared, "{layout}, cleared: {cleared}: {page:?}, {squares:?}");
+            assert_eq!(page.x1 > squares.x1 + 1.0, !cleared, "{layout}, cleared: {cleared}: {page:?}, {squares:?}");
         }
     }
 }
@@ -1087,6 +1171,49 @@ fn a_plot_of_the_arts_bounds_leaves_unplotted_art_out_of_an_adjusted_group() {
     plot_on_layer(&mut d, group);
     let b = super::export_art_bounds(&d, "hpgl").unwrap();
     assert!(b.x1 < 300.0 && b.y1 < 300.0, "{b:?}");
+}
+
+/// A color adjustment on a group in the art of a symbol, its root or a group inside it, leaves the
+/// same objects out of the bounds as one on a layer: next to a painted square the bounds are the
+/// square's, and an instance of art that plots nothing is left out, with an adjustment of its own
+/// too. A geometry effect keeps them, because it works by the box of all the members.
+#[test]
+fn a_plot_of_the_arts_bounds_leaves_unplotted_art_out_of_an_adjusted_group_in_symbol_art() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Document, Effect, Node};
+
+    let adjust = || Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true };
+    let shift = || Effect { id: "distort.transform".into(), params: json!({"moveH": 0.0}), visible: true };
+    for (dynamic, inner) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (effect, square, measured) in [(adjust(), true, false), (adjust(), false, false), (shift(), true, true)] {
+            let mut d = Document::new(400.0, 400.0);
+            let mut members = vec![plot_rect(&mut d, Rect::new(10.0, 300.0, 30.0, 320.0), false), plot_image(&mut d, 300.0, 10.0)];
+            if square {
+                members.push(plot_rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), true));
+            }
+            let context = format!("{}, dynamic: {dynamic}, inner group: {inner}, square: {square}", effect.id);
+            if inner {
+                let mut group = Node::group(d.alloc_id(), members);
+                group.appearance.effects.push(effect);
+                plot_symbol(&mut d, "Adjusted", vec![Arc::new(group)], dynamic);
+            } else {
+                plot_symbol(&mut d, "Adjusted", members, dynamic);
+                Arc::make_mut(&mut d.symbols[0].art).appearance.effects.push(effect);
+            }
+            let mut instance = plot_instance(&mut d, "Adjusted", Affine::IDENTITY);
+            if !square {
+                instance.appearance.effects.push(adjust());
+            }
+            plot_on_layer(&mut d, instance);
+            let b = super::export_art_bounds(&d, "hpgl");
+            assert_eq!(b.is_some(), square, "{context}: {b:?}");
+            if let Some(b) = b {
+                assert_eq!(b.x1 > 300.0 && b.y1 > 300.0, measured, "{context}: {b:?}");
+                assert_eq!(b.x1 < 50.0 && b.y1 < 50.0, !measured, "{context}: {b:?}");
+            }
+        }
+    }
 }
 
 /// A layer's geometry effect works by the box of all its members, so the bounds are measured with
