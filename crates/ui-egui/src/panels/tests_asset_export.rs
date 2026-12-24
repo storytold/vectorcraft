@@ -550,14 +550,48 @@ fn a_deleted_preset_is_turned_off_in_every_document() {
     assert_eq!(settings(&p)["formats"][0]["format"], "pdf", "the pick applies the new preset");
 }
 
+/// A batch that deletes the applied preset and saves another under its name turns the preset off, so the next pick
+/// applies the new one. So does a batch that ran straight on the session before that pick.
+#[test]
+fn a_preset_replaced_in_a_batch_is_turned_off() {
+    let (mut app, _, _) = app(true);
+    let pack = |format: &str| json!({"name": "Pack", "settings": {"formats": [{"format": format}]}});
+    let replace = |format: &str| {
+        json!({"commands": [
+            {"command": "document.exportPresets.delete", "params": {"name": "Pack"}},
+            {"command": "document.exportPresets.save", "params": pack(format)}
+        ]})
+    };
+    app.run("document.exportPresets.save", pack("svg")).unwrap();
+    let p = panel(app);
+    pick_preset(&p, "Pack");
+    run(&p, "command.batch", replace("pdf"));
+    assert!(preset_checked(&p, "") && !preset_checked(&p, "Pack"), "the new preset is not applied yet");
+    pick_preset(&p, "Pack");
+    assert!(preset_checked(&p, "Pack"));
+    assert_eq!(settings(&p)["formats"][0]["format"], "pdf", "the pick applies the new preset");
+
+    p.app().session.execute("command.batch", &replace("jpg")).unwrap();
+    pick_preset(&p, "Pack");
+    assert!(preset_checked(&p, "Pack"));
+    assert_eq!(settings(&p)["formats"][0]["format"], "jpg", "the pick after a batch outside the app's own run");
+}
+
 /// The menu command refuses params without a preset name, a name that is no preset's and a `toggle` that is not a
-/// boolean, and keeps the applied preset.
+/// boolean (null included), and keeps the applied preset.
 #[test]
 fn applying_a_preset_with_bad_params_is_an_error() {
     let (app, _, _) = app(true);
     let p = panel(app);
     apply_preset(&p, "Logo Package");
-    for bad in [json!({}), json!({"name": 3}), json!({"name": "Never saved"}), json!({"name": "Logo Package", "toggle": "yes"})] {
+    for bad in [
+        json!({}),
+        json!({"name": 3}),
+        json!({"name": "Never saved"}),
+        json!({"name": "Logo Package", "toggle": "yes"}),
+        json!({"name": "Logo Package", "toggle": null}),
+        json!({"name": "", "toggle": null}),
+    ] {
         assert!(p.app().run(APPLY_PRESET, bad.clone()).is_err(), "{bad}");
         assert!(preset_checked(&p, "Logo Package"), "{bad} keeps the preset");
     }

@@ -202,6 +202,26 @@ fn the_format_presets_menu_turns_a_preset_off() {
     }
 }
 
+/// A preset deleted by a command while the dialog has it applied is turned off there and the rows stay, also when the
+/// same batch saves another preset under its name.
+#[test]
+fn a_preset_deleted_by_a_command_is_turned_off_in_the_dialog() {
+    let mut panel = panel(false);
+    let pack = json!({"name": "Pack", "settings": {"formats": [{"format": "svg"}]}});
+    let save = json!({"command": "document.exportPresets.save", "params": pack});
+    let delete = json!({"command": "document.exportPresets.delete", "params": {"name": "Pack"}});
+    for steps in [json!([delete]), json!([delete, save])] {
+        panel.app().run("document.exportPresets.save", pack.clone()).unwrap();
+        panel.frame();
+        set(&panel, "exportPreset", json!("Pack"));
+        assert_eq!(fields(&panel)["exportPreset"], "Pack");
+        let rows = fields(&panel)["formats"].clone();
+        panel.app().run("command.batch", json!({ "commands": steps })).unwrap();
+        assert_eq!(fields(&panel)["exportPreset"], "", "{steps} turns the preset off");
+        assert_eq!(fields(&panel)["formats"], rows, "{steps} keeps the rows");
+    }
+}
+
 /// `ui.dialog.set` accepts each Folders mode and leaves the fields alone when it refuses a value.
 #[test]
 fn folders_accepts_only_known_modes() {

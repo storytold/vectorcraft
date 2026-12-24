@@ -165,6 +165,18 @@ pub(crate) fn open_assets(app: &mut VectorcraftApp, checked: Option<&[u64]>) {
     });
 }
 
+/// Turns off the preset applied in the open dialog when it is `gone`, and keeps the dialog's settings.
+pub(crate) fn drop_preset(app: &VectorcraftApp, gone: impl Fn(&str) -> bool) {
+    let Some(dialogs) = app.dialogs() else { return };
+    dialogs.with(|host| {
+        let Some(d) = host.get_mut_by_id::<ExportForScreensDialog>(dialog_id(KIND)) else { return };
+        let applied = text(&d.fields, "exportPreset");
+        if !applied.is_empty() && gone(applied) {
+            d.fields.insert("exportPreset".into(), json!(""));
+        }
+    });
+}
+
 /// Open the dialog on the settings the active document last exported with (else one PNG row at
 /// 1x, into the Desktop, with Create Sub-folders on), every asset checked. While the Artboard tool
 /// is in use, the artboards it has selected (the rows the Artboards panel highlights) are the ones

@@ -1010,7 +1010,17 @@ pub(super) fn presets_delete(s: &mut Session, p: &Value) -> Result<Value> {
     if s.prefs.screen_export_presets.len() == before {
         return Err(bad(DELETE, format!("no saved export preset `{name}`")));
     }
+    s.deleted_export_presets.insert(name.to_string());
     Ok(json!({ "deleted": name }))
+}
+
+impl Session {
+    /// Take the names of the saved export presets that `document.exportPresets.delete` (on its own or
+    /// as a step of a batch, an action or a script) deleted since the last call. A name is listed also
+    /// when a preset was saved under it again. A frontend that shows which preset is applied asks this.
+    pub fn take_deleted_export_presets(&mut self) -> std::collections::BTreeSet<String> {
+        std::mem::take(&mut self.deleted_export_presets)
+    }
 }
 
 /// What `document.exportPresets.export` writes and `document.exportPresets.import` reads.

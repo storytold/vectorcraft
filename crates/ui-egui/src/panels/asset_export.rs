@@ -56,7 +56,9 @@ use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::{FORMATS_3D, SCREEN_SETTINGS_KEYS, format_3d_label, screen_export_builtin_presets, screen_export_preset_list};
 
 use crate::dialogs::screen_formats::{self, PresetPick};
-use crate::dialogs::{ExportForScreensDialog, drop_unread_screen_settings, open_export_for_screens_assets, screen_saved_options, screen_saved_rows};
+use crate::dialogs::{
+    ExportForScreensDialog, drop_screens_preset, drop_unread_screen_settings, open_export_for_screens_assets, screen_saved_options, screen_saved_rows,
+};
 use crate::file_asks::{self, Owner};
 use crate::panel_drag::PanelDrag;
 use crate::{VectorcraftApp, io};
@@ -767,16 +769,21 @@ fn set_applied(app: &mut VectorcraftApp, doc: u64, name: Option<String>) {
     app.ui.asset_export_panel.docs.entry(doc).or_default().applied = name;
 }
 
-/// Turns off, in every document, an applied preset that is no longer in the list. A preset added later under the same
-/// name is then not taken for the one applied before. Runs after every command.
+/// Turns off, in every document and in an open Export for Screens, an applied preset that was deleted or is no longer
+/// in the list. A preset saved under the same name, by a later step of the same batch too, is then not taken for the
+/// one applied before. Runs before and after every command, and once a frame for what ran outside
+/// [`VectorcraftApp::run`].
 pub(crate) fn drop_deleted_presets(app: &mut VectorcraftApp) {
     static BUILT_IN: LazyLock<Vec<String>> = LazyLock::new(|| screen_export_builtin_presets().into_iter().map(|p| p.name).collect());
+    let deleted = app.session.take_deleted_export_presets();
     let saved = &app.session.prefs.screen_export_presets;
+    let gone = |name: &str| deleted.contains(name) || !(BUILT_IN.iter().any(|b| b == name) || saved.iter().any(|p| p.name == name));
     for doc in app.ui.asset_export_panel.docs.values_mut() {
-        if doc.applied.as_ref().is_some_and(|name| !BUILT_IN.contains(name) && !saved.iter().any(|p| p.name == *name)) {
+        if doc.applied.as_deref().is_some_and(gone) {
             doc.applied = None;
         }
     }
+    drop_screens_preset(app, gone);
 }
 
 /// Applies the preset `name` to the shared settings of document `doc` (uid).
@@ -1042,11 +1049,11 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
         }
         "subfolders" => app.run("assets.settings.set", json!({ "subfolders": !f.subfolders })).map(|_| ()),
         "openLocation" => app.run("assets.settings.set", json!({ "openLocation": !f.open_location })).map(|_| ()),
-        "applyPreset" => match (params["name"].as_str(), &params["toggle"]) {
+        "applyPreset" => match (params["name"].as_str(), params.get("toggle").map_or(Some(false), Value::as_bool)) {
             (None, _) => Err("missing `name`: a preset of document.exportPresets.list, or \"\" for none".to_string()),
-            (_, toggle) if !toggle.is_null() && !toggle.is_boolean() => Err("`toggle` must be true or false".to_string()),
+            (_, None) => Err("`toggle` must be true or false".to_string()),
             // Custom, and the checked preset's row, turn the preset off and keep the settings.
-            (Some(name), toggle) if name.is_empty() || (*toggle == true && f.known && f.applied == name) => {
+            (Some(name), Some(toggle)) if name.is_empty() || (toggle && f.known && f.applied == name) => {
                 set_applied(app, uid, None);
                 Ok(())
             }
