@@ -81,6 +81,16 @@ fn a_paragraph_and_a_forced_line_break_start_lines_by_themselves() {
 }
 
 #[test]
+fn it_does_nothing_on_a_soft_hyphen() {
+    // The layout leaves a soft hyphen at a line's start without width, and writers are told the same.
+    let plain = TextObject::point(Point::ZERO, "\u{ad}HO", style(100.0));
+    let kerned = spaced(&plain, 0, 250.0);
+    let moved = moves(&plain, &kerned, &[2, 3]);
+    assert!(near(&moved, &[0.0, 0.0]), "{moved:?}");
+    assert_eq!(line_start_space("\u{ad}HO", 0, &kerned.runs[0].style, false), 0.0);
+}
+
+#[test]
 fn it_takes_the_em_of_the_character_as_manual_kerning_does() {
     // Horizontal Scale 50%: half the space, as kerning after a character takes it.
     let narrow = TextObject::point(Point::ZERO, "HOH", CharStyle { h_scale: 50.0, ..style(100.0) });
