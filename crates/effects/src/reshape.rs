@@ -2793,7 +2793,6 @@ fn one_piece(n: &Node) -> Node {
 pub(crate) fn has_own_effects_art(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
         && (crate::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects())))
-        && !n.extras().mask.as_ref().is_some_and(|m| m.linked)
         && !crate::has_solid(n)
         && !crate::has_revolve(n)
 }
@@ -2802,14 +2801,46 @@ pub(crate) fn has_own_effects_art(n: &Node) -> bool {
 /// geometry effects in a visible fill or stroke of its own, a group of one path for each fill and
 /// stroke, its effects and that fill's or stroke's applied ([`crate::bake_type_appearance`]);
 /// otherwise a group with `n`'s id holding the path reshaped by its effects ([`reshape_leaves`]).
-/// The art keeps `n`'s id, name, visibility, transparency, opacity mask and raster effects. `None`
-/// for a guide, for other kinds of objects, for a path with a linked opacity mask or a 3D effect,
-/// and when `n` has no visible geometry effect of its own or in a visible fill or stroke
-/// ([`has_own_effects_art`]).
+/// The art keeps `n`'s id, name, visibility, transparency, opacity mask and raster effects, the
+/// mask where `n` has it. The copies `n`'s own Transform effect makes of a path whose fills or
+/// strokes have raster effects each carry them ([`has_copied_row_raster`]). `None` for a guide, for
+/// other kinds of objects, for a path with a 3D effect, and when `n` has no visible geometry effect
+/// of its own or in a visible fill or stroke ([`has_own_effects_art`]). The art is marked as one
+/// object ([`vectorcraft_doc::NodeExtras::drawn_object`]).
 pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if !has_own_effects_art(n) {
         return None;
     }
+    let mut art = applied_own_effects(doc, n)?;
+    art.extras_mut().drawn_object = true;
+    Some(art)
+}
+
+/// Run `f` on the appearance of each object with raster effects under `n` that [`own_effects_art`]
+/// made (and of `n` with `own`), and of the copies in it. The paths in it are left to
+/// [`transform_leaf`]. The objects whose ids are in `kept`, which kept their shape, are left out.
+fn each_drawn_object(n: &mut Node, own: bool, kept: &HashSet<NodeId>, f: &mut dyn FnMut(&mut vectorcraft_doc::Appearance)) {
+    fn walk(n: &mut Node, inside: bool, kept: &HashSet<NodeId>, f: &mut dyn FnMut(&mut vectorcraft_doc::Appearance)) {
+        let inside = inside || n.extras().drawn_object;
+        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &mut n.kind else { return };
+        for c in children.iter_mut() {
+            walk(Arc::make_mut(c), inside, kept, f);
+        }
+        if inside && !n.appearance.effects.is_empty() && !kept.contains(&n.id) {
+            f(&mut n.appearance);
+        }
+    }
+    if own {
+        walk(n, false, kept, f);
+    } else {
+        for c in n.children_mut().into_iter().flatten() {
+            walk(Arc::make_mut(c), false, kept, f);
+        }
+    }
+}
+
+/// The art of [`own_effects_art`] for `n`, which [`has_own_effects_art`].
+fn applied_own_effects(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if let Some(t) = copied_raster_at(n) {
         return copied_raster_art(doc, n, t, (false, true), &|_| None, None).map(|art| dressed_keeping_effects(art, n));
     }
@@ -2819,7 +2850,7 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
     }
     let fx = geometry_effects(n);
     let mut art = one_piece(n);
-    let carry = reshape_leaves_carrying(&mut art, &fx, &n.appearance.effects, doc);
+    let carry = reshape_leaves_apart(&mut art, &fx, &n.appearance.effects, Budget::EFFECTS, (false, has_copied_row_raster(n)), doc);
     transform_items(&mut art, doc);
     let mut art = dressed(art, n);
     // The raster effects before a Transform effect the path did not take stay as the path does.
@@ -2930,7 +2961,7 @@ fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, reserve: Opti
 /// `art`, the art of an opacity mask, with type and live objects in it outlined and evaluated
 /// ([`outlined_members`]), and as art that keeps its look ([`as_art`]) when it is type itself.
 /// With `reserve`, live art is charged while it is evaluated and outlined type when it is made.
-fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
+pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
     let Some(charge) = reserve else {
         return match art.kind {
             NodeKind::Text(_) => as_art(doc, art, None).unwrap_or_else(|| art.clone()),
@@ -3814,6 +3845,19 @@ impl Step<'_> {
         if own && transform.is_none() && (is_placed(art) || placed_count(art) > 0) {
             return Ran { kept: false, took: false, masks: true, short: false, whole: None };
         }
+        // A mask's art that is one masked object is copied with its own mask, as a path is.
+        if let Some((m, copies, options, _)) = transform
+            && copies > 0
+            && own
+            && is_masked_object(art)
+            && art.geometric_bounds().is_some()
+        {
+            let before = copy_cost(art);
+            let made = copy_object(art, m, copies, copy_scaling(options), max.minus(used.minus(before)));
+            *used = used.minus(before).plus(made);
+            let short = art.children().map_or(0, Vec::len) <= copies;
+            return Ran { kept: false, took: true, masks: false, short, whole: None };
+        }
         // Art of several objects is copied whole, so the copies don't interleave member by member.
         // The copies of its members carry their linked masks, moved with them.
         if let Some((m, copies, options, _)) = transform
@@ -3830,11 +3874,13 @@ impl Step<'_> {
             // [`copy_art`] counts only the members.
             let before = copy_cost(art);
             let rest = used.minus(before).plus(art.extras().mask.as_deref().map_or(Budget { anchors: 0, lines: 0 }, |k| copy_cost(&k.art)));
+            // Art that its own effects left empty has nothing to copy.
+            let empty = art.geometric_bounds().is_none();
             let made = copy_art(art, m, copies, copy_scaling(options), max.minus(rest));
             *used = rest.plus(made);
-            let short = art.children().is_some_and(|c| c.iter().filter(|c| !c.is_guide()).count() <= copies);
+            let short = !empty && art.children().is_some_and(|c| c.iter().filter(|c| !c.is_guide()).count() <= copies);
             let none = HashSet::new();
-            let masks = self.reshape_own_mask(art, &Skip { moved: &none, kept: &none }, max, used, depth);
+            let masks = self.reshape_own_mask(art, &Skip { moved: &none, kept: &none, objects: false }, max, used, depth);
             return Ran { kept: false, took: true, masks, short, whole: None };
         }
         // A shortfall in the copies matters for the objects a linked mask above them covers, which
@@ -3847,7 +3893,25 @@ impl Step<'_> {
         let counts = |id: NodeId| self.strict || (watch && (own || covered.contains(&id)));
         let mut short = false;
         let mut took = false;
-        for_each_leaf(art, &mut |leaf| {
+        // An object with a linked mask that is drawn as several pieces is copied whole, each copy
+        // with the mask moved with it, and its pieces and masks take nothing more below.
+        let objects = transform.is_some_and(|(_, copies, _, _)| copies > 0);
+        if let Some((m, copies, options, _)) = transform
+            && objects
+        {
+            each_masked_object(art, &mut |object| {
+                let before = copy_cost(object);
+                // An object that its own effects left without art has nothing to copy.
+                if object.geometric_bounds().is_none() {
+                    return;
+                }
+                let made = copy_object(object, m, copies, copy_scaling(options), max.minus(used.minus(before)));
+                *used = used.minus(before).plus(made);
+                took = true;
+                short |= counts(object.id) && object.children().map_or(0, Vec::len) <= copies;
+            });
+        }
+        for_each_leaf_outside(art, objects, &mut |leaf| {
             let at = leaf_at;
             leaf_at += 1;
             let Some((path, rule)) = leaf_geometry(leaf) else { return };
@@ -3885,7 +3949,8 @@ impl Step<'_> {
                         if options.objects {
                             moved_ids.insert(leaf.id);
                         }
-                        short |= copies > 0 && counts(leaf.id) && copied(leaf) <= copies && (!self.strict || !path.is_empty());
+                        // An empty path has nothing to copy.
+                        short |= copies > 0 && counts(leaf.id) && copied(leaf) <= copies && !path.is_empty();
                     } else {
                         kept_ids.insert(leaf.id);
                     }
@@ -3900,7 +3965,7 @@ impl Step<'_> {
                     *used = used.minus(before).plus(made);
                     took = true;
                     moved_ids.insert(leaf.id);
-                    short |= counts(leaf.id) && copied(leaf) <= copies && (!self.strict || !path.is_empty());
+                    short |= counts(leaf.id) && copied(leaf) <= copies && !path.is_empty();
                     return;
                 }
             }
@@ -3933,6 +3998,23 @@ impl Step<'_> {
             }
             set_geometry(leaf, out, rule);
         });
+        // Without copies, the raster effects around a member's drawn paths change as [`transform_leaf`]
+        // changes those of a path: Scale Strokes & Effects scales them, and the user space of an SVG
+        // filter moves with the paths. [`follow_art`] moves the ones that follow the effect.
+        if let Some((_, 0, options, map)) = transform
+            && options.reach_appearance()
+        {
+            let k = vectorcraft_doc::Scaling::factor(map).filter(|k| options.strokes && k.is_finite() && *k > 0.0);
+            let scale = if raster_map.is_some() { scale_unfollowed } else { crate::scale_effect };
+            each_drawn_object(art, own, &kept_ids, &mut |appearance| {
+                if let Some(k) = k {
+                    appearance.scale_effects(k, scale);
+                }
+                if options.objects && appearance.has_svg_filter() {
+                    appearance.transform_svg_filters(map);
+                }
+            });
+        }
         if boxes {
             rebase_leaves(art, &mut leaves.into_iter());
         }
@@ -3988,8 +4070,8 @@ impl Step<'_> {
             rebase_type_outlines(art, &mut outlines.into_iter());
         }
         // Under Transform copies, a mask takes the copies as the paths it masks do; the copies of a
-        // path with a mask of its own each carry it ([`copy_leaf`]).
-        let masks = self.reshape_masks(art, own, &Skip { moved: &moved_ids, kept: &kept_ids }, max, used, depth);
+        // path with a mask of its own each carry it ([`copy_leaf`], [`copy_object`]).
+        let masks = self.reshape_masks(art, own, &Skip { moved: &moved_ids, kept: &kept_ids, objects }, max, used, depth);
         // What paints the art as a whole, and the own fills and strokes of the groups inside it,
         // follow their bounds under Free Distort and Warp (they stay when no path changed them).
         // Each stays when a path under it that its bounds measure kept its shape (past the budget).
@@ -4017,7 +4099,7 @@ impl Step<'_> {
         let mut stayed = own && self.reshape_own_mask(n, skip, max, used, depth);
         if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
             for c in children.iter_mut() {
-                if has_linked_mask(c, true) {
+                if has_linked_mask(c, true) && !(skip.objects && is_masked_object(c)) {
                     stayed |= self.reshape_masks(Arc::make_mut(c), true, skip, max, used, depth);
                 }
             }
@@ -4062,11 +4144,53 @@ impl Step<'_> {
 }
 
 /// The ids of leaves transformed as objects (`moved`), and of paths that keep their shape (`kept`).
-/// [`Step::reshape_masks`] leaves the linked masks of moved leaves and objects holding kept paths
-/// as they are.
+/// With `objects`, the masked objects drawn as several pieces ([`is_masked_object`]) took the
+/// effect whole. [`Step::reshape_masks`] leaves the linked masks of moved leaves, of those objects
+/// and of objects holding kept paths as they are.
 struct Skip<'a> {
     moved: &'a HashSet<NodeId>,
     kept: &'a HashSet<NodeId>,
+    objects: bool,
+}
+
+/// Is `n` the art that a path or compound path with a linked opacity mask draws with its own
+/// geometry effects, which [`own_effects_art`] marks ([`vectorcraft_doc::NodeExtras::drawn_object`]):
+/// a group with that mask, of paths that all have its id? The pieces that Expand Appearance puts in
+/// the document have ids of their own.
+fn is_masked_object(n: &Node) -> bool {
+    fn pieces(n: &Node, id: NodeId) -> bool {
+        n.id == id
+            && match &n.kind {
+                NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => true,
+                NodeKind::Group { children, clip: false } => children.iter().all(|c| pieces(c, id)),
+                _ => false,
+            }
+    }
+    n.extras().drawn_object && has_own_linked_mask(n) && matches!(n.kind, NodeKind::Group { .. }) && pieces(n, n.id)
+}
+
+/// Run `f` on each [`is_masked_object`] under `n`, which `f` may replace.
+fn each_masked_object(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
+    let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &mut n.kind else { return };
+    for c in children.iter_mut().filter(|c| has_linked_mask(c, true)) {
+        if is_masked_object(c) {
+            f(Arc::make_mut(c));
+        } else {
+            each_masked_object(Arc::make_mut(c), f);
+        }
+    }
+}
+
+/// [`for_each_leaf`] that, with `skip`, leaves out the paths of each [`is_masked_object`] under `n`.
+fn for_each_leaf_outside(n: &mut Node, skip: bool, f: &mut dyn FnMut(&mut Node)) {
+    match &mut n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if skip => {
+            for c in children.iter_mut().filter(|c| !is_masked_object(c)) {
+                for_each_leaf_outside(Arc::make_mut(c), skip, f);
+            }
+        }
+        _ => for_each_leaf(n, f),
+    }
 }
 
 /// Does `n` carry its mask through a leaf's object transform? A group or layer can share an id
@@ -4149,7 +4273,10 @@ fn masked_ids(n: &Node, under: bool, out: &mut HashSet<NodeId>) {
         if under {
             out.insert(c.id);
         }
-        masked_ids(c, under || has_own_linked_mask(c), out);
+        // The pieces of a masked object have its id, and each of its copies carries its mask.
+        if under || !is_masked_object(c) {
+            masked_ids(c, under || has_own_linked_mask(c), out);
+        }
     }
 }
 
@@ -4543,6 +4670,28 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
     }
     if let Some(extras) = art.extras_if_any() {
         extras.clip_paint_bounds = None;
+    }
+    made
+}
+
+/// Replace `object` ([`is_masked_object`]) by a group with its id and name of it and `copies` more
+/// below it, as [`copy_leaf`] does for a path: each copy is an object of its own with the mask moved
+/// with it. The copies stop where [`copy_art`]'s do. Returns what they cost, the original included.
+fn copy_object(object: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget) -> Budget {
+    let mut group = Node::group(object.id, vec![]);
+    group.name = object.name.clone();
+    let one = std::mem::replace(object, group);
+    if let Some(children) = object.children_mut() {
+        children.push(Arc::new(one));
+    }
+    let made = copy_art(object, m, copies, scaling, budget);
+    // [`copy_art`] makes each copy a group of the object's one member, and leaves the masked object
+    // itself when it makes none.
+    for c in object.children_mut().into_iter().flatten().filter(|c| c.extras().mask.is_none()) {
+        if let Some([one]) = c.children().map(Vec::as_slice) {
+            let one = one.clone();
+            *c = one;
+        }
     }
     made
 }

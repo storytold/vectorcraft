@@ -1094,6 +1094,13 @@ fn fresh_ids_in(
         seen.insert(n.id);
         renamed(old, n.id);
     }
+    // The pieces of a member's own effects have ids of their own from here on, in masks too.
+    if let Some(extras) = n.extras_if_any() {
+        extras.drawn_object = false;
+        if let Some(mask) = extras.mask.as_mut().filter(|m| holds_drawn_object(&m.art)) {
+            own_drawn_piece_ids(d, Arc::make_mut(&mut mask.art), None);
+        }
+    }
     let clip_paint = n.extras().clip_paint_bounds.is_some();
     let mut child_ids = std::collections::HashMap::new();
     n.remap_blend_child_ids(|n| {
@@ -1123,6 +1130,36 @@ fn fresh_ids_in(
         && let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
     {
         fresh_ids_in(d, Arc::make_mut(&mut mask.art), seen, kept, masks, true, renamed);
+    }
+}
+
+/// Does `n`, or anything in it or in the masks in it, carry the mark of the art of an object's own
+/// effects ([`vectorcraft_doc::NodeExtras::drawn_object`])?
+fn holds_drawn_object(n: &Node) -> bool {
+    let mut any = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| any |= c.extras().drawn_object);
+    any
+}
+
+/// Give the pieces of each object in mask art `n` that its own effects drew
+/// ([`vectorcraft_doc::NodeExtras::drawn_object`]) ids of their own, and take the mark off. The
+/// object keeps its id. `object` is the id of the one `n` is a piece of.
+fn own_drawn_piece_ids(d: &mut Document, n: &mut Node, object: Option<NodeId>) {
+    let id = n.id;
+    if object == Some(id) {
+        n.id = d.alloc_id();
+    }
+    let mut pieces_of = object;
+    if let Some(extras) = n.extras_if_any() {
+        if std::mem::take(&mut extras.drawn_object) {
+            pieces_of = Some(id);
+        }
+        if let Some(mask) = extras.mask.as_mut().filter(|m| holds_drawn_object(&m.art)) {
+            own_drawn_piece_ids(d, Arc::make_mut(&mut mask.art), None);
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        own_drawn_piece_ids(d, Arc::make_mut(c), pieces_of);
     }
 }
 

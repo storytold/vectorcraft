@@ -1529,9 +1529,27 @@ fn a_groups_transform_moves_the_shadows_its_members_copies_hold_back() {
         let art = crate::evaluate_container(None, &g).unwrap();
         for id in [71, 72, 73, 75, 76] {
             let drawn = shadows_in(&node_in(&art, id));
-            let wanted = if id == 71 { vec![want, want] } else { vec![want] };
+            // The copies of 71 and 73 each carry the shadow, the object's or its fill's.
+            let wanted = if matches!(id, 71 | 73) { vec![want, want] } else { vec![want] };
             assert!(near(&drawn, &wanted), "Scale Strokes & Effects {strokes}: {id} {drawn:?}");
         }
+    }
+}
+
+/// In a group with a geometry effect, each copy that a member's own Transform effect makes carries
+/// the shadow of the member's fill scaled with it, as it does outside a group, with a linked
+/// opacity mask or without a mask.
+#[test]
+fn a_members_own_copies_each_carry_its_fills_shadow_in_a_reshaped_group() {
+    for masked in [false, true] {
+        let mut member = fill_square(77, vec![shadow(10.0, 10.0, 0.0)]);
+        member.appearance.effects = vec![transform(json!({"scaleH": 50, "scaleV": 50, "moveH": 100, "copies": 1}))];
+        if masked {
+            member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(78, vec![]), true)));
+        }
+        let art = crate::evaluate_container(None, &group(79, vec![member], vec![transform(json!({"moveH": 20}))])).unwrap();
+        let drawn = shadows_in(&node_in(&art, 77));
+        assert!(near(&drawn, &[(5.0, 5.0), (10.0, 10.0)]), "masked: {masked}: {drawn:?}");
     }
 }
 
