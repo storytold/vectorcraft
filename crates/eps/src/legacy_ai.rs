@@ -217,8 +217,9 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyA
     }
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+    let drawn = doc.with_open_fills_hidden();
     // The symbols, patterns and images that the art of placed documents uses.
-    let placed = doc.with_placed_art();
+    let placed = drawn.with_placed_art();
     let doc = placed.as_ref();
     // The document is y down; art space y up from the artboard's left edge, its top on a whole point.
     let (width, height) = (board.width(), board.height());
@@ -235,11 +236,12 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyA
             layers += 1;
         }
     }
+    let symbols = doc.symbol_boxes();
     let art = doc
         .layers
         .iter()
         .filter(|l| l.visible)
-        .filter_map(|l| l.visual_bounds())
+        .filter_map(|l| l.visual_bounds_with(&symbols))
         .map(|b| to_art.transform_rect_bbox(b))
         .filter(|b| b.is_finite())
         .reduce(|a, b| a.union(b))

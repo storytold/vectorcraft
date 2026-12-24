@@ -110,8 +110,9 @@ pub(super) struct DrawnMask {
     stream: Option<krilla::stream::Stream>,
 }
 
-/// Box `b` grown by `reach`, the room brush art can paint past it; `b` itself when `reach` is 0.
-fn brushed(b: Option<Rect>, reach: f64) -> Option<Rect> {
+/// Box `b` grown by `reach`, the room brush art or type can paint past it; `b` itself when `reach`
+/// is 0.
+fn grown(b: Option<Rect>, reach: f64) -> Option<Rect> {
     if reach > 0.0 { b.map(|b| b.inflate(reach, reach)) } else { b }
 }
 
@@ -596,15 +597,17 @@ impl Exporter<'_> {
 
     /// The box of `n`, and of the members of a plain group or layer. A box grows by the room brush
     /// art can paint past the brushed strokes of `n` and of the objects in it
-    /// ([`vectorcraft_brush::reach_within`]), as the renderer culls it.
+    /// ([`vectorcraft_brush::reach_within`]), and by how far the type in it can paint past it
+    /// ([`vectorcraft_effects::type_reach_within`]), as the renderer culls it.
     fn measure(&self, n: &Node) -> Measured {
         if !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
             #[cfg(test)]
             MEASURES.with(|m| m.set(m.get() + 1));
-            return Measured { bounds: brushed(n.visual_bounds_with(&self.symbols), vectorcraft_brush::reach_within(n)), members: vec![] };
+            let reach = vectorcraft_brush::reach_within(n).max(vectorcraft_effects::type_reach_within(&self.symbols, n));
+            return Measured { bounds: grown(n.visual_bounds_with(&self.symbols), reach), members: vec![] };
         }
         let members: Vec<_> = n.editing_children().iter().map(|c| self.measure(c)).collect();
-        Measured { bounds: brushed(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(n)), members }
+        Measured { bounds: grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(n)), members }
     }
 
     /// The box `n` paints in, as the walk measures it.
@@ -709,8 +712,10 @@ impl Exporter<'_> {
         // Whether this container's children knock each other out (a knockout group is written as a group).
         let knockout = n.knocks_out(self.knockout);
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
-        let (mut pushes, isolated_children) = transparency(s, n, page, container, knockout);
-        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
+        // A reader can leave out a transparency group in which nothing is painted.
+        let unpainted = self.doc.hides_open_fills() && vectorcraft_doc::open_fills::holds_only_outlines(n);
+        let (mut pushes, isolated_children) = if unpainted { (0, false) } else { transparency(s, n, page, container, knockout) };
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
         let masked = match (&n.kind, mask) {
             // The mask's image shares the pixel grid only when it has the same corners (or none).
             (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => Some(self.image_with_mask(n, im, m)),
@@ -1075,6 +1080,9 @@ impl Exporter<'_> {
     /// Paint the shape's fill and stroke rows. Callers handle object-level effects and compositing.
     pub(super) fn shape(&mut self, s: &mut Surface, n: &Node, bp: &BezPath, r: FillRule, page: Rect) {
         let Some(path) = to_path(s, bp) else { return };
+        if n.appearance.keeps_outline() && !self.in_knockout_mask {
+            unpainted_path(s, bp, r);
+        }
         let bounds = bp.bounding_box();
         let source = n.extras().mounted_stroke_path.as_deref().filter(|(_, rebased)| rebased.elements() == bp.elements()).map(|(source, _)| source);
         for item in &n.appearance.items {
@@ -1612,6 +1620,15 @@ fn transparency(s: &mut Surface, n: &Node, page: Rect, container: bool, knockout
         }
     }
     (pushes, isolated_children)
+}
+
+/// Write `path`, filled under `r`, without painting it ([`crate::unpainted`]).
+fn unpainted_path(s: &mut Surface, path: &BezPath, r: FillRule) {
+    let Some(clip) = to_path(s, &crate::unpainted::written(path)) else { return };
+    s.push_clip_path(&clip, &rule(r));
+    s.push_clip_path(&clip, &rule(r));
+    s.pop();
+    s.pop();
 }
 
 /// The warning for a knockout group whose elements are too many to draw through soft masks: it is

@@ -6,12 +6,12 @@ use crate::frame::FxArtWarnings;
 
 use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, Reads, Shadow, ShadowEntry};
-use super::pixels::FilterReach;
+use super::pixels::{FilterReach, crop_budget};
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
     doc_raster_ppi, draws_from_whole_color, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin,
-    rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, transparent_bitmap,
+    rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, split_window, transparent_bitmap,
 };
 use super::work::ShortShadow;
 use super::{
@@ -617,7 +617,7 @@ impl Renderer {
     /// (then `true` in the third place: the stage is kept, and so are its caches).
     fn rasterize_stage_of(&mut self, f: &Frame, n: &Node, owner: Option<Arc<Node>>) -> Option<(Arc<Node>, Arc<[Affine]>, bool)> {
         // Checked first: this runs for every path with effects drawn.
-        effects::rasterize_stage(&n.appearance.effects)?;
+        effects::rasterize_stage(&n.appearance.effects, n.id.0)?;
         let Some(owner) = owner else {
             return rasterize_stage(f.symbols.document(), n).map(|(stage, maps)| (Arc::new(stage), maps.into(), false));
         };
@@ -694,7 +694,7 @@ impl Renderer {
         }
         let gctx = GeomContext { doc: Some(f.symbols.document()), ..GeomContext::of(paints) };
         // `paints` hides the Transform effects that did not move `g`.
-        let rfx = effects::raster_effects(&paints.appearance.effects);
+        let rfx = effects::raster_effects_of(&paints.appearance.effects, paints.id.0);
         // Document-space reach of the painted geometry (strokes, arrowheads…).
         let outset = n.appearance.outset();
         let reach = drawn_box(g, paints.appearance.painted_strokes().any(dotted)).unwrap_or_default().inflate(outset, outset);
@@ -825,6 +825,11 @@ impl Renderer {
                 art = made;
             }
         }
+        self.with_placed_resources(f, a, |r, f| r.draw_made_fx_art(ctx, f, a, cache, &art));
+    }
+
+    /// Draws `art`, what [`Self::draw_object_fx_art`] made of `a`, with the object's raster effects.
+    fn draw_made_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool, art: &Arc<Node>) {
         // Restore COLR foregrounds from source paints after the same live adjustments,
         // including adjustments inherited from a containing group or symbol instance.
         let original = f.unseparated.and_then(|symbols| {
@@ -846,7 +851,7 @@ impl Renderer {
         let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
         let f = &frame;
         // Art the cache did not keep is made again in the next frame.
-        let kept = cache && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &art));
+        let kept = cache && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, art));
         let outer = self.made_again;
         self.made_again = outer || !kept;
         // With Crop Marks, the object inside the art paints its own raster effects; Vector
@@ -855,21 +860,21 @@ impl Renderer {
         let rfx = if effects::has_crop_marks(a) || effects::addons::halftone::has_halftone(a) {
             vec![]
         } else {
-            effects::raster_effects(effects::outer_effects(a))
+            effects::raster_effects_of(effects::outer_effects(a), a.id.0)
         };
-        match cull_bounds(f.symbols, &art) {
+        match cull_bounds(f.symbols, art) {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
                 // Feather, Inner Glow and Rasterize with Create Clipping Mask clip to the art's outline.
                 let clipped = rfx.iter().any(|x| {
                     matches!(x, RasterFx::Feather { .. } | RasterFx::InnerGlow { .. }) || matches!(x, RasterFx::Rasterize(r) if r.clipping_mask)
                 });
-                let region = if clipped { self.clip_of(&art) } else { None };
+                let region = if clipped { self.clip_of(art) } else { None };
                 // A symbol's art can change while the instance doesn't: no cached shadows.
                 let cache = (cache && !matches!(a.kind, NodeKind::SymbolInstance { .. })).then_some(0);
                 // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
                 // kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
-                let bounds = match rasterizes.then(|| self.three_d_art_bounds(f.symbols, &art)).flatten() {
+                let bounds = match rasterizes.then(|| self.three_d_art_bounds(f.symbols, art)).flatten() {
                     Some(b) => b,
                     None => rasterize_bounds(f.symbols, a, &rfx),
                 };
@@ -885,10 +890,10 @@ impl Renderer {
                     kept: None,
                     split: None,
                 };
-                self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.draw_fx_art(c, fr, a, &art));
+                self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.draw_fx_art(c, fr, a, art));
                 ctx.set_transform(Affine::IDENTITY);
             }
-            _ => self.draw_fx_art(ctx, f, a, &art),
+            _ => self.draw_fx_art(ctx, f, a, art),
         }
         self.made_again = outer;
     }
@@ -1078,6 +1083,9 @@ impl Renderer {
 
     /// The art [`Self::fx_art`] draws for `a`, made now.
     fn make_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
+        let placed = crate::placed_document::shown_resources(symbols, a);
+        let placed_symbols = placed.as_deref().map(|d| d.symbol_boxes().quick());
+        let symbols = placed_symbols.as_ref().unwrap_or(symbols);
         let doc = symbols.document();
         // Whether the art is a 3D effect's ([`Self::three_d_art_bounds`]).
         let mut three_d = false;
@@ -1272,10 +1280,8 @@ impl Renderer {
                 // When the split comes after the Rasterize, the shadows and glows after it and the
                 // content each draw the content before the split. The first draw makes the image,
                 // and the others draw the one it keeps.
-                let window = after.iter().fold(f.visible, |w, fx| {
-                    let o = fx.outset(w);
-                    w.inflate(o, o)
-                });
+                let size = (f64::from(ctx.width()), f64::from(ctx.height()));
+                let window = split_window(f.visible, reach, after, line, f.own_px(), size, crop_budget(f.opts.dragging));
                 let frame = last_over.then_some((f.view, f.px, f.coarser));
                 // One of several placements of a path's Rasterize image ([`Self::draw_staged`])
                 // starts from the image on its own grid that the placements share.

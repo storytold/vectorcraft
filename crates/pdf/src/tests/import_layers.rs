@@ -1090,6 +1090,30 @@ fn a_clip_round_two_artboards_of_an_ai_file_brings_each_object_in_once() {
     assert_eq!((drawn, document_clips(&d)), (2, vec![((25.0, 30.0), 1)]));
     let gap = d.artboards[1].rect.x0 - d.artboards[0].rect.x1;
     assert!(gap < 100.0, "{gap}");
+    // So does art in two clips to one open path.
+    let open = "-5 -5 m 305 -5 l 305 105 l -5 105 l W n";
+    let art = format!("q {open} {open} {art} Q");
+    let d = open_trimmed(&[ai_page(&art), ai_page(&format!("1 0 0 1 -200 0 cm {art}"))], &[], "");
+    let mut drawn = 0;
+    d.walk(|n| drawn += usize::from(matches!(n.kind, NodeKind::Path { clipping: false, .. })));
+    assert_eq!((drawn, document_clips(&d)), (2, vec![((25.0, 30.0), 1)]));
+}
+
+/// Two clips to one open path round the page hold an unpainted path only when nothing is drawn in
+/// them: text after the inner clip, before the outer one ends, is art of the outer one.
+#[test]
+fn text_after_the_inner_of_two_open_clips_to_the_page_leaves_no_unpainted_path() {
+    let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let open = "0 0 m 100 0 l 100 100 l 0 100 l W n";
+    let unpainted = |drawn: &str| {
+        let page = PdfPage { resources: resources.into(), ..ai_page(&format!("q {open} q {open} Q {drawn} Q 1 0 0 rg 20 20 10 10 re f")) };
+        let d = open_trimmed(&[page], &[], "");
+        let mut found = 0;
+        d.walk(|n| found += usize::from(matches!(n.kind, NodeKind::Path { clipping: false, .. }) && n.appearance.items.is_empty()));
+        found
+    };
+    assert_eq!(unpainted(""), 1, "nothing drawn in the clips");
+    assert_eq!(unpainted("BT /F1 10 Tf 10 50 Td (Hi) Tj ET"), 0, "text drawn between the ends of the clips");
 }
 
 /// A shape past the artboard filled with a gradient keeps its size on each of several artboards:
@@ -1176,19 +1200,20 @@ fn a_wide_gradient_rectangle_in_a_mask_of_an_ai_file_keeps_its_size() {
     );
     let resources = format!("/ExtGState << /M << /SMask << /S /Luminosity /G {} 0 R >> >> >>", first_extra(1));
     let page = PdfPage { resources, ..ai_page("/M gs 1 0 0 rg 20 20 60 60 re f") };
-    let mut widths = vec![];
+    let mut filled = vec![];
     open_trimmed(&[page], &[&mask], "").walk(|n| {
         if let Some(mask) = &n.extras().mask {
             mask.art.walk(&mut |m| {
                 if matches!(m.kind, NodeKind::Path { clipping: false, .. })
                     && m.appearance.fill().is_some_and(|f| matches!(f.paint, vectorcraft_color::Paint::Gradient(_)))
                 {
-                    widths.push(m.geometric_bounds().unwrap().width().round());
+                    let b = m.geometric_bounds().unwrap();
+                    filled.push([b.x0, b.y0, b.x1, b.y1].map(f64::round));
                 }
             });
         }
     });
-    assert_eq!(widths, [10100.0]);
+    assert_eq!(filled, [[-5000.0, 40.0, 5100.0, 60.0]]);
 }
 
 /// A line of type is cut by where the file draws its glyphs, which are wider here than its own
@@ -1227,9 +1252,16 @@ fn type_reaching_past_a_larger_clip_of_an_ai_file_is_clipped() {
 #[test]
 fn an_artboard_on_the_art_of_an_ai_file_is_no_larger_than_what_its_clip_shows() {
     let artboard = |content: &str| {
+        // The content as a group too.
+        let form = stream("/Type /XObject /Subtype /Form /BBox [-6000 -6000 6000 6000] /Group << /S /Transparency >>", content);
+        let resources = format!("/ExtGState << /H << /ca 0.5 >> >> /XObject << /X0 {} 0 R >>", first_extra(1));
         let options = ImportOptions { crop: CropTo::Bounding, ..Default::default() };
-        let d = import_with_report(&pdf_with_catalog(&[ai_page(content)], &[], "", None), &options).unwrap().document;
-        d.artboards[0].rect
+        let [drawn, grouped] = [content, "/H gs /X0 Do"].map(|content| {
+            let page = PdfPage { resources: resources.clone(), ..ai_page(content) };
+            import_with_report(&pdf_with_catalog(&[page], &[&form], "", None), &options).unwrap().document.artboards[0].rect
+        });
+        assert_eq!(drawn, grouped, "{content}");
+        drawn
     };
     let cut = artboard("q -5 -5 5000 5000 re W n 1 0 0 rg -40 -40 180 180 re f Q");
     assert_eq!((cut.width().round(), cut.height().round()), (145.0, 145.0));
