@@ -600,3 +600,88 @@ fn a_symbols_character_stroke_keeps_its_miter_spike_in_views_and_groups() {
     assert!(body[0] < 200, "the group draws the wedge at half strength: {body:?}");
     assert_eq!(spike, body, "the group keeps the spike");
 }
+
+/// Area type whose line starts 20 pt left of its frame, with a 1 pt red stroke painted by a 44 pt
+/// round nib, is drawn in a view that holds only the brush art along the first letter: alone, in a
+/// group, as a symbol's art, and in a repeat of the type or of the symbol.
+#[test]
+fn a_view_of_only_the_brush_art_along_hanging_glyphs_draws_it() {
+    use vectorcraft_doc::{Appearance, RepeatKind, RepeatSpec, Symbol, TileType};
+    let mut d = Document::new(400.0, 100.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 44.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let mut t = TextObject::point(Point::new(0.0, 0.0), "Plan A", CharStyle { size: 20.0, ..Default::default() });
+    t.xf = Affine::IDENTITY;
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(300.0, 10.0, 390.0, 60.0)) };
+    t.para.left_indent = -20.0;
+    t.cached_bounds = None;
+    let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+    stroke.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    text.appearance = stroke.into();
+    let text = Arc::new(text);
+    let kind = RepeatKind::Grid { h_spacing: 0.0, v_spacing: 0.0, rows: 1, cols: 1, grid_type: TileType::Grid, flip_rows: false, flip_cols: false };
+    d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: text.clone() });
+    let symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+    let repeat = |id, source| Node::new(id, NodeKind::Repeat(RepeatSpec { kind: kind.clone(), source: vec![source] }));
+    let objects = [
+        ("type", (*text).clone()),
+        ("group", Node::group(d.alloc_id(), vec![text.clone()])),
+        ("symbol", symbol.clone()),
+        ("repeat", repeat(d.alloc_id(), text)),
+        ("repeat of the symbol", repeat(d.alloc_id(), Arc::new(symbol))),
+    ];
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let layer = d.layers[0].id;
+    for (what, n) in objects {
+        let mut d = d.clone();
+        d.insert(Some(layer), 0, n).unwrap();
+        // The letters start about 18 pt left of the frame and the nib paints 22 pt past them. The
+        // view ends 36 pt left of the frame.
+        let view = Renderer::new().render(&d, 10, 20, Affine::translate((-254.0, -10.0)), &opts);
+        let p = view.pixel(9, 10);
+        assert!(p[0] > 200 && p[1] < 100, "{what}: {p:?}");
+    }
+}
+
+/// The miter spike of a character stroke in an inline graphic of other type is drawn when only the
+/// spike is in view.
+#[test]
+fn an_inline_graphics_character_stroke_keeps_its_miter_spike_in_a_view() {
+    use vectorcraft_doc::{InlineArt, Symbol, TextRun};
+
+    let _adding = crate::tests_fontchange::adding_fonts();
+    let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+    let wedge = vectorcraft_text::test_fonts::wedge_type(Point::new(40.0, 100.0), style).unwrap();
+    let mut d = Document::new(f64::from(SIZE), f64::from(SIZE));
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(wedge)));
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(art) });
+    // At its natural size the art's box, stroke weight included, starts at the type's origin, so the
+    // tip is at x 110 and the spike's point at about x 138.
+    let art = d.inline_art_bounds("Wedge").unwrap();
+    let mut t = TextObject::point(Point::new(art.x0, 100.0), "", CharStyle::default());
+    t.runs = vec![TextRun::inline(InlineArt::new("Wedge"), CharStyle { size: art.height(), ..Default::default() })];
+    assert!(d.resolve_text_inline(&mut t));
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    let host = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let visual = host.visual_bounds_with(&d.symbol_boxes()).unwrap();
+    assert!(visual.x1 < 120.0, "the spike is outside the type's visual bounds: {visual:?}");
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, host).unwrap();
+
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let mut renderer = Renderer::new();
+    // A miter limit of 1 cuts the spike off, which leaves the art's visual bounds as they are. The
+    // renderer measures the type again when the symbol's art changes.
+    for limit in [1.0, 10.0] {
+        let NodeKind::Text(wedge) = &mut Arc::make_mut(&mut d.symbols[0].art).kind else { panic!("expected type") };
+        wedge.runs[0].style.stroke_miter_limit = limit;
+        let view = renderer.render(&d, 20, SIZE, Affine::translate((-120.0, 0.0)), &opts);
+        let spike = (0..SIZE).any(|y| dark(&view, 5, y));
+        assert_eq!(spike, limit > 1.0, "a view that holds only the spike, miter limit {limit}");
+    }
+}

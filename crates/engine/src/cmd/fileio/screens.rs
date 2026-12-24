@@ -1689,7 +1689,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 let d = if legacy && item.every_artboard.is_some() {
                     // The file draws the template layers, so its page holds what the effects of the
                     // layers around them make of them.
-                    let region = vectorcraft_render::encode::art_bounds_as_held(&item.doc).unwrap_or(item.region);
+                    let region = vectorcraft_render::encode::output_bounds_as_held(&item.doc).unwrap_or(item.region);
                     Arc::new(board_document(item, region, pdf_doc.is_some()))
                 } else {
                     board_docs
@@ -1876,9 +1876,9 @@ fn items(
         // make of them.
         let (whole, region) = if art && rows.iter().any(|r| r.format.id != "pdf") {
             let bounds = if rows.iter().all(|r| r.format.id == "pdf" || super::save::legacy_file(C, r.format, &r.options)) {
-                vectorcraft_render::encode::art_bounds_as_held(doc)
+                vectorcraft_render::encode::output_bounds_as_held(doc)
             } else {
-                vectorcraft_render::encode::art_bounds(doc)
+                vectorcraft_render::encode::output_bounds(doc)
             }
             .ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
             (Arc::new(single_artboard(doc, bounds, &doc.title)), bounds)

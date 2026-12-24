@@ -5,7 +5,8 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    Appearance, CharStyle, Document, LineJoin, Node, NodeId, NodeKind, PerspectiveAttachment, RepeatKind, RepeatSpec, Symbol, TextKind,
+    Appearance, CharStyle, Document, InlineArt, LineJoin, Node, NodeId, NodeKind, PerspectiveAttachment, RepeatKind, RepeatSpec, Symbol, TextKind,
+    TextObject, TextRun,
 };
 use vectorcraft_text::test_fonts::wedge_type;
 
@@ -54,6 +55,16 @@ fn a_scaled_symbol_holds_the_spikes_its_types_own_stroke_covers_at_its_size() {
     }
 }
 
+/// Unstroked type that shows the symbol named `symbol` as an inline graphic at its natural size.
+fn inline_graphic(d: &Document, symbol: &str) -> Arc<Node> {
+    let size = d.inline_art_bounds(symbol).unwrap().height();
+    let mut t = TextObject::point(Point::new(40.0, 100.0), "", CharStyle::default());
+    t.runs = vec![TextRun::inline(InlineArt::new(symbol), CharStyle { size, ..Default::default() })];
+    assert!(d.resolve_text_inline(&mut t));
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    Arc::new(Node::new(NodeId(7), NodeKind::Text(Box::new(t))))
+}
+
 /// Each object that shows the type's spike counts it, and a clip group counts only the type it
 /// clips by. Type without strokes stays in its box.
 #[test]
@@ -64,7 +75,23 @@ fn the_reach_of_type_holds_its_miter_spikes_in_every_object() {
         d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: text.clone() });
         let instance = |xf| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf });
         let double = instance(Affine::scale(2.0));
+        let graphic = inline_graphic(&d, "Wedge");
+        d.symbols.push(Symbol { dynamic: false, name: "Label".into(), art: graphic.clone() });
+        let label = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Label".into(), xf: Affine::scale(2.0) });
+        // The other key shows the graphic at the same size, by a font five times as large. The step
+        // halfway takes the mean font size, three times the first key's, and can take its scale.
+        let mut far = (*graphic).clone();
+        let NodeKind::Text(t) = &mut far.kind else { panic!("expected type") };
+        t.xf = Affine::translate((0.0, 200.0)) * t.xf;
+        t.runs[0].style.size *= 5.0;
+        t.runs[0].inline.as_mut().unwrap().scale = 0.2;
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+        let blend = NodeKind::Blend { children: vec![graphic.clone(), Arc::new(far)], spec: Default::default() };
         let objects = [
+            ("inline graphic", (*graphic).clone(), 1.0),
+            ("inline graphic in an inline graphic", (*inline_graphic(&d, "Label")).clone(), 1.0),
+            ("symbol with an inline graphic at twice its size", label, 2.0),
+            ("blend of inline graphics", Node::new(NodeId(8), blend), 3.0),
             ("type", (*text).clone(), 1.0),
             ("group", Node::group(NodeId(5), vec![square(), text.clone()]), 1.0),
             ("symbol", instance(Affine::IDENTITY), 1.0),
@@ -84,6 +111,47 @@ fn the_reach_of_type_holds_its_miter_spikes_in_every_object() {
     }
 }
 
+/// Type that hangs 20 pt past the left of its area and has a 1 pt stroke of its own reaches as far
+/// past the box of a symbol instance that only moves it, and of a nested one, as past its own: the
+/// instance's box holds the stroke's reach already. An instance that turns the art leaves more room.
+#[test]
+fn an_instance_that_only_moves_type_leaves_the_room_the_type_needs() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut text = (*wedge(Point::new(40.0, 100.0), false)).clone();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("expected type") };
+    let glyphs = t.cached_bounds.unwrap();
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(glyphs.x0 + 20.0, glyphs.y0, glyphs.x1 + 20.0, glyphs.y1)) };
+    text.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    let instance = |symbol: &str, xf| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+    d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text.clone()) });
+    d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(instance("Type", Affine::translate((5.0, 0.0)))) });
+    let symbols = d.symbol_boxes();
+    let alone = type_reach_within(&symbols, &text);
+    assert!((alone - 20.0).abs() < 1e-6, "{alone}");
+    for name in ["Type", "Outer"] {
+        let moved = type_reach_within(&symbols, &instance(name, Affine::translate((30.0, 0.0))));
+        assert!((moved - alone).abs() < 1e-6, "{name}: {moved}");
+        let turned = type_reach_within(&symbols, &instance(name, Affine::rotate(0.5)));
+        assert!(turned > alone, "{name}, turned: {turned}");
+    }
+}
+
+/// An instance that keeps its art's size and scales its strokes to a tenth counts the spike of the
+/// character stroke, which the type's own stroke holds only at its full weight.
+#[test]
+fn an_instance_that_scales_its_arts_strokes_counts_the_spikes_they_held() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut text = (*wedge(Point::new(40.0, 100.0), true)).clone();
+    text.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 100.0).into();
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+    let mut instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+    assert_eq!(type_reach_within(&d.symbol_boxes(), &instance), 0.0, "the type's own stroke holds the spike");
+    instance.extras_mut().art_stroke_scale = Some(0.1);
+    // The spike's point is 28 pt past the tip.
+    let reach = type_reach_within(&d.symbol_boxes(), &instance);
+    assert!(reach >= 28.0, "{reach}");
+}
+
 /// A clip group in a symbol, a repeat or a blend counts only the type it clips by, as one on its own
 /// does.
 #[test]
@@ -100,6 +168,24 @@ fn a_clip_group_in_other_art_counts_only_the_type_it_clips_by() {
             let reach = type_reach_within(&d.symbol_boxes(), n);
             assert_eq!(reach > 0.0, by_type, "{what}: {reach}");
         }
+    }
+}
+
+/// An export counts only the type that a clip group in an inline graphic clips by. The canvas counts
+/// its members too, as Outline view draws them past the clip.
+#[test]
+fn a_clip_group_in_an_inline_graphic_counts_its_members_on_the_canvas_only() {
+    let text = wedge(Point::new(40.0, 100.0), true);
+    let page = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art()));
+    for (by_type, members) in [(true, vec![text.clone(), page.clone()]), (false, vec![page.clone(), text.clone()])] {
+        let mut d = Document::new(200.0, 200.0);
+        d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(clip_group(members)) });
+        let graphic = inline_graphic(&d, "Clipped");
+        let symbols = d.symbol_boxes();
+        let reach = placed_type_reach(&symbols, &graphic, |_, _| None);
+        assert!(reach > 0.0, "canvas, clipped by type: {by_type}");
+        let reach = type_reach_within(&symbols, &graphic);
+        assert_eq!(reach > 0.0, by_type, "export: {reach}");
     }
 }
 

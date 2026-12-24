@@ -117,7 +117,7 @@ pub mod source;
 
 const EXPLICIT_ID: &str = "data-vc-explicit-id";
 
-pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules};
+pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules, css_rules_with};
 pub use path_data::parse_svg_path;
 
 use serde::{Deserialize, Serialize};

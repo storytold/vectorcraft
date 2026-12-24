@@ -5,7 +5,7 @@ use super::{
     shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
 use crate::kept_paths::{self, KeptPath};
-use crate::node_checks::{holds_measured_three_d, holds_type_path_three_d, measures_three_d};
+use crate::node_checks::{holds_measured_three_d, holds_type_path_three_d, measures_symbol_art, measures_three_d};
 use crate::placed_document::{InMode, LayerMode, enter_layer};
 use crate::{AppearanceItem, FlatLayerBounds, WideLayerBoxes};
 
@@ -459,10 +459,11 @@ impl Renderer {
         }
     }
 
-    /// Drop the cached bounds of symbol instances and of the objects that hold them when `doc`'s
-    /// symbols are not those of the document last drawn (by name and art): those bounds measured
-    /// the instances by their symbol's art. Likewise drop those of objects measured by a 3D
-    /// effect's art, and of the objects that hold them, when the brush library has changed.
+    /// Drop the cached bounds of symbol instances, of type with inline graphics and of the objects
+    /// that hold them when `doc`'s symbols are not those of the document last drawn (by name and
+    /// art): those bounds measured symbol art ([`measures_symbol_art`]). Likewise drop those of
+    /// objects measured by a 3D effect's art, and of the objects that hold them, when the brush
+    /// library has changed.
     /// Also run [`Self::check_reads_and_fonts`].
     pub(crate) fn check_symbols(&mut self, doc: &Document) {
         self.check_reads_and_fonts();
@@ -476,8 +477,8 @@ impl Renderer {
         let same = self.symbols.len() == doc.symbols.len()
             && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
         if !same {
-            self.geom.retain(|_, e| !holds_instance(&e.node));
-            self.forget_wide_layers(holds_instance);
+            self.geom.retain(|_, e| !measures_symbol_art(&e.node));
+            self.forget_wide_layers(measures_symbol_art);
             self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();
         }
         // That art is measured with the art its brushed strokes draw ([`Self::bounds_of`]). Without

@@ -409,6 +409,43 @@ fn a_path_whose_brush_art_reaches_the_page_is_written() {
     assert!(leaves(&out).is_empty(), "{:?}", leaves(&out));
 }
 
+/// Area type right of the page whose line starts 50 pt left of its frame, with a 1 pt red stroke
+/// painted by a 20 pt round nib, is written when only the brush art along its letters reaches the
+/// page: alone, in a group and as a symbol's art. Without the brush, or with the frame 13 pt farther
+/// right, where the brush art stops short of the page, no red is written.
+#[test]
+fn area_type_whose_brush_art_along_hanging_glyphs_reaches_the_page_is_written() {
+    // The stroke's miter limit gives it a reach of 5 pt, so without its brush the type can paint as
+    // far as 55 pt left of the frame. The first letter's stem starts 48.2 pt left of the frame.
+    for (left, brushed, written) in [(257.0, true, true), (257.0, false, false), (270.0, true, false)] {
+        for what in ["type", "group", "symbol"] {
+            let mut d = doc_with_wide_nib();
+            let mut t = TextObject::point(Point::ZERO, "Plan A", CharStyle { size: 20.0, ..Default::default() });
+            t.xf = Affine::IDENTITY;
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(left, 10.0, left + 90.0, 60.0)) };
+            t.para.left_indent = -50.0;
+            t.cached_bounds = None;
+            let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+            stroke.stroke_mut().unwrap().brush = brushed.then(|| "3 pt. Round".into());
+            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            text.appearance = stroke.into();
+            let n = match what {
+                "group" => Node::group(NodeId(0), vec![Arc::new(text)]),
+                "symbol" => {
+                    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+                    Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY })
+                }
+                _ => text,
+            };
+            add(&mut d, n);
+            let out = roundtrip(&d);
+            let paints: Vec<[u8; 4]> =
+                leaves(&out).iter().flat_map(|n| n.appearance.items.iter()).filter_map(|i| i.paint().color()).map(|c| c.to_rgba8(1.0)).collect();
+            assert_eq!(paints.contains(&[255, 0, 0, 255]), written, "{what} at {left}, brushed={brushed}: {paints:?}");
+        }
+    }
+}
+
 /// The live effects in a symbol's art apply where the instance places the art, as on the canvas:
 /// the symbol's square at (10, 40), which a Transform effect moves 100 pt right, is written at
 /// (110, 40).

@@ -301,6 +301,32 @@ fn guides_are_not_layers() {
     assert_eq!(parse(&export(&b.build(), &o)).count, -3, "the group and the square");
 }
 
+/// A 1 pt line down from `x`, `y0` to `y1` for `d`, whose 20 pt round nib paints 10 pt past it on
+/// each side.
+fn nib_line(d: &mut Document, x: f64, y0: f64, y1: f64) -> Node {
+    let mut lib = vectorcraft_brush::library(d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 20.0;
+    vectorcraft_brush::store(d, &lib);
+    let mut look = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    Node::path(d.alloc_id(), craft_geom::shapes::line((x, y0).into(), (x, y1).into()), look)
+}
+
+/// The layer of a brushed stroke holds all of its brush art: a 1 pt line from 50, 40 to 50, 60 whose
+/// 20 pt nib paints from 40, 30 to 60, 70.
+#[test]
+fn a_layer_holds_the_brush_art_of_its_strokes() {
+    let mut d = Document::new(100.0, 100.0);
+    let (line, layer) = (nib_line(&mut d, 50.0, 40.0, 60.0), d.layers[0].id);
+    d.insert(Some(layer), 0, line).unwrap();
+    let f = export(&d, &opts(PsdOptions::default()));
+    let rect = parse(&f).records[0].rect;
+    assert!(rect.iter().zip([30, 40, 70, 60]).all(|(got, want)| (got - want).abs() <= 1), "{rect:?}");
+}
+
 /// Ruler guides on a layer and a sublayer change nothing in the export: the same file with and
 /// without Maximum Editability, the same drawn bounds and the same cached size of each layer.
 #[test]
@@ -835,6 +861,19 @@ fn blending_art_in_a_sublayer_or_a_group_is_split_out_of_it() {
     // Maximum Editability writes a group as one layer, and splits it for the same reason.
     let (file, lost) = export_lost(&doc, PsdOptions { max_editability: true, ..PsdOptions::default() });
     assert!(rows(&file).contains(&("Deep".to_string(), *b"mul ", None)) && lost.is_empty(), "{lost:?}");
+}
+
+/// A line 7 pt beside the orange blends with it where its brush art, which reaches 10 pt from the
+/// line, paints over the orange.
+#[test]
+fn a_brushed_stroke_blends_with_a_layer_that_only_its_brush_art_reaches() {
+    let doc = shaded(|b| {
+        let line = named(nib_line(&mut b.doc, 57.0, 20.0, 40.0), "Shade");
+        b.add(multiply(line));
+    });
+    let (file, lost) = export_lost(&doc, PsdOptions::default());
+    assert!(rows(&file).contains(&("Shade".to_string(), *b"mul ", None)), "{:?}", rows(&file));
+    assert!(lost.is_empty(), "{lost:?}");
 }
 
 /// A layer stays one pixel layer, without a warning, when its blending art meets no layer below.

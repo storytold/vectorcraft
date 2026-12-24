@@ -370,7 +370,33 @@ fn a_brushs_unpainted_open_paths_are_not_written_along_the_stroke() {
     }
 }
 
-/// Nor are the open steps of a blend in a brush's art, which take their fill from a closed key.
+/// The page of the art's bounds and the crop of a selection leave no room along a stroke for brush
+/// art that nothing paints.
+#[test]
+fn a_brushs_unpainted_open_paths_add_no_room_to_an_export() {
+    let mut s = session();
+    let art = filled(&mut s, "M10 10 L18 10 L18 18");
+    run(&mut s, "brush.new", json!({"type": "scatter", "name": "Corners", "ids": [art.0]}));
+    run(&mut s, "select.set", json!({"ids": [art.0]}));
+    run(&mut s, "edit.clear", json!({}));
+    let line = NodeId(run(&mut s, "path.create", json!({"d": "M10 50 L90 50"}))["id"].as_u64().unwrap());
+    run(&mut s, "paint.setFill", json!({"none": true, "ids": [line.0]}));
+    run(&mut s, "select.set", json!({"ids": [line.0]}));
+    run(&mut s, "brush.apply", json!({"name": "Corners"}));
+    let heights = |s: &Session| {
+        let page = vectorcraft_render::encode::output_bounds(doc(s)).unwrap();
+        let crop = crate::cmd::fileio::export_crop(doc(s), &[line]).unwrap();
+        (page.height(), crop.height())
+    };
+    let (page, crop) = heights(&s);
+    assert!(page > 6.0 && crop > 6.0, "the filled copies are drawn: {page}, {crop}");
+    set(&mut s, true);
+    let (page, crop) = heights(&s);
+    assert!(page < 3.0 && crop < 3.0, "only the line is left: {page}, {crop}");
+}
+
+/// The open steps of a blend in a brush's art, which take their fill from a closed key, are not
+/// written either.
 #[test]
 fn the_open_steps_of_a_blend_in_a_brush_are_not_written_along_the_stroke() {
     let mut s = session();

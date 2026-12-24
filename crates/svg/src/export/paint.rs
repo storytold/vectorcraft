@@ -1161,16 +1161,17 @@ fn live_svg_filter(effects: &[vectorcraft_doc::Effect]) -> Option<vectorcraft_ef
     }
 }
 
-/// The most objects that the symbol instances and live objects in one filtered object may expand to
-/// while its box is measured ([`box_with_type`]). Nesting can multiply them.
+/// The most objects that the symbol instances, live objects and inline graphics in one filtered
+/// object may expand to while its box is measured ([`box_with_type`]). Nesting can multiply them.
 const MAX_BOX_OBJECTS: usize = 65_536;
 
 /// The visual box of `n`, holding what the type in it draws past that box
 /// ([`vectorcraft_effects::type_reach_within`]): the type is measured by its glyph outlines, in
 /// the art of symbol instances and live objects too. Of a clip group or clipping layer only the
-/// clipping path counts. `left` is how many more objects symbol instances and live objects, those
-/// nested in them included, may expand to. The boxes of the first one that needs more and of all
-/// after it grow by the conservative reach instead. Type itself uses none of them.
+/// clipping path counts. `left` is how many more objects symbol instances, live objects and type
+/// with inline graphics, those nested in them included, may expand to. The boxes of the first one
+/// that needs more and of all after it grow by the conservative reach instead. Other type uses none
+/// of them.
 ///
 /// With `to`, the box in the space its map takes the document to, and only of the objects that hold
 /// type painting past its box. The flag in `to` says that `n` is the outlines of such an object,
@@ -1195,7 +1196,12 @@ fn box_with_type(symbols: &SymbolBoxes, n: &Node, to: Option<(Affine, bool)>, le
     if !members.is_empty() {
         return members.into_iter().fold(base, |b, c| craft_geom::union_opt(b, box_with_type(symbols, c, to, left)));
     }
-    let drawn = if matches!(&n.kind, NodeKind::SymbolInstance { .. }) || is_live(n) {
+    let shows_symbols = match &n.kind {
+        NodeKind::SymbolInstance { .. } => true,
+        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|art| symbols.symbol(&art.symbol).is_some()),
+        _ => false,
+    };
+    let drawn = if shows_symbols || is_live(n) {
         let grown = visual.map(|b| b.inflate(reach, reach)).map(|b| to.map_or(b, |(to, _)| to.transform_rect_bbox(b)));
         if *left == 0 {
             return grown;
@@ -1269,7 +1275,9 @@ pub(super) fn has_raster(effects: &[vectorcraft_doc::Effect]) -> bool {
 mod box_with_type_tests {
     use super::*;
     use std::sync::Arc;
-    use vectorcraft_doc::{BlendSpacing, BlendSpec, CharStyle, Document, NodeId, RepeatKind, RepeatSpec, Symbol, SymbolNineSlice};
+    use vectorcraft_doc::{
+        BlendSpacing, BlendSpec, CharStyle, Document, InlineArt, NodeId, RepeatKind, RepeatSpec, Symbol, SymbolNineSlice, TextObject, TextRun,
+    };
 
     /// Type at (0, `y`) whose character stroke paints a miter spike past its box.
     fn wedge(id: u64, y: f64) -> Arc<Node> {
@@ -1299,8 +1307,8 @@ mod box_with_type_tests {
         }
     }
 
-    /// The live objects inside a live object, and the art of a symbol instance, count toward the
-    /// objects that measuring may expand to.
+    /// The live objects inside a live object, and the art of a symbol instance or an inline graphic,
+    /// count toward the objects that measuring may expand to.
     #[test]
     fn expanded_objects_count_toward_the_limit_wherever_they_are_nested() {
         const LIMIT: usize = 500;
@@ -1315,9 +1323,25 @@ mod box_with_type_tests {
         let crowd = Node::group(NodeId(5), (0..LIMIT as u64).map(|i| wedge(10 + i, i as f64)).collect());
         d.symbols.push(Symbol { dynamic: false, name: "Crowd".into(), art: Arc::new(crowd) });
         let instance = Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "Crowd".into(), xf: Affine::IDENTITY });
+        d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: wedge(7, 0.0) });
+        let graphic = |symbol: &str| {
+            let style = CharStyle { size: d.inline_art_bounds(symbol).unwrap().height(), ..Default::default() };
+            let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+            t.runs = vec![TextRun::inline(InlineArt::new(symbol), style)];
+            assert!(d.resolve_text_inline(&mut t));
+            Node::new(NodeId(8), NodeKind::Text(Box::new(t)))
+        };
+        let (small, large) = (graphic("Wedge"), graphic("Crowd"));
 
         let symbols = d.symbol_boxes();
-        for (what, n, fits) in [("blend", &blend, true), ("repeat of blends", &repeat, false), ("symbol", &instance, false)] {
+        let cases = [
+            ("blend", &blend, true),
+            ("repeat of blends", &repeat, false),
+            ("symbol", &instance, false),
+            ("small inline graphic", &small, true),
+            ("inline graphic", &large, false),
+        ];
+        for (what, n, fits) in cases {
             let visual = n.visual_bounds_with(&symbols).unwrap();
             let reach = vectorcraft_effects::type_reach_within(&symbols, n);
             let grown = visual.inflate(reach, reach);

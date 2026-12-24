@@ -3218,6 +3218,49 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
     }
 }
 
+/// Area type right of the artboard whose line starts 50 pt left of its frame, with a 1 pt red stroke
+/// painted by a 40 pt round nib, is written when only the brush art along its letters reaches the
+/// artboard: alone, in a group and as a symbol's art. Without the brush, or with the frame 12 pt
+/// farther right, where the brush art stops short of the artboard, no red is written.
+#[test]
+fn area_type_whose_brush_art_along_hanging_glyphs_reaches_the_region_is_written() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut d = Document::new(200.0, 200.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 40.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let layer = d.layers[0].id;
+    for (left, brushed, written) in [(260.0, true, true), (260.0, false, false), (272.0, true, false)] {
+        for what in ["type", "group", "symbol"] {
+            let mut d = d.clone();
+            let mut t = TextObject::point(Point::ZERO, "Plan A", CharStyle { size: 20.0, ..Default::default() });
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(left, 10.0, left + 90.0, 60.0)) };
+            t.para.left_indent = -50.0;
+            t.cached_bounds = None;
+            let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+            stroke.stroke_mut().unwrap().brush = brushed.then(|| "3 pt. Round".into());
+            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            text.appearance = stroke.into();
+            let n = match what {
+                "group" => Node::group(d.alloc_id(), vec![Arc::new(text)]),
+                "symbol" => {
+                    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY })
+                }
+                _ => text,
+            };
+            d.insert(Some(layer), usize::MAX, n).unwrap();
+            let page = page_of(&d, &opts(&d));
+            let red = page.contains("1 0 0 rg") || page.contains("1 0 0 RG");
+            assert_eq!(red, written, "{what} at {left}, brushed={brushed}: {page}");
+        }
+    }
+}
+
 /// Type left of the artboard whose character stroke's miter spike reaches onto it is written,
 /// alone and in a group and a symbol. Without the stroke, the type is left out.
 #[test]

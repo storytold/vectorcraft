@@ -100,6 +100,26 @@ fn unchanged_art_is_not_sampled_again() {
     assert_eq!(sampled(), before + 3);
 }
 
+/// Dots made while bounds are measured without brush art are kept for drawing, so they cover the
+/// brush art too.
+#[test]
+fn dots_made_while_measuring_without_brush_art_cover_the_brush_art() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    nib.size = 100.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    look.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 18}), visible: true });
+    let line = shapes::line(craft_geom::Point::new(100.0, 90.0), craft_geom::Point::new(100.0, 110.0));
+    let n = Node::path(d.alloc_id(), line, look);
+    let dots = crate::brush_fx::without_brush_art(|| art(&d, &n)).unwrap().visual_bounds().unwrap();
+    assert!(dots.width() > 80.0, "the 100 pt nib's dots, not those of the 1 pt stroke: {dots:?}");
+}
+
 /// The dots kept for an open path are not those of the path with Don't Fill Open Paths turned on.
 #[test]
 fn art_kept_with_the_fill_of_an_open_path_is_not_used_without_it() {

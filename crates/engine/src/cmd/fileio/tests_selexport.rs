@@ -309,6 +309,8 @@ fn a_css_picture_of_a_clipped_object_is_clipped() {
     let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 200, "y": 200, "width": 100, "height": 100})));
     run(&mut s, "object.clippingMask.make", json!({"ids": [circle, star]}));
     let r = run(&mut s, "css.export", json!({"ids": [star], "rasterize": true, "unnamed": true}));
+    let css = r["data"].as_str().unwrap();
+    assert!(css.contains("width: 100px;") && css.contains("height: 100px;"), "{css}");
     let image = r["images"].as_array().and_then(|i| i.first()).unwrap_or_else(|| panic!("no picture: {r}"));
     let png = b64(image);
     let size = craft_image_codecs::decode(&png)

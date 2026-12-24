@@ -78,7 +78,7 @@ fn export_with_crop(
     format: Option<&str>,
     path: Option<String>,
     params: &Value,
-    crop: impl FnOnce(&vectorcraft_engine::DocState, &str, bool) -> Result<(vectorcraft_doc::Document, craft_geom::Rect), EngineError>,
+    crop: impl FnOnce(&vectorcraft_engine::DocState, &str, &str) -> Result<(vectorcraft_doc::Document, craft_geom::Rect), EngineError>,
 ) -> Result<Value, String> {
     let retry = app.saves.export_retry.take();
     // Options given as anything but an object are none: the path and format still reach the
@@ -105,7 +105,7 @@ fn export_with_crop(
     fileio::check_linked_scripts("file.exportAs", f.id, st, &checked).map_err(|e| e.to_string())?;
     let trim_inner_lobes = trims_inner_lobes();
     let (doc, crop_lobe_fallback) = if selection {
-        let (crop, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(trim_inner_lobes, || crop(st, "document.exportSelection", f.id == "txt")));
+        let (crop, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(trim_inner_lobes, || crop(st, "document.exportSelection", f.id)));
         let doc = crop.map_err(|e| e.to_string())?.0;
         (std::sync::Arc::new(fileio::for_format("document.exportSelection", f, &params, &doc).unwrap_or(doc)), fallback)
     } else {
@@ -1594,10 +1594,10 @@ mod tests {
         let path = Some("/out/sel.vectorcraft".into());
         let params = json!({ "exportSelection": true });
         let reply = with_trim_inner_lobes(true, || {
-            export_with_crop(&mut app, Some("vectorcraft"), path, &params, |st, cmd, text| {
+            export_with_crop(&mut app, Some("vectorcraft"), path, &params, |st, cmd, format| {
                 note_lobe_fallback();
                 note_lobe_fallback();
-                fileio::selection_doc(st, cmd, text)
+                fileio::selection_doc(st, cmd, format)
             })
         })
         .unwrap();
@@ -1611,10 +1611,10 @@ mod tests {
         app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
         let st = app.session.active().unwrap();
         let (_, encoded) = with_trim_inner_lobes(true, || {
-            crate::dialogs::svg_options::encode_page(st, &json!({}), true, |st, cmd, text| {
+            crate::dialogs::svg_options::encode_page(st, &json!({}), true, |st, cmd, format| {
                 note_lobe_fallback();
                 note_lobe_fallback();
-                fileio::selection_doc(st, cmd, text)
+                fileio::selection_doc(st, cmd, format)
             })
         })
         .unwrap();
