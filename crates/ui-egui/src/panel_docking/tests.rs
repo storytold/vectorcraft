@@ -2033,14 +2033,15 @@ fn an_icon_flyout_opens_with_the_focus_off_cycle_display_sizes() {
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
 /// and Fold Lines, every Image Trace control down to the top of its Advanced section, and every
 /// control 3D and Materials shows for an extruded object, lies between the body's top and bottom,
-/// none scrolled or clipped away.
+/// none scrolled or clipped away. The label of the last of them, the Advanced heading in Image Trace,
+/// is painted whole.
 #[test]
 fn window_menu_floats_open_tall_enough_for_their_content() {
-    for (panel, title, until) in [
-        ("assetExport", "Asset Export", None),
-        ("foldLines", "Fold Lines", None),
-        ("imageTrace", "Image Trace", Some("Advanced")),
-        ("threeD", "3D and Materials", None),
+    for (panel, title, until, last) in [
+        ("assetExport", "Asset Export", None, "Export"),
+        ("foldLines", "Fold Lines", None, "Fold Preview"),
+        ("imageTrace", "Image Trace", Some("Advanced"), "Advanced"),
+        ("threeD", "3D and Materials", None, "Export 3D Object"),
     ] {
         let mut h = Harness::new();
         if panel == "threeD" {
@@ -2082,10 +2083,10 @@ fn window_menu_floats_open_tall_enough_for_their_content() {
             .map(|(node, r)| (node.role(), node.label().map(str::to_owned), *r))
             .collect();
         assert!(outside.is_empty(), "{panel}: controls outside its body {body:?}: {outside:?}");
-        if panel == "threeD" {
-            let export = drawn.iter().any(|(node, _)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Export 3D Object"));
-            assert!(export, "the panel's last button is drawn");
-        }
+        // The accessibility bounds are clipped to the scroll area, so a cut off control passes above: the last label is
+        // compared as it is painted, against its clip.
+        let (text, clip) = painted_text(&h, |text| text == last).unwrap_or_else(|| panic!("{panel}: {last} is painted"));
+        assert!(clip.expand(0.5).contains_rect(text), "{panel}: {last} at {text:?} is cut off at {clip:?}");
     }
 }
 
