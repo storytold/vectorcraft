@@ -334,7 +334,9 @@ pub(crate) fn set_pattern(
     if [options.h_spacing, options.v_spacing].into_iter().flatten().any(|v| !v.is_finite()) {
         return Err("spacings must be finite".into());
     }
-    let art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().map(|n| Arc::new(d.reid(n))).collect());
+    let mut art: Option<Vec<Arc<Node>>> = art.map(|art| art.iter().map(|n| Arc::new(d.reid(n))).collect());
+    // Art from a client holds type without its layout, which the tile's size below needs.
+    art.iter_mut().flatten().for_each(super::typecmd::refresh_bounds_in);
     let set = |def: &mut PatternDef| {
         def.tile_type = options.tile_type.unwrap_or(def.tile_type);
         if let Some(overlap) = &options.overlap {

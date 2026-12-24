@@ -8,8 +8,8 @@ use craft_geom::{Affine, PathData, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, AreaFit, Document, Justify, Node, NodeId, NodeKind, PerspectiveAttachment, RubyAlign, RubyPosition, RubySpan,
-    TextObject,
+    Appearance, AppearanceItem, AreaFit, CharStyle, Document, Justify, Node, NodeId, NodeKind, PerspectiveAttachment, RubyAlign, RubyPosition,
+    RubySpan, TextObject,
 };
 
 use super::edit::selected_roots;
@@ -20,6 +20,7 @@ use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, cmd, color_value, f64_req, has_doc, has_selection, index, index_opt, number_or,
     object_param, ok, switch_or, targets, text_param,
 };
+use crate::session::{each_text_in, each_text_where, has_text_where};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -388,6 +389,8 @@ pub(super) fn refresh_bounds_with_layout(t: &mut TextObject) -> Arc<vectorcraft_
 
 /// The part of [`refresh_bounds_with_layout`] after Block has fitted the lines.
 fn refresh_fitted(t: &mut TextObject) -> Arc<vectorcraft_text::TextLayout> {
+    #[cfg(test)]
+    MEASURED.with_borrow_mut(|m| m.push(t.plain_text()));
     auto_height(t);
     let stamp = vectorcraft_text::LayoutStamp::now();
     let (lay, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
@@ -459,6 +462,8 @@ pub(super) fn auto_height_frame(t: &TextObject) -> Option<craft_geom::Rect> {
 
 #[cfg(test)]
 thread_local! {
+    /// Tests: the text of each object [`refresh_bounds`] laid out on this thread, in order.
+    pub(crate) static MEASURED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
     /// Tests: how many times [`auto_height`] laid out text in its columns on this thread.
     pub(crate) static COLUMN_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: when set, [`auto_height`] lays out the columns at every step of its bisection on
@@ -576,13 +581,72 @@ fn columns_hold(lines: &[vectorcraft_text::LineInfo], cols: usize, y0: f64, inse
 /// it. Pasted or imported type arrives without the cache (not serialized), so selection boxes, the
 /// Transform panel and hit testing would fall back to [`TextObject::estimate_bounds`] (a rough
 /// 0.55 em per character) until the text is edited — the box comes up short and alignment looks off.
+/// Type in opacity-mask art is laid out too.
 pub(crate) fn refresh_bounds_of(d: &mut Document, ids: &[NodeId]) {
-    for id in text_ids_where(d, ids, |t| t.cached_bounds.is_none()) {
-        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind)
-            && t.cached_bounds.is_none()
-        {
-            refresh_bounds(t);
+    let paths = d.index_paths(ids.iter().copied());
+    let holds = |id: &&NodeId| paths.get(*id).and_then(|p| d.node_at(p)).is_some_and(|n| has_text_where(n, &mut unmeasured));
+    let holders: Vec<NodeId> = ids.iter().filter(holds).copied().collect();
+    for id in holders {
+        if let Some(n) = d.node_mut(id) {
+            each_text_in(n, &mut unmeasured, &mut refresh_bounds);
         }
+    }
+}
+
+/// Whether `t` lacks the layout caches, as type read from a file does.
+fn unmeasured(t: &TextObject) -> bool {
+    t.cached_bounds.is_none()
+}
+
+/// [`refresh_bounds_of`] for art that is in no layer: the type in `art` (a symbol's, a graph
+/// design's, or an object of a pattern tile, opacity-mask art included) that lacks the layout
+/// caches is laid out.
+pub(crate) fn refresh_bounds_in(art: &mut Arc<Node>) {
+    each_text_where(art, &mut unmeasured, &mut refresh_bounds);
+}
+
+/// Whether laying out `t` changes more than its caches: Auto Size fits its frame, Block its sizes.
+fn fits_itself(t: &TextObject) -> bool {
+    t.dynamic_text || auto_height_frame(t).is_some()
+}
+
+/// Whether `a` and `b` are the same art by `same` once the type in them that lacks the layout
+/// caches is laid out, which can change more than the caches: Auto Size fits a frame, Block sizes
+/// the lines, and the paragraph styles are matched to the paragraphs. Type is laid out only when
+/// the art is the same but for what fitting changes.
+pub(crate) fn same_once_fitted<F>(a: &[Arc<Node>], b: &[Arc<Node>], same: F) -> bool
+where
+    F: Fn(&[Arc<Node>], &[Arc<Node>]) -> bool,
+{
+    let changed = |art: &[Arc<Node>], pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)| {
+        let mut art = art.to_vec();
+        art.iter_mut().for_each(|n| each_text_where(n, pick, act));
+        art
+    };
+    let mut waits = |t: &TextObject| unmeasured(t) && (fits_itself(t) || !t.paras.is_empty());
+    if !a.iter().chain(b).any(|n| has_text_where(n, &mut waits)) {
+        return false;
+    }
+    let unfitted = |art: &[Arc<Node>]| changed(art, &mut |t| fits_itself(t) || !t.paras.is_empty(), &mut without_fit);
+    if !same(&unfitted(a), &unfitted(b)) {
+        return false;
+    }
+    let mut fit = |t: &mut TextObject| if fits_itself(t) { refresh_bounds(t) } else { t.normalize_paras() };
+    let (a, b) = (changed(a, &mut waits, &mut fit), changed(b, &mut waits, &mut fit));
+    same(&a, &b)
+}
+
+/// Take out of `t` what laying it out sets, to compare it without a layout: the top and height of
+/// an Auto Size frame (scaling a frame about its top edge can round that edge), and with Block on
+/// the runs, whose sizes and splits follow the frame, but for their text.
+fn without_fit(t: &mut TextObject) {
+    t.normalize_paras();
+    if let Some(b) = auto_height_frame(t) {
+        let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(b.x0, 0.0, b.x1, 1.0));
+        t.kind = vectorcraft_doc::TextKind::Area { frame };
+    }
+    if t.dynamic_text {
+        t.runs = vec![vectorcraft_doc::TextRun { text: t.plain_text(), style: CharStyle::default(), inline: None }];
     }
 }
 
