@@ -2,14 +2,14 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use craft_geom::kurbo::PathEl;
-use vectorcraft_doc::{MaskId, OpacityMask};
+use vectorcraft_doc::{Knockout, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{StrokePlan, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
-    Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, Node, NodeKind, Paint, PathData, Props, Rect,
-    StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
+    Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, KnockoutMark, Node, NodeKind, Paint, PathData,
+    Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
 };
 
 #[cfg(test)]
@@ -1383,9 +1383,11 @@ impl Writer<'_> {
         // fill for one more element.
         let restores = !matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
             || n.children().and_then(|c| c.first()).is_none_or(|clip| clip.clip_paint().fill.is_none());
-        let enclosing = (std::mem::replace(&mut self.knockout, knockout), std::mem::replace(&mut self.knockout_restores, restores));
+        let unrestored = n.knockout == Knockout::Neutral && !self.knockout_restores;
+        let enclosing = (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates);
+        (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates) = (knockout, restores, unrestored, n.isolate);
         self.children(children);
-        (self.knockout, self.knockout_restores) = enclosing;
+        (self.knockout, self.knockout_restores, self.knockout_unrestored, self.knockout_isolates) = enclosing;
     }
 
     /// Children of the group being written. SVG has no knockout groups: in one, the elements below
@@ -1408,6 +1410,7 @@ impl Writer<'_> {
         let elements = Node::knockout_elements(children);
         let mut hidden = self.kept_hidden(children);
         if !elements.is_empty() && elements.iter().all(|c| c.knockout_outline().is_some()) {
+            self.knockout_restores = false;
             let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
             if vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces) {
                 return self.warp_pieces(&elements, hidden);
@@ -1423,18 +1426,22 @@ impl Writer<'_> {
         // Import puts what a marked page group holds in one layer. Without masks around them, the
         // layers of an unmarked one come back as they are.
         let page_layers = self.layer_nest == 0 && all.iter().any(|c| c.is_layer());
+        // A group that knocks out only because an unmarked group around it does comes back with its
+        // own setting, unless it is written with masks or isolated elements.
+        let plain = page_layers || self.knockout_unrestored && !blends;
         // Drawing an element that paints as its knockout shape over those below knocks out as
         // much as the shape does.
         if all.iter().skip(1).all(|c| knockout_opacity(c).is_none()) {
-            self.knockout_restores &= !page_layers;
+            self.knockout_restores &= !plain;
             self.mark_knockout();
             return self.plain_elements(&elements, hidden, blends);
         }
         let Some(plan) = self.knockout_plan(&all) else {
             self.warn(KNOCKOUT_SIZE);
+            self.knockout_restores = false;
             return self.plain_elements(&elements, hidden, false);
         };
-        self.knockout_restores &= !page_layers || !plan.below.is_empty() || plan.own.iter().any(Option::is_some);
+        self.knockout_restores &= !plain || !plan.below.is_empty() || plan.own.iter().any(Option::is_some);
         self.mark_knockout();
         // The elements are written first, in paint order, so that each shape copies an element
         // with the symbol art count the element itself was written with
@@ -1510,7 +1517,7 @@ impl Writer<'_> {
         let tag = self.body.trim_end();
         if self.knockout_restores && tag.ends_with('>') {
             let at = tag.len() - 1;
-            self.body.insert_str(at, &format!(" {}=\"\"", super::KNOCKOUT));
+            self.body.insert_str(at, &KnockoutMark::Group { isolate: self.knockout_isolates }.attr());
             self.marked_knockouts = true;
         }
     }
@@ -1559,7 +1566,7 @@ impl Writer<'_> {
             return self.node(c);
         }
         let a = self.attrs(&vec![("isolation", "isolate".into())]);
-        let data = if self.knockout_restores { format!(" {}=\"{}\"", super::KNOCKOUT, super::KNOCKOUT_ELEMENT) } else { String::new() };
+        let data = if self.knockout_restores { KnockoutMark::Element.attr() } else { String::new() };
         self.line(&format!("<g{a}{data}>"));
         self.depth += 1;
         self.node(c);
@@ -1919,8 +1926,10 @@ impl Writer<'_> {
                 let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
                 let mut shared = self.shared_masks_of([&background, &fill, &stroke].into_iter().flatten());
                 let wrapped = background.is_some() || stroke.is_some();
+                let mut wrapper = None;
                 if wrapped {
                     self.line(&format!("<g{id}{a}>"));
+                    wrapper = self.body.trim_end().len().checked_sub(1);
                     self.depth += 1;
                     if let Some(background) = &background {
                         // A synthetic background can wrap several pieces with the same source
@@ -1947,7 +1956,14 @@ impl Writer<'_> {
                 if let Some(fill) = &fill {
                     self.clip_part(fill, &mut shared);
                 }
+                let start = self.body.trim_end().len().saturating_sub(1);
                 self.group_children(n, rest);
+                // The wrapper carries the isolation of the knockout group: mark that it is export's.
+                if let Some(at) = wrapper
+                    && self.body.get(start..).is_some_and(|art| art.starts_with(&KnockoutMark::Group { isolate: false }.attr()))
+                {
+                    self.body.insert_str(at, &KnockoutMark::Clip.attr());
+                }
                 self.depth -= 1;
                 self.line("</g>");
                 if let Some(stroke) = &stroke {

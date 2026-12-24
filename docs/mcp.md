@@ -7239,7 +7239,11 @@ across them. Export leaves the mark out, and import reads any masks as opacity m
 - a knockout clip group has a filled clipping path;
 - an element has `knockoutShape: true` with opacity;
 - an element is itself a group with a single translucent member that import can fold into it (a clip group cannot);
+- the group knocks out only because a group around it that is not marked does, and it needs no masks;
 - a page knockout group holds layers and writes no masks, so that the layers come back as layers.
+
+SVG isolates every knockout group. The mark of a group keeps its Isolate Blending setting, which comes back with it. An
+unmarked group comes back with Isolate Blending on. A marked group in a symbol comes back in the symbol's art.
 
 A page knockout group that needs masks comes back as one knockout group in `Layer 1`, and the page's own setting stays
 off. A neutral group in a knockout group that has no opacity, blend mode or other setting of its own is not kept: its

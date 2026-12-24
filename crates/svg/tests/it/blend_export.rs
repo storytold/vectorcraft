@@ -185,7 +185,7 @@ fn hidden_members_keep_their_place_under_nested_knockout_masks() {
     let places = ["First", "Mid", "High", "Last"].map(masks_around);
     assert_eq!(places.map(|p| p.map(|(_, masks)| masks)), [Some(2), Some(1), Some(0), Some(0)], "{kept}");
     assert!(places.is_sorted_by_key(|p| p.map(|(at, _)| at)), "{places:?} {kept}");
-    assert_eq!(kept.matches("<mask ").count(), left_out.matches("<mask ").count(), "{kept}");
+    assert_eq!([&kept, &left_out].map(|svg| svg.matches("<mask ").count()), [2, 2], "{kept}");
     let canvas = render_artboard(&d).over_white(10, 10);
     for svg in [&left_out, &kept] {
         let got = resvg_render(svg, 20, 20).over_white(10, 10);
@@ -523,7 +523,7 @@ fn hidden_translucent_art_in_an_element_nests_no_knockout_masks() {
         assert!(kept.contains("display=\"none\"") && !left_out.contains("display=\"none\""), "in a symbol {in_symbol}: {kept}");
         assert!(!masks_nest(&kept), "in a symbol {in_symbol}: {kept}");
         assert!(!warnings.iter().any(|w| w.contains("many different opacities")), "in a symbol {in_symbol}: {warnings:?}");
-        assert_eq!(kept.matches("<mask ").count(), left_out.matches("<mask ").count(), "in a symbol {in_symbol}: {kept}");
+        assert_eq!([&kept, &left_out].map(|svg| svg.matches("<mask ").count()), [10, 10], "in a symbol {in_symbol}: {kept}");
         let (a, b) = (resvg_render(&left_out, 60, 60), resvg_render(&kept, 60, 60));
         assert_eq!(a.over_white(30, 30), b.over_white(30, 30), "in a symbol {in_symbol}");
     }

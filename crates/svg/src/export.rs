@@ -238,6 +238,8 @@ fn write(
         brushes: None,
         knockout: doc.page_knockout,
         knockout_restores: true,
+        knockout_unrestored: false,
+        knockout_isolates: doc.page_isolate,
         marked_knockouts: false,
         knockout_levels: 0,
         anonymous: false,
@@ -429,10 +431,46 @@ fn write(
 type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
 
 pub(crate) const GENERATED_CLASSES: &str = "data-vc-generated-classes";
-/// Attribute of the `<g>` around the elements of a knockout group that import can restore from them.
+/// Attribute of the `<g>` elements of a knockout group that import can restore from its elements: a
+/// [`KnockoutMark`].
 pub(crate) const KNOCKOUT: &str = "data-vc-knockout";
-/// Value of [`KNOCKOUT`] on the isolated `<g>` that export writes around one element of such a group.
-pub(crate) const KNOCKOUT_ELEMENT: &str = "element";
+
+/// What a `<g>` marked with [`KNOCKOUT`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum KnockoutMark {
+    /// The `<g>` around the elements of the group. Export isolates every knockout group; `isolate`
+    /// is the group's own setting (Isolate Blending).
+    Group { isolate: bool },
+    /// The `<g>` around the clipped elements and what the clipping path paints outside the clip, of
+    /// a clip group whose own setting isn't to isolate.
+    Clip,
+    /// The isolated `<g>` that export writes around one element.
+    Element,
+}
+
+impl KnockoutMark {
+    /// The value of [`KNOCKOUT`].
+    fn label(self) -> &'static str {
+        match self {
+            Self::Group { isolate: false } => "",
+            Self::Group { isolate: true } => "isolate",
+            Self::Clip => "clip",
+            Self::Element => "element",
+        }
+    }
+
+    /// The attribute, with a space before it.
+    fn attr(self) -> String {
+        format!(" {KNOCKOUT}=\"{}\"", self.label())
+    }
+
+    /// The mark on element `g`.
+    pub(crate) fn of(g: usvg::roxmltree::Node) -> Option<Self> {
+        let value = g.attribute(KNOCKOUT)?;
+        [Self::Group { isolate: false }, Self::Group { isolate: true }, Self::Clip, Self::Element].into_iter().find(|m| m.label() == value)
+    }
+}
+
 /// Root attribute of a file with a group marked with [`KNOCKOUT`]: the hash of the file
 /// ([`knockout_hash`]), which tells import whether another app changed it.
 const KNOCKOUTS: &str = "data-vectorcraft-knockouts";
@@ -492,6 +530,11 @@ struct Writer<'a> {
     /// Whether the elements of the knockout group being written, without their masks, are all
     /// import needs to make it a knockout group that looks the same.
     knockout_restores: bool,
+    /// Whether the group being written knocks out only because a group around it does that import
+    /// can't restore.
+    knockout_unrestored: bool,
+    /// Whether the group being written is itself set to isolate blending.
+    knockout_isolates: bool,
     /// Whether a group marked with [`KNOCKOUT`] was written.
     marked_knockouts: bool,
     /// The masks around the lower elements of knockout groups that hold what is being written.

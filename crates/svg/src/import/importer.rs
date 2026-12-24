@@ -7,6 +7,7 @@ use super::{
     Reuse, StrokeLayer, Vec2, fnv1a, fx, shapes, text, vector_effect,
 };
 use crate::SvgError;
+use crate::export::KnockoutMark;
 use craft_svg::tree::usvg;
 use kurbo::BezPath;
 use std::collections::HashSet;
@@ -66,9 +67,31 @@ impl Importer {
         }
     }
 
-    /// Whether `g` is a knockout group our export marked ([`crate::export::KNOCKOUT`]).
-    fn knocks_out(&self, g: &usvg::Group) -> bool {
-        self.knockouts.contains(g.id())
+    /// The mark our export left on `g` ([`crate::export::KNOCKOUT`]): by its id, or in a symbol by
+    /// that of the mask that stands for it ([`super::prepass::prepass`]).
+    fn knockout_mark(&self, g: &usvg::Group) -> Option<KnockoutMark> {
+        self.knockouts.get(g.id()).or_else(|| self.knockouts.get(g.mask()?.id())).copied()
+    }
+
+    /// Whether `g` is a knockout group our export marked.
+    pub(super) fn knocks_out(&self, g: &usvg::Group) -> bool {
+        matches!(self.knockout_mark(g), Some(KnockoutMark::Group { .. }))
+    }
+
+    /// Whether `g` isolates blending, other than only in the file, where export isolates every
+    /// knockout group.
+    pub(super) fn isolates(&self, g: &usvg::Group) -> bool {
+        match self.knockout_mark(g) {
+            Some(KnockoutMark::Group { isolate }) => isolate,
+            Some(KnockoutMark::Clip) => false,
+            Some(KnockoutMark::Element) | None => g.isolate(),
+        }
+    }
+
+    /// The opacity mask of `g` ([`Self::opacity_mask`]), unless its mask only stands for a mark.
+    fn mask_of(&mut self, g: &usvg::Group, ts: Affine, label: &str) -> Option<Box<vectorcraft_doc::OpacityMask>> {
+        let mask = g.mask().filter(|m| !self.knockouts.contains_key(m.id()))?;
+        self.opacity_mask(mask, ts, label)
     }
 
     /// The knockout setting of the container that holds what [`Self::children`] makes of `g`.
@@ -79,7 +102,7 @@ impl Importer {
     /// Whether export wrote `g` only to draw the elements in it as a knockout group does: through a
     /// mask marked `knockout` ([`crate::export::MASK_FLAGS`]), or isolated from those below.
     fn wraps_elements(&self, g: &usvg::Group) -> bool {
-        self.knockout_wrappers.contains(g.id()) || g.mask().and_then(|m| self.mask_flags.get(m.id())).is_some_and(|f| f.knockout)
+        self.knockout_mark(g) == Some(KnockoutMark::Element) || g.mask().and_then(|m| self.mask_flags.get(m.id())).is_some_and(|f| f.knockout)
     }
 
     /// The children of `g`, in order. In a knockout group ([`Self::knocks_out`]), those of the
@@ -514,7 +537,7 @@ impl Importer {
             (None, "") => "a group".to_string(),
             (None, id) => format!("'{id}'"),
         };
-        let mask = g.mask().and_then(|m| self.opacity_mask(m, ts, &label));
+        let mask = self.mask_of(g, ts, &label);
         // In a mask, a filter that only makes its art white is left out, the art white instead: the
         // filter would run each time the mask is drawn (#14052). Not in the art of a symbol or a
         // pattern the mask shows ([`Self::shared_children`]).
@@ -578,7 +601,7 @@ impl Importer {
                 if g.blend_mode() != usvg::BlendMode::Normal {
                     c.blend = blend(g.blend_mode());
                 }
-                c.isolate |= g.isolate();
+                c.isolate |= self.isolates(g);
                 if mask.is_some() {
                     c.extras_mut().mask = mask;
                 }
@@ -594,7 +617,7 @@ impl Importer {
         };
         n.opacity = g.opacity().get();
         n.blend = blend(g.blend_mode());
-        n.isolate = g.isolate();
+        n.isolate = self.isolates(g);
         n.extras_mut().mask = mask;
         n.knockout = self.knockout_of(g);
         if !is_text && self.sublayers.contains(g.id()) {
@@ -1159,8 +1182,7 @@ mod tests {
             sublayer_groups: HashSet::new(),
             guide_layers: HashSet::new(),
             filter_clips: HashSet::new(),
-            knockouts: HashSet::new(),
-            knockout_wrappers: HashSet::new(),
+            knockouts: HashMap::new(),
             ellipses: HashSet::new(),
             screen: 1.0,
             converted_nodes: 0,

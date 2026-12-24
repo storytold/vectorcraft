@@ -14,7 +14,7 @@ use vectorcraft_doc::{
     MAX_SVG_SCRIPTS, Node, NodeId, NodeKind, PatternDef, SVG_EVENTS, StrokeLayer, Unit,
 };
 
-use crate::export::Reuse;
+use crate::export::{KnockoutMark, Reuse};
 use crate::{ImportOptions, ImportSizing, SvgError, fnv1a};
 use css::XNode;
 use text::TextSlots;
@@ -275,7 +275,6 @@ pub(crate) fn import_finding(
         guide_layers: HashSet::new(),
         filter_clips: HashSet::new(),
         knockouts: found.knockouts,
-        knockout_wrappers: found.knockout_wrappers,
         ellipses: found.ellipses,
         screen: k,
         converted_nodes: 1,
@@ -395,6 +394,7 @@ pub(crate) fn import_finding(
             let mut l = Node::layer(id, &name, LayerColor::Preset(preset));
             l.set_clips(clip);
             l.knockout = im.knockout_of(g);
+            l.isolate = im.knocks_out(g) && im.isolates(g);
             if let Some(ch) = l.children_mut() {
                 *ch = art;
             }
@@ -514,10 +514,9 @@ struct Importer {
     guide_layers: HashSet<String>,
     /// Groups whose live filter adds an unmarked clip wrapper, by address in the usvg tree.
     filter_clips: HashSet<usize>,
-    /// Ids of the `<g>` elements marked as knockout groups ([`prepass`]).
-    knockouts: HashSet<String>,
-    /// Ids of the isolated groups export wrote around elements of those.
-    knockout_wrappers: HashSet<String>,
+    /// The marks on the `<g>` elements of knockout groups, by the id of the element or of the mask
+    /// that stands for the mark ([`prepass`]).
+    knockouts: HashMap<String, KnockoutMark>,
     /// Ids of the `<circle>` and `<ellipse>` elements ([`prepass`]).
     ellipses: HashSet<String>,
     /// Points per screen pixel (the root's user unit before its `viewBox`): what a non-scaling
