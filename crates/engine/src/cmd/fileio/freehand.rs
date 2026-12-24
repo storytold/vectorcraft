@@ -13,7 +13,7 @@ use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
 use vectorcraft_doc::{Artboard, Document, ImageObject, LayerColor, Node, NodeKind};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
-use super::load::{err, header_layout, is_raster_image, raster_image};
+use super::load::{err, header_layout, is_raster_image, raster_image_shared};
 use super::{psdread, tgaread};
 use crate::Result;
 use crate::cmd::links::{kept_unread, readable_and_kept};
@@ -36,14 +36,17 @@ struct Builder {
     doc: Document,
     warnings: Vec<String>,
     layer: u8,
-    /// Stored images by the address of their file's bytes, which the drawing keeps alive, or why
-    /// one was left out.
-    images: HashMap<usize, std::result::Result<Stored, &'static str>>,
+    /// Stored images by the address of their file's bytes, or why one was left out. Each entry holds
+    /// its file, so no other file can take the address.
+    images: HashMap<usize, (Arc<Vec<u8>>, StoreResult)>,
     /// What is left of [`IMAGE_BYTES`].
     image_bytes: u64,
     /// Placed images left out so far.
     images_lost: usize,
 }
+
+/// A decoded image file, or why it was left out.
+type StoreResult = std::result::Result<Stored, &'static str>;
 
 /// A decoded image file.
 #[derive(Clone)]
@@ -157,10 +160,10 @@ impl Builder {
         // Instances of one image file share the stored image, which is decoded once.
         let file = image.file.as_ptr() as usize;
         let Stored { key, width, height, turn, gray } = match self.images.get(&file) {
-            Some(stored) => stored.clone(),
+            Some((_, stored)) => stored.clone(),
             None => {
                 let stored = self.store(&image.file);
-                self.images.insert(file, stored.clone());
+                self.images.insert(file, (Arc::clone(&image.file), stored.clone()));
                 stored
             }
         }?;
@@ -180,7 +183,7 @@ impl Builder {
     }
 
     /// `file` decoded into the document's images, within what is left of [`IMAGE_BYTES`].
-    fn store(&mut self, file: &[u8]) -> std::result::Result<Stored, &'static str> {
+    fn store(&mut self, file: &Arc<Vec<u8>>) -> StoreResult {
         const PAST_LIMIT: &str = "placed images past the safety limit were left out";
         // A header can declare sides whose product does not fit.
         let rgba = |w: u32, h: u32| (u64::from(w) * u64::from(h)).saturating_mul(4);
@@ -190,7 +193,7 @@ impl Builder {
         if left == 0 || declared.is_some_and(|bytes| bytes > left) {
             return Err(PAST_LIMIT);
         }
-        let read = raster_image(file).and_then(|mut r| {
+        let read = raster_image_shared(file).and_then(|mut r| {
             r.blob = readable_and_kept(r.blob, kept_unread(file), false)?;
             Ok(r)
         });
@@ -453,7 +456,22 @@ mod tests {
     }
 
     fn placed(file: &[u8]) -> fh::Image {
-        fh::Image { origin: [10.0, 20.0], right: [30.0, 0.0], down: [0.0, 20.0], color: None, file: file.into() }
+        fh::Image { origin: [10.0, 20.0], right: [30.0, 0.0], down: [0.0, 20.0], color: None, file: Arc::new(file.to_vec()) }
+    }
+
+    /// A PNG is stored as it is, in the buffer the reader joined it in. A BMP becomes a PNG, in a
+    /// buffer of its own.
+    #[test]
+    fn a_placed_png_keeps_the_buffer_it_was_read_into() {
+        let bmp = encoded(image::RgbImage::from_pixel(4, 2, image::Rgb([1, 2, 3])).into(), image::ImageFormat::Bmp);
+        for (name, file, shared) in [("png", png([1, 2, 3]), true), ("bmp", bmp, false)] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let picture = placed(&file);
+            assert!(builder.image(&picture).is_some(), "{name}: {:?}", builder.warnings);
+            let [blob] = builder.doc.images.values().collect::<Vec<_>>()[..] else { panic!("{name}: one stored image") };
+            assert_eq!(Arc::ptr_eq(&blob.bytes, &picture.file), shared, "{name}");
+            assert_eq!(blob.mime, "image/png", "{name}");
+        }
     }
 
     fn square(fill: Rgba) -> FhPath {

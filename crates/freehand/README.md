@@ -176,7 +176,9 @@ run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps 
 already read. The files of placed images share 256 MiB when they are joined from their pieces, or the
 size of all the pieces stored in the drawing when that is larger. A
 file that several images show is joined once. A picture stored more than once with the same bytes is
-kept once; finding the copies compares at most 2 GiB. The engine decodes each file once, and the images of
+kept once; finding the copies compares at most 2 GiB. An image whose joined file does not fit in memory
+is left out with a warning. The engine decodes each file once, embeds a PNG, JPEG, GIF or WebP file that
+is not turned without copying it, and the images of
 one drawing share an allowance of decoded pixels (`IMAGE_BYTES`). An image past either budget is
 left out with a warning.
 Record-graph cycles,
