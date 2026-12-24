@@ -41,7 +41,7 @@ use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{blend_expand, blend_steps, member_pairs_of};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
 use vectorcraft_doc::{
-    AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, Node, NodeId, NodeKind, ParaStyle, PathEffect, TextKind, TextObject,
+    AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, TextKind, TextObject,
 };
 
 /// The plugin that writes blends.
@@ -1051,10 +1051,20 @@ fn area_rule(n: &Node) -> Option<FillRule> {
     (clipping || filled).then_some(rule)
 }
 
+/// Can a stroke of `n` draw a subpath of no extent, as a dot under a round cap or a square under a
+/// projecting one? Dashes, a width profile, a brush or an alignment that can leave the dot out aren't
+/// looked at: the steps are then kept as drawn.
+fn draws_dots(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| match i {
+        AppearanceItem::Stroke(s) => s.visible && s.opacity > 0.0 && !s.paint.is_none() && s.width > 0.0 && s.cap != LineCap::Butt,
+        AppearanceItem::Fill(_) => false,
+    })
+}
+
 /// The most pairs of anchors that the comparisons of subpaths drawn from other anchors
-/// ([`same_subpath`]) go through in a check of `steps` steps: enough for [`MAX_MARK_ANCHORS`] anchors
-/// in each, and for as many as [`MAX_OUTLINE_COMPARISONS`] steps have when there are fewer. Past them,
-/// two such subpaths aren't the same.
+/// ([`same_subpath`]) or in another order ([`same_shape`]) go through in a check of `steps` steps:
+/// enough for [`MAX_MARK_ANCHORS`] anchors in each, and for as many as [`MAX_OUTLINE_COMPARISONS`]
+/// steps have when there are fewer. Past them, two such subpaths aren't the same.
 fn max_anchor_pairs(steps: usize) -> usize {
     steps.max(MAX_OUTLINE_COMPARISONS).saturating_mul(MAX_MARK_ANCHORS * MAX_MARK_ANCHORS)
 }
@@ -1062,9 +1072,9 @@ fn max_anchor_pairs(steps: usize) -> usize {
 /// Do two paths or compound paths draw one outline: the same subpaths ([`same_subpath`]), in any order,
 /// filled or clipped by one rule ([`area_rule`]) where the rule can tell? It can't for one convex
 /// subpath ([`is_convex`]). Every anchor is compared, however many there are. Subpaths of no extent
-/// don't count where one of the two has more subpaths than the other. `pairs` is how many more pairs of
-/// anchors the check may go through.
-fn same_shape(a: &Node, b: &Node, pairs: &Cell<usize>) -> bool {
+/// don't count where one of the two has more subpaths than the other, except those that a stroke draws
+/// as dots (with `dots`, [`draws_dots`]). `pairs` is how many more pairs of anchors the check may go through.
+fn same_shape(a: &Node, b: &Node, dots: bool, pairs: &Cell<usize>) -> bool {
     let rule = area_rule(a);
     let [mut s, mut t] = [a, b].map(|n| {
         let mut subpaths = vec![];
@@ -1072,12 +1082,14 @@ fn same_shape(a: &Node, b: &Node, pairs: &Cell<usize>) -> bool {
         subpaths
     });
     if s.len() != t.len() {
-        let has_extent = |s: &&SubPath| {
+        let counts = |s: &&SubPath| {
             let first = s.anchors.first().map(|a| a.p);
-            s.anchors.iter().any(|a| [a.p, a.h_in, a.h_out].iter().any(|p| first.is_some_and(|f| (*p - f).hypot() > SAME_PATH)))
+            // A lone anchor of an open subpath draws nothing under any cap.
+            (dots && (s.closed || s.anchors.len() > 1))
+                || s.anchors.iter().any(|a| [a.p, a.h_in, a.h_out].iter().any(|p| first.is_some_and(|f| (*p - f).hypot() > SAME_PATH)))
         };
-        s.retain(has_extent);
-        t.retain(has_extent);
+        s.retain(counts);
+        t.retain(counts);
     }
     if s.len() != t.len() || (rule != area_rule(b) && !matches!(s.as_slice(), [one] if is_convex(one))) {
         return false;
@@ -1087,14 +1099,15 @@ fn same_shape(a: &Node, b: &Node, pairs: &Cell<usize>) -> bool {
     let ways = rule == Some(FillRule::NonZero) && s.len() > 1;
     let (mut same_way, mut other_way) = (false, false);
     let mut used = vec![false; t.len()];
-    // The subpath in the same place of the order is tried first; each other one counts as a pair.
+    // The subpath in the same place of the order is tried first; each other one counts as a pair, and
+    // as one more for each anchor that comparing them segment by segment can go through.
     s.iter().enumerate().all(|(i, s)| {
         let others = (0..t.len()).filter(|j| *j != i);
         let found = std::iter::once(i).chain(others).find(|&j| {
             if (j != i && !spend(pairs, 1)) || used.get(j).copied().unwrap_or(true) {
                 return false;
             }
-            t.get(j).is_some_and(|t| same_subpath(s, t, pairs))
+            t.get(j).is_some_and(|t| (j == i || spend(pairs, s.anchors.len().min(t.anchors.len()))) && same_subpath(s, t, pairs))
         });
         let Some(j) = found else { return false };
         if let Some(used) = used.get_mut(j) {
@@ -1184,16 +1197,25 @@ fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
     };
     // A path of several subpaths is read back as a compound path.
     let kind = |a: &Node, b: &Node| (is_shape(a) && is_shape(b)) || std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind);
+    // Whether a stroke of each object that is open, or of one round it, draws dots: a group's strokes
+    // go along the paths in it.
+    let mut open: Vec<bool> = vec![];
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| match (x, y) {
-            (Part::Open(x), Part::Open(y)) => same_state(x, y),
-            (Part::Shut, Part::Shut) => true,
+            (Part::Open(x), Part::Open(y)) => {
+                open.push(open.last().is_some_and(|dots| *dots) || draws_dots(x));
+                same_state(x, y)
+            }
+            (Part::Shut, Part::Shut) => {
+                open.pop();
+                true
+            }
             (Part::Leaf(x, at, size), Part::Leaf(y, other_at, other_size)) => {
                 kind(x, y)
                     && place(*at, *other_at)
                     && (matches!(x.kind, NodeKind::Text(_)) || near(*size, *other_size))
                     && same_items(&x.appearance.items, &y.appearance.items)
-                    && (!is_shape(x) || same_shape(x, y, pairs))
+                    && (!is_shape(x) || same_shape(x, y, draws_dots(x) || open.last().is_some_and(|dots| *dots), pairs))
             }
             _ => false,
         })
@@ -2054,6 +2076,83 @@ mod tests {
             let one = [(10.0, false, 0)];
             assert!(drawn_alike(&[ring(nonzero, false, &one)], &[ring(even_odd, compound, &one)]), "a square, compound {compound}");
         }
+    }
+
+    /// In a blend with type, a step with a subpath of no extent that the step laid out hasn't, or the
+    /// other way round, isn't that step where a stroke draws it: a round or projecting cap on the path
+    /// or on a group round it. It is where nothing draws it, and an open lone anchor is drawn by no cap.
+    #[test]
+    fn subpaths_of_no_extent_count_where_a_stroke_draws_them() {
+        type Change = fn(&mut vectorcraft_doc::StrokeLayer);
+        // A square, with `dot` also a lone anchor in the middle of it (of a closed subpath when it is
+        // true), stroked itself or by a group.
+        let step = |change: Change, grouped: bool, compound: bool, dot: Option<bool>| {
+            let at = Point::new(1_000.0, 50.0);
+            let mut path = craft_geom::shapes::rectangle(craft_geom::Rect::from_center_size(at, (20.0, 20.0)));
+            path.subpaths.extend(dot.map(|closed| SubPath::polyline(&[at], closed)));
+            let mut look = vectorcraft_doc::Appearance::default_art();
+            change(look.stroke_mut().expect("a stroke"));
+            let own = if grouped { Default::default() } else { look.clone() };
+            let art = if compound {
+                let member = |(id, s)| Arc::new(Node::path(NodeId(id), PathData::single(s), Default::default()));
+                let children = (102..).zip(path.subpaths).map(member).collect();
+                let mut n = Node::new(NodeId(101), NodeKind::Compound { children, rule: FillRule::NonZero });
+                n.appearance = own.into();
+                n
+            } else {
+                Node::path(NodeId(101), path, own)
+            };
+            if !grouped {
+                return art;
+            }
+            let mut group = Node::group(NodeId(100), vec![Arc::new(art)]);
+            group.appearance = look.into();
+            group
+        };
+        let caps: [(&str, bool, Change); 7] = [
+            ("round at 0%", false, |s| (s.cap, s.opacity) = (LineCap::Round, 0.0)),
+            ("butt", false, |_| {}),
+            ("round", true, |s| s.cap = LineCap::Round),
+            ("projecting", true, |s| s.cap = LineCap::Square),
+            ("round without paint", false, |s| (s.cap, s.paint) = (LineCap::Round, Paint::None)),
+            ("round and hidden", false, |s| (s.cap, s.visible) = (LineCap::Round, false)),
+            ("round of no width", false, |s| (s.cap, s.width) = (LineCap::Round, 0.0)),
+        ];
+        for (what, draws, change) in caps {
+            for (grouped, compound) in [(false, false), (false, true), (true, false), (true, true)] {
+                let what = format!("{what}, grouped {grouped}, compound {compound}");
+                let [plain, open, dotted] = [None, Some(false), Some(true)].map(|dot| [step(change, grouped, compound, dot)]);
+                assert!(drawn_alike(&dotted, &dotted), "{what}");
+                assert!(drawn_alike(&plain, &open) && drawn_alike(&open, &plain), "an open lone anchor, {what}");
+                assert_eq!(drawn_alike(&plain, &dotted), !draws, "a dot drawn, {what}");
+                assert_eq!(drawn_alike(&dotted, &plain), !draws, "a dot laid out, {what}");
+            }
+        }
+    }
+
+    /// Comparing a subpath segment by segment with one in another place of the order counts each
+    /// anchor it can go through; with the one in its own place it counts nothing.
+    #[test]
+    fn subpaths_in_another_order_count_the_anchors_they_are_compared_by() {
+        const ANCHORS: usize = 100;
+        // Zigzags that share all but their last anchor.
+        let zigzag = |end: f64| {
+            let mut points: Vec<Point> = (0..ANCHORS - 1).map(|i| Point::new(5.0 * i as f64, if i.is_multiple_of(2) { 0.0 } else { 40.0 })).collect();
+            points.push(Point::new(400.0, end));
+            SubPath::polyline(&points, false)
+        };
+        let step = |ends: [f64; 2]| Node::path(NodeId(1), PathData::new(ends.map(zigzag).to_vec()), vectorcraft_doc::Appearance::default_art());
+        let (laid, swapped) = (step([100.0, 200.0]), step([200.0, 100.0]));
+        let alike = |drawn: &Node, pairs: usize| {
+            let left = Cell::new(pairs);
+            (same_parts(&parts_of(&laid), &parts_of(drawn), &left), left.get())
+        };
+        assert_eq!(alike(&laid, 0), (true, 0));
+        // The first is compared by its outline with the one in its place, and then found in the other;
+        // the one in the second's place is taken by then.
+        let needed = ANCHORS * ANCHORS + 2 * (1 + ANCHORS);
+        assert_eq!(alike(&swapped, needed), (true, 0));
+        assert!(!alike(&swapped, needed - 1).0);
     }
 
     /// Only a subpath that turns one way and round once is convex.
