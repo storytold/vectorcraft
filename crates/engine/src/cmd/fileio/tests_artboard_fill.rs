@@ -152,10 +152,17 @@ fn red(t: &str) -> bool {
     t.lines().any(|l| {
         let mut w: Vec<&str> = l.split_whitespace().collect();
         let Some(op) = w.pop() else { return false };
-        let v: Vec<f64> = w.iter().filter_map(|n| n.parse().ok()).collect();
-        match (op, v.as_slice()) {
-            ("rg" | "setrgbcolor", [r, g, b]) => *r > 0.9 && *g < 0.1 && *b < 0.1,
-            ("k" | "setcmykcolor", [c, m, y, k]) => *c < 0.1 && *m > 0.8 && *y > 0.8 && *k < 0.1,
+        let inks = match op {
+            "rg" | "setrgbcolor" => 3,
+            "k" | "setcmykcolor" => 4,
+            _ => return false,
+        };
+        let Some(first) = w.len().checked_sub(inks) else { return false };
+        // The operands of a procedure in the prolog are names.
+        let v: Option<Vec<f64>> = w[first..].iter().map(|n| n.parse().ok()).collect();
+        match v.as_deref() {
+            Some([r, g, b]) => *r > 0.9 && *g < 0.1 && *b < 0.1,
+            Some([c, m, y, k]) => *c < 0.1 && *m > 0.8 && *y > 0.8 && *k < 0.1,
             _ => false,
         }
     })
