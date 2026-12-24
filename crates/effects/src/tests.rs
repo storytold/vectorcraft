@@ -2666,3 +2666,60 @@ fn projecting_a_linked_mask_charges_its_repeat_copies_once() {
     let mask = art.children().and_then(|c| c.first()).and_then(|m| m.extras().mask.as_ref());
     assert!(mask.is_some_and(|m| !matches!(m.art.kind, NodeKind::Repeat(_))), "the mask's Repeat is expanded");
 }
+
+/// A Repeat with an effect of its own in a linked mask is charged as one without, and generating
+/// it stops at the first refusal, as the mask's art itself and in a group in it.
+#[test]
+fn projecting_a_linked_mask_charges_a_repeat_with_effects_while_it_is_made() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::NodeId;
+
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    // The calls that charge objects, as (count, accepted), when `allowed` objects fit.
+    let charges = |effects: bool, grouped: bool, allowed: usize| {
+        let tile = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+        let kind = vectorcraft_doc::RepeatKind::Grid {
+            h_spacing: 2.0,
+            v_spacing: 2.0,
+            rows: 10,
+            cols: 10,
+            grid_type: vectorcraft_doc::TileType::Grid,
+            flip_rows: false,
+            flip_cols: false,
+        };
+        let mut mask = Node::new(NodeId(2), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source: vec![Arc::new(tile)] }));
+        if effects {
+            mask.appearance.effects.push(fx("path.offsetPath", json!({ "offset": 0.25 })));
+        }
+        if grouped {
+            mask = Node::group(NodeId(5), vec![Arc::new(mask)]);
+        }
+        let mut masked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        let mut art = Node::group(NodeId(4), vec![Arc::new(masked)]);
+        let (left, calls) = (std::cell::Cell::new(allowed), std::cell::RefCell::new(vec![]));
+        let reserve = |nodes: usize| {
+            let rest = left.get().checked_sub(nodes);
+            if nodes > 0 {
+                calls.borrow_mut().push((nodes, rest.is_some()));
+            }
+            left.set(rest.unwrap_or(left.get()));
+            rest.is_some()
+        };
+        let complete = project_leaves_reserving(&mut art, &h, None, &reserve);
+        (complete, calls.into_inner())
+    };
+    for grouped in [false, true] {
+        let (complete, plain) = charges(false, grouped, 250);
+        assert!(complete, "in a group: {grouped}");
+        let total: usize = plain.iter().map(|(nodes, _)| nodes).sum();
+        assert_eq!(charges(true, grouped, 250), (true, plain), "in a group: {grouped}");
+        // One object too few: the call that refuses is the one the Repeat makes, not a charge for
+        // all of its finished art.
+        let short = charges(false, grouped, total - 1);
+        assert!(!short.0, "in a group: {grouped}");
+        assert_eq!(charges(true, grouped, total - 1), short, "in a group: {grouped}");
+        assert_eq!(short.1.iter().filter(|(_, accepted)| !accepted).count(), 1, "in a group: {grouped}");
+    }
+}

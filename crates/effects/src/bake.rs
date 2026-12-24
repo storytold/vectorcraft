@@ -1290,6 +1290,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
             let clipping = clipping || (clips && i == 0);
             if !matches!(c.kind, NodeKind::Text(_)) {
                 if has_pathfinder(c) || has_own_paint(c) || !geometry_effects(c).is_empty() {
+                    let _later = crate::reshape::later_effects_of(c);
                     outline_nested_text(Some(d), Arc::make_mut(c), clipping);
                 } else if c.children().is_some() {
                     keep(d, Arc::make_mut(c), moves, clipping, kept);
@@ -1328,6 +1329,8 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     if !text {
         return None;
     }
+    // The members' raster effects then follow the Transform effects of `n` as well.
+    let later = crate::raster::LaterGroups::enter(n);
     let mut m = crate::reshape::evaluated(Some(d), n);
     let mut kept = false;
     keep(d, &mut m, &moves, false, &mut kept);
@@ -1336,6 +1339,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     }
     // The members' own effects run first, as on the canvas.
     crate::group::members_as_drawn(Some(d), &mut m);
+    drop(later);
     reshape_leaves(&mut m, &fx, &n.appearance.effects, Some(d));
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
