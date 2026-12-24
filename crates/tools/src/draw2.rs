@@ -653,6 +653,7 @@ mod tests {
         for degs in [[210.0, 270.0, 330.0], [180.0, 230.0, 340.0], [150.0, 270.0, 30.0], [100.0, 180.0, 280.0]] {
             let pts: Vec<(Point, bool)> = degs.iter().map(|&d| (on_circle(c, 100.0, d), false)).collect();
             let sp = curvature_spline(&pts, false);
+            assert_eq!(sp.segment_count(), 2, "{degs:?}");
             let e = off_circle(&sp, c, 100.0);
             assert!(e < 0.01, "{degs:?}: {:.3}% off the circle", e * 100.0);
         }
@@ -707,7 +708,9 @@ mod tests {
         // A U whose chords meet at about 45° still follows its circle.
         let c = pt(300.0, 300.0);
         let pts: Vec<(Point, bool)> = [225.0, 90.0, 315.0].iter().map(|&d| (on_circle(c, 100.0, d), false)).collect();
-        assert!(off_circle(&curvature_spline(&pts, false), c, 100.0) < 0.01);
+        let sp = curvature_spline(&pts, false);
+        assert_eq!(sp.segment_count(), 2);
+        assert!(off_circle(&sp, c, 100.0) < 0.01);
     }
 
     /// Two line segments `(a, b)` and `(c, d)` cross.
