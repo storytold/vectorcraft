@@ -6034,7 +6034,7 @@ mod tests {
         let n = def.instances_in(Affine::translate((3.0, 0.0)), Rect::new(0.0, 0.0, 20.0, 10.0));
         let xs: Vec<f64> = n.iter().filter_map(|n| n.geometric_bounds()).map(|b| b.x0).collect();
         assert!(xs.contains(&3.0) && xs.contains(&-7.0) && xs.contains(&13.0), "{xs:?}");
-        assert!(n.iter().all(|n| n.id == NodeId(0)));
+        assert!(!n.is_empty() && n.iter().all(|n| n.id == NodeId(0)));
     }
 
     /// The canvas draws a tile's art under the tile's placement, the patterns painting that art
