@@ -19630,7 +19630,9 @@ canvases of merges that aren't made, including knockouts that turn out to cut no
 limit of the same size instead. The
 canvases one step of a merge holds at once must also fit the memory allowed for one image; when they don't, the
 layer that needed the merge comes in alone, with a warning: in the Normal mode, as a layer of its own instead of
-clipped, or without its knockout.
+clipped, or without its knockout. A merge that would read a layer's pixels past that memory isn't made either; the
+file still opens with its layers when each one fits on its own, as a solid color shape does as its path and a CMYK
+layer may as its inks.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/poster.psd","hiddenLayers":true}}}

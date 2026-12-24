@@ -990,6 +990,10 @@ impl Canvas {
         let px = img.pixels().map(|p| p.0.map(|v| f32::from(v) / 255.0)).collect();
         Self { left, top, width: img.width() as usize, height: img.height() as usize, px }
     }
+    /// Its left, top, right and bottom.
+    fn edges(&self) -> [i64; 4] {
+        [self.left, self.top, self.left + self.width as i64, self.top + self.height as i64]
+    }
     fn get(&self, x: i64, y: i64) -> Option<[f32; 4]> {
         let (x, y) = (usize::try_from(x - self.left).ok()?, usize::try_from(y - self.top).ok()?);
         if x >= self.width || y >= self.height {
@@ -1147,6 +1151,16 @@ enum Drawn {
     Canvas(Canvas),
     /// Its canvas would need more memory than allowed.
     TooLarge,
+}
+
+/// When a drawing that failed because of a layer's pixels or a mask alone fails again.
+#[derive(Clone, Copy)]
+enum Fails {
+    /// Each time: a layer's pixels need more than all of the memory allowed.
+    Always,
+    /// With at least `held` bytes held, drawn onto a canvas that covers at least `onto` (left, top,
+    /// right, bottom; `None` for onto nothing).
+    Beside { held: u64, onto: Option<[i64; 4]> },
 }
 
 /// What the warnings say.
@@ -1362,6 +1376,12 @@ struct Builder<'a, F> {
     laid_blank: Vec<bool>,
     /// The groups of both, in the order they were found.
     blank_log: Vec<usize>,
+    /// When the last drawing that failed fails again; `None` for one that failed for its canvases
+    /// together.
+    fails: Option<Fails>,
+    /// When each group is known to fail: it isn't tried again then. Such a drawing spends little, so
+    /// the allowances wouldn't stop nested groups from drawing it twice for each level.
+    too_large: Vec<Option<Fails>>,
     /// How many times a merge was counted as not made because it needed more memory than allowed.
     squeezed: usize,
     /// The adjustment layer whose own merge with the layers below it is being made: a layer mask of
@@ -1437,6 +1457,29 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         }
     }
 
+    /// The bytes reading a layer's `w` × `rows` stored pixels as RGBA takes: its color and
+    /// transparency planes and the image made from them. The sides must have been checked.
+    fn rgba_bytes(&self, w: usize, rows: usize) -> u64 {
+        let planes = (self.h.mode.colors() as u64 + 1) * row_bytes(w, self.h.depth) as u64;
+        planes.saturating_add(4 * w as u64).saturating_mul(rows as u64)
+    }
+
+    /// The bytes reading record `i` with [`Self::image`] takes, and those of its canvas. None for a
+    /// record that draws nothing, or whose size is damaged (reading it says so).
+    fn drawn_bytes(&self, i: usize) -> Result<(u64, u64), String> {
+        let rec = self.record(i)?;
+        if rec.color_over_canvas() {
+            let px = pixels(self.color_place(rec));
+            return Ok((px.saturating_mul(4), px.saturating_mul(16)));
+        }
+        let (w, rows) = rec.bounds.size();
+        let max_side = if self.h.psb { 300_000 } else { 30_000 };
+        if rec.draws_nothing() || w > max_side || rows > max_side {
+            return Ok((0, 0));
+        }
+        Ok((self.rgba_bytes(w, rows), 16 * w as u64 * rows as u64))
+    }
+
     /// Record `i`'s pixels as straight RGBA, at their place on the canvas; `None` when it has none.
     fn image(&self, i: usize) -> Result<Option<(i64, i64, RgbaImage)>, String> {
         self.image_with(i, None)
@@ -1480,7 +1523,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         }
         let colors = h.mode.colors();
         let row = row_bytes(w, h.depth);
-        self.fits(((colors as u64 + 1) * row as u64).saturating_add(4 * w as u64).saturating_mul(rows as u64))?;
+        self.fits(self.rgba_bytes(w, rows))?;
         self.spend(4 * w as u64 * rows as u64)?;
         let plane = |id: i16| -> Result<Option<Vec<u8>>, String> {
             match rec.channels.iter().find(|(c, _)| *c == id) {
@@ -1568,7 +1611,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         // When the inks don't fit, the layer is read as RGBA whether it is opaque or not. Check
         // that budget before reading transparency so transparent layers aren't counted as memory fallbacks.
         if !native_fits {
-            self.fits((5 * row as u64 + 4 * w as u64).saturating_mul(rows as u64))?;
+            self.fits(self.rgba_bytes(w, rows))?;
         }
         let alpha = if let Some(data) = find(-1) {
             let alpha = alpha_plane(data, rows, row, h)?;
@@ -2818,18 +2861,60 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         }
     }
 
+    /// Note when group `g`, whose drawing onto a canvas with the edges `onto` just failed, fails
+    /// again, when [`Self::fails`] says that it does.
+    fn failed(&mut self, g: usize, onto: Option<[i64; 4]>) {
+        self.fails = match self.fails {
+            // What was held inside the group, such as copies of the canvas it is laid onto, comes on
+            // top of what is held around it.
+            Some(Fails::Beside { .. }) => Some(Fails::Beside { held: self.held, onto }),
+            fails => fails,
+        };
+        if self.fails.is_some()
+            && let Some(t) = self.too_large.get_mut(g)
+        {
+            *t = self.fails;
+        }
+    }
+
+    /// Is group `g` known to fail with the bytes held now, drawn onto `acc` (see [`Self::failed`])?
+    fn fails_again(&mut self, g: usize, acc: Option<&Canvas>) -> bool {
+        let known = self.too_large.get(g).copied().flatten();
+        let again = match known {
+            None => false,
+            Some(Fails::Always) => true,
+            Some(Fails::Beside { held, onto }) => {
+                let covers = onto.is_none_or(|[l, t, r, b]| {
+                    acc.map(Canvas::edges).is_some_and(|[left, top, right, bottom]| left <= l && top <= t && right >= r && bottom >= b)
+                });
+                self.held >= held && covers
+            }
+        };
+        if again {
+            self.fails = known;
+        }
+        again
+    }
+
     /// Unit `u` composited onto `acc`. A pass-through group lays its layers onto `acc` one by one,
     /// so that they blend with what is below it; at less than full opacity or with a layer mask, the
     /// result is then faded back toward `acc` as it was by the opacity and the mask. Anything else
     /// is drawn alone first. `false` when the canvas or a mask would need more memory than allowed.
     fn composite(&mut self, acc: &mut Option<Canvas>, u: &Unit<'_>) -> Result<bool, String> {
         if let (Body::Group(g, items), Blend::Pass) = (&u.body, u.blend) {
+            if self.fails_again(*g, acc.as_ref()) {
+                return Ok(false);
+            }
+            let onto = acc.as_ref().map(Canvas::edges);
             let mask = match u.mask_of {
                 Some(i) if !self.mask_fits(i, 0)? => {
                     // A group at 0 opacity, or of layers that all store no pixels and draw nothing,
                     // needs no mask.
                     let mut layers = vec![];
                     if u.opacity > 0.0 && !(self.painters(items, &mut layers)? && layers.is_empty()) {
+                        // With less held, a clip onto the group could draw it with nothing for the
+                        // mask to hide.
+                        self.fails = Some(Fails::Beside { held: self.held, onto });
                         return Ok(false);
                     }
                     None
@@ -2844,7 +2929,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             }
             if u.opacity >= 1.0 && mask.is_none() {
                 let laid = self.lay(acc, items, Level::Pass)?;
-                if laid && fresh {
+                if !laid {
+                    self.failed(*g, onto);
+                } else if fresh {
                     self.laid_nothing(*g, acc, painted);
                 }
                 return Ok(laid);
@@ -2859,6 +2946,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             let laid = self.lay(acc, items, Level::Pass);
             self.held = self.held.saturating_sub(bytes);
             if !laid? {
+                self.failed(*g, onto);
                 return Ok(false);
             }
             if fresh {
@@ -2896,6 +2984,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             Drawn::Canvas(c) => c,
             Drawn::TooLarge => return Ok(false),
         };
+        self.fails = None;
         blend_onto(acc, &c, u.blend, u.opacity, u.record, self.room(), &|n| self.spend(n))
     }
 
@@ -2903,6 +2992,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// when a canvas would need more memory than allowed.
     fn lay(&mut self, acc: &mut Option<Canvas>, items: &[Item], level: Level) -> Result<bool, String> {
         for c in self.merged(items, false, level)? {
+            // Only what stops this drawing counts, not the merges tried before it.
+            self.fails = None;
             if !self.composite(acc, &c)? {
                 return Ok(false);
             }
@@ -2929,17 +3020,21 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 self.spend(bytes)?;
                 c.clone()
             }
-            Body::Layer(i) => match self.image(*i)? {
-                Some((left, top, img)) => {
-                    let bytes = 16 * u64::from(img.width()) * u64::from(img.height());
-                    if bytes > self.room() {
-                        return Ok(Drawn::TooLarge);
-                    }
-                    self.spend(bytes)?;
-                    Canvas::from_image(left, top, &img)
+            Body::Layer(i) => {
+                // Checked before its pixels are read: they may need more memory than allowed where
+                // the layer apart doesn't, as a shape comes in as its path and a CMYK layer as its
+                // inks.
+                let (read, canvas) = self.drawn_bytes(*i)?;
+                if read > self.max_alloc || canvas > self.room() {
+                    let never = read.max(canvas) > self.max_alloc;
+                    self.fails = Some(if never { Fails::Always } else { Fails::Beside { held: self.held, onto: None } });
+                    return Ok(Drawn::TooLarge);
                 }
-                None => return Ok(Drawn::Nothing),
-            },
+                let Some((left, top, img)) = self.image(*i)? else { return Ok(Drawn::Nothing) };
+                self.spend(canvas)?;
+                Canvas::from_image(left, top, &img)
+            }
+            Body::Group(g, _) if self.fails_again(*g, None) => return Ok(Drawn::TooLarge),
             Body::Group(g, items) => {
                 let drawn = match self.blank.get(*g).cloned().flatten() {
                     Some(d) => d,
@@ -2947,6 +3042,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                         let painted = self.painted.get();
                         let mut acc: Option<Canvas> = None;
                         if !self.lay(&mut acc, items, Level::Group)? {
+                            self.failed(*g, None);
                             return Ok(Drawn::TooLarge);
                         }
                         let d = acc.map_or(Drawn::Nothing, Drawn::Canvas);
@@ -2969,6 +3065,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             if self.mask_fits(i, 0)? {
                 self.apply_mask(&mut c, i)?;
             } else if c.px.iter().any(|p| p[3] > 0.0) {
+                // With less held, a merge inside the group could leave nothing for the mask to hide.
+                self.fails = Some(Fails::Beside { held: self.held, onto: None });
                 return Ok(Drawn::TooLarge);
             }
         }
@@ -3457,6 +3555,8 @@ pub(super) fn import_comp(
         blank: vec![None; records.len()],
         laid_blank: vec![false; records.len()],
         blank_log: vec![],
+        fails: None,
+        too_large: vec![None; records.len()],
         squeezed: 0,
         adjusting: None,
         clear: vec![Cell::new(None); records.len()],

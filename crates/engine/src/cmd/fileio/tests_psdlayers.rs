@@ -3621,6 +3621,177 @@ fn a_vector_mask_past_the_memory_allowed_leaves_the_merge_unmade() {
     assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Base + Folder + Burn"], "{warnings:?}");
 }
 
+/// A merge that would draw a solid color shape without stored pixels in more memory than allowed
+/// isn't made: the shape still comes in as its path. Below and in a mode VectorCraft lacks, in a
+/// group, on both sides of a clip, and as a knockout.
+#[test]
+fn a_shape_past_the_memory_allowed_leaves_the_merge_unmade() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let shape = || solid_shape("Shape", 0, &[square(1, 0.0, 0.0, 1.0, 1.0)]);
+    let small = |name: &'static str| layer(name, [0, 0, 2, 2], [100, 50, 0, 255]);
+    let burn = || L { blend: b"lbrn", ..small("Burn") };
+    let normal = "1 layer in blend modes VectorCraft doesn't have came in as Normal: the merge needs more memory than allowed";
+    let unclipped = "1 layer clipped to the layer below came in unclipped: the merge needs more memory than allowed";
+    let cases = [
+        ("below", vec![shape(), burn()], ["Shape", "Burn"], 0, normal),
+        ("in the mode", vec![small("Base"), L { blend: b"lbrn", ..shape() }], ["Base", "Shape"], 1, normal),
+        ("in a group", vec![group_end(), shape(), group("Folder", b"norm"), burn()], ["Folder", "Burn"], 0, normal),
+        ("clip base", vec![shape(), L { clipped: true, ..small("Top") }], ["Shape", "Top"], 0, unclipped),
+        ("clipped", vec![small("Base"), L { clipped: true, ..shape() }], ["Base", "Shape"], 1, unclipped),
+    ];
+    let whole = |mut n: &Node| {
+        while let Some(kids) = n.children() {
+            n = &kids[0];
+        }
+        assert_eq!(path_of(n), ([0.0, 0.0, 16.0, 16.0], vectorcraft_color::Color::from_display_rgb([1.0, 0.0, 0.0])));
+    };
+    for (what, layers, names, at, said) in cases {
+        let f = file(16, 16, &layers, 8, false, false);
+        // The shape's 16 × 16 pixels take 1,024 bytes; each other layer's canvas takes 64.
+        let (doc, warnings) = psdlayers::import(&f, false, 200, cms).unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+        assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), names, "{what}: {warnings:?}");
+        assert_eq!(warnings, [said], "{what}");
+        whole(&doc.layers[at]);
+        // With the memory for it, the merge is made.
+        let (doc, _) = psdlayers::import(&f, false, 1 << 20, cms).unwrap().unwrap();
+        assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), [names.join(" + ")], "{what}");
+    }
+    let layers = [group_end(), small("Lower"), knockout(shape(), 1, 255), group("Group", b"norm")];
+    let (doc, warnings) = psdlayers::import(&file(16, 16, &layers, 8, false, false), false, 200, cms).unwrap().unwrap();
+    assert_eq!(warnings, ["the knockout of 1 layer wasn't applied"]);
+    whole(sublayer(&doc.layers[0], "Shape"));
+}
+
+/// A group holding a shape or a mask that never fits the memory allowed isn't drawn again for each
+/// merge around it: 40 nested groups, each with a layer in a mode VectorCraft lacks above the next
+/// group, walk at most as many layer lists as the file has records.
+#[test]
+fn groups_past_the_memory_allowed_are_drawn_once_however_deep_they_nest() {
+    const LEVELS: usize = 40;
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let small = |name: &'static str| layer(name, [0, 0, 2, 2], [100, 50, 0, 255]);
+    let all = [square(1, 0.0, 0.0, 1.0, 1.0)];
+    let masked = |blend: &'static [u8; 4]| {
+        let mut g = group("Masked", blend);
+        g.blocks.push((*b"vmsk", vector_mask(0, false, &all)));
+        vec![group_end(), small("In"), g]
+    };
+    // On a canvas 16 pixels wide, the shape takes 1,024 bytes to read and 4,096 for its canvas, and
+    // the mask 256; on one 64 pixels wide, the mask takes 4,096. The last case has a layer below the
+    // next group in each one.
+    for (case, blend, inner, side, allowed, below) in [
+        ("a shape in isolated groups", b"norm", vec![solid_shape("Shape", 0, &all)], 16, 200, false),
+        ("a shape in pass-through groups", b"pass", vec![solid_shape("Shape", 0, &all)], 16, 200, false),
+        ("a shape whose canvas doesn't fit", b"norm", vec![solid_shape("Shape", 0, &all)], 16, 1500, false),
+        ("the mask of an isolated group", b"norm", masked(b"norm"), 16, 200, false),
+        ("the mask of a pass-through group", b"pass", masked(b"pass"), 16, 200, false),
+        ("the mask of a pass-through group above layers", b"pass", masked(b"pass"), 64, 4000, true),
+    ] {
+        let mut layers = vec![];
+        for _ in 0..LEVELS {
+            layers.push(group_end());
+            layers.extend(below.then(|| small("Below")));
+        }
+        layers.extend(inner);
+        for _ in 0..LEVELS {
+            layers.extend([L { blend: b"lbrn", ..small("Burn") }, group("Group", blend)]);
+        }
+        psdlayers::WALKS.set((0, layers.len()));
+        let imported = psdlayers::import(&file(side, side, &layers, 8, false, false), false, allowed, cms);
+        let (walked, _) = psdlayers::WALKS.replace((0, usize::MAX));
+        let (doc, warnings) = imported.unwrap_or_else(|e| panic!("{case}: {e}, after {walked} walks for {} records", layers.len())).unwrap();
+        assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Group"], "{case}: {warnings:?}");
+    }
+}
+
+/// A group that can't be drawn beside a knockout's canvas is drawn again for a merge that holds
+/// less: beside "K", the knockout inside "M" isn't made and leaves pixels for M's mask, which is too
+/// large to read; for "Burn" it is made and leaves none.
+#[test]
+fn a_group_too_large_beside_a_knockout_still_merges_without_it() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let small = |name: &'static str| layer(name, [0, 0, 2, 2], [100, 50, 0, 255]);
+    let mut masked = group("M", b"norm");
+    masked.blocks.push((*b"vmsk", vector_mask(0, false, &[square(1, 0.0, 0.0, 1.0, 1.0)])));
+    let layers = [
+        group_end(),
+        group_end(),
+        group_end(),
+        small("Lower"),
+        knockout(small("Cut"), 1, 0),
+        masked,
+        group("Folder", b"norm"),
+        knockout(small("K"), 1, 255),
+        L { blend: b"lbrn", ..small("Burn") },
+        group("Outer", b"norm"),
+    ];
+    let (doc, warnings) = psdlayers::import(&file(16, 16, &layers, 8, false, false), false, 200, cms).unwrap().unwrap();
+    let names: Vec<&str> = doc.layers[0].children().unwrap().iter().map(|c| name(c)).collect();
+    assert_eq!(names, ["Folder + K + Burn"], "{warnings:?}");
+}
+
+/// The same with the mask of a pass-through group: beside "K", "Top" isn't clipped to "P", whose
+/// mask is too large to read; for "Burn" it is, and the two leave no pixels for the mask to hide.
+#[test]
+fn a_pass_through_mask_too_large_beside_a_knockout_still_merges_without_it() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let small = |name: &'static str| layer(name, [0, 0, 2, 2], [100, 50, 0, 255]);
+    let mut pass = group("P", b"pass");
+    pass.blocks.push((*b"vmsk", vector_mask(0, false, &[square(1, 0.0, 0.0, 1.0, 1.0)])));
+    let layers = [
+        group_end(),
+        group_end(),
+        group_end(),
+        layer("Clear", [0, 0, 2, 2], [100, 50, 0, 0]),
+        pass,
+        L { clipped: true, ..small("Top") },
+        group("Folder", b"norm"),
+        knockout(small("K"), 1, 255),
+        L { blend: b"lbrn", ..small("Burn") },
+        group("Outer", b"norm"),
+    ];
+    let (doc, warnings) = psdlayers::import(&file(16, 16, &layers, 8, false, false), false, 200, cms).unwrap().unwrap();
+    let names: Vec<&str> = doc.layers[0].children().unwrap().iter().map(|c| name(c)).collect();
+    assert_eq!(names, ["Folder + K + Burn"], "{warnings:?}");
+}
+
+/// A pass-through group that can't be drawn beside the copy of what is below it is still drawn
+/// alone: "Cut", a knockout at 0 fill between "Left" and "Right", cuts nothing and isn't said.
+#[test]
+fn a_group_too_large_onto_a_canvas_is_still_drawn_alone() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let small = |name: &'static str, rect: [i32; 4]| layer(name, rect, [100, 50, 0, 255]);
+    let layers = [
+        group_end(),
+        small("Left", [0, 0, 1, 1]),
+        small("Right", [0, 15, 1, 16]),
+        group_end(),
+        small("Middle", [0, 7, 2, 9]),
+        knockout(group("Cut", b"pass"), 1, 0),
+        group("Folder", b"norm"),
+        L { blend: b"lbrn", ..small("Burn", [0, 0, 1, 1]) },
+    ];
+    // The canvas of "Left" and "Right" takes 256 bytes, and 32 more while it is made; beside a copy
+    // of it, the 64 bytes of Middle's canvas don't fit.
+    let (doc, warnings) = psdlayers::import(&file(16, 16, &layers, 8, false, false), false, 288, cms).unwrap().unwrap();
+    assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Folder", "Burn"], "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("knockout")), "{warnings:?}");
+}
+
+/// A merge that would read an opaque CMYK layer as RGBA past the memory allowed isn't made when the
+/// layer's inks fit: both layers come in with their inks.
+#[test]
+fn a_cmyk_layer_whose_rgba_read_doesnt_fit_leaves_the_merge_unmade() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let lower = L { inks: Some([191, 127, 63, 223]), ..layer("Lower", [0, 0, 1000, 1200], [0, 0, 0, 255]) };
+    let top = L { blend: b"diss", rect: [0, 0, 1, 1], name: "Top", ..lower.clone() };
+    let allowed = psdlayers::ink_tiff_bytes(4 * 1200 * 1000, 0);
+    let (doc, warnings) = psdlayers::import(&cmyk_file(1200, 1000, &[lower, top], 8, &[]), false, allowed, cms).unwrap().unwrap();
+    assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Lower", "Top"], "{warnings:?}");
+    assert_eq!(warnings, ["1 layer in blend modes VectorCraft doesn't have came in as Normal: the merge needs more memory than allowed"]);
+    assert!(doc.layers.iter().all(|l| cmyk_blob(&doc, &l.children().unwrap()[0]).is_cmyk()));
+}
+
 /// The vector mask of a layer with pixels, and of a group, becomes an opacity mask holding its
 /// path: white, clipping to it, or black when it is inverted; switched off when it is disabled, and
 /// not linked when it isn't.
