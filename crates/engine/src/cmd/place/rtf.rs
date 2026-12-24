@@ -20,8 +20,9 @@
 //!   `\ftnalt`, and starts in the default formatting. The footnotes and then the endnotes are
 //!   placed after the document's text, each from a new paragraph, in their order in the file and
 //!   without the blank paragraphs at their ends. An automatic number (`\chftn`) is placed as text
-//!   before the note's group, where the last one of that paragraph is, and in the note: 1, 2, 3 for
-//!   footnotes and i, ii, iii for endnotes, counted through the document. A note without one keeps
+//!   where the file has it: before the note's group, where the last one of that paragraph is, in
+//!   the note, or in both. It is 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted
+//!   through the document. A note without one keeps
 //!   the mark its text has and is not counted. A note in hidden text, in another note, or in a
 //!   group nested deeper than [`MAX_GROUPS`] is left out with a warning. The order and the numbers
 //!   are VectorCraft's own; a file that gives its notes a starting number, restarts or another

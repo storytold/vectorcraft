@@ -17901,9 +17901,10 @@ An RTF file (any file but a `.txt` that starts with `{\rtf`) is placed the same 
 its formatting: each run's font, size, bold and italic, underline, strikethrough, all caps, small caps, superscript or
 subscript, baseline shift and color, and each paragraph's alignment, indents, space before and after and direction.
 Table cells are separated by tabs and each row is a paragraph; hidden text, pictures, headers and footers are left out.
-The footnotes and then the endnotes follow the text, each from a new paragraph. Automatic numbers are placed as text at
-the reference and in the note, 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through the document; a note
-without an automatic number keeps the mark its text has. `warnings` says when notes in hidden text, in other notes or in
+The footnotes and then the endnotes follow the text, each from a new paragraph. A note's automatic number is
+placed as text only where the file marks it (`\chftn`): at the reference, in the note, or in both places. The numbers
+are 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through the document; a note without an automatic number
+keeps the mark its text has. `warnings` says when notes in hidden text, in other notes or in
 groups nested more than 512 deep were left out, and when the file numbers its notes in another way. The limits of
 100,000 paragraphs and 100,000 runs of one formatting count the notes too, and a file whose automatic numbers take more
 than 4 MB is refused. `file.place` answers `format: "rtf"`.
