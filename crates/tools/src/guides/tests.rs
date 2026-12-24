@@ -2923,7 +2923,7 @@ fn masked_doc(mask: Rect, art: NodeKind) -> (Document, NodeId) {
 }
 
 /// [`masked_doc`] with any path as the clipping path.
-fn masked_by(mask: craft_geom::PathData, art: NodeKind) -> (Document, NodeId) {
+pub(super) fn masked_by(mask: craft_geom::PathData, art: NodeKind) -> (Document, NodeId) {
     let mut d = Document::new(500.0, 500.0);
     let mask = Node::path(d.alloc_id(), mask, Default::default());
     let art = Node::new(d.alloc_id(), art);

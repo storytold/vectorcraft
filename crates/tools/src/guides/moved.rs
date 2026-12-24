@@ -23,6 +23,10 @@ pub(super) const WORK: usize = 200_000;
 /// What measuring from a point to a segment costs of [`WORK`].
 const MEASURE: usize = 100;
 
+/// How many anchors, and as many segments, of each moved path are looked at. Those a clipping mask hides
+/// take no room among the [`BUDGET`] gathered, but each is measured against it.
+const LOOKED_AT: usize = 3 * BUDGET;
+
 /// How much nearer (document units) than lining up the art must be to land: closer than that, they are
 /// as near.
 const TIE: f64 = 1e-6;
@@ -100,19 +104,20 @@ impl MovedArt {
         self
     }
 
-    /// Add the points and segments of `n`, which is no container, that `masks` show.
+    /// Add the points and segments of `n`, which is no container, that `masks` show, as far as there is
+    /// room for them among the first [`LOOKED_AT`].
     fn push(&mut self, n: &Node, symbols: &SymbolBoxes, masks: &AncestorClips) {
-        let left = BUDGET.saturating_sub(self.points.len());
+        let room = BUDGET.saturating_sub(self.points.len());
         let shows = |(p, _): &(Point, Kind)| p.is_finite() && masks.contains_inclusive(*p);
         if let NodeKind::Path { path, .. } = &n.kind {
-            self.points.extend(path.anchors().map(|(_, _, a)| (a.p, Kind::Anchor)).take(left).filter(shows));
+            self.points.extend(path.anchors().map(|(_, _, a)| (a.p, Kind::Anchor)).take(LOOKED_AT).filter(shows).take(room));
             let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |seg| segment_target(sp, seg).1));
-            // A mask can cut a segment into many pieces, so those count too.
+            // A mask can cut a segment into many pieces, so those count.
             let room = BUDGET.saturating_sub(self.segments.len());
-            let pieces = segments.take(room).flat_map(|seg| masks.clip_segment(seg)).map(with_bounds);
+            let pieces = segments.take(LOOKED_AT).flat_map(|seg| masks.clip_segment(seg)).map(with_bounds);
             self.segments.extend(pieces.filter(|(b, _)| b.is_finite()).take(room));
         } else if let Some(corners) = box_corners(n, symbols) {
-            self.points.extend(corners.map(|c| (c, Kind::Corner)).into_iter().take(left).filter(shows));
+            self.points.extend(corners.map(|c| (c, Kind::Corner)).into_iter().filter(shows).take(room));
         }
     }
 }
@@ -575,6 +580,31 @@ mod tests {
         let (mut s, p) = (Selection::default(), paint());
         s.add(group);
         assert_eq!(MovedArt::of(&cx(&d, &s, &p), false).segments.len(), BUDGET);
+    }
+
+    /// What a clipping mask hides of a moved path takes no room from what shows of it after that, within
+    /// the first anchors and segments looked at. A path in front is gathered either way.
+    #[test]
+    fn what_a_mask_hides_of_moved_art_takes_no_room() {
+        use crate::testutil::{cx, paint};
+        use vectorcraft_doc::Selection;
+
+        let mask = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
+        // The mask's 4 anchors and sides, the line that shows after the hidden art, and the line in front.
+        for (name, hidden, gathered) in [("within", BUDGET + 10, (8, 6)), ("past", LOOKED_AT + 10, (6, 5))] {
+            let zigzag: Vec<Point> = (0..=hidden).map(|i| Point::new(60.0 + (i % 2) as f64 * 10.0, 10.0 + i as f64 * 1e-4)).collect();
+            let mut art = craft_geom::PathData::single(craft_geom::SubPath::polyline(&zigzag, false));
+            let line = craft_geom::shapes::line(Point::new(10.0, 10.0), Point::new(40.0, 40.0));
+            art.subpaths.extend(line.subpaths.clone());
+            let (mut d, id) = super::super::tests::masked_by(mask.clone(), Node::path(NodeId(0), art, Default::default()).kind);
+            let front = Node::path(d.alloc_id(), line, Default::default());
+            let (mut s, p) = (Selection::default(), paint());
+            s.add(d.ancestry(id).unwrap()[1]);
+            s.add(front.id);
+            d.insert(Some(d.layers[0].id), 1, front).unwrap();
+            let found = MovedArt::of(&cx(&d, &s, &p), false);
+            assert_eq!((found.points.len(), found.segments.len()), gathered, "{name}");
+        }
     }
 
     /// What a clipping mask hides of a moved clip group is no part of the moved art, and its edges are cut
