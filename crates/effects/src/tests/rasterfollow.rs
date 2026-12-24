@@ -599,16 +599,23 @@ fn copies_are_made_about_the_art_with_the_raster_effects_before_them() {
         ("a group", crate::evaluate_container(None, &group(22, vec![square(21, vec![])], effects()))),
     ];
     for (what, art) in arts {
-        let mut got = vec![];
-        art.unwrap().walk(&mut |n| {
-            if matches!(n.kind, NodeKind::Path { .. }) {
-                got.extend(n.geometric_bounds());
-            }
-        });
+        let got = painted_bounds(&art.unwrap());
         // The copy is the lowest.
         let want = [Rect::new(-30.0, -30.0, 70.0, 70.0), Rect::new(0.0, 0.0, 50.0, 50.0)];
         assert!(rects_near(&got, &want), "{what}: {got:?}");
     }
+}
+
+/// The bounds of each path under `art` that paints, in paint order. The empty stroke of an object
+/// whose fill has its own Transform effect stays on a path of its own, which draws nothing.
+fn painted_bounds(art: &Node) -> Vec<Rect> {
+    let mut out = vec![];
+    art.walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Path { .. }) && n.appearance.items.iter().any(crate::paints) {
+            out.extend(n.geometric_bounds());
+        }
+    });
+    out
 }
 
 /// The bounds of what the effects of the first fill of `n` make of `path`.
@@ -722,22 +729,22 @@ fn stored_raster_effects_follow_the_objects_transform_once() {
         let mut n = n.clone();
         crate::pin_transforms(&mut n);
         n.appearance.items[0].effects_mut().retain(|e| !crate::is_raster(&e.id));
-        baked(n).geometric_bounds().unwrap()
+        painted_bounds(&baked(n))
     };
     let mut turned = square(27, vec![transform(json!({"rotate": 90}))]);
     let glow = fx("stylize.outerGlow", json!({"blur": 6}));
     *turned.appearance.items[0].effects_mut() = vec![glow, transform(json!({"scaleH": 300, "reference": 0}))];
-    let (live, pinned) = (baked(turned.clone()).geometric_bounds().unwrap(), strip(&turned));
+    let (live, pinned) = (painted_bounds(&baked(turned.clone())), strip(&turned));
     // Three times as wide from 6 pt left of the square.
-    let want = Rect::new(12.0, 0.0, 162.0, 50.0);
-    assert!(rects_near(&[live, pinned], &[want, want]), "{live:?} {pinned:?}");
+    let want = [Rect::new(12.0, 0.0, 162.0, 50.0)];
+    assert!(rects_near(&live, &want) && rects_near(&pinned, &want), "{live:?} {pinned:?}");
     for strokes in [false, true] {
         let mut n = square(25, vec![transform(json!({"scaleH": 200, "scaleV": 200, "strokes": strokes}))]);
         *n.appearance.items[0].effects_mut() = vec![shadow(10.0, 0.0, 0.0), doubled()];
         // The object fills -25..75 and its shadow 20 pt more on the right: doubled about (35, 25).
-        let want = Rect::new(-85.0, -75.0, 115.0, 125.0);
-        let (live, pinned) = (baked(n.clone()).geometric_bounds().unwrap(), strip(&n));
-        assert!(rects_near(&[live, pinned], &[want, want]), "strokes {strokes}: {live:?} {pinned:?}");
+        let want = [Rect::new(-85.0, -75.0, 115.0, 125.0)];
+        let (live, pinned) = (painted_bounds(&baked(n.clone())), strip(&n));
+        assert!(rects_near(&live, &want) && rects_near(&pinned, &want), "strokes {strokes}: {live:?} {pinned:?}");
     }
 }
 
@@ -1820,8 +1827,9 @@ fn a_painted_groups_copies_take_their_members_own_effects_first() {
     assert!(rects_near(&got, &want), "{got:?} {want:?}");
 }
 
-/// A layer's copies are made about the bounds of its visible members, as the layer measures them:
-/// a hidden member does not move the center that a reflected copy turns about.
+/// A layer's copies are made about the bounds of its visible members and the shadow listed before
+/// the Transform effect, as the layer measures them: a hidden member does not move the center that
+/// a reflected copy turns about.
 #[test]
 fn a_layers_copies_leave_its_hidden_members_out_of_their_reference() {
     let mut hidden = path_node(182, shapes::rectangle(Rect::new(1000.0, 0.0, 1050.0, 50.0)), vec![]);
@@ -1829,7 +1837,8 @@ fn a_layers_copies_leave_its_hidden_members_out_of_their_reference() {
     let l = layer(180, vec![square(181, vec![]), hidden], vec![shadow(10.0, 0.0, 0.0), transform(json!({"reflectX": true, "copies": 1}))]);
     let art = crate::evaluate_container(None, &l).unwrap();
     let got = bounds_of(&art, 181);
-    assert!(rects_near(&got, &[Rect::new(0.0, 0.0, 50.0, 50.0); 2]), "{got:?}");
+    // The square and its shadow fill 0..60, so the copy, the lowest, is reflected about 30.
+    assert!(rects_near(&got, &[Rect::new(10.0, 0.0, 60.0, 50.0), Rect::new(0.0, 0.0, 50.0, 50.0)]), "{got:?}");
 }
 
 /// A shadow carried by the copies of an earlier copying Transform effect of a group turns with each
@@ -2252,12 +2261,7 @@ fn a_skipped_transform_leaves_the_next_ones_reference_point_in_every_pass() {
         ("an instance's copies, another shadow stored", instance_copies, vec![moved, b]),
     ];
     for (what, art, want) in cases {
-        let mut got = vec![];
-        art.walk(&mut |n| {
-            if matches!(n.kind, NodeKind::Path { .. }) {
-                got.extend(n.geometric_bounds());
-            }
-        });
+        let got = painted_bounds(&art);
         assert!(rects_near(&got, &want), "{what}: {got:?}, not {want:?}");
     }
 }
