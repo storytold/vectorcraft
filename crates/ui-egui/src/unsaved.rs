@@ -87,6 +87,16 @@ pub fn close(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
     if has_unsaved_changes(app, doc) { ask(app, i, Then::Close) } else { close_now(app, i, None) }
 }
 
+/// Closes document `i` without its unsaved edits, as Don't Save does, for a caller that already has
+/// that answer ([`crate::apple_events`]). The front document stays in front.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn close_discarding(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
+    refuse_while_picking(app)?;
+    finish_pending(app);
+    let front = app.session.active().map(|d| d.uid);
+    close_now(app, i, front)
+}
+
 /// File → Close All (`then` = `closeAll`) or Quit (`quit`): ask about documents with unsaved edits, or
 /// finish once none is left.
 pub fn close_all(app: &mut VectorcraftApp, then: &str) -> Result<Value, String> {

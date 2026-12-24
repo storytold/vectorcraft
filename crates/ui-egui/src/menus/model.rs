@@ -99,6 +99,12 @@ impl Menus {
     pub(crate) fn behind(&self) -> bool {
         self.behind
     }
+
+    /// Makes [`Self::behind`] answer `behind` until the next frame.
+    #[cfg(test)]
+    pub(crate) fn set_behind(&mut self, behind: bool) {
+        self.behind = behind;
+    }
 }
 
 /// What the Home screen remembers when it opens (`app.home`): the active document and the

@@ -58,6 +58,61 @@ token never crosses the wire, or `auth {token}`. Every request on it runs inside
 Preferences › AI Integrations, as with `--automation-read-root` and `--automation-write-root`, and
 `prefs.agents` refuses to change them from there. See [Agents in the open window](mcp.md#agents-in-the-open-window).
 
+## AppleScript
+
+On macOS, AppleScript and other programs that send Apple events control the open window with these commands:
+
+| Command | What it does |
+|---|---|
+| `open` *file* | Opens a file, or a list of files, and gives the document or documents. |
+| `save` *document* `in` *file* | Saves the document. With `in`, that file becomes the document's file. A document that was never saved needs `in`. |
+| `close` *document* `saving` `yes`, `no` or `ask`, `saving in` *file* | Closes the document. With unsaved changes it needs `saving yes`, `saving no` or `saving in`. |
+| `export` *document* `to` *file* `as` *format* | Writes a copy in the format of the file's extension, or in the one `as` names, such as `"pdf"`. |
+| `do script` *text or file* | Runs a JavaScript script as `script.run` does, waits until it ends, and gives the lines it wrote to the Script Console. |
+| `count`, `exists`, `get` | Work on documents, on the application's `name` and `version`, and on a document's `name`, `id`, `modified` and `file`. |
+
+```applescript
+tell application "VectorCraft"
+	set art to open POSIX file "/Users/me/Documents/ArtCraft/Agents/VectorCraft/logo.svg"
+	export art to POSIX file "/Users/me/Documents/ArtCraft/Agents/VectorCraft/logo.pdf"
+	close art saving no
+end tell
+```
+
+`document 1` is the document in front, and the others follow in the order of their tabs. A document can also be named
+by its name or its `id`, and `every document` names them all. Filters (`whose`) and ranges are not supported. `make`
+and `set` are not supported either. A command that brings another document to the front puts the previous one back when
+it ends, except `open`.
+
+These commands follow the rules of the control channel. They work only while **Let AI agents use this window** and
+**Allow Agent Control** are on in Preferences › AI Integrations, or while the app runs with `--control`, and otherwise
+fail with error -10004. They read and write only inside the automation folders ([Confining file access](#confining-file-access)).
+A document's `file` is `missing value` when the document was never saved or its file is outside the read folders.
+
+A command does not wait for an answer in a dialog:
+
+- `open` uses the default import options and the choice Color Settings makes about a color profile. It does not ask
+  about missing fonts or linked files.
+- `save`, `close` and `export` fail with an error where the menu command would ask. That is the case when another program
+  changed the file, when opening the file left something out that a save would lose, and when files written beside the
+  named one would replace others.
+- While a dialog is open or a drag goes on, a command that opens, writes, closes or changes to a document fails.
+- The dialogs of a script that `do script` runs are answered in the window.
+
+The Script Console keeps the last 2,048 lines of up to 4,096 bytes each, and at most 1 MiB. `do script` fails when the
+script wrote more than that. The script has run to its end by then.
+
+AppleScript reads the names of these commands from the dictionary `VectorCraft.sdef`
+(`crates/ui-egui/src/apple_events/`). The macOS bundle does not include it yet, so until it does, scripts have to use the
+codes in that file, such as `«event VCftopen»`. A bundle has to hold it in `Contents/Resources`, and its `Info.plist` has to set
+[`OSAScriptingDefinition`](https://developer.apple.com/documentation/bundleresources/information-property-list/osascriptingdefinition)
+to `VectorCraft.sdef` and
+[`NSAppleScriptEnabled`](https://developer.apple.com/documentation/bundleresources/information-property-list/nsapplescriptenabled)
+to true. macOS asks the person to allow the program that sends the events, the first time it controls VectorCraft. A
+sender with the hardened runtime needs the
+[Apple events entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.automation.apple-events)
+and an [`NSAppleEventsUsageDescription`](https://developer.apple.com/documentation/bundleresources/information-property-list/nsappleeventsusagedescription).
+
 ## Synthetic input budgets
 
 `ui.drag` accepts at most **256** `steps`; `ui.click` and `ui.drag` accept at most **16** `count`.
