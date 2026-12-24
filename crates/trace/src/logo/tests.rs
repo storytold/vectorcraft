@@ -665,6 +665,213 @@ fn a_small_accent_colour_is_not_lost() {
     assert!(res.paths.iter().any(|p| near(p.color, BLUE, 12)));
 }
 
+const YELLOW: [u8; 3] = [250, 215, 60];
+/// Halfway from [`RED`] to [`YELLOW`].
+const ORANGE: [u8; 3] = [230, 128, 55];
+const GREEN: [u8; 3] = [20, 140, 70];
+
+/// Two solid discs, red and yellow, and to their right three rings `wide` pixels wide, orange, green
+/// and blue, on `ground`.
+fn discs_and_thin_rings(ground: [u8; 3], wide: f64) -> Raster {
+    render(200, 130, 0.0, |x, y| {
+        let ring = |r: f64| ((x - 140.0).hypot(y - 65.0) - r).abs() <= wide / 2.0;
+        Some(if (x - 35.0).hypot(y - 35.0) <= 24.0 {
+            RED
+        } else if (x - 35.0).hypot(y - 95.0) <= 24.0 {
+            YELLOW
+        } else if ring(50.0) {
+            ORANGE
+        } else if ring(35.0) {
+            GREEN
+        } else if ring(20.0) {
+            BLUE
+        } else {
+            ground
+        })
+    })
+}
+
+/// How much of the ring of radius `r` in [`discs_and_thin_rings`] is painted within `tol` of `color`.
+fn ring_share(res: &TraceResult, r: f64, color: [u8; 3], tol: i32) -> f64 {
+    let on = |k: &i32| {
+        let a = f64::from(*k).to_radians();
+        top_color(res, Point::new(140.0 + r * a.cos(), 65.0 + r * a.sin())).is_some_and(|c| near(c, color, tol))
+    };
+    (0..360).filter(on).count() as f64 / 360.0
+}
+
+/// A ring under three pixels wide has no uniform 3 × 3 neighborhood, so its color gets no vote among
+/// the solid ones. It is painted in its own color, also when that is a blend of two solid colors
+/// elsewhere in the image.
+#[test]
+fn thin_rings_beside_solid_art_keep_their_colors() {
+    for ground in [[255, 255, 255], [24, 28, 48]] {
+        for wide in [1.6, 2.4] {
+            let res = trace(&discs_and_thin_rings(ground, wide), &crate::preset("Flat Logo").unwrap());
+            for (r, color) in [(50.0, ORANGE), (35.0, GREEN), (20.0, BLUE)] {
+                let share = ring_share(&res, r, color, 24);
+                // The faint pixels of a thinner ring go in part to the solid colors it blends.
+                let least = if wide < 2.0 { 0.5 } else { 0.9 };
+                assert!(share > least, "{color:?}, {wide} wide on {ground:?}: {share:.2} of the ring; palette {:?}", res.palette);
+            }
+        }
+    }
+}
+
+/// The same rings keep their colors through a JPEG, and add no others.
+#[test]
+fn thin_rings_in_a_jpeg_keep_their_colors() {
+    for quality in [90, 75] {
+        let img = crate::tests::through_jpeg(&discs_and_thin_rings([255, 255, 255], 2.4), quality);
+        let res = trace(&img, &crate::preset("Flat Logo").unwrap());
+        for (r, color) in [(50.0, ORANGE), (35.0, GREEN), (20.0, BLUE)] {
+            let share = ring_share(&res, r, color, 60);
+            assert!(share > 0.5, "{color:?} at quality {quality}: {share:.2} of the ring; palette {:?}", res.palette);
+        }
+        assert!(res.palette.len() <= 6, "quality {quality}: palette {:?}", res.palette);
+    }
+}
+
+/// Soft edges between solid colors, thin strokes of a color that is also solid, faint where they are
+/// under a pixel wide, the rims that sharpening leaves, and the speckle of a JPEG are no colors of
+/// their own.
+#[test]
+fn edges_faint_strokes_and_jpeg_speckle_add_no_color() {
+    let art = |blur| {
+        render(200, 130, blur, |x, y| {
+            Some(if (x - 60.0).hypot(y - 65.0) <= 40.0 {
+                if x < 60.0 { RED } else { YELLOW }
+            } else if (x - 140.0).hypot(y - 65.0) <= 30.0 {
+                BLUE
+            } else if (y - 14.0 - 0.06 * x).abs() <= 0.35 || (y - 112.0 + 0.04 * x).abs() <= 0.8 {
+                RED
+            } else {
+                [255, 255, 255]
+            })
+        })
+    };
+    let jpeg = |quality| crate::tests::through_jpeg(&art(0.0), quality);
+    // Sharpening leaves a darker rim inside each edge.
+    let (soft, softer) = (art(0.8), art(2.0));
+    let sharpen = |(a, b): (&u8, &u8)| a.saturating_add(a.saturating_sub(*b) / 2).saturating_sub(b.saturating_sub(*a) / 2);
+    let sharp = Raster::new(200, 130, soft.rgba.iter().zip(&softer.rgba).map(sharpen).collect()).unwrap();
+    // Most JPEGs keep one hue for each two by two pixels.
+    let plain = art(0.0);
+    let luma = |p: &[u8]| 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
+    let smeared = Raster::from_fn(200, 130, |x, y| {
+        let at = |x: u32, y: u32| &plain.rgba[4 * (y * 200 + x) as usize..][..3];
+        let four = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| at(x / 2 * 2 + dx, y / 2 * 2 + dy));
+        let channel = |k: usize| luma(at(x, y)) + four.iter().map(|p| f64::from(p[k]) - luma(p)).sum::<f64>() / 4.0;
+        let [r, g, b] = [0, 1, 2].map(|k| channel(k).round().clamp(0.0, 255.0) as u8);
+        [r, g, b, 255]
+    });
+    let halved = |quality| crate::tests::through_jpeg(&smeared, quality);
+    let cases = [
+        ("clean", art(0.0)),
+        ("soft", soft),
+        ("sharpened", sharp),
+        ("quality 75", jpeg(75)),
+        ("quality 40", jpeg(40)),
+        ("half the hue, quality 90", halved(90)),
+        ("half the hue, quality 75", halved(75)),
+    ];
+    for (name, img) in cases {
+        let res = trace(&img, &crate::preset("Flat Logo").unwrap());
+        let inks: Vec<[u8; 3]> = res.palette.iter().copied().filter(|c| c.iter().any(|&v| v < 245)).collect();
+        assert_eq!(inks.len(), 3, "{name}: palette {:?}", res.palette);
+    }
+}
+
+/// A hairline between two fills, a gap narrower than a pixel, close stripes, and stems smoothed for a
+/// screen's subpixels leave blends and tints of the solid colors, and no color of their own.
+#[test]
+fn hairlines_gaps_and_subpixel_stems_add_no_color() {
+    const BLACK: [u8; 3] = [0, 0, 0];
+    const WHITE: [u8; 3] = [255, 255, 255];
+    let outline = |wide: f64| {
+        render(200, 130, 0.0, |x, y| {
+            let d = (x - 60.0).hypot(y - 65.0) - 40.0;
+            Some(if d.abs() <= wide / 2.0 || (x > 150.0 && y < 60.0) {
+                BLACK
+            } else if d < 0.0 {
+                YELLOW
+            } else {
+                WHITE
+            })
+        })
+    };
+    let gap = render(200, 130, 0.0, |x, y| {
+        let d = x - 100.0 - 0.05 * y;
+        Some(if d.abs() <= 0.3 || x < 20.0 {
+            WHITE
+        } else if d < 0.0 {
+            RED
+        } else {
+            BLUE
+        })
+    });
+    let stripes = render(200, 130, 0.0, |x, y| {
+        let striped = x < 100.0 && (20.0..110.0).contains(&y);
+        Some(match x.rem_euclid(3.0) {
+            _ if x > 120.0 && y < 50.0 => RED,
+            _ if x > 120.0 && y > 80.0 => BLUE,
+            r if striped && r < 0.8 => RED,
+            r if striped && (1.5..2.3).contains(&r) => BLUE,
+            _ => WHITE,
+        })
+    });
+    // Each channel of a pixel sees the stems a third of a pixel from the next channel.
+    let stems = |shift: f64| {
+        render(200, 130, 0.0, move |x, y| {
+            let x = x + shift;
+            let stem = (10.0..140.0).contains(&x) && (20.0..110.0).contains(&y) && x.rem_euclid(7.33) < 1.5;
+            Some(if stem || (x > 150.0 && y > 40.0) { BLACK } else { WHITE })
+        })
+    };
+    let (r, g, b) = (stems(-1.0 / 3.0), stems(0.0), stems(1.0 / 3.0));
+    let subpixel = Raster::from_fn(200, 130, |x, y| {
+        let i = 4 * (y * 200 + x) as usize;
+        [r.rgba[i], g.rgba[i + 1], b.rgba[i + 2], 255]
+    });
+    let cases: [(&str, Raster, &[[u8; 3]]); 5] = [
+        ("half a pixel of outline", outline(0.5), &[BLACK, YELLOW]),
+        ("one pixel of outline", outline(1.0), &[BLACK, YELLOW]),
+        ("gap", gap, &[RED, BLUE]),
+        ("stripes", stripes, &[RED, BLUE]),
+        ("subpixel stems", subpixel, &[BLACK]),
+    ];
+    for (name, img, inks) in cases {
+        let res = trace(&img, &crate::preset("Flat Logo").unwrap());
+        let strays: Vec<_> = res.palette.iter().filter(|c| **c != WHITE && !inks.iter().any(|k| near(**c, *k, 12))).collect();
+        assert!(strays.is_empty(), "{name}: {strays:?} in {:?}", res.palette);
+    }
+}
+
+/// Lines one pixel wide with hard edges are traced, in their color, along their whole length.
+#[test]
+fn hard_edged_lines_a_pixel_wide_keep_their_color() {
+    let img = Raster::from_fn(200, 200, |x, y| match (x, y) {
+        (20..90, 20..90) => [0, 0, 0, 255],
+        (20..140, 110 | 134 | 158 | 182) => [GREEN[0], GREEN[1], GREEN[2], 255],
+        _ => [255; 4],
+    });
+    let res = trace(&img, &crate::preset("Flat Logo").unwrap());
+    for y in [110.5, 134.5, 158.5, 182.5] {
+        let on = (22..138).filter(|x| top_color(&res, Point::new(f64::from(*x) + 0.5, y)).is_some_and(|c| near(c, GREEN, 12))).count();
+        assert!(on > 110, "{on} of 116 pixels at {y}; palette {:?}", res.palette);
+    }
+}
+
+/// Thin colors fill the palette up to the number of colors asked for, and no further.
+#[test]
+fn thin_colors_stay_within_the_colors_setting() {
+    let img = discs_and_thin_rings([255, 255, 255], 2.4);
+    for (colors, inks) in [(3, 3), (8, 5)] {
+        let res = trace(&img, &TraceParams { colors, ..logo_params() });
+        assert_eq!(res.palette.iter().filter(|c| c.iter().any(|&v| v < 245)).count(), inks, "{colors} colors: {:?}", res.palette);
+    }
+}
+
 #[test]
 fn a_hard_edged_source_still_gets_smooth_circles() {
     // No anti-aliasing at all: every pixel is exactly one colour.

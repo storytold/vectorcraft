@@ -56,6 +56,37 @@ nothing changes: 14, 72, 199 and 98 colours, the same paths, anchors and rendere
 9.15 and 1.00 ΔE00), time within run-to-run spread.
 
 
+## Flat Logo keeps the colors of thin art
+
+Flat Logo found its colors in flat areas and in strokes at least two whole pixels wide. A thinner
+stroke has only blended pixels, so its color was left out and the stroke was drawn in the nearest
+colors of the rest. Now, after the other colors are found, the middle pixels of strokes up to five
+pixels wide are read, and a color they gather around is added when it is none of these:
+
+- a mix of two or three known colors next to it, blended as pixel values or as light;
+- a known color thinned by the ground the stroke lies on, in brightness and hue together or, in an
+  uneven image, each on its own, as JPEG blends them;
+- a known color tinted by subpixel smoothing, or sharpened past itself (by up to 60 RGB steps).
+
+A flat pixel, or one on a transparent ground, skips the blend tests when the stroke runs on in the
+same color for four times its width. A picture that had blended edges before the thin colors were
+added is not softened as a hard-edged one.
+
+A color needs at least eight joined pixels, and up to 0.1% of the picture as the image gets more
+uneven. The colors added this way never go past the Colors setting. The rules and their numbers are
+VectorCraft's own.
+
+Tests (code-drawn): `thin_rings_beside_solid_art_keep_their_colors`, `thin_rings_in_a_jpeg_keep_their_colors`,
+`edges_faint_strokes_and_jpeg_speckle_add_no_color`, `hairlines_gaps_and_subpixel_stems_add_no_color`,
+`hard_edged_lines_a_pixel_wide_keep_their_color`, `thin_colors_stay_within_the_colors_setting` and the unit tests in `crates/trace/src/logo/thin.rs`.
+
+Measured on 998 pictures used locally and not committed (icons, logos, text, line art, code-drawn
+shapes and photos at 128 to 512 px, clean, as JPEGs of quality 75 and 40, and enlarged), median and
+mean: color difference (ΔE00) 0.61 and 1.32 to 0.54 and 1.24, pixels of a clearly wrong color 0.32%
+and 4.7% to 0.23% and 2.9%, colors of the art missing 0.47 to 0.30 per picture, colors not in the art
+0.22 to 0.27. A median trace has 112 paths (was 101) and 1,166 points (was 1,074), and takes about 2%
+more processor time. On small JPEGs and photos some pictures gain a color that is not in the art.
+
 ## Large images
 Images over 1500 px on a side are traced with a warning that they trace more slowly (Flat Logo names
 the size it traced at instead; see
