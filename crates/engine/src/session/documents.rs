@@ -140,6 +140,7 @@ impl Session {
             gradient_mid: None,
             gradient_midpoint_writes: 0,
             active_appearance_item: None,
+            appearance_item_writes: 0,
             eyedropper_sample: None,
             last_solid: Color::WHITE,
             last_gradient: GradientPaint::new(Default::default()),

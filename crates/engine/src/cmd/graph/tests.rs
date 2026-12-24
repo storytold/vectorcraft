@@ -9520,6 +9520,32 @@ fn the_eyedropper_on_a_label_is_kept_for_its_kind() {
     assert!(rows_of(&looks, "Q3").0.iter().any(|(fill, hex, _, _)| *fill && hex == "#abcdef"), "{looks:?}");
 }
 
+/// A stroke appended from behind the characters of type goes on top of a label's rows, so the graph keeps it for every
+/// label of the kind in place of the stroke the label had.
+#[test]
+fn a_stroke_appended_from_type_is_kept_over_a_labels_own_stroke() {
+    use vectorcraft_doc::{AppearanceItem, StrokeLayer};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let c = text_id(&s, id, "Axes", "Q1");
+    s.execute("appearance.addStroke", &json!({"ids": [c.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [c.0], "index": 0, "color": "#0000ff", "weight": 2})).unwrap();
+    let src = NodeId(s.execute("text.create", &json!({"x": 10, "y": 10, "text": "x", "size": 14})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Rows", |d, _| {
+        let n = d.node_mut(src).unwrap();
+        let green = Paint::solid(vectorcraft_color::Color::from_hex("#00ff00").unwrap());
+        n.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(green, 5.0))];
+        n.appearance.set_contents_at(1);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [c.0], "append": true})).unwrap();
+    let looks = redrawn_label_rows(&mut s, id);
+    let strokes: Vec<_> = rows_of(&looks, "Q3").0.into_iter().filter(|(fill, ..)| !fill).map(|(_, hex, _, width)| (hex, width)).collect();
+    assert_eq!(strokes, [("#00ff00".into(), 5.0)], "{looks:?}");
+}
+
 /// A label with a fill row of its own still takes the Eyedropper's paints on its characters, which its kind keeps.
 #[test]
 fn the_eyedropper_on_a_label_with_its_own_rows_paints_its_characters() {
