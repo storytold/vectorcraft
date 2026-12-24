@@ -6,6 +6,7 @@
 
 use kurbo::Point;
 
+use super::device::BOX_ROUNDING;
 use super::state::stroke_outline;
 use super::{
     Affine, AppearanceItem, BezPath, FillRule, LineCap, LineJoin, Node, NodeKind, PathEl, Rect, Shape, StrokeLayer, StrokeProps, closed_subpaths,
@@ -21,9 +22,9 @@ const ROUNDING_PART: f64 = 0.05;
 /// Does the mask art `mask`, one painted path in groups and clip groups, paint all of what path
 /// `art` paints under the clipping paths `clips`? The mask's path and each clip round it has to be a
 /// rectangle, in any turn, that holds the art, or have the shape of the art or of a clip on it. What
-/// paints as far as it can, as `sh` does, comes in as a rectangle that ends at `page`, and is taken
-/// to go on there.
-pub(super) fn covers<'a>(mask: &Node, art: &Node, clips: impl Iterator<Item = &'a Node>, page: Rect) -> bool {
+/// paints as far as it can, as `sh` does, comes in as a rectangle that ends at `page`, or in a `.ai`
+/// at one of the page's `boxes`, whose clip isn't kept. So a side on one of those is taken to go on.
+pub(super) fn covers<'a>(mask: &Node, art: &Node, clips: impl Iterator<Item = &'a Node>, page: Rect, boxes: &[Rect]) -> bool {
     let (NodeKind::Path { path, rule, .. }, [item]) = (&art.kind, art.appearance.items.as_slice()) else { return false };
     let path = path.to_bezpath();
     let (own, stroke) = match item {
@@ -37,7 +38,7 @@ pub(super) fn covers<'a>(mask: &Node, art: &Node, clips: impl Iterator<Item = &'
         NodeKind::Path { path, rule, .. } => Some((path.to_bezpath(), Some(*rule))),
         _ => None,
     });
-    Art { path, stroke, within: std::iter::once(own).chain(clips).collect(), page, rounding }.inside(mask)
+    Art { path, stroke, within: std::iter::once(own).chain(clips).collect(), page, boxes, rounding }.inside(mask)
 }
 
 /// A path that fills or strokes (`stroke`) `path`.
@@ -48,6 +49,7 @@ struct Art<'a> {
     /// stroke's outline has none).
     within: Vec<(BezPath, Option<FillRule>)>,
     page: Rect,
+    boxes: &'a [Rect],
     /// How far it may reach past a shape that covers it.
     rounding: f64,
 }
@@ -79,9 +81,10 @@ impl Art<'_> {
         self.within.iter().any(|(area, r)| *r == Some(rule) && same_path(&closed_subpaths(area), &shape, self.rounding))
     }
 
-    /// Is `shape` one rectangle or parallelogram that holds the art?
+    /// Is `shape` one rectangle or parallelogram that holds the art, or goes on where it doesn't
+    /// ([`Self::within_open_sides`])?
     fn in_rectangle(&self, shape: &BezPath) -> bool {
-        let Some((corner, [u, v])) = parallelogram(shape) else { return false };
+        let Some((corner, [u, v])) = parallelogram(shape, (self.rounding / 10.0).max(1e-6)) else { return false };
         let area = u.cross(v).abs();
         if !area.is_finite() || area < 1e-9 {
             return false;
@@ -91,16 +94,31 @@ impl Art<'_> {
         let boxes = self.within.iter().map(|(area, _)| (to_unit * area.clone()).bounding_box());
         let Some(b) = boxes.reduce(|a, b| Rect::new(a.x0.max(b.x0), a.y0.max(b.y0), a.x1.min(b.x1), a.y1.min(b.y1))) else { return false };
         let (dx, dy) = (self.rounding * v.hypot() / area, self.rounding * u.hypot() / area);
-        // A side on the page's own side goes on past it.
-        let open = is_rectangle(shape) && self.page.area() > 0.0;
-        let page = to_unit.transform_rect_bbox(self.page);
-        let side = |past: f64, of_page: f64, d: f64| past <= d || open && of_page.abs() <= d;
-        side(-b.x0, page.x0, dx) && side(b.x1 - 1.0, page.x1 - 1.0, dx) && side(-b.y0, page.y0, dy) && side(b.y1 - 1.0, page.y1 - 1.0, dy)
+        if b.x0 >= -dx && b.x1 <= 1.0 + dx && b.y0 >= -dy && b.y1 <= 1.0 + dy {
+            return true;
+        }
+        self.within_open_sides(shape)
+    }
+
+    /// Is `shape` an upright rectangle that holds the art but for what lies past sides of it that are
+    /// on the page's own, or on those of one of its boxes, where the mask goes on?
+    fn within_open_sides(&self, shape: &BezPath) -> bool {
+        // A pattern's cell, which has no page, isn't in the space of the boxes.
+        if !is_rectangle(shape) || self.page.area() <= 0.0 {
+            return false;
+        }
+        let sides = |r: Rect| [-r.x0, -r.y0, r.x1, r.y1];
+        let mask = sides(shape.bounding_box());
+        let open: Vec<_> = std::iter::once((sides(self.page), self.rounding)).chain(self.boxes.iter().map(|b| (sides(*b), BOX_ROUNDING))).collect();
+        (0..4).all(|i| {
+            let reaches = self.within.iter().map(|(area, _)| sides(area.bounding_box())[i]).fold(f64::INFINITY, f64::min);
+            reaches <= mask[i] + self.rounding || open.iter().any(|(side, tol)| (side[i] - mask[i]).abs() <= *tol)
+        })
     }
 }
 
-/// The first corner and the two sides from it of `path`, when that is one parallelogram.
-fn parallelogram(path: &BezPath) -> Option<(Point, [kurbo::Vec2; 2])> {
+/// The first corner and the two sides from it of `path`, when that is one parallelogram, within `tol`.
+fn parallelogram(path: &BezPath, tol: f64) -> Option<(Point, [kurbo::Vec2; 2])> {
     let mut pts: Vec<Point> = Vec::with_capacity(5);
     for (i, el) in path.elements().iter().enumerate() {
         match *el {
@@ -117,7 +135,7 @@ fn parallelogram(path: &BezPath) -> Option<(Point, [kurbo::Vec2; 2])> {
         pts.pop();
     }
     let [a, b, c, d] = pts.as_slice() else { return None };
-    ((*b - *a) - (*c - *d)).hypot().lt(&(ROUNDING / 10.0)).then_some((*a, [*b - *a, *d - *a]))
+    ((*b - *a) - (*c - *d)).hypot().le(&tol).then_some((*a, [*b - *a, *d - *a]))
 }
 
 /// Do `a` and `b` have the same segments, within `rounding`?
@@ -188,6 +206,11 @@ mod tests {
     /// `art` painted with the gradient `/A`, drawn through a soft mask that draws `mask` with the
     /// same gradient in grays, `/G`.
     fn through(art: &str, mask: &str) -> Document {
+        on_page(PdfPage::new(100.0, 100.0, &format!("/S gs {art}")), mask, &ImportOptions::default())
+    }
+
+    /// `page` with those resources, and `mask` as the art of the soft mask `/S`.
+    fn on_page(page: PdfPage, mask: &str, options: &ImportOptions) -> Document {
         let shading = |space: &str, from: &str, to: &str| {
             format!(
                 "<< /ShadingType 2 /ColorSpace /{space} /Coords [10 0 90 0] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /C0 [{from}] /C1 [{to}] /N 1 >> >>"
@@ -205,8 +228,7 @@ mod tests {
             "/Shading << /A {color} >> /Pattern << /A << /PatternType 2 /Shading {color} >> >> /ExtGState << /S << /SMask << /Type /Mask /S /Luminosity /G {} 0 R >> >> >>",
             first_extra(1)
         );
-        let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, &format!("/S gs {art}")) };
-        import(&pdf_with(&[page], &[&group], None)).unwrap()
+        import_with_report(&pdf_with(&[PdfPage { resources, ..page }], &[&group], None), options).unwrap().document
     }
 
     const SQUARE: &str = "/Pattern cs /A scn 20 20 60 60 re f";
@@ -261,6 +283,31 @@ mod tests {
             (stroke, "/Pattern CS /G SCN 10 w 30 30 40 40 re S".into()),
         ] {
             assert_eq!(gradients(&through(art, &mask)), [(true, false)], "{art} through {mask}");
+        }
+    }
+
+    /// A `.ai` clips its art to a box of the page, and shows what reaches past it. `sh` in the mask ends
+    /// there too.
+    #[test]
+    fn a_gradient_past_the_boxes_of_an_ai_page_takes_the_opacity_of_its_mask() {
+        let open = |clip: &str, mask: &str| {
+            let page = PdfPage {
+                media: [-20.0, -20.0, 120.0, 120.0],
+                bleed: Some([-9.0, -9.0, 109.0, 109.0]),
+                trim: Some([0.0, 0.0, 100.0, 100.0]),
+                entries: "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
+                ..PdfPage::new(100.0, 100.0, &format!("{clip} re W n /S gs /Pattern cs /A scn -50 20 200 60 re f"))
+            };
+            on_page(page, mask, &ImportOptions { crop: CropTo::Trim, ..Default::default() })
+        };
+        for clip in ["-9 -9 118 118", "-20 -20 140 140", "-9.4 -9.4 118.8 118.8"] {
+            let d = open(clip, &format!("{clip} re W n /G sh"));
+            assert_eq!(gradients(&d), [(false, true)], "{clip}");
+            assert!(d.art_bounds().unwrap().x1 > 140.0, "it opens whole: {clip}");
+        }
+        // Between the boxes, or short of one on one side, the mask ends there.
+        for mask in ["-5 -5 110 110 re W n /G sh", "-9 -9 100 118 re W n /G sh"] {
+            assert_eq!(gradients(&open("-9 -9 118 118", mask)), [(true, false)], "{mask}");
         }
     }
 

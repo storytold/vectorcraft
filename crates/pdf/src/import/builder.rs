@@ -426,7 +426,7 @@ impl<'p> Builder<'p> {
             FrameKind::Clip(clip) => Some(&**clip),
             _ => None,
         });
-        fold_stop_opacity(one, mask).filter(|_| super::cover::covers(&mask.art, one, clips.take(MAX_NESTED as usize), self.page))
+        fold_stop_opacity(one, mask).filter(|_| super::cover::covers(&mask.art, one, clips.take(MAX_NESTED as usize), self.page, &self.page_boxes))
     }
 
     /// A clip path node.

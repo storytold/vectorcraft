@@ -13,7 +13,7 @@ use super::{
 
 /// How far a side of a clip to a page box can be from the box, in points: a file can round the two
 /// differently.
-const BOX_ROUNDING: f64 = 1.0;
+pub(super) const BOX_ROUNDING: f64 = 1.0;
 
 /// How far past the artboard a form's box bounds an `sh`, in points. A form with no extent of its
 /// own has a ±32767 box, which stays far larger than the artboard when the form is scaled down.
