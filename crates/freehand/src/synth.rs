@@ -830,13 +830,14 @@ pub fn demo() -> Vec<u8> {
 /// image, in the layout of FreeHand `version` (8, 9, 10 or 11). The picture is 40 by 30 pt and
 /// turned a quarter to the left: its top-left corner is 50 pt from the left of the page and 170 pt
 /// from the top. A group repeats it 60 pt to the right. The file is cut into pieces of 32 bytes,
-/// stored last piece first.
+/// or longer ones when a data list cannot count that many, stored last piece first.
 pub fn placed_image(file: &[u8], version: u8) -> Vec<u8> {
     let version = version.clamp(8, 11);
     let mut records: Vec<(String, Vec<u8>)> = Vec::new();
     records.push(("MName".into(), mname("pages")));
     records.push(("MName".into(), mname("Ink")));
-    let mut pieces: Vec<u32> = file.rchunks(32).map(|piece| push(&mut records, "Data", data(piece))).collect();
+    let size = file.len().div_ceil(usize::from(u16::MAX)).max(32);
+    let mut pieces: Vec<u32> = file.rchunks(size).map(|piece| push(&mut records, "Data", data(piece))).collect();
     pieces.reverse();
     let data = push(&mut records, "DataList", data_list(&pieces, file.len()));
     let turn = push(&mut records, "Xform", matrix_at([0.0, -1.0, 100.0, 1.0, 0.0, 20.0], version));

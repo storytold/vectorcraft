@@ -157,7 +157,12 @@ impl<'a> Cur<'a> {
         let bytes = self.bytes(n)?;
         Ok(match self.owner {
             Some(stream) => Piece { stream: Rc::clone(stream), range: start..self.pos },
-            None => bytes.to_vec().into(),
+            None => {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(n).map_err(|_| Error::new("the FreeHand file is larger than can be read"))?;
+                copy.extend_from_slice(bytes);
+                copy.into()
+            }
         })
     }
 

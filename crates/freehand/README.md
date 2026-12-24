@@ -165,7 +165,8 @@ Every size is checked before it is allocated (`Limits`): 512 MiB of input, 256 M
 inflated stream is capped before it grows. A large file may pass 256 MiB decompressed, up to 32
 times its compressed size and at most 2 GiB. The web build reads at most 64 MiB of input and 256 MiB
 decompressed. Memory grows with the bytes that are really there, and
-the pieces of stored pictures are read in place instead of being copied. A child list spends its length from the object
+the pieces of stored pictures are read in place instead of being copied, except in version 8, whose
+stream is not compressed. A child list spends its length from the object
 budget before it is walked, including a zero id and an entry the cycle or depth check then
 skips. Each inherited or nested style visit spends one unit, and attribute lists spend
 their length before traversal. Local text frames, font properties and graphic style pairs

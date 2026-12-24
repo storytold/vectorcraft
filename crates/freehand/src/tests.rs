@@ -717,6 +717,19 @@ fn a_placed_image_keeps_its_file_and_its_place_in_every_version() {
     }
 }
 
+/// A data list counts its pieces in 16 bits, so a file of 65,536 pieces of 32 bytes takes longer ones.
+#[test]
+fn a_synthetic_drawing_keeps_a_placed_file_of_more_pieces_than_a_list_can_count() {
+    for size in [32 * 65_535, 32 * 65_535 + 1, 32 * 65_536] {
+        let file: Vec<u8> = (0..=250).cycle().take(size).collect();
+        let doc = read(&synth::placed_image(&file, 8), Limits::default()).unwrap_or_else(|e| panic!("{size}: {e}"));
+        let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else {
+            panic!("{size}: {} items, {:?}", doc.layers[0].items.len(), doc.warnings)
+        };
+        assert!(*image.file == file, "{size}: {} bytes came back", image.file.len());
+    }
+}
+
 /// The drawing is the same wherever its records are in the file: with plain ids, with ids past
 /// 0xFF00 and with ids past 0x1FF00.
 #[test]
