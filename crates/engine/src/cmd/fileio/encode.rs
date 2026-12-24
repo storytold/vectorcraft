@@ -97,6 +97,9 @@ pub struct Encoded {
     /// The areas of the document the files show, for the check of their type's fonts; `None`: the
     /// whole of it.
     pub(super) areas: Option<Vec<Rect>>,
+    /// An EMF, WMF or PICT that differs from the art in a way that can be seen
+    /// ([`vectorcraft_metafile::Output::changes_look`]); `false` for the other formats.
+    pub(crate) metafile_changes_look: bool,
 }
 
 /// What a note an export gives with its file is about.

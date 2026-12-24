@@ -81,6 +81,10 @@ pub struct Output {
     pub bytes: Vec<u8>,
     /// What was approximated or left out.
     pub warnings: Vec<String>,
+    /// Whether one of `warnings` is about a difference from the art that can be seen: transparency
+    /// written opaque or a blending mode left out, but not type written as outlines. The stroke
+    /// outline warning does not count, since pictures in every format draw those strokes the same.
+    pub changes_look: bool,
 }
 
 /// Write the visible art of `doc` over `region` (document space: its top-left corner is the
@@ -161,7 +165,8 @@ fn export_regions_with(
 fn write_region(doc: &Document, region: Rect, kind: Kind) -> Result<Output, String> {
     let (ops, mut warnings) = scene_for(doc, region, kind).run();
     let bytes = encode::write(ops, region, kind, doc.info_title(), &mut warnings)?;
-    Ok(Output { bytes, warnings })
+    let changes_look = warnings.iter().any(|w| !scene::keeps_look(w));
+    Ok(Output { bytes, warnings, changes_look })
 }
 
 /// The scene of `doc` over `region` as the writer of `kind` takes it.
@@ -253,9 +258,9 @@ fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, S
         }
         out.layers.push((layer.name.clone().unwrap_or_default(), painted));
     }
-    // The images are left out, so how a distorted one would have been written does not apply. An
-    // image that can't be decoded keeps its warning: it is missing either way.
-    warnings.retain(|w| w != scene::DISTORTED_IMAGES_NOTE);
+    // The images are left out, so how a distorted or colored one would have been written does not
+    // apply. An image that can't be decoded keeps its warning: it is missing either way.
+    warnings.retain(|w| !scene::IMAGE_NOTES.contains(&w.as_str()));
     out.warnings = warnings;
     out.swatches = doc.swatches_iter().cloned().collect();
     Ok(out)

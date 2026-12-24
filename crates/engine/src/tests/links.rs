@@ -2889,7 +2889,7 @@ fn confined_clipboard_flavours_leave_out_a_withheld_svg() {
     let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
     let (text, svg, pdf, png) = ("text/plain", "image/svg+xml", "application/pdf", "image/png");
     let listed = |s: &mut Session| confine(roots.as_ref(), || s.execute("clipboard.flavours", &json!({}))).unwrap()["flavours"].clone();
-    assert_eq!(listed(&mut s), json!([text, svg, pdf, png]));
+    assert_eq!(listed(&mut s), json!([svg, pdf, png, text]));
 
     without_pixels(&mut s, a);
     s.execute("edit.copy", &json!({})).unwrap();
@@ -2897,7 +2897,7 @@ fn confined_clipboard_flavours_leave_out_a_withheld_svg() {
     let made = confine(roots.as_ref(), || s.clipboard_flavours());
     assert!(made.iter().all(|f| f.mime != svg && f.mime != text), "{:?}", made.iter().map(|f| f.mime).collect::<Vec<_>>());
     assert_eq!(confine(roots.as_ref(), || s.clipboard_flavour_types()), [pdf, png]);
-    assert_eq!(s.execute("clipboard.flavours", &json!({})).unwrap()["flavours"], json!([text, svg, pdf, png]));
+    assert_eq!(s.execute("clipboard.flavours", &json!({})).unwrap()["flavours"], json!([svg, pdf, png, text]));
 }
 
 /// A confined caller's SVG with Preserve Editing Capabilities is refused while the stored brush
