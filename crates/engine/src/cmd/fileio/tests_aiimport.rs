@@ -2411,6 +2411,21 @@ fn outlined_type_in_perspective_of_the_editing_data_clips_and_draws_as_it_did() 
     assert!(off.iter().all(|d| d.abs() < 0.01), "{got:?}, clipped to {want:?}");
 }
 
+/// Type in a clipping repeat that makes more objects than live evaluation allows stays type, and one
+/// warning tells so.
+#[test]
+fn outlined_type_in_a_clipping_repeat_past_the_object_limit_stays_type_with_a_warning() {
+    let _fonts = crate::adding_fonts();
+    let clip = crate::tests_typeclip::type_clips().into_iter().find(|c| c.name.contains("repeat")).unwrap();
+    let doc = clip.session.doc().unwrap().doc.as_ref().clone();
+    let opts = LoadOptions { text_as: vectorcraft_pdf::TextAs::Outlines, ..Default::default() };
+    let (doc, warnings) = vectorcraft_doc::live::with_generation_budget(1, || load::outlined_if_asked(doc, vec![], &opts));
+    assert_eq!(warnings, ["type in a clipping path that makes too many objects was not converted to outlines"]);
+    let mut types = 0;
+    doc.walk(|n| types += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    assert_eq!(types, 1, "the repeat keeps its type");
+}
+
 /// Clipping type of the editing data, outlined: the group or layer it clips looks as it did, its
 /// underline, strikethrough, color glyph art, strokes and frame left out of the region it clips to,
 /// and the layer's ruler guides stay last.

@@ -1323,7 +1323,7 @@ fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<
     let b = match &n.kind {
         NodeKind::Text(_) if drawn => return effects::measuring_effects(|| own_drawn_box(symbols, n)),
         NodeKind::Text(t) => {
-            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let text = craft_geom::union_opt(Some(b), glyphs_box(symbols, t, n.appearance.outset()));
             let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
             craft_geom::union_opt(text, path).unwrap_or(b)
         }
@@ -1434,7 +1434,7 @@ fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     }?;
     Some(match &n.kind {
         NodeKind::Text(t) => {
-            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let text = craft_geom::union_opt(Some(b), glyphs_box(symbols, t, n.appearance.outset()));
             let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
             craft_geom::union_opt(text, path).unwrap_or(b)
         }
@@ -1462,7 +1462,7 @@ fn own_drawn_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
                 let art = effects::outline_art(Some(symbols.document()), n, None)?;
                 Some(art.children()?.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, piece(c))))
             };
-            let letters = effects::measuring_effects(measure).unwrap_or_else(|| glyphs_box(t, n.appearance.outset()));
+            let letters = effects::measuring_effects(measure).unwrap_or_else(|| glyphs_box(symbols, t, n.appearance.outset()));
             let path = n.type_path_shape().and_then(|p| painted_reach(symbols, &p));
             craft_geom::union_opt(n.visual_bounds_with(symbols), craft_geom::union_opt(letters, path))
         }
@@ -1908,11 +1908,15 @@ fn reshaped_region_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// Intertwine groups in `c`, which draw only there, count too ([`with_bent_intertwines`]). Unless
 /// `baked`, effects that Outline view or a layer whose Preview is off leaves out do not count: the
 /// drawn measure takes `c` without them ([`as_layers_draw`]), and [`cull_bounds`] measures it so.
+/// With `baked`, the layers in an object with visible effects whose Preview is off are measured in
+/// Preview ([`with_layers_in_preview`]).
 fn member_reach(symbols: &SymbolBoxes, c: &Node, culls: bool, type_art: TypeArt, baked: bool) -> f64 {
     if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return 0.0;
     }
     let effected = has_visible_effects(c);
+    let shown = if baked && effected { with_layers_in_preview(c) } else { None };
+    let c = shown.as_ref().unwrap_or(c);
     if !culls
         && !baked
         && (effected || matches!(c.kind, NodeKind::Text(_)))
@@ -2109,6 +2113,29 @@ fn is_reshaped_intertwine(n: &Node) -> bool {
 /// Is or holds `n` an Intertwine group with a visible geometry effect, in symbol art too?
 fn holds_reshaped_intertwine(symbols: &SymbolBoxes, n: &Node) -> bool {
     node_holds(symbols, "reshaped Intertwine group", n, is_reshaped_intertwine)
+}
+
+/// `n` with Preview on in each layer that has it off, `n` itself or in it at any depth, as an
+/// envelope with Distort Appearance bakes it. `None` when it holds no such layer.
+fn with_layers_in_preview(n: &Node) -> Option<Node> {
+    fn outlined(n: &Node) -> bool {
+        matches!(n.kind, NodeKind::Layer { preview: false, .. }) || n.children().is_some_and(|c| c.iter().any(|c| outlined(c)))
+    }
+    fn show(n: &mut Node) {
+        if let NodeKind::Layer { preview, .. } = &mut n.kind {
+            *preview = true;
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            if outlined(c) {
+                show(Arc::make_mut(c));
+            }
+        }
+    }
+    outlined(n).then(|| {
+        let mut n = n.clone();
+        show(&mut n);
+        n
+    })
 }
 
 /// Is `n` an Intertwine group with a visible effect of its own? Only an envelope around the group
@@ -3474,6 +3501,28 @@ mod tests {
         let _mode = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
         let reach = art_type_reach(&doc.symbol_boxes(), &instance, false, true, false);
         assert!(reach > 19.99, "the widened square, moved, reaches 25, measured {reach}");
+    }
+
+    /// In Preview, a layer whose Preview is off draws without its own effects. An envelope with
+    /// Distort Appearance bakes them, so it measures the layer with them, also when it is in a group
+    /// that has effects of its own.
+    #[test]
+    fn a_layer_with_effects_and_preview_off_is_measured_with_them_in_a_baked_envelope() {
+        let square = Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+        let mut layer = Node::layer(NodeId(2), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { preview, children, .. } = &mut layer.kind else { panic!("a layer") };
+        (*preview, *children) = (false, vec![square]);
+        layer.appearance.effects.push(shadow(200.0));
+        let mut group = Node::group(NodeId(3), vec![Arc::new(layer.clone())]);
+        group.appearance.effects.push(shadow(1.0));
+        let doc = Document::new(200.0, 200.0);
+        let _mode = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+        for (what, member) in [("the layer", &layer), ("a group around it", &group)] {
+            for baked in [false, true] {
+                let reach = member_reach(&doc.symbol_boxes(), member, true, TypeArt::Bent, baked);
+                assert_eq!(reach > 199.0, baked, "{what}, baked {baked}: {reach}");
+            }
+        }
     }
 
     /// An Intertwine group 8 points high and scaled to 900% by its effect, in the middle cell of a

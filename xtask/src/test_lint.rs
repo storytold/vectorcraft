@@ -202,6 +202,10 @@
 //!   it ([`held_wait`]).
 //! - `written-id`: an object looked up by an id the test wrote out, in a document that can give the id
 //!   to another object ([`written_id`]).
+//! - `empty-maximum`: an upper bound on the maximum of a collection that can be empty, which the start
+//!   value of the maximum passes ([`empty_maximum`]).
+//! - `fill-presence`: a check that some path of a list is filled, whatever its shape
+//!   ([`fill_presence`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -239,7 +243,9 @@ mod default_swatch;
 mod document_date;
 mod dropped_frame;
 mod dropped_parse;
+mod empty_maximum;
 mod export_date;
+mod fill_presence;
 mod fitted_bounds;
 mod fixed_bytes;
 mod flow;
@@ -367,10 +373,12 @@ pub enum Rule {
     DroppedFrame,
     HeldWait,
     WrittenId,
+    EmptyMaximum,
+    FillPresence,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 53] = [
+    pub const ALL: [Rule; 55] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -424,6 +432,8 @@ impl Rule {
         Rule::DroppedFrame,
         Rule::HeldWait,
         Rule::WrittenId,
+        Rule::EmptyMaximum,
+        Rule::FillPresence,
     ];
 
     pub fn id(self) -> &'static str {
@@ -481,6 +491,8 @@ impl Rule {
             Rule::DroppedFrame => "dropped-frame",
             Rule::HeldWait => "held-wait",
             Rule::WrittenId => "written-id",
+            Rule::EmptyMaximum => "empty-maximum",
+            Rule::FillPresence => "fill-presence",
         }
     }
 
@@ -598,6 +610,12 @@ impl Rule {
             }
             Rule::WrittenId => {
                 "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
+            }
+            Rule::EmptyMaximum => {
+                "also assert the number of entries, or that there are some: the maximum of an empty collection is the start value of the `fold`"
+            }
+            Rule::FillPresence => {
+                "also check the shape of the filled path: its bounds, its edges, or that its fill covers a point inside the shape and leaves out one outside it"
             }
         }
     }
@@ -2982,6 +3000,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(dropped_frame::hits(&file));
     hits.extend(held_wait::hits(&file));
     hits.extend(written_id::hits(&file));
+    hits.extend(empty_maximum::hits(&file));
+    hits.extend(fill_presence::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };

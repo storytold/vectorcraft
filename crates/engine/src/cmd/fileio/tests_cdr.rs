@@ -30,7 +30,7 @@ fn every_version_opens_as_editable_art() {
         let r = open_bytes(&mut s, "drawing.cdr", &synth::sample_file(version, version >= 700), None).unwrap();
         assert_eq!(r["format"], "cdr", "{version}");
         let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-        assert!(w.iter().any(|w| w.contains("CDR blends, contours")), "{version}: {w:?}");
+        assert!(w.iter().any(|w| w.contains("CDR blends, drop shadows")), "{version}: {w:?}");
         let doc = &s.doc().unwrap().doc;
         assert_eq!(doc.artboards.len(), 1);
         assert_eq!((doc.artboards[0].rect.width().round(), doc.artboards[0].rect.height().round()), (612.0, 792.0));
@@ -88,7 +88,7 @@ fn versions_3_and_4_open_and_place_as_editable_art() {
             let r = open_bytes(&mut s, name, &bytes, None).unwrap();
             assert_eq!(r["format"], "cdr", "{version} {name}");
             let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-            assert!(w.iter().any(|w| w.contains("CDR blends, contours")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
+            assert!(w.iter().any(|w| w.contains("CDR blends, drop shadows")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
             // The reader opens PowerClip frames from version 4 on.
             assert_eq!(w.iter().any(|w| w.contains("PowerClip")), version >= 400, "{version}: {w:?}");
         }
@@ -127,7 +127,7 @@ fn versions_1_and_2_open_and_place_as_editable_art() {
             let r = open_bytes(&mut s, name, &bytes, None).unwrap();
             assert_eq!(r["format"], "cdr", "{name}");
             let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-            assert!(w.len() == 1 && w[0].contains("CDR blends, contours"), "{w:?}");
+            assert!(w.len() == 1 && w[0].contains("CDR blends, drop shadows"), "{w:?}");
         }
         assert_eq!(detect("drawing.cdt", &bytes).map(|f| f.id), Some("cdt"));
         let doc = &s.doc().unwrap().doc;
@@ -537,6 +537,40 @@ fn containers_open_as_clipping_groups() {
     assert!(children[1..].iter().all(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })));
 }
 
+/// The steps of a contour open as a group of editable shapes beside the contoured object, placed by
+/// the group's matrix. A blend, whose steps the file does not store, is named in the warnings.
+#[test]
+fn contours_open_as_groups_and_blends_are_named_in_the_warnings() {
+    let v = V(1200);
+    let rect = |w: f64| synth::object(v, 1, &[(30, v.rect(w, w, 0.0))], None);
+    let open = |linked: synth::Node| {
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![linked, rect(40.0)])]);
+        super::cdr::import(&synth::file_of(1200, vec![page])).unwrap()
+    };
+    let matrix = Some([2.0, 0.0, 0.0, 2.0, 100.0, -30.0]);
+    let (doc, warnings) = open(synth::linked_group(v, 15, matrix, None, vec![rect(10.0), rect(15.0)]));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let layer = doc.layers.last().and_then(|l| l.children()).unwrap();
+    assert_eq!(layer.len(), 2, "{layer:?}");
+    let steps = layer.iter().find_map(|n| match &n.kind {
+        NodeKind::Group { children, clip: false } => Some(children),
+        _ => None,
+    });
+    let mut widths: Vec<f64> = Vec::new();
+    for step in steps.expect("the steps open as a group") {
+        let NodeKind::Path { live: Some(_), path, .. } = &step.kind else { panic!("{:?}", step.kind) };
+        let b = path.bounds().unwrap();
+        // 100 pt right of and 30 pt below the page center, y pointing down in the document.
+        assert!((b.x0 - 406.0).abs() < 0.2 && (b.y1 - 426.0).abs() < 0.2, "{b:?}");
+        widths.push(b.width().round());
+    }
+    widths.sort_by(f64::total_cmp);
+    assert_eq!(widths, [20.0, 30.0]);
+    let (doc, warnings) = open(synth::linked_group(v, 7, None, None, vec![]));
+    assert_eq!(paths(&doc).len(), 1);
+    assert!(warnings.iter().any(|w| w.contains("CDR blends, drop shadows")), "{warnings:?}");
+}
+
 /// A container whose clipped group holds only objects the reader leaves out (text here), or
 /// whose group holds a container of that same group, opens as a plain shape, and the warnings
 /// say that such frames opened empty.
@@ -558,7 +592,7 @@ fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
     let p = paths(&doc);
     let [frame] = p.as_slice() else { panic!("{p:?}") };
     assert!(matches!(frame.kind, NodeKind::Path { clipping: false, .. }), "{:?}", frame.kind);
-    assert!(warnings.iter().any(|w| w.contains("CDR blends, contours")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("CDR blends, drop shadows")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
     // The inner container names the group already being read, so it is left out at the limit.
     let (_, warnings) = open(vec![rect(10.0, vec![synth::container(5)])]);
@@ -840,7 +874,7 @@ fn a_drawing_the_open_left_things_out_of_is_not_written_over_unasked() {
     std::fs::write(&src, &original).unwrap();
     let mut s = Session::new();
     let opened = s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
-    assert!(opened["warnings"].to_string().contains("CDR blends, contours"), "{opened}");
+    assert!(opened["warnings"].to_string().contains("CDR blends, drop shadows"), "{opened}");
     let e = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "svg" })).unwrap_err().to_string();
     assert!(e.contains("acknowledgeLoss"), "{e}");
     assert_eq!(std::fs::read(&src).unwrap(), original);
