@@ -79,7 +79,7 @@ picture that had blended edges before the thin colors were added is not softened
 A line a pixel wide is still lost in a hard-edged picture that is softened to smooth its outlines.
 An even opaque area at least seven pixels across is not drawn as a mix with a thin stroke's color. In
 an uneven image, neither is an opaque pixel more than two pixels from such a stroke, or one close to
-another color.
+another color. A pixel nearer the stroke's color than any other keeps it.
 
 A color needs at least eight joined pixels, and up to 0.1% of the picture as the image gets more
 uneven. The colors added this way never go past the Colors setting, which white is not counted in. The

@@ -358,6 +358,12 @@ fn is_aliased(planes: &[Vec<f32>], switched: &Switched, w: usize, h: usize) -> b
     boundary > 0 && blended * 4 < boundary
 }
 
+/// The same, for the planes of the colors in `palette`.
+fn is_aliased_in(palette: &[[u8; 3]], own_white: bool, pix: &[Px], w: usize, h: usize) -> bool {
+    let (planes, _, switched) = unmix(pix, w, h, &classes_for(palette, own_white));
+    is_aliased(&planes, &switched, w, h)
+}
+
 fn plane_at(planes: &[Vec<f32>], class: usize, i: usize) -> f32 {
     planes.get(class).and_then(|p| p.get(i)).copied().unwrap_or(0.0)
 }
@@ -490,12 +496,11 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
         if any || strokes > 0 {
             let (known, thin) = palette.split_at(palette.len() - strokes);
             // (A stroke a pixel wide is lost in the blur, so its color alone does not call for it.)
-            if any && strokes > 0 {
-                let (planes, _, switched) = unmix(&pix, w, h, &classes_for(known, own_white));
-                soften = is_aliased(&planes, &switched, w, h);
-            } else if strokes > 0 {
-                soften = is_aliased(&planes, &switched, w, h);
-            }
+            soften = match (any, thin.is_empty()) {
+                (_, true) => true,
+                (false, false) => is_aliased(&planes, &switched, w, h),
+                (true, false) => is_aliased_in(known, own_white, &pix, w, h),
+            };
             classes = classes_for(&palette, own_white);
             let (mut planes, _, switched) = unmix(&pix, w, h, &classes);
             let beside = beside_strokes(&pix, w, h, known, thin);

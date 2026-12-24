@@ -420,7 +420,8 @@ pub(crate) fn thin_colours(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], mo
                 let (whole_t, whole_d) = along(whole, ground, *q);
                 let tinted = whole_t > 0.0 && whole_d < off2 && d > 9.0 * whole_d;
                 let sharpened = t > 1.0 && d < off2 && dist2(color, *q) < OVERSHOOT.powi(2);
-                !full && (thinned || tinted) || sharpened
+                // (The ground leaves no color of its own there, also when it is named some levels off.)
+                dist2(ground, *q) >= KNOWN_APART.powi(2) && (!full && (thinned || tinted) || sharpened)
             };
             let beside = img.beside(x, y, &palette);
             if palette.iter().any(left_by)
@@ -701,6 +702,16 @@ mod tests {
         assert_eq!(thin_colours(&ruled(18, 3, GRAY), 60, 40, &[BLACK], 8), vec![GRAY], "on white");
         assert_eq!(thin_colours(&clear(ruled(18, 2, GRAY)), 60, 40, &[BLACK], 8), vec![GRAY], "on transparency");
         assert!(thin_colours(&ruled(28, 1, [20; 3]), 60, 40, &[BLACK], 8).is_empty(), "off the grid");
+    }
+
+    /// A gray rule keeps its color on a lighter gray that is known a level off.
+    #[test]
+    fn a_ground_named_a_level_off_it_is_not_sharpened_into_a_stroke() {
+        const GRAY: [u8; 3] = [170, 170, 170];
+        let rule = image(|_, y| if (18..21).contains(&y) { GRAY } else { [201; 3] });
+        for named in [200, 201, 202] {
+            assert_eq!(thin_colours(&rule, 60, 40, &[[named; 3]], 8), vec![GRAY], "ground named {named}");
+        }
     }
 
     /// Gray rules at full strength keep their color beside black ones that are found with them, and on
