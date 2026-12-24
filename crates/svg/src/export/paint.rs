@@ -972,9 +972,15 @@ impl Writer<'_> {
         let mut opened = 0;
         let mut live_filter_written = false;
         // An SVG filter that is the object's last effect is written as it is ([`Self::filtered`]).
-        let live = if std::ptr::eq(effects, n.appearance.effects.as_slice()) { live_svg_filter(effects) } else { None };
+        let whole = std::ptr::eq(effects, n.appearance.effects.as_slice());
+        let live = if whole { live_svg_filter(effects) } else { None };
         let turned = self.turned_filter_space(live.as_ref());
+        // Whether the next effect is a blur that the Feather after it has written with itself.
+        let mut written = false;
         for (k, f) in fx.iter().enumerate().rev() {
+            if std::mem::take(&mut written) {
+                continue;
+            }
             if let RasterFx::Pixel(vectorcraft_effects::PixelFx::Svg(sf)) = f
                 && live.is_some()
                 && k + 1 == fx.len()
@@ -1104,11 +1110,12 @@ impl Writer<'_> {
                         flood(color, *opacity)
                     )
                 }
-                RasterFx::Feather { radius } => feather_filter(*radius),
-                RasterFx::GaussianBlur { radius, linear } => {
-                    let space = if *linear { " color-interpolation-filters=\"linearRGB\"" } else { "" };
-                    format!("<feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"{space}/>", sd(*radius))
+                RasterFx::Feather { radius } => {
+                    let (filter, with_blur) = feather_filter(*radius, fx.get(..k).unwrap_or_default(), whole && holds_blur(n));
+                    written = with_blur;
+                    filter
                 }
+                RasterFx::GaussianBlur { radius, linear } => blur_filter(*radius, *linear),
                 RasterFx::Pixel(_) | RasterFx::Rasterize(_) => continue,
             };
             // Filters composite normally: a shadow's or glow's other blend mode is recorded for import.
@@ -1298,10 +1305,43 @@ fn sd(blur: f64) -> String {
     fmt_num((blur / 2.0).max(0.0), 3)
 }
 
-/// The primitives of a Feather: the blurred object, faded out to nothing at its outline as the canvas
-/// does it ([`crate::import::FEATHER_STEPS`]). The fade follows a solid silhouette (alpha × 255 makes any
-/// alpha full), so faint art doesn't fade out whole.
-fn feather_filter(radius: f64) -> String {
+/// The primitive of a Gaussian Blur.
+fn blur_filter(radius: f64, linear: bool) -> String {
+    let space = if linear { " color-interpolation-filters=\"linearRGB\"" } else { "" };
+    format!("<feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"{space}/>", sd(radius))
+}
+
+/// Whether a fill, stroke or member of `n` has a Gaussian Blur of its own.
+fn holds_blur(n: &Node) -> bool {
+    let blurs = |fx: &[vectorcraft_doc::Effect]| {
+        vectorcraft_effects::raster_effects(fx).iter().any(|f| matches!(f, vectorcraft_effects::RasterFx::GaussianBlur { .. }))
+    };
+    let mut found = false;
+    n.walk(&mut |c| {
+        found |= c.appearance.items.iter().any(|i| blurs(i.effects())) || (!std::ptr::eq(c, n) && blurs(&c.appearance.effects));
+    });
+    found
+}
+
+/// The primitives of a Feather after the effects `before`: the blurred object, faded out to nothing at
+/// its outline as the canvas does it ([`crate::import::FEATHER_STEPS`]). The fade follows a solid
+/// silhouette (alpha × 255 makes any alpha full), so faint art doesn't fade out whole. A Gaussian Blur
+/// right before the Feather would make its halo solid, so the filter blurs the object itself, after
+/// taking the silhouette; the second value says that it does. Over another blur, or art that is
+/// `blurred` in the object, the Feather only blurs the object and cuts it along its alpha.
+fn feather_filter(radius: f64, before: &[vectorcraft_effects::RasterFx], blurred: bool) -> (String, bool) {
+    use vectorcraft_effects::RasterFx;
+    let (blur, under) = match before.split_last() {
+        Some((RasterFx::GaussianBlur { radius, linear }, under)) => (Some(blur_filter(*radius, *linear)), under),
+        _ => (None, before),
+    };
+    if blurred || under.iter().any(|f| matches!(f, RasterFx::GaussianBlur { .. })) {
+        let cut = format!(
+            "<feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\" result=\"soft\"/><feComposite in=\"SourceGraphic\" in2=\"soft\" operator=\"in\" result=\"f\"/><feComposite in=\"f\" in2=\"SourceAlpha\" operator=\"in\"/>",
+            sd(radius)
+        );
+        return (cut, false);
+    }
     let solid = "<feComponentTransfer in=\"SourceAlpha\" result=\"shape\"><feFuncA type=\"linear\" slope=\"255\"/></feComponentTransfer>";
     let mut xml = solid.to_string();
     let mut steps = String::new();
@@ -1314,11 +1354,13 @@ fn feather_filter(radius: f64) -> String {
         ));
         steps.push_str(&format!("<feMergeNode in=\"fade{i}\"/>"));
     }
+    let source = if blur.is_some() { "" } else { " in=\"SourceGraphic\"" };
     xml.push_str(&format!(
-        "<feMerge result=\"fade\">{steps}</feMerge><feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"{}\"/><feComposite in2=\"fade\" operator=\"in\"/>",
+        "<feMerge result=\"fade\">{steps}</feMerge>{}<feGaussianBlur{source} stdDeviation=\"{}\"/><feComposite in2=\"fade\" operator=\"in\"/>",
+        blur.as_deref().unwrap_or_default(),
         sd(radius)
     ));
-    xml
+    (xml, blur.is_some())
 }
 
 /// Any visible raster effect (shadow, glow, blur, feather) in `effects`?

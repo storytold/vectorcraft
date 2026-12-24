@@ -192,12 +192,14 @@ struct Shape {
     dy: f64,
     moved: bool,
     inverted: bool,
+    /// Made solid first: any alpha is full.
+    solid: bool,
 }
 
 impl Shape {
     /// The silhouette as it is.
     fn plain(self) -> bool {
-        self == Shape::default()
+        self == Shape { solid: self.solid, ..Shape::default() }
     }
 }
 
@@ -220,7 +222,14 @@ enum V {
     },
     /// The source inside its own blurred silhouette (σ).
     Feathered(f64),
-    /// The silhouette blurred (σ) and faded as this step of [`FEATHER_STEPS`].
+    /// The source blurred (σ `before`, on linear RGB values when `linear`) and then feathered (σ `sd`),
+    /// along the silhouette it had before the blur.
+    BlurFeathered {
+        before: f64,
+        linear: bool,
+        sd: f64,
+    },
+    /// The solid silhouette blurred (σ) and faded as this step of [`FEATHER_STEPS`].
     Fade(f64, usize),
     /// The source blurred (σ `sd`, on linear RGB values when `linear`), moved, its colors
     /// scaled by `keep` with `subtract` removed before blur, and alpha times `opacity`.
@@ -312,8 +321,17 @@ impl V {
             (V::Paint { shape, color, opacity, .. }, V::Alpha(s)) if s.plain() => V::Paint { shape, color, opacity, clipped: true },
             (V::Graphic, V::Alpha(s)) if !s.moved && !s.inverted => V::Feathered(s.sd),
             (f @ V::Feathered(_), V::Alpha(s)) if s.plain() => f,
-            (V::Blurred(sd, false), V::Stack(steps)) if fades(&steps, sd) => V::Feathered(sd),
-            (V::Graphic, V::Stack(steps)) if fades(&steps, 0.0) => V::Feathered(0.0),
+            (V::Graphic, V::Stack(steps)) if feather_sd(&steps)? == 0.0 => V::Feathered(0.0),
+            (V::Blurred(all, linear), V::Stack(steps)) => {
+                // Blurs add up as variances: what the feather's own leaves is a blur before it.
+                let sd = feather_sd(&steps)?;
+                let before = (all * all - sd * sd).max(0.0).sqrt();
+                match (before > 5e-4, linear) {
+                    (true, _) => V::BlurFeathered { before, linear, sd },
+                    (false, false) if all >= sd => V::Feathered(sd),
+                    _ => return None,
+                }
+            }
             _ => return None,
         })
     }
@@ -340,10 +358,12 @@ impl V {
     }
 }
 
-/// Are `layers` the [`FEATHER_STEPS`] of a feather of σ `sd`, each σ as rounded in the file?
-fn fades(layers: &[V], sd: f64) -> bool {
+/// The σ of the feather whose [`FEATHER_STEPS`] `layers` are, each step's σ being its share of it as
+/// rounded in the file.
+fn feather_sd(layers: &[V]) -> Option<f64> {
+    let Some(V::Fade(sd, _)) = layers.last() else { return None };
     let step = |(at, (v, (share, _))): (usize, (&V, &(f64, _)))| matches!(v, V::Fade(s, step) if *step == at && (s - share * sd).abs() < 1.1e-3);
-    layers.len() == FEATHER_STEPS.len() && layers.iter().zip(&FEATHER_STEPS).enumerate().all(step)
+    (layers.len() == FEATHER_STEPS.len() && layers.iter().zip(&FEATHER_STEPS).enumerate().all(step)).then_some(*sd)
 }
 
 /// Is `f` a color matrix that makes everything white and keeps its alpha? The cairo graphics library
@@ -454,13 +474,13 @@ fn transferred(v: V, [r, g, b, a]: [&TransferFunction; 4], srgb: bool) -> Option
         _ => None,
     };
     if let (V::Alpha(s), Some(step), true) = (&v, fade, identity)
-        && *s == (Shape { sd: s.sd, ..Shape::default() })
+        && *s == (Shape { sd: s.sd, solid: true, ..Shape::default() })
     {
         return Some(V::Fade(s.sd, step));
     }
     match (v, keep, opacity) {
         (V::Alpha(s), _, _) if identity && invert && s.sd == 0.0 => Some(V::Alpha(Shape { inverted: !s.inverted, ..s })),
-        (V::Alpha(s), _, _) if identity && solid && s.plain() => Some(V::Alpha(s)),
+        (V::Alpha(s), _, _) if identity && solid && s.plain() => Some(V::Alpha(Shape { solid: true, ..s })),
         (v @ (V::Graphic | V::Blurred(..) | V::Shade { .. }), Some(keep), Some(opacity)) => v.scaled(keep, opacity),
         _ => None,
     }
@@ -554,7 +574,7 @@ fn eval(f: &Filter, k: f64, even: bool, blurs: Blurs) -> Option<V> {
             }
             Kind::DropShadow(d) if matches!(input(d.input())?, V::Graphic) => {
                 let sd = sd(d.std_dev_x().get(), d.std_dev_y().get(), even, blurs)?;
-                let shape = Shape { sd, dx: d.dx() as f64, dy: d.dy() as f64, moved: true, inverted: false };
+                let shape = Shape { sd, dx: d.dx() as f64, dy: d.dy() as f64, moved: true, ..Shape::default() };
                 V::Stack(vec![V::Paint { shape, color: color(d.color()), opacity: d.opacity().get(), clipped: false }, V::Graphic])
             }
             _ => return None,
@@ -586,6 +606,11 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, blends: &HashMap<String, String>
             V::Blurred(sd, true) => ("blur.gaussian", json!({ "radius": blur(sd), "linear": true })),
             V::Blurred(sd, false) => ("blur.gaussian", json!({ "radius": blur(sd) })),
             V::Feathered(sd) => ("stylize.feather", json!({ "radius": blur(sd) })),
+            V::BlurFeathered { before, linear, sd } => {
+                let params = if linear { json!({ "radius": blur(before), "linear": true }) } else { json!({ "radius": blur(before) }) };
+                out.push(Effect { id: "blur.gaussian".into(), params, visible: true });
+                ("stylize.feather", json!({ "radius": blur(sd) }))
+            }
             V::Stack(layers) => match layers.as_slice() {
                 [V::Paint { shape, color, opacity, clipped: false }, V::Graphic] if !shape.inverted => {
                     let (color, opacity) = paint(*color, *opacity);

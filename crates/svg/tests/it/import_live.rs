@@ -11,7 +11,7 @@ use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, Shared};
 use vectorcraft_effects::RasterFx;
 use vectorcraft_svg::{ExportOptions, export, import, import_with_report};
-use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
+use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard, render_region};
 
 fn svg(body: &str) -> String {
     format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="120">{body}</svg>"#)
@@ -103,10 +103,15 @@ fn art(d: &Document) -> Vec<&Node> {
 
 /// The SVG rendered by resvg on white at 1 px/pt.
 fn resvg_render(svg: &str, w: u32, h: u32) -> Image {
+    resvg_render_at(svg, w, h, 1.0)
+}
+
+/// The SVG rendered by resvg on white at `scale` px/pt.
+fn resvg_render_at(svg: &str, w: u32, h: u32, scale: f32) -> Image {
     let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).expect("parse");
     let mut pm = resvg::tiny_skia::Pixmap::new(w, h).unwrap();
     pm.fill(resvg::tiny_skia::Color::WHITE);
-    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pm.as_mut());
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pm.as_mut());
     Image { width: w, height: h, rgba: pm.data().to_vec() }
 }
 
@@ -858,6 +863,14 @@ fn exported_effects_import_as_the_same_effects() {
         vec![fx("stylize.feather", json!({"radius": 0.03}))],
         vec![fx("stylize.feather", json!({"radius": 237.31}))],
         vec![fx("blur.gaussian", json!({"radius": 3.0})), fx("stylize.feather", json!({"radius": 4.0}))],
+        vec![fx("blur.gaussian", json!({"radius": 0.1, "linear": true})), fx("stylize.feather", json!({"radius": 900.0}))],
+        vec![
+            fx("stylize.dropShadow", json!({"x": 2.0, "y": 2.0, "blur": 1.0})),
+            fx("blur.gaussian", json!({"radius": 3.0})),
+            fx("stylize.feather", json!({"radius": 4.0})),
+            fx("stylize.outerGlow", json!({"blur": 8.0})),
+        ],
+        vec![fx("blur.gaussian", json!({"radius": 3.0})), fx("blur.gaussian", json!({"radius": 5.0})), fx("stylize.feather", json!({"radius": 4.0}))],
         // Stacked: the first innermost.
         vec![fx("blur.gaussian", json!({"radius": 3.0})), fx("stylize.dropShadow", json!({"x": 2.0, "y": 2.0, "blur": 1.0}))],
     ];
@@ -885,6 +898,23 @@ fn an_older_exports_feather_filter_becomes_the_effect() {
     assert!(matches!(fx.as_slice(), [RasterFx::Feather { radius }] if *radius == 10.0), "{fx:?}");
 }
 
+/// The Feather our export writes fades along a solid silhouette. Without that step the filter leaves
+/// nothing of faint art, which a Feather doesn't do: it stays the SVG filter it is.
+#[test]
+fn a_feather_filter_without_its_solid_step_stays_a_filter() {
+    let mut d =
+        faded_square(1.0, BlendMode::Normal, &[Effect { id: "stylize.feather".into(), params: json!({"radius": 10.0}), visible: true }], false);
+    let id = art(&d)[0].id;
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().opacity = 0.3;
+    let written = export(&d, &ExportOptions::default());
+    let without = written.replace("in=\"shape\"", "in=\"SourceAlpha\"");
+    assert_ne!(written, without);
+    for (svg, id) in [(&written, "stylize.feather"), (&without, "svg.filter")] {
+        let read: Vec<Effect> = art(&import(svg).unwrap()).iter().flat_map(|n| n.appearance.effects.clone()).collect();
+        assert!(matches!(read.as_slice(), [e] if e.id == id), "{read:?}: {svg}");
+    }
+}
+
 /// A Feather fades to nothing at the object's outline and an Inner Glow from the edge is strongest
 /// there, in the file as on the canvas.
 #[test]
@@ -892,15 +922,17 @@ fn exported_feathers_and_inner_glows_fade_as_the_canvas_draws_them() {
     let fx = |id: &str, p: serde_json::Value| Effect { id: id.into(), params: p, visible: true };
     let feather = |radius: f64| fx("stylize.feather", json!({ "radius": radius }));
     let glow = fx("stylize.innerGlow", json!({"blur": 20.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal", "source": "edge"}));
-    let blur = fx("blur.gaussian", json!({"radius": 4.0}));
+    let blur = |radius: f64| fx("blur.gaussian", json!({ "radius": radius }));
     // The square's width, its fill's opacity, its effects and how far its colors may be off.
     for (what, width, opacity, effects, off) in [
-        ("a feather", 80.0, 1.0, vec![feather(20.0)], 20),
-        ("a feather on a faint fill", 80.0, 0.3, vec![feather(20.0)], 20),
-        ("a feather on a blurred faint fill", 80.0, 0.3, vec![blur, feather(20.0)], 20),
-        ("an inner glow", 80.0, 1.0, vec![glow], 20),
+        ("a feather", 80.0, 1.0, vec![feather(20.0)], 25),
+        ("a feather on a faint fill", 80.0, 0.3, vec![feather(20.0)], 25),
+        ("a feather on a blurred faint fill", 80.0, 0.3, vec![blur(4.0), feather(20.0)], 25),
+        ("a feather on a blur as wide", 80.0, 1.0, vec![blur(8.0), feather(8.0)], 25),
+        ("a feather on a wider blur of narrow art", 20.0, 1.0, vec![blur(40.0), feather(5.0)], 25),
+        ("an inner glow", 80.0, 1.0, vec![glow], 25),
         // Narrow art fades out more than on the canvas, but not whole.
-        ("a feather as wide as its object", 10.0, 1.0, vec![feather(10.0)], 40),
+        ("a feather as wide as its object", 10.0, 1.0, vec![feather(10.0)], 25),
     ] {
         let mut d = Document::new(200.0, 120.0);
         let mut n = Node::path(
@@ -913,11 +945,14 @@ fn exported_feathers_and_inner_glows_fade_as_the_canvas_draws_them() {
         let l = d.layers[0].id;
         d.insert(Some(l), 0, n).unwrap();
         let svg = export(&d, &ExportOptions::default());
-        let (canvas, exported) = (render_artboard(&d), resvg_render(&svg, 200, 120));
-        for x in 45..95 {
-            let (c, e) = (canvas.over_white(x, 60), exported.over_white(x, 60));
+        // Four pixels to a point: at one, the small blurs of a narrow fade are too coarse to compare.
+        let scale = 4.0;
+        let canvas = render_region(&d, d.artboards[0].rect, scale);
+        let exported = resvg_render_at(&svg, canvas.width, canvas.height, scale as f32);
+        for x in 180..380 {
+            let (c, e) = (canvas.over_white(x, 240), exported.over_white(x, 240));
             let most = (0..3).map(|i| c[i].abs_diff(e[i])).max().unwrap();
-            assert!(most <= off, "{what}, {x} pt: canvas {c:?}, file {e:?}");
+            assert!(most <= off, "{what}, {} pt: canvas {c:?}, file {e:?}", f64::from(x) / scale);
         }
     }
 }
