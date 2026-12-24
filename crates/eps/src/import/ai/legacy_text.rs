@@ -78,6 +78,7 @@ const MAX_HORIZONTAL_BLOCKS: usize = 1 << 16;
 /// Most bytes that the styles of the runs of type read in one file hold outside themselves
 /// ([`style_bytes`]), its symbols, patterns and masks included: 64 for each of [`MAX_CHARS`]
 /// characters, room for ordinary font and swatch names even when every character is a run of its own.
+/// Those of a definition that isn't kept count too, so that no file has more copied than this.
 /// Past it each new run still holds the default font's short name, counted beyond the total.
 /// VectorCraft's own limit.
 const MAX_STYLES: usize = MAX_CHARS * 64;

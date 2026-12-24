@@ -235,6 +235,20 @@ impl Names {
         short
     }
 
+    /// The names shortened so far, taken out until [`Self::keep_shortened`] puts them back.
+    pub(super) fn take_shortened(&mut self) -> std::collections::HashSet<u64> {
+        std::mem::take(&mut self.shortened)
+    }
+
+    /// Put back `before` ([`Self::take_shortened`]) with those of the names shortened since then that
+    /// are in `used`: names read but then not used leave no note.
+    pub(super) fn keep_shortened<'a>(&mut self, before: std::collections::HashSet<u64>, used: impl Iterator<Item = &'a str>) {
+        let since = std::mem::replace(&mut self.shortened, before);
+        if !since.is_empty() {
+            self.shortened.extend(used.map(hash).filter(|h| since.contains(h)));
+        }
+    }
+
     /// The first text value of `o`'s entry `key`, as a name.
     pub(super) fn entry(&mut self, o: &Obj, key: &str) -> Option<String> {
         let v = o.get(key)?.iter().find(|v| matches!(v, V::Str(_)))?;
