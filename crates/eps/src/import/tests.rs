@@ -1116,6 +1116,36 @@ fn the_product_and_version_are_values_in_systemdict_and_statusdict() {
     check("statusdict /product (Example) put statusdict /product get (Example) eq product (Example) ne and");
 }
 
+/// The interpreter's own strings are read-only (PLRM 3rd ed., `product` in §8.2): every operator
+/// that writes into a string refuses them, through any dictionary or interval, and later reads
+/// find them unchanged. A copy a program makes of them stays writable.
+#[test]
+fn the_product_and_version_strings_are_read_only() {
+    for s in ["product", "version", "statusdict /product get", "systemdict /version get", "product 1 2 getinterval", "/product load"] {
+        for write in [
+            "0 88 put",
+            "0 (X) putinterval",
+            "(X) exch copy",
+            "7 exch cvs",
+            "7 10 3 -1 roll cvrs",
+            "(X) /ReusableStreamDecode filter exch readstring",
+            "(58) /ReusableStreamDecode filter exch readhexstring",
+            "(X\n) /ReusableStreamDecode filter exch readline",
+            "(*) exch { pop } exch /Category resourceforall",
+        ] {
+            check(&format!(
+                "/before {s} dup length string copy def mark {{ {s} {write} }} stopped /refused exch def cleartomark refused {s} before eq and"
+            ));
+        }
+        check(&format!("{s} wcheck not {s} rcheck and {s} dup length string copy wcheck and"));
+        check(&format!("/s {s} dup length string copy def s 0 88 put s 0 get 88 eq"));
+    }
+    // A refused read leaves the file where it was: its first byte comes next.
+    for read in ["readstring", "readhexstring", "readline"] {
+        check(&format!("/f (58\n) /ReusableStreamDecode filter def mark {{ f product {read} }} stopped cleartomark f read pop 53 eq"));
+    }
+}
+
 #[test]
 fn intervals_share_their_arrays_and_strings() {
     // #234: astore into a subarray stores into the array.

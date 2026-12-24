@@ -145,6 +145,9 @@ pub(crate) struct Interp<'a> {
     /// `bind` in chapter 8), so a procedure bound when it was defined keeps the names it didn't
     /// bind then, whatever operators they name by the time a later procedure that holds it is bound.
     readonly: HashSet<Shared<Obj>>,
+    /// The interpreter's own strings, `product` and `version`: read-only, whatever dictionary or
+    /// interval a program reaches them through (see [`Interp::write_str`]).
+    own_strings: [Shared<u8>; 2],
 }
 
 /// Where a PostScript error was raised: the operator that raised it (none for an unknown name)
@@ -190,7 +193,9 @@ impl<'a> Interp<'a> {
         // The standard encodings are also instances of the Encoding category, the same arrays
         // (PLRM 3rd ed., §3.9.2 and `findencoding`, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>).
         let encodings = new_dict();
-        let (product, revision) = (Obj::string(b"VectorCraft".to_vec()), Obj::Int(1));
+        let (product, version) = (Shared::new(b"VectorCraft".to_vec()), Shared::new(b"3010".to_vec()));
+        let own_strings = [product.clone(), version.clone()];
+        let (product, version, revision) = (Obj::Str(product), Obj::Str(version), Obj::Int(1));
         {
             let mut d = system.borrow_mut();
             for (op, name) in Op::ALL.iter().filter(|(op, _)| !Op::PROCSET.contains(op)) {
@@ -209,7 +214,7 @@ impl<'a> Interp<'a> {
                 ("false", Obj::Bool(false)),
                 ("null", Obj::Null),
                 ("languagelevel", Obj::Int(3)),
-                ("version", Obj::string(b"3010".to_vec())),
+                ("version", version),
                 ("product", product.clone()),
                 ("revision", revision.clone()),
                 ("serialnumber", Obj::Int(0)),
@@ -300,6 +305,7 @@ impl<'a> Interp<'a> {
             out,
             illustrator: false,
             readonly: HashSet::new(),
+            own_strings,
         }
     }
 
@@ -417,6 +423,24 @@ impl<'a> Interp<'a> {
             Obj::Str(s) | Obj::ExecStr(s) => Ok(s),
             _ => ps_err("typecheck", "a string"),
         }
+    }
+
+    /// Is `s` one of the interpreter's own strings, or part of one?
+    fn is_own_string(&self, s: &Shared<u8>) -> bool {
+        self.own_strings.iter().any(|own| own.shares(s))
+    }
+
+    /// `invalidaccess` when string `s` is the interpreter's own (`product` is read-only, PLRM 3rd
+    /// ed., §8.2).
+    pub fn check_writable(&self, s: &Shared<u8>) -> Res {
+        if self.is_own_string(s) { ps_err("invalidaccess", "") } else { Ok(()) }
+    }
+
+    /// Write `bytes` into string `s` from `at`: `rangecheck` when they don't fit, `invalidaccess`
+    /// when it is read-only ([`Self::check_writable`]).
+    pub fn write_str(&self, s: &Shared<u8>, at: usize, bytes: &[u8]) -> Res {
+        self.check_writable(s)?;
+        if s.write(at, bytes) { Ok(()) } else { ps_err("rangecheck", "") }
     }
 
     /// An array or procedure.
@@ -1076,18 +1100,20 @@ impl<'a> Interp<'a> {
                 } else {
                     show_text(&self.pop()?)
                 };
-                if !s.write(0, text.as_bytes()) {
-                    return ps_err("rangecheck", "");
-                }
+                self.write_str(&s, 0, text.as_bytes())?;
                 self.push_interval(Obj::Str(s), 0, text.len())?;
             }
             ReadOnly | ExecuteOnly | NoAccess => self.restrict_access(),
             SetPacking | SetGlobal | SetObjectFormat => {
                 self.pop()?;
             }
-            Rcheck | Wcheck => {
+            Rcheck => {
                 self.pop()?;
                 self.push(Obj::Bool(true))?;
+            }
+            Wcheck => {
+                let writable = !matches!(self.pop()?, Obj::Str(s) | Obj::ExecStr(s) if self.is_own_string(&s));
+                self.push(Obj::Bool(writable))?;
             }
             CurrentPacking | CurrentGlobal => self.push(Obj::Bool(false))?,
             NewArray => {
@@ -1141,7 +1167,8 @@ impl<'a> Interp<'a> {
                     Obj::Array { items, .. } => items.write(index(&k)?, std::slice::from_ref(&v)),
                     Obj::Str(s) => {
                         let b = v.as_num().ok_or(PsError::Ps("typecheck", String::new()))?;
-                        s.write(index(&k)?, &[b as i64 as u8])
+                        self.write_str(&s, index(&k)?, &[b as i64 as u8])?;
+                        true
                     }
                     Obj::Dict(d) => {
                         let key = k.key().ok_or(PsError::Ps("typecheck", String::new()))?;
@@ -1170,7 +1197,8 @@ impl<'a> Interp<'a> {
                     }
                     (Obj::Str(s), Obj::Str(from)) => {
                         self.spend_bytes(from.len())?;
-                        s.write(at, &from.to_vec())
+                        self.write_str(&s, at, &from.to_vec())?;
+                        true
                     }
                     _ => return ps_err("typecheck", ""),
                 };
@@ -1407,9 +1435,7 @@ impl<'a> Interp<'a> {
             Obj::Str(s) => {
                 let from = self.pop_str()?.to_vec();
                 self.spend_bytes(from.len())?;
-                if !s.write(0, &from) {
-                    return ps_err("rangecheck", "copy");
-                }
+                self.write_str(&s, 0, &from)?;
                 self.push_interval(Obj::Str(s), 0, from.len())?;
             }
             Obj::Dict(d) => {
@@ -1581,9 +1607,7 @@ impl<'a> Interp<'a> {
             if !self.matches(&template, &name)? {
                 continue;
             }
-            if !scratch.write(0, &name) {
-                return ps_err("rangecheck", "resourceforall");
-            }
+            self.write_str(&scratch, 0, &name)?;
             self.push_interval(Obj::Str(scratch.clone()), 0, name.len())?;
             if !self.body(&p)? {
                 break;
