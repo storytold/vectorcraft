@@ -1,0 +1,435 @@
+//! A stroke thinner than half an output pixel is drawn half a pixel wide, and its miters then reach
+//! past the object's bounds: into a view that the object lies outside of, and out of the area an
+//! edit of it is measured to change.
+
+use super::changed::{move_anchor, moved_by};
+use super::fontchange::fonts_steady;
+use super::widelayer::with_bounds_kept;
+use crate::changed::SymbolReach;
+use crate::*;
+use craft_geom::{Anchor, PathData, Point, SubPath, Vec2, shapes};
+use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+use vectorcraft_doc::{Appearance, LineJoin, Symbol};
+
+const PAGE: u32 = 100;
+
+/// The side of a tile, in output pixels.
+const TILE: u32 = 10;
+
+/// The largest reach of a widened stroke, in output pixels.
+const LONGEST: f64 = 1e9;
+
+fn black_stroke(width: f64, miter_limit: f64) -> Appearance {
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+    let stroke = look.stroke_mut().unwrap();
+    (stroke.join, stroke.miter_limit) = (LineJoin::Miter, miter_limit);
+    look
+}
+
+/// An open path whose corner at (55, 50.5) points left. Its stroke is 0.01 pt wide. Drawn half a
+/// pixel wide at 100%, its miter ends 12.5 pixels left of the corner.
+fn corner(d: &mut Document, miter_limit: f64) -> Node {
+    let anchors = [(95.0, 49.7), (55.0, 50.5), (95.0, 51.3)].map(|(x, y)| Anchor::corner(Point::new(x, y)));
+    Node::path(d.alloc_id(), PathData::single(SubPath::new(anchors.to_vec(), false)), black_stroke(0.01, miter_limit))
+}
+
+fn page(top: impl FnOnce(&mut Document) -> Node) -> Document {
+    let mut d = Document::new(f64::from(PAGE), f64::from(PAGE));
+    let top = top(&mut d);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, top).unwrap();
+    d
+}
+
+fn instance_of(d: &mut Document, name: &str, art: Node, xf: Affine) -> Node {
+    d.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf })
+}
+
+fn on_white() -> RenderOptions {
+    RenderOptions { background: Some([255; 4]), ..Default::default() }
+}
+
+/// Checks each tile of the page in `view` drawn by `r` against `whole`, the page drawn at once. A
+/// tile has an origin of its own, which can round an edge pixel differently by a few levels.
+fn assert_tiles_match(r: &mut Renderer, d: &Document, view: Affine, opts: &RenderOptions, whole: &Rendered, what: &str) {
+    for (x0, y0) in (0..PAGE / TILE).flat_map(|y| (0..PAGE / TILE).map(move |x| (x * TILE, y * TILE))) {
+        let tile = r.render(d, TILE, TILE, Affine::translate((-f64::from(x0), -f64::from(y0))) * view, opts);
+        for (x, y) in (0..TILE).flat_map(|y| (0..TILE).map(move |x| (x, y))) {
+            let (got, want) = (tile.pixel(x, y), whole.pixel(x0 + x, y0 + y));
+            let apart = got.iter().zip(want).map(|(a, b)| a.abs_diff(b)).max().unwrap_or(0);
+            assert!(apart <= 8, "{what}: pixel ({}, {}) is {got:?} in its tile, {want:?} in the whole page", x0 + x, y0 + y);
+        }
+    }
+}
+
+type Make = fn(&mut Document) -> Node;
+
+/// Objects that draw the corner's miter outside their bounds.
+const HOLDERS: [(&str, Make); 6] = [
+    ("path", |d| corner(d, 100.0)),
+    ("path with a short reach", |d| corner(d, 60.0)),
+    ("group", |d| {
+        let n = corner(d, 100.0);
+        Node::group(d.alloc_id(), vec![Arc::new(n)])
+    }),
+    ("symbol instance", |d| {
+        let art = corner(d, 100.0);
+        instance_of(d, "Corner", art, Affine::IDENTITY)
+    }),
+    ("clip group", |d| {
+        // The clipping path draws its own stroke, which it does not clip.
+        let (clip, clipped) = (corner(d, 100.0), corner(d, 100.0));
+        Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(clipped)], clip: true })
+    }),
+    ("repeat", |d| {
+        let source = corner(d, 100.0);
+        let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(source)], 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+    }),
+];
+
+/// The page drawn tile by tile is the page drawn at once, though the corner lies outside the tiles
+/// its miter reaches into: from each holder, in rotated views, and at zooms one after another.
+#[test]
+fn a_miter_from_an_object_outside_the_view_is_drawn() {
+    let opts = on_white();
+    let middle = Affine::translate((50.0, 50.0));
+    let around = |xf: Affine| middle * xf * middle.inverse();
+    let views = [
+        ("100%", Affine::IDENTITY),
+        ("50%", around(Affine::scale(0.5))),
+        ("rotated by 30 degrees", around(Affine::rotate(30_f64.to_radians()))),
+        ("flipped", around(Affine::FLIP_X)),
+        ("200%", around(Affine::scale(2.0))),
+        ("100% again", Affine::IDENTITY),
+    ];
+    for (what, make) in HOLDERS {
+        let d = page(make);
+        let mut kept = Renderer::new();
+        for (at, view) in views {
+            let whole = Renderer::new().render(&d, PAGE, PAGE, view, &opts);
+            if view == Affine::IDENTITY {
+                assert!(whole.pixel(48, 50)[0] < 230, "{what}: the miter reaches pixel (48, 50): {:?}", whole.pixel(48, 50));
+            }
+            assert_tiles_match(&mut kept, &d, view, &opts, &whole, &format!("{what} at {at}"));
+        }
+    }
+}
+
+/// `count` black squares, 8 pt wide and 10 pt apart, below the corner in the one layer.
+fn with_squares(count: u32) -> Document {
+    let mut d = page(|d| corner(d, 100.0));
+    let layer = d.layers[0].id;
+    let squares: Vec<_> = (0..count)
+        .map(|i| {
+            let at = Vec2::new(f64::from(i % 10) * 10.0, 70.0 + f64::from(i / 10) * 10.0);
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0) + at), look))
+        })
+        .collect();
+    d.children_mut(Some(layer)).unwrap().extend(squares);
+    d
+}
+
+/// Layers that keep the boxes of their members between frames draw the miter too, and count the
+/// objects drawn and culled as a renderer without those boxes does.
+#[test]
+fn a_layer_that_keeps_its_members_boxes_draws_a_miter_from_a_member_outside_the_view() {
+    let _fonts = fonts_steady();
+    let opts = on_white();
+    for count in [1_600, 2_100] {
+        let d = with_squares(count);
+        let whole = Renderer::new().render(&d, PAGE, PAGE, Affine::IDENTITY, &opts);
+        let mut kept = Renderer::new();
+        kept.render(&d, PAGE, PAGE, Affine::IDENTITY, &opts);
+        assert_eq!(kept.flat_layer_bounds.as_ref().is_some_and(|b| b.children.is_some()), count == 2_100, "{count} squares");
+        assert_tiles_match(&mut kept, &d, Affine::IDENTITY, &opts, &whole, &format!("{count} squares"));
+        let view = Affine::translate((-40.0, -50.0));
+        kept.render(&d, TILE, TILE, view, &opts);
+        let mut fresh = Renderer::new();
+        fresh.render(&d, TILE, TILE, view, &opts);
+        assert_eq!((kept.stats.drawn, kept.stats.culled), (fresh.stats.drawn, fresh.stats.culled), "{count} squares");
+        assert_eq!(kept.stats.culled, count as usize, "only the corner is drawn");
+    }
+}
+
+/// Outline view draws paths as thin lines without their strokes: nothing is measured there, and the
+/// corner is culled from the tile left of it.
+#[test]
+fn outline_view_measures_no_stroke_reach() {
+    let outline = RenderOptions { outline: true, ..on_white() };
+    let left_of_the_corner = Affine::translate((-40.0, -50.0));
+    for (what, make) in HOLDERS {
+        let d = page(make);
+        let mut r = Renderer::new();
+        r.render(&d, TILE, TILE, left_of_the_corner, &outline);
+        assert_eq!((r.stats.drawn, r.reaches_measured), (0, 0), "{what} in Outline view");
+        // The bounds kept in Outline view do not stand for those of the painted view.
+        let tile = r.render(&d, TILE, TILE, left_of_the_corner, &on_white());
+        assert!(tile.pixel(8, 0)[0] < 230, "{what}: the miter reaches pixel (8, 0): {:?}", tile.pixel(8, 0));
+    }
+}
+
+/// 100 squares, 8 pt wide and 20 pt apart, stroked `width` wide with miter limit `limit`.
+fn grid(width: f64, limit: f64) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    for i in 0..100 {
+        let at = Vec2::new(f64::from(i % 10) * 20.0, f64::from(i / 10) * 20.0);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0) + at), black_stroke(width, limit));
+        d.insert(Some(layer), usize::MAX, square).unwrap();
+    }
+    d
+}
+
+/// The reach of a stroke is measured once, whatever the views that follow, and a miter limit far
+/// above what the corners use draws no more objects.
+#[test]
+fn culling_measures_a_stroke_once_and_a_large_miter_limit_draws_no_more_objects() {
+    let _fonts = fonts_steady();
+    let opts = RenderOptions::default();
+    let views = [Affine::translate((-14.0, -14.0)), Affine::translate((-114.0, -94.0))];
+    // Each view holds four of the squares, and the others lie six points or more outside it. Each
+    // square is measured for any zoom, and those whose miter limit lets them reach a view for the
+    // zoom of the view too.
+    for (width, limit, measured) in [(1.0, 4.0, 100), (0.01, 4.0, 100), (0.01, 500.0, 200), (0.01, 1e9, 200)] {
+        let d = grid(width, limit);
+        let (culled, reaches) = with_bounds_kept(|| {
+            let mut r = Renderer::new();
+            let (mut culled, mut reaches) = (vec![], vec![]);
+            for view in [views, views].concat() {
+                r.render(&d, 40, 40, view, &opts);
+                culled.push(r.stats.culled);
+                reaches.push(r.reaches_measured);
+            }
+            (culled, reaches)
+        });
+        assert_eq!(culled, [96; 4], "a {width} pt stroke with miter limit {limit}");
+        assert_eq!(reaches[1..], [measured; 3], "a {width} pt stroke with miter limit {limit}");
+    }
+}
+
+/// The pixels that differ between `old` and `new` drawn whole in `view` lie in the area the
+/// renderer that drew `old` says changed.
+fn assert_covers_the_change(old: &Document, new: &Document, view: Affine, opts: &RenderOptions, what: &str) {
+    let mut r = Renderer::new();
+    let before = r.render(old, PAGE, PAGE, view, opts);
+    let px = 1.0 / view.determinant().abs().sqrt();
+    let changed = r.changed_at(old, new, opts, px);
+    let after = Renderer::new().render(new, PAGE, PAGE, view, opts);
+    let Changed::Area(area) = changed else { panic!("{what}: {changed:?}") };
+    let [x0, y0, x1, y1] = view_pixels(area, view, PAGE, PAGE).unwrap_or_else(|| panic!("{what}: {area:?} is out of the view"));
+    let mut differ = 0;
+    for (x, y) in (0..PAGE).flat_map(|y| (0..PAGE).map(move |x| (x, y))) {
+        if before.pixel(x, y) != after.pixel(x, y) {
+            differ += 1;
+            assert!((x0..x1).contains(&x) && (y0..y1).contains(&y), "{what}: pixel ({x}, {y}) changed outside {:?}", [x0, y0, x1, y1]);
+        }
+    }
+    assert!(differ > 0, "{what}: the edit changes the page");
+}
+
+/// Moving an object redraws the miter it drew before and draws after, also when the objects are
+/// measured without the renderer (Overprint Preview).
+#[test]
+fn moving_an_object_redraws_its_whole_miter() {
+    let overprint = RenderOptions { overprint_preview: true, ..on_white() };
+    let half = Affine::translate((25.0, 25.0)) * Affine::scale(0.5);
+    for (what, make) in HOLDERS {
+        let old = page(make);
+        let id = old.layers[0].children().unwrap()[0].id;
+        let new = moved_by(&old, &[id], (0.0, 12.0));
+        for view in [Affine::IDENTITY, half] {
+            assert_covers_the_change(&old, &new, view, &on_white(), what);
+            assert_covers_the_change(&old, &new, view, &overprint, &format!("{what} in Overprint Preview"));
+        }
+    }
+}
+
+/// Moving the anchor of a corner redraws its miter, on a path of three anchors and on one with
+/// enough of them to be measured only round the anchors that moved.
+#[test]
+fn moving_an_anchor_redraws_the_miter_at_it() {
+    for limit in [60.0, 100.0] {
+        for more in [0, 1_500] {
+            let old = page(|d| {
+                let mut n = corner(d, limit);
+                if let NodeKind::Path { path, .. } = &mut n.kind {
+                    let down = (1..=more).map(|i| Anchor::corner(Point::new(95.0, 51.3 + f64::from(i) * 0.03)));
+                    path.subpaths[0].anchors.extend(down);
+                }
+                n
+            });
+            let id = old.layers[0].children().unwrap()[0].id;
+            let new = move_anchor(&old, id, 0, Vec2::new(0.0, -1.0));
+            assert_covers_the_change(&old, &new, Affine::IDENTITY, &on_white(), &format!("miter limit {limit}, {more} more anchors"));
+        }
+    }
+}
+
+/// A miter limit that no corner uses does not make an edit redraw the page, and at the corner of a
+/// path that folds back on itself, or in art placed by an extreme matrix, the reach stays finite.
+#[test]
+fn an_extreme_miter_limit_or_matrix_gives_a_bounded_area() {
+    for limit in [500.0, 1e9, 1e300, f64::MAX, f64::INFINITY] {
+        let old = grid(0.01, limit);
+        let id = old.layers[0].children().unwrap()[33].id;
+        let new = moved_by(&old, &[id], (3.0, 3.0));
+        let Changed::Area(area) = Renderer::new().changed_at(&old, &new, &on_white(), 1.0) else { panic!("the square moved") };
+        assert!(area.width() <= 18.0 && area.height() <= 18.0, "miter limit {limit}: {area:?}");
+        if limit == 500.0 {
+            assert_covers_the_change(&old, &new, Affine::IDENTITY, &on_white(), "a square");
+        }
+
+        let folded = page(|d| {
+            let anchors = [(60.0, 50.0), (50.0, 50.0), (60.0, 50.000_001)].map(|(x, y)| Anchor::corner(Point::new(x, y)));
+            Node::path(d.alloc_id(), PathData::single(SubPath::new(anchors.to_vec(), false)), black_stroke(0.01, limit))
+        });
+        let id = folded.layers[0].children().unwrap()[0].id;
+        let moved = moved_by(&folded, &[id], (0.0, 5.0));
+        let Changed::Area(area) = Renderer::new().changed_at(&folded, &moved, &on_white(), 1.0) else { panic!("the path moved") };
+        assert!(area.is_finite() && area.width() <= 4.0 * LONGEST, "miter limit {limit}: {area:?}");
+    }
+    let mut d = Document::new(100.0, 100.0);
+    let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 0.01, stroke_miter_limit: 1e300, ..Default::default() };
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "A", style))));
+    let placed = instance_of(&mut d, "Type", art, Affine::scale_non_uniform(1e300, 1e-300));
+    let symbols = d.symbol_boxes();
+    for px in [None, Some(1.0), Some(1e6)] {
+        let (reach, _) = SymbolReach::widened(px).past_bounds(&symbols, &placed);
+        let longest = LONGEST * px.unwrap_or(1.0);
+        assert!(reach > 0.0 && reach <= longest, "at {px:?} the reach is {reach}");
+    }
+}
+
+/// The reach that culling keeps for any zoom is no less than the reach at each zoom.
+#[test]
+fn the_reach_at_any_zoom_bounds_the_reach_at_each() {
+    let _fonts = fonts_steady();
+    let mut d = Document::new(100.0, 100.0);
+    let style = CharStyle {
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 0.4,
+        stroke_join: LineJoin::Miter,
+        stroke_miter_limit: 100.0,
+        ..Default::default()
+    };
+    let mut typed = TextObject::point(Point::new(50.0, 50.0), "A", style);
+    typed.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &typed).ink_bounds().unwrap());
+    typed.xf = Affine::scale_non_uniform(3.0, 0.5);
+    let typed = Node::new(d.alloc_id(), NodeKind::Text(Box::new(typed)));
+    let path = corner(&mut d, 100.0);
+    let mut unpainted = corner(&mut d, 100.0);
+    unpainted.appearance.stroke_mut().unwrap().paint = Paint::None;
+
+    let mut scaled = instance_of(&mut d, "Scaled", path.clone(), Affine::scale(0.5));
+    scaled.scale_art_strokes(0.5);
+    let mut overridden = instance_of(&mut d, "Overridden", unpainted, Affine::IDENTITY);
+    overridden.extras_mut().symbol_overrides =
+        vec![vectorcraft_doc::SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+    let frame = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    let art = Node::group(d.alloc_id(), vec![Arc::new(frame), Arc::new(typed.clone())]);
+    let sliced = instance_of(&mut d, "Sliced", art, Affine::scale_non_uniform(4.0, 1.0));
+    d.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let mut inline = TextObject::point(Point::new(50.0, 50.0), "", CharStyle::default());
+    inline.runs[0] = TextRun::inline(InlineArt::new("Scaled"), CharStyle::default());
+    let inline = Node::new(d.alloc_id(), NodeKind::Text(Box::new(inline)));
+
+    let symbols = d.symbol_boxes();
+    let objects = [
+        ("path", path),
+        ("type", typed),
+        ("scaled strokes", scaled),
+        ("override", overridden),
+        ("9-slice scaling", sliced),
+        ("inline graphic", inline),
+    ];
+    let mut shared = SymbolReach::widened(None);
+    for (what, n) in &objects {
+        let (most, _) = SymbolReach::widened(None).past_bounds(&symbols, n);
+        assert_eq!(shared.past_bounds(&symbols, n).0, most, "{what}: art measured for another object gives the same reach");
+        let mut widened = 0;
+        for px in [0.05, 0.5, 1.0, 3.0, 40.0] {
+            let (reach, _) = SymbolReach::widened(Some(px)).past_bounds(&symbols, n);
+            assert!(reach <= most * px * (1.0 + 1e-9), "{what} at {px} points per pixel: {reach}, over {most} pixels");
+            widened += u32::from(reach > 0.0);
+        }
+        assert!(widened > 0, "{what}: some zoom draws the stroke wider");
+    }
+}
+
+/// Inline graphics are drawn four deep. Art measured where it was too deep is measured again for
+/// type that shows it less deep.
+#[test]
+fn art_too_deep_in_inline_graphics_is_measured_again_less_deep() {
+    let mut d = Document::new(100.0, 100.0);
+    let showing = |d: &mut Document, name: &str| {
+        let mut t = TextObject::point(Point::new(50.0, 50.0), "", CharStyle::default());
+        t.runs[0] = TextRun::inline(InlineArt::new(name), CharStyle::default());
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+    };
+    let mut art = corner(&mut d, 100.0);
+    for name in ["Fifth", "Fourth", "Third", "Second", "First"] {
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        art = showing(&mut d, name);
+    }
+    let (deep, less_deep) = (art, showing(&mut d, "Second"));
+    let symbols = d.symbol_boxes();
+    for px in [None, Some(1.0)] {
+        let mut shared = SymbolReach::widened(px);
+        assert_eq!(shared.past_bounds(&symbols, &deep).0, 0.0, "the corner is five graphics deep");
+        // A quarter of a pixel times the miter limit, and two pixels more.
+        assert_eq!(shared.past_bounds(&symbols, &less_deep).0, 27.0, "the corner is four graphics deep");
+    }
+}
+
+/// A renderer that measured objects measures them again when the symbol or the brush they draw gets
+/// a stroke whose miter reaches into the view. The objects stay the same.
+#[test]
+fn an_object_out_of_view_follows_its_symbol_and_brush() {
+    let _fonts = fonts_steady();
+    let opts = on_white();
+    let tile = Affine::translate((-40.0, -50.0));
+    let old = page(|d| {
+        let mut art = corner(d, 100.0);
+        art.appearance.stroke_mut().unwrap().join = LineJoin::Bevel;
+        instance_of(d, "Corner", art, Affine::IDENTITY)
+    });
+    let mut new = old.clone();
+    let mut art = Node::clone(&new.symbols[0].art);
+    art.appearance.stroke_mut().unwrap().join = LineJoin::Miter;
+    new.symbols[0].art = Arc::new(art);
+    let mut r = Renderer::new();
+    r.render(&old, TILE, TILE, tile, &opts);
+    let drawn = r.render(&new, TILE, TILE, tile, &opts);
+    assert!(drawn.pixel(8, 0)[0] < 230, "the new miter reaches pixel (8, 0): {:?}", drawn.pixel(8, 0));
+
+    let mut hairlines = vec![];
+    let mut d = page(|d| {
+        let mut n = corner(d, 4.0);
+        n.appearance.stroke_mut().unwrap().brush = Some("Hairline".into());
+        n
+    });
+    let mut r = Renderer::new();
+    for limit in [4.0, 400.0] {
+        let art = corner(&mut d, limit);
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Hairline".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
+        // The view is far from the path, and measures it to cull it.
+        r.render(&d, TILE, TILE, Affine::translate((-40.0, 200.0)), &opts);
+        let kept: Vec<f64> = r.geom.values().filter(|e| matches!(e.node.kind, NodeKind::Path { .. })).filter_map(|e| e.hairlines).collect();
+        assert_eq!(kept.len(), 1, "the path's reach is kept with its bounds");
+        hairlines.extend(kept);
+    }
+    // A quarter of a pixel times the miter limit, and two pixels more.
+    assert_eq!(hairlines, [3.0, 102.0]);
+}

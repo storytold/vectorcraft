@@ -97,7 +97,8 @@ pub(super) fn changed_pixels(
     } else {
         0.5
     };
-    match app.canvas.renderer.changed(shown, doc, opts).and(placed) {
+    let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
+    match app.canvas.renderer.changed_at(shown, doc, opts, px).and(placed) {
         vectorcraft_render::Changed::Nothing => Some(None),
         vectorcraft_render::Changed::Area(area) => match vectorcraft_render::view_pixels(area, view, w, h) {
             None => Some(None),

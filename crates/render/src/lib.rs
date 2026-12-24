@@ -107,11 +107,20 @@ impl InkPanReuse {
     }
 }
 
-/// Exact child culling bounds for one flat layer, in drawing order. An entry without
+/// Exact child culling bounds for one flat layer, in drawing order, each with the most that the
+/// child's strokes drawn wider can paint past them ([`MemberBox::hairlines`]). An entry without
 /// boxes remembers that the layer needs ordinary traversal.
 struct FlatLayerBounds {
     layer: std::sync::Weak<Node>,
-    children: Option<Arc<[Rect]>>,
+    children: Option<Arc<[(Rect, f64)]>>,
+}
+
+/// The cull bounds of a member of a wide layer, and the most that its strokes drawn wider at any
+/// zoom can paint past them, in output pixels ([`Renderer::hairlines_of`]).
+#[derive(Clone, Copy)]
+struct MemberBox {
+    bounds: Option<Rect>,
+    hairlines: f64,
 }
 
 /// The cull bounds of the members of a wide layer, in drawing order, as `layer` holds them. A
@@ -120,7 +129,7 @@ struct FlatLayerBounds {
 /// ([`Document::raster_ppi`]) they were measured at, and `stamp` the frame they were last used in.
 struct WideLayerBoxes {
     layer: Arc<Node>,
-    boxes: Arc<[Option<Option<Rect>>]>,
+    boxes: Arc<[Option<MemberBox>]>,
     raster_ppi: u64,
     stamp: u64,
 }
@@ -181,6 +190,17 @@ pub struct Renderer {
     /// keeps the art's allocation, so no other art can get its address, and does not keep the
     /// art's content.
     symbols: Vec<(String, std::sync::Weak<Node>)>,
+    /// The 9-slice guides and natural sizes of the symbols of that document, as it stores them:
+    /// they set the scales at which instances and inline graphics draw character strokes.
+    symbol_scales: [Option<vectorcraft_brush::serde_json::Value>; 2],
+    /// The reach of widened strokes measured in the documents at the addresses `reaches_of` (two
+    /// when an edit is measured), one entry for each zoom asked for, so that objects that show the
+    /// same symbol walk its art once (see [`Self::reach_past`]).
+    reaches: Vec<changed::SymbolReach>,
+    reaches_of: Vec<usize>,
+    /// How many times [`Self::reach_past`] has measured an object.
+    #[cfg(test)]
+    reaches_measured: usize,
     /// The plug-in revision ([`effects::plugin_revision`]) that `geom`, `fx_geom` and `fx_arts` were
     /// last checked against (see [`Self::check_plugins`]).
     plugin_revision: u64,

@@ -111,9 +111,12 @@ pub(crate) struct GeomEntry {
     pub(crate) path: Option<Arc<BezPath>>,
     /// The bits of the raster effects resolution ([`Document::raster_ppi`]) `bounds` was measured at.
     pub(crate) raster_ppi: u64,
-    /// The bits of a frame's points per output pixel and how far the strokes drawn wider at that
-    /// zoom can paint past `bounds` (`changed::widened_past_bounds`), once measured.
-    pub(crate) widened: Option<(u64, f64)>,
+    /// The most that strokes drawn wider at any zoom can paint past `bounds`, in output pixels, two
+    /// of them included (`Renderer::hairlines_of`), once measured.
+    pub(crate) hairlines: Option<f64>,
+    /// The bits of a frame's points per output pixel and `bounds` grown by what the strokes drawn
+    /// wider at that zoom paint past them (`Renderer::with_widened_strokes`), once measured.
+    pub(crate) widened: Option<(u64, Rect)>,
     pub(crate) stamp: u64,
 }
 

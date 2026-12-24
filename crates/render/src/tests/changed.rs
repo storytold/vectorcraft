@@ -532,7 +532,7 @@ fn long_path(sub: SubPath, rule: FillRule, stroke: f64) -> (Document, NodeId) {
 }
 
 /// `d` with anchor `i` of the first subpath of path `id` and its handles moved by `by`.
-fn move_anchor(d: &Document, id: NodeId, i: usize, by: Vec2) -> Document {
+pub(super) fn move_anchor(d: &Document, id: NodeId, i: usize, by: Vec2) -> Document {
     let mut d = d.clone();
     if let Some(NodeKind::Path { path, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
         let a = &mut path.subpaths[0].anchors[i];
@@ -989,7 +989,7 @@ fn an_edit_to_the_instance_symbol_editing_came_from_changes_nothing_on_screen() 
 }
 
 /// `doc` with each of `ids` moved by `by`.
-fn moved_by(doc: &Document, ids: &[NodeId], by: (f64, f64)) -> Document {
+pub(super) fn moved_by(doc: &Document, ids: &[NodeId], by: (f64, f64)) -> Document {
     let mut new = doc.clone();
     for &id in ids {
         new.node_mut(id).unwrap().transform(Affine::translate(by), false);

@@ -120,6 +120,11 @@ impl Renderer {
             wide_layers_dropped: 0,
             kept: PtrMap::default(),
             symbols: vec![],
+            symbol_scales: [None, None],
+            reaches: vec![],
+            reaches_of: vec![],
+            #[cfg(test)]
+            reaches_measured: 0,
             plugin_revision: 0,
             trim_key: 0,
             brush_library: None,
@@ -346,6 +351,7 @@ impl Renderer {
         let bitmap_source = source.as_deref().map(|doc| doc.symbol_boxes().quick());
         let prepared = proof::prepare(doc, opts, &mut self.proof_art);
         let doc: &Document = &prepared;
+        self.measure_reaches_in(&[doc]);
         let w = width.clamp(1, MAX_CONTEXT_SIDE) as u16;
         let h = height.clamp(1, MAX_CONTEXT_SIDE) as u16;
         // Raster filters (drop shadow, glows, blur) are rendered offscreen on this thread when the
@@ -649,6 +655,8 @@ impl Renderer {
     /// Drop stale bounds and paths, including old versions of edited nodes.
     fn sweep_node_geometry(&mut self) {
         let g = self.stamp;
+        // The document measured can be dropped before the next frame, and its address used again.
+        self.measure_reaches_in(&[]);
         // Swept however few the entries: each keeps its node alive, and an object dragged or
         // edited makes a new node (with its layer) in every frame. Kept until there were 1,024 of
         // them, a drag left up to that many old copies of the object alive, each with all its
