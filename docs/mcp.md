@@ -7014,7 +7014,7 @@ rules for these objects:
   is the level of `x:xmpmeta`; the packet wrapper is not indented. The indents and line ends apply at every depth of a
   structure, an array or a value with qualifiers, in place of the spaces and line ends it was read with. A text keeps its spaces, and an
   element inside a value keeps all the text in it when it holds both text and elements, has `xml:space="preserve"`, or
-  has a `parseType` other than `Resource`, such as an XML literal. An `xml:space` on the `rdf:Description` or an element
+  has an `rdf:parseType` other than `Resource`, such as an XML literal. An `xml:space` on the `rdf:Description` or an element
   around it is not kept and does not change this. `padding` is the number of whitespace characters to add
   before the wrapper's trailer, from 0 to 8,388,608, in lines of 100. Without it, or with 0, a writable packet gets 2,000,
   or as many as fit in 8 MiB, and a read-only packet gets none. `putXMP(meta)` writes the packet `meta.serialize()` gives.

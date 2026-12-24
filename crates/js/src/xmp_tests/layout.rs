@@ -332,6 +332,19 @@ fn spaces_that_belong_to_a_kept_value_stay() {
             "<ex:p rdf:parseType='Resource'> <ex:a xml:space='preserve'> <ex:b> <ex:c/> </ex:b></ex:a> <ex:d xml:space='default'> <ex:c/></ex:d></ex:p>",
             ">\n\t\t\t\t<ex:a xml:space=\"preserve\"> <ex:b> <ex:c/> </ex:b></ex:a>\n\t\t\t\t<ex:d xml:space=\"default\">\n\t\t\t\t\t<ex:c/>\n\t\t\t\t</ex:d>\n\t\t\t</ex:p>\n",
         ),
+        // A `parseType` counts without a prefix, and with one only in the RDF namespace, whatever the
+        // prefix is.
+        ("<ex:p parseType='Literal'> <ex:a>1</ex:a> </ex:p>", "> <ex:a>1</ex:a> </ex:p>\n"),
+        ("<ex:p rdf:parseType='Resource' xmlns:parseType='urn:p'> <ex:a>1</ex:a> </ex:p>", ">\n\t\t\t\t<ex:a>1</ex:a>\n\t\t\t</ex:p>\n"),
+        (
+            "<ex:p rdf:parseType='Resource' xmlns:o='urn:o' o:parseType='Literal'> <ex:a>1</ex:a> </ex:p>",
+            ">\n\t\t\t\t<ex:a>1</ex:a>\n\t\t\t</ex:p>\n",
+        ),
+        ("<ex:p xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#' r:parseType='Literal'> <ex:a>1</ex:a> </ex:p>", "> <ex:a>1</ex:a> </ex:p>\n"),
+        (
+            "<ex:p rdf:parseType='Resource'> <ex:a xmlns:rdf='urn:o' rdf:parseType='Literal'> <ex:b/> </ex:a> <ex:c rdf:parseType='Literal'> <ex:b/> </ex:c> </ex:p>",
+            ">\n\t\t\t\t<ex:a xmlns:rdf=\"urn:o\" rdf:parseType=\"Literal\">\n\t\t\t\t\t<ex:b/>\n\t\t\t\t</ex:a>\n\t\t\t\t<ex:c rdf:parseType=\"Literal\"> <ex:b/> </ex:c>\n\t\t\t</ex:p>\n",
+        ),
     ] {
         let packet = format!(
             "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:ex='http://example.com/ns/'>{value}</rdf:Description></rdf:RDF>"

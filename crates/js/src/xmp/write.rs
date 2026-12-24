@@ -4,14 +4,14 @@
 //! VectorCraft's own rules: the indents apply to the elements and the comments of a packet and not
 //! to its wrapper, padding goes between the last element and the wrapper's trailer, and a read-only
 //! packet has only the padding asked for. In a [`Value::Other`] an element that holds elements alone
-//! has each of them on a line. One that also holds text, or has an attribute [`keeps_blanks`] names, is
-//! written as it is kept, with all that is inside it.
+//! has each of them on a line. One that also holds text, or has an attribute
+//! [`RdfPrefixes::keeps_blanks`] names, is written as it is kept, with all that is inside it.
 
 use std::collections::HashSet;
 
 use super::alias::{Alias, AliasForm, Aliases};
 use super::{
-    MAX_ATTRS, MAX_BYTES, MAX_DEPTH, MAX_NODES, Meta, Out, PROPERTY_DEPTH, Prop, RDF, Registry, Value, WRAPPER_ID, X, XMP, XmpError, keeps_blanks,
+    MAX_ATTRS, MAX_BYTES, MAX_DEPTH, MAX_NODES, Meta, Out, PROPERTY_DEPTH, Prop, RDF, RdfPrefixes, Registry, Value, WRAPPER_ID, X, XMP, XmpError,
 };
 
 /// The most characters of an indent or a newline.
@@ -27,8 +27,9 @@ pub(crate) const DEFAULT_PADDING: usize = 2000;
 const PADDING_LINE: usize = 100;
 /// The level of the items of an array of simple values, the deepest outside a [`Value::Other`].
 const ITEM_LEVEL: usize = 5;
-/// The most bytes [`parents`] takes for a value, which holds at most [`MAX_NODES`] elements.
-pub(crate) const PARENTS_BYTES: usize = MAX_NODES;
+/// The most bytes [`parents`] takes for a value, which holds at most [`MAX_NODES`] elements and has at
+/// most [`MAX_ATTRS`] declarations in scope at one of them.
+pub(crate) const PARENTS_BYTES: usize = MAX_NODES + 128 * MAX_ATTRS;
 
 /// The whitespace before a packet's trailer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,41 +145,44 @@ fn tags(xml: &str) -> impl Iterator<Item = (&str, &str)> {
     xml.split('<').filter_map(|part| part.split_once('>'))
 }
 
-/// Does the start tag `tag` have an attribute [`keeps_blanks`] names? A kept attribute is in double
-/// quotes and escapes them.
-fn keeps_inside(tag: &str) -> bool {
+/// The names of the attributes in the start tag `tag` and their values, which stay escaped. A kept
+/// attribute is in double quotes and escapes them.
+fn attributes(tag: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut parts = tag.split('"');
-    while let (Some(name), Some(value)) = (parts.next(), parts.next()) {
-        if keeps_blanks(name.rsplit(' ').next().unwrap_or(name).trim_end_matches('='), value) {
-            return true;
-        }
-    }
-    false
+    std::iter::from_fn(move || {
+        let (name, value) = (parts.next()?, parts.next()?);
+        Some((name.rsplit(' ').next().unwrap_or(name).trim_end_matches('='), value))
+    })
 }
 
 /// For each element of `xml` that has an end tag, in the order of the start tags: does it hold
 /// elements alone, on lines of their own?
 fn parents(xml: &str) -> Vec<bool> {
-    struct Open {
+    struct Open<'a> {
         at: usize,
+        tag: &'a str,
         elements: bool,
         whole: bool,
     }
     let mut found = Vec::with_capacity(xml.matches("</").count());
     let mut open: Vec<Open> = Vec::new();
+    let mut rdf = RdfPrefixes::default();
     for (tag, text) in tags(xml) {
         if tag.starts_with('/') {
-            if let Some(closed) = open.pop()
-                && let Some(parent) = found.get_mut(closed.at)
-            {
-                *parent = closed.elements && !closed.whole;
+            if let Some(closed) = open.pop() {
+                rdf.leave(attributes(closed.tag));
+                if let Some(parent) = found.get_mut(closed.at) {
+                    *parent = closed.elements && !closed.whole;
+                }
             }
         } else {
             if let Some(around) = open.last_mut() {
                 around.elements = true;
             }
             if !tag.ends_with('/') {
-                open.push(Open { at: found.len(), elements: false, whole: keeps_inside(tag) });
+                rdf.enter(attributes(tag));
+                let whole = attributes(tag).any(|(name, value)| rdf.keeps_blanks(name, value));
+                open.push(Open { at: found.len(), tag, elements: false, whole });
                 found.push(false);
             }
         }
