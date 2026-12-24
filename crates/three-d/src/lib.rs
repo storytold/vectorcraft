@@ -27,7 +27,7 @@ pub use material::{Highlight, Material};
 mod caps;
 mod mesh;
 pub use mesh::{
-    Mesh, MeshPart, MeshProjection, MeshedSolid, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh, plane_meshed,
+    Mesh, MeshPart, MeshProjection, MeshedSolid, SurfaceMesh, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh, plane_meshed,
     revolve_mesh, revolve_mesh_projection, revolve_mesh_surface,
 };
 mod shadow;
@@ -1240,8 +1240,9 @@ fn keep_profile(
 /// each piece of its profile ([`along_profile`]) and the surface angle at each end of a step.
 type SurfaceLayout<'a> = (&'a [[f64; 2]], &'a dyn Fn(usize) -> [f64; 2]);
 
-/// Where the corners of the faces of Revolve's mesh lie on its side surface: the index of a face
-/// among the faces kept, and the surface point of each of its four corners, in order.
+/// Where the corners of the faces of the mesh of Revolve or Extrude & Bevel lie on its side
+/// unrolled: the index of a face among the faces kept, and the surface point of each of its four
+/// corners, in order.
 pub(crate) type SurfaceQuads = Vec<(usize, [Point; 4])>;
 
 /// Twice the signed area of the polygon `ring`.

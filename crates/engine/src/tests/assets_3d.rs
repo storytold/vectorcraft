@@ -377,6 +377,122 @@ fn export_3d_paints_graphics_mapped_onto_a_revolves_side_in_every_format() {
     assert!(g["meshes"].as_array().unwrap().iter().any(|m| !m["primitives"][0]["attributes"]["TEXCOORD_0"].is_null()));
 }
 
+/// A blue 100 × 100 square extruded 40 pt straight on, with the red 10 × 20 graphic "Mark" mapped
+/// onto its side `x` pt clockwise from its top's middle, collected as a 3D asset named "Box" in
+/// `format`.
+fn wrapped(format: &str, x: f64) -> (Session, u64) {
+    let (mut s, asset) = mapped(format);
+    let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0].0;
+    run(&mut s, "select.set", json!({"ids": [id]}));
+    let side = json!([{"symbol": "Mark", "face": "side", "x": x}]);
+    run(&mut s, "effect.setParams", json!({"index": 0, "params": {"depth": 40.0, "graphics": side}}));
+    (s, asset)
+}
+
+/// The meshes of the object of 3D asset `asset`.
+fn meshes_of(s: &Session, asset: u64) -> Vec<vectorcraft_render::effects::SolidMesh> {
+    let d = &s.doc().unwrap().doc;
+    vectorcraft_render::effects::three_d_meshes_in(Some(d), d.node(d.asset(asset).unwrap().nodes[0]).unwrap()).unwrap()
+}
+
+#[test]
+fn export_3d_paints_graphics_mapped_onto_an_extrudes_side_in_every_format() {
+    for (format, names) in [
+        ("usda", vec!["Box.usda", "Box-texture-1.png"]),
+        ("usdz", vec!["Box.usdz"]),
+        ("gltf", vec!["Box.gltf"]),
+        ("obj", vec!["Box.obj", "Box.mtl", "Box-texture-1.png"]),
+    ] {
+        let (mut s, _) = wrapped(format, 0.0);
+        let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+        assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), names, "{format}");
+    }
+    // The side unrolled is 400 pt around the outline by the 40 pt of the walls: 512 × 52 pixels,
+    // blue with the red graphic at its place around the outline, half way across the walls.
+    let scale: f64 = 512.0 / 400.0;
+    let middle = (20.0 * scale) as u32;
+    for x in [0.0, 100.0] {
+        let (mut s, asset) = wrapped("usda", x);
+        let parts = meshes_of(&s, asset);
+        let frame = parts[1].graphics.as_ref().unwrap().art_bounds().unwrap();
+        let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 512})));
+        let picture = &out[1].1;
+        assert_eq!(image::load_from_memory(picture).unwrap().to_rgba8().dimensions(), (512, (40.0 * scale).ceil() as u32));
+        let at = |x: f64| pixel(picture, ((x - frame.x0) * scale) as u32, middle);
+        assert!(is_red(at(x)) && is_blue(at(x - 20.0)) && is_blue(at(x + 20.0)), "{x}: {:?}", at(x));
+        let usda = String::from_utf8(out[0].1.clone()).unwrap();
+        assert_eq!((usda.matches("def Mesh").count(), usda.matches("UsdUVTexture").count()), (2, 1), "the caps and the side");
+    }
+    // An OBJ's texture coordinates stay inside the picture, and its material shows it.
+    let (mut s, _) = wrapped("obj", 0.0);
+    let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+    let obj = String::from_utf8(out[0].1.clone()).unwrap();
+    let vt: Vec<f64> = obj.lines().filter_map(|l| l.strip_prefix("vt ")).flat_map(|l| l.split(' ').map(|v| v.parse::<f64>().unwrap())).collect();
+    assert!(!vt.is_empty());
+    for v in &vt {
+        assert!((-1e-9..=1.0 + 1e-9).contains(v), "{v}");
+    }
+    assert!(String::from_utf8(out[1].1.clone()).unwrap().contains("map_Kd -clamp on Box-texture-1.png"));
+    // glTF embeds the picture, and USDZ stores it after the layer.
+    let (mut s, _) = wrapped("gltf", 0.0);
+    let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+    let g: Value = serde_json::from_slice(&out[0].1).unwrap();
+    assert_eq!((g["images"].as_array().map(Vec::len), g["meshes"].as_array().map(Vec::len)), (Some(1), Some(2)));
+    let (mut s, _) = wrapped("usdz", 0.0);
+    let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+    assert!(out[0].1.windows(4).any(|w| w == b"\x89PNG"));
+}
+
+/// The side of a solid with a gradient takes the average of its stops under the graphics it shows,
+/// and keeps the gradient when it shows none: each lies past the side, or its symbol is gone.
+#[test]
+fn a_side_takes_one_color_only_under_graphics_that_show_on_it() {
+    // The colors at the two ends of the top of the side's picture, away from the graphic.
+    let ends = |s: &Session, asset: u64| {
+        let parts = meshes_of(s, asset);
+        let side = parts.iter().position(|p| p.graphics.as_ref().is_some_and(|g| g.unrolled)).unwrap();
+        let (budget, reads) = (&mut TextureBudget::default(), &mut crate::cmd::fileio::TextureReads::default());
+        let made = crate::cmd::fileio::textures(&s.doc().unwrap().doc, &parts, 128, budget, reads).unwrap();
+        let picture = &made[side].as_ref().unwrap().png;
+        let (w, _) = image::load_from_memory(picture).unwrap().to_rgba8().dimensions();
+        [pixel(picture, 2, 1), pixel(picture, w - 3, 1)]
+    };
+    for ((mut s, asset), face) in [(wrapped("usda", 0.0), "side"), (revolved("usda", json!({}), 0.0), "front")] {
+        fill_with_gradient(&mut s, asset, red_to_blue());
+        let [a, b] = ends(&s, asset);
+        assert!(a == b && !is_red(a) && !is_blue(a), "{face}: {a:?} {b:?}");
+        let away = json!([{"symbol": "Mark", "face": face, "y": 5000.0}]);
+        run(&mut s, "effect.setParams", json!({"index": 0, "params": {"graphics": away}}));
+        let [a, b] = ends(&s, asset);
+        assert!(is_red(a) && is_blue(b), "{face}: {a:?} {b:?}");
+        let shown = json!([{"symbol": "Mark", "face": face}]);
+        run(&mut s, "effect.setParams", json!({"index": 0, "params": {"graphics": shown}}));
+        run(&mut s, "symbol.delete", json!({"name": "Mark"}));
+        let [a, b] = ends(&s, asset);
+        assert!(is_red(a) && is_blue(b), "{face}: {a:?} {b:?}");
+    }
+}
+
+/// The picture of the side counts its pixels before it is drawn, and one pixel too many refuses the
+/// export.
+#[test]
+fn the_texture_of_an_extrudes_side_counts_against_the_pixels_of_one_export() {
+    let (s, asset) = wrapped("gltf", 0.0);
+    let d = &s.doc().unwrap().doc;
+    let parts = meshes_of(&s, asset);
+    let make = |pixels: u64| {
+        let mut budget = TextureBudget { pixels, ..Default::default() };
+        let made = crate::cmd::fileio::textures(d, &parts, 512, &mut budget, &mut crate::cmd::fileio::TextureReads::default());
+        (made.map(|made| made.iter().map(Option::is_some).collect::<Vec<_>>()), budget.pixels)
+    };
+    let max = crate::cmd::fileio::MAX_TEXTURE_PIXELS;
+    let (made, picture) = make(0);
+    assert!(made == Ok(vec![false, true]) && picture > 0, "the caps have no picture");
+    assert_eq!(make(max - picture), (made, max));
+    let (refused, _) = make(max - picture + 1);
+    assert!(refused.unwrap_err().contains("textureSize"));
+}
+
 #[test]
 fn a_partial_revolve_keeps_its_cut_sides_plain_beside_its_textured_side() {
     let (mut s, asset) = revolved("usda", json!({"angle": 270.0}), 0.0);

@@ -29,7 +29,7 @@ use std::collections::HashMap;
 
 use craft_geom::{FillRule, PathData, Point, Rect};
 
-use crate::solid::{Attrs, Face3, Keep, extrude_faces, inflate_faces, plane_faces};
+use crate::solid::{Attrs, Face3, Keep, extrude_faces, extrude_surface_faces, inflate_faces, plane_faces};
 use crate::{Extrude, Facet, Inflate, Revolve, V3, View};
 
 /// Most steps the triangulation of one solid may take: a face's ears and bridges each test the
@@ -182,13 +182,16 @@ pub struct MeshedSolid {
     pub facets: Vec<Facet>,
     /// The faces before projection, or the error the mesh alone gives when there are too many.
     faces: Result<Vec<Face3>, String>,
+    /// Where the corners of the faces of Extrude & Bevel's side lie on it unrolled; empty for a
+    /// solid built without [`Extrude::map_surface`].
+    surface: crate::SurfaceQuads,
     projection: Option<MeshProjection>,
 }
 
 /// A solid with no facets and an empty mesh.
 impl Default for MeshedSolid {
     fn default() -> Self {
-        Self { facets: vec![], faces: Ok(vec![]), projection: None }
+        Self { facets: vec![], faces: Ok(vec![]), surface: vec![], projection: None }
     }
 }
 
@@ -196,6 +199,16 @@ impl MeshedSolid {
     /// The solid as a mesh. The faces are cut into triangles on each call.
     pub fn mesh(&self) -> Result<Mesh, String> {
         mesh(self.faces.as_ref().map_err(String::clone)?)
+    }
+
+    /// [`MeshedSolid::mesh`], with where each corner of each triangle of Extrude & Bevel's side lies
+    /// on the side unrolled ([`crate::SurfaceCell`]), as the effect places a graphic mapped onto the
+    /// side: one entry for each triangle, in order, `None` for a triangle of a cap or of a contour
+    /// other than the longest. The list is empty for a solid that lays out no side: one built
+    /// without [`Extrude::map_surface`] or with a depth of 0, and Inflate's.
+    pub fn mesh_surface(&self) -> Result<SurfaceMesh, String> {
+        let surface = Some(self.surface.as_slice()).filter(|s| !s.is_empty());
+        mesh_on(self.faces.as_ref().map_err(String::clone)?, surface)
     }
 
     /// The projection the solid's facets are drawn with, which takes its mesh's points to the page;
@@ -208,11 +221,9 @@ impl MeshedSolid {
 /// Extrude & Bevel's solid ([`crate::extrude`]) and its mesh ([`extrude_mesh`]) from one build. An
 /// error where [`crate::extrude`] gives one.
 pub fn extrude_meshed(path: &PathData, rule: FillRule, bounds: Rect, options: Extrude, view: View) -> Result<MeshedSolid, String> {
-    extrude_faces(path, rule, bounds, options, view, Keep::Both).map(|(facets, faces, projection)| MeshedSolid {
-        facets,
-        faces,
-        projection: projection.map(MeshProjection::of),
-    })
+    let mut surface = vec![];
+    let (facets, faces, projection) = extrude_surface_faces(path, rule, bounds, options, view, Keep::Both, Some(&mut surface))?;
+    Ok(MeshedSolid { facets, faces, surface, projection: projection.map(MeshProjection::of) })
 }
 
 /// Inflate's solids for several shapes of one object ([`crate::inflate_each`]) and their meshes
@@ -225,7 +236,7 @@ pub fn inflate_meshed(
     view: View,
 ) -> impl Iterator<Item = Result<MeshedSolid, String>> + use<> {
     inflate_faces(shapes, bounds, options, view, Keep::Both)
-        .map(|r| r.map(|(facets, faces, projection)| MeshedSolid { facets, faces, projection: projection.map(MeshProjection::of) }))
+        .map(|r| r.map(|(facets, faces, projection)| MeshedSolid { facets, faces, surface: vec![], projection: projection.map(MeshProjection::of) }))
 }
 
 /// Revolve's surface ([`crate::revolve`]) as a mesh. As the effect draws it, a sweep of less than
@@ -250,7 +261,7 @@ pub fn revolve_mesh_surface(path: &PathData, rule: FillRule, bounds: Rect, optio
 }
 
 /// A mesh with, for each of its triangles, the surface point of each corner, or `None`
-/// ([`revolve_mesh_surface`]).
+/// ([`revolve_mesh_surface`], [`MeshedSolid::mesh_surface`]).
 pub type SurfaceMesh = (Mesh, Vec<Option<[Point; 3]>>);
 
 /// The area-weighted normal of `contours` (Newell's method).

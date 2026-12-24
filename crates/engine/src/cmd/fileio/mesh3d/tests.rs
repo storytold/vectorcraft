@@ -390,6 +390,7 @@ fn texture_reads_keep_the_readers_used_last() {
             rotation: 0.0,
         }],
         center: craft_geom::Point::ZERO,
+        unrolled: false,
         art: vec![],
         opacity: 1.0,
         object: 1.0,

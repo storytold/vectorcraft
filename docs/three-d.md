@@ -706,7 +706,8 @@ The renderer's existing rendered-mode restrictions on mapped graphics, masks and
 also apply. Export 3D Object defaults to glTF for a newly collected object using a library surface. In every format
 the textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset:
 glTF embeds the textures, USDZ stores them after the layer, and USDA and OBJ write them beside the file as
-`<name>-texture-1.png`, `-texture-2.png` and so on.
+`<name>-texture-1.png`, `-texture-2.png` and so on. Graphics mapped onto such an object are left out of the file, with a
+warning: its surfaces show the material's own maps.
 
 - USDA and USDZ write each material as a `UsdPreviewSurface` with a `UsdUVTexture` for each map
   (<https://openusd.org/release/spec_usdpreviewsurface.html>). The normal map's strength is drawn into its picture, and
@@ -830,7 +831,8 @@ These rules are VectorCraft's own:
   part of the graphic that falls on it, shaded as the piece is, with the same cutting and seams as on Revolve; a
   piece of a stroke's face cut where it passes through a wall draws the part within its own outline. A graphic larger than the
   part of the side unrolled about X = 0 that does not reach its cut starts scaled to fit it. The blue handle sits on the graphic's center while that point is on a
-  piece the viewer sees, and dragging it moves the graphic over the visible part of the side.
+  piece the viewer sees, and dragging it moves the graphic over the visible part of the side. Export 3D Object writes
+  the side as a texture laid out the same way ([3D assets in mcp.md](mcp.md#3d-assets)).
 - The symbol's fills and strokes are drawn as filled areas, a stroke as its outline, and their gradients and
   patterns are placed with the graphic. Images, hidden objects,
   guides and clipping paths in the symbol are left out, and clipping groups draw their art unclipped. Instances

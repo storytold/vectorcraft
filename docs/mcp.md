@@ -19388,10 +19388,11 @@ end cap the paint of its rim. Transparent stops and a pattern's gaps are clear i
 VectorCraft's own rule. A gradient fitted to type fits its layout, and art inside a clipping path keeps the part of the
 gradient that the clipping path shows. A contour gradient, a gradient along or across a stroke, a freeform gradient on
 type or on art inside a clipping path, a gradient on art that a Transform, Free Distort or Warp effect changes before the
-3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's
-side that carries graphics are exported in one color, the average of the gradient's stops, or gray for a pattern. So is
-a pattern that the document does not have. A solid with a library surface has no texture of its gradient or pattern
-either: the surface's own base color replaces the paint, and a surface without one takes the paint's one color.
+3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's or
+an Extrude & Bevel's side that shows graphics are exported in one color, the average of the gradient's stops, or gray
+for a pattern. So is a pattern that the document does not have. A solid with a library surface has no texture of its
+gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
+one color.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
 texture of that face: the face's paint with its graphics drawn over it, flat and unlit, on a mesh of the face's own
 triangles with texture coordinates and a material that shows the texture. A face that is not opaque keeps its opacity
@@ -19411,7 +19412,12 @@ says so. Graphics on Revolve's side are a texture
 of the side unrolled as the canvas lays it out (around the axis, the angle times the distance from the axis; along the
 profile, its length), on a mesh of the side's triangles; its end caps and cut sides stay plain, and a full turn's
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
-with the longest profile. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
+with the longest profile. Graphics on Extrude & Bevel's side are a texture of its walls and bevels unrolled as the
+canvas lays them out ([three-d.md](three-d.md#graphics)), on a mesh of those walls' and bevels' triangles, whose material
+shows the texture from both sides, so on a hollow object the graphics also show on the inside. As on the canvas, they
+go once, around the longest contour of the solid with the longest outline; the walls of its holes and other contours,
+its caps and the other solids stay plain, or carry the graphics of their own caps. The texture of a side is as long as
+its outline, so a small graphic on a large object needs a larger `textureSize` there than on a cap. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
 and OBJ/MTL (<https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>).
 Library surfaces keep their supported PBR maps and UV transforms in all four formats, the pictures embedded, stored or
 beside the file as above ([three-d.md](three-d.md#material-library) lists what each format holds). glTF export is refused
@@ -19419,7 +19425,8 @@ when a surface whose alpha mode is Mask lies on art that is not opaque; OBJ, USD
 library surface every picture has a number of its own, `<name>-texture-2.png` and so on, the `map_d` pictures too. If both normal and
 height maps are present, the export keeps the normal map and omits the height map. Retain an original texture package to
 keep both maps. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
-picture, and leaves them out. The reply's `warnings` lists what an export changed or left out. The pictures of one
+picture, and leaves them out. Graphics mapped onto an object with a library surface are left out too: the surface
+shows its own maps. The reply's `warnings` lists what an export changed or left out. The pictures of one
 asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
 USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
 PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures

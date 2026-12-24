@@ -561,11 +561,21 @@ fn usda(stem: &str, scene: &Scene) -> String {
     u
 }
 
+/// Do the bounds of any path of `art`, a group of paths
+/// ([`vectorcraft_render::effects::mesh_graphics_art`]), overlap `face`?
+fn reaches(art: &Node, face: Rect) -> bool {
+    art.children().into_iter().flatten().filter_map(|n| n.path_data()?.bounds()).any(|b| {
+        let both = b.intersect(face);
+        both.width() > 0.0 && both.height() > 0.0
+    })
+}
+
 /// The pictures of the gradients and patterns of `parts` ([`SolidMesh::paint`]) and of the graphics
 /// on them ([`SolidMesh::graphics`]), one for each part in order (`None` for a part of one color
-/// whose graphics, if it has any, draw nothing): the part's paint with its graphics drawn over it,
-/// flat and unshaded ([`vectorcraft_render::effects::mesh_graphics_art`]), over the bounds of the
-/// art points of its corners, `size` pixels along the longer side. Parts with the same paint,
+/// whose graphics, if it has any, draw nothing, and for a part with a library surface): the part's
+/// paint with its graphics drawn over it, flat and unshaded
+/// ([`vectorcraft_render::effects::mesh_graphics_art`]), over the bounds of the art points of its
+/// corners, `size` pixels along the longer side. Parts with the same paint,
 /// opacities, bounds and graphics on their face, whose symbols were read alike, share one picture.
 /// `budget` counts what the pictures take, and every call of one export shares it
 /// ([`TextureBudget`]): an error when the graphics pass it, while a part with a gradient or pattern
@@ -583,7 +593,28 @@ pub(crate) fn textures<'a>(
     let mut drawn: Vec<Drawn> = vec![];
     let mut out = vec![];
     for part in parts {
-        let (g, paint) = (part.graphics.as_ref(), part.paint.as_ref().filter(|p| shows(doc, &p.paint)));
+        // A library surface shows its own maps in place of a picture.
+        if part.surface.is_some() {
+            if let Some(g) = &part.graphics {
+                budget.covered |= match vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, g), NodeId(0), g) {
+                    Ok(art) => art.zip(g.art_bounds()).is_some_and(|(art, face)| reaches(&art, face)),
+                    Err(_) => true,
+                };
+            }
+            out.push(None);
+            continue;
+        }
+        let (mut g, mut paint) = (part.graphics.as_ref(), part.paint.as_ref().filter(|p| shows(doc, &p.paint)));
+        // The picture of a side unrolled has no place for paint that lies in the art's plane: a side
+        // that shows graphics takes its one color under them, and one that shows none its paint.
+        if let (Some(on), true) = (g.filter(|g| g.unrolled), paint.is_some()) {
+            let art = vectorcraft_render::effects::mesh_graphics_art(reads.reader(doc, on), NodeId(0), on)?;
+            if art.zip(on.art_bounds()).is_some_and(|(art, side)| reaches(&art, side)) {
+                paint = None;
+            } else {
+                g = None;
+            }
+        }
         let frame = match (g, paint) {
             (Some(g), _) => texture_frame(g),
             (None, Some(p)) => paint_frame(p),
@@ -667,6 +698,8 @@ pub(crate) struct TextureBudget {
     pub painted: (u64, usize),
     /// A gradient or pattern went without a picture past the limits.
     pub plain: bool,
+    /// Graphics went without a picture on a part with a library surface, which shows its own maps.
+    pub covered: bool,
     /// No gradient or pattern without graphics gets a picture.
     pub colors_only: bool,
 }
