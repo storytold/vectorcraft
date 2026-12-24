@@ -170,7 +170,12 @@ pub(super) fn matching_face(
     let versions = db.versions(face).into_iter().skip(1).take(16);
     let styles =
         db.styles(&face.family).into_iter().filter(|s| !s.eq_ignore_ascii_case(&face.style)).take(64).filter_map(|s| db.face(&face.family, &s));
-    let measured = |f: Arc<vectorcraft_text::FontFace>| glyph_deviation(&f, text, o, vertical).map(|d| (d, f));
+    let measured = |f: Arc<vectorcraft_text::FontFace>| {
+        if db.is_document_face(f.id()) {
+            return None;
+        }
+        glyph_deviation(&f, text, o, vertical).map(|d| (d, f))
+    };
     closest_face(own.map(|d| (d, face.clone())), versions.filter_map(measured), styles.filter_map(measured))
 }
 
@@ -235,7 +240,7 @@ pub(crate) fn unify_radical(c: char) -> char {
 pub(super) struct FontInfo {
     pub(super) family: String,
     pub(super) style: String,
-    /// The installed face of its PostScript name.
+    /// The face of its name. Fonts that the PDF carries use only installed faces here.
     pub(super) face: Option<Arc<vectorcraft_text::FontFace>>,
 }
 

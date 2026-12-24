@@ -154,9 +154,12 @@
 //!   vector art as its geometry effects leave it, without shadows, glows or feathers, `U`, its
 //!   transparency, `0 0 Xd`, `6 () XW`), then the object itself on `%_` lines (its points painted
 //!   with nothing, or with its gradient fill; a group with its members) with its name and opacity
-//!   mask, then `1 (style) XW`. Type on the layers with fills, strokes or live effects of its own, or
-//!   linked to a graphic style, is written the same way: its outlines as the drawn look, then its
-//!   text object on `%_` lines. The styles are written in a non-printing block after the symbols
+//!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
+//!   or strokes, or a fill or stroke with an opacity or a blending mode of its own (in its filter's
+//!   blend filter), when their paint is solid colors and at most one gradient fill, which is shown.
+//!   Type on the layers with fills, strokes or live effects of its own, or linked to a graphic
+//!   style, is written the same way: its outlines as the drawn look, then its text object on `%_`
+//!   lines. The styles are written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter), the
 //!   Graphic Styles panel's first; the panel's order follows the palette (`%AI9_BeginArtStyleList`).
@@ -232,9 +235,10 @@
 //! object and every mesh on a large canvas as their drawn look, blends the reader wouldn't read back live
 //! and blends that make another number of steps at a large canvas's scale as their steps, other live objects (placed
 //! documents included) as their art, strokes a plain line can't draw and the object's art style doesn't hold
-//! as their filled outlines, several fills or strokes as a group of a path for each, freeform
+//! as their filled outlines, several fills or strokes, and a fill or stroke with an opacity or a
+//! blending mode of its own beside another, as a group of a path for each with its transparency, freeform
 //! gradient swatches, gradient swatches of more than 256 stops, swatches of patterns written as
-//! tiles and the placement of pattern swatches that move, turn or scale their pattern, the opacity and blending modes of single fills and strokes, opacity masks on
+//! tiles and the placement of pattern swatches that move, turn or scale their pattern, opacity masks on
 //! layers and opacity masks nested too deep, and, on objects written without an art style, live
 //! effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
 //! graphic styles on objects not written with them, brushes the reader wouldn't read back, and every
@@ -544,6 +548,7 @@ fn export_held_inner(
     }
     let library = w.variable_library() + &w.asset_collection();
     let first = to_art.transform_rect_bbox(board);
+    let symbols = doc.symbol_boxes();
     let art = match eps_page {
         // The reader aligns the private bounding box with the actual printed EPS page.
         Some(page) => (to_art * Affine::scale(1.0 / scale)).transform_rect_bbox(page.abs()),
@@ -551,7 +556,7 @@ fn export_held_inner(
             .layers
             .iter()
             .filter(|l| l.visible)
-            .filter_map(|l| l.visual_bounds())
+            .filter_map(|l| l.visual_bounds_with(&symbols))
             .map(|b| to_art.transform_rect_bbox(b))
             .filter(|b| b.is_finite())
             .reduce(|a, b| a.union(b))
