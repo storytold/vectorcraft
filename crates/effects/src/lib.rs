@@ -102,7 +102,7 @@ pub use live::{
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace};
-pub use placed::{draw_mask_art, effect_reach, place_from_file};
+pub use placed::{draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file};
 pub use placement::pinned_gradient_item;
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, has_raster_effects, item_effects_in, outset,

@@ -558,16 +558,14 @@ impl Scratch {
         art.and_then(|(art, _)| finish(self, art, failed_bakes.into_inner()))
     }
 
-    /// [`effects::draw_mask_art`] for `n` where the art is being converted, which `place` moves from
+    /// [`effects::draw_rendered_mask_art`] for `n` where the art is being converted, which `place` moves from
     /// its file's coordinates to the document's, with the effects around it. An enclosing group at 0%
     /// opacity hides `n`, and masks do not change a clipping region, so the masks stay as they are there.
     /// The masks of objects that miss `output` do too.
     /// The masks in a blend, envelope or repeat stay as they are too, for [`Self::live_art`] to draw in
     /// the copies that reach `output`, unless `live_members` or preparation, which keeps live objects.
     ///
-    /// Members in the masks with a 3D effect in Rendered mode give their image, as on the canvas, or
-    /// their shaded faces where `after`, the effects applied to `n` later, or those of an object in `n`
-    /// reshape masks: except Transform, they leave a mask with an image as it is.
+    /// `after` is the effects applied to `n` later.
     fn draw_mask_art(
         &self,
         n: &mut Node,
@@ -580,12 +578,8 @@ impl Scratch {
         if self.ancestor_opacity <= 0.0 || self.clipping {
             return true;
         }
-        let reshapes = |e: &Effect| e.visible && e.id != "distort.transform" && (effects::is_geometry(&e.id) || effects::is_pathfinder(&e.id));
-        let mut faces = after.iter().any(reshapes);
-        n.walk(&mut |c| faces |= c.appearance.effects.iter().any(reshapes));
         let draw = |n: &mut Node, left: &mut u64, shown: &dyn Fn(&[usize]) -> bool| {
-            let mut run = || effects::draw_mask_art(&self.doc, n, left, self.parent_knockout, shown);
-            if faces { run() } else { effects::drawing_three_d_members(false, run) }
+            effects::draw_rendered_mask_art(&self.doc, n, left, self.parent_knockout, after, shown)
         };
         let live_members = live_members || self.preparing;
         if live_members && output.is_none() {
@@ -3515,7 +3509,8 @@ mod tests {
 
     /// A rendered member of a group with a Transform in an opacity mask draws its image, as on the
     /// canvas. It draws its shaded faces under effects that leave a mask with an image as it is: those
-    /// of the placed document, or of an object in the art.
+    /// of the placed document, of the masked object, or of a group around it. An effect of another
+    /// object in the art does not reach the mask.
     #[test]
     fn rendered_members_in_a_mask_draw_their_image_unless_later_effects_reshape_the_mask() {
         use serde_json::json;
@@ -3531,23 +3526,36 @@ mod tests {
         group.appearance.effects.push(effect("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
         let mut art = black_square(&mut d, rect);
         art.extras_mut().mask = Some(Box::new(OpacityMask::new(group, true)));
-        let sc = Scratch::new(d, Default::default());
         let (moved, warp) = (effect("distort.transform", json!({"moveH": 10})), effect("warp.arc", json!({"bend": 40})));
         let mut warped = art.clone();
         warped.appearance.effects.push(warp.clone());
+        let mut other = black_square(&mut d, rect);
+        other.appearance.effects.push(warp.clone());
+        let beside = Node::group(d.alloc_id(), vec![Arc::new(art.clone()), Arc::new(other)]);
+        let mut around = Node::group(d.alloc_id(), vec![Arc::new(art.clone())]);
+        around.appearance.effects.push(warp.clone());
+        let sc = Scratch::new(d, Default::default());
 
         for (what, art, after, image) in [
             ("no later effect", &art, None, true),
             ("a Transform", &art, Some(moved), true),
             ("a Warp", &art, Some(warp), false),
             ("a Warp of the masked object", &warped, None, false),
+            ("a Warp of the group around it", &around, None, false),
+            ("a Warp of an object beside it", &beside, None, true),
         ] {
             let (mut n, mut left) = (art.clone(), 100_000);
 
             assert!(sc.draw_mask_art(&mut n, &mut left, false, None, after.as_slice(), &|_| ()), "{what}");
 
+            let mut mask = None;
+            n.walk(&mut |c| {
+                if let Some(m) = &c.extras().mask {
+                    mask = Some(m.art.clone());
+                }
+            });
             let (mut images, mut paths, mut effects) = (0, 0, 0);
-            n.extras().mask.as_ref().unwrap().art.walk(&mut |c| {
+            mask.unwrap().walk(&mut |c| {
                 images += usize::from(matches!(&c.kind, NodeKind::Image(_)));
                 paths += usize::from(matches!(&c.kind, NodeKind::Path { .. }));
                 effects += c.appearance.effects.len();

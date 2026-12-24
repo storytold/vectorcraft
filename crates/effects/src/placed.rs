@@ -88,13 +88,39 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 /// Settings › Rendered on the members of the groups that effects reshape give their image inside
 /// [`crate::drawing_three_d_members`], and their shaded faces outside it.
 pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knockout: bool, shown: &dyn Fn(&[usize]) -> bool) -> bool {
+    draw_masks(doc, n, left, parent_knockout, shown, None)
+}
+
+/// [`draw_mask_art`] where the 3D effects in Render Settings › Rendered in a mask give their image, as
+/// on the canvas ([`crate::drawing_three_d_members`]). They give their shaded faces where `after`, the
+/// effects applied to `n` later, or those of the masked object or of an object around it in `n` reshape
+/// the mask: except Transform, they leave a mask with an image as it is.
+pub fn draw_rendered_mask_art(
+    doc: &Document,
+    n: &mut Node,
+    left: &mut u64,
+    parent_knockout: bool,
+    after: &[Effect],
+    shown: &dyn Fn(&[usize]) -> bool,
+) -> bool {
+    draw_masks(doc, n, left, parent_knockout, shown, Some(reshapes_masks(after)))
+}
+
+/// Does a visible effect of `effects` reshape the paths in an opacity mask and leave a mask with an
+/// image as it is?
+fn reshapes_masks(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && e.id != "distort.transform" && (crate::is_geometry(&e.id) || crate::is_pathfinder(&e.id)))
+}
+
+/// [`draw_mask_art`] with the [`MaskOwner::faces`] of `n`.
+fn draw_masks(doc: &Document, n: &mut Node, left: &mut u64, parent_knockout: bool, shown: &dyn Fn(&[usize]) -> bool, faces: Option<bool>) -> bool {
     if !masks_change(n, Some(parent_knockout)) {
         return true;
     }
     let symbols = doc.symbol_boxes();
     let drawn = |n: &Node| drawn_instance(&symbols, n);
     let nodes = SymbolNodes::default();
-    let mut owner = MaskOwner { place: vec![], shown, left: Some(left), fits: true };
+    let mut owner = MaskOwner { place: vec![], shown, left: Some(left), fits: true, faces };
     crate::group::limiting_dropped_work(|| masks_as_art(doc, n, &drawn, &nodes, &mut owner, (0, Some(parent_knockout))));
     owner.fits
 }
@@ -109,12 +135,16 @@ struct MaskOwner<'a> {
     left: Option<&'a mut u64>,
     /// No mask has passed `left`, the symbol art limit or the limit of live evaluation yet.
     fits: bool,
+    /// Do the effects around the object reshape its mask, so that rendered 3D effects in the mask give
+    /// their shaded faces ([`draw_rendered_mask_art`])? With `None` they give what they give around the
+    /// call.
+    faces: Option<bool>,
 }
 
 impl MaskOwner<'_> {
     /// The root of art whose masks are all drawn.
     fn any() -> Self {
-        Self { place: vec![], shown: &|_| true, left: None, fits: true }
+        Self { place: vec![], shown: &|_| true, left: None, fits: true, faces: None }
     }
 }
 
@@ -182,6 +212,8 @@ fn masks_as_art(
     }
     let inside = mask_knockout(n, knockout);
     let shows = shows_through_mask(n, knockout);
+    let faces_around = owner.faces;
+    owner.faces = faces_around.map(|faces| faces || reshapes_masks(&n.appearance.effects));
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| shows && !m.disabled && (owner.shown)(&owner.place)) {
         if let Some(left) = owner.left.as_deref() {
             nodes.restart_with(*left);
@@ -189,9 +221,16 @@ fn masks_as_art(
         let available = nodes.left();
         let refusals = vectorcraft_doc::live::generation_refusals();
         let mut art = Node::group(NodeId(0), vec![mask.drawn_art()]);
-        if members_as_drawn(doc, &mut art, nodes, IN_MASK) {
-            members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
-            masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
+        let mut draw = || {
+            if members_as_drawn(doc, &mut art, nodes, IN_MASK) {
+                members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
+                masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
+            }
+        };
+        if owner.faces == Some(false) {
+            crate::drawing_three_d_members(false, draw)
+        } else {
+            draw()
         }
         let art = art.children_mut().and_then(Vec::pop);
         if let Some(left) = owner.left.as_deref_mut() {
@@ -220,6 +259,7 @@ fn masks_as_art(
             owner.place.pop();
         }
     }
+    owner.faces = faces_around;
 }
 
 /// The art `make` gives, with what `nodes` has left as its placement limit
