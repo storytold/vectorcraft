@@ -1443,7 +1443,8 @@ impl<'a> SymbolBoxes<'a> {
     /// reach these boxes do not keep, such as that of an instance with overrides. Symbols whose art
     /// holds instances can lie one inside the other, and each is measured again for every way down to
     /// it, so the measures of these that run inside another one stop after [`MAX_UNKEPT_REACHES`]:
-    /// `None` past that limit, and when [`Self::measure_art`] is `None`.
+    /// `None` past that limit, and when [`Self::measure_art`] is `None`. A symbol whose art holds no
+    /// instances does not count toward it, as its measure goes through that art and no other symbol's.
     pub fn measure_unkept_reach(&self, name: &str, measure: impl FnOnce(&Arc<Node>) -> f64) -> Option<f64> {
         if self.depth(name)? == 0 {
             return self.measure_art(name, measure);
