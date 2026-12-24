@@ -22,7 +22,8 @@
 //!   box in the order of their anchors, each from a new paragraph and without blank paragraphs at
 //!   its end ([`boxes`]). A text box anchored in hidden or deleted text or in a field's
 //!   instructions is left out with them; one in a group has no anchor of its own and is always
-//!   placed. A text box whose anchor can't be read is placed after those with one, with a warning.
+//!   placed. A text box whose anchor can't be read is placed after those with one, among those in a
+//!   group in the order the document lists them all, with a warning.
 //!   When the text boxes can't be read, the main text is placed without them. These rules are
 //!   VectorCraft's own.
 //! - Character formatting: the font (`sprmCRgFtc0`, named by the font table SttbfFfn), the size,

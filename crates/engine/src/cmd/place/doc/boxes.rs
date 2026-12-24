@@ -59,14 +59,16 @@ pub(super) fn show(boxes: &mut [Start], at: usize) -> bool {
 /// characters.
 pub(super) fn append(text: &mut Vec<Char>, wd: &[u8], table: &[u8], pieces: &[Piece], fib: &Fib, cmd: &str) -> Result<Option<Vec<Start>>> {
     let Some(boxes) = listed(table, pieces, fib, cmd) else { return Ok(None) };
+    if boxes.is_empty() {
+        return Ok(Some(vec![]));
+    }
     let total = boxes.iter().fold(u64::from(fib.ccp_text), |n, b| n + u64::from(b.cps.end - b.cps.start));
     if total > text::MAX_TEXT as u64 {
         return Err(too_long(cmd));
     }
     let anchors = anchors(text, table, fib, cmd);
-    let mut read = Vec::with_capacity(boxes.len());
-    for b in &boxes {
-        let Ok(chars) = main_text(wd, &clipped(pieces, &b.cps), b.cps.end - b.cps.start, cmd) else { return Ok(None) };
+    let mut ordered = Vec::with_capacity(boxes.len());
+    for b in boxes {
         // A shape that the list doesn't name has no anchor; one it names with none has one that can't
         // be read, and so does every shape without a list.
         let (anchor, unread) = match &anchors {
@@ -76,11 +78,17 @@ pub(super) fn append(text: &mut Vec<Char>, wd: &[u8], table: &[u8], pieces: &[Pi
             },
             None => (NO_ANCHOR, true),
         };
-        read.push((anchor, unread, chars));
+        ordered.push((anchor, unread, b.cps));
     }
-    read.sort_by_key(|(anchor, ..)| *anchor);
-    let mut out = Vec::with_capacity(read.len());
-    for (anchor, unread_anchor, chars) in read {
+    ordered.sort_by_key(|(anchor, ..)| *anchor);
+    // One text box is decoded at a time, so the text is the only copy of them all.
+    let before = text.len();
+    let mut out = Vec::with_capacity(ordered.len());
+    for (anchor, unread_anchor, cps) in ordered {
+        let Ok(chars) = main_text(wd, &clipped(pieces, &cps), cps.end - cps.start, cmd) else {
+            text.truncate(before);
+            return Ok(None);
+        };
         out.push(Start { at: text.len(), anchor, shown: anchor == NO_ANCHOR, unread_anchor });
         text.extend(chars);
     }
@@ -134,7 +142,8 @@ fn anchors(text: &[Char], table: &[u8], fib: &Fib, cmd: &str) -> Option<Vec<(u32
         cp = cp.saturating_add(ch.0.len_utf16() as u32);
     }
     let plc = match fib.part(table, PLC_SPA_MOM, cmd).ok()? {
-        Some(plc) if plc.len() > CP => plc,
+        // Any size but the one of a list with no entries, a single CP.
+        Some(plc) if plc.len() != CP => plc,
         // No list, or one with no entries.
         _ if places.is_empty() => return Some(vec![]),
         _ => return None,
