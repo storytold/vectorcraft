@@ -12,14 +12,14 @@ use kurbo::{BezPath, PathEl, Point};
 /// curve of no length where a reader takes a clip to `path` alone for something else. That is a
 /// straight horizontal or vertical path, or one so close to it that the page's coordinates can make
 /// it one, which a clip widens to a visible line, and a path of five elements, which can be a
-/// rectangle that clips nothing. A path whose own last subpath is one curve gets the added one too:
-/// [`read`] takes that away, and the path keeps its own. The added subpath is told by its form, which
-/// a transform keeps. It is about a point from a corner of the control box of `path` toward 0, so
-/// that a path a PDF can hold stays one.
+/// rectangle that clips nothing. A path whose own last subpath is one curve, cubic or quadratic (a PDF
+/// holds both as cubic ones), gets the added one too: [`read`] takes that away, and the path keeps its
+/// own. The added subpath is told by its form, which a transform keeps. It is about a point from a
+/// corner of the control box of `path` toward 0, so that a path a PDF can hold stays one.
 pub(crate) fn written(path: &BezPath) -> Cow<'_, BezPath> {
     let b = path.control_box();
     let flat = |low: f64, high: f64| high - low <= 0.01 + low.abs() * 1e-6;
-    let ends_in_a_curve = matches!(path.elements(), [_, .., PathEl::MoveTo(_), PathEl::CurveTo(..)]);
+    let ends_in_a_curve = matches!(path.elements(), [_, .., PathEl::MoveTo(_), PathEl::CurveTo(..) | PathEl::QuadTo(..)]);
     if !flat(b.x0, b.x1) && !flat(b.y0, b.y1) && path.elements().len() != 5 && !ends_in_a_curve {
         return Cow::Borrowed(path);
     }
@@ -31,7 +31,8 @@ pub(crate) fn written(path: &BezPath) -> Cow<'_, BezPath> {
     Cow::Owned(out)
 }
 
-/// The path that `clip` was written for ([`written`]).
+/// The path that `clip` was written for ([`written`]). A pair of clips from another program that ends
+/// in a curve of no length of its own reads the same, and its path comes back without that curve.
 fn read(clip: &BezPath) -> BezPath {
     match clip.elements() {
         [path @ .., PathEl::MoveTo(at), PathEl::CurveTo(a, b, c)] if !path.is_empty() && [a, b, c] == [at; 3] => BezPath::from_vec(path.to_vec()),
@@ -118,20 +119,28 @@ mod tests {
         let bent = line(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]);
         let level = line(&[(0.0, 5.0), (10.0, 5.0)]);
         let joined_ends = line(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]);
-        // A box and a subpath of no length of its own, past it or in it, as a line or as a curve.
-        let with_a_dot = |at: (f64, f64), curve: bool| {
+        // A box and a subpath of no length of its own, past it or in it, as a line or as a curve of
+        // either degree.
+        let with_a_dot = |at: Point, degree: usize| {
             let mut p = line(&[(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)]);
             p.move_to(at);
-            let end = if curve { PathEl::CurveTo(at.into(), at.into(), at.into()) } else { PathEl::LineTo(at.into()) };
-            p.push(end);
+            p.push([PathEl::LineTo(at), PathEl::QuadTo(at, at), PathEl::CurveTo(at, at, at)][degree - 1]);
             p
         };
-        let dots = [((30.0, 30.0), false), ((15.0, 15.0), false), ((30.0, 30.0), true), ((15.0, 15.0), true)];
+        let dots = [1, 2, 3].into_iter().flat_map(|degree| [30.0, 15.0].map(|v| with_a_dot(Point::new(v, v), degree)));
+        // The path as a PDF holds it, which has cubic curves only.
+        let in_a_pdf = |p: &BezPath| -> BezPath {
+            let cubic = |el: &PathEl| match *el {
+                PathEl::QuadTo(a, b) if a == b => PathEl::CurveTo(b, b, b),
+                el => el,
+            };
+            p.elements().iter().map(cubic).collect()
+        };
         // Level but for a rounding, which the page's coordinates lose.
         let nearly = [2, 5].map(|n| line(&[(0.0, 6e-15), (10.0, 0.0), (5.0, 0.0), (15.0, 0.0), (20.0, 0.0)][..n]));
         let skew = [1.0, 1.0, -1.0, -2.0, 50.0, 50.0];
         let turn = [0.6, 0.8, -0.8, 0.6, 7.0, 3.0];
-        for path in [bent, level, joined_ends].into_iter().chain(nearly).chain(dots.map(|(at, curve)| with_a_dot(at, curve))) {
+        for path in [bent, level, joined_ends].into_iter().chain(nearly).chain(dots) {
             let clip = written(&path);
             let b = clip.control_box();
             let on_page = |y: f64| (792.0 - y) as f32;
@@ -139,8 +148,8 @@ mod tests {
             // Also from a page that skews, turns or mirrors it.
             for t in [[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], skew, turn, [-1.0, 0.0, 0.0, 1.0, 9.0, 0.0]] {
                 let t = kurbo::Affine::new(t);
-                let clip = t * &*clip;
-                assert_eq!(pair(&clip, &clip, 0), Some(t * &path), "{path:?} by {t:?}");
+                let clip = t * in_a_pdf(&clip);
+                assert_eq!(pair(&clip, &clip, 0), Some(t * in_a_pdf(&path)), "{path:?} by {t:?}");
             }
         }
     }

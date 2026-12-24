@@ -292,13 +292,12 @@ fn metafiles_leave_an_unpainted_open_path_out_with_a_warning() {
             let r = run(s, "document.export", json!({"format": format}));
             r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains("open paths left without")))
         };
+        let held = |s: &mut Session| paths(doc(&reopened(s, &json!({"format": format}))));
         assert!(!warned(&mut s), "{format}: filled");
+        assert!(held(&mut s).iter().any(|(_, fill, _)| *fill), "{format}: filled with the setting off");
         set(&mut s, true);
         assert!(warned(&mut s), "{format}");
-        let mut o = Session::new();
-        let data = run(&mut s, "document.export", json!({"format": format}))["dataBase64"].clone();
-        run(&mut o, "document.open", json!({"name": format!("art.{format}"), "dataBase64": data}));
-        let found = paths(doc(&o));
+        let found = held(&mut s);
         let left_out = |(path, fill, stroke): &(PathData, bool, bool)| !fill && !stroke && !same_open_path(path, &want, false);
         assert!(found.iter().all(left_out), "{format}: {found:?}");
     }
