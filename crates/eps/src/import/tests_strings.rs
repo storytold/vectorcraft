@@ -1,7 +1,8 @@
 //! `token` on a string, `search` and `anchorsearch` (PLRM 3rd ed., pp. 702-703, 655 and 529) read
 //! their strings in place. The tests run them next to reference readers that copy the strings
 //! first, on the same operands in the same interpreter state: the operand stack, the error and the
-//! operations spent must agree.
+//! operations spent must agree. The operators that compare strings, look them up as keys or copy
+//! them count their bytes against the operation budget.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -30,7 +31,10 @@ fn token_by_copy(it: &mut Interp) -> Res {
         Obj::Str(s) => {
             let bytes = s.to_vec();
             let mut lex = Lexer::new(&bytes);
-            let Some(o) = lex.next()? else { return it.push(Obj::Bool(false)) };
+            let o = lex.next();
+            let read = if let Ok(Some(_)) = &o { bytes.len() - lex.data().len() } else { bytes.len() };
+            it.spend((read / 256) as u64)?;
+            let Some(o) = o? else { return it.push(Obj::Bool(false)) };
             let o = it.scanned(o, lex.immediate)?;
             let used = bytes.len() - lex.data().len();
             it.push_interval(Obj::Str(s), used, bytes.len() - used)?;
@@ -204,6 +208,148 @@ fn token_and_search_copy_no_string() {
         assert_eq!(it.op(op), Ok(()), "{src} {op:?}");
         assert_eq!(VALUES_COPIED.with(std::cell::Cell::get), 0, "{src} {op:?}");
         it.release();
+    }
+}
+
+/// The operations `op` takes from the budget on the operands `src` leaves.
+fn cost(src: &str, op: Op) -> u64 {
+    let mut it = after(src.as_bytes());
+    let left = it.ops_left();
+    assert_eq!(it.op(op), Ok(()), "{src} {op:?}");
+    let spent = left - it.ops_left();
+    it.release();
+    spent
+}
+
+/// Operators that compare a string, look one up as a key or go through one count its bytes, one
+/// operation for each 256, as `copy` and `search` do.
+#[test]
+fn operators_that_read_a_long_string_count_its_bytes() {
+    // 65,536 bytes: white space, then the digit 1.
+    let s = "/s 65536 string def s 65535 49 put";
+    let once = 65536 / 256;
+    for (operands, op, least) in [
+        ("s s", Op::Eq, 2 * once),
+        ("s dup length string copy s", Op::Eq, 2 * once),
+        ("s s", Op::Ne, 2 * once),
+        ("/x s", Op::Eq, once),
+        ("s /x", Op::Eq, once),
+        ("s s", Op::Gt, 2 * once),
+        ("s s", Op::Ge, 2 * once),
+        ("s s", Op::Lt, 2 * once),
+        ("s s", Op::Le, 2 * once),
+        ("1 dict s", Op::Known, once),
+        ("1 dict dup s 1 put s", Op::Get, once),
+        ("1 dict s 1", Op::Put, once),
+        ("1 dict s", Op::Undef, once),
+        ("mark s 1", Op::DictEnd, once),
+        ("s 1", Op::Def, once),
+        // These read the key in each dictionary of the stack too.
+        ("s 1 def s", Op::Load, 2 * once),
+        ("s 1", Op::Store, 2 * once),
+        ("s", Op::Where, 2 * once),
+        ("s", Op::Cvi, once),
+        ("s", Op::Cvr, once),
+        ("s 65536 string", Op::Cvs, once),
+        ("s cvx", Op::Exec, once),
+        ("s", Op::Token, once),
+        ("s 1 dict", Op::DefineFont, once),
+        ("s", Op::UndefineFont, once),
+        ("s 1 /Form", Op::DefineResource, once),
+        ("s /Form", Op::UndefineResource, once),
+        ("s /Form", Op::ResourceStatus, once),
+        ("s { pop } 8 string /Form", Op::ResourceForAll, once),
+        // The search for the mark goes through 65,536 operands.
+        ("mark 65536 { 0 } repeat", Op::SetUCacheParams, once),
+    ] {
+        let spent = cost(&format!("{s} {operands}"), op);
+        assert!(spent >= least, "{operands} {op:?}: {spent} operations, not {least}");
+    }
+}
+
+/// Reading a file's data, again after `resetfile` as well, counts its bytes, and so does a scan
+/// that finds nothing: an unterminated string (`token`), or no `cleartomark` (`eexec`).
+#[test]
+fn operators_that_read_a_long_file_count_its_bytes() {
+    let once = 65536 / 256;
+    let file = |last: char| format!("/s 65536 string def s 65535 {} put /f s /ReusableStreamDecode filter def", last as u32);
+    for (last, operands, op, least) in [
+        ('1', "f", Op::Token, once),
+        ('1', "f s", Op::ReadString, once),
+        ('1', "f s", Op::ReadHexString, once),
+        ('1', "f s", Op::ReadLine, once),
+        ('1', "f cvx", Op::Exec, once),
+        ('(', "s", Op::Token, once),
+        ('(', "f", Op::Token, once),
+        ('1', "f", Op::Eexec, 65536 / 64),
+    ] {
+        let src = format!("{} {operands}", file(last));
+        let mut it = after(src.as_bytes());
+        let left = it.ops_left();
+        let broken = last == '(' || op == Op::Eexec;
+        assert_eq!(it.op(op).is_err(), broken, "{last} {operands} {op:?}");
+        let spent = left - it.ops_left();
+        assert!(spent >= least, "{last} {operands} {op:?}: {spent} operations, not {least}");
+        it.release();
+    }
+}
+
+/// Copying a dictionary or an array, or going through its entries, counts one operation for each.
+#[test]
+fn operators_that_copy_a_large_dictionary_or_array_count_its_entries() {
+    let d = "/d 1000 dict def 0 1 999 { d exch dup put } for";
+    for (operands, op) in [
+        ("d 1 dict", Op::Copy),
+        ("d { pop pop exit }", Op::Forall),
+        ("d 10", Op::ScaleFont),
+        ("d matrix", Op::MakePattern),
+        ("1000 array", Op::Aload),
+    ] {
+        let spent = cost(&format!("{d} {operands}"), op);
+        assert!(spent >= 1000, "{operands} {op:?}: {spent} operations");
+    }
+}
+
+/// The charge is for long strings: comparing short ones, or using them as keys, costs what a
+/// number does.
+#[test]
+fn short_strings_cost_no_more_than_numbers() {
+    for (strings, numbers, op) in [
+        ("(abc) (abd)", "1 2", Op::Eq),
+        ("(abc) /abc", "1 2", Op::Ne),
+        ("(abc) (abd)", "1 2", Op::Gt),
+        ("1 dict (abc)", "1 dict 1", Op::Known),
+        ("1 dict (abc) 1", "1 dict 1 1", Op::Put),
+        ("(abc) 1", "1 1", Op::Def),
+        ("(abc) 1", "1 1", Op::Store),
+        ("(abc)", "1", Op::Where),
+    ] {
+        assert_eq!(cost(strings, op), cost(numbers, op), "{strings} {op:?}");
+    }
+}
+
+/// `eq` compares strings byte by byte, and a name with a string by its text.
+#[test]
+fn eq_compares_strings_by_their_bytes() {
+    let check = super::tests::check;
+    check("(abc) (abc) eq (abc) (abd) ne and (ab) (abc) ne and () () eq and");
+    check("/abc (abc) eq (abc) /abc eq and /abc (abd) ne and /abc /abc eq and");
+    check("(\\377) (\\377) eq (\\377) (\\376) ne and");
+    check("(\\377) cvn (\\377) eq");
+    check("(abc) 1 ne 1 1.0 eq and (1) 1 ne and");
+}
+
+/// A Type 3 font's glyph name is at most 127 bytes long (PLRM 3rd ed., appendix B, table B.1): a
+/// longer one in its `Encoding` is `.notdef`, and is not copied for each character shown.
+#[test]
+fn a_glyph_name_too_long_for_a_name_is_notdef() {
+    for (length, given) in [(127, 127), (128, ".notdef".len())] {
+        super::tests::check(&format!(
+            "8 dict begin /FontName /T3 def /FontType 3 def /FontMatrix [0.001 0 0 0.001 0 0] def /FontBBox [0 0 1000 1000] def\n\
+             /Encoding 256 array def 0 1 255 {{ Encoding exch /.notdef put }} for Encoding 1 {length} string cvn put\n\
+             /BuildGlyph {{ userdict /got 3 -1 roll put pop 600 0 setcharwidth }} def FontName currentdict end definefont pop\n\
+             /T3 findfont 50 scalefont setfont (\\001) stringwidth pop pop got length {given} eq"
+        ));
     }
 }
 

@@ -264,6 +264,7 @@ impl Interp<'_> {
             MakePattern => {
                 let m = self.pop_matrix()?;
                 let d = self.pop_dict()?;
+                self.spend_entries(&d)?;
                 let mut copy = d.borrow().clone();
                 copy.insert(Key::name("VCMatrix"), matrix_obj(self.g.ctm * m));
                 self.push(Obj::dict(copy))?;
@@ -293,6 +294,7 @@ impl Interp<'_> {
                 self.pop()?;
             }
             SetUCacheParams => {
+                self.spend_bytes(self.stack.len())?;
                 let at = self.stack.iter().rposition(|o| matches!(o, Obj::Mark)).ok_or(PsError::Ps("unmatchedmark", String::new()))?;
                 self.stack.truncate(at);
             }
@@ -318,6 +320,7 @@ impl Interp<'_> {
             }
             FindEncoding => {
                 self.pop()?;
+                self.alloc(256 * std::mem::size_of::<Obj>())?;
                 self.push(Obj::array(vec![Obj::name(".notdef"); 256]))?;
             }
             CurrentFlat => self.push(Obj::Real(1.0))?,
