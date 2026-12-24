@@ -242,6 +242,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("typedLists", "Typing a list marker such as 1. or * and then a space at the start of a paragraph makes the paragraph a list."),
     ("fontsFolder", "Fonts in this folder show in the font menus and can be used without being installed."),
     (
+        "loadDocumentFonts",
+        "A document that opens without some of its fonts uses the matching ones in the Fonts folder next to it while it is open; nothing is copied or installed.",
+    ),
+    (
         "overrideCharColor",
         "Applying a graphic style to type removes the characters' own fill or stroke where the style has one, so the style's paint shows.",
     ),

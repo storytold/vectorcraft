@@ -1116,7 +1116,8 @@ the suite) keep the agent to the folders you give it:
   is outside them; `error` then gives the reason without the path (for example `the folder can't be read`). The
   rows keep their `name`, `ids`, family, style and status, and the counts stay. `text.addFontFiles` gives
   `folder: null` when VectorCraft's Fonts folder is outside the read roots, and only the file name in `copied` and
-  `kept` `to` and in `skipped` `file` for a path outside them; the fonts are still copied.
+  `kept` `to` and in `skipped` `file` for a path outside them; the fonts are still copied. `text.documentFonts` and
+  `text.useDocumentFonts` give only the file name of a font file outside them.
 - `prefs.get`, `prefs.list`, `prefs.set` and `prefs.reset` show a folder preference outside the read roots
   (`fontsFolder`, `pluginsFolder`, `scratchPrimary`, `scratchSecondary`, `recoveryFolder`, `templatesFolder`) as
   `null`; an empty folder and the scratch disk choices `Startup` and `None` stay. In `prefs.get {}` and
@@ -2636,7 +2637,8 @@ lists every option with its default. If `decimals` would round a positive dimens
 (presentation attributes only; filters, masks, blend modes and embedded fonts left out, symbols as art, each with
 a warning). `embedFonts: true` embeds the fonts type uses as `@font-face` rules subset to the characters used; a
 font whose licence (OS/2 `fsType`) forbids subsetting is embedded whole, one that forbids embedding is left out
-with a warning. Type drawn in a font only the document carries (kept from an opened file and not installed) is
+with a warning. A font used from a document's own Fonts folder that can only be embedded whole is also left out with a
+warning when its file is outside the automation read roots. Type drawn in a font only the document carries (kept from an opened file and not installed) is
 written as outlines with a warning, since viewers can't find that font by name. With `embedFonts: true` it is
 written as type in an installed font is, with its font embedded, unless the font's license forbids embedding, the
 type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
@@ -3328,7 +3330,8 @@ its artwork; an artboard without a fill stays transparent. A blank page in a PDF
 placed. `clipboard.importPdf` takes every object of its editing data.
 
 What a PDF holds comes in as editable art: soft masks become opacity masks (an alpha mask as a white copy of its art;
-the backdrop colour gives Clip, an inverting transfer function Invert), transparency groups keep isolation and knockout,
+the backdrop colour gives Clip, an inverting transfer function Invert, and another one changes the colours of the mask's
+art, with a warning where that isn't exact), transparency groups keep isolation and knockout,
 tiling patterns become pattern swatches, patch and triangle mesh shadings become gradient meshes, and gradients keep
 their stop opacity and stop where the shading doesn't extend. Text becomes point type, one object per run of a line in
 the file's font (by name; fonts that aren't available are listed in `warnings` and show in the fallback font, a style
@@ -5158,7 +5161,8 @@ through `$`:
   `clipped`, `pageItems`, `groupItems`, `compoundPathItems` and `pathItems`, and a `CompoundPathItem`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItem/) has `pathItems`. `groupItems`
   (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItems/) and `compoundPathItems` have `length`, `[i]`,
-  `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`.
+  `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`,
+  and `groupItems.createFromFile(imageFile)` runs `file.place` with `link` false and `parent`, and returns the new group.
   `clipped` runs `layer.clippingMask.toggle`. `artboards` (https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/)
   has `length`, `[i]`, `index(key)`, `getByName(name)`, `add(artboardRect)` (runs `artboard.new` and returns
   the new artboard), `insert(artboardRect, index)` (runs `artboard.new`, then `artboard.reorder` when `index` is not
@@ -5198,7 +5202,16 @@ through `$`:
   layer's or group's contents, or of the current layer's for the document's collection, and `compoundPathItems.add()`
   makes an empty compound path in the same place
   (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItems/). In a Shaper group, `groupItems.add()`,
-  `compoundPathItems.add()` and `clipped = true` throw and change nothing. A path that `move` or `duplicate` puts into a
+  `compoundPathItems.add()` and `clipped = true` throw and change nothing.
+  `groupItems.createFromFile(imageFile)` takes a `File` and embeds its vector art as one group in the same place as
+  `groupItems.add()`. The art keeps the size and position `file.place` gives it by default: its own size, centered on
+  the first artboard (a CAD drawing is laid out on that artboard), with the first page of a multi-page file, clipped
+  to the page. An HP-GL plot brings in every page with art instead, unclipped and each in its own place (see HP-GL
+  import). The group is named after the file, the swatches, symbols, patterns and brushes the art uses join the
+  document, and warnings go to the Script Console. The selection, the current layer and isolation mode stay as they are.
+  The file, at most 256 MiB, must be one the script may read. A missing file, an image, a text file, a file whose first
+  page or artboard has no art or only hidden art, a hidden or locked layer or group, and a group that `file.place` refuses as `parent` (see Place) throw and change nothing.
+  The error for a page without art gives the import's warnings, such as an image that was left out. A path that `move` or `duplicate` puts into a
   compound path becomes one of its paths and gives up its own paint, as Make Compound Path leaves its paths. The
   compound path becomes pixel-aligned when the path was, or when the compound path it leaves was. A path moved
   into an already pixel-aligned compound path is snapped to the pixel grid. An empty
@@ -5223,9 +5236,9 @@ through `$`:
   the list. Reading an index past the last artboard gives `undefined` from `artboards[i]` and throws `Not found` from
   `artboards.index(i)`. `layers.index(n)` and `artboards.index(n)` on a collection whose document or layer is stale
   throw its stale error for any number, a negative or fractional one included, before `Not found`. A layer that was deleted throws `Stale layer`, and an artboard that was deleted throws
-  `Stale artboard`. `Layer.blendingMode`, `Layer.artworkKnockout` and `GroupItems.createFromFile` throw an
+  `Stale artboard`. `Layer.blendingMode` and `Layer.artworkKnockout` throw an
   error that says they are not available yet. `GroupItems.createFromFile` on a collection whose document, layer or
-  group was deleted throws `Stale page item` or `Stale document` first.
+  group was deleted throws `Stale page item` or `Stale document` before it looks at the file.
 - A document also has `showPerspectiveGrid()`, `hidePerspectiveGrid()`, `getPerspectiveActivePlane()`,
   `setActivePlane(gridPlane)` and `selectPerspectivePreset(gridType, presetName)`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Document/), and `app` has `getPresetSettings(preset)` and
@@ -6324,7 +6337,7 @@ change anything outside the documents: `script.*` except `script.check`, `plugin
 ([object filters in scripts](plugins.md#object-filters-in-scripts)), `prefs.*`, `actionSet.*`,
 `shortcutSet.*`, `help.*`, `print.*`, `library.*`, `importMatches.*`, `edit.undoGroup.*`, `file.recovery.*`,
 `stroke.widthProfile.*`, `proof.*` (Language packs), `history.*` (History panel bookmarks), saving, importing or deleting a preset, `text.addFontFiles`, `text.findFontFiles`,
-`text.rescanFonts`, `links.findFiles`, `file.place.queue`, `color.loadProfile`, `color.removeProfile`, `file.print`,
+`text.rescanFonts`, `text.useDocumentFonts`, `links.findFiles`, `file.place.queue`, `color.loadProfile`, `color.removeProfile`, `file.print`,
 `view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
 `view.separationsPreview`. It also cannot run
 `edit.clearHistory`: a run keeps each document's undo steps from before it and adds one. Calling one of these throws
@@ -10982,8 +10995,8 @@ library. Library styles keep placed gradients in unit-box
 space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
-Contour, Wet Ink and Fine Pen. Each is a solid fill (Ink Contour adds a 1 pt stroke) under one object
-effect that repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
+Contour, Wet Ink and Fine Pen. Each is a solid fill (Charcoal Shade adds a 6 pt stroke, Ink Contour a 2 pt one and Wet Ink
+an 8 pt one) under one object effect that repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
 `sketch.charcoal`, `brushStrokes.inkOutlines`, `brushStrokes.sumiE` and `sketch.graphicPen`, in that order. The
 colors and effect settings are VectorCraft's own. These are raster effects, so the document's raster effects
 resolution sets how fine they draw.
@@ -11286,6 +11299,10 @@ Its em box is its run's, whatever its scale: Character Alignment moves it with i
 the line's largest characters only when its run's size is), and Top-to-Top leading spaces its line by its run's
 em box (Roman leading by its run's leading). In right-to-left text it is a bidi neutral (U+FFFC): it takes the
 direction of the text around it and the line's reordering places it.
+Strokes and dashes in the art scale with the graphic: they have the symbol's own weights where the type draws the art
+at the size an instance of the symbol is placed at, and half of them at half that size. Strokes of symbol instances in
+the art keep their weights. The size and advance count strokes stretched with the art from the symbol's 20 × 20 pt
+square, so a thick stroke around art smaller than that reaches past the graphic's room in the line.
 The canvas draws the art inside the type's transparency (its opacity and blend mode apply). SVG keeps the text live
 (the text after a graphic is positioned after it) and writes each graphic as a `<use>` of the symbol's `<symbol>`
 def (or a copy of its art); type on a path with graphics is written as outlines. PDF draws the art as vector paths
@@ -11409,21 +11426,43 @@ stroke that effect takes its settings from (the topmost painted stroke). If the 
 leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
+The command also fails without changes when a blend, envelope or repeat makes too many objects to flatten and either
+shows or clips visible art that the command flattens. A hidden clipping path still clips, so a hidden one that clips such
+art makes the command fail too. Any other hidden one that makes too many objects stays live when the command keeps the
+object that holds it. One that clips also keeps its type then, while `textToOutlines` outlines the type in one that does
+not clip. With `strokesToOutlines` off, a visible one in the clipping path of a group or layer that the next rule leaves
+out for its 0% opacity also stays live with its type, unless a fill or stroke of a group or layer around it paints its
+region. Flattening a group leaves out the hidden art in it.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
-reported. The rule is the same when only an object inside a group is selected.
+reported, but not those in the opacity mask of an object that is at 0% opacity itself. The rule is the same when only
+an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
-repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
-and repeats make too many objects". The symbol art in the opacity masks of a placed file counts too, and so do the
-objects that effects such as Transform make in them, those that a later effect takes away again and the copies inside
-one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's own. In EPS, PDF
-and print output that flattens transparency, only the
-masks of objects in the exported area count. Where the placed file or a group around it has an effect that does more
-than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area,
-the masks of all its objects count. The same goes for the objects under such an effect inside the file. In a blend,
-envelope or repeat of the file, the masks of the copies and steps in the exported area count, or all of its masks when
-the placed file itself has an effect. The linked masks that an envelope bends always count with the art it makes.
+repeat that shows, or that clips visible art the command flattens, does not fit in it, the command fails without
+changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". The objects the command
+flattens take from the limit from back to front, each with the live clipping paths inside it, so art in front is the
+first that no longer fits. The live clipping paths of the clip groups and clipping layers around those objects come
+after all of them. Art that cannot show takes from a second limit of the same size instead, and so do the live clipping
+paths in it and those only around it: art at 0% opacity that knocks nothing out and, in EPS, PDF and print output, an
+object or a clip group in it that lies outside the exported area. Art that only a clipping path around it hides takes
+from the first limit. The live clipping path of a group or layer that shows no other art takes from the second limit and
+does not make the command fail; one that does not fit keeps its type when the command keeps the object that holds it. A
+hidden one takes nothing when all the other art there is hidden too. The symbol art in the opacity masks of a placed
+file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry effects and
+the objects that effects such as Transform make in the masks, those that a later effect takes away again and the copies
+inside one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's own. The mask
+of an object at 0% opacity does not count, unless that object is in a blend, envelope, repeat or compound shape, or in
+a group with effects or with a fill or stroke of its own (for the clipping path of a clip group, only an effect that
+changes shapes). In EPS, PDF and print output that flattens transparency, only the masks of objects in the
+exported area count. Where the placed file or a group around it has an effect that does more than change colors or
+move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area, the masks of all its
+objects count. The same goes for the objects under such an effect inside the file. In a blend, envelope or
+repeat of the file, the masks of the copies and steps in the exported area count, or all of its masks
+when the placed file itself has an effect. The linked masks that an envelope bends always count with
+the art it makes. When the art of the masks does not fit, the command fails without changes: "Flatten Transparency: the
+opacity masks in a placed file make too many objects", or with the first message for a mask on art in a blend, envelope
+or repeat.
 The Repeats that `textToOutlines` replaces with placed copies have their own limit
 of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
 expansion limit".
@@ -16192,6 +16231,11 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   It has an effect only while `fontPreview` is on, and Preferences dims
   its checkbox while previews are off. It is VectorCraft's own option. `prefs.set` refuses a value that is not a
   boolean.
+- `loadDocumentFonts` (off by default): Preferences › Type › Load fonts from the document's Fonts folder. On, a document
+  that opens without some of its fonts uses the exact matches in the `Fonts` folder next to it while it is open, as with
+  `document.open`'s `loadDocumentFonts` (see `text.useDocumentFonts`). New from Template uses the template's folder,
+  and recovery uses the recovered document's original folder. It is VectorCraft's own option. The web version does not
+  show it, because a document there has no folder next to it.
 - `hyphenationExceptions` (empty by default): Preferences › Hyphenation › Exceptions. A comma-separated list of words,
   matched without regard to case: a word with no hyphens is never hyphenated (`typography`), and a word with hyphens
   breaks only where they are (`hap-pen`). `prefs.set` pushes the list into the hyphenator and reflows open documents.
@@ -16859,6 +16903,11 @@ the object stays linked and its id is in `missing`, so check `missing`. Object �
 `version: 3` or older writes each placed document as a group of its art, sublayers included, or as an image of its saved
 preview when the file can't be read. `at` centres it, `rect` fits it, `replace`
 swaps the selected object (keeping its place and transform), `template` puts it on a new template layer.
+`parent`, a shown, unlocked layer or group, puts the art on top of that layer's or group's contents in every drawing
+mode. A Shaper group, a Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on
+Path group and a plug-in's generated art are refused as `parent`, and so are a group inside one of them or inside a
+graph, `parent` with `replace` or `template`, and an image that would go first in an ordinary group named
+`Image Trace`, which would make the group a tracing.
 When placed editable art names a font family it does not define as a composite font, and the document defines a
 composite font of that name, the placed type names its font another way so it does not take that composite font's look.
 When an installed font has the name, the type takes another spelling of it that still names the installed font, without its
@@ -17620,8 +17669,8 @@ where the rectangle is the only art. When Rasterize is on a fill or stroke, anot
 on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
 dark pixels before the document's color model and background are applied.
-When only Transform effects follow a path's or compound path's own Rasterize and they make copies without
-Random, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original.
+When only Transform effects follow a path's or compound path's own Rasterize and they make copies, with Random on
+or off, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original.
 Past that, or where the path is drawn through other art (for example, with a 3D effect or Vector Halftone),
 Rasterize makes one image of all the copies. Where each copy carries the image, Expand Appearance makes a group
 with the image in each place if Rasterize is the object's only visible raster effect and the image is within the
@@ -18275,7 +18324,8 @@ Draft #5804 adds a local, native-picker-only raster editor override when Use Sys
 `file.package {folder?, name?, copyLinks?, linksFolder?, relink?, copyFonts?, report?}` copies a saved document (an
 unsaved one is an error) into `folder/name` (default name `<document> Folder`): `<document>.vectorcraft`, its linked
 files in `Links/` (relinked: the packaged document points at the copies; the open one doesn't change), the fonts its
-type uses in `Fonts/` (fonts whose licence doesn't allow embedding are listed in `skippedFonts` instead) and
+type uses in `Fonts/` (fonts whose licence doesn't allow embedding are listed in `skippedFonts` instead, and so
+is a font used from a document's own Fonts folder when its file is outside the automation read roots) and
 `<document> Report.txt`. A placed `.vectorcraft` document is packaged with its own linked files and fonts, relinked to
 the copies (each file copied once); one that can't be read is copied as it is, and a cycle of placed documents or one
 past the nesting limit stops there, each with a line in `warnings` and the report. A `folder/name` where a packaged file
@@ -20795,7 +20845,8 @@ type in a clipping path, or on the clipping group or layer itself, reshape the t
 of characters, letters and bars together, and the effects stay live. The type's separated frame and strokes remain
 outside the clipping container's geometry effect bounds. Type in a live object that clips (a repeat) gives
 a path of the region the live object clips to, which takes its place; Create Outlines refuses it, leaving the type
-editable, when the geometry effects of type on a perspective plane that shapes that region cannot be applied in full.
+editable, when the geometry effects of type on a perspective plane that shapes that region cannot be applied in full,
+or when the live object makes too many objects, alone or together with the others the command outlines.
 Create Outlines also refuses the replacement if the layout omits a ruby reading from any text the replacement would consume.
 Clipping type without letters or bars given a region by geometry effects becomes an empty path, so what it clips stays
 hidden.
@@ -23505,6 +23556,33 @@ Copy only fonts you own or are licensed to install. `command.batch` returns befo
 `text.findFontFiles {}`. `vectorcraft-cli run` stops the search when its last step ends. The web build has no Fonts
 folder and no folder search.
 
+`text.useDocumentFonts {}` uses the fonts in the `Fonts` folder next to the document (and its subfolders) from where
+they are, in VectorCraft only, while a document that needs them is open. It takes the exact matches of the fonts the
+active document uses that aren't installed, copies and installs nothing, adds no undo step and doesn't mark the document
+as modified.
+
+- `text.useDocumentFonts {}` returns `{fonts: [{family, style, file, drawnFrom?}], notes, warning?}`.
+- `document.open {path, loadDocumentFonts: true}` loads the fonts as the document opens. It adds `documentFonts` to
+  the reply only when it loaded fonts and includes search notes in `warnings`. The `loadDocumentFonts` preference
+  supplies the option when it is omitted. The command skips a missing folder or one outside the automation read roots.
+- `text.documentFonts {}` returns `{fonts, looked}` with the same font rows. `looked` is true after a complete
+  search of the current `Fonts` folder, even if no fonts matched. It is false when there is no such folder.
+
+An installed font always comes first. Of several files with a font, the
+first by path is used, or the one with the version the type names. Two documents with the same file share it. Two
+different files of one font both stay loaded: type that names no
+version is drawn from the one loaded first, and `drawnFrom` and a note name that file. Closing the last document that
+needs a font releases it; saving the document in another folder doesn't. A damaged file, or one larger than 256 MB, is
+not loaded and is named in `notes` (in `warnings` of `document.open`), 10 files at most, with a count of the rest. At
+most 1000 fonts are looked for and 1 GB is read. The command checks the 10-second limit before each file read.
+Search notes report limits that were reached and the count of unreadable folder entries. Links are not followed, and
+folders more than 8 levels below the `Fonts` folder are skipped. The first 64 fonts of a collection file are looked at.
+A font file is checked against the automation read roots by its path and, once it is open, by its real path (on FreeBSD
+the path is looked up again, and with read roots a file it no longer leads to is refused); its fonts are read from that
+open file.
+Export, print, PDF and File › Package use these fonts as they use installed ones. Without a `Fonts` folder next to the
+document, as always on the web, `text.useDocumentFonts` is an error. These are VectorCraft's own rules.
+
 In the desktop app the Missing Fonts dialog (`ui.missingFontsDialog`) offers to download the missing fonts that the font
 list built into the app has under exactly the same family and style, or PostScript name, with their source and license,
 into the font store the Craft apps share. Looking the fonts up makes no request. Only the person using a Craft app turns
@@ -23981,12 +24059,29 @@ VectorCraft's own rule, and envelopes of type in saved files redraw by it.
 Everything inside bends with the envelope: images as a raster mesh warp (cut into pieces by Fidelity, each a clipped
 image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art,
 and with Distort Appearance the strokes of paths (as their filled outlines) and geometry effects; with it, Distort
-Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. Type's strokes (its characters'
+Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
+fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
+and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
+group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless
+Distort Pattern Fills bends a pattern fill of the path: Expand then gives the brushed stroke, still a stroke with its
+brush, as a path of its own over the clip group. An Outline Stroke effect on a clipping path or on its fill outlines
+the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own.
+There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
+transparency with `advanced.overprints` set to `simulate` keeps the tiles straight in the envelopes inside a symbol's
+art, for an instance that has geometry or raster effects on its fill or stroke and shows type with overprinting
+characters. An envelope around the instance bends its tiles in that print too.
+Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them
 as wide as they are, also in an envelope inside an envelope (#6644). Their geometry effects and an opacity mask on
 the type still bend, and Expand gives the bent outlines with the strokes on them, which Object › Expand or Outline
-Stroke outlines later. Before #6644, VectorCraft bent type's strokes too, so envelopes of stroked type made earlier
+Stroke outlines later. Type that is a clipping path clips to its bent letters. Visible type that is not inside
+another clipping path also keeps its paint there: its characters' fills paint behind the clipped art, their strokes
+over it, and its painted frame or path behind the letters, outside the clip. Expand gives such type with a stroke or a
+painted frame as a group of the clip group and that art. Hidden clipping type, and type whose clip group is in another
+clipping path inside the envelope, supplies only a clipping region: it paints none of that, and Expand adds no
+separate art for its fills, strokes or frame.
+Before #6644, VectorCraft bent type's strokes too, so envelopes of stroked type made earlier
 now draw their strokes at their own weight. A transformed envelope keeps its warp in its own
 frame (`kind.frame` in `document.inspect`; rotating a warp envelope turns the warp with it), and move and scale keep
 it square to the page.

@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use vectorcraft_engine::cmd::MeshExport;
+use vectorcraft_engine::cmd::documentfonts::DocumentFonts;
 use vectorcraft_engine::cmd::fileio::ScreenExport;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
@@ -123,12 +124,13 @@ fn export_with_crop(
     let own_title = fileio::has_own_title(&doc);
     let doc = fileio::titled_for_export(&doc, st.path.as_deref(), f.id).map_or(doc, std::sync::Arc::new);
     let uid = st.uid;
+    let document_fonts = st.document_fonts();
     let made_at = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
     let expanded = match checked {
         std::borrow::Cow::Borrowed(_) => None,
         std::borrow::Cow::Owned(options) => Some(options),
     };
-    let export = Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at };
+    let export = Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at, document_fonts };
     export_path(app, path, f, None, move |app, path| write_export(app, export, path))
 }
 
@@ -160,7 +162,8 @@ struct Export {
     selection: bool,
     params: Value,
     expanded: Option<Value>,
-    doc: std::sync::Arc<vectorcraft_doc::Document>,
+    doc: Arc<vectorcraft_doc::Document>,
+    document_fonts: Option<Arc<vectorcraft_engine::cmd::documentfonts::DocumentFonts>>,
     /// The stroke trimming setting when the export's document was captured.
     trim_inner_lobes: bool,
     /// Whether measuring the selection crop used an outline that kept its inner lobes.
@@ -174,7 +177,7 @@ struct Export {
 /// The rest of an [`export`] once its file is known: the questions about replacing files, then
 /// the write.
 fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Result<Value, String> {
-    let Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at } = export;
+    let Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at, document_fonts } = export;
     let params = &params;
     let mut again = params.clone();
     if let Some(o) = again.as_object_mut() {
@@ -251,6 +254,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let sidecars = encoded.as_ref().is_some_and(|enc| enc.files.len() > 1 || !enc.linked.is_empty() || !enc.maps.is_empty());
     let export_as_scope = app.export_as_scope;
     let work = move |write: Writer| {
+        let _document_fonts = document_fonts;
         progress::scope(&reporting, || {
             cancel::check().map_err(|e| e.to_string())?;
             let enc = match encoded {
@@ -909,6 +913,14 @@ impl Prepared {
         }
     }
 
+    /// Keep the document fonts alive until the caller releases its staging lock.
+    fn document_fonts(&self) -> Option<Arc<DocumentFonts>> {
+        match self {
+            Self::Screens(export) => export.document_fonts(),
+            Self::Meshes(export) => export.document_fonts(),
+        }
+    }
+
     /// Makes the files and keeps them in `files` → the export's reply.
     fn stage(self, files: &mut StagedFiles) -> Result<Value, String> {
         let keep = &mut |path: &str, bytes: &[u8]| files.push(path, bytes).map_err(EngineError::Other);
@@ -1047,12 +1059,15 @@ fn write_prepared(
     let hidden_error = to.hidden.as_ref().map(|_| to.folder.clone());
     let work = move |write: Writer| {
         progress::scope(&reporting, || {
+            // Drop the font holder after releasing the staging lock.
+            let _document_fonts;
             let mut prepared = prepared.lock().unwrap_or_else(PoisonError::into_inner);
             let replaced = prepared.export.as_ref().map(|export| export.replaced(rules.check())).unwrap_or_default();
             if !replaced.is_empty() {
                 return Ok(json!({ "replaces": replaced }));
             }
             if let Some(export) = prepared.export.take() {
+                _document_fonts = export.document_fonts();
                 prepared.reply = Some(export.stage(&mut prepared.files)?);
             }
             // Encoding can create parents or outlive a change to directory aliases.
@@ -1353,10 +1368,14 @@ impl JointAssets {
             Some(progress),
             move |_write| {
                 progress::scope(&reporting, || {
+                    // Drop the font holders after releasing the staging lock.
+                    let _mesh_fonts;
+                    let _document_fonts;
                     let mut state = prepared.lock().unwrap_or_else(PoisonError::into_inner);
                     let batch = state.as_mut().ok_or("nothing to export")?;
                     batch.check_cancel()?;
                     if let Some(export) = batch.mesh_export.take() {
+                        _mesh_fonts = export.document_fonts();
                         batch.mesh_notes = notes_of(&Prepared::Meshes(export).stage(&mut batch.files)?);
                         batch.mesh_files = batch.files.entries.len();
                     }
@@ -1375,6 +1394,7 @@ impl JointAssets {
                     // Encoding makes the folder.
                     batch.check_cancel()?;
                     if let Some(export) = batch.export.take() {
+                        _document_fonts = export.document_fonts();
                         batch.reply = Prepared::Screens(Box::new(export)).stage(&mut batch.files)?;
                         prepend_notes(&mut batch.reply, batch.mesh_notes.clone());
                     }

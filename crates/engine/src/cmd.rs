@@ -34,6 +34,7 @@ pub(crate) mod distortcmds;
 mod docinfo;
 mod docmenu;
 pub(crate) mod docsetup;
+pub mod documentfonts;
 mod draw2;
 mod edit;
 pub(crate) mod effectcmd;
@@ -376,6 +377,12 @@ macro_rules! cmd {
 }
 pub(crate) use cmd;
 
+/// Whether command `id` changes the fonts available and lays the type of the open documents out
+/// again as it runs, so that a selected range of text can be lost.
+pub(crate) fn changes_fonts(id: &str) -> bool {
+    matches!(id, "text.rescanFonts" | "text.addFontFiles" | "text.useDocumentFonts")
+}
+
 pub fn command_specs() -> &'static [CommandSpec] {
     static SPECS: std::sync::OnceLock<Vec<CommandSpec>> = std::sync::OnceLock::new();
     SPECS.get_or_init(|| {
@@ -434,6 +441,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(kinsokusets::specs());
         v.extend(mojikumi_sets::specs());
         v.extend(fontfiles::specs());
+        v.extend(documentfonts::specs());
         v.extend(help::specs());
         v.extend(toast::specs());
         v.extend(threads::specs());
