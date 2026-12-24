@@ -2180,7 +2180,7 @@ pub(crate) fn flatten_document_noting_undecoded(
     pages: Option<&[Rect]>,
 ) -> Result<(Option<Document>, OutputNotes)> {
     let expanded = expand_transparent_tile_images(doc, o)?;
-    let mut notes = OutputNotes::default();
+    let mut notes = OutputNotes { expanded: expanded.is_some(), ..OutputNotes::default() };
     let flat = flatten_expanded_with(expanded.as_ref().unwrap_or(doc), o, &mut notes, None, pages)?;
     Ok((flat.or(expanded), notes))
 }
@@ -2204,6 +2204,9 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
 pub(crate) struct OutputNotes {
     /// Transparent art was flattened, not only type, strokes or overprints changed.
     pub(crate) flattened: bool,
+    /// Pattern fills were expanded for the images in their tiles, which
+    /// [`flatten_document_noting_undecoded`] does.
+    pub(crate) expanded: bool,
     /// A gradient or mesh went into an image.
     pub(crate) gradients: bool,
     /// The outline of an opaque image can cover gaps in its art.

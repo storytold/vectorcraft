@@ -122,11 +122,13 @@ pub(crate) fn prepare_noting(
     // bounds, which flattening can change: a damaged image is then checked again on the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
     let (flat, output_notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
-    // See-through images over bare paper are not flattened.
+    // See-through images over bare paper are not flattened, and neither is a pattern fill that is
+    // not expanded when nothing else is flattened.
     output.images_flattened = postscript.is_some()
-        && (has_transparent_tile_images(&printed, &o)
+        && (output_notes.expanded
             || (output_notes.flattened
-                && (printed.layers.iter().any(|l| o.draws_see_through_image(l))
+                && (has_transparent_tile_images(&printed, &o)
+                    || printed.layers.iter().any(|l| o.draws_see_through_image(l))
                     || placed_art_shows_transparency(&printed, &o)
                     || symbol_art_shows_transparency(&printed, &o)
                     || brush_art_shows_transparency(&printed, &o))));

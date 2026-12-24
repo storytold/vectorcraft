@@ -570,6 +570,41 @@ fn a_postscript_job_says_when_a_see_through_image_is_flattened() {
     }
 }
 
+/// A PostScript job reports a flattened image for a pattern fill whose tile image is see-through
+/// only when the fill is expanded. A scaled fill whose tile also holds a symbol instance is not.
+#[test]
+fn a_postscript_job_reports_pattern_tile_images_only_when_the_fill_is_expanded() {
+    use crate::cmd::printadvanced::{PreparedNotes, prepare_noting};
+    use vectorcraft_doc::{Node, NodeId, NodeKind};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let tile = vectorcraft_format::base64_encode(&red_png(32, 32, |_| 100));
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="200" viewBox="0 0 400 200"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="32" height="32"><image width="32" height="32" xlink:href="data:image/png;base64,{tile}"/></pattern></defs><rect x="32" y="32" width="128" height="96" fill="url(#p)"/></svg>"##
+    );
+    for (symbol, reported) in [(false, true), (true, false)] {
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "p.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut shape = None;
+        doc.walk(|n| {
+            if matches!(n.appearance.fill_paint(), vectorcraft_color::Paint::Pattern { .. }) {
+                shape = Some(n.id);
+            }
+        });
+        let shape = doc.node_mut(shape.expect("the filled shape")).unwrap();
+        let vectorcraft_color::Paint::Pattern { pattern, .. } = shape.appearance.fill_paint() else { panic!("the pattern fill") };
+        shape.appearance.set_fill(vectorcraft_color::Paint::Pattern { pattern, xf: kurbo::Affine::scale(2.0) });
+        if symbol {
+            let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
+            doc.patterns[0].art.push(std::sync::Arc::new(instance));
+        }
+        let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+        let mut notes = PreparedNotes::default();
+        prepare_noting("file.print", doc, &set, &[], false, Some(vectorcraft_eps::Level::Three), &mut notes).unwrap();
+        assert_eq!(notes.images_flattened, reported, "symbol {symbol}");
+    }
+}
+
 /// Where a fading image reaches past the art under it, it fades into the white paper, also with a
 /// preset that has Anti-alias off.
 #[test]
