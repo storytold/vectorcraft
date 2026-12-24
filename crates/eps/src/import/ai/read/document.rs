@@ -1775,7 +1775,7 @@ impl<'a> Reader<'a> {
             .iter()
             .filter_map(|(style, st)| {
                 let Some(crate::import::ai::style::StyleItem::Pattern { name, matrix, controls }) = &st.simple_pattern else { return None };
-                let paint = super::ops::style_pattern(name, *matrix, controls, &self.pattern_tiles, &self.v7_patterns, &self.global_names, art)?;
+                let paint = super::ops::carried_pattern(name, *matrix, controls, &self.pattern_tiles, &self.v7_patterns, &self.global_names, art)?;
                 Some((style.clone(), paint))
             })
             .chain(type_colors)

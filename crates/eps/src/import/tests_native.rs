@@ -5420,6 +5420,38 @@ fn type_painted_with_a_pattern_in_a_symbol_has_it_in_the_symbols_space() {
     near(corners(notes[0]), Point::new(-8136.5, 100.0 - 8229.5));
 }
 
+/// Whether the pattern of type's art style places is told at the type's size on the page: a matrix
+/// too small to be inverted at the art's size keeps the pattern in a Large Canvas copy, which comes
+/// in ten times as large, as a path's pattern fill does, and gives the color of the paint without it.
+#[test]
+fn a_tiny_pattern_of_type_places_at_the_size_of_the_page() {
+    use vectorcraft_color::Paint;
+    let dots = "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 4 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
+    let tiny = "(Dots) 0 0 1 1 0 0 0 0 0 [0.0000005 0 0 0.0000005 0 0] p";
+    let styles = format!(
+        "%AI9_BeginArtStyles\n/KnownStyle :\n(Anon 1) /Name ,\n/SimpleStyle :\n0 O\n{tiny}\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n"
+    );
+    let style = "/1 8.0 /53 << /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >>";
+    let frame = "<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 8200 8180 ] >> >> >>".to_string();
+    let doc = document_of(&[frame], &[story("Tag\\r", &[0], "/0 0", style)]);
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0));
+    let art = native_with_text(&format!("{dots}{styles}{layers}"), &doc);
+    let fill = |art: &str| {
+        let (d, notes) = crate::ai_alone(&private(art)).unwrap();
+        let texts = text_of(&d.layers[1]);
+        assert_eq!(texts.len(), 1, "{notes:?}");
+        (texts[0].xf, texts[0].runs[0].style.fill.clone())
+    };
+    let (_, plain) = fill(&art);
+    assert!(matches!(plain, Paint::Solid { .. }), "{plain:?}");
+    let large = art.replacen("%AI5_NumLayers", "%AI24_LargeCanvasScale: 10\n%AI5_NumLayers", 1);
+    let (xf, paint) = fill(&large);
+    let Paint::Pattern { pattern, xf: placed } = paint else { panic!("not the pattern: {paint:?}") };
+    assert_eq!(pattern, "Dots");
+    let area = (xf * placed).determinant().abs();
+    assert!((area / 25e-12 - 1.0).abs() < 1e-6, "{area}");
+}
+
 #[test]
 fn type_set_in_a_spot_ink_takes_it_from_the_art_style_its_paint_names() {
     // GUARDS: type set in a spot ink or a global process colour came in as a process colour, so it

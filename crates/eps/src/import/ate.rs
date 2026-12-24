@@ -990,7 +990,8 @@ impl Texts {
                 let c = char_style(
                     &self.character_style(Some(sheet), MAX_SHEETS_BASED_ON),
                     scale * own_scales.get(name).copied().unwrap_or(1.0),
-                    Affine::IDENTITY,
+                    // A pattern places here when it does in a run: at the size of the page.
+                    Affine::scale(scale),
                 );
                 let values = serde_json::to_value(&c).ok()?;
                 let mut attrs = serde_json::Map::new();
@@ -2398,8 +2399,8 @@ impl Story {
         let scale = scale * art_scale(to_doc);
         // Patterns, placed in art space, go where the type's own place goes, onto the document or
         // into a symbol's space (`to_doc`), wherever the type's text space is (`xf`'s determinant is
-        // 1, or -1 when it mirrors, so it can be inverted; a pattern that still doesn't map to finite
-        // numbers keeps its colour, see `char_style`).
+        // 1, or -1 when it mirrors, so it can be inverted; type whose pattern doesn't place there
+        // keeps its colour, see `char_style`).
         let to_text = xf.inverse() * to_doc;
         let chars: Vec<char> = text.chars().collect();
         let mut runs = vec![];
@@ -2701,6 +2702,11 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
     }
 }
 
+/// Does a pattern's tile place by `xf`: a transform of finite numbers that can be inverted?
+pub(super) fn pattern_places(xf: &Affine) -> bool {
+    xf.determinant().abs() >= 1e-12 && xf.is_finite()
+}
+
 /// The character style of character attributes `s`: its font from the fonts the app has (the
 /// installed copy its font record names, [`DocFont::font`]), its lengths (size, leading, baseline
 /// shift, stroke width) scaled by `scale`, its patterns placed in the type's text space by
@@ -2710,8 +2716,9 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         s.font.clone().unwrap_or_else(|| (CharStyle::default().font_family, "Regular".to_string(), None, None));
     // A fill or stroke that is on takes its style's paint in place of its colour.
     let paint = |color: Option<Color>, styled: &Option<Paint>| match (color, styled) {
-        // A pattern that can't be placed (the type's text space out of range) keeps the colour.
-        (Some(_), Some(Paint::Pattern { pattern, xf })) if (to_text * *xf).is_finite() => {
+        // A pattern that can't be placed (its matrix can't be inverted at the type's size on the
+        // page, or the type's text space is out of range) keeps the colour.
+        (Some(_), Some(Paint::Pattern { pattern, xf })) if pattern_places(&(to_text * *xf)) => {
             Paint::Pattern { pattern: pattern.clone(), xf: to_text * *xf }
         }
         (Some(_), Some(linked @ Paint::Solid { swatch: Some(_), .. })) => linked.clone(),
@@ -3634,8 +3641,32 @@ mod tests {
         }
         // A text space the pattern can't be placed in keeps the colour.
         let run = read(format!("/6 << /53 {} >>", black("/5 (Anon 1)")).as_bytes()).unwrap();
-        for to_text in [Affine::new([1e308, 0.0, 0.0, 1e308, 0.0, 0.0]), Affine::new([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0])] {
+        for to_text in [
+            Affine::new([1e308, 0.0, 0.0, 1e308, 0.0, 0.0]),
+            Affine::new([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            Affine::new([5e-7, 0.0, 0.0, 5e-7, 0.0, 0.0]),
+        ] {
             assert_eq!(char_style(&texts.style(Some(&run)), 1.0, to_text).fill, black_paint.clone(), "{to_text:?}");
+        }
+    }
+
+    /// A named character style leaves out a fill that is a pattern, which it has no place for. Whether
+    /// the pattern places is told at the size of the page, as for a run: one too small for the art's
+    /// size is a pattern on a page ten times as large, and the color of the fill without it.
+    #[test]
+    fn a_named_styles_tiny_pattern_is_told_at_the_size_of_the_page() {
+        let tiny = Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(5e-7) };
+        let sheet = "/0 (Dotted) /6 << /1 8 /53 << /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >> >>";
+        let texts = Texts {
+            char_sheets: vec![read(sheet.as_bytes()).unwrap()],
+            char_style_names: vec![Some("Dotted".to_string())],
+            ..patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), tiny)]))
+        };
+        for (scale, has_fill) in [(1.0, true), (10.0, false)] {
+            let defs = texts.character_style_defs(scale, &HashMap::new());
+            assert_eq!(defs.len(), 1, "{scale}");
+            assert_eq!(defs[0].attrs.get("size").and_then(serde_json::Value::as_f64), Some(8.0 * scale), "{scale}");
+            assert_eq!(defs[0].attrs.contains_key("fill"), has_fill, "{scale}: {:?}", defs[0].attrs);
         }
     }
 
