@@ -2,7 +2,7 @@
 //! identical gradients share a def named after their swatch, and midpoints survive re-import.
 
 use craft_geom::{Point, Rect, shapes};
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeKind, TextObject};
 use vectorcraft_svg::{ExportOptions, export, import};
 
@@ -156,6 +156,25 @@ fn links_into_a_circle_of_links_end() {
     let blur = circle("filter", "", "<feGaussianBlur stdDeviation='2'/>");
     let d = import(&svg(&blur, "fill='#0f0' filter='url(#a)'")).unwrap();
     assert_eq!(d.layers[0].children().unwrap().len(), 1);
+}
+
+/// A circle of links that only an element import doesn't read links into keeps its links: `b` takes
+/// its spread from `c`, and `c` its stops from `b`, which has its id written twice.
+#[test]
+fn circles_nothing_read_links_into_keep_their_links() {
+    for holder in ["foreignObject", "text", "use"] {
+        for id in ["b", "c"] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs>\
+                 <{holder}><linearGradient id='a' href='#b'/></{holder}>\
+                 <linearGradient id='b' xml:id='b' href='#c'><stop stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient>\
+                 <linearGradient id='c' href='#b' spreadMethod='reflect'/></defs><rect width='10' height='10' fill='url(#{id})'/></svg>"
+            );
+            let read = imported_gradients(&svg);
+            assert_eq!(read.len(), 1, "{holder} {id}");
+            assert_eq!((read[0].stops.len(), read[0].spread), (2, GradientSpread::Reflect), "{holder} {id}");
+        }
+    }
 }
 
 /// SVG 1.1 §11.7.1 (https://www.w3.org/TR/SVG11/painting.html#ColorInterpolationProperty):

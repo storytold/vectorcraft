@@ -43,25 +43,25 @@ struct Links<'a, 'i> {
 impl<'a, 'i> Links<'a, 'i> {
     fn read(xml: &'a roxmltree::Document<'i>) -> Self {
         let mut links = Links::default();
-        for n in xml.descendants() {
+        for n in elements(xml) {
             let kind = match budget::svg_name(n) {
                 Some("linearGradient" | "radialGradient") => Kind::Gradient,
                 Some("pattern") => Kind::Pattern,
                 Some("filter") => Kind::Filter,
                 _ => continue,
             };
-            let Some((link, target)) = budget::link(n) else { continue };
-            let filled = n.children().any(|c| budget::is_part(&c) && (kind != Kind::Gradient || c.tag_name().name() == "stop"));
+            let (Some(id), Some((link, target))) = (id(n), budget::link(n)) else { continue };
             // usvg stops at a link of an element to itself.
-            for id in ids(n).filter(|id| *id != target) {
-                let of = links.of.entry((kind, id)).or_default();
-                if of.is_empty() {
-                    links.order.push((kind, id));
-                }
-                of.push((target, link));
-                if filled {
-                    links.filled.insert((kind, id));
-                }
+            if id == target {
+                continue;
+            }
+            let of = links.of.entry((kind, id)).or_default();
+            if of.is_empty() {
+                links.order.push((kind, id));
+            }
+            of.push((target, link));
+            if n.children().any(|c| budget::is_part(&c) && (kind != Kind::Gradient || c.tag_name().name() == "stop")) {
+                links.filled.insert((kind, id));
             }
         }
         links
@@ -140,11 +140,25 @@ impl<'a, 'i> Links<'a, 'i> {
     }
 }
 
-/// The ids of element `n`: usvg takes an `xml:id` for one too.
-fn ids<'a>(n: XNode<'a, '_>) -> impl Iterator<Item = &'a str> {
+/// The elements of `xml` that usvg keeps with their ids, in document order. It skips an element it
+/// doesn't read, and a `<style>`, with all they hold. Of what a `<text>` holds it keeps only text
+/// elements, and of a `<use>` only what it shows, without the ids.
+fn elements<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
+    let mut todo: Vec<_> = Some(xml.root_element()).filter(budget::is_part).into_iter().collect();
+    std::iter::from_fn(move || {
+        let n = todo.pop()?;
+        if !matches!(budget::svg_name(n), Some("text" | "use")) {
+            todo.extend(n.children().rev().filter(budget::is_part));
+        }
+        Some(n)
+    })
+}
+
+/// The id of element `n`: usvg takes an `xml:id` for one too, and the first of several.
+fn id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
     n.attributes()
-        .filter(|a| a.name() == "id" && matches!(a.namespace(), None | Some(super::SVG_NS | budget::XLINK_NS | XML_NS)))
+        .find(|a| a.name() == "id" && matches!(a.namespace(), None | Some(super::SVG_NS | budget::XLINK_NS | XML_NS)))
         .map(|a| a.value())
         .filter(|id| !id.is_empty())
 }
@@ -228,6 +242,36 @@ mod tests {
             // Through another kind, where usvg stops, and elements whose links aren't followed on.
             "<pattern id='a' href='#b'/><pattern id='b' href='#c'/><linearGradient id='c' href='#b'/>",
             "<use id='a' href='#b'/><use id='b' href='#c'/><use id='c' href='#b'/>",
+        ] {
+            assert_eq!(opened(body), svg(body));
+        }
+    }
+
+    /// A link into a circle counts only when usvg keeps the element it is on.
+    #[test]
+    fn links_of_elements_usvg_skips_open_no_circle() {
+        let held = |holder: &str, c: &str| {
+            let tag = holder.split(' ').next().unwrap();
+            format!("<{holder}><g><filter id='a' href='#b'/></g></{tag}><filter id='b' href='#c'/><filter id='c' href='{c}'/>")
+        };
+        for holder in ["q:ignored xmlns:q='urn:test'", "foreignObject", "metadata", "style", "text", "use"] {
+            let body = held(holder, "#b");
+            assert_eq!(opened(&body), svg(&body), "{holder}");
+        }
+        for holder in ["g", "defs", "a", "symbol", "svg", "tspan"] {
+            assert_eq!(opened(&held(holder, "#b")), svg(&held(holder, "")), "{holder}");
+        }
+    }
+
+    /// usvg takes the first id of an element, so an `xml:id` after an `id` gives it no second link.
+    #[test]
+    fn an_element_has_one_id() {
+        for body in [
+            // The same id written twice on an element of a circle nothing links into.
+            "<pattern id='b' xml:id='b' href='#c'/><pattern id='c' href='#b'/>",
+            // `a` links to an id nothing has.
+            "<pattern id='a' href='#x'/><pattern id='b' xml:id='x' href='#c'/><pattern id='c' href='#b'/>",
+            "<pattern id='a' href='#x'/><pattern xml:id='b' id='x' href='#c'/><pattern id='c' href='#b'/>",
         ] {
             assert_eq!(opened(body), svg(body));
         }
