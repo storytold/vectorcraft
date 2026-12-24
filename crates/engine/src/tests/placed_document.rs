@@ -3417,8 +3417,17 @@ fn expanding_an_envelope_brings_in_the_resources_of_a_placed_document() {
     host.raise_next_id(1000);
     let white = Node::path(NodeId(501), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), look([255; 3]));
     host.node_mut(envelope).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+    // A field and an entry that this version does not read stay in the stored brush library.
+    let entries = |s: &Session| s.doc().unwrap().doc.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().clone();
+    let stored = host.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    stored[0]["extra"] = json!(7);
+    stored.push(json!({"name": "Later", "type": "later"}));
+    let before = entries(&s);
     s.execute("object.envelope.expand", &json!({})).unwrap();
 
+    let after = entries(&s);
+    assert_eq!(after[..before.len()], before[..], "the stored brushes stay as they were");
+    assert_eq!(after[before.len()..].iter().map(|b| &b["name"]).collect::<Vec<_>>(), ["Nib 2"]);
     let doc = &s.doc().unwrap().doc;
     assert_eq!(doc.node(NodeId(502)).unwrap().name.as_deref(), Some("Host"));
     let mut used = std::collections::BTreeSet::new();

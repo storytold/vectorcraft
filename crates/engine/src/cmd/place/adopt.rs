@@ -105,8 +105,7 @@ fn appearance_graphic_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut
     }
 }
 
-/// The brushes of the strokes of `appearance`, an object's own or its type path's, and the symbols
-/// and material textures of its effects. [`refs`] visits its paints.
+/// The brushes of the strokes of `appearance`, and the symbols and material textures of its effects.
 fn appearance_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut impl FnMut(Ref)) {
     appearance_graphic_refs(appearance, f);
     appearance.map_material_texture_keys(|key| f(Ref::Image(key, false)));
@@ -1085,18 +1084,10 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
             dst.swatches.push(swatch.clone());
         }
     }
-    let mut brushes = vectorcraft_brush::library(dst);
-    let had = brushes.len();
-    for name in &used.brushes {
-        if !brushes.iter().any(|b| b.name == *name)
-            && let Some(brush) = src_brushes.iter().find(|b| b.name == *name)
-        {
-            brushes.push(brush.clone());
-        }
-    }
-    if brushes.len() > had {
-        vectorcraft_brush::store(dst, &brushes);
-    }
+    let held = vectorcraft_brush::library(dst);
+    let lacks = |name: &&String| !held.iter().any(|b| b.name == **name);
+    let brushes: Vec<Brush> = used.brushes.iter().filter(lacks).filter_map(|name| src_brushes.iter().find(|b| b.name == *name)).cloned().collect();
+    vectorcraft_brush::append(dst, &brushes);
     let named =
         |name: &String| CompositeFont::named(&src.composite_fonts, name).filter(|f| CompositeFont::named(&dst.composite_fonts, &f.name).is_none());
     let fonts: Vec<CompositeFont> = families.union(&dimension_families).filter_map(named).cloned().collect();
