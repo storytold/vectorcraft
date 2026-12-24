@@ -152,6 +152,51 @@ fn intents_differ() {
     assert!(delta_e2000(rr, red) < delta_e2000(pr, red), "relative is closer for in-gamut colours");
 }
 
+/// Light tints of every hue print as light tints, and white prints as the bare paper.
+#[test]
+fn compressing_intents_keep_light_tints() {
+    for press in [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK] {
+        let c = Cms::new(&ColorSettings { cmyk: press.into(), ..Default::default() }).unwrap();
+        for intent in [Intent::Perceptual, Intent::Saturation] {
+            assert_eq!(c.srgb_to_cmyk([1.0; 3], intent), [0.0; 4], "{press} {intent:?}");
+            for (saturation, limit) in [(0.02, 2.0), (0.05, 4.5), (0.1, 9.0)] {
+                for hue in 0..24u8 {
+                    // Red, green and blue of the HSB color with full brightness.
+                    let tint = [5.0, 3.0, 1.0].map(|n: f32| {
+                        let k = (n + f32::from(hue) / 4.0) % 6.0;
+                        1.0 - saturation * k.min(4.0 - k).clamp(0.0, 1.0)
+                    });
+                    let shown = c.cmyk_display_lab(c.srgb_to_cmyk(tint, intent));
+                    let off = delta_e2000(shown, lab::srgb_to_lab(tint));
+                    assert!(off < limit, "{press} {intent:?}: {tint:?} prints as {shown:?}, ΔE2000 {off:.1}");
+                }
+            }
+        }
+    }
+}
+
+/// Colors on fine ramps to white and to black change evenly, also from colors of a wide space.
+#[test]
+fn compressing_intents_have_no_steps_on_ramps_to_white_and_black() {
+    let strong = [[0.0, 0.0, 1.0], [0.5, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0]];
+    for press in [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK] {
+        for space in [SRGB, PROPHOTO_RGB] {
+            let c = Cms::new(&ColorSettings { rgb: space.into(), cmyk: press.into(), ..Default::default() }).unwrap();
+            for intent in [Intent::Perceptual, Intent::Saturation] {
+                for (from, to) in strong.into_iter().flat_map(|from| [(from, 1.0), (from, 0.0)]) {
+                    let shown = |i: u16| {
+                        let [r, g, b] = from.map(|v: f32| v + (to - v) * f32::from(i) / 1024.0);
+                        c.cmyk_display_lab(c.lab_to_cmyk(c.lab(&Color::rgb(r, g, b)), intent))
+                    };
+                    let shown: Vec<_> = (0..=1024).map(shown).collect();
+                    let step = shown.windows(2).map(|w| delta_e76(w[0], w[1])).fold(0.0, f32::max);
+                    assert!(step < 2.5, "{press} {intent:?}: ΔE {step:.1} from {from:?} to {to} in {space}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn simulate_paper_tints_white() {
     let c = cms();

@@ -527,6 +527,25 @@ impl GenericCmyk {
                     }
                 }
             }
+            // The boundary of light colors is builds of one or two inks, which the coarse grid above
+            // hardly meets. Near the paper the chroma shrinks with the distance from it.
+            let n = 48;
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                for i in 0..=n {
+                    for j in 0..=n {
+                        let mut inks = [0.0; 4];
+                        (inks[a], inks[b]) = ((i as f32 / n as f32).powi(2), (j as f32 / n as f32).powi(2));
+                        let lab = self.to_lab_rel(inks);
+                        if !(70.0..99.9).contains(&lab.l) {
+                            continue;
+                        }
+                        let li = (lab.l / 2.0).round() as usize;
+                        let cell = &mut cmax[li * GBD_H + ((lab.hue() / 5.0) as usize).min(GBD_H - 1)];
+                        *cell = cell.max(lab.chroma() * ((100.0 - 2.0 * li as f32) / (100.0 - lab.l)).min(1.0));
+                    }
+                }
+            }
+            cmax[(GBD_L - 1) * GBD_H..].fill(0.0);
             // Fill holes: take the max over neighbouring hue bins, then interpolate along L.
             let mut smooth = cmax.clone();
             for li in 0..GBD_L {
@@ -536,7 +555,18 @@ impl GenericCmyk {
                 }
             }
             for hi in 0..GBD_H {
-                let col: Vec<f32> = (0..GBD_L).map(|li| smooth[li * GBD_H + hi]).collect();
+                let mut col: Vec<f32> = (0..GBD_L).map(|li| smooth[li * GBD_H + hi]).collect();
+                // From the paper and from black to the cusp the chroma only grows; a cell with less was
+                // sampled too coarsely and is a hole too.
+                let cusp = (0..GBD_L).fold(0, |best, li| if col[li] > col[best] { li } else { best });
+                let grow = |most: f32, c: &mut f32| {
+                    if *c < most {
+                        *c = 0.0;
+                    }
+                    most.max(*c)
+                };
+                col[cusp..].iter_mut().rev().fold(0.0, grow);
+                col[..cusp].iter_mut().fold(0.0, grow);
                 let known: Vec<usize> = (0..GBD_L).filter(|&li| col[li] > 0.0).collect();
                 for li in 0..GBD_L {
                     if col[li] > 0.0 {
@@ -546,6 +576,8 @@ impl GenericCmyk {
                     let above = known.iter().find(|&&k| k > li);
                     smooth[li * GBD_H + hi] = match (below, above) {
                         (Some(&b), Some(&a)) => col[b] + (col[a] - col[b]) * (li - b) as f32 / (a - b) as f32,
+                        // Up to the paper, which has no chroma.
+                        (Some(&b), None) => col[b] * (GBD_L - 1 - li) as f32 / (GBD_L - 1 - b) as f32,
                         _ => 0.0,
                     };
                 }
@@ -568,8 +600,29 @@ impl GenericCmyk {
         a * (1.0 - tl) + b * tl
     }
 
+    /// Lightness of the most chromatic printable color of a hue.
     fn cusp_l(&self, hue: f32) -> f32 {
-        self.gbd().cusp_l[((hue.rem_euclid(360.0) / 5.0) as usize).min(GBD_H - 1)]
+        // A bin holds the cusp around its middle.
+        let hf = (hue / 5.0 - 0.5).rem_euclid(GBD_H as f32);
+        let (h0, t) = (hf as usize % GBD_H, hf.fract());
+        let cusp = &self.gbd().cusp_l;
+        cusp[h0] + (cusp[(h0 + 1) % GBD_H] - cusp[h0]) * t
+    }
+
+    /// `l` moved by `share` of the way toward the lightness where the press prints the most chroma of
+    /// `hue`, but not past the point where it prints the chroma `c`. So the move shrinks to nothing
+    /// for colors next to paper white and to black.
+    fn toward_cusp(&self, l: f32, c: f32, hue: f32, share: f32) -> f32 {
+        let end = l + (self.cusp_l(hue) - l) * share;
+        if self.max_chroma(end, hue) <= c {
+            return end;
+        }
+        let (mut out, mut inside) = (l, end);
+        for _ in 0..12 {
+            let mid = (out + inside) / 2.0;
+            *(if self.max_chroma(mid, hue) < c { &mut out } else { &mut inside }) = mid;
+        }
+        inside
     }
 
     /// The CIELAB hue that `lab` takes when it is printed at the lightness `l` with less chroma: its
@@ -609,8 +662,7 @@ impl GenericCmyk {
                     let cmax0 = self.max_chroma(lab.l, h).max(1.0);
                     let mut l = lab.l;
                     if c > cmax0 {
-                        let w = ((c - cmax0) / c).clamp(0.0, 1.0) * 0.9;
-                        l += (self.cusp_l(h) - l) * w;
+                        l = self.toward_cusp(l, c, h, (c - cmax0) / c * 0.9);
                     }
                     let h = self.printed_hue(lab, l);
                     lab.l = l;
@@ -628,8 +680,7 @@ impl GenericCmyk {
                     let mut l = lab.l;
                     let cmax = self.max_chroma(l, h);
                     if c > cmax {
-                        let cl = self.cusp_l(h);
-                        l += (cl - l) * ((c - cmax) / c.max(1.0)).clamp(0.0, 1.0);
+                        l = self.toward_cusp(l, c, h, (c - cmax) / c.max(1.0));
                     }
                     let h = self.printed_hue(lab, l);
                     let cmax = self.max_chroma(l, h);
