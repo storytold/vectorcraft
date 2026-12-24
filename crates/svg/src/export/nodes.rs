@@ -1092,7 +1092,8 @@ impl Writer<'_> {
         let knockout = std::mem::take(&mut self.knockout);
         let saved_levels = std::mem::take(&mut self.knockout_levels);
         let shared_masks = std::mem::take(&mut self.shared_masks);
-        let art = self.detached_picture(2, |w| w.node(&m.art));
+        let drawn = m.drawn_art();
+        let art = self.detached_picture(2, |w| w.node(&drawn));
         self.shared_masks = shared_masks;
         self.knockout = knockout;
         self.knockout_levels = saved_levels;

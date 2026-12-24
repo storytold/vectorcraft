@@ -2665,6 +2665,17 @@ fn confined_svg_output_checks_only_the_linked_images_it_writes() {
     let group = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: true });
     doc.insert(Some(layer), 0, group).unwrap();
     hidden_art(&mut s, "hidden-clip");
+    // An opacity mask draws the root of its art even when that is hidden, so the file writes it.
+    let (mut s, _, a) = setup();
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut art = vectorcraft_doc::Node::clone(&doc.remove(a).unwrap());
+    art.visible = false;
+    doc.node_mut(square).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+    for format in ["svg", "svgz"] {
+        refused(&mut s, "document.serialize", json!({"format": format, "images": "link"}));
+        refused(&mut s, "document.export", json!({"format": format, "images": "link", "svg": {"hiddenLayers": false}}));
+    }
     // A template layer is never written, not even with hidden layers kept.
     let (mut s, layer, _) = setup();
     s.execute("layer.setProps", &json!({"ids": [layer.0], "template": true})).unwrap();

@@ -2786,7 +2786,8 @@ fn drop_masks_outside_images(d: &Document, n: &mut Node, images: &mut Vec<Node>)
 
 /// `n` (an object of `d`) as the SVG writer writes it, or `None` when it writes none of it: a
 /// hidden layer or object is left out unless `hidden`, a template layer's art always, a disabled
-/// opacity mask's art, and with SVG Tiny 1.2 (`tiny`) every opacity mask's art. A placed document
+/// opacity mask's art, and with SVG Tiny 1.2 (`tiny`) every opacity mask's art. The root of an enabled
+/// mask's art is written, and shown here, even when it is hidden. A placed document
 /// is the art the writer draws for it. Only layers and groups lose members; other objects keep
 /// theirs as they are. A hidden clipping path that is left out still clips, so it stays without what
 /// it paints ([`super::fileio::keep_clip_outline`]).
@@ -2799,7 +2800,7 @@ fn svg_written(d: &Document, n: &Node, hidden: bool, tiny: bool) -> Option<Node>
     }
     let mut n = n.clone();
     let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !tiny).and_then(|m| {
-        let art = svg_written(d, &m.art, hidden, tiny)?;
+        let art = svg_written(d, &m.drawn_art(), hidden, tiny)?;
         Some(Box::new(vectorcraft_doc::OpacityMask { art: std::sync::Arc::new(art), ..m.clone() }))
     });
     if n.extras().mask.is_some() {

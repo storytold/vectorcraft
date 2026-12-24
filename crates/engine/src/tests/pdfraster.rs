@@ -700,6 +700,21 @@ fn shadows_of_live_art_in_a_tile_and_a_mask_follow_it() {
     }
 }
 
+/// An opacity mask draws the root of its art even when that is hidden, so the root's shadow becomes an
+/// image too. The root stays hidden.
+#[test]
+fn the_shadow_of_a_hidden_mask_root_becomes_an_image() {
+    let mut d = masked_square(&[], &[shadow()], false);
+    let host = d.layers[0].children().unwrap()[0].id;
+    let mask = |d: &Document| d.node(host).unwrap().extras().mask.as_ref().unwrap().art.clone();
+    let hidden = Node { visible: false, ..Node::clone(&mask(&d)) };
+    let square = d.node_mut(host).unwrap();
+    square.extras_mut().mask.as_mut().unwrap().art = Arc::new(hidden);
+    let art = mask(&crate::flatten_raster_effects(&d).unwrap());
+    assert!(!art.visible, "the root stays hidden");
+    assert!(art.children().is_some_and(|ch| matches!(ch[0].kind, NodeKind::Image(_)) && ch[0].visible), "its shadow is an image");
+}
+
 /// Making images of the shadows bakes the live art of the opacity masks of the layers' objects, and
 /// leaves that in a symbol's art live: an instance that scales the art does not scale what its effects
 /// do.

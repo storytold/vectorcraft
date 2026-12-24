@@ -1001,13 +1001,13 @@ fn needs(n: &Node, which: Which) -> bool {
     n.visible && needs_shown(n, which)
 }
 
-/// [`needs`] of the root of a symbol's art, which instances draw whatever its own visibility
-/// ([`root_shown`]).
+/// [`needs`] of the root of a symbol's art or of an opacity mask's, which is drawn whatever its own
+/// visibility ([`root_shown`]).
 fn needs_shown(n: &Node, which: Which) -> bool {
     !matches!(n.kind, NodeKind::Layer { template: true, .. })
         && (imaged(n, which)
             || n.type_path_shape().is_some_and(|shape| needs(&shape, which))
-            || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && needs(&m.art, which))
+            || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && needs_shown(&m.art, which))
             || (is_container(n) && n.children().is_some_and(|ch| ch.iter().any(|c| needs(c, which)))))
 }
 
@@ -1103,13 +1103,13 @@ pub(super) fn raster_export_reaches(doc: &Document, n: &Node, raster_symbols: bo
 }
 
 /// The art of `n`'s opacity mask with its raster effects as images. A disabled mask is not drawn
-/// and keeps its art as it is.
+/// and keeps its art as it is. The hidden root of a mask's art is drawn, and stays hidden.
 fn walk_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) {
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = walk_baked(out, &m.art, report)
+        && let Some(art) = walk_baked(out, &m.drawn_art(), report)
     {
-        m.art = Arc::new(art);
+        m.art = Arc::new(Node { visible: m.art.visible, ..art });
     }
 }
 
@@ -1297,13 +1297,13 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
 }
 
 /// The art of `n`'s opacity mask with [`staged`] applied; `true` when it changed. A disabled mask
-/// keeps its art as it is.
+/// keeps its art as it is. The hidden root of a mask's art is drawn, and stays hidden.
 fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = staged(out, &m.art, report)
+        && let Some(art) = staged(out, &m.drawn_art(), report)
     {
-        m.art = Arc::new(art);
+        m.art = Arc::new(Node { visible: m.art.visible, ..art });
         return true;
     }
     false
