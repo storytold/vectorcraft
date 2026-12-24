@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
 use crate::canvas::{BodyKind, show_document};
+use crate::state::View;
 
 mod views;
 pub(crate) use views::{
@@ -120,6 +121,9 @@ pub(crate) fn set_window_ppi(app: &mut VectorcraftApp, (uid, view): (u64, u32), 
 pub struct Windows {
     /// The document area of the main window (the tabs and the canvas) in its last frame.
     pub(crate) area: Option<egui::Rect>,
+    /// Where the main window was on the desktop when [`main_window_moved`] last ran, in the OS's
+    /// points, which UI Scaling does not change.
+    main_at: Option<egui::Vec2>,
     /// The current window ([`views::key`]) when the windows were last drawn: a floating window
     /// that becomes the current one comes to the front.
     current: Option<(u64, u32)>,
@@ -338,6 +342,92 @@ pub(crate) fn float_all(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(json!({ "floating": floating_indices(app) }))
 }
 
+/// Floats every window under the tab strip, each at the next cascade place, and gives the windows
+/// ([`views::key`]) it floated.
+pub(crate) fn float_docked(app: &mut VectorcraftApp) -> Vec<(u64, u32)> {
+    let docked = docked_windows(app);
+    if docked.is_empty() {
+        return Vec::new();
+    }
+    float(app, &docked);
+    // Each window comes to the front as it opens, so the current one goes there again.
+    app.canvas.windows.current = None;
+    docked.into_iter().filter_map(|w| key(app, w)).collect()
+}
+
+/// How far the main window's OS window moved on the desktop since the last call, in its points now.
+pub(crate) fn main_window_moved(app: &mut VectorcraftApp, ctx: &egui::Context) -> egui::Vec2 {
+    let zoom = ctx.zoom_factor();
+    let Some(at) = desktop_origin(ctx).map(|at| at * zoom) else { return egui::Vec2::ZERO };
+    (at - app.canvas.windows.main_at.replace(at).unwrap_or(at)) / zoom
+}
+
+/// Where the main window's points start on the desktop; `None` while the OS does not say, and while the
+/// floating windows are inside the main window.
+fn desktop_origin(ctx: &egui::Context) -> Option<egui::Vec2> {
+    let at = ctx.input(|i| i.viewport().inner_rect.map(|r| r.min)).filter(|p| p.is_finite())?;
+    WindowHost::of(ctx).viewports_available().then(|| at.to_vec2())
+}
+
+/// The floating windows among `keys` ([`views::key`]) back under the tab strip, each fitted there.
+pub(crate) fn dock_keys(app: &mut VectorcraftApp, keys: &[(u64, u32)]) {
+    for w in keys.iter().filter_map(|key| find(app, *key)).collect::<Vec<_>>() {
+        if floats(app, w)
+            && let Some(v) = view_mut(app, w)
+        {
+            v.fitted = false;
+        }
+    }
+    app.ui.floating.retain(|x| !keys.contains(&(x.uid, x.view)));
+}
+
+/// A floating window whose document is under the tab strip for a while ([`shelve`]), and what it showed.
+pub(crate) struct Shelved {
+    pub(crate) window: DocWindow,
+    view: View,
+    fit: Option<crate::canvas::panes::Fit>,
+}
+
+/// [`dock_keys`] until [`unshelve`]: gives the windows it docked, as they were.
+pub(crate) fn shelve(app: &mut VectorcraftApp, keys: &[(u64, u32)]) -> Vec<Shelved> {
+    let shelved = keys.iter().filter_map(|k| {
+        let window = app.ui.floating.iter().find(|x| (x.uid, x.view) == *k)?.clone();
+        Some(Shelved { window, view: *view(app, find(app, *k)?)?, fit: app.canvas.panes.fit(*k) })
+    });
+    let shelved = shelved.collect();
+    dock_keys(app, keys);
+    shelved
+}
+
+/// Floats the documents of `shelved` again, each in the window it had with the zoom and place it
+/// showed there, and gives the windows ([`views::key`]). A document that has closed or floats again
+/// is left out.
+pub(crate) fn unshelve(app: &mut VectorcraftApp, shelved: Vec<Shelved>) -> Vec<(u64, u32)> {
+    let mut back = Vec::new();
+    for Shelved { window, view: was, fit } in shelved {
+        let key = (window.uid, window.view);
+        let Some(w) = find(app, key).filter(|w| !floats(app, *w)) else { continue };
+        if let Some(v) = view_mut(app, w) {
+            (v.zoom, v.center, v.rect) = (was.zoom, was.center, was.rect);
+            (v.fitted, v.fit_zoom, v.fit_unread, v.shown_ppi) = (was.fitted, was.fit_zoom, was.fit_unread, was.shown_ppi);
+            (v.request, v.moved, v.pan_rest) = (None, None, None);
+        }
+        app.canvas.panes.set_fit(key, fit);
+        app.ui.floating.push(DocWindow { focused: false, ..window });
+        back.push(key);
+    }
+    if !back.is_empty() {
+        // The current window comes to the front.
+        app.canvas.windows.current = None;
+    }
+    back
+}
+
+/// Whether a floating document's OS window has the keyboard.
+pub(crate) fn has_keyboard(app: &VectorcraftApp) -> bool {
+    app.ui.floating.iter().any(|w| w.focused)
+}
+
 /// `window.arrange.cascade`: every window floating, stacked from the document area's upper left to
 /// its lower right (upper right to lower left in a right-to-left interface) in tab order, each
 /// fitted to its window, the current window in front. Returns `{floating}`.
@@ -372,7 +462,7 @@ pub(crate) fn dock_all(app: &mut VectorcraftApp) {
 /// Gives the main window the keyboard when a floating document's OS window has it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn focus_main_window(app: &VectorcraftApp, ctx: &egui::Context) {
-    if WindowHost::of(ctx).viewports_available() && app.ui.floating.iter().any(|w| w.focused) {
+    if WindowHost::of(ctx).viewports_available() && has_keyboard(app) {
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
     }
 }
@@ -397,7 +487,10 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     // floating windows, those views fit their windows again.
     let presenting = presenting(app);
     let restoring = !presenting && app.canvas.windows.presented.is_some();
-    if presenting {
+    if presenting && crate::application_frame::see_through(app) {
+        // The main window shows no document until it has its frame again ([`shelve`]).
+        ui.ctx().request_repaint();
+    } else if presenting {
         let is_floating = current.is_some_and(|k| floating(app, &k));
         let shown = app.canvas.windows.presented.get_or_insert_default();
         if let Some(k) = current.filter(|k| is_floating && !shown.contains(k)) {
@@ -437,11 +530,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         app.canvas.windows.current = current;
     }
     // An OS window's place is in desktop points: the main window's own origin shifts it.
-    let origin = if os_windows {
-        ctx.input(|i| i.viewport().inner_rect.map(|r| r.min)).filter(|p| p.is_finite()).unwrap_or(egui::Pos2::ZERO).to_vec2()
-    } else {
-        egui::Vec2::ZERO
-    };
+    let origin = desktop_origin(&ctx).unwrap_or_default();
     let mut close = None;
     let mut activate = None;
     let mut tab_command: Option<crate::chrome::TabCommand> = None;
@@ -493,6 +582,10 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 // The canvas fills the area below the tab, as a pane's does.
                 let mut body = ui.new_child(egui::UiBuilder::new().max_rect(areas[0].1));
                 show_document(app, &mut body, win, BodyKind::Live);
+                // Unless the canvas made another window the current one.
+                if views::current(app) == Some(win) {
+                    crate::chrome::canvas_bars(app, &mut body);
+                }
             } else {
                 pressed |= crate::canvas::pane(app, ui, win, areas[0].1);
             }
@@ -518,7 +611,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             if !matches!(close, Some((_, crate::chrome::TabClose::All))) {
                 close = Some((win, request));
             }
-        } else if (out.focus_gained || pressed) && !is_current && !app.any_dialog_open() {
+        } else if (out.focus_gained || pressed) && !is_current && !app.dialog_has_keys() {
             activate = Some(win);
         }
     }

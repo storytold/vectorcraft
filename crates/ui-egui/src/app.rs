@@ -34,9 +34,9 @@ use super::i18n::LangExt;
 use super::services::{Services, browsable_url};
 use super::state::SYSTEM_CLIPBOARD_POLL;
 use super::{
-    Arc, AutomationRoots, ControlRequest, Receiver, Session, UiState, VectorcraftApp, View, ViewInfo, background, canvas, chrome, credits, dialogs,
-    edits, export_progress, file_access, file_asks, fileio, font_menu, i18n, io, menus, opening, palette, panel_docking, panels, place, placing,
-    plugin_runs, prefs_dialog, recovery, retype_runs, screen_color, shortcuts, theme, trace_runs, unsaved, updates_ui,
+    Arc, AutomationRoots, ControlRequest, Receiver, Session, UiState, VectorcraftApp, View, ViewInfo, application_frame, background, canvas, chrome,
+    credits, dialogs, edits, export_progress, file_access, file_asks, fileio, font_menu, i18n, io, menus, opening, palette, panel_docking, panels,
+    place, placing, plugin_runs, prefs_dialog, recovery, retype_runs, screen_color, shortcuts, theme, trace_runs, unsaved, updates_ui,
 };
 
 mod commands;
@@ -274,6 +274,7 @@ impl VectorcraftApp {
             pending_url: None,
             titlebar_from_env: false,
             desktop_keeps_frame: false,
+            frame: Default::default(),
             graphics_adapter: None,
             beacon: &crate::hang_beacon::BEACON,
             place: Default::default(),
@@ -885,6 +886,10 @@ impl VectorcraftApp {
     /// in a floating window, the tab strip's document draws as a pane.
     pub(crate) fn canvas_area(&mut self, ui: &mut egui::Ui) {
         self.clear_stale_home();
+        if application_frame::see_through(self) && !menus::home_showing(self) {
+            application_frame::empty_middle(self, ui);
+            return;
+        }
         let opening = !self.opening.pending.is_empty();
         let presenting = self.ui.presenting();
         let large_tabs = self.session.prefs.large_tabs;
@@ -921,14 +926,8 @@ impl VectorcraftApp {
                         canvas::show(app, ui);
                     }
                 }
-                // Over the canvas inside the rulers, so the rulers and scroll bars stay uncovered.
-                if !presenting
-                    && !floats
-                    && !menus::home_showing(app)
-                    && let Some(view) = app.canvas_view()
-                {
-                    chrome::isolation_bar(app, ui, view.rect);
-                    crate::language_packs::bar(app, ui, view.rect);
+                if !presenting && !floats && !menus::home_showing(app) {
+                    chrome::canvas_bars(app, ui);
                 }
             });
     }
@@ -1020,12 +1019,12 @@ impl VectorcraftApp {
         let t0 = monotonic_ms();
         panels::library_panel::tidy(self);
         panels::plugin_panel::tidy(self);
-        let given = self.ui.screen_mode();
+        let given = application_frame::shell_mode(self);
         let mut control_bar_place = chrome::control_bar_place(&self.ui);
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
         let shell = AppShell::new(WindowKey::main())
-            .title_bar_if(true, |app| chrome::title_version(app, &ctx), chrome::app_bar)
+            .title_bar_if(application_frame::app_bar_shows(self), |app| chrome::title_version(app, &ctx), chrome::app_bar)
             .options_bar(
                 self.ui.control_bar,
                 |app| chrome::control_version(app, &ctx),
@@ -1122,6 +1121,7 @@ impl VectorcraftApp {
         crate::cursors::trim_window_images(&ctx);
         // Last, over everything: the screen colour picker's loupe and capture windows.
         screen_color::show(self, ui);
+        application_frame::note_layers(self, &ctx);
         (t0, step_held)
     }
 

@@ -16548,6 +16548,16 @@ with an `index` it closes the document and all its views. `window.nextDocument` 
 through the views in tab order and add `view` to their reply for a document with more than one view. `ui.inspect`
 reports `windows` (every window as `[document index, view number]`, in tab order), `currentWindow` and each pane's
 `view`. Views are not saved.
+`window.applicationFrame {on}` (Window › Application Frame, in the macOS desktop app) with `on: false` leaves the bars
+and the docked panels at the edges of the screen, shows the desktop between them and puts each document in a floating
+window of its own. Clicks between the bars go to what is behind them, and with no document open the desktop stays in
+view instead of Home. The bars and docked panels are hidden while another app is active; the document windows stay.
+`on: true` makes one window of it again, and the documents that floated for it go back under their tabs. Without `on`
+it toggles. A full screen mode shows the window until the mode ends; each document is then in its own window again, at the
+zoom it had there. While the frame is off, `window.arrange.tile` and `window.arrange.consolidateAllWindows` fail.
+`window.applicationBar {on}` (Window › Application Bar) shows or hides the bar at the top while the frame is off, and
+fails while it is on. Each returns whether its item is on, and both are saved with the preferences. On other platforms,
+and when the app draws its window with OpenGL, both fail and the Window menu does not list them.
 `window.control.dock {edge}` (desktop app) docks the Control bar to the top of the window, under the menu bar
 (`edge: "top"`, the default), or to its bottom (`"bottom"`), or floats it over the window (`"float"`), and returns
 `{edge}`. A floating bar floats where it last floated; the first time, its top-left corner is at 60, 80 in window

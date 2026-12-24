@@ -30,6 +30,9 @@ use crate::{CacheKey, VectorcraftApp};
 /// Whose render a pane draws: its document's uid and its view's number.
 type Slot = (u64, u32);
 
+/// The size of the area a view was fitted to, and the zoom and center the fit gave.
+pub(crate) type Fit = (egui::Vec2, f64, Point);
+
 /// The margin, in points, a pane's fit leaves around the artboard.
 const FIT_MARGIN: f64 = 30.0;
 
@@ -97,9 +100,8 @@ pub struct Panes {
     /// The slots of `last`'s windows, in the same order: which windows they were, as document
     /// indices shift when a document closes.
     last_slots: Vec<Option<Slot>>,
-    /// By slot: the size of the view's area its view was last fitted to in a pane, and the zoom and
-    /// center the fit gave.
-    fits: HashMap<Slot, (egui::Vec2, f64, Point)>,
+    /// By slot: its view's last fit in a pane.
+    fits: HashMap<Slot, Fit>,
     /// Where the dividers between the tiled panes lie.
     at: SplitAt,
     /// While the tiled panes draw, or the main window's pane while the current window floats: the art areas of the
@@ -109,6 +111,19 @@ pub struct Panes {
 }
 
 impl Panes {
+    /// The last fit of the view in `slot`, to give back to [`set_fit`](Panes::set_fit).
+    pub(crate) fn fit(&self, slot: Slot) -> Option<Fit> {
+        self.fits.get(&slot).copied()
+    }
+
+    /// Takes `fit` as the last fit of the view in `slot`.
+    pub(crate) fn set_fit(&mut self, slot: Slot, fit: Option<Fit>) {
+        match fit {
+            Some(fit) => self.fits.insert(slot, fit),
+            None => self.fits.remove(&slot),
+        };
+    }
+
     /// Forget every pane. The pictures go with the next frame that does not tile.
     fn clear(&mut self) {
         self.last.clear();

@@ -974,6 +974,49 @@ fn the_update_prompt_takes_the_keyboard_from_a_document_window() {
     assert_eq!(focus_commands(&mut app), 0, "no document window has the keyboard");
 }
 
+/// Turning the Application Frame off and on moves the main window over the screen and back. A document's window stays
+/// where it is on the desktop.
+#[test]
+fn a_document_window_stays_put_while_the_application_frame_goes_and_comes_back() {
+    let _host = native_host();
+    let ctx = crate::testing::ui_context();
+    ctx.set_embed_viewports(false);
+    let mut app = app_with(1);
+    if !WindowHost::of(&ctx).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    app.support_frame_off();
+    app.run("window.arrange.floatInWindow", json!({})).unwrap();
+    let (framed, covering) = (pos2(300.0, 200.0), pos2(0.0, 25.0));
+    // The host's report of a pass: where the main window is, and whether that is over the screen.
+    let pass = |app: &mut VectorcraftApp, at: Pos2, over: bool| {
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let viewports = std::iter::once((egui::ViewportId::ROOT, main_window(screen.translate(at.to_vec2())))).collect();
+        let raw = egui::RawInput { screen_rect: Some(screen), viewports, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.follow_frame(ui.ctx(), false, over);
+        });
+        out.textures_delta.clear();
+        app.ui.floating.first().map(|w| w.place.translate(at.to_vec2()))
+    };
+    let place = pass(&mut app, framed, false);
+    assert!(place.is_some());
+    app.ui.application_frame = false;
+    assert_eq!(pass(&mut app, framed, false), place);
+    assert_eq!(pass(&mut app, covering, true), place, "the frame is off");
+    // UI Scaling changes the points the main window's place is given in, and moves nothing.
+    let window = app.ui.floating[0].place;
+    let double = pos2(covering.x * 0.5, covering.y * 0.5);
+    ctx.set_zoom_factor(2.0);
+    pass(&mut app, double, true);
+    assert_eq!(app.ui.floating[0].place, window, "at another UI Scaling");
+    ctx.set_zoom_factor(1.0);
+    pass(&mut app, covering, true);
+    app.ui.application_frame = true;
+    assert_eq!(pass(&mut app, framed, false), place, "the frame is back");
+}
+
 /// Where the last frame drew the title of `title`'s tab in the tab strip.
 fn tab_at(shapes: &[Shape], title: &str) -> Pos2 {
     shapes

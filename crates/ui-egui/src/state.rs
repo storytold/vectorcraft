@@ -712,6 +712,10 @@ pub struct UiState {
     pub learn_practice: crate::panels::learn::Practice,
     /// The Learn panel's tutorials finished and steps marked done, saved with the preferences.
     pub learn_progress: crate::panels::learn::progress::Progress,
+    /// macOS: the bars, panels and documents are in one window ([`crate::application_frame`]).
+    pub application_frame: bool,
+    /// macOS: the app bar shows while the Application Frame is off.
+    pub application_bar: bool,
     pub control_bar: bool,
     /// The Control bar is docked to the bottom of the window instead of the top
     /// (`window.control.dock`).
@@ -1802,6 +1806,8 @@ impl Default for UiState {
             learn_locate: None,
             learn_practice: Default::default(),
             learn_progress: Default::default(),
+            application_frame: true,
+            application_bar: true,
             control_bar: false,
             control_bar_bottom: false,
             control_bar_floating: false,
