@@ -19488,15 +19488,17 @@ go once, around the longest contour that is not a hole of the solid with the lon
 its caps and the other solids stay plain, or carry the graphics of their own caps. The texture of a side is as long as
 its outline, so a small graphic on a large object needs a larger `textureSize` there than on a cap.
 The [Map Art](#map-art) of Extrude & Bevel (Classic) and Revolve (Classic) is exported the same way: each cap, wall, bevel
-or Revolve's side with a map is a mesh of its own, and its texture is that surface laid out flat, the face's paint under
-the symbol, at the place the canvas gives it. In glTF, USDA and USDZ the material shows the texture from both sides. As on
+or Revolve's side with a map is a mesh of its own (in glTF, a primitive of its own in the object's one mesh), and its
+texture is that surface laid out flat, the face's paint under the symbol, at the place the canvas gives it.
+In glTF, USDA and USDZ the material shows the texture from both sides. As on
 the canvas, the opacity of the fill or stroke and the transparent stops of a gradient apply to the face and its mapped art together. A
 wall, a bevel or Revolve's side that shows mapped art takes one color under it, the average of its gradient's stops or
 gray for a pattern. These rules are VectorCraft's own:
 
 - The files hold no lights, so Shade Artwork is left out: the mapped art keeps the symbol's own colors.
 - With Invisible Geometry only the surfaces that a map's art overlaps are written, clear around the art. An object is
-  refused when there are none. Art that lies past its surface or in a hole of a cap does not overlap it.
+  refused when there are none. Art that lies past its surface or in a hole of a cap does not overlap it, and neither does
+  art that draws nothing, such as a fill with no opacity or contours that cancel each other.
 - The Wireframe surface exports the solid without mapped art. So do maps past the limits under
   [Map Art in three-d.md](three-d.md#map-art): 400,000 path elements on the caps, and 400,000 points on the walls, the
   bevels or Revolve's side, with at most 400,000 path elements on each of them. The file holds every surface, so the art

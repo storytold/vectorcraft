@@ -692,13 +692,37 @@ fn invisible_geometry_refuses_maps_without_art_on_their_surface() {
     let mut d = document();
     let clear = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
     d.symbols.push(Symbol { dynamic: false, name: "Clear".into(), art: Arc::new(clear) });
+    // A red square with no opacity in its fill, and one whose two equal contours cancel each other.
+    let mut faint = square(0, Rect::new(0.0, 0.0, 10.0, 10.0), RED);
+    if let Some(AppearanceItem::Fill(f)) = faint.appearance.items.first_mut() {
+        f.opacity = 0.0;
+    }
+    d.symbols.push(Symbol { dynamic: false, name: "Faint".into(), art: Arc::new(faint) });
+    let mut twice = square(0, Rect::new(0.0, 0.0, 10.0, 10.0), RED);
+    if let NodeKind::Path { path, rule, .. } = &mut twice.kind {
+        *path = PathData::from_bezpath(&BezPath::from_svg("M0 0L10 0L10 10L0 10Z M0 0L10 0L10 10L0 10Z").unwrap());
+        *rule = FillRule::EvenOdd;
+    }
+    d.symbols.push(Symbol { dynamic: false, name: "Twice".into(), art: Arc::new(twice) });
+    // One with a pattern whose tile holds a square without a paint, and one with a pattern whose
+    // tile has a square of that same pattern, which draws gray inside itself.
+    let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+    for (name, paint) in [("Blank", Paint::None), ("Nested", pattern("Nested"))] {
+        let tile = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(paint, Paint::None, 0.0));
+        d.patterns.push(vectorcraft_doc::PatternDef::new(name, vec![Arc::new(tile)]));
+        let art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(pattern(name), Paint::None, 0.0));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
     let exported = |id: &str, maps: Value| crate::three_d_meshes_in(Some(&d), &object(id, json!({"mapInvisible": true, "mapArt": maps})));
     for id in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
-        for map in [json!({"surface": 1, "symbol": "Mark", "x": 5000}), json!({"surface": 1, "symbol": "Clear"})] {
+        let unseen = ["Clear", "Faint", "Twice", "Blank"].map(|symbol| json!({"surface": 1, "symbol": symbol}));
+        for map in [json!({"surface": 1, "symbol": "Mark", "x": 5000})].into_iter().chain(unseen) {
             let refused = exported(id, json!([map])).unwrap_err();
             assert!(refused.contains("Invisible Geometry"), "{id} {map}: {refused}");
         }
-        assert_eq!(mapped_surfaces(&exported(id, json!([{"surface": 1, "symbol": "Mark"}])).unwrap()), [Some(1)], "{id}");
+        for symbol in ["Mark", "Nested"] {
+            assert_eq!(mapped_surfaces(&exported(id, json!([{"surface": 1, "symbol": symbol}])).unwrap()), [Some(1)], "{id} {symbol}");
+        }
     }
     let maps = json!([{"surface": 1, "symbol": "Mark", "x": 5000}, {"surface": 2, "symbol": "Mark"}]);
     assert_eq!(mapped_surfaces(&exported(CLASSIC_EXTRUDE, maps).unwrap()), [Some(2)]);

@@ -529,6 +529,40 @@ fn a_side_takes_one_color_only_under_graphics_that_show_on_it() {
     }
 }
 
+/// Art that draws nothing does not show on a side: a fill with no opacity and a gradient that is
+/// clear all over leave the side its gradient, as a graphic and as Map Art, though they lie on it.
+#[test]
+fn a_side_keeps_its_gradient_under_art_that_draws_nothing() {
+    let on_side = |symbol: &str| json!({"graphics": [{"symbol": symbol, "face": "side"}]});
+    let on_wall = |symbol: &str| json!({"mapArt": [{"surface": 3, "symbol": symbol}]});
+    for ((mut s, asset), wall) in [(wrapped("usda", 0.0), false), (classic("usda", json!({})), true)] {
+        let clear = json!({"stops": [{"offset": 0, "color": "#ff0000", "opacity": 0}, {"offset": 1, "color": "#ff0000", "opacity": 0}]});
+        for (name, fill) in [("Clear", json!({"gradient": clear})), ("Faint", json!({"color": "#ff0000"}))] {
+            let art = run(&mut s, "path.create", json!({"d": "M300 300L310 300L310 310L300 310Z"}))["id"].as_u64().unwrap();
+            run(&mut s, "paint.setFill", fill);
+            if name == "Faint" {
+                let node = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(art)).unwrap();
+                let item = node.appearance.items.iter().position(|i| matches!(i, vectorcraft_doc::AppearanceItem::Fill(_))).unwrap();
+                run(&mut s, "transparency.set", json!({"item": item, "opacity": 0}));
+            }
+            run(&mut s, "threeD.addGraphic", json!({"name": name, "ids": [art]}));
+        }
+        // It runs across the diagonal, so it changes along every wall.
+        let mut gradient = red_to_blue();
+        gradient["angle"] = json!(45);
+        fill_with_gradient(&mut s, asset, gradient);
+        for (symbol, shows) in [("Mark", true), ("Faint", false), ("Clear", false)] {
+            let params = if wall { on_wall(symbol) } else { on_side(symbol) };
+            run(&mut s, "effect.setParams", json!({"index": 0, "params": params}));
+            // One color lies under art that shows. The gradient has a different one along the side.
+            let picture = image::load_from_memory(&side_picture(&s, asset)).unwrap().to_rgba8();
+            let start = picture.get_pixel(2, 1);
+            let one_color = (2..picture.width() - 2).all(|x| picture.get_pixel(x, 1) == start);
+            assert_eq!(one_color, shows, "{params}");
+        }
+    }
+}
+
 /// The picture of the side counts its pixels before it is drawn, and one pixel too many refuses the
 /// export.
 #[test]
