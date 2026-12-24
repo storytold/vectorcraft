@@ -255,3 +255,51 @@ fn file_font_height_references_measure_the_owned_face() {
     assert!((layout(&db, &t).bounds.width() - layout(&db, &em).bounds.width()).abs() < 1e-6);
     assert_eq!(t.runs[0].style.file_font_id, None, "internal layout ids never enter source runs");
 }
+
+/// A TrueType font named as one whose instructions move strokes into place. Glyph 1 is a square of 100 units, and glyph
+/// 2 is two of them in one place, the second of which the glyph's program moves right by 300 units.
+fn instructed_font() -> Vec<u8> {
+    let words = |values: &[u16]| values.iter().flat_map(|value| value.to_be_bytes()).collect::<Vec<u8>>();
+    // The outline's four points on the curve, each a two-byte step from the one before.
+    let square = [words(&[1, 0, 0, 100, 100, 3, 0]), vec![1; 4], words(&[0, 100, 0, 100u16.wrapping_neg(), 0, 0, 100, 0])].concat();
+    let [high, low] = (300i16 * 64).to_be_bytes();
+    // SVTCA[x], PUSHB[0] 4, SLOOP, PUSHB[3] 4 5 6 7, PUSHW[0] 300 pixels in 1/64 pixel, SHPIX.
+    let program = [0x01, 0xB0, 4, 0x17, 0xB3, 4, 5, 6, 7, 0xB8, high, low, 0x38];
+    // Two parts at the origin, then the length of the program.
+    let moved = [words(&[1u16.wrapping_neg(), 0, 0, 100, 100, 0x0123, 1, 0, 0, 0x0103, 1, 0, 0, program.len() as u16]), program.to_vec()].concat();
+    let (mut glyf, mut loca) = (Vec::new(), vec![0; 4]);
+    for glyph in [vec![], square, moved] {
+        glyf.extend(glyph);
+        glyf.resize(glyf.len().next_multiple_of(4), 0);
+        loca.extend((glyf.len() as u32).to_be_bytes());
+    }
+    let mut head = vec![0; 54];
+    // 1,000 units an em, and long `loca` offsets.
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[51] = 1;
+    let mut hhea = vec![0; 36];
+    hhea[35] = 3;
+    let mut maxp = vec![0; 32];
+    (maxp[1], maxp[5]) = (1, 3);
+    let name = crate::test_fonts::name_table(&[(1, "DFKai-SB"), (2, "Regular")]).unwrap();
+    let mut font = write_fonts::FontBuilder::new();
+    let tables =
+        [(b"head", head), (b"hhea", hhea), (b"hmtx", words(&[500, 0]).repeat(3)), (b"maxp", maxp), (b"glyf", glyf), (b"loca", loca), (b"name", name)];
+    for (tag, data) in tables {
+        font.add_raw(write_fonts::types::Tag::new(tag), data);
+    }
+    font.build()
+}
+
+/// An installed font of this kind is drawn with its instructions; one a document carries is drawn from its stored
+/// points, so a crafted document can't make its type take minutes to draw.
+#[test]
+fn a_font_a_document_carries_runs_no_instructions() {
+    let bytes = instructed_font();
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(bytes.clone()), 1);
+    let (installed, _) = db.resolve("DFKai-SB", "Regular").unwrap();
+    let carried = db.keep_file_font(&ImageBlob::new(FILE_FONT_MIME, bytes)).unwrap();
+    let width = |face: &FontFace| db.outline(face, 2).bounding_box().width();
+    assert_eq!([width(&installed), width(&carried)], [400.0, 100.0]);
+}
