@@ -342,6 +342,29 @@ fn the_faces_of_one_effect_share_one_symbol_work_limit() {
     assert_eq!(drawn(json!([{"symbol": "A"}, {"symbol": "B", "face": "back"}])), (vec![front, back], vec![front]));
 }
 
+/// A graphic shows on a face where its filled area overlaps the face, not where its bounds do.
+#[test]
+fn a_graphic_reaches_a_face_with_its_filled_area() {
+    let face = Rect::new(0.0, 0.0, 100.0, 40.0);
+    let shows = |d: &str, rule: craft_geom::FillRule| {
+        let path = PathData::from_bezpath(&craft_geom::BezPath::from_svg(d).unwrap());
+        let mut node = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        if let NodeKind::Path { rule: own, .. } = &mut node.kind {
+            *own = rule;
+        }
+        reaches(&Node::group(NodeId(0), vec![Arc::new(node)]), face)
+    };
+    let (nonzero, even_odd) = (craft_geom::FillRule::NonZero, craft_geom::FillRule::EvenOdd);
+    assert!(shows("M90 30L110 30L110 50Z", nonzero), "a corner of the area is on the face");
+    assert!(!shows("M110 32L110 50L92 50Z", nonzero), "only the bounds overlap the face");
+    assert!(!shows("M100 0L120 0L120 60L0 60L0 40L100 40Z", nonzero), "along the edges only");
+    // Around the whole face: filled over it, or with the face in a hole.
+    let around = "M-50 -50L150 -50L150 90L-50 90Z M-20 -20L120 -20L120 60L-20 60Z";
+    assert!(shows(around, nonzero) && !shows(around, even_odd));
+    // The line from the end of an open path back to its start is the area's only edge on the face.
+    assert!(shows("M50 -10L150 -10L150 90", nonzero));
+}
+
 /// The points of a freeform gradient spread by the size of the box it fits, also where the picture
 /// covers only a part of that box, and past the picture's own size.
 #[test]

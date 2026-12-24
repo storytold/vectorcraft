@@ -222,7 +222,8 @@ The exported files write the normals and the texture coordinates of every corner
 glTF's `TEXCOORD_0` and USD's `primvars:st` (up from the bottom). A face with mapped graphics writes the coordinates
 of its texture instead, laid out as the graphics are ([Graphics](#graphics)). So does a solid painted with a gradient or
 a pattern: its texture is that paint as it lies on the art before the 3D effect, and each corner's coordinates are the
-point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). On the canvas, a gradient that was not placed
+point of the art it is made from ([3D assets in mcp.md](mcp.md#3d-assets)). The side of an Extrude & Bevel or a Revolve
+that shows graphics has one color under them instead of the gradient or pattern. On the canvas, a gradient that was not placed
 by hand is fitted to each face instead. The files do not write the parts. A
 mesh whose lists do not match, or that holds a value that is not a number, stops the export with an error before any
 file is written.
@@ -825,7 +826,7 @@ These rules are VectorCraft's own:
   reads the right way round from outside. Y runs from the front cap's edge toward the back cap's, measured from the
   middle: across each bevel step along its slant, and across the walls along the depth. Both are lengths before
   the twist and the taper, which carry the graphic with the side. The side is cut at the anchor of the outline
-  nearest half way around from X = 0. On a compound shape the graphics go on its longest contour, and on an object
+  nearest half way around from X = 0. On a compound shape the graphics go on its longest contour that is not a hole, and on an object
   with several solids (a fill and its stroke's outline, or the members of a group or layer) they go once, on the
   side of the solid with the longest outline. Each piece of the side that shows its outside to the viewer draws the
   part of the graphic that falls on it, shaded as the piece is, with the same cutting and seams as on Revolve; a

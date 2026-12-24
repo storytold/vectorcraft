@@ -19458,7 +19458,8 @@ Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`three
 texture of that face: the face's paint with its graphics drawn over it, flat and unlit, on a mesh of the face's own
 triangles with texture coordinates and a material that shows the texture. A face that is not opaque keeps its opacity
 in the texture's alpha: as on the canvas, the graphics take the opacity of the face's fill or stroke, and the object's
-opacity applies to the face and its graphics together. glTF embeds the PNG as a data URI
+opacity applies to the face and its graphics together. On a side, described below, the opacity of the fill or stroke
+applies to the side and its graphics together too. glTF embeds the PNG as a data URI
 (`TEXCOORD_0`, `baseColorTexture`), USDZ stores it after the layer, USDA reads it through `primvars:st`, a
 `UsdPrimvarReader_float2` and a `UsdUVTexture` connected to the surface's `diffuseColor`, and OBJ gives `vt` coordinates
 and an MTL `map_Kd`; OBJ and USDA write the PNG beside them as `<name>-texture-1.png`, `-texture-2.png` and so on
@@ -19475,8 +19476,9 @@ profile, its length), on a mesh of the side's triangles; its end caps and cut si
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
 with the longest profile. Graphics on Extrude & Bevel's side are a texture of its walls and bevels unrolled as the
 canvas lays them out ([three-d.md](three-d.md#graphics)), on a mesh of those walls' and bevels' triangles, whose material
-shows the texture from both sides, so on a hollow object the graphics also show on the inside. As on the canvas, they
-go once, around the longest contour of the solid with the longest outline; the walls of its holes and other contours,
+in glTF, USDA and USDZ shows the texture from both sides, so on a hollow object the graphics also show on the inside. OBJ
+has no such setting: there they show on the inside only in an app that draws both sides of a face. As on the canvas, they
+go once, around the longest contour that is not a hole of the solid with the longest outline; the walls of its holes and other contours,
 its caps and the other solids stay plain, or carry the graphics of their own caps. The texture of a side is as long as
 its outline, so a small graphic on a large object needs a larger `textureSize` there than on a cap. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
 and OBJ/MTL (<https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>).

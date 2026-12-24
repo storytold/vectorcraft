@@ -443,32 +443,82 @@ fn export_3d_paints_graphics_mapped_onto_an_extrudes_side_in_every_format() {
     assert!(out[0].1.windows(4).any(|w| w == b"\x89PNG"));
 }
 
+/// The picture of the side with graphics of the object of 3D asset `asset`, 128 pixels long.
+fn side_picture(s: &Session, asset: u64) -> Vec<u8> {
+    let parts = meshes_of(s, asset);
+    let side = parts.iter().position(|p| p.graphics.as_ref().is_some_and(|g| g.unrolled)).unwrap();
+    let (budget, reads) = (&mut TextureBudget::default(), &mut crate::cmd::fileio::TextureReads::default());
+    let made = crate::cmd::fileio::textures(&s.doc().unwrap().doc, &parts, 128, budget, reads).unwrap();
+    made[side].as_ref().unwrap().png.to_vec()
+}
+
+/// The colors at the two ends of the top of the side's picture ([`side_picture`]), away from the
+/// graphic.
+fn side_ends(s: &Session, asset: u64) -> [[u8; 4]; 2] {
+    let picture = side_picture(s, asset);
+    let (w, _) = image::load_from_memory(&picture).unwrap().to_rgba8().dimensions();
+    [pixel(&picture, 2, 1), pixel(&picture, w - 3, 1)]
+}
+
+/// The canvas draws a side's graphics within its surface, which takes the opacity of the fill as
+/// one: the graphic and the side around it are equally clear.
+#[test]
+fn a_sides_picture_takes_the_opacity_of_the_fill_once() {
+    for ((mut s, asset), name) in [(wrapped("usda", 0.0), "extrude"), (revolved("usda", json!({}), 0.0), "revolve")] {
+        let d = &s.doc().unwrap().doc;
+        let id = d.asset(asset).unwrap().nodes[0];
+        let fill = d.node(id).unwrap().appearance.items.iter().position(|i| matches!(i, vectorcraft_doc::AppearanceItem::Fill(_))).unwrap();
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "transparency.set", json!({"item": fill, "opacity": 50}));
+        let picture = image::load_from_memory(&side_picture(&s, asset)).unwrap().to_rgba8();
+        let (mut red, mut blue) = (0, 0);
+        for p in picture.pixels() {
+            let [r, _, b, a] = p.0;
+            assert!((120..=135).contains(&a), "{name}: {p:?}");
+            red += usize::from(r > 200 && b < 50);
+            blue += usize::from(b > 200 && r < 50);
+        }
+        assert!(red > 0 && blue > 0, "{name}: {red} {blue}");
+    }
+}
+
+/// A graphic whose bounds overlap the side but whose filled area lies past its corner does not show
+/// on it, and the side keeps its gradient.
+#[test]
+fn a_side_keeps_its_gradient_beside_a_graphic_past_its_corner() {
+    let (mut s, asset) = wrapped("usda", 0.0);
+    let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0].0;
+    // The half of a 10 × 10 square toward its bottom right corner.
+    let half = run(&mut s, "path.create", json!({"d": "M310 300L310 310L300 310Z"}))["id"].clone();
+    run(&mut s, "threeD.addGraphic", json!({"name": "Half", "ids": [half]}));
+    fill_with_gradient(&mut s, asset, red_to_blue());
+    let side = meshes_of(&s, asset).iter().find_map(|p| p.graphics.as_ref()?.art_bounds()).unwrap();
+    // The side's bottom right corner is 3 pt into the square's bounds, then 7 pt.
+    for (past, shows) in [(2.0, false), (-2.0, true)] {
+        let graphic = json!([{"symbol": "Half", "face": "side", "x": side.x1 + past, "y": side.y1 + past}]);
+        run(&mut s, "select.set", json!({"ids": [id]}));
+        run(&mut s, "effect.setParams", json!({"index": 0, "params": {"graphics": graphic}}));
+        let [a, b] = side_ends(&s, asset);
+        assert_eq!((is_red(a), is_blue(b), a == b), (!shows, !shows, shows), "{past}: {a:?} {b:?}");
+    }
+}
+
 /// The side of a solid with a gradient takes the average of its stops under the graphics it shows,
 /// and keeps the gradient when it shows none: each lies past the side, or its symbol is gone.
 #[test]
 fn a_side_takes_one_color_only_under_graphics_that_show_on_it() {
-    // The colors at the two ends of the top of the side's picture, away from the graphic.
-    let ends = |s: &Session, asset: u64| {
-        let parts = meshes_of(s, asset);
-        let side = parts.iter().position(|p| p.graphics.as_ref().is_some_and(|g| g.unrolled)).unwrap();
-        let (budget, reads) = (&mut TextureBudget::default(), &mut crate::cmd::fileio::TextureReads::default());
-        let made = crate::cmd::fileio::textures(&s.doc().unwrap().doc, &parts, 128, budget, reads).unwrap();
-        let picture = &made[side].as_ref().unwrap().png;
-        let (w, _) = image::load_from_memory(picture).unwrap().to_rgba8().dimensions();
-        [pixel(picture, 2, 1), pixel(picture, w - 3, 1)]
-    };
     for ((mut s, asset), face) in [(wrapped("usda", 0.0), "side"), (revolved("usda", json!({}), 0.0), "front")] {
         fill_with_gradient(&mut s, asset, red_to_blue());
-        let [a, b] = ends(&s, asset);
+        let [a, b] = side_ends(&s, asset);
         assert!(a == b && !is_red(a) && !is_blue(a), "{face}: {a:?} {b:?}");
         let away = json!([{"symbol": "Mark", "face": face, "y": 5000.0}]);
         run(&mut s, "effect.setParams", json!({"index": 0, "params": {"graphics": away}}));
-        let [a, b] = ends(&s, asset);
+        let [a, b] = side_ends(&s, asset);
         assert!(is_red(a) && is_blue(b), "{face}: {a:?} {b:?}");
         let shown = json!([{"symbol": "Mark", "face": face}]);
         run(&mut s, "effect.setParams", json!({"index": 0, "params": {"graphics": shown}}));
         run(&mut s, "symbol.delete", json!({"name": "Mark"}));
-        let [a, b] = ends(&s, asset);
+        let [a, b] = side_ends(&s, asset);
         assert!(is_red(a) && is_blue(b), "{face}: {a:?} {b:?}");
     }
 }
@@ -528,7 +578,7 @@ fn a_revolved_groups_graphics_export_on_its_longest_members_side_only() {
     let textured: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| p.graphics.is_some()).map(|(k, _)| k).collect();
     assert_eq!(textured, [0], "the taller member's side");
     // A half-opaque member: as on the canvas, its opacity applies to its side and the graphics
-    // together, and the graphics keep the opacity of the fill.
+    // together, with that of the fill.
     run(&mut s, "transparency.set", json!({"ids": [a], "opacity": 50}));
     let d = &s.doc().unwrap().doc;
     let parts = vectorcraft_render::effects::three_d_meshes_in(Some(d), d.node(vectorcraft_doc::NodeId(g)).unwrap()).unwrap();

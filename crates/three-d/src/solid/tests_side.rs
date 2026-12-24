@@ -198,6 +198,30 @@ fn the_side_measures_around_the_outline_and_across_the_bevels() {
     assert_eq!(longest(&rings), Some(1));
 }
 
+/// A hole with a longer outline than the shape around it takes no graphics: the side is that of the
+/// outer walls, and the hole's walls stay plain.
+#[test]
+fn a_hole_longer_than_its_outline_is_not_the_side() {
+    let outer = Rect::new(0.0, 0.0, 100.0, 100.0);
+    // Teeth 60 pt high along the hole's top.
+    let mut teeth: Vec<Point> = (0..=20).map(|k| Point::new(10.0 + 4.0 * f64::from(k), if k % 2 == 0 { 10.0 } else { 70.0 })).collect();
+    teeth.extend([Point::new(90.0, 90.0), Point::new(10.0, 90.0)]);
+    let mut subpaths = square(outer, None).subpaths;
+    subpaths.push(craft_geom::SubPath::polyline(&teeth, true));
+    let path = PathData::new(subpaths);
+    let o = Extrude { depth: 40.0, map_surface: true, ..Extrude::default() };
+    let (width, height, _) = extrude_side_size(&path, FillRule::EvenOdd, outer, o).unwrap();
+    assert!((width - 400.0).abs() < 1e-6 && (height - 40.0).abs() < 1e-6, "{width} {height}");
+    let front = View { rotation_x: 0.0, rotation_y: 0.0, rotation_z: 0.0, ..View::default() };
+    let (mesh, on) = extrude_meshed(&path, FillRule::EvenOdd, outer, o, front).unwrap().mesh_surface().unwrap();
+    let laid: Vec<_> = mesh.triangles.iter().zip(&on).filter(|(_, points)| points.is_some()).map(|(t, _)| *t).collect();
+    assert_eq!(laid.len(), 8, "two triangles for each outer wall");
+    for i in laid.into_iter().flatten() {
+        let [x, y, _] = mesh.positions[i as usize];
+        assert!((x.abs().max(y.abs()) - 50.0).abs() < 1e-6, "{x} {y}");
+    }
+}
+
 #[test]
 fn the_surfaces_of_a_solid_past_the_face_limit_are_refused_as_its_side_is() {
     // A star of `n` thin spikes: a bevel outside cuts each sharp tip square, adding a corner there.

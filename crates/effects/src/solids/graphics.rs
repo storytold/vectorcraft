@@ -733,11 +733,13 @@ pub struct MeshGraphics {
     pub unrolled: bool,
     /// One for each position of the mesh.
     pub art: Vec<Point>,
-    /// The opacity of the fill or stroke the face is painted with, which the graphics take too, as
-    /// the canvas draws them; neither a gradient's stops nor the object's own opacity is in it.
+    /// On a planar face, the opacity of the fill or stroke the face is painted with, which the
+    /// graphics take too, as the canvas draws them; neither a gradient's stops nor the object's own
+    /// opacity is in it. 1 on a side.
     pub opacity: f32,
     /// The opacity of the object the face belongs to, which applies to the face and its graphics
-    /// together.
+    /// together. On a side, the opacity of the fill or stroke is in it too: the canvas draws the
+    /// side's graphics within its surface.
     pub object: f32,
 }
 
