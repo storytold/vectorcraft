@@ -22271,15 +22271,16 @@ In the web build `type.retypeSimilar` and both commands are errors, and `similar
 
 The Glyphs panel's Show › Alternates for Current Selection lists the alternate glyphs of the character selected with
 the Type tool (a range's first character, else the one before the caret) as it stands in its word, with the glyph the
-shaper makes for it first, and a double-click on one applies the OpenType feature that draws it to that character alone
-(see [Alternates as OpenType feature values](#alternates-as-opentype-feature-values)); a glyph no feature draws there is
+shaper makes for it first, and a double-click on one applies the OpenType feature that draws it to that character alone,
+or to all the characters of a ligature (see [Alternates as OpenType feature values](#alternates-as-opentype-feature-values)); a glyph no feature draws there is
 drawn by `text.setGlyphAlternate`. `text.glyphAlternates {id, start}` lists them for the character at byte `start`: `{char, font, style, default,
-chosen, alternates: [{gid, feature}]}`, where `default` is the glyph the font's character map gives, `chosen` the glyph
+chosen, alternates: [{gid, feature}], inContext: [{gid, feature, start, end, featureChanges}]}`, where `default` is the glyph the font's character map gives, `chosen` the glyph
 drawn now, and `alternates` the glyphs the font's `GSUB` single and alternate substitutions put in place of the default
 glyph: `aalt` first, then `salt`, `ss01` to `ss20`, `swsh`, `cv01` to `cv99`, `hist`, `jalt`, `nalt`, `ornm` and
-`titl`, in lookup order within each, each glyph once. The default glyph is listed only when `aalt` lists it. Ligatures
-and contextual substitutions are not listed. `text.setGlyphAlternate {id, start, gid}` draws the character with glyph
-`gid`, one of those alternates, a glyph that no character maps and no feature reaches whose name is not another letter's
+`titl`, in lookup order within each, each glyph once. The default glyph is listed only when `aalt` lists it. `inContext`
+lists the glyphs that ligature and contextual substitutions draw for the character in its word (see
+[Ligatures and contextual forms](#ligatures-and-contextual-forms)). `text.setGlyphAlternate {id, start, gid}` draws the character with glyph
+`gid`, one of those alternates (not a ligature), a glyph that no character maps and no feature reaches whose name is not another letter's
 (`a.salt` for `a`, in a font with no `salt`), or the default glyph, as one undo step; `gid: null` takes the choice away, and the
 character is drawn as its style draws it (a feature such as `salt` can draw another glyph than the default). The text
 keeps the character and its other attributes, and characters typed next to it take their default glyphs. The choice is
@@ -22351,13 +22352,56 @@ scale, case, language, script or direction are still shaped apart.
 `text.glyphAlternates` lists a character's alternates by the glyph the font's character map gives it; the Glyphs panel
 instead lists those of the glyph the shaper makes for the character in its word (a medial letter's medial form), finds
 for each the feature value that draws it there, and on a double-click runs one `text.setRangeStyle` on exactly that
-character: `featureChanges` turns its other alternate features (`salt`, `aalt`, `swsh`, `ss01`–`ss20`) off and sets the
-value (`["-ss01", "salt=2"]`), and `glyphAlternate: null` takes away a glyph choice that would otherwise keep drawing
+character (on all of a ligature's characters for a [ligature](#ligatures-and-contextual-forms)): for a glyph
+that one of the alternate features (`salt`, `aalt`, `swsh`, `ss01`–`ss20`) draws, `featureChanges` turns the others off
+and sets the value (`["-ss01", "salt=2"]`), but for a ligature that is not drawn yet it turns them off only when
+the ligature is not drawn with them on, and `glyphAlternate: null` takes away a glyph choice that would otherwise keep drawing
 its own glyph (`text.setRangeStyle` takes it; any other value is refused). It is one undo step.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":7,"start":4,"end":6,"features":["salt=2"]}}}
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":7,"start":4,"end":6,"featureChanges":["-salt"]}}}
+```
+
+### Ligatures and contextual forms
+
+A ligature or contextual substitution of the font's `GSUB` table depends on the characters around a glyph. The Glyphs
+panel and the canvas row list, after the character's other alternates, the glyphs those substitutions draw for it in
+its word with `aalt`, `salt`, `ss01` to `ss20`, `swsh`, `liga`, `dlig` or `calt` turned on or off, found by setting the
+word with each of these features the font has such a lookup for. A ligature is listed on its first character; the
+separate glyph is listed on every character of a ligature that is drawn, and the plain form on a character drawn with a
+contextual one. The characters keep their stylistic sets, `salt`, `aalt` and `swsh` when `liga`, `dlig` or `calt` is
+turned on or off, unless the glyph is drawn only without them. A ligature of a feature the style has no tag for (`rlig`,
+`hlig`, `ccmp`) is not listed, and neither is one of the style's other features (`frac`, `ordn`, `titl`, `smcp`, the
+figure features and so on). A form that is drawn only when the characters after it have the feature too is not listed.
+The alternates of a letter with combining marks on it that a feature draws are listed too, and are changed together with
+the marks. Where a `liga` or `dlig` ligature of the letter and a mark keeps an alternate from being drawn, the change also
+turns that ligature off (`["-liga", "salt"]`), so the mark is a glyph of its own.
+The word is set with its paragraph's composer: a Standard composer sets a complex script such as Arabic glyph by glyph,
+so none are listed there.
+The search reads up to 32 characters on each side of the character and sets the word for up to 256 trials. It tries up to
+16 values of a feature, and stops after three in a row that draw the default glyph or when the second value draws the
+same other glyph as the first. The character's other alternates take up to 512 trials of their own. These rules are
+VectorCraft's own.
+
+`text.setGlyphAlternate` sets one character's glyph, so it refuses a ligature, and the separate glyph of a character in a
+ligature leaves the ligature: use the `inContext` entry for both.
+
+`inContext` of `text.glyphAlternates` gives each with the `text.setRangeStyle` parameters that draw it as one undo step:
+`start` and `end` (every character of a ligature it makes) and `featureChanges`. When an alternate feature draws the
+character with another glyph, the first entry changes it back: its `gid` is the glyph the character has in its word
+without its own alternate features, which can differ from the character's `default` glyph (a medial letter). On every
+character that the glyph drawn now stands for, it turns off only those of the character's alternate features that keep
+that glyph from being drawn (with `ss03` and `ss05` on, `["-ss05"]` when `ss05` alone hides it). When that does not draw
+it, it turns off all the alternate features of those characters, or else those of the character alone. `feature` is the
+first one it turns off. When the
+character has alternate features and only its glyph choice draws the other glyph, `featureChanges` is empty and `feature`
+is `""`. Add `glyphAlternate: null` to each so that a glyph choice does not keep its own glyph. The glyph ids are those
+of the character's own font, so a character drawn in a fallback font has none there.
+
+```json
+{"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":7,"start":0,"end":2,"featureChanges":["dlig"],"glyphAlternate":null}}}
+{"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":7,"start":0,"end":1,"featureChanges":["-dlig"],"glyphAlternate":null}}}
 ```
 
 ## Character settings for new type
