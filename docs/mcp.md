@@ -5795,7 +5795,9 @@ through `$`:
     fills the columns of each row before the next row, and `false` (`"columns"`) the rows of each column before the next
     column. It sets the one frame; the order of the frames of a thread stays as it is.
   - `spacing` is Type on a Path Options › Spacing, -1000 to 1000 pt, set with `type.pathOptions`. It changes the space
-    between characters round a curve and does nothing on a straight part of the path.
+    between characters round a curve and does nothing on a straight part of the path. A frame can read a value past
+    -1000 to 1000 that it already has, from a file for example, and setting that same value runs no command; any other
+    value past the range throws.
   - `startTValue` and `endTValue` are where type on a path starts and ends, set with `type.pathOptions`. The value counts
     the path's segments from 0, the one that closes a closed path last: its whole part is the segment and its fraction
     the curve's own parameter in that segment, so 1.5 is halfway through the second segment's parameter range, and the

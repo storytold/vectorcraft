@@ -12,7 +12,8 @@
 //! - `flowLinksHorizontally` is Text Flow: true fills each row's columns before the next row, and
 //!   false each column's rows before the next column. It sets the frame alone, and the order of the
 //!   frames of a thread stays as it is.
-//! - `spacing` is Type on a Path Options › Spacing, -1000 to 1000 points.
+//! - `spacing` is Type on a Path Options › Spacing, -1000 to 1000 points. A frame that has a value
+//!   past that range reads it and takes it back; any other value past the range throws.
 //! - `opticalAlignment` sets every frame of the thread the frame is in; when one of them is hidden
 //!   or locked it throws, unless every frame has the value already. `antialias` sets the frame alone.
 //! - A T value counts the path's segments from 0, the one that closes a closed path last: its whole
