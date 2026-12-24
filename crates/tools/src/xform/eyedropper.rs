@@ -3820,6 +3820,7 @@ mod tests {
         let transform = |params: Value| Effect { id: "distort.transform".into(), params, visible: true };
         let (mut d, id) = doc_with_rect();
         let n = d.node_mut(id).unwrap();
+        n.opacity = 0.5;
         let mut top = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
         top.effects_mut().push(transform(json!({"moveH": 3000, "random": true})));
         n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)))), top];
@@ -3834,7 +3835,9 @@ mod tests {
         assert_eq!(centers.len(), 2, "the original and its copy");
         let (selection, paint) = (Selection::default(), paint());
         for at in centers {
-            assert_eq!(sample_color_at(&cx(&d, &selection, &paint), at).map(|c| c.to_hex()).as_deref(), Some("#0000ff"), "{at:?}");
+            // The blue fill at 50% over white paper.
+            let got = sample_color_at(&cx(&d, &selection, &paint), at).unwrap_or_else(|| panic!("no color at {at:?}")).to_rgb();
+            assert!((got[0] - 0.5).abs() < 0.01 && (got[1] - 0.5).abs() < 0.01 && got[2] > 0.99, "{at:?}: {got:?}");
         }
     }
 
