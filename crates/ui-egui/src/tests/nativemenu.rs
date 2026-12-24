@@ -132,7 +132,7 @@ fn item_gives_its_key_while_typing(shortcut: &str) {
     let chord = default_chord("type.createOutlines");
     assert!(chord.is_some());
     let mut set = craft::keymap::Overrides::new();
-    assert!(set.insert("typeEditor.stepRight", vec![shortcut.to_string()]));
+    assert!(set.insert("typeEditor.step_right", vec![shortcut.to_string()]));
     m.app.shortcut_overrides = std::sync::Arc::new(set);
     m.frame(vec![]);
     m.frame(vec![]);

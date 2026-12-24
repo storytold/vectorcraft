@@ -2745,7 +2745,7 @@ mod tests {
             ("typeEditor.underline", &["Cmd+Alt+Shift+F10", "Cmd+S"]),
             ("typeEditor.hyphenate", &[f12]),
             (plugin, &[f12]),
-            ("typeEditor.alignRight", &["Cmd+Alt+Shift+F11"]),
+            ("typeEditor.align_right", &["Cmd+Alt+Shift+F11"]),
             ("type.alignRight", &["Cmd+Alt+Shift+F9"]),
         ]);
         let kept: Vec<_> = set.iter().map(|(key, texts)| (key, texts.join(" "))).collect();
@@ -2760,10 +2760,10 @@ mod tests {
     #[test]
     fn type_tool_copies_that_trade_shortcuts_keep_the_trade() {
         let (left, right) = ("Cmd+Shift+L", "Cmd+Shift+R");
-        let set = moved(&[("typeEditor.alignLeft", &[right]), ("typeEditor.alignRight", &[left])]);
+        let set = moved(&[("typeEditor.align_left", &[right]), ("typeEditor.align_right", &[left])]);
         assert_eq!(set.get("type.alignLeft"), Some(&[spelled(right)][..]));
         assert_eq!(set.get("type.alignRight"), Some(&[spelled(left)][..]));
-        assert!(moved(&[("typeEditor.alignLeft", &[right]), ("typeEditor.alignRight", &["Cmd+S"])]).is_empty());
+        assert!(moved(&[("typeEditor.align_left", &[right]), ("typeEditor.align_right", &["Cmd+S"])]).is_empty());
     }
 
     /// Two copies saved with one shortcut leave it to the first, and a hold shortcut, which never acted while the tool
@@ -2774,12 +2774,12 @@ mod tests {
         let mut set = Overrides::new();
         assert!(set.insert("typeEditor.hyphenate", vec![spelled(chord)]));
         assert!(set.insert("typeEditor.underline", vec![spelled(chord)]));
-        assert!(set.insert("typeEditor.alignLeft", vec!["Hold U".to_string()]));
+        assert!(set.insert("typeEditor.align_left", vec!["Hold U".to_string()]));
         assert!(move_type_copies(&mut set, crate::keymap::platform()));
         assert_eq!(set.iter().collect::<Vec<_>>(), [("type.hyphenate", &[spelled(chord)][..])]);
         // Align Left keeps its default beside a second shortcut, so Align Right does not take it.
         let left = "Cmd+Shift+L";
-        let set = moved(&[("typeEditor.alignLeft", &[left, chord]), ("typeEditor.alignRight", &[left])]);
+        let set = moved(&[("typeEditor.align_left", &[left, chord]), ("typeEditor.align_right", &[left])]);
         assert_eq!(set.iter().collect::<Vec<_>>(), [("type.alignLeft", &[spelled(left), spelled(chord)][..])]);
     }
 
@@ -2815,10 +2815,10 @@ mod tests {
     #[test]
     fn a_hold_shortcut_takes_no_chord_from_a_type_tool_command() {
         let (mut app, _ctx) = app();
-        app.run("shortcuts.set", json!({"id": "typeEditor.stepRight", "shortcut": "Cmd+Shift+U"})).unwrap();
-        let r = app.run("shortcuts.set", json!({"id": "type.underline", "hold": "Cmd+Alt+Shift+F10"})).unwrap();
+        app.run("shortcuts.set", json!({"id": "typeEditor.step_right", "shortcut": "Cmd+Shift+U"})).unwrap();
+        let r = app.run("shortcuts.set", json!({"id": "type.underline", "hold": "U"})).unwrap();
         assert_eq!(r["removedFrom"], json!([]));
-        let saved = app.shortcut_overrides.get("typeEditor.stepRight").map(<[String]>::to_vec);
+        let saved = app.shortcut_overrides.get("typeEditor.step_right").map(<[String]>::to_vec);
         assert_eq!(saved, Some(vec![spelled("Cmd+Shift+U")]));
     }
 

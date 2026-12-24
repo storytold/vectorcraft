@@ -1622,7 +1622,7 @@ fn a_type_tool_command_given_an_app_commands_chord_runs_on_it_while_typing() {
     let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
     let ctx = ready(&mut app);
     edit(&mut app, 4, 7);
-    app.run("shortcuts.set", json!({"id": "typeEditor.stepRight", "shortcut": "Cmd+Alt+K"})).unwrap();
+    app.run("shortcuts.set", json!({"id": "typeEditor.step_right", "shortcut": "Cmd+Alt+K"})).unwrap();
     key_frame(&mut app, &ctx, vec![]);
     key_frame(&mut app, &ctx, tap(Key::K, cmd() | Modifiers::ALT));
     assert_eq!(last_style(&mut app, id, "tracking"), json!(100.0), "five steps: {}", app.ui.status);
@@ -1644,18 +1644,17 @@ fn typing_with(set: &[(&str, &str)]) -> (VectorcraftApp, egui::Context, u64) {
 }
 
 /// A double press given to one of the Type tool's own commands runs beside the single press of an app command on the same
-/// chord: the first press underlines and the second steps the spacing.
+/// chord: the first press underlines and the second raises the characters, as the step does with Shift.
 #[test]
 fn a_double_press_of_a_type_tool_command_runs_while_typing() {
-    let (mut app, ctx, id) = typing_with(&[("typeEditor.stepRight", "Cmd+Shift+U Cmd+Shift+U")]);
-    let tracking = last_style(&mut app, id, "tracking");
+    let (mut app, ctx, id) = typing_with(&[("typeEditor.step_up", "Cmd+Shift+U Cmd+Shift+U")]);
     key_frame(&mut app, &ctx, vec![]);
     key_frame(&mut app, &ctx, tap(Key::U, cmd() | Modifiers::SHIFT));
     assert_eq!(last_style(&mut app, id, "underline"), json!(true), "one press: {}", app.ui.status);
-    assert_eq!(last_style(&mut app, id, "tracking"), tracking);
+    assert_eq!(last_style(&mut app, id, "baseline_shift"), json!(0.0));
     key_frame(&mut app, &ctx, tap(Key::U, cmd() | Modifiers::SHIFT));
     assert_eq!(last_style(&mut app, id, "underline"), json!(true), "two presses: {}", app.ui.status);
-    assert_ne!(last_style(&mut app, id, "tracking"), tracking);
+    assert_eq!(last_style(&mut app, id, "baseline_shift"), json!(10.0), "five steps");
 }
 
 /// A set can give an app command a chord that one of the Type tool's own commands has by default, here Alt+Up for the
@@ -1666,7 +1665,7 @@ fn an_app_command_given_a_type_tool_commands_default_runs_on_it_while_typing() {
     let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
     let mut set = craft::keymap::Overrides::new();
     assert!(set.insert("type.underline", vec!["Alt+Up".to_string()]));
-    assert!(set.insert("typeEditor.stepUp", vec!["Alt+Up".to_string(), "Cmd+Alt+Up".to_string()]));
+    assert!(set.insert("typeEditor.step_up", vec!["Alt+Up".to_string(), "Cmd+Alt+Up".to_string()]));
     app.shortcut_overrides = std::sync::Arc::new(set);
     let ctx = ready(&mut app);
     edit(&mut app, 4, 7);
@@ -1684,7 +1683,7 @@ fn a_type_tool_command_given_its_default_back_runs_on_it_while_typing() {
     let ctx = ready(&mut app);
     edit(&mut app, 4, 7);
     app.run("shortcuts.set", json!({"id": "type.underline", "shortcut": "Alt+Up"})).unwrap();
-    app.run("shortcuts.set", json!({"id": "typeEditor.stepUp", "shortcut": "Alt+Up"})).unwrap();
+    app.run("shortcuts.set", json!({"id": "typeEditor.step_up", "shortcut": "Alt+Up"})).unwrap();
     let leading = last_style(&mut app, id, "leading");
     key_frame(&mut app, &ctx, vec![]);
     key_frame(&mut app, &ctx, tap(Key::ArrowUp, Modifiers::ALT));
@@ -1698,10 +1697,10 @@ fn a_type_tool_command_given_its_default_back_runs_on_it_while_typing() {
 #[test]
 fn a_sets_shortcuts_of_the_type_tools_commands_are_its_own_keys() {
     let mut set = craft::keymap::Overrides::new();
-    assert!(set.insert("typeEditor.stepRight {}", vec!["Cmd+Shift+O".to_string()]));
-    assert!(set.insert("typeEditor.stepUp", vec!["Alt+Up".to_string(), "Hold P".to_string()]));
-    assert!(set.insert("typeEditor.stepDown", vec!["Alt+Down".to_string(), "F9".to_string()]));
-    assert!(set.insert("typeEditor.stepLeft", vec!["Alt+Left".to_string(), "Alt+Left".to_string()]));
+    assert!(set.insert("typeEditor.step_right {}", vec!["Cmd+Shift+O".to_string()]));
+    assert!(set.insert("typeEditor.step_up", vec!["Alt+Up".to_string(), "Hold P".to_string()]));
+    assert!(set.insert("typeEditor.step_down", vec!["Alt+Down".to_string(), "F9".to_string()]));
+    assert!(set.insert("typeEditor.step_left", vec!["Alt+Left".to_string(), "Alt+Left".to_string()]));
     let platform = crate::keymap::platform();
     let keys = |texts: &[&str]| texts.iter().map(|text| craft::keymap::Binding::parse(text).unwrap().trigger.effective(platform)).collect();
     assert_eq!(crate::type_editing::own_keys(&set), keys(&["Cmd+Shift+O", "Alt+Up", "F9", "Alt+Left"]));
@@ -1723,7 +1722,7 @@ fn a_shortcut_in_an_unknown_scope_leaves_a_type_command_its_own_while_typing() {
 /// command: Underline keeps its Alt+K while the tool types.
 #[test]
 fn an_unread_spelling_of_a_type_tool_command_takes_no_key_while_typing() {
-    let (mut app, ctx, id) = typing_with(&[("type.underline", "Alt+K"), ("typeEditor.stepRight", "F9"), ("typeEditor.stepRight {}", "Alt+K")]);
+    let (mut app, ctx, id) = typing_with(&[("type.underline", "Alt+K"), ("typeEditor.step_right", "F9"), ("typeEditor.step_right {}", "Alt+K")]);
     key_frame(&mut app, &ctx, vec![]);
     key_frame(&mut app, &ctx, tap(Key::K, Modifiers::ALT));
     assert_eq!(last_style(&mut app, id, "underline"), json!(true), "{}", app.ui.status);
