@@ -1155,12 +1155,16 @@ fn a_color_theme_thumbnail_shows_its_colors_in_order() {
     assert!((filled.min - thumbnail.min).length() < 0.01 && (filled.max - thumbnail.max).length() < 0.01, "{filled:?} in {thumbnail:?}");
 }
 
-/// A theme's tip shows the first 256 characters of a swatch's name, which a library file can hold
-/// longer.
+/// A theme's tip shows the beginning and the end of a swatch name of more than 256 characters, which
+/// a library file can hold, so names that differ after 256 characters do so in the tip.
 #[test]
 fn a_color_theme_tip_shortens_long_swatch_names() {
     let color = |name: String| LibraryColor { name, color: Color::rgb(0.1, 0.5, 0.2), spot: None, tint: 1.0 };
-    assert_eq!(theme_value(&[color("n".repeat(300)), color("Sky".into())]), format!("{}, Sky", "n".repeat(256)));
+    let long = |end: &str| color(format!("{}{end}", "漢".repeat(300)));
+    let short = |end: &str| format!("{}…{}{end}", "漢".repeat(128), "漢".repeat(126));
+    assert_eq!(theme_value(&[long("a"), long("b"), color("Sky".into())]), format!("{}, {}, Sky", short("a"), short("b")));
+    let whole = "é".repeat(256);
+    assert_eq!(theme_value(&[color(whole.clone())]), whole);
 }
 
 /// The middle of the box around `vertices`.

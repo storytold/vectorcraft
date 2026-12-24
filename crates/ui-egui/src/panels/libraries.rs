@@ -311,11 +311,24 @@ pub(super) fn own_value(color: &Color) -> String {
     model_value(color).unwrap_or_else(|| color.to_hex())
 }
 
-/// The colors of a theme in words, in order: each by the first 256 characters of its swatch's name, or
-/// its values without one.
+/// The colors of a theme in words, in order: each by its swatch's name ([`shortened`]), or its values
+/// without one.
 fn theme_value(colors: &[LibraryColor]) -> String {
-    let word = |c: &LibraryColor| if c.name.trim().is_empty() { own_value(&c.color.tinted(c.tint)) } else { c.name.chars().take(256).collect() };
+    let word = |c: &LibraryColor| if c.name.trim().is_empty() { own_value(&c.color.tinted(c.tint)) } else { shortened(&c.name) };
     colors.iter().map(word).collect::<Vec<_>>().join(", ")
+}
+
+/// `name`, or its beginning and its end with "…" between them when it has more than 256 characters, so
+/// that long names with different ends differ.
+fn shortened(name: &str) -> String {
+    const START: usize = 128;
+    const END: usize = 127;
+    if name.chars().nth(START + END + 1).is_none() {
+        return name.to_string();
+    }
+    let start = name.chars().take(START);
+    let end = name.char_indices().nth_back(END - 1).map_or("", |(at, _)| &name[at..]);
+    start.chain(['…']).chain(end.chars()).collect()
 }
 
 impl Look<'_> {

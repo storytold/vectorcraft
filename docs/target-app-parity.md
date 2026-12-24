@@ -1435,7 +1435,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- library items are colors, gradients, patterns, character styles, paragraph styles and graphics; Edit… and Rename… for stored colors in the panel are written in the open pull request [#12625](https://github.com/storytold/vectorcraft/pull/12625), not in `main` yet;
+- library items are colors, color themes, gradients, patterns, character styles, paragraph styles, text items and graphics; Edit… and Rename… for stored colors in the panel are written in the open pull request [#12625](https://github.com/storytold/vectorcraft/pull/12625), not in `main` yet;
 
 - shared cloud libraries are left out by design and are not counted as a gap;
 

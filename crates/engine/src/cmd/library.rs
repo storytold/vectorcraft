@@ -37,7 +37,7 @@ use crate::Clipboard;
 pub const LIBRARY_EXT: &str = "vclibrary";
 /// The extensions of library files (open dialogs).
 pub const LIBRARY_EXTS: &[&str] = &[LIBRARY_EXT];
-/// Bytes a library file may have when read (graphics with large images included).
+/// Bytes a library file may have when read or written (graphics with large images included).
 const MAX_FILE: u64 = 512 << 20;
 /// Items of one kind a library may hold.
 const MAX_ITEMS: usize = 10_000;
@@ -321,16 +321,20 @@ impl Libraries {
         Some(std::path::Path::new(dir).join(format!("{id}.{LIBRARY_EXT}")).to_string_lossy().into_owned())
     }
 
-    /// Write library `id` to its file (nothing to do without a folder). The folder is the app's
+    /// Write library `id` to its file. Without a folder nothing is written, but a library too large
+    /// for a file ([`file_text`]) is an error too: it could not be exported. The folder is the app's
     /// own and ids are safe file names: automation roots don't apply ([`crate::file_access`]).
     fn save(&self, id: &str) -> Result<()> {
-        let (Some(path), Some(lib)) = (self.path(id), self.get(id)) else { return Ok(()) };
-        let bytes = serde_json::to_vec(lib).map_err(|e| EngineError::Other(e.to_string()))?;
+        let Some(lib) = self.get(id) else { return Ok(()) };
+        let Some(path) = self.path(id) else {
+            return serde_json::to_writer(Room(max_file()), lib).map_err(|_| EngineError::Other(too_large()));
+        };
+        let text = file_text(lib).map_err(EngineError::Other)?;
         crate::file_access::unconfined(|| {
             if let Some(dir) = self.dir.as_deref() {
                 super::fileio::create_dir(dir)?;
             }
-            super::fileio::write_file(&path, &bytes)
+            super::fileio::write_file(&path, text.as_bytes())
         })
     }
 
@@ -616,6 +620,45 @@ fn clean_gradient(g: &mut GradientPaint) -> bool {
     }
     g.gradient.stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
     true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`file_text`] allows in a test, in place of [`MAX_FILE`].
+    pub(crate) static MAX_FILE_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FILE) };
+}
+
+/// The bytes a library's file may have: [`MAX_FILE`], or fewer in a test.
+fn max_file() -> u64 {
+    #[cfg(test)]
+    return MAX_FILE_IN_TEST.get();
+    #[cfg(not(test))]
+    MAX_FILE
+}
+
+fn too_large() -> String {
+    format!("the library's file would be larger than {} MB", MAX_FILE >> 20)
+}
+
+/// The text of `lib`'s file. An error when it has more than [`max_file`] bytes: the file could not
+/// be read again.
+fn file_text(lib: &Library) -> std::result::Result<String, String> {
+    let text = serde_json::to_string(lib).map_err(|e| e.to_string())?;
+    if text.len() as u64 > max_file() { Err(too_large()) } else { Ok(text) }
+}
+
+/// Takes at most this many bytes, keeping none: measures a library's file without its text.
+struct Room(u64);
+
+impl std::io::Write for Room {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_sub(bytes.len() as u64).ok_or(std::io::ErrorKind::FileTooLarge)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// `name` cut to [`MAX_NAME`] characters.
@@ -2113,7 +2156,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.export";
     let id = library_id(s, p, C)?;
     let lib = s.libraries.get(&id).ok_or_else(|| bad(C, format!("no library `{id}`")))?;
-    let text = serde_json::to_string(lib).map_err(|e| bad(C, e.to_string()))?;
+    let text = file_text(lib).map_err(|e| bad(C, e))?;
     let name = lib.name.clone();
     match str_param(p, "path") {
         Some(path) => {

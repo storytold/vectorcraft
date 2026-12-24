@@ -1712,6 +1712,54 @@ fn imported_long_names_alike_up_to_their_numbers_stay_apart() {
     assert_eq!(ends, ["ab", " 2", "cd", " 3"]);
 }
 
+/// The names are cut by characters, and white space before the cut stays.
+#[test]
+fn imported_long_names_are_cut_at_whole_characters() {
+    let mut s = session();
+    let color = |name: &str| json!({"name": name, "color": {"model": "rgb", "r": 1, "g": 0, "b": 0}});
+    let (wide, spaced) = ("漢é".repeat(150), format!("{} {}", "n".repeat(253), "m".repeat(40)));
+    let lib = json!({"name": "Cut", "colors": [color(&wide), color(&wide), color(&spaced), color(&spaced)]});
+    run(&mut s, "library.import", json!({"data": lib.to_string()}));
+    let got = run(&mut s, "library.get", json!({}));
+    let names: Vec<&str> = got["colors"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    let n = "n".repeat(253);
+    assert_eq!(names, ["漢é".repeat(128), format!("{} 2", "漢é".repeat(127)), format!("{n} mm"), format!("{n}  2")]);
+    assert!(names.iter().all(|name| name.chars().count() == 256));
+}
+
+/// A library whose file could not be read again is not written: the change that makes it too large
+/// is undone, and the export is refused.
+#[test]
+fn a_library_too_large_to_read_again_is_not_written() {
+    let dir = std::env::temp_dir().join(format!("vc-libraries-size-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    run(&mut s, "library.create", json!({"name": "Full"}));
+    run(&mut s, "library.add", json!({"kind": "fillColor", "color": "#ff0000", "name": "Red"}));
+    let file = dir.join("Full.vclibrary");
+    let before = std::fs::read(&file).unwrap();
+    let max = &crate::cmd::library::MAX_FILE_IN_TEST;
+    let usual = max.replace(before.len() as u64);
+    let refused = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_err().to_string();
+    let e = refused(&mut s, "library.add", json!({"kind": "fillColor", "color": "#00ff00", "name": "Green"}));
+    assert!(e.contains("larger than 512 MB"), "{e}");
+    assert_eq!(run(&mut s, "library.get", json!({}))["colors"].as_array().unwrap().len(), 1);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    run(&mut s, "library.export", json!({}));
+    // Without a folder the library stays small enough to export, too.
+    let mut t = session();
+    run(&mut t, "library.create", json!({"name": "Full"}));
+    run(&mut t, "library.add", json!({"kind": "fillColor", "color": "#ff0000", "name": "Red"}));
+    let e = refused(&mut t, "library.add", json!({"kind": "fillColor", "color": "#00ff00", "name": "Green"}));
+    assert!(e.contains("larger than 512 MB"), "{e}");
+    max.set(before.len() as u64 - 1);
+    let e = refused(&mut s, "library.export", json!({}));
+    assert!(e.contains("larger than 512 MB"), "{e}");
+    max.set(usual);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The full-strength color of the ink `Kiss-cut` that the color theme tests use.
 const KISS_CUT: vectorcraft_color::Color = vectorcraft_color::Color::Cmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 };
 

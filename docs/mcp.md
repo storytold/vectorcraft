@@ -11225,7 +11225,7 @@ the drop, the object is added as a graphic. Several frames of one threaded text 
 first frame. Anything else, and type without characters, is an error. The object's effects and its own appearance
 (opacity, blend mode, added fills and strokes, the paint of a type path) are not kept, and the reply's `warning` says
 when it had any: add it as a graphic to keep them.
-The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`.
+The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`. A part of the object's characters is named after its own first line, also when the object has a name.
 A taken name gets a number, so give `library.use` the `name` in the reply.
 `library.get` lists them as `texts: [{name, thumbnail}]`.
 `library.use {kind: "text", item, place?, center?}` places one. `place: "copy"` (the default) places it on `center` with
@@ -11257,9 +11257,10 @@ items in the order the panel shows them.
 
 `library.export {library?, path?}` writes a library (its colours, color themes, gradients, patterns, styles, text items, graphics with their art
 and thumbnails, and its groups) as a `.vclibrary` file, the JSON the library folder keeps (without `path`: `{data}`, the file's text).
+A library file has at most 512 MB: a change after which the library's file would be larger is an error and is undone, and so is a new or imported library of that size.
 `library.import {path? | data? | dataBase64?, name?}` adds the library of such a file as a new library and makes it
 the current one; a name another library has gets a number (`Brand (2)`). Imported files are checked: at most 10,000
-items of each kind and 1,000 groups, names cut to 256 characters and made unique (the number a repeated one gets is within the 256 characters, but follows the whole name of a pattern or a style), thumbnails kept only when they are small PNGs,
+items of each kind and 1,000 groups, names cut to 256 characters and made unique (the number a repeated one gets fits within the 256 characters, except for patterns and styles: it follows their whole name, which can then be longer), thumbnails kept only when they are small PNGs,
 gradients with fewer than 2 or more than 1,024 stops dropped and the others' offsets, opacities and midpoints put in
 range, color themes with no color or more than five dropped, and groups naming items that aren't there dropped. Files
 written before groups, color themes or text items load as they are. Using a
