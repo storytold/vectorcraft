@@ -200,7 +200,7 @@ const SCALE_EPS: f64 = 1e-9;
 
 /// Whether the linear part of `m` is a rotation or reflection. Placing art by such an `m` before or
 /// after its symbol instances are cut at their 9-slice guides draws the same.
-pub(crate) fn keeps_slices(m: Affine) -> bool {
+pub fn keeps_slices(m: Affine) -> bool {
     let [a, b, c, d, _, _] = m.as_coeffs();
     (a.hypot(b) - 1.0).abs() < SCALE_EPS && (c.hypot(d) - 1.0).abs() < SCALE_EPS && (a * c + b * d).abs() < SCALE_EPS
 }

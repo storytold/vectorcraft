@@ -2,6 +2,7 @@
 //! their symbols is stored: its strokes, effects, pattern tiles and unlinked opacity masks take the
 //! placement's scale with the rest of the art, as when the file's art is drawn under the placement.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use craft_geom::{Affine, Point, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, PlacedDocument, Scaling, SymbolBoxes, symbol_overrides};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, PatternDef, PlacedDocument, Scaling, SymbolBoxes, symbol_overrides};
 
 use crate::OutlineHook;
 use crate::reshape::{SymbolNodes, instance_as_art};
@@ -246,6 +247,25 @@ impl LiveInstances<'_> {
             self.outline_in(Arc::make_mut(&mut mask.art), shown, depth + 1);
         }
     }
+}
+
+/// Pattern `def` of `doc` for tiles that are written or reshaped as objects placed by `xf`
+/// ([`PatternDef::instances_in`]). When `xf` scales the tile, the symbol instances in its art that
+/// 9-slice guides cut are given as their art, cut at the size they have in the pattern, as the
+/// canvas draws them: the guides would otherwise cut the scale of the pattern too. The instances
+/// that [`LiveInstances`] leaves alone and the inline symbols of type stay as they are.
+pub fn with_sliced_tile<'d>(doc: &Document, def: &'d PatternDef, xf: Affine) -> Cow<'d, PatternDef> {
+    if vectorcraft_doc::keeps_slices(xf) || !def.art.iter().any(|a| holds_instance(a)) {
+        return Cow::Borrowed(def);
+    }
+    let symbols: HashSet<String> = doc.symbols_with_slices().into_iter().map(str::to_owned).collect();
+    if symbols.is_empty() {
+        return Cow::Borrowed(def);
+    }
+    let mut tile = Node::group(NodeId(0), def.art.clone());
+    LiveInstances { doc, symbols, nodes: SymbolNodes::default(), leave_reshaped: false }.outline_in(&mut tile, &mut vec![], 0);
+    let Some(art) = tile.children_mut().map(std::mem::take) else { return Cow::Borrowed(def) };
+    Cow::Owned(PatternDef { art, ..def.clone() })
 }
 
 /// Whether `n` is a compound shape or has geometry effects of its own.

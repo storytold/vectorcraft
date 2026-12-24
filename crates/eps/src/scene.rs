@@ -936,7 +936,7 @@ impl<'a> Scene<'a> {
             Paint::Gradient(g) => self.gradient(g, bounds, area),
             Paint::Pattern { pattern, xf } => match doc.pattern(pattern) {
                 Some(def) => {
-                    for inst in def.instances_in(*xf, area) {
+                    for inst in vectorcraft_effects::with_sliced_tile(doc, def, *xf).instances_in(*xf, area) {
                         self.node(&inst, true);
                     }
                 }

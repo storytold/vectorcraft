@@ -77,7 +77,10 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         }
         Some(placed)
     };
-    let tiles = |name: &str, xf: Affine, region: Rect| doc?.pattern(name)?.instances_in_for_warp(xf, region);
+    let tiles = |name: &str, xf: Affine, region: Rect| {
+        let doc = doc?;
+        crate::placed::with_sliced_tile(doc, doc.pattern(name)?, xf).instances_in_for_warp(xf, region)
+    };
     let appearance = |n: &Node| bake_appearance(doc, n);
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);
     let placed_art = |file: &FileArt<'_>| crate::placed::live_art(doc, file);

@@ -645,7 +645,7 @@ impl<'a> Writer<'a> {
             return self.path_object(path, rule, Some(&flat), None);
         };
         let area = path.to_bezpath().bounding_box();
-        let tiles = def.instances_in(*xf, area);
+        let tiles = vectorcraft_effects::with_sliced_tile(doc, def, *xf).instances_in(*xf, area);
         self.line("q");
         self.fill_rule(rule);
         let several = path.subpaths.len() > 1;

@@ -494,7 +494,8 @@ impl<'a> Scene<'a> {
             }
             Paint::Pattern { pattern, xf } if self.clips && self.nest < MAX_NEST && self.tiles_left > 0 && self.doc.pattern(pattern).is_some() => {
                 let area = bp.bounding_box().intersect(self.region);
-                let tiles = self.doc.pattern(pattern).map(|def| def.instances_in(*xf, area)).unwrap_or_default();
+                let sliced = |def| vectorcraft_effects::with_sliced_tile(self.doc, def, *xf).instances_in(*xf, area);
+                let tiles = self.doc.pattern(pattern).map(sliced).unwrap_or_default();
                 if tiles.len() > self.tiles_left {
                     self.tiles_left = 0;
                     self.warn(TOO_MANY_TILES);

@@ -1257,7 +1257,7 @@ impl Exporter<'_> {
         if let Some(def) = doc.pattern(name) {
             self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
             let tagging = std::mem::take(&mut self.tagging);
-            for inst in def.instances_in(at, area) {
+            for inst in vectorcraft_effects::with_sliced_tile(doc, def, at).instances_in(at, area) {
                 self.node(s, &inst, area, true);
             }
             self.tagging = tagging;

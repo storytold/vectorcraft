@@ -1934,6 +1934,31 @@ mod tests {
         assert!(boxes.placed_resources().is_none(), "crossed boxes show no resources");
     }
 
+    /// The copy of the document that effects draw with holds the symbols of a file read under the
+    /// names they have already, with their 9-slice guides and one copy of each without them.
+    #[test]
+    fn read_resources_keep_the_9_slice_guides_of_their_file() {
+        let mut linked = Document::new(40.0, 20.0);
+        let square = Node::path(NodeId(41), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), crate::Appearance::default_art());
+        linked.symbols.push(Symbol { name: "Panel".into(), art: Arc::new(square), dynamic: false });
+        let guides = SymbolNineSlice::new(0.1, 0.2, 0.3, 0.4).unwrap();
+        linked.set_symbol_nine_slice("Panel", Some(guides));
+        let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::IDENTITY });
+        let frame = linked.artboards[0].rect;
+        let p = placed("read-sliced");
+        let blob = ImageBlob::new("application/json", b"read sliced".to_vec());
+        prime(&p, blob.bytes.clone(), (linked, instance, frame));
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(p.key.clone(), blob);
+
+        let copy = d.with_read_resources().unwrap();
+
+        let names: Vec<_> = copy.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["placed:read-sliced.unsliced/Panel", "placed:read-sliced/Panel"]);
+        assert_eq!(names.iter().map(|name| copy.symbol_nine_slice(name)).collect::<Vec<_>>(), [None, Some(guides)]);
+        assert_eq!(names.iter().map(|name| copy.is_unsliced_copy(name)).collect::<Vec<_>>(), [true, false]);
+    }
+
     #[test]
     fn nested_resource_reads_follow_the_mounted_selection() {
         set_loader(stub_loader);
