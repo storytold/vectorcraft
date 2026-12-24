@@ -17585,7 +17585,9 @@ each step without another definition. Effect distances and the size of a symbol 
 for each scale, and pattern tiles and unlinked opacity masks one for each place, turn or size. The limits
 above are then for all those copies together, and the turns and sizes are counted for each copy. When the copies
 differ in place, turn or size, or only some of them are in the art of symbol instances that Expand expands, the limit
-is 4,096 definitions besides one for each symbol of the file. Otherwise it stays 1024. A definition that copies in the
+is 4,096 definitions besides one for each symbol of the file. Otherwise it stays 1024. Expand makes the copies in the
+art of those instances last. When the other copies all have one place, turn and size, they are still limited to 1024,
+and the 4,096 is for them and the copies in the instances' art together. A definition that copies in the
 art of those instances and other copies both need counts twice. Past a limit, Expand returns an error and leaves the
 artwork as it was: expand fewer copies at once, or a blend with fewer steps.
 
