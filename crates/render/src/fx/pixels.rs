@@ -1094,6 +1094,8 @@ impl Renderer {
             .hash(&mut h);
         (draws_in_bands(f.opts), self.rasterize_band.is_some(), self.rasterize_band_fixed_grid, f.opts.coverage_opacity, f.opts.coverage_bands)
             .hash(&mut h);
+        // The tiles of a picture draw effects at a scale of their own ([`tile_scale`]).
+        self.tile_side.hash(&mut h);
         // Cached effects on containers can include paths made into guides, drawn in the guide
         // color and style, template layers, and sublayers drawn as their Layer Options show them.
         let o = f.opts;

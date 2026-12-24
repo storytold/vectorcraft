@@ -405,6 +405,37 @@ fn a_small_tile_at_the_edge_draws_a_brush_stroke_filter_at_the_scale_of_the_othe
     }
 }
 
+/// A renderer that drew a picture in one piece keeps coarser rasters of its effects than the tiles of
+/// a larger picture take: a tile makes its own, as with a new renderer, or it would not match the
+/// tiles beside it.
+#[test]
+fn a_tile_does_not_draw_a_raster_kept_from_a_picture_drawn_whole() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::TILE_GRIDS;
+    use super::renderer::SHADOW_PIXEL_BUDGET;
+    use crate::renderer::PixelRect;
+
+    let page = Rect::new(0.0, 0.0, 400.0, 400.0);
+    let opts = RenderOptions { supersample: false, ..Default::default() };
+    let accents = ("brushStrokes.accentedEdges", json!({"edgeWidth": 1, "smoothness": 1}));
+    let shadow = ("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": 100}));
+    for (name, effect) in [("a filter", accents), ("a shadow", shadow)] {
+        let d = doc_with(page, Color::BLACK, vec![effect]);
+        let kept = (PIXEL_CONTENT_BUDGET.replace(900.0), SHADOW_PIXEL_BUDGET.replace(30_000.0));
+        let mut used = Renderer::new();
+        used.render_region_with(&d, page, 1.0, &opts);
+        let grids = [&mut used, &mut Renderer::new()].map(|r| {
+            TILE_GRIDS.take();
+            r.render_region_part(&d, page, 1.0, &opts, PixelRect { x: 180, y: 180, width: 20, height: 20 }, 20);
+            TILE_GRIDS.take()
+        });
+        PIXEL_CONTENT_BUDGET.set(kept.0);
+        SHADOW_PIXEL_BUDGET.set(kept.1);
+        assert!(grids[1].iter().any(|(k, _)| *k < 1.0), "{name}: {grids:?}");
+        assert_eq!(grids[0], grids[1], "{name}: the tile makes its own raster");
+    }
+}
+
 /// `d` with its only object in a group that has the effect `id`.
 fn in_a_group_with(mut d: Document, id: &str, params: serde_json::Value) -> Document {
     let (layer, child) = (d.layers[0].id, d.layers[0].children().unwrap()[0].id);
