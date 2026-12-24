@@ -749,7 +749,7 @@ fn flattening_cropped_art_for_pdfx_keeps_the_art_under_its_hidden_part() {
             run(s, "transparency.set", json!({"opacity": 80}));
         }),
         ("a clip group with a blend mode", opaque, |s, _| {
-            run(s, "transparency.set", json!({"blendMode": "multiply"}));
+            run(s, "transparency.set", json!({"blend": "multiply"}));
         }),
         ("a see-through object over the crop", opaque, |s, _| {
             run(s, "shape.rectangle", json!({"x": 60, "y": 60, "width": 40, "height": 30}));
@@ -1147,7 +1147,7 @@ fn flattening_keeps_the_group_in_the_clipping_layer_when_the_layer_below_differs
             run(&mut s, "transparency.makeOpacityMask", json!({}));
         }
         if case.ends_with("Multiply mode") {
-            run(&mut s, "transparency.set", json!({"ids": [upper], "blendMode": "multiply"}));
+            run(&mut s, "transparency.set", json!({"ids": [upper], "blend": "multiply"}));
         }
         let mut art = vec![orange.clone()];
         if case.ends_with("a layer at 50%") {
@@ -1207,7 +1207,7 @@ fn pdfx_flattens_layer_and_sublayer_transparency() {
     let layer2 = run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap();
     run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 80}));
     run(&mut s, "paint.setFill", json!({"color": {"c": 0.0, "m": 1.0, "y": 0.0, "k": 0.0}}));
-    run(&mut s, "transparency.set", json!({"ids": [layer2], "opacity": 50, "blendMode": "multiply"}));
+    run(&mut s, "transparency.set", json!({"ids": [layer2], "opacity": 50, "blend": "multiply"}));
 
     // Sublayer inside layer2 with 70% opacity
     let sublayer = run(&mut s, "layer.newSublayer", json!({"parent": layer2}))["id"].as_u64().unwrap();

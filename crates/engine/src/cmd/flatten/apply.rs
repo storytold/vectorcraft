@@ -5015,7 +5015,7 @@ mod tests {
         s.execute("file.new", &json!({"width": 340, "height": 290})).unwrap();
         let x = if kind == "object.repeat.radial" { 160.0 } else { 25.0 };
         s.execute("text.create", &json!({"x": x, "y": 65, "text": "Hi", "size": 38})).unwrap();
-        s.execute("paint.setStroke", &json!({"color": "#d03020", "width": 5})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#d03020"})).unwrap();
         if scaled {
             s.execute("object.scale", &json!({"sx": 150, "sy": 80})).unwrap();
         }
@@ -5038,7 +5038,7 @@ mod tests {
         for (x, text) in [(25, "Hi"), (70, "Wo")] {
             let id = s.execute("text.create", &json!({"x": x, "y": 65, "text": text, "size": 38})).unwrap();
             selected.push(NodeId(id["id"].as_u64().unwrap()));
-            s.execute("paint.setStroke", &json!({"color": "#d03020", "width": 5})).unwrap();
+            s.execute("paint.setStroke", &json!({"color": "#d03020"})).unwrap();
         }
         let sibling = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 8, "height": 8})).unwrap();
         s.execute("paint.setFill", &json!({"color": "#00bd40"})).unwrap();

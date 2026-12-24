@@ -43,7 +43,7 @@ pub(super) struct Found {
 }
 
 /// Changes to the SVG text: `(range, replacement)`, an empty range inserting.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Edits {
     list: Vec<(std::ops::Range<usize>, String)>,
     /// These edits assign tracking IDs.
@@ -114,6 +114,11 @@ impl Edits {
         }
     }
 
+    /// Put `text` (XML-escaped already) in place of `range`.
+    pub(super) fn replace(&mut self, range: std::ops::Range<usize>, text: String) {
+        self.list.push((range, text));
+    }
+
     /// Set the value of attribute `a` to `value` (XML-escaped already).
     pub(crate) fn set_value(&mut self, a: roxmltree::Attribute, value: &str) {
         self.list.push((a.range_value(), value.to_string()));
@@ -129,6 +134,12 @@ impl Edits {
             });
         decls.push(';');
         decls.push_str(decl);
+    }
+
+    /// Is something replaced twice, by different texts (where an entity stands for the element)?
+    pub(super) fn conflict(&self) -> bool {
+        let mut made = HashMap::new();
+        self.list.iter().filter(|(r, _)| !r.is_empty()).any(|(r, text)| made.insert(r.start, text).is_some_and(|other| other != text))
     }
 
     /// `svg` with the edits made; overlapping ones and ranges off character boundaries are
@@ -190,7 +201,7 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 /// * linked files are read, and the data URLs of `<image>` and `<feImage>` elements are each
 ///   changed to a key that the resolver decodes once ([`files`]);
 /// * percentage lengths in a `<symbol>` with a `viewBox` become numbers ([`symbol_units`]);
-/// * what style sheet rules with a `:not()` set goes in `style` attributes ([`not_rules`]).
+/// * what style sheet rules with a `:not()` or a `:root` set goes in `style` attributes ([`not_rules`]).
 ///
 /// Whether each is there at all is read from `markers`: `svg` with its data URLs left out
 /// ([`depth::prescan`]), so an embedded picture isn't searched a dozen times. The edits are made
@@ -204,7 +215,7 @@ pub(super) fn prepass<'s>(
     let mut found = Found::default();
     // (`:` for prefixed elements such as `<svg:image>`.)
     let css_transform = has_css_transform(markers);
-    let not = markers.contains(":not(");
+    let not = markers.contains(":not(") || markers.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b":root"));
     let events = SVG_EVENTS.iter().any(|e| markers.contains(e));
     let foreign_attrs = markers.contains("xmlns:") && has_foreign_attributes(xml);
     let attribute_selectors =
@@ -317,7 +328,7 @@ fn has_css_transform(markers: &str) -> bool {
     markers.match_indices("transform").any(|(i, t)| markers.get(i + t.len()..).is_some_and(|s| s.trim_start().starts_with(':')))
 }
 
-/// usvg's style sheets drop rules with a `:not()` selector (#1557). The properties such rules set
+/// usvg's style sheets drop rules with a `:not()` or `:root` selector (#1557). The properties such rules set
 /// on an element go in its `style` attribute, with the value that wins the cascade there (which
 /// can be another rule's or the attribute's own), so usvg reads what CSS would.
 fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits) {
@@ -327,6 +338,15 @@ fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mu
             edits.style(svg, n, &crate::xml_escape(&format!("{name}:{value}")));
         }
     }
+}
+
+/// `svg` (its XML `xml`) with what its style sheets set in `style` attributes instead, so that attributes
+/// written later don't change what the selectors match. `None` when that is too much text.
+pub(super) fn without_sheets(svg: &str, xml: &roxmltree::Document, warnings: &mut Vec<String>) -> Option<String> {
+    let mut edits = Edits::default();
+    not_rules(svg, xml, &css::Styles::new(xml), &mut edits);
+    id_styles::preserve_matches(svg, xml, &mut edits, warnings).ok()?;
+    Some(edits.apply(svg).into_owned())
 }
 
 /// The elements that are objects (what [`hidden_objects`] shows).

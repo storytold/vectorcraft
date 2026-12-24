@@ -1076,6 +1076,9 @@ pub struct UiState {
     /// values ([`crate::panels::plugin_panel`]). Not saved: a panel asks its plug-in again.
     #[serde(skip)]
     pub plugin_panels: std::collections::BTreeMap<String, crate::panels::plugin_panel::PluginPanel>,
+    /// Named parameters saved by the user in VectorCraft's hosted plug-in dialogs.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub plugin_presets: crate::dialogs::plugin::SavedPresets,
     /// Flattener Preview panel: highlight, overprints, preset and options (`ui.flattenerPreview`).
     #[serde(default)]
     pub flattener_preview: crate::panels::flattener_preview::Settings,
@@ -1902,6 +1905,7 @@ impl Default for UiState {
             color_guide: Default::default(),
             library_panels: vec![],
             plugin_panels: Default::default(),
+            plugin_presets: Default::default(),
             flattener_preview: Default::default(),
             fold_preview: Default::default(),
             color_guide_limit: String::new(),

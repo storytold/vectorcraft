@@ -284,14 +284,24 @@ fn encode_flattening(
             enc.warnings.push(STROKE_OUTLINE_LOBES.into());
         }
     }
+    let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
     if band.is_some() {
         let regions = regions.as_deref().unwrap_or_default();
         // The SVG writes the art over its artboards, and only the symbols and patterns that art
         // uses: the warning covers the images made for them.
-        let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
         let written_band = super::export::band_fallback_over(doc, regions, regions, hidden, Some(doc), |artwork| flatten(artwork).0);
         enc.warnings.extend(band.filter(|_| written_band).map(str::to_owned));
     }
+    // Outlines and embedded fonts use the fallback font. Check the source while it still
+    // contains type that the raster preparation turns into images. A chosen artboard's file shows
+    // only the type of the art over it: an image that reaches the artboard with nothing but its
+    // padding shows none.
+    let substitution_warning = (opts.outline_text || opts.embed_fonts)
+        .then(|| {
+            let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
+            crate::cmd::fonts::substitution_warning(doc, &over.as_ref().unwrap_or(doc).layers, None, hidden)
+        })
+        .flatten();
     let doc = flat.as_ref().unwrap_or(doc);
     // One renderer measures the art over every artboard: each 3D solid is built once.
     let mut renderer = vectorcraft_render::Renderer::new();
@@ -328,10 +338,7 @@ fn encode_flattening(
     if let Some(previews) = previews {
         previews.warn(&mut enc.warnings);
     }
-    // Live type names its fonts; outlines and embedded fonts are the fallback font's.
-    if (opts.outline_text || opts.embed_fonts)
-        && let Some(w) = crate::cmd::fonts::substitution_warning(doc)
-    {
+    if let Some(w) = substitution_warning {
         enc.warnings.push(w);
     }
     for warning in text_warnings {
