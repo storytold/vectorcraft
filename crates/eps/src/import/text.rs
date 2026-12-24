@@ -1496,20 +1496,45 @@ fn font_matrix(f: &Dict, default: f64) -> Affine {
     f.get(&Key::name("FontMatrix")).and_then(|o| o.items().and_then(|i| matrix_of(&i.borrow()))).unwrap_or(Affine::scale(default))
 }
 
+/// The entry of a scaled copy of a CIDFont that holds the glyph units an em of the CIDFont it was
+/// made from ([`cid_units`]): the copy's matrix has the size in it too.
+const GLYPH_UNITS: &str = "GlyphUnits";
+
 /// Font `f`'s glyph units in its matrix's space: Type 1 glyphs are in 1000-unit space; a Type 42
 /// font's glyph space is one unit an em (its FontMatrix, usually the identity, is already the
-/// em's). A CIDFont's em is the glyph units its matrix makes one unit of text space: one for a
-/// Type 2 CIDFont, its units an em for one from a FontSet's Compact Font Format data.
+/// em's). For a CIDFont, see [`cid_units`].
 fn units(f: &Dict) -> f64 {
     if font_type(f) == Some(42.0) {
-        return 1.0;
+        1.0
+    } else if f.contains_key(&Key::name("CIDFontType")) {
+        cid_units(f)
+    } else {
+        1000.0
     }
-    if let Some(kind) = f.get(&Key::name("CIDFontType")).and_then(Obj::as_num) {
-        let default = if kind == 2.0 { 1.0 } else { 0.001 };
-        let scale = font_matrix(f, default).determinant().abs().sqrt();
-        return if scale.is_finite() && scale > 1e-9 { 1.0 / scale } else { 1.0 / default };
+}
+
+/// CIDFont `f`'s matrix, or the one of its type when it has none: Type 2 CIDFonts, like Type 42
+/// fonts, are in ems, Type 0 in 1000-unit space.
+fn cid_matrix(f: &Dict) -> Affine {
+    let type2 = f.get(&Key::name("CIDFontType")).and_then(Obj::as_num) == Some(2.0);
+    font_matrix(f, if type2 { 1.0 } else { 0.001 })
+}
+
+/// The glyph units an em of CIDFont `f`: those its matrix makes one unit of text space (one for a
+/// Type 2 CIDFont, its units an em for one from a FontSet's Compact Font Format data), or for a
+/// scaled copy those of the CIDFont it was made from ([`GLYPH_UNITS`]).
+fn cid_units(f: &Dict) -> f64 {
+    if let Some(units) = f.get(&Key::name(GLYPH_UNITS)).and_then(Obj::as_num).filter(|u| (1e-9..=1e9).contains(u)) {
+        return units;
     }
-    1000.0
+    let scale = cid_matrix(f).determinant().abs().sqrt();
+    if scale.is_finite() && scale > 1e-9 {
+        1.0 / scale
+    } else if f.get(&Key::name("CIDFontType")).and_then(Obj::as_num) == Some(2.0) {
+        1.0
+    } else {
+        1000.0
+    }
 }
 
 /// Font `f`'s matrix over its em: without a matrix, a Type 42 font or a Type 2 CIDFont is in ems.
@@ -1914,6 +1939,9 @@ impl Interp<'_> {
         let default = if units(&f) == 1.0 { 1.0 } else { 0.001 };
         let mut d = f.clone();
         d.insert(Key::name("FontMatrix"), matrix_obj(m * font_matrix(&f, default)));
+        if f.contains_key(&Key::name("CIDFontType")) {
+            d.insert(Key::name(GLYPH_UNITS), Obj::Real(cid_units(&f)));
+        }
         Ok(DictRef::new(d))
     }
 
@@ -2075,13 +2103,7 @@ impl Interp<'_> {
     fn cid_glyph_at(&mut self, g: &Mapped, cid: u32, notdef: Option<u32>, at: Point, paint: Draw) -> Res<Vec2> {
         let (em, fm) = {
             let f = g.font.borrow();
-            // Without a matrix, Type 2 CIDFonts, like Type 42 fonts, are in ems; Type 0 in
-            // 1000-unit space. With one, an em is the glyph units it makes one unit of text space.
-            let default = if f.get(&Key::name("CIDFontType")).and_then(Obj::as_num) == Some(2.0) { 1.0 } else { 0.001 };
-            let m = font_matrix(&f, default);
-            let scale = m.determinant().abs().sqrt();
-            let em = if scale.is_finite() && scale > 1e-9 { 1.0 / scale } else { 1.0 / default };
-            (em, g.outer * m)
+            (cid_units(&f), g.outer * cid_matrix(&f))
         };
         let mut glyph = self.cid_glyph(&g.font, cid)?;
         for other in [notdef, Some(0)].into_iter().flatten() {

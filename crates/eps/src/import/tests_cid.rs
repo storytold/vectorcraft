@@ -1105,6 +1105,35 @@ fn cshow_over_a_missing_cidfont_sees_it_at_its_drawn_scale() {
     }
 }
 
+/// The matrix `scalefont` or `makefont` gives a CIDFont sizes its characters under a composite
+/// font's matrix (PLRM 3rd ed., §5.11): in a CIDFont the file only names, over an Identity CMap
+/// and one the file defines, and in one it carries, whose vertical moves are ems of that size.
+#[test]
+fn a_scaled_cidfont_sets_its_characters_at_its_size() {
+    let font = |rest: &str| format!("/F << /CIDFontName /Ryumin-Light /FontType 9 {rest} >> def");
+    let type0 = font("/CIDFontType 0 /FontMatrix [0.001 0 0 0.001 0 0]");
+    let coded = coded_cmap(&system_info("Japan1"), "1 begincidchar <41> 3284 endcidchar");
+    for set in [
+        format!("{type0} /X /Identity-H [F 20 scalefont] composefont setfont"),
+        format!("{type0} /X /Identity-H [F [20 0 0 20 0 0] makefont] composefont setfont"),
+        format!("{type0} /X /Identity-H [F 4 scalefont 5 scalefont] composefont setfont"),
+        format!("{type0} /X /Identity-H [F 2 scalefont] composefont 10 scalefont setfont"),
+        format!("{} /X /Identity-H [F 20 scalefont] composefont setfont", font("/CIDFontType 2")),
+        format!("{type0} {coded}/X /Coded-H [F 20 scalefont] composefont setfont"),
+    ] {
+        let code = if set.contains("/Coded-H [") { "41" } else { "0cd4" };
+        let r = super::tests::read(&format!("{set} 10 20 moveto <{code}> show"));
+        assert_eq!(plain_texts(&r), ["日"], "{set}");
+        let size = texts(&r)[0].runs[0].style.size;
+        assert!((size - 20.0).abs() < 0.01, "{set}: {size}");
+    }
+    let carried = String::from_utf8(cid_font(true)).unwrap();
+    check(&format!(
+        "{carried} /V /Identity-V [/TestCID /CIDFont findresource 40 scalefont] composefont setfont \
+         <00010002> stringwidth -80 sub abs 0.01 lt exch abs 0.01 lt and"
+    ));
+}
+
 /// The copy of a font's dictionary that scaling it makes counts as memory, for `scalefont`,
 /// `makefont` and `selectfont` and for the current font of a `cshow` procedure: here all but 4 MiB
 /// of the memory budget is used first, which the program without the copies stays within.
