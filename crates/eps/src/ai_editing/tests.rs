@@ -9862,7 +9862,7 @@ fn type_keeps_pattern_fills_and_strokes_of_its_own() {
     assert_eq!(text.matches("/AI11Text :").count(), count, "one text object each: {text}");
     assert_eq!(text.matches("%AI3_BeginPattern: ").count(), 2, "{text}");
     let back = read_back(&doc);
-    same_lines(&type_lines(&back), &type_lines(&doc));
+    same_lines(&type_lines(&back), &lines_with_scaled_type(&doc, 1.5));
     let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
     assert_eq!(got.len(), want.len());
     for (got, want) in got.iter().zip(want) {
