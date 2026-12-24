@@ -164,6 +164,21 @@ pub(crate) fn holds_instance(n: &Node) -> bool {
     holds
 }
 
+/// Do the cull bounds of `n` measure symbol art: does it hold a symbol instance
+/// ([`holds_instance`]), or type with an inline graphic, whose art can hold type that paints past
+/// the graphic?
+pub(crate) fn measures_symbol_art(n: &Node) -> bool {
+    let mut measures = false;
+    n.walk(&mut |c| {
+        measures |= match &c.kind {
+            NodeKind::SymbolInstance { .. } => true,
+            NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+            _ => false,
+        }
+    });
+    measures
+}
+
 /// Is `a` left out of a frame `doc` draws with `opts`, before any culling: hidden, a template or
 /// guide the view hides, a ruler guide (the canvas draws those), drawn hidden, or the instance its
 /// symbol is being edited from?

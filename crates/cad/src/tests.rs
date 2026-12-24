@@ -2000,6 +2000,27 @@ fn a_clip_group_whose_clipped_art_is_off_the_region_gives_no_clipping_note() {
     }
 }
 
+/// A green path on the region, with a fill and a stroke, clips a red rectangle. The path is written
+/// either way, and the note about clipping masks is given only when the rectangle is written too.
+#[test]
+fn a_painted_clip_on_the_region_gives_the_clipping_note_only_with_clipped_art() {
+    for (left, written) in [(30.0, true), (220.0, false)] {
+        let d = doc_with(|d| {
+            let green = || Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+            let clip = path(d, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), green(), green(), 2.0);
+            let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+            let member = path(d, shapes::rectangle(Rect::new(left, 10.0, left + 60.0, 60.0)), red, Paint::None, 0.0);
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+        });
+        for group_blocks in [false, true] {
+            let out = export(&d, &DxfOptions { crop: true, group_blocks, ..opts(&d) }).unwrap();
+            let what = format!("from {left}, blocks {group_blocks}");
+            assert!(!entities(&out).is_empty(), "{what}: the clipping path's paint");
+            assert_eq!(out.warnings.iter().any(|w| w.contains("clipping masks")), written, "{what}: {:?}", out.warnings);
+        }
+    }
+}
+
 /// Area type whose glyphs are outside the region is written when its brush art reaches the region,
 /// both alone and as a symbol's art.
 #[test]

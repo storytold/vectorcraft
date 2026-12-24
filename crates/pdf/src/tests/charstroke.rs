@@ -40,18 +40,19 @@ fn character_and_object_strokes_on_type_keep_join_and_dashes() {
 }
 
 /// Type left of the page whose character stroke's miter spike reaches onto it is written, alone
-/// and in a group, a knockout group and a symbol. Without the stroke, the type is left out.
+/// and in a group, a knockout group, a symbol and an inline graphic of other type. Without the
+/// stroke, the type is left out.
 #[test]
 fn type_whose_miter_spike_reaches_the_page_is_written() {
     use std::sync::Arc;
-    use vectorcraft_doc::{Knockout, Symbol};
+    use vectorcraft_doc::{InlineArt, Knockout, Symbol, TextRun};
 
     for mitered in [true, false] {
         let stroke = if mitered { Paint::solid(Color::BLACK) } else { Paint::None };
         let style = CharStyle { stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
         // The wedge's tip is at x = -15 and the spike's point at about x = 13.
         let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
-        for what in ["type", "group", "knockout group", "symbol"] {
+        for what in ["type", "group", "knockout group", "symbol", "inline graphic"] {
             let mut d = Document::new(200.0, 100.0);
             let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
             let n = match what {
@@ -59,6 +60,16 @@ fn type_whose_miter_spike_reaches_the_page_is_written() {
                 "symbol" => {
                     d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
                     Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: craft_geom::Affine::IDENTITY })
+                }
+                "inline graphic" => {
+                    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                    // At its natural size the art's box, stroke weight included, starts at the type's origin.
+                    let art = d.inline_art_bounds("Wedge").unwrap();
+                    let mut host = TextObject::point(Point::new(art.x0, 60.0), "", CharStyle::default());
+                    host.runs = vec![TextRun::inline(InlineArt::new("Wedge"), CharStyle { size: art.height(), ..Default::default() })];
+                    assert!(d.resolve_text_inline(&mut host));
+                    host.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &host).bounds);
+                    Node::new(d.alloc_id(), NodeKind::Text(Box::new(host)))
                 }
                 _ => {
                     let mut g = Node::group(d.alloc_id(), vec![Arc::new(text)]);
