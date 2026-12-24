@@ -906,6 +906,42 @@ fn a_floating_documents_tab_closes_its_window() {
     assert!(app.ui.floating.is_empty(), "its window closed");
 }
 
+/// Closing a floating window whose document's file is being written keeps the window until the file is written.
+#[test]
+fn a_floating_window_closes_once_its_save_is_written() {
+    use crate::tests::background::{Gate, threaded};
+    let mut app = app_with(2);
+    let gate = Gate::default();
+    let writer = gate.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |_: &str, _: &[u8]| {
+        writer.wait();
+        Ok(())
+    }));
+    threaded(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    frame(&mut app, &ctx, vec![]);
+    app.run("window.arrange.floatInWindow", json!({"index": 0})).unwrap();
+    app.session.set_active(0);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.run("file.save", json!({"path": "/docs/float.vectorcraft"})).unwrap()["background"], true);
+    let shapes = frame(&mut app, &ctx, vec![]);
+    let title = app.session.documents()[0].title();
+    let tab = window_tab_at(&shapes, &title, window_of(&app, &ctx, 0));
+    let middle = |pressed| egui::Event::PointerButton { pos: tab, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE };
+    let waited = gate.open_on_wait();
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(tab), middle(true)]);
+    frame(&mut app, &ctx, vec![middle(false)]);
+    frame(&mut app, &ctx, vec![]);
+    crate::background::ON_WAIT.set(None);
+    assert!(!waited.get(), "the interface waited for the file");
+    assert_eq!((app.session.documents().len(), app.ui.floating.len()), (2, 1), "the window stays");
+    gate.open();
+    crate::background::wait_until(&mut app, |_| false);
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!((app.session.documents().len(), app.ui.floating.len()), (1, 0));
+}
+
 /// A Shift-click on the × of a floating document's tab runs File › Close All as the command does: a font preview ends
 /// before the question about the modified document opens.
 #[test]

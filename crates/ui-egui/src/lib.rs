@@ -309,6 +309,8 @@ pub struct VectorcraftApp {
     pub recovery: recovery::Timer,
     /// The Close, Close All or Quit in progress, which asks about each unsaved document in turn.
     pub(crate) closing: Option<unsaved::Closing>,
+    /// The closes put off until files being written in the background are done.
+    pub(crate) close_waits: unsaved::Waiting,
     /// The Preferences window, while it is open.
     pub(crate) prefs: Option<Box<prefs_dialog::PrefsWindow>>,
     /// The preferences the interface last applied, to apply only what changed.

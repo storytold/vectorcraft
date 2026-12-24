@@ -1234,7 +1234,8 @@ mod tests {
     }
 }
 
-/// What the bar shows as work in progress: the running script, then background jobs, opens and places. The first
+/// What the bar shows as work in progress: the running script, then background jobs, the saves and exports queued
+/// behind them, opens and places. The first
 /// names the progress; the rest are counted.
 fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
     app.session
@@ -1242,6 +1243,7 @@ fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
         .then_some("Running a script")
         .into_iter()
         .chain(app.background.jobs.iter().filter(|j| !j.label.is_empty() && !j.cancelled()).map(|j| j.label.as_str()))
+        .chain(app.background.queued_labels())
         .chain(app.opening.pending.iter().map(|p| p.label.as_str()))
         .chain(app.placing.pending.iter().map(|p| p.busy_label()))
         .collect()

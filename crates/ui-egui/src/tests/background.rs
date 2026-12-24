@@ -58,7 +58,7 @@ pub(crate) fn threaded(app: &mut VectorcraftApp) {
 }
 
 /// An app whose thread-safe writer records files once `gate` opens.
-fn app(gate: Gate) -> (VectorcraftApp, Files) {
+pub(super) fn app(gate: Gate) -> (VectorcraftApp, Files) {
     let files = Files::default();
     let f = files.clone();
     let services = Services {
@@ -353,21 +353,6 @@ fn a_cancel_after_a_streamed_save_is_filled_cancels_it() {
     assert!(st.is_dirty() && st.path.is_none(), "the canceled save left the document as it was");
 }
 
-#[test]
-fn quitting_waits_for_background_saves() {
-    let gate = Gate::default();
-    let (mut app, files) = app(gate.clone());
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    app.run("file.save", json!({"path": "/docs/q.vectorcraft"})).unwrap();
-    let waited = gate.open_on_wait();
-    // Without waiting, the document would still count as modified and Quit would ask about it.
-    let r: Value = app.run("app.quit", json!({})).unwrap();
-    assert!(waited.get(), "Quit waited for the save");
-    assert!(r.is_null(), "{r}");
-    assert_eq!(app.ui.status, "quit");
-    assert_eq!(written(&files), ["/docs/q.vectorcraft"]);
-}
-
 /// The status bar's texts in one headless frame.
 pub(super) fn status_bar_texts(app: &mut VectorcraftApp) -> Vec<String> {
     let ctx = crate::testing::ui_context();
@@ -392,7 +377,7 @@ fn the_status_bar_shows_progress() {
 }
 
 /// An app whose thread-safe writer fails with `e` once `gate` opens.
-fn failing(gate: Gate, e: &'static str) -> VectorcraftApp {
+pub(super) fn failing(gate: Gate, e: &'static str) -> VectorcraftApp {
     let services = Services {
         write: Some(Box::new(|_: &str, _: &[u8]| Err("the UI thread must not write here".into()))),
         write_shared: Some(Arc::new(move |_: &str, _: &[u8]| {
@@ -511,7 +496,7 @@ fn a_background_failure_does_not_replace_a_newer_status() {
 
 /// An app with a control channel: its UI-thread writer records files (or fails with `fail`), and
 /// its thread-safe writer does the same once `gate` opens.
-fn controlled(gate: Gate, fail: Option<&'static str>) -> (VectorcraftApp, std::sync::mpsc::Sender<ControlRequest>, Files) {
+pub(super) fn controlled(gate: Gate, fail: Option<&'static str>) -> (VectorcraftApp, std::sync::mpsc::Sender<ControlRequest>, Files) {
     controlled_with(gate, fail, None)
 }
 
@@ -553,7 +538,7 @@ fn controlled_with(
 }
 
 /// One request through the control channel, as the app's frame drains it.
-fn request(app: &mut VectorcraftApp, tx: &std::sync::mpsc::Sender<ControlRequest>, method: &str, params: Value) -> Value {
+pub(super) fn request(app: &mut VectorcraftApp, tx: &std::sync::mpsc::Sender<ControlRequest>, method: &str, params: Value) -> Value {
     let (req, reply) = ControlRequest::new(method, params);
     tx.send(req).unwrap();
     app.run_control(&crate::testing::ui_context());

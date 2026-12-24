@@ -5,6 +5,7 @@ mod automation;
 mod autosave;
 pub(super) mod background;
 mod clipboard;
+mod close_waits;
 mod contextmenu;
 mod cut;
 mod dialog_backdrop;

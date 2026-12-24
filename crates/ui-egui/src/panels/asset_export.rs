@@ -55,6 +55,7 @@ use vectorcraft_doc::{ColorMode, Document, ExportAsset, Node, NodeId};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::{FORMATS_3D, SCREEN_SETTINGS_KEYS, format_3d_label, screen_export_preset_list};
 
+use crate::background::{self, Waits};
 use crate::dialogs::screen_formats::{self, PresetPick};
 use crate::dialogs::{ExportForScreensDialog, drop_unread_screen_settings, open_export_for_screens_assets, screen_saved_options, screen_saved_rows};
 use crate::file_asks::{self, Owner};
@@ -357,18 +358,25 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
 
 /// Runs `assets.export3D` with `meshes`, then `assets.export` with `pictures`. With both, the
 /// files there that either would replace are asked about at once, before the first is written.
-fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>) -> Result<(), String> {
+pub(super) fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>) -> Result<(), String> {
     if let (Some(m), Some(p), false) = (&meshes, &pictures, io::is_web(app)) {
-        // The files of the exports and saves started before are there by then.
-        crate::background::wait_all(app);
         let asking = io::ReplaceAsk::new(app, "");
         let staged = io::export::stage_joint_assets(app, m.clone(), p.clone())?;
         staged.validate_destinations()?;
-        let files = staged.replaced(&asking);
-        if !files.is_empty() {
-            return staged.ask(app, asking, files);
+        let write = move |app: &mut VectorcraftApp, staged: io::export::JointAssets| {
+            let files = staged.replaced(&asking);
+            if files.is_empty() { staged.write(app, asking) } else { staged.ask(app, asking, files) }
+        };
+        // The files of the exports and saves started before are there by then.
+        if background::queues(app, Waits::All) {
+            let label = format!("Exporting {}", vectorcraft_engine::cmd::fileio::file_name(p["folder"].as_str().unwrap_or_default()));
+            let start = move |app: &mut VectorcraftApp| {
+                let staged = staged.after_waiting(app);
+                write(app, staged).map(|()| Value::Null)
+            };
+            return background::queue(app, Waits::All, background::Kind::Export, label, start).map(drop);
         }
-        return staged.write(app, asking);
+        return write(app, staged);
     }
     write_both(app, meshes, pictures, &[])
 }
