@@ -1104,7 +1104,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Item::Style(para, attrs) => {
                 let list = if para { &mut lib.para_styles } else { &mut lib.char_styles };
-                if let Some(old) = list.iter().find(|o| o.attrs == attrs) {
+                if let Some(old) = list.iter().find(|o| super::textstyles::same_style(para, &o.attrs, &attrs)) {
                     return Ok(json!({ "name": old.name, "existing": true }));
                 }
                 full(list.len())?;
