@@ -8488,6 +8488,26 @@ fn non_native_art_is_drawn_from_its_pdf_fitted_to_its_bounds() {
     assert_ne!(paths[0].id, paths[1].id);
 }
 
+/// The strokes of non-native art are kept within the range a document takes at the size the art is
+/// drawn at: a 1-point square stretched to 1,000 points.
+#[test]
+fn non_native_arts_strokes_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    for (weight, want) in [(2, 2000.0), (5000, max)] {
+        let pdf = tiny_pdf(10.0, &format!("{weight} w 4 4 1 1 re S"));
+        let foreign = format!(
+            "/ForeignObject :\n1 /Version ,\n100 0 0 100 0 0  /RTransform ,\n0 0  /Origin ,\n0 0 10 10  /Bounds ,\n/Data ,\n{};\n0 0 Xd\n6 () XW\n0 Ae\n",
+            ascii85_comment_lines(&pdf)
+        );
+        let s = read_ok(&layer(&foreign));
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        let mut widths = vec![];
+        s.doc.walk(|n| widths.extend(n.appearance.stroke().map(|st| st.width)));
+        let [width] = widths[..] else { panic!("one stroke: {widths:?}") };
+        assert!((width - want).abs() < 1e-3, "{weight}: {width}");
+    }
+}
+
 /// Art that loses or may lose mixed inks is noted: a placed PDF imported with a note on them or
 /// holding a gradient that mixes a spot ink with another ink, a gradient mesh that mixes a spot
 /// ink with another ink, in a layer, a pattern, a symbol or the art of a brush that is kept, and a

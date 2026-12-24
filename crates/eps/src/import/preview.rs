@@ -128,6 +128,7 @@ fn metafile_doc(wmf: &[u8], frame: Rect) -> Option<Document> {
         for n in layer.children_mut().into_iter().flatten() {
             std::sync::Arc::make_mut(n).transform(a, true);
         }
+        layer.keep_strokes_in_range();
     }
     if let Some(board) = doc.artboards.first_mut() {
         board.rect = frame;
@@ -147,7 +148,24 @@ fn epsi(ps: &[u8]) -> Option<image::RgbaImage> {
 
 #[cfg(test)]
 mod tests {
-    use super::epsi;
+    use super::{Rect, epsi, metafile_doc};
+    use crate::import::tests_generators::wmf_rectangle_with;
+
+    /// A metafile preview's strokes are kept within the range a document takes at the size of the
+    /// page the preview is stretched over: a pen of 3 inches on a picture of 1 inch.
+    #[test]
+    fn a_stretched_metafile_previews_strokes_are_kept_in_range() {
+        let max = vectorcraft_doc::MAX_COORD;
+        // CreatePenIndirect: a solid black pen 3,000 units wide, 1,000 to the inch.
+        let wmf = wmf_rectangle_with(vec![0x02FA, 0, 3000, 0, 0, 0]);
+        for (stretch, want) in [(2.0, 432.0), (20_000.0, max)] {
+            let doc = metafile_doc(&wmf, Rect::new(0.0, 0.0, 72.0 * stretch, 72.0 * stretch)).unwrap();
+            let mut widths = vec![];
+            doc.walk(|n| widths.extend(n.appearance.stroke().map(|st| st.width)));
+            let [width] = widths[..] else { panic!("one stroke: {widths:?}") };
+            assert!((width - want).abs() < 0.01, "{stretch}: {width}");
+        }
+    }
 
     #[test]
     fn shared_epsi_depths_keep_row_padding_and_opaque_grayscale() {

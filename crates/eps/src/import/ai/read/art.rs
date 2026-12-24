@@ -263,6 +263,7 @@ impl<'a> Reader<'a> {
         self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || gradients_mix_inks(&read.document);
         for n in &mut art {
             n.transform(fit, true);
+            n.keep_strokes_in_range();
             // The PDF's swatches stay with it: its colours keep their values, unlinked.
             self.reid(n);
         }

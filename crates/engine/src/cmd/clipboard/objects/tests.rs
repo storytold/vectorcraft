@@ -248,6 +248,25 @@ fn a_pasted_strokes_numbers_are_kept_in_range() {
     assert_eq!(st.dash.as_ref().map(|d| d.pattern.clone()), Some(vec![max, 2.0]));
 }
 
+/// A stroke's numbers are kept in range at the size the stroke pastes at, after the scale of its
+/// object's transform.
+#[test]
+fn a_pasted_strokes_numbers_are_kept_in_range_at_its_objects_scale() {
+    let max = vectorcraft_doc::MAX_COORD;
+    for (length, scale, want) in [(3.0, 2.0, [6.0, 4.0]), (0.5 * max, 4.0, [max, 8.0]), (2.0 * max, 0.25, [0.5 * max, 0.5])] {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), length);
+        stroke.dash = Some(Dash { pattern: vec![length, 2.0], offset: 0.0, align_corners: false });
+        let n = path(1, line((0.0, 0.0), (100.0, 0.0)), vec![AppearanceItem::Stroke(stroke)]);
+        let mut payload = to_objects(&Clipboard { nodes: vec![n], ..Clipboard::default() });
+        payload.nodes[0].transform = Some(Affine::scale(scale));
+        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+        let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        let st = back.nodes[0].appearance.stroke().expect("a stroke");
+        assert_eq!(st.width, want[0], "{length} at {scale}");
+        assert_eq!(st.dash.as_ref().map(|d| d.pattern.clone()), Some(want.to_vec()), "{length} at {scale}");
+    }
+}
+
 /// A character stroke's weight pastes within the range the style commands take.
 #[test]
 fn a_pasted_character_strokes_weight_is_kept_in_range() {

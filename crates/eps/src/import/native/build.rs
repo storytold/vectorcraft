@@ -2621,7 +2621,7 @@ fn document_scaling() -> Scaling {
 /// type laid out again. Unless `own_size` (data VectorCraft wrote, whose symbols and opacity masks
 /// that don't move with their object are at their own size), also the art of those masks on the
 /// layers and its symbols ([`scale_symbols`]). The scaled strokes are kept within the ranges a
-/// document takes ([`keep_strokes_in_range`]).
+/// document takes ([`Node::keep_strokes_in_range`]).
 fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool) {
     scale_document(doc, k, styles);
     if styles {
@@ -2635,31 +2635,12 @@ fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool)
         }
     }
     for layer in &mut doc.layers {
-        keep_strokes_in_range(Arc::make_mut(layer));
+        Arc::make_mut(layer).keep_strokes_in_range();
     }
     if !own_size {
         scale_symbols(doc, k);
     }
     relayout_wrapped(doc);
-}
-
-/// Keeps the strokes [`Node::transform`] scales in `n`, in every object in it and in their opacity
-/// masks within the ranges a document takes ([`vectorcraft_doc::Appearance::keep_strokes_in_range`]):
-/// the objects' own and those of type paths. A character's stroke is at the size of its type, whose
-/// transform scales it.
-fn keep_strokes_in_range(n: &mut Node) {
-    n.appearance.keep_strokes_in_range();
-    if let NodeKind::Text(t) = &mut n.kind
-        && let Some(paint) = t.type_path_paint.as_deref_mut()
-    {
-        paint.keep_strokes_in_range();
-    }
-    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-        keep_strokes_in_range(Arc::make_mut(&mut mask.art));
-    }
-    for child in n.children_mut().into_iter().flatten() {
-        keep_strokes_in_range(Arc::make_mut(child));
-    }
 }
 
 /// Draw the art of `doc`'s symbols `k` times as large ([`scale_symbol_art`]), with every instance
@@ -2680,7 +2661,7 @@ pub(crate) fn scale_symbols(doc: &mut Document, k: f64) {
 /// Draw the art of `symbols` `k` times as large, from each symbol's origin, with its strokes,
 /// effects and pattern tiles, as [`scale_document`] draws the layers. An instance in the art keeps
 /// its own scale and turn: it is placed by its transform times `1/k`. The scaled strokes are kept
-/// within the ranges a document takes ([`keep_strokes_in_range`]).
+/// within the ranges a document takes ([`Node::keep_strokes_in_range`]).
 pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
     if !(k.is_finite() && k > 0.0) || k == 1.0 {
         return;
@@ -2690,7 +2671,7 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
         let art = Arc::make_mut(&mut s.art);
         art.transform(a, document_scaling());
         transform_unlinked_masks(art, a, document_scaling(), false);
-        keep_strokes_in_range(art);
+        art.keep_strokes_in_range();
         scale_wrap_offsets(art, k);
         place_instances_by(&mut s.art, back);
     }
