@@ -418,13 +418,16 @@ private editing data. VectorCraft:
   value one copy stands for and what happens to a repeating design's last copy. Such a definition is a pattern swatch
   too only when art, a palette swatch or an art style uses it. The copies one graph draws may hold 200,000 objects and those of all graphs in a
   file 1,000,000, the art of opacity masks included, which are VectorCraft's own limits; a graph past them comes in as
-  plain art. A customization that gives all series or one a graph style sets their type (any mix of grouped column,
+  plain art. That count is an estimate on the high side: each copy counts as its design's objects and two more, a group
+  and a clipping path, also where the drawn copy has only the group. Ten series of 7,000 rows with markers of one path
+  count more than 210,000 objects, so that graph comes in as plain art. A customization that gives all series or one a graph style sets their type (any mix of grouped column,
   stacked column, line and area) and the value axis they are measured against. A graph with series on both axes opens
   with a separate scale for each axis and those series on the right; one with every series on the right stays plain,
   and so does one whose series differ in another setting of the style. A paint style given to the series, their marks
   or their legend swatches leaves the paint the art draws, and one given to an axis' line or tick marks leaves the
   graph the solid stroke its axis lines have. Such painted parts must have a solid stroke without dashes or none, and
-  that stroke's miter limit must not cut off a corner that the graph draws pointed. A graph may set 4,096
+  that stroke's miter limit must not cut off a corner that the graph draws pointed. A paint style given to a series that
+  is drawn with copies of a design keeps the graph plain, even when its paint is solid. A graph may set 4,096
   customizations, VectorCraft's own limit; one with more comes in as plain art.
   Other graphs (pie graphs
   with percentages or pies on one center, graphs with a part moved, restacked, locked, given a character style or painted
