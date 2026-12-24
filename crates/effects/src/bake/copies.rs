@@ -17,7 +17,7 @@ use super::{NESTED_DROPPED, NESTED_NODES, REPEATER_LEFT, item_effects, needs_bak
 use crate::reshape::geometry_makes_copies;
 
 /// Once the copies left out were made with this many times the anchors that may be kept, no more are
-/// tried.
+/// tried until the document is baked again ([`bake_copies_again`]).
 const REFUSED_LIMITS: usize = 2;
 
 /// What baking did with the copies of art ([`with_copied_anchor_limit`]).
@@ -26,7 +26,7 @@ pub struct BakedCopies {
     /// The anchors that the copies hold, but for those in the art that takes the place of a symbol
     /// instance. That art keeps the instance's id, so a writer can count it as it writes it.
     pub anchors: usize,
-    /// Whether an object is baked without its copies.
+    /// Whether an object was baked without its copies, in any of the bakes ([`bake_copies_again`]).
     pub left_out: bool,
 }
 
@@ -49,7 +49,11 @@ struct Counting {
     /// The sum of `held`.
     anchors: usize,
     in_instances: usize,
+    /// The anchors that copies left out were tried with since the document was last baked again.
     refused: usize,
+    /// Whether copies were left out in any of the bakes: the template layers in the art of an earlier
+    /// one are kept.
+    left_out: bool,
     /// How many objects of each id were counted since the document was last baked again.
     seen: HashMap<NodeId, usize>,
 }
@@ -62,18 +66,18 @@ impl Counting {
         (id, *seen)
     }
 
-    /// The anchors that the copies of `baked` may hold: none when they were left out before, and what
-    /// they held before is theirs again.
+    /// The anchors that the copies of `baked` may hold: what they held before is theirs again. Copies
+    /// left out before are tried again, as the object can hold less art now.
     fn room(&self, baked: Baked) -> usize {
-        match self.held.get(&baked) {
-            Some(None) => 0,
-            Some(Some(before)) => self.limit.saturating_sub(self.anchors - before.anchors),
+        match self.held.get(&baked).copied().flatten() {
+            Some(before) => self.limit.saturating_sub(self.anchors - before.anchors),
             None if self.refused >= self.limit.saturating_mul(REFUSED_LIMITS) => 0,
             None => self.limit.saturating_sub(self.anchors),
         }
     }
 
     fn keep(&mut self, baked: Baked, copies: Option<Held>) {
+        self.left_out |= copies.is_none();
         let before = self.held.insert(baked, copies).flatten().unwrap_or_default();
         let now = copies.unwrap_or_default();
         self.anchors = (self.anchors - before.anchors).saturating_add(now.anchors);
@@ -112,15 +116,14 @@ pub fn with_copied_anchor_limit<T>(limit: usize, bake: impl FnOnce() -> T) -> (T
             COUNTING.with(|c| *c.borrow_mut() = self.0.take());
         }
     }
-    let counting = Counting { limit, held: HashMap::new(), anchors: 0, in_instances: 0, refused: 0, seen: HashMap::new() };
+    let counting = Counting { limit, held: HashMap::new(), anchors: 0, in_instances: 0, refused: 0, left_out: false, seen: HashMap::new() };
     let _outer = Outer(COUNTING.with(|c| c.borrow_mut().replace(counting)));
     let out = bake();
     let copies = COUNTING.with(|c| {
         let counting = c.borrow();
-        counting.as_ref().map_or_else(BakedCopies::default, |c| BakedCopies {
-            anchors: c.anchors.saturating_sub(c.in_instances),
-            left_out: c.held.values().any(Option::is_none),
-        })
+        counting
+            .as_ref()
+            .map_or_else(BakedCopies::default, |c| BakedCopies { anchors: c.anchors.saturating_sub(c.in_instances), left_out: c.left_out })
     });
     (out, copies)
 }
@@ -130,9 +133,13 @@ fn counting<T>(f: impl FnOnce(&mut Counting) -> T) -> Option<T> {
 }
 
 /// In [`with_copied_anchor_limit`], what is baked from here on is the same document again, with other
-/// art of its template layers: the copies of an object baked before count once, as they are now.
+/// art of its template layers: the copies of an object baked before count once, as they are now, and
+/// those left out before are tried again.
 pub fn bake_copies_again() {
-    counting(|c| c.seen.retain(|id, _| *id == NodeId(0)));
+    counting(|c| {
+        c.seen.retain(|id, _| *id == NodeId(0));
+        c.refused = 0;
+    });
 }
 
 /// Can baking `n` make copies: does it, or anything in it, have a Transform effect that copies (the

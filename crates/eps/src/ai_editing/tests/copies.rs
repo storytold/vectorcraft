@@ -943,6 +943,30 @@ fn copies_that_fit_stay_when_the_document_is_baked_again() {
     assert!(again >= once && left_out, "{again} anchors, {once} without the template");
 }
 
+/// The copies that a layer's effect makes don't need room for those of its template sublayer, which
+/// aren't written: they are written when they fit alone. The warning stays, as the art of the template
+/// sublayer is then placed as without copies.
+#[test]
+fn copies_of_a_layer_need_no_room_for_its_template_sublayer() {
+    // GUARDS: copies that didn't fit with those of the template sublayer were left out for good, and
+    // so were those of layers past the ones whose copies were tried in the first bake.
+    let doc_of = |layers: usize| {
+        let mut doc = Document::new(100.0, 80.0);
+        let look = serde_json::json!({"moveH": 5, "copies": 2});
+        doc.layers = (0..layers).map(|_| Arc::new(dressed(&mut doc, Some(look.clone()), true))).collect();
+        doc
+    };
+    let (whole, left_out) = drawn_within(&doc_of(1), writer::MAX_COPIED_ANCHORS);
+    assert!(!left_out);
+    let (plain, left_out) = drawn_within(&doc_of(1), 0);
+    assert!(left_out && plain > 0 && whole > plain, "{whole} anchors, {plain} without copies");
+    // Room for the layer's own copies alone.
+    let room = whole - plain;
+    assert_eq!(drawn_within(&doc_of(1), room), (whole, true));
+    assert_eq!(drawn_within(&doc_of(1), room - 1), (plain, true));
+    assert_eq!(drawn_within(&doc_of(3), room), (whole + 2 * plain, true));
+}
+
 /// The art of a symbol instance with an effect of its own counts once for each copy, whether its own
 /// effect makes the copies or that of the group it is in.
 #[test]

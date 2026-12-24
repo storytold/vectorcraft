@@ -272,8 +272,10 @@ private editing data. VectorCraft:
   count too, by the paths they are written as: warped type, placed documents and meshes in a repeat included. Copies of
   type that is written as text count only the anchors of its frame or path. An object whose copies don't fit is
   written without them: a blend as its key objects, and repeated art once. Later objects keep the room that is left.
-  Each object left out counts as the room it was tried with, at most the limit, and once these add up to twice the
-  limit, no more copies are tried. The document's own paths and opacity masks don't count toward the limit.
+  Each such object counts as the room it was tried with, and each path left out of a copy of the art of a symbol, a brush
+  or a pattern as its own anchors, at most the limit. Once these add up to twice the limit, no more copies are tried.
+  The copies of a layer or group whose template sublayers don't fit with them are tried again without these sublayers.
+  The document's own paths and opacity masks don't count toward the limit.
   A mesh in art cut to a clipping object that isn't a path is written whole, in a clipping group of the region it is cut
   to. The group leaves out the parts of the region whose boxes don't meet the mesh's box grown by its own width and
   height on every side, and parts with more than 1,000 anchors in all are cut to that grown box. A mesh with no part of
