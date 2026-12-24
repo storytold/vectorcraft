@@ -410,6 +410,9 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     } else {
         Cow::Borrowed(original)
     };
+    // The pages draw no fill in an open path when Document Setup says so; the editing data keeps it.
+    let hidden = doc.with_open_fills_hidden();
+    let doc = &*hidden;
     let (pages, blank) = pages(doc, &set, saving)?;
     if pages.is_empty() {
         return Err(bad(C, "the document has no artboard"));

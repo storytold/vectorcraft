@@ -17,7 +17,7 @@ use vectorcraft_doc::{
 use vectorcraft_effects::stroke::{self, WrittenShape};
 
 use crate::print::fonts::{FontJob, UsedGlyphs, font_name};
-use crate::ps::{self, clip_op, fill_op, push_nums, push_path};
+use crate::ps::{self, clip_op, fill_op, push_nums, push_path, push_unpainted};
 use crate::{EpsOptions, Level, Overprint};
 
 /// How deep symbols and brush art may nest in one another (deeper art is left out).
@@ -886,6 +886,9 @@ impl<'a> Scene<'a> {
     fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule) {
         if bp.elements().is_empty() {
             return;
+        }
+        if n.appearance.keeps_outline() {
+            push_unpainted(&mut self.body, bp, rule);
         }
         let bounds = bp.bounding_box();
         for item in n.appearance.items.iter().filter(|i| i.opacity() > 0.0) {

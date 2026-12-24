@@ -520,7 +520,8 @@ pub struct ArtResources {
 /// ([`Used`]): images, symbols (their 9-slice guides and natural size too), patterns (tile type,
 /// overlap and spacing too), swatches (linked colours, tints, gradient swatches; colour groups'
 /// included), character and paragraph styles,
-/// brushes, graph designs and graphic styles, and the document's Spot Colors option. Art and image bytes count
+/// brushes, graph designs and graphic styles, and the document's Spot Colors and Don't Fill Open
+/// Paths options. Art and image bytes count
 /// by identity, the other definitions by their saved form: working the key out walks `art` and
 /// the definitions it leads to, and reads separated image directories for their spot swatch dependencies.
 pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a Node>) -> ArtResources {
@@ -586,6 +587,8 @@ pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a No
     if used.names.contains_key(&Res::Swatch) {
         doc.spot_use_lab.hash(&mut h);
     }
+    // Decides whether the art's open paths show their fills.
+    doc.setup.dont_fill_open_paths.hash(&mut h);
     ArtResources { key: h.finish(), _kept: kept }
 }
 
@@ -1461,6 +1464,7 @@ impl Clipboard {
             graph_designs: src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect(),
             set_densities: src.set_densities_of(&nodes),
             units: src.units,
+            dont_fill_open_paths: src.setup.dont_fill_open_paths,
             text_threads: src.text_threads.iter().filter(|thread| thread.len() > 1 && thread.iter().all(|id| frames.contains(id))).cloned().collect(),
             nodes,
             ..Default::default()

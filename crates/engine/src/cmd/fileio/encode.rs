@@ -513,6 +513,7 @@ pub(super) fn art_page(cmd: &str, format: &str, doc: &Document, p: &Value, left_
         return Ok(None);
     }
     let doc = &*doc.without_edit_modes();
+    let doc = &*doc.with_open_fills_hidden();
     let bounds = bounds_without(doc, format, &left_out).ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
     let mut q = super::export::without_artboards(p);
     if let Some(o) = q.as_object_mut() {
@@ -530,6 +531,7 @@ pub(super) fn art_page(cmd: &str, format: &str, doc: &Document, p: &Value, left_
 pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     let doc = &*doc.without_edit_modes();
     let doc = &*if format == "template" { Cow::Borrowed(doc) } else { doc.without_template_sublayers() };
+    let doc = &*doc.with_open_fills_hidden();
     bounds_without(doc, format, &|n| format == "hpgl" && vectorcraft_cad::hpgl::write::plots_nothing(doc, n))
 }
 
@@ -1300,6 +1302,9 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
     // strokes and effects read them. EPS and SVG do so after taking their editing data.
     let drawn = f.raster || matches!(f.id, "dxf" | "dwg" | "emf" | "wmf" | "pict" | "hpgl" | "cmx");
     let doc = &*if drawn { doc.without_template_sublayers() } else { Cow::Borrowed(doc) };
+    // With Don't Fill Open Paths on, they draw the art without those fills. The other formats keep
+    // the fills in the editing data they hold, and their writers leave them out of what they draw.
+    let doc = &*if drawn { doc.with_open_fills_hidden() } else { Cow::Borrowed(doc) };
     let n = doc.artboards.len();
     // SVG reads its own `useArtboards` (an SVG option).
     let use_artboards =

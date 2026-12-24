@@ -720,6 +720,10 @@ fn encode_carrying_at(
     native: impl FnOnce() -> Result<Vec<u8>>,
     private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
+    // The pages and the editing copy draw no fill in an open path when Document Setup says so; the
+    // native document keeps it.
+    let hidden = doc.with_open_fills_hidden();
+    let doc = &*hidden;
     let mut opts = options_at(cmd, doc, p, modified.or_else(vectorcraft_doc::metadata::output_time))?;
     // Measured before the pages' background colors join the art. Only art that prints counts:
     // createLayers writes non-printing layers with /PrintState /OFF, so they count only with
