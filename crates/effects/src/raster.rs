@@ -17,6 +17,9 @@ use crate::util::{flag, num, text};
 /// Effect › Rasterize's id.
 pub const RASTERIZE: &str = "rasterize";
 
+/// The largest Gaussian Blur radius drawn, in points; a larger stored radius is drawn as this one.
+pub const GAUSSIAN_BLUR_MAX_RADIUS: f64 = 1000.0;
+
 /// A painted effect, in document units. `blur` is Illustrator's blur distance; the renderer uses
 /// a Gaussian with σ = blur / 2 (so the visible spread is about 1.5 × blur).
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +88,22 @@ impl RasterFx {
             RasterFx::GaussianBlur { radius, .. } => 1.5 * radius,
             RasterFx::Pixel(p) => p.outset(bounds),
             RasterFx::Rasterize(r) => r.outset(),
+        }
+    }
+    /// How far (document units) this effect carries the colors of what covers `bounds`, past it or
+    /// within it ([`PixelFx::carries`]).
+    pub fn carries(&self, bounds: Rect) -> f64 {
+        match self {
+            RasterFx::Pixel(p) => p.carries(bounds),
+            fx => fx.outset(bounds),
+        }
+    }
+    /// How many pixels more this effect looks across, whatever their size
+    /// ([`PixelFx::pixels_around`]).
+    pub fn pixels_around(&self) -> f64 {
+        match self {
+            RasterFx::Pixel(p) => p.pixels_around(),
+            _ => 0.0,
         }
     }
     /// This effect with a Rasterize that takes the document's resolution at `ppi` ([`Rasterize::at_document_ppi`]).
@@ -472,9 +491,22 @@ fn opacity(p: &Value) -> f32 {
 }
 
 /// The visible raster effects of `effects`, in stack order, each following the Transform effects
-/// listed after it ([`followed`]).
+/// listed after it ([`followed`]). This is for lists whose Transform effects have been applied, and
+/// for asking which effects there are: one listed before a Transform effect with Random on is read as
+/// it is stored, as the share that effect moves by depends on the object ([`raster_effects_of`]).
 pub fn raster_effects(effects: &[Effect]) -> Vec<RasterFx> {
-    followed(effects)
+    read_raster(&followed(effects, None))
+}
+
+/// [`raster_effects`] for `effects` of the object `seed` names (its id), or of a fill or stroke of
+/// it: those listed before a Transform effect with Random on follow the move it makes of that object.
+pub fn raster_effects_of(effects: &[Effect], seed: u64) -> Vec<RasterFx> {
+    read_raster(&followed(effects, Some(seed)))
+}
+
+/// The visible raster effects of `effects` as they are stored, in stack order.
+fn read_raster(effects: &[Effect]) -> Vec<RasterFx> {
+    effects
         .iter()
         .filter(|e| e.visible)
         .filter_map(|e| {
@@ -506,7 +538,9 @@ pub fn raster_effects(effects: &[Effect]) -> Vec<RasterFx> {
                     center: text(&p, "source", "edge").eq_ignore_ascii_case("center"),
                 },
                 "stylize.feather" => RasterFx::Feather { radius: num(&p, "radius", 5.0).clamp(0.0, 1000.0) },
-                "blur.gaussian" => RasterFx::GaussianBlur { radius: num(&p, "radius", 5.0).clamp(0.0, 1000.0), linear: flag(&p, "linear", false) },
+                "blur.gaussian" => {
+                    RasterFx::GaussianBlur { radius: num(&p, "radius", 5.0).clamp(0.0, GAUSSIAN_BLUR_MAX_RADIUS), linear: flag(&p, "linear", false) }
+                }
                 RASTERIZE => RasterFx::Rasterize(Rasterize::parse(&p)),
                 id => RasterFx::Pixel(pixel::parse(id, &p)?),
             })
@@ -548,20 +582,21 @@ pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, left: &mut usi
 /// ([`follow_transform`]): effects apply in the order they are listed, so a Transform effect
 /// transforms what the raster effects before it paint, whatever its Scale Strokes & Effects says.
 /// A hidden raster effect follows too, so it draws the same when it is shown after the Transform
-/// effect has been expanded. A raster effect that a Transform effect making copies or moving at
-/// random follows stays as it is, as does one after the last Transform effect. Borrowed when
-/// nothing changes.
-pub(crate) fn followed(effects: &[Effect]) -> Cow<'_, [Effect]> {
+/// effect has been expanded. A raster effect that a Transform effect making copies follows stays as
+/// it is, as does one after the last Transform effect. A Transform effect with Random on moves the
+/// art of the object `seed` names by that object's shares, and the raster effects before it with
+/// it; without a `seed` it leaves them as they are. Borrowed when nothing changes.
+pub(crate) fn followed(effects: &[Effect], seed: Option<u64>) -> Cow<'_, [Effect]> {
     if !effects.iter().any(|e| e.visible && e.id == "distort.transform") {
         return Cow::Borrowed(effects);
     }
     let mut out: Option<Vec<Effect>> = None;
     // The linear part of the Transform effects after the effect at hand, the last one outermost;
-    // `None` once one of them makes copies or moves at random.
+    // `None` once one of them makes copies.
     let mut after = Some(Affine::IDENTITY);
     for (i, e) in effects.iter().enumerate().rev() {
         if e.id == "distort.transform" {
-            after = after.and_then(|a| transform_step(e).map(|s| a * s));
+            after = after.and_then(|a| transform_step(e, seed).map(|s| a * s));
             continue;
         }
         let Some(a) = after.filter(|a| *a != Affine::IDENTITY && follows(&e.id)) else { continue };
@@ -574,17 +609,17 @@ pub(crate) fn followed(effects: &[Effect]) -> Cow<'_, [Effect]> {
 }
 
 /// `effects` without their geometry effects, each raster effect following the Transform effects
-/// it loses ([`followed`]): what an object, or a fill or stroke, keeps once its geometry effects
-/// are applied to its art.
-pub fn without_geometry(effects: &[Effect]) -> Vec<Effect> {
-    followed(effects).iter().filter(|e| !crate::is_geometry(&e.id)).cloned().collect()
+/// it loses ([`followed`]): what the object `seed` names, or a fill or stroke of it, keeps once its
+/// geometry effects are applied to its art.
+pub fn without_geometry(effects: &[Effect], seed: u64) -> Vec<Effect> {
+    followed(effects, Some(seed)).iter().filter(|e| !crate::is_geometry(&e.id)).cloned().collect()
 }
 
-/// Make the raster effects of `effects`, all listed before Transform effect `t`, follow `t` as
-/// [`followed`] makes them follow it, for art that applies its effects one at a time. `false`
-/// when `t` leaves them as they are.
-pub(crate) fn follow_one(effects: &mut [Effect], t: &Effect) -> bool {
-    let Some(a) = transform_step(t).filter(|a| *a != Affine::IDENTITY) else { return false };
+/// Make the raster effects of `effects`, all listed before Transform effect `t` of the object `seed`
+/// names, follow `t` as [`followed`] makes them follow it, for art that applies its effects one at a
+/// time. `false` when `t` leaves them as they are.
+pub(crate) fn follow_one(effects: &mut [Effect], t: &Effect, seed: u64) -> bool {
+    let Some(a) = transform_step(t, Some(seed)).filter(|a| *a != Affine::IDENTITY) else { return false };
     let mut changed = false;
     for e in effects.iter_mut().filter(|e| follows(&e.id)) {
         follow_transform(e, a, Affine::IDENTITY);
@@ -593,26 +628,30 @@ pub(crate) fn follow_one(effects: &mut [Effect], t: &Effect) -> bool {
     changed
 }
 
-/// The linear part of the visible Transform effects of `owner`, an object's or a container's own
-/// effects, in order: what they do to the raster effects of everything the object paints (its
-/// fills and strokes, and a container's members and theirs), which those effects transform with
-/// the rest of the art. `None` when they leave them as they are: no Transform effect moves the
-/// art, or one of them makes copies or moves at random ([`followed`]).
-pub(crate) fn contents_step(owner: &[Effect]) -> Option<Affine> {
-    let a = owner.iter().filter(|e| e.visible && e.id == "distort.transform").try_fold(Affine::IDENTITY, |a, e| transform_step(e).map(|s| s * a))?;
+/// The linear part of the visible Transform effects of `owner`, the own effects of the object or
+/// container `seed` names, in order: what they do to the raster effects of everything the object
+/// paints (its fills and strokes, and a container's members and theirs), which those effects
+/// transform with the rest of the art. `None` when they leave them as they are: no Transform effect
+/// moves the art, or one of them makes copies ([`followed`]).
+pub(crate) fn contents_step(owner: &[Effect], seed: u64) -> Option<Affine> {
+    let a = owner
+        .iter()
+        .filter(|e| e.visible && e.id == "distort.transform")
+        .try_fold(Affine::IDENTITY, |a, e| transform_step(e, Some(seed)).map(|s| s * a))?;
     (a != Affine::IDENTITY).then_some(a)
 }
 
 /// Make the raster effects of `effects`, the own effects of something inside an object (a fill's
 /// or stroke's, or a member's), follow `a`, the linear part of the object's Transform effects
-/// ([`contents_step`]), which apply after all of them. `outer` is what the Transform effects
-/// between them and `a` do to them (those of the fill's or stroke's object and of the groups that
-/// hold it inside the object). A raster effect that the Transform effects after it in `effects`
-/// move ([`followed`]) is set so that it draws as those effects, then `outer` and then `a`
-/// transform it, whichever of them is applied first. One that a Transform effect after it in
-/// `effects` holds back keeps its value through those effects, so it is set to draw as `outer` and
-/// then `a` transform it. `false` when nothing changed.
-pub(crate) fn follow_contents(effects: &mut [Effect], a: Affine, outer: Affine) -> bool {
+/// ([`contents_step`]), which apply after all of them. `seed` names the object whose Random shares
+/// the Transform effects in `effects` take: a member's own id, and for a fill or stroke the id of
+/// the object it is on. `outer` is what the Transform effects between them and `a` do to them (those
+/// of the fill's or stroke's object and of the groups that hold it inside the object). A raster
+/// effect that the Transform effects after it in `effects` move ([`followed`]) is set so that it
+/// draws as those effects, then `outer` and then `a` transform it, whichever of them is applied
+/// first. One that a Transform effect after it in `effects` holds back keeps its value through those
+/// effects, so it is set to draw as `outer` and then `a` transform it. `false` when nothing changed.
+pub(crate) fn follow_contents(effects: &mut [Effect], a: Affine, outer: Affine, seed: u64) -> bool {
     if a == Affine::IDENTITY || !effects.iter().any(|e| follows(&e.id)) {
         return false;
     }
@@ -622,7 +661,7 @@ pub(crate) fn follow_contents(effects: &mut [Effect], a: Affine, outer: Affine) 
     let mut after = Some(Affine::IDENTITY);
     for e in effects.iter_mut().rev() {
         if e.id == "distort.transform" {
-            after = after.and_then(|b| transform_step(e).map(|s| b * s));
+            after = after.and_then(|b| transform_step(e, Some(seed)).map(|s| b * s));
             continue;
         }
         if !follows(&e.id) {
@@ -645,71 +684,76 @@ pub(crate) fn follow_contents(effects: &mut [Effect], a: Affine, outer: Affine) 
 /// effect list ([`contents_step`]), as they do while the object is drawn with them: for art that
 /// applies those effects and keeps the fills and strokes. `false` when nothing changed.
 pub fn follow_items(n: &mut Node) -> bool {
-    let Some(a) = contents_step(&n.appearance.effects) else { return false };
-    follow_items_by(n, a)
+    let seed = n.id.0;
+    let Some(a) = contents_step(&n.appearance.effects, seed) else { return false };
+    follow_items_by(n, a, seed)
 }
 
-/// [`follow_items`] for `n` holding the fills and strokes of an object whose own effects are
-/// `owner` (the area of a compound shape, which carries none of the shape's effects).
-pub(crate) fn follow_items_of(n: &mut Node, owner: &[Effect]) -> bool {
-    let Some(a) = contents_step(owner) else { return false };
-    follow_items_by(n, a)
+/// [`follow_items`] for `n` holding the fills and strokes of the object `seed` names whose own
+/// effects are `owner` (the area of a compound shape, which carries none of the shape's effects).
+pub(crate) fn follow_items_of(n: &mut Node, owner: &[Effect], seed: u64) -> bool {
+    let Some(a) = contents_step(owner, seed) else { return false };
+    follow_items_by(n, a, seed)
 }
 
-/// Make the raster effects of the fills and strokes of `n` follow `a` ([`follow_contents`]).
-fn follow_items_by(n: &mut Node, a: Affine) -> bool {
+/// Make the raster effects of the fills and strokes of `n`, those of the object `seed` names, follow
+/// `a` ([`follow_contents`]).
+fn follow_items_by(n: &mut Node, a: Affine, seed: u64) -> bool {
     if !n.appearance.items.iter().any(|i| i.effects().iter().any(|e| follows(&e.id))) {
         return false;
     }
     let mut changed = false;
     for item in &mut n.appearance.items {
-        changed |= follow_contents(item.effects_mut(), a, Affine::IDENTITY);
+        changed |= follow_contents(item.effects_mut(), a, Affine::IDENTITY, seed);
     }
     changed
 }
 
-/// Make the raster effects of `items`, the fills and strokes of an object whose own effects are
-/// `owner`, follow the Transform effects of `owner` ([`follow_contents`]): for art that applies
-/// those effects to the object's path and draws each fill and stroke on it as a node of its own.
-pub(crate) fn follow_paints(items: &mut [AppearanceItem], owner: &[Effect]) {
-    let Some(a) = contents_step(owner) else { return };
+/// Make the raster effects of `items`, fills and strokes of object `owner`, follow the Transform
+/// effects of its own effect list ([`follow_contents`]): for art that applies those effects to the
+/// object's path and draws each fill and stroke on it as a node of its own.
+pub(crate) fn follow_paints(items: &mut [AppearanceItem], owner: &Node) {
+    let seed = owner.id.0;
+    let Some(a) = contents_step(&owner.appearance.effects, seed) else { return };
     for item in items {
-        follow_contents(item.effects_mut(), a, Affine::IDENTITY);
+        follow_contents(item.effects_mut(), a, Affine::IDENTITY, seed);
     }
 }
 
-/// `effects`, those of a fill or stroke of an object whose own effects are `owner`, with each
-/// raster effect following the Transform effects of `owner` as well ([`follow_contents`]): the
-/// list to draw that fill's or stroke's raster effects from ([`raster_effects`]). Borrowed when
-/// nothing changes.
-pub fn item_effects_in<'a>(owner: &[Effect], effects: &'a [Effect]) -> Cow<'a, [Effect]> {
-    let Some(a) = contents_step(owner) else { return Cow::Borrowed(effects) };
+/// `effects`, those of a fill or stroke of the object `seed` names whose own effects are `owner`,
+/// with each raster effect following the Transform effects of `owner` as well ([`follow_contents`]):
+/// the list to draw that fill's or stroke's raster effects from ([`raster_effects_of`], with the
+/// same seed). Borrowed when nothing changes.
+pub fn item_effects_in<'a>(owner: &[Effect], effects: &'a [Effect], seed: u64) -> Cow<'a, [Effect]> {
+    let Some(a) = contents_step(owner, seed) else { return Cow::Borrowed(effects) };
     if !effects.iter().any(|e| follows(&e.id)) {
         return Cow::Borrowed(effects);
     }
     let mut out = effects.to_vec();
-    if follow_contents(&mut out, a, Affine::IDENTITY) { Cow::Owned(out) } else { Cow::Borrowed(effects) }
+    if follow_contents(&mut out, a, Affine::IDENTITY, seed) { Cow::Owned(out) } else { Cow::Borrowed(effects) }
 }
 
 /// How many of the effects of `effects` that [`without_geometry`] keeps no longer follow the
 /// Transform effects listed after `effects` ([`followed`]): those before the last visible Transform
-/// effect among them that makes copies or moves at random.
+/// effect among them that makes copies.
 pub(crate) fn held_back(effects: &[Effect]) -> usize {
-    let Some(last) = effects.iter().rposition(|e| transform_step(e).is_none()) else { return 0 };
+    let Some(last) = effects.iter().rposition(holds_back) else { return 0 };
     effects.get(..last).unwrap_or_default().iter().filter(|e| !crate::is_geometry(&e.id)).count()
 }
 
 /// Does `e` stop the raster effects listed before it from following the Transform effects after
-/// it ([`followed`]): is it a visible Transform effect that makes copies or moves at random?
+/// it ([`followed`]): is it a visible Transform effect that makes copies?
 pub(crate) fn holds_back(e: &Effect) -> bool {
-    transform_step(e).is_none()
+    // Random changes how far each copy moves, not how many there are.
+    transform_step(e, Some(0)).is_none()
 }
 
-/// What `e` does to the raster effects listed before it ([`followed`]): the linear part of its map
-/// when it is a visible Transform effect that moves the art once, the identity when it is no
-/// Transform effect, is hidden or has Transform Objects off (the art stays where it is), and `None`
-/// when it makes copies or moves at random.
-fn transform_step(e: &Effect) -> Option<Affine> {
+/// What `e`, an effect of the object `seed` names, does to the raster effects listed before it
+/// ([`followed`]): the linear part of its map when it is a visible Transform effect that moves the
+/// art once (with Random on, the map of that object's shares), the identity when it is no Transform
+/// effect, is hidden or has Transform Objects off (the art stays where it is), and `None` when it
+/// makes copies, or when it has Random on and there is no `seed`.
+fn transform_step(e: &Effect, seed: Option<u64>) -> Option<Affine> {
     if e.id != "distort.transform" || !e.visible {
         return Some(Affine::IDENTITY);
     }
@@ -717,23 +761,34 @@ fn transform_step(e: &Effect) -> Option<Affine> {
     if !flag(&p, "objects", true) {
         return Some(Affine::IDENTITY);
     }
-    let (map, copies) = crate::distort::transform_map(Rect::ZERO, &p, 0);
-    (copies == 0 && !flag(&p, "random", false)).then(|| map.with_translation(Vec2::ZERO))
+    if seed.is_none() && flag(&p, "random", false) {
+        return None;
+    }
+    let (map, copies) = crate::distort::transform_map(Rect::ZERO, &p, seed.unwrap_or_default());
+    (copies == 0).then(|| map.with_translation(Vec2::ZERO))
 }
+
+/// Most places the Transform effects after a Rasterize effect put its image in, the original's
+/// included ([`rasterize_stage`]): as many as one Transform effect asks for at most. Transform
+/// effects that each make copies multiply them (two of 1000 copies ask for a million), and each
+/// place is drawn, and exported as an image object, on its own.
+const MAX_IMAGE_PLACES: usize = 1001;
 
 /// The Transform effects of `effects` that move the image of its last visible Rasterize effect
 /// instead of the art it is made from: the indices of the visible Transform effects listed after
 /// it that move or copy the art, when from the first visible Transform effect after it on every
-/// visible effect is a Transform effect that does not move at random, and at most one of them makes
-/// copies. Effects apply in the order they are listed, so the image is made of the art before those
-/// Transform effects and moves with them, its pixel grid and room around the art included; each copy
-/// carries the same image ([`stage_maps`]). `None` when there is no such Transform effect, or the
-/// effects after the Rasterize effect hold anything else from there on.
-pub fn rasterize_stage(effects: &[Effect]) -> Option<Vec<usize>> {
+/// visible effect is a Transform effect, and together they ask for no more than
+/// [`MAX_IMAGE_PLACES`]. One with Random on takes the shares of the object `seed` names. Effects
+/// apply in the order they are listed, so the image is made of the art before those Transform
+/// effects and moves with them, its pixel grid and room around the art included; each copy, and each
+/// copy of a copy, carries the same image ([`stage_maps`]). `None` when there is no such Transform
+/// effect, when the effects after the Rasterize effect hold anything else from there on, or when
+/// their copies pass that limit.
+pub fn rasterize_stage(effects: &[Effect], seed: u64) -> Option<Vec<usize>> {
     let r = effects.iter().rposition(|e| e.visible && e.id == RASTERIZE)?;
     let first = r + 1 + effects.get(r + 1..)?.iter().position(|e| e.visible && e.id == "distort.transform")?;
     let mut at = vec![];
-    let mut copying = false;
+    let mut places = 1usize;
     for (i, e) in effects.iter().enumerate().skip(first).filter(|(_, e)| e.visible) {
         if e.id != "distort.transform" {
             return None;
@@ -742,15 +797,10 @@ pub fn rasterize_stage(effects: &[Effect]) -> Option<Vec<usize>> {
         if !flag(&p, "objects", true) {
             continue;
         }
-        if flag(&p, "random", false) {
+        let (map, copies) = crate::distort::transform_map(Rect::ZERO, &p, seed);
+        places = places.saturating_mul(copies + 1);
+        if places > MAX_IMAGE_PLACES {
             return None;
-        }
-        let (map, copies) = crate::distort::transform_map(Rect::ZERO, &p, 0);
-        if copies > 0 {
-            if copying {
-                return None;
-            }
-            copying = true;
         }
         if copies > 0 || map != Affine::IDENTITY {
             at.push(i);
@@ -773,12 +823,15 @@ pub fn staged_effects(effects: &[Effect], at: &[usize]) -> Vec<Effect> {
 
 /// The maps the Transform effects at `at` of `effects` ([`rasterize_stage`]) place the Rasterize
 /// image by, for `staged`, the geometry the effects before them make: each one's map about its
-/// reference point on the bounds of the geometry it takes, as the geometry pass applies it, the
-/// last one outermost. A Transform effect with copies places the image once more for each copy
-/// the geometry pass makes, copy `k` through its map `k` times. The maps come in the order the
-/// images paint, the lowest first: the last copy lowest and the original on top, as copied objects
-/// stack. `None` when `staged` is empty or a map is not a number.
-pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathData) -> Option<Vec<Affine>> {
+/// reference point on the bounds of the geometry it takes, as the geometry pass applies it (one with
+/// Random on with the shares of the object `seed` names), the last one outermost. A Transform effect
+/// with copies places the image once more for each copy the geometry pass makes, copy `k` through its
+/// map `k` times, and one after another with copies repeats every place the earlier one made. The
+/// maps come in the order the images paint, the lowest first: the last copy lowest and the original
+/// on top, as copied objects stack. Fewer copies than an effect asks for fail an evaluation that
+/// requires whole effects ([`crate::try_whole_effects`]), as in the geometry pass. `None` when
+/// `staged` is empty or a map is not a number.
+pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathData, seed: u64) -> Option<Vec<Affine>> {
     let mut cur = staged.clone();
     let mut b = staged.bounds()?;
     // The original's map first, then each copy's.
@@ -786,14 +839,17 @@ pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathDat
     for &i in at {
         let e = effects.get(i)?;
         let p = merged_params(&e.id, &e.params);
-        let (m, copies) = crate::distort::transform_map(b, &p, 0);
+        let (m, copies) = crate::distort::transform_map(b, &p, seed);
         if copies == 0 {
             maps.iter_mut().for_each(|x| *x = m * *x);
             cur = cur.transformed(m);
         } else {
             // As many copies as the geometry pass makes: it stops early past its limits.
-            let next = crate::distort::transform(&cur, b, &p, 0);
+            let next = crate::distort::transform(&cur, b, &p, seed);
             let made = (next.anchor_count() / cur.anchor_count().max(1)).saturating_sub(1);
+            if made < copies {
+                crate::note_incomplete_effect();
+            }
             let placed = maps.clone();
             let mut xf = Affine::IDENTITY;
             for _ in 0..made {
@@ -834,26 +890,37 @@ pub(crate) fn carried_by_copies(before: &[Effect]) -> bool {
 }
 
 thread_local! {
-    /// The linear part of the Transform effects of the groups and layers whose members are being
-    /// evaluated ([`LaterGroups`]), which those groups apply to the members' raster effects once
+    /// The linear part of the Transform effects of the groups, layers and live objects whose members
+    /// are being evaluated ([`LaterGroups`]), which those apply to the members' raster effects once
     /// the members are evaluated: the members' light and stroke directions are rounded for them as
     /// well ([`follow_transform`]).
     static LATER_GROUPS: std::cell::Cell<Affine> = const { std::cell::Cell::new(Affine::IDENTITY) };
 }
 
-/// The Transform effects of a group or layer whose members are being evaluated before the group's
-/// own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped.
+/// The Transform effects of a group, layer or live object whose members are being evaluated before
+/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped.
 pub(crate) struct LaterGroups(Affine);
 
 impl LaterGroups {
-    /// Add the Transform effects of `owner`, a group's or layer's own effects ([`contents_step`]),
-    /// to those the members will still go through.
-    pub(crate) fn enter(owner: &[Effect]) -> Self {
+    /// Add the Transform effects of `owner`, such an object ([`contents_step`]), to those the
+    /// members will still go through.
+    pub(crate) fn enter(owner: &Node) -> Self {
+        Self::enter_effects(&owner.appearance.effects, owner.id.0)
+    }
+
+    /// [`Self::enter`] for `effects`, applied to the art of the object `seed` names.
+    pub(crate) fn enter_effects(effects: &[Effect], seed: u64) -> Self {
         let was = LATER_GROUPS.with(|l| l.get());
-        if let Some(step) = contents_step(owner) {
+        if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
         LaterGroups(was)
+    }
+
+    /// [`Self::enter_effects`] for `fx`, visible effects picked from that object's list, in order.
+    pub(crate) fn enter_listed(fx: &[&Effect], seed: u64) -> Self {
+        let transforms: Vec<Effect> = fx.iter().copied().filter(|e| e.id == "distort.transform").cloned().collect();
+        Self::enter_effects(&transforms, seed)
     }
 }
 
@@ -897,8 +964,9 @@ fn follow_transform(e: &mut Effect, a: Affine, later: Affine) {
     }
 }
 
-/// How far the visible raster effects of `effects` paint beyond `bounds`, the (effected)
-/// geometry's, in document units. Geometry effects are accounted for by evaluating them.
-pub fn outset(effects: &[Effect], bounds: Rect) -> f64 {
-    raster_effects(effects).iter().map(|fx| fx.outset(bounds)).fold(0.0, f64::max)
+/// How far the visible raster effects of `effects`, a list of the object `seed` names
+/// ([`raster_effects_of`]), paint beyond `bounds`, the (effected) geometry's, in document units.
+/// Geometry effects are accounted for by evaluating them.
+pub fn outset(effects: &[Effect], bounds: Rect, seed: u64) -> f64 {
+    raster_effects_of(effects, seed).iter().map(|fx| fx.outset(bounds)).fold(0.0, f64::max)
 }
