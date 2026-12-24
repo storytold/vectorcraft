@@ -221,6 +221,13 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
     }
 }
 
+/// One total of placed art ([`PlacedTotal`]) for the art made of `n`, an object given to a Pathfinder
+/// operation or to a group's own fills and strokes. `None` where a total goes on already, and for a
+/// placed document that counts the art of its own live objects apart ([`crate::reshape::counts_apart`]).
+fn art_total(n: &Node) -> Option<PlacedTotal> {
+    if crate::reshape::counts_apart(n) { None } else { PlacedTotal::enter() }
+}
+
 /// The art `hook` gives symbol instance `n`, with the live objects and the instances of other symbols
 /// inside it given as their art ([`crate::reshape::symbol_art_with`]). The art of each of those
 /// instances carries the geometry effects of its own active fill and stroke ([`art_with_rows`]), and
@@ -277,6 +284,8 @@ fn art_with_rows(doc: Option<&Document>, m: &Node, hook: OutlineHook, nodes: &Sy
 fn plain_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
     // As in `shape_art_in`: an envelope in the art takes part as its paths.
     let _paths = crate::reshape::PathShapes::enter();
+    // Held until the instances left in the art are drawn.
+    let _total = art_total(n);
     let mut art = instance_art(doc, n, hook, nodes)?;
     crate::reshape::add_instance_row_effects(doc, n, &mut art);
     crate::reshape::outline_nested_text(doc, &mut art, false);
@@ -409,7 +418,11 @@ pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) ->
 /// [`shape_art`], with the symbol art given so far counted in `nodes`.
 fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
     let _paths = crate::reshape::PathShapes::enter();
+    // Held until the instances left in the art are drawn.
+    let total = art_total(n);
     let mut art = reshaped_art(doc, n, hook, nodes)?;
+    // The instances left in the art of a placed document share a total too.
+    let _total = total.or_else(PlacedTotal::enter);
     if let Some(h) = hook {
         in_symbol_of(n, || draw_left_instances(doc, &mut art, h, nodes));
     }
@@ -417,7 +430,8 @@ fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
     Some(art)
 }
 
-/// [`shape_art_in`] before the groups inside the art pass on their transparency.
+/// [`shape_art_in`] before the instances left in the art are drawn and the groups inside it pass on
+/// their transparency. The caller holds the total of placed art ([`art_total`]).
 fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
     let fx = crate::reshape::geometry_effects(n);
     let outline = hook.unwrap_or(&crate::outline_text);
@@ -428,26 +442,27 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             let painted = crate::reshape::has_painted_effects(n).then(|| crate::reshape::reshape(doc, n, None)).flatten();
             Some(painted.unwrap_or_else(|| reshaped(n, n, doc)))
         }
-        NodeKind::Group { .. } | NodeKind::Layer { .. } if !fx.is_empty() => match compound_shape_art_in(doc, n, hook, nodes) {
-            Some(area) => Some(reshaped(&area, n, doc)),
-            None => {
-                // The members' raster effects then follow the group's own Transform effects as well.
-                let later = crate::raster::LaterGroups::enter(n);
-                // What the live members draw and the other members share one total of placed art.
-                let total = PlacedTotal::enter();
-                let mut m = crate::reshape::outlined_members_with(None, doc, n, &|m: &Node| art_with_rows(doc, m, outline, nodes), nodes);
-                // The members' own effects run first, as on the canvas.
-                counted_in(nodes, || members_as_drawn(doc, &mut m));
-                drop((total, later));
-                let carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, doc);
-                // The group's own fills and strokes follow the effects as its members do.
-                if carry.moves(&m.appearance) {
-                    carry.apply(&mut m.appearance);
-                }
-                without_geometry_effects(&mut m, n.id.0);
-                Some(m)
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if !fx.is_empty() => {
+            let placed = PlacedTotal::placed();
+            if let Some(area) = compound_shape_art_in(doc, n, hook, nodes) {
+                return Some(reshaped(&area, n, doc));
             }
-        },
+            // The members are drawn again, so what a refused area made of them does not count.
+            PlacedTotal::restore(placed);
+            // The members' raster effects then follow the group's own Transform effects as well.
+            let later = crate::raster::LaterGroups::enter(n);
+            let mut m = crate::reshape::outlined_members_with(None, doc, n, &|m: &Node| art_with_rows(doc, m, outline, nodes), nodes);
+            // The members' own effects run first, as on the canvas.
+            counted_in(nodes, || members_as_drawn(doc, &mut m));
+            drop(later);
+            let carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, doc);
+            // The group's own fills and strokes follow the effects as its members do.
+            if carry.moves(&m.appearance) {
+                carry.apply(&mut m.appearance);
+            }
+            without_geometry_effects(&mut m, n.id.0);
+            Some(m)
+        }
         // A symbol instance with a warp: its symbol's art placed by the instance, with the type
         // inside it outlined, reshaped as one piece, as the renderer draws it. The fills and strokes
         // of the art then carry the geometry effects of the instance's active fill and stroke. In the
@@ -456,13 +471,11 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
         NodeKind::SymbolInstance { .. } if !fx.is_empty() => {
             // The raster effects in the art then follow the instance's own Transform effects as well.
             let later = crate::raster::LaterGroups::enter(n);
-            // What the live objects in the art draw and its other members share one total of placed art.
-            let total = PlacedTotal::enter();
             let mut art = instance_art(doc, n, hook?, nodes)?;
             crate::reshape::outline_nested_text(doc, &mut art, false);
             counted_in(nodes, || instance_members_as_drawn(doc, n, &mut art));
             crate::reshape::add_instance_row_effects(doc, n, &mut art);
-            drop((total, later));
+            drop(later);
             let nested = SHOWN.with_borrow(|shown| !shown.is_empty());
             let copied = nested.then(|| {
                 let count = art.count_with_masks() as u64;
@@ -1018,7 +1031,9 @@ pub fn has_container_appearance(n: &Node) -> bool {
 /// counts the Repeats in the art of `doc`'s symbols that its instances show toward its instance
 /// budget.
 pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRule)> {
-    fn push(doc: Option<&Document>, n: &Node, out: &mut Vec<(PathData, FillRule)>) {
+    // `live` is the count of placed art that the live objects so far have reached. They share one total,
+    // which leaves the areas of the compound shapes between them their own.
+    fn push(doc: Option<&Document>, n: &Node, out: &mut Vec<(PathData, FillRule)>, live: &mut Option<u64>) {
         if !n.visible || n.extras().drawn_instance || crate::reshape::is_drawn_image(n) {
             return;
         }
@@ -1028,7 +1043,7 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
                 let hook = |c: &Node| crate::outline_object(doc, c);
                 match compound_shape_area(doc, n, Some(&hook)) {
                     Some(area) => out.push((area, FillRule::NonZero)),
-                    None => members(doc, n, out),
+                    None => members(doc, n, out, live),
                 }
             }
             NodeKind::Text(t) => {
@@ -1037,16 +1052,27 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
                     out.push((PathData::from_bezpath(&all).transformed(t.xf), FillRule::NonZero));
                 }
             }
-            NodeKind::Group { .. } | NodeKind::Layer { .. } => members(doc, n, out),
-            _ if vectorcraft_doc::live::is_live(n) => members(doc, &crate::reshape::outlined_members(doc, n), out),
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => members(doc, n, out, live),
+            _ if vectorcraft_doc::live::is_live(n) => {
+                let total = art_total(n);
+                if let (Some(_), Some(made)) = (&total, *live) {
+                    PlacedTotal::restore((made, PlacedTotal::placed().1));
+                }
+                let art = crate::reshape::outlined_members(doc, n);
+                if total.is_some() {
+                    *live = Some(PlacedTotal::placed().0);
+                }
+                drop(total);
+                members(doc, &art, out, live);
+            }
             _ => {}
         }
     }
-    fn members(doc: Option<&Document>, n: &Node, out: &mut Vec<(PathData, FillRule)>) {
+    fn members(doc: Option<&Document>, n: &Node, out: &mut Vec<(PathData, FillRule)>, live: &mut Option<u64>) {
         // A clip group whose clipping type's strokes paint around it is outlined as that clip
         // group: the strokes outside the clip add nothing.
         if let Some(inner) = crate::reshape::painted_clip_inner(n) {
-            return members(doc, inner, out);
+            return members(doc, inner, out, live);
         }
         // A clip group shows its members only inside its clipping path: its outline is that
         // region, not the clipped members' own shapes, which may reach far outside it (#7289).
@@ -1057,12 +1083,12 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
         }
         let stored = n.clip_paint_bounds();
         for c in n.children().into_iter().flatten().filter(|c| stored.is_none_or(|bounds| !bounds.excludes_node(c))) {
-            push(doc, c, out);
+            push(doc, c, out, live);
         }
     }
     let _paths = crate::reshape::PathShapes::enter();
     let mut out = vec![];
-    members(doc, n, &mut out);
+    members(doc, n, &mut out, &mut None);
     out
 }
 

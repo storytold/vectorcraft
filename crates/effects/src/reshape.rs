@@ -620,13 +620,17 @@ fn row_member_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
 /// For a live object `n`, with effects or without, one total of the art of images and symbol instances
 /// for what the live objects in `n` draw and the other objects in it ([`crate::group::PlacedTotal`]).
 /// Held while `n` is evaluated and, where the effects of the objects in it are applied after that, until
-/// they are. `None` for a placed document without geometry effects: the images in its file take no room
-/// from its symbol instances, which all stay instances once their count refuses one
-/// ([`crate::placed::file_art`]). A caller that evaluates `n` one level at a time
+/// they are. `None` for one that [`counts_apart`]. A caller that evaluates `n` one level at a time
 /// ([`crate::expand_live_for_drawing`]) holds no such total: each live object in `n` has its own.
 fn live_total(n: &Node) -> Option<crate::group::PlacedTotal> {
-    let apart = matches!(n.kind, NodeKind::PlacedDocument(_)) && geometry_effects(n).is_empty();
-    if vectorcraft_doc::live::is_live(n) && !apart { crate::group::PlacedTotal::enter() } else { None }
+    if vectorcraft_doc::live::is_live(n) && !counts_apart(n) { crate::group::PlacedTotal::enter() } else { None }
+}
+
+/// Is `n` a placed document without geometry effects? Evaluated on its own, it holds no total of placed
+/// art for all of its file: the images in the file take no room from its symbol instances, which all
+/// stay instances once their count refuses one ([`crate::placed::file_art`]).
+pub(crate) fn counts_apart(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::PlacedDocument(_)) && geometry_effects(n).is_empty()
 }
 
 /// [`Hooks::enter_member`] for `n`: [`later_effects_of`], for a live object [`live_total`], and while

@@ -2237,6 +2237,85 @@ fn the_images_in_the_live_members_of_a_pathfinder_operand_share_one_total() {
     }
 }
 
+/// The same goes for the symbol instances with effects that evaluation leaves for a masked image in their
+/// symbols, which run their effects after those around them: in the symbol of an instance, with an effect
+/// or without, and in a group with an effect. The masked image has no effect of its own.
+#[test]
+fn the_images_in_the_instances_left_for_a_mask_share_one_total() {
+    let instance = |id: u64, symbol: &str| with_effect(instance_of(id, symbol), scaled(50.0));
+    let masked_beside = |id: u64| {
+        let masked = masked_by(image_node(id), white_square(id + 1), true);
+        Node::group(NodeId(id + 2), vec![Arc::new(masked), Arc::new(with_effect(image_node(id + 3), offset_10()))])
+    };
+    let pair = Node::group(NodeId(23), vec![Arc::new(instance(24, "one")), Arc::new(instance(25, "two"))]);
+    let doc = doc_with_symbols(vec![("one", masked_beside(30)), ("two", masked_beside(40)), ("nested", pair.clone())]);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    for id in [24, 25] {
+        let symbol = if id == 24 { "one" } else { "two" };
+        assert!(stays_with_effects(Some(&doc), &instance(id, symbol), &mut HashMap::new()), "{symbol} stays for its mask");
+    }
+    let plain = || plain_instance_art(Some(&doc), &instance_of(9, "nested"), &hook, &SymbolNodes::default()).unwrap();
+    let outer = || shape_art(Some(&doc), &instance(9, "nested"), Some(&hook)).unwrap();
+    let group = || shape_art(Some(&doc), &with_effect(pair.clone(), scaled(50.0)), Some(&hook)).unwrap();
+    let cases: [(&str, &dyn Fn() -> Node); 3] = [("instance without effects", &plain), ("instance", &outer), ("group", &group)];
+    for (what, drawn) in cases {
+        let left = |room: u64| images_and_effects(&starting_with_placed_room(room, drawn));
+        assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), (4, 0), "{what}: room for both");
+        assert_eq!(left(room_for_one_image()), (4, 1), "{what}: room for one");
+    }
+}
+
+/// The live objects that give the shapes for the own fill of a group share one total: with room for the
+/// art of one image, no other is made. The compound shapes among them, whose areas the fill paints, count
+/// apart: each has room for its image, and the live objects around one still share theirs.
+#[test]
+fn the_images_in_the_live_members_of_a_painted_group_share_one_total() {
+    let doc = doc_with_symbols(vec![]);
+    let image = |id: u64| with_effect(image_node(id), offset_10());
+    let [first, second] = [6, 7].map(|id| Arc::new(one_cell(with_effect(one_cell(image(id)), scaled(50.0)))));
+    let compound = |id: u64| {
+        let member = with_effect(Node::group(NodeId(id), vec![Arc::new(image(id + 1))]), scaled(50.0));
+        let mut shape = Node::group(NodeId(id + 2), vec![Arc::new(member)]);
+        shape.extras_mut().compound_shape = true;
+        Arc::new(shape)
+    };
+    let one = crate::reshape::own_effects_art(Some(&doc), &image(6)).unwrap().count_with_masks() as u64;
+    assert!(one > 0);
+    for (what, members, both, with_room_for_one) in [
+        ("live objects", vec![first.clone(), second.clone()], 2, 1),
+        ("compound shapes", vec![compound(40), compound(50)], 2, 2),
+        ("live objects around a compound shape", vec![first, compound(40), second], 3, 2),
+    ] {
+        let mut group = Node::group(NodeId(11), members);
+        group.appearance = black().into();
+        // How many objects the art of the images has.
+        let made = |room: u64| {
+            let before = PlacedTotal::placed().1;
+            starting_with_placed_room(room, || member_shapes(Some(&doc), &group));
+            PlacedTotal::placed().1 - before
+        };
+        assert_eq!(made(crate::SYMBOL_ART_MAX_NODES), both * one, "{what}: room for all");
+        assert_eq!(made(room_for_one_image()), with_room_for_one * one, "{what}: room for one");
+    }
+}
+
+/// A compound shape with an effect whose area is refused is drawn as a group instead, and the images that
+/// the refused area drew give their room back: with room for the art of one image, the image in a repeat
+/// takes its effect. The area is refused for the symbol art of the instance above the repeat.
+#[test]
+fn the_images_of_a_refused_compound_area_give_their_room_back() {
+    let doc = doc_with_symbols(vec![("s", square_at_100())]);
+    let repeat = with_effect(one_cell(with_effect(image_node(6), offset_10())), scaled(50.0));
+    let mut shape = with_effect(Node::group(NodeId(10), vec![Arc::new(repeat), Arc::new(instance_of(7, "s"))]), scaled(50.0));
+    shape.extras_mut().compound_shape = true;
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let nodes = SymbolNodes::default();
+    nodes.restart_with(0);
+    let art = starting_with_placed_room(room_for_one_image(), || shape_art_in(Some(&doc), &shape, Some(&hook), &nodes)).unwrap();
+    assert!(nodes.spent(), "the area is refused");
+    assert_eq!(images_and_effects(&art), (1, 0));
+}
+
 /// The images in the live objects that a distorted Repeater with a raster effect copies share one total
 /// with the art its boundary's effects reshape, on the canvas and in a symbol whose instance takes part in
 /// a Pathfinder operation: with room for the art of one image, the others keep their own effect.
