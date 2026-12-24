@@ -1078,7 +1078,7 @@ fn inline_strokes_scale_with_the_type_and_not_with_the_natural_size() {
 
 /// The `stroke-width` attributes of an SVG.
 fn stroke_widths(svg: &str) -> Vec<f64> {
-    svg.split("stroke-width=\"").skip(1).filter_map(|s| s.split_once('"')?.0.parse().ok()).collect()
+    svg.split("stroke-width=\"").skip(1).map(|s| s.split_once('"').unwrap().0.parse().unwrap()).collect()
 }
 
 /// The paths of what the canvas draws for `stroke` along `arc` placed by `xf` (its weight scaled
