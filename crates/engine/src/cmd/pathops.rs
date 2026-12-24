@@ -2071,12 +2071,17 @@ struct OffsetGroup {
     clip: Option<Arc<Node>>,
     /// Whether the group it stands for is a compound shape.
     compound_shape: bool,
+    /// Whether the group it stands for holds the art of a symbol instance
+    /// ([`vectorcraft_doc::NodeExtras::instance_art`]).
+    instance_art: bool,
 }
 
 impl OffsetPlan {
     /// The plan for `n`, whose paths go to `sources`; `None` when it has none to offset. The
     /// members of a group in it that draws them as they are ([`changes_members_look`]) go with
-    /// those of the group around it. `whole` is as in [`has_path_to_offset`].
+    /// those of the group around it, but the art of a symbol instance stays a group where the looks
+    /// of the groups in it can count ([`Self::into_shapes`]). `whole` is as in
+    /// [`has_path_to_offset`].
     fn of(n: &Node, whole: bool, sources: &mut Vec<OffsetSource>) -> Option<Self> {
         let NodeKind::Group { children, .. } = &n.kind else {
             let (path, rule) = node_path(n).filter(|_| offset_leaf(n))?;
@@ -2087,6 +2092,7 @@ impl OffsetPlan {
         let mut members = vec![];
         for (_, c) in children.iter().enumerate().filter(|(i, c)| takes_offsets(n, *i, c, whole)) {
             match OffsetPlan::of(c, whole, sources) {
+                Some(plan) if whole && c.extras().instance_art => members.push(plan),
                 // Knockout off matters inside a knockout group, which can be further out.
                 Some(OffsetPlan::Group(_, inner)) if !changes_members_look(c) && c.knockout == Knockout::Neutral => members.extend(inner),
                 Some(plan) => members.push(plan),
@@ -2099,9 +2105,10 @@ impl OffsetPlan {
             transparency: OffsetTransparency::of(n),
             clip: children.first().filter(|_| n.clips()).cloned(),
             compound_shape: n.is_compound_shape(),
+            instance_art: n.extras().instance_art,
         };
         if cuts_members(n) {
-            members = members.into_iter().flat_map(OffsetPlan::into_shapes).collect();
+            members = members.into_iter().flat_map(|m| m.into_shapes(false)).collect();
             members.iter_mut().for_each(OffsetPlan::clear_transparency);
         }
         if n.is_compound_shape() {
@@ -2110,23 +2117,52 @@ impl OffsetPlan {
         (!members.is_empty()).then_some(OffsetPlan::Group(group, members))
     }
 
-    /// The paths and compound shapes in the plan, in order, out of their groups.
-    fn into_shapes(self) -> Vec<Self> {
+    /// The paths and compound shapes in the plan, in order, out of their groups. A Pathfinder
+    /// operation draws the paths of a symbol instance's art with the opacity and blend mode of that
+    /// art's group and of the groups in it, so the shapes from there take them. `in_instance_art`
+    /// is whether the plan is for an object in such a group.
+    fn into_shapes(self, in_instance_art: bool) -> Vec<Self> {
         match self {
-            OffsetPlan::Group(group, members) if !group.compound_shape => members.into_iter().flat_map(OffsetPlan::into_shapes).collect(),
+            OffsetPlan::Group(group, members) if !group.compound_shape => {
+                let in_instance_art = in_instance_art || group.instance_art;
+                let mut shapes: Vec<_> = members.into_iter().flat_map(|m| m.into_shapes(in_instance_art)).collect();
+                if in_instance_art {
+                    shapes.iter_mut().for_each(|s| s.draw_in(group.opacity, group.blend));
+                }
+                shapes
+            }
             shape => vec![shape],
         }
     }
 
     /// The plan for an object that a Pathfinder operation around it takes the paths of
     /// ([`cuts_members`]): a group has no copy of a clipping path, which would be one of those paths.
-    fn without_clips(self) -> Self {
+    /// The new group is not marked as a symbol instance's art, so where it stands for one, its
+    /// members take its opacity and blend mode. `in_instance_art` is as in [`Self::into_shapes`].
+    fn without_clips(self, in_instance_art: bool) -> Self {
         match self {
-            OffsetPlan::Group(group, members) if !group.compound_shape => {
-                let members = members.into_iter().flat_map(OffsetPlan::into_shapes).collect();
-                OffsetPlan::Group(OffsetGroup { clip: None, ..group }, members)
+            OffsetPlan::Group(mut group, members) if !group.compound_shape => {
+                let inside = in_instance_art || group.instance_art;
+                let mut members: Vec<_> = members.into_iter().flat_map(|m| m.into_shapes(inside)).collect();
+                if group.instance_art {
+                    members.iter_mut().for_each(|m| m.draw_in(group.opacity, group.blend));
+                    (group.opacity, group.blend) = (1.0, BlendMode::Normal);
+                }
+                group.clip = None;
+                OffsetPlan::Group(group, members)
             }
             shape => shape,
+        }
+    }
+
+    /// Draws the object as in a group of `opacity` and `blend`: with its opacity multiplied by
+    /// `opacity`, and with `blend` when it is not Normal.
+    fn draw_in(&mut self, opacity: f32, blend: BlendMode) {
+        let (OffsetPlan::Path(Style { opacity: own, blend: mode, .. }, _) | OffsetPlan::Group(OffsetGroup { opacity: own, blend: mode, .. }, _)) =
+            self;
+        *own *= opacity;
+        if blend != BlendMode::Normal {
+            *mode = blend;
         }
     }
 
@@ -2262,13 +2298,14 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let OffsetTargets { targets, clip_paint_holders } = found;
         let mut sources = vec![];
-        let in_cut = |n: &Node| {
+        let within = |n: &Node, is: fn(&Node) -> bool| {
             let up = d.ancestry(n.id).unwrap_or_default();
-            up.iter().any(|id| *id != n.id && d.node(*id).is_some_and(cuts_members))
+            up.iter().any(|id| *id != n.id && d.node(*id).is_some_and(is))
         };
         let plan_for = |(n, whole): (&Node, bool)| {
             let plan = OffsetPlan::of(n, whole, &mut sources)?;
-            Some((n.id, if whole && in_cut(n) { plan.without_clips() } else { plan }))
+            let plan = if whole && within(n, cuts_members) { plan.without_clips(within(n, |g| g.extras().instance_art)) } else { plan };
+            Some((n.id, plan))
         };
         let plans: Vec<_> = targets.into_iter().filter_map(plan_for).collect();
         let paths = !sources.is_empty();
