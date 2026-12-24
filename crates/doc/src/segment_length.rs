@@ -48,7 +48,8 @@ pub fn segment_length(seg: &PathSeg, accuracy: f64) -> f64 {
 }
 
 /// The curve parameter, from 0 to 1, at arc length `s` along `seg`, whose [`segment_length`] is
-/// `len`.
+/// `len`. A `len` of the largest number stands for the whole of a segment that may be longer, so
+/// `s` is then taken as its share of `len`: half of `len` is halfway along, and `len` is the end.
 pub fn segment_param(seg: &PathSeg, len: f64, s: f64, accuracy: f64) -> f64 {
     if s <= 0.0 {
         return 0.0;
@@ -60,7 +61,9 @@ pub fn segment_param(seg: &PathSeg, len: f64, s: f64, accuracy: f64) -> f64 {
         return s / len;
     }
     let Some((near, scale)) = within_limit(seg) else { return 0.0 };
-    near.inv_arclen(s * scale, accuracy.max(len * FINEST) * scale).clamp(0.0, 1.0)
+    let accuracy = accuracy.max(len * FINEST) * scale;
+    let s = if len < f64::MAX { s * scale } else { s / len * measured_arclen(&near, accuracy) };
+    near.inv_arclen(s, accuracy).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -110,6 +113,25 @@ mod tests {
         }
         let past = PathSeg::Line(Line::new((-1.5e308, 0.0), (1.5e308, 0.0)));
         assert_eq!(segment_length(&past, 1e-6), f64::MAX);
+    }
+
+    /// Lines and curves whose length is past the largest number are divided alike, by the share of
+    /// the length, up to their ends.
+    #[test]
+    fn a_segment_longer_than_the_largest_number_is_divided_by_share() {
+        let uneven = |scale: f64| Affine::scale(scale) * PathSeg::Cubic(CubicBez::new((-1.5, 0.0), (-1.2, 0.0), (-0.9, 0.0), (1.5, 0.0)));
+        let line = PathSeg::Line(Line::new((-1.5e308, 0.0), (1.5e308, 0.0)));
+        let (near, far) = (uneven(1.0), uneven(1e308));
+        let len = segment_length(&far, 1e-6);
+        assert_eq!((len, segment_length(&line, 1e-6)), (f64::MAX, f64::MAX));
+        for share in [0.25, 0.5, 0.9] {
+            let t = segment_param(&line, len, len * share, 1e-6);
+            assert!((t - share).abs() < 1e-12, "line at {share}: {t}");
+            // The curve runs 3 units to the right without turning back.
+            let (t, want) = (segment_param(&far, len, len * share, 1e-6), near.inv_arclen(3.0 * share, 1e-12));
+            assert!((t - want).abs() < 1e-9, "curve at {share}: {t}, not {want}");
+        }
+        assert_eq!((segment_param(&line, len, len, 1e-6), segment_param(&far, len, len, 1e-6)), (1.0, 1.0));
     }
 
     #[test]

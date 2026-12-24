@@ -1820,6 +1820,21 @@ fn zigzag_and_roughen_divide_a_far_segment_by_its_length() {
     }
 }
 
+/// Twice the length of this segment is past the largest number, and Roughen still places its
+/// second point two thirds of the way along.
+#[test]
+fn roughen_divides_a_segment_near_the_largest_length_evenly() {
+    use craft_geom::Anchor;
+    let ends = vec![Anchor::corner(Point::new(-5e307, 0.0)), Anchor::corner(Point::new(5e307, 0.0))];
+    let path = PathData::single(SubPath::new(ends, false));
+    // Three pieces, as each may be 4e307 pt long.
+    let params = json!({"size": 0, "detail": 72.0 / 4e307});
+    let out = crate::distort::roughen(&path, Rect::new(-5e307, 0.0, 5e307, 0.0), &params, 100);
+    let xs: Vec<f64> = out.subpaths[0].anchors.iter().map(|q| q.p.x / 1e308).collect();
+    let even = matches!(xs[..], [x0, x1, x2, x3] if x0 == -0.5 && close(x1, -1.0 / 6.0, 1e-9) && close(x2, 1.0 / 6.0, 1e-9) && x3 == 0.5);
+    assert!(even, "{xs:?}");
+}
+
 #[test]
 fn offset_path_grows_and_shrinks() {
     let grow = run("path.offsetPath", json!({"offset": 10, "joins": "miter"}), &square()).bounds().unwrap();

@@ -107,7 +107,8 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
                 let c = PathSeg::Cubic(sp.segment(i));
                 let len = segment_length(&c, ROUGHEN_ARCLEN_ACCURACY);
                 if len > 1e-9 {
-                    places.extend((1..k).map(|j| (i, segment_param(&c, len, len * j as f64 / k as f64, ROUGHEN_ARCLEN_ACCURACY))));
+                    // The share comes first: `len * j` can pass the largest number.
+                    places.extend((1..k).map(|j| (i, segment_param(&c, len, len * (j as f64 / k as f64), ROUGHEN_ARCLEN_ACCURACY))));
                 }
             }
             subs.push(insert_at(sp, &places).0);
