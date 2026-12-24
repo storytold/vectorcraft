@@ -19,6 +19,9 @@ pub(super) enum FrameKind {
     /// A clip of a `.ai` page that covers the artboard. Art past the artboard opens there, so the
     /// clip is kept round the art it cuts ([`Builder::pop_covering`]).
     Covering(Box<(BezPath, FillRule)>),
+    /// A clip to the path of the clip right around it, which cuts nothing more. An unpainted path
+    /// when nothing is drawn in it ([`crate::unpainted`]).
+    Repeated(Box<(BezPath, FillRule)>),
     Group {
         opacity: f32,
         blend: BlendMode,
@@ -101,6 +104,7 @@ pub(super) struct Saved {
     pub(super) mask: Option<Arc<MaskSpec>>,
     pub(super) page: Rect,
     pub(super) type3_run: Option<Type3Run>,
+    pub(super) clip_pair: crate::unpainted::ClipPair,
 }
 
 pub(super) struct Builder<'p> {
@@ -119,6 +123,8 @@ pub(super) struct Builder<'p> {
     /// For each clip open now, the area it and those around it leave of `view`, and whether it is a
     /// clip to one of `page_boxes`, which has no frame.
     pub(super) clips: Vec<(Rect, bool)>,
+    /// Finds the unpainted paths among the clips.
+    pub(super) clip_pair: crate::unpainted::ClipPair,
     /// Several pages are read. Each page of a file with several artboards also draws the art of
     /// its neighbors.
     pub(super) shared_pages: bool,
@@ -180,6 +186,8 @@ pub(super) struct Builder<'p> {
     pub(super) fonts: FontNames,
     pub(super) font_names: HashMap<u128, FontInfo>,
     pub(super) families: Option<Families>,
+    /// Families from loaded and installed fonts, used to interpret embedded font names.
+    pub(super) installed_families: Option<Families>,
     pub(super) missing_fonts: Vec<String>,
     /// The glyphs drawn in fonts the file carries for families that aren't available, for the
     /// fonts kept with the document ([`crate::import_fonts`]).
