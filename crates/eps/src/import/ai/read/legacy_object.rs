@@ -197,6 +197,10 @@ impl Reader<'_> {
         if left_out && parent.children.last().is_some_and(|n| self.legacy_left_out.contains(&n.id)) {
             parent.children.pop();
         }
+        // A group that just ended before one left out can still be a plug-in group's drawn art.
+        if !left_out {
+            self.look_ended = art.last().filter(|_| art.len() == 1).map(|n| n.id);
+        }
         let at = parent.children.len();
         self.group_ended = clips.is_empty() && matches!(art.as_slice(), [n] if matches!(n.kind, NodeKind::Group { .. }));
         parent.clips.extend(clips.into_iter().map(|c| at + c));

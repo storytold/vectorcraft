@@ -24,6 +24,20 @@ fn ruler_unit(v: u8) -> Option<Unit> {
     })
 }
 
+/// Gives the drawn art each live envelope in the layers of `doc` took the place of the envelope's
+/// own properties (name, transparency, opacity mask…): some are written after the envelope's `XP`,
+/// and the art put back in the envelope's place has them too.
+fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
+    if drawn.is_empty() {
+        return;
+    }
+    let places = doc.index_paths(drawn.iter().map(|(id, _)| *id));
+    for (id, art) in drawn {
+        let Some(envelope) = places.get(id).and_then(|at| doc.node_at(at)) else { continue };
+        *art = Node { id: art.id, kind: art.kind.clone(), ..envelope.clone() };
+    }
+}
+
 /// `base`, or the first of "base 2", "base 3"… not in `taken`, as [`Document::free_swatch_name`]
 /// gives it when `taken` holds the document's swatch and colour group names; `taken` takes the
 /// name returned.
@@ -1778,6 +1792,8 @@ impl<'a> Reader<'a> {
             })
             .chain(type_colors)
             .collect();
+        let mut envelopes_drawn = self.envelopes_drawn;
+        take_envelope_properties(&mut envelopes_drawn, &doc);
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
         Ok(Structure {
             doc,
@@ -1796,7 +1812,7 @@ impl<'a> Reader<'a> {
             placed_elsewhere: self.placed_elsewhere,
             placed_pages: self.placed_pages,
             placed_eps: self.placed_eps,
-            envelopes_drawn: self.envelopes_drawn,
+            envelopes_drawn,
             warped_type: super::super::envelope::WarpedType {
                 looks: self.warped_type,
                 envelopes: self.typed_envelopes,

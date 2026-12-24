@@ -186,7 +186,9 @@ pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
 pub(crate) use types::TYPE_STYLE_UNREAD;
-use types::{BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead};
+use types::{
+    BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead,
+};
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
 pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain};
@@ -708,19 +710,27 @@ struct Reader<'a> {
     /// The live envelopes made so far and the drawn art each took the place of
     /// ([`Structure::envelopes_drawn`]).
     envelopes_drawn: Vec<(NodeId, Node)>,
-    /// A group just ended, its state (`Xy`, `Xd`, `XW`) not yet read.
+    /// A group, a plug-in group or a blend just ended, its state (`Xy`, `Xd`, `XW`) not yet read: also
+    /// after its dictionary (its name, its opacity mask and the mask's art) and a stroke style.
     group_ended: bool,
+    /// The object that just ended, also after its dictionary, after text of an older format version
+    /// with no art, and after the `9 () XW` that ends a drawn look, until an operator other than
+    /// `Ae` comes: a plug-in's `XP` right after it ends the plug-in group whose drawn art it is.
+    look_ended: Option<NodeId>,
+    /// The drawn group or live envelope of the plug-in group whose `XP` was read last.
+    plugin_group: Option<NodeId>,
     /// A gradient mesh just ended (`/End X!`), its own state (`Xy`) not yet read: also after its
     /// dictionary (its name, its opacity mask and the mask's art).
     mesh_ended: bool,
     /// A layer's own state (`Xy` after its art, before `LB`), until something says the art moves on.
-    layer_state: Option<(f32, BlendMode, bool, Knockout, bool)>,
-    /// The state a mesh or blend had before an `Xy` right after its end, which is the layer's
-    /// instead when the layer's `LB` follows rather than their own `6 () XW`.
-    mesh_undo: Option<(f32, BlendMode, bool, Knockout, bool)>,
-    /// The state a layer's last group or compound path had before an `Xy` right after its end,
-    /// which is the layer's instead when the layer's own `7 () XW` follows.
-    container_undo: Option<(f32, BlendMode, bool, Knockout, bool)>,
+    layer_state: Option<ObjectState>,
+    /// The state a mesh, blend or plug-in group had before an `Xy` right after its end, which is the
+    /// layer's instead when the layer's `LB` follows rather than their own `6 () XW`, and the object's id.
+    mesh_undo: Option<(NodeId, ObjectState)>,
+    /// The state a layer's last group, compound path, symbol instance, envelope or blend had before
+    /// an `Xy` or `Xd` right after its end, which is the layer's instead when the layer's own
+    /// `7 () XW` follows, and the object's id.
+    container_undo: Option<(NodeId, ObjectState)>,
     /// The fills of compound clipping paths whose subpaths paint differently, as compound paths of their own (drawn
     /// under what they clip).
     clip_fills: HashSet<NodeId>,
@@ -1053,6 +1063,8 @@ impl<'a> Reader<'a> {
             kept_type: HashSet::new(),
             pen_samples: HashSet::new(),
             group_ended: false,
+            look_ended: None,
+            plugin_group: None,
             mesh_ended: false,
             layer_state: None,
             mesh_undo: None,

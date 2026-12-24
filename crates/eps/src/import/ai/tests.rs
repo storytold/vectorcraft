@@ -5937,6 +5937,10 @@ fn text_that_was_never_updated_with_no_art_is_not_what_the_art_around_it_reads()
         let [n] = a.as_slice() else { panic!("{before}: {a:#?}") };
         assert_eq!(live_envelope(n).1, &warp, "{before}");
         assert_eq!(r.warnings, [read::LEGACY_TEXT_LEFT_OUT], "{before}");
+        // The state block after the envelope's `XP` is still the envelope's.
+        let r = read_ok(&layer(&format!("{}0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n", with(&envelope, before))));
+        let a = art(&r.doc);
+        assert!(matches!(a.as_slice(), [n] if matches!(n.kind, NodeKind::Envelope { .. }) && n.opacity == 0.5), "{before}: {a:#?}");
     }
     let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
     for before in ["u\n0 0 0 0 1 0 0 Xa\n", "(Adobe Path Blends)"] {
@@ -7580,6 +7584,18 @@ fn dot() -> String {
 /// The visual box of `n` in `doc`, its instances measured by their symbols' art.
 fn instance_box(doc: &Document, n: &Node) -> Rect {
     n.visual_bounds_with(&doc.symbol_boxes()).expect("a box")
+}
+
+/// A state read before a symbol instance, whose dictionary has no operator of its own, isn't the
+/// layer's: the layer's follows its last object.
+#[test]
+fn a_state_before_a_symbol_instance_is_not_its_layers() {
+    let instance = instance("Dot", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]);
+    for (after, of_layer) in [(instance.as_str(), 1.0), ("", 0.5)] {
+        let doc = read_ok(&format!("{}{}", symbols(&symbol("Dot", &dot(), 5)), layer(&format!("{}0 0.5 0 0 0 Xy\n{after}", dot())))).doc;
+        assert_eq!(art(&doc).len(), 1 + usize::from(!after.is_empty()), "{after:?}");
+        assert_eq!((art(&doc)[0].opacity, doc.layers[0].opacity), (1.0, of_layer), "{after:?}");
+    }
 }
 
 #[test]
@@ -12253,6 +12269,227 @@ fn a_live_envelope_keeps_its_drawn_art_s_name() {
     assert_eq!(a[0].name.as_deref(), Some("Bent"));
 }
 
+/// Plug-in groups, each ended by its `XP`, by what they come in as: a live envelope, an envelope
+/// that keeps its drawn art, a drawn group with no envelope's record (its end and `XP` written the
+/// ways files do), and another plug-in's group. `last` is written at the end of the drawn group.
+fn plugin_groups(last: &str) -> Vec<(&'static str, String)> {
+    let (shape, _, drawn) = flat_mesh();
+    let apart = format!("{RED}{}f\n", rect_path(40.0, 20.0, 60.0, 30.0));
+    let envelope = |drawn: &str| mesh_envelope(&shape, false, &envelope_content(), &format!("{drawn}{last}"));
+    let group = |end: &str| format!("0 Ae\nu\n{RED}{}f\n{last}U\n{end}", rect_path(40.0, 20.0, 160.0, 80.0));
+    vec![
+        ("live envelope", envelope(&drawn)),
+        ("live envelope, `Ae`", envelope(&drawn).replace("U\n9 () XW\n(Adobe", "U\n9 () XW\n0 Ae\n(Adobe")),
+        ("drawn envelope", envelope(&apart)),
+        ("drawn group", group("(Adobe Deform Plugin) 1 0 0 XP\n")),
+        ("drawn group, `XW`", group("9 () XW\n0 Ae\n(Adobe Deform Plugin) 1 0 0 XP\n")),
+        ("planar group", group("9 () XW\n0 Ae\n(Adobe Planar Group) 1 0 0 XP\n")),
+    ]
+}
+
+/// `n` as [`plugin_groups`] names it: a live envelope or a group.
+fn assert_plugin_group(n: &Node, what: &str) {
+    assert_eq!(matches!(n.kind, NodeKind::Envelope { .. }), what.starts_with("live"), "{what}: {n:#?}");
+    assert_eq!(matches!(n.kind, NodeKind::Group { .. }), !what.starts_with("live"), "{what}: {n:#?}");
+}
+
+/// The state block after a plug-in group's `XP` is the group's: an envelope or warp keeps its
+/// opacity, blending mode and knockout, live or as its drawn art, and the object after it keeps its
+/// own. `9 () XW` there says the group has none, so the next object's `Xy` isn't the group's, and
+/// its knockout is neutral, as any group's without a state of its own (#13837).
+#[test]
+fn a_plugin_group_takes_the_state_after_its_xp() {
+    let next = format!("0 0.8 0 0 0 Xy\n{RED}{}f\n", rect_path(170.0, 40.0, 190.0, 60.0));
+    for (state, want) in [
+        ("1 0.5 1 1 1 Xy\n0 0 Xd\n6 () XW\n", (0.5, BlendMode::Multiply, true, Knockout::On, true)),
+        ("9 () XW\n", (1.0, BlendMode::Normal, false, Knockout::Neutral, false)),
+    ] {
+        for (what, group) in plugin_groups("") {
+            let a = art(&read_ok(&layer(&format!("{group}{state}{next}"))).doc);
+            assert_eq!(a.len(), 2, "{what}, {state:?}: {a:#?}");
+            assert_plugin_group(&a[0], what);
+            assert_eq!((a[0].opacity, a[0].blend, a[0].isolate, a[0].knockout, a[0].knockout_shape), want, "{what}, {state:?}");
+            assert_eq!(a[1].opacity, 0.8, "{what}, {state:?}: the next object's");
+        }
+    }
+}
+
+/// Text of an older format version with no art between a plug-in group's drawn art and its
+/// `9 () XW` leaves the document: the state block after the `XP` is still the group's, or its layer's.
+#[test]
+fn a_plugin_group_takes_its_state_past_left_out_text_before_its_looks_end() {
+    let before = "9 () XW\n";
+    for (what, group) in plugin_groups("").into_iter().filter(|(_, g)| g.contains("\nU\n9 () XW\n")) {
+        assert_eq!(group.matches(&format!("\n{before}")).count(), 1, "{what}");
+        let group = group.replace(&format!("\n{before}"), &format!("\n{}{before}", never_updated("")));
+        for (end, own, of_layer) in [("6 () XW\n", 0.5, 1.0), ("7 () XW\n", 1.0, 0.5)] {
+            let doc = read_ok(&layer(&format!("{group}0 0.5 0 0 0 Xy\n0 0 Xd\n{end}"))).doc;
+            let a = art(&doc);
+            assert_eq!(a.len(), 1, "{what}: {a:#?}");
+            assert_plugin_group(&a[0], what);
+            assert_eq!((a[0].opacity, doc.layers[0].opacity), (own, of_layer), "{what}, {end:?}");
+        }
+    }
+}
+
+/// A plug-in group's state block with no `Xy` keeps the current transparency, as a group's does; a
+/// blend's too. An opacity mask or a stroke style before its `Xd` doesn't change that.
+#[test]
+fn a_plugin_group_whose_state_has_no_transparency_takes_the_current_one() {
+    let current = "0 0.6 0 0 0 Xy\n";
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']))
+        .replace("\nU\n9 () XW\n0 Ae\n", &format!("\n{current}U\n9 () XW\n0 Ae\n"));
+    let mask = "%_/ArtDictionary :\n%_/Mask :\n%_X=\n%_u\n%_1 g\n%_10 20 m\n%_10 50 L\n%_40 50 L\n%_f\n%_U\n%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n";
+    let plain = format!("0 Ae\nu\n{RED}{}f\n{current}U\n", rect_path(40.0, 20.0, 160.0, 80.0));
+    for (what, group) in plugin_groups(current).into_iter().chain([("blend", blend), ("plain group", plain)]) {
+        // The state block of the group, also after its opacity mask and with a stroke style, then of
+        // the layer it is the last object of.
+        let (own_state, layer_state) = ("0 0 Xd\n6 () XW\n", "0 0 Xd\n7 () XW\n");
+        let styled = "0 J 0 j 2 w 10 M []0 d\n0 XR\n0 0 Xd\n6 () XW\n";
+        for (mask, state, own, of_layer) in
+            [("", own_state, 0.6, 1.0), (mask, own_state, 0.6, 1.0), ("", styled, 0.6, 1.0), (mask, styled, 0.6, 1.0), ("", layer_state, 1.0, 0.6)]
+        {
+            let doc = read_ok(&layer(&format!("{group}{mask}{state}"))).doc;
+            let a = art(&doc);
+            assert_eq!(a.len(), 1, "{what}: {a:#?}");
+            assert_eq!(a[0].extras().mask.is_some(), !mask.is_empty(), "{what}");
+            if what == "blend" {
+                assert!(matches!(a[0].kind, NodeKind::Blend { .. }), "{a:#?}");
+            } else {
+                assert_plugin_group(&a[0], what);
+            }
+            assert_eq!((a[0].opacity, doc.layers[0].opacity), (own, of_layer), "{what}, {state:?}");
+        }
+    }
+}
+
+/// The state block of an envelope's hidden source group, which its dictionary takes out of the
+/// layer, isn't the group's before it.
+#[test]
+fn an_envelopes_source_state_leaves_the_preceding_group_unchanged() {
+    let group = format!("u\n{RED}{}f\nU\n0 0.8 0 0 0 Xy\n0 0 Xd\n6 () XW\n", rect_path(10.0, 10.0, 30.0, 30.0));
+    let source = commented(&format!("u\n0 0.6 0 0 0 Xy\n{RED}{}f\nU\n", rect_path(40.0, 20.0, 160.0, 80.0)));
+    let body = format!(
+        "{group}{source}%_/ArtDictionary :\n%_3 /Int (AIDeformStyle) ,\n%_;\n%_0 0 Xd\n%_6 () XW\n{RED}{}f\n",
+        rect_path(50.0, 20.0, 150.0, 80.0)
+    );
+    let a = art(&read_ok(&layer(&body)).doc);
+    assert_eq!(a.len(), 2, "{a:#?}");
+    assert!(matches!(a[0].kind, NodeKind::Group { .. }));
+    assert_eq!(a[0].opacity, 0.8);
+}
+
+/// Text of an older format version with no art doesn't make a group whose own state block ended
+/// before it the drawn art of the plug-in group whose `XP` follows the text.
+#[test]
+fn a_finished_group_before_left_out_text_is_not_a_plugin_groups_drawn_art() {
+    let group = format!("u\n{RED}{}f\nU\n0 0.8 0 0 0 Xy\n0 0 Xd\n6 () XW\n", rect_path(10.0, 10.0, 30.0, 30.0));
+    for look in ["", "9 () XW\n0 Ae\n"] {
+        let after = format!("{look}(Adobe Planar Group) 1 0 0 XP\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
+        let a = art(&read_ok(&layer(&format!("{group}{}{after}", never_updated("")))).doc);
+        assert_eq!(a.len(), 1, "{look:?}: {a:#?}");
+        assert_eq!(a[0].opacity, 0.8, "{look:?}");
+    }
+}
+
+/// The state block after a dictionary whose art is left out, or after non-native art with no data,
+/// isn't the group's before it. A dictionary with no art doesn't end what follows the group.
+#[test]
+fn a_left_out_dictionarys_state_leaves_the_preceding_group_unchanged() {
+    let group = |own: &str, after: &str| format!("u\n{RED}{}f\n{own}U\n{after}", rect_path(10.0, 10.0, 30.0, 30.0));
+    let (whole, ended, current) = (group("", "0 0.8 0 0 0 Xy\n0 0 Xd\n6 () XW\n"), group("", ""), group("0 0.6 0 0 0 Xy\n", ""));
+    let own_art = format!("0 0.2 0 0 0 Xy\nu\n{RED}{}f\nU\n", rect_path(40.0, 20.0, 160.0, 80.0));
+    let (art_in, block) = (format!("/ArtFrob :\n{own_art};\n"), format!("/ArtFrob :\nX=\n{own_art}X+\n;\n"));
+    let (xp, no_data) = ("(Adobe Planar Group) 1 0 0 XP\n", "/ForeignObject :\n1 /Version ,\n;\n");
+    let (plugin, look) = (group("", xp), group("", "9 () XW\n"));
+    let (block, no_data_then_xp, empty_then_xp) = (block.as_str(), format!("{no_data}{xp}"), format!("/ArtFrob :\nu\nU\n;\n{xp}"));
+    // An `Xy` after a plug-in group's `XP` is that group's only right after it.
+    for (what, group, dictionary, xy, opacity) in [
+        ("art after the group's state", &whole, art_in.as_str(), "", 0.8),
+        ("art after the group's end", &ended, &art_in, "", 1.0),
+        ("an art block after the group's end", &ended, block, "", 1.0),
+        ("art after a plug-in group's end", &plugin, &art_in, "", 1.0),
+        ("art after a plug-in group's end, `Xy`", &plugin, &art_in, "0 0.2 0 0 0 Xy\n", 1.0),
+        ("non-native art with no data", &current, no_data, "", 1.0),
+        ("non-native art with no data after a plug-in group's end, `Xy`", &plugin, no_data, "0 0.2 0 0 0 Xy\n", 1.0),
+        ("non-native art with no data between a look's end and an `XP`", &look, &no_data_then_xp, "0 0.2 0 0 0 Xy\n", 1.0),
+        ("non-native art with no data between a group's end and an `XP`", &ended, &no_data_then_xp, "0 0.2 0 0 0 Xy\n", 1.0),
+        ("an empty group between a look's end and an `XP`", &look, &empty_then_xp, "0 0.2 0 0 0 Xy\n", 1.0),
+        ("no art", &current, "/ArtFrob :\n1 /Int (Kept) ,\n;\n", "", 0.6),
+    ] {
+        let doc = read_ok(&layer(&format!("{group}{dictionary}{xy}0 0 Xd\n6 () XW\n"))).doc;
+        let a = art(&doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        assert!(matches!(a[0].kind, NodeKind::Group { .. }), "{what}: {a:#?}");
+        assert_eq!((a[0].opacity, doc.layers[0].opacity), (opacity, 1.0), "{what}");
+    }
+}
+
+/// A layer's state block after its last object, a plug-in group, is the layer's, also with the
+/// stroke style in it or cut short after its `Xy`.
+#[test]
+fn a_layers_state_after_its_last_plugin_group_is_the_layers() {
+    for (what, group) in plugin_groups("") {
+        for end in ["0 0 Xd\n7 () XW\n", "0 J 0 j 1 w 10 M []0 d\n0 XR\n0 0 Xd\n7 () XW\n", ""] {
+            let doc = read_ok(&layer(&format!("{group}1 0.35 0 0 0 Xy\n{end}"))).doc;
+            assert_eq!((doc.layers[0].opacity, doc.layers[0].blend), (0.35, BlendMode::Multiply), "{what}, {end:?}");
+            let a = art(&doc);
+            assert_plugin_group(&a[0], what);
+            assert_eq!((a[0].opacity, a[0].blend), (1.0, BlendMode::Normal), "{what}, {end:?}");
+        }
+    }
+}
+
+/// The state block after a plug-in group's opacity mask is the group's, or the layer's, also where
+/// the mask's art holds another plug-in group.
+#[test]
+fn a_plugin_group_takes_the_state_after_a_mask_that_holds_another() {
+    let inner = commented(&format!("0 Ae\nu\n1 g\n{}f\nU\n(Adobe Planar Group) 1 0 0 XP\n", rect_path(40.0, 20.0, 100.0, 80.0)));
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{inner}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
+    for (what, group) in plugin_groups("") {
+        for (end, own, of_layer) in [("0 0 Xd\n6 () XW\n", 0.5, 1.0), ("0 0 Xd\n7 () XW\n", 1.0, 0.5), ("", 1.0, 0.5)] {
+            let doc = read_ok(&layer(&format!("{group}{mask}0 0.5 0 0 0 Xy\n{end}"))).doc;
+            let a = art(&doc);
+            assert_eq!(a.len(), 1, "{what}: {a:#?}");
+            assert_plugin_group(&a[0], what);
+            assert!(a[0].extras().mask.is_some(), "{what}");
+            assert_eq!((a[0].opacity, doc.layers[0].opacity), (own, of_layer), "{what}, {end:?}");
+        }
+    }
+}
+
+/// The dictionary after a plug-in group's `XP` names the group. The drawn art that can take a live
+/// envelope's place again has the name and the state written after the `XP` too, and loses a state
+/// that is the layer's.
+#[test]
+fn a_live_envelopes_drawn_art_has_what_follows_its_xp() {
+    let name = "/ArtDictionary :\n(Bent) /String (AIArtName) ,\n;\n";
+    for (what, group) in plugin_groups("") {
+        for (end, opacity) in [("6 () XW\n", 0.5), ("7 () XW\n", 1.0)] {
+            let r = read_ok(&layer(&format!("{group}{name}0 0.5 0 2 0 Xy\n0 0 Xd\n{end}")));
+            let a = art(&r.doc);
+            assert_eq!((a[0].name.as_deref(), a[0].opacity), (Some("Bent"), opacity), "{what}, {end:?}");
+            assert_eq!(r.envelopes_drawn.len(), usize::from(what.starts_with("live")), "{what}");
+            for (id, drawn) in &r.envelopes_drawn {
+                assert_eq!(*id, a[0].id);
+                assert_ne!(drawn.id, a[0].id);
+                assert!(matches!(drawn.kind, NodeKind::Group { .. }), "{drawn:#?}");
+                assert_eq!((drawn.name.as_deref(), drawn.opacity), (Some("Bent"), opacity), "{what}, {end:?}");
+            }
+        }
+    }
+}
+
+/// An `XP` that doesn't follow the end of a group's art leaves the group before it alone: an `Xy`
+/// after it is not that group's.
+#[test]
+fn an_xp_apart_from_a_groups_end_does_not_give_it_a_state() {
+    let group = format!("0 Ae\nu\n{RED}{}f\nU\n9 () XW\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let next = format!("0 0.5 0 0 0 Xy\n{RED}{}f\n", rect_path(20.0, 0.0, 30.0, 10.0));
+    let a = art(&read_ok(&layer(&format!("{group}1 w\n(Adobe Planar Group) 1 0 0 XP\n{next}"))).doc);
+    assert_eq!((a[0].opacity, a[1].opacity), (1.0, 0.5), "{a:#?}");
+}
+
 /// The same envelope beside the page opens live: what differs off the page isn't counted.
 #[test]
 fn an_envelope_off_the_page_opens_live_when_it_draws_close_to_its_drawn_art() {
@@ -15464,6 +15701,80 @@ fn a_multi_layer_mask_clips_each_layer_it_covers() {
     // The layers' flag saying they have multi-layer masks changes nothing.
     let unflagged = read7(&body.replace(&begin7("A", 1), &begin7("A", 0)).replace(&begin7("B", 1), &begin7("B", 0)));
     assert_eq!(format!("{:?}", unflagged.doc.layers), format!("{:?}", r.doc.layers));
+}
+
+/// A layer that ends inside a multi-layer mask, its last object a plug-in group, keeps its own state
+/// block, and the group, which the mask's clipping group then holds, doesn't take it too.
+#[test]
+fn a_layers_state_in_a_multi_layer_mask_is_not_its_last_plugin_groups() {
+    let group = format!("0 Ae\nu\n{}U\n(Adobe Planar Group) 1 0 0 XP\n", masked(15.0));
+    for end in ["0 0 Xd\n7 () XW\n", ""] {
+        let state = format!("0 0.5 0 0 0 Xy\n{end}");
+        let body = format!("{}{}{group}{state}{END7}{}{}MB\n{END7}", begin7("A", 1), mask_start(), begin7("B", 1), masked(30.0));
+        let doc = read7(&body).doc;
+        assert_eq!(layer_trees(&doc)[0].1, "k[c g[p]]", "{end:?}");
+        let clip = &doc.layers[0].children().unwrap()[0];
+        assert_eq!((doc.layers[0].opacity, clip.opacity, clip.children().unwrap()[1].opacity), (0.5, 1.0, 1.0), "{end:?}");
+    }
+    // Also when the mask ends between the layer's `7 () XW` and its `LB`.
+    for end in ["MB\n", "Mi\nMB\n"] {
+        let body = format!("{}{}{group}0 0.5 0 0 0 Xy\n0 0 Xd\n7 () XW\n{end}{END7}", begin7("A", 1), mask_start());
+        let doc = read7(&body).doc;
+        assert_eq!(layer_trees(&doc)[0].1, "k[c g[p]]", "{end:?}");
+        let clip = &doc.layers[0].children().unwrap()[0];
+        assert_eq!((doc.layers[0].opacity, clip.opacity, clip.children().unwrap()[1].opacity), (0.5, 1.0, 1.0), "{end:?}");
+    }
+}
+
+/// A layer's state block cut short after its `Xy`, before a multi-layer mask ends, is the layer's
+/// and not the plug-in group's or mesh's before it. It is that object's when the object's own
+/// `6 () XW` or other art of the layer follows.
+#[test]
+fn a_state_before_a_multi_layer_masks_end_is_the_layers_until_art_follows() {
+    let group = format!("0 Ae\nu\n{}U\n(Adobe Planar Group) 1 0 0 XP\n", masked(15.0));
+    let corners: String = ["10 20 10 25 1 15 20 1", "10 50 15 50 1 10 45 1", "40 50 40 45 1 35 50 1", "40 20 35 20 1 40 25 1"]
+        .iter()
+        .map(|g| format!("%_[0.5 1 {g}] /N X#\n"))
+        .collect();
+    let mesh = format!("/Mesh X!\n%_/DeviceGray /CS X#\n{corners}%_/E X#\n/End X!\n");
+    // A clipping path among the masked objects, which stays outside their group and after it.
+    let layer_clip = format!("{}h\nW\nn\n", rect_path(0.0, 0.0, 200.0, 200.0));
+    for (what, object) in [("plug-in group", &group), ("mesh", &mesh)] {
+        // `before` the object in the mask, what follows its `Xy`, then the layer's opacity and the object's.
+        for (before, end, of_layer, own) in [
+            ("", "MB\n".to_string(), 0.5, 1.0),
+            ("", "Mi\nMB\n".to_string(), 0.5, 1.0),
+            (layer_clip.as_str(), "MB\n".to_string(), 0.5, 1.0),
+            ("", "0 0 Xd\n6 () XW\nMB\n".to_string(), 1.0, 0.5),
+            ("", format!("MB\n{}", masked(150.0)), 1.0, 0.5),
+            ("", format!("MB\n{}", slot_object(0)), 1.0, 0.5),
+        ] {
+            let body = format!("{}{}{before}{object}0 0.5 0 0 0 Xy\n{end}{END7}", begin7("A", 1), mask_start());
+            let doc = read7(&body).doc;
+            let clip = doc.layers[0].children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).unwrap();
+            let last = clip.children().unwrap().last().unwrap();
+            assert_eq!(matches!(last.kind, NodeKind::Mesh(_)), what == "mesh", "{what}: {last:#?}");
+            assert_eq!((doc.layers[0].opacity, clip.opacity, last.opacity), (of_layer, 1.0, own), "{what}, {before:?}, {end:?}");
+        }
+    }
+    // The mask can end inside the layer's whole state block too, also after a plain group and where
+    // the block has no `Xy` and takes the current transparency.
+    let plain = format!("0 Ae\nu\n{}U\n", masked(15.0));
+    let current = |object: &str| object.replacen("U\n", "0 0.5 0 0 0 Xy\nU\n", 1);
+    for (what, object, state) in [
+        ("plug-in group", group.clone(), "0 0.5 0 0 0 Xy\nMB\n0 0 Xd\n"),
+        ("plain group", plain.clone(), "0 0.5 0 0 0 Xy\nMB\n0 0 Xd\n"),
+        ("plug-in group, no `Xy`", current(&group), "0 0 Xd\nMB\n"),
+        ("plain group, no `Xy`", current(&plain), "0 0 Xd\nMB\n"),
+    ] {
+        for (end, of_layer, own) in [("7 () XW\n", 0.5, 1.0), ("6 () XW\n", 1.0, 0.5)] {
+            let doc = read7(&format!("{}{}{object}{state}{end}{END7}", begin7("A", 1), mask_start())).doc;
+            assert_eq!(layer_trees(&doc)[0].1, "k[c g[p]]", "{what}, {end:?}");
+            let clip = &doc.layers[0].children().unwrap()[0];
+            let own_opacity = clip.children().unwrap()[1].opacity;
+            assert_eq!((doc.layers[0].opacity, clip.opacity, own_opacity), (of_layer, 1.0, own), "{what}, {end:?}");
+        }
+    }
 }
 
 #[test]

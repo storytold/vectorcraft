@@ -44,6 +44,9 @@ impl<'a> Reader<'a> {
             children: Vec::new(),
             hidden,
             after: self.after_object,
+            group_ended: self.group_ended,
+            look_ended: self.look_ended,
+            plugin_group: self.plugin_group,
             legacy_apart: self.legacy_apart,
             legacy_clip: self.legacy_clip,
             mesh_ended: self.mesh_ended,
@@ -78,11 +81,20 @@ impl<'a> Reader<'a> {
         if hidden {
             self.hidden_ids.insert(node.id);
         }
+        let id = node.id;
         match self.frames.last_mut() {
-            Some(f) => f.children.push(node),
+            Some(f) => {
+                // The layer's art goes on: a state read after its last object wasn't the layer's.
+                if matches!(f.kind, Kind::Layer(_)) {
+                    self.layer_state = None;
+                    (self.mesh_undo, self.container_undo) = (None, None);
+                }
+                f.children.push(node);
+            }
             None => return Err("it has art outside its layers".into()),
         }
         self.after_object = true;
+        self.look_ended = Some(id);
         Ok(())
     }
 
@@ -685,20 +697,37 @@ impl<'a> Reader<'a> {
         Some(fill)
     }
 
+    /// An `Xy` right after the layer's last mesh (or the group of its patches), blend or plug-in group,
+    /// then the layer's `7 () XW` or `LB`: the layer's, not theirs, so they go back to the state they had.
+    pub(super) fn last_object_before_layer_state(&mut self) {
+        if let (Some(_), Some((id, before))) = (self.layer_state, self.mesh_undo.take())
+            && let Some(last) = self.layers_object(id)
+        {
+            (last.opacity, last.blend, last.isolate, last.knockout, last.knockout_shape) = before;
+        }
+    }
+
+    /// The object `id` of the innermost frame, a layer: the last one read there. When a multi-layer
+    /// mask ended after it, it is the last one in the mask's clipping group.
+    pub(super) fn layers_object(&mut self, id: NodeId) -> Option<&mut Node> {
+        let Some(Frame { kind: Kind::Layer(_), children, .. }) = self.frames.last_mut() else { return None };
+        children.iter_mut().rev().find_map(|n| {
+            if n.id == id {
+                return Some(n);
+            }
+            match &mut n.kind {
+                NodeKind::Group { children, clip: true } => children.last_mut().filter(|c| c.id == id).map(Arc::make_mut),
+                _ => None,
+            }
+        })
+    }
+
     pub(super) fn end_layer(&mut self) -> Result<(), String> {
         self.pending_unread_fill = false;
         self.pending_unread_stroke = false;
-        let mut f = self.close("LB", |k| matches!(k, Kind::Layer(_)))?;
+        let f = self.close("LB", |k| matches!(k, Kind::Layer(_)))?;
         let state = self.layer_state.take();
         self.container_undo = None;
-        // An `Xy` right after the layer's last mesh (or the group of its patches) or blend, then `LB`:
-        // the layer's, not theirs.
-        if let (Some(_), Some(before)) = (state, self.mesh_undo.take())
-            && let Some(mesh) =
-                f.children.last_mut().filter(|n| matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Group { .. } | NodeKind::Blend { .. }))
-        {
-            (mesh.opacity, mesh.blend, mesh.isolate, mesh.knockout, mesh.knockout_shape) = before;
-        }
         let Kind::Layer(a) = f.kind else { return Ok(()) };
         let (children, clip) = self.clip_first(f.children, &f.clips, false, self.nesting() + 1)?;
         let color = a.color.unwrap_or(LayerColor::Preset(0));
@@ -781,6 +810,8 @@ impl<'a> Reader<'a> {
         self.pending_unread_stroke = f.pending_unread_stroke;
         self.after_object = f.after;
         self.mesh_ended = f.mesh_ended;
+        // The last group that ended is the block's own.
+        self.group_ended = false;
         let Some(Frame { kind: Kind::Obj(o), .. }) = self.frames.last_mut() else {
             return Err("mask art ends outside a mask dictionary".into());
         };
@@ -815,6 +846,9 @@ impl<'a> Reader<'a> {
             pending_unread_fill,
             pending_unread_stroke,
             after,
+            group_ended,
+            look_ended,
+            plugin_group,
             legacy_apart,
             legacy_clip,
             mesh_ended,
@@ -825,8 +859,8 @@ impl<'a> Reader<'a> {
         obj::close(&mut o, &mut self.stack, base);
         self.obj_hidden = hidden;
         // Art made inside a dictionary (type's paths, a mask's art) isn't kept, and doesn't end what
-        // follows the object the dictionary is about: a mesh's state comes after its mask. The art of
-        // text that was never updated is an object of its own ([`Self::legacy_text`]).
+        // follows the object the dictionary is about: a mesh's or a group's state comes after its mask.
+        // The art of text that was never updated is an object of its own ([`Self::legacy_text`]).
         self.gs = gs;
         self.pending_unread_fill = pending_unread_fill;
         self.pending_unread_stroke = pending_unread_stroke;
@@ -834,15 +868,31 @@ impl<'a> Reader<'a> {
             self.keep_state(state);
         }
         self.after_object = after;
+        // Operators in a dictionary that is an object of its own end it, whatever comes of their art.
+        let about_it = matches!(o.ty.as_str(), "ArtDictionary" | LEGACY_TEXT) || (self.look_ended == look_ended && children.is_empty());
+        self.look_ended = look_ended.filter(|_| about_it);
+        self.plugin_group = plugin_group;
         self.legacy_apart = legacy_apart;
         self.legacy_clip = legacy_clip;
         self.mesh_ended = mesh_ended;
+        // Another dictionary with operators or art in it (a text object's, one the reader leaves out) is
+        // an object of its own, after the group: an `Xd` that follows isn't the group's.
+        self.group_ended = group_ended && (o.ty == "ArtDictionary" || (self.group_ended && children.is_empty()));
         // An object's dictionary in an envelope's `AIDeformArtKey` block is about the art before it
         // there, as it is in a container: an envelope there is one of the outer envelope's contents.
         // So is the art of text that was never updated.
         let in_block = matches!(o.ty.as_str(), "ArtDictionary" | LEGACY_TEXT) && self.envelope_blocks.last() == Some(&depth);
         if !in_block && matches!(self.frames.last(), Some(Frame { kind: Kind::Obj(_), .. })) {
             return self.push(V::Obj(Rc::new(*o)));
+        }
+        // These, and other dictionaries that hold art, are objects of their own: where one adds none,
+        // an `Xd` or `XP` after it isn't for the group before it, nor is an `Xy` for a plug-in group.
+        if matches!(o.ty.as_str(), "SymbolInstance" | "ForeignObject")
+            || (!matches!(o.ty.as_str(), "ArtDictionary" | "Document") && children.iter().any(holds_art))
+        {
+            (self.group_ended, self.look_ended) = (false, None);
+            let last = self.frames.last().and_then(|f| f.children.last());
+            self.after_object &= !last.is_some_and(|n| self.plugin_group == Some(n.id));
         }
         match o.ty.as_str() {
             "ArtDictionary" => {
@@ -1170,6 +1220,7 @@ impl<'a> Reader<'a> {
         }
         self.hidden_ids.remove(&id);
         self.after_object = false;
+        self.group_ended = false;
         true
     }
 
@@ -1234,7 +1285,25 @@ impl<'a> Reader<'a> {
             }
         }
         // The blend's own state block follows its record, as a group's follows its end.
+        self.look_ended = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
         self.after_object = true;
+        self.group_ended = true;
+    }
+
+    /// A plug-in group's `XP` right after its drawn art: the dictionary and the state block that
+    /// follow are the plug-in group's, as a group's follow its end. They go to its drawn group, or
+    /// the live envelope that took that group's place. Text of an older format version with no art
+    /// after it goes here, as it would when the container closes ([`Self::pop_frame`]), so that the
+    /// group is the last object.
+    pub(super) fn plugin_group_ended(&mut self) {
+        let Some(f) = self.frames.last_mut() else { return };
+        let Some(at) = last_kept(&f.children, &self.legacy_left_out) else { return };
+        if let Some(n) = f.children.get(at).filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. })) {
+            (self.plugin_group, self.look_ended) = (Some(n.id), Some(n.id));
+            f.children.truncate(at + 1);
+            self.after_object = true;
+            self.group_ended = true;
+        }
     }
 
     /// An envelope's plugin `XP`: the envelope whose dictionary was read last in this container
