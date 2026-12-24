@@ -632,6 +632,74 @@ fn arb_input() -> impl Strategy<Value = Input> {
     prop_oneof![5 => (kind, at(), at(), mods).prop_map(|(k, x, y, m)| Input::Pointer(k, x, y, m)), 1 => key.prop_map(Input::Key)]
 }
 
+/// Sends `inputs` to the tool of the plug-in `id`, which answers its events (down, drag, up, key,
+/// double-click) with `texts`, then chooses the Selection tool: the gesture ends as undo steps of
+/// its own or as nothing. → the undo steps it made. Every session shares the installed plug-ins, so
+/// each test has its own `id`.
+fn tool_gesture(mut s: Session, id: &str, texts: &[String], inputs: &[Input]) -> Result<usize, TestCaseError> {
+    s.allow_plugin_grants_from_requests();
+    let permissions = json!(["doc.read", "doc.write", "ui.tool"]);
+    let manifest = json!({
+        "id": id, "name": "Fuzz", "version": "1", "abi": 1, "api": 8, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
+    });
+    let events: Vec<(&str, &str)> = ["down", "drag", "up", "key", "doubleClick"].into_iter().zip(texts.iter().map(String::as_str)).collect();
+    let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::tool(&manifest.to_string(), &events)).unwrap());
+    s.execute("plugin.install", &json!({"dataBase64": data, "grant": permissions, "replace": true})).unwrap();
+    let view = ViewInfo::default();
+    s.select_tool(&format!("plugin.{id}"), view).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    let r = catch_quiet(|| {
+        for input in inputs {
+            let done = match *input {
+                Input::Pointer(kind, x, y, mods) => s.pointer(&PointerEvent { mods, ..PointerEvent::new(kind, x, y) }, view),
+                Input::Key(key) => s.tool_key(key, Mods::default(), view),
+            };
+            if let Err(e @ EngineError::Internal { .. }) = done {
+                return Err(e);
+            }
+        }
+        s.select_tool("selection", view)
+    });
+    match r {
+        Err(msg) => return Err(TestCaseError::fail(format!("panicked on {texts:?}: {msg}"))),
+        Ok(Err(e)) => return Err(TestCaseError::fail(format!("the host failed on {texts:?}: {e}"))),
+        Ok(Ok(())) => {}
+    }
+    let made = s.doc().unwrap().history.undo.len() - steps;
+    if made == 0 {
+        prop_assert!(s.doc().unwrap().doc.layers == before.layers, "a gesture that kept nothing changed the document: {:?}", texts);
+    }
+    renders(&s, "a tool's output")?;
+    for _ in 0..made {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    prop_assert!(s.doc().unwrap().doc.layers == before.layers, "undo takes the gestures back: {:?}", texts);
+    Ok(made)
+}
+
+/// A Cmd-drag of the Selection tool that a plug-in's tool lent, whose release never comes: a move
+/// with no button held and then another tool take the drag back; a second press and its release
+/// keep it as one undo step.
+#[test]
+fn a_lent_selection_drag_without_its_release_is_taken_back_or_one_step() {
+    let texts = vec![json!({"objects": []}).to_string(); 5];
+    let (cmd, plain) = (Mods { cmd: true, ..Mods::default() }, Mods::default());
+    let moved_on = [
+        Input::Pointer(PointerKind::Down, 184.74465216087782, 156.7170549428026, cmd),
+        Input::Pointer(PointerKind::Drag, 0.0, 0.0, plain),
+        Input::Pointer(PointerKind::Move, 0.0, 0.0, plain),
+    ];
+    assert_eq!(tool_gesture(rich_session(), "fuzz.lent", &texts, &moved_on).unwrap(), 0);
+    let pressed_again = [
+        Input::Pointer(PointerKind::Down, 351.9753386341207, 243.0471066402857, cmd),
+        Input::Pointer(PointerKind::Drag, 15.37913580826255, 0.0, plain),
+        Input::Pointer(PointerKind::Down, 0.0, 0.0, plain),
+        Input::Pointer(PointerKind::Up, 0.0, 0.0, plain),
+    ];
+    assert_eq!(tool_gesture(rich_session(), "fuzz.lent", &texts, &pressed_again).unwrap(), 1);
+}
+
 proptest! {
     #![proptest_config(config())]
 
@@ -643,12 +711,7 @@ proptest! {
         junk in prop::option::weighted(0.1, arb_junk()),
         inputs in prop::collection::vec(arb_input(), 1..8),
     ) {
-        let mut s = rich_session();
-        s.allow_plugin_grants_from_requests();
-        let permissions = json!(["doc.read", "doc.write", "ui.tool"]);
-        let manifest = json!({
-            "id": "fuzz.tool", "name": "Fuzz", "version": "1", "abi": 1, "api": 8, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
-        });
+        let s = rich_session();
         let paths: Vec<u64> = editable_paths(&s.doc().unwrap().doc, None).into_iter().map(|id| id.0).collect();
         let texts: Vec<String> = answers.iter().map(|(objects, more)| {
             let mut out: Value = serde_json::from_str(&output(objects, &paths, junk.clone())).unwrap();
@@ -657,39 +720,7 @@ proptest! {
             }
             out.to_string()
         }).collect();
-        let events: Vec<(&str, &str)> = ["down", "drag", "up", "key", "doubleClick"].into_iter().zip(texts.iter().map(String::as_str)).collect();
-        let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::tool(&manifest.to_string(), &events)).unwrap());
-        s.execute("plugin.install", &json!({"dataBase64": data, "grant": permissions, "replace": true})).unwrap();
-        let view = ViewInfo::default();
-        s.select_tool("plugin.fuzz.tool", view).unwrap();
-        let before = s.doc().unwrap().doc.clone();
-        let steps = s.doc().unwrap().history.undo.len();
-        let r = catch_quiet(|| {
-            for input in &inputs {
-                let done = match *input {
-                    Input::Pointer(kind, x, y, mods) => s.pointer(&PointerEvent { mods, ..PointerEvent::new(kind, x, y) }, view),
-                    Input::Key(key) => s.tool_key(key, Mods::default(), view),
-                };
-                if let Err(e @ EngineError::Internal { .. }) = done {
-                    return Err(e);
-                }
-            }
-            s.select_tool("selection", view)
-        });
-        match r {
-            Err(msg) => return Err(TestCaseError::fail(format!("panicked on {texts:?}: {msg}"))),
-            Ok(Err(e)) => return Err(TestCaseError::fail(format!("the host failed on {texts:?}: {e}"))),
-            Ok(Ok(())) => {}
-        }
-        let made = s.doc().unwrap().history.undo.len() - steps;
-        if made == 0 {
-            prop_assert!(s.doc().unwrap().doc.layers == before.layers, "a gesture that kept nothing changed the document: {:?}", texts);
-        }
-        renders(&s, "a tool's output")?;
-        for _ in 0..made {
-            s.execute("edit.undo", &json!({})).unwrap();
-        }
-        prop_assert!(s.doc().unwrap().doc.layers == before.layers, "undo takes the gestures back: {:?}", texts);
+        tool_gesture(s, "fuzz.tool", &texts, &inputs)?;
     }
 
     #[test]

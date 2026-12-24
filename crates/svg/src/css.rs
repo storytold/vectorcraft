@@ -833,7 +833,7 @@ impl Rules<'_> {
         }
         let mut shadows = vec![];
         let mut filter = None;
-        for f in vectorcraft_effects::raster_effects(fx) {
+        for f in vectorcraft_effects::raster_effects_of(fx, n.id.0) {
             match f {
                 RasterFx::DropShadow { darkness: Some(_), .. } => art.unsupported("drop shadows with Darkness"),
                 RasterFx::DropShadow { opacity, dx, dy, blur, color, .. } => {

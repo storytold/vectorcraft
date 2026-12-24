@@ -13,7 +13,7 @@ use vectorcraft_doc::MAX_SYMBOL_NODES;
 
 use super::Renderer;
 use super::entries::{Content, Kept, KeptBands};
-use super::raster::{BandPixels, BandRecord};
+use super::raster::{BandPixels, BandRecord, TileId};
 
 #[cfg(test)]
 mod tests;
@@ -273,8 +273,9 @@ impl Renderer {
     /// Draw the source of the image `kept` holds, charged once in the draw it is kept for. A
     /// reused raster can have charged it already: it then draws from the totals it was charged at,
     /// and charges nothing more. The placements that share `kept` each draw and charge an image
-    /// that it doesn't hold.
-    pub(super) fn charge_image_once<T>(&mut self, kept: Option<&Kept>, coverage_opacity: bool, draw: impl FnOnce(&mut Self) -> T) -> T {
+    /// that it doesn't hold. `image` names the object whose image it is, in either opacity mode.
+    pub(super) fn charge_image_once<T>(&mut self, kept: Option<&Kept>, image: TileId, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let coverage_opacity = image.coverage;
         let Some(kept) = kept.filter(|k| k.image(coverage_opacity).borrow().is_none()) else { return draw(self) };
         let now = self.work_counts();
         let charged = kept.charge(coverage_opacity).get();
@@ -288,7 +289,7 @@ impl Renderer {
         let drawn = self.end_band_record(record);
         let work = self.end_work(start, outer);
         if !kept.shared || kept.image(coverage_opacity).borrow().is_some() {
-            let (pixels, band_draw) = self.share_recorded_draw(drawn, freed);
+            let (pixels, band_draw) = self.share_recorded_draw(drawn, image, freed);
             *kept.bands(coverage_opacity).borrow_mut() = KeptBands { pixels, draw: band_draw };
             kept.work(coverage_opacity).set(work);
             let charge = match charged {
