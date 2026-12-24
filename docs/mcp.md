@@ -6903,8 +6903,10 @@ rules for these objects:
   the wrapper with `end="r"`. `USE_COMPACT_FORMAT` writes simple values that are not URIs as attributes of
   `rdf:Description`, up to 1,024 attributes with the declarations, so they come before the other properties when the
   packet is read. `INCLUDE_THUMBNAIL_PAD` adds 10,000 characters to the padding when there is no `xmp:Thumbnails` or
-  `xmp:Thumbnail` property. `EXACT_PACKET_LENGTH` makes `padding` the length of the whole packet in UTF-8 bytes, as
-  `getPacketInfo().length` gives it, and throws `… the packet takes N bytes without padding` when that is more.
+  `xmp:Thumbnail` property. `EXACT_PACKET_LENGTH` makes `padding` the length of the whole packet in UTF-8 bytes, and
+  throws `… the packet takes N bytes without padding` when that is more. `getPacketInfo().length` counts the bytes in the
+  file: all of a `.xmp` file, a byte order mark included, or the packet found in a scanned file. The two agree for a
+  `.xmp` file in UTF-8 that holds only the packet and no byte order mark, and differ for one in UTF-16.
   `WRITE_ALIAS_COMMENTS` names each alias whose property has a value in an XML comment. `OMIT_PACKET_WRAPPER` with
   padding, `READ_ONLY_PACKET`, `INCLUDE_THUMBNAIL_PAD` or `EXACT_PACKET_LENGTH`, and `INCLUDE_THUMBNAIL_PAD` with
   `EXACT_PACKET_LENGTH`, throw. `USE_PLAIN_XMP` throws `… is not available yet`.
