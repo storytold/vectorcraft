@@ -115,6 +115,7 @@ fn outline_stroke_and_expand_keep_the_picture() {
         let ids = run(&mut s, "object.path.outlineStroke", json!({}))["ids"].clone();
         let n = doc(&s).node(NodeId(ids[0].as_u64().unwrap())).unwrap().clone();
         let NodeKind::Group { children, clip: true } = &n.kind else { panic!("a clip group: {:?}", n.kind_label()) };
+        assert_eq!(children.len(), 2, "the clipping path and the mesh of the path's one subpath");
         assert!(children[1..].iter().all(|c| matches!(c.kind, NodeKind::Mesh(_))), "gradient meshes");
         assert_same(&before, &render(doc(&s)), 0.06, &format!("{mode} outlined"));
         run(&mut s, "edit.undo", json!({}));

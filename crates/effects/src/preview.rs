@@ -62,8 +62,8 @@ use crate::group::has_own_paint;
 use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
-    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_with, crop_marks_art, evaluate_container, expanded_live_group,
-    expanded_live_group_charged, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry,
+    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, crop_marks_art, evaluate_container,
+    expanded_live_group, expanded_live_group_charged, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry,
     has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve, has_solid, has_transform_art, item_effects_in, needs_bake,
     needs_outline, outer_effects, outline_art, paints, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in,
     stage_maps, staged_effects, without_clipped_raster,
@@ -1947,7 +1947,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.member_extent(&art);
         }
         let ctx = GeomContext { doc, ..GeomContext::of(n) };
-        let g = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+        let (g, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+        let ctx = ctx.after(&carry);
         let reshaped = |i: &AppearanceItem| paints(i) && has_geometry(i.effects());
         let mut plain = n.appearance.clone();
         plain.items.retain(|i| !reshaped(i));
@@ -1961,9 +1962,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let row = apply_geometry_with(i.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(i));
             union_opt(b, row.bounds().map(|r| r.inflate(reach, reach)))
         })?;
+        // The raster effects follow only the Transform effects that ran.
+        let mut owner = n.appearance.effects.clone();
+        carry.hide_skipped(&mut owner);
+        let row_raster = |i: &AppearanceItem| raster_effects_of(&item_effects_in(&owner, i.effects(), n.id.0), n.id.0);
         let rows = n.appearance.items.iter().filter(|i| paints(i));
-        let b = rows.fold(b, |acc, i| acc.union(self.grown_extent(b, &item_raster(n, i))));
-        let reach = farthest_side(self.grown_extent(b, &raster_effects_of(&n.appearance.effects, n.id.0)), b);
+        let b = rows.fold(b, |acc, i| acc.union(self.grown_extent(b, &row_raster(i))));
+        let reach = farthest_side(self.grown_extent(b, &raster_effects_of(&owner, n.id.0)), b);
         Some(b.inflate(reach, reach))
     }
 
@@ -1983,7 +1988,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
             && let Some((path, _)) = leaf_geometry(n)
         {
             let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(n) };
-            let g = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+            let (g, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+            let ctx = ctx.after(&carry);
             let g = if let Some(item) = item { apply_geometry_with(item.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(item)) } else { g };
             return Some(g.to_bezpath());
         }
@@ -2019,8 +2025,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let (path, _) = leaf_geometry(&stage)?;
         let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(&stage) };
-        let g = apply_geometry_with(&stage.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
-        let mut maps = stage_maps(&n.appearance.effects, &at, &g, n.id.0)?;
+        let (g, carry) = apply_geometry_carrying(&stage.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+        let mut ran = n.appearance.effects.clone();
+        carry.hide_skipped(&mut ran);
+        let mut maps = stage_maps(&ran, &at, &g, n.id.0)?;
         maps.retain(|m| m.determinant().is_finite() && m.determinant().abs() > 1e-12);
         Some((stage, maps))
     }
@@ -2505,7 +2513,8 @@ fn reshapes(n: &Node) -> bool {
 fn path_art(n: &Node) -> Option<Node> {
     let (path, rule) = leaf_geometry(n)?;
     let ctx = GeomContext::of(n);
-    let g = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+    let (g, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+    let ctx = ctx.after(&carry);
     let piece = |geometry: PathData, items: Vec<AppearanceItem>| {
         let mut ap: Appearance = (*n.appearance).clone();
         ap.items = items;
