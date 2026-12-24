@@ -6662,6 +6662,10 @@ returns. What the person does while a handler runs waits for the handler to retu
 values meanwhile. Clicks on the same button with no other event between them wait as one click, such changes of the
 same control wait as the last one, and Escape and the close box used again right after each other wait as one. A
 click that waits gives the script the text typed in the fields before it; a text typed after it stays in its field.
+When a handler before that click has disabled or hidden a field, or made it read-only, the field keeps the text typed
+in it and the click's handler reads the field's earlier text. The next waiting click or close that finds the field
+taking text again gives the script the kept text first. A waiting click on a button that a handler has disabled or
+hidden since is dropped, with the error in the status bar, and each kept text stays in its field.
 Enter outside a field clicks the default button, also with the keyboard focus on a slider or another control that
 Enter does not click. Escape clicks the cancel button, or closes the dialog when it has none. Quitting while it waits, or while one of its handlers runs,
 asks whether to stop the script, and Cancel shows it again with the events it has not given the script yet. When a
@@ -6704,8 +6708,10 @@ the same controls, handlers and limits:
   A palette also closes when `script.engine.drop` drops its engine, when its engine ends with an internal error,
   and when the session ends. The palette shows its controls as `show()`, `add()`, each event's handlers and each
   run of its engine leave them, also a run that `script.stop` ended. A run that a limit ended can leave it showing
-  them as they were, and so can a stopped run whose getters on the controls take more than 5,000,000 instructions
-  (VectorCraft's own limit).
+  them as they were, and so can a stopped run whose getters on the controls throw or take more than 5,000,000
+  instructions (VectorCraft's own limit); the report does not name that error. Those getters may read files after the
+  stop but write none, and make no folder: `Folder.temp` and `Folder.userData` are `null` in them when the folder has
+  not been made yet.
   `update()` on the palette, or on a group or panel in it, first runs the handlers of the clicks, changes and
   closes that wait for the palettes of the run's engine, oldest first, so a Cancel button's `onClick` can stop
   a loop that calls `update()` (https://extendscript.docsforadobe.dev/user-interface-tools/window-object/).

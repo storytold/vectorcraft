@@ -1274,6 +1274,80 @@ fn a_getter_that_does_not_return_ends_soon_after_a_stop() {
     assert!((1.0..5_000_000.0).contains(&spins), "the getter went around {spins} times");
 }
 
+/// The getters a stop reads write to no file: not to one the handler left open, and not to the
+/// document's own file, which would keep the art the stop takes back. They may still read that file.
+#[test]
+fn a_getter_read_after_a_stop_changes_no_file() {
+    let mut s = one_doc();
+    let dir = vectorcraft_testkit::TempDir::new("script-palette-stop");
+    let (saved, notes) = (dir.join("saved.vectorcraft"), dir.join("notes.txt"));
+    s.execute("document.save", &json!({"path": saved.to_string_lossy()})).unwrap();
+    let before = std::fs::read(&saved).unwrap();
+    let id = asking(
+        &mut s,
+        &format!(
+            "var f = File.saveDialog('Notes'); f.open('w'); f.write('kept'); {RECTANGLE} \
+             Object.defineProperty(b, 'text', {{get: function () {{ if (!asked) return 'Go'; \
+             var did = [f.write(' more'), f.close(), f.open('w')]; \
+             try {{ vc.run('document.save', {{}}); did.push('saved'); }} catch (e) {{ did.push('refused'); }} \
+             try {{ vc.run('document.open', {{path: {:?}}}); did.push('read'); }} catch (e) {{ did.push(e.message); }} return did.join(' '); }}}}); \
+             asked = true; confirm('Go?');",
+            saved.to_string_lossy()
+        ),
+    );
+    run_in_app(&mut s, "#targetengine asks\nvar asked = false;");
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+    assert!(s.script_palette_start().expect("the click starts its run").is_ok());
+    for _ in 0..10_000 {
+        if s.script_picker().is_some() {
+            break;
+        }
+        assert!(s.script_pump().is_none(), "the handler waits at its file dialog");
+    }
+    assert!(s.script_pick(PickAnswer::Allow { paths: vec![notes.to_string_lossy().into_owned()], always: false }));
+    assert!(pump(&mut s).is_none(), "the confirm waits");
+    assert!(s.script_request_stop());
+    assert!(pump(&mut s).expect("the run ended").is_err());
+    assert_eq!(s.script_report().unwrap()["kind"], "stopped");
+    assert_eq!(s.script_palettes()[0].dialog.nodes[1].text, "false true false refused read", "the getter ran");
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "kept");
+    assert!(std::fs::read(&saved).unwrap() == before, "the document's file has the art from before the run");
+}
+
+/// A getter that a stop reads gets the script's data folder to read when an earlier run made it, and
+/// `null` when none did: the refresh makes no folder.
+#[test]
+fn a_getter_read_after_a_stop_reads_the_data_folder_and_does_not_make_it() {
+    for (made, text) in [(true, "kept false"), (false, "none")] {
+        let dir = vectorcraft_testkit::TempDir::new("script-palette-data");
+        let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&dir).unwrap());
+        let (main, data) = (base.join("main.jsx"), base.join("settings/Script Data"));
+        let first = if made { "var f = new File(Folder.userData.fsName + '/state.txt'); f.open('w'); f.write('kept'); f.close();" } else { "" };
+        std::fs::write(
+            &main,
+            format!(
+                "#targetengine data\nvar asked = false; {first} \
+                 function state() {{ if (!asked) return 'Go'; var d = Folder.userData; if (!d) return 'none'; \
+                 var f = new File(d.fsName + '/state.txt'); f.open('r'); var text = f.read(); f.close(); return text + ' ' + f.open('w'); }} \
+                 var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); \
+                 Object.defineProperty(b, 'text', {{get: state}}); b.onClick = function () {{ asked = true; confirm('Go?'); }}; p.show();"
+            ),
+        )
+        .unwrap();
+        let mut s = Session::new();
+        s.attach_script_data(data.clone());
+        s.script_frames = true;
+        assert_eq!(s.execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap()["running"], true);
+        pump(&mut s).expect("the run ended").unwrap();
+        let id = only_palette(&s);
+        assert!(click(&mut s, id).is_none(), "the confirm waits");
+        assert!(s.script_request_stop());
+        assert!(pump(&mut s).expect("the run ended").is_err());
+        assert_eq!(s.script_palettes()[0].dialog.nodes[1].text, text);
+        assert_eq!(data.exists(), made);
+    }
+}
+
 /// The engine's heap has room for the handler and its prompt, and not for the longest answer.
 #[test]
 fn a_palette_shows_what_a_handler_set_before_an_answer_that_could_not_reach_it() {

@@ -1002,13 +1002,15 @@ pub(crate) fn pump(app: &mut VectorcraftApp) {
     if with_window(app, |d| d.shown()) != Some(w.shown) || !is_top(app) {
         return;
     }
-    if let Some(events) = with_window(app, |d| d.next_event(&w).map(|event| d.with_refused(&w, event))).flatten() {
+    if let Some(event) = with_window(app, |d| d.next_event(&w)).flatten() {
         // A typed text the script refuses (an earlier handler disabled its field, say) goes back
         // in its field, so the person does not have to type it again.
-        let typed = match events.first() {
-            Some(UiEvent::Change(i, UiValue::Text(t))) => w.nodes.get(*i).map(|n| (n.id, t.clone())),
+        let typed = match &event {
+            UiEvent::Change(i, UiValue::Text(t)) => w.nodes.get(*i).map(|n| (n.id, t.clone())),
             _ => None,
         };
+        // The texts that go before a click or a close stay in their fields when it is refused.
+        let (texts, events) = with_window(app, |d| ((d.refused.clone(), d.drafts.clone()), d.with_refused(&w, event))).unwrap_or_default();
         let checked = events.into_iter().map(|event| check_event(&w, event)).collect::<Result<Vec<_>, _>>();
         match checked.and_then(|events| give(app, &w, events)) {
             // The event lets the run go on, which the app idles for while it waits: the next frame
@@ -1019,13 +1021,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp) {
                 }
             }
             Err(e) => {
-                if let Some((id, text)) = typed {
-                    // A text typed in the field since stays.
-                    with_window(app, |d| {
+                with_window(app, |d| {
+                    (d.refused, d.drafts) = texts;
+                    if let Some((id, text)) = typed {
+                        // A text typed in the field since stays.
                         d.refused.insert(id, text.clone());
                         d.drafts.entry(id).or_insert(text);
-                    });
-                }
+                    }
+                });
                 app.status(e);
                 // The next frame gives the run the next queued event.
                 if let Some(ctx) = &app.ui_ctx {

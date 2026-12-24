@@ -586,6 +586,43 @@ fn a_text_refused_before_waiting_clicks_reaches_the_script_before_the_click_that
     }
 }
 
+/// The click on Free enables both fields and disables Add, whose click waits behind it.
+#[test]
+fn texts_refused_before_a_waiting_click_that_is_refused_too_stay_in_their_fields() {
+    let mut app = app();
+    start(
+        &mut app,
+        &format!(
+            "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var f = w.add('edittext', undefined, 'b'); \
+             var lock = w.add('button', undefined, 'Lock'); var free = w.add('button', undefined, 'Free'); \
+             var add = w.add('button', undefined, 'Add'); var added = 0; add.onClick = function () {{ added++; }}; \
+             lock.onClick = function () {{ {SLOW} e.enabled = f.enabled = false; }}; \
+             free.onClick = function () {{ e.enabled = f.enabled = true; add.enabled = false; }}; \
+             var r = w.show(); vc.log([r, added, e.text, f.text]);"
+        ),
+    );
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "Lock"})).unwrap();
+    type_text(&app, 1, "Ann");
+    type_text(&app, 2, "Bob");
+    with_window(&app, |d| {
+        d.take_events(vec![UiEvent::Click(4)]);
+        d.take_events(vec![UiEvent::Click(5)]);
+    })
+    .unwrap();
+    // The two refused texts, the click on Free, then the click on Add, which is refused.
+    for left in [3, 2, 1, 0] {
+        assert!(until_window(&mut app));
+        pump(&mut app);
+        assert_eq!(queued(&app).len(), left);
+    }
+    assert!(until_window(&mut app));
+    assert_eq!((typed(&app, 1).as_deref(), typed(&app, 2).as_deref()), (Some("Ann"), Some("Bob")));
+    give(&mut app, json!({"event": "close"})).unwrap();
+    run_to_end(&mut app);
+    assert_eq!(log(&app).as_array().unwrap().last(), Some(&json!([0, 0, "Ann", "Bob"])));
+}
+
 #[test]
 fn repeated_cancels_while_a_handler_runs_wait_as_one_after_the_typed_text() {
     let mut app = app();

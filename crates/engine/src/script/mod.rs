@@ -2863,9 +2863,12 @@ impl Session {
         job.host.disk.borrow_mut().picker = None;
         let fuel_left = job.realm.fuel_left();
         let (e, file) = located(&job.host, &job.realm, e);
-        let internal = e.kind == RunErrorKind::Internal || !self.show_palettes_left(&mut job, &e.kind);
         // The run fails already; a file it could not write is left out of `written`.
         let _ = job.host.flush_files();
+        job.host.disk.borrow_mut().end_writes();
+        let internal = e.kind == RunErrorKind::Internal || !self.show_palettes_left(&mut job, &e.kind);
+        // The palettes' getters may have evaluated more code.
+        job.host.disk.borrow_mut().record_code();
         let mut report = failure_report(&job.name, &e, file.as_deref(), &job.host, fuel_left, job.realm.limits().fuel.saturating_sub(fuel_left));
         close_run(self, &job.host, &mut report, ending(&e.kind));
         self.end_job(job, internal);
@@ -2883,8 +2886,9 @@ impl Session {
 
     /// Shows the palettes of the engine of a run that ended with an error of `kind` outside a slice,
     /// or was stopped, as the script left them. The script's getters that this reads may take
-    /// [`ENDED_REFRESH_FUEL`]; past it, the palettes stay as they were. → false when the refresh
-    /// panicked.
+    /// [`ENDED_REFRESH_FUEL`]; past it, or when one throws, the palettes not read yet stay as they
+    /// were. The caller has ended the run's file writes ([`files::Disk::end_writes`]). → false when
+    /// the refresh panicked.
     fn show_palettes_left(&mut self, job: &mut Job, kind: &RunErrorKind) -> bool {
         if job.engine.is_none() || job.palettes_shown || *kind == RunErrorKind::Internal {
             return true;
