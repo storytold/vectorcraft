@@ -53,6 +53,77 @@ fn headless_opens_pdf_ai_and_templates() {
 }
 
 #[test]
+fn headless_open_of_an_open_file_brings_it_to_the_front_with_its_edits() {
+    let dir = TempFolder::new("fileio-reopen");
+    let mut h = two_boards();
+    let path = tmp(&dir, "a.vectorcraft");
+    text(&call_tool(&mut h, "save_file", &json!({"path": path})));
+    // An edit that is not saved, then another document in front.
+    h.call("engine.execute", json!({"command": "shape.ellipse", "params": {"x": 50, "y": 10, "width": 20, "height": 20}})).unwrap();
+    let edited = h.call("document.json", json!({})).unwrap();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 10, "height": 10}})).unwrap();
+    // The same file, also spelled another way.
+    let other = format!("{}/./a.vectorcraft", dir.file("").to_string_lossy().trim_end_matches('/'));
+    for given in [&path, &other] {
+        let r = text(&call_tool(&mut h, "open_file", &json!({"path": given})));
+        assert_eq!(r["activated"], true, "{r}");
+        assert_eq!(h.session.documents().len(), 2, "no second copy of the file: {r}");
+        assert_eq!(h.call("document.json", json!({})).unwrap(), edited, "the open document, edits and all, is in front");
+        h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 1}})).unwrap();
+    }
+    // `file.open` does the same; `document.open` reads the file, without the edit, as a new document.
+    let r = text(&call_tool(&mut h, "run_command", &json!({"command": "file.open", "params": {"path": path}})));
+    assert_eq!(r["activated"], true, "{r}");
+    assert_eq!(h.call("document.json", json!({})).unwrap(), edited);
+    assert_eq!(r["fileInfoTitle"], h.call("document.inspect", json!({})).unwrap()["fileInfoTitle"], "{r}");
+    assert!(r.get("restored").is_none(), "no file was read: {r}");
+    text(&call_tool(&mut h, "run_command", &json!({"command": "document.open", "params": {"path": path}})));
+    assert_eq!(h.session.documents().len(), 3);
+    assert_ne!(h.call("document.json", json!({})).unwrap(), edited, "the file as it was saved");
+    // Of the two documents from this file, the one in front stays there.
+    let r = text(&call_tool(&mut h, "open_file", &json!({"path": path})));
+    assert_eq!((r["activated"].as_bool(), h.session.active_index()), (Some(true), Some(2)), "{r}");
+}
+
+/// A document opened from a file Save does not write back to has no file of its own, so the file
+/// opens as a new document each time.
+#[test]
+fn headless_open_of_a_file_save_does_not_write_back_to_reads_it_each_time() {
+    let dir = TempFolder::new("fileio-reopen-dxf");
+    let mut h = two_boards();
+    let path = tmp(&dir, "a.dxf");
+    text(&call_tool(&mut h, "export", &json!({"path": path, "format": "dxf"})));
+    for opened in 1..=2 {
+        let r = text(&call_tool(&mut h, "open_file", &json!({"path": path})));
+        assert!(r.get("activated").is_none(), "read again: {r}");
+        assert_eq!((h.session.documents().len(), h.session.active_index()), (1 + opened, Some(opened)), "{r}");
+    }
+}
+
+/// A session confined to some folders gets no document whose file lies outside them, one that is
+/// already open included, whichever way it asks.
+#[test]
+fn headless_open_of_an_open_file_outside_the_read_folders_is_refused() {
+    let dir = TempFolder::new("fileio-reopen-confined");
+    let granted = dir.file("granted");
+    std::fs::create_dir(&granted).unwrap();
+    let mut h = two_boards();
+    let path = tmp(&dir, "a.vectorcraft");
+    text(&call_tool(&mut h, "save_file", &json!({"path": path})));
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 10, "height": 10}})).unwrap();
+    let front = h.call("document.json", json!({})).unwrap();
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&granted], &[]).unwrap();
+    let mut h = h.with_automation_roots(roots);
+    let r = call_tool(&mut h, "open_file", &json!({"path": path}));
+    assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains("outside the read root"), "{r:?}");
+    // Called straight on the session, not through `Backend::call`.
+    let e = h.open(&json!({"path": path})).unwrap_err();
+    assert!(e.contains("outside the read root"), "{e}");
+    assert_eq!(h.session.documents().len(), 2);
+    assert_eq!(h.call("document.json", json!({})).unwrap(), front, "the document in front stays there");
+}
+
+#[test]
 fn export_tool_lists_engine_formats_and_options() {
     let tools = tool_definitions();
     let export = tools.iter().find(|t| t["name"] == "export").unwrap();

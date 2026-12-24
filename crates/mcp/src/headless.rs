@@ -1,7 +1,9 @@
 //! An in-process engine session that answers the control-channel methods itself.
 
+use std::path::Path;
 use std::sync::Arc;
 
+use craft::platform::open::same_file;
 use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
@@ -36,7 +38,11 @@ const KEYBOARD_ONLY: &[&str] = &["attributes.openUrl", "file.export.svg.browser"
 /// Commands the desktop app adds on top of the engine; the headless backend implements them too so
 /// `run_command` behaves the same in both modes.
 const HOST_COMMANDS: &[(&str, &str, &str)] = &[
-    ("file.open", "Open…", "{path} open any readable file (see document.formats) as a new document; templates open untitled"),
+    (
+        "file.open",
+        "Open…",
+        "{path} open any readable file (see document.formats) as a new document; when an open document was opened from or saved to this file, it comes to the front with its unsaved edits instead (`activated: true`) and the file is not read again (document.open reads it again); a file Save does not write back to (a PNG or DXF, a .ai without its VectorCraft document) always opens as a new document; templates open untitled",
+    ),
     (
         "file.save",
         "Save",
@@ -429,16 +435,40 @@ impl Headless {
 
     /// `app.open {path, importer?, params?}`: any readable file as a new active document
     /// (`document.open`, with the importer plug-in `importer` names and its parameters `params`).
+    /// An open document whose own file this is comes to the front with its unsaved edits instead,
+    /// as in the app; `importer` (File › Open With) always reads the file again.
     pub fn open(&mut self, p: &Value) -> Result<Value, String> {
         let path = s(p, "path").ok_or("missing `path`")?;
+        let roots = self.roots.clone();
+        if p.get("importer").is_none_or(Value::is_null)
+            && let Some(r) = file_access::confine(roots.as_ref(), || self.activate_open(path))?
+        {
+            return Ok(r);
+        }
         let mut params = json!({"path": path});
         for k in ["importer", "params"] {
             if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
                 params[k] = v.clone();
             }
         }
-        let roots = self.roots.clone();
         file_access::confine(roots.as_ref(), || self.session.execute("document.open", &params)).map_err(|e| e.to_string())
+    }
+
+    /// The open document whose own file is `path`, made active →
+    /// [`Session::activated_reply`], or `None` when there is none. A document that Save does not write
+    /// back to the file it was read from has no file of its own.
+    fn activate_open(&mut self, path: &str) -> Result<Option<Value>, String> {
+        // A folder the agent may not read stays out of reach, open or not.
+        file_access::check_read(path)?;
+        let canonical = std::fs::canonicalize(path).ok();
+        let Some(index) = self.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical.as_deref())) else {
+            return Ok(None);
+        };
+        let Some(r) = self.session.activated_reply(index) else {
+            return Ok(None);
+        };
+        self.session.execute("document.activate", &json!({"index": index})).map_err(|e| e.to_string())?;
+        Ok(Some(r))
     }
 
     /// `app.save {path?, format?, options?}`: `document.save` (by default the document's own path and

@@ -1,0 +1,3 @@
+# Opening a file that is already open, without a window
+
+In a session without a window, `open_file`, `app.open` and `file.open` bring an open document to the front with its unsaved edits when it was opened from or saved to the file asked for, as the desktop app does. The reply has `activated: true`. `importer` and `document.open` still read the file into a new document, and a file Save does not write back to, such as a PNG, opens as a new document each time. A session limited to some folders gets an error for a file outside them, also when the file is open. With several documents open from one file, the active one stays in front, here and in the desktop app.

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, TextObject};
 use vectorcraft_render::effects::stroke;
 
@@ -294,6 +294,29 @@ impl Session {
 
     pub fn active_index(&self) -> Option<usize> {
         self.active
+    }
+
+    /// The index of the open document whose own file ([`DocState::path`]) `is_file` accepts: the
+    /// active document when it is one of them, else the first.
+    pub fn index_of_file(&self, is_file: impl Fn(&str) -> bool) -> Option<usize> {
+        let from_file = |st: &DocState| st.path.as_deref().is_some_and(&is_file);
+        self.active.filter(|&i| self.docs.get(i).is_some_and(from_file)).or_else(|| self.docs.iter().position(from_file))
+    }
+
+    /// What opening a file answers when it brings the open document `index` to the front instead
+    /// of reading the file: `activated: true` with the keys of `document.open`'s result that
+    /// describe the document. `restored` and the link reports belong to a read, so they are left
+    /// out. `None`: no such document.
+    pub fn activated_reply(&self, index: usize) -> Option<Value> {
+        let st = self.docs.get(index)?;
+        Some(json!({
+            "index": index,
+            "title": st.title(),
+            "fileInfoTitle": st.doc.info_title(),
+            "format": st.format,
+            "warnings": [],
+            "activated": true,
+        }))
     }
 
     pub fn active(&self) -> Option<&DocState> {
