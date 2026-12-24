@@ -250,6 +250,68 @@ fn a_click_that_finds_no_art_leaves_delete_where_it_was() {
     }
 }
 
+/// After a click on a selection square, a click on the target circle of a locked row, or with Ctrl/Cmd on its selection
+/// square, leaves the arrow keys and Delete with the canvas: they nudge and delete the art selected before it. F2 names
+/// the locked row.
+#[test]
+fn a_click_that_finds_no_art_leaves_the_keys_with_the_canvas() {
+    for on in [false, true] {
+        for (cell, mods) in [("Target A", Modifiers::NONE), ("Select art of A", Modifiers::COMMAND)] {
+            let (mut h, art) = scene(on);
+            h.app.run("layer.setProps", json!({"ids": [art.a.0], "locked": true})).unwrap();
+            h.frames(2);
+            click_name(&mut h, "B", Modifiers::NONE);
+            click_cell(&mut h, "Select art of C", Modifiers::NONE);
+            click_cell(&mut h, cell, mods);
+            assert_eq!(selected(&h), [art.c], "on: {on}, {cell} selects nothing");
+            let from = top(&h, art.c);
+            h.press(Key::ArrowDown, Modifiers::NONE);
+            assert!(moved(&h, art.c, from, 1.0), "on: {on}, {cell}: Down nudges C");
+            assert_eq!(highlighted(&h), [art.b], "on: {on}, {cell}: the highlight stays");
+            h.press(Key::Delete, Modifiers::NONE);
+            h.frames(2);
+            assert_eq!([art.a, art.b, art.c].map(|id| there(&h, id)), [true, true, false], "on: {on}, {cell}: the selected C goes");
+            h.press(Key::F2, Modifiers::NONE);
+            h.frames(2);
+            assert!(naming(&h, "A"), "on: {on}, {cell}: F2 names the row clicked last");
+        }
+    }
+}
+
+/// A Shift-click whose range of squares or circles holds only empty layers selects nothing, so Delete stays with the
+/// row clicked before it. A range that ends on a locked row and holds art above it selects that art, and Delete
+/// deletes it.
+#[test]
+fn a_range_takes_delete_only_when_one_of_its_rows_gives_art() {
+    for on in [false, true] {
+        for cell in ["Select art of", "Target"] {
+            let (mut h, art) = scene(on);
+            for name in ["Empty 1", "Empty 2"] {
+                h.app.run("layer.new", json!({"name": name, "top": true})).unwrap();
+            }
+            h.frames(6);
+            click_cell(&mut h, &format!("{cell} Empty 1"), Modifiers::NONE);
+            click_name(&mut h, "C", Modifiers::NONE);
+            click_cell(&mut h, &format!("{cell} Empty 2"), Modifiers::SHIFT);
+            assert!(selected(&h).is_empty(), "on: {on}, {cell}: the empty layers give no art");
+            h.press(Key::Delete, Modifiers::NONE);
+            h.frames(2);
+            assert_eq!([art.a, art.b, art.c].map(|id| there(&h, id)), [true, true, false], "on: {on}, {cell}: the highlighted C goes");
+
+            let (mut h, art) = scene(on);
+            h.app.run("layer.setProps", json!({"ids": [art.a.0], "locked": true})).unwrap();
+            h.frames(2);
+            click_cell(&mut h, &format!("{cell} C"), Modifiers::NONE);
+            click_name(&mut h, "Upper", Modifiers::NONE);
+            click_cell(&mut h, &format!("{cell} A"), Modifiers::SHIFT);
+            assert_eq!(selected(&h), [art.b, art.c], "on: {on}, {cell}: the range selects B and C");
+            h.press(Key::Delete, Modifiers::NONE);
+            h.frames(2);
+            assert_eq!([art.a, art.b, art.c].map(|id| there(&h, id)), [true, false, false], "on: {on}, {cell}: the selected art goes");
+        }
+    }
+}
+
 /// With the preference on, Delete after a click on a name leaves a highlighted row the panel does not list (here in a
 /// closed layer), and a second Delete with no chosen row left deletes neither the current layer nor the selected art.
 #[test]
@@ -258,6 +320,8 @@ fn delete_after_a_click_on_a_name_deletes_listed_rows_only() {
     select(&mut h, &[art.a]);
     let upper = h.app.session.active().unwrap().doc.parent_of(art.c).expect("C is on Upper");
     h.app.run("layer.highlight", json!({"ids": [art.c.0], "mode": "set"})).unwrap();
+    // The panel reveals C, which opens Upper, before Upper closes.
+    h.frames(2);
     h.app.session.active_mut().unwrap().layers_open.set(upper, false);
     h.frames(6);
     click_name(&mut h, "B", Modifiers::COMMAND);

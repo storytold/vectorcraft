@@ -372,11 +372,21 @@ pub(super) fn row_there(st: &DocState, row: &RowId) -> bool {
     }
 }
 
-/// Whether the selection square of row `id` has art to select: the row is visible and unlocked, a layer holds visible,
-/// unlocked art, and a group or object is not the isolated one itself.
-pub(super) fn gives_art(st: &DocState, id: NodeId) -> bool {
-    st.doc.is_editable(id)
-        && st.doc.node(id).is_some_and(|n| if n.is_layer() { !n.layer_art(true).is_empty() } else { !n.is_ruler_guide() && st.isolation != Some(id) })
+/// Whether the selection square of one of the rows `ids` has art to select: the row is visible and unlocked, a layer
+/// holds visible, unlocked art that is not on a locked artboard, and a group or object is not the isolated one itself.
+pub(super) fn gives_art(st: &DocState, ids: &[NodeId]) -> bool {
+    // The locked artboards are measured once for every row.
+    let locks = st.doc.locked_artboards();
+    ids.iter().any(|&id| {
+        st.doc.is_editable_with(&locks, id)
+            && st.doc.node(id).is_some_and(|n| {
+                if n.is_layer() {
+                    n.layer_art(true).into_iter().any(|art| !locks.holds_id(art))
+                } else {
+                    !n.is_ruler_guide() && st.isolation != Some(id)
+                }
+            })
+    })
 }
 
 /// Whether `select` also selects the art of its row: an Alt-click on a layer's or sublayer's row.

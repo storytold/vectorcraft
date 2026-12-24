@@ -277,6 +277,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (Some(st), Some((_, _, kept))) = (app.session.active(), &app.ui.layers_ui.rows) else { return };
     let tree = DocLayers::of(st, kept);
     let names_too = app.session.prefs.arrow_keys_nudge_after_layers_click;
+    // The last click in the rows left the keys with the canvas.
+    let canvas_keys = app.ui.layers_ui.handed.is_some();
     let source = thumbs::LayerThumbs::new(ui.ctx(), &st.doc, thumbs::layer_paper(st));
     let mut panel = LayersPanel::new(kept)
         .settings(&settings)
@@ -295,7 +297,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .takes_drop::<cells::ArtDrag>(cells::accepts_art(&tree))
         .trailing(
             |row, info| match row {
-                LayerRowKey::Layer(id) => Some(cells::build(&tree, id, info)),
+                LayerRowKey::Layer(id) => Some(cells::build(&tree, id, info, canvas_keys)),
                 _ => None,
             },
             |row, shown| cells::output(&mut picks, &mut target_click, &mut art_click, row.layer(), shown),
@@ -321,9 +323,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A Shift-click on a selection square starts at the last square clicked in this document.
     let art_anchor = app.ui.layers_ui.art_anchors.get(&uid).copied();
     let art = art_click.map(|(id, by)| (id, rows::art_click(&tree, &filter, art_anchor, id, by.mods)));
-    // A range takes the rows in it that give art; a click on one row counts only when that row does.
-    let range = art.iter().chain(&target).any(|(_, ((_, params), _))| params.get("range").is_some());
-    let cell = art_click.or(target_click).map(|(id, by)| (id, by, range));
+    // The rows the click takes: those of its range, else the row clicked.
+    let range = art.as_ref().or(target.as_ref()).and_then(|(_, ((_, params), _))| params.get("range")?.as_array());
+    let range: Option<Vec<NodeId>> = range.map(|ids| ids.iter().filter_map(Value::as_u64).map(NodeId).collect());
+    let cell = art_click.or(target_click).map(|(id, by)| (id, by, range.unwrap_or_else(|| vec![id])));
     let click = hand_over::click(&tree, &output.events, cell, app.ui.layers_ui.handed.is_some(), names_too, unfocused);
     app.ui.layers_ui.filter = filter;
     if let Some((id, (_, true))) = &target {
@@ -354,6 +357,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     }
     rows::apply(app, output.events);
+    let cell_row = art_click.or(target_click).map(|(id, _)| id);
     let clicks = art.into_iter().chain(target).map(|(_, (command, _))| command);
     for (c, p) in footer.into_iter().chain(picks) {
         app.run(&c, p).ok();
@@ -364,6 +368,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if let Some(click) = cell_click.filter(|_| selected) {
         hand_over::hand(app, ctx, ui.layer_id(), rect, click);
+    } else if let (Some(id), Some(handed)) = (cell_row, &mut app.ui.layers_ui.handed) {
+        // The click found no art: Enter and F2 act on its row, and the other keys stay as they were.
+        handed.row = RowId::Node(id);
     }
     // The panel's own commands reveal nothing for the selection they made: Locate Selected Objects
     // follows selections made on the canvas or by a command.

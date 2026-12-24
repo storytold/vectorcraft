@@ -12,8 +12,9 @@
 //! this module holds the two keys, so the canvas never gets a press the rows acted on. Enter opens the options of the
 //! row clicked and F2 its name field, as they do in the rows. Every other key is the canvas's.
 //!
-//! A click on the circle or the square of a row with no art to select (a locked or hidden row, an empty layer) changes
-//! none of this, and with Alt on such a layer's name it is a click on the name.
+//! A click on the circle or the square of a row with no art to select (a locked or hidden row, an empty layer), or a
+//! Shift-click whose range holds only such rows, changes only the row Enter and F2 act on. An Alt-click on the name of
+//! such a layer is a click on the name.
 //!
 //! As while the rows have the keys, art selected since by a command or a key (Select All, Paste) does not change what
 //! Delete deletes.
@@ -45,7 +46,7 @@ pub(super) struct Handed {
     /// The panel's rect in that window.
     pub(super) rect: Rect,
     /// The row clicked, which Enter and F2 act on.
-    row: RowId,
+    pub(super) row: RowId,
     /// Delete deletes the chosen rows. Off, the click selected art, and Delete is the canvas's.
     pub(super) deletes_rows: bool,
     /// The pass of the click: the rows still have the focus until it ends.
@@ -60,26 +61,27 @@ pub(super) struct Click {
 }
 
 /// The click of this pass that leaves the keys with the canvas: one of a target circle or a selection square (`cell`,
-/// with whether it takes a range of rows) whose row gives art to select, else one the rows reported in `events`. A cell activated by a screen reader counts only while a click before it left
-/// the keys with the canvas (`handed`). A click that selects no art counts with `names_too`, the preference, and so
-/// does any other act on the rows (a right-click, an eye, a triangle, a drag) while the rows do not have the keys
-/// themselves (`unfocused`).
+/// with the rows it takes, several for a Shift-click range) when one of those rows gives art to select, else one the
+/// rows reported in `events`. A cell activated by a screen reader counts only while a click before it left the keys
+/// with the canvas (`handed`). A click that selects no art counts with `names_too`, the preference, and so does any
+/// other act on the rows (a right-click, an eye, a triangle, a drag) while the rows do not have the keys themselves
+/// (`unfocused`).
 pub(super) fn click(
     tree: &DocLayers<'_>,
     events: &[LayersEvent<RowId>],
-    cell: Option<(NodeId, Activation, bool)>,
+    cell: Option<(NodeId, Activation, Vec<NodeId>)>,
     handed: bool,
     names_too: bool,
     unfocused: bool,
 ) -> Option<Click> {
-    if let Some((id, activation, range)) = cell {
-        let counts = (handed || !activation.by_key) && (range || rows::gives_art(tree.state(), id));
+    if let Some((id, activation, taken)) = cell {
+        let counts = (handed || !activation.by_key) && rows::gives_art(tree.state(), &taken);
         return counts.then_some(Click { row: RowId::Node(id), selects_art: true });
     }
     events.iter().rev().find_map(|event| match event {
         LayersEvent::Select(select) => {
             let st = tree.state();
-            let gives_art = || matches!(clicked_row(select), Some(RowId::Node(id)) if rows::gives_art(st, id));
+            let gives_art = || matches!(clicked_row(select), Some(RowId::Node(id)) if rows::gives_art(st, &[id]));
             let selects_art = select.click && rows::selects_art(st, select) && gives_art();
             let counts = selects_art || (names_too && (select.click || unfocused));
             clicked_row(select).filter(|_| counts).map(|row| Click { row, selects_art })

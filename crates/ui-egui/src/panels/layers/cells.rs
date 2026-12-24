@@ -72,6 +72,12 @@ fn cell_style(cx: &StyleCx<'_>) -> CellStyle {
     }
 }
 
+/// What a cell senses: with `leaves_keys` a press on it gives the rows no key focus.
+fn cell_sense(leaves_keys: bool) -> Sense {
+    let press = Sense::CLICK | Sense::DRAG;
+    if leaves_keys { press | Sense::KEEP_FOCUS } else { press }
+}
+
 /// What a cell gives back: its response and what it reports this pass.
 #[derive(Debug)]
 pub(super) struct CellOutput {
@@ -101,6 +107,8 @@ pub(super) struct TargetCircle {
     styled: bool,
     /// Another row's appearance is held over the circle.
     held: bool,
+    /// A press leaves the keys where they are ([`cell_sense`]).
+    leaves_keys: bool,
     pick: Option<CellPick>,
 }
 
@@ -112,7 +120,10 @@ impl TargetCircle {
             (false, true) => tl!("Target appearance: not targeted, additional appearance or transparency"),
             (false, false) => tl!("Target appearance: not targeted, basic appearance"),
         };
-        Self { common: Common::new(), document, id, targeted, styled, held: false, pick: None }.tooltip(state).description(state).selected(targeted)
+        Self { common: Common::new(), document, id, targeted, styled, held: false, leaves_keys: false, pick: None }
+            .tooltip(state)
+            .description(state)
+            .selected(targeted)
     }
 
     /// A targeted circle with an appearance, for the suite.
@@ -167,7 +178,7 @@ impl Component for TargetCircle {
     }
 
     fn sense(&self) -> Sense {
-        Sense::CLICK | Sense::DRAG
+        cell_sense(self.leaves_keys)
     }
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
@@ -222,12 +233,14 @@ pub(super) struct SelectionSquare {
     color: DataColor,
     /// What a drag of the square carries: the selected objects.
     art: Vec<NodeId>,
+    /// A press leaves the keys where they are ([`cell_sense`]).
+    leaves_keys: bool,
     pick: Option<CellPick>,
 }
 
 impl SelectionSquare {
     fn new(document: (u64, u64), id: Option<NodeId>, selected: bool, holds: bool, color: DataColor, art: Vec<NodeId>) -> Self {
-        Self { common: Common::new(), document, id, selected, holds, color, art, pick: None }
+        Self { common: Common::new(), document, id, selected, holds, color, art, leaves_keys: false, pick: None }
     }
 
     /// A selected row's square, for the suite.
@@ -254,7 +267,7 @@ impl Component for SelectionSquare {
     }
 
     fn sense(&self) -> Sense {
-        if self.id.is_some() { Sense::CLICK | Sense::DRAG } else { Sense::empty() }
+        if self.id.is_some() { cell_sense(self.leaves_keys) } else { Sense::empty() }
     }
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
@@ -370,8 +383,10 @@ pub(super) fn square_marks(tree: &DocLayers<'_>, n: &Node) -> (bool, bool) {
     (full, !full && tree.holds_selected(n.id))
 }
 
-/// The cells of row `row` (shown as `info`) of the panel over `tree`.
-pub(super) fn build(tree: &DocLayers<'_>, row: &RowId, info: &LayerInfo) -> Cells {
+/// The cells of row `row` (shown as `info`) of the panel over `tree`. With `leaves_keys`, while the last
+/// click in the rows left the keys with the canvas, a press on a cell gives the rows no key focus, so a click that finds
+/// no art to select leaves the keys there.
+pub(super) fn build(tree: &DocLayers<'_>, row: &RowId, info: &LayerInfo, leaves_keys: bool) -> Cells {
     let st = tree.state();
     let document = (st.uid, st.reverts);
     let color = info.color.unwrap_or_else(|| DataColor::new(Color32::TRANSPARENT));
@@ -382,10 +397,12 @@ pub(super) fn build(tree: &DocLayers<'_>, row: &RowId, info: &LayerInfo) -> Cell
             let is_sel = selected(id);
             let (full, holds) = square_marks(tree, n);
             let art = if full || holds { st.selection.objects.clone() } else { vec![] };
-            let circle = TargetCircle::new((st.uid, st.reverts), id, shows_targeted(tree, n, is_sel), has_styled_target(n))
+            let mut circle = TargetCircle::new((st.uid, st.reverts), id, shows_targeted(tree, n, is_sel), has_styled_target(n))
                 .label(crate::i18n::fmt(tl!("Target {row}"), &[("row", info.name.as_str())]));
-            let square = SelectionSquare::new(document, Some(id), full, holds, color, art)
+            let mut square = SelectionSquare::new(document, Some(id), full, holds, color, art)
                 .label(crate::i18n::fmt(tl!("Select art of {row}"), &[("row", info.name.as_str())]));
+            circle.leaves_keys = leaves_keys;
+            square.leaves_keys = leaves_keys;
             Cells::new(Some(circle), square)
         }
         RowId::Guide(i) => Cells::new(None, SelectionSquare::new(document, None, tree.guides().contains(&i), false, color, vec![])),
