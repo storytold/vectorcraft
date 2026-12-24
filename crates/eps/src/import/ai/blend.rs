@@ -33,19 +33,20 @@
 //! Type is a text object that names a story of the text document, which is read after the layers. A
 //! blend whose keys hold type waits for it ([`TypedBlend`]) and is then checked against its drawn
 //! steps in the same way, with the characters, font, size and paint of its type ([`same_type`]) and
-//! the place, transparency, fills and strokes of each part of a step ([`same_parts`]) compared too. It
+//! the place, outline, transparency, fills and strokes of each part of a step ([`same_parts`]) compared too. It
 //! is only live where its steps also have the sizes and turns drawn, and keeps its steps where one has
 //! paint the check can't compare (a gradient, a pattern).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{ParamCurve, PathData, Point, SubPath};
+use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{blend_expand, blend_steps, blend_steps_made, member_pairs_of};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, expanded_group_with_children};
 use vectorcraft_doc::{
-    AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, Node, NodeId, NodeKind, ParaStyle, PathEffect, TextKind, TextObject,
+    AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, TextKind, TextObject,
 };
 
 /// The plugin that writes blends.
@@ -325,6 +326,14 @@ impl TypedBlends {
     /// The text slots of the waiting blends' key objects.
     pub(crate) fn slots(&self) -> HashSet<NodeId> {
         self.blends.iter().flat_map(|b| &b.slots).copied().collect()
+    }
+
+    /// Take out the blends with one of the text slots `slots` in their key objects, each of which
+    /// [`Self::settle`] leaves as its drawn steps.
+    pub(crate) fn take_as_drawn(&mut self, slots: &HashSet<NodeId>) -> Self {
+        let (taken, waiting) = std::mem::take(&mut self.blends).into_iter().partition(|b| b.slots.iter().any(|s| slots.contains(s)));
+        self.blends = waiting;
+        Self { blends: taken, budget: 0 }
     }
 
     /// Does no blend wait?
@@ -711,7 +720,11 @@ pub(crate) fn type_as_read(k: &Arc<Node>) -> Arc<Node> {
         };
         let scale = |t: &TextObject| t.xf.determinant().abs().sqrt();
         let before = scale(t);
+        // Scale Text Attributes scales some of the lengths of lines, rounds them and gives a paragraph
+        // a tab interval of its own; the text document holds each as it was, by the mean scale.
+        let lines = (t.para.clone(), t.paras.clone(), t.area.clone(), t.path_spacing);
         t.scale_text_attributes();
+        (t.para, t.paras, t.area, t.path_spacing) = lines;
         scale_line_lengths(t, before / scale(t));
         let xf = t.xf;
         match &mut t.kind {
@@ -1113,9 +1126,158 @@ fn parts_of(n: &Node) -> Vec<Part<'_>> {
     out
 }
 
-/// The parts ([`parts_of`]) of each of `steps`.
-fn parts_of_each<'a>(steps: &[Drawn<'a>]) -> Vec<Vec<Part<'a>>> {
-    steps.iter().map(|d| parts_of(d.node)).collect()
+/// The parts ([`parts_of`]) of each of `steps`, with the work of comparing them: that of each part and
+/// of all the anchors of its paths.
+fn parts_of_each<'a>(steps: &[Drawn<'a>]) -> Vec<(Vec<Part<'a>>, usize)> {
+    let work = |p: &Part| match p {
+        Part::Leaf(n, ..) if is_shape(n) => object_work(n),
+        _ => MEMBER_WORK,
+    };
+    steps
+        .iter()
+        .map(|d| {
+            let parts = parts_of(d.node);
+            let work = parts.iter().map(work).fold(0, usize::saturating_add);
+            (parts, work)
+        })
+        .collect()
+}
+
+/// Is `n` a path or a compound path?
+fn is_shape(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+}
+
+/// The subpaths of path or compound path `n` that have an anchor, in order.
+fn subpaths_in<'a>(n: &'a Node, out: &mut Vec<&'a SubPath>) {
+    match &n.kind {
+        NodeKind::Path { path, .. } => out.extend(path.subpaths.iter().filter(|s| !s.anchors.is_empty())),
+        _ => n.children().into_iter().flatten().for_each(|c| subpaths_in(c, out)),
+    }
+}
+
+/// The rule path or compound path `n` fills or clips by, or `None` when it does neither.
+fn area_rule(n: &Node) -> Option<FillRule> {
+    let clips = |n: &Node| matches!(n.kind, NodeKind::Path { clipping: true, .. });
+    let (rule, clipping) = match &n.kind {
+        NodeKind::Path { rule, .. } => (*rule, clips(n)),
+        NodeKind::Compound { children, rule } => (*rule, children.iter().any(|c| clips(c))),
+        _ => return None,
+    };
+    let filled = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if !f.paint.is_none()));
+    (clipping || filled).then_some(rule)
+}
+
+/// Can a stroke of `n` draw a subpath of no extent, as a dot under a round cap or a square under a
+/// projecting one? Dashes, a width profile, a brush or an alignment that can leave the dot out aren't
+/// looked at: the steps are then kept as drawn.
+fn draws_dots(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| match i {
+        AppearanceItem::Stroke(s) => s.visible && s.opacity > 0.0 && !s.paint.is_none() && s.width > 0.0 && s.cap != LineCap::Butt,
+        AppearanceItem::Fill(_) => false,
+    })
+}
+
+/// The most pairs of anchors that the comparisons of subpaths drawn from other anchors
+/// ([`same_subpath`]) or in another order ([`same_shape`]) go through in a check of `steps` steps:
+/// enough for [`MAX_MARK_ANCHORS`] anchors in each, and for as many as [`MAX_OUTLINE_COMPARISONS`]
+/// steps have when there are fewer. Past them, two such subpaths aren't the same.
+fn max_anchor_pairs(steps: usize) -> usize {
+    steps.max(MAX_OUTLINE_COMPARISONS).saturating_mul(MAX_MARK_ANCHORS * MAX_MARK_ANCHORS)
+}
+
+/// Do two paths or compound paths draw one outline: the same subpaths ([`same_subpath`]), in any order,
+/// filled or clipped by one rule ([`area_rule`]) where the rule can tell? It can't for one convex
+/// subpath ([`is_convex`]). Every anchor is compared, however many there are. Subpaths of no extent
+/// don't count where one of the two has more subpaths than the other, except those that a stroke draws
+/// as dots (with `dots`, [`draws_dots`]). `pairs` is how many more pairs of anchors the check may go through.
+fn same_shape(a: &Node, b: &Node, dots: bool, pairs: &Cell<usize>) -> bool {
+    let rule = area_rule(a);
+    let [mut s, mut t] = [a, b].map(|n| {
+        let mut subpaths = vec![];
+        subpaths_in(n, &mut subpaths);
+        subpaths
+    });
+    if s.len() != t.len() {
+        let counts = |s: &&SubPath| {
+            let first = s.anchors.first().map(|a| a.p);
+            // A lone anchor of an open subpath draws nothing under any cap.
+            (dots && (s.closed || s.anchors.len() > 1))
+                || s.anchors.iter().any(|a| [a.p, a.h_in, a.h_out].iter().any(|p| first.is_some_and(|f| (*p - f).hypot() > SAME_PATH)))
+        };
+        s.retain(counts);
+        t.retain(counts);
+    }
+    if s.len() != t.len() || (rule != area_rule(b) && !matches!(s.as_slice(), [one] if is_convex(one))) {
+        return false;
+    }
+    // Under the nonzero rule, the way one of several subpaths runs beside the others says whether it
+    // cuts a hole: all of them may run the other way, or none.
+    let ways = rule == Some(FillRule::NonZero) && s.len() > 1;
+    let (mut same_way, mut other_way) = (false, false);
+    let mut used = vec![false; t.len()];
+    // The subpath in the same place of the order is tried first; each other one counts as a pair, and
+    // as one more for each anchor that comparing them segment by segment can go through.
+    s.iter().enumerate().all(|(i, s)| {
+        let others = (0..t.len()).filter(|j| *j != i);
+        let found = std::iter::once(i).chain(others).find(|&j| {
+            if (j != i && !spend(pairs, 1)) || used.get(j).copied().unwrap_or(true) {
+                return false;
+            }
+            t.get(j).is_some_and(|t| (j == i || spend(pairs, s.anchors.len().min(t.anchors.len()))) && same_subpath(s, t, pairs))
+        });
+        let Some(j) = found else { return false };
+        if let Some(used) = used.get_mut(j) {
+            *used = true;
+        }
+        if ways && let Some(t) = t.get(j) {
+            // An area under 1 square point says nothing about the way a subpath runs.
+            let (x, y) = (s.area(), t.area());
+            let known = x.abs().min(y.abs()) > 1.0;
+            same_way |= known && (x < 0.0) == (y < 0.0);
+            other_way |= known && (x < 0.0) != (y < 0.0);
+        }
+        !(same_way && other_way)
+    })
+}
+
+/// Take `n` from `left`; false, with `left` as it was, when it has fewer.
+fn spend(left: &Cell<usize>, n: usize) -> bool {
+    let Some(rest) = left.get().checked_sub(n) else { return false };
+    left.set(rest);
+    true
+}
+
+/// Is subpath `s`, closed, convex by its anchors and handles: does it turn one way all along, and round
+/// once? It then has no part that crosses another.
+fn is_convex(s: &SubPath) -> bool {
+    let points = (0..s.segment_count()).map(|i| s.segment(i)).flat_map(|c| [c.p0, c.p1, c.p2, c.p3]);
+    let mut points: Vec<Point> = points.collect();
+    points.dedup_by(|a, b| (*a - *b).hypot() <= SAME_PATH);
+    if points.len() > 1 && points.first().zip(points.last()).is_some_and(|(a, b)| (*a - *b).hypot() <= SAME_PATH) {
+        points.pop();
+    }
+    let sides: Vec<kurbo::Vec2> = points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| *b - *a).collect();
+    let turns: Vec<f64> = sides.iter().zip(sides.iter().cycle().skip(1)).map(|(a, b)| a.cross(*b).atan2(a.dot(*b))).collect();
+    let one_way = turns.iter().all(|t| *t >= -SAME_PATH) || turns.iter().all(|t| *t <= SAME_PATH);
+    one_way && (turns.iter().sum::<f64>().abs() - std::f64::consts::TAU).abs() < 0.1
+}
+
+/// Do two subpaths draw the same line within twice [`PLACE_TOLERANCE`], in either direction: segment by
+/// segment, or, where their anchors differ, by their outline ([`same_outline`]) within `pairs`?
+fn same_subpath(a: &SubPath, b: &SubPath, pairs: &Cell<usize>) -> bool {
+    let near = |x: Point, y: Point| (x - y).hypot() <= 2.0 * PLACE_TOLERANCE;
+    let first = |s: &SubPath| s.anchors.first().map(|a| a.p);
+    let alike = a.closed == b.closed
+        && a.anchors.len() == b.anchors.len()
+        && first(a).zip(first(b)).is_some_and(|(x, y)| near(x, y))
+        && (0..a.segment_count()).all(|i| {
+            let (x, y) = (a.segment(i), b.segment(i));
+            near(x.p0, y.p0) && near(x.p1, y.p1) && near(x.p2, y.p2) && near(x.p3, y.p3)
+        });
+    alike
+        || (spend(pairs, a.anchors.len().saturating_mul(b.anchors.len()))
+            && same_outline(&[(Fill::None, a.clone())], &[(Fill::None, b.clone())], 2.0 * PLACE_TOLERANCE))
 }
 
 /// Do two objects change how what is in them draws alike: with the same transparency and effects and,
@@ -1141,26 +1303,36 @@ fn same_state(a: &Node, b: &Node) -> bool {
 }
 
 /// Are the parts of two steps ([`parts_of`]) as many, each in its place in the page within twice the
-/// tolerance, with the same transparency, fills and strokes, and those that aren't type of one size?
-/// What type says and how it is set is compared by [`same_type`].
-fn same_parts(a: &[Part], b: &[Part]) -> bool {
+/// tolerance, with the same transparency, fills and strokes, those that aren't type of one size, and
+/// paths of one outline ([`same_shape`], within `pairs`)? What type says and how it is set is compared
+/// by [`same_type`].
+fn same_parts(a: &[Part], b: &[Part], pairs: &Cell<usize>) -> bool {
     let near = |x: Point, y: Point| (x.x - y.x).abs() <= 2.0 * PLACE_TOLERANCE && (x.y - y.y).abs() <= 2.0 * PLACE_TOLERANCE;
     let place = |a: Option<Point>, b: Option<Point>| match (a, b) {
         (Some(x), Some(y)) => near(x, y),
         (x, y) => x.is_none() && y.is_none(),
     };
     // A path of several subpaths is read back as a compound path.
-    let shape = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    let kind = |a: &Node, b: &Node| (shape(a) && shape(b)) || std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind);
+    let kind = |a: &Node, b: &Node| (is_shape(a) && is_shape(b)) || std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind);
+    // Whether a stroke of each object that is open, or of one round it, draws dots: a group's strokes
+    // go along the paths in it.
+    let mut open: Vec<bool> = vec![];
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| match (x, y) {
-            (Part::Open(x), Part::Open(y)) => same_state(x, y),
-            (Part::Shut, Part::Shut) => true,
+            (Part::Open(x), Part::Open(y)) => {
+                open.push(open.last().is_some_and(|dots| *dots) || draws_dots(x));
+                same_state(x, y)
+            }
+            (Part::Shut, Part::Shut) => {
+                open.pop();
+                true
+            }
             (Part::Leaf(x, at, size), Part::Leaf(y, other_at, other_size)) => {
                 kind(x, y)
                     && place(*at, *other_at)
                     && (matches!(x.kind, NodeKind::Text(_)) || near(*size, *other_size))
                     && same_items(&x.appearance.items, &y.appearance.items)
+                    && (!is_shape(x) || same_shape(x, y, draws_dots(x) || open.last().is_some_and(|dots| *dots), pairs))
             }
             _ => false,
         })
@@ -1420,7 +1592,8 @@ fn same_fill(a: Fill, b: Fill) -> bool {
 /// matches in place and fill, and with `turned` also in width and height and, for at most
 /// [`MAX_OUTLINE_CHECKS`] drawn objects spread from the first to the last, in the outline of its
 /// paths (each within twice the tolerance), which turning an object changes, and where one of the drawn
-/// objects holds type, in the place and drawing of each part ([`same_parts`]); else `None` (also when
+/// objects holds type, in the place and drawing of each part ([`same_parts`]) and in the order of those
+/// that overlap ([`keeps_order`]); else `None` (also when
 /// that matching leaves one out, and when it would take more than [`MAX_OUTLINE_COMPARISONS`]
 /// outline comparisons).
 fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
@@ -1476,15 +1649,18 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
     // page, so all that its steps draw is compared here, in the steps without type too.
     let by_parts = turned && drawn.iter().any(|d| !d.texts.is_empty());
     let (laid_parts, drawn_parts) = if by_parts { (parts_of_each(&laid), parts_of_each(drawn)) } else { (vec![], vec![]) };
+    let anchor_pairs = Cell::new(max_anchor_pairs(drawn.len()));
     let same_drawing = |i: usize, k: usize| {
         if !by_parts {
             return true;
         }
-        let (Some(l), Some(d)) = (laid_parts.get(i), drawn_parts.get(k)) else { return false };
-        type_compared.set(type_compared.get().saturating_add(l.len().saturating_add(d.len()).saturating_mul(MEMBER_WORK)));
-        type_compared.get() <= MAX_TYPE_COMPARED && same_parts(l, d)
+        let (Some((l, l_work)), Some((d, d_work))) = (laid_parts.get(i), drawn_parts.get(k)) else { return false };
+        type_compared.set(type_compared.get().saturating_add(*l_work).saturating_add(*d_work));
+        type_compared.get() <= MAX_TYPE_COMPARED && same_parts(l, d, &anchor_pairs)
     };
     let mut used = vec![false; laid.len()];
+    // The laid object that each drawn one matches.
+    let mut order = Vec::with_capacity(drawn.len());
     let mut worst: f64 = 0.0;
     for (k, d) in drawn.iter().enumerate() {
         let (c, f) = (d.centre, d.fill);
@@ -1504,10 +1680,12 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
             });
         let (i, near) = if (turned && compare) || by_parts || !d.texts.is_empty() {
             // Outlines and type are tried nearest first, so that steps crowded in one place don't
-            // spend the comparisons on candidates farther off.
+            // spend the comparisons on candidates farther off. Where the order counts, the one in the
+            // same place of it comes first, so that steps alike and that close don't change places.
             let mut nearest: Vec<(usize, f64)> =
                 candidates.filter(|(_, l)| !turned || close(l.size, d.size)).map(|(i, l)| (i, (l.centre - c).hypot())).collect();
-            nearest.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let elsewhere = |i: usize| by_parts && i != k;
+            nearest.sort_by(|a, b| elsewhere(a.0).cmp(&elsewhere(b.0)).then(a.1.total_cmp(&b.1)));
             nearest.into_iter().find(|(i, _)| laid.get(*i).is_some_and(|l| same_types(l, d) && same_drawing(*i, k) && same_turn(l, d, compare)))?
         } else {
             candidates.filter(|(_, l)| same_turn(l, d, false)).map(|(i, l)| (i, (l.centre - c).hypot())).min_by(|a, b| a.1.total_cmp(&b.1))?
@@ -1515,9 +1693,23 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
         if let Some(u) = used.get_mut(i) {
             *u = true;
         }
+        order.push(i);
         worst = worst.max(near);
     }
-    Some(worst)
+    (!by_parts || keeps_order(&laid, &order, &anchor_pairs)).then_some(worst)
+}
+
+/// Are the objects `laid` that overlap painted in the order of their numbers in `order`? Each pair
+/// painted the other way takes one from `pairs`; past them, the order isn't kept.
+fn keeps_order(laid: &[Drawn], order: &[usize], pairs: &Cell<usize>) -> bool {
+    if order.is_sorted() {
+        return true;
+    }
+    let placed: Vec<(usize, Option<craft_geom::Rect>)> = order.iter().map(|&i| (i, laid.get(i).and_then(|l| l.node.visual_bounds()))).collect();
+    let apart = |a: Option<craft_geom::Rect>, b: Option<craft_geom::Rect>| {
+        a.zip(b).is_some_and(|(a, b)| a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0)
+    };
+    placed.iter().enumerate().all(|(n, &(i, a))| placed.iter().skip(n + 1).all(|&(j, b)| i < j || (spend(pairs, 1) && apart(a, b))))
 }
 
 #[cfg(test)]
@@ -2127,6 +2319,211 @@ mod tests {
         assert!(check(&both[1..], &faded[1..]), "a blend without type is compared with the page instead");
     }
 
+    /// Is a type step beside `laid` drawn as `drawn` by the check of a blend with type?
+    fn drawn_alike(laid: &[Node], drawn: &[Node]) -> bool {
+        let (_, words, _) = two_type_keys("Word");
+        let word = words.children().and_then(|c| c.first()).map(|n| Node::clone(n)).expect("type");
+        let with_type = |steps: &[Node]| [steps, std::slice::from_ref(&word)].concat();
+        let (laid, drawn) = (with_type(laid), with_type(drawn));
+        let drawn: Vec<Drawn> = drawn.iter().map(|d| drawn_as(d).expect("bounds")).collect();
+        how_far(&laid, &drawn, true).is_some()
+    }
+
+    /// In a blend with type, steps that overlap are the steps laid out only when they are painted in the
+    /// same order; steps apart, and steps alike and close, are whichever is painted first.
+    #[test]
+    fn overlapping_steps_of_a_blend_with_type_are_compared_by_their_order() {
+        let square = |x: f64, c: Color| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(1_000.0 + x, 40.0, 1_020.0 + x, 60.0));
+            Node::path(NodeId(100), path, vectorcraft_doc::Appearance::basic(Paint::solid(c), Paint::None, 0.0))
+        };
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        for (what, by, other, alike) in [
+            ("in one place", 0.0, blue, false),
+            ("half over it", 10.0, blue, false),
+            ("apart", 40.0, blue, true),
+            ("alike and close", 0.2, red, true),
+        ] {
+            let laid = [square(0.0, red), square(by, other)];
+            let mut drawn = laid.clone();
+            assert!(drawn_alike(&laid, &drawn), "{what}");
+            drawn.reverse();
+            assert_eq!(drawn_alike(&laid, &drawn), alike, "{what}, the other way");
+        }
+    }
+
+    /// In a blend with type, the outline of every step is compared, however many steps there are and
+    /// however many anchors each has: none of the steps drawn as another shape of the same box, center
+    /// and fill passes.
+    #[test]
+    fn every_step_of_a_blend_with_type_is_compared_by_its_outline() {
+        let shape = |i: u32, points: usize, turn: f64| {
+            let center = Point::new(1_000.0 + 25.0 * f64::from(i), 50.0);
+            let at = |k: usize| {
+                let angle = std::f64::consts::TAU * k as f64 / points as f64;
+                // A star with its tips on the axes, or with `turn` its waists there and longer tips.
+                let reach = if k.is_multiple_of(2) { 10.0 } else { turn };
+                center + kurbo::Vec2::from_angle(angle) * reach
+            };
+            let corners: Vec<Point> = (0..points).map(at).collect();
+            Node::path(NodeId(100 + u64::from(i)), PathData::single(SubPath::polyline(&corners, true)), vectorcraft_doc::Appearance::default_art())
+        };
+        for points in [8, 200] {
+            let laid: Vec<Node> = (0..20).map(|i| shape(i, points, 9.0)).collect();
+            assert!(drawn_alike(&laid, &laid), "{points} anchors");
+            for odd in 0..20u32 {
+                let mut drawn = laid.clone();
+                drawn[odd as usize] = shape(odd, points, 4.0);
+                let boxes = [&laid, &drawn].map(|s| s[odd as usize].geometric_bounds().expect("a box"));
+                assert!((boxes[0].width() - boxes[1].width()).abs() < 0.5, "{boxes:?}");
+                assert!(!drawn_alike(&laid, &drawn), "{points} anchors, step {odd}");
+            }
+        }
+    }
+
+    /// In a blend with type, a path or compound path filled by the other rule, or with its hole running
+    /// the other way under the nonzero rule, isn't the step laid out. A path that starts at another
+    /// anchor, has its subpaths in another order or runs the other way all through is, and so is a
+    /// square by the other rule, which fills it alike.
+    #[test]
+    fn steps_of_a_blend_with_type_are_compared_by_their_fill_rules() {
+        // Squares round one center: half their side, whether they run the other way, and the corner
+        // they start at.
+        let ring = |rule: FillRule, compound: bool, squares: &[(f64, bool, usize)]| {
+            let square = |&(half, reversed, from): &(f64, bool, usize)| {
+                let mut corners = [(-half, -half), (half, -half), (half, half), (-half, half)].map(|(x, y)| Point::new(1_000.0 + x, 50.0 + y));
+                corners.rotate_left(from);
+                if reversed {
+                    corners.reverse();
+                }
+                SubPath::polyline(&corners, true)
+            };
+            let subpaths: Vec<SubPath> = squares.iter().map(square).collect();
+            let look = vectorcraft_doc::Appearance::default_art();
+            if !compound {
+                let mut n = Node::path(NodeId(100), PathData::new(subpaths), look);
+                let NodeKind::Path { rule: own, .. } = &mut n.kind else { panic!("a path") };
+                *own = rule;
+                return n;
+            }
+            let member = |(id, s)| Arc::new(Node::path(NodeId(id), PathData::single(s), Default::default()));
+            let children = (101..).zip(subpaths).map(member).collect();
+            let mut n = Node::new(NodeId(100), NodeKind::Compound { children, rule });
+            n.appearance = look.into();
+            n
+        };
+        let (nonzero, even_odd) = (FillRule::NonZero, FillRule::EvenOdd);
+        for compound in [false, true] {
+            let two = [(10.0, false, 0), (5.0, false, 0)];
+            let laid = [ring(nonzero, false, &two)];
+            for (what, alike, rule, squares) in [
+                ("as laid out", true, nonzero, two),
+                ("from other anchors", true, nonzero, [(10.0, false, 2), (5.0, false, 1)]),
+                ("in the other order", true, nonzero, [(5.0, false, 0), (10.0, false, 0)]),
+                ("both the other way", true, nonzero, [(10.0, true, 0), (5.0, true, 0)]),
+                ("by the other rule", false, even_odd, two),
+                ("with a hole", false, nonzero, [(10.0, false, 0), (5.0, true, 0)]),
+            ] {
+                assert_eq!(drawn_alike(&laid, &[ring(rule, compound, &squares)]), alike, "{what}, compound {compound}");
+            }
+            let even = [ring(even_odd, false, &two)];
+            assert!(drawn_alike(&even, &[ring(even_odd, compound, &[(10.0, false, 0), (5.0, true, 0)])]), "compound {compound}");
+            let one = [(10.0, false, 0)];
+            assert!(drawn_alike(&[ring(nonzero, false, &one)], &[ring(even_odd, compound, &one)]), "a square, compound {compound}");
+        }
+    }
+
+    /// In a blend with type, a step with a subpath of no extent that the step laid out hasn't, or the
+    /// other way round, isn't that step where a stroke draws it: a round or projecting cap on the path
+    /// or on a group round it. It is where nothing draws it, and an open lone anchor is drawn by no cap.
+    #[test]
+    fn subpaths_of_no_extent_count_where_a_stroke_draws_them() {
+        type Change = fn(&mut vectorcraft_doc::StrokeLayer);
+        // A square, with `dot` also a lone anchor in the middle of it (of a closed subpath when it is
+        // true), stroked itself or by a group.
+        let step = |change: Change, grouped: bool, compound: bool, dot: Option<bool>| {
+            let at = Point::new(1_000.0, 50.0);
+            let mut path = craft_geom::shapes::rectangle(craft_geom::Rect::from_center_size(at, (20.0, 20.0)));
+            path.subpaths.extend(dot.map(|closed| SubPath::polyline(&[at], closed)));
+            let mut look = vectorcraft_doc::Appearance::default_art();
+            change(look.stroke_mut().expect("a stroke"));
+            let own = if grouped { Default::default() } else { look.clone() };
+            let art = if compound {
+                let member = |(id, s)| Arc::new(Node::path(NodeId(id), PathData::single(s), Default::default()));
+                let children = (102..).zip(path.subpaths).map(member).collect();
+                let mut n = Node::new(NodeId(101), NodeKind::Compound { children, rule: FillRule::NonZero });
+                n.appearance = own.into();
+                n
+            } else {
+                Node::path(NodeId(101), path, own)
+            };
+            if !grouped {
+                return art;
+            }
+            let mut group = Node::group(NodeId(100), vec![Arc::new(art)]);
+            group.appearance = look.into();
+            group
+        };
+        let caps: [(&str, bool, Change); 7] = [
+            ("round at 0%", false, |s| (s.cap, s.opacity) = (LineCap::Round, 0.0)),
+            ("butt", false, |_| {}),
+            ("round", true, |s| s.cap = LineCap::Round),
+            ("projecting", true, |s| s.cap = LineCap::Square),
+            ("round without paint", false, |s| (s.cap, s.paint) = (LineCap::Round, Paint::None)),
+            ("round and hidden", false, |s| (s.cap, s.visible) = (LineCap::Round, false)),
+            ("round of no width", false, |s| (s.cap, s.width) = (LineCap::Round, 0.0)),
+        ];
+        for (what, draws, change) in caps {
+            for (grouped, compound) in [(false, false), (false, true), (true, false), (true, true)] {
+                let what = format!("{what}, grouped {grouped}, compound {compound}");
+                let [plain, open, dotted] = [None, Some(false), Some(true)].map(|dot| [step(change, grouped, compound, dot)]);
+                assert!(drawn_alike(&dotted, &dotted), "{what}");
+                assert!(drawn_alike(&plain, &open) && drawn_alike(&open, &plain), "an open lone anchor, {what}");
+                assert_eq!(drawn_alike(&plain, &dotted), !draws, "a dot drawn, {what}");
+                assert_eq!(drawn_alike(&dotted, &plain), !draws, "a dot laid out, {what}");
+            }
+        }
+    }
+
+    /// Comparing a subpath segment by segment with one in another place of the order counts each
+    /// anchor it can go through; with the one in its own place it counts nothing.
+    #[test]
+    fn subpaths_in_another_order_count_the_anchors_they_are_compared_by() {
+        const ANCHORS: usize = 100;
+        // Zigzags that share all but their last anchor.
+        let zigzag = |end: f64| {
+            let mut points: Vec<Point> = (0..ANCHORS - 1).map(|i| Point::new(5.0 * i as f64, if i.is_multiple_of(2) { 0.0 } else { 40.0 })).collect();
+            points.push(Point::new(400.0, end));
+            SubPath::polyline(&points, false)
+        };
+        let step = |ends: [f64; 2]| Node::path(NodeId(1), PathData::new(ends.map(zigzag).to_vec()), vectorcraft_doc::Appearance::default_art());
+        let (laid, swapped) = (step([100.0, 200.0]), step([200.0, 100.0]));
+        let alike = |drawn: &Node, pairs: usize| {
+            let left = Cell::new(pairs);
+            (same_parts(&parts_of(&laid), &parts_of(drawn), &left), left.get())
+        };
+        assert_eq!(alike(&laid, 0), (true, 0));
+        // The first is compared by its outline with the one in its place, and then found in the other;
+        // the one in the second's place is taken by then.
+        let needed = ANCHORS * ANCHORS + 2 * (1 + ANCHORS);
+        assert_eq!(alike(&swapped, needed), (true, 0));
+        assert!(!alike(&swapped, needed - 1).0);
+    }
+
+    /// Only a subpath that turns one way and round once is convex.
+    #[test]
+    fn a_subpath_that_crosses_itself_is_not_convex() {
+        let star = |step: usize| {
+            let at = |k: usize| Point::ZERO + kurbo::Vec2::from_angle(std::f64::consts::TAU * (k * step) as f64 / 5.0) * 10.0;
+            SubPath::polyline(&(0..5).map(at).collect::<Vec<_>>(), true)
+        };
+        assert!(is_convex(&star(1)), "a pentagon");
+        assert!(is_convex(&craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0)).subpaths[0]), "an ellipse");
+        assert!(!is_convex(&star(2)), "a star of five crossing sides");
+        let bow = [(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)].map(|(x, y)| Point::new(x, y));
+        assert!(!is_convex(&SubPath::polyline(&bow, true)), "a bow tie");
+    }
+
     /// Give the characters of `t` a 1 pt blue stroke, with dashes of `dash` pt.
     fn stroke_type(t: &mut TextObject, dash: Option<f64>) {
         let style = &mut t.runs[0].style;
@@ -2152,6 +2549,7 @@ mod tests {
         for (got, want) in lengths.into_iter().zip([10.0, 6.0, 72.0, 36.0, 8.0]) {
             assert!((got - want).abs() < 1e-9, "{got} for {want}");
         }
+        assert_eq!(t.para.default_tab_interval, None, "no interval of its own is written");
     }
 
     /// A left tab stop at `position`.

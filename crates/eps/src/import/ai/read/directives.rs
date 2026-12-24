@@ -720,7 +720,8 @@ impl<'a> Reader<'a> {
         let Some(frame) = sub.frames.pop().filter(|_| measured) else { return };
         // Of type written twice, the copy on `%_` lines goes, as it does on the layers.
         let mut kids: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
-        drop_commented_copies(&mut kids, &sub.hidden_ids);
+        // No blend in a symbol waits for its type.
+        drop_commented_copies(&mut kids, &sub.hidden_ids, &Default::default());
         let mut kids: Vec<Node> = kids.into_iter().map(Arc::unwrap_or_clone).collect();
         // Unmarked foreign symbols do not declare the coordinate convention of their patterns.
         // Our writer explicitly declares symbol-art space, so those definitions can retain paint.
@@ -1366,6 +1367,45 @@ mod tests {
         assert_eq!(brush::kept_brushes(&repeated, &reader.brush_art, 2 * nodes), [true, false, true]);
         let (kept, left_out) = brush::finish_brushes_within(repeated, &reader.brush_art, None, 2 * nodes);
         assert_eq!((kept.len(), left_out), (2, 1));
+    }
+
+    /// A Pattern brush holds a copy of its art for each tile, the corner tile's twice, and all of them
+    /// count. One that doesn't fit is left out without using the budget.
+    #[test]
+    fn a_pattern_brush_counts_every_tiles_copy_against_the_budget() {
+        let mut reader = Reader::new(b"");
+        reader.define_brush_art(b"(A)\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n");
+        let nodes = reader.brush_art.get("A").map(brush::art_weight).unwrap_or_default();
+        assert!(nodes > 0);
+        let draft = |name: &str, slots: [bool; 5]| brush::BrushDraft {
+            name: name.to_string(),
+            kind: brush::DraftKind::Pattern {
+                tiles: slots.map(|named| named.then(|| "A".to_string())),
+                scale: 100.0,
+                colorization: vectorcraft_brush::Colorization::None,
+                all_read: true,
+            },
+        };
+        for (slots, copies) in [
+            ([true, false, false, false, false], 1),
+            ([true, true, true, false, false], 3),
+            ([true, false, false, true, false], 2),
+            ([true, false, false, false, true], 2),
+            ([true; 5], 5),
+        ] {
+            let drafts = [draft("Rail", slots)];
+            assert_eq!(brush::kept_brushes(&drafts, &reader.brush_art, copies * nodes), [true], "{slots:?}");
+            assert_eq!(brush::kept_brushes(&drafts, &reader.brush_art, copies * nodes - 1), [false], "{slots:?}");
+        }
+        let drafts = [draft("Rail", [true; 5]), draft("Plain", [true, false, false, false, false])];
+        assert_eq!(brush::kept_brushes(&drafts, &reader.brush_art, 4 * nodes), [false, true]);
+        // An Art brush after a Pattern brush takes its name and its share of the budget first.
+        let ribbon = |name: &str| brush::BrushDraft {
+            name: name.to_string(),
+            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: "A".to_string(), settings: None },
+        };
+        assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Ribbon")], &reader.brush_art, 5 * nodes), [false, true]);
+        assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Rail")], &reader.brush_art, 6 * nodes), [false, true]);
     }
 
     #[test]

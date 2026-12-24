@@ -1580,8 +1580,9 @@ fn envelope_text_slots(node: &Node, out: &mut Vec<Node>) {
 }
 
 /// The text objects written twice in `nodes` (a file's layers, or a symbol's art), plainly and on
-/// `%_` lines: the commented copy (`hidden`) of a story that also has a plain one goes.
-pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet<NodeId>) {
+/// `%_` lines: the commented copy (`hidden`) of a story that also has a plain one goes. The text objects
+/// `keys` in the key objects of blends that wait for their type are no copies, and stay.
+pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet<NodeId>, keys: &HashSet<NodeId>) {
     fn plain(nodes: &[Arc<Node>], hidden: &HashSet<NodeId>, out: &mut HashSet<u32>) {
         for n in nodes {
             match slot_of(n.name.as_deref()) {
@@ -1596,20 +1597,20 @@ pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet
             }
         }
     }
-    fn drop(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet<NodeId>, plain: &HashSet<u32>) {
-        nodes.retain(|n| !(hidden.contains(&n.id) && slot_of(n.name.as_deref()).flatten().is_some_and(|s| plain.contains(&s))));
+    fn drop(nodes: &mut Vec<Arc<Node>>, copies: &dyn Fn(NodeId) -> bool, plain: &HashSet<u32>) {
+        nodes.retain(|n| !(copies(n.id) && slot_of(n.name.as_deref()).flatten().is_some_and(|s| plain.contains(&s))));
         for n in nodes.iter_mut() {
             if n.children().is_some_and(|c| !c.is_empty())
                 && let Some(c) = Arc::make_mut(n).children_mut()
             {
-                drop(c, hidden, plain);
+                drop(c, copies, plain);
             }
         }
     }
     let mut stories = HashSet::new();
     plain(nodes, hidden, &mut stories);
     if !stories.is_empty() {
-        drop(nodes, hidden, &stories);
+        drop(nodes, &|id| hidden.contains(&id) && !keys.contains(&id), &stories);
     }
 }
 
