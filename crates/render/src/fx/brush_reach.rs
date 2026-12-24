@@ -118,15 +118,14 @@ impl Measure<'_, '_> {
             }
             let previous = self.reach.replace(0.0);
             let mut scale = 1.0_f64;
-            // The steps beside a key of a blend can draw what they make from its hidden art.
-            let steps = match &n.kind {
-                NodeKind::Blend { children, spec } if children.iter().any(|c| holds_hidden(c)) => vectorcraft_doc::blend::blend_steps(children, spec),
-                _ => vec![],
-            };
-            for (i, c) in n.children().into_iter().flatten().enumerate() {
-                let stepped = steps.iter().skip(i.saturating_sub(1)).take(if i == 0 { 1 } else { 2 }).any(|&s| s > 0);
-                let shown = (stepped && holds_hidden(c)).then(|| with_hidden_shown(c));
-                let _ = self.object(shown.as_ref().unwrap_or(c));
+            // The steps of a blend can draw brush art that its keys hide.
+            if let NodeKind::Blend { children, spec } = &n.kind {
+                vectorcraft_doc::blend::blend_steps_from_hidden(children, spec, |step| {
+                    let _ = self.object(&step);
+                });
+            }
+            for c in n.children().into_iter().flatten() {
+                let _ = self.object(c);
                 if let NodeKind::Repeat(r) = &n.kind
                     && let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind
                     && grid.geometry == vectorcraft_doc::repeater::RepeaterGeometry::Grid
@@ -432,23 +431,6 @@ impl Measure<'_, '_> {
         self.left.set(left.saturating_sub(1));
         left > 0
     }
-}
-
-/// Whether `n` or an object in it is hidden.
-fn holds_hidden(n: &Node) -> bool {
-    let mut hidden = false;
-    n.walk(&mut |c| hidden |= !c.visible);
-    hidden
-}
-
-/// `n` with the hidden objects in it, itself included, shown.
-fn with_hidden_shown(n: &Node) -> Node {
-    let mut n = n.clone();
-    n.visible = true;
-    for c in n.children_mut().into_iter().flatten() {
-        *c = Arc::new(with_hidden_shown(c));
-    }
-    n
 }
 
 /// The largest axis-aligned expansion of a square under the linear transform.

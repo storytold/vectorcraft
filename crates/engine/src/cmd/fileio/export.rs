@@ -820,7 +820,7 @@ impl<'a> ObjectCrops<'a> {
         Document::empty_template_sublayers(std::slice::from_mut(&mut part));
         // Each crop has its own measurement limits, as in `isolated`.
         let crop = vectorcraft_render::output_bounds(&self.symbols.unmeasured(), &part)?;
-        let plain = if art { vectorcraft_render::effect_bounds(&self.symbols.unmeasured(), &part) } else { None };
+        let plain = if art { vectorcraft_render::effect_bounds_without_brush_art(&self.symbols, &part) } else { None };
         Some((crop, plain.unwrap_or(crop)))
     }
 }
