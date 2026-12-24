@@ -1377,7 +1377,7 @@ fn moved_type_group(n: &Node) -> Option<Node> {
     if n.extras().graph_design_art {
         g.extras_mut().graph_design_art = true;
     }
-    g.appearance.effects = crate::raster::without_geometry(&n.appearance.effects, n.id.0);
+    g.appearance.effects = crate::raster::on_art(&n.appearance.effects, n.id.0);
     Some(g)
 }
 
@@ -1488,7 +1488,9 @@ fn piece(d: &mut Document, n: &Node, path: PathData, rule: FillRule, item: Appea
 }
 
 /// `n`'s geometry with its object-level geometry effects applied, its fill rule, the context of
-/// its effects, and `n` without those effects, its gradients moved along with them.
+/// its effects, and `n` without those effects, its gradients moved along with them, and without its
+/// visible Pathfinder effects, so that it can become the group of its pieces
+/// ([`crate::raster::on_art`]).
 pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>, Node)> {
     let (base, rule) = geometry(n)?;
     let ctx = GeomContext::of(n);
@@ -1500,7 +1502,7 @@ pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>
     carry.hide_skipped(&mut m.appearance.effects);
     // The raster effects of its fills and strokes follow its Transform effects, as on the canvas.
     crate::raster::follow_items(&mut m);
-    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
+    m.appearance.effects = crate::raster::on_art(&m.appearance.effects, n.id.0);
     Some((g, rule, ctx, m))
 }
 

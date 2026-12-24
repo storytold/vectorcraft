@@ -297,7 +297,8 @@ impl Warper<'_> {
 }
 
 /// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, visibility,
-/// transparency, opacity mask, mark of a graph's copy of a design and effects.
+/// transparency, opacity mask, mark of a graph's copy of a design and the effects that go on its art
+/// ([`crate::Effect::goes_on_art`]).
 fn carry_look(from: &Node, mut to: Node) -> Node {
     to.name = from.name.clone();
     to.visible = from.visible;
@@ -311,7 +312,7 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
     }
-    to.appearance.effects = from.appearance.effects.clone();
+    to.appearance.effects = from.appearance.effects_on_art();
     to
 }
 
@@ -661,8 +662,9 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
 /// tiles it paints in a clip group shaped like `n` (with the fill's opacity and blend mode), its
-/// other fills and strokes on copies of it, in paint order, under `n`'s transparency. `None`
-/// without a pattern fill whose definition `pattern` finds.
+/// other fills and strokes on copies of it, in paint order, under `n`'s transparency and the effects
+/// of `n` that go on its art ([`crate::Effect::goes_on_art`]). `None` without a pattern fill whose
+/// definition `pattern` finds.
 fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
     let pattern_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(f) if f.visible && matches!(f.paint, Paint::Pattern { .. }));
@@ -730,7 +732,7 @@ fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     }
     Some(Node {
         kind: NodeKind::Group { children: pieces, clip: false },
-        appearance: Appearance { effects: n.appearance.effects.clone(), ..Default::default() }.into(),
+        appearance: Appearance { effects: n.appearance.effects_on_art(), ..Default::default() }.into(),
         ..n.clone()
     })
 }

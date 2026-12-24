@@ -3076,8 +3076,9 @@ pub(crate) fn keep_stroke_link(stroke: &mut Option<Node>, fills: bool) {
     }
 }
 
-/// `art`, the art made of `n`, with `n`'s name, visibility, lock, transparency, opacity mask, mark
-/// of a graph's copy of a design and remaining (raster) effects.
+/// `art`, the art made of `n`, which is no group or layer, with `n`'s name, visibility, lock,
+/// transparency, opacity mask, mark of a graph's copy of a design and remaining (raster) effects
+/// ([`crate::raster::on_art`]).
 pub(crate) fn dressed(mut art: Node, n: &Node) -> Node {
     art.name = n.name.clone();
     (art.visible, art.locked) = (n.visible, n.locked);
@@ -3092,7 +3093,7 @@ pub(crate) fn dressed(mut art: Node, n: &Node) -> Node {
     if n.extras().graph_design_art {
         art.extras_mut().graph_design_art = true;
     }
-    art.appearance.effects = crate::raster::without_geometry(&n.appearance.effects, n.id.0);
+    art.appearance.effects = crate::raster::on_art(&n.appearance.effects, n.id.0);
     art
 }
 
@@ -3165,7 +3166,7 @@ fn copied_raster_art(
             if carry.skipped() {
                 carry.hide_skipped(&mut ran);
             }
-            art.appearance.effects = crate::raster::without_geometry(&ran, n.id.0);
+            art.appearance.effects = crate::raster::on_art(&ran, n.id.0);
             art
         }
     };
@@ -3213,7 +3214,7 @@ fn copied_raster_art(
     if carry.skipped() {
         carry.hide_skipped(&mut ran);
     }
-    art.appearance.effects = crate::raster::without_geometry(ran.get(t..).unwrap_or_default(), n.id.0);
+    art.appearance.effects = crate::raster::on_art(ran.get(t..).unwrap_or_default(), n.id.0);
     Some(art)
 }
 
@@ -3311,7 +3312,7 @@ fn applied_own_effects(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if carry.skipped() {
         let mut ran = n.appearance.effects.clone();
         carry.hide_skipped(&mut ran);
-        art.appearance.effects = crate::raster::without_geometry(&ran, n.id.0);
+        art.appearance.effects = crate::raster::on_art(&ran, n.id.0);
     }
     Some(art)
 }
