@@ -1184,14 +1184,14 @@ fn gradient_session() -> Session {
     s.execute("paint.setFill", &json!({"ids": [e], "gradient": glow})).unwrap();
     let c = rect(&mut s, 190.0, 10.0, 90.0, 40.0);
     let two = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ffff00"}, {"offset": 1, "color": "#000000"}]});
-    s.execute("paint.setStroke", &json!({"ids": [c], "gradient": two, "width": 6})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [c], "gradient": two})).unwrap();
     let tile = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
     s.execute("paint.setFill", &json!({"ids": [tile], "color": "#ff0000"})).unwrap();
     s.execute("paint.setStroke", &json!({"ids": [tile], "none": true})).unwrap();
     s.execute("object.pattern.make", &json!({"ids": [tile], "name": "Dots", "edit": false})).unwrap();
     let p = rect(&mut s, 10.0, 70.0, 80.0, 40.0);
     s.execute("paint.setFill", &json!({"ids": [p], "swatch": "Dots"})).unwrap();
-    s.execute("paint.setStroke", &json!({"ids": [p], "swatch": "Dots", "width": 4})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [p], "swatch": "Dots"})).unwrap();
     let turned = rect(&mut s, 100.0, 70.0, 80.0, 40.0);
     s.execute("paint.setFill", &json!({"ids": [turned], "swatch": "Dots"})).unwrap();
     // Turned 30° and scaled to half about (140, 90).
