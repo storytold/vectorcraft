@@ -9717,7 +9717,9 @@ fn assert_type_stays_live(doc: &Document, what: &str) {
     assert!(warnings.is_empty(), "{what}: {warnings:?}");
     let (back, notes) = crate::ai_alone(&p.data).unwrap();
     assert!(!notes.iter().any(|n| n.starts_with(crate::import::WARPED_TYPE_DRAWN)), "{what}: {notes:?}");
-    same_lines(&type_lines(&back), &type_lines(doc));
+    let NodeKind::Text(last) = &doc.layers[0].children().unwrap().last().unwrap().kind else { panic!("{what}: type") };
+    let scale = last.xf.determinant().abs().sqrt();
+    same_lines(&type_lines(&back), &lines_with_scaled_type(doc, scale));
     let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
     assert_eq!(got.len(), want.len(), "{what}");
     for (got, want) in got.iter().zip(want) {
