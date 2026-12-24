@@ -1928,7 +1928,8 @@ fn simulated_character_outlines_reshape_warped_clipping_type_with_its_paint() {
 }
 
 /// Clipping type with an Outline Stroke effect without a width, in an envelope, clips to the outline
-/// of its characters' 6 pt strokes in simulated print artwork, as on the canvas.
+/// of its characters' 6 pt strokes in simulated print artwork, as on the canvas, and the fill of the
+/// characters covers that region.
 #[test]
 fn simulated_character_outlines_keep_the_stroke_of_warped_clipping_type() {
     use craft_geom::Shape;
@@ -1937,10 +1938,13 @@ fn simulated_character_outlines_keep_the_stroke_of_warped_clipping_type() {
     fn clip_group(n: &Node) -> Option<&Node> {
         if n.clips() { Some(n) } else { n.children()?.iter().find_map(|c| clip_group(c)) }
     }
-    let region = |root: &Node| {
+    // The bounds of the letters that clip (member 0) or of their fill (member 1).
+    let member = |root: &Node, index: usize| {
         let clip = clip_group(named(root, "Warped clip").unwrap()).unwrap();
-        effects::clip_outline(&clip.children().unwrap()[0]).unwrap().0.bounding_box()
+        assert_eq!(clip.children().unwrap().len(), 3, "the letters, their fill and the art: {clip:?}");
+        effects::clip_outline(&clip.children().unwrap()[index]).unwrap().0.bounding_box()
     };
+    let region = |root: &Node| member(root, 0);
     let mut canvas = vec![];
     for width in [1.0, 6.0] {
         let mut doc = Document::new(300.0, 100.0);
@@ -1967,6 +1971,9 @@ fn simulated_character_outlines_keep_the_stroke_of_warped_clipping_type() {
         let near = |a: f64, b: f64| (a - b).abs() < 0.05;
         assert!(near(printed.x0, drawn.x0) && near(printed.x1, drawn.x1), "{width} pt: {printed:?}, want {drawn:?}");
         assert!(near(printed.y0, drawn.y0) && near(printed.y1, drawn.y1), "{width} pt: {printed:?}, want {drawn:?}");
+        let fill = member(&doc.layers[0], 1);
+        assert!(near(fill.x0, printed.x0) && near(fill.x1, printed.x1), "{width} pt: the fill {fill:?} covers {printed:?}");
+        assert!(near(fill.y0, printed.y0) && near(fill.y1, printed.y1), "{width} pt: the fill {fill:?} covers {printed:?}");
         canvas.push(drawn);
     }
     assert!(canvas[1].width() > canvas[0].width() + 3.0, "the region takes the width of the stroke: {canvas:?}");

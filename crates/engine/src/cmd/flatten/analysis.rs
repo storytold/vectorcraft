@@ -51,9 +51,10 @@ impl<'a> OutlineOutput<'a> {
     fn misses_bounds(self, doc: &Document, mut bounds: Vec<Rect>) -> bool {
         let whole = bounds.clone();
         let within = |doc: &Document, parent: &Node, child: NodeId, bounds: Vec<Rect>| {
-            // A Pathfinder effect also takes the art that a clip in its group hides.
+            // A Pathfinder effect also takes the art that a clip in its group hides. That art shows
+            // where the group paints, after the effects around the art have moved it.
             if bounds.is_empty() && !whole.is_empty() && effects::has_pathfinder(parent) {
-                return whole.iter().copied().chain(vectorcraft_render::painted_bounds(doc, parent)).collect();
+                return vectorcraft_render::painted_bounds(doc, parent).map_or_else(|| whole.clone(), |b| vec![b]);
             }
             outline_bounds_in(doc, parent, child, bounds, self.regions.is_none())
         };
@@ -448,8 +449,6 @@ impl Scratch {
             return true;
         }
         let live_members = live_members || self.preparing;
-        // Without exported areas, every mask is drawn.
-        let output = output.filter(|o| o.regions.is_some());
         if live_members && output.is_none() {
             return effects::draw_mask_art(&self.doc, n, left, self.parent_knockout, &|_| true);
         }
@@ -2730,6 +2729,61 @@ mod tests {
             }
             d.insert(Some(d.layers[0].id), 0, outer).unwrap();
             assert_eq!(OutlineOutput::new(None::<&[Rect]>, &d, art.id).misses(&d, &art), !pathfinder);
+        }
+    }
+
+    /// Art that a clip group hides shows where the Pathfinder group around it paints: a Transform
+    /// effect of that group moves it off the page the art stands on.
+    #[test]
+    fn hidden_art_in_a_pathfinder_group_shows_where_the_group_paints() {
+        let mut d = Document::new(200.0, 200.0);
+        let art = black_square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0));
+        let clip = black_square(&mut d, Rect::new(100.0, 100.0, 140.0, 140.0));
+        let inner = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art.clone())], clip: true });
+        let mut outer = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(inner)], clip: false });
+        for (id, params) in [("pathfinder.add", serde_json::json!({})), ("distort.transform", serde_json::json!({"moveH": 1000}))] {
+            outer.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+        }
+        d.insert(Some(d.layers[0].id), 0, outer).unwrap();
+        for (page, misses) in [(Rect::new(-20.0, -20.0, 200.0, 200.0), true), (Rect::new(980.0, -20.0, 1200.0, 200.0), false)] {
+            assert_eq!(OutlineOutput::new(std::slice::from_ref(&page), &d, art.id).misses(&d, &art), misses, "page {page:?}");
+        }
+    }
+
+    /// Without exported areas, the opacity mask of an object that a clipping path hides stays as it is
+    /// and takes nothing from the object limit. A blend's member still counts where a step shows it.
+    #[test]
+    fn opacity_masks_of_clipped_out_art_take_nothing_from_the_object_limit() {
+        use vectorcraft_doc::{OpacityMask, Symbol};
+
+        for (blends, x, live_members, drawn) in [
+            (false, 0.0, false, true),
+            (false, 0.0, true, true),
+            (false, 100.0, false, false),
+            (false, 100.0, true, false),
+            (true, 100.0, true, true),
+            (true, 300.0, true, false),
+        ] {
+            let mut d = Document::new(400.0, 40.0);
+            let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+            let shown = black_square(&mut d, rect);
+            d.symbols.push(Symbol { name: "Shown".into(), art: Arc::new(shown), dynamic: false });
+            let mut art = black_square(&mut d, rect);
+            art.extras_mut().mask = Some(Box::new(OpacityMask::new(instance(&mut d, "Shown"), true)));
+            if blends {
+                let last = black_square(&mut d, Rect::new(110.0, 0.0, 120.0, 10.0));
+                let kind = NodeKind::Blend { children: vec![Arc::new(art), Arc::new(last)], spec: Default::default() };
+                art = Node::new(d.alloc_id(), kind);
+            }
+            let clip = black_square(&mut d, Rect::new(x, 0.0, x + 40.0, 40.0));
+            let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+            let source = d.clone();
+            let output = OutlineOutput::new(None::<&[Rect]>, &source, group.id);
+            let (sc, mut left) = (Scratch::new(d, Default::default()), 100);
+
+            assert!(sc.draw_mask_art(&mut group, &mut left, live_members, Some(output), &|_| ()));
+
+            assert_eq!(left < 100, drawn, "{left} objects left, blend {blends}, clipped at {x}, live members {live_members}");
         }
     }
 
