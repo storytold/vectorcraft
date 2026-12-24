@@ -146,6 +146,26 @@ fn the_dashes_of_a_scaled_pattern_scale_with_it() {
     }
 }
 
+/// Type drawn at twice its size and written as outlines strokes them with dashes twice as long, as
+/// its strokes are twice as wide.
+#[test]
+fn the_dashes_of_enlarged_type_scale_with_its_outlines() {
+    let mut style = vectorcraft_doc::CharStyle { size: 18.0, stroke: red(), stroke_width: 1.0, ..Default::default() };
+    style.stroke_dash = Some(Dash { pattern: vec![3.0, 2.0], offset: 1.0, align_corners: false });
+    let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "I", style);
+    t.xf = Affine::translate((10.0, 60.0)) * Affine::scale(2.0);
+    let mut d = Document::new(80.0, 80.0);
+    let layer = d.layers[0].id;
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.insert(Some(layer), usize::MAX, n).unwrap();
+    let options = LegacyAiOptions { outline_text: true, ..Default::default() };
+    let back = crate::import(&export_legacy_ai(&d, &options).unwrap().bytes).unwrap().document;
+    let mut strokes = vec![];
+    back.walk(|n| strokes.extend(n.appearance.stroke().map(|s| (s.width, s.dash.clone()))));
+    let scaled = Dash { pattern: vec![6.0, 4.0], offset: 2.0, align_corners: false };
+    assert_eq!(strokes, [(2.0, Some(scaled))]);
+}
+
 /// A freeform gradient in a tile has the pixels its size on the page asks for, across and down:
 /// a 10 pt square is placed 40 × 2.5 pt large at 72 ppi.
 #[test]
