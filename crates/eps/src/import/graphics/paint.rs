@@ -124,7 +124,8 @@ impl Interp<'_> {
     pub(super) fn set_comps(&mut self, comps: Vec<f64>) -> Res {
         let space = self.g.space.clone();
         self.g.mesh = None;
-        self.g.paint = self.paint_of(&space, &comps)?;
+        let paint = self.paint_of(&space, &comps)?;
+        self.g.set_paint(paint);
         self.g.comps = comps;
         Ok(())
     }
@@ -219,7 +220,8 @@ impl Interp<'_> {
             None => None,
         };
         self.g.mesh = None;
-        self.g.paint = self.pattern_paint(&d, under)?;
+        let paint = self.pattern_paint(&d, under)?;
+        self.g.set_paint(paint);
         Ok(())
     }
 
@@ -323,7 +325,7 @@ impl Interp<'_> {
         }
         let art = self.draw_apart(Rect::new(x0, y0, x1, y1).abs(), |it| {
             if let Some(p) = paint {
-                it.g.paint = p;
+                it.g.set_paint(p);
             }
             it.push(Obj::Dict(d.clone()))?;
             it.call(proc)

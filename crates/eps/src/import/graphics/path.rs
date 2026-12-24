@@ -30,10 +30,8 @@ impl Interp<'_> {
         if self.saved.len() >= MAX_GSAVE {
             return Err(PsError::Limit("too many saved graphics states"));
         }
-        // The copy saved counts what its paint takes for as long as it is there.
-        let paint = super::paint_bytes(&self.g.paint);
-        self.spend_bytes(paint)?;
-        self.g.live = super::Live::new(paint);
+        // The copy saved counts what its paint takes for as long as it is there (`GState::live`).
+        self.spend_bytes(super::paint_bytes(&self.g.paint))?;
         self.alloc(std::mem::size_of_val(self.g.path.elements()))?;
         self.saved.push(GState { save: None, ..self.g.clone() });
         Ok(())

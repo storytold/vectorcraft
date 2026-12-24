@@ -103,6 +103,8 @@ const MAX_READONLY: usize = 1 << 16;
 /// saved paths. The strings, arrays and dictionaries a program holds at one time have a limit of
 /// their own, as large ([`max_live`]).
 const MAX_MEMORY: usize = 1 << 30;
+/// About how many bytes a name takes besides its text.
+const NAME_BYTES: usize = 32;
 
 pub(crate) struct Interp<'a> {
     /// The list of the arrays and dictionaries made since this started ([`super::obj::track`]).
@@ -110,6 +112,9 @@ pub(crate) struct Interp<'a> {
     /// The bytes of the strings, arrays and dictionaries alive on this thread when this started
     /// ([`super::obj::live_bytes`]).
     live_before: usize,
+    /// The bytes of the names the scanner made that the program can keep ([`Interp::count_name`]). A
+    /// name isn't counted where it is held, so these stay counted when it is dropped.
+    names_scanned: super::obj::Live,
     /// The program's own file, one object whatever number of times `currentfile` gives it.
     pub own_file: Rc<RefCell<Stream>>,
     pub lex: Lexer<'a>,
@@ -305,6 +310,7 @@ impl<'a> Interp<'a> {
         Self {
             made,
             live_before,
+            names_scanned: super::obj::Live::default(),
             own_file: Rc::new(RefCell::new(Stream::Current)),
             lex: Lexer::new(src),
             running: vec![],
@@ -756,9 +762,30 @@ impl<'a> Interp<'a> {
         r
     }
 
+    /// Count a name the scanner made and the program can keep: one text can run again and again, and
+    /// each run makes its names anew. They don't count by [`Self::alloc`], which refuses every byte
+    /// once an image left out has used up the memory, while the program goes on.
+    pub fn count_name(&mut self, name: &str) -> Res {
+        self.names_scanned.grow(name.len().saturating_add(NAME_BYTES));
+        self.spend_bytes(name.len())
+    }
+
+    /// [`Self::count_name`] for scanned object `o`, or for the names in the procedure it is.
+    fn count_names(&mut self, o: &Obj, depth: usize) -> Res {
+        match o {
+            // It runs and isn't kept, so a long program can have any number of them. `token`, which
+            // gives it to the program, counts it.
+            Obj::Exec(_) if depth == 0 => Ok(()),
+            Obj::Name(name) | Obj::Exec(name) => self.count_name(name),
+            Obj::Array { items, .. } if depth < MAX_DEPTH as usize => items.borrow().iter().try_for_each(|i| self.count_names(i, depth + 1)),
+            _ => Ok(()),
+        }
+    }
+
     /// An object as the scanner gives it: with `immediate`, its `//name`s replaced by their
     /// values (down through procedures), as they are when read.
     pub fn scanned(&mut self, o: Obj, immediate: bool) -> Res<Obj> {
+        self.count_names(&o, 0)?;
         // Every scan builds a fresh string or procedure, so a loop that rescans one text is charged
         // for each copy it keeps, not only for the text.
         self.charge_scanned(&o, 0)?;

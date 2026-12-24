@@ -1116,6 +1116,9 @@ impl Interp<'_> {
                     }
                 }
                 t.runs = runs;
+                // The run they replace no longer counts.
+                self.unalloc(copied);
+                kept_bytes -= copied;
                 t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
             }
             if lead != Vec2::ZERO {

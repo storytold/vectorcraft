@@ -225,6 +225,10 @@ impl Interp<'_> {
             }
             _ => return ps_err("typecheck", "token"),
         }
+        // An executable name is given to the program here instead of being run.
+        if let Some(Obj::Exec(name)) = self.stack.last().cloned() {
+            self.count_name(&name)?;
+        }
         self.push(Obj::Bool(true))
     }
 
