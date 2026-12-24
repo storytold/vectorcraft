@@ -192,11 +192,26 @@ fn a_mark_without_an_advance_stays_with_its_line() {
 /// otherwise be drawn on all.
 #[test]
 fn outlined_glyphs_stroked_differently_stay_apart() {
-    // Stroked (`1 Tr`) at the same width, one glyph solid and the next dashed.
-    let alike = page_with(|id| format!("1 Tr 2 w {} Tj {} Tj {} Tj", id(KA), id(SIGN_I), id(KA)), "", &[], None);
-    let apart = page_with(|id| format!("1 Tr 2 w {} Tj [3 2] 0 d {} Tj [] 0 d {} Tj", id(KA), id(SIGN_I), id(KA)), "", &[], None);
+    // Stroked (`1 Tr`) at the same width: a Ka and its sign solid, a Ka dashed and a Ka solid.
+    let alike = page_with(|id| format!("1 Tr 2 w {} Tj {} Tj {} Tj {} Tj", id(KA), id(SIGN_I), id(KA), id(KA)), "", &[], None);
+    let apart = page_with(|id| format!("1 Tr 2 w {} Tj {} Tj [3 2] 0 d {} Tj [] 0 d {} Tj", id(KA), id(SIGN_I), id(KA), id(KA)), "", &[], None);
     assert_eq!(outlines(&open(&alike).document), 1, "drawn alike: one path");
     assert_eq!(outlines(&open(&apart).document), 3, "solid, dashed, solid: a path each");
+}
+
+/// A sign dashed apart from the solid Ka on each side is a run of its own, which type does not
+/// move in front of the Ka before it: the three glyphs stay type, the dash on the sign.
+#[test]
+fn a_sign_dashed_apart_from_its_letters_stays_type() {
+    let report = open(&page_with(|id| format!("1 Tr 2 w {} Tj [3 2] 0 d {} Tj [] 0 d {} Tj", id(KA), id(SIGN_I), id(KA)), "", &[], None));
+    assert_eq!(outlines(&report.document), 0);
+    let mut runs = vec![];
+    report.document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            runs.push(t.runs.iter().map(|r| (r.text.clone(), r.style.stroke_dash.is_some())).collect::<Vec<_>>());
+        }
+    });
+    assert_eq!(runs, [[(KA.to_string(), false), (SIGN_I.to_string(), true), (KA.to_string(), false)]]);
 }
 
 /// Translucent glyphs the file fills one by one composite where they overlap, which one fill of
