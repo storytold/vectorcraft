@@ -9320,6 +9320,8 @@ already walks Image Trace. Short agent entry points:
   Enter or OK runs `imageTrace.presets.save` (with the panel's settings for a new preset, with `newName` for a rename),
   and Escape or Cancel saves nothing. A built-in preset's name, `Custom` or another saved preset's name shows a message
   under the field and keeps it open. Its Delete (a saved preset) runs `imageTrace.presets.delete`.
+  In the open preset list, the row menu of a saved preset renames or deletes it with the same commands; a refused name
+  shows in the status bar, and both items are disabled for a built-in preset.
   `ui.tracingPresetsDialog {selected?}` opens Edit › Tracing Presets…: the built-in presets in brackets (read-only)
   and the saved ones, with the selected preset's settings. Its New… (from the selected preset) and Edit… (a saved
   preset) open an editor with the Image Trace panel's settings; OK saves with `imageTrace.presets.save` and Cancel saves
@@ -15796,14 +15798,34 @@ lands on:
   this off: whichever of the two is nearer happens, measured to where the art meets the other art before it slides
   along it or goes to a crossing or a midpoint there, and it lines up when both are as near. Lined up on one axis alone,
   it also slides along the other onto the other art. With Shift it slides along the drag's own line until they meet,
-  unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up as described and its art
-  does not land. A selection grabbed by an anchor or by its edge lands that point, with this on or off. The contents of
-  an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the selection. A guide
-  object that Lock Guides deselects during the drag stays behind and does not count either. The
-  search is limited, so in very dense art the selection may land on the nearest contact found by then, not the nearest
-  of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
+  unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up as described and its
+  anchors and edges do not land; its outline still lands tangent with `snapMovedTangent` on. A selection grabbed by an
+  anchor or by its edge lands that point, with this on or off, unless `snapMovedTangent` lands the outline instead. The
+  contents of an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the
+  selection. A guide object that Lock Guides deselects during the drag stays behind and does not count either until
+  the guides are unlocked, nor do the selected guide objects once one of them is deleted, hidden or locked. The search is limited, so in very dense art the selection may land on the nearest contact
+  found by then, not the nearest of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
   `moving` option on, its art does not land and the move snaps to the grid (with `forceSnapToGrid` off, only near a
-  grid line) or to whole pixels instead. A value other than `true` or `false` (a boolean or that string) is refused.
+  grid line) or to whole pixels instead, with Shift on one axis alone, as it stays on its line. A value other than
+  `true` or `false` (a boolean or that string) is refused.
+- `snapMovedTangent` (Snap Moved Objects Tangent to Paths, on by default; also in the Snapping menu): with Smart Guides
+  and `snapTangent` on, a selection moved by dragging (as for `snapMovedNearest`) lands where its outline is tangent to
+  another path within `snappingTolerance`: a curve against a curve, from outside or inside, or a curve against a
+  straight segment. It may be grabbed inside, by an anchor or by its edge, however far from where the outlines touch.
+  Where it can touch in two places at once within `snappingTolerance`, it does, even when touching in one is nearer. Each
+  touch shows a line along the tangent (with `alignmentGuides` on) and the label "tangent" (with `anchorPathLabels` on). Going back with `snapToLastLocation` comes first. A
+  grabbed point that comes near an anchor, corner or center, or that lands where paths or ruler guides cross or in the
+  middle of a segment, stays there. When the bounds or a ruler guide line up as near or nearer, the selection lines up;
+  in line on one axis alone, it also slides along the other until it touches. Where lining up on both axes also makes it
+  touch, as with two circles side by side, it goes there even when another touch is nearer or the point of the edge it
+  is held by is near a path. A grabbed anchor that lands elsewhere on a path stays there when that is as near or
+  nearer; a point of the edge does not. With `snapMovedNearest` on, an anchor of the selection landing on an anchor nearer than lining up comes before touching, and its other landings
+  come after. With Shift the selection slides along the drag's own line until it touches in one place. No slide goes along
+  a straight side to the end of a rounded corner or of the side: it only lines up there. An Alt copy also lands tangent to
+  the original. Straight edges against straight segments, images, type and the contents of an envelope do not count. The
+  search is limited, as for `snapMovedNearest`. With `false` the outline does not land tangent. With View › Snap to Grid
+  or Snap to Pixel the move snaps as described for `snapMovedNearest`. A value other than `true` or `false` (a boolean or
+  that string) is refused.
 - `snapActiveArtboardOnly` (Snap Only to the Active Artboard, off by default): moved, resized and drawn points
   snap only to art whose bounds touch the view's active artboard (`ViewInfo.artboard`; on its edge counts), and of
   the artboards only to that one, with Smart Guides and with View › Snap to Point alike. Ruler guides, the grid and pixels still snap, the path
@@ -21004,7 +21026,8 @@ Asian comma and full stop as hanging punctuation and the Bunri-Kinshi pairs; Non
 Type › Kinsoku Shori Settings… opens a dialog on the document's sets: Kinsoku Set picks one, New adds a set based on
 the choice in Based on (Hard, Soft, None or a set of the dialog), Delete takes the one picked out, the four fields edit
 its categories (inseparable sequences separated by spaces), and Unicode with Add puts the character of a code point
-(`U+3001` or `3001`) into Cannot Start Line, Cannot End Line or Hanging Punctuation. Nothing changes until OK, which
+(`U+3001` or `3001`) into Cannot Start Line, Cannot End Line or Hanging Punctuation. In the open Kinsoku Set list, the
+row menu of a set renames or deletes it; the set picked stays picked when another one is deleted. Nothing changes until OK, which
 runs `type.kinsokuSets.set`; a refused set keeps the dialog open. The Paragraph panel's Kinsoku Set lists the custom
 sets after None, Hard and Soft, and its last entry opens the dialog. Importing and exporting sets is not available.
 The help page:
@@ -21346,7 +21369,10 @@ per 100%. Switching the display unit preserves the stored percentages, and Q edi
 and retain their validated ranges. `ui.dialog.set` accepts `units` as `percent` or `q`; this affects the dialog only. New adds a
 font based on the one picked, Delete takes it out, Load… adds the fonts of a file, Replace… takes the fonts of a file in
 place of the dialog's and Save… writes the one picked. Custom shows the font's custom character sets: Character Set picks
-one, New adds a set based on the one picked, Delete takes it out, and Rename renames it. Character › Direct Entry adds the characters typed, and Character ›
+one, New adds a set based on the one picked, Delete takes it out, and Rename renames it. In the open Composite Font and
+Character Set lists, the row menu of a font or set renames or deletes it; the one picked stays picked when another one is deleted. New
+and Rename refuse the name of an installed font (in any case) for a composite font, and a notice names that font; a name
+that one of the document's composite fonts had when the dialog opened stays allowed. Character › Direct Entry adds the characters typed, and Character ›
 Unicode adds the characters of hexadecimal codes (`3042`, `U+3042`, several separated by spaces or commas); Add skips
 characters the set already lists. Delete takes the character picked out of the set. Show Sample (Hide Sample when it
 shows) draws the font picked in a line of sample text, with the first character of each custom set added, and a button
