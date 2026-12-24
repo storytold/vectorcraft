@@ -1090,6 +1090,30 @@ fn a_clip_round_two_artboards_of_an_ai_file_brings_each_object_in_once() {
     assert_eq!((drawn, document_clips(&d)), (2, vec![((25.0, 30.0), 1)]));
     let gap = d.artboards[1].rect.x0 - d.artboards[0].rect.x1;
     assert!(gap < 100.0, "{gap}");
+    // So does art in two clips to one open path.
+    let open = "-5 -5 m 305 -5 l 305 105 l -5 105 l W n";
+    let art = format!("q {open} {open} {art} Q");
+    let d = open_trimmed(&[ai_page(&art), ai_page(&format!("1 0 0 1 -200 0 cm {art}"))], &[], "");
+    let mut drawn = 0;
+    d.walk(|n| drawn += usize::from(matches!(n.kind, NodeKind::Path { clipping: false, .. })));
+    assert_eq!((drawn, document_clips(&d)), (2, vec![((25.0, 30.0), 1)]));
+}
+
+/// Two clips to one open path round the page hold an unpainted path only when nothing is drawn in
+/// them: text after the inner clip, before the outer one ends, is art of the outer one.
+#[test]
+fn text_after_the_inner_of_two_open_clips_to_the_page_leaves_no_unpainted_path() {
+    let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let open = "0 0 m 100 0 l 100 100 l 0 100 l W n";
+    let unpainted = |drawn: &str| {
+        let page = PdfPage { resources: resources.into(), ..ai_page(&format!("q {open} q {open} Q {drawn} Q 1 0 0 rg 20 20 10 10 re f")) };
+        let d = open_trimmed(&[page], &[], "");
+        let mut found = 0;
+        d.walk(|n| found += usize::from(matches!(n.kind, NodeKind::Path { clipping: false, .. }) && n.appearance.items.is_empty()));
+        found
+    };
+    assert_eq!(unpainted(""), 1, "nothing drawn in the clips");
+    assert_eq!(unpainted("BT /F1 10 Tf 10 50 Td (Hi) Tj ET"), 0, "text drawn between the ends of the clips");
 }
 
 /// A shape past the artboard filled with a gradient keeps its size on each of several artboards:

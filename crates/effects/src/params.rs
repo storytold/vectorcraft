@@ -345,9 +345,11 @@ pub(crate) fn check_returned_effects() {
 /// effect without a `precision` gets the precision it evaluates with, scaled. Values are scaled
 /// as stored, out of range or not, so a scale and its inverse restore them; evaluation applies
 /// each effect's range. For Mosaic Tiles and Patchwork, `_scaled` stores how far past their ranges
-/// this takes the sizes they draw, and evaluation goes as far.
+/// this takes the sizes they draw, and evaluation goes as far. The raster effects stored on a
+/// Transform effect scale too ([`crate::raster::pin_transforms`]).
 pub fn scale_effect(e: &mut Effect, s: f64) {
     let Some(info) = catalog_index().get(e.id.as_str()) else { return };
+    crate::raster::scale_stored(e, s);
     let merged = merged_params(&e.id, &e.params);
     let relative = util::flag(&merged, "relative", false);
     let mut keys: Vec<&str> = info.lengths.keys(relative).collect();
@@ -387,7 +389,9 @@ pub fn is_geometry(id: &str) -> bool {
         && id != CROP_MARKS
         && id != crate::addons::halftone::HALFTONE
         && !is_three_d(id)
-        && (catalog_index().contains_key(id) || vectorcraft_plugins::effect::plugin_id(id).is_some())
+        && (catalog_index().contains_key(id)
+            || vectorcraft_plugins::effect::plugin_id(id).is_some()
+            || vectorcraft_doc::open_fills::is_part_effect(id))
 }
 
 /// Does this effect reshape geometry without supplying painted result pieces of its own?
