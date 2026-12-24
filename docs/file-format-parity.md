@@ -113,7 +113,10 @@ private editing data. VectorCraft:
 
 - **Reads** the PDF page (vectors, text, images, colour, transparency, layers via optional content) and the
   *structure* of the editing data (below). Opens Illustrator EPS the same way through its own PostScript
-  Level 3 interpreter. A `.ai` in PostScript form (versions 3 to 8, and what Rhino and other CAD apps
+  Level 3 interpreter. The transparency of an RGB document on a CMYK page is compared with the page blended in
+  screen colors and in inks, and the layers are used when they draw as the page in either. The document stays in
+  RGB: when only the inks match, it can look different from the page, and a note gives the share that does.
+  A `.ai` in PostScript form (versions 3 to 8, and what Rhino and other CAD apps
   write) is its own editing data: it opens through the layers its program has, compared with its page
   when the program runs, from the layers alone when it names its prolog without including it (#1027), and with its art on one
   layer when it has no layers (Illustrator 3, and image editors' exported paths: storytold/photocraft#6036).
