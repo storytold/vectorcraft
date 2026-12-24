@@ -58,11 +58,12 @@ fn codes_of_symbol_fonts_are_in_the_private_use_area() {
         r#"<w:font w:name="Letters"><w:charset w:val="00"/></w:font><w:font w:name="Bare"/><w:font><w:charset w:val="02"/></w:font>"#,
         r#"<w:font w:name="Named"><w:charset w:val="02" w:characterSet="iso-8859-1"/></w:font>"#,
     ));
-    let codes = [("Marks", "20"), ("MARKS", "00FF"), ("Marks", "0100"), ("Marks", "F041"), ("Symbol", "61")];
+    let marked = [("Marks", "20"), ("MARKS", "00FF"), ("Marks", "0100"), ("Marks", "F041")];
+    let known = [("Symbol", "61"), ("Wingdings", "62"), ("Wingdings 2", "50"), ("Wingdings 3", "70"), ("Webdings", "63")];
     let plain = [("Letters", "61"), ("Bare", "62"), ("Named", "63"), ("Unlisted", "64"), ("Letters", "F065")];
-    let inside: String = codes.iter().chain(&plain).map(|(font, char)| sym(font, char)).collect();
+    let inside: String = marked.iter().chain(&known).chain(&plain).map(|(font, char)| sym(font, char)).collect();
     let (t, warnings) = placed(&run(&inside), &[("word/fontTable.xml", table.as_bytes())]);
-    assert_eq!(t.plain_text(), "\u{F020}\u{F0FF}\u{100}\u{F041}\u{F061}abcd\u{F065}");
+    assert_eq!(t.plain_text(), "\u{F020}\u{F0FF}\u{100}\u{F041}\u{F061}\u{F062}\u{F050}\u{F070}\u{F063}abcd\u{F065}");
     assert!(warnings.is_empty(), "{warnings:?}");
 }
 

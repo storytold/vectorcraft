@@ -17418,13 +17418,13 @@ each. List definitions past 16 MiB of them are ignored, and a marker is cut to 2
 `format: "docx"`.
 
 A symbol character of a Word document (`w:sym`), the mark of a note included, places as its character in the font it
-names, without all caps and small caps. In Symbol, Wingdings, Webdings and any font the file's font table marks as a
-symbol font, the codes 0x20 to 0xFF place as U+F020 to U+F0FF. The type keeps that font and character when the font
-isn't installed or doesn't have the character (`text.missingFonts` lists fonts that aren't available). The number of a
-list paragraph whose line starts with a character at U+F000 to U+F0FF, or with any text in Symbol, Wingdings or
-Webdings, is text. A symbol without a font, or whose code isn't one to four hexadecimal digits or is a control character
-or half of a surrogate pair, is left out, and `warnings` says so; it also says when the font table was needed and can't
-be read. These rules are VectorCraft's own.
+names, without all caps and small caps. In Symbol, Wingdings, Wingdings 2, Wingdings 3, Webdings and any font the file's
+font table marks as a symbol font, the codes 0x20 to 0xFF place as U+F020 to U+F0FF. The type keeps that font and
+character when the font isn't installed or doesn't have the character (`text.missingFonts` lists fonts that aren't
+available). The number of a list paragraph whose line starts with a character at U+F000 to U+F0FF, or with any text in
+Symbol, Wingdings, Wingdings 2, Wingdings 3 or Webdings, is text. A symbol without a font, or whose code isn't one to
+four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so; it
+also says when the font table was needed and can't be read. These rules are VectorCraft's own.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
