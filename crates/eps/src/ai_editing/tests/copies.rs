@@ -944,8 +944,8 @@ fn copies_that_fit_stay_when_the_document_is_baked_again() {
 }
 
 /// The copies that a layer's effect makes don't need room for those of its template sublayer, which
-/// aren't written: they are written when they fit alone. The warning stays, as the art of the template
-/// sublayer is then placed as without copies.
+/// aren't written: they are written when they fit alone. The art of the template sublayer is then
+/// where it is without copies, not moved with the farthest copy, so the warning stays.
 #[test]
 fn copies_of_a_layer_need_no_room_for_its_template_sublayer() {
     // GUARDS: copies that didn't fit with those of the template sublayer were left out for good, and
@@ -965,6 +965,11 @@ fn copies_of_a_layer_need_no_room_for_its_template_sublayer() {
     assert_eq!(drawn_within(&doc_of(1), room), (whole, true));
     assert_eq!(drawn_within(&doc_of(1), room - 1), (plain, true));
     assert_eq!(drawn_within(&doc_of(3), room), (whole + 2 * plain, true));
+    let back = with_copied_anchors(room, || read_back(&doc_of(1)));
+    let (_, kept) = printed_boxes(&back.layers[0]);
+    let [notes] = kept.as_slice() else { panic!("{} layers that don't print", kept.len()) };
+    let held: Vec<_> = notes.children().unwrap().iter().flat_map(|c| printed_boxes(c).0).collect();
+    assert_eq!(held, [[6000, 4000, 8000, 6000]], "the template's art");
 }
 
 /// The art of a symbol instance with an effect of its own counts once for each copy, whether its own
