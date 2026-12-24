@@ -461,7 +461,8 @@ mod tests {
         let around = PathData::new([rect(0.0, 0.0, 9000.0, 9000.0), hole].into_iter().flat_map(|p| p.subpaths).collect());
         let (left, right) = (rect(4040.0, 4040.0, 4050.0, 4050.0), rect(4050.0, 4040.0, 4060.0, 4050.0));
         let mut areas = Areas::new([(&left, 0), (&right, 0), (&around, 0)].into_iter(), 1, INSIDE);
-        assert!(areas.extended(0, &left, &mut 20_000).is_some());
+        let wide = areas.extended(0, &left, &mut 20_000).unwrap();
+        assert!(holds(&wide, 4050.5, 4045.0) && !holds(&wide, 4039.5, 4045.0), "{wide:?}");
     }
 
     /// A simple region that a detailed one left too little work to look at is looked at again for the
