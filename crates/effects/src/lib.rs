@@ -121,7 +121,6 @@ pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
     validate_revolve, validate_revolve_in,
 };
-pub use solids::MAX_THREE_D_MEMBERS;
 pub use solids::rendered::{rendered_warning, three_d_bounds_art_in};
 pub use solids::{
     BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, GRAPHICS, GraphicFrame, INFLATE, MATERIAL, MAX_GRAPHICS, MappedGraphic,
@@ -134,8 +133,8 @@ pub use solids::{
     validate_three_d_in, validate_three_d_params, view_options, with_graphic, with_symbol_renamed,
 };
 pub use solids::{
-    GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, SymbolArt, appearance_graphic_symbols, exports_three_d, graphic_fitting_scale,
-    graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol, shown_graphic_symbols,
+    GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, MAX_THREE_D_MEMBERS, SymbolArt, appearance_graphic_symbols, exports_three_d,
+    graphic_fitting_scale, graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol, shown_graphic_symbols,
 };
 pub use solids::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MapSurface, SurfaceKind, SurfaceMap, map_surfaces_at,

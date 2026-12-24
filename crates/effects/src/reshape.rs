@@ -2115,13 +2115,13 @@ pub(crate) fn symbol_art_with(paint_doc: Option<&Document>, art: &Node, outline:
 
 /// The art that `n`, a live object inside the art being evaluated, draws with the effects of its
 /// own, as [`reshape`] gives it on its own: its geometry effects applied, and its remaining effects
-/// but Pathfinder, which only a group or layer draws, on the group of that art. A live object with a
-/// 3D effect keeps all of them in order on the group, as a group with one does
-/// ([`crate::group::members_as_drawn`]), except a placed document, which draws flat, so its 3D effects
-/// are left out ([`builds_solid`]). An Intertwine without a 3D effect takes no geometry effects of its
-/// own, so they are left out. The art keeps the Knockout Group of `n` ([`live_knockout`]). Type in the
-/// art stays type unless geometry effects, a 3D effect or a distorted Repeater reshape it. `None` when
-/// `n` has no visible effect. With `reserve`, live art is charged while it is generated, and what outlining
+/// but Pathfinder, which only a group or layer draws, on the group of that art. A live object
+/// with a 3D effect keeps all of them in order on the group, as a group with one does
+/// ([`crate::group::members_as_drawn`]); a placed document draws flat, so its 3D effects are
+/// left out ([`builds_solid`]). An Intertwine with no 3D effect takes no geometry effects; they are left
+/// out. The art keeps the Knockout Group of `n` ([`live_knockout`]). Type in the art stays type
+/// unless geometry effects, a 3D effect or a distorted Repeater reshape it. `None` when `n` has no
+/// visible effect. With `reserve`, live art is charged while it is generated, and what outlining
 /// type and the effects add to it once `n`'s art is made; a refusal gives an empty group. The other
 /// arguments are those of [`resolved`].
 fn live_member_art(

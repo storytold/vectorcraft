@@ -431,9 +431,6 @@ solids are ([Groups](#groups)), turned about one shared axis.
   draws no solid. A clipping group inside another keeps what both clips show. A clip that shows none of the art
   leaves nothing to build, and the effect is refused.
 - A blend builds from its key objects and its steps, each in its own paint, in their order.
-- An envelope builds from its bent art, and a repeat (grid, radial, mirror or Repeater) from its copies, cut to the
-  boundary of a clipped Repeater. Expanding either leaves the effect on a group of that art, a clipping group for a
-  clipped Repeater, which draws the same solid. Releasing either leaves the effect on a group of the source art, so the solid is that of the source.
 - An Intertwine builds from its members and from the parts of members raised over others, each cut to its raised area.
   Expanding it leaves the effect on a group of that art, which draws the same solids.
 - A gradient mesh builds one solid from each flat-colored piece that expanding it makes: each patch is cut into 8 by 8
@@ -441,6 +438,9 @@ solids are ([Groups](#groups)), turned about one shared axis.
   pieces that meet without overlapping, so the group draws the same solids. A mesh of more than 4,096 pieces
   is refused, and so is the group it expands into. When expanded, its pieces, and those of a mesh without a 3D effect,
   reach under their neighbors. These are VectorCraft's own rules.
+- An envelope builds from its bent art, and a repeat (grid, radial, mirror or Repeater) from its copies, cut to the
+  boundary of a clipped Repeater. Expanding either leaves the effect on a group of that art, a clipping group for a
+  clipped Repeater, which draws the same solid. Releasing either leaves the effect on a group of the source art, so the solid is that of the source.
 - A symbol instance builds from its symbol's art where the instance places it. Redefining the symbol reshapes the
   solid. An instance of a symbol that is not in the document, a symbol that holds an instance of itself, or art
   nested more than 64 levels deep is refused.
