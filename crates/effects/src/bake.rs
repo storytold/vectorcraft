@@ -1350,6 +1350,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
             let clipping = clipping || (clips && i == 0);
             if !matches!(c.kind, NodeKind::Text(_)) {
                 if has_pathfinder(c) || has_own_paint(c) || !geometry_effects(c).is_empty() {
+                    let _later = crate::reshape::later_effects_of(c);
                     outline_nested_text(Some(d), Arc::make_mut(c), clipping);
                 } else if c.children().is_some() {
                     keep(d, Arc::make_mut(c), moves, clipping, kept);
@@ -1388,6 +1389,8 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     if !text {
         return None;
     }
+    // The members' raster effects then follow the Transform effects of `n` as well.
+    let later = crate::raster::LaterGroups::enter(n);
     let mut m = crate::reshape::evaluated(Some(d), n);
     let mut kept = false;
     keep(d, &mut m, &moves, false, &mut kept);
@@ -1396,6 +1399,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     }
     // The members' own effects run first, as on the canvas.
     crate::group::members_as_drawn(Some(d), &mut m);
+    drop(later);
     reshape_leaves(&mut m, &fx, &n.appearance.effects, Some(d));
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
@@ -1614,12 +1618,23 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
 /// requires complete outlines ([`try_live_outlines`](crate::try_live_outlines)), a stroke too
 /// complex to outline completely is reported as that evaluation's failure.
 pub fn bake_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(crate::geometry::live_outline_region(path, rule, st))), false).ok().flatten()
+    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(Some(crate::geometry::live_outline_region(path, rule, st)))), false).ok().flatten()
+}
+
+/// [`bake_appearance`] for art that effects then reshape, move or copy: a stroke with a gradient
+/// along or across it stays a stroke, as effects do not reshape the gradient meshes that
+/// [`bake_appearance`] makes of it, and so does one at 0% opacity, which does not draw.
+pub(crate) fn bake_appearance_for_effects(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let outline: OutlineStroke = |path, rule, st| {
+        let keep = st.path_gradient().is_some() || st.opacity <= 0.0;
+        Ok((!keep).then(|| crate::geometry::live_outline_region(path, rule, st)))
+    };
+    bake_appearance_as(doc, n, Some(outline), false).ok().flatten()
 }
 
 /// [`bake_appearance`] with an error if a stroke it outlines is too complex to outline completely.
 pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<Node>, TooComplex> {
-    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(try_outline_region), false))?
+    crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(|path, rule, st| try_outline_region(path, rule, st).map(Some)), false))?
 }
 
 /// [`bake_appearance`] for the glyph outlines of type in an envelope with Distort Appearance:
@@ -1638,7 +1653,8 @@ pub fn bake_whole_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
     bake_appearance_as(doc, n, None, true).ok().flatten()
 }
 
-type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<PathData, TooComplex>;
+/// The filled outline of a stroke along a path; `None` for a stroke that stays a stroke.
+type OutlineStroke = fn(&PathData, FillRule, &StrokeLayer) -> Result<Option<PathData>, TooComplex>;
 
 /// Bake path appearance using `outline` for unbrushed strokes, or preserve the strokes if it is `None`.
 /// With `weightless`, the strokes of no weight whose effects can draw stay ([`crate::draws_effects`]).
@@ -1690,7 +1706,10 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         clear_item_effects(&mut it, ctx.seed);
         pieces.push(match (&it, outline) {
             (AppearanceItem::Stroke(st), Some(outline)) if st.brush.is_none() => {
-                let outline = outline(&ig, rule, st)?;
+                let Some(outline) = outline(&ig, rule, st)? else {
+                    pieces.push(piece(ig, rule, it));
+                    continue;
+                };
                 match st.path_gradient() {
                     // A gradient along or across the stroke: its gradient meshes clipped to the outline.
                     Some(g) => match bake_gradient_stroke(n.id, &ig, rule, st, &g.gradient, outline) {
@@ -1707,7 +1726,11 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
                             effects,
                             ..FillLayer::new(st.paint.stroke_as_fill())
                         };
-                        piece(outline, FillRule::NonZero, AppearanceItem::Fill(fill))
+                        let mut stroke = piece(outline, FillRule::NonZero, AppearanceItem::Fill(fill));
+                        if crate::reshape::marks_strokes() {
+                            Arc::make_mut(&mut stroke).extras_mut().outlined_text_stroke = true;
+                        }
+                        stroke
                     }
                 }
             }
