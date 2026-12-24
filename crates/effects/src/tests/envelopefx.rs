@@ -140,12 +140,47 @@ fn an_effect_on_a_group_keeps_a_symbol_bent_by_an_envelope_in_it() {
     let mut inner = squeezed(instance, bending());
     let NodeKind::Envelope { kind, .. } = &mut inner.kind else { panic!("an envelope") };
     **kind = EnvelopeKind::Warp { style: "arc".into(), bend: 60.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
-    let mut group = Node::group(NodeId(103), vec![Arc::new(inner)]);
     let art = |group: &Node| expand_live_deep(Some(&doc), &squeezed(group.clone(), bending()));
-    let plain = art(&group);
-    assert_eq!(painted(&plain).len(), 2, "the fill and the outlined stroke");
-    group.appearance.effects.push(fx("distort.transform", json!({})));
-    assert_moved(&art(&group), &plain, 0.0, "a default Transform effect on the group");
+    let with_effect = |group: &Node| {
+        let mut group = group.clone();
+        group.appearance.effects.push(fx("distort.transform", json!({})));
+        art(&group)
+    };
+    let repeat = Node::new(NodeId(112), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(inner.clone())], 2.0, 2.0)));
+    for (what, member) in [("an envelope", inner.clone()), ("an envelope in a repeat", repeat)] {
+        let group = Node::group(NodeId(103), vec![Arc::new(member)]);
+        let plain = art(&group);
+        assert!(painted(&plain).len() >= 2, "{what}: the fill and the outlined stroke");
+        assert_moved(&with_effect(&group), &plain, 0.0, what);
+    }
+
+    // So does the one in the opacity mask of a member.
+    let mut masked = stroked();
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(inner.clone(), true)));
+    let group = Node::group(NodeId(103), vec![Arc::new(masked)]);
+    let mask_of = |art: &Node| {
+        let mut mask = None;
+        art.walk(&mut |c| mask = mask.take().or_else(|| c.extras().mask.as_ref().map(|m| Arc::clone(&m.art))));
+        mask.expect("the member's mask")
+    };
+    assert_moved(&mask_of(&with_effect(&group)), &mask_of(&art(&group)), 0.0, "an envelope in a mask");
+
+    // And the one in a group that also has a fill of its own.
+    let black = |art: &Node| {
+        let mut bounds = None;
+        art.walk(&mut |c| {
+            if c.appearance.fill().is_some_and(|f| f.paint == Paint::solid(Color::BLACK)) {
+                bounds = bounds.or_else(|| c.geometric_bounds());
+            }
+        });
+        bounds.expect("the symbol's fill")
+    };
+    let mut group = Node::group(NodeId(103), vec![Arc::new(inner)]);
+    let plain = black(&art(&group));
+    group.appearance.items.push(AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)))));
+    let filled = black(&with_effect(&group));
+    let edges = [filled.x0 - plain.x0, filled.x1 - plain.x1, filled.y0 - plain.y0, filled.y1 - plain.y1];
+    assert!(edges.iter().all(|e| e.abs() < 1e-3), "a group with its own fill: {filled:?} and {plain:?}");
 }
 
 /// A live object in an envelope draws with the effects it draws with outside one: no 3D effect but

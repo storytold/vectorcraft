@@ -332,39 +332,51 @@ fn expanded_member(n: &Node, hooks: Hooks) -> Node {
     group
 }
 
-/// The ids of the groups marked as type's glyph outlines in `n` and in the art of the symbols, from
-/// `symbols`, whose instances it holds (`stored`), and of the type there (`live`). `seen` has the
-/// names of the symbols already looked into.
-fn outline_marks<'a>(
-    n: &'a Node,
-    symbols: Option<&'a crate::Document>,
-    seen: &mut HashSet<&'a str>,
+/// The ids of the groups marked as type's glyph outlines in `n`, in the art of the symbols, from
+/// `symbols`, whose instances it holds and in the art of its placed documents (`stored`), and of
+/// the type there (`live`). `seen` has what was already looked into: the names of the symbols, each
+/// with its document's address, and the keys of the placed documents, with 0.
+fn outline_marks(
+    n: &Node,
+    symbols: Option<&crate::Document>,
+    seen: &mut HashSet<(usize, String)>,
     (stored, live): (&mut HashSet<NodeId>, &mut HashSet<NodeId>),
 ) {
-    let mut placed: Vec<String> = vec![];
+    let (mut instances, mut placed) = (vec![], vec![]);
     crate::swatches::walk_with_masks(n, &mut |c| match &c.kind {
         NodeKind::Text(_) => {
             live.insert(c.id);
         }
-        NodeKind::SymbolInstance { symbol, .. } => placed.push(symbol.clone()),
+        NodeKind::SymbolInstance { symbol, .. } => instances.push(symbol.clone()),
+        NodeKind::PlacedDocument(p) => placed.push(p.clone()),
         _ if c.extras().type_outlines => {
             stored.insert(c.id);
         }
         _ => {}
     });
-    for name in placed {
-        if let Some(symbol) = symbols.and_then(|doc| doc.symbols.iter().find(|s| s.name == name))
-            && seen.insert(&symbol.name)
+    if let Some(doc) = symbols {
+        let address = std::ptr::from_ref(doc) as usize;
+        for name in instances {
+            if let Some(symbol) = doc.symbols.iter().find(|s| s.name == name)
+                && seen.insert((address, name))
+            {
+                outline_marks(&symbol.art, symbols, seen, (&mut *stored, &mut *live));
+            }
+        }
+    }
+    for p in placed {
+        if let (Some(read), _) = p.art_read(symbols)
+            && seen.insert((0, p.key.clone()))
         {
-            outline_marks(&symbol.art, symbols, seen, (&mut *stored, &mut *live));
+            outline_marks(&read.art, Some(&read.doc), seen, (&mut *stored, &mut *live));
         }
     }
 }
 
 /// Take the mark of type's glyph outlines ([`crate::NodeExtras::type_outlines`]) off the groups in
 /// `art`, made of group, layer or symbol instance `n`, whose ids marked groups in `n` have, or in
-/// the art of the symbols it shows: an earlier Expand made those of type. The outlines that making
-/// `art` gave live type keep theirs.
+/// the art of the symbols and placed documents it shows: an earlier Expand made those of type. The
+/// outlines that making `art` gave live type keep theirs.
 fn unmark_stored_outlines(n: &Node, symbols: Option<&crate::Document>, art: &mut Node) {
     fn unmark(art: &mut Node, stored: &HashSet<NodeId>) {
         if art.extras().type_outlines && stored.contains(&art.id) {
@@ -481,7 +493,13 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             }
         }
         // Its art is plain, so it warps at this depth.
-        NodeKind::PlacedDocument(_) => return w.map_generated(&expanded_member(n, w.hooks), before),
+        NodeKind::PlacedDocument(_) => {
+            let mut art = expanded_member(n, w.hooks);
+            if w.type_outlines {
+                unmark_stored_outlines(n, w.hooks.symbols, &mut art);
+            }
+            return w.map_generated(&art, before);
+        }
         _ => {}
     }
     map_plain_node(n, w)

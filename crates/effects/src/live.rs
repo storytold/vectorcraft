@@ -77,6 +77,37 @@ pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
     separate_clipping_text_paint(n, true)
 }
 
+/// [`outline_object`], with the art of a symbol instance rebased to `origin`.
+fn outline_rebased(doc: Option<&Document>, n: &Node, origin: Vec2) -> Option<Node> {
+    let mut placed = outline_object(doc, n)?;
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        rebase_materialized_art(&mut placed, origin);
+    }
+    Some(placed)
+}
+
+thread_local! {
+    /// The origin that the art of symbol instances is rebased to while the appearance of a group or
+    /// layer is baked ([`Mounted`]).
+    static ORIGIN: std::cell::Cell<Vec2> = const { std::cell::Cell::new(Vec2::ZERO) };
+}
+
+/// Until it is dropped, the live members of a group or layer being baked rebase the art of symbol
+/// instances to the origin given to [`Self::enter`]. It holds the origin that applied before.
+struct Mounted(Vec2);
+
+impl Mounted {
+    fn enter(origin: Vec2) -> Self {
+        Self(ORIGIN.replace(origin))
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        ORIGIN.set(self.0);
+    }
+}
+
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
 /// document, symbol instances and pattern tiles stay as they are).
 fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
@@ -87,15 +118,12 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
 fn with_hooks_for<R>(doc: Option<&Document>, origin: Vec2, visible_only: bool, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
-    let outline = |n: &Node| {
-        let mut placed = outline_object(doc, n)?;
-        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-            rebase_materialized_art(&mut placed, origin);
-        }
-        Some(placed)
-    };
+    let outline = |n: &Node| outline_rebased(doc, n, origin);
     let tiles = |name: &str, xf: Affine, region: Rect| doc?.pattern(name)?.instances_in_for_warp(xf, region);
-    let container = |n: &Node| bake_container_appearance(doc, n, visible_only);
+    let container = |n: &Node| {
+        let _origin = Mounted::enter(origin);
+        bake_container_appearance(doc, n, visible_only)
+    };
     let appearance = |n: &Node| bake_appearance(doc, n).or_else(|| container(n));
     let type_appearance = |n: &Node| bake_type_appearance(doc, n).or_else(|| container(n));
     f(Hooks {
@@ -234,10 +262,43 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
     with_drawing_hooks(doc, |h| live::expand_deep_hooks(n, h))
 }
 
-/// [`expand_live_deep`], leaving the objects that do not draw as they are with `visible_only`
-/// ([`Hooks::visible_appearance_only`]).
+/// [`expand_live_deep`] for a live member of a group or layer being baked, leaving the objects that
+/// do not draw as they are with `visible_only` ([`Hooks::visible_appearance_only`]). A stroke at 0%
+/// opacity stays a stroke, and one too complex to outline in art that does not draw is not reported
+/// ([`crate::HiddenArt`]).
 pub(crate) fn expand_live_deep_showing(doc: Option<&Document>, n: &Node, visible_only: bool) -> Node {
-    with_hooks_for(doc, Vec2::ZERO, visible_only, |h| live::expand_deep_hooks(n, h))
+    let container = |n: &Node| bake_container_appearance(doc, n, visible_only);
+    let appearance = |n: &Node| crate::HiddenArt::bake(|| crate::bake::bake_appearance_showing(doc, n).or_else(|| container(n)));
+    let type_appearance = |n: &Node| crate::HiddenArt::bake(|| bake_type_appearance(doc, n).or_else(|| container(n)));
+    with_hooks_for(doc, ORIGIN.get(), visible_only, |h| {
+        let hooks = Hooks {
+            appearance: Some(&appearance),
+            type_appearance: Some(&type_appearance),
+            enter_hidden: Some(&|| Box::new(crate::HiddenArt::enter())),
+            ..h
+        };
+        live::expand_deep_hooks(n, hooks)
+    })
+}
+
+/// [`expand_live_deep_showing`] in a group or layer that takes the shapes of its members
+/// ([`crate::reshape::PathShapes`]): symbol instances become their art and bend, and strokes stay
+/// strokes on the bent paths.
+pub(crate) fn expand_live_deep_as_shapes(doc: Option<&Document>, n: &Node, visible_only: bool) -> Node {
+    let origin = ORIGIN.get();
+    let outline = |n: &Node| outline_rebased(doc, n, origin);
+    with_distort_hooks(doc, None, |h| {
+        let hooks = Hooks {
+            outline: Some(&outline),
+            outline_clip: Some(&clipping_text_runs),
+            separate_clip: Some(&separate_type_paint),
+            enter_member: Some(&crate::reshape::enter_member),
+            visible_appearance_only: visible_only,
+            symbols: doc,
+            ..h
+        };
+        live::expand_deep_hooks(n, hooks)
+    })
 }
 
 /// Evaluate live objects for a writer that draws mounted placements rebased to `origin`.

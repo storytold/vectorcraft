@@ -617,7 +617,7 @@ fn row_member_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
 /// [`Hooks::enter_member`] for `n`: [`later_effects_of`], and while the live objects in a group or
 /// layer that takes the shapes of its members are evaluated, envelopes give the shapes of their
 /// paths ([`PathShapes`]).
-fn enter_member(n: &Node) -> Option<Box<dyn std::any::Any>> {
+pub(crate) fn enter_member(n: &Node) -> Option<Box<dyn std::any::Any>> {
     let (later, shapes) = (later_effects_of(n), PathShapes::for_members_of(n));
     (later.is_some() || shapes.is_some()).then(|| Box::new((later, shapes)) as Box<dyn std::any::Any>)
 }
@@ -2158,11 +2158,13 @@ fn live_member_art(
 
 /// Group or layer `n`, whose geometry effects an envelope bends with its art
 /// ([`crate::bake_container_appearance`]), with these live objects among its members, at any depth
-/// of its groups and layers outside clipping paths, as the art they draw with their own effects:
-/// - each envelope, whose art also bends the symbol instances in it and its strokes with a gradient
-///   along or across them, as [`crate::expand_live_deep`] gives it. Envelopes in a group that takes
-///   the shapes of its members ([`PathShapes`]) stay as they are, and all of them do while strokes
-///   are marked ([`MarkedStrokes`]).
+/// of its groups and layers outside clipping paths, and in the opacity masks that move with those,
+/// as the art they draw with their own effects:
+/// - each envelope, and each live object that holds one, other than a distorted Repeater. The
+///   envelope's art also bends the symbol instances in it and its strokes with a gradient along or
+///   across them, as [`crate::expand_live_deep`] gives it. In a group that takes the shapes of its
+///   members ([`PathShapes`]) only the symbol instances become art, and all of them stay as they are
+///   while strokes are marked ([`MarkedStrokes`]).
 /// - without `visible_only`, each hidden live object with visible effects of its own, still hidden.
 ///   The effects of `n` can then reshape it and leave its raster effects on it.
 ///
@@ -2182,8 +2184,20 @@ pub(crate) fn container_members_as_art(doc: Option<&Document>, n: &Node, visible
             CONTAINERS.set(self.0);
         }
     }
+    /// Is `n` a live object with an envelope whose art is made here?
+    fn bends(n: &Node) -> bool {
+        if !vectorcraft_doc::live::is_live(n) || marks_strokes() || matches!(&n.kind, NodeKind::Repeat(r) if r.distorted()) {
+            return false;
+        }
+        let (mut envelope, mut instance) = (false, false);
+        n.walk(&mut |c| {
+            envelope |= matches!(c.kind, NodeKind::Envelope { .. });
+            instance |= matches!(c.kind, NodeKind::SymbolInstance { .. });
+        });
+        envelope && (instance || !PathShapes::on())
+    }
     fn gives_art(n: &Node, visible_only: bool) -> bool {
-        if matches!(n.kind, NodeKind::Envelope { .. }) && !PathShapes::on() && !marks_strokes() {
+        if bends(n) {
             return n.visible || !visible_only;
         }
         !visible_only && !n.visible && vectorcraft_doc::live::is_live(n) && n.appearance.effects.iter().any(|e| e.visible)
@@ -2203,7 +2217,14 @@ pub(crate) fn container_members_as_art(doc: Option<&Document>, n: &Node, visible
         for c in n.children_mut().into_iter().flatten().skip(clip) {
             let _hidden = c.draws_nothing().then(crate::HiddenArt::enter);
             if gives_art(c, visible_only) {
-                let drawn = matches!(c.kind, NodeKind::Envelope { .. }).then(|| crate::live::expand_live_deep_showing(doc, c, visible_only));
+                let drawn = bends(c).then(|| {
+                    let _entered = enter_member(c);
+                    if PathShapes::on() {
+                        crate::live::expand_live_deep_as_shapes(doc, c, visible_only)
+                    } else {
+                        crate::live::expand_live_deep_showing(doc, c, visible_only)
+                    }
+                });
                 if let Some(art) = art_with_own_effects(doc, doc, c, drawn.as_ref(), &outline_text, (nodes, &[], None)) {
                     *c = Arc::new(Node { visible: c.visible, ..art });
                 }
@@ -2213,13 +2234,26 @@ pub(crate) fn container_members_as_art(doc: Option<&Document>, n: &Node, visible
         }
     }
     let running = CONTAINERS.get();
-    if running >= MAX_CONTAINERS || !holds_any(n, visible_only) {
+    let masked = !marks_strokes() && has_moving_mask(n, MaskScope::default(), false, 0, None);
+    if running >= MAX_CONTAINERS || !(masked || holds_any(n, visible_only)) {
         return None;
     }
     CONTAINERS.set(running + 1);
     let _running = Running(running);
+    let nodes = SymbolNodes::default();
     let mut out = n.clone();
-    expand(doc, &mut out, visible_only, &SymbolNodes::default());
+    expand(doc, &mut out, visible_only, &nodes);
+    if masked {
+        let outlined = |art: &Node| {
+            // The art is itself a member that can be an envelope.
+            let mut held = Node::group(NodeId(0), vec![Arc::new(art.clone())]);
+            if holds_any(&held, visible_only) {
+                expand(doc, &mut held, visible_only, &nodes);
+            }
+            held.children().and_then(|c| c.first()).map_or_else(|| art.clone(), |c| (**c).clone())
+        };
+        outline_moving_masks(&mut out, MaskScope::default(), false, 0, None, &outlined);
+    }
     Some(out)
 }
 
