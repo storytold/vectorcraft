@@ -22,6 +22,12 @@ pub fn install(ctx: &egui::Context, app: &mut VectorcraftApp) -> Option<NativeMe
     mac::install(ctx, &mac_layout(&stated(app), &options()).bar)
 }
 
+/// Build the initial laid-out Linux desktop menu bar for the Linux global menu backend.
+pub fn initial_linux_bar(ctx: &egui::Context, app: &mut VectorcraftApp) -> MenuBar {
+    refresh(app, ctx);
+    craft::menu::desktop_layout(&stated(app), craft::menu::Target::Linux, &options()).bar
+}
+
 /// Once per frame, before the UI: take what the native menu reported and run the clicks.
 pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let gate = gate(app, ctx);
@@ -63,7 +69,14 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(mut menu) = app.services.native_menu.take() else { return };
     let read = || {
         refresh(app, ctx);
-        mac_layout(&stated(app), &options)
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            craft::menu::desktop_layout(&stated(app), craft::menu::Target::Linux, &options)
+        }
+        #[cfg(not(all(target_os = "linux", not(test))))]
+        {
+            mac_layout(&stated(app), &options)
+        }
     };
     for c in menu.sync_with(&state, read) {
         log::info!("menu: {} is {} on macOS and {} in VectorCraft, which keeps it", c.shortcut.portable(), c.system, c.command.id);

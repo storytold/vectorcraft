@@ -119,6 +119,8 @@ craft = { workspace = true, features = ["wayland", "tablet-egui", "tablet-waylan
 # Asks the Wayland compositor which GPU it draws with (linux-dmabuf feedback, src/compositor_gpu.rs),
 # so Automatic draws on that one. Both are already in the build through winit.
 wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-scanner = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
 # The display's color profile over D-Bus (src/display_profile.rs). MIT, already in the build through
