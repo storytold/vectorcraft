@@ -1869,6 +1869,77 @@ fn images_are_flate_with_masked_pixels_at_level_3_and_run_length_at_level_2() {
     assert!(l2.warnings.iter().any(|w| w.contains("written white at PostScript Level 2")), "{:?}", l2.warnings);
 }
 
+/// An image marked pixelated is written with `Interpolate false`, one that isn't without the entry,
+/// though both place the same pixels; opening the file again marks the same one. So are images
+/// colorized by an ink, one drawing for each ink of an overprinting color included.
+#[test]
+fn a_pixelated_image_comes_back_pixelated_from_eps() {
+    let marks = |d: &Document, level: Level| {
+        let ps = page_of(d, &EpsOptions { level, ..opts(d) });
+        let back = import(&export(d, &EpsOptions { level, ..opts(d) }, None, None).unwrap().bytes).unwrap();
+        let mut marks = vec![];
+        back.document.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                marks.push(n.extras().pixelated);
+            }
+        });
+        (ps.matches("/Interpolate false").count(), ps.matches("/Interpolate").count(), marks)
+    };
+    let tints = overprinting_colorized_doc(vec![0, 128, 255], Color::cmyk(0.4, 1.0, 0.0, 0.0), true);
+    for (what, mut d, inks) in [
+        ("image", png_doc(), 1),
+        ("stencil", colorized_doc(vec![0, 255, 0], Some(Paint::solid(Color::rgb8(255, 0, 0)))), 1),
+        ("tints of two inks", tints, 2),
+    ] {
+        // A second placement of the image, marked, over the first.
+        let first = d.layers[0].children().unwrap()[0].clone();
+        let mut second = (*first).clone();
+        second.id = d.alloc_id();
+        second.extras_mut().pixelated = true;
+        d.insert(d.default_layer(), 1, second).unwrap();
+        for level in [Level::Two, Level::Three] {
+            // Overprinting tints are one image an ink at Level 2, one image of both at Level 3.
+            let drawn = if level == Level::Two { inks } else { 1 };
+            let (hard, any, marks) = marks(&d, level);
+            assert_eq!((hard, any), (drawn, drawn), "{what}, {level:?}");
+            assert_eq!(marks, [vec![false; drawn], vec![true; drawn]].concat(), "{what}, {level:?}");
+        }
+    }
+}
+
+/// An image is written with its own pixels and marking whatever its key is: two images, one of them
+/// marked pixelated, are never taken for one another.
+#[test]
+fn an_image_key_never_stands_for_another_image_marked_pixelated() {
+    for key in ["\u{0}pixelated\u{0}pic", "pixelatedpic", "pic\u{0}pixelated"] {
+        let mut d = png_doc();
+        let other = image_doc(&image::RgbaImage::from_pixel(4, 2, image::Rgba([200, 0, 0, 255])), 10.0);
+        let first = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(first).unwrap().extras_mut().pixelated = true;
+        d.images.insert(key.into(), other.images["pic"].clone());
+        let mut second = (*other.layers[0].children().unwrap()[0]).clone();
+        second.id = d.alloc_id();
+        let NodeKind::Image(im) = &mut second.kind else { panic!("an image") };
+        im.key = key.into();
+        d.insert(d.default_layer(), 1, second).unwrap();
+        for level in Level::ALL {
+            let o = EpsOptions { level, ..opts(&d) };
+            let (_, encodes) = crate::scene::Scene::new(&d, &o).run_counting_encodes();
+            assert_eq!(encodes, 2, "{key:?}, {level:?}");
+            let back = import(&export(&d, &o, None, None).unwrap().bytes).unwrap().document;
+            let mut drawn = vec![];
+            back.walk(|n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    let px = image::load_from_memory(&back.images[&im.key].bytes).unwrap().to_rgba8();
+                    drawn.push((n.extras().pixelated, px.get_pixel(0, 0)[0] > px.get_pixel(0, 0)[1]));
+                }
+            });
+            // The green image is marked, the red one over it isn't.
+            assert_eq!(drawn, [(true, false), (false, true)], "{key:?}, {level:?}");
+        }
+    }
+}
+
 /// Run-length data decoded up to its end marker.
 fn unpack(data: &[u8]) -> Vec<u8> {
     let mut out = vec![];

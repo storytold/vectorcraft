@@ -211,8 +211,8 @@ pub(crate) enum Obj {
         stream: Rc<RefCell<Stream>>,
         exec: bool,
     },
-    /// What `save` gives `restore`: the number of the `save`.
-    Save(usize),
+    /// What `save` gives `restore`: the number of the `save`, shared by its copies.
+    Save(Rc<u64>),
     /// A graphics state object (`gstate`, `currentgstate`).
     GState(Rc<GState>),
 }

@@ -1,9 +1,14 @@
-use super::state::{GState, Space, Table, process, tiling_hash};
+use super::state::{GState, Space, Table, Tiling, Warned, process, tiling_hash};
 use super::{
     Affine, Arc, CURVES_CUT, Color, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet, Interp, Key,
     LIMIT, MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj, Paint, PatternDef,
     Point, PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between, ps_err,
 };
+
+/// Most placements a pattern is drawn for so that its images have hard pixels where they are coarse.
+/// Set at yet another size, it keeps the swatch drawn nearest that size: a cell with many images set
+/// at a thousand sizes would otherwise use up the memory and operations a program may take.
+const MAX_PLACEMENTS: usize = 16;
 
 #[cfg(test)]
 thread_local! {
@@ -268,28 +273,120 @@ impl Interp<'_> {
         let proc = get("PaintProc").ok_or(PsError::Ps("undefined", "PaintProc".into()))?;
         let key = proc.items().cloned().ok_or(PsError::Ps("typecheck", "PaintProc".into()))?;
         let hash = tiling_hash(&key, tile, under.as_ref());
+        // Images in the cell are measured as this use of the pattern draws them. When no swatch of
+        // the pattern has the same ones drawn with hard pixels, it gets another swatch.
+        let around = self.out.cell;
+        let cell = around * m;
+        // Another swatch of the pattern, the one drawn nearest this size, how many placements the
+        // pattern is listed for, and how many images the lookup measured.
+        let (mut other, mut nearest, mut listed, mut measured) = (None, f64::INFINITY, 0usize, 0u64);
         let made = self.out.tilings.get(&hash).and_then(|list| {
-            list.iter().find(|(p, t, u, _)| {
+            list.iter().find(|t| {
                 #[cfg(test)]
                 TILINGS_COMPARED.set(TILINGS_COMPARED.get().saturating_add(1));
-                p.same(&key) && *t == tile && *u == under
+                if !(t.proc.same(&key) && t.tile == tile && t.under == under) {
+                    return false;
+                }
+                measured = measured.saturating_add(t.images.sizes.len() as u64);
+                listed += 1;
+                let apart = (t.cell.determinant() / cell.determinant()).abs().ln().abs();
+                if other.is_none() || apart < nearest {
+                    (other, nearest) = (Some(*t), apart);
+                }
+                t.same_pixels(cell)
             })
         });
-        if let Some((.., name)) = made {
-            return Ok(Paint::Pattern { pattern: name.clone(), xf });
+        let deepest = self.out.apart >= MAX_APART;
+        let keep = |t: &Tiling| (t.name.clone(), t.images.clone(), t.cost);
+        // Nested too deep to draw another, listed for as many placements as it can be, or too
+        // costly to draw again, the pattern keeps that swatch.
+        let costly = |t: &&Tiling| self.out.half_drawn() || !self.affords(t.cost);
+        let made = made.or(other.filter(|t| deepest || listed >= MAX_PLACEMENTS || costly(t))).map(keep);
+        let other = other.map(keep);
+        self.spend(measured)?;
+        if let Some((name, images, _)) = made {
+            self.out.images.add(&images, m);
+            return Ok(Paint::Pattern { pattern: name, xf });
         }
-        if self.out.apart >= MAX_APART {
+        if deepest {
             self.out.warn(NESTED_PATTERNS);
             return Ok(Paint::solid(Color::gray(0.5)));
         }
+        // Drawn again, the cell leaves the stacks as they were: a pattern with one swatch runs its
+        // `PaintProc` only once.
+        let stacks = if other.is_some() {
+            self.spend_bytes(self.stack.len() + self.dicts.len())?;
+            Some((self.stack.clone(), self.dicts.clone()))
+        } else {
+            None
+        };
+        let (depth, before) = (self.depth, self.used());
+        let peak_around = std::mem::replace(&mut self.peak, before.0);
         let paint = under.clone();
+        self.out.cell = cell;
+        let images_around = std::mem::take(&mut self.out.images);
+        let warned_around = self.out.swap_warnings(Warned::default());
+        // Drawn again, the cell may cost more than it did before: it leaves the program half of
+        // what it may use.
+        let sparing = self.sparing;
+        self.sparing |= other.is_some();
+        let (saves, mark) = (self.open_saves(), self.out.mark());
+        // Nor does it restore a `save` the program made before it.
+        let kept_saves = self.kept_saves;
+        if other.is_some() {
+            self.kept_saves = saves;
+        }
         let art = self.draw_apart(Rect::new(x0, y0, x1, y1).abs(), |it| {
             if let Some(p) = paint {
                 it.g.paint = p;
             }
             it.push(Obj::Dict(d.clone()))?;
             it.call(proc)
-        })?;
+        });
+        (self.sparing, self.kept_saves) = (sparing, kept_saves);
+        self.out.cell = around;
+        let images = std::mem::replace(&mut self.out.images, images_around);
+        let warned = self.out.swap_warnings(warned_around);
+        // Drawing the cell takes the most memory it had at one time, not only what it still has.
+        let drawn = (self.peak.saturating_sub(before.0), self.used().1.saturating_sub(before.1));
+        self.peak = self.peak.max(peak_around);
+        if let Some((name, first, cost)) = other {
+            // A `PaintProc` that draws once only (it reads a file that is at or near its end now,
+            // say), reaches a limit or ends the page leaves the pattern the swatch it has. So does
+            // one that would leave the file less than half of the art it may draw.
+            let failed = match &art {
+                Ok(art) => art.is_empty() || !images.as_whole_as(&first) || self.out.half_drawn(),
+                Err(_) => true,
+            };
+            if let Some((stack, dicts)) = stacks {
+                (self.stack, self.dicts) = (stack, dicts);
+            }
+            if failed {
+                if art.is_err() {
+                    self.depth = depth;
+                    self.fault = None;
+                }
+                // After one that reached a limit no pattern is drawn again: `affords` is false.
+                if matches!(art, Err(PsError::Limit(_))) {
+                    self.spend_half();
+                }
+                // What the cell changed since a `save` it left open goes with its art.
+                self.undo_saves(saves);
+                self.out.take_back(mark, &warned);
+                self.out.images.add(&first, m);
+                // The next use at this size finds the swatch without drawing the cell.
+                let kept = Tiling { proc: key, tile, under, cell, images: first, cost, name: name.clone() };
+                self.out.list_tiling(hash, kept);
+                return Ok(Paint::Pattern { pattern: name, xf });
+            }
+            // A `save` the cell left open went from the stack with the rest of what it left there.
+            self.forget_saves(saves);
+            // The colors of the cell count once toward the document's color mode.
+            self.out.count_colors_once(mark);
+        }
+        self.out.add_warnings(&warned);
+        let art = art?;
+        self.out.images.add(&images, m);
         if art.is_empty() {
             return Ok(Paint::None);
         }
@@ -298,10 +395,11 @@ impl Interp<'_> {
         let name = format!("Pattern {}", self.out.doc.patterns.len() + 1);
         let mut def = PatternDef::new(&name, art);
         def.tile = tile;
-        self.out.doc.patterns.push(def);
+        self.out.add_pattern(def, mark, &warned);
         // A cell with a NaN corner equals no cell, so the lookup above could never find it.
         if !tile.is_nan() {
-            self.out.tilings.entry(hash).or_insert_with(|| Vec::with_capacity(1)).push((key, tile, under, name.clone()));
+            let made = Tiling { proc: key, tile, under, cell, images, cost: drawn, name: name.clone() };
+            self.out.list_tiling(hash, made);
         }
         Ok(Paint::Pattern { pattern: name, xf })
     }

@@ -656,8 +656,8 @@ impl Interp<'_> {
     /// program's data with Flate or LZW last among its filters (and no predictor): the filters
     /// before it are decoded as usual, and it decodes into the rows read alone, dropping the
     /// others as it goes. `None` (nothing read) for other data, or rows read that would still be
-    /// more than the reader holds.
-    fn read_rows(&mut self, s: &Spec, row: usize, step: usize) -> Res<Option<Vec<u8>>> {
+    /// more than the reader holds. `held` is the bytes counted for them, also when it fails.
+    fn read_rows(&mut self, s: &Spec, row: usize, step: usize, held: &mut usize) -> Res<Option<Vec<u8>>> {
         let ([Source::File(f)], oh) = (s.sources.as_slice(), s.h.div_ceil(step)) else { return Ok(None) };
         let (chain, from) = match &*f.borrow() {
             Stream::Pending { chain, from } => (chain.clone(), from.clone()),
@@ -669,6 +669,7 @@ impl Interp<'_> {
         }
         let Some(kept) = row.checked_mul(oh).filter(|k| *k <= max_data()) else { return Ok(None) };
         self.alloc(kept)?;
+        *held = kept;
         // The compressed data: what the filters before the last one decode, or the file itself.
         let compressed = if head.is_empty() {
             None
@@ -729,13 +730,14 @@ impl Interp<'_> {
         self.spend_bytes(seen)?;
         used?;
         *f.borrow_mut() = Stream::Buf { data: vec![], pos: 0, rgb: None };
-        rows.resize(kept, 0);
+        self.pad(&mut rows, kept);
         Ok(Some(rows))
     }
 
     /// Leave out image `s` (too large to read), skipping its data: `None`, the image it gives.
     fn leave_out(&mut self, s: &Spec) -> Res<Option<Pixels>> {
         self.out.warn(TOO_LARGE);
+        self.out.leave_out();
         let n = if s.stencil.is_some() { 1 } else { s.space.n() };
         let per_source = if s.sources.len() > 1 { 1 } else { n };
         let bytes = (s.w.saturating_mul(per_source).saturating_mul(usize::from(s.bpc))).div_ceil(8).saturating_mul(s.h);
@@ -751,7 +753,7 @@ impl Interp<'_> {
     /// `n` bytes of image data from `src` (zeros past its end).
     fn source_bytes(&mut self, src: &Source, n: usize) -> Res<Vec<u8>> {
         let mut v = self.read_sources(std::slice::from_ref(src), n, n)?.pop().unwrap_or_default();
-        v.resize(n, 0);
+        self.pad(&mut v, n);
         Ok(v)
     }
 
@@ -765,6 +767,12 @@ impl Interp<'_> {
             self.unalloc(n);
         }
         read
+    }
+
+    /// Fill image data `v` up to `n` bytes with zeros, and note how many its source didn't have.
+    fn pad(&mut self, v: &mut Vec<u8>, n: usize) {
+        self.out.miss(n.saturating_sub(v.len()));
+        v.resize(n, 0);
     }
 
     /// Up to `n` bytes from each of `sources`, read in turn as an image reads several data sources
@@ -933,7 +941,14 @@ impl Interp<'_> {
         let decoded = self.decode_image(image);
         self.unalloc(charged.1);
         let decoded = match decoded {
-            Ok(Some(img)) => self.decode_image(stencil).map(|m| Some((img, m))),
+            Ok(Some(img)) => match self.decode_image(stencil) {
+                Ok(m) => Ok(Some((img, m))),
+                Err(e) => {
+                    // The image goes with its mask: its pixels stop counting too.
+                    self.unalloc(img.rgba.len() + img.inks.as_ref().map_or(0, Vec::len));
+                    Err(e)
+                }
+            },
             // The mask's own data (`InterleaveType` 3) is skipped with the image's.
             Ok(None) => self.leave_out(&stencil).map(|_| None),
             Err(e) => Err(e),
@@ -942,6 +957,19 @@ impl Interp<'_> {
         let Some((mut img, m)) = decoded? else { return Ok(None) };
         let Some(m) = m else { return Ok(Some(img)) };
         let (w, h, mw, mh) = (img.w as usize, img.h as usize, m.w as usize, m.h as usize);
+        // The mask covers the image's area with its own samples.
+        img.mask_reduced = Affine::scale_non_uniform(w as f64 / mw.max(1) as f64, h as f64 / mh.max(1) as f64) * m.reduced;
+        img.mask_interpolate = m.interpolate;
+        // The mask's pixels stop counting: the image keeps only what they make of its own, or the
+        // alpha of a finer one. (A CMYK JPEG as the mask's data has ink amounts too.)
+        let mask_bytes = m.rgba.len() + m.inks.as_ref().map_or(0, Vec::len);
+        // A finer mask keeps its own resolution, as an image's soft mask does in PDF import.
+        if mw > w || mh > h {
+            let alpha: Vec<u8> = m.rgba.iter().step_by(4).map(|v| if *v < 128 { 255 } else { 0 }).collect();
+            self.unalloc(mask_bytes - alpha.len());
+            img.fine_mask = Some((alpha, m.w, m.h));
+            return Ok(Some(img));
+        }
         for (i, px) in img.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i % w, i / w);
             // The mask's pixel over this one (in 64 bits: rows times rows overflow 32).
@@ -952,6 +980,7 @@ impl Interp<'_> {
                 *a = 0;
             }
         }
+        self.unalloc(mask_bytes);
         Ok(Some(img))
     }
 
@@ -971,6 +1000,7 @@ impl Interp<'_> {
             return Err(PsError::Limit("decoded data is too large"));
         }
         self.out.warn(TOO_LARGE);
+        self.out.leave_out();
         self.skip_data(std::slice::from_ref(src), total)?;
         Ok(true)
     }
@@ -1017,7 +1047,8 @@ impl Interp<'_> {
             .flatten();
         // An image mask paints its 0 bits with Decode [0 1], its 1 bits with [1 0].
         let stencil = mask.then(|| decode.first().is_some_and(|v| *v > 0.5));
-        Ok(Spec { w, h, bpc, space, decode, matrix, sources, mask_color, stencil })
+        let interpolate = get("Interpolate").and_then(|o| if let Obj::Bool(on) = o { Some(on) } else { None });
+        Ok(Spec { w, h, bpc, space, decode, matrix, sources, mask_color, stencil, interpolate })
     }
 
     /// The operand forms: `w h bpc matrix src image`, `w h polarity matrix src imagemask`, and
@@ -1046,7 +1077,7 @@ impl Interp<'_> {
         let size = |v: i64| usize::try_from(v).ok().filter(|v| (1..=65_535).contains(v)).ok_or(PsError::Ps("rangecheck", "image".into()));
         let h = size(self.pop_int()?)?;
         let w = size(self.pop_int()?)?;
-        Ok(Spec { w, h, bpc, space, decode: vec![], matrix, sources, mask_color: None, stencil })
+        Ok(Spec { w, h, bpc, space, decode: vec![], matrix, sources, mask_color: None, stencil, interpolate: None })
     }
 
     /// Decode the filters image source `f` waits to run. `false` when the decoded data is past
@@ -1071,8 +1102,17 @@ impl Interp<'_> {
     }
 
     /// The image's pixels, straight RGBA, rows from the first one read, and a CMYK image's ink
-    /// amounts.
+    /// amounts. Only the pixels it gives still count against the memory the program may use.
     fn decode_image(&mut self, s: Spec) -> Res<Option<Pixels>> {
+        let mut held = 0;
+        let img = self.decode_holding(s, &mut held);
+        self.unalloc(held);
+        img
+    }
+
+    /// [`Self::decode_image`], with the bytes counted for buffers that are dropped when it returns,
+    /// also when it fails, in `held`.
+    fn decode_holding(&mut self, s: Spec, held: &mut usize) -> Res<Option<Pixels>> {
         if !DEPTHS.contains(&s.bpc) {
             return ps_err("rangecheck", "BitsPerComponent");
         }
@@ -1084,11 +1124,14 @@ impl Interp<'_> {
         let bpc = usize::from(s.bpc);
         // A reduced image compressed last with Flate or LZW keeps only the rows it reads, as they
         // are decoded: its whole data can be more than the reader holds.
-        let streamed = match if step > 1 { self.read_rows(&s, (s.w * n * bpc).div_ceil(8), step) } else { Ok(None) } {
+        let streamed = match if step > 1 { self.read_rows(&s, (s.w * n * bpc).div_ceil(8), step, held) } else { Ok(None) } {
             Ok(rows) => rows,
             Err(PsError::Limit(_)) => return self.leave_out(&s),
             Err(e) => return Err(e),
         };
+        if streamed.is_none() {
+            self.unalloc(std::mem::take(held));
+        }
         for src in s.sources.iter().filter(|_| streamed.is_none()) {
             // Decoded data past the cap: a reduced image is left out (its data skipped) rather
             // than failing the file, as an image too large to read at all is.
@@ -1143,9 +1186,10 @@ impl Interp<'_> {
                 };
                 let plane_bytes = plane.saturating_mul(sources.len());
                 self.alloc(plane_bytes)?;
+                *held = plane_bytes;
                 let mut planes = self.read_sources(sources, row * s.h, if multi { row } else { row * s.h })?;
                 for p in &mut planes {
-                    p.resize(row * s.h, 0);
+                    self.pad(p, row * s.h);
                 }
                 (planes, plane_bytes)
             }
@@ -1154,6 +1198,7 @@ impl Interp<'_> {
         let paint = s.stencil.map(|_| self.g.paint.clone());
         let px_bytes = if paint.is_some() { 1 } else { 4 };
         self.alloc(ow * oh * px_bytes)?;
+        *held += ow * oh * px_bytes;
         if step > 1 {
             self.out.warn(REDUCED);
         }
@@ -1182,6 +1227,7 @@ impl Interp<'_> {
         // CMYK samples keep their ink amounts, as the Decode array reads them.
         let mut inks = if matches!(space, Space::Cmyk) && s.stencil.is_none() {
             self.alloc(ow * oh * 4)?;
+            *held += ow * oh * 4;
             Some(Vec::with_capacity(ow * oh * 4))
         } else {
             None
@@ -1227,11 +1273,24 @@ impl Interp<'_> {
                 rgba.extend([rgb[0], rgb[1], rgb[2], if masked { 0 } else { 255 }]);
             }
         }
-        drop(planes);
-        self.unalloc(plane_bytes);
+        // The pixels are the image's from here: they still count.
+        *held = plane_bytes;
         // The reduced samples cover the image's area: image space scaled to them.
-        let matrix = Affine::scale_non_uniform(ow as f64 / s.w as f64, oh as f64 / s.h as f64) * s.matrix;
-        Ok(Some(Pixels { w: ow as u32, h: oh as u32, rgba, inks, paint, matrix }))
+        let reduced = Affine::scale_non_uniform(ow as f64 / s.w as f64, oh as f64 / s.h as f64);
+        let (matrix, interpolate) = (reduced * s.matrix, s.interpolate);
+        Ok(Some(Pixels {
+            w: ow as u32,
+            h: oh as u32,
+            rgba,
+            inks,
+            paint,
+            matrix,
+            reduced,
+            mask_reduced: reduced,
+            fine_mask: None,
+            interpolate,
+            mask_interpolate: interpolate,
+        }))
     }
 
     /// One pixel's colour in `space` as display RGB.
@@ -1248,7 +1307,7 @@ impl Interp<'_> {
     }
 
     /// Place decoded pixels in user space (its unit square through the image matrix).
-    fn place_image(&mut self, img: Pixels) -> Res {
+    fn place_image(&mut self, mut img: Pixels) -> Res {
         let m = img.matrix;
         if m.determinant().abs() < 1e-12 {
             return Ok(());
@@ -1260,13 +1319,33 @@ impl Interp<'_> {
         if self.g.null {
             return Ok(());
         }
+        // A coarse image is drawn with hard pixels, and so is its mask, each by its own samples
+        // and `Interpolate`. A file VectorCraft wrote says `Interpolate false` for its pixelated
+        // images, whatever their size, and nothing for the others.
+        let (drawn, own) = (self.out.cell * xf, self.own_file);
+        let mut hard = |interpolate: Option<bool>, samples: Affine| match interpolate {
+            Some(true) => false,
+            Some(false) if own => true,
+            None if own => false,
+            _ => {
+                self.out.measure(xf * samples);
+                coarse(drawn * samples)
+            }
+        };
+        let (pixelated, mask_pixelated) = (hard(img.interpolate, img.reduced), hard(img.mask_interpolate, img.mask_reduced));
+        // An image keeps its transparent pixels in itself, unless it has no room for them (CMYK) or
+        // they are drawn otherwise than its colors: then they are its opacity mask, as a mask finer
+        // than the image is.
+        let apart = img.inks.is_some() || pixelated != mask_pixelated;
+        let alpha = img.fine_mask.take().or_else(|| apart.then(|| (alpha_of(&img.rgba), img.w, img.h)));
+        let mask = alpha.and_then(|(alpha, w, h)| {
+            let grid = Affine::scale_non_uniform(f64::from(img.w) / f64::from(w), f64::from(img.h) / f64::from(h));
+            self.alpha_mask(&alpha, w, h, xf * grid, mask_pixelated)
+        });
         // CMYK samples keep their ink amounts as a CMYK TIFF, as the PDF importer keeps an 8- or
-        // 16-bit CMYK image's samples, and transparent pixels (`MaskColor`, an ImageType 3 mask)
-        // become its opacity mask.
+        // 16-bit CMYK image's samples.
         if let Some(blob) = img.inks.and_then(|i| Inks::new(img.w, img.h, i)).and_then(|i| ImageBlob::cmyk_tiff(&i)) {
-            let alpha: Vec<u8> = img.rgba.iter().skip(3).step_by(4).copied().collect();
-            let mask = self.alpha_mask(&alpha, img.w, img.h, xf);
-            return self.add_image(blob, img.w, img.h, xf, mask);
+            return self.add_image(blob, img.w, img.h, xf, mask, pixelated);
         }
         if let Some(paint) = img.paint {
             // What it paints with a gradient or a pattern is its area, seen through the mask: all of
@@ -1291,7 +1370,7 @@ impl Interp<'_> {
             // spot color keeps its ink. The opacity mask of another paint is the same image in
             // white, so both show the same pixels.
             if !solid {
-                let mut art = self.image_node(ImageBlob::new("image/png", png), img.w, img.h, xf);
+                let mut art = self.image_node(ImageBlob::new("image/png", png), img.w, img.h, xf, pixelated);
                 art.id = self.out.doc.alloc_id();
                 art.extras_mut().colorize = Some(Box::new(Paint::solid(Color::WHITE)));
                 return self.fill_area(paint, area, Some(OpacityMask::new(art, true)));
@@ -1299,7 +1378,12 @@ impl Interp<'_> {
             // Not counted toward the document's color mode, as the PDF reader doesn't count
             // images: an image mask alone leaves it as the program's other art makes it.
             let overprint = self.g.overprint;
-            return self.add_colorized_image(ImageBlob::new("image/png", png), (img.w, img.h), xf, paint, overprint);
+            return self.add_colorized_image(ImageBlob::new("image/png", png), (img.w, img.h), xf, paint, overprint, pixelated);
+        }
+        if mask.is_some() {
+            for a in img.rgba.iter_mut().skip(3).step_by(4) {
+                *a = 255;
+            }
         }
         let Ok(rgba) =
             craft_image_codecs::Image::from_raw(img.w, img.h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, img.rgba)
@@ -1310,22 +1394,22 @@ impl Interp<'_> {
             self.out.warn("an image that couldn't be read was left out");
             return Ok(());
         };
-        self.add_image(ImageBlob::new("image/png", png), img.w, img.h, xf, None)
+        self.add_image(ImageBlob::new("image/png", png), img.w, img.h, xf, mask, pixelated)
     }
 
     /// Add image `blob` (`w` × `h` pixels, mapped into user space by `xf`) with `mask` as its
-    /// opacity mask.
-    fn add_image(&mut self, blob: ImageBlob, w: u32, h: u32, xf: Affine, mask: Option<OpacityMask>) -> Res {
-        let node = self.image_node(blob, w, h, xf).with_mask(mask.map(Box::new));
+    /// opacity mask, drawn with hard pixels when `pixelated`.
+    fn add_image(&mut self, blob: ImageBlob, w: u32, h: u32, xf: Affine, mask: Option<OpacityMask>, pixelated: bool) -> Res {
+        let node = self.image_node(blob, w, h, xf, pixelated).with_mask(mask.map(Box::new));
         let clips = self.g.clips.clone();
         self.out.push(node, &clips);
         Ok(())
     }
 
     /// Add grayscale image `blob` (`w` × `h` pixels, mapped into user space by `xf`) colorized by
-    /// `paint`, which overprints when `overprint` is on.
-    fn add_colorized_image(&mut self, blob: ImageBlob, (w, h): (u32, u32), xf: Affine, paint: Paint, overprint: bool) -> Res {
-        let mut node = self.image_node(blob, w, h, xf);
+    /// `paint`, which overprints when `overprint` is on, drawn with hard pixels when `pixelated`.
+    fn add_colorized_image(&mut self, blob: ImageBlob, (w, h): (u32, u32), xf: Affine, paint: Paint, overprint: bool, pixelated: bool) -> Res {
+        let mut node = self.image_node(blob, w, h, xf, pixelated);
         node.extras_mut().colorize = Some(Box::new(paint));
         node.extras_mut().colorize_overprint = overprint;
         let clips = self.g.clips.clone();
@@ -1333,27 +1417,50 @@ impl Interp<'_> {
         Ok(())
     }
 
-    /// An image node of `blob`, which joins the document's images.
-    fn image_node(&mut self, blob: ImageBlob, w: u32, h: u32, xf: Affine) -> Node {
+    /// An image node of `blob`, which joins the document's images, drawn with hard pixels when
+    /// `pixelated`.
+    fn image_node(&mut self, blob: ImageBlob, w: u32, h: u32, xf: Affine, pixelated: bool) -> Node {
         let key = blob.content_key();
         self.out.doc.images.entry(key.clone()).or_insert(blob);
         let im = ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
-        Node::new(NodeId(0), NodeKind::Image(Box::new(im)))
+        let mut node = Node::new(NodeId(0), NodeKind::Image(Box::new(im)));
+        if pixelated {
+            node.extras_mut().pixelated = true;
+        }
+        node
     }
 
     /// An image's alpha (`w` × `h` bytes) as a grayscale image over the image (`xf`): its opacity
-    /// mask, as in PDF import. `None` when it hides nothing.
-    fn alpha_mask(&mut self, alpha: &[u8], w: u32, h: u32, xf: Affine) -> Option<OpacityMask> {
+    /// mask, as in PDF import, drawn with hard pixels when `pixelated`. `None` when it hides nothing.
+    fn alpha_mask(&mut self, alpha: &[u8], w: u32, h: u32, xf: Affine, pixelated: bool) -> Option<OpacityMask> {
         if alpha.iter().all(|v| *v == 255) {
             return None;
         }
         let png = gray_png(w, h, alpha.to_vec())?;
-        let blob = ImageBlob::new("image/png", png);
-        let key = blob.content_key();
-        self.out.doc.images.entry(key.clone()).or_insert(blob);
-        let im = ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
-        Some(OpacityMask::new(Node::new(self.out.doc.alloc_id(), NodeKind::Image(Box::new(im))), true))
+        let mut art = self.image_node(ImageBlob::new("image/png", png), w, h, xf, pixelated);
+        art.id = self.out.doc.alloc_id();
+        Some(OpacityMask::new(art, true))
     }
+}
+
+/// Points across an image's samples from which they are coarse ([`coarse`]): 36 samples an inch.
+const COARSE_SAMPLE: f64 = 2.0;
+
+/// Are the samples of an image coarse, which `xf` maps into the document: each at least
+/// [`COARSE_SAMPLE`] across both ways? PostScript paints an enlarged image without `Interpolate`
+/// (PLRM 3rd ed. §4.10, false when an image dictionary leaves it out) with hard pixels, which show
+/// in such an image at the document's own size. A finer one (a photo) is smoothed when the view
+/// enlarges it, as placed images are, and keeps its smooth reduced views.
+pub(crate) fn coarse(xf: Affine) -> bool {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    // `xf` comes from inverted matrices: a size within rounding of the limit counts as at it.
+    let wide = |v: f64| v >= COARSE_SAMPLE - 1e-6;
+    wide(a.hypot(b)) && wide(c.hypot(d))
+}
+
+/// The alpha of straight RGBA pixels, a byte a pixel.
+fn alpha_of(rgba: &[u8]) -> Vec<u8> {
+    rgba.iter().skip(3).step_by(4).copied().collect()
 }
 
 /// `w` × `h` gray samples as a grayscale PNG, with the reader's fast compression.

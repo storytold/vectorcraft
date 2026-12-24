@@ -255,6 +255,10 @@ fn a_repeated_clip_is_an_unpainted_path_only_when_nothing_is_between() {
     let [path] = &objects(&unpainted.document)[..] else { panic!("one object") };
     let NodeKind::Path { path: held, .. } = &path.kind else { panic!("a path") };
     assert!(!held.subpaths[0].closed && held.subpaths[0].anchors.len() == 3 && path.appearance.items.is_empty());
+    // So it is when an open `save` keeps the state the `grestore` goes back to.
+    let kept = read(&format!("save {PATH} clip {PATH} clip grestore restore"));
+    let [path] = &objects(&kept.document)[..] else { panic!("one object") };
+    assert!(matches!(path.kind, NodeKind::Path { .. }) && path.appearance.items.is_empty());
     // A state saved and restored inside the clips does not end them: they hold what is drawn next.
     let nested = read(&format!("gsave {PATH} clip {PATH} clip newpath gsave 1 setlinewidth grestore {DRAW} grestore"));
     let unpainted = |n: &Arc<Node>| matches!(n.kind, NodeKind::Path { clipping: false, .. }) && n.appearance.items.is_empty();
@@ -1421,7 +1425,7 @@ fn read_counting(body: &str, secs: u64) -> (crate::Imported, u64, u64) {
 /// bounding box, and returns what `look` finds in the interpreter when the program has ended. It
 /// does not read the file's comments or make a document. The test fails when the program stops on
 /// an error.
-fn run_looking<T>(body: &str, look: fn(&Interp) -> T) -> T {
+pub(super) fn run_looking<T>(body: &str, look: fn(&Interp) -> T) -> T {
     let file = eps(body);
     let ps = super::program(&file).unwrap();
     let mut doc = Document::new(100.0, 100.0);

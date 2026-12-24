@@ -21,5 +21,6 @@ mod ops;
 mod pixels;
 
 pub(crate) use filters::Stream;
+pub(crate) use ops::coarse;
 #[cfg(test)]
 pub(crate) use ops::{last_split, max_data, measured, with_data_limit};

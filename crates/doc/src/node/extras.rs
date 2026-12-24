@@ -118,7 +118,8 @@ pub struct NodeExtras {
     /// strokes. Documents do not save this flag.
     pub hidden_text_strokes: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
-    /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off).
+    /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off,
+    /// a coarse image of an EPS). A colorized image drawn reduced is smoothed all the same.
     pub pixelated: bool,
     /// Editable Shaper composition; the original art is retained in its source child.
     pub shaper: Option<Box<crate::shaper::ShaperSpec>>,

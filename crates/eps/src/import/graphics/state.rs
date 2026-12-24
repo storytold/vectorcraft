@@ -1,7 +1,7 @@
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer,
     FillRule, Hash, HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData,
-    Point, Rc, Rect, Shared, Spare, StrokeLayer, TOO_MUCH,
+    PatternDef, Point, Rc, Rect, Shared, Spare, StrokeLayer, TOO_MUCH, Vec2, coarse,
 };
 
 /// A colour space.
@@ -110,6 +110,8 @@ pub(crate) struct GState {
     /// The colour is a shading pattern whose shading is a gradient (`paint`): the shading, and
     /// pattern space → the document.
     pub shading: Option<(DictRef, Affine)>,
+    /// In a saved graphics state, the number of the `save` that saved it (`gsave` gives none).
+    pub save: Option<u64>,
 }
 
 impl Default for GState {
@@ -136,6 +138,7 @@ impl Default for GState {
             null: false,
             mesh: None,
             shading: None,
+            save: None,
         }
     }
 }
@@ -171,7 +174,10 @@ pub(crate) struct Out {
     /// The document being made: ids, images and swatches.
     pub doc: Document,
     pub drawn: Drawn,
+    /// What the art warned of, each once. While a pattern's cell is drawn it has only the cell's.
     pub warnings: Vec<String>,
+    /// Those of them that the art in the pattern swatches warned of.
+    swatch_warnings: Vec<String>,
     /// PostScript's default space → document space.
     pub page: Affine,
     /// The page (the bounding box) in document space.
@@ -183,7 +189,9 @@ pub(crate) struct Out {
     pub(super) groups: Vec<Arc<Clip>>,
     pub(super) too_deep: usize,
     /// Path elements (and the clips and groups of each object) drawn so far (see [`MAX_DRAWN`]).
-    elements: usize,
+    pub(in super::super) elements: usize,
+    /// How many of them are in the cells of the pattern swatches.
+    in_swatches: usize,
     /// The path the last object was filled with: a stroke of the same path right after joins it.
     pub(super) merge: Option<BezPath>,
     /// The last clip, when it can be the first of a repeated pair: see [`Self::repeats_clip`].
@@ -193,6 +201,8 @@ pub(crate) struct Out {
     /// Process colours painted, by model (the document opens in CMYK when most are).
     pub cmyk: usize,
     pub rgb: usize,
+    /// How many of them (CMYK, RGB) are in the cells of the pattern swatches.
+    swatch_colors: (usize, usize),
     /// Spot inks used: name and colour at full tint.
     pub spots: Vec<(String, Color)>,
     /// The color at full tint of each spot ink in [`Self::spots`], by name.
@@ -202,16 +212,51 @@ pub(crate) struct Out {
     pub shadings: HashSet<NodeId>,
     /// What is left of [`CURVE_BUDGET`].
     pub(super) curve_budget: Spare,
-    /// Tiling patterns made into pattern swatches: the pattern's `PaintProc` (a pattern made
-    /// again with `makepattern` shares it) and cell, the colour an uncoloured one painted in, and
-    /// the swatch's name. Each list holds the patterns of one [`tiling_hash`]; a pattern whose
-    /// cell has a NaN corner is left out.
+    /// Tiling patterns made into pattern swatches. Each list holds the patterns of one
+    /// [`tiling_hash`]; a pattern whose cell has a NaN corner is left out.
     pub(super) tilings: HashMap<u64, Vec<Tiling>>,
+    /// The hash of each one listed there, in the order they were listed.
+    listed: Vec<u64>,
     /// How deep art drawn apart (a pattern's cell, a Type 3 glyph) is nested.
     pub apart: u32,
+    /// The space art is drawn in → the document: a pattern cell's placement by its pattern (and
+    /// by those around it) while the cell is drawn, else the identity.
+    pub cell: Affine,
+    /// The images drawn so far in that space.
+    pub(super) images: Images,
+    /// How many graphics state objects (`gstate`, `currentgstate`) the program made so far. One can
+    /// name a swatch, and outlive the art it was made in.
+    pub(super) gstates_made: u64,
     /// The glyphs of fonts the file carries for families that aren't available, gathered for the
     /// fonts kept with the document (see `file_fonts`).
     pub file_glyphs: super::super::file_fonts::FileFontGlyphs,
+}
+
+/// How much was drawn and listed at one time ([`Out::mark`]).
+#[derive(Clone, Copy)]
+pub(super) struct OutMark {
+    elements: usize,
+    in_swatches: usize,
+    /// [`Out::cmyk`] and [`Out::rgb`].
+    colors: (usize, usize),
+    swatch_colors: (usize, usize),
+    patterns: usize,
+    listed: usize,
+    spots: usize,
+    gstates_made: u64,
+}
+
+/// What art warned of ([`Out::swap_warnings`]).
+#[derive(Default)]
+pub(super) struct Warned {
+    all: Vec<String>,
+    /// Those of them that the art in the pattern swatches made for it warned of.
+    swatches: Vec<String>,
+}
+
+/// `now` with what was counted from `from` to `to` added, for each of two counts.
+fn plus_since(now: (usize, usize), from: (usize, usize), to: (usize, usize)) -> (usize, usize) {
+    (now.0 + to.0.saturating_sub(from.0), now.1 + to.1.saturating_sub(from.1))
 }
 
 fn sane(r: Rect) -> bool {
@@ -219,7 +264,123 @@ fn sane(r: Rect) -> bool {
 }
 
 /// A tiling pattern made into a pattern swatch, as [`Out::tilings`] lists it.
-pub(super) type Tiling = (Shared<Obj>, Rect, Option<Paint>, String);
+pub(super) struct Tiling {
+    /// Its `PaintProc` (a pattern made again with `makepattern` shares it).
+    pub proc: Shared<Obj>,
+    pub tile: Rect,
+    /// The colour an uncoloured one painted in.
+    pub under: Option<Paint>,
+    /// The placement ([`Out::cell`]) its cell was drawn at, and the images drawn in it.
+    pub cell: Affine,
+    pub images: Images,
+    /// The most memory its cell had at one time while it was drawn, and the operations it took (see
+    /// [`super::Interp::used`]).
+    pub cost: (usize, u64),
+    /// The swatch's name. A pattern that couldn't be drawn again for another placement is listed
+    /// for that one too, with the swatch it kept.
+    pub name: String,
+}
+
+impl Tiling {
+    /// Would the cell placed by `cell` draw the same images with hard pixels as this swatch does?
+    /// With images of more sizes than are listed, only a cell of the same size and shape (moved,
+    /// turned or reflected) surely does.
+    pub fn same_pixels(&self, cell: Affine) -> bool {
+        if self.images.more {
+            return same_lengths(self.cell, cell);
+        }
+        self.images.sizes.iter().all(|samples| coarse(self.cell * *samples) == coarse(cell * *samples))
+    }
+}
+
+/// Do `a` and `b` map every line to one of the same length, but for rounding? They do when what
+/// takes `b`'s lines to `a`'s only turns or reflects them: its axes are 1 long and square to each
+/// other. That compares the short lines of a stretched cell as closely as its long ones. `false`
+/// for two that flatten the plane, unless they are the same.
+fn same_lengths(a: Affine, b: Affine) -> bool {
+    let [a, b] = [a, b].map(|xf| xf.with_translation(Vec2::ZERO));
+    let [p, q, r, s, ..] = (a * b.inverse()).as_coeffs();
+    a == b || [p * p + q * q - 1.0, p * r + q * s, r * r + s * s - 1.0].iter().all(|v| v.abs() <= 1e-9)
+}
+
+/// Most sizes of images listed for one space ([`Images::sizes`]).
+const MAX_SIZES: usize = 64;
+
+/// The images drawn in one space (a pattern's cell, or the document), with those of the patterns
+/// painted there.
+#[derive(Clone, Default)]
+pub(super) struct Images {
+    /// The sizes of those whose size tells whether they are coarse ([`coarse`]): what maps their
+    /// samples into the space, without its translation, each once.
+    pub sizes: Vec<Affine>,
+    /// Are there more sizes than [`MAX_SIZES`]?
+    more: bool,
+    /// Did a source not have all the data its image reads (zeros stand for the rest), or was an
+    /// image left out, too large to read?
+    short: bool,
+    /// How many bytes each read of image data was short of ([`LEFT_OUT`] for an image left out), in
+    /// the order drawn: the first [`MAX_READS`].
+    reads: Vec<usize>,
+    /// A hash of the same for the reads after those.
+    more_reads: u64,
+}
+
+/// Most reads of image data listed for one space ([`Images::reads`]).
+const MAX_READS: usize = 64;
+
+/// What [`Images::reads`] has for an image left out.
+const LEFT_OUT: usize = usize::MAX;
+
+impl Images {
+    fn measure(&mut self, samples: Affine) {
+        let samples = samples.with_translation(Vec2::ZERO);
+        if self.sizes.contains(&samples) {
+            return;
+        }
+        if self.sizes.len() < MAX_SIZES {
+            self.sizes.push(samples);
+        } else {
+            self.more = true;
+        }
+    }
+
+    /// Add the images of a pattern's cell, which `m` maps into this space.
+    pub fn add(&mut self, cell: &Self, m: Affine) {
+        cell.sizes.iter().for_each(|samples| self.measure(m * *samples));
+        self.more |= cell.more;
+        self.short |= cell.short;
+        cell.reads.iter().for_each(|lacked| self.note(*lacked));
+        if cell.more_reads != 0 {
+            self.note_more(cell.more_reads);
+        }
+    }
+
+    /// Note how many bytes a read lacked, after those before it.
+    fn note(&mut self, lacked: usize) {
+        if self.reads.len() < MAX_READS {
+            self.reads.push(lacked);
+        } else {
+            self.note_more(lacked as u64);
+        }
+    }
+
+    /// Note a read, or a hash of several, past those listed.
+    fn note_more(&mut self, read: u64) {
+        let mut h = DefaultHasher::new();
+        (self.more_reads, read).hash(&mut h);
+        self.more_reads = h.finish();
+    }
+
+    /// Does each image have as much of its data as in `first`, the same ones read before? It does
+    /// when none lacks any, or when none lacks more than it did then. One left out then has to be
+    /// left out now or have all its data: zeros for the rest would be drawn. Past the reads listed,
+    /// each has to lack just what it did.
+    pub fn as_whole_as(&self, first: &Self) -> bool {
+        let as_whole = |(now, then): (&usize, &usize)| now == then || *now == 0 || (*then != LEFT_OUT && now < then);
+        let same_reads = self.reads.len() == first.reads.len() && self.more_reads == first.more_reads;
+        !self.short || (same_reads && self.reads.iter().zip(&first.reads).all(as_whole))
+    }
+}
 
 /// A hash of what tells tiling patterns apart in [`Out::tilings`]. Patterns that compare equal
 /// hash alike: each number goes in by its bits, and −0 goes in as 0.
@@ -247,25 +408,140 @@ impl Out {
             doc,
             drawn: vec![],
             warnings: vec![],
+            swatch_warnings: vec![],
             page,
             frame,
             next_clip: 0,
             groups: vec![],
             too_deep: 0,
             elements: 0,
+            in_swatches: 0,
             merge: None,
             last_clip: None,
             repeated: None,
             cmyk: 0,
             rgb: 0,
+            swatch_colors: (0, 0),
             spots: vec![],
             spot_colors: HashMap::new(),
             shadings: HashSet::new(),
             curve_budget: CURVE_BUDGET,
             tilings: HashMap::new(),
+            listed: vec![],
             apart: 0,
+            cell: Affine::IDENTITY,
+            images: Images::default(),
+            gstates_made: 0,
             file_glyphs: Default::default(),
         }
+    }
+
+    /// List `tiling`, whose hash is `hash`, in [`Self::tilings`].
+    pub(super) fn list_tiling(&mut self, hash: u64, tiling: Tiling) {
+        self.tilings.entry(hash).or_insert_with(|| Vec::with_capacity(1)).push(tiling);
+        self.listed.push(hash);
+    }
+
+    /// How much is drawn and listed so far, for [`Self::take_back`].
+    pub(super) fn mark(&self) -> OutMark {
+        OutMark {
+            elements: self.elements,
+            in_swatches: self.in_swatches,
+            colors: (self.cmyk, self.rgb),
+            swatch_colors: self.swatch_colors,
+            patterns: self.doc.patterns.len(),
+            listed: self.listed.len(),
+            spots: self.spots.len(),
+            gstates_made: self.gstates_made,
+        }
+    }
+
+    /// Put `warned` in place of what the art warned of so far, and give that.
+    pub(super) fn swap_warnings(&mut self, warned: Warned) -> Warned {
+        Warned { all: std::mem::replace(&mut self.warnings, warned.all), swatches: std::mem::replace(&mut self.swatch_warnings, warned.swatches) }
+    }
+
+    /// Add what the art of a pattern's cell warned of.
+    pub(super) fn add_warnings(&mut self, warned: &Warned) {
+        warned.all.iter().for_each(|w| self.warn(w));
+        self.warn_in_swatches(&warned.swatches);
+    }
+
+    /// Add `warnings`, which the art in pattern swatches gave.
+    fn warn_in_swatches(&mut self, warnings: &[String]) {
+        for w in warnings {
+            self.warn(w);
+            if !self.swatch_warnings.contains(w) {
+                self.swatch_warnings.push(w.clone());
+            }
+        }
+    }
+
+    /// Add pattern swatch `def`, whose cell was drawn since `mark` and gave the warnings `warned`.
+    pub(super) fn add_pattern(&mut self, def: PatternDef, mark: OutMark, warned: &Warned) {
+        // With what the swatches made for the cell itself have: it was drawn since then too.
+        self.in_swatches = mark.in_swatches + self.elements.saturating_sub(mark.elements);
+        self.swatch_colors = plus_since(mark.swatch_colors, mark.colors, (self.cmyk, self.rgb));
+        self.warn_in_swatches(&warned.all);
+        self.doc.patterns.push(def);
+    }
+
+    /// Count the colors of a pattern's cell that was drawn again since `mark` only in the swatches
+    /// made for it: the pattern's first swatch has the cell's own.
+    pub(super) fn count_colors_once(&mut self, mark: OutMark) {
+        (self.cmyk, self.rgb) = plus_since(mark.colors, mark.swatch_colors, self.swatch_colors);
+    }
+
+    /// Take back what a pattern's cell that isn't used left since `mark`: its share of the elements
+    /// and colors drawn and the swatches of the patterns and spot inks first used in it. What it
+    /// warned of (`warned`) isn't added. When it made a graphics state object, which the program can
+    /// set later, the swatches stay, with their elements, colors and warnings, and the next use of
+    /// their patterns finds them.
+    pub(super) fn take_back(&mut self, mark: OutMark, warned: &Warned) {
+        let unnamed = self.gstates_made == mark.gstates_made;
+        if unnamed {
+            self.in_swatches = mark.in_swatches;
+            self.swatch_colors = mark.swatch_colors;
+            self.doc.patterns.truncate(mark.patterns);
+        } else {
+            self.warn_in_swatches(&warned.swatches);
+        }
+        self.count_colors_once(mark);
+        self.elements = mark.elements + self.in_swatches.saturating_sub(mark.in_swatches);
+        if unnamed {
+            // The last one listed under a hash is the last in its list.
+            for hash in self.listed.drain(mark.listed..).rev() {
+                if let Some(list) = self.tilings.get_mut(&hash) {
+                    list.pop();
+                }
+            }
+            for (ink, _) in self.spots.drain(mark.spots..) {
+                self.spot_colors.remove(ink.as_str());
+            }
+        }
+    }
+
+    /// Is more than half of what the file may draw drawn?
+    pub(super) fn half_drawn(&self) -> bool {
+        self.elements > MAX_DRAWN / 2
+    }
+
+    /// Note an image that is coarse or not by its size, whose samples `samples` maps into the space
+    /// art is drawn in.
+    pub fn measure(&mut self, samples: Affine) {
+        self.images.measure(samples);
+    }
+
+    /// Note a read of image data whose source was `bytes` short (0 when it had them all).
+    pub fn miss(&mut self, bytes: usize) {
+        self.images.short |= bytes > 0;
+        self.images.note(bytes);
+    }
+
+    /// Note an image left out, too large to read.
+    pub fn leave_out(&mut self) {
+        self.images.short = true;
+        self.images.note(LEFT_OUT);
     }
 
     pub fn warn(&mut self, w: &str) {
