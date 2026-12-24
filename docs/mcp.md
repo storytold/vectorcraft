@@ -2611,7 +2611,8 @@ a script does the same with those commands.
 ```
 
 SVG Options: `export` to SVG takes them in `options`, flat or as `{"svg": {…}}`: `styling` (`presentation`,
-`style`, `entities`, `css`), `outlineText`, `images` (`embed` or `link`, which preserves source files for warped
+`style`, `entities`, `css`; `css` writes the fill, stroke, `opacity` and `display` properties as attributes next to each class too,
+for readers that skip `<style>`), `outlineText`, `images` (`embed` or `link`, which preserves source files for warped
 pieces that use their original pixels and writes embedded or generated image data next to the SVG or returns it as
 `linked`; an image drawn more than once, by copies, pattern tiles, symbols or masks, is written once in the `<defs>`
 and drawn with `<use>`),

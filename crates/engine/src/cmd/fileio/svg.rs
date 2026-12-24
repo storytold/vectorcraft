@@ -29,7 +29,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "styling",
         ty: "string",
         default: "\"presentation\"",
-        description: "presentation (attributes) | style (style attributes) | entities (style attributes as DOCTYPE entities) | css (internal <style> classes)",
+        description: "presentation (attributes) | style (style attributes) | entities (style attributes as DOCTYPE entities) | css (internal <style> classes, with the fill, stroke, opacity and display also as attributes)",
     },
     FormatOption {
         name: "outlineText",
