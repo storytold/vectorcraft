@@ -246,7 +246,8 @@ mod tests {
             assert!((2.0 * (b.width() + b.height()) - length).abs() < 1e-6, "{typed}: {b:?}");
             assert_eq!(bounds(&panel, other), small, "{typed}");
             assert_eq!(undo_steps(&panel), steps + usize::from(length != 200.0), "{typed}");
-            assert_eq!(panel.app().ui.status.contains("0.01 pt or more"), typed == "0", "{}", panel.app().ui.status);
+            let refused = panel.app().ui.status.contains("0.01 pt or more");
+            assert_eq!(refused, typed == "0", "{}", panel.app().ui.status);
         }
     }
 

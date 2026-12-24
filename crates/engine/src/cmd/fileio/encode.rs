@@ -522,11 +522,12 @@ pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, left_out: impl Fn(&
 /// The bounds of the visible art of `doc` that a `format` file of the art's bounds draws, as
 /// [`art_page`] measures it with that format's default options: for HP-GL without what a plot
 /// leaves out ([`vectorcraft_cad::hpgl::write::plots_nothing`]), for other formats all of it (the
-/// non-printing layers a PDF leaves out depend on options chosen after the save panel). `None`
-/// when there is none, which such an export refuses.
+/// non-printing layers a PDF leaves out depend on options chosen after the save panel). A native
+/// template file keeps its template sublayers, so they count for it. `None` when there is none,
+/// which such an export refuses.
 pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     let doc = &*doc.without_edit_modes();
-    let doc = &*doc.without_template_sublayers();
+    let doc = &*if format == "template" { Cow::Borrowed(doc) } else { doc.without_template_sublayers() };
     bounds_without(doc, &|n| format == "hpgl" && vectorcraft_cad::hpgl::write::plots_nothing(doc, n))
 }
 
@@ -634,7 +635,7 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
         })
         .collect();
     if layers.is_none() && symbols.is_empty() {
-        return vectorcraft_render::encode::art_bounds(src);
+        return vectorcraft_render::encode::art_bounds_as_held(src);
     }
     let mut d = remapped_doc.unwrap_or_else(|| doc.clone());
     if let Some(layers) = layers {
@@ -645,7 +646,7 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
             s.art = art;
         }
     }
-    vectorcraft_render::encode::art_bounds(&d)
+    vectorcraft_render::encode::art_bounds_as_held(&d)
 }
 
 /// Give symbol `to` of `d` the 9-slice guides and the natural size that symbol `from` has.

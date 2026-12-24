@@ -254,7 +254,12 @@ fn vp8_partition_at_limit(file: &[u8]) -> bool {
 /// measured without its template sublayers ([`Document::without_template_sublayers`]). `None` when
 /// nothing would be drawn.
 pub fn art_bounds(doc: &Document) -> Option<Rect> {
-    let doc = &*doc.without_template_sublayers();
+    art_bounds_as_held(&doc.without_template_sublayers())
+}
+
+/// [`art_bounds`] of `doc` with the art of its template sublayers, which the effects of the layers
+/// that hold them read: for a caller that has emptied them, or that draws `doc` as it is.
+pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
     let symbols = doc.symbol_boxes();
     doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
 }
