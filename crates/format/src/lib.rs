@@ -64,8 +64,8 @@ use vectorcraft_doc::{Document, ImageBlob};
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
 pub use atomic::{
-    keep_permissions, put_in_place, read_only_location, sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_checked,
-    write_new_with,
+    OverwriteError, keep_permissions, overwrite_cut_short, put_in_place, read_only_location, sync_file, write_atomic, write_atomic_checked,
+    write_atomic_with, write_new_checked, write_new_with,
 };
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
@@ -365,12 +365,13 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
 
 /// Every placed document in `d`'s art, the art of its stored brushes included, replaced by a group
 /// of the art it shows, with the resources that art uses, as a save for a version older than
-/// [`PLACED_SINCE`] writes it. Without a placed document, the resources only exporting adds are dropped
-/// ([`Document::drop_placed_resources`]).
+/// [`PLACED_SINCE`] writes it. The groups and resources are editable copies: they hold the template
+/// sublayers that drawing leaves out ([`Document::with_editable_placed_art`]). Without a placed
+/// document, the resources only exporting adds are dropped ([`Document::drop_placed_resources`]).
 pub fn placed_as_groups(d: &mut Document) {
     with_brush_art(d, |d| {
         if d.has_placed() {
-            *d = d.with_placed_art().into_owned();
+            *d = d.with_editable_placed_art().into_owned();
             d.placed_as_groups();
         } else {
             d.drop_placed_resources();

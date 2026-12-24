@@ -231,11 +231,16 @@ pub struct SymbolBoxes<'a> {
     /// The boxes [`Self::outline_placement`] has measured, by the placement and whether layer
     /// Preview is ignored.
     outline_placements: RefCell<HashMap<(Placing, bool), Option<Rect>>>,
+    /// What [`Self::is_empty`] has answered, by symbol name.
+    empty: RefCell<HashMap<String, bool>>,
     /// While [`Self::consulted`] runs: the symbols whose art boxes [`Self::art`] has given outside
     /// the measuring of symbol art.
     consulted: RefCell<Option<HashSet<String>>>,
     /// The most any measure has read from these boxes since [`Self::reading`] started.
     reads: Cell<Reads>,
+    /// What [`Self::placed_resources`] gave last, with the [`crate::placed_document::reads_revision`]
+    /// it was made at.
+    placed_resources: RefCell<Option<(u64, Option<Arc<Document>>)>>,
 }
 
 /// What a measure reads from [`SymbolBoxes`], each kind including those before it.
@@ -425,8 +430,10 @@ impl Document {
             in_unkept: Cell::new(false),
             widths: RefCell::default(),
             outline_placements: RefCell::default(),
+            empty: RefCell::default(),
             consulted: RefCell::default(),
             reads: Cell::default(),
+            placed_resources: RefCell::default(),
         }
     }
 
@@ -522,11 +529,38 @@ pub fn symbols_read() -> usize {
     SYMBOLS_READ.with(Cell::get)
 }
 
+/// How many art boxes symbol boxes have measured on this thread (the `symbol-read-count`
+/// feature, dev-dependencies only).
+#[cfg(any(test, feature = "symbol-read-count"))]
+#[doc(hidden)]
+pub fn art_boxes_measured() -> usize {
+    ART_BOXES_MEASURED.with(Cell::get)
+}
+
 impl<'a> SymbolBoxes<'a> {
     /// The document whose symbols these are.
     pub fn document(&self) -> &'a Document {
         self.note(Reads::Symbols);
         self.doc
+    }
+
+    /// A copy of the document with the symbols, patterns, images and swatches of its placed files
+    /// that are read already, under the names the art of a placed document asks for once an effect
+    /// or a live object expands it. Files are not read for it. `None` when the document holds all of
+    /// them, and while placed documents show as crossed boxes ([`crate::placed_document::Crossed`]).
+    /// Made once, and again after a file is read or a read is let go
+    /// ([`crate::placed_document::reads_revision`]).
+    pub fn placed_resources(&self) -> Option<Arc<Document>> {
+        if crate::placed_document::crossed() {
+            return None;
+        }
+        let doc = self.document();
+        let revision = crate::placed_document::reads_revision();
+        let mut kept = self.placed_resources.borrow_mut();
+        match &*kept {
+            Some((made_at, d)) if *made_at == revision => d.clone(),
+            _ => kept.insert((revision, doc.with_read_resources().map(Arc::new))).1.clone(),
+        }
     }
 
     /// Runs `measure`, and returns with its result the most it read from these boxes.
@@ -576,6 +610,39 @@ impl<'a> SymbolBoxes<'a> {
     /// The art of the first symbol of the document named `name` ([`Self::symbol`]).
     pub(crate) fn symbol_art(&self, name: &str) -> Option<&'a Arc<Node>> {
         self.symbol(name).map(|s| &s.art)
+    }
+
+    /// Whether the art of the symbol named `name` holds nothing with a box but guides, template
+    /// layers, hidden members of layers and groups, and instances of other such symbols, so that its
+    /// instances print and export nothing. False without such a symbol. When symbols in
+    /// the art hold themselves or nest too deep ([`Self::depth`]), every instance counts as art.
+    pub fn is_empty(&self, name: &str) -> bool {
+        if let Some(empty) = self.empty.borrow().get(name) {
+            return *empty;
+        }
+        // The walk recurses once for each nested symbol. Art it can't follow is measured alone.
+        let walks = self.depth(name).is_some();
+        let empty = self.symbol_art(name).is_some_and(|art| if walks { !self.holds_box(art, false) } else { art.geometric_bounds().is_none() });
+        self.empty.borrow_mut().insert(name.to_string(), empty);
+        empty
+    }
+
+    /// Whether `n` is or holds an object that [`Self::is_empty`] looks for. `source`: `n` is in a
+    /// blend, envelope, repeat or Intertwine object, where hidden objects and guides count too, since
+    /// the art made from them can paint.
+    fn holds_box(&self, n: &Node, source: bool) -> bool {
+        match &n.kind {
+            NodeKind::Layer { template: true, .. } => false,
+            NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => {
+                n.editing_children().iter().any(|c| (source || (c.visible && !c.is_guide())) && self.holds_box(c, source))
+            }
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Intertwine { .. } => {
+                n.editing_children().iter().any(|c| self.holds_box(c, true))
+            }
+            NodeKind::Repeat(r) => r.repeated().iter().any(|c| self.holds_box(c, true)),
+            NodeKind::SymbolInstance { symbol, .. } => !self.is_empty(symbol),
+            _ => n.geometric_bounds().is_some(),
+        }
     }
 
     /// Makes these boxes measure every symbol instance as [`Node::reach_bounds_with`] does, by its
@@ -628,7 +695,7 @@ impl<'a> SymbolBoxes<'a> {
     pub(crate) fn art(&self, name: &str) -> Option<ArtBox> {
         let cached = self.measured.borrow().get(name).copied();
         let b = cached.unwrap_or_else(|| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "symbol-read-count"))]
             ART_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
             let b =
                 self.measure_art(name, |art| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)))).flatten();
@@ -1057,6 +1124,11 @@ impl<'a> SymbolBoxes<'a> {
     fn charge_group(&self, group: &Node) -> Option<()> {
         self.geometric_work.get()?;
         self.charge_geometric_work(placement_work(group, self.measures_exact_geometry(), true, self.exact_geometry))
+    }
+
+    /// Whether [`Self::measuring_frames`] runs.
+    pub(crate) fn measures_frames(&self) -> bool {
+        self.frames.get()
     }
 
     pub(crate) fn measures_exact_geometry(&self) -> bool {
@@ -3384,6 +3456,41 @@ mod tests {
         let s = d.symbol_boxes();
         assert_eq!(link8.geometric_bounds_with(&s), chain);
         assert_eq!(link0.geometric_bounds_with(&s), square);
+    }
+
+    /// Guides, and instances of symbols that hold nothing else, make a symbol empty. A blend of groups
+    /// of hidden guides does not, and neither does art that holds an instance of itself or nests too deep.
+    #[test]
+    fn a_symbol_is_empty_when_its_art_and_the_symbols_in_it_draw_nothing() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut guide = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        // The keys are groups that hold a hidden guide.
+        let key = Node { visible: false, ..guide.clone() };
+        let keys = [key.clone(), key].map(|k| Arc::new(Node::group(d.alloc_id(), vec![Arc::new(k)]))).to_vec();
+        symbol(&mut d, "Guide", vec![guide]);
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Box::default() });
+        symbol(&mut d, "Blend", vec![blend]);
+        let [own, other] = ["Loop", "Holder"].map(|name| instance(&mut d, name, Affine::IDENTITY));
+        symbol(&mut d, "Holder", vec![own]);
+        symbol(&mut d, "Loop", vec![other]);
+        let deep = 20_000;
+        for i in 0..deep {
+            let next = instance(&mut d, &format!("Link {}", i + 1), Affine::IDENTITY);
+            symbol(&mut d, &format!("Link {i}"), vec![next]);
+        }
+        let last = instance(&mut d, "Guide", Affine::IDENTITY);
+        symbol(&mut d, &format!("Link {deep}"), vec![last]);
+        let near = format!("Link {}", deep - 5);
+        let s = d.symbol_boxes();
+        for name in ["Guide", &near] {
+            assert!(s.is_empty(name), "{name}");
+        }
+        for name in ["Blend", "Loop", "Holder", "Link 0", "None"] {
+            assert!(!s.is_empty(name), "{name}");
+        }
     }
 
     #[test]

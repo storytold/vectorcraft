@@ -1748,3 +1748,26 @@ fn each_copy_of_a_symbol_instances_transform_effect_draws_its_own_shadow() {
     let b = crate::brush_fx::cull_bounds(&d.symbol_boxes(), n).unwrap();
     assert!(b.x1 >= 80.0 - 1e-9, "{b:?}");
 }
+
+/// Each copy of the Transform effect of a symbol instance in perspective draws the drop shadow
+/// listed before the effect under itself, scaled with it. The projection draws the instance at 38 to
+/// 57 across with its shadow 10 pt to its right, and its copy scaled 150 % and moved 30 pt down at 34
+/// to 61 across with a shadow 15 pt to its right. The bounds reach as far as the copy's shadow.
+#[test]
+fn each_copy_of_an_instance_in_perspective_draws_its_own_shadow() {
+    let shadow = fx("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let copies = fx("distort.transform", json!({"scaleH": 150, "scaleV": 150, "moveV": 30, "copies": 1}));
+    let mut d = symbol_doc(vec![shadow, copies]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let mut plane = vectorcraft_doc::PerspectiveAttachment::new("right", 0.0);
+    plane.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    d.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(plane));
+    let img = render(&d);
+    assert_eq!(img.pixel(48, 48), [0, 0, 0, 255], "the instance");
+    assert_eq!(img.pixel(62, 48), [0, 255, 0, 255], "the instance's shadow");
+    assert_eq!(img.pixel(48, 76), [0, 0, 0, 255], "the copy");
+    assert_eq!(img.pixel(73, 76), [0, 255, 0, 255], "the copy's shadow, 15 pt to its right");
+    assert_eq!(img.pixel(80, 76), [255, 255, 255, 255], "past the copy's shadow");
+    let b = crate::brush_fx::cull_bounds(&d.symbol_boxes(), d.node(id).unwrap()).unwrap();
+    assert!(b.x1 >= 76.0, "{b:?}");
+}

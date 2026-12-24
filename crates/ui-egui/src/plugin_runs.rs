@@ -705,7 +705,9 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
         return;
     }
     run.hand_in(&mut app.session, output);
-    if let Err(e) = app.run("plugin.run", r.params) {
+    let applied = app.run("plugin.run", r.params);
+    app.session.clear_plugin_files();
+    if let Err(e) = applied {
         app.status(format!("{} failed: {e}", r.who));
     }
 }
