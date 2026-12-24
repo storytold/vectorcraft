@@ -18,6 +18,7 @@ use crate::{EngineError, Prefs};
 
 /// A file read into a document, with its format and non-fatal import notes.
 pub struct Loaded {
+    pub(crate) visual_mismatch: bool,
     pub doc: Document,
     pub format: &'static Format,
     pub warnings: Vec<String>,
@@ -313,17 +314,17 @@ fn through_editing_data(
     doc: Document,
     warnings: Vec<String>,
     unit: f64,
-) -> Result<(Document, Vec<String>, bool)> {
-    let Some(layers) = layers else { return Ok((doc, warnings, false)) };
+) -> Result<(Document, Vec<String>, bool, bool)> {
+    let Some(layers) = layers else { return Ok((doc, warnings, false, false)) };
     let layers = if opts.explicit_crop_box { layers.with_pdf_crop_box() } else { layers };
     let outlined = opts.text_as == vectorcraft_pdf::TextAs::Outlines;
     let cmyk = PdfCmyk::of(&doc, &warnings);
-    let (mut doc, mut warnings, read) =
-        vectorcraft_eps::layered_ai_from(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names)
+    let (mut doc, mut warnings, read, visual_mismatch) =
+        vectorcraft_eps::layered_ai_with_mismatch(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names)
             .map_err(|_| EngineError::Cancelled)?;
     // The layers weren't read (or couldn't be): the notes of reading the PDF part still hold.
     if !read {
-        return Ok((doc, warnings, false));
+        return Ok((doc, warnings, false, visual_mismatch));
     }
     cmyk.give(&mut doc, &mut warnings);
     // The layers' text objects hold type and the stroked paths around it, which can include stroked
@@ -335,18 +336,30 @@ fn through_editing_data(
     // The layers hold the art that the PDF part leaves out or, in a PDF, that the import clipped
     // to the page.
     warnings.retain(|w| w != vectorcraft_pdf::OFF_ARTBOARD_NOTE && w != vectorcraft_pdf::PAST_PAGE_NOTE);
-    Ok((doc, warnings, true))
+    Ok((doc, warnings, true, false))
 }
 
 /// A `.ai` saved without PDF compatibility (its PDF part is a placeholder page), `opened`, from the
 /// editor's own copy of its art alone: `None` when the file has none (or the pages picked don't
 /// name every page, or layers or the editing data are off), an error when it can't be read.
-fn from_editing_data_alone(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<Result<(Document, Vec<String>)>> {
+fn from_editing_data_alone(
+    opened: &vectorcraft_pdf::Opened,
+    opts: &LoadOptions,
+    layers: Option<&vectorcraft_eps::AiLayers>,
+) -> Option<Result<(Document, Vec<String>)>> {
     if !every_page(opened.page_count(), opts) || !opts.layers || !opts.editing_data {
         return None;
     }
     // A placeholder page's fonts aren't the art's.
-    Some(editing_copy_alone(&decoded_copy(opened)?, opts, Default::default(), None))
+    let decoded;
+    let data = match layers {
+        Some(layers) => layers.data(),
+        None => {
+            decoded = vectorcraft_eps::AiLayers::read_data(opened)?;
+            &decoded
+        }
+    };
+    Some(editing_copy_alone(data, opts, Default::default(), None))
 }
 
 /// [`from_editing_data_alone`] of `decoded`, the editor's copy already read and decoded, or why it
@@ -365,13 +378,6 @@ fn editing_copy_alone(
         .map_err(|why| err(format!("this file was saved without PDF compatibility, and its editing data can't be read ({why})")))
 }
 
-/// The editor's own copy of its art that `opened` carries, read from its streams one after the
-/// other and decoded as it is read ([`vectorcraft_eps::decode_ai_private`]): the decoded data or why
-/// it can't be decoded, `None` as for [`vectorcraft_pdf::Opened::illustrator_data`].
-fn decoded_copy(opened: &vectorcraft_pdf::Opened) -> Option<std::result::Result<Vec<u8>, String>> {
-    opened.read_illustrator_data(|private| vectorcraft_eps::decode_ai_private(private))
-}
-
 /// Does a file opened with `opts` read the editor's own copy of its art: no pages picked, and
 /// layers and the editing data on?
 fn reads_editing_copy(opts: &LoadOptions) -> bool {
@@ -388,10 +394,10 @@ fn reads_layers_alone(opts: &LoadOptions) -> bool {
         && opts.text_as != vectorcraft_pdf::TextAs::Outlines
 }
 
-/// The editor's own copy of its art that `opened` carries, decoded ([`decoded_copy`]), when `opts`
+/// The editor's own copy of its art that `opened` carries, decoded ([`vectorcraft_eps::AiLayers::read_data`]), when `opts`
 /// read it ([`reads_editing_copy`]).
 fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<std::result::Result<Vec<u8>, String>> {
-    reads_editing_copy(opts).then(|| decoded_copy(opened)).flatten()
+    reads_editing_copy(opts).then(|| vectorcraft_eps::AiLayers::read_data(opened)).flatten()
 }
 
 /// Refit the editing copy only when the PDF part supplied a subset its type can use.
@@ -846,6 +852,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut converted = false;
     let mut preview_only = false;
     let mut editing_data = false;
+    let mut visual_mismatch = false;
     let mut editor_copy = false;
     let mut text_as = opts.text_as;
     let mut native_pdf_compatible = None;
@@ -1004,15 +1011,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         // decoded draws nothing either): its notes are at most the page's own.
                         let empty = draws_nothing(&r.document) && r.warnings.iter().all(|w| is_page_note(w));
                         let copy_alone = || {
-                            let decoded;
-                            let private = match &private {
-                                Some(private) => private,
-                                None if layers.is_some() => {
-                                    decoded = editing_copy(opened.as_ref().ok()?, opts)?;
-                                    &decoded
-                                }
-                                None => return None,
-                            };
+                            let private = private.as_ref().or_else(|| layers.as_ref().map(vectorcraft_eps::AiLayers::data))?;
                             let fonts = vectorcraft_eps::PageFonts::of(&r.document);
                             Some(editing_copy_alone(private, opts, widths(), Some(&fonts)))
                         };
@@ -1022,10 +1021,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             .and_then(|read| read.ok())
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
                         vectorcraft_doc::cancel::check()?;
-                        let (doc, warnings, read) = match alone {
+                        let (doc, warnings, read, mismatch) = match alone {
                             Some((mut doc, mut warnings)) => {
                                 PdfCmyk::of(&r.document, &r.warnings).give(&mut doc, &mut warnings);
-                                (doc, warnings, true)
+                                (doc, warnings, true, false)
                             }
                             None => {
                                 let layers = layers
@@ -1037,6 +1036,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)?
                             }
                         };
+                        visual_mismatch = mismatch;
                         editing_data = read;
                         Ok((doc, warnings))
                     }
@@ -1047,18 +1047,21 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         opened
                             .as_ref()
                             .ok()
-                            .and_then(|o| from_editing_data_alone(o, opts))
+                            .and_then(|o| from_editing_data_alone(o, opts, layers.as_ref()))
                             .unwrap_or(Err(e))
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts))
                             .inspect(|_| editing_data = true)
                     }
                     // A PDF part that can't be read (a stream the import refuses): the editing copy
                     // alone where it reads, else the error.
-                    Err(e) => without_pdf_part(bytes, recovery_opts, e).inspect(|_| {
-                        editing_data = true;
-                        editor_copy = true;
-                        text_as = recovery_opts.text_as;
-                    }),
+                    Err(e) => {
+                        drop(layers);
+                        without_pdf_part(bytes, recovery_opts, e).inspect(|_| {
+                            editing_data = true;
+                            editor_copy = true;
+                            text_as = recovery_opts.text_as;
+                        })
+                    }
                 }
             })?;
             // An AI file may advertise editing data that was not restored. Apply the opt-in
@@ -1104,7 +1107,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             // A restored document opens on the artboard that the editing copy beside it names as
             // active, as a file read from that copy does (the restored document never holds one).
             if read.2
-                && let Some(Ok(data)) = opened.as_ref().ok().and_then(decoded_copy)
+                && let Ok(o) = &opened
+                // Reading only the active artboard never warrants the large layer-import allowance.
+                && let Some(Ok(data)) = o.read_illustrator_data(|private| vectorcraft_eps::decode_ai_private(private))
             {
                 read.0.opened_artboard = vectorcraft_eps::ai_opened_artboard_decoded(&data, &read.0);
             }
@@ -1236,6 +1241,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
     let native_editable_eps = format.id == "eps" && restored && vectorcraft_eps::has_editable_eps_data(bytes);
     Ok(Loaded {
+        visual_mismatch,
         doc,
         format,
         warnings,
@@ -1320,6 +1326,7 @@ pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<S
 /// A file read for `document.open` but not opened yet ([`read_for_open`], [`open_read`]).
 pub struct ReadFile {
     loaded: Loaded,
+    editable_alternative: Option<EditingSnapshot>,
     opts: LoadOptions,
     /// Where the file was read from.
     path: Option<String>,
@@ -1342,6 +1349,12 @@ pub struct ReadFile {
     /// Update Links and the low-resolution EPS proxy setting, while the linked files and the type
     /// are left to do after the answer ([`ReadFile::finish_read`]).
     links_left: Option<(bool, bool)>,
+}
+
+/// The captured input for a second read if the user chooses editable layers.
+struct EditingSnapshot {
+    name: String,
+    bytes: Vec<u8>,
 }
 
 /// The part of [`read_for_open`] a file waiting for a profile answer has left to do.
@@ -1405,6 +1418,7 @@ pub fn read_for_open(name: &str, bytes: &[u8], path: Option<String>, p: &Value, 
 fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Result<Loaded> {
     let Some((doc, format, warnings)) = crate::cmd::place::text_document(name, bytes, p)? else { return load_with(name, bytes, opts) };
     Ok(Loaded {
+        visual_mismatch: false,
         doc,
         format,
         warnings,
@@ -1452,8 +1466,18 @@ pub fn read_for_open_asking(
             None => (text_or_load(name, bytes, p, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),
         }
     };
+    let editable_alternative = if ask
+        && std::path::Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ai"))
+        && loaded.visual_mismatch
+        && p.get("editingData").is_none_or(Value::is_null)
+    {
+        Some(EditingSnapshot { name: name.to_owned(), bytes: bytes.to_vec() })
+    } else {
+        None
+    };
     let mut file = ReadFile {
         loaded,
+        editable_alternative,
         opts,
         path,
         links: Resolved::default(),
@@ -1464,7 +1488,7 @@ pub fn read_for_open_asking(
         asked: None,
         links_left: None,
     };
-    if ask && file.choice.is_none() && file.ask().is_some() {
+    if file.has_editable_alternative() || (ask && file.choice.is_none() && file.ask().is_some()) {
         return Ok(file);
     }
     file.finish_read()?;
@@ -1472,6 +1496,27 @@ pub fn read_for_open_asking(
 }
 
 impl ReadFile {
+    /// Whether this open can offer editable layers alongside its PDF fallback.
+    pub fn has_editable_alternative(&self) -> bool {
+        self.editable_alternative.is_some()
+    }
+
+    /// Select the source before asking about its color profile or finishing the read. A confirmed
+    /// editable import reads the captured bytes under the caller's open scope.
+    pub fn choose_editable_layers(&mut self, editable: bool) -> Result<()> {
+        if let Some(snapshot) = self.editable_alternative.take()
+            && editable
+        {
+            let opts = LoadOptions { trust_editing_data: true, color_mode: None, ..self.opts.clone() };
+            let alternative = load_with(&snapshot.name, &snapshot.bytes, &opts)?;
+            if !alternative.editing_data {
+                return Err(err("couldn't open the file from its editable layers"));
+            }
+            self.loaded = alternative;
+        }
+        Ok(())
+    }
+
     /// The file's name, for a prompt.
     pub fn name(&self) -> String {
         self.path.as_deref().map(file_name).unwrap_or_else(|| self.loaded.doc.title.clone())
@@ -1482,6 +1527,9 @@ impl ReadFile {
     /// ([`read_for_open_asking`]); none once it is answered or read through.
     pub fn question(&self) -> Option<crate::cmd::colormgmt::ProfileQuestion> {
         self.rest.as_ref()?;
+        if self.choice.is_some() {
+            return None;
+        }
         let st = vectorcraft_color::cms::working_settings();
         crate::cmd::colormgmt::ProfileQuestion::of(&self.loaded.doc, &st).filter(|q| q.asked(&st))
     }
@@ -1628,6 +1676,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
     doc.title = file_name(name);
     let format = detect(name, bytes).ok_or_else(|| err(format!("can't open `{}`: not a PDF", file_name(name))))?;
     Ok(Loaded {
+        visual_mismatch: false,
         doc,
         format,
         warnings,
@@ -2424,29 +2473,101 @@ pub fn losses_summary(losses: &[String]) -> String {
     what
 }
 
+/// The real path of the file at `path` when it is there. An export makes the folders its files go
+/// in, so a `..` after a folder that is not there yet leads back out of it: that folder and its `..`
+/// are left out.
+fn real_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Some(real);
+    }
+    if !path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let mut at = std::path::PathBuf::new();
+    // How many of the last names of `at` are not there.
+    let mut missing = 0_usize;
+    for component in path.components() {
+        if component == Component::ParentDir && missing > 0 {
+            at.pop();
+            missing -= 1;
+            continue;
+        }
+        at.push(component);
+        let gone = || std::fs::symlink_metadata(&at).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if missing > 0 || gone() {
+            missing += 1;
+        }
+    }
+    std::fs::canonicalize(at).ok()
+}
+
 /// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
 pub(crate) fn same_file(a: &str, b: &str) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b || same_identity(&a, &b),
+    match (real_file(a.as_ref()), real_file(b.as_ref())) {
+        (Some(a), Some(b)) => a == b || same_identity(&a, &b),
         _ => a == b,
     }
 }
 
-/// Are the existing files `a` and `b` one file under two names (hard links)? On Unix by device
-/// and inode, on Windows by volume and file index.
-fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+/// Some files that are there, resolved once so that many others can be compared with them as
+/// [`same_file`] does.
+pub(crate) struct KnownFiles {
+    paths: std::collections::HashSet<std::path::PathBuf>,
+    /// The [`file_id`] of each.
+    ids: std::collections::HashSet<(u64, u64)>,
+}
+
+impl KnownFiles {
+    pub(crate) fn new<'a>(files: impl IntoIterator<Item = &'a str>) -> Self {
+        let paths: std::collections::HashSet<_> = files.into_iter().filter_map(|f| real_file(f.as_ref())).collect();
+        let ids = paths.iter().filter_map(|p| file_id(p)).collect();
+        Self { paths, ids }
+    }
+
+    /// Whether the file `path`, when it is there, is one of them, or of the files that have
+    /// replaced them since at the same paths.
+    pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
+        let Some(path) = real_file(path) else { return false };
+        if self.paths.contains(&path) {
+            return true;
+        }
+        let Some((id, names)) = file_identity(&path) else { return false };
+        // Only a file with several names can be one of them by another name.
+        self.ids.contains(&id) || (names > 1 && self.paths.iter().any(|p| file_id(p) == Some(id)))
+    }
+}
+
+/// What the names of the file at `path` (hard links) have in common: its device and inode on Unix,
+/// its volume serial number and file index on Windows, where it is opened for them with no read or
+/// write access. None where the system gives none.
+fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    file_identity(path).map(|(id, _)| id)
+}
+
+/// The [`file_id`] of the file at `path` and how many names it has.
+fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+        std::fs::metadata(path).ok().map(|m| ((m.dev(), m.ino()), m.nlink()))
     }
     #[cfg(windows)]
     {
-        ::same_file::is_same_file(a, b).unwrap_or(false)
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+        let info = winapi_util::file::information(&file).ok()?;
+        Some(((info.volume_serial_number(), info.file_index()), info.number_of_links()))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (a, b);
-        false
+        let _ = path;
+        None
     }
+}
+
+/// Are the existing files `a` and `b` one file under two names (hard links)?
+fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+    matches!((file_id(a), file_id(b)), (Some(a), Some(b)) if a == b)
 }
