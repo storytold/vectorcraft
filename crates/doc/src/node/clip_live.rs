@@ -126,7 +126,9 @@ impl Node {
     /// The shapes for [`Self::evaluated_clip`]. Type in an envelope is measured by the box of its
     /// glyphs, bent by the envelope, as an envelope's own box is. This crate has the box of the glyphs
     /// and not their outlines ([`crate::live::set_type_ink`]), so the bent box can reach past the bent
-    /// glyphs.
+    /// glyphs. A placed document is measured by its frame, as its own box is, although it clips by its
+    /// art: reading the file here would put file access on pointer moves. Art past the frame is then
+    /// outside the box.
     fn evaluate_clip(&self) -> Option<EvaluatedShapes> {
         let type_box = |n: &Node| {
             matches!(n.kind, NodeKind::Text(_)).then(|| match crate::live::envelope_content_geometry(&Arc::new(n.clone()), Affine::IDENTITY, false) {
@@ -646,6 +648,31 @@ mod tests {
             for (a, b) in a.as_coeffs().into_iter().zip(b.as_coeffs()) {
                 assert!((a - b).abs() < 1e-6, "{copies:?} and {expected:?}");
             }
+        }
+    }
+
+    /// A clip group whose clipping path clips to where its members overlap wraps text by the region of
+    /// a live member that clips only in part, also when the members are too complex to intersect.
+    #[test]
+    fn wrap_by_an_overlap_uses_the_region_of_a_live_member() {
+        let mask = Arc::new(grid(vec![square(1, 0.0, 0.0, 20.0), instance(2, 300.0)]));
+        let page = region(&mask, Affine::IDENTITY).unwrap();
+        let whole = mask.geometric_bounds().unwrap();
+        assert!(page.width() + 10.0 < whole.width(), "{page:?} in {whole:?}");
+        let around = whole.inflate(10.0, 10.0);
+        let plain = Node::path(NodeId(61), shapes::rectangle(around), Default::default());
+        let points: Vec<Point> = (0..5_000).map(|i| Point::new(around.x0 + around.width() * f64::from(i) / 5_000.0, around.y0)).collect();
+        let edge = [Point::new(around.x1, around.y0), Point::new(around.x1, around.y1), Point::new(around.x0, around.y1)];
+        let complex = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[points, edge.to_vec()].concat(), true));
+        let complex = Node::path(NodeId(61), complex, Default::default());
+        for (what, other) in [("intersected", plain), ("by the shared box", complex)] {
+            let mut group = Node::group(NodeId(60), vec![mask.clone(), Arc::new(other)]);
+            group.extras_mut().clip_intersect = true;
+            let outline = crate::text::wrap_outline(&clip(&Arc::new(group)));
+            assert_eq!(outline.subpaths.len(), 1, "{what}");
+            let b = outline.bounds().unwrap();
+            let far = [b.x0 - page.x0, b.y0 - page.y0, b.x1 - page.x1, b.y1 - page.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
+            assert!(far < 1e-3, "{what}: {b:?} and {page:?}");
         }
     }
 }

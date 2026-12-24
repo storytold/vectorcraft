@@ -2591,10 +2591,13 @@ impl RepeatSpec {
                     let reshaped = if g.distorted { None } else { g.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()) };
                     let mut anchors = crate::intertwine::area_anchors(b);
                     if crate::live::placement_counts_anchors() {
-                        let mut add = |path: &craft_geom::PathData| anchors = anchors.saturating_add(path.anchor_count());
-                        match reshaped {
-                            Some((path, _)) => add(path),
-                            None => b.walk(&mut |c| c.path_data().into_iter().for_each(&mut add)),
+                        let mut add = |count: usize| anchors = anchors.saturating_add(count);
+                        match (reshaped, &b.kind) {
+                            (Some((path, _)), _) => add(path.anchor_count()),
+                            // The one path of a compound boundary has no uncut outlines of its members.
+                            (None, NodeKind::Compound { .. }) => b.walk(&mut |c| add(c.path_data().map_or(0, |path| path.anchor_count()))),
+                            // A path keeps its live shape with the uncut outline.
+                            (None, _) => b.walk(&mut |c| add(c.own_anchors())),
                         }
                     }
                     mask.saturating_add(anchors).saturating_add(2)

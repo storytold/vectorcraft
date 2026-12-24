@@ -2051,11 +2051,24 @@ mod tests {
             |n: &Node, anchors: usize| n.clone().with_mask(Some(Box::new(crate::OpacityMask::new((*path(7, outline(anchors))).clone(), true))));
         let member = Arc::new(masked(&path(5, rect(100.0)), 700));
         let masked_compound = Node::new(NodeId(4), NodeKind::Compound { children: vec![member, path(6, circle())], rule: Default::default() });
-        let boundaries =
-            [path(4, rect(100.0)), Arc::new(compound), Arc::new(masked(&path(4, rect(100.0)), 400)), Arc::new(masked(&masked_compound, 400))];
-        for boundary in boundaries {
+        // A path with live corners stores its uncut outline too.
+        let mut cut = (*path(4, rect(100.0))).clone();
+        if let NodeKind::Path { live, .. } = &mut cut.kind {
+            *live = Some(Box::new(crate::LiveShape::Path { base: outline(500), radii: vec![], kinds: vec![], radii_relative: false }));
+        }
+        let cut = Arc::new(cut);
+        let cut_compound = Node::new(NodeId(8), NodeKind::Compound { children: vec![cut.clone(), path(6, circle())], rule: Default::default() });
+        let boundaries = [
+            ("a path", path(4, rect(100.0))),
+            ("a compound path", Arc::new(compound)),
+            ("a masked path", Arc::new(masked(&path(4, rect(100.0)), 400))),
+            ("a masked compound path", Arc::new(masked(&masked_compound, 400))),
+            ("a path with live corners", cut),
+            ("a compound path with live corners", Arc::new(cut_compound)),
+        ];
+        for (boundary_kind, boundary) in boundaries {
             for reshaped in [None, Some((outline(300), craft_geom::FillRule::NonZero))] {
-                let what = format!("a compound boundary: {}, reshaped: {}", boundary.children().is_some(), reshaped.is_some());
+                let what = format!("{boundary_kind}, reshaped: {}", reshaped.is_some());
                 let mut repeater = crate::RepeatSpec::repeater(vec![path(3, rect(10.0))], boundary.clone());
                 let crate::RepeatKind::Repeater(grid) = &mut repeater.kind else { panic!("a Repeater") };
                 grid.clipped = true;
