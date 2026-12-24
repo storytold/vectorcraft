@@ -1298,6 +1298,97 @@ fn vector_exports_draw_a_reshaped_placed_file_with_its_own_brushes() {
     }
 }
 
+/// The art an SVG writes for a placed document holds the symbols and patterns that only the brush of
+/// its file uses, and with SVG Tiny 1.2 too.
+#[test]
+fn written_svg_art_keeps_what_the_brushes_of_placed_files_use() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{PatternDef, Symbol};
+
+    let dir = Folder::new("placed-brush-resources");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 60.0);
+    let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let tile = Node::path(d.alloc_id(), shapes::rectangle(rect), look(BLUE));
+    d.patterns.push(PatternDef::new("Brush Tile", vec![Arc::new(tile)]));
+    let fill = Appearance::basic(Paint::Pattern { pattern: "Brush Tile".into(), xf: Default::default() }, Paint::None, 0.0);
+    let star = Node::path(d.alloc_id(), shapes::rectangle(rect), fill);
+    d.symbols.push(Symbol { name: "Brush Star".into(), art: Arc::new(star), dynamic: false });
+    let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Brush Star".into(), xf: Default::default() });
+    let scatter = vectorcraft_brush::Scatter { art, ..Default::default() };
+    vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Stars".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) }]);
+    let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    stroked.stroke_mut().unwrap().brush = Some("Stars".into());
+    let line = Node::path(d.alloc_id(), shapes::line((10.0, 30.0).into(), (90.0, 30.0).into()), stroked);
+    d.insert(Some(d.layers[0].id), 0, line).unwrap();
+    write(&src, &vectorcraft_format::save_file(&d));
+    let mut s = session();
+    place(&mut s, &src);
+    let scoped = vectorcraft_brush::with_placed_brushes(&s.doc().unwrap().doc);
+    let mounted = scoped.with_placed_art();
+    let written = [
+        ("svg", cmd::links::svg_written_art(&mounted, false, false)),
+        ("tiny", cmd::links::svg_written_art(&mounted, false, true)),
+        ("tiny source", cmd::links::svg_tiny_source_art(&mounted, false)),
+    ];
+    for (case, written) in written {
+        let written = written.to_document();
+        let symbols: Vec<_> = written.symbols.iter().map(|s| s.name.as_str()).collect();
+        let patterns: Vec<_> = written.patterns.iter().map(|p| p.name.as_str()).collect();
+        assert!(matches!(symbols[..], [name] if name.ends_with("Brush Star")), "{case}: {symbols:?}");
+        assert!(matches!(patterns[..], [name] if name.ends_with("Brush Tile")), "{case}: {patterns:?}");
+    }
+}
+
+/// A Rasterize effect that a Transform effect after it moves makes an image of the art as the canvas
+/// draws it: a pattern whose tile is a placed file with an effect of its own keeps the symbol, the
+/// pattern or the linked image that the file is drawn with.
+#[test]
+fn a_moved_rasterize_effect_keeps_the_resources_of_a_placed_pattern_tile() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Effect, PatternDef};
+
+    let dir = Folder::new("placed-tile-rasterize");
+    let transform = |by: f64| Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true };
+    for resource in ["symbol", "pattern", "image"] {
+        let src = dir.file(&format!("{resource}.vectorcraft"));
+        match resource {
+            "symbol" => star_source(&src, "a tile of a symbol"),
+            "pattern" => {
+                let mut d = Document::new(100.0, 50.0);
+                let tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look(BLUE));
+                d.patterns.push(PatternDef::new("Blue", vec![Arc::new(tile)]));
+                let fill = Appearance::basic(Paint::Pattern { pattern: "Blue".into(), xf: Default::default() }, Paint::None, 0.0);
+                let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), fill);
+                d.insert(Some(d.layers[0].id), 0, art).unwrap();
+                write(&src, &vectorcraft_format::save_file(&d));
+            }
+            _ => {
+                let photo = dir.file("photo.png");
+                write(&photo, &crate::tests_links::png(100, 50, BLUE));
+                let mut inner = session();
+                crate::tests_links::place(&mut inner, &photo);
+                save(&mut inner, &src);
+            }
+        }
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut tile = d.remove(id).unwrap();
+        Arc::make_mut(&mut tile).appearance.effects.push(transform(1.0));
+        d.patterns.push(PatternDef::new("Cards", vec![tile]));
+        let mut fill = Appearance::basic(Paint::Pattern { pattern: "Cards".into(), xf: Default::default() }, Paint::None, 0.0);
+        fill.effects = vec![Effect { id: "rasterize".into(), params: json!({}), visible: true }, transform(5.0)];
+        let shape = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 75.0, 300.0, 225.0)), fill);
+        d.insert(Some(d.layers[0].id), 0, shape).unwrap();
+        assert!(near(centre_colour(d), BLUE), "{resource}: the canvas draws the tile");
+        for (case, flat) in [("pixel", cmd::rasterfx::flatten_pixel_effects(d)), ("all", cmd::rasterfx::flatten_raster_effects(d))] {
+            let shown = centre_colour(&flat.expect("the Rasterize effect becomes an image"));
+            assert!(near(shown, BLUE), "{resource}, {case}: {shown:?}");
+        }
+    }
+}
+
 #[test]
 fn the_preview_is_saved_so_the_document_shows_it_without_its_file() {
     let dir = Folder::new("placed-saved");
