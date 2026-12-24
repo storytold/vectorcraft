@@ -3431,6 +3431,93 @@ fn swedish_print_messages_keep_the_queue_name_and_translate_the_default() {
     assert!(shown.contains(queue), "{shown}");
 }
 
+/// A print job's name, in progress or failed, is shown in Chinese with the document's title as it is, also a
+/// title that reads like a message. The other statuses that start with "Printing" keep their own translation:
+/// the job's template does not take their text for a title.
+#[test]
+fn chinese_print_statuses_keep_the_title_and_leave_no_english() {
+    let title = "not found";
+    for code in ["zh-hans", "zh-hant"] {
+        let zh = lang(code);
+        assert_ne!(message(zh, title), title, "{code}: the title reads like a translated message");
+        for status in [
+            format!("Printing {title}"),
+            format!("Printing {title}…"),
+            format!("Printing {title} failed: the background worker stopped"),
+            format!("Printing “{title}”: pick the printer in the browser's print dialog"),
+        ] {
+            let shown = message(zh, &status);
+            let around = shown.replacen(title, "", 1);
+            assert!(shown.contains(title) && !around.contains(|c: char| c.is_ascii_alphabetic()), "{code}: {shown}");
+        }
+        for status in [
+            "Printing from a script",
+            "Printing from a script…",
+            "Printing from a script failed: the background worker stopped",
+            "Printing from a script failed: the background worker stopped (1 of 3 print jobs were sent)",
+            "Printing from a script failed: Choose a printer before applying driver options.",
+            "Printing from scripts is not available here: the script's print jobs were not sent",
+        ] {
+            let shown = message(zh, status);
+            assert!(!shown.contains(|c: char| c.is_ascii_alphabetic()), "{code}: {shown}");
+        }
+        let no_printer = message(zh, "Printing to a printer is not available here: set jobOptions.file to print to a file");
+        let around = no_printer.replacen("jobOptions.file", "", 1);
+        assert!(no_printer.contains("jobOptions.file") && !around.contains(|c: char| c.is_ascii_alphabetic()), "{code}: {no_printer}");
+    }
+}
+
+/// The failure of a save, an export or a package shows the job's name and the error each in the interface
+/// language and keeps the file's name, also for an error that says "failed" itself or starts with a path.
+#[test]
+fn a_failed_job_translates_its_name_and_its_error() {
+    let file = "Cannot select my artwork.png";
+    for code in ["de", "zh-hans"] {
+        let lang = lang(code);
+        for job in ["Saving".to_string(), format!("Saving {file}"), format!("Exporting {file}"), format!("Packaging {file}")] {
+            for error in ["the background worker stopped", "PNG encoding failed: the palette image is malformed", "/art/logo.png: not a file"] {
+                let (name, reason) = (message(lang, &job), message(lang, error));
+                assert!(name != job && reason != error, "{code}: {job:?} and {error:?} have rows");
+                let shown = message(lang, &format!("{job} failed: {error}"));
+                assert!(shown.contains(&name) && shown.contains(&reason) && !shown.contains(" failed"), "{code}: {shown}");
+            }
+        }
+    }
+}
+
+/// A catalog without the row for a job's failure uses its row for any failure, or else the English one, and still
+/// translates the job's name and the error.
+#[test]
+fn a_failed_job_without_its_own_row_translates_its_parts() {
+    let rows = "@msg\tSaving {_1}\tSichern von {_1}\n@msg\tnot a file\tkeine Datei";
+    let any = "\n@msg\t{_1} failed: {e}\t{_1} ging schief: {e}";
+    for (more, want) in [("", "Sichern von a.png failed: keine Datei"), (any, "Sichern von a.png ging schief: keine Datei")] {
+        let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), format!("{rows}{more}"))], &["de"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let de = catalog.from_code("de").expect("German offered in the fixture");
+        assert_eq!(message_in(&catalog, de, "Saving a.png failed: not a file"), want);
+    }
+}
+
+/// A job in progress on a file whose own name holds " failed: " is not shown as failed, and the name stays whole.
+#[test]
+fn a_job_in_progress_keeps_a_name_that_reads_like_a_failure() {
+    let file = "Scan failed: not found";
+    for code in ["de", "zh-hans"] {
+        for job in [format!("Saving {file}"), format!("Exporting {file}"), format!("Printing {file}")] {
+            let name = in_language(lang(code), || msg_job(&job));
+            let line = message(lang(code), &format!("{job}…"));
+            for shown in [name, line] {
+                assert!(shown.contains(file), "{code}: {shown}");
+            }
+        }
+    }
+    // The browser's line for a print it was handed quotes the title.
+    let status = format!("Printing “{file}”: pick the printer in the browser's print dialog");
+    let shown = message(lang("zh-hans"), &status);
+    assert!(shown.contains(file) && !shown.contains("pick the printer"), "{shown}");
+}
+
 #[test]
 fn swedish_script_ui_errors_keep_control_names() {
     let swedish = lang("sv");

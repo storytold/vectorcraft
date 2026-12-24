@@ -545,6 +545,11 @@ pub fn message(lang: Lang, s: &str) -> String {
 }
 
 fn message_in(catalog: &I18n, lang: Lang, s: &str) -> String {
+    job_failure(catalog, lang, s).unwrap_or_else(|| message_whole(catalog, lang, s))
+}
+
+/// [`message_in`] without the look for a job's failure ([`job_failure`]).
+fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
     if let Some(shown) = script_file_message(lang, s) {
         return shown;
     }
@@ -614,6 +619,38 @@ fn note_in(catalog: &I18n, lang: Lang, s: &str) -> String {
     }
     let exact = catalog.message_exact(lang, s).or_else(|| catalog.get(lang, "", s).map(str::to_string));
     exact.unwrap_or_else(|| message_in(catalog, lang, s))
+}
+
+/// The first words of the names of the jobs that report `<name> failed: <error>` (`background.rs`, `print.rs`
+/// and `recovery.rs`).
+const JOB_WORDS: [&str; 4] = ["Saving", "Exporting", "Packaging", "Printing"];
+
+/// A job's failure, `Saving Poster.ai failed: <error>`, with the job's name and the error each translated on its
+/// own. Matched whole, it would fit the template of the name (`Saving {_1}`), which keeps the error as part of
+/// the file's name. The line of a job in progress (`Saving Poster.ai…`) and the browser's line for a print it was
+/// handed are not failures, also when the file's own name holds ` failed: ` ([`job_name`]). `None` for any other
+/// message. The name ends at the first ` failed: `, so when such a file's job does fail, the rest of the file's
+/// name is translated with the error.
+fn job_failure(catalog: &I18n, lang: Lang, s: &str) -> Option<String> {
+    const TEMPLATES: [&str; 2] = ["{saving} failed: {e}", "{_1} failed: {e}"];
+    let (job, error) = s.split_once(" failed: ")?;
+    if !JOB_WORDS.contains(&job.split(' ').next()?) {
+        return None;
+    }
+    if s.ends_with('…') || s.ends_with("”: pick the printer in the browser's print dialog") {
+        return Some(job_name(catalog, lang, s));
+    }
+    let (job, error) = (message_whole(catalog, lang, job), message_whole(catalog, lang, error));
+    let template = TEMPLATES.iter().find_map(|t| catalog.get(lang, "@msg", t)).unwrap_or(TEMPLATES[0]);
+    // With isolates, as the catalog fills a message.
+    Some(craft::i18n::fmt(template, &[("saving", &job), ("_1", &job), ("e", &error)]))
+}
+
+/// The name or the line of a job in progress, translated so that a file's own name that holds ` failed: ` does not
+/// fit the template of a failure.
+fn job_name(catalog: &I18n, lang: Lang, s: &str) -> String {
+    const MARKER: &str = "\u{F0000}";
+    message_whole(catalog, lang, &s.replace(" failed: ", MARKER)).replace(MARKER, " failed: ")
 }
 
 /// File access errors from scripts put the app's reason before the literal path.
@@ -771,6 +808,13 @@ fn remembered(key: &[&str], make: impl FnOnce(Lang) -> String) -> String {
 /// [`message`] in the current language, remembering the last answer.
 pub fn msg(s: &str) -> String {
     remembered(&[s], |lang| message(lang, s))
+}
+
+/// The name of a job in progress (`Saving Poster.ai`) in the current language, remembering the last answer. Unlike
+/// [`msg`], it never reads the name as a failure, also when the file's own name holds ` failed: `.
+pub(crate) fn msg_job(name: &str) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, &[name], |lang| job_name(i18n(), lang, name))
 }
 
 /// Translate each command warning before joining them for display.
