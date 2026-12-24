@@ -4,7 +4,7 @@
 
 use crate::Error;
 use crate::container::Limits;
-use crate::cursor::{Cur, mul_size};
+use crate::cursor::{Cur, Piece, mul_size};
 use crate::mac;
 
 /// `m11, m12, m13, m21, m22, m23` with `x' = m11·x + m12·y + m13`.
@@ -197,7 +197,7 @@ pub(crate) enum Rec {
     /// A placed Flash movie.
     Movie,
     /// One piece of an embedded file.
-    Data(Vec<u8>),
+    Data(Piece),
     /// The pieces of one embedded file, in order.
     DataList(Vec<u32>),
 }
@@ -428,7 +428,7 @@ fn skip_rec(x: &mut Ctx<'_, '_>, n: usize) -> Result<Rec, Error> {
 }
 
 fn take_items(x: &mut Ctx<'_, '_>, n: usize, what: &str) -> Result<(), Error> {
-    if n > x.limits.max_items || x.items.saturating_add(n) > x.limits.max_items {
+    if x.items.saturating_add(n) > x.limits.max_entries {
         return match what {
             "list" => Err("the FreeHand file claims more list entries than can be read".into()),
             "path nodes" => Err("the FreeHand file claims more path nodes than can be read".into()),
@@ -1046,7 +1046,7 @@ fn custom(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
         match kind {
             0 => {
                 x.c.skip(7)?;
-                let id = u32::from(x.c.u16()?);
+                let id = x.c.id()?;
                 if color == 0 {
                     color = id;
                 }
@@ -1111,13 +1111,9 @@ fn tint6(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     x.c.skip(2)?;
     let _name = x.c.id()?;
     let rgb = rgb3(x.c)?;
-    if x.version == 11 {
-        x.c.skip(6)?;
-        let _base = x.c.id()?;
-        x.c.skip(20)?;
-    } else {
-        x.c.skip(if x.version >= 10 { 28 } else { 26 })?;
-    }
+    x.c.skip(6)?;
+    let _base = x.c.id()?;
+    x.c.skip(if x.version >= 10 { 20 } else { 18 })?;
     Ok(Rec::Color(ColorRec::Rgb(rgb.0, rgb.1, rgb.2)))
 }
 
@@ -1261,13 +1257,13 @@ fn data_rec(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     if nbytes > x.limits.max_decompressed {
         return Err(crate::entries());
     }
-    let bytes = x.c.bytes(nbytes)?;
+    let piece = x.c.piece(nbytes)?;
     let pad_to = mul_size(blocks, 4, x.limits.max_decompressed)?;
     if pad_to < nbytes {
         return Err(x.c.fail());
     }
     x.c.skip(pad_to - nbytes)?;
-    Ok(Rec::Data(bytes.to_vec()))
+    Ok(Rec::Data(piece))
 }
 
 fn data_list(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
@@ -1520,14 +1516,30 @@ mod tests {
     }
 
     #[test]
-    fn mx_tint_with_an_extended_color_id_leaves_the_next_record_aligned() {
-        let mut bytes = vec![0; 16];
+    fn a_tint_with_an_extended_color_id_leaves_the_next_record_aligned() {
+        for (version, tail) in [(8, 18), (9, 18), (10, 20), (11, 20)] {
+            for base in [&[0, 5][..], &[0xff, 0xff, 0xf0, 0x00]] {
+                let mut bytes = vec![0; 16];
+                bytes.extend_from_slice(base);
+                bytes.extend(std::iter::repeat_n(0, tail));
+                bytes.extend_from_slice(&[0, 0, 0, 7]);
+                let mut cursor = Cur::new(&bytes);
+                let mut ctx = Ctx { c: &mut cursor, version, limits: &Limits::default(), nodes: 0, items: 0 };
+                assert!(matches!(read_one(&mut ctx, "TintColor6"), Ok(Rec::Color(ColorRec::Rgb(0.0, 0.0, 0.0)))), "v{version}");
+                assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })), "v{version} {base:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_custom_paint_with_an_extended_color_id_leaves_the_next_record_aligned() {
+        let mut bytes = vec![0, 1, 0, 0, 0, 0, 0, 0];
+        bytes.extend_from_slice(&[0; 8]);
         bytes.extend_from_slice(&[0xff, 0xff, 0xf0, 0x00]);
-        bytes.extend_from_slice(&[0; 20]);
         bytes.extend_from_slice(&[0, 0, 0, 7]);
         let mut cursor = Cur::new(&bytes);
         let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
-        assert!(matches!(read_one(&mut ctx, "TintColor6"), Ok(Rec::Color(ColorRec::Rgb(0.0, 0.0, 0.0)))));
+        assert!(matches!(custom(&mut ctx), Ok(Rec::Fill(FillRec::Custom { color: 0x1_0F00, width: None }))));
         assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
     }
 

@@ -198,8 +198,11 @@ struct Builder<'a> {
     /// Bytes still allowed for expanded text. Starts at `Limits::max_decompressed`.
     text_budget: usize,
     /// Bytes still allowed for image files joined from their pieces. Starts at
-    /// `Limits::max_decompressed`.
+    /// `Limits::max_decompressed`, or at the size of the stored pieces when that is larger.
     image_budget: usize,
+    /// Bytes still allowed for finding image files that are stored twice. Starts at
+    /// `Limits::max_stream`.
+    compare_budget: usize,
     attribute_bytes: usize,
     /// Cubic segments still allowed. Starts at `Limits::max_geometry`.
     geometry: usize,
@@ -213,6 +216,8 @@ struct Builder<'a> {
     text_styles: HashMap<u32, (&'a str, f64, Rgba)>,
     /// Image files by the id of their data list, or why one could not be read.
     images: HashMap<u32, Result<Arc<[u8]>, &'static str>>,
+    /// The joined image files, by size.
+    files: HashMap<usize, Vec<Arc<[u8]>>>,
     stack: Vec<u32>,
     mask_only: bool,
     /// Top left of the first page, where text that has lost its path is placed.
@@ -232,7 +237,15 @@ impl<'a> Builder<'a> {
             // Expanded text, style runs and scratch storage, charged before allocation.
             text_budget: limits.max_decompressed,
             // A data list can name one piece many times, so the joined size is charged.
-            image_budget: limits.max_decompressed,
+            // Pictures that are each stored once always fit.
+            image_budget: raw
+                .recs
+                .iter()
+                .map(|rec| if let Rec::Data(piece) = rec { piece.bytes().len() } else { 0 })
+                .fold(0, usize::saturating_add)
+                .max(limits.max_decompressed),
+            // A drawing that names each piece once compares each of its bytes once.
+            compare_budget: limits.max_stream,
             attribute_bytes: limits.max_decompressed,
             // Cubic segments still allowed across every path and shape. A shared path
             // record is charged again each time its geometry is built.
@@ -244,6 +257,7 @@ impl<'a> Builder<'a> {
             styles: HashMap::new(),
             text_styles: HashMap::new(),
             images: HashMap::new(),
+            files: HashMap::new(),
             stack: Vec::new(),
             mask_only: false,
             corner: [0.0, 0.0],
@@ -507,32 +521,50 @@ impl<'a> Builder<'a> {
         vec![Item::ClipGroup { clip, children: kids }]
     }
 
-    fn compound(&mut self, style: u32, list: u32, matrix: Matrix) -> Result<Option<Item>, Error> {
+    /// Add the paths of a compound path to `out`, with those of the compound paths inside it.
+    /// Returns the style they are painted with: that of its first path with one, else its own
+    /// `style`, else that of the first compound path inside it with one.
+    fn compound_paths(&mut self, style: u32, list: u32, out: &mut Vec<u32>) -> Result<u32, Error> {
         let ids = self.list(list);
         self.spend_work(ids.len())?;
+        let (mut direct, mut nested) = (0, 0);
+        for &id in ids {
+            match self.raw.get(id) {
+                Some(Rec::Path { style, .. }) => {
+                    out.push(id);
+                    if direct == 0 {
+                        direct = *style;
+                    }
+                }
+                Some(Rec::Composite { .. }) if self.stack.len() >= usize::from(self.depth_cap) || self.stack.contains(&id) => {
+                    self.note("cyclic or deeply nested objects were left out");
+                }
+                Some(Rec::Composite { style, elements }) => {
+                    self.stack.push(id);
+                    let inner = self.compound_paths(*style, *elements, out);
+                    self.stack.pop();
+                    let inner = inner?;
+                    if nested == 0 {
+                        nested = inner;
+                    }
+                }
+                _ => self.note("a compound path contained something other than a path"),
+            }
+        }
+        Ok([direct, style, nested].into_iter().find(|&id| id != 0).unwrap_or(0))
+    }
+
+    fn compound(&mut self, style: u32, list: u32, matrix: Matrix) -> Result<Option<Item>, Error> {
+        let mut paths = Vec::new();
+        let paint_style = self.compound_paths(style, list, &mut paths)?;
         let mut subpaths = Vec::new();
         let mut even = false;
-        let mut paint_style = style;
-        let mut used_child = false;
-        for &id in ids {
-            let (child, closed, even_odd, segs) = match self.raw.get(id) {
-                Some(Rec::Path { style, closed, even_odd, nodes, .. }) => (*style, *closed, *even_odd, segment_count(nodes.len(), *closed)),
-                _ => {
-                    self.note("a compound path contained something other than a path");
-                    continue;
-                }
-            };
-            if !used_child && child != 0 {
-                paint_style = child;
-                used_child = true;
-            }
+        for id in paths {
+            let Some(Rec::Path { closed, even_odd, nodes, .. }) = self.raw.get(id) else { continue };
+            let (closed, even_odd, segs) = (*closed, *even_odd, segment_count(nodes.len(), *closed));
             even |= even_odd;
             self.charge_geometry(segs)?;
-            let built = match self.raw.get(id) {
-                Some(Rec::Path { nodes, .. }) => subpath(nodes, closed)?,
-                _ => None,
-            };
-            match built {
+            match subpath(nodes, closed)? {
                 Some(sub) => {
                     let used = sub.cubics.len();
                     if used > segs {
@@ -686,13 +718,14 @@ impl<'a> Builder<'a> {
     }
 
     fn join_pieces(&mut self, list: u32) -> Result<Arc<[u8]>, &'static str> {
-        let Some(Rec::DataList(ids)) = self.raw.get(list) else {
+        let raw = self.raw;
+        let Some(Rec::DataList(ids)) = raw.get(list) else {
             return Err("placed images whose file is not stored in the drawing were left out");
         };
         let pieces: Option<Vec<&[u8]>> = ids
             .iter()
-            .map(|&id| match self.raw.get(id) {
-                Some(Rec::Data(bytes)) => Some(bytes.as_slice()),
+            .map(|&id| match raw.get(id) {
+                Some(Rec::Data(piece)) => Some(piece.bytes()),
                 _ => None,
             })
             .collect();
@@ -700,11 +733,45 @@ impl<'a> Builder<'a> {
             return Err("placed images with missing data were left out");
         };
         let size = pieces.iter().fold(0usize, |sum, piece| sum.saturating_add(piece.len()));
-        if size > self.image_budget {
+        if let Some(file) = self.joined_before(&pieces, size) {
+            return Ok(file);
+        }
+        let mut joined = Vec::new();
+        if size > self.image_budget || joined.try_reserve_exact(size).is_err() {
             return Err("placed images past the safety limit were left out");
         }
         self.image_budget -= size;
-        Ok(pieces.concat().into())
+        for piece in pieces {
+            joined.extend_from_slice(piece);
+        }
+        let file: Arc<[u8]> = joined.into();
+        self.files.entry(size).or_default().push(Arc::clone(&file));
+        Ok(file)
+    }
+
+    /// The file already joined from another list with the same bytes. FreeHand can store a picture
+    /// again for each place that shows it.
+    fn joined_before(&mut self, pieces: &[&[u8]], size: usize) -> Option<Arc<[u8]>> {
+        // A comparison costs this much besides its bytes.
+        const STEP: usize = 64;
+        for file in self.files.get(&size)? {
+            let mut rest = &file[..];
+            let mut same = true;
+            for piece in pieces {
+                self.compare_budget = self.compare_budget.checked_sub(piece.len().saturating_add(STEP))?;
+                match rest.split_at_checked(piece.len()) {
+                    Some((head, tail)) if head == *piece => rest = tail,
+                    _ => {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if same {
+                return Some(Arc::clone(file));
+            }
+        }
+        None
     }
 
     fn text_item(&mut self, id: u32, text: &TextRec, matrix: Matrix) -> Result<Option<Item>, Error> {
@@ -1936,8 +2003,8 @@ mod tests {
             props_id: 0,
             fallback: None,
             recs: vec![
-                Rec::Data(vec![1, 2, 3, 4]),
-                Rec::Data(vec![5, 6]),
+                Rec::Data(vec![1, 2, 3, 4].into()),
+                Rec::Data(vec![5, 6].into()),
                 Rec::DataList(vec![1, 2]),
                 Rec::DataList(vec![1, 1, 1]),
                 Rec::DataList(vec![1, 3]),
@@ -1979,6 +2046,69 @@ mod tests {
         assert_eq!(builder.image_item(image(4), IDENTITY).unwrap(), None);
         assert!(builder.notes.contains_key("placed images past the safety limit were left out"));
         assert_eq!(builder.image_budget, 4);
+    }
+
+    #[test]
+    fn a_compound_path_is_painted_with_its_own_style_before_a_nested_one() {
+        let path = |style| Rec::Path { style, closed: true, even_odd: false, nodes: vec![] };
+        let file = RawFile {
+            recs: vec![
+                path(0),
+                path(21),
+                Rec::List { ids: vec![2] },
+                Rec::Composite { style: 22, elements: 3 },
+                Rec::List { ids: vec![4, 1] },
+                path(23),
+                Rec::List { ids: vec![4, 6] },
+            ],
+            ..image_pieces()
+        };
+        for (style, list, paint, paths) in [(30, 5, 30, vec![2, 1]), (0, 5, 21, vec![2, 1]), (30, 7, 23, vec![2, 6])] {
+            let mut found = Vec::new();
+            assert_eq!(Builder::new(&file, &Limits::default()).compound_paths(style, list, &mut found).unwrap(), paint, "style {style}, list {list}");
+            assert_eq!(found, paths);
+        }
+    }
+
+    /// Lists 3 and 6 hold the same six bytes, cut in different places. List 7 differs in one byte.
+    fn repeated_pictures() -> RawFile {
+        let mut file = image_pieces();
+        file.recs = vec![
+            Rec::Data(vec![1, 2, 3, 4].into()),
+            Rec::Data(vec![5, 6].into()),
+            Rec::DataList(vec![1, 2]),
+            Rec::Data(vec![1, 2, 3].into()),
+            Rec::Data(vec![4, 5, 6].into()),
+            Rec::DataList(vec![4, 5]),
+            Rec::DataList(vec![4, 8]),
+            Rec::Data(vec![4, 5, 7].into()),
+        ];
+        file
+    }
+
+    #[test]
+    fn a_picture_stored_twice_is_joined_once() {
+        let file = repeated_pictures();
+        let mut builder = Builder::new(&file, &Limits { max_decompressed: 12, ..Limits::default() });
+        assert_eq!(builder.image_budget, 15, "the pieces in the drawing hold 15 bytes");
+        let first = builder.join_pieces(3).unwrap();
+        let again = builder.join_pieces(6).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "one file for both lists");
+        assert_eq!(builder.image_budget, 9, "the copy is not charged");
+        let other = builder.join_pieces(7).unwrap();
+        assert_eq!(*other, [1, 2, 3, 4, 5, 7]);
+        assert_eq!(builder.image_budget, 3);
+    }
+
+    #[test]
+    fn a_spent_compare_budget_joins_the_picture_again() {
+        let file = repeated_pictures();
+        let mut builder = Builder::new(&file, &Limits { max_stream: 66, ..Limits::default() });
+        let first = builder.join_pieces(3).unwrap();
+        let again = builder.join_pieces(6).unwrap();
+        assert_eq!(first, again);
+        assert!(!Arc::ptr_eq(&first, &again), "comparing the first piece costs 67");
+        assert_eq!(builder.compare_budget, 66);
     }
 
     #[test]

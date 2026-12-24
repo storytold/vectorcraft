@@ -13,7 +13,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Layers, back to front. Visibility 3 is shown | layers. Any other visibility is hidden, and still holds its objects. The file has no documented lock bit, so layers are not locked |
 | Groups, including a group whose child list is empty, and their transforms | groups. Transforms are baked into absolute coordinates |
 | Clip groups whose first child is a path or compound path | clip groups |
-| Composite paths | compound paths (even-odd when a child says so) |
+| Composite paths | compound paths (even-odd when a child says so). The paths of a composite path inside another join the outer compound path |
 | Paths (cubic nodes, closed, even-odd) | paths |
 | Rectangles, including a corner radius, ovals (full ellipses; version 11 arcs as polylines), polygons and stars | closed paths |
 | Solid fills and strokes, dash patterns | solid paints and dash arrays. Caps stay butt and joins stay miter: the file stores a miter-like number and a 4-byte tail, and neither is a confirmed cap or join |
@@ -55,8 +55,7 @@ plain path, or names a path with no length, the text is placed at the frame the 
 and a missing left or top counts as 0. A record with neither a left nor a top is placed at the
 top left of the first page. Both cases give a warning.
 `PathTextLineInfo`, stored for text on a path, is skipped in versions 9 to 11. The record is 46
-bytes in the FreeHand 9 and MX files that were checked. Version 10 is read with the same size,
-but no FreeHand 10 file with such a record was available to check.
+bytes in the FreeHand 9, 10 and MX files that were checked.
 A file whose layers cannot be found opens with empty pages and a warning.
 Records that no layer reaches (unused swatches, a symbol master that is never instanced) are
 not drawn. Sizes that the description does not fix refuse the file instead of guessing.
@@ -113,7 +112,10 @@ decompressor diagnostic:
 * `unsupported FreeHand version {n}: VectorCraft opens FreeHand 8 to MX (11); open it in a newer FreeHand and save, or export it as EPS, PDF or AI`
 
 The dictionary count and the list and node counts are 16-bit, so the largest claim they can
-make is 65535. A record count is 32-bit. An escaped record id (`0xFFFF` plus a u16) that lands
+make is 65535. A record count is 32-bit. A record id up to `0xFF00` is a u16. A larger one is a
+negative 32-bit number: `0xFF00` minus the id. Its first word is `0xFFFF` for the ids up to
+`0x1FF00`, `0xFFFE` for the next 65536, and so on. A first word below `0xFFFF` is read that way
+only in a file with enough records to need it. An escaped id that lands
 past the record list is refused. A plain 16-bit slot that is not an id, such as a block field,
 is not.
 
@@ -131,12 +133,12 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   LibreOffice/DLP, <https://git.libreoffice.org/libfreehand> at
   `85ac573dae4dd4569dc4ad2e12b3a4b80fb4a5c2`) and re-described in our own words before this Rust
   was written. No code was translated or copied.
-* **Checked locally, not committed.** The reader was checked against FreeHand 9 files, one
-  FreeHand 10 file and a collection of MX files their owners supplied for local testing. Those
-  files are not in this repository.
+* **Checked locally, not committed.** The reader was checked against FreeHand 9 and 10 files and a
+  collection of MX files their owners supplied for local testing. Those files are not in this
+  repository.
 * **Placed images.** The record layout, version 8 included, is in the same reference. It was
-  checked against a placed bitmap in one FreeHand 9 file. No version 8, 10 or 11 file with a
-  placed image was available to check.
+  checked against placed bitmaps in FreeHand 9, 10 and MX files. No version 8 file with a placed
+  image was available to check.
 
 ## Validation
 
@@ -167,10 +169,13 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 
 ## Safety limits
 
-Every size is checked before it is allocated (`Limits`): 64 MiB of input, 256 MiB decompressed,
-250_000 records, 8_192 dictionary names, 2_000_000 cumulative list and property entries and a separate cap of 2_000_000 path nodes,
+Every size is checked before it is allocated (`Limits`): 512 MiB of input, 256 MiB decompressed,
+1_000_000 records, 8_192 dictionary names, 16_000_000 cumulative list and property entries and a separate cap of 2_000_000 path nodes,
 2_000_000 cubic segments of built path geometry, strings of at most 1_048_576 bytes. The
-inflated stream is capped before it grows. A child list spends its length from the object
+inflated stream is capped before it grows. A large file may pass 256 MiB decompressed, up to 32
+times its compressed size and at most 2 GiB. The web build reads at most 64 MiB of input and 256 MiB
+decompressed. Memory grows with the bytes that are really there, and
+the pieces of stored pictures are read in place instead of being copied. A child list spends its length from the object
 budget before it is walked, including a zero id and an entry the cycle or depth check then
 skips. Each inherited or nested style visit spends one unit, and attribute lists spend
 their length before traversal. Local text frames, font properties and graphic style pairs
@@ -178,8 +183,10 @@ are decoded once per source record. Each instance keeps its transform and overri
 A compound path's children spend the same object budget and the same geometry budget
 as any other path, before their points are allocated. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
 run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
-already read. The files of placed images share 256 MiB when they are joined from their pieces, and a
-file that several images show is joined once. The engine decodes each file once, and the images of
+already read. The files of placed images share 256 MiB when they are joined from their pieces, or the
+size of all the pieces stored in the drawing when that is larger. A
+file that several images show is joined once. A picture stored more than once with the same bytes is
+kept once; finding the copies compares at most 2 GiB. The engine decodes each file once, and the images of
 one drawing share an allowance of decoded pixels (`IMAGE_BYTES`). An image past either budget is
 left out with a warning.
 Record-graph cycles,

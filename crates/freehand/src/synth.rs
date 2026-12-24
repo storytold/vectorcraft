@@ -25,11 +25,11 @@ impl Buf {
         self.u32(n as u32);
     }
     fn id(&mut self, v: u32) {
-        if v < 0xFFFF {
+        // Past 0xFF00 the id is a negative 32-bit number that counts from there.
+        if v <= 0xFF00 {
             self.u16(v as u16);
         } else {
-            self.u16(0xFFFF);
-            self.u16(0x1_FF00u32.wrapping_sub(v) as u16);
+            self.u32(0xFF00u32.wrapping_sub(v));
         }
     }
     fn zeros(&mut self, n: usize) {
@@ -379,20 +379,15 @@ fn pack_at<S: AsRef<str>>(records: &[(S, Vec<u8>)], block_id: u32, props_id: u32
     for (_, rec) in records {
         body.extend_from_slice(rec);
     }
-    let mut tail = vec![0u8; 0x22];
-    let block_n = u16::try_from(block_id).unwrap_or(0);
-    let props_n = u16::try_from(props_id).unwrap_or(0);
-    if let Some(slot) = tail.get_mut(..2) {
-        slot.copy_from_slice(&block_n.to_be_bytes());
-    }
-    if let Some(slot) = tail.get_mut(2..4) {
-        slot.copy_from_slice(&props_n.to_be_bytes());
-    }
+    let mut tail = Buf(Vec::new());
+    tail.id(block_id);
+    tail.id(props_id);
+    tail.id(0);
+    tail.zeros(20);
     // A trailer page size that must lose to the real page record.
-    let bogus = ((50.0_f64) * 65536.0) as u32;
-    tail[0x1A..0x1E].copy_from_slice(&bogus.to_be_bytes());
-    tail[0x1E..0x22].copy_from_slice(&bogus.to_be_bytes());
-    body.extend_from_slice(&tail);
+    tail.fixed(50.0);
+    tail.fixed(50.0);
+    body.extend_from_slice(&tail.0);
 
     let payload = if version <= 8 {
         body
@@ -965,6 +960,72 @@ pub fn demo_at(version: u8) -> Vec<u8> {
     pack_at(&demo_records(version), 26, 25, version)
 }
 
+/// A drawing whose records come after `filler` records that nothing names, so that their ids can
+/// need the four-byte form. It has a compound path of two squares. The first square is filled with
+/// a red tint of a blue color, and the second is in a compound path of its own.
+pub fn far_ids(filler: u32, version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    records.push(("MName".into(), mname("fill")));
+    for _ in 0..filler.min(300_000) {
+        records.push(("MName".into(), mname("x")));
+    }
+    let base = push(&mut records, "Color6", color6_at(0, 0, 65535, version));
+    let tint = push(&mut records, "TintColor6", tint6_at([65535, 0, 0], base, version));
+    let fill = push(&mut records, "BasicFill", basic_fill(tint));
+    let style = push(&mut records, "ElemPropLst", elem_at(&[(3, fill)], version));
+    let square = |at: f64| [[at, at], [at + 10.0, at], [at + 10.0, at + 10.0], [at, at + 10.0]];
+    let outer = push(&mut records, "Path", path(style, 1, &square(10.0)));
+    let inner = push(&mut records, "Path", path(0, 1, &square(50.0)));
+    let inner_list = push(&mut records, "MList", list(&[inner]));
+    let nested = push(&mut records, "CompositePath", composite(0, inner_list));
+    let both = push(&mut records, "MList", list(&[outer, nested]));
+    let compound = push(&mut records, "CompositePath", composite(0, both));
+    let layer_list = push(&mut records, "MList", list(&[compound]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+fn tint6_at([r, g, b]: [u16; 3], base: u32, version: u8) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.u16(0);
+    w.id(0);
+    w.u16(r);
+    w.u16(g);
+    w.u16(b);
+    w.zeros(6);
+    w.id(base);
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    w.0.extend(std::iter::repeat_n(0x5A, if version >= 10 { 20 } else { 18 }));
+    w.0
+}
+
+/// A compound path that names itself.
+pub fn cyclic_compound() -> Vec<u8> {
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let corner = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
+    // The compound path is the record after this list.
+    let children = push(&mut records, "MList", list(&[corner, 5]));
+    let compound = push(&mut records, "CompositePath", composite(0, children));
+    let layer_list = push(&mut records, "MList", list(&[compound]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 100.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block(layers));
+    pack(&records, block_id, props)
+}
+
 /// Named synthetic inputs for the reader fuzz target.
 pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
     let mut seeds: Vec<_> = (8..=11).map(|v| (format!("demo-v{v}.fh"), demo_at(v))).collect();
@@ -978,6 +1039,9 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("compound-children.fh".into(), compound_children(32, 4)),
         ("text-on-path.fh".into(), text_on_path("Curved", 9)),
         ("placed-image.fh".into(), placed_image(b"any image file", 9)),
+        ("near-ids.fh".into(), far_ids(0, 10)),
+        ("far-ids.fh".into(), far_ids(65_300, 9)),
+        ("cyclic-compound.fh".into(), cyclic_compound()),
     ]);
     seeds
 }

@@ -265,7 +265,7 @@ fn incomplete_freehand_tails_stop_at_the_probe_even_with_a_pict_frame() {
 #[test]
 fn renamed_cdr_package_can_finish_reading_its_directory_past_the_freehand_limit() {
     use craft_cdr::synth::{Member, sample, zip};
-    let limit = freehand_input_limit();
+    let limit = 1 << 16;
     let package = zip(
         &[
             Member { name: "content/riffData.cdr".into(), data: sample(1400, true), deflate: false },
