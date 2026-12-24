@@ -257,7 +257,8 @@ impl Interp<'_> {
         let keep = |t: &Tiling| (t.name.clone(), t.images.clone(), t.cost);
         // Nested too deep to draw another, listed for as many placements as it can be, or too
         // costly to draw again, the pattern keeps that swatch.
-        let made = made.or(other.filter(|t| deepest || listed >= MAX_PLACEMENTS || !self.affords(t.cost))).map(keep);
+        let costly = |t: &&Tiling| self.out.half_drawn() || !self.affords(t.cost);
+        let made = made.or(other.filter(|t| deepest || listed >= MAX_PLACEMENTS || costly(t))).map(keep);
         let other = other.map(keep);
         self.spend(measured)?;
         if let Some((name, images, _)) = made {
@@ -281,6 +282,11 @@ impl Interp<'_> {
         self.out.cell = cell;
         let images_around = std::mem::take(&mut self.out.images);
         let colors = (self.out.cmyk, self.out.rgb);
+        // Drawn again, the cell may cost more than it did before: it leaves the program half of
+        // what it may use.
+        let sparing = self.sparing;
+        self.sparing |= other.is_some();
+        let (saves, mark) = (self.open_saves(), self.out.mark());
         let art = self.draw_apart(Rect::new(x0, y0, x1, y1).abs(), |it| {
             if let Some(p) = paint {
                 it.g.paint = p;
@@ -288,6 +294,7 @@ impl Interp<'_> {
             it.push(Obj::Dict(d.clone()))?;
             it.call(proc)
         });
+        self.sparing = sparing;
         self.out.cell = around;
         let images = std::mem::replace(&mut self.out.images, images_around);
         let after = self.used();
@@ -296,10 +303,11 @@ impl Interp<'_> {
             // The colors of the cell count once toward the document's color mode.
             (self.out.cmyk, self.out.rgb) = colors;
             // A `PaintProc` that draws once only (it reads a file that is at or near its end now,
-            // say) leaves the pattern the swatch it has.
+            // say), reaches a limit or ends the page leaves the pattern the swatch it has. So does
+            // one that would leave the file less than half of the art it may draw.
             let failed = match &art {
-                Ok(art) => art.is_empty() || !images.as_whole_as(&first),
-                Err(e) => matches!(e, PsError::Ps(..) | PsError::Stop | PsError::Exit),
+                Ok(art) => art.is_empty() || !images.as_whole_as(&first) || self.out.half_drawn(),
+                Err(_) => true,
             };
             if let Some((stack, dicts)) = stacks {
                 (self.stack, self.dicts) = (stack, dicts);
@@ -309,10 +317,17 @@ impl Interp<'_> {
                     self.depth = depth;
                     self.fault = None;
                 }
+                // After one that reached a limit no pattern is drawn again: `affords` is false.
+                if matches!(art, Err(PsError::Limit(_))) {
+                    self.spend_half();
+                }
+                // What the cell changed since a `save` it left open goes with its art.
+                self.undo_saves(saves);
+                self.out.take_back(mark);
                 self.out.images.add(&first, m);
                 // The next use at this size finds the swatch without drawing the cell.
                 let kept = Tiling { proc: key, tile, under, cell, images: first, cost, name: name.clone() };
-                self.out.tilings.entry(hash).or_default().push(kept);
+                self.out.list_tiling(hash, kept);
                 return Ok(Paint::Pattern { pattern: name, xf });
             }
         }
@@ -330,7 +345,7 @@ impl Interp<'_> {
         // A cell with a NaN corner equals no cell, so the lookup above could never find it.
         if !tile.is_nan() {
             let made = Tiling { proc: key, tile, under, cell, images, cost: drawn, name: name.clone() };
-            self.out.tilings.entry(hash).or_insert_with(|| Vec::with_capacity(1)).push(made);
+            self.out.list_tiling(hash, made);
         }
         Ok(Paint::Pattern { pattern: name, xf })
     }

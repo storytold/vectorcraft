@@ -148,6 +148,8 @@ pub(crate) struct Out {
     /// Tiling patterns made into pattern swatches. Each list holds the patterns of one
     /// [`tiling_hash`]; a pattern whose cell has a NaN corner is left out.
     pub(super) tilings: HashMap<u64, Vec<Tiling>>,
+    /// The hash of each one listed there, in the order they were listed.
+    listed: Vec<u64>,
     /// How deep art drawn apart (a pattern's cell, a Type 3 glyph) is nested.
     pub apart: u32,
     /// The space art is drawn in → the document: a pattern cell's placement by its pattern (and
@@ -158,6 +160,16 @@ pub(crate) struct Out {
     /// The glyphs of fonts the file carries for families that aren't available, gathered for the
     /// fonts kept with the document (see `file_fonts`).
     pub file_glyphs: super::super::file_fonts::FileFontGlyphs,
+}
+
+/// How much was drawn, listed and warned of at one time ([`Out::mark`]).
+#[derive(Clone, Copy)]
+pub(super) struct OutMark {
+    elements: usize,
+    patterns: usize,
+    listed: usize,
+    spots: usize,
+    warnings: usize,
 }
 
 fn sane(r: Rect) -> bool {
@@ -193,15 +205,14 @@ impl Tiling {
     }
 }
 
-/// Do `a` and `b` map every line to one of the same length, but for rounding?
+/// Do `a` and `b` map every line to one of the same length, but for rounding? They do when what
+/// takes `b`'s lines to `a`'s only turns or reflects them: its axes are 1 long and square to each
+/// other. That compares the short lines of a stretched cell as closely as its long ones. `false`
+/// for two that flatten the plane, unless they are the same.
 fn same_lengths(a: Affine, b: Affine) -> bool {
-    let products = |xf: Affine| {
-        let [a, b, c, d, ..] = xf.as_coeffs();
-        [a * a + b * b, a * c + b * d, c * c + d * d]
-    };
-    let (a, b) = (products(a), products(b));
-    let within = 1e-9 * (a[0] + a[2]);
-    a.iter().zip(b).all(|(a, b)| (a - b).abs() <= within)
+    let [a, b] = [a, b].map(|xf| xf.with_translation(Vec2::ZERO));
+    let [p, q, r, s, ..] = (a * b.inverse()).as_coeffs();
+    a == b || [p * p + q * q - 1.0, p * r + q * s, r * r + s * s - 1.0].iter().all(|v| v.abs() <= 1e-9)
 }
 
 /// Most sizes of images listed for one space ([`Images::sizes`]).
@@ -216,10 +227,12 @@ pub(super) struct Images {
     pub sizes: Vec<Affine>,
     /// Are there more sizes than [`MAX_SIZES`]?
     more: bool,
-    /// How many bytes of image data their sources didn't have, read as zeros.
-    pub missing: usize,
-    /// How many images were left out, too large to read.
-    pub left_out: usize,
+    /// Did a source not have all the data its image reads (zeros stand for the rest), or was an
+    /// image left out, too large to read?
+    short: bool,
+    /// A hash of how many bytes each read of image data was short of, and of the images left out,
+    /// in the order drawn.
+    reads: u64,
 }
 
 impl Images {
@@ -239,13 +252,21 @@ impl Images {
     pub fn add(&mut self, cell: &Self, m: Affine) {
         cell.sizes.iter().for_each(|samples| self.measure(m * *samples));
         self.more |= cell.more;
-        self.missing = self.missing.saturating_add(cell.missing);
-        self.left_out = self.left_out.saturating_add(cell.left_out);
+        self.short |= cell.short;
+        self.note(cell.reads);
     }
 
-    /// Were the images read with as much of their data as `first`, the same ones read before?
+    /// Note what a read lacked, or the reads of a pattern's cell, after those before it.
+    fn note(&mut self, read: impl Hash) {
+        let mut h = DefaultHasher::new();
+        (self.reads, read).hash(&mut h);
+        self.reads = h.finish();
+    }
+
+    /// Does each image have as much of its data as in `first`, the same ones read before? It does
+    /// when none lacks any, or when each lacks what it did then.
     pub fn as_whole_as(&self, first: &Self) -> bool {
-        self.missing <= first.missing && self.left_out == first.left_out
+        !self.short || self.reads == first.reads
     }
 }
 
@@ -288,11 +309,51 @@ impl Out {
             spot_colors: HashMap::new(),
             shadings: HashSet::new(),
             tilings: HashMap::new(),
+            listed: vec![],
             apart: 0,
             cell: Affine::IDENTITY,
             images: Images::default(),
             file_glyphs: Default::default(),
         }
+    }
+
+    /// List `tiling`, whose hash is `hash`, in [`Self::tilings`].
+    pub(super) fn list_tiling(&mut self, hash: u64, tiling: Tiling) {
+        self.tilings.entry(hash).or_insert_with(|| Vec::with_capacity(1)).push(tiling);
+        self.listed.push(hash);
+    }
+
+    /// How much is drawn, listed and warned of so far, for [`Self::take_back`].
+    pub(super) fn mark(&self) -> OutMark {
+        OutMark {
+            elements: self.elements,
+            patterns: self.doc.patterns.len(),
+            listed: self.listed.len(),
+            spots: self.spots.len(),
+            warnings: self.warnings.len(),
+        }
+    }
+
+    /// Take back what art that isn't used left since `mark`: its share of the elements drawn, the
+    /// swatches of the patterns and spot inks first used in it, and what it warned of.
+    pub(super) fn take_back(&mut self, mark: OutMark) {
+        self.elements = mark.elements;
+        self.doc.patterns.truncate(mark.patterns);
+        // The last one listed under a hash is the last in its list.
+        for hash in self.listed.drain(mark.listed..).rev() {
+            if let Some(list) = self.tilings.get_mut(&hash) {
+                list.pop();
+            }
+        }
+        for (ink, _) in self.spots.drain(mark.spots..) {
+            self.spot_colors.remove(ink.as_str());
+        }
+        self.warnings.truncate(mark.warnings);
+    }
+
+    /// Is more than half of what the file may draw drawn?
+    pub(super) fn half_drawn(&self) -> bool {
+        self.elements > MAX_DRAWN / 2
     }
 
     /// Note an image that is coarse or not by its size, whose samples `samples` maps into the space
@@ -301,14 +362,16 @@ impl Out {
         self.images.measure(samples);
     }
 
-    /// Note `bytes` of image data that its source didn't have.
+    /// Note a read of image data whose source was `bytes` short (0 when it had them all).
     pub fn miss(&mut self, bytes: usize) {
-        self.images.missing = self.images.missing.saturating_add(bytes);
+        self.images.short |= bytes > 0;
+        self.images.note(Some(bytes));
     }
 
     /// Note an image left out, too large to read.
     pub fn leave_out(&mut self) {
-        self.images.left_out = self.images.left_out.saturating_add(1);
+        self.images.short = true;
+        self.images.note(None::<usize>);
     }
 
     pub fn warn(&mut self, w: &str) {

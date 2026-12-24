@@ -1936,9 +1936,10 @@ impl Interp<'_> {
         // Fonts whose data can't be read are kept too, so they are copied only once.
         let data = super::type42::font_data(&sfnts.borrow()).map(|d| Rc::new(super::type42::Font::new(d)));
         if let Some(d) = &data
-            && self.type42_counted.insert(sfnts.clone())
+            && !self.type42_counted.contains(&sfnts)
         {
             self.alloc(d.data.len())?;
+            self.type42_counted.insert(sfnts.clone());
         }
         if self.type42.len() >= MAX_TYPE42 {
             self.type42.remove(0);

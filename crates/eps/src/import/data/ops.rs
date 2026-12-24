@@ -1085,7 +1085,10 @@ impl Interp<'_> {
         };
         let colorize = self.mask_colorize(&s);
         let px_bytes = if colorize.is_some() { 1 } else { 4 };
-        self.alloc(ow * oh * px_bytes)?;
+        if let Err(e) = self.alloc(ow * oh * px_bytes) {
+            self.unalloc(plane_bytes);
+            return Err(e);
+        }
         if step > 1 {
             self.out.warn(REDUCED);
         }

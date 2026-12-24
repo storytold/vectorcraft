@@ -1071,6 +1071,9 @@ fn a_pattern_that_draws_once_only_keeps_the_swatch_it_has() {
         file("00ffff00"),
         file("00ffff0000ff"),
         ("0000ff00ff0000ff", masked.to_string()),
+        // Two images, the first of the file and the second of a procedure that has its data the
+        // second time only: each run is short of 4 bytes, but not of the same image's.
+        ("00ffff00", format!("{image} data image {image} {{ runs 1 eq {{ () }} {{ <00ffff00> }} ifelse }} image")),
     ];
     for (data, proc) in cases {
         let r = read(&format!(
@@ -1138,6 +1141,14 @@ fn a_pattern_with_images_of_many_sizes_measures_them_all() {
         assert_eq!(d.patterns.len(), swatches, "{name}");
         assert_eq!(objects(d).len(), 5, "{name}");
     }
+    // Stretched far one way, the last image is 0.5 or 2.5 points a pixel the other way. The third
+    // is the second one turned.
+    let r = read(&format!(
+        "{patterns} P [200000 0 0 1 0 0] makepattern setpattern 0 0 8 8 rectfill \
+         P [200000 0 0 5 0 0] makepattern setpattern 10 0 8 8 rectfill P [120000 160000 -4 3 0 0] makepattern setpattern 20 0 8 8 rectfill"
+    ));
+    let last: Vec<bool> = r.document.patterns.iter().map(|p| p.art[64].extras().pixelated).collect();
+    assert_eq!(last, [false, true], "stretched");
     // Set at 20 sizes, it is drawn for the first 16 and keeps the swatch of the 16th, the nearest,
     // for the larger ones.
     let r = read(&format!("{patterns} 1 1 20 {{ /k exch def P [k 0 0 k 0 0] makepattern setpattern 0 0 8 8 rectfill }} for"));
@@ -1167,6 +1178,43 @@ fn a_pattern_too_costly_to_draw_again_keeps_the_swatch_it_has() {
     let r = super::interp::with_ops_limit(320_000, || read(program));
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (1, 3));
+}
+
+/// A pattern whose `PaintProc` reaches a limit of the reader, or ends the page, only when it runs
+/// again for another size keeps the swatch it has. The program goes on with half of the operations
+/// and memory it may use, and its stacks as they were. What the second run changed since a `save`
+/// it left open is undone, a pattern or a spot ink it used first has no swatch, and what it warned
+/// of isn't told: that art isn't used.
+#[test]
+fn a_pattern_that_runs_away_when_drawn_again_keeps_the_swatch_it_has() {
+    let cases = [
+        "{ } loop",
+        "{ 4000000 string pop } loop",
+        "{ 1 dict begin } loop",
+        "showpage",
+        "save userdict /rectfill { pop pop pop pop } put showpage",
+        "2000000 0 1 1 rectfill showpage",
+        "Q matrix makepattern setpattern 0 0 1 1 rectfill showpage",
+        "[/Separation /Foil /DeviceGray { 1 exch sub }] setcolorspace 1 setcolor 0 0 1 1 rectfill showpage",
+    ];
+    for again in cases {
+        let program = format!(
+            "/runs 0 def /Q << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop 0 0 0.5 0.5 rectfill }} >> def \
+             /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image runs 2 eq {{ {again} }} if }} >> def \
+             /D 1 dict def D begin 42 P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill \
+             P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 20 0 8 8 rectfill \
+             1 1 50000 {{ pop }} for 100 {{ 4000000 string pop }} repeat \
+             1 0 0 setrgbcolor {STACKS_KEPT} runs 2 eq and {{ 30 0 8 8 rectfill }} if"
+        );
+        // The last loops take over a quarter of the operations and of the memory, so they end only
+        // when the pattern has left half.
+        let r = super::interp::with_ops_limit(320_000, || read(&program));
+        assert!(r.warnings.is_empty(), "{again}: {:?}", r.warnings);
+        assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (1, 4), "{again}");
+        assert!(r.document.swatches.iter().all(|s| s.name != "Foil"), "{again}");
+    }
 }
 
 /// An image left out of a pattern's cell because the data of its file is too large to hold, and

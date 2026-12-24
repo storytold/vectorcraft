@@ -95,6 +95,9 @@ pub(crate) struct Interp<'a> {
     max_ops: u64,
     /// Bytes asked for so far (see [`MAX_MEMORY`]).
     allocated: usize,
+    /// The program is drawing something it can do without, which may take it to half of its memory
+    /// and operations at most (see [`Self::limits`]).
+    pub(super) sparing: bool,
     seed: u32,
     /// The `save`s not restored yet, oldest first.
     saves: Vec<SaveMark>,
@@ -267,6 +270,7 @@ impl<'a> Interp<'a> {
             ops: 0,
             max_ops: max_ops().saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
             allocated: 0,
+            sparing: false,
             seed: 1,
             saves: vec![],
             journal: vec![],
@@ -443,8 +447,13 @@ impl<'a> Interp<'a> {
 
     /// Count `bytes` the program makes against [`MAX_MEMORY`].
     pub fn alloc(&mut self, bytes: usize) -> Res {
-        self.allocated = self.allocated.saturating_add(bytes);
-        if self.allocated > MAX_MEMORY {
+        let before = self.allocated;
+        self.allocated = before.saturating_add(bytes);
+        if self.allocated > self.limits().0 {
+            if self.sparing {
+                // Refused, and the program goes on: it doesn't get these bytes.
+                self.allocated = before;
+            }
             return Err(PsError::Limit("the program uses too much memory"));
         }
         Ok(())
@@ -454,6 +463,27 @@ impl<'a> Interp<'a> {
     /// freed before it returned. Never for what the program's own procedures allocated.
     pub(crate) fn unalloc(&mut self, bytes: usize) {
         self.allocated = self.allocated.saturating_sub(bytes);
+    }
+
+    /// How many `save`s are not restored yet.
+    pub(super) fn open_saves(&self) -> usize {
+        self.saves.len()
+    }
+
+    /// Put the dictionaries back as they were at the `i`th `save` not restored yet, newest change
+    /// undone first, and forget it and those after it. Gives how many graphics states were saved
+    /// then; `None` when there is no such `save`.
+    pub(super) fn undo_saves(&mut self, i: usize) -> Option<usize> {
+        let mark = self.saves.get(i).copied()?;
+        self.saves.truncate(i);
+        for (d, k, old) in self.journal.drain(mark.journal..).rev() {
+            let mut d = d.borrow_mut();
+            match old {
+                Some(v) => d.insert(k, v),
+                None => d.remove(&k),
+            };
+        }
+        Some(mark.gstates)
     }
 
     fn tick(&mut self) -> Res {
@@ -466,9 +496,15 @@ impl<'a> Interp<'a> {
         self.spend((n / 256) as u64)
     }
 
-    /// The operations left in the budget (`max_ops`).
+    /// The operations left in the budget ([`Self::limits`]).
     pub fn ops_left(&self) -> u64 {
-        self.max_ops.saturating_sub(self.ops)
+        self.limits().1.saturating_sub(self.ops)
+    }
+
+    /// The most memory (bytes) and operations the program may use now: half of all it has while
+    /// [`Self::sparing`].
+    fn limits(&self) -> (usize, u64) {
+        if self.sparing { (MAX_MEMORY / 2, self.max_ops / 2) } else { (MAX_MEMORY, self.max_ops) }
     }
 
     /// The memory (bytes) and operations the program has used so far.
@@ -482,11 +518,22 @@ impl<'a> Interp<'a> {
         self.allocated.saturating_add(cost.0) <= MAX_MEMORY / 2 && self.ops.saturating_add(cost.1) <= self.max_ops / 2
     }
 
+    /// Count the half of the operations that work the program can do without may take as used, so it
+    /// does no more of it: work that reached a limit can have cost more than was counted.
+    pub fn spend_half(&mut self) {
+        self.ops = self.ops.max(self.max_ops / 2);
+    }
+
     /// Count `ops` operations' worth of work against the budget (`max_ops`): what an operator that costs
     /// far more than one operation (laying out type) does in a loop has to end too.
     pub fn spend(&mut self, ops: u64) -> Res {
         self.ops = self.ops.saturating_add(ops);
-        if self.ops > self.max_ops {
+        let most = self.limits().1;
+        if self.ops > most {
+            if self.sparing {
+                // The program goes on with the other half, however much this work would have cost.
+                self.ops = most;
+            }
             return Err(PsError::Limit("the program runs too long"));
         }
         Ok(())
@@ -1293,17 +1340,8 @@ impl<'a> Interp<'a> {
                 let Obj::Save(i) = self.pop()? else { return ps_err("typecheck", "") };
                 // A save restored already (or through an outer one) is no longer valid: §3.7.3,
                 // `invalidrestore`.
-                let mark = self.saves.get(i).copied().ok_or(PsError::Ps("invalidrestore", String::new()))?;
-                self.saves.truncate(i);
-                // The dictionaries as they were at the save, newest change undone first.
-                for (d, k, old) in self.journal.drain(mark.journal..).rev() {
-                    let mut d = d.borrow_mut();
-                    match old {
-                        Some(v) => d.insert(k, v),
-                        None => d.remove(&k),
-                    };
-                }
-                while self.saved.len() >= mark.gstates && !self.saved.is_empty() {
+                let gstates = self.undo_saves(i).ok_or(PsError::Ps("invalidrestore", String::new()))?;
+                while self.saved.len() >= gstates && !self.saved.is_empty() {
                     self.grestore();
                 }
             }
@@ -1525,6 +1563,11 @@ impl<'a> Interp<'a> {
     /// Put `v` under `k` in `d` (`None`: remove it), within [`MAX_ALLOC`] entries; while a `save`
     /// is open the old value is kept for `restore`.
     pub fn insert(&mut self, d: &DictRef, k: Key, v: Option<Obj>) -> Res {
+        // Counted before the change, so none is made that couldn't be undone.
+        let kept = !self.saves.is_empty();
+        if kept {
+            self.alloc(2 * std::mem::size_of::<Obj>())?;
+        }
         let old = {
             let mut dm = d.borrow_mut();
             if v.is_some() && dm.len() >= MAX_ALLOC && !dm.contains_key(&k) {
@@ -1535,8 +1578,7 @@ impl<'a> Interp<'a> {
                 None => dm.remove(&k),
             }
         };
-        if !self.saves.is_empty() {
-            self.alloc(2 * std::mem::size_of::<Obj>())?;
+        if kept {
             self.journal.push((d.clone(), k, old));
         }
         Ok(())
