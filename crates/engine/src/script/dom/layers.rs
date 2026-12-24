@@ -18,6 +18,9 @@
 //! - `layers.add()` on the document makes a layer above every top-level layer; on a layer it makes
 //!   a sublayer on top of that layer's contents. The new layer becomes the current one.
 //! - `locked` true means the layer is locked.
+//! - `sliced` is whether the layer is an object slice, as Object › Slice › Make on the targeted
+//!   layer makes it. Changing it on a layer that is hidden or locked, itself or by a layer it is in,
+//!   throws `Cannot edit`; the value the layer has changes nothing.
 //! - `clipped = true` makes the group's topmost object, which must be a path, a compound path or
 //!   type, its clipping path, as the Layers panel's clipping mask button does; `false` releases it.
 //! - A layer's `color` is an `RGBColor` object with values from 0 to 255.
@@ -41,9 +44,9 @@ use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, host_ref, host_ref_
 
 use super::{
     Answer, Described, Doc, Item, MAX_LISTED, MAX_TEXT_BYTES, NOT_FOUND, ON_LOCKED_ARTBOARD, Placement, STALE_DOCUMENT, STALE_ITEM, active_artboard,
-    arg, boolean, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, item_of, item_ref, later, method,
-    named, named_text, num, number, on_doc, on_doc_layer, page_items, placement_of, property, reported_opacity, returns, text, typed, typename,
-    whole, with_doc,
+    arg, boolean, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, is_sliced, item_of, item_ref,
+    later, method, named, named_text, num, number, on_doc, on_doc_layer, page_items, placement_of, property, reported_opacity, returns,
+    slice_command, text, typed, typename, whole, with_doc,
 };
 use crate::script::{Host, Link};
 use crate::{DocState, Document, NodeId, NodeKind};
@@ -248,6 +251,27 @@ fn layer_set_opacity(h: &Host, a: &[Data]) -> Answer {
     // The number the getter reports, or one that stores as the opacity the layer has, leaves the
     // layer as it is.
     set_layer(h, a, "object.setProps", |n| reported_opacity(n.opacity) == v || n.opacity == (v / 100.0) as f32, json!({"opacity": v}))
+}
+
+fn layer_sliced(h: &Host, a: &[Data]) -> Answer {
+    read_layer(h, a, |_, n| Ok(Data::Bool(is_sliced(n))))
+}
+
+/// `sliced = true` makes the layer an object slice, and `false` releases it. A change to a layer
+/// that is hidden or locked, itself or by a layer it is in, is refused.
+fn layer_set_sliced(h: &Host, a: &[Data]) -> Answer {
+    let on = boolean(arg(a, 1), "sliced")?;
+    let (doc, id) = this_layer(h, a)?;
+    let (same, open) = with_doc(h, doc, |_, st| (st.doc.node(id).is_some_and(|n| is_sliced(n) == on), editable(&st.doc, id)));
+    if same {
+        return Ok(Data::Undefined);
+    }
+    if !open {
+        return Err(HostError::Error(format!("Cannot edit Layer {}: it or a layer it is in is hidden or locked", id.0)));
+    }
+    let (command_id, params) = slice_command(id, on);
+    on_doc(h, doc.uid, true, |h| command(h, command_id, &params))?;
+    Ok(Data::Undefined)
 }
 
 fn layer_color(h: &Host, a: &[Data]) -> Answer {
@@ -1691,6 +1715,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("dimPlacedImages", property(l, layer_dim, layer_set_dim), typed("boolean")),
         ("opacity", property(l, layer_opacity, layer_set_opacity), MemberInfo { min: Some(0.0), max: Some(100.0), ..typed("number") }),
         ("color", property(l, layer_color, layer_set_color), typed("RGBColor")),
+        ("sliced", property(l, layer_sliced, layer_set_sliced), typed("boolean")),
         ("parent", get(l, layer_parent), typed("*")),
         ("layers", get(l, layers_of), listed("Layers")),
         ("pageItems", get(l, held_page_items), listed("PageItems")),
@@ -1706,7 +1731,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("zOrder", method(l, layer_z_order), returns("undefined", &[("zOrderCmd", "ZOrderMethod")])),
         ("toString", method(l, layer_to_string), returns("string", &[])),
     ]);
-    layer.extend(["symbolItems", "placedItems", "rasterItems", "blendingMode", "artworkKnockout", "sliced"].map(|m| later(l, "Layer", m)));
+    layer.extend(["symbolItems", "placedItems", "rasterItems", "blendingMode", "artworkKnockout"].map(|m| later(l, "Layer", m)));
     vec![
         class("Layer", None, layer, None),
         class(
