@@ -698,10 +698,11 @@ fn maps_are_set_cleared_and_renamed_with_their_symbols() {
     let loaded = json!({"mapArt": [{"surface": 1, "symbol": "Mark"}, {"surface": 1, "symbol": "Corner"}, {"surface": 0, "symbol": "Mark"}, 3]});
     assert_eq!(surface_maps(&loaded), vec![map(1, "Mark")]);
     // Renaming a symbol renames it in the maps of the effects that take them.
-    let mut n = object(CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]}));
+    let n = object(CLASSIC_EXTRUDE, json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]}));
     assert_eq!(super::super::graphic_symbols(&n), vec!["Mark".to_string()]);
-    assert!(super::super::rename_graphic_symbol(&mut n, "Mark", "Logo"));
-    assert_eq!(surface_maps(&n.appearance.effects[0].params)[0].symbol, "Logo");
+    let renamed = super::super::with_symbol_renamed(&n, "Mark", "Logo").unwrap();
+    assert_eq!(surface_maps(&renamed.appearance.effects[0].params)[0].symbol, "Logo");
+    assert!(super::super::with_symbol_renamed(&n, "Corner", "Logo").is_none(), "nothing in the object names it");
     // Scale to Fit fills the surface: each side by its own scale when the art is square to it.
     assert_eq!(map(1, "Mark").fitting_scales(Rect::new(0.0, 0.0, 10.0, 10.0), (100.0, 50.0)), Some((1000.0, 500.0)));
     let turned = SurfaceMap { rotation: 90.0, ..map(1, "Mark") };
