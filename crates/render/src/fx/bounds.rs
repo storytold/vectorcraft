@@ -426,8 +426,12 @@ pub(crate) fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// [`drawn_bounds`], with `ran`, [`ran`] of `n`, when the caller has it. `piece` is `Some` for a
 /// piece of a live object or of symbol art ([`piece_bounds`]): type in it is measured by its
 /// letters as well ([`own_drawn_box`]), and in an envelope the type in the art of its symbol
-/// instances as outlines ([`TypeArt::Bent`]).
+/// instances as outlines ([`TypeArt::Bent`]). An object that draws the dots of a Vector Halftone is
+/// measured by the art they are made from ([`halftoned_bounds`]).
 fn drawn_bounds_ran(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: Option<TypeArt>) -> Option<Rect> {
+    if let Some(b) = halftoned_bounds(symbols, n, piece) {
+        return Some(b);
+    }
     // A 3D effect's art holds its fills' and strokes' raster effects, measured with it.
     if let Some(b) = three_d_bounds(symbols, n) {
         return b;
@@ -459,6 +463,24 @@ fn drawn_bounds_ran(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
             })
             .fold(b, |acc, r| acc.union(r)),
     )
+}
+
+/// [`drawn_bounds_ran`] of `n` as an export draws it, when `n` has a Vector Halftone that makes dots and
+/// holds a layer whose Preview is off, in a frame that shows such a layer in outline: the dots are made
+/// from the art an export draws ([`crate::addons::halftone::source_bounds`]). `None` for any other
+/// object, and when the halftone would take too many cells, so that `n` draws without it.
+fn halftoned_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option<Rect> {
+    use crate::placed_document::LayerMode;
+    let on_screen = LayerMode::now().is_some_and(|m| m.options && !m.outline);
+    if !on_screen || !effects::addons::halftone::has_halftone(n) || !holds_outlined_layer(symbols, n) {
+        return None;
+    }
+    let doc = symbols.document();
+    let halftone = effects::addons::halftone::Halftone::of(n)?;
+    halftone.plan(crate::addons::halftone::source_bounds(doc, &effects::addons::halftone::split(n).0)?)?;
+    let _export = LayerMode::EXPORT.enter();
+    // `symbols` keeps the reaches of symbol art as the screen draws it.
+    drawn_bounds_ran(&doc.symbol_boxes(), n, None, piece)
 }
 
 /// The bounds of what `item`, a fill or stroke of the path or compound path `n`, paints: the path
@@ -518,7 +540,8 @@ fn spread(symbols: &SymbolBoxes, fx: &[Effect], b: Rect) -> Rect {
 /// [`drawn_bounds`] before the raster effects of `n`'s fills and strokes: its art, and the art of
 /// its brushed strokes (a symbol's brushed art as far as [`crate::brush_fx::pad`] reaches). A path
 /// whose live-effect plug-ins paint their pieces is measured by those pieces, each with the art
-/// its brushed strokes draw along it. `piece` is as in [`drawn_bounds_ran`].
+/// its brushed strokes draw along it. A live object on screen also takes in the art that the layers in
+/// it draw past a clip ([`live_art_past_clips`]). `piece` is as in [`drawn_bounds_ran`].
 fn art_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option<Rect> {
     if let Some(art) = painted_art(symbols, n) {
         let mut b = art.visual_bounds_with(symbols);
@@ -529,6 +552,8 @@ fn art_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option
         return b;
     }
     let b = shape_bounds(symbols, n, piece);
+    // The object that places a piece measures the clips in it.
+    let b = if piece.is_none() { craft_geom::union_opt(b, live_art_past_clips(symbols, n)) } else { b };
     let brushed = vectorcraft_brush::has_brush(n)
         .then(|| vectorcraft_brush::expand(symbols.document(), n))
         .flatten()
@@ -536,6 +561,47 @@ fn art_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option
     let b = craft_geom::union_opt(b, brushed)?;
     let pad = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { crate::brush_fx::pad(symbols, n) } else { 0.0 };
     Some(b.inflate(pad, pad))
+}
+
+/// The box of the pieces that live object `n` draws, as its geometry effects reshape them, when a clip
+/// in it draws in outline ([`draws_clips_whole`]) and its members show past it. Each piece is measured
+/// by its [`painted_reach`]. `None` for any other object, and outside a frame, as for an export.
+fn live_art_past_clips(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if !vectorcraft_doc::live::is_live(n) || !draws_clips_whole(symbols, n) {
+        return None;
+    }
+    let reshaped = effects::measuring_effects(|| effects::reshape(Some(symbols.document()), n, None));
+    let Some(art) = reshaped else { return whole_clip_bounds(symbols, n, &|c| painted_reach(symbols, c)) };
+    // A clipped Repeater still clips its copies in Preview.
+    if art.clips() && !draws_in_outline() {
+        return None;
+    }
+    art.children().into_iter().flatten().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, painted_reach(symbols, c)))
+}
+
+/// The box of what layer `n` draws in a frame that shows it in outline because its Preview is off
+/// ([`crate::placed_document::LayerMode::inside`]), and `None` for any other object, outside a frame and
+/// in a frame that is all in outline.
+fn outlined_layer_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
+    let mode = crate::placed_document::LayerMode::now()?.inside(n).filter(|m| m.outline)?;
+    let _outline = mode.enter();
+    Some(outline_bounds(symbols, n))
+}
+
+/// The box of what `n` draws in outline, the mode on this thread: the visible members of groups and
+/// layers whole, past any clip, without the effects that outline leaves out. A template layer in it
+/// stays in Preview and is measured by its [`painted_reach`].
+fn outline_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let _preview = crate::placed_document::enter_layer(n);
+    if !draws_in_outline() {
+        return painted_reach(symbols, n);
+    }
+    match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            children.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, outline_bounds(symbols, c)))
+        }
+        _ => unspiked_bounds(symbols, n),
+    }
 }
 
 /// [`art_bounds`] without brush art.
@@ -572,14 +638,19 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
             // its members (see [`cull_bounds_in`]). The effects on the fills and strokes of its type
             // paint only on the pieces of the result that keep them, or where the art around it
-            // draws the type as outlines when the effect does not cut its members.
+            // draws the type as outlines when the effect does not cut its members. The result draws
+            // no outlines of the layers in the members it replaces, whose Preview is off.
             if effects::has_pathfinder(n)
                 && let Some(items) = crate::bounds::container_result_members(symbols.document(), n)
             {
                 let type_art = if outlines_type(n) { TypeArt::Live } else { inner.unwrap_or(TypeArt::Live) };
+                let kept: std::collections::HashSet<*const Node> = items.iter().map(Arc::as_ptr).collect();
                 let mut sources = n.clone();
                 for c in sources.children_mut().into_iter().flatten() {
-                    let plain = without_type_rows(c, type_art).into_owned();
+                    let mut plain = without_type_rows(c, type_art).into_owned();
+                    if !kept.contains(&Arc::as_ptr(c)) {
+                        turn_preview_on(&mut plain);
+                    }
                     *c = Arc::new(plain);
                 }
                 let members = union(&sources, false);
@@ -644,6 +715,18 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
             craft_geom::union_opt(Some(b.inflate(a, a)), placed)
         }
         _ => plain_shape_bounds(symbols, n, piece),
+    }
+}
+
+/// Turn on the Preview of `n` and of the layers in it, where any is off.
+fn turn_preview_on(n: &mut Node) {
+    if let NodeKind::Layer { preview, .. } = &mut n.kind {
+        *preview = true;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if !matches!(c.kind, NodeKind::Path { .. }) {
+            turn_preview_on(Arc::make_mut(c));
+        }
     }
 }
 
@@ -766,8 +849,14 @@ pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 
 /// [`painted_reach`] of `n`, with `piece` as in [`drawn_bounds_ran`]. An Intertwine group that draws
 /// no art of its object effects ([`has_object_fx`]) draws none of its effects: an envelope around it
-/// draws them on the plain group it makes of it ([`with_bent_intertwines`]).
+/// draws them on the plain group it makes of it ([`with_bent_intertwines`]). On screen, a layer whose
+/// Preview is off, other than a piece, is measured by the outlines it draws ([`outlined_layer_bounds`]).
 fn painted_reach_in(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option<Rect> {
+    if piece.is_none()
+        && let Some(b) = outlined_layer_bounds(symbols, n)
+    {
+        return b;
+    }
     if let Some(art) = effects::crop_marks_art(n) {
         return drawn_bounds_ran(symbols, &art, None, piece);
     }
@@ -1588,9 +1677,13 @@ fn whole_clip_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) ->
 /// Does `n`, as the frame being measured on this thread draws it, or the symbol art in it, hold a
 /// clip that can draw in outline: in Outline view, or in a layer whose Preview is off?
 fn draws_clips_whole(symbols: &SymbolBoxes, n: &Node) -> bool {
-    let outlined = |n: &Node| matches!(n.kind, NodeKind::Layer { preview: false, template: false, .. });
-    crate::placed_document::LayerMode::now().is_some_and(|m| m.outline || m.options && node_holds(symbols, "outlined layer", n, outlined))
+    crate::placed_document::LayerMode::now().is_some_and(|m| m.outline || m.options && holds_outlined_layer(symbols, n))
         && node_holds(symbols, "clip", n, clips_art)
+}
+
+/// Is `n`, or does it or the symbol art in it hold, a layer whose Preview is off, other than a template?
+fn holds_outlined_layer(symbols: &SymbolBoxes, n: &Node) -> bool {
+    node_holds(symbols, "outlined layer", n, |n| matches!(n.kind, NodeKind::Layer { preview: false, template: false, .. }))
 }
 
 /// Is `n` a clip group, a clipping layer or a clipped Repeater, which draws its copies in a clip
@@ -2673,6 +2766,98 @@ mod tests {
                 assert!(drawn.x1 >= 550.0, "{holder} with {effects} effects: {drawn:?} holds the square");
             }
         }
+    }
+
+    /// What Rasterize makes its image over: on screen, a group takes in what a sublayer whose Preview
+    /// is off draws, so a shadow that outline leaves out does not count, and one in a template layer
+    /// does. Hidden members never count. An export measures the sublayer as Preview draws it.
+    #[test]
+    fn an_outlined_sublayer_is_measured_by_the_outlines_it_draws_on_screen_alone() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let square = |id, x: f64| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), look.clone());
+        let mut shadowed = square(1, 0.0);
+        shadowed.appearance.effects.push(shadow(20.0));
+        let mut hidden = square(2, 300.0);
+        hidden.visible = false;
+        let sublayer = |id, is_template: bool, members: Vec<Node>| {
+            let mut layer = Node::layer(NodeId(id), "Sublayer", vectorcraft_doc::LayerColor::Preset(0));
+            let NodeKind::Layer { preview, template, children, .. } = &mut layer.kind else { panic!("a layer") };
+            (*preview, *template) = (is_template, is_template);
+            *children = members.into_iter().map(Arc::new).collect();
+            layer
+        };
+        let doc = Document::new(600.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let far = outlined_layer_with_far_square();
+        let outlined = sublayer(3, false, vec![shadowed.clone(), hidden]);
+        let kept = sublayer(4, false, vec![sublayer(5, true, vec![shadowed])]);
+        for (what, member, exported, shown) in
+            [("clipped square", far, 50.0, 550.0), ("shadow", outlined, 60.0, 40.0), ("shadow in a template layer", kept, 60.0, 60.0)]
+        {
+            let group = Node::group(NodeId(6), vec![Arc::new(member)]);
+            let right = || drawn_bounds(&symbols, &group).unwrap().x1;
+            assert!((right() - exported).abs() < 0.01, "{what}: an export ends at {}, not {exported}", right());
+            let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+            assert!((right() - shown).abs() < 0.01, "{what}: the screen ends at {}, not {shown}", right());
+        }
+    }
+
+    /// On screen, a group with Vector Halftone around a clipping layer whose Preview is off ends at the
+    /// clip, as its dots do. At 300 lines per inch a source 100 pt wide needs more cells than the halftone
+    /// makes, so the group draws without the effect and holds the square past the clip.
+    #[test]
+    fn a_halftoned_group_is_measured_by_the_art_of_its_dots_on_screen() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let doc = Document::new(600.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        for (frequency, right) in [(20, 100.0), (300, 550.0)] {
+            let wide = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look.clone());
+            let mut dots = Node::group(NodeId(2), vec![Arc::new(outlined_layer_with_far_square()), Arc::new(wide)]);
+            let params = json!({"frequency": frequency});
+            dots.appearance.effects.push(Effect { id: effects::addons::halftone::HALFTONE.into(), params, visible: true });
+            let group = Node::group(NodeId(3), vec![Arc::new(dots)]);
+            let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+            let b = drawn_bounds(&symbols, &group).unwrap();
+            assert!((b.x1 - right).abs() < 0.01, "at {frequency} lines per inch it ends at {}, not {right}", b.x1);
+        }
+    }
+
+    /// On screen, a group with a Pathfinder Intersect effect draws the result in place of a clipping
+    /// layer whose Preview is off, so its box stays at the clip. Trap keeps the layer, which draws whole.
+    #[test]
+    fn a_pathfinder_effect_that_replaces_an_outlined_layer_is_measured_at_its_clip() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look);
+        let doc = Document::new(600.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        for (effect, right) in [("pathfinder.intersect", 50.0), ("pathfinder.trap", 550.0)] {
+            let mut group = Node::group(NodeId(2), vec![Arc::new(square.clone()), Arc::new(outlined_layer_with_far_square())]);
+            group.appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+            let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+            let b = drawn_bounds(&symbols, &group).unwrap();
+            assert!((b.x1 - right).abs() < 0.01, "{effect}: it ends at {}, not {right}", b.x1);
+        }
+    }
+
+    /// An instance beside a halftoned instance of the same symbol keeps the art that a layer in the
+    /// symbol, whose Preview is off, draws past its clip: the reach measured for the dots is not used
+    /// for it. The shadowed square gives the symbol art an effect to measure for the dots.
+    #[test]
+    fn an_instance_beside_a_halftoned_one_holds_its_outlined_layers_art_past_the_clip() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let mut shadowed = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+        shadowed.appearance.effects.push(shadow(20.0));
+        let art = Arc::new(Node::group(NodeId(2), vec![Arc::new(outlined_layer_with_far_square()), Arc::new(shadowed)]));
+        let mut doc = Document::new(600.0, 200.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Art".into(), dynamic: false, art });
+        let symbols = doc.symbol_boxes();
+        let instance = |id| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY }));
+        let mut dots = Node::group(NodeId(3), vec![instance(4)]);
+        dots.appearance.effects.push(Effect { id: effects::addons::halftone::HALFTONE.into(), params: json!({}), visible: true });
+        let group = Node::group(NodeId(5), vec![Arc::new(dots), instance(6)]);
+        let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+        let b = drawn_bounds(&symbols, &group).unwrap();
+        assert!(b.x1 >= 550.0 - 0.01, "{b:?} holds the square that ends at x 550");
     }
 
     /// A clipped Repeater with a Transform effect clips in Preview what a layer in its source draws

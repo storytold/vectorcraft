@@ -276,12 +276,19 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     art
 }
 
+/// The painted bounds that `object`, an object without its Vector Halftone effect, is sampled over:
+/// [`read`] samples it as an export draws it, so it is measured that way on screen too.
+pub(crate) fn source_bounds(doc: &Document, object: &Node) -> Option<Rect> {
+    let _export = crate::placed_document::LayerMode::EXPORT.enter();
+    crate::drawn_bounds(doc, object)
+}
+
 /// [`drafted_art`] made: `n` sampled, its dots built and its white strokes put around them.
 fn make(doc: &Document, n: &Node, ht: &Halftone, draft: bool) -> Option<Node> {
     #[cfg(test)]
     SAMPLED.with(|c| c.set(c.get() + 1));
     let (object, mut group) = split(n);
-    let bounds = crate::drawn_bounds(doc, &object)?;
+    let bounds = source_bounds(doc, &object)?;
     let (region, scale) = ht.plan(bounds)?;
     let read = read(doc, vec![object], ht, region, scale, draft)?;
     if read.uncut {

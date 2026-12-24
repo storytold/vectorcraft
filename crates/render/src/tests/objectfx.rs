@@ -778,6 +778,34 @@ fn a_narrow_view_draws_a_symbols_outlined_layer_past_its_clip() {
     assert_eq!(draws_edge_at(&d, 500.0, false), (true, true), "the rectangle's edge at x 500");
 }
 
+/// The same with a Rasterize effect on the object that holds the clipping layer, a group, a layer or a
+/// live object, alone and after a Transform effect: its image on screen holds the art past the clip. A
+/// frame without the Layer Options, as an export draws, clips it.
+#[test]
+fn a_rasterize_effect_holds_an_outlined_layers_art_past_its_clip() {
+    let content = Arc::new(far_outlined_layer());
+    let mut layer = Node::layer(NodeId(500), "Holder", vectorcraft_doc::LayerColor::Preset(1));
+    let NodeKind::Layer { children, .. } = &mut layer.kind else { panic!("a layer") };
+    children.push(content.clone());
+    let containers = [("group", Node::group(NodeId(500), vec![content.clone()]), 500.0), ("layer", layer, 500.0)];
+    // An Intertwine group draws none of its own effects.
+    let live = live_with_far_art(&content).into_iter().filter(|(name, ..)| *name != "intertwine");
+    for (name, holder, x) in containers.into_iter().chain(live) {
+        for moved in [0.0, 20.0] {
+            let (mut holder, x) = (holder.clone(), x + moved);
+            if moved > 0.0 {
+                holder.appearance.effects.push(fx("distort.transform", json!({"moveH": moved})));
+            }
+            holder.appearance.effects.push(fx("rasterize", json!({})));
+            let d = doc_with(Document::new(800.0, 100.0), holder);
+            assert_eq!(draws_edge_at(&d, x, false), (true, true), "{name}, moved {moved}: the rectangle's edge at x {x}");
+            let opts = RenderOptions { background: None, skip_templates: true, ..Default::default() };
+            let exported = Renderer::new().render(&d, 800, 100, Affine::IDENTITY, &opts);
+            assert!((400..800).all(|x| exported.pixel(x, 50)[3] == 0), "{name}, moved {moved}: an export clips the rectangle");
+        }
+    }
+}
+
 /// An envelope with Distort Appearance bakes the effects in the art of the symbol instances in it:
 /// Outline view draws the art of an instance in a clip group where its Transform effect moves it,
 /// past the clip, in a view of it alone too. The instance is 300 points from the clip's left side
