@@ -7714,6 +7714,29 @@ fn collecting_a_live_paint_path_in_a_new_layer_makes_the_faces_again() {
     assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
 }
 
+/// Collect in New Layer refuses a Live Paint path when the path left has no size or only lone
+/// anchors, as the group has nothing to make its faces and edges from. The Layers panel does not
+/// offer it there.
+#[test]
+fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
+    use craft_geom::{Anchor, SubPath};
+    use vectorcraft_tools::builder::sources;
+    let mut s = session();
+    let g = live(&mut s);
+    let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+    let sizeless = vec![SubPath::polyline(&[Point::ZERO, Point::ZERO], false)];
+    let lone = [0.0, 10.0].map(|x| SubPath::new(vec![Anchor::corner(Point::new(x, 0.0))], false)).to_vec();
+    for left in [sizeless, lone] {
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        *doc.node_mut(paths[0]).unwrap().path_data_mut().unwrap() = PathData::new(left);
+        let before = s.doc().unwrap().doc.clone();
+        assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
+        assert!(s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
 /// A path dragged from a Live Paint group's sources into the group itself stays among its paths,
 /// and the faces it bounds keep their paint, also when it is the group's only path.
 #[test]

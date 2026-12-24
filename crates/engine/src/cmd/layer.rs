@@ -9,9 +9,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Artboard, ArtboardSide, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, Scaling, Selection};
+use vectorcraft_tools::builder::{is_live_paint, node_outline, sources};
 
 use super::buildcmds::LivePaintMove;
 use super::{
@@ -911,12 +912,17 @@ fn find_can_collect(st: &crate::DocState, ids: &[NodeId]) -> bool {
         }
     }
     let Ok(live_paint) = collect_plan(d, &roots, top) else { return false };
-    // Layers and groups give up any other row. For a row inside another kind of object, such as a
-    // Repeater, the move is tried on a copy of the document. A Shaper Group left with no original
-    // shape is removed there too, which can take a Template Repeater's last source.
-    let gives_up = |id: &NodeId| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }));
-    let free = |id: &NodeId| d.ancestry(*id).is_some_and(|a| a.split_last().is_none_or(|(_, above)| above.iter().all(gives_up)));
-    if roots.iter().all(free) {
+    // Layers and plain groups give up any other row. For a row inside another kind of object, such as
+    // a Repeater, the move is tried on a copy of the document. So it is for a row inside a Shaper
+    // Group or a Live Paint group that may have nothing left to be made again from
+    // ([`draws_without`]). A Shaper Group left with no original shape is removed there too, which
+    // can take a Template Repeater's last source.
+    let moved: HashSet<NodeId> = roots.iter().copied().collect();
+    let gives_up =
+        |id: &NodeId| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && draws_without(n, &moved));
+    let mut above: HashSet<NodeId> = roots.iter().filter_map(|id| d.ancestry(*id)).flatten().collect();
+    above.retain(|id| !moved.contains(id));
+    if above.iter().all(gives_up) {
         return true;
     }
     let mut copy = Document::clone(d);
@@ -924,6 +930,31 @@ fn find_can_collect(st: &crate::DocState, ids: &[NodeId]) -> bool {
     collect_rows(&mut copy, &mut Selection::default(), &roots, top, live_paint).is_ok()
         && super::shaper::refresh(d, &mut copy).is_ok()
         && copy.recheck_template_sources().is_ok()
+}
+
+/// Whether the layer or group `n` surely stays drawable without the rows `moved`. A Shaper Group and
+/// a Live Paint group are made again from their original paths, which fails when only hidden or
+/// sizeless ones stay, so a visible one at least a point wide or high has to stay. Others always do.
+fn draws_without(n: &Node, moved: &HashSet<NodeId>) -> bool {
+    fn sized(n: &Node, moved: &HashSet<NodeId>) -> bool {
+        if !n.visible || n.is_guide() || moved.contains(&n.id) {
+            return false;
+        }
+        match &n.kind {
+            // A lone anchor draws nothing, so each subpath with a segment is measured alone.
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => node_outline(n).is_some_and(|(path, _)| {
+                let mut lines = path.subpaths.into_iter().filter(|sp| sp.segment_count() > 0);
+                lines.any(|sp| PathData::new(vec![sp]).bounds().is_some_and(|b| b.width().max(b.height()) >= 1.0))
+            }),
+            NodeKind::Group { children, clip: false } => children.iter().any(|c| sized(c, moved)),
+            _ => false,
+        }
+    }
+    let originals = if is_live_paint(n) { sources(n).map(AsRef::as_ref) } else { super::shaper::source_group(n) };
+    match originals {
+        Some(g) => g.children().into_iter().flatten().any(|c| sized(c, moved)),
+        None => n.extras().shaper.is_none(),
+    }
 }
 
 /// Whether `id` lies inside the isolated group or layer (always, outside isolation mode).
