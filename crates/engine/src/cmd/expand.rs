@@ -9,6 +9,7 @@
 //! Expand changes becomes a plain group of that art, except one selected with art it measures,
 //! which Expand leaves as it is.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
 use vectorcraft_doc::live::GradientMesh;
+use vectorcraft_doc::open_fills::{CLOSED_PARTS, OPEN_PARTS, clear_open_fills, joins_members, parts};
 use vectorcraft_doc::pattern::{PatternDef, place_art};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling, TextObject};
@@ -208,6 +210,18 @@ impl Expandable {
     /// Adds what `n` and the nodes under it hold.
     fn add(&mut self, d: &Document, n: &Node) {
         let e = self;
+        // The members that a Pathfinder operation joins fill their open paths. A symbol's art is not
+        // in the document's layers, so they are found from `n`.
+        let mut joined = HashSet::new();
+        if d.setup.dont_fill_open_paths {
+            n.walk(&mut |g| {
+                if joins_members(g) {
+                    g.walk(&mut |m| {
+                        joined.insert(m.id);
+                    });
+                }
+            });
+        }
         n.walk(&mut |c| {
             let shape = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
             e.text |= matches!(c.kind, NodeKind::Text(_));
@@ -223,8 +237,9 @@ impl Expandable {
             // takes the type object's own fills and strokes (see `type.createOutlines`).
             // Any stroke Outline Stroke outlines, not only the topmost one.
             let own_stroke = c.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st)));
-            let own_pattern = c.appearance.items.iter().any(|i| pattern_fill(d, i).is_some());
-            let own_gradient = c.appearance.items.iter().any(|i| gradient_fill(i).is_some());
+            let drawn = if joined.contains(&c.id) { Cow::Borrowed(c) } else { d.leaf_with_open_fills_hidden(c) };
+            let own_pattern = drawn.appearance.items.iter().any(|i| pattern_fill(d, i).is_some());
+            let own_gradient = drawn.appearance.items.iter().any(|i| gradient_fill(i).is_some());
             // Type without an outline (empty, or only spaces) gets no path for its own fills and strokes.
             let whole = match &c.kind {
                 NodeKind::Text(t) if own_stroke || own_pattern || own_gradient => text_whole_outline(t),
@@ -241,7 +256,7 @@ impl Expandable {
                         text_gradient_expands(d, t)
                             || (own_gradient && whole.as_ref().is_some_and(|(path, tb)| text_object_gradient_expands(d, c, path, *tb)))
                     }
-                    _ => shape && gradient_expands(d, c),
+                    _ => shape && gradient_expands(d, &drawn),
                 };
             e.fill |= e.gradient;
             e.fill |= match &c.kind {
@@ -573,7 +588,12 @@ fn expand_steps(s: &mut Session, p: &Value) -> Result<Value> {
         let mut contour = false;
         for root in selected_roots(s)?.iter().filter_map(|id| doc.node(*id)) {
             root.walk(&mut |n| {
-                contour |= n.appearance.items.iter().any(|i| matches!(gradient_fill(i), Some((_, g)) if g.contour().is_some()));
+                contour |= doc
+                    .leaf_with_open_fills_hidden(n)
+                    .appearance
+                    .items
+                    .iter()
+                    .any(|i| matches!(gradient_fill(i), Some((_, g)) if g.contour().is_some()));
             });
         }
         if contour {
@@ -775,8 +795,10 @@ fn expand_gradient_fills(s: &mut Session, to: GradientTo, left: &mut bool) -> Re
         let (mut ids, mut changed) = (vec![], 0);
         for r in &roots {
             let (id, n) = replace_leaves(d, *r, |d, l| {
-                let own_fill = l.appearance.items.iter().any(|i| gradient_fill(i).is_some());
-                Ok(with_whole_effects(left, own_fill, || expand_fills(d, l, to)))
+                let drawn = d.leaf_with_open_fills_hidden(l);
+                let own_fill = drawn.appearance.items.iter().any(|i| gradient_fill(i).is_some());
+                let made = with_whole_effects(left, own_fill, || expand_fills(d, &drawn, to));
+                Ok(made.map(|art| with_open_parts(d, l, &drawn, art)))
             })?;
             ids.push(id);
             changed += n;
@@ -787,6 +809,87 @@ fn expand_gradient_fills(s: &mut Session, to: GradientTo, left: &mut bool) -> Re
         sel.set(ids);
         Ok(())
     })
+}
+
+/// Give each fill on the plain copies in `art` that paints only the closed subpaths of its path a path
+/// of those, in the place it has among the other fills and strokes.
+fn split_closed_fills(d: &mut Document, art: &mut Node) {
+    let Some(children) = art.children_mut() else { return };
+    let mut out = Vec::with_capacity(children.len());
+    for mut c in std::mem::take(children) {
+        let closed = |i: &AppearanceItem| i.is_fill() && i.effects().iter().any(|e| e.id == CLOSED_PARTS);
+        let path = node_path(&c).and_then(|(path, _)| Some((path.bounds()?, path)));
+        let Some((bounds, path)) = path.filter(|_| c.appearance.items.iter().any(closed)) else {
+            if matches!(c.kind, NodeKind::Group { .. }) {
+                split_closed_fills(d, Arc::make_mut(&mut c));
+            }
+            out.push(c);
+            continue;
+        };
+        let mut rest = vec![];
+        for item in &c.appearance.items {
+            if !closed(item) {
+                rest.push(item.clone());
+                continue;
+            }
+            if !rest.is_empty() {
+                out.push(Arc::new(styled_copy(d, &c, std::mem::take(&mut rest))));
+            }
+            let Some((shape, _, _, mut fill)) = fill_shape(d, &c, item, &path, bounds) else { continue };
+            if let AppearanceItem::Fill(f) = &mut fill {
+                f.effects = fill_effects(f);
+            }
+            out.push(Arc::new(styled_copy(d, &shape, vec![fill])));
+        }
+        if !rest.is_empty() {
+            out.push(Arc::new(styled_copy(d, &c, rest)));
+        }
+    }
+    if let Some(children) = art.children_mut() {
+        *children = out;
+    }
+}
+
+/// `art`, which fills of path `l` became. When Don't Fill Open Paths draws `l` as `drawn`, the fills
+/// painted its closed subpaths only: the open ones go below the art as a path with all the fills, which
+/// the setting still hides.
+fn with_open_parts(d: &mut Document, l: &Node, drawn: &Node, mut art: Node) -> Node {
+    if std::ptr::eq(l, drawn) {
+        return art;
+    }
+    split_closed_fills(d, &mut art);
+    clear_open_fills(&mut art);
+    let reshaped = reshaped(d, l);
+    let Some((path, from)) = reshaped.iter().chain([l]).find_map(|n| Some((parts(OPEN_PARTS, &node_path(n)?.0).filter(|p| !p.is_empty())?, n)))
+    else {
+        return art;
+    };
+    let paints = |i: &&AppearanceItem| i.is_fill() && i.visible() && !i.paint().is_none();
+    let mut fills = Appearance { items: from.appearance.items.iter().filter(paints).cloned().collect(), ..Default::default() };
+    if fills.items.is_empty() {
+        return art;
+    }
+    if let Some(b) = from.geometric_bounds() {
+        fills.pin_gradients(b);
+    }
+    let open = with_path(from, path);
+    let mut open = styled_copy(d, &open, fills.items);
+    open.set_clipping_path(false);
+    // The transparency, opacity mask, effects and states of `l`, which `assemble` gave the art, go on
+    // the group of both.
+    let mut group = Node::group(d.alloc_id(), vec![]);
+    (group.name, group.visible, group.locked, group.knockout_shape) = (art.name.take(), art.visible, art.locked, art.knockout_shape);
+    (art.visible, art.locked, art.knockout_shape) = (true, false, false);
+    if l.opacity < 1.0 || l.blend != BlendMode::Normal {
+        (group.opacity, group.blend) = (l.opacity, l.blend);
+        (art.opacity, art.blend) = (1.0, BlendMode::Normal);
+    }
+    group.extras_mut().mask = art.extras_mut().mask.take();
+    group.appearance.effects = std::mem::take(&mut art.appearance.effects);
+    if let Some(children) = group.children_mut() {
+        children.extend([open, art].map(Arc::new));
+    }
+    group
 }
 
 /// Path `l` with each gradient fill turned into art, in appearance order: the other items stay
@@ -1002,8 +1105,10 @@ fn expand_pattern_fills(s: &mut Session, left: &mut bool) -> Result<()> {
         let (mut ids, mut changed) = (vec![], 0);
         for r in &roots {
             let (id, n) = replace_leaves(d, *r, |d, l| {
-                let own_fill = l.appearance.items.iter().any(|i| pattern_fill(d, i).is_some());
-                Ok(with_whole_effects(left, own_fill, || expand_patterns(d, l)))
+                let drawn = d.leaf_with_open_fills_hidden(l);
+                let own_fill = drawn.appearance.items.iter().any(|i| pattern_fill(d, i).is_some());
+                let made = with_whole_effects(left, own_fill, || expand_patterns(d, &drawn));
+                Ok(made.map(|art| with_open_parts(d, l, &drawn, art)))
             })?;
             ids.push(id);
             changed += n;

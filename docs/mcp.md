@@ -14352,6 +14352,17 @@ fills: closing the path or turning the setting off shows them again. These rules
   leave it out, with a warning. Pixel formats and paper show nothing for it.
 - A native file, and the VectorCraft document that an SVG, PDF, EPS or `.ai` file can carry, keep the fills and the
   setting. The other files hold the art as drawn, without them.
+- The Shape Builder and the Eraser take a filled open path as a line. The pieces the Eraser leaves stay open and keep the
+  fill in the document, and so do those of the open subpaths of a path that also has closed ones.
+- Live Paint colors its faces from closed paths only, and Pathfinder operations use the area an open path encloses, with
+  the setting on or off.
+- Expand and Expand Appearance make art of what is drawn. Expand leaves a gradient or pattern fill that is not drawn as it
+  is; a path with closed subpaths too becomes art of those, with a path of the open ones that keeps the fill below it.
+  Expand Appearance keeps the fill of an open path that stays open. When an effect closes the path, the hidden fill is
+  left out of the art, and a path that would then draw nothing stays as it is. An expanded blend has the colors it draws.
+- Clean Up and Artwork Cleanup do not take an open path that has only a hidden fill for an unpainted object. Artwork
+  Cleanup's `filledOpenPaths` does not list or close it, and Document Info does not count the colors, gradients and
+  patterns of a hidden fill.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.setup","params":{"dontFillOpenPaths":true}}}
@@ -24580,7 +24591,7 @@ envelopes, graphs, symbols), are left out.
 | `collinearAnchors` | Corner anchors on a straight run (turning by a sine of 0.005 or less) | Removes them |
 | `nearPoints` | Anchors within 0.01 pt of anchors of other paths | Snaps them together |
 | `nearlyClosed` | Open paths whose ends lie within 0.01 pt | Closes them |
-| `filledOpenPaths` | Open paths with a fill and no stroke | Closes them |
+| `filledOpenPaths` | Open paths with a fill and no stroke; none while Don't Fill Open Paths is on | Closes them |
 | `needlessClipGroups` | Clipping groups whose unpainted clip clips nothing, hides all their art, or is a rectangle round all of it | Removes the group (and the art it hides), or leaves the art |
 | `needlessCompounds` | Compound paths of one path or none | Leaves the path, painted as the compound was |
 | `needlessGroups` | Groups of one member or none, with no paint, effects or transparency of their own | Leaves the member |

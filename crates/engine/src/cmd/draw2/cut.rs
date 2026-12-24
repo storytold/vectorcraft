@@ -654,7 +654,8 @@ fn erase_as_area(doc: &Document, id: NodeId, pd: &PathData, rule: FillRule) -> b
     if pd.is_closed() {
         return true;
     }
-    if has_painted_ancestor_stroke(doc, id) {
+    // An open path whose fill does not draw is a line.
+    if has_painted_ancestor_stroke(doc, id) || doc.hides_open_fill_of(id) {
         return false;
     }
     // A compound path's member is painted by the compound path; a painted stroke there keeps
@@ -671,11 +672,19 @@ fn erase_as_area(doc: &Document, id: NodeId, pd: &PathData, rule: FillRule) -> b
     })
 }
 
+/// Has path `id` a visible fill, its own or that of the compound path it is a member of?
+fn paints_area(doc: &Document, id: NodeId) -> bool {
+    let compound = doc.parent_of(id).and_then(|parent| doc.node(parent)).filter(|n| matches!(n.kind, NodeKind::Compound { .. }));
+    compound.or_else(|| doc.node(id)).is_some_and(has_fill)
+}
+
 /// The pieces of target `id` (geometry `pd`, fill rule `rule`) outside the Eraser's `region`,
 /// or `None` when nothing is erased. An area target loses `region`'s area. If the target has a
 /// painted stroke, a piece stays open along the longest straight run of an implicit closing edge
 /// unless an explicit segment overlaps that edge by more than the chord tolerance.
-/// Other targets are cut by `outline`.
+/// Other targets are cut by `outline`. With Don't Fill Open Paths on, a filled path of open and
+/// closed subpaths loses area in the closed ones, and its open ones are cut by `outline`; it stays one
+/// path.
 fn erase_target(
     doc: &Document,
     id: NodeId,
@@ -685,7 +694,19 @@ fn erase_target(
     outline: &dyn Fn(&PathData) -> Option<Vec<PathData>>,
 ) -> Option<Vec<PathData>> {
     if !erase_as_area(doc, id, pd, rule) {
-        return outline(pd);
+        let (closed, open): (Vec<_>, Vec<_>) = pd.subpaths.iter().cloned().partition(|sp| sp.closed);
+        if closed.is_empty() || !paints_area(doc, id) || !doc.hides_open_fill_of(id) {
+            return outline(pd);
+        }
+        let (closed, open) = (PathData::new(closed), PathData::new(open));
+        let area = erase_filled_area(&closed, rule, &scoped_cutter(doc, id, region), Vec::new);
+        let lines = outline(&open);
+        if area.is_none() && lines.is_none() {
+            return None;
+        }
+        let kept = area.unwrap_or_else(|| vec![closed]).into_iter().chain(lines.unwrap_or_else(|| vec![open]));
+        let subpaths: Vec<SubPath> = kept.flat_map(|piece| piece.subpaths).collect();
+        return Some(if subpaths.is_empty() { vec![] } else { vec![PathData::new(subpaths)] });
     }
     let region = &scoped_cutter(doc, id, region);
     erase_filled_area(pd, rule, region, || if doc.node(id).is_some_and(has_painted_stroke) { closing_chords(pd) } else { vec![] })
@@ -805,7 +826,11 @@ fn open_along_chords(sp: &mut SubPath, chords: &[Line]) {
 fn scoped_cutter(doc: &Document, id: NodeId, cutter: &PathData) -> PathData {
     let parent = doc.parent_of(id).and_then(|p| doc.node(p));
     let Some(NodeKind::Compound { children, rule }) = parent.map(|p| &p.kind) else { return cutter.clone() };
-    let whole = PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| eraser_fill_operand(p.clone()).subpaths).collect());
+    let mut whole = PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.clone()).collect());
+    if doc.hides_open_fill_of(id) {
+        whole.subpaths.retain(|sp| sp.closed);
+    }
+    let whole = eraser_fill_operand(whole);
     po::boolean(&whole, *rule, cutter, FillRule::NonZero, BoolOp::Intersect)
 }
 

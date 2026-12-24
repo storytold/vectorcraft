@@ -2,9 +2,10 @@
 //! prints and exports without its fill, keeps the fill in the document, and stays a path in the files
 //! that can hold one that nothing paints.
 
-use craft_geom::{PathData, Point};
+use craft_geom::{FillRule, PathData, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::{AppearanceItem, Node, NodeId, NodeKind, hit};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, Node, NodeId, NodeKind, hit};
 use vectorcraft_render::{RenderOptions, Rendered, Renderer};
 
 use crate::cmd::clipboard::{Clipboard, art_resources};
@@ -500,6 +501,552 @@ fn a_copy_holds_the_unpainted_path_for_other_apps_and_the_fill_for_its_own() {
     assert!(same_open_path(path, &path_of(&s, id), true), "{path:?}");
     run(&mut s, "edit.paste", json!({}));
     assert_eq!(fills(doc(&s)), [true, true], "a paste keeps the fill");
+}
+
+/// A closed square and, as another subpath, an open corner.
+const MIXED: &str = "M10 10 L40 10 L40 40 L10 40 Z M60 10 L90 10 L90 40";
+/// Inside the square of [`MIXED`], and inside the area a fill of its open corner paints.
+const IN_SQUARE: Point = Point::new(25.0, 25.0);
+const IN_CORNER: Point = Point::new(85.0, 20.0);
+
+fn undo_steps(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+fn offset(by: f64) -> Effect {
+    Effect { id: "path.offsetPath".into(), params: json!({"offset": by}), visible: true }
+}
+
+fn own_effect(s: &mut Session, id: NodeId, e: Effect) {
+    s.edit("t", |d, _| {
+        d.node_mut(id).unwrap().appearance.effects.push(e);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Run command `id` on objects `ids`, selected.
+fn on(s: &mut Session, id: &str, ids: &[NodeId], p: Value) -> Value {
+    run(s, "select.set", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}));
+    run(s, id, p)
+}
+
+/// The Shape Builder takes a filled open path as a line, as it is drawn.
+#[test]
+fn the_shape_builder_takes_an_open_path_without_its_fill_as_a_line() {
+    let mut s = session();
+    let id = filled(&mut s, BENT);
+    let found = |s: &mut Session| {
+        let r = run(s, "shapeBuilder.regions", json!({"ids": [id.0]}));
+        ["regions", "lines"].map(|k| r[k].as_array().unwrap().len())
+    };
+    assert_eq!(found(&mut s), [1, 0]);
+    set(&mut s, true);
+    assert_eq!(found(&mut s), [0, 1]);
+    // The two parts of a rectangle that the line crosses join.
+    let rect = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 40, "width": 100, "height": 20}))["id"].as_u64().unwrap();
+    let r = run(&mut s, "shapeBuilder.merge", json!({"ids": [id.0, rect], "points": [[10, 50], [95, 50]]}));
+    let NodeKind::Path { path, .. } = &doc(&s).node(NodeId(r["merged"].as_u64().unwrap())).unwrap().kind else { panic!("a path") };
+    let area = craft_pathops::area(path, FillRule::NonZero);
+    assert!((area - 2000.0).abs() < 1.0, "the rectangle: {area}");
+}
+
+/// The Eraser cuts an open path as a line. The pieces stay open and keep the fill in the document.
+#[test]
+fn the_eraser_cuts_an_open_path_without_its_fill_as_a_line() {
+    let mut s = session();
+    filled(&mut s, BENT);
+    set(&mut s, true);
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "path.eraseRegion", json!({"points": [[50, 0], [50, 90]], "size": 4}));
+    let found = paths(doc(&s));
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|(p, fill, _)| *fill && p.subpaths.iter().all(|sp| !sp.closed)), "{found:?}");
+    assert!(!shows(&picture(&s), INSIDE));
+    set(&mut s, false);
+    assert!(shows(&picture(&s), INSIDE), "the longer piece fills its own area again");
+}
+
+/// The Eraser takes area from the closed subpaths of a path and cuts its open ones, which stay in it.
+#[test]
+fn the_eraser_cuts_the_open_subpaths_of_a_mixed_path_as_lines() {
+    let mut s = session();
+    filled(&mut s, MIXED);
+    set(&mut s, true);
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "path.eraseRegion", json!({"points": [[0, 25], [100, 25]], "size": 4}));
+    let found = paths(doc(&s));
+    let [(path, true, _)] = &found[..] else { panic!("{found:?}") };
+    let (closed, open): (Vec<_>, Vec<_>) = path.subpaths.iter().cloned().partition(|sp| sp.closed);
+    assert_eq!((closed.len(), open.len()), (2, 2), "{path:?}");
+    // 30 pt wide, less a 4 pt band across it.
+    let area = craft_pathops::area(&PathData::new(closed), FillRule::NonZero);
+    assert!((area - 780.0).abs() < 1.0, "{area}");
+}
+
+/// The Eraser cuts the open members of a compound path as lines, not as one area.
+#[test]
+fn the_eraser_cuts_the_open_members_of_a_compound_path_as_lines() {
+    let mut s = session();
+    let bent = filled(&mut s, BENT);
+    let corner = filled(&mut s, "M10 80 L10 95 L30 95");
+    on(&mut s, "object.compoundPath.make", &[bent, corner], json!({}));
+    set(&mut s, true);
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "path.eraseRegion", json!({"points": [[50, 0], [50, 70]], "size": 4}));
+    let found = paths(doc(&s));
+    assert!(found.iter().all(|(p, ..)| p.subpaths.iter().all(|sp| !sp.closed)), "{found:?}");
+    assert_eq!(found.iter().map(|(p, ..)| p.subpaths.len()).sum::<usize>(), 3, "{found:?}");
+}
+
+/// Live Paint colors its faces from closed paths, so an open path gives none with the setting on or off.
+#[test]
+fn live_paint_takes_no_color_from_an_open_path() {
+    for setting in [false, true] {
+        let mut s = session();
+        let rect = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"color": "#0000ff", "ids": [rect]}));
+        let bent = filled(&mut s, BENT);
+        set(&mut s, setting);
+        let group = on(&mut s, "livePaint.make", &[NodeId(rect), bent], json!({}))["id"].as_u64().unwrap();
+        let blue = |s: &Session| picture(s).pixel(INSIDE.x as u32, INSIDE.y as u32)[2] > 200;
+        assert!(blue(&s), "made, setting {setting}");
+        on(&mut s, "livePaint.expand", &[NodeId(group)], json!({}));
+        assert!(blue(&s), "expanded, setting {setting}");
+    }
+}
+
+/// Pathfinder works with the area an open path encloses, with the setting on too.
+#[test]
+fn pathfinder_unites_the_area_of_an_open_path() {
+    let mut s = session();
+    let bent = filled(&mut s, BENT);
+    let rect = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 15, "width": 30, "height": 10}))["id"].as_u64().unwrap();
+    set(&mut s, true);
+    on(&mut s, "object.pathfinder.unite", &[bent, NodeId(rect)], json!({}));
+    let found = paths(doc(&s));
+    assert!(found.iter().all(|(p, ..)| p.is_closed()), "{found:?}");
+    let area: f64 = found.iter().map(|(p, ..)| craft_pathops::area(p, FillRule::NonZero)).sum();
+    assert!(area > 1500.0, "the triangle and more: {area}");
+}
+
+/// Expand leaves the gradient of an open path that does not draw as it is, with no undo step.
+#[test]
+fn expand_leaves_a_gradient_that_is_not_drawn() {
+    let mut s = session();
+    let id = filled(&mut s, BENT);
+    run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
+    set(&mut s, true);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    let (before, steps) = (doc(&s).node(id).unwrap().clone(), undo_steps(&s));
+    assert!(s.execute("object.expand", &json!({})).is_err(), "nothing to expand");
+    assert_eq!((doc(&s).node(id).unwrap(), undo_steps(&s)), (&before, steps));
+}
+
+/// Expand makes art of a gradient where it is drawn, in the closed subpaths. The open ones stay a path
+/// with the gradient, which shows again when the setting goes off.
+#[test]
+fn expand_keeps_the_open_subpaths_of_a_gradient_path() {
+    let mut s = session();
+    let id = filled(&mut s, MIXED);
+    run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
+    set(&mut s, true);
+    on(&mut s, "object.expand", &[id], json!({}));
+    let r = picture(&s);
+    assert_eq!([IN_SQUARE, IN_CORNER].map(|p| shows(&r, p)), [true, false]);
+    let open: Vec<_> = paths(doc(&s)).into_iter().filter(|(p, ..)| p.subpaths.iter().any(|sp| !sp.closed)).collect();
+    assert!(matches!(&open[..], [(p, true, false)] if p.subpaths.len() == 1), "{open:?}");
+    set(&mut s, false);
+    let r = picture(&s);
+    assert_eq!([IN_SQUARE, IN_CORNER].map(|p| shows(&r, p)), [true, true]);
+}
+
+/// A blend expands into the steps it draws: the closed ones have the closed key's color, with none of
+/// the hidden fill of the open key mixed in. The open paths keep fills.
+#[test]
+fn a_blend_expands_into_the_colors_it_draws() {
+    for command in ["object.blend.expand", "object.expand"] {
+        let mut s = session();
+        let bent = filled(&mut s, "M10 10 L18 10 L18 18");
+        let closed = filled(&mut s, "M80 10 L88 10 L88 18 Z");
+        run(&mut s, "paint.setFill", json!({"color": "#0000ff", "ids": [closed.0]}));
+        let blend = run(&mut s, "object.blend.make", json!({"ids": [bent.0, closed.0], "steps": 3}))["id"].as_u64().unwrap();
+        set(&mut s, true);
+        on(&mut s, command, &[NodeId(blend)], json!({}));
+        let (mut made, mut unfilled) = (vec![], 0);
+        doc(&s).walk(|n| {
+            if let NodeKind::Path { path, .. } = &n.kind {
+                if path.is_closed() {
+                    let Paint::Solid { color, .. } = n.appearance.fill_paint() else { panic!("a solid fill") };
+                    made.push(color.to_hex());
+                } else if !paints(n, true) {
+                    unfilled += 1;
+                }
+            }
+        });
+        assert!(made.len() > 1 && made.iter().all(|p| p == "#0000ff"), "{command}: {made:?}");
+        assert_eq!(unfilled, 0, "{command}: an open path lost its fill");
+    }
+}
+
+/// Expand Appearance leaves an open path whose effects make nothing that is drawn as it is.
+#[test]
+fn expand_appearance_leaves_an_open_path_that_draws_nothing() {
+    let mut s = session();
+    let id = filled(&mut s, BENT);
+    own_effect(&mut s, id, offset(5.0));
+    set(&mut s, true);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    let (before, steps) = (doc(&s).node(id).unwrap().clone(), undo_steps(&s));
+    s.execute("effect.expandAppearance", &json!({})).ok();
+    assert_eq!((doc(&s).node(id).unwrap(), undo_steps(&s)), (&before, steps));
+    // In a group with art that expands too.
+    let rect = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 80, "width": 10, "height": 10}))["id"].as_u64().unwrap();
+    own_effect(&mut s, NodeId(rect), offset(2.0));
+    let group = on(&mut s, "object.group", &[id, NodeId(rect)], json!({}))["id"].as_u64().unwrap();
+    on(&mut s, "effect.expandAppearance", &[NodeId(group)], json!({}));
+    assert_eq!(doc(&s).node(id).map(|n| (&n.kind, &n.appearance)), Some((&before.kind, &before.appearance)));
+}
+
+/// Expand Appearance and Expand keep the hidden fills of paths that stay open: they show again with
+/// the setting off, as they did before.
+#[test]
+fn what_stays_open_shows_its_fills_again_when_the_setting_goes_off() {
+    let shift = |by: f64| Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true };
+    let red = || AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    // What each makes, and a point in the area that a hidden fill paints.
+    type Case = (&'static str, fn(&mut Session, Effect, AppearanceItem) -> NodeId, Point);
+    let cases: [Case; 8] = [
+        (
+            "a path with Crop Marks around it",
+            |s, _, _| {
+                let id = filled(s, BENT);
+                stroked(s, id);
+                own_effect(s, id, Effect { id: "cropMarks".into(), params: json!({}), visible: true });
+                id
+            },
+            INSIDE,
+        ),
+        (
+            "a path with a color adjustment and a second fill with its own Offset Path",
+            |s, _, red| {
+                let id = filled(s, BENT);
+                stroked(s, id);
+                own_effect(s, id, Effect { id: "adjust.brightnessContrast".into(), params: json!({"brightness": 10}), visible: true });
+                s.edit("t", |d, _| {
+                    let mut second = red;
+                    second.effects_mut().push(offset(3.0));
+                    d.node_mut(id).unwrap().appearance.items.insert(1, second);
+                    Ok(())
+                })
+                .unwrap();
+                id
+            },
+            INSIDE,
+        ),
+        (
+            "the copy that a Transform effect makes of a path that draws nothing",
+            |s, _, _| {
+                let id = filled(s, "M10 10 L40 10 L40 40");
+                own_effect(s, id, offset(1.0));
+                let group = NodeId(on(s, "object.group", &[id], json!({}))["id"].as_u64().unwrap());
+                own_effect(s, group, Effect { id: "distort.transform".into(), params: json!({"moveV": 50, "copies": 1}), visible: true });
+                group
+            },
+            Point::new(35.0, 70.0),
+        ),
+        (
+            "a stroked path of open and closed subpaths",
+            |s, shift, _| {
+                let id = filled(s, MIXED);
+                stroked(s, id);
+                own_effect(s, id, shift);
+                id
+            },
+            IN_CORNER,
+        ),
+        (
+            "the fill of a group",
+            |s, _, red| {
+                let id = filled(s, BENT);
+                run(s, "paint.setFill", json!({"none": true, "ids": [id.0]}));
+                stroked(s, id);
+                let group = NodeId(on(s, "object.group", &[id], json!({}))["id"].as_u64().unwrap());
+                s.edit("t", |d, _| {
+                    d.node_mut(group).unwrap().appearance.items.push(red);
+                    Ok(())
+                })
+                .unwrap();
+                group
+            },
+            INSIDE,
+        ),
+        (
+            "a second fill with its own Offset Path",
+            |s, _, _| {
+                let id = filled(s, BENT);
+                stroked(s, id);
+                s.edit("t", |d, _| {
+                    let mut second = FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+                    second.effects.push(offset(3.0));
+                    d.node_mut(id).unwrap().appearance.items.insert(1, AppearanceItem::Fill(second));
+                    Ok(())
+                })
+                .unwrap();
+                id
+            },
+            INSIDE,
+        ),
+        (
+            "the steps of a blend",
+            |s, shift, _| {
+                let ids = ["M10 10 L40 10 L40 40", "M10 60 L40 60 L40 90"].map(|d| filled(s, d));
+                let blend = run(s, "object.blend.make", json!({"ids": [ids[0].0, ids[1].0], "steps": 1}))["id"].as_u64().unwrap();
+                own_effect(s, NodeId(blend), shift);
+                NodeId(blend)
+            },
+            // The step runs from (10, 35) to (40, 35) and (40, 65), and the keys do not reach it.
+            Point::new(38.0, 50.0),
+        ),
+        (
+            "an instance beside one that Offset Path closes",
+            |s, shift, _| {
+                let art = filled(s, "M10 10 L40 10 L40 40");
+                let first = run(s, "symbol.new", json!({"name": "Mark", "ids": [art.0]}))["id"].as_u64().unwrap();
+                own_effect(s, NodeId(first), shift);
+                let second = run(s, "symbol.place", json!({"name": "Mark", "x": 75, "y": 75}))["id"].as_u64().unwrap();
+                own_effect(s, NodeId(second), offset(2.0));
+                NodeId(on(s, "object.group", &[NodeId(first), NodeId(second)], json!({}))["id"].as_u64().unwrap())
+            },
+            Point::new(35.0, 20.0),
+        ),
+    ];
+    for (what, make, at) in cases {
+        let mut s = session();
+        let id = make(&mut s, shift(1.0), red());
+        assert!(shows(&picture(&s), at), "{what}: before");
+        set(&mut s, true);
+        assert!(!shows(&picture(&s), at), "{what}: the setting is on");
+        on(&mut s, "effect.expandAppearance", &[id], json!({}));
+        assert!(!shows(&picture(&s), at), "{what}: expanded");
+        assert!(doc(&s).symbols.iter().all(|s| s.name == "Mark"), "{what}: the symbols are the document's own");
+        set(&mut s, false);
+        assert!(shows(&picture(&s), at), "{what}: the setting is off again");
+    }
+}
+
+/// The art that Expand makes of a gradient and the path of the open subpaths beside it share the
+/// object's opacity.
+#[test]
+fn expand_keeps_the_opacity_of_the_open_subpaths_of_a_gradient_path() {
+    let mut s = session();
+    let id = filled(&mut s, MIXED);
+    run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
+    run(&mut s, "transparency.set", json!({"ids": [id.0], "opacity": 40}));
+    set(&mut s, true);
+    on(&mut s, "object.expand", &[id], json!({}));
+    set(&mut s, false);
+    let r = picture(&s);
+    for p in [IN_SQUARE, IN_CORNER] {
+        let alpha = r.pixel(p.x as u32, p.y as u32)[3];
+        assert!((95..=110).contains(&alpha), "{p:?}: {alpha}");
+    }
+}
+
+/// A blend that counts its steps by color has fewer of them while its keys draw no fill. Its keys keep
+/// their own fills when it expands, and its steps fills between those.
+#[test]
+fn a_smooth_color_blend_of_open_paths_keeps_its_fills() {
+    let mut s = session();
+    let keys = ["M10 10 L18 10 L18 18", "M80 10 L88 10 L88 18"].map(|d| filled(&mut s, d));
+    run(&mut s, "paint.setFill", json!({"color": "#0000ff", "ids": [keys[1].0]}));
+    let blend = run(&mut s, "object.blend.make", json!({"ids": [keys[0].0, keys[1].0], "spacing": "smooth"}))["id"].as_u64().unwrap();
+    set(&mut s, true);
+    on(&mut s, "object.blend.expand", &[NodeId(blend)], json!({}));
+    let fills: Vec<_> = keys.iter().map(|id| doc(&s).node(*id).unwrap().appearance.fill_paint()).collect();
+    let hex = |p: &Paint| if let Paint::Solid { color, .. } = p { color.to_hex() } else { "none".into() };
+    assert_eq!(fills.iter().map(hex).collect::<Vec<_>>(), ["#ff0000", "#0000ff"]);
+    assert!(paths(doc(&s)).iter().all(|(_, fill, _)| *fill));
+}
+
+/// The strokes of the steps are those that are drawn, as wide as in a blend of paths with no fills.
+#[test]
+fn a_smooth_color_blend_of_open_paths_keeps_the_strokes_it_draws() {
+    let widths = |fills: bool| {
+        let mut s = session();
+        let keys = [("M10 10 L18 10 L18 18", "#ff0000", 1.0), ("M80 10 L88 10 L88 18", "#0000ff", 10.0)].map(|(d, color, width)| {
+            let id = filled(&mut s, d);
+            run(&mut s, "paint.setFill", if fills { json!({"color": color, "ids": [id.0]}) } else { json!({"none": true, "ids": [id.0]}) });
+            stroked(&mut s, id);
+            on(&mut s, "stroke.set", &[id], json!({"weight": width}));
+            id
+        });
+        let blend = run(&mut s, "object.blend.make", json!({"ids": [keys[0].0, keys[1].0], "spacing": "smooth"}))["id"].as_u64().unwrap();
+        set(&mut s, true);
+        on(&mut s, "object.blend.expand", &[NodeId(blend)], json!({}));
+        let mut out = vec![];
+        doc(&s).walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                out.extend(n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st.width) } else { None }));
+            }
+        });
+        out
+    };
+    let (drawn, plain) = (widths(true), widths(false));
+    assert!(drawn.len() > 2 && drawn.len() == plain.len(), "{} and {}", drawn.len(), plain.len());
+    assert!(drawn.iter().zip(&plain).all(|(a, b)| (a - b).abs() < 1e-6), "{drawn:?} {plain:?}");
+}
+
+/// After Expand, the open subpaths of a path with two fills show the upper one when the setting goes
+/// off, as they did before.
+#[test]
+fn expand_keeps_the_order_of_the_fills_of_open_subpaths() {
+    let mut s = session();
+    let id = filled(&mut s, MIXED);
+    run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
+    s.edit("t", |d, _| {
+        let red = FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        d.node_mut(id).unwrap().appearance.insert_item(0, AppearanceItem::Fill(red));
+        Ok(())
+    })
+    .unwrap();
+    let corner = |s: &Session| picture(s).pixel(IN_CORNER.x as u32, IN_CORNER.y as u32);
+    let before = corner(&s);
+    assert!(before[0].abs_diff(before[1]) < 10, "the gradient is on top: {before:?}");
+    set(&mut s, true);
+    on(&mut s, "object.expand", &[id], json!({}));
+    assert_eq!(corner(&s)[3], 0);
+    set(&mut s, false);
+    let after = corner(&s);
+    assert!(before.iter().zip(after).all(|(b, a)| b.abs_diff(a) < 10), "{before:?} {after:?}");
+}
+
+/// A clipping path that has a closed subpath keeps its fill whole; one of open subpaths does not.
+#[test]
+fn a_clipping_path_with_a_closed_subpath_keeps_its_fill() {
+    for (d, hidden) in [(MIXED, false), (BENT, true)] {
+        let mut s = session();
+        let rect = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100}))["id"].as_u64().unwrap();
+        let clip = filled(&mut s, d);
+        set(&mut s, true);
+        assert!(doc(&s).hides_open_fill_of(clip), "{d}: before it clips");
+        on(&mut s, "object.clippingMask.make", &[NodeId(rect), clip], json!({}));
+        assert_eq!(doc(&s).hides_open_fill_of(clip), hidden, "{d}");
+    }
+}
+
+/// The fill of a group stays on the closed member that a Transform effect turns with an open one: the
+/// effect measures both.
+#[test]
+fn the_fill_of_a_group_follows_the_members_an_effect_turns() {
+    let mut s = session();
+    let ids = ["M10 10 L30 10 L30 30 L10 30 Z", "M60 10 L90 10 L90 30"].map(|d| filled(&mut s, d));
+    run(&mut s, "paint.setFill", json!({"none": true, "ids": [ids[0].0, ids[1].0]}));
+    // Offset Path closes a third path, so that the fill goes by the subpaths before the effects.
+    let third = filled(&mut s, "M10 80 L30 80 L30 95");
+    run(&mut s, "paint.setFill", json!({"none": true, "ids": [third.0]}));
+    own_effect(&mut s, third, offset(2.0));
+    let inner = NodeId(on(&mut s, "object.group", &ids, json!({}))["id"].as_u64().unwrap());
+    own_effect(&mut s, inner, Effect { id: "distort.transform".into(), params: json!({"rotate": 180}), visible: true });
+    let group = NodeId(on(&mut s, "object.group", &[inner, third], json!({}))["id"].as_u64().unwrap());
+    own_effect(&mut s, group, Effect { id: "distort.transform".into(), params: json!({"moveH": 1}), visible: true });
+    s.edit("t", |d, _| {
+        d.node_mut(group).unwrap().appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+        Ok(())
+    })
+    .unwrap();
+    set(&mut s, true);
+    // Turned about the middle of both, the square is at the right end. The band around the third path
+    // is not filled.
+    let r = picture(&s);
+    assert_eq!([(80.0, 20.0), (20.0, 20.0), (31.0, 88.0)].map(|(x, y)| shows(&r, Point::new(x, y))), [true, false, false]);
+}
+
+/// An effect that closes an open path under Expand Appearance fills none of what it makes.
+#[test]
+fn expand_appearance_makes_no_fill_that_is_not_drawn() {
+    // Beside the right edge of the path, in the band that Offset Path makes of it.
+    for (d, band) in [(BENT, Point::new(78.0, 45.0)), (MIXED, Point::new(88.0, 25.0))] {
+        let mut s = session();
+        let id = filled(&mut s, d);
+        stroked(&mut s, id);
+        own_effect(&mut s, id, offset(5.0));
+        assert!(shows(&picture(&s), band), "{d}: the setting is off");
+        set(&mut s, true);
+        assert!(!shows(&picture(&s), band), "{d}: as drawn");
+        on(&mut s, "effect.expandAppearance", &[id], json!({}));
+        assert!(!shows(&picture(&s), band), "{d}: expanded");
+        assert!(paths(doc(&s)).iter().any(|(.., stroke)| *stroke), "{d}: the stroke is there");
+    }
+}
+
+/// An open path that stays open under Expand Appearance keeps its fill.
+#[test]
+fn expand_appearance_keeps_the_fill_of_a_path_that_stays_open() {
+    let mut s = session();
+    let id = filled(&mut s, BENT);
+    own_effect(&mut s, id, Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+    set(&mut s, true);
+    on(&mut s, "effect.expandAppearance", &[id], json!({}));
+    let found = paths(doc(&s));
+    assert!(matches!(&found[..], [(p, true, false)] if !p.subpaths[0].closed), "{found:?}");
+    assert!(!shows(&picture(&s), INSIDE));
+    set(&mut s, false);
+    assert!(shows(&picture(&s), INSIDE));
+}
+
+/// Document Info counts the gradients that draw.
+#[test]
+fn document_info_leaves_out_a_gradient_that_is_not_drawn() {
+    let mut s = session();
+    let id = filled(&mut s, BENT);
+    run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
+    let count = |s: &mut Session, p: Value| run(s, "document.info", p)["gradientObjects"].as_array().unwrap().len();
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    for (setting, want) in [(false, 1), (true, 0)] {
+        set(&mut s, setting);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        assert_eq!([json!({}), json!({"selectionOnly": true})].map(|p| count(&mut s, p)), [want; 2], "setting {setting}");
+    }
+}
+
+/// A member's Offset Path makes a closed band of an open path. The fill of a group with an effect of
+/// its own does not paint the band.
+#[test]
+fn the_fill_of_a_group_does_not_paint_an_open_path_that_an_effect_closes() {
+    let mut s = session();
+    let ids = [BENT, "M10 60 L30 60 L30 80 L10 80 Z"].map(|d| filled(&mut s, d));
+    run(&mut s, "paint.setFill", json!({"none": true, "ids": [ids[0].0, ids[1].0]}));
+    own_effect(&mut s, ids[0], offset(5.0));
+    let group = NodeId(on(&mut s, "object.group", &ids, json!({}))["id"].as_u64().unwrap());
+    own_effect(&mut s, group, Effect { id: "distort.transform".into(), params: json!({"moveH": 1}), visible: true });
+    s.edit("t", |d, _| {
+        let fill = FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        d.node_mut(group).unwrap().appearance.items.push(AppearanceItem::Fill(fill));
+        Ok(())
+    })
+    .unwrap();
+    // The band beside the right edge of the open path, and the closed square.
+    let probes = [Point::new(78.0, 45.0), Point::new(20.0, 70.0)];
+    assert_eq!(probes.map(|p| shows(&picture(&s), p)), [true, true]);
+    set(&mut s, true);
+    assert_eq!(probes.map(|p| shows(&picture(&s), p)), [false, true]);
+}
+
+/// Nor do the fills of the keys and steps of a blend whose keys have open and closed subpaths.
+#[test]
+fn a_blend_of_mixed_paths_does_not_fill_the_open_subpaths_that_an_effect_closes() {
+    let mut s = session();
+    let keys = [MIXED, "M10 60 L40 60 L40 90 L10 90 Z M60 60 L90 60 L90 90"].map(|d| filled(&mut s, d));
+    for id in keys {
+        own_effect(&mut s, id, offset(4.0));
+    }
+    run(&mut s, "object.blend.make", json!({"ids": [keys[0].0, keys[1].0], "steps": 1}));
+    // The bands beside the right edges: the first key, the step, the last key. Then the first key's square.
+    let probes = [(88.0, 25.0), (88.0, 50.0), (88.0, 75.0), (25.0, 25.0)].map(|(x, y)| Point::new(x, y));
+    assert_eq!(probes.map(|p| shows(&picture(&s), p)), [true; 4]);
+    set(&mut s, true);
+    assert_eq!(probes.map(|p| shows(&picture(&s), p)), [false, false, false, true]);
 }
 
 /// A clipping path clips as before.

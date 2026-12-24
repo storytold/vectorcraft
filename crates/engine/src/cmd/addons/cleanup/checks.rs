@@ -111,7 +111,11 @@ impl Kind {
             Kind::TinyHandles => reshape(d, scope, |_, p| p.subpaths.iter_mut().map(|sp| po::retract_tiny_handles(sp, NEAR)).sum()),
             Kind::CollinearAnchors => renumber(d, sel, scope, |sp| po::remove_collinear_anchors_mapped(sp, COLLINEAR)),
             Kind::NearlyClosed => renumber(d, sel, scope, close_ends),
-            Kind::FilledOpenPaths => reshape(d, scope, close_filled),
+            // Closing a path whose fill Don't Fill Open Paths keeps from drawing would make it draw.
+            Kind::FilledOpenPaths => {
+                let hidden: HashSet<NodeId> = objects(d, scope).iter().map(|(n, _)| n.id).filter(|id| d.hides_open_fill_of(*id)).collect();
+                reshape(d, scope, |n, p| if hidden.contains(&n.id) { 0 } else { close_filled(n, p) })
+            }
             Kind::NearPoints => near_points(d, scope),
             Kind::EmptyArtboards => artboards(d, sel, scope),
             _ => restructure(d, scope, self),

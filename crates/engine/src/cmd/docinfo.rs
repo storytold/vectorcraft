@@ -813,17 +813,26 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let d = &st.doc;
     let selection_only = bool_or(p, "selectionOnly", false);
-    // Each root with whether the groups and layers around it draw: a selected object inside a hidden group or layer, or one
-    // at an opacity of 0, paints nothing.
-    let roots: Vec<(&Node, bool)> = if selection_only {
-        st.selection.objects.iter().filter_map(|id| node_and_drawn(d, &d.index_path(*id)?)).collect()
+    // The document as it is drawn: Don't Fill Open Paths takes the fills of open paths, which then paint no color, pattern or
+    // gradient. It holds the same objects in the same places.
+    let shown = d.with_open_fills_hidden();
+    let shown = &*shown;
+    // Each root, as the document has it and as it is drawn, with whether the groups and layers around it draw: a selected
+    // object inside a hidden group or layer, or one at an opacity of 0, paints nothing.
+    let roots: Vec<(&Node, &Node, bool)> = if selection_only {
+        let root = |id: &NodeId| {
+            let path = d.index_path(*id)?;
+            let (n, drawn) = node_and_drawn(d, &path)?;
+            Some((n, node_and_drawn(shown, &path)?.0, drawn))
+        };
+        st.selection.objects.iter().filter_map(root).collect()
     } else {
-        d.layers.iter().map(|l| (&**l, true)).collect()
+        d.layers.iter().zip(&shown.layers).map(|(l, painted)| (&**l, &**painted, true)).collect()
     };
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     // The paths' total length, as Document Info › Objects shows it (the length of a cut line, a
     // strip of LEDs along the letters, #1958).
-    let path_length = super::object::paths_length(roots.iter().map(|(root, _)| *root));
+    let path_length = super::object::paths_length(roots.iter().map(|(root, ..)| *root));
     let mut path_area = 0.0;
     // The area normalizes every closed path's geometry, so it is worked out only for a request
     // that covers the Objects category and does not turn it off with `pathArea: false`.
@@ -869,16 +878,16 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     // The objects the walk has visited: a selection can hold a group and objects inside it, and each object counts once.
     // The set holds each object's address, so two objects that share an id (as a damaged file can hold) count as two.
     let mut seen: HashSet<*const Node> = HashSet::new();
-    // The members of the document's compound paths: the compound path's own fills and strokes paint them.
+    // The members of the drawn document's compound paths: the compound path's own fills and strokes paint them.
     let mut members: HashSet<*const Node> = HashSet::new();
-    d.walk(|n| {
+    shown.walk(|n| {
         if let NodeKind::Compound { children, .. } = &n.kind {
             members.extend(children.iter().map(|c| std::ptr::from_ref(&**c)));
         }
     });
     // The members of the compound paths that the roots contain. Only these leave their area to the compound.
     let mut compound_members: HashSet<*const Node> = HashSet::new();
-    for (r, _) in roots.iter().filter(|_| want_area) {
+    for (r, ..) in roots.iter().filter(|_| want_area) {
         r.walk(&mut |n| {
             if let NodeKind::Compound { children, .. } = &n.kind {
                 for c in children {
@@ -891,16 +900,16 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Depth first, in paint order, as `Node::walk` visits: each object with whether it and the groups and layers around it
     // draw. An object that does not draw is still counted, and its members are visited.
-    let mut stack: Vec<(&Node, bool)> = vec![];
-    for (r, drawn) in roots {
-        stack.push((r, drawn));
-        while let Some((n, around)) = stack.pop() {
+    let mut stack: Vec<(&Node, &Node, bool)> = vec![];
+    for root in roots {
+        stack.push(root);
+        while let Some((n, painted, around)) = stack.pop() {
             if !seen.insert(std::ptr::from_ref(n)) {
                 continue;
             }
             let drawn = around && draws(n);
-            if let Some(ch) = n.children() {
-                stack.extend(ch.iter().rev().map(|c| (&**c, drawn)));
+            if let (Some(ch), Some(painted)) = (n.children(), painted.children()) {
+                stack.extend(ch.iter().zip(painted).rev().map(|(c, painted)| (&**c, &**painted, drawn)));
             }
             let k = match &n.kind {
                 // The Guides row counts paths made into guides; ruler guides are not objects.
@@ -957,7 +966,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
             // The spot colors, the patterns and the gradients this object paints, each once, and where each gradient comes from;
             // none when it does not draw.
             let [used_spots, used_patterns, used_gradients, used_sources] =
-                if drawn { object_paints(d, &spot_swatches, &members, n) } else { Default::default() };
+                if drawn { object_paints(d, &spot_swatches, &members, painted) } else { Default::default() };
             // Objects counts the objects that Spot Color Objects, Pattern Objects and Gradient Objects list.
             if !used_spots.is_empty() {
                 let name = n.display_name();
@@ -994,7 +1003,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
                 styles.push(&g.name);
             }
             if drawn {
-                for b in applied_brushes(d, n, &members) {
+                for b in applied_brushes(d, painted, &members) {
                     if !brushes.contains(&b) {
                         brushes.push(b);
                     }

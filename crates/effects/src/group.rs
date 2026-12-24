@@ -22,6 +22,7 @@ use craft_geom::{FillRule, PathData, Rect};
 use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
+use vectorcraft_doc::open_fills::{self, CLOSED_PARTS};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
 
 use crate::reshape::SymbolNodes;
@@ -943,6 +944,91 @@ fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, FillRule)], 
     Some(g)
 }
 
+/// The shapes of [`member_shapes`].
+type Shapes = Vec<(PathData, FillRule)>;
+
+/// Does `item` paint only the closed subpaths of the art it fills ([`CLOSED_PARTS`])?
+fn fills_closed_parts(item: &AppearanceItem) -> bool {
+    matches!(item, AppearanceItem::Fill(f) if f.effects.iter().any(|e| e.visible && e.id == CLOSED_PARTS))
+}
+
+/// Can geometry effect `e` close an open subpath?
+fn can_close(e: &vectorcraft_doc::Effect) -> bool {
+    e.visible && crate::is_geometry(&e.id) && !open_fills::keeps_subpaths(&e.id)
+}
+
+/// The members of the group or layer `n` whose own closed subpaths count: the clipping path of a clip
+/// group and the members that a Pathfinder operation joins stay as they are.
+fn parted_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    let members = if is_container(n) { n.children() } else { None };
+    members.into_iter().flatten().skip(usize::from(n.clips())).filter(|c| !open_fills::joins_members(c))
+}
+
+/// Has an object in the group or layer `n` an effect that can close an open subpath?
+fn members_close(n: &Node) -> bool {
+    parted_members(n).any(|c| c.appearance.effects.iter().any(can_close) || members_close(c))
+}
+
+/// What the own fills of the group or layer `n` with [`CLOSED_PARTS`] paint when a geometry effect of
+/// `n` or of an object in it can close an open subpath: the subpaths that are closed before that
+/// effect. `later`: the effects of `n`, with those that apply after this art. `None` when the fills
+/// can go by the subpaths of the art as it is drawn.
+fn closed_shapes(doc: Option<&Document>, n: &Node, later: &[vectorcraft_doc::Effect]) -> Option<Shapes> {
+    if !n.appearance.items.iter().any(|i| paints(i) && fills_closed_parts(i)) || has_pathfinder(n) {
+        return None;
+    }
+    if !n.appearance.effects.iter().any(can_close) && !members_close(n) {
+        return None;
+    }
+    let mut art = n.clone();
+    take_sublayer_guides(&mut art, &mut vec![], &Node::is_ruler_guide);
+    let mut art = crate::reshape::outlined_members(doc, &art);
+    let _later = crate::raster::LaterGroups::enter(later);
+    keep_closed_parts(doc, &mut art);
+    members_as_drawn(doc, &mut art);
+    let effects = art.appearance.effects.clone();
+    let fx: Vec<&vectorcraft_doc::Effect> = effects.iter().filter(|e| e.visible && crate::is_geometry(&e.id)).collect();
+    crate::reshape::reshape_leaves_carrying(&mut art, &fx, &effects, doc);
+    let mut shapes = member_shapes(doc, &art);
+    shapes.retain(|(path, _)| !path.is_empty());
+    Some(shapes)
+}
+
+/// Give `n` [`CLOSED_PARTS`] right before its first effect that can close an open subpath, or after
+/// its last effect: the effects before it measure the whole of `n`. When an object in the group or
+/// layer `n` closes one first, or `n` clips, its members get the effect instead, and the effects of `n`
+/// measure all its art, which is there hidden.
+fn keep_closed_parts(doc: Option<&Document>, n: &mut Node) {
+    fn within(n: &Node) -> bool {
+        members_close(n) || is_container(n) && (n.clips() || parted_members(n).any(|c| within(c)))
+    }
+    if !within(n) {
+        let effects = &mut n.appearance.effects;
+        let at = effects.iter().position(can_close).unwrap_or(effects.len());
+        effects.insert(at, vectorcraft_doc::Effect { id: CLOSED_PARTS.into(), params: Value::Null, visible: true });
+        return;
+    }
+    let measured = !crate::reshape::geometry_effects(n).is_empty();
+    if measured && let NodeKind::Layer { children, clip, .. } = &mut n.kind {
+        // A layer is measured without its hidden members, and a group with them.
+        let (mut children, clip) = (std::mem::take(children), *clip);
+        children.retain(|c| c.visible);
+        n.kind = NodeKind::Group { children, clip };
+    }
+    let whole = measured.then(|| {
+        let mut whole = Node::group(n.id, n.children().cloned().unwrap_or_default());
+        members_as_drawn(doc, &mut whole);
+        whole.visible = false;
+        whole
+    });
+    let clip = usize::from(n.clips());
+    let Some(members) = n.children_mut() else { return };
+    for c in members.iter_mut().skip(clip).filter(|c| !open_fills::joins_members(c)) {
+        keep_closed_parts(doc, Arc::make_mut(c));
+    }
+    members.extend(whole.map(Arc::new));
+}
+
 /// The members of a container that [`take_held_guides`] visits, by index, each with the same for
 /// its own members. A ruler guide's entry is empty, whether its container is a layer or a group; a
 /// container's is not.
@@ -1084,6 +1170,12 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
 /// symbols' art from `doc`. A Transform effect that makes copies with raster effects listed before
 /// it gives each copy those raster effects ([`copied_container`]).
 pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    evaluate_container_with(doc, n, None)
+}
+
+/// [`evaluate_container`], with the shapes that its fills with [`CLOSED_PARTS`] paint when `n` holds
+/// its members as they are drawn already ([`closed_shapes`]).
+fn evaluate_container_with(doc: Option<&Document>, n: &Node, closed: Option<Shapes>) -> Option<Node> {
     if !is_container(n) {
         return None;
     }
@@ -1092,13 +1184,22 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     }
     let PreparedContainer { mut m, guides, paint, .. } = prepare_container(doc, n)?;
     if paint {
+        let closed =
+            closed.or_else(|| if crate::reshape::geometry_effects(n).is_empty() { None } else { closed_shapes(doc, n, &n.appearance.effects) });
         // A clip group whose clipping type paints strokes is now a group of a clip group and those
         // strokes ([`crate::reshape::paint_type_clip`]): its own fills and strokes paint inside
         // that clip group. Such groups among the members are measured as their clip groups.
         let wrapped = n.clips() && crate::reshape::painted_clip_inner(&m).is_some();
         let (shapes, bounds) = (member_shapes(doc, &m), crate::reshape::clip_bounds(&m));
-        let art =
-            |items: &[AppearanceItem]| -> Vec<Arc<Node>> { items.iter().filter_map(|i| item_art(n.id, i, &shapes, bounds)).map(Arc::new).collect() };
+        let paint_shapes = |i: &AppearanceItem| match &closed {
+            Some(closed) if fills_closed_parts(i) => {
+                let mut fill = i.clone();
+                fill.effects_mut().retain(|e| e.id != CLOSED_PARTS);
+                item_art(n.id, &fill, closed, bounds)
+            }
+            _ => item_art(n.id, i, &shapes, bounds),
+        };
+        let art = |items: &[AppearanceItem]| -> Vec<Arc<Node>> { items.iter().filter_map(paint_shapes).map(Arc::new).collect() };
         let (below, above) = m.appearance.split_contents();
         let (below, above) = (art(below), art(above));
         let at = usize::from(wrapped || m.clips());
@@ -1152,7 +1253,14 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize) -> (Node,
 /// and locked as their containers were.
 fn copied_container(doc: Option<&Document>, n: &Node, t: usize) -> Node {
     let (mut m, guides, source) = copied_container_source(doc, n, t);
-    let mut piece = evaluate_container(doc, &source).unwrap_or_else(|| {
+    let closed = if crate::reshape::geometry_effects(&source).is_empty() {
+        let mut undrawn = n.clone();
+        undrawn.appearance.effects.truncate(t);
+        closed_shapes(doc, &undrawn, &n.appearance.effects)
+    } else {
+        None
+    };
+    let mut piece = evaluate_container_with(doc, &source, closed).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects);
         p

@@ -69,7 +69,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             && let Some(&q) = pts.first()
             && let Some((i, run)) = map.stroke_at(&outlines, q, tol)
             && let (Some(leaf), Some(drawn)) = (leaves.get(i), outlines.get(i))
-            && let Some(rest) = po::cut_out(drawn, &run, open_filled_as_closed && leaf.appearance.has_drawn_fill(), b::outline_snap(drawn))
+            && let Some(rest) = po::cut_out(drawn, &run, open_filled_as_closed && b::fill_closes(d, leaf), b::outline_snap(drawn))
             && rest.length() > b::outline_snap(drawn)
         {
             // The path keeps the rest of it, and a copy of it with the run under the click goes
@@ -120,7 +120,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         if touched.is_empty() {
             return Err(EngineError::Other("Shape Builder: no region under the pointer".into()));
         }
-        let inputs = b::merge_inputs(&leaves.iter().collect::<Vec<_>>(), open_filled_as_closed);
+        let inputs = b::merge_inputs(d, &leaves.iter().collect::<Vec<_>>(), open_filled_as_closed);
         // The tool computed this merge on another thread when it would come out the same.
         let ready = prepared.as_ref().filter(|m| {
             shared.as_ref().is_some_and(|(s, _)| Arc::ptr_eq(s, &m.map) && std::ptr::eq(s.as_ref(), map))

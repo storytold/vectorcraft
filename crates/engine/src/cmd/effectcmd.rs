@@ -11,7 +11,7 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData};
 use serde_json::{Value, json};
 use vectorcraft_doc::appearance::{MAX_ALIGNED, SharedStack, align};
-use vectorcraft_doc::{Document, Effect, Node, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Document, Effect, Node, NodeKind, StrokeLayer, open_fills};
 use vectorcraft_render::addons::halftone::uncut_strokes;
 use vectorcraft_render::effects;
 
@@ -1386,8 +1386,127 @@ pub(crate) fn expandable_at(d: &Document, id: NodeId, skip: &[NodeId]) -> bool {
             .and_then(|ch| ch.first())
             .is_some_and(|clip| !skip.contains(&group) && clip_expandable(clip, &|id| skip.contains(id))),
         Some(ClipPlace::Inside) => clip_member_expandable(n, &|id| skip.contains(id)),
-        None => expandable_except(n, skip),
+        None => expandable_except(&d.expandable_with_open_fills_hidden(n, false, &BAKES), skip),
     })
+}
+
+/// Does Expand Appearance bake effect `e` into the paths it reshapes? Raster effects become images, and
+/// color adjustments do not change the path.
+fn bakes(e: &Effect) -> bool {
+    e.visible && !effects::is_raster(&e.id) && !effects::is_adjustment(&e.id)
+}
+
+/// Can effect `e` close an open path when Expand Appearance [bakes] it into the path?
+fn can_close(e: &Effect) -> bool {
+    // Crop Marks adds art around the path.
+    bakes(e) && !open_fills::keeps_subpaths(&e.id) && e.id != effects::CROP_MARKS
+}
+
+/// What Expand Appearance does with effects.
+const BAKES: open_fills::Bakes = open_fills::Bakes { closes: can_close, images: |e| e.visible && effects::is_raster(&e.id) };
+
+/// The symbols that the instances in an object under Expand Appearance place for it alone: art as Don't
+/// Fill Open Paths draws it, under names of their own.
+#[derive(Default)]
+struct DrawnSymbols(HashMap<(String, bool), String>);
+
+impl DrawnSymbols {
+    /// Point the instances in `n` that a baked effect reshapes at such symbols. `around`: whether an
+    /// effect around `n` is baked, and whether one can close an open path.
+    fn place(&mut self, d: &mut Document, n: &mut Node, around: (bool, bool)) {
+        if open_fills::joins_members(n) {
+            return;
+        }
+        let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+        let items = n.appearance.items.iter().filter(|_| instance).flat_map(|i| i.effects());
+        let fx: Vec<&Effect> = n.appearance.effects.iter().chain(items).collect();
+        let at = (around.0 || fx.iter().any(|e| bakes(e)), around.1 || fx.iter().any(|e| can_close(e)));
+        if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
+            // The art of a placed document follows the setting of its own file.
+            if at.0 && !symbol.starts_with(vectorcraft_doc::placed_document::RESOURCE_PREFIX) {
+                *symbol = self.symbol(d, symbol, at.1);
+            }
+            return;
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            let mut places = false;
+            c.walk(&mut |c| places |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+            if places {
+                self.place(d, Arc::make_mut(c), at);
+            }
+        }
+    }
+
+    /// The name of the symbol that stands for `name`; that itself when the document has none.
+    fn symbol(&mut self, d: &mut Document, name: &str, closing: bool) -> String {
+        let key = (name.to_string(), closing);
+        if let Some(made) = self.0.get(&key) {
+            return made.clone();
+        }
+        let Some(own) = d.symbol(name).cloned() else { return name.to_string() };
+        let made = format!("{name}\0{closing}");
+        self.0.insert(key, made.clone());
+        let mut art = if closing {
+            d.with_open_fills_hidden().symbol(name).map_or_else(|| (*own.art).clone(), |s| (*s.art).clone())
+        } else {
+            super::live::with_baked_blends(d, &own.art, true, &bakes).unwrap_or_else(|| (*own.art).clone())
+        };
+        self.place(d, &mut art, (true, closing));
+        d.symbols.push(vectorcraft_doc::Symbol { name: made.clone(), art: Arc::new(art), dynamic: own.dynamic });
+        if let Some(slices) = d.symbol_nine_slice(name) {
+            d.set_symbol_nine_slice(&made, Some(slices));
+        }
+        made
+    }
+
+    /// Take the symbols from `d` again, and point the instances of them left in `art` at the document's.
+    fn remove(self, d: &mut Document, art: Option<&mut Node>) {
+        fn rename(n: &mut Node, names: &HashMap<String, String>) {
+            if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
+                if let Some(own) = names.get(symbol) {
+                    symbol.clone_from(own);
+                }
+                return;
+            }
+            for c in n.children_mut().into_iter().flatten() {
+                let mut places = false;
+                c.walk(&mut |c| places |= matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains_key(symbol)));
+                if places {
+                    rename(Arc::make_mut(c), names);
+                }
+            }
+        }
+        if self.0.is_empty() {
+            return;
+        }
+        let names: HashMap<String, String> = self.0.into_iter().map(|((own, _), made)| (made, own)).collect();
+        for made in names.keys().filter(|made| d.symbol_nine_slice(made).is_some()).collect::<Vec<_>>() {
+            d.set_symbol_nine_slice(made, None);
+        }
+        d.symbols.retain(|s| !names.contains_key(&s.name));
+        if let Some(art) = art {
+            rename(art, &names);
+        }
+    }
+}
+
+/// Object `n` of `d` expanded as Don't Fill Open Paths draws it
+/// ([`Document::expandable_with_open_fills_hidden`]). `expand` gets the form to expand, and the art it
+/// gives keeps the fills that the setting hides.
+fn expand_as_drawn(d: &mut Document, n: Node, expand: impl FnOnce(&mut Document, Node) -> Option<Node>) -> Option<Node> {
+    if d.hides_open_fills() || !d.hides_open_fill_of(n.id) {
+        return expand(d, n);
+    }
+    // A blend's steps have the colors that are drawn.
+    let n = super::live::with_baked_blends(d, &n, false, &bakes).unwrap_or(n);
+    let mut form = d.expandable_with_open_fills_hidden(&n, false, &BAKES).into_owned();
+    let mut symbols = DrawnSymbols::default();
+    symbols.place(d, &mut form, (false, false));
+    let mut art = expand(d, form.clone());
+    symbols.remove(d, art.as_mut());
+    let mut art = art?;
+    open_fills::settle_expanded(&mut art, &n, &form);
+    Some(art)
 }
 
 /// Does a directly targeted clipping path have an expandable appearance?
@@ -1849,7 +1968,7 @@ fn expand_node_except(
             };
             (id, m)
         }
-        None => (id, expanded_node(d, n, brushes, skip, &mut listed, raster)),
+        None => (id, expand_as_drawn(d, n, |d, n| expanded_node(d, n, brushes, skip, &mut listed, raster))),
     };
     out.extend(listed.into_iter().map(|(id, _)| id));
     if let Some(mut m) = m {
@@ -1875,6 +1994,13 @@ fn expanded_clip_alone(
 ) -> Option<Node> {
     let mut g = d.node(group)?.clone();
     let appearance = std::mem::take(&mut g.appearance);
+    // The clipping path as Don't Fill Open Paths draws what it paints.
+    let clip = g.children()?.first()?.clone();
+    let form = d.expandable_with_open_fills_hidden(&clip, true, &BAKES).into_owned();
+    let formed = form != *clip;
+    if formed && let Some(first) = g.children_mut().and_then(|ch| ch.first_mut()) {
+        *first = Arc::new(form.clone());
+    }
     let members: HashSet<_> = g.children()?.iter().skip(1).map(|c| c.id).collect();
     let painted = g.children()?.first().is_some_and(|c| effects::clip_paints(c));
     let clipped: Vec<NodeId> = members.iter().copied().filter(|id| !skip.other.contains(id)).collect();
@@ -1885,6 +2011,9 @@ fn expanded_clip_alone(
         skip.other.remove(id);
     }
     let mut m = m?;
+    if formed {
+        open_fills::settle_expanded(&mut m, &clip, &form);
+    }
     m.appearance = appearance;
     if painted {
         // List the separated paint pieces, including those with basic appearances.
