@@ -230,13 +230,15 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
 /// Has type or symbol instance `n` a raster effect that follows a Transform effect
 /// ([`crate::raster::follows`]) on a fill or stroke it draws the effect for: one of type's own that
 /// paints, or an instance's active fill or stroke, which passes it on to the symbol's art
-/// ([`add_instance_row_effects`])?
+/// ([`add_instance_row_effects`])? An instance whose active fill or stroke also has a geometry
+/// effect has none, with or without a paint: that effect reshapes the art of all the copies
+/// ([`has_item_geometry`]).
 fn has_followed_rows(n: &Node) -> bool {
     let followed = |fx: &[Effect]| fx.iter().any(|e| e.visible && crate::raster::follows(&e.id));
     match n.kind {
         NodeKind::Text(_) => n.appearance.items.iter().any(follows_row_raster),
         NodeKind::SymbolInstance { .. } => {
-            active_fill(n).is_some_and(|f| followed(&f.effects)) || active_stroke(n).is_some_and(|s| followed(&s.effects))
+            !has_item_geometry(n) && (active_fill(n).is_some_and(|f| followed(&f.effects)) || active_stroke(n).is_some_and(|s| followed(&s.effects)))
         }
         _ => false,
     }

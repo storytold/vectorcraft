@@ -2524,3 +2524,22 @@ fn each_copy_of_type_an_image_or_a_symbol_instance_carries_its_fills_shadow() {
         }
     }
 }
+
+/// A symbol instance's fill with a geometry effect and a shadow reshapes the art of all the copies
+/// as one piece and gives it the same shadows, whether the fill has a paint or not.
+#[test]
+fn an_instances_fill_with_a_geometry_effect_draws_the_same_with_and_without_a_paint() {
+    let [painted, unpainted] = [Paint::solid(Color::BLACK), Paint::None].map(|paint| {
+        let (mut n, art) = instance(233, vec![transform(json!({"rotate": 90, "copies": 1}))]);
+        let effects = vec![transform(json!({"moveH": 5})), shadow(10.0, 0.0, 0.0)];
+        n.appearance
+            .items
+            .push(vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer { effects, ..vectorcraft_doc::FillLayer::new(paint.clone()) }));
+        assert!(!crate::copies_carry_raster(&n), "{paint:?}");
+        let drawn = crate::reshape(None, &n, Some(&art)).unwrap_or_else(|| panic!("{paint:?}"));
+        (paths_in(&drawn), shadows_in(&drawn))
+    });
+    assert!(!painted.1.is_empty(), "the shadow is drawn");
+    assert_eq!(painted.0, unpainted.0, "the paths");
+    assert!(near(&painted.1, &unpainted.1), "{painted:?} {unpainted:?}");
+}
