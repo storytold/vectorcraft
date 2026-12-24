@@ -451,6 +451,9 @@ impl MeshExport {
         if budget.covered {
             warnings.push("Graphics on a surface with a library material are left out: the surface shows the material's own maps".into());
         }
+        if budget.unmapped {
+            warnings.push("Map Art past an object's drawing limits is left out: simplify the symbols' art or map fewer surfaces".into());
+        }
         warnings.sort();
         warnings.dedup();
         let made = if self.zip {
@@ -553,7 +556,8 @@ fn mesh_3d<'a>(
     let nodes = a.nodes.iter().map(|node| d.node(*node).ok_or_else(|| bad(C, format!("no such object {0}", node.0)))).collect::<Result<Vec<_>>>()?;
     let refused = |e: String| bad(C, format!("{} can't be exported in 3D: {e}", a.name));
     // The asset's objects share one budget of triangles.
-    let parts = vectorcraft_render::effects::three_d_meshes_of_in(Some(d), nodes).map_err(refused)?;
+    let (parts, unmapped) = vectorcraft_render::effects::three_d_meshes_to_export(d, nodes).map_err(refused)?;
+    budget.unmapped |= unmapped;
     let pictures = textures(d, &parts, size, budget, reads).map_err(refused)?;
     let library = LibrarySurfaces::new(d, format, &parts, &pictures).map_err(refused)?;
     let images = library.as_ref().map_or_else(|| image_maps(&pictures), LibrarySurfaces::image_maps);

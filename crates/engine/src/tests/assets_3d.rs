@@ -656,6 +656,65 @@ fn invisible_geometry_exports_the_mapped_art_on_clear_faces() {
     assert!(e.contains("Invisible Geometry"), "{e}");
 }
 
+/// Give symbol "Mark" more straight sides than the Map Art of one object may draw.
+fn crowd(s: &mut Session) {
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+    let mut path = craft_geom::BezPath::new();
+    path.move_to((0.0, 0.0));
+    for i in 1..=400_000 {
+        path.line_to((f64::from(i) * 0.0001, f64::from(i % 2)));
+    }
+    let red = Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let art = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&path), red);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.symbols.iter_mut().find(|m| m.name == "Mark").unwrap().art = std::sync::Arc::new(art);
+}
+
+/// Map Art that an export leaves out past its drawing limits is one warning of the export, however
+/// many objects lose theirs. A canceled export gives none, and neither does a missing symbol.
+#[test]
+fn map_art_past_its_limits_is_one_warning_of_the_export() {
+    let maps = json!({"mapArt": [{"surface": 3, "symbol": "Mark"}]});
+    let (mut s, _) = classic("usda", maps.clone());
+    let other = run(&mut s, "path.create", json!({"d": "M250 100L300 100L300 150L250 150Z"}))["id"].clone();
+    run(&mut s, "effect.apply", json!({"effect": "threeD.classicExtrude", "params": maps}));
+    run(&mut s, "layer.setProps", json!({"id": other, "name": "Lid"}));
+    run(&mut s, "assets.add3D", json!({"ids": [other], "format": "usda"}));
+    let made = |s: &mut Session| {
+        let r = run(s, "assets.export3D", json!({"textureSize": 128}));
+        (files(&r).into_iter().map(|(name, _)| name).collect::<Vec<_>>(), r["warnings"].clone())
+    };
+    let (names, warnings) = made(&mut s);
+    assert_eq!((names.len(), warnings), (4, Value::Null), "{names:?}");
+    crowd(&mut s);
+    let (names, warnings) = made(&mut s);
+    assert_eq!(names, ["Box.usda", "Lid.usda"]);
+    assert_eq!(warnings, json!(["Map Art past an object's drawing limits is left out: simplify the symbols' art or map fewer surfaces"]));
+    // Canceled once the first object's art is left out.
+    let export = s.prepare_mesh_export(&json!({})).unwrap();
+    let token = CancelToken::new();
+    let canceled = token.clone();
+    let sink: cancel::ProgressSink = Rc::new(move |done, _, _| {
+        if done == 1 {
+            canceled.cancel();
+        }
+    });
+    let r = cancel::scope(&token, Some(sink), || write_prepared(&export));
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).symbols.clear();
+    assert_eq!(made(&mut s), (vec!["Box.usda".to_string(), "Lid.usda".to_string()], Value::Null));
+}
+
+/// With Invisible Geometry, an object whose Map Art is past its drawing limits is refused: the solid
+/// it hides is not written in the art's place.
+#[test]
+fn invisible_geometry_with_map_art_past_its_limits_is_refused() {
+    let (mut s, _) = classic("usda", json!({"mapInvisible": true, "mapArt": [{"surface": 1, "symbol": "Mark"}]}));
+    crowd(&mut s);
+    let e = s.execute("assets.export3D", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Box can't be exported in 3D") && e.contains("its mapped art is past the drawing limits"), "{e}");
+}
+
 /// The transparent stops of a gradient apply to a face and the art mapped onto it together, as on
 /// the canvas.
 #[test]
