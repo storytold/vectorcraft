@@ -717,9 +717,9 @@ impl Writer<'_> {
 
     /// The `@font-face` rules of the faces type uses ([`ExportOptions::embed_fonts`]): each face
     /// subset to its characters (whole when its licence forbids subsetting, left out with a
-    /// warning when it forbids embedding). Faces sharing a description cover their own
-    /// characters (`unicode-range`); where two of them share characters as well, a warning says
-    /// that browsers draw those in one of the faces.
+    /// warning when it forbids embedding or [`ExportOptions::may_embed_whole`] refuses it). Faces
+    /// sharing a description cover their own characters (`unicode-range`); where two of them share
+    /// characters as well, a warning says that browsers draw those in one of the faces.
     pub(super) fn font_faces(&mut self) -> Vec<String> {
         let uses = std::mem::take(&mut self.fonts);
         let mut rules = Vec::new();
@@ -750,6 +750,12 @@ impl Writer<'_> {
                 continue;
             };
             if !font.subset {
+                if self.opts.may_embed_whole.is_some_and(|check| !(check.0)(&u.face)) {
+                    self.warn(&format!(
+                        "the font {name} can only be embedded whole, and its file is outside the allowed read scope: viewers show its type in their own fonts"
+                    ));
+                    continue;
+                }
                 self.note_setting(&format!("the font {name} is embedded whole: its licence doesn't allow subsetting"));
             }
             let shared = uses.iter().filter(|o| described(o) == described(u)).count() > 1;
