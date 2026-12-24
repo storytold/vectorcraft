@@ -2,7 +2,7 @@ use super::plain::{char_range_to_bytes, surrounding_byte_ranges};
 use super::ports::{ported, ports, ports_shown};
 use super::{
     Action, BezPath, Cursor, DrawingSelection, HoverTarget, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit, Range, Rect,
-    Shape, SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeTool, Value, edit, json,
+    Shape, SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeStyles, TypeTool, Value, edit, json,
 };
 
 /// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`].
@@ -171,7 +171,8 @@ impl Tool for TypeTool {
             && let Some(t) = self.current(cx)
         {
             let (start, end) = self.sel();
-            let own = edit::insertion_style(&t.runs, start, end);
+            // The look that plain text typed here takes; `replace` keeps a fragment's look as it is.
+            let own = edit::typed_style(&t, start, end, || TypeStyles::of(cx.doc));
             let style = edit::with_insert_font(own, family, style);
             return self.replace(cx, "", Some(TypeFragment { runs: vec![TextRun::new(s, style)], ..Default::default() }));
         }

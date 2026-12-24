@@ -217,6 +217,44 @@ fn split_and_joined_paragraphs_follow_their_paragraph_style() {
     assert_eq!(names, [None, Some("Body".to_string()), Some("Body".to_string())]);
 }
 
+/// `type.insert` puts text at the start of a paragraph in that paragraph's style, in a font of its
+/// own too, at the Type tool's caret and after a last paragraph break. The text around it stays.
+#[test]
+fn inserted_characters_follow_the_paragraph_style_where_they_go() {
+    const FONT: &str = "Inserted Test Family";
+    for font in [None, Some(FONT)] {
+        let insert = |s: &mut Session, mut p: Value| {
+            p["text"] = json!("x");
+            if let Some(font) = font {
+                p["font"] = json!(font);
+            }
+            s.execute("type.insert", &p).unwrap();
+        };
+        // Each character with its size and whether it is in the font given.
+        let chars = |s: &Session, id: u64| -> Vec<(char, f64, bool)> {
+            let of = |r: vectorcraft_doc::TextRun| r.text.chars().map(|c| (c, r.style.size, r.style.font_family == FONT)).collect::<Vec<_>>();
+            runs(s, id).into_iter().flat_map(of).collect()
+        };
+        let own = font.is_some();
+        // "One" and the empty last paragraph in Normal, "Two" in Body.
+        let (mut s, id) = session_with_text("One\nTwo\n");
+        s.execute("paraStyle.new", &json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 36.0}})).unwrap();
+        s.execute("paraStyle.apply", &json!({"name": "Body", "id": id, "start": 4, "end": 7})).unwrap();
+        let around = chars(&s, id);
+        assert_eq!((around[3], around[4], around[7]), (('\n', 12.0, false), ('T', 36.0, false), ('\n', 36.0, false)));
+
+        insert(&mut s, json!({"ids": [id]}));
+        assert_eq!(chars(&s, id), [&around[..], &[('x', 12.0, own)]].concat(), "{font:?}: after the last break");
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        s.select_tool("type", Default::default()).unwrap();
+        s.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+        s.set_tool_option("select", &json!({"start": 4, "end": 4}));
+        insert(&mut s, json!({}));
+        assert_eq!(chars(&s, id), [&around[..4], &[('x', 36.0, own)], &around[4..]].concat(), "{font:?}: at the caret");
+    }
+}
+
 /// Type whose text is all taken out while its paragraph goes to another style is typed again in the
 /// look of that style.
 #[test]
