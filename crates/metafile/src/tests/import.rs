@@ -653,6 +653,73 @@ fn a_clip_to_the_outside_keeps_its_art_when_something_lies_far_away() {
     assert!(shown_at(&back.document, 5.0 * mm, 5.0 * mm) && !shown_at(&back.document, 15.0 * mm, 15.0 * mm));
 }
 
+#[test]
+fn a_clip_to_the_outside_is_as_large_as_the_picture_and_the_art_it_clips() {
+    let hole = [(59, vec![]), (43, le(&[1000, 1000, 2000, 2000])), (60, vec![]), (67, le(&[4]))];
+    let mm = 72.0 / 25.4;
+    let bounds = |art: &[i32]| {
+        let back = import(&hand_emf(5000, 3000, &[hole.to_vec(), vec![(43, le(art))]].concat())).unwrap();
+        assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+        assert!(!shown_at(&back.document, 15.0 * mm, 15.0 * mm), "{art:?}");
+        (back.document.layers[0].children().unwrap()[0].geometric_bounds().unwrap(), back.document)
+    };
+    let picture = Rect::new(0.0, 0.0, 50.0 * mm, 30.0 * mm);
+    for art in [[0, 0, 5000, 3000], [500, 500, 2500, 2500]] {
+        // Half the width of the rectangle's outline is past the picture.
+        let (group, _) = bounds(&art);
+        assert!(near(group, picture, 0.5), "{group:?}");
+    }
+    // Art that runs 10 mm past the left of the picture still shows there.
+    let (group, d) = bounds(&[-1000, 0, 5000, 3000]);
+    assert!(near(group, Rect::new(-10.0 * mm, 0.0, 50.0 * mm, 30.0 * mm), 0.5), "{group:?}");
+    assert!(shown_at(&d, -9.9 * mm, 5.0 * mm));
+}
+
+#[test]
+fn clips_that_reach_far_away_keep_their_art() {
+    // Shapes that start 25 mm across, in the middle of the picture's height, and reach 1 to 2 km
+    // to the right: an ellipse and a triangle.
+    let far = 100_000_000;
+    let ellipse = (42, le(&[2500, 1500 - far, 2500 + 2 * far, 1500 + far]));
+    let mut triangle = le(&[0, 0, 0, 0, 3]);
+    triangle.extend(le(&[2500, 1500, far, 1500 - far, far, 1500 + far]));
+    let mm = 72.0 / 25.4;
+    let picture = Rect::new(0.0, 0.0, 50.0 * mm, 30.0 * mm);
+    for shape in [ellipse, (3, triangle)] {
+        // The outside of the shape (RGN_DIFF) and the shape itself (RGN_COPY), over the picture.
+        for (mode, want) in [(4, [true, false]), (5, [false, true])] {
+            let records = [(59, vec![]), shape.clone(), (60, vec![]), (67, le(&[mode])), (43, le(&[0, 0, 5000, 3000]))];
+            let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+            assert!(back.warnings.is_empty(), "mode {mode}: {:?}", back.warnings);
+            assert_eq!(paths(&back.document).len(), 1);
+            assert_eq!([15.0, 35.0].map(|x| shown_at(&back.document, x * mm, 15.0 * mm)), want, "mode {mode}");
+            let group = back.document.layers[0].children().unwrap()[0].geometric_bounds().unwrap();
+            assert!(picture.inflate(0.5, 0.5).contains_rect(group), "mode {mode}: {group:?}");
+        }
+    }
+    // Art under a clip that lies far away as a whole shows nowhere.
+    let away = [(59, vec![]), (43, le(&[far, 0, 2 * far, 1000])), (60, vec![]), (67, le(&[5])), (43, le(&[0, 0, 5000, 3000]))];
+    let back = import(&hand_emf(5000, 3000, &away)).unwrap();
+    assert!(paths(&back.document).is_empty());
+    assert_eq!(back.warnings, vec!["objects far outside the picture were left out".to_string()]);
+}
+
+#[test]
+fn text_clipped_to_a_rectangle_that_reaches_far_away_is_kept() {
+    // EXTTEXTOUTW with ETO_CLIPPED and a rectangle from (9, 10) mm to 1 km away.
+    let mut text = vec![0; 16];
+    text.extend(le(&[1, 0, 0]));
+    text.extend(le(&[1000, 1500, 2, 76, 4, 900, 1000, 100_000_000, 100_000_000, 0]));
+    text.extend("Hi".encode_utf16().flat_map(u16::to_le_bytes));
+    let back = import(&hand_emf(5000, 3000, &[(18, le(&[1])), (82, arial()), (37, le(&[2])), (84, text)])).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+    let NodeKind::Group { children, clip: true } = &back.document.layers[0].children().unwrap()[0].kind else { panic!("a clipping group") };
+    let mm = 72.0 / 25.4;
+    let own = children[0].geometric_bounds().unwrap();
+    assert!((own.x0 - 9.0 * mm).abs() < 0.01 && (own.y0 - 10.0 * mm).abs() < 0.01, "{own:?}");
+    assert!(matches!(children[1].kind, NodeKind::Text(_)));
+}
+
 /// An EMR_BITBLT of the 100 × 100 box at the origin with `rop` and no source bitmap.
 fn bitblt(rop: u32) -> Vec<u8> {
     // Bounds; destination; the operation; the source origin, transform (identity) and background
