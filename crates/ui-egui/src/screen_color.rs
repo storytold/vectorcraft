@@ -47,7 +47,7 @@ fn doc_key() -> egui::Id {
 }
 
 /// The uid and revert count of the active document: Revert replaces its content and keeps its uid.
-fn active_doc(app: &VectorcraftApp) -> Option<(u64, u64)> {
+pub(crate) fn active_doc(app: &VectorcraftApp) -> Option<(u64, u64)> {
     app.session.active().map(|d| (d.uid, d.reverts))
 }
 

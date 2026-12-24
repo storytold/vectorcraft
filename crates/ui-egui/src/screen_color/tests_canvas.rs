@@ -118,6 +118,27 @@ fn background_work_waits_for_a_waiting_press() {
     assert!(crate::opening::may_switch(&mut panel.app()));
 }
 
+/// Revert keeps the document's uid and replaces its content, so a press made before it holds back nothing and does
+/// nothing when it is let go, in the window or outside it.
+#[test]
+fn a_press_made_before_a_revert_does_nothing() {
+    for outside in [false, true] {
+        let (mut panel, red) = canvas();
+        let before = state(&panel);
+        if outside {
+            panel.drag_hold_between(red, DESKTOP);
+        } else {
+            panel.press_at_next_frame(red);
+        }
+        assert!(crate::canvas::press_held(&panel.app()), "outside {outside}: the press waits");
+        panel.app().session.active_mut().unwrap().reverts += 1;
+        assert!(crate::opening::may_switch(&mut panel.app()), "outside {outside}: the press holds back nothing");
+        panel.release();
+        assert!(!panel.app().screen_pick.busy(), "outside {outside}: no pick starts");
+        assert_eq!(state(&panel), before, "outside {outside}: nothing is copied");
+    }
+}
+
 /// Until the button is let go the Eyedropper counts as busy, so no key but the zoom keys runs a command and the click
 /// still reaches the tool.
 #[test]

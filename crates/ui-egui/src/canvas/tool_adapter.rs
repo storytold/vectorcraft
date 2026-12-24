@@ -353,8 +353,8 @@ impl<'a> SessionTool<'a> {
 /// ([`vectorcraft_engine::Session::press_samples_screen`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ScreenPress {
-    /// The uid of the document the press was made in.
-    doc: Option<u64>,
+    /// The document the press was made in ([`crate::screen_color::active_doc`]).
+    doc: Option<(u64, u64)>,
     tool: &'static str,
     /// The press and the view it was made in, which the tool gets once it is let go in the window: a zoom meanwhile
     /// can bring a widget over the point. `None` where the screen cannot be captured: the tool then got the press at
@@ -374,16 +374,16 @@ impl ScreenPress {
             return None;
         }
         let held = crate::screen_color::available(app).then_some((ev, view));
-        Some(ScreenPress { doc: app.session.active().map(|d| d.uid), tool: app.session.tool_id(), held })
+        Some(ScreenPress { doc: crate::screen_color::active_doc(app), tool: app.session.tool_id(), held })
     }
 
-    /// Whether the press's tool and document are the active ones.
+    /// Whether the press's tool and document are the active ones, and the document was not reverted since.
     fn is_for(&self, app: &VectorcraftApp) -> bool {
-        app.session.tool_id() == self.tool && app.session.active().map(|d| d.uid) == self.doc
+        app.session.tool_id() == self.tool && crate::screen_color::active_doc(app) == self.doc
     }
 
     /// The press was let go at `at`: outside the window the screen is sampled there, and inside it the tool gets the
-    /// press it waited for. A press whose tool or document is no longer the active one does nothing.
+    /// press it waited for. A press that is no longer for the active tool and document ([`Self::is_for`]) does nothing.
     fn let_go(self, app: &mut VectorcraftApp, ctx: &egui::Context, at: egui::Pos2) {
         if !self.is_for(app) {
             return;
