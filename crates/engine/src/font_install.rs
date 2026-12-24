@@ -7,11 +7,11 @@
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use craft_font_catalog::{Catalog, FontEnv, Source};
-pub use craft_font_store::Caller;
+pub use craft_font_store::{Caller, Cancel};
 use craft_font_store::{Error, FontStore, InstalledFamily, InstalledFile, OwnFontError, OwnInstallError, own_source, sha256_hex};
 use serde_json::{Value, json};
 
@@ -240,17 +240,23 @@ impl OwnFonts {
         files_of(&installed, family, style).iter().filter_map(|name| std::fs::read(folder.join(name)).ok()).collect()
     }
 
-    /// Installs `build`, or replaces the installed build of the same family and style. `canceled` is asked right before
-    /// the store is written. It blocks, so windows call it on another thread.
-    pub fn install(&self, caller: Caller, build: &Build, canceled: &dyn Fn() -> bool) -> Result<Installed, String> {
-        self.put(caller, build, canceled, Over::Anything).0
+    /// Keeps the other installs and removals of this process waiting until the guard is dropped.
+    pub fn take_turn(&self) -> MutexGuard<'_, ()> {
+        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Installs `build`, or replaces the installed build of the same family and style. `cancel` stops it until the store
+    /// begins to write the build, also while another process keeps the store locked. It blocks, so windows call it on
+    /// another thread.
+    pub fn install(&self, caller: Caller, build: &Build, cancel: &Cancel) -> Result<Installed, String> {
+        self.put(caller, build, cancel, Over::Anything).0
     }
 
     /// [`Self::install`] that writes only over what `over` says. → what it did, and the [`Self::generation`] right after
     /// it: a later install or removal by this process has another one.
-    pub fn put(&self, caller: Caller, build: &Build, canceled: &dyn Fn() -> bool, over: Over<'_>) -> (Result<Installed, String>, u64) {
-        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let installed = self.write(caller, build, canceled, over);
+    pub fn put(&self, caller: Caller, build: &Build, cancel: &Cancel, over: Over<'_>) -> (Result<Installed, String>, u64) {
+        let _turn = self.take_turn();
+        let installed = self.write(caller, build, cancel, over);
         (installed, self.generation())
     }
 
@@ -262,12 +268,29 @@ impl OwnFonts {
     }
 
     /// [`Self::put`] in its turn.
-    fn write(&self, caller: Caller, build: &Build, canceled: &dyn Fn() -> bool, over: Over<'_>) -> Result<Installed, String> {
+    fn write(&self, caller: Caller, build: &Build, cancel: &Cancel, over: Over<'_>) -> Result<Installed, String> {
         let store = self.store(caller)?;
-        let _lock = lock(store.dir()).map_err(|error| format!("The font could not be installed.\n{error}"))?;
+        // An update makes no folder for a store that is gone.
+        if matches!(over, Over::Installed(_)) && !store.dir().is_dir() {
+            return Ok(Installed::Gone);
+        }
+        let Some(_lock) = lock(store.dir(), cancel).map_err(|error| format!("The font could not be installed.\n{error}"))? else {
+            return Ok(Installed::Canceled);
+        };
+        // Another app can change the family after it was read, also only its other styles: then it is read again.
+        for _ in 0..READS {
+            if let Some(installed) = self.write_as_read(store, caller, build, cancel, over)? {
+                return Ok(installed);
+            }
+        }
+        Err("The font could not be installed.\nAnother app is changing the installed fonts of this family.".to_owned())
+    }
+
+    /// Reads the installed family and writes it with `build`. → `None` as for [`Self::store_family`].
+    fn write_as_read(&self, store: &FontStore, caller: Caller, build: &Build, cancel: &Cancel, over: Over<'_>) -> Result<Option<Installed>, String> {
         let before = own_family(store, &build.family)?;
         if matches!(over, Over::Installed(_)) && before.as_ref().is_none_or(|family| files_of(family, &build.family, build.style).is_empty()) {
-            return Ok(Installed::Gone);
+            return Ok(Some(Installed::Gone));
         }
         if before.is_none() && name_is_taken(catalog(), store, &build.family) {
             return Err(format!("{NAME_IN_USE}\n{}", build.family));
@@ -297,36 +320,59 @@ impl OwnFonts {
         if let Over::Installed(last) = over
             && installed.as_deref().and_then(fingerprint).as_deref() != Some(last)
         {
-            return Ok(Installed::Gone);
+            return Ok(Some(Installed::Gone));
         }
         let same = installed.filter(|bytes| without_times(bytes).is_some_and(|old| without_times(&build.bytes) == Some(old)));
-        if canceled() {
-            return Ok(Installed::Canceled);
+        if cancel.is_cancelled() {
+            return Ok(Some(Installed::Canceled));
         }
         if same.is_some() && (caller == Caller::Agent || store.pending_files(&source()?, &build.family).is_empty()) {
-            return Ok(Installed::Unchanged);
+            return Ok(Some(Installed::Unchanged));
         }
         // The installed bytes again bring the copies for other programs up to date without a new build.
         let unchanged = same.is_some();
         let font = same.unwrap_or_else(|| build.bytes.clone());
         let files: Vec<&[u8]> = others.iter().map(Vec::as_slice).chain([font.as_slice()]).collect();
-        let result = store.install_own_family(APP, &files);
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        match result {
-            Ok(_) if unchanged => Ok(Installed::Unchanged),
-            Ok(_) => Ok(Installed::Changed),
+        let installed = self.store_family(store, before.as_ref(), &files, cancel, over)?;
+        Ok(installed.map(|installed| if unchanged && installed == Installed::Changed { Installed::Unchanged } else { installed }))
+    }
+
+    /// Writes `files`, the whole family. With [`Over::Installed`] it writes them only over `before`, the family as it was
+    /// read: the store compares the two while it is locked. → `None` when another app has installed other files of the
+    /// family since, and nothing is written.
+    fn store_family(
+        &self,
+        store: &FontStore,
+        before: Option<&InstalledFamily>,
+        files: &[&[u8]],
+        cancel: &Cancel,
+        over: Over<'_>,
+    ) -> Result<Option<Installed>, String> {
+        let result = match (over, before) {
+            (Over::Installed(_), Some(before)) => store.replace_own_family(before, files, cancel),
+            (Over::Installed(_), None) => return Ok(Some(Installed::Gone)),
+            (Over::Anything, _) => store.install_own_family_with_cancel(APP, files, cancel),
+        };
+        let installed = match result {
+            Err(OwnInstallError::Store(Error::Cancelled)) => return Ok(Some(Installed::Canceled)),
+            Err(OwnInstallError::Refused(OwnFontError::Changed(_))) => return Ok(None),
+            Err(OwnInstallError::Refused(OwnFontError::Gone(_))) => Ok(Some(Installed::Gone)),
+            Ok(_) => Ok(Some(Installed::Changed)),
             Err(error) => Err(install_error(error)),
-        }
+        };
+        // Also for a font that is gone: another app can have removed it right after the store wrote it.
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        installed
     }
 
     /// Removes the installed `style` of `family`; the family's other styles stay. It blocks.
     pub fn remove(&self, caller: Caller, family: &str, style: Style) -> Result<(), String> {
         let store = self.store(caller)?;
-        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let _turn = self.take_turn();
         if !store.dir().is_dir() {
             return Err(NOT_INSTALLED.to_owned());
         }
-        let _lock = lock(store.dir()).map_err(|error| format!("The font could not be removed.\n{error}"))?;
+        let _lock = lock(store.dir(), &Cancel::new()).map_err(|error| format!("The font could not be removed.\n{error}"))?;
         let files = own_family(store, family)?.map(|installed| files_of(&installed, family, style)).unwrap_or_default();
         if files.is_empty() {
             return Err(NOT_INSTALLED.to_owned());
@@ -341,7 +387,8 @@ impl OwnFonts {
     }
 }
 
-/// How often [`OwnFonts::compare`] reads the store until its list and its files agree.
+/// How often [`OwnFonts::compare`] reads the store until its list and its files agree, and [`OwnFonts::put`] until the
+/// family it read is still the installed one.
 const READS: usize = 3;
 
 /// The file in the store folder that this app locks while it installs or removes a font of its own.
@@ -354,16 +401,17 @@ const LOCK_POLL: Duration = Duration::from_millis(20);
 /// Waits for another process of this app that installs or removes a font: an install reads the family's other styles and
 /// writes them back, and must not leave out one that was installed between. The lock lasts until the file is dropped. A
 /// file system without locks gets none. A process that keeps the lock longer than [`LOCK_WAIT`] is an error, so that
-/// quitting, which waits for an install, always ends.
-fn lock(dir: &Path) -> std::io::Result<File> {
+/// quitting, which waits for an install, always ends. → `None` when `cancel` stopped the wait.
+fn lock(dir: &Path, cancel: &Cancel) -> std::io::Result<Option<File>> {
     std::fs::create_dir_all(dir)?;
     let file = File::options().create(true).truncate(false).read(true).write(true).open(dir.join(LOCK))?;
     let start = Instant::now();
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::Unsupported => return Ok(file),
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::Unsupported => return Ok(Some(file)),
             Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) if cancel.is_cancelled() => return Ok(None),
             Err(TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => std::thread::sleep(LOCK_POLL),
             Err(TryLockError::WouldBlock) => return Err(std::io::Error::other("another VectorCraft is changing the installed fonts")),
         }
@@ -505,7 +553,7 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
     })()
     .map_err(|error: String| bad(INSTALL, error))?;
     let before = fonts.generation();
-    let installed = fonts.install(Caller::Agent, &build, &|| false);
+    let installed = fonts.install(Caller::Agent, &build, &Cancel::new());
     let mut report = json!({
         "family": build.family, "style": style, "format": build.format, "glyphs": glyphs, "changed": installed == Ok(Installed::Changed),
     });
@@ -571,7 +619,7 @@ mod tests {
         let dir = vectorcraft_testkit::TempDir::new("font-install-styles");
         let fonts = OwnFonts::in_dir(dir.to_path_buf());
         let build = Build::new(&letters, "Instance Proof", "", Style::Regular, None).unwrap();
-        assert_eq!(fonts.install(Caller::User, &build, &|| false), Ok(Installed::Changed));
+        assert_eq!(fonts.install(Caller::User, &build, &Cancel::new()), Ok(Installed::Changed));
         assert!(fonts.styles("Instance Proof", Style::Regular).contains(&"Black".to_owned()));
         assert_eq!(fonts.styles("Instance Proof", Style::Bold), ["Bold"], "a style that is not installed");
     }
@@ -588,13 +636,89 @@ mod tests {
         let dir = vectorcraft_testkit::TempDir::new("font-install-generation");
         let fonts = OwnFonts::in_dir(dir.to_path_buf());
         let start = fonts.generation();
-        let put = |build: &Build, canceled: bool, over: Over<'_>| fonts.put(Caller::User, build, &|| canceled, over);
+        let put = |build: &Build, cancel: &Cancel, over: Over<'_>| fonts.put(Caller::User, build, cancel, over);
+        let (go_on, canceled) = (Cancel::new(), canceled());
         let regular = proof(Style::Regular, 180.);
-        assert_eq!(put(&regular, false, Over::Anything), (Ok(Installed::Changed), start + 1));
-        assert_eq!(put(&proof(Style::Bold, 340.), false, Over::Anything), (Ok(Installed::Changed), start + 2));
-        assert_eq!(put(&regular, false, Over::Anything), (Ok(Installed::Unchanged), start + 2));
-        assert_eq!(put(&proof(Style::Regular, 200.), true, Over::Anything), (Ok(Installed::Canceled), start + 2));
-        assert_eq!(put(&regular, false, Over::Installed("another build")), (Ok(Installed::Gone), start + 2));
+        assert_eq!(put(&regular, &go_on, Over::Anything), (Ok(Installed::Changed), start + 1));
+        assert_eq!(put(&proof(Style::Bold, 340.), &go_on, Over::Anything), (Ok(Installed::Changed), start + 2));
+        assert_eq!(put(&regular, &go_on, Over::Anything), (Ok(Installed::Unchanged), start + 2));
+        assert_eq!(put(&proof(Style::Regular, 200.), &canceled, Over::Anything), (Ok(Installed::Canceled), start + 2));
+        assert_eq!(put(&regular, &go_on, Over::Installed("another build")), (Ok(Installed::Gone), start + 2));
+        let newer = proof(Style::Regular, 200.);
+        assert_eq!(put(&newer, &go_on, Over::Installed(&regular.fingerprint().unwrap())), (Ok(Installed::Changed), start + 3));
+        assert!(fonts.installed("Store Proof", Style::Bold), "an update keeps the other styles");
+    }
+
+    fn canceled() -> Cancel {
+        let cancel = Cancel::new();
+        cancel.cancel();
+        cancel
+    }
+
+    /// The family as an update reads it, before another app changes it.
+    fn read(fonts: &OwnFonts) -> InstalledFamily {
+        own_family(fonts.store(Caller::User).unwrap(), "Store Proof").unwrap().unwrap()
+    }
+
+    /// Another app changes the family after an update read it: the store sees that, and the update writes nothing.
+    #[test]
+    fn an_update_writes_only_over_the_family_it_read() {
+        let dir = vectorcraft_testkit::TempDir::new("font-install-over");
+        let (fonts, elsewhere) = (OwnFonts::in_dir(dir.to_path_buf()), OwnFonts::in_dir(dir.to_path_buf()));
+        let (regular, newer) = (proof(Style::Regular, 180.), proof(Style::Regular, 200.));
+        assert_eq!(fonts.install(Caller::User, &regular, &Cancel::new()), Ok(Installed::Changed));
+        let store = fonts.store(Caller::User).unwrap();
+        let write = |before: &InstalledFamily, over: Over<'_>| fonts.store_family(store, Some(before), &[&newer.bytes], &Cancel::new(), over);
+
+        let before = read(&fonts);
+        let start = fonts.generation();
+        assert_eq!(elsewhere.install(Caller::User, &proof(Style::Regular, 340.), &Cancel::new()), Ok(Installed::Changed));
+        let other = fonts.checksums("Store Proof", Style::Regular);
+        assert_eq!(write(&before, Over::Installed("")), Ok(None));
+        assert_eq!((fonts.checksums("Store Proof", Style::Regular), fonts.generation()), (other, start), "the other build stays");
+
+        let before = read(&fonts);
+        elsewhere.remove(Caller::User, "Store Proof", Style::Regular).unwrap();
+        assert_eq!(write(&before, Over::Installed("")), Ok(Some(Installed::Gone)));
+        assert!(!fonts.installed("Store Proof", Style::Regular), "a removed font stays removed");
+        assert_eq!(write(&before, Over::Anything), Ok(Some(Installed::Changed)), "an install that was asked for");
+        assert!(fonts.installed("Store Proof", Style::Regular));
+    }
+
+    /// An update does not make the folder of a store that was deleted.
+    #[test]
+    fn an_update_of_a_deleted_store_makes_no_folder() {
+        let dir = vectorcraft_testkit::TempDir::new("font-install-deleted");
+        let store = dir.join("store");
+        let fonts = OwnFonts::in_dir(store.clone());
+        assert_eq!(fonts.put(Caller::User, &proof(Style::Regular, 180.), &Cancel::new(), Over::Installed("")).0, Ok(Installed::Gone));
+        assert!(!store.exists());
+    }
+
+    /// A cancel that comes after the family was read, as while another app keeps the store locked, still stops the write.
+    #[test]
+    fn a_cancel_after_the_read_stops_the_write() {
+        let dir = vectorcraft_testkit::TempDir::new("font-install-cancel");
+        let fonts = OwnFonts::in_dir(dir.to_path_buf());
+        assert_eq!(fonts.install(Caller::User, &proof(Style::Regular, 180.), &Cancel::new()), Ok(Installed::Changed));
+        let installed = (fonts.checksums("Store Proof", Style::Regular), fonts.generation());
+        let (before, newer) = (read(&fonts), proof(Style::Regular, 200.));
+        for over in [Over::Anything, Over::Installed("")] {
+            let written = fonts.store_family(fonts.store(Caller::User).unwrap(), Some(&before), &[&newer.bytes], &canceled(), over);
+            assert_eq!(written, Ok(Some(Installed::Canceled)));
+            assert_eq!((fonts.checksums("Store Proof", Style::Regular), fonts.generation()), installed);
+        }
+    }
+
+    /// Cancel also ends the wait for another VectorCraft that installs or removes a font.
+    #[test]
+    fn a_cancel_ends_the_wait_for_another_process() {
+        let dir = vectorcraft_testkit::TempDir::new("font-install-wait");
+        let fonts = OwnFonts::in_dir(dir.to_path_buf());
+        let held = lock(&dir, &Cancel::new()).unwrap().unwrap();
+        assert_eq!(fonts.install(Caller::User, &proof(Style::Regular, 180.), &canceled()), Ok(Installed::Canceled));
+        drop(held);
+        assert!(!fonts.installed("Store Proof", Style::Regular));
     }
 
     /// Another app replaces the installed font and puts it back while a comparison reads the store: the checksums of one
@@ -604,7 +728,7 @@ mod tests {
         let dir = vectorcraft_testkit::TempDir::new("font-install-compare");
         let fonts = OwnFonts::in_dir(dir.to_path_buf());
         let (installed, other) = (proof(Style::Regular, 180.), proof(Style::Regular, 340.));
-        assert_eq!(fonts.install(Caller::User, &installed, &|| false), Ok(Installed::Changed));
+        assert_eq!(fonts.install(Caller::User, &installed, &Cancel::new()), Ok(Installed::Changed));
         let checksums = fonts.checksums("Store Proof", Style::Regular);
         assert_eq!(checksums.len(), 1);
         // The first read finds the other build, and the later ones the installed font.

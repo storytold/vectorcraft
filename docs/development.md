@@ -17,7 +17,7 @@
 ## Current workspace requirements (2026-12-22)
 
 The workspace manifest specifies Rust 1.100 and edition 2024.
-[`rust-toolchain.toml`](../rust-toolchain.toml) selects Rust 1.100.0
+[`rust-toolchain.toml`](../rust-toolchain.toml) selects Rust 1.101.0
 with rustfmt, Clippy and the WebAssembly target.
 [`Cargo.toml`](../Cargo.toml) declares egui and eframe 0.37 and the
 shared library and UI dependency revisions. The committed

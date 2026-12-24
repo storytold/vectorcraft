@@ -502,8 +502,8 @@ something for you to do.
 - **Not installed**: **Install** adds the font.
 - **Installing**, **Updating** or **Removing** with the font's name: the job runs. **Cancel** stops an install or an
   update that has not started to store the font, and the store stays as it was, also while the installed font is kept
-  up to date: the next change is installed again. A job that already stores the font, or waits because another app
-  uses the store, goes on to its end. A removal can't be canceled. After a change of the family name or the
+  up to date: the next change is installed again. It also stops one that waits because another app uses the store. A
+  job that already stores the font goes on to its end. A removal can't be canceled. After a change of the family name or the
   style, a job goes on with the font it started with. The status bar then says what it did, and the window shows the
   cause when it fails. A job that **Cancel** stopped shows neither. An update that **Keep installed font up to date** makes
   shows neither this status nor **Cancel**.
@@ -524,13 +524,14 @@ More about installed fonts:
 - **Keep installed font up to date**, in the **More font actions** menu, installs the font again one second after the
   last change of the settings or the drawing. It is off when a drawing opens and is not saved. Updates need worker threads, and run while Create
   Font is open and shows the drawing. They wait while a dialog previews a change. A newer change cancels an update
-  that has not started to store the font. Turning the setting off does too. An update that already stores the font, or
-  waits because another app uses the store, can still replace the font after that, but no later change is
+  that has not started to store the font, also one that waits because another app uses the store. Turning the setting
+  off does too. An update that already stores the font can still replace the font after that, but no later change is
   installed. The setting belongs to one family name and style: after a change of either it is
   off. An update replaces only a build that Create Font installed for this drawing since the drawing was opened, or
   that matched the drawing when the two were compared. When another drawing or app has replaced or removed the font
-  since, the setting turns off and the store stays as it is. For a font that differs from the drawing and that Create
-  Font has not installed for it, the status asks you to click **Update** first.
+  since, also while the update waited for the store, the setting turns off and the store stays as it is. For a font
+  that differs from the drawing and that Create Font has not installed for it, the status asks you to click **Update**
+  first.
 - **Remove**, and **Remove Installed Font** in the menu, take the font out of the store at once when no open document
   uses it. When type in open documents is set in it, also by its full or PostScript name, a question names up to ten
   of those documents first.
@@ -14574,6 +14575,34 @@ and files saved without it open with it off.
 {"name":"run_command","arguments":{"command":"file.new","params":{"preset":"Letter","alignNewObjectsToPixelGrid":true}}}
 ```
 
+### Don't Fill Open Paths
+
+`document.setup {dontFillOpenPaths: true|false}` turns the document's Don't Fill Open Paths on or off in one undo step,
+as the checkbox in Document Setup › General does; `document.setup` with no params reports it. It is off for new
+documents and for files saved without it, and the native file holds it only when it is on. While it is on, an open path
+shows, prints and exports without its fills, and a click inside it does not select it by them. The object keeps its
+fills: closing the path or turning the setting off shows them again. These rules are VectorCraft's own:
+
+- A path is open when it has no closed subpath, also when its ends meet without being joined. Strokes, opacity and
+  effects stay. A compound path fills only its closed subpaths, and so do the fills of a group or layer. An open key
+  of a blend blends as a key without a fill: the closed steps have the other key's fill.
+- Blends, symbols, patterns, brushes, graph designs and opacity masks follow the document's setting. Type, a clipping
+  path's clipping, the members of a compound shape or of a group with a Pathfinder effect, and placed documents do not
+  change; a placed document follows the setting of its own file. A symbol instance in a compound shape or such a group
+  shows its symbol's art without the fills.
+- An open path left with nothing to paint stays in the files that can hold it. SVG, PDF, EPS, `.ai` and CMX files have it
+  as a path with no fill and no stroke. PDF and EPS have no unpainted objects, so those files hold the path as two clips
+  to it with nothing drawn in them: VectorCraft reads them back as the path, and other apps may not. DXF, DWG and HP-GL
+  files draw it as thin black lines. EMF, WMF and PICT files leave it out, with a warning. Pixel formats and paper show
+  nothing for it. `object.flattenTransparency` takes the fill away for good, and the path is then one with no fill and no
+  stroke of its own, which PDF and EPS files leave out.
+- A native file, and the VectorCraft document that an SVG, PDF, EPS or `.ai` file can carry, keep the fills and the
+  setting. The other files hold the art as drawn, without them.
+
+```json
+{"name":"run_command","arguments":{"command":"document.setup","params":{"dontFillOpenPaths":true}}}
+```
+
 The shape Control bar's numeric edits preview changes to selected shapes and future tool settings together.
 Cancel restores both, including the separate scalar radius and per-corner radii. Accept keeps the new settings;
 Undo restores the selected artwork. A canceled edit whose tool or document ownership has ended cannot overwrite
@@ -16663,7 +16692,8 @@ as a red outline around each artboard), the transparency grid (size and two colo
 paper colour), the flattener preset and Discard White Overprint (Overprint Preview keeps white overprints visible while
 it is on), the type options (language and its quotes, Use Typographer's Quotes for typed straight quotes and a typed `”` where a quote opens, superscript, subscript
 and small caps proportions, SVG text export), the background contents (white: raster exports are white behind the
-art) and Align New Objects to Pixel Grid (see [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
+art), Align New Objects to Pixel Grid (see [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)) and
+Don't Fill Open Paths (see [Don't Fill Open Paths](#dont-fill-open-paths)).
 `outlineImages` is Show Images in Outline Mode. While it is off, Outline mode draws a linked image's frame crossed
 from corner to corner, and a placed document as its box crossed the same way without its art; an embedded image
 shows its frame alone. Outline mode draws no effects, so a placed document's crossed box stays where it is whatever
