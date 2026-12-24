@@ -846,6 +846,7 @@ impl Exporter<'_> {
     /// Draw a contour in its path's space, using the first stop when the image cannot be written.
     /// In an opacity mask, a failed image makes the mask art incomplete.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn contour_image(
         &mut self,
         s: &mut Surface,
@@ -854,6 +855,7 @@ impl Exporter<'_> {
         rule: krilla::paint::FillRule,
         fill: bool,
         style: (f32, BlendMode, PaintOverprint),
+        page: Rect,
     ) {
         let Paint::Gradient(g) = paint else { return };
         let stops = &g.gradient.stops;
@@ -887,9 +889,7 @@ impl Exporter<'_> {
             let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
             self.draw_contour(s, &paint, style, |ex, s| {
                 let paint = ex.solid(&stop.color, stop.swatch.as_deref(), stop.tint).into();
-                s.set_stroke(None);
-                s.set_fill(Some(krilla::paint::Fill { paint, opacity: norm(stop.opacity), rule }));
-                s.draw_path(path);
+                ex.fill_path(s, (geometry, path), krilla::paint::Fill { paint, opacity: norm(stop.opacity), rule }, true, page);
                 s.set_fill(None);
             });
         } else {

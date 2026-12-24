@@ -31,8 +31,10 @@ fn assert_geom_near(got: vectorcraft_color::GradientGeom, want: vectorcraft_colo
     );
 }
 
+/// A document with `n` in its layer. A bake gives out ids above the ones the tests write.
 fn doc_with(n: Node) -> Document {
     let mut d = Document::new(400.0, 400.0);
+    d.raise_next_id(10_000);
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
     d

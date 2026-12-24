@@ -530,6 +530,23 @@ The lint also fails on a hit of these two rules:
 - `unbounded-wait`: a `while` or `loop` in test code calls `yield_now`, `sleep` or `spin_loop` until another thread has done something, with no time limit. When that never happens, the test hangs until the job's time limit and the log does not name it. Use `vectorcraft_testkit::wait_until("the export to be written", || written(&file).len() == 2)`, which panics with its text after two minutes. In a crate that does not have the testkit, panic in the loop once a deadline has passed. A loop that compares the time with a limit, or that adds a number to a count in each pass and compares the count, is not reported. Neither is a loop on a thread that the test starts with `spawn(|| …)`, or a helper or a fake that holds a thread until the test sets a flag (`while !go.load(…)`), unless the test calls that helper itself.
 - `fixed-bytes`: a test asserts that `Document::retained_bytes`, `retained_bytes_each` or the `bytes` of an undo step is below a number written in digits, as in `kept < 4096`. The count holds the size of `Document` and `Node`, so a new field of one of them breaks the test. Compute the bound from `size_of::<Node>()`, or compare with `d.retained_bytes(&d.clone())`, which is what an unchanged copy keeps. A lower bound and a difference of two counts are not reported.
 
+### Values, messages and frames a test loses
+
+The lint also fails on a hit of these three rules:
+
+- `dropped-parse`: a test collects parsed values with `filter_map(|t| t.parse().ok())` or `flat_map(|t| t.parse())`. A value that the code wrote wrong, such as `12pt`, is then not in the list, and the assertions about the rest pass. Leave out what is no value by what it is, then `unwrap` each parse: `d.split(' ').filter(|t| !t.is_empty()).map(|t| t.parse::<f64>().unwrap())`. The rule also reads `from_str`, `from_str_radix`, a `.parse().ok()?` inside the closure, and a function or closure of the file that is passed by name. It does not report `find_map`, or a parse with a value to use instead (`.ok().unwrap_or(0)`).
+- `message-borrow`: the message of an `assert_eq!` or `assert_ne!` borrows or locks a value that a compared operand still holds, as in `assert_eq!(lefts(&panel.app()), [10.0], "{}", panel.app().ui.status)`. When the values differ, the test panics with `RefCell already mutably borrowed` instead of its message, and with a `Mutex` it hangs. Bind the compared value to a local first, or let a helper take the panel and borrow the app itself. `assert!` drops the values of its condition before it writes the message, so it is not reported.
+- `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`.
+
+### Objects a test looks up by id
+
+A new document counts ids from 2, and `Document::insert` does not raise the count to the id of the object it takes. `bake_document` and `bake` give the art they make the next ids, so `out.node(NodeId(900))` can be a piece of another object once there is enough art. The lint also fails on a hit of `written-id`, which reports two lookups:
+
+- A lookup by an id written out in the test, in a document that a bake made from a `Document::new`. Call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document. The first also gives new ids to objects outside the layers, such as symbol art, when two have the same id. The second changes no id.
+- A lookup of the id 1 after the test inserts an object as `NodeId(1)`. The layer of a new document has the id 1 and is found first. Give the object another id.
+
+The rule follows a document through locals and through the functions of the file, and an id through a local, a list of numbers and a parameter. It does not report a document that it cannot follow to `Document::new`, or one that the test takes an id from with `alloc_id`. A call in a closure, such as `d.fix_next_id()`, counts only when the closure runs before the bake. A closure that a value keeps, as in `Some(|| d.fix_next_id())`, runs only where the test uses that value.
+
 ### Swatches a test adds
 
 A new document has the default swatches of `base_swatches` in `crates/color/src/swatch.rs`, such as "Red", "Teal", "Black" and "Sunset". A link by name, `Document::swatch` and `swatch.edit` use the first swatch of the name. When a test pushes its own "Teal", it reads the default one, and `swatch.new` names the new swatch "Teal 2".
