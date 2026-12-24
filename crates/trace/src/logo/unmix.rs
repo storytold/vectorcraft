@@ -268,7 +268,8 @@ pub(crate) fn unmix(pix: &[Px], width: usize, height: usize, classes: &[[f64; 4]
 /// color joined to them, again without the classes `strokes`, the colors of thin strokes, unless the
 /// class nearest the pixel is one of them. A flat area is no blend, but a color named some levels off it
 /// leaves room for a mix with a stroke's color that comes nearer. So does the speckle of an uneven image:
-/// there each pixel that is not `beside` a stroke ([`super::thin::beside_strokes`]) is mixed again as well.
+/// there each pixel that is not `beside` a stroke ([`super::thin::beside_strokes`]) is mixed again as well,
+/// whichever class is nearest it.
 pub(crate) fn unmix_flat_areas(
     planes: &mut [Vec<f32>],
     pix: &[Px],
@@ -279,17 +280,19 @@ pub(crate) fn unmix_flat_areas(
 ) {
     let mut subs = subsets(classes);
     subs.retain(|s| !s.idx.iter().take(s.n).any(|c| strokes.contains(c)));
-    // The class nearest a pixel, with its squared distance, unless it is a stroke's.
-    let nearest = |px: &Px| {
+    // The class nearest a pixel, of the strokes' or of the others, with its squared distance.
+    let nearest = |px: &Px, of_strokes: bool| {
         let far = |c: &[f64; 4]| (0..4).map(|j| (f64::from(px[j]) - c[j]).powi(2)).sum::<f64>();
-        let near = classes.iter().map(far).enumerate().map(|(c, d)| (d, c)).min_by(|a, b| a.0.total_cmp(&b.0))?;
-        (!strokes.contains(&near.1)).then_some(near)
+        let near = classes.iter().map(far).enumerate().filter(|(c, _)| strokes.contains(c) == of_strokes);
+        near.map(|(c, d)| (d, c)).min_by(|a, b| a.0.total_cmp(&b.0))
     };
+    let of_stroke = |px: &Px| nearest(px, true).zip(nearest(px, false)).is_some_and(|(stroke, other)| stroke.0 < other.0);
+    let away_at = |i: usize| beside.and_then(|b| b.get(i)) == Some(&false);
     let mut to_mix: Vec<bool> = (0..width.saturating_mul(height))
         .map(|i| {
             let held = strokes.clone().any(|c| planes.get(c).and_then(|pl| pl.get(i)).is_some_and(|&v| v > 0.0));
             // (A translucent stroke's color comes near a darker solid one.)
-            held && pix.get(i).is_some_and(|px| px[3] >= 1.0 && nearest(px).is_some())
+            held && pix.get(i).is_some_and(|px| px[3] >= 1.0 && (away_at(i) || !of_stroke(px)))
         })
         .collect();
     let around = |i: usize, by: usize| {
@@ -302,7 +305,7 @@ pub(crate) fn unmix_flat_areas(
     for start in 0..to_mix.len() {
         // The area is wider than a stroke, and than a pixel of an enlarged picture.
         let wide = || around(start, 2).count() == 25 && around(start, 2).all(|j| in_flat_area(pix, width, height, j % width, j / width));
-        let away = beside.and_then(|b| b.get(start)) == Some(&false);
+        let away = away_at(start);
         if to_mix.get(start) != Some(&true) || !(away || wide()) {
             continue;
         }
@@ -311,7 +314,7 @@ pub(crate) fn unmix_flat_areas(
         while let Some(i) = joined.pop() {
             let (Some(todo @ true), Some(px)) = (to_mix.get_mut(i), pix.get(i)) else { continue };
             *todo = false;
-            let Some(near) = nearest(px) else { continue };
+            let Some(near) = nearest(px, false) else { continue };
             let mix = mixed.entry(px.map(f32::to_bits)).or_insert_with(|| best_mixes(px.map(f64::from), near, &subs).best);
             for pl in planes.iter_mut() {
                 if let Some(v) = pl.get_mut(i) {

@@ -916,6 +916,30 @@ fn a_speckled_area_away_from_a_thin_color_is_no_mix_with_it() {
     }
 }
 
+/// Where a red area touches a yellow one in a JPEG, a thin orange ring elsewhere leaves no orange line
+/// between them, although the two mix to orange there.
+#[test]
+fn an_edge_between_solid_colors_gets_no_thin_color_in_a_jpeg() {
+    let art = render(200, 130, 0.0, |x, y| {
+        let ring = (x - 150.0).hypot(y - 65.0);
+        Some(match () {
+            () if (10.0..90.0).contains(&x) && (15.0..115.0).contains(&y) => [YELLOW, RED][usize::from(x + 0.2 * y < 63.0)],
+            () if [15.0, 25.0, 35.0].iter().any(|r| (ring - r).abs() <= 1.2) => ORANGE,
+            () => WHITE,
+        })
+    });
+    for quality in [90, 75] {
+        let res = trace(&crate::tests::through_jpeg(&art, quality), &crate::preset("Flat Logo").unwrap());
+        assert!(res.palette.iter().any(|c| near(*c, ORANGE, 24)), "quality {quality}: palette {:?}", res.palette);
+        let orange = |y: i32| {
+            let y = f64::from(y) + 0.5;
+            (-30..30).any(|k| top_color(&res, Point::new(63.0 - 0.2 * y + f64::from(k) / 10.0, y)).is_some_and(|c| near(c, ORANGE, 24)))
+        };
+        let rows = (20..110).filter(|y| orange(*y)).count();
+        assert!(rows < 9, "quality {quality}: orange in {rows} of 90 rows; palette {:?}", res.palette);
+    }
+}
+
 /// Thin colors fill the palette up to the number of colors asked for, and no further.
 #[test]
 fn thin_colors_stay_within_the_colors_setting() {

@@ -445,7 +445,7 @@ pub(crate) fn thin_colours(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], mo
         let count = cores.iter().filter(of).count();
         // A known color that rings past itself along an edge is no color of its own.
         if noise >= 1.0 {
-            let looked_at = cores.iter().filter(of).step_by(count / RINGS + 1);
+            let looked_at = cores.iter().filter(of).enumerate().filter(|(i, _)| one_in(count / RINGS + 1, *i)).map(|(_, c)| c);
             let (rings, all) = looked_at.fold((0, 0), |(rings, all), c| {
                 let mut around = img.beside(c.x, c.y, &palette);
                 around.push(c.ground);
@@ -466,26 +466,34 @@ pub(crate) fn thin_colours(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], mo
         };
         shaded.len() <= count || cores.iter().filter(of).filter(away).count() as f64 >= least
     });
-    let mut found: Vec<Rgb> = Vec::new();
-    for (i, &(color, ground)) in groups.iter().enumerate() {
-        // A thinner part of another stroke is of that stroke's color.
-        let part_of = |o: Rgb| along(color, ground, o).0 < 1.0 && off_blend2(color, ground, o) < off2;
+    // The group whose color a thinner part of its strokes left as group `i`.
+    let part_of = |i: usize| {
+        let &(color, ground) = groups.get(i)?;
         let of = |c: &&Core| dist2(c.color, color) < one2;
         let count = cores.iter().filter(of).count();
         // (Only the middle one of three pixels across a stroke can be told to be full.)
         let full = 4 * cores.iter().filter(of).filter(|c| c.full).count() > count;
-        let thinned = !full && groups.iter().enumerate().any(|(j, (o, _))| j != i && part_of(*o));
-        if !thinned && found.iter().all(|q| dist2(*q, color) >= apart2) {
-            found.push(color);
+        let whole = |o: Rgb| along(color, ground, o).0 < 1.0 && off_blend2(color, ground, o) < off2;
+        groups.iter().enumerate().position(|(j, (o, _))| !full && j != i && whole(*o))
+    };
+    let parts: Vec<Option<usize>> = (0..groups.len()).map(part_of).collect();
+    // The groups that are no part of another, each with its place in the order: that of its most common part.
+    let whole = |i: usize| (0..groups.len()).try_fold(i, |i, _| parts.get(i).copied().flatten().ok_or(i)).err();
+    let mut found: Vec<(usize, Rgb)> = Vec::new();
+    for (i, &(color, _)) in groups.iter().enumerate() {
+        if whole(i) == Some(i) && found.iter().all(|(_, q)| dist2(*q, color) >= apart2) {
+            found.push(((0..i).find(|j| whole(*j) == Some(i)).unwrap_or(i), color));
         }
     }
-    found.into_iter().take(most).map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8)).collect()
+    found.sort_by_key(|(place, _)| *place);
+    found.into_iter().take(most).map(|(_, c)| c.map(|v| v.round().clamp(0.0, 255.0) as u8)).collect()
 }
 
 /// Which pixels can hold one of the colors `thin` of strokes in an uneven image: those within
 /// [`NEAR_STROKE`] of a stroke that one of them left, or of a pixel closer to one of them than to every
-/// color in `known`, unless they are close to a known color themselves. `None` in an even image, where
-/// speckle leaves no color that a mix with a stroke's could come near.
+/// color in `known` that no two known colors beside it mix to. Those closest to a known color, and close
+/// to it, cannot. `None` in an even image, where speckle leaves no color that a mix with a stroke's could
+/// come near.
 pub(crate) fn beside_strokes(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], thin: &[[u8; 3]]) -> Option<Vec<bool>> {
     let mut palette: Vec<Rgb> = known.iter().map(|c| c.map(f64::from)).collect();
     palette.push([255.0; 3]);
@@ -505,10 +513,14 @@ pub(crate) fn beside_strokes(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], 
     let mut near = vec![false; w * h];
     for y in 0..h {
         for x in 0..w {
-            // (A pixel that is not opaque can hold any color.)
-            let of_stroke =
-                img.at(x, y).is_none_or(|c| nearest(c, &thin) < nearest(c, &palette) || img.across(x, y, c, true).is_some_and(|a| left_by(c, &a)));
-            if of_stroke {
+            let of_stroke = |c: Rgb| match (img.across(x, y, c, true), nearest(c, &thin) < nearest(c, &palette)) {
+                (Some(_), true) => true,
+                (Some(a), false) => left_by(c, &a),
+                // Where two known colors meet, their mix can come close to a stroke's color.
+                (None, true) => !pairs(&img.beside(x, y, &palette)).any(|(a, b)| off_any_blend2(c, a, b).min(off_smear2(c, a, b)) < off2),
+                (None, false) => false,
+            };
+            if img.at(x, y).is_some_and(of_stroke) {
                 for row in near.chunks_mut(w).skip(y.saturating_sub(NEAR_STROKE)).take(y.min(NEAR_STROKE) + NEAR_STROKE + 1) {
                     row.iter_mut().skip(x.saturating_sub(NEAR_STROKE)).take(x.min(NEAR_STROKE) + NEAR_STROKE + 1).for_each(|n| *n = true);
                 }
@@ -517,7 +529,8 @@ pub(crate) fn beside_strokes(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], 
     }
     let of_known2 = (KNOWN_APART + noise).powi(2);
     for (n, p) in near.iter_mut().zip(pix) {
-        *n &= p[3] <= 0.98 || nearest(opaque_color(p), &palette) >= of_known2;
+        let c = opaque_color(p);
+        *n &= p[3] <= 0.98 || nearest(c, &palette) >= of_known2.min(nearest(c, &thin));
     }
     Some(near)
 }
@@ -543,12 +556,16 @@ fn joined(cores: &[Core], w: usize, h: usize, one2: f64) -> Vec<Core> {
     cores.iter().filter(near).copied().collect()
 }
 
+/// Whether the `i`th of a list is picked when one in `stride` is, in a scrambled order, so that strokes
+/// lying in step with the rows all get their share.
+fn one_in(stride: usize, i: usize) -> bool {
+    ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32).is_multiple_of(stride as u64)
+}
+
 /// The colors `cores` gather around, each with its ground, most common first.
 fn grouped(cores: &[Core], one2: f64) -> Vec<(Rgb, Rgb)> {
-    // Picked in a scrambled order, so that strokes lying in step with the rows all get their share.
     let stride = cores.len() / SAMPLE + 1;
-    let picked = |i: usize| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
-    let mut left: Vec<Core> = cores.iter().enumerate().filter(|(i, _)| picked(*i).is_multiple_of(stride as u64)).map(|(_, c)| *c).collect();
+    let mut left: Vec<Core> = cores.iter().enumerate().filter(|(i, _)| one_in(stride, *i)).map(|(_, c)| *c).collect();
     let mut groups = Vec::new();
     while groups.len() < MAX_GROUPS {
         let around = |c: &Core| left.iter().filter(|o| dist2(o.color, c.color) < one2).count();
@@ -633,17 +650,49 @@ mod tests {
         assert_eq!(found([255; 3], 2), vec![dark], "no orange beside it");
     }
 
+    /// Three dark lines down a tall uneven image, of which only the first can be a navy that rings beside
+    /// orange: the dark is a color, although each row has its three pixels in the same order.
+    #[test]
+    fn a_color_that_rings_in_one_of_its_strokes_is_kept() {
+        let (navy, orange, dark) = ([43, 45, 66], [224, 122, 31], [36, 0, 0]);
+        let art = |i: usize| match (i % 60, i / 60) {
+            (0..8, _) => navy,
+            (20..30, _) => orange,
+            (30 | 42 | 52, _) => dark,
+            (x, y) => [255 - 2 * ((x + y) % 2) as u8; 3],
+        };
+        let pix: Vec<Px> = (0..60 * 160).map(|i| art(i).map(|v| f32::from(v) / 255.0)).map(|c| [c[0], c[1], c[2], 1.0]).collect();
+        assert_eq!(thin_colours(&pix, 60, 160, &[navy, orange], 8), vec![dark]);
+    }
+
+    /// Light blue hairlines that can be thinned navy ones count for the navy, so with room for one color it
+    /// is found before the green of fewer lines.
+    #[test]
+    fn thinner_strokes_count_for_the_color_they_are_a_part_of() {
+        let (navy, thinned, green) = ([20, 30, 120], [137, 142, 187], [20, 140, 70]);
+        let art = image(|x, y| match y {
+            4 | 8 | 12 | 16 if (5..55).contains(&x) => thinned,
+            22 | 26 if (5..55).contains(&x) => green,
+            32 if (5..20).contains(&x) => navy,
+            _ => [255; 3],
+        });
+        assert_eq!(thin_colours(&art, 60, 40, &[INK], 1), vec![navy]);
+        assert_eq!(thin_colours(&art, 60, 40, &[INK], 8), vec![navy, green]);
+    }
+
     /// Only the pixels beside a stroke can hold its color in an uneven image, and not those close to a
-    /// known color. In an even image nothing is said.
+    /// known color or at the edge of cut-out art. In an even image nothing is said.
     #[test]
     fn a_stroke_color_reaches_only_the_pixels_beside_the_stroke() {
         let (dark, shade) = ([98, 6, 0], [150, 160, 210]);
         let art = |uneven: u8| {
-            image(|x, y| match x {
+            let mut pix = image(|x, y| match x {
                 20 | 21 => dark,
-                22 | 40..46 => shade,
+                22 | 40..46 | 49.. => shade,
                 _ => [255 - uneven * ((x + y) % 2) as u8; 3],
-            })
+            });
+            pix.iter_mut().enumerate().filter(|(i, _)| i % 60 >= 57).for_each(|(_, p)| *p = [0.0; 4]);
+            pix
         };
         let beside = beside_strokes(&art(2), 60, 40, &[INK], &[dark]).unwrap_or_default();
         let row: Vec<usize> = (0..60).filter(|x| beside.get(20 * 60 + x) == Some(&true)).collect();
