@@ -368,19 +368,27 @@ mod alias_tests {
     /// typographic names leave out.
     #[test]
     fn family_names_prefer_the_typographic_name_of_a_language() {
+        const DE: u16 = 0x0407;
         const ZH_TW: u16 = 0x0404;
+        const ZH_HK: u16 = 0x0C04;
         const ZH_MO: u16 = 0x1404;
-        let font = name_font(&[
+        let names_of = |records| family_names(&skrifa::FontRef::new(&name_font(records)).unwrap());
+        let names = names_of(&[
+            (1, 0, 1, "Example Sans"),
             (3, EN, 1, "Example Sans Light"),
             (3, EN, 16, "Example Sans"),
+            (3, DE, 1, "Example Sans Light"),
             (3, JA, 1, "例ゴシック Light"),
             (3, ZH_TW, 16, "範例黑體"),
             (3, ZH_MO, 1, "範例黑體 Light"),
             (3, ZH_TW, 16, "範例黑體"),
+            (3, ZH_HK, 16, "範例黑體"),
         ]);
-        let names = family_names(&skrifa::FontRef::new(&font).unwrap());
         let labels: Vec<&str> = names.iter().map(|n| n.name.as_str()).collect();
-        assert_eq!(labels, ["Example Sans", "範例黑體", "例ゴシック Light"], "each once");
+        assert_eq!(labels, ["Example Sans", "範例黑體", "Example Sans", "例ゴシック Light"], "each once in a language, whatever the regions");
+        assert_eq!(pick_native_label("Example Sans", "de", &names).as_deref(), Some("Example Sans"), "not the weight's name");
+        let names = names_of(&[(3, EN, 16, "Example Sans"), (3, JA, 16, "Example Sans"), (3, JA, 1, "例ゴシック Light")]);
+        assert_eq!(pick_native_label("Example Sans", "en", &names), None, "the font's Japanese name is its English one, not that of a weight");
         let named = |language: &str, name: &str| LocalizedName { language: Some(language.into()), name: name.into() };
         let label = pick_native_label("Example Sans", "zh-hant", &[named("zh-TW", "範例黑體"), named("zh-Hant", "範例黑體 Light")]);
         assert_eq!(label.as_deref(), Some("範例黑體"), "the typographic name is first, whatever the regions");

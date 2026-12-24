@@ -166,15 +166,25 @@ pub(super) fn pick_native_label(english: &str, language: &str, names: &[Localize
 }
 
 /// The family's names in every language the font has them in: the typographic ones, then the legacy
-/// ones (which can name a single weight) of the languages those leave out. Each name once in a
-/// language, at most [`MAX_FAMILY_NAMES`]. A face and its named instances share the list.
+/// ones (which can name a single weight) of the languages those leave out, with the English family
+/// name for the English name of a weight. Each name once in a [`written_language`], at most
+/// [`MAX_FAMILY_NAMES`]. A face and its named instances share the list.
 pub(super) fn family_names(font: &skrifa::FontRef<'_>) -> Arc<[LocalizedName]> {
     let key = |language: &Option<String>| language.as_deref().map(written_language);
     let mut names = localized(font, StringId::TYPOGRAPHIC_FAMILY_NAME);
     let named: std::collections::HashSet<_> = names.iter().map(|(language, _)| key(language)).collect();
-    names.extend(localized(font, StringId::FAMILY_NAME).into_iter().filter(|(language, _)| !named.contains(&key(language))));
+    let legacy = localized(font, StringId::FAMILY_NAME);
+    // Beside an English typographic name, the English legacy ones name a single weight. Another
+    // language that repeats one has the English name of the family.
+    let english = |(language, _): &&(Option<String>, String)| is_english_lang(language.as_deref());
+    let family = names.iter().find(english).map(|(_, name)| name.clone());
+    let weights: std::collections::HashSet<String> = legacy.iter().filter(english).map(|(_, name)| name.clone()).collect();
+    names.extend(legacy.into_iter().filter(|(language, _)| !named.contains(&key(language))).map(|(language, name)| match &family {
+        Some(family) if weights.contains(&name) => (language, family.clone()),
+        _ => (language, name),
+    }));
     let mut seen = std::collections::HashSet::new();
-    names.retain(|n| seen.insert(n.clone()));
+    names.retain(|(language, name)| seen.insert((key(language), name.clone())));
     names.truncate(MAX_FAMILY_NAMES);
     names.into_iter().map(|(language, name)| LocalizedName { language, name }).collect()
 }
