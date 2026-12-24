@@ -672,10 +672,25 @@ fn clip_half(poly: &[Point], f: impl Fn(Point) -> f64) -> Vec<Point> {
     out
 }
 
+/// The `ShadingType`, `Coords` and `Extend` of a shading.
+pub(crate) type EndsKey = (Option<f64>, [Option<f64>; 6], [bool; 2]);
+
+/// What tells the ends of axial or radial shading `sh`. A program can change the entries of a
+/// dictionary it has painted with.
+pub(super) fn ends_key(sh: &DictRef) -> EndsKey {
+    let d = sh.borrow();
+    let item = |k: &str, i: usize| d.get(&Key::name(k)).and_then(|o| o.items().and_then(|v| v.get(i)));
+    (
+        d.get(&Key::name("ShadingType")).and_then(Obj::as_num),
+        std::array::from_fn(|i| item("Coords", i).and_then(|o| o.as_num())),
+        std::array::from_fn(|i| matches!(item("Extend", i), Some(Obj::Bool(true)))),
+    )
+}
+
 /// What the shading pattern last painted with paints, kept for the art painted with it next.
 pub(crate) struct Ends {
-    /// The shading, and pattern space → the document.
-    pub sh: DictRef,
+    /// What tells its ends ([`ends_key`]), and pattern space → the document.
+    pub key: EndsKey,
     pub m: Affine,
     /// Where `paints` was found: it holds for art inside.
     pub within: Rect,
@@ -699,6 +714,11 @@ const END_TOLERANCE: f64 = 0.01;
 
 /// How much of `area` the convex polygon `pts` covers.
 pub(super) fn part_of(area: Rect, pts: &[Point]) -> Part {
+    // The gradient lies off the page and the art around it. No path is made of these: `winding`
+    // panics on one without points.
+    if pts.len() < 3 {
+        return Part::Nothing;
+    }
     let shape = polygon(pts);
     let middle = area.center();
     let inward = |v: f64, to: f64| v + (to - v).clamp(-END_TOLERANCE, END_TOLERANCE);

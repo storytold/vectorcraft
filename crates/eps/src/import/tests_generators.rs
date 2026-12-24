@@ -1577,6 +1577,38 @@ fn the_ends_of_a_shading_pattern_cut_nothing_else() {
     assert!(stroke(stroked).is_some(), "the stroke is not in the clip: {stroked:?}");
 }
 
+/// A gradient that lies off the page and the art paints none of it.
+#[test]
+fn art_in_a_gradient_off_the_page_is_not_drawn() {
+    for entries in ["/Coords [300 0 400 0]", "/Coords [-400 0 -300 0]"] {
+        let pattern = shading_pattern(2, entries, "matrix");
+        for art in
+            ["10 10 80 80 rectfill", "4 setlinewidth 10 10 80 80 rectstroke", "/Helvetica findfont 12 scalefont setfont 10 30 moveto (Hi) show"]
+        {
+            let r = read(&format!("{pattern} {art} 0 setgray 0 0 5 5 rectfill"));
+            assert_eq!(objects(&r.document).len(), 1, "{entries} {art}: the square alone");
+        }
+    }
+}
+
+/// A program can change a shading it has painted with and set the pattern again: the art painted
+/// next is cut at the new ends.
+#[test]
+fn a_changed_shading_cuts_at_its_new_ends() {
+    let r = read(
+        "/s << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [10 0 30 0] /Extend [false false] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> def \
+         /p { << /PatternType 2 /Shading s >> matrix makepattern setpattern } def \
+         p 5 10 90 10 rectfill s /Coords [60 0 80 0] put p 5 30 90 10 rectfill s /Extend get 1 true put p 5 50 90 10 rectfill",
+    );
+    let (clips, art) = clips_and_art(&r);
+    assert_eq!((clips.len(), art.len()), (3, 3), "{:#?}", objects(&r.document));
+    for (clip, (from, to)) in clips.iter().zip([(10.0, Some(30.0)), (60.0, Some(80.0)), (60.0, None)]) {
+        assert!((clip.x0 - from).abs() < 1e-6, "{clip:?} from {from}");
+        assert!(to.map_or(clip.x1 > 95.0, |to| (clip.x1 - to).abs() < 1e-6), "{clip:?} to {to:?}");
+    }
+}
+
 /// Art painted with a shading pattern in a row shares the clip at its ends: a fill and a stroke of
 /// one path stay one object, and the glyphs of a Type 3 font one group.
 #[test]

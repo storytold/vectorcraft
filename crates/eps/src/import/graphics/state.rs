@@ -1,4 +1,4 @@
-use super::paint::{Ends, Part, part_of};
+use super::paint::Ends;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer,
     FillRule, Hash, HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData,
@@ -316,12 +316,6 @@ impl Out {
     /// The clip around what the current shading pattern paints ([`Interp::painted_clips`]).
     pub fn ends_clip(&self) -> Option<Arc<Clip>> {
         self.ends.as_ref().and_then(|e| e.clip.as_ref()).map(|(c, _)| c.clone())
-    }
-
-    /// Is `n` whole inside that clip?
-    pub fn inside_ends(&self, n: &Node) -> bool {
-        let paints = self.ends.as_ref().and_then(|e| e.paints.as_ref());
-        n.visual_bounds().zip(paints).is_none_or(|(area, pts)| part_of(area, pts) == Part::Whole)
     }
 
     /// Count a paint's colour model.

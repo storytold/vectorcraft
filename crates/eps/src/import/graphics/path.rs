@@ -1,4 +1,4 @@
-use super::paint::{Ends, Part, part_of, polygon, shading_extent};
+use super::paint::{Ends, Part, ends_key, part_of, polygon, shading_extent};
 use super::state::{ccw_turn, turn};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, LineJoin, MAX_GSAVE, MAX_NEST,
@@ -228,8 +228,9 @@ impl Interp<'_> {
         if !area.is_finite() {
             return Ok(Some(clips));
         }
+        let key = ends_key(&sh);
         let mut ends = match self.out.ends.take() {
-            Some(e) if e.sh.same(&sh) && e.m == m && e.within.contains_rect(area) => e,
+            Some(e) if e.key == key && e.m == m && e.within.contains_rect(area) => e,
             _ => {
                 self.spend_shading(&sh)?;
                 // Past the page, for the stroke of a path filled with it to share the clip.
@@ -239,7 +240,7 @@ impl Interp<'_> {
                 let paints = shading_extent(&sh, m, within);
                 // Each side of it was cut from all the sides before.
                 self.spend(paints.as_ref().map_or(0, |pts| POINT_OPS * pts.len() as u64))?;
-                Ends { sh, m, within, paints, clip: None }
+                Ends { key, m, within, paints, clip: None }
             }
         };
         // Each of its points is looked at for each object.

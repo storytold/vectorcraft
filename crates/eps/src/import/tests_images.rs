@@ -908,6 +908,14 @@ fn an_image_mask_shows_the_gradient_or_pattern_that_paints_it() {
     }
 }
 
+/// A mask painted with a gradient that lies off the page and the mask draws nothing.
+#[test]
+fn an_image_mask_in_a_gradient_off_the_page_is_not_drawn() {
+    let mask = "gsave 10 10 translate 80 20 scale 8 1 true [8 0 0 1 0 0] <f0> imagemask grestore";
+    let r = read(&format!("{} {mask} 0 setgray 0 0 5 5 rectfill", axial(300, 400, false)));
+    assert_eq!(all(&r.document).len(), 1, "the square alone");
+}
+
 /// The gradient's own area counts: one that isn't extended stops at its ends, a mesh at its
 /// edges. A mask that paints all of its pixels (1 × 1, as files draw rectangles) is the area
 /// itself, and one that paints none, or paints with an empty pattern, is nothing.

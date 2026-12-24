@@ -677,8 +677,8 @@ impl Interp<'_> {
             return;
         }
         let around = ends.clone().filter(|_| drawn.iter().any(|(c, _)| cut(c)));
-        // Art of another color that the clip would cut keeps the glyphs apart.
-        if around.is_some() && !drawn.iter().all(|(c, n)| cut(c) || self.out.inside_ends(n)) {
+        // Its clip is for art in that gradient: glyphs that draw in another color too stay apart.
+        if around.is_some() && !drawn.iter().all(|(_, n)| painted_with(n, &self.g.paint)) {
             return;
         }
         let children: Vec<Arc<Node>> = self.out.drawn.drain(start..).map(|(_, n)| Arc::new(n)).collect();
@@ -1414,6 +1414,14 @@ enum Draw {
     Path,
     /// Only measures it (`stringwidth`).
     No,
+}
+
+/// Is all of `n` painted with `paint`?
+fn painted_with(n: &Node, paint: &Paint) -> bool {
+    match n.children() {
+        Some(children) => children.iter().all(|c| painted_with(c, paint)),
+        None => n.appearance.items.iter().all(|i| i.paint() == paint),
+    }
 }
 
 /// Font `f`'s `FontType`.
