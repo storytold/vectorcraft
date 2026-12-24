@@ -58,8 +58,8 @@ struct Service {
     asked: Mutex<Vec<(String, String)>>,
     /// Answers to give in place of the usual ones, each once.
     next: Mutex<VecDeque<(&'static str, Reply)>>,
-    /// The next poll waits for its answer here.
-    held: Mutex<Option<Receiver<Reply>>>,
+    /// The next request for this path waits for its answer here.
+    held: Mutex<Option<(&'static str, Receiver<Reply>)>>,
 }
 
 impl Service {
@@ -69,8 +69,13 @@ impl Service {
 
     /// Holds the next poll until the test sends its answer.
     fn hold(&self) -> Sender<Reply> {
+        self.hold_at(POLL)
+    }
+
+    /// Holds the next request for `path` until the test sends its answer.
+    fn hold_at(&self, path: &'static str) -> Sender<Reply> {
         let (send, held) = channel();
-        *self.held.lock().unwrap() = Some(held);
+        *self.held.lock().unwrap() = Some((path, held));
         send
     }
 
@@ -88,8 +93,8 @@ impl Service {
     }
 
     fn answer(&self, path: &str, session: &str) -> Reply {
-        let held = (path == POLL).then(|| self.held.lock().unwrap().take()).flatten();
-        if let Some(held) = held {
+        let held = self.held.lock().unwrap().take_if(|(at, _)| *at == path);
+        if let Some((_, held)) = held {
             return held.recv().unwrap_or(None);
         }
         let mut next = self.next.lock().unwrap();
@@ -165,6 +170,15 @@ struct Kept {
     /// Saving fails after it removed what was there.
     loses: AtomicBool,
     no_removing: AtomicBool,
+    /// The next reading of the session waits here until the test lets go of the sender.
+    slow: Mutex<Option<Receiver<()>>>,
+    /// Another Craft app saves this right after the list was read.
+    after_list: Mutex<Option<SavedSignIn>>,
+}
+
+/// A sign-in of the account `id` with the session `session`.
+fn saved(id: &str, name: &str, session: &str) -> SavedSignIn {
+    SavedSignIn::new(Person::new(id, name), Secret::new(session))
 }
 
 impl Kept {
@@ -177,12 +191,16 @@ impl Kept {
     }
 
     fn sign_in_as(&self, id: &str, name: &str) {
-        *self.saved.lock().unwrap() = Some(SavedSignIn::new(Person::new(id, name), Secret::new(SESSION)));
+        *self.saved.lock().unwrap() = Some(saved(id, name, SESSION));
     }
 }
 
 impl SignInStore for Kept {
     fn get(&self) -> Result<Option<SavedSignIn>, Error> {
+        let slow = self.slow.lock().unwrap().take();
+        if let Some(slow) = slow {
+            let _ = slow.recv();
+        }
         self.refuse(&self.locked)?;
         Ok(self.saved.lock().unwrap().clone())
     }
@@ -213,7 +231,12 @@ impl SharedSignIn for Kept {
 
     fn listed(&self) -> Result<Option<(String, String)>, Error> {
         self.refuse(&self.unlisted)?;
-        Ok(self.saved.lock().unwrap().as_ref().map(|saved| (saved.account.id.clone(), saved.account.username.clone())))
+        let mut saved = self.saved.lock().unwrap();
+        let listed = saved.as_ref().map(|saved| (saved.account.id.clone(), saved.account.username.clone()));
+        if let Some(next) = self.after_list.lock().unwrap().take() {
+            *saved = Some(next);
+        }
+        Ok(listed)
     }
 }
 
@@ -392,6 +415,33 @@ impl Rig {
     #[track_caller]
     fn jobs_end(&mut self) {
         self.until(|rig| rig.app.artcraft_account.finishing.is_empty() && rig.app.artcraft_account.read.is_none());
+    }
+
+    /// Waits until the last job's thread has ended, and drops the news on the way.
+    #[track_caller]
+    fn last_job_ends(&mut self) {
+        let runtime = &mut self.app.artcraft_account;
+        loop {
+            let update = runtime.updates.1.recv_timeout(GIVE_UP).expect("the job ends");
+            if update.job == runtime.last_job && matches!(update.news, News::Over) {
+                return;
+            }
+        }
+    }
+
+    /// Confirms the new account while the store loses the one before, and waits for what the page finds then.
+    #[track_caller]
+    fn use_another_and_lose_both(&mut self) {
+        let approval = self.service.hold();
+        self.click("Use Another Account...");
+        self.see("Waiting for your approval...");
+        approval.send(approved()).unwrap();
+        self.see("Is this you?");
+        self.kept.loses.store(true, Ordering::SeqCst);
+        self.click("Continue");
+        self.see("This computer could not save your sign-in");
+        self.jobs_end();
+        self.kept.loses.store(false, Ordering::SeqCst);
     }
 }
 
@@ -867,6 +917,34 @@ fn a_sign_out_without_the_service_offers_to_remove_the_sign_in_here() {
 }
 
 #[test]
+fn signing_out_leaves_a_sign_in_that_another_app_saved_meanwhile() {
+    // Another account, before the person confirms.
+    let mut rig = Rig::signed_in();
+    rig.click("Sign Out...");
+    rig.kept.sign_in_as("user_2", "noor");
+    rig.click("Sign Out");
+    rig.jobs_end();
+    assert!(rig.service.ended().is_empty() && rig.kept.holds_session());
+    assert!(rig.app.ui.status.contains("Nobody was signed out"), "{}", rig.app.ui.status);
+    assert!(rig.says("@noor"), "the page shows who is signed in now");
+
+    // A newer session of the same account, after a sign-out that did not reach the service.
+    let mut rig = Rig::signed_in();
+    for _ in 0..3 {
+        rig.service.then(LOGOUT, None);
+    }
+    rig.click("Sign Out...");
+    rig.click("Sign Out");
+    rig.see("ArtCraft could not be reached.");
+    *rig.kept.saved.lock().unwrap() = Some(saved("user_1", "mira", "needle-session.newer"));
+    rig.click("Remove from This Computer");
+    rig.click("Remove Sign-In");
+    rig.jobs_end();
+    assert!(rig.kept.holds_session());
+    assert!(rig.app.ui.status.contains("Nobody was signed out"), "{}", rig.app.ui.status);
+}
+
+#[test]
 fn a_sign_in_this_computer_cannot_remove_is_not_reported_as_removed() {
     let mut rig = Rig::signed_in();
     rig.kept.no_removing.store(true, Ordering::SeqCst);
@@ -922,6 +1000,37 @@ fn turned_off_the_page_reads_nothing_and_keeps_the_sign_in() {
 }
 
 #[test]
+fn turning_artcraft_off_stops_a_reading_before_its_next_request() {
+    // While the password storage has not answered.
+    let mut rig = Rig::new();
+    rig.kept.sign_in_as("user_1", "mira");
+    let (answer, slow) = channel();
+    *rig.kept.slow.lock().unwrap() = Some(slow);
+    prefs_dialog::open(&mut rig.app, Some(PAGE));
+    rig.settle();
+    assert!(rig.app.artcraft_account.read.is_some());
+    rig.click(USE_ARTCRAFT);
+    assert!(!rig.app.ui.artcraft.on);
+    drop(answer);
+    rig.last_job_ends();
+    assert_eq!(rig.service.total(), 0);
+
+    // While the balance is on its way, before the question about the session itself.
+    let mut rig = Rig::new();
+    rig.kept.sign_in_as("user_1", "mira");
+    for _ in 0..20 {
+        rig.service.then(CREDITS, broken());
+    }
+    rig.open_page();
+    let reply = rig.service.hold_at(CREDITS);
+    rig.click("Refresh");
+    rig.click(USE_ARTCRAFT);
+    reply.send(broken()).unwrap();
+    rig.last_job_ends();
+    assert_eq!(rig.service.count(CHECK), 0);
+}
+
+#[test]
 fn coming_back_to_the_window_reads_the_balance_again_after_a_rest() {
     let mut rig = Rig::signed_in();
     let read = |rig: &Rig| rig.service.count(CREDITS);
@@ -961,8 +1070,8 @@ fn quitting_while_a_sign_in_is_saved_keeps_whose_it_is() {
         }
         (rig.app.finish_artcraft(GIVE_UP), rig.app.ui.artcraft.known.clone())
     };
-    assert_eq!(quit_after(News::Saved(who.clone())), (true, who.mark()), "the preferences need saving");
-    assert_eq!(quit_after(News::Saved(who.clone())), (false, who.mark()));
+    assert_eq!(quit_after(News::Saved(who.clone(), None)), (true, who.mark()), "the preferences need saving");
+    assert_eq!(quit_after(News::Saved(who.clone(), None)), (false, who.mark()));
     assert_eq!(quit_after(News::SignedOut), (true, String::new()));
 }
 
@@ -987,15 +1096,7 @@ fn no_sign_in_starts_while_an_earlier_one_is_being_ended() {
 #[test]
 fn an_account_lost_by_a_failed_save_is_reported_and_can_be_ended() {
     let mut rig = Rig::signed_in();
-    let approval = rig.service.hold();
-    rig.click("Use Another Account...");
-    rig.see("Waiting for your approval...");
-    approval.send(approved()).unwrap();
-    rig.see("Is this you?");
-    rig.kept.loses.store(true, Ordering::SeqCst);
-    rig.click("Continue");
-    rig.see("This computer could not save your sign-in");
-    rig.jobs_end();
+    rig.use_another_and_lose_both();
     rig.escape();
     rig.see("The old account is signed out here");
     let before = rig.service.ended().len();
@@ -1003,6 +1104,78 @@ fn an_account_lost_by_a_failed_save_is_reported_and_can_be_ended() {
     rig.jobs_end();
     assert_eq!(rig.service.ended().len(), before + 1);
     assert!(rig.app.artcraft_account.left_open.is_empty());
+}
+
+#[test]
+fn trying_a_failed_sign_in_again_ends_the_session_it_lost_first() {
+    let mut rig = Rig::signed_in();
+    rig.use_another_and_lose_both();
+    let before = rig.service.ended().len();
+    rig.click("Try Again");
+    assert!(rig.says("The old account is signed out here"));
+    assert_eq!(rig.service.count(CREATE), 1, "no new request yet");
+    rig.click("Try Again");
+    rig.jobs_end();
+    assert_eq!(rig.service.ended().len(), before + 1);
+    assert!(rig.app.artcraft_account.left_open.is_empty());
+    let _approval = rig.service.hold();
+    rig.click("Sign In with Browser");
+    rig.see("Waiting for your approval...");
+    assert_eq!(rig.service.count(CREATE), 2);
+}
+
+#[test]
+fn a_failed_sign_in_is_not_tried_again_before_it_is_known_what_it_lost() {
+    let mut rig = Rig::signed_in();
+    rig.kept.unlisted.store(true, Ordering::SeqCst);
+    rig.use_another_and_lose_both();
+    rig.kept.unlisted.store(false, Ordering::SeqCst);
+    // A reading waits for the password storage, which holds a newer session of another Craft app by now.
+    *rig.kept.saved.lock().unwrap() = Some(saved("user_1", "mira", "needle-session.newer"));
+    let (answer, slow) = channel();
+    *rig.kept.slow.lock().unwrap() = Some(slow);
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    start_reading(&mut rig.app, &ctx, true);
+    rig.click("Try Again");
+    assert!(rig.app.ui.status.contains("Still checking"), "{}", rig.app.ui.status);
+    assert_eq!(rig.service.count(CREATE), 1);
+    drop(answer);
+    rig.jobs_end();
+    rig.click("Try Again");
+    assert!(rig.says("The old account is signed out here"));
+    assert_eq!(rig.service.count(CREATE), 1);
+}
+
+/// An account list that stays unread does not keep the person from signing in, and the session that turns out to have
+/// been there is replaced and ended as any other.
+#[test]
+fn a_failed_sign_in_can_be_tried_again_when_nothing_tells_what_it_lost() {
+    let older = || Some(saved("user_1", "mira", "needle-session.older"));
+    let mut rig = Rig::new();
+    *rig.kept.saved.lock().unwrap() = older();
+    rig.open_page();
+    rig.kept.unlisted.store(true, Ordering::SeqCst);
+    rig.sign_in_waits().send(approved()).unwrap();
+    rig.see("Is this you?");
+    rig.kept.loses.store(true, Ordering::SeqCst);
+    rig.click("Continue");
+    rig.see("This computer could not save your sign-in");
+    rig.jobs_end();
+    assert_eq!(rig.app.artcraft_account.displaced.len(), 1);
+    rig.kept.loses.store(false, Ordering::SeqCst);
+    *rig.kept.saved.lock().unwrap() = older();
+    let approval = rig.service.hold();
+    rig.click("Try Again");
+    rig.see("Waiting for your approval...");
+    assert_eq!(rig.service.count(CREATE), 2);
+    approval.send(approved()).unwrap();
+    rig.see("Is this you?");
+    rig.kept.unlisted.store(false, Ordering::SeqCst);
+    rig.click("Continue");
+    rig.see("512 credits");
+    rig.jobs_end();
+    assert!(rig.service.ended().iter().any(|session| session == "needle-session.older"));
+    assert!(rig.app.artcraft_account.displaced.is_empty() && rig.app.artcraft_account.left_open.is_empty());
 }
 
 #[test]
@@ -1023,27 +1196,40 @@ fn a_failed_save_that_loses_an_account_this_app_never_showed_is_reported() {
 
 #[test]
 fn a_session_that_is_still_saved_after_a_failed_save_is_not_offered_to_be_ended() {
-    let mut rig = Rig::signed_in();
-    let approval = rig.service.hold();
-    rig.click("Use Another Account...");
-    rig.see("Waiting for your approval...");
-    approval.send(approved()).unwrap();
-    rig.see("Is this you?");
-    rig.kept.sign_in_as("user_2", "noor");
-    rig.kept.loses.store(true, Ordering::SeqCst);
-    // Nothing is read while ArtCraft is off, so the reading comes when the store shows its account again.
-    rig.app.ui.artcraft.on = false;
-    rig.click("Continue");
-    rig.see("This computer could not save your sign-in");
-    rig.jobs_end();
-    rig.escape();
-    assert!(rig.app.artcraft_account.displaced.is_some());
-    rig.kept.sign_in_as("user_2", "noor");
-    rig.app.ui.artcraft.on = true;
-    rig.see("512 credits");
-    assert!(rig.says("@noor"));
-    assert!(rig.app.artcraft_account.displaced.is_none());
-    assert!(rig.app.artcraft_account.left_open.is_empty(), "the person is signed in with it");
+    // The same account can also have a newer session there, from another Craft app: then the one before is still open.
+    for (now, says, left_open) in [(SESSION, "512 credits", 0), ("needle-session.newer", "The old account is signed out here", 1)] {
+        let mut rig = Rig::signed_in();
+        let approval = rig.service.hold();
+        rig.click("Use Another Account...");
+        rig.see("Waiting for your approval...");
+        approval.send(approved()).unwrap();
+        rig.see("Is this you?");
+        rig.kept.sign_in_as("user_2", "noor");
+        rig.kept.loses.store(true, Ordering::SeqCst);
+        // Nothing is read while ArtCraft is off, so the reading comes when the store shows its account again.
+        rig.app.ui.artcraft.on = false;
+        rig.click("Continue");
+        rig.see("This computer could not save your sign-in");
+        rig.jobs_end();
+        rig.escape();
+        assert_eq!(rig.app.artcraft_account.displaced.len(), 1);
+        *rig.kept.saved.lock().unwrap() = Some(saved("user_2", "noor", now));
+        rig.app.ui.artcraft.on = true;
+        rig.see(says);
+        assert!(rig.app.artcraft_account.displaced.is_empty());
+        assert_eq!(rig.app.artcraft_account.left_open.len(), left_open, "{now}");
+    }
+}
+
+/// The list names one account, and the session read after it is of another one by then.
+#[test]
+fn a_balance_is_shown_with_the_account_whose_session_was_asked() {
+    let mut rig = Rig::new();
+    rig.kept.sign_in_as("user_1", "mira");
+    *rig.kept.after_list.lock().unwrap() = Some(saved("user_2", "noor", SESSION));
+    rig.open_page();
+    assert!(rig.says("512 credits"));
+    assert!(rig.says("@noor") && !rig.says("@mira"));
 }
 
 /// The person can turn ArtCraft off while the sign-in they confirmed is being saved.

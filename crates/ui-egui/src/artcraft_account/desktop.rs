@@ -8,6 +8,7 @@
 //! The approval link is a secret. The host opens it without the status bar or the log naming it, and Copy Link is the
 //! only other place it goes to. The clipboard is cleared of it when the request ends.
 
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -108,6 +109,55 @@ impl<S: TokenStore + Send + Sync> SharedSignIn for SharedStore<S> {
     }
 }
 
+/// The shared sign-in with a known first reading, for a call that reads the store by itself.
+struct FirstRead<'a> {
+    store: &'a dyn SignInStore,
+    /// What the first reading gives in place of the store's answer.
+    given: Cell<Option<SavedSignIn>>,
+    /// What the store answered first.
+    seen: OnceCell<Option<SavedSignIn>>,
+}
+
+impl<'a> FirstRead<'a> {
+    /// The first reading gives `saved`, so the call acts on that sign-in and on no other the store holds by then.
+    fn giving(store: &'a dyn SignInStore, saved: SavedSignIn) -> Self {
+        Self { store, given: Cell::new(Some(saved)), seen: OnceCell::new() }
+    }
+
+    /// Keeps what the store answers first.
+    fn watching(store: &'a dyn SignInStore) -> Self {
+        Self { store, given: Cell::new(None), seen: OnceCell::new() }
+    }
+
+    /// The session the store answered first.
+    fn session(self) -> Option<Secret> {
+        self.seen.into_inner().flatten().map(|saved| saved.session)
+    }
+}
+
+impl SignInStore for FirstRead<'_> {
+    fn get(&self) -> Result<Option<SavedSignIn>, Error> {
+        if let Some(saved) = self.given.take() {
+            return Ok(Some(saved));
+        }
+        let saved = self.store.get()?;
+        self.seen.get_or_init(|| saved.clone());
+        Ok(saved)
+    }
+
+    fn set(&self, saved: &SavedSignIn) -> Result<(), Error> {
+        self.store.set(saved)
+    }
+
+    fn delete(&self) -> Result<(), Error> {
+        self.store.delete()
+    }
+
+    fn exclusive(&self, work: &mut dyn FnMut()) -> Result<(), Error> {
+        self.store.exclusive(work)
+    }
+}
+
 /// Opens an address in the browser from any thread, and says whether it opened. It must not log or show the address.
 pub type OpenPage = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
@@ -140,13 +190,8 @@ impl Who {
 
     /// Tells this account from another in the settings file without naming it there.
     fn mark(&self) -> String {
-        mark_of(&self.id)
+        Sha256::digest(self.id.as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
     }
-}
-
-/// [`Who::mark`] of the account `id`.
-fn mark_of(id: &str) -> String {
-    Sha256::digest(id.as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// What a reading of the sign-in and its balance found.
@@ -154,7 +199,7 @@ enum Found {
     Nobody(SignedOut),
     /// The shared list could not be read, so it is not known who is signed in.
     Unread,
-    Locked(AccountName),
+    Locked(Who),
     /// Signed in, with the credits, or `None` when they could not be read.
     Here(Who, Option<u64>),
 }
@@ -163,6 +208,8 @@ enum Found {
 enum News {
     /// A reading found this account on the list; its balance follows.
     Listed(Who),
+    /// A reading found this session in the store.
+    Held(Secret),
     Read(Found),
     /// The request was made: its code and the time it has, and the link to approve it at.
     Waiting(Approval, Secret),
@@ -173,7 +220,9 @@ enum News {
     Stopped(SignInProblem),
     /// Approved in the browser as this account, and not saved yet.
     Approved(AccountName),
-    Saved(Who),
+    /// Signed in as this account, in place of the session the store held, if any. That one was ended, or comes as
+    /// [`News::LeftOpen`].
+    Saved(Who, Option<Secret>),
     NotSaved,
     /// The session saved before, which the store may have lost while it could not save the new one. The person may still
     /// be signed in with it, which the reading after [`News::NotSaved`] tells.
@@ -185,9 +234,13 @@ enum News {
     /// Every session that was left open was tried; the ones still open came as [`News::LeftOpen`].
     TriedAll,
     SignedOut,
+    /// The store holds another sign-in than the one the person asked to sign out, so nothing was signed out.
+    Replaced,
     /// The sign-out did not finish; whether that is because ArtCraft could not be told.
     NotSignedOut {
         unreachable: bool,
+        /// The sign-in it was tried on, once the store could be read. Trying again is about this one.
+        tried: Option<SavedSignIn>,
     },
     /// The job ended. Always its last news, also after a panic.
     Over,
@@ -195,20 +248,15 @@ enum News {
 
 /// A session the store held before a save that failed, and may have lost.
 struct Displaced {
-    /// The mark of its account, when the list named one right before the save.
-    of: Option<String>,
+    session: Option<Secret>,
     open: StillOpen,
 }
 
 impl Displaced {
-    /// Whether the store still holds the session, when it now holds one of the account `saved`, or none.
-    fn is_saved(&self, saved: Option<&str>) -> bool {
-        match (&self.of, saved) {
-            (_, None) => false,
-            (Some(of), Some(saved)) => of == saved,
-            // It can't be told apart from the one there, so it is taken to be in use.
-            (None, Some(_)) => true,
-        }
+    /// Whether the store still holds the session, when it now holds `held`. The same account can have a newer session
+    /// there by now, from another Craft app. A session that is not known is taken to be in use.
+    fn is_saved(&self, held: Option<&Secret>) -> bool {
+        held.is_some_and(|held| self.session.as_ref().is_none_or(|session| session == held))
     }
 }
 
@@ -242,11 +290,18 @@ impl Drop for Job {
     }
 }
 
-/// A reading that runs.
+/// A reading that runs. Dropping it gives it up: it then reads and asks for nothing more.
 struct Reading {
     job: u64,
+    cancel: CancelToken,
     /// The person asked for it.
     asked: bool,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 /// A sign-in, from the press of Sign In until it is saved, stopped or given up. Dropping it gives it up: the request is
@@ -296,12 +351,18 @@ fn next_left(left: &LeftOpen) -> Option<(SignInProblem, StillOpen)> {
 struct SigningOut {
     dialog: DialogId,
     job: Option<u64>,
+    /// The account the page showed when the dialog opened.
+    shown: Option<String>,
+    /// The sign-in a try before this one was about.
+    tried: Option<SavedSignIn>,
 }
 
 /// The window's account state.
 pub struct Runtime {
     /// `None` until the first reading.
     account: Option<Account>,
+    /// The identifier of the account in `account`, or of the last one there.
+    shown: Option<String>,
     notices: AccountNotices,
     updates: (Sender<Update>, Receiver<Update>),
     last_job: u64,
@@ -324,8 +385,8 @@ pub struct Runtime {
     /// Sessions ArtCraft still accepts, and whether the person was told since the last one came.
     left_open: Vec<(SignInProblem, StillOpen)>,
     left_open_told: bool,
-    /// A session the store may have lost ([`News::Displaced`]).
-    displaced: Option<Displaced>,
+    /// Sessions the store may have lost ([`News::Displaced`]).
+    displaced: Vec<Displaced>,
     /// The shared list could not be read, and no account is known from before.
     unread: bool,
     ending: Option<Ending>,
@@ -341,6 +402,7 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             account: None,
+            shown: None,
             notices: AccountNotices::default(),
             updates: channel(),
             last_job: 0,
@@ -356,7 +418,7 @@ impl Default for Runtime {
             sign_out: None,
             left_open: Vec::new(),
             left_open_told: true,
-            displaced: None,
+            displaced: Vec::new(),
             unread: false,
             ending: None,
             copied: None,
@@ -423,8 +485,9 @@ fn remember(app: &mut VectorcraftApp, mark: String) {
     }
 }
 
-/// Reads whose sign-in this computer holds and its balance. The service is asked only when somebody is signed in.
-fn read(host: &ArtCraftHost, failed_before: bool, report: &Reporter) -> Found {
+/// Reads whose sign-in this computer holds and its balance. The service is asked only when somebody is signed in. Once
+/// `cancel` is set, nothing more is read or asked, and nobody takes the answer.
+fn read(host: &ArtCraftHost, failed_before: bool, cancel: &CancelToken, report: &Reporter) -> Found {
     let (id, name) = match host.store.listed() {
         Ok(Some(listed)) => listed,
         Ok(None) => return Found::Nobody(SignedOut::ByChoice),
@@ -432,19 +495,29 @@ fn read(host: &ArtCraftHost, failed_before: bool, report: &Reporter) -> Found {
     };
     let Some(who) = Who::new(id, &name) else { return Found::Nobody(SignedOut::NotAccepted) };
     report.send(News::Listed(who.clone()));
-    let session = match Session::load(&*host.store) {
-        Ok(Some(session)) => session,
+    if cancel.is_cancelled() {
+        return Found::Unread;
+    }
+    let saved = match host.store.get() {
+        Ok(Some(saved)) => saved,
         Ok(None) => return Found::Nobody(SignedOut::ByChoice),
         Err(error) if error.kind == ErrorKind::Damaged => return Found::Nobody(SignedOut::NotAccepted),
-        Err(_) => return Found::Locked(who.name),
+        Err(_) => return Found::Locked(who),
     };
+    report.send(News::Held(saved.session.clone()));
+    // Another Craft app can have signed someone else in since the list was read. The balance is this session's.
+    let Some(who) = Who::new(saved.account.id.clone(), &saved.account.username) else { return Found::Nobody(SignedOut::NotAccepted) };
+    let Ok(Some(session)) = Session::load(&FirstRead::giving(&*host.store, saved)) else { return Found::Nobody(SignedOut::NotAccepted) };
+    if cancel.is_cancelled() {
+        return Found::Unread;
+    }
     match host.account.credits(&session) {
         Ok(credits) => return Found::Here(who, Some(credits.total)),
         Err(error) if error.kind == ErrorKind::Auth => return Found::Nobody(SignedOut::Ended),
         Err(_) => {}
     }
     // The service gives a session it can't read a general error, so a second one asks about the session itself.
-    if failed_before {
+    if failed_before && !cancel.is_cancelled() {
         match host.account.check_session(&session) {
             Ok(SessionCheck::SignedOut) => return Found::Nobody(SignedOut::Ended),
             Ok(SessionCheck::NotAccepted) => return Found::Nobody(SignedOut::NotAccepted),
@@ -531,18 +604,18 @@ fn sign_in(host: &ArtCraftHost, cancel: &CancelToken, answers: &Receiver<bool>, 
             return;
         }
     };
-    // Another Craft app may have signed in since this one last read the list.
-    let before = host.store.listed().ok().flatten().map(|(id, _)| mark_of(&id));
-    match unconfirmed.confirm(&*host.store) {
+    // The save reads the session it replaces first.
+    let store = FirstRead::watching(&*host.store);
+    match unconfirmed.confirm(&store) {
         Ok(confirmed) => {
-            report.send(News::Saved(who));
+            report.send(News::Saved(who, store.session()));
             if let Some(open) = confirmed.replaced {
                 report.send(News::LeftOpen(SignInProblem::OldAccountNotEnded, open));
             }
         }
         Err(SaveFailed { still_open, not_restored, .. }) => {
             if let Some(open) = not_restored.and_then(|lost| lost.earlier) {
-                report.send(News::Displaced(Displaced { of: before, open }));
+                report.send(News::Displaced(Displaced { session: store.session(), open }));
             }
             report.send(News::NotSaved);
             if let Some(open) = still_open {
@@ -552,31 +625,43 @@ fn sign_in(host: &ArtCraftHost, cancel: &CancelToken, answers: &Receiver<bool>, 
     }
 }
 
-/// Signs out: on ArtCraft and here, or with `here_only` on this computer alone.
-fn sign_out(host: &ArtCraftHost, here_only: bool) -> News {
+/// Signs out: on ArtCraft and here, or with `here_only` on this computer alone. Signs out the sign-in of an earlier try,
+/// `tried`, or the one of the account `shown` on the page, and leaves any other that another Craft app saved since.
+fn sign_out(host: &ArtCraftHost, here_only: bool, shown: Option<&str>, tried: Option<SavedSignIn>) -> News {
     let store = &*host.store;
-    let failed = if here_only {
-        match Session::load(store) {
-            Ok(Some(session)) => ArtCraftAccount::forget(&session, store).err(),
-            Ok(None) => None,
-            Err(error) => Some(error),
+    let (failed, tried) = match store.get() {
+        Ok(None) => return News::SignedOut,
+        Ok(Some(saved)) => {
+            let same = match &tried {
+                Some(tried) => tried.session == saved.session,
+                None => shown.is_none_or(|shown| shown == saved.account.id),
+            };
+            if !same {
+                return News::Replaced;
+            }
+            let this = FirstRead::giving(store, saved.clone());
+            let failed = if here_only {
+                let removed = Session::load(&this).and_then(|session| session.map_or(Ok(()), |session| ArtCraftAccount::forget(&session, store)));
+                removed.err().map(|error| (error, false))
+            } else {
+                // Without an ended session, an error of the store itself is still one of this computer.
+                host.account.sign_out(&this).err().map(|failed| {
+                    let unreachable = !failed.ended && !matches!(failed.error.kind, ErrorKind::Storage | ErrorKind::Damaged);
+                    (failed.error, unreachable)
+                })
+            };
+            (failed, Some(saved))
         }
-        .map(|error| (error, false))
-    } else {
-        // Without an ended session, an error of the store itself is still one of this computer.
-        host.account.sign_out(store).err().map(|failed| {
-            let unreachable = !failed.ended && !matches!(failed.error.kind, ErrorKind::Storage | ErrorKind::Damaged);
-            (failed.error, unreachable)
-        })
+        Err(error) => (Some((error, false)), tried),
     };
     match failed {
         None => News::SignedOut,
         // A damaged sign-in has no session to end, so removing it is all there is to do.
         Some((error, _)) if error.kind == ErrorKind::Damaged => match ArtCraftAccount::forget_unreadable(&error, store) {
             Ok(()) => News::SignedOut,
-            Err(_) => News::NotSignedOut { unreachable: false },
+            Err(_) => News::NotSignedOut { unreachable: false, tried },
         },
-        Some((_, unreachable)) => News::NotSignedOut { unreachable },
+        Some((_, unreachable)) => News::NotSignedOut { unreachable, tried },
     }
 }
 
@@ -588,11 +673,13 @@ fn start_reading(app: &mut VectorcraftApp, ctx: &Context, asked: bool) {
         return;
     }
     let failed_before = runtime.failures > 0;
+    let cancel = CancelToken::new();
+    let stop = cancel.clone();
     let job = runtime.start(ctx, move |report| {
-        let found = read(&host, failed_before, report);
+        let found = read(&host, failed_before, &stop, report);
         report.send(News::Read(found));
     });
-    runtime.read = Some(Reading { job, asked });
+    runtime.read = Some(Reading { job, cancel, asked });
     runtime.unread = false;
     runtime.read_at = Some(ctx.input(|input| input.time));
     if let Some(Account::SignedIn(signed_in)) = &mut runtime.account {
@@ -609,22 +696,10 @@ fn read_anew(app: &mut VectorcraftApp, ctx: &Context) {
 
 /// Shows what the reading `asked` for found.
 fn show_found(app: &mut VectorcraftApp, found: Found, asked: bool) {
-    let saved = match &found {
-        Found::Nobody(_) => Some(None),
-        Found::Here(who, _) => Some(Some(who.mark())),
-        // Not known yet: a later reading tells.
-        Found::Unread | Found::Locked(_) => None,
-    };
-    let runtime = &mut app.artcraft_account;
-    if let Some(saved) = saved
-        && let Some(displaced) = runtime.displaced.take()
-        && !displaced.is_saved(saved.as_deref())
-    {
-        runtime.left_open.push((SignInProblem::OldAccountNotEnded, displaced.open));
-        runtime.left_open_told = false;
-    }
     match found {
         Found::Nobody(why) => {
+            // A session that was there and has ended came as [`News::Held`] before.
+            sort_displaced(&mut app.artcraft_account, None);
             // An account this app knew is gone from the list: another Craft app signed out.
             let gone = why == SignedOut::ByChoice && !app.ui.artcraft.known.is_empty();
             if gone {
@@ -639,12 +714,13 @@ fn show_found(app: &mut VectorcraftApp, found: Found, asked: bool) {
             runtime.account = Some(Account::SignedOut(if gone { SignedOut::Ended } else { why }));
         }
         Found::Unread => no_answer(app),
-        Found::Locked(name) => {
+        Found::Locked(who) => {
             let runtime = &mut app.artcraft_account;
             if asked && matches!(runtime.account, Some(Account::Locked(_))) {
                 runtime.notices.still_locked();
             }
-            runtime.account = Some(Account::Locked(name));
+            runtime.shown = Some(who.id);
+            runtime.account = Some(Account::Locked(who.name));
         }
         Found::Here(who, credits) => {
             let mark = who.mark();
@@ -656,7 +732,18 @@ fn show_found(app: &mut VectorcraftApp, found: Found, asked: bool) {
             runtime.failures = if credits.is_some() { 0 } else { runtime.failures.saturating_add(1) };
             let balance = runtime.balance(&who.id, credits);
             let from_other_app = runtime.from_other_app.as_ref() == Some(&who.id);
+            runtime.shown = Some(who.id);
             runtime.account = Some(Account::SignedIn(SignedIn::new(who.name, balance).from_other_app(from_other_app)));
+        }
+    }
+}
+
+/// The store holds the session `held`, or none: a displaced session that is not that one is still open.
+fn sort_displaced(runtime: &mut Runtime, held: Option<&Secret>) {
+    for displaced in std::mem::take(&mut runtime.displaced) {
+        if !displaced.is_saved(held) {
+            runtime.left_open.push((SignInProblem::OldAccountNotEnded, displaced.open));
+            runtime.left_open_told = false;
         }
     }
 }
@@ -768,7 +855,13 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
         News::Listed(who) => {
             let runtime = &mut app.artcraft_account;
             if reading.is_some() && matches!(runtime.account, None | Some(Account::SignedOut(SignedOut::ByChoice))) {
+                runtime.shown = Some(who.id);
                 runtime.account = Some(Account::SignedIn(SignedIn::new(who.name, Balance::Loading)));
+            }
+        }
+        News::Held(held) => {
+            if reading.is_some() {
+                sort_displaced(&mut app.artcraft_account, Some(&held));
             }
         }
         News::Read(found) => {
@@ -798,19 +891,22 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
         }
         News::Stopped(problem) => stop(app, nested, job, problem),
         News::Approved(name) => ask_identity(app, nested, ctx, job, name),
-        News::Saved(who) => {
+        News::Saved(who, replaced) => {
             remember(app, who.mark());
             let runtime = &mut app.artcraft_account;
+            // The store had not lost this one after all.
+            runtime.displaced.retain(|displaced| !displaced.is_saved(replaced.as_ref()));
             if runtime.sign_in_of(job).is_some() {
                 runtime.sign_in = None;
             }
             runtime.from_other_app = None;
+            runtime.shown = Some(who.id);
             // Turned off while it was being saved: the page reads it when ArtCraft is on again.
             runtime.account = app.ui.artcraft.on.then(|| Account::SignedIn(SignedIn::new(who.name, Balance::Loading)));
             read_anew(app, ctx);
         }
         News::NotSaved => not_saved(app, nested, ctx, job),
-        News::Displaced(displaced) => app.artcraft_account.displaced = Some(displaced),
+        News::Displaced(displaced) => app.artcraft_account.displaced.push(displaced),
         News::LeftOpen(problem, open) => {
             app.artcraft_account.left_open.push((problem, open));
             // The dialog that tries again says how it went once its job is over.
@@ -837,12 +933,24 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
                 None => app.status(tl!("Signed out of ArtCraft.")),
             }
         }
-        News::NotSignedOut { unreachable } => match (sign_out_dialog(app, nested, job), unreachable) {
-            (Some(dialog), true) => dialog.unreachable(),
-            (Some(dialog), false) => dialog.not_removed(),
-            (None, true) => app.status(tl!("Couldn't sign out: ArtCraft could not be reached.")),
-            (None, false) => app.status(tl!("Couldn't sign out: this computer could not remove the sign-in.")),
-        },
+        News::Replaced => {
+            if let Some(dialog) = sign_out_dialog(app, nested, job) {
+                dialog.finish();
+            }
+            app.status(tl!("Nobody was signed out: another Craft app changed the sign-in. Check the account and try again."));
+            read_anew(app, ctx);
+        }
+        News::NotSignedOut { unreachable, tried } => {
+            if let Some(out) = app.artcraft_account.sign_out.as_mut().filter(|out| out.job == Some(job)) {
+                out.tried = tried;
+            }
+            match (sign_out_dialog(app, nested, job), unreachable) {
+                (Some(dialog), true) => dialog.unreachable(),
+                (Some(dialog), false) => dialog.not_removed(),
+                (None, true) => app.status(tl!("Couldn't sign out: ArtCraft could not be reached.")),
+                (None, false) => app.status(tl!("Couldn't sign out: this computer could not remove the sign-in.")),
+            }
+        }
         News::Over => {
             app.artcraft_account.finishing.remove(&job);
             // What follows is for a job that ended without its answer: its thread did not start, or it panicked.
@@ -1045,12 +1153,13 @@ pub(crate) fn answers(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &C
             }
         }
     }
-    if let Some(dialog) = runtime.sign_out.as_ref().filter(|out| out.job.is_none()).map(|out| out.dialog)
-        && let Some(request) = nested.get_mut_by_id::<SignOutDialog>(dialog).and_then(SignOutDialog::take_request)
+    if let Some(out) = runtime.sign_out.as_ref().filter(|out| out.job.is_none())
+        && let Some(request) = nested.get_mut_by_id::<SignOutDialog>(out.dialog).and_then(SignOutDialog::take_request)
     {
         // This app keeps no descriptions or picture list, so there is nothing to forget besides the sign-in.
         let here_only = matches!(request, SignOutRequest::RemoveHere { .. });
-        let job = runtime.start(ctx, move |report| report.send(sign_out(&host, here_only)));
+        let (shown, tried) = (out.shown.clone(), out.tried.clone());
+        let job = runtime.start(ctx, move |report| report.send(sign_out(&host, here_only, shown.as_deref(), tried)));
         runtime.finishing.insert(job);
         if let Some(out) = &mut runtime.sign_out {
             out.job = Some(job);
@@ -1103,8 +1212,10 @@ fn sign_in_answers(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Cont
             let Some(dialog) = nested.get_mut_by_id::<SignInDialog>(id) else { return };
             // The dialog also stops by itself, when it has counted down to the end before the job has.
             if matches!(dialog.current(), SignInStage::Stopped(_)) {
-                dialog.set_stage(SignInStage::Opening);
-                run_sign_in(app, ctx, host, id);
+                if !earlier_first(app, id, dialog) {
+                    dialog.set_stage(SignInStage::Opening);
+                    run_sign_in(app, ctx, host, id);
+                }
             } else {
                 // The browser did not open.
                 open_page_again(app, ctx);
@@ -1113,6 +1224,25 @@ fn sign_in_answers(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Cont
         SignInRequest::Help => app.open_url(Address::Help.address()),
         _ => {}
     }
+}
+
+/// Whether a session the stopped sign-in in `dialog` left behind comes before a new sign-in. The dialog then offers to
+/// end it, once: a person who was told of it already can sign in again without that. While a reading finds out whether
+/// the store lost a session, the person has to wait. When the reading could not tell, the new sign-in goes on: it says
+/// itself when the store can't be used, and a later reading tells.
+fn earlier_first(app: &mut VectorcraftApp, id: DialogId, dialog: &mut SignInDialog) -> bool {
+    let runtime = &mut app.artcraft_account;
+    if !runtime.displaced.is_empty() && runtime.read.is_some() {
+        dialog.set_stage(dialog.current().clone());
+        app.status(tl!("Still checking your earlier ArtCraft sign-in. Try again in a moment."));
+        return true;
+    }
+    let Some(&(problem, _)) = runtime.left_open.first().filter(|_| !runtime.left_open_told) else { return false };
+    runtime.left_open_told = true;
+    runtime.sign_in = None;
+    runtime.ending = Some(Ending { dialog: id, job: None, left: LeftOpen::default(), done: false });
+    dialog.set_stage(SignInStage::Stopped(problem));
+    true
 }
 
 /// Draws the page. Returns the page the person asked to go to.
@@ -1163,7 +1293,8 @@ fn act(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Context, install
         AccountAction::SignOut => {
             if app.artcraft_account.sign_out.is_none() {
                 let dialog = nested.open(SignOutDialog::new(crate::os_window::name(), installation));
-                app.artcraft_account.sign_out = Some(SigningOut { dialog, job: None });
+                let shown = app.artcraft_account.shown.clone();
+                app.artcraft_account.sign_out = Some(SigningOut { dialog, job: None, shown, tried: None });
             }
         }
         AccountAction::Refresh | AccountAction::TryAgain => start_reading(app, ctx, true),
@@ -1245,7 +1376,7 @@ impl VectorcraftApp {
                 News::Over => {
                     runtime.finishing.remove(&update.job);
                 }
-                News::Saved(who) => known = Some(who.mark()),
+                News::Saved(who, _) => known = Some(who.mark()),
                 News::SignedOut => known = Some(String::new()),
                 _ => {}
             }
