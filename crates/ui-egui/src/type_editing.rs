@@ -336,14 +336,25 @@ pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'sta
         let same = |key: &str| key.contains(' ') && CommandRef::parse_key(key).is_some_and(|command| command.key_text() == id);
         overrides.iter().find(|(key, _)| same(key)).map(|(_, texts)| texts)
     };
+    // A set can name the app command's own scope (`Application: Alt+K`); the Type tool's command has another.
+    let without_app = |binding: Binding| match &binding.scope {
+        Some(scope) if scope.is_app() => Binding::new(binding.trigger),
+        _ => binding,
+    };
     let platform = crate::keymap::platform();
     let own = own_keys(overrides);
+    // A default in a scope makes the keymap know that scope, so a binding in an unknown one stays out of the defaults.
+    let given = |texts: &[String]| -> Vec<Binding> {
+        texts.iter().filter_map(|text| Binding::parse(text).ok()).filter(crate::keymap::in_known_scope).map(without_app).collect()
+    };
+    let defaults = |id: &str| defs.iter().find(|def| def.command.key_text() == id).map(|def| def.defaults.clone()).unwrap_or_default();
     APP_COMMANDS
         .iter()
         .map(|(command, id)| {
-            let mut keys: Vec<Binding> = match overrides.get(id).or_else(|| respelled(id)) {
-                Some(texts) => texts.iter().filter_map(|text| Binding::parse(text).ok()).collect(),
-                None => defs.iter().find(|def| def.command.key_text() == *id).map(|def| def.defaults.clone()).unwrap_or_default(),
+            // The keymap keeps a command's defaults when it can use none of its entry's texts, and an empty entry clears them.
+            let mut keys = match overrides.get(id).or_else(|| respelled(id)) {
+                Some(texts) => Some(given(texts)).filter(|keys| !keys.is_empty() || texts.is_empty()).unwrap_or_else(|| defaults(id)),
+                None => defaults(id),
             };
             keys.retain(|binding| !own.contains(&binding.trigger.effective(platform)));
             (command.id(), keys)
@@ -359,15 +370,15 @@ pub(crate) fn own_keys(overrides: &Overrides) -> HashSet<Trigger> {
     let while_typing = |binding: &Binding| binding.scope.as_ref().is_none_or(|scope| scope.as_str() == TYPE_EDITOR_SCOPE.name());
     let (defs, no_default) = (TypeEditorCommand::defs().unwrap_or_default(), TypeEditorCommand::no_default_on());
     let mut own = HashSet::new();
-    for (key, texts) in overrides.iter().filter(|(key, _)| key.starts_with(TYPE_EDITOR_SCOPE.name())) {
-        let Some(command) = CommandRef::parse_key(key).filter(|command| copied_command(command).is_none()) else { continue };
+    let is_own = |command: &CommandRef| command.id.starts_with(TYPE_EDITOR_SCOPE.name()) && copied_command(command).is_none();
+    for (command, texts) in crate::keymap::read_entries(overrides).filter(|(command, _)| is_own(command)) {
         let Some(def) = defs.iter().find(|def| def.command.key() == command.key()) else { continue };
         let has_defaults = !no_default.contains(&(def.command.id.as_str(), platform));
         let is_default = |trigger: &Trigger| has_defaults && def.defaults.iter().any(|default| default.trigger.effective(platform) == *trigger);
         let bindings = texts.iter().filter_map(|text| Binding::parse(text).ok()).filter(|binding| !binding.trigger.is_hold());
-        let given: Vec<Trigger> = bindings.filter(while_typing).map(|binding| binding.trigger.effective(platform)).collect();
+        let given: HashSet<Trigger> = bindings.filter(while_typing).map(|binding| binding.trigger.effective(platform)).collect();
         // An entry of several shortcuts lists the defaults the command kept too, which the user did not choose over an app
-        // command. The only shortcut of an entry is the user's choice.
+        // command. The only shortcut of an entry, also when the entry lists it twice, is the user's choice.
         let only = given.len() == 1;
         own.extend(given.into_iter().filter(|trigger| only || !is_default(trigger)));
     }
