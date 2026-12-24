@@ -129,6 +129,15 @@ fn fonts_only_named_say_where_their_underline_is() {
     assert_eq!(super::tests::all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count(), 1);
 }
 
+/// The names a `FontInfo` copies count against the memory limit.
+#[test]
+fn font_infos_of_long_names_use_up_the_memory_budget() {
+    let r = super::tests::read(
+        "0 0 10 10 rectfill /s 1000000 string def 0 1 999999 { s exch 65 put } for /n s cvn def { n findfont pop n undefinefont } loop",
+    );
+    assert!(r.warnings.iter().any(|w| w.contains("uses too much memory")), "{:?}", r.warnings);
+}
+
 /// Type a PostScript program sets is drawn in the installed face of exactly the font's PostScript
 /// name, as type from a text document is: not another family spelled alike but for case and
 /// punctuation, nor a face whose name differs only in case and loads first.
