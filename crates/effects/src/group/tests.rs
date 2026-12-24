@@ -218,7 +218,9 @@ fn trim_merge_and_crop_remove_the_strokes_of_type() {
             (strokes + black, filled)
         };
         let (strokes, filled) = painted("pathfinder.divide");
-        assert!(strokes > 0 && filled, "{what}: Divide keeps them: {strokes}");
+        assert!(strokes > 0, "{what}: Divide keeps them");
+        // The stroke of the type object is a shape without a fill over the characters, so Divide paints every face with it.
+        assert_eq!(filled, what != "stroked as an object", "{what}: Divide");
         for effect in ["pathfinder.trim", "pathfinder.merge", "pathfinder.crop"] {
             assert_eq!(painted(effect), (0, true), "{what}, {effect}");
         }
@@ -362,7 +364,12 @@ fn crop_crops_to_a_stroked_frame_without_letters() {
 fn crop_crops_to_the_top_one_of_two_symbol_instances() {
     let red = Color::rgb(1.0, 0.0, 0.0);
     let art = (*sq(21, 0.0, Color::BLACK)).clone();
-    let hook = move |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. }).then(|| art.clone());
+    let hook = move |n: &Node| {
+        let NodeKind::SymbolInstance { xf, .. } = &n.kind else { return None };
+        let mut placed = art.clone();
+        placed.transform(*xf, false);
+        Some(placed)
+    };
     let instance = |id: u64, x: f64| {
         let xf = craft_geom::Affine::translate((x, 0.0));
         Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "s".into(), xf }))
