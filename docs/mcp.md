@@ -8462,9 +8462,10 @@ already walks Image Trace. Short agent entry points:
   into another document, a symbol library whose symbols hold such an instance, and an `.ai` file opened in another app
   show the replacement through an ordinary symbol of its own. In three cases an instance looks the same but is no longer
   linked, so later edits of the dynamic symbol do not reach it: when an `.ai` file opened here had an empty path before
-  the replaced instance in the symbol's art, when such a file draws the replacement at another place or size than its
-  record of the replacement gives, and when the last changed instance is cut, the objects of the dynamic
-  symbol's art change order or place, and the instance is pasted back.
+  the replaced instance in the symbol's art, or an empty path anywhere directly in that art when the instance is its
+  only other object, when such a file draws the replacement at another place or size than its record of the
+  replacement gives, and when the last changed instance is cut, the objects of the dynamic symbol's art change order
+  or place, and the instance is pasted back.
   `symbol.instance.reset {ids?|id?}` drops the selected instances' changes and brings their nested symbols back (the
   Properties panel's Reset). Without `ids` or `id` it is refused while an object of an instance's art is selected, as a
   nested instance selected with Direct Selection still is after `symbol.replace`: select the whole instance first, or

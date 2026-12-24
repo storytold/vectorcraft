@@ -137,7 +137,13 @@ impl Document {
                 // [`Self::art_with_swaps`] leaves an instance of the new symbol as it is.
                 let [sx, sy] = if own == copy { [1.0, 1.0] } else { swap.scale };
                 let moved = (*xf * Affine::scale_non_uniform(sx, sy)).as_coeffs();
-                moved.iter().zip(placed.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6)
+                let [a, b, c, d, ..] = moved;
+                // An `.ai` file keeps ten decimals of `xf`, and the scale multiplies what they leave
+                // out. A share of the axis's length bounds that for an instance scaled to almost nothing.
+                let axis = |scale: f64, length: f64| 1e-6 + (1e-10 * scale.abs()).min(1e-4 * length);
+                let (across, down) = (axis(sx, a.hypot(b)), axis(sy, c.hypot(d)));
+                let tolerances = [across, across, down, down, 1e-6, 1e-6];
+                moved.iter().zip(placed.as_coeffs()).zip(tolerances).all(|((m, p), tolerance)| (m - p).abs() < tolerance)
             }
             _ => false,
         };
@@ -346,6 +352,25 @@ mod tests {
         }
         d.symbols[0].art = Arc::new(turned);
         assert!(!d.variant_paths_hold(&art, &v), "another Dot, elsewhere");
+    }
+
+    /// A much larger replacement of a tiny nested instance holds when both matrices are rounded to ten
+    /// decimals, as an `.ai` file keeps them, and not where the instance has another size.
+    #[test]
+    fn a_replacement_scaled_up_holds_after_its_matrices_are_rounded() {
+        let mut d = doc();
+        let rounded = |v: f64| (v * 1e10).round() / 1e10;
+        let placed = |symbol: &str, scale: f64| {
+            let art = NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::scale(scale) };
+            Arc::new(Node::group(NodeId(1), vec![Arc::new(Node::new(NodeId(2), art))]))
+        };
+        let (own, ratio) = (0.000_012_345_678_912_3, 100_000.0);
+        let v = SymbolVariant { of: "Card".into(), swaps: vec![SymbolSwap { path: vec![0], symbol: "Star".into(), scale: [ratio, ratio] }] };
+        let art = placed("Star", rounded(own * ratio));
+        d.symbols[0].art = placed("Dot", rounded(own));
+        assert!(d.variant_paths_hold(&art, &v));
+        d.symbols[0].art = placed("Dot", rounded(own * 1.001));
+        assert!(!d.variant_paths_hold(&art, &v), "another size");
     }
 
     /// Thousands of replacements in one group are compared in one pass over it, and two of the same
