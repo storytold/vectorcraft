@@ -285,10 +285,17 @@ fn reaches_past(piece: &Slice, by: f64) -> bool {
 }
 
 /// The part of `g` from `from` to `to`, its ends and midpoints linked as [`one_color`] links a color.
+/// Where `g` has an unlinked stop, as at a step from a linked color to one that isn't, the part's
+/// stays unlinked.
 fn linked_span(g: &Gradient, from: f32, to: f32) -> Gradient {
     let mut part = g.span_in_inks(from, to);
+    let unlinked = |t: f32| g.stops.iter().any(|s| s.swatch.is_none() && (s.offset - t).abs() < 1e-5);
     for s in part.stops.iter_mut().filter(|s| s.swatch.is_none()) {
-        if let (Paint::Solid { color, swatch: Some(name), tint }, _) = one_color(g, from + (to - from) * s.offset) {
+        let at = from + (to - from) * s.offset;
+        if unlinked(at) {
+            continue;
+        }
+        if let (Paint::Solid { color, swatch: Some(name), tint }, _) = one_color(g, at) {
             (s.color, s.swatch, s.tint) = (color, Some(name), tint);
         }
     }
@@ -359,6 +366,17 @@ mod tests {
         assert_eq!(stops, [2, 3], "the half before the bend and the half with the midpoint");
         assert_eq!(shown, 5 + of_one_color);
         assert!(nodes(shown).is_some() && nodes(shown - 1).is_none());
+    }
+
+    /// At a step from a color linked to a swatch to one that isn't, a part of the gradient keeps
+    /// both colors.
+    #[test]
+    fn a_part_with_a_step_out_of_a_linked_color_keeps_the_step() {
+        let red = |t| GradientStop { swatch: Some("Red Ink".into()), ..GradientStop::new(t, RED) };
+        let g = Gradient::new(GradientKind::Linear, vec![red(0.0), red(0.3), GradientStop::new(0.3, BLUE), GradientStop::new(1.0, BLUE)]);
+        let part = linked_span(&g, 0.0, 0.6);
+        let stops: Vec<(Color, Option<&str>)> = part.stops.iter().map(|s| (s.color, s.swatch.as_deref())).collect();
+        assert_eq!(stops, [(RED, Some("Red Ink")), (RED, Some("Red Ink")), (BLUE, None), (BLUE, None)]);
     }
 
     /// The mesh patches and piece stops of an opacity mask's art are free again when the mask is

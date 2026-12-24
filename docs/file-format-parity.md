@@ -293,7 +293,9 @@ private editing data. VectorCraft:
   or all the pieces; a freeform gradient also on a large canvas, in art cut to a clipping object, where it overprints, with a
   see-through point in version 14 files, and past 262,144 mesh patches in the file; and a gradient along or across a
   stroke of more than 4,096 pieces (256 in art cut to a clipping object) or whose pieces show more than 65,536 stops in all or, beside
-  a bend, more than 256 in one piece, and past 1,048,576 such stops in the file. Gradients
+  a bend, more than 256 in one piece, and past 1,048,576 such stops in the file. Where a
+  stroke with a see-through gradient crosses itself, its pieces are drawn over each other, so the crossing is more opaque
+  than on the canvas. Gradients
   that dither are written without dither's noise, Perceptual gradients and gradients mixed around the hue wheel as
   classic gradients of the stops on their curve in process colors (at most 256), and gradient stops linked to global process colors as their colors, each with a warning. The opacity
   and blending mode of single fills and strokes, opacity masks on layers, the placement of pattern swatches that
