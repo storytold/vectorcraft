@@ -1,4 +1,5 @@
 use craft::font_catalog::{FaceInfo, Match, Source};
+use craft::font_instructions::FaceOutlines;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::MetadataProvider;
@@ -867,9 +868,10 @@ impl FontDb {
     /// would otherwise push out the outlines the canvas keeps there.
     pub fn outline_uncached(&self, face: &FontFace, gid: u32) -> BezPath {
         let mut pen = FlipPen(BezPath::new());
-        if let Ok(font) = craft::font_catalog::FontOutline::from_bytes(face.data(), face.index(), face.variations()) {
-            // As before, keep the prefix emitted before a malformed glyph reports an error.
-            let _ = font.draw_to(gid, &mut pen);
+        if let Some(font) = face.skrifa() {
+            let programs = face.programs.get_or_init(|| FaceOutlines::new(font.clone(), face.location.clone()).programs().clone());
+            // Keep the prefix emitted before a malformed glyph reports an error.
+            let _ = FaceOutlines::with_programs(font, face.location.clone(), programs.clone()).draw(super::GlyphId::new(gid), &mut pen);
         }
         // An outline past MAX_OUTLINE_ELEMENTS comes back empty.
         pen.finish()
@@ -991,7 +993,9 @@ impl FontDb {
             return None;
         }
         let (i, spec) = super::scan::enumerate_faces(&blob.bytes).into_iter().next()?;
-        let face = Arc::new(super::build::make_face(super::face::FontBytes::Owned(blob.bytes.clone()), i, spec, None)?);
+        let mut face = super::build::make_face(super::face::FontBytes::Owned(blob.bytes.clone()), i, spec, None)?;
+        face.programs = craft::font_instructions::FontPrograms::default().into();
+        let face = Arc::new(face);
         faces.by_id.insert(face.id, Arc::downgrade(&face));
         faces.by_blob.insert(allocation, Arc::downgrade(&face));
         faces.by_key.entry(key).or_default().push(Arc::downgrade(&face));
@@ -1305,9 +1309,9 @@ mod shared_outline_tests {
             .draw(DrawSettings::unhinted(Size::unscaled(), skrifa::instance::LocationRef::default()), &mut old);
         assert!(result.is_err());
         assert!(!old.0.elements().is_empty());
-        let shared = craft::font_catalog::FontOutline::from_bytes(&bytes, 0, &[]).unwrap();
+        let shared = FaceOutlines::new(f, skrifa::instance::Location::default());
         let mut streamed = FlipPen(BezPath::new());
-        assert!(shared.draw_to(gid, &mut streamed).is_err());
+        assert!(shared.draw(GlyphId::new(gid), &mut streamed).unwrap().is_err());
         assert_eq!(streamed.0, old.0);
     }
 
@@ -1327,9 +1331,9 @@ mod shared_outline_tests {
             .draw(DrawSettings::unhinted(Size::unscaled(), skrifa::instance::LocationRef::default()), &mut old)
             .unwrap();
         assert!(old.0.elements().len() > 100_000);
-        let shared = craft::font_catalog::FontOutline::from_bytes(&bytes, 0, &[]).unwrap();
+        let shared = FaceOutlines::new(f, skrifa::instance::Location::default());
         let mut streamed = FlipPen(BezPath::new());
-        shared.draw_to(0, &mut streamed).unwrap();
+        shared.draw(GlyphId::new(0), &mut streamed).unwrap().unwrap();
         assert_eq!(streamed.0, old.0);
     }
 }
