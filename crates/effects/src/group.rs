@@ -1025,12 +1025,17 @@ fn closed_member_shapes(doc: Option<&Document>, n: &Node, owner: &Node) -> Optio
 /// Give `n` [`CLOSED_PARTS`] right before its first effect that can close an open subpath, or after
 /// its last effect: the effects before it measure the whole of `n`. When an object in the group or
 /// layer `n` closes one first, or `n` clips, its members get the effect instead, and the effects of `n`
-/// measure all its art, which is there hidden.
+/// measure all its art, which is there hidden. When other effects follow the one that closes it, `n`
+/// becomes what they make of its closed subpaths ([`closed_art`]).
 fn keep_closed_parts(doc: Option<&Document>, n: &mut Node) {
     fn within(n: &Node) -> bool {
         members_close(n) || is_container(n) && (n.clips() || parted_members(n).any(|c| within(c)))
     }
     if !within(n) {
+        if let Some(art) = closed_art(doc, n) {
+            *n = art;
+            return;
+        }
         let effects = &mut n.appearance.effects;
         let at = effects.iter().position(can_close).unwrap_or(effects.len());
         effects.insert(at, vectorcraft_doc::Effect { id: CLOSED_PARTS.into(), params: Value::Null, visible: true });
@@ -1059,6 +1064,36 @@ fn keep_closed_parts(doc: Option<&Document>, n: &mut Node) {
         }
     }
     members.extend(whole.map(Arc::new));
+}
+
+/// What the geometry effects of `n`, a path, group or layer, make of the subpaths that are closed
+/// before the first of them that can close an open one, as a group of paths: the effects after that one
+/// measure all of `n` ([`closed_shapes`]). `None` when no geometry effect follows it, and for an object
+/// whose effects are not applied to its outline alone.
+fn closed_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let mut fx = n.appearance.effects.iter().filter(|e| e.visible && crate::is_geometry(&e.id)).skip_while(|e| !can_close(e));
+    if fx.nth(1).is_none() || n.appearance.items.iter().any(|i| paints(i) && crate::has_geometry(i.effects())) {
+        return None;
+    }
+    let mut m = if is_container(n) {
+        if crate::has_solid(n) || crate::has_revolve(n) || crate::reshape::copied_container_raster_at(n).is_some() {
+            return None;
+        }
+        n.clone()
+    } else {
+        if n.is_clipping_path() || !crate::reshape::has_own_effects_art(n) || crate::reshape::copied_raster_at(n).is_some() {
+            return None;
+        }
+        let mut leaf = n.clone();
+        leaf.appearance.effects.clear();
+        leaf.visible = true;
+        Node::group(n.id, vec![Arc::new(leaf)])
+    };
+    members_as_drawn(doc, &mut m);
+    let shapes = closed_shapes(doc, n, m).into_iter().filter(|(path, _)| !path.is_empty());
+    let mut art = Node::group(n.id, shapes.map(|(path, rule)| Arc::new(shape_node(n.id, path, rule, Appearance::default()))).collect());
+    art.visible = n.visible;
+    Some(art)
 }
 
 /// The members of a container that [`take_held_guides`] visits, by index, each with the same for

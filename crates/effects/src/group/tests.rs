@@ -3818,6 +3818,46 @@ fn a_groups_fill_follows_the_closed_subpath_of_a_member_with_an_open_one() {
     }
 }
 
+/// The effects of a member that follow one closing its open subpaths measure the whole member, so the
+/// fill of its group is on the closed subpath where the member draws it.
+#[test]
+fn a_groups_fill_follows_a_member_whose_own_effects_close_and_turn_it() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let corner = craft_geom::SubPath::polyline(&[Point::new(60.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 20.0)], false);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)).subpaths[0].clone();
+    let path = Node::path(NodeId(1), PathData::new(vec![square, corner]), Appearance::default());
+    let close_and_turn = |n: Node| {
+        let n = with_effect(n, effect("addon.path.close", serde_json::json!({})));
+        with_effect(n, effect("distort.transform", serde_json::json!({"rotate": 180})))
+    };
+    let members = [("a path", close_and_turn(path.clone())), ("a group", close_and_turn(Node::group(NodeId(3), vec![Arc::new(path)])))];
+    for (what, member) in members {
+        let turned = effect("distort.transform", serde_json::json!({"moveH": 1}));
+        let mut g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), turned);
+        g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+        for (on, expected) in [(false, (1.0, 81.0)), (true, (61.0, 81.0))] {
+            let mut d = Document::new(200.0, 200.0);
+            d.setup.dont_fill_open_paths = on;
+            let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&g)).unwrap();
+            let mut filled: Option<Rect> = None;
+            drawn.walk(&mut |n| {
+                if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red)
+                    && let Some(b) = n.geometric_bounds()
+                {
+                    filled = Some(filled.map_or(b, |f| f.union(b)));
+                }
+            });
+            let b = filled.unwrap_or_else(|| panic!("{what}, setting {on}: the square is filled"));
+            assert!(
+                (b.x0 - expected.0).abs() < 1e-6 && (b.x1 - expected.1).abs() < 1e-6,
+                "{what}, setting {on}: the fill is from {} to {}, not {expected:?}",
+                b.x0,
+                b.x1
+            );
+        }
+    }
+}
+
 /// A hidden member with open and closed subpaths stays out of the box that the effects of a layer
 /// measure, so the layer's fill is where it is without Don't Fill Open Paths.
 #[test]
