@@ -9768,6 +9768,56 @@ fn a_gaussian_blur_is_scaled_from_the_dictionary_the_document_reads_as_its_raste
 }
 
 #[test]
+fn a_gaussian_blur_is_scaled_from_the_first_raster_settings_the_document_finds() {
+    // GUARDS: with settings in more than one dictionary, or in one the document doesn't look in, the
+    // blur was scaled from settings the document left, or kept its drawn look.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    let key = "%_(AI Auto Rasterize) ,\n";
+    let settings = |ppi: u32| format!("%_/Dictionary :\n%_{ppi} /Int (dpi.) ,\n%_;\n{key}");
+    let without = format!("%_/Dictionary :\n%_0 /Bool (mask) ,\n%_;\n{key}");
+    let held = |entries: &str| format!("%_/Dictionary :\n{entries}%_; (held) ,\n");
+    let deep = |levels: usize| (0..levels).fold(settings(300), |entries, _| held(&entries));
+    let document = |entries: &str| format!("%_/Document :\n{}%_;\n", held(entries));
+    for (data, ppi) in [
+        // The first dictionary with the entry, even when it gives no resolution.
+        (document(&format!("{}{}", held(&without), held(&settings(300)))), 72.0),
+        (document(&format!("{}{}", held(&settings(150)), held(&settings(300)))), 150.0),
+        // A dictionary's own entry goes before those of the dictionaries in it.
+        (document(&format!("{}{}", held(&settings(300)), settings(150))), 150.0),
+        (document(&format!("{}{without}", held(&settings(300)))), 72.0),
+        // An entry without a dictionary isn't one.
+        (document(&format!("%_5 /Int {key}{}", held(&settings(300)))), 300.0),
+        // An `/Array` dictionary's entries are looked in, a `[ … ]` and a value without a key aren't.
+        (document(&format!("%_/Array :\n%_/Dictionary :\n{}%_; ,\n%_; (list) ,\n", settings(300))), 300.0),
+        (document(&format!("%_[\n%_/Dictionary :\n{}%_;\n%_] (list) ,\n", settings(300))), 72.0),
+        (document(&format!("%_/Array :\n%_/Dictionary :\n{}%_;\n%_; (list) ,\n", settings(300))), 72.0),
+        // `--`, `X=` and `X+` leave the entry's dictionary, and another operator takes it.
+        (document(&format!("%_/Dictionary :\n{}%_; -- (list) ,\n", settings(300))), 300.0),
+        (document(&format!("%_/Dictionary :\n{}%_; X= X+ (list) ,\n", settings(300))), 300.0),
+        (document(&format!("%_/Dictionary :\n{}%_; H (list) ,\n", settings(300))), 72.0),
+        // A dictionary in an opacity mask's art isn't the entry's, and one before the art is.
+        (document(&format!("%_/Mask :\n%_X=\n%_/Dictionary :\n{}%_;\n%_X+\n%_(Art) ,\n%_; (mask) ,\n", settings(300))), 72.0),
+        (document(&format!("%_/Mask :\n%_/Dictionary :\n{}%_;\n%_X=\n%_X+\n%_(Art) ,\n%_; (mask) ,\n", settings(300))), 300.0),
+        // An operator in the art takes the one before it.
+        (document(&format!("%_/Mask :\n%_/Dictionary :\n{}%_;\n%_X=\n%_H\n%_X+\n%_(Art) ,\n%_; (mask) ,\n", settings(300))), 72.0),
+        // As deep as the document looks, and one deeper.
+        (document(&deep(7)), 300.0),
+        (document(&deep(8)), 72.0),
+        // A dictionary that isn't the `/Document`.
+        (format!("%_/Dictionary :\n{}%_;\n{}", settings(300), document(&settings(150))), 150.0),
+    ] {
+        let doc = read_ok(&format!("{styles}{data}{square}")).doc;
+        assert_eq!(doc.raster_effects_ppi, ppi, "{data}");
+        let a = art(&doc);
+        let [blur] = a[0].appearance.effects.as_slice() else { panic!("{data}: {a:#?}") };
+        let read = blur.params["radius"].as_f64().unwrap();
+        assert!((read - 4.0 * 72.0 / ppi).abs() < 1e-9, "{data}: {read}");
+    }
+}
+
+#[test]
 fn a_style_gradient_is_not_replaced_by_the_objects_own_of_another_swatch() {
     // GUARDS: an object whose own fill is another gradient than its style's came in with its own one,
     // with no warning, where the file shows the style's.
