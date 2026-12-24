@@ -125,9 +125,15 @@ impl Measure<'_, '_> {
             }
             let previous = self.reach.replace(0.0);
             let mut scale = 1.0_f64;
-            // The steps of a blend can draw brush art that its keys hide.
+            // The steps of a blend can draw brush art that its keys do not: a step takes the brush of
+            // the nearer key, and its opacity and stroke weight lie between those of both keys.
             if let NodeKind::Blend { children, spec } = &n.kind {
-                vectorcraft_doc::blend::blend_steps_from_hidden(children, spec, |step| {
+                let undrawn = |n: &Node| {
+                    let faint =
+                        |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && (s.opacity <= 0.0 || s.width <= 0.0));
+                    !n.visible || n.opacity <= 0.0 || n.appearance.items.iter().any(faint)
+                };
+                vectorcraft_doc::blend::blend_steps_from_undrawn(children, spec, undrawn, |step| {
                     let _ = self.object(&step);
                 });
             }
