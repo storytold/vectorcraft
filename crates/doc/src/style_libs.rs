@@ -393,18 +393,14 @@ fn hand_drawn() -> Vec<GraphicStyle> {
 }
 
 /// Painted and Sketched: one catalog paint or sketch effect over the whole appearance, so it
-/// repaints the fill and the stroke together (watercolor, dry brush, pastels, charcoal and ink).
+/// repaints the fill and the stroke together (sponge, bristles, pastels, charcoal and ink).
 fn painted_sketched() -> Vec<GraphicStyle> {
     vec![
-        style(
-            "Washed Blue",
-            vec![F(fill("#8ab9c9"))],
-            vec![fx("artistic.watercolor", json!({"brushDetail": 8.0, "shadowIntensity": 2.0, "texture": 2.0}))],
-        ),
+        style("Washed Blue", vec![F(fill("#8ab9c9"))], vec![fx("artistic.sponge", json!({"brushSize": 4.0, "definition": 6.0, "smoothness": 5.0}))]),
         style(
             "Bristle Ochre",
-            vec![F(fill("#c4975a")), S(stroke("#76533d", 1.0))],
-            vec![fx("artistic.dryBrush", json!({"brushSize": 4.0, "brushDetail": 7.0, "texture": 2.0}))],
+            vec![F(fill("#c4975a"))],
+            vec![fx("artistic.paintDaubs", json!({"brushSize": 8.0, "sharpness": 7.0, "brushType": "lightRough"}))],
         ),
         style(
             "Pastel Heather",
@@ -829,12 +825,13 @@ mod tests {
         assert_eq!(lib.name, "Painted and Sketched");
         let names: Vec<&str> = lib.styles.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, ["Washed Blue", "Bristle Ochre", "Pastel Heather", "Charcoal Shade", "Ink Contour", "Wet Ink", "Fine Pen"]);
-        let effects: Vec<&str> = lib.styles.iter().flat_map(|g| g.appearance.effects.iter().map(|e| e.id.as_str())).collect();
+        // The effects of each style, in the order of `names`.
+        let effects: Vec<Vec<&str>> = lib.styles.iter().map(|g| g.appearance.effects.iter().map(|e| e.id.as_str()).collect()).collect();
         assert_eq!(
-            effects,
+            effects.iter().map(|e| e.join("+")).collect::<Vec<_>>(),
             [
-                "artistic.watercolor",
-                "artistic.dryBrush",
+                "artistic.sponge",
+                "artistic.paintDaubs",
                 "artistic.roughPastels",
                 "sketch.charcoal",
                 "brushStrokes.inkOutlines",
@@ -842,7 +839,8 @@ mod tests {
                 "sketch.graphicPen"
             ]
         );
-        assert!(lib.styles.iter().all(|g| g.appearance.items.iter().all(|i| i.effects().is_empty())), "no effects on a fill or stroke");
+        let on_items = lib.styles.iter().flat_map(|g| &g.appearance.items).filter(|i| !i.effects().is_empty()).count();
+        assert_eq!(on_items, 0, "no effects on a fill or stroke");
         // No other built-in library holds a style of the same name.
         for b in STYLE_LIBRARIES.iter().filter(|b| b.id != "painted-sketched") {
             let other = builtin_style_library(b.id).unwrap();

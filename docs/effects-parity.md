@@ -97,6 +97,31 @@ Document Raster Effects resolution, and use the generic effect dialog with live 
 defaults are chosen for VectorCraft. Evidence: `crates/effects/src/pixel/artistic.rs`, the
 `artistic_*`, `cutout_*`, `poster_edges_*` and `neon_glow_*` tests in `crates/effects/src/pixel/tests.rs`,
 and `artistic_settings_survive_a_save_and_open` in `crates/engine/src/tests/rasterfilters.rs`.
+
+Dry Brush, Fresco, Paint Daubs and Palette Knife (`artistic.dryBrush`, `artistic.fresco`,
+`artistic.paintDaubs`, `artistic.paletteKnife`) repaint the object in flat patches, with original
+algorithms and ranges and defaults chosen for VectorCraft. They keep coverage and read only pixels the object
+covers. Art below about 6% opacity is too faint to repaint and stays as it is, unless other art lies beside it.
+The tone of a color is its largest channel, so Fresco and Watercolor draw no dark border between white and a
+pure color. Both spread the tones of the whole object, so a zoomed-in view draws them from a raster of all of
+it, as with Cutout. In a CMYK document they leave the tones of the black ink unspread, except in Separations
+Preview, which filters screen colors.
+- Dry Brush (Brush Size 1–10, default 2; Brush Detail 0–10, default 8; Texture 1–3, default 1): small dabs
+  that meet at crisp borders, wider with Brush Size and narrower with Brush Detail. Texture strengthens their
+  colours.
+- Fresco (Brush Size 1–10, default 2; Brush Detail 0–10, default 8; Texture 1–3, default 1): short, coarse
+  dabs on dark plaster. The darkest fifth of the object's tones turns black and the lightest fifth white, and
+  busy areas darken, more with Texture. A tone that fills over four fifths of the object stays.
+- Paint Daubs (Brush Size 1–50, default 8; Sharpness 0–40, default 7; Brush Type): thick dabs in which lighter
+  paint covers darker. The two rough brushes add light or dark bristle marks, the two wide ones paint flatter,
+  wider dabs, which become square as the view is rotated towards the diagonal, and Sparkle adds bright specks
+  on light areas.
+- Palette Knife (Stroke Size 1–50, default 25; Stroke Detail 1–3, default 3; Softness 0–10, default 0): broad
+  patches, each of the commonest tone around it, their hues blended over as wide a window. Less Stroke Detail
+  rounds their outlines and Softness blurs them.
+
+Tests: `pixel::tests_patches::*` and `tests_rasterfilters`.
+
 Smudge Stick (`artistic.smudgeStick`), Sponge (`artistic.sponge`) and Watercolor (`artistic.watercolor`),
 Effect › Artistic, are original visual approximations from the public descriptions in
 [Illustrator's effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html) and the
@@ -106,12 +131,13 @@ object, bounded work per pixel and kept coverage (they paint nothing outside the
 image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not asserted as measured.
 - Smudge Stick (Stroke Length 0–10, Highlight Area 0–20, Intensity 0–10): dark areas smudged along short
   diagonal strokes; light areas smudged with strokes twice as long and lightened towards white.
-- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): the object softened, then lighter and darker
-  blobs of the same hue, their contrast set by Definition, their edges by Smoothness.
-- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): detail simplified by an edge-keeping
-  average whose brush widens as Brush Detail falls, colour saturated and pooled darker where tones change at
-  edges, shadows deepened, a faint paper grain. Edges are found from tone only, so a change of hue at equal
-  brightness is not saturated.
+- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): flat, crisp-edged blobs a little lighter and
+  darker than the object's colours, in the same hue. Definition sets their contrast. A larger Brush Size or
+  Smoothness makes the blobs larger or simpler and keeps less detail.
+- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders,
+  larger as Brush Detail falls, the object's tones spread from black to white. Shadow Intensity turns more of
+  the dark tones black. Texture above 1 draws tide lines beside the edges and brightens the paper there. An
+  object of a single color keeps it.
 
 Tests: `pixel::tests_paint::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
 `tests_labels::effect_menu_lists_the_artistic_filters_*` and the `command_sweep` structured junk.
@@ -137,12 +163,13 @@ object, bounded work per pixel and kept coverage (they paint nothing outside the
 image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not asserted as measured.
 - Smudge Stick (Stroke Length 0–10, Highlight Area 0–20, Intensity 0–10): dark areas smudged along short
   diagonal strokes; light areas smudged with strokes twice as long and lightened towards white.
-- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): the object softened, then lighter and darker
-  blobs of the same hue, their contrast set by Definition, their edges by Smoothness.
-- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): detail simplified by an edge-keeping
-  average whose brush widens as Brush Detail falls, colour saturated and pooled darker where tones change at
-  edges, shadows deepened, a faint paper grain. Edges are found from tone only, so a change of hue at equal
-  brightness is not saturated.
+- Sponge (Brush Size 0–10, Definition 0–25, Smoothness 1–15): flat, crisp-edged blobs a little lighter and
+  darker than the object's colours, in the same hue. Definition sets their contrast. A larger Brush Size or
+  Smoothness makes the blobs larger or simpler and keeps less detail.
+- Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders,
+  larger as Brush Detail falls, the object's tones spread from black to white. Shadow Intensity turns more of
+  the dark tones black. Texture above 1 draws tide lines beside the edges and brightens the paper there. An
+  object of a single color keeps it.
 
 Tests: `pixel::tests_paint::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
 `tests_labels::effect_menu_lists_the_artistic_filters_*` and the `command_sweep` structured junk.

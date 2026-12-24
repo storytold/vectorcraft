@@ -22,6 +22,7 @@ mod distort;
 mod edges;
 mod loaded;
 mod paint;
+mod patches;
 mod pixelate;
 mod plaster;
 mod sharpen;
@@ -117,36 +118,36 @@ pub enum PixelFx {
     /// Artistic › Cutout: flat pieces of colour in `levels` (2..8) steps per channel, their
     /// edges as simple as `simplicity` (0..10) and as faithful as `fidelity` (1..3) say.
     Cutout { levels: f64, simplicity: f64, fidelity: f64 },
-    /// Artistic › Dry Brush: short strokes along the form with darkened edges; `size` (1..10) is the
-    /// brush length, `detail` (0..10) how much detail is kept, `texture` (1..3) the edge and bristle
-    /// contrast.
+    /// Artistic › Dry Brush: small flat dabs with crisp borders; `size` (1..10) is the brush width,
+    /// `detail` (0..10) how much detail is kept, `texture` (1..3) how strong the dabs' colours are.
     DryBrush { size: f64, detail: f64, texture: f64 },
     /// Artistic › Film Grain: monochrome grain in shadows and midtones, a wider bright
     /// highlight area (0..20), and tonal intensity (0..10), preserving coverage.
     FilmGrain { grain: f64, highlight: f64, intensity: f64 },
-    /// Artistic › Fresco: coarse brush dabs on plaster; `brush_size` (1..10), `brush_detail`
-    /// (0..10) and `texture` (1..3).
+    /// Artistic › Fresco: coarse dabs on dark plaster, the tones spread to black and white; the dabs
+    /// widen with `brush_size` (1..10) and narrow with `brush_detail` (0..10), and `texture` (1..3)
+    /// darkens busy areas.
     Fresco { brush_size: f64, brush_detail: f64, texture: f64 },
     /// Artistic › Smudge Stick: the dark areas smudged along short diagonal strokes `stroke`
     /// (0..10) long, the light areas (widened by `highlight`, 0..20) smudged longer and lightened
     /// by up to `intensity` (0..10).
     SmudgeStick { stroke: f64, highlight: f64, intensity: f64 },
-    /// Artistic › Sponge: soft blobs of lighter and darker colour about `brush` (0..10) large,
-    /// contrasting as `definition` (0..25) says, their edges as soft as `smoothness` (1..15).
+    /// Artistic › Sponge: flat blobs of lighter and darker colour, contrasting as `definition`
+    /// (0..25) says, larger with `brush` (0..10) and simpler with `smoothness` (1..15).
     Sponge { brush: f64, definition: f64, smoothness: f64 },
-    /// Artistic › Watercolor: detail simplified by a brush of `detail` (1..14), edges saturated,
-    /// shadows deepened by `shadow` (0..10), `texture` (1..3) grains of paper showing.
+    /// Artistic › Watercolor: flat washes with dark borders, larger the smaller `detail` (1..14)
+    /// is, the shadows deepened by `shadow` (0..10), and tide lines as strong as `texture` (1..3).
     Watercolor { detail: f64, shadow: f64, texture: u32 },
     /// Artistic › Neon Glow: dimmed greys lit by `colour` (straight RGB, 0..1) glowing from the
     /// light areas (`size` above 0) or the dark ones (below 0), spread by |`size`| (-24..24), as
     /// strong as `brightness` (0..50).
     NeonGlow { size: f64, brightness: f64, colour: [f32; 3] },
-    /// Artistic › Paint Daubs: dabs `size` (1..50) points apart, as sharp as `sharpness` (0..40),
-    /// with brush `kind`.
+    /// Artistic › Paint Daubs: thick dabs `size` (1..50) points wide, sharpened by `sharpness`
+    /// (0..40), with brush `kind`.
     PaintDaubs { size: f64, sharpness: f64, kind: PaintDaubBrush },
-    /// Artistic › Palette Knife: knife strokes `stroke_size` (1..50) long smear the colours;
-    /// `stroke_detail` (1..3) keeps more original detail when higher; `softness` (0..10) softens
-    /// the strokes.
+    /// Artistic › Palette Knife: flat patches about `stroke_size` (1..50) points wide;
+    /// `stroke_detail` (1..3) keeps more of their outlines' detail when higher; `softness` (0..10)
+    /// blurs them.
     PaletteKnife { stroke_size: f64, stroke_detail: f64, softness: f64 },
     /// Artistic › Plastic Wrap: specular highlights as strong as `highlight` (0..20) on a relief
     /// wrinkled by `detail` (0..15) and softened by `smoothness` (1..15).
@@ -359,7 +360,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         },
         "artistic.dryBrush" => PixelFx::DryBrush {
             size: num(p, "brushSize", 2.0).clamp(1.0, 10.0),
-            detail: num(p, "brushDetail", 10.0).clamp(0.0, 10.0),
+            detail: num(p, "brushDetail", 8.0).clamp(0.0, 10.0),
             texture: num(p, "texture", 1.0).round().clamp(1.0, 3.0),
         },
         "artistic.neonGlow" => PixelFx::NeonGlow {
@@ -368,9 +369,9 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             colour: crate::raster::color_param(p, vectorcraft_doc::color::Color::rgb(0.3, 0.65, 1.0)).to_rgb(),
         },
         "artistic.paletteKnife" => PixelFx::PaletteKnife {
-            stroke_size: num(p, "strokeSize", 10.0).clamp(1.0, 50.0),
-            stroke_detail: num(p, "strokeDetail", 2.0).clamp(1.0, 3.0),
-            softness: num(p, "softness", 3.0).clamp(0.0, 10.0),
+            stroke_size: num(p, "strokeSize", 25.0).clamp(1.0, 50.0),
+            stroke_detail: num(p, "strokeDetail", 3.0).clamp(1.0, 3.0),
+            softness: num(p, "softness", 0.0).clamp(0.0, 10.0),
         },
         "artistic.posterEdges" => PixelFx::PosterEdges {
             thickness: num(p, "edgeThickness", 2.0).clamp(0.0, 10.0),
@@ -402,7 +403,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         },
         "artistic.fresco" => PixelFx::Fresco {
             brush_size: num(p, "brushSize", 2.0).clamp(1.0, 10.0),
-            brush_detail: num(p, "brushDetail", 10.0).clamp(0.0, 10.0),
+            brush_detail: num(p, "brushDetail", 8.0).clamp(0.0, 10.0),
             texture: num(p, "texture", 1.0).round().clamp(1.0, 3.0),
         },
         "artistic.smudgeStick" => PixelFx::SmudgeStick {
@@ -421,8 +422,8 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             texture: num(p, "texture", 1.0).clamp(1.0, 3.0).round() as u32,
         },
         "artistic.paintDaubs" => PixelFx::PaintDaubs {
-            size: num(p, "brushSize", 10.0).clamp(1.0, 50.0),
-            sharpness: num(p, "sharpness", 25.0).clamp(0.0, 40.0),
+            size: num(p, "brushSize", 8.0).clamp(1.0, 50.0),
+            sharpness: num(p, "sharpness", 7.0).clamp(0.0, 40.0),
             kind: PaintDaubBrush::parse(text(p, "brushType", "simple")),
         },
         "artistic.plasticWrap" => PixelFx::PlasticWrap {
@@ -638,7 +639,6 @@ impl PixelFx {
             PixelFx::SmartBlur { radius, .. } => radius,
             PixelFx::AccentedEdges { .. } => 0.0,
             // Strokes reach out of the object as far as they reach into it.
-            PixelFx::PaletteKnife { stroke_size, softness, .. } => artistic::palette_knife_reach(stroke_size, softness),
             PixelFx::AngledStrokes { length, .. }
             | PixelFx::GraphicPen { length, .. }
             | PixelFx::InkOutlines { length, .. }
@@ -665,9 +665,12 @@ impl PixelFx {
             PixelFx::BasRelief { .. } | PixelFx::Charcoal { .. } | PixelFx::Photocopy { .. } | PixelFx::Stamp { .. } => 0.0,
             PixelFx::WaterPaper { fiber_length, .. } => sketch::water_paper_shift(fiber_length),
             PixelFx::GlowingEdges { width, smoothness, .. } => width.max(smoothness * 3.0),
-            PixelFx::PaintDaubs { size, .. } => artistic::paint_daub_radius(size),
-            // These three keep the object's coverage.
-            PixelFx::SmudgeStick { .. } | PixelFx::Sponge { .. } | PixelFx::Watercolor { .. } => 0.0,
+            // These keep the object's coverage.
+            PixelFx::SmudgeStick { .. }
+            | PixelFx::Sponge { .. }
+            | PixelFx::Watercolor { .. }
+            | PixelFx::PaintDaubs { .. }
+            | PixelFx::PaletteKnife { .. } => 0.0,
             PixelFx::FilmGrain { .. }
             | PixelFx::ColoredPencil { .. }
             | PixelFx::Fresco { .. }
@@ -695,7 +698,8 @@ impl PixelFx {
 
     /// How far (document units) from a pixel the content that decides it lies, with lines of the
     /// raster grid `line` apart ([`PixelSpace::line`]); `None` when that is anywhere in the object
-    /// (Radial Blur).
+    /// (Radial Blur). It holds for pixels up to a point in size: larger ones reach farther, as the
+    /// filters read whole pixels.
     pub fn reach(&self, line: f64) -> Option<f64> {
         match *self {
             PixelFx::RadialBlur { .. } => None,
@@ -703,10 +707,11 @@ impl PixelFx {
             PixelFx::SmartBlur { radius, samples, .. } => Some(blur::edge_reach(radius, samples)),
             PixelFx::SmudgeStick { stroke, .. } => Some(paint::smudge_reach(stroke)),
             PixelFx::Sponge { brush, smoothness, .. } => Some(paint::sponge_reach(brush, smoothness)),
-            PixelFx::Watercolor { detail, .. } => Some(paint::watercolor_reach(detail)),
             PixelFx::AccentedEdges { width, smoothness, .. } => Some(brushstrokes::accent_reach(width, smoothness)),
+            PixelFx::PaletteKnife { stroke_size, stroke_detail, softness } => {
+                Some(artistic::palette_knife_reach(stroke_size, stroke_detail, softness))
+            }
             // The strokes, and the softened tones that choose them.
-            PixelFx::PaletteKnife { stroke_size, softness, .. } => Some(artistic::palette_knife_reach(stroke_size, softness)),
             PixelFx::AngledStrokes { length, .. } | PixelFx::GraphicPen { length, .. } => {
                 Some(brushstrokes::stroke_reach(length).max(brushstrokes::TONE_REACH))
             }
@@ -736,15 +741,17 @@ impl PixelFx {
             PixelFx::ChalkCharcoal { .. } => Some(sketch::CHALK_CHARCOAL_REACH),
             PixelFx::ConteCrayon { .. } => Some(sketch::CONTE_REACH),
             PixelFx::FilmGrain { .. } | PixelFx::Mezzotint { .. } | PixelFx::HalftonePattern { .. } | PixelFx::Reticulation { .. } => Some(0.0),
-            PixelFx::Fresco { brush_size, brush_detail, .. } => Some(artistic::fresco_reach(brush_size, brush_detail)),
             PixelFx::DryBrush { size, detail, .. } => Some(artistic::dry_brush_reach(size, detail)),
-            PixelFx::PaintDaubs { size, .. } => Some(artistic::paint_daub_radius(size) + size * 0.15),
+            PixelFx::PaintDaubs { size, kind, .. } => Some(artistic::paint_daub_reach(size, kind)),
             PixelFx::WaterPaper { fiber_length, .. } => {
                 Some(sketch::water_paper_shift(fiber_length) + 3.0 * (0.06 * fiber_length.clamp(3.0, 50.0)).max(0.35))
             }
-            // Cutout's palette and the peak-normalized edges of Glowing Edges come from the whole
-            // object. The five filters of `sketch_relief` measure where the object ends.
+            // Cutout's palette, the tones Fresco and Watercolor spread, and the peak-normalized edges
+            // of Glowing Edges come from the whole object. The five filters of `sketch_relief` measure
+            // where the object ends.
             PixelFx::Cutout { .. }
+            | PixelFx::Fresco { .. }
+            | PixelFx::Watercolor { .. }
             | PixelFx::GlowingEdges { .. }
             | PixelFx::BasRelief { .. }
             | PixelFx::Chrome { .. }
@@ -1427,6 +1434,8 @@ pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 mod tests;
 #[cfg(test)]
 mod tests_paint;
+#[cfg(test)]
+mod tests_patches;
 #[cfg(test)]
 mod tests_plaster;
 #[cfg(test)]
