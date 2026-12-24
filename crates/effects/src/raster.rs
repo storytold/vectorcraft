@@ -7,7 +7,7 @@ use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, RasterColorModel};
 
-use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
 
 use crate::drawn::BrushArt;
 use crate::geometry::Budget;
@@ -974,12 +974,12 @@ pub(crate) fn placed_image_end(effects: &[Effect]) -> Option<usize> {
 }
 
 /// The box of the image that the last Rasterize effect of `effects` on white, without Create
-/// Clipping Mask, makes of art with the bounds `bounds`, as a path: Feather, Inner Glow and
-/// Rasterize with Create Clipping Mask after it clip to that box, whatever other raster effects
-/// are listed in between. `before`, the same path for the art, when `effects` holds no such
-/// Rasterize effect. Each comes with its fill rule. `ppi` is the document's raster effects resolution.
-pub fn white_image_outline(effects: &[Effect], bounds: Option<Rect>, ppi: f64, before: Option<(BezPath, FillRule)>) -> Option<(BezPath, FillRule)> {
-    let (mut area, mut outline) = (bounds, before);
+/// Clipping Mask, makes of art with the bounds `bounds`, as a path with its fill rule: Feather,
+/// Inner Glow and Rasterize with Create Clipping Mask after it clip to that box, whatever other
+/// raster effects are listed in between. `None` when `effects` holds no such Rasterize effect.
+/// `ppi` is the document's raster effects resolution.
+pub fn white_image_outline(effects: &[Effect], bounds: Option<Rect>, ppi: f64) -> Option<(BezPath, FillRule)> {
+    let (mut area, mut outline) = (bounds, None);
     for fx in raster_effects(effects) {
         area = area.map(|b| fx.at_document_ppi(ppi).spread(b, 72.0 / ppi));
         if matches!(fx, RasterFx::Rasterize(Rasterize { white: true, clipping_mask: false, .. })) {
@@ -990,30 +990,130 @@ pub fn white_image_outline(effects: &[Effect], bounds: Option<Rect>, ppi: f64, b
 }
 
 /// `outline` in each place `maps` put it ([`stage_maps`]), without those that flatten it, as one
-/// path with its fill rule: a reflected place runs the other way round, so that places that overlap
-/// do not cancel out under the nonzero rule. The path takes the places from the top one, the last of
-/// `maps`, down and stops before it passes the anchors or the lines that geometry effects may make
-/// of a path ([`Budget::EFFECTS`]). A place left out fails an evaluation that requires whole effects
-/// ([`crate::try_whole_effects`]).
+/// path with its fill rule. Places whose boxes do not overlap keep the contours and the rule of
+/// `outline`. Places that overlap cover, under the nonzero rule, all that any of them covers: each
+/// is the area of `outline` with its contours one way round ([`one_way_outline`]), so that they do
+/// not cancel out. The path holds the places that [`outline_in_places`] does.
 pub fn placed_outline((outline, rule): &(BezPath, FillRule), maps: &[Affine]) -> (BezPath, FillRule) {
-    let mut out = BezPath::new();
+    let held = held_places(outline, maps);
+    match boxes_overlap(outline.bounding_box(), &held).then(|| one_way_outline(outline, *rule, held.len())).flatten() {
+        Some(area) => (in_places(&area, &held), FillRule::NonZero),
+        None => (in_places(outline, &held), *rule),
+    }
+}
+
+/// The places of `maps`, the top one, their last, first, that the outline of an image holds: those
+/// that do not flatten it, until `outline` in all of them would pass the anchors or the lines that
+/// geometry effects may make of a path ([`Budget::EFFECTS`]). A place left out fails an evaluation
+/// that requires whole effects ([`crate::try_whole_effects`]).
+fn held_places(outline: &BezPath, maps: &[Affine]) -> Vec<Affine> {
+    let mut held = vec![];
     let mut spent: Option<Budget> = None;
     for map in maps.iter().rev() {
         let det = map.determinant();
         if !det.is_finite() || det.abs() <= 1e-12 {
             continue;
         }
-        let place = *map * outline.clone();
-        let cost = Budget::of(&PathData::from_bezpath(&place));
+        let cost = Budget::of(&PathData::from_bezpath(&(*map * outline.clone())));
         let total = spent.map_or(cost, |s| s.plus(cost));
         if spent.is_some() && !Budget::EFFECTS.fits(total) {
             crate::note_incomplete_effect();
             break;
         }
         spent = Some(total);
-        out.extend(if det < 0.0 { place.reverse_subpaths() } else { place });
+        held.push(*map);
     }
-    (out, *rule)
+    held
+}
+
+/// Do the boxes around `bounds` in two of `places` share an area?
+fn boxes_overlap(bounds: Rect, places: &[Affine]) -> bool {
+    let mut boxes: Vec<Rect> = places.iter().map(|m| m.transform_rect_bbox(bounds)).collect();
+    boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    boxes.iter().enumerate().any(|(i, a)| boxes.iter().skip(i + 1).take_while(|b| b.x0 < a.x1).any(|b| a.y0 < b.y1 && b.y0 < a.y1))
+}
+
+/// `outline` in each of `places` as one path, a reflected place turned back to run the way the
+/// others do.
+fn in_places(outline: &BezPath, places: &[Affine]) -> BezPath {
+    let mut out = BezPath::new();
+    for map in places {
+        let place = *map * outline.clone();
+        out.extend(if map.determinant() < 0.0 { place.reverse_subpaths() } else { place });
+    }
+    out
+}
+
+/// The places of an image that `inner` places inside another one, in each place `maps` put that
+/// one, in the order they paint.
+pub fn nested_places(maps: &[Affine], inner: &[Affine]) -> Vec<Affine> {
+    maps.iter().flat_map(|m| inner.iter().map(move |x| *m * *x)).collect()
+}
+
+/// The contours of `outline` itself in the places that [`placed_outline`] holds, as one path: what a
+/// highlight draws and what bounds are measured on. Places that overlap can cancel out in it.
+pub fn outline_in_places(outline: &BezPath, maps: &[Affine]) -> BezPath {
+    in_places(outline, &held_places(outline, maps))
+}
+
+/// The precision of the area [`one_way_outline`] resolves, in points: contours thinner than it are
+/// left out.
+const OUTLINE_PRECISION: f64 = 1e-4;
+
+/// What a subpath counts for at most in [`MAX_SUBPATH_PAIRS`]: `craft_pathops` refuses a path whose
+/// segments overlap in more than half as many pairs.
+const MAX_SWEEP_PAIRS: usize = 1 << 23;
+
+/// The most pairs of anchors in the subpaths that [`one_way_outline`] resolves one by one, each
+/// subpath counting as the square of its anchors.
+const MAX_SUBPATH_PAIRS: usize = 4 * MAX_SWEEP_PAIRS;
+
+/// The area `outline` fills by `rule`, for the nonzero rule: no point winds the negative way, so
+/// copies of it that overlap never cancel out. When the whole is too complex to resolve, or `places`
+/// of the area would pass [`Budget::EFFECTS`] and one costs over an eighth and 64 anchors or lines
+/// more than `outline`, it is covered by its subpaths instead, holes filled in: each the area it
+/// winds around, or its box when that is too complex as well. That covers all of the art, never
+/// less, and fails an evaluation that requires whole effects ([`crate::try_whole_effects`]). `None`
+/// when `outline` fills no area.
+fn one_way_outline(outline: &BezPath, rule: FillRule, places: usize) -> Option<BezPath> {
+    let art = PathData::from_bezpath(outline);
+    let cost = Budget::of(&art);
+    let share = Budget { anchors: Budget::EFFECTS.anchors / places.max(1), lines: Budget::EFFECTS.lines / places.max(1) };
+    let slack = Budget { anchors: cost.anchors / 8 + 64, lines: cost.lines / 8 + 64 };
+    let most = share.at_least(cost.plus(slack));
+    // A union with nothing: `try_boolean` checks the windings the sweep gives the art.
+    let nothing = PathData::default();
+    let resolve = |path: &PathData, rule| {
+        craft_pathops::try_boolean(path, rule, &nothing, FillRule::NonZero, craft_pathops::BoolOp::Union, OUTLINE_PRECISION).ok()
+    };
+    let turned = |mut area: PathData| {
+        if area.subpaths.iter().map(|sp| sp.signed_area()).sum::<f64>() < 0.0 {
+            area.reverse();
+        }
+        area
+    };
+    let area = resolve(&art, rule).filter(|area| most.fits(Budget::of(area))).map(turned).unwrap_or_else(|| {
+        crate::note_incomplete_effect();
+        // What the areas of the subpaths may cost beyond the subpaths themselves.
+        let mut spare = most.minus(cost);
+        let mut pairs = MAX_SUBPATH_PAIRS;
+        let mut cover = PathData::default();
+        for sp in art.subpaths {
+            let compared = sp.anchors.len().saturating_mul(sp.anchors.len()).min(MAX_SWEEP_PAIRS);
+            let one = PathData::single(sp);
+            let own = Budget::of(&one);
+            let mut area = None;
+            if compared <= pairs {
+                pairs -= compared;
+                area = resolve(&one, FillRule::NonZero).filter(|area| own.plus(spare).fits(Budget::of(area)));
+            }
+            let Some(area) = area.or_else(|| one.bounds().filter(|b| b.is_finite()).map(craft_geom::shapes::rectangle)) else { continue };
+            spare = spare.minus(Budget::of(&area).minus(own));
+            cover.subpaths.extend(turned(area).subpaths);
+        }
+        cover
+    });
+    (!area.is_empty()).then(|| area.to_bezpath())
 }
 
 /// `effects` with the Transform effects at `at` hidden ([`rasterize_stage`]): what the image of

@@ -151,17 +151,28 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
 /// Rasterize effect on white is listed and no Transform effect moves the image, so that they clip to
 /// the path.
 pub(super) fn image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath, FillRule)> {
+    let (outline, maps) = image_places(symbols, n)?;
+    Some(effects::placed_outline(&outline, &maps))
+}
+
+/// An outline with its fill rule.
+type Outline = (BezPath, FillRule);
+
+/// The outline [`image_outline`] places and its places, those of the images around it included.
+fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>)> {
     let doc = symbols.document();
-    let drawn = |n: &Node, before| effects::white_image_outline(&n.appearance.effects, drawn_bounds(symbols, n), doc_raster_ppi(doc), before);
+    let white = |n: &Node| {
+        effects::white_image_outline(&n.appearance.effects, drawn_bounds(symbols, n), doc_raster_ppi(doc))
+            .map(|outline| (outline, vec![Affine::IDENTITY]))
+    };
     if let Some(group) = effects::placed_image_group(n) {
-        let before = group.children().and_then(|c| c.first()).and_then(|image| image_outline(symbols, image));
-        return drawn(&group, before);
+        return white(&group).or_else(|| image_places(symbols, group.children()?.first()?));
     }
     if let Some((stage, maps)) = rasterize_stage(doc, n) {
-        let outline = image_outline(symbols, &stage).or_else(|| effects::clip_outline_for_output(&stage))?;
-        return Some(effects::placed_outline(&outline, &maps));
+        let (outline, inner) = image_places(symbols, &stage).or_else(|| Some((effects::clip_outline_for_output(&stage)?, vec![Affine::IDENTITY])))?;
+        return Some((outline, effects::nested_places(&maps, &inner)));
     }
-    drawn(n, None)
+    white(n)
 }
 
 /// Does `map` ([`rasterize_stage`]) place an image? Not when it flattens it to a line or a point,
@@ -703,11 +714,8 @@ pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath,
     if let Some(art) = effects::crop_marks_art(n) {
         return drawn_outline(symbols, art.children()?.first()?);
     }
-    if let Some(group) = effects::placed_image_group(n) {
-        return drawn_outline(symbols, group.children()?.first()?);
-    }
-    if let Some((stage, maps)) = rasterize_stage(doc, n) {
-        return Some(effects::placed_outline(&drawn_outline(symbols, &stage)?, &maps));
+    if let Some((outline, maps)) = drawn_places(symbols, n) {
+        return Some(effects::placed_outline(&outline?, &maps));
     }
     if has_object_fx(n) {
         let art = Renderer::new().fx_art(symbols, &Arc::new(n.clone()), false);
@@ -721,13 +729,28 @@ pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath,
     }
 }
 
+/// The [`drawn_outline`] of the art in the image of `n`'s Rasterize effect, with its fill rule, and
+/// the places that Transform effects put it in ([`rasterize_stage`]), those of the images around it
+/// included. `None` when no Transform effect places an image of `n`.
+fn drawn_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Option<Outline>, Vec<Affine>)> {
+    if let Some(group) = effects::placed_image_group(n) {
+        let image = group.children()?.first()?;
+        return drawn_places(symbols, image).or_else(|| Some((drawn_outline(symbols, image), vec![Affine::IDENTITY])));
+    }
+    let (stage, maps) = rasterize_stage(symbols.document(), n)?;
+    Some(match drawn_places(symbols, &stage) {
+        Some((outline, inner)) => (outline, effects::nested_places(&maps, &inner)),
+        None => (drawn_outline(symbols, &stage), maps),
+    })
+}
+
 /// Adds the outlines of `n` to `out`, one per object and without uniting them: the visible members of
 /// a group, layer or intertwine (a Shaper group's without its source art) and the evaluated art of a
 /// blend, envelope, repeat, Pathfinder result or object with object effects. A gradient mesh adds its
 /// mesh lines and a symbol instance its bounds, as the selection highlight shows them; any other
-/// object, a clip group and a path whose Rasterize image is placed ([`rasterize_stage`]) included,
-/// adds [`drawn_outline`]. Each outline's points and each evaluated object are taken from `left`;
-/// `None` when they do not fit in it.
+/// object, a clip group included, adds [`drawn_outline`]. A path whose Rasterize image is placed
+/// ([`rasterize_stage`]) adds the contours of its art in every place. Each outline's points and each
+/// evaluated object are taken from `left`; `None` when they do not fit in it.
 pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, left: &mut usize, out: &mut Vec<BezPath>) -> Option<()> {
     if let Some(art) = effects::crop_marks_art(n) {
         return match art.children().and_then(|c| c.first()) {
@@ -735,8 +758,8 @@ pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, le
             None => Some(()),
         };
     }
-    if effects::placed_image_group(n).is_some() || rasterize_stage(doc, n).is_some() {
-        return push_outline(drawn_outline(symbols, n).map(|(path, _)| path), left, out);
+    if let Some((outline, maps)) = drawn_places(symbols, n) {
+        return push_outline(outline.map(|(path, _)| effects::outline_in_places(&path, &maps)), left, out);
     }
     if has_object_fx(n) {
         let makes_art = effects::has_revolve(n) || effects::has_solid(n) || effects::addons::halftone::has_halftone(n);

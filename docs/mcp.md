@@ -17295,7 +17295,9 @@ with both a fill and a stroke, Rasterize makes one image of all the copies. An i
 Transform effects ask, however many anchors its art has. Copies of the art stop at 2,000,000 anchors in all, and the
 rest are left out. After a Rasterize with a transparent background, Feather, Inner Glow and `clippingMask` follow the
 outline of the art in the places of the images. That outline stops at 2,000,000 anchors or about 8,000,000 drawn
-lines, the original's place first, and the images past it are clipped away. Where the places of an image would need
+lines, the original's place first, and the images past it are clipped away. Places that overlap are followed as one
+area. When the art of such places is too complex to resolve, each of its subpaths is followed on its own with its
+holes filled in, or as its box, and Expand Appearance leaves the object as it is. Where the places of an image would need
 more than 2,000,000 anchors, a later Transform effect takes its reference point from the boxes of the places. PDF
 and SVG export keep the placed images and put shadows and outer glows under them, and make one image of the object
 when any other raster effect follows. Expand Appearance and `object.rasterize` make one image of the object. When a

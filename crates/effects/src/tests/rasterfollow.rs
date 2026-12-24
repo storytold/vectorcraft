@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Anchor, BezPath, PathData, Point, Rect, Shape, SubPath, Vec2, shapes};
+use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, Shape, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::repeater::BackdropMode;
@@ -842,6 +842,77 @@ fn images_of_art_with_many_anchors_are_placed_as_often_as_asked() {
     });
     assert_eq!(evaluated, Err(crate::IncompleteEffect));
     assert!(crate::try_whole_effects(|| crate::stage_maps(&nested, &[3], &geometry)).is_ok());
+}
+
+/// Art too complex to resolve into one area for all its places is covered by its subpaths in each
+/// place, all one way round, and a subpath that is too complex on its own by its box. Nothing that
+/// is painted is left out.
+#[test]
+fn the_outline_of_placed_art_too_complex_to_resolve_covers_all_of_it() {
+    let places = [Affine::IDENTITY, Affine::translate((0.5, 0.0))];
+    // 1,500 bars across and 1,500 down that run the other way: 9,000,000 pairs of long edges cross.
+    let mut bars = PathData::default();
+    for i in 0..1500 {
+        let at = 2.0 * f64::from(i);
+        bars.subpaths.extend(shapes::rectangle(Rect::new(0.0, at, 3000.0, at + 1.0)).subpaths);
+        let mut down = shapes::rectangle(Rect::new(at, 0.0, at + 1.0, 3000.0));
+        down.reverse();
+        bars.subpaths.extend(down.subpaths);
+    }
+    assert!(craft_pathops::try_unite_all(&[(&bars, FillRule::NonZero)]).is_err());
+    let (outline, rule) = crate::placed_outline(&(bars.to_bezpath(), FillRule::NonZero), &places);
+    assert_eq!(rule, FillRule::NonZero);
+    // A bar down in both places, where a bar across crosses it, and between the bars.
+    let wound = [(2.75, 1.5), (2.75, 2.5), (1.75, 1.5)].map(|p| outline.winding(Point::from(p)).abs());
+    assert_eq!(wound, [2, 4, 0]);
+
+    // One zigzag of 4,001 points whose sides nearly all cross.
+    let points: Vec<_> = (0..4001).map(|i| Point::new(if i % 2 == 0 { 0.0 } else { 1000.0 }, f64::from(i * 1237 % 4001))).collect();
+    let zigzag = PathData::single(SubPath::polyline(&points, true));
+    assert!(craft_pathops::try_unite_all(&[(&zigzag, FillRule::NonZero)]).is_err());
+    let (outline, rule) = crate::placed_outline(&(zigzag.to_bezpath(), FillRule::EvenOdd), &places);
+    assert_eq!(rule, FillRule::NonZero);
+    assert_eq!(PathData::from_bezpath(&outline).anchor_count(), 2 * 4);
+    assert_eq!(outline.bounding_box(), Rect::new(0.0, 0.0, 1000.5, 4000.0));
+    // An even-odd grid of 200 bars has tens of thousands of corners where they cross. 101 places of
+    // those would pass 2,000,000 anchors, so each place is covered by its bars and none is left out.
+    let mut grid = PathData::default();
+    for i in 0..100 {
+        let at = 2.0 * f64::from(i);
+        grid.subpaths.extend(shapes::rectangle(Rect::new(0.0, at, 200.0, at + 1.0)).subpaths);
+        grid.subpaths.extend(shapes::rectangle(Rect::new(at, 0.0, at + 1.0, 200.0)).subpaths);
+    }
+    let many: Vec<_> = (0..=100).rev().map(|k| Affine::translate((f64::from(k), 0.0))).collect();
+    let (outline, _) = crate::placed_outline(&(grid.to_bezpath(), FillRule::EvenOdd), &many);
+    assert_eq!(PathData::from_bezpath(&outline).subpaths.len(), 200 * 101);
+    assert!(crate::try_whole_effects(|| crate::placed_outline(&(grid.to_bezpath(), FillRule::EvenOdd), &many)).is_err());
+    // One place, and places clear of each other, keep the outline and its rule.
+    let apart = [Affine::IDENTITY, Affine::translate((2000.0, 0.0))];
+    for places in [&places[..1], &apart] {
+        let (outline, rule) = crate::placed_outline(&(zigzag.to_bezpath(), FillRule::EvenOdd), places);
+        assert_eq!((PathData::from_bezpath(&outline).anchor_count(), rule), (4001 * places.len(), FillRule::EvenOdd));
+    }
+}
+
+/// The outline that raster effects clip to holds the same places as the one bounds are measured on,
+/// also when the area of the art has fewer anchors than the art.
+#[test]
+fn the_outline_of_placed_art_is_where_it_is_measured() {
+    // 250 squares, each inside the one before it: 1,000 anchors, and 4 around their area.
+    let mut squares = PathData::default();
+    for i in 0..250 {
+        squares.subpaths.extend(shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, 1000.0).inset(-f64::from(i))).subpaths);
+    }
+    let art = squares.to_bezpath();
+    let maps: Vec<_> = (0..4000).map(|k| Affine::translate((f64::from(k), 0.0))).collect();
+    let measured = crate::outline_in_places(&art, &maps).bounding_box();
+    let (outline, rule) = crate::placed_outline(&(art, FillRule::NonZero), &maps);
+    assert_eq!(rule, FillRule::NonZero);
+    // The top 2,000 places make 2,000,000 anchors.
+    assert_eq!(PathData::from_bezpath(&outline).subpaths.len(), 2000);
+    let drawn = outline.bounding_box();
+    assert!((measured.x0 - 2000.0).abs() < 1e-4 && (drawn.x0 - 2000.0).abs() < 1e-4, "{measured:?} {drawn:?}");
+    assert!((measured.x1 - 4999.0).abs() < 1e-4 && (drawn.x1 - 4999.0).abs() < 1e-4, "{measured:?} {drawn:?}");
 }
 
 /// An SVG filter keeps its options: it paints in its own user space.

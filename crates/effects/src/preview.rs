@@ -1320,29 +1320,37 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         // The images that a [`placed_image_group`], which has its member's id, places are the outline
         // of the group.
-        if let Some((images, _)) = n.children().and_then(|c| c.first()).filter(|c| c.id == n.id).and_then(|c| self.image_outline(c)) {
+        if let Some(images) = n.children().and_then(|c| c.first()).filter(|c| c.id == n.id).and_then(|c| self.image_outline(c)) {
             return Some(images);
         }
         let art = self.drawn_art(n);
         crate::clip_outline(art.as_ref().unwrap_or(n)).map(|(g, _)| g)
     }
 
-    /// The outline, with its fill rule, that raster effects on `n`, a path or compound path, clip to
-    /// when a Rasterize effect drew it as an image: the box of an image on white, else the outline
+    /// The contours, for measuring, of what raster effects on `n`, a path or compound path, clip to
+    /// when a Rasterize effect drew it as an image ([`Self::image_places`]). Places that overlap can
+    /// cancel each other out in it, which leaves its bounds as they are.
+    fn image_outline(&self, n: &Node) -> Option<BezPath> {
+        let ((outline, _), maps) = self.image_places(n)?;
+        Some(crate::outline_in_places(&outline, &maps))
+    }
+
+    /// The outline, with its fill rule, of the image that a Rasterize effect made of `n`, a path or
+    /// compound path, and the places it is drawn in: the box of an image on white, else the outline
     /// of the art in the image, in every place the Transform effects after it put the image. `None`
     /// when no Rasterize effect on white is listed and no Transform effect moves the image.
-    fn image_outline(&self, n: &Node) -> Option<(BezPath, FillRule)> {
+    fn image_places(&self, n: &Node) -> Option<((BezPath, FillRule), Vec<Affine>)> {
         let ppi = self.symbols.document().raster_ppi();
-        let drawn = |n: &Node, before| crate::white_image_outline(&n.appearance.effects, self.raster_extent(n), ppi, before);
+        let white =
+            |n: &Node| crate::white_image_outline(&n.appearance.effects, self.raster_extent(n), ppi).map(|outline| (outline, vec![Affine::IDENTITY]));
         if let Some(group) = placed_image_group(n) {
-            let before = group.children().and_then(|c| c.first()).and_then(|image| self.image_outline(image));
-            return drawn(&group, before);
+            return white(&group).or_else(|| self.image_places(group.children()?.first()?));
         }
         if let Some((stage, maps)) = self.raster_stage(n) {
-            let outline = self.image_outline(&stage).or_else(|| crate::clip_outline(&stage))?;
-            return Some(crate::placed_outline(&outline, &maps));
+            let (outline, inner) = self.image_places(&stage).or_else(|| Some((crate::clip_outline(&stage)?, vec![Affine::IDENTITY])))?;
+            return Some((outline, crate::nested_places(&maps, &inner)));
         }
-        drawn(n, None)
+        white(n)
     }
 
     /// The paint of a staged Rasterize in each later Transform placement.
@@ -1857,7 +1865,7 @@ mod tests {
         let measured = STAGED_PAINTS.get() - before;
         let symbols = doc.symbol_boxes();
         let outline = Drawn::new(&symbols).image_outline(&n);
-        let subpaths = outline.map_or(0, |(g, _)| g.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count());
+        let subpaths = outline.map_or(0, |g| g.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count());
         (bounds, measured, subpaths)
     }
 

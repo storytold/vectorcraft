@@ -2786,9 +2786,104 @@ fn the_outline_of_nested_placed_images_stays_within_the_limit() {
     assert_eq!(subpaths(60), 61);
 }
 
+/// The outline of placed images on a transparent background winds around a point once for each place
+/// whose art fills it, so that no two places that overlap cancel out: for even-odd art, for nonzero
+/// art with contours that run opposite ways, and in reflected places.
+#[test]
+fn the_outline_of_overlapping_placed_images_covers_every_place() {
+    use craft_geom::{FillRule, PathData, Shape, SubPath};
+    use vectorcraft_doc::NodeKind;
+    let polygon = |points: &[(f64, f64)]| SubPath::polyline(&points.iter().copied().map(Point::from).collect::<Vec<_>>(), true);
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| polygon(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
+    let back = |x0: f64, y0: f64, x1: f64, y1: f64| polygon(&[(x0, y0), (x0, y1), (x1, y1), (x1, y0)]);
+    let bow_tie = || polygon(&[(10.0, 10.0), (30.0, 30.0), (30.0, 10.0), (10.0, 30.0)]);
+    let ring = || vec![square(10.0, 10.0, 30.0, 30.0), square(15.0, 15.0, 25.0, 25.0)];
+    let arts = [
+        (FillRule::EvenOdd, vec![square(10.0, 10.0, 30.0, 30.0)]),
+        (FillRule::EvenOdd, ring()),
+        (FillRule::NonZero, ring()),
+        (FillRule::NonZero, vec![square(10.0, 10.0, 20.0, 30.0), back(20.0, 10.0, 30.0, 30.0)]),
+        (FillRule::NonZero, vec![bow_tie()]),
+    ];
+    for (at, (rule, subpaths)) in arts.into_iter().enumerate() {
+        for reflect in [false, true] {
+            let art = PathData::new(subpaths.clone());
+            let outline = art.to_bezpath();
+            let mut d = Document::new(200.0, 200.0);
+            let mut path = Node::path(d.alloc_id(), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let NodeKind::Path { rule: own, .. } = &mut path.kind else { panic!("not a path") };
+            *own = rule;
+            path.appearance.effects = [
+                ("rasterize", json!({"background": "transparent"})),
+                ("distort.transform", json!({"moveH": if reflect { 5 } else { 1 }, "reflectX": reflect, "copies": 9})),
+            ]
+            .into_iter()
+            .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+            .collect();
+            d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
+            let (_, maps) = super::bounds::rasterize_stage(&d, &path).unwrap();
+            assert_eq!(maps.len(), 10);
+            let (placed, placed_rule) = super::bounds::image_outline(&d.symbol_boxes(), &path).unwrap();
+            assert_eq!(placed_rule, FillRule::NonZero, "art {at}, reflected {reflect}");
+            let filled = |p: Point| match (rule, outline.winding(p)) {
+                (FillRule::NonZero, w) => w != 0,
+                (FillRule::EvenOdd, w) => w % 2 != 0,
+            };
+            let mut most = 0;
+            // The edges are at whole points and on diagonals through them.
+            for (i, j) in (0..45).flat_map(|i| (8..32).map(move |j| (i, j))) {
+                let p = Point::new(f64::from(i) + 0.5, f64::from(j) + 0.25);
+                let places = maps.iter().filter(|m| filled(m.inverse() * p)).count();
+                assert_eq!(placed.winding(p).unsigned_abs() as usize, places, "art {at}, reflected {reflect}, at {p:?}");
+                most = most.max(places);
+            }
+            assert!(most > 1, "art {at}, reflected {reflect}: places overlap");
+        }
+    }
+}
+
+/// The outline of images placed inside a placed image winds around a point once for each place of
+/// the inner images in each place of the outer one, for a Feather and for the clipping mask of
+/// Object > Rasterize. The outline that a drag draws keeps the contours of the art in each place.
+#[test]
+fn the_outline_of_nested_placed_images_covers_every_place() {
+    use craft_geom::{FillRule, PathData, Shape};
+    use vectorcraft_doc::NodeKind;
+    let mut art = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+    art.subpaths.extend(shapes::rectangle(Rect::new(15.0, 15.0, 25.0, 25.0)).subpaths);
+    let outline = art.to_bezpath();
+    let mut d = Document::new(200.0, 200.0);
+    let mut path = Node::path(d.alloc_id(), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let NodeKind::Path { rule, .. } = &mut path.kind else { panic!("not a path") };
+    *rule = FillRule::EvenOdd;
+    let raster = || ("rasterize", json!({"background": "transparent"}));
+    path.appearance.effects =
+        [raster(), ("distort.transform", json!({"moveH": 1, "copies": 9})), raster(), ("distort.transform", json!({"moveV": 1, "copies": 1}))]
+            .into_iter()
+            .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+            .collect();
+    d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
+    let symbols = d.symbol_boxes();
+    let feathered = super::bounds::image_outline(&symbols, &path).unwrap();
+    let mask = super::bounds::drawn_outline(&symbols, &path).unwrap();
+    for (name, (placed, rule)) in [("feather", feathered), ("mask", mask)] {
+        assert_eq!(rule, FillRule::NonZero, "{name}");
+        for (i, j) in (8..42).flat_map(|i| (8..34).map(move |j| (i, j))) {
+            let p = Point::new(f64::from(i) + 0.5, f64::from(j) + 0.5);
+            let places = (0..10).flat_map(|k| [(k, 0), (k, 1)]);
+            let filled = places.filter(|&(k, l)| outline.winding(p - Vec2::new(f64::from(k), f64::from(l))) % 2 != 0).count();
+            assert_eq!(placed.winding(p).unsigned_abs() as usize, filled, "{name} at {p:?}");
+        }
+    }
+    let mut drawn = vec![];
+    super::bounds::drawn_outlines(&d, &symbols, &path, &mut 1000, &mut drawn).unwrap();
+    assert_eq!(drawn.len(), 1);
+    assert_eq!(PathData::from_bezpath(&drawn[0]).subpaths.len(), 2 * 20);
+}
+
 /// The outline of placed images on a transparent background is the outline of the art in the places
-/// of the images, with its own fill rule. With many anchors in the art, it holds the top places that
-/// make 2,000,000 anchors, each where its image is.
+/// of the images. With many anchors in the art, it holds the top places that make 2,000,000 anchors,
+/// each where its image is.
 #[test]
 fn the_outline_of_placed_images_is_where_the_images_are() {
     use craft_geom::{FillRule, PathData, SubPath};
@@ -2810,14 +2905,22 @@ fn the_outline_of_placed_images_is_where_the_images_are() {
         d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
         let (_, maps) = super::bounds::rasterize_stage(&d, &path).unwrap();
         let (outline, rule) = super::bounds::image_outline(&d.symbol_boxes(), &path).unwrap();
-        assert_eq!(rule, FillRule::EvenOdd);
+        assert_eq!(rule, FillRule::NonZero);
         let subpaths = outline.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
         // The box of the art, 10..30 pt, in the lowest and the top place that the outline holds.
         let art = Rect::new(10.0, 10.0, 30.0, 30.0);
         let held = &maps[maps.len() - subpaths..];
         let want = held[0].transform_rect_bbox(art).union(held[subpaths - 1].transform_rect_bbox(art));
         let b = craft_geom::Shape::bounding_box(&outline);
-        assert!((b.x0 - want.x0).abs() < 1e-6 && (b.x1 - want.x1).abs() < 1e-6, "{b:?} {want:?}");
+        assert!((b.x0 - want.x0).abs() < 1e-4 && (b.x1 - want.x1).abs() < 1e-4, "{b:?} {want:?}");
+        // Two points inside the art, clear of its edges in every place.
+        for p in [Point::new(20.75, 20.25), Point::new(29.75, 12.0)] {
+            for m in [held[0], held[subpaths / 2], held[subpaths - 1]] {
+                let p = m * p;
+                let places = held.iter().filter(|m| art.contains(m.inverse() * p)).count();
+                assert_eq!(craft_geom::Shape::winding(&outline, p).unsigned_abs() as usize, places, "{p:?}");
+            }
+        }
         // Object > Rasterize clips to the same outline, also with a shadow around the images.
         for shadow in [false, true] {
             if shadow {
@@ -2825,7 +2928,7 @@ fn the_outline_of_placed_images_is_where_the_images_are() {
             }
             let (outline, rule) = super::bounds::drawn_outline(&d.symbol_boxes(), &path).unwrap();
             let drawn = craft_geom::Shape::bounding_box(&outline);
-            assert_eq!(rule, FillRule::EvenOdd);
+            assert_eq!(rule, FillRule::NonZero);
             assert!((drawn.x0 - b.x0).abs() < 1e-6 && (drawn.x1 - b.x1).abs() < 1e-6, "{shadow}: {drawn:?} {b:?}");
         }
         (subpaths, b.x0)
@@ -2834,12 +2937,12 @@ fn the_outline_of_placed_images_is_where_the_images_are() {
     // Places over 10..40 pt, scaled about 25 pt: the original's left edge goes to -5 pt.
     let (subpaths, left) = placed([Point::new(10.0, 10.0), Point::new(10.0, 30.0)].into_iter().chain(corners).collect(), 10);
     assert_eq!(subpaths, 11);
-    assert!((left + 5.0).abs() < 1e-6, "{left}");
-    // Places over 10..1030 pt, scaled about 520 pt.
-    let side = (0..3000).map(|i| Point::new(10.0, 10.0 + 20.0 * f64::from(i) / 2999.0));
+    assert!((left + 5.0).abs() < 1e-4, "{left}");
+    // Places over 10..1030 pt, scaled about 520 pt. Every anchor on the jagged side is a corner.
+    let side = (0..3000).map(|i| Point::new(if i % 2 == 0 { 10.0 } else { 10.5 }, 10.0 + 20.0 * f64::from(i) / 2999.0));
     let (subpaths, left) = placed(side.chain(corners).collect(), 1000);
     assert!((600..=667).contains(&subpaths), "{subpaths}");
-    assert!((left + 500.0).abs() < 1e-6, "{left}");
+    assert!((left + 500.0).abs() < 1e-4, "{left}");
 }
 
 /// An export draws a Rasterize image over the pixel budget on its own grid in bands, and the

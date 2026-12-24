@@ -1022,6 +1022,44 @@ fn an_inner_glow_after_overlapping_copies_follows_their_outer_edge() {
     assert!(overlap[3] == 255 && overlap[0] >= 250, "{overlap:?}");
 }
 
+/// Copies of an image on a transparent background that overlap an even number of times stay whole
+/// under a Feather, and an Inner Glow from the edge glows along the edge of all of them together:
+/// for an even-odd square, and for a nonzero one in two halves that run opposite ways.
+#[test]
+fn raster_effects_after_overlapping_transparent_copies_keep_where_they_overlap() {
+    use craft_geom::FillRule;
+    let polygon = |points: [(f64, f64); 4]| SubPath::polyline(&points.map(Point::from), true);
+    let square = PathData::single(polygon([(10.0, 10.0), (30.0, 10.0), (30.0, 30.0), (10.0, 30.0)]));
+    let halves = PathData::new(vec![
+        polygon([(10.0, 10.0), (20.0, 10.0), (20.0, 30.0), (10.0, 30.0)]),
+        polygon([(20.0, 10.0), (20.0, 30.0), (30.0, 30.0), (30.0, 10.0)]),
+    ]);
+    let feather = ("stylize.feather", json!({"radius": 1}));
+    let glow = ("stylize.innerGlow", json!({"mode": "normal", "opacity": 100, "blur": 2, "color": "#0000ff", "source": "edge"}));
+    for (name, rule, path) in [("even-odd", FillRule::EvenOdd, square), ("halves", FillRule::NonZero, halves)] {
+        let with = |last| {
+            let fx = [("rasterize", hard(json!({"background": "transparent"}))), ("distort.transform", json!({"moveH": 1, "copies": 9})), last];
+            let mut d = doc(path.clone(), &fx, 72.0);
+            let id = d.layers[0].children().unwrap()[0].id;
+            let NodeKind::Path { rule: own, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("not a path") };
+            *own = rule;
+            draw(&d, 10.0, 500)
+        };
+        let (feathered, glowing) = (with(feather.clone()), with(glow.clone()));
+        // The images cover 10..39 pt. Each step across them is another number of places.
+        for x in (155..=335).step_by(10) {
+            let at = pixel(&feathered, x, 200);
+            assert!(at[3] >= 250 && at[0] >= 250, "{name}, feather: {at:?} at {x}");
+            let at = pixel(&glowing, x, 200);
+            assert!(at[3] >= 250 && at[0] >= 250 && at[2] <= 5, "{name}, inner glow: {at:?} at {x}");
+        }
+        let edge = pixel(&glowing, 102, 200);
+        assert!(edge[3] >= 250 && edge[0] < 200, "{name}: the left edge glows: {edge:?}");
+        let edge = pixel(&feathered, 102, 200);
+        assert!(edge[3] < 250, "{name}: the left edge fades: {edge:?}");
+    }
+}
+
 /// A geometry effect listed after the Transform effect reshapes the art, so Rasterize makes its
 /// image of the reshaped art, and the raster effects after it paint around that image: the canvas
 /// draws the same as with Rasterize listed after the geometry effect.
