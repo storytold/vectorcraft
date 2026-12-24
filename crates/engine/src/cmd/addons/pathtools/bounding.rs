@@ -216,12 +216,13 @@ fn outline_points(n: &Node, symbols: &SymbolBoxes, out: &mut Gathered, depth: us
                 out.compact();
             }
         }
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-            if children.first().is_some_and(|c| c.clips_by_overlap()) {
+        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => {
+            let clip = n.clipping_path();
+            if clip.is_some_and(|c| c.clips_by_overlap()) {
                 out.points.extend(n.geometric_bounds_with(symbols).map(corners).into_iter().flatten());
                 return;
             }
-            for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
+            for c in clip.into_iter().flat_map(|c| c.clip_objects()) {
                 outline_points(c, symbols, out, depth + 1);
                 out.compact();
             }

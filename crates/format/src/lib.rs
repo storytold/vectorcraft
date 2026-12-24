@@ -739,6 +739,9 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
+    // A clip's clipping path, first in the file, goes on top of its art, marked (after the ruler
+    // guides become nodes: it goes under them).
+    put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
     // Plain layer art with no type, graph labels, named type styles or other stored
     // artwork has nothing for the three recursive type validators to normalize. Detect that
     // case during the required flag scan, and conservatively validate any mask or stored art.

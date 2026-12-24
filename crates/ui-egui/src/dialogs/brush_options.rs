@@ -41,7 +41,7 @@ use craft::ui::text::NumberField;
 use egui::{Color32, Rect, Stroke, pos2, vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{Bristle, Brush, BrushKind, Calligraphic, Variation};
-use vectorcraft_doc::{AppearanceItem, ColorProfiles, Document, NodeId};
+use vectorcraft_doc::{AppearanceItem, ClippingPathAt, ColorProfiles, Document, NodeId};
 
 use super::brush_art_options::ArtSource;
 use super::color_context::OwnerProfiles;
@@ -157,9 +157,20 @@ pub fn open(app: &mut VectorcraftApp, name: Option<&str>) -> Result<Value, Strin
     let mut f = fields(&b, def)?;
     f.insert("__brush".into(), json!(b.name));
     if let Some(st) = app.session.active() {
-        f.insert("__patterns".into(), serde_json::to_value(&st.doc.patterns).unwrap_or_default());
+        f.insert("__patterns".into(), pattern_snapshot(&st.doc));
     }
     open_dialog(app, &f, None)
+}
+
+/// The document's patterns as JSON, each clipping path first among its clip's members: JSON does
+/// not keep the mark of a compound path or type, so its place names it. The document keeps its
+/// order.
+fn pattern_snapshot(doc: &Document) -> Value {
+    let mut patterns = doc.patterns.clone();
+    for root in patterns.iter_mut().flat_map(|p| p.art.iter_mut()) {
+        Arc::make_mut(root).put_clipping_paths(ClippingPathAt::First);
+    }
+    serde_json::to_value(&patterns).unwrap_or_default()
 }
 
 /// Opens the hosted dialog over the fields `f` (`__type` says which brush type's rows it has).
@@ -404,7 +415,7 @@ fn confirm_object(app: &mut VectorcraftApp, d: &DialogFields) -> Result<(), Stri
 /// opens.
 pub(super) fn open_new(app: &mut VectorcraftApp, ty: &str, ids: Option<Value>) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document open")?;
-    let patterns = serde_json::to_value(&st.doc.patterns).unwrap_or_default();
+    let patterns = pattern_snapshot(&st.doc);
     let title: String = ty.chars().take(1).flat_map(char::to_uppercase).chain(ty.chars().skip(1)).collect();
     let name = vectorcraft_brush::unique_name(&vectorcraft_brush::library(&st.doc), &format!("New {title} Brush"));
     let mut def = json!({ "name": name, "type": ty });

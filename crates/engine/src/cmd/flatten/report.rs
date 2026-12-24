@@ -49,9 +49,8 @@ fn document_roots(d: &Document) -> Vec<NodeId> {
 /// `roots` of `d` without the hidden and locked ones, and without clipping paths, which stay where
 /// they clip.
 fn flattenable(d: &Document, mut roots: Vec<NodeId>) -> Vec<NodeId> {
-    let clipping = |id: NodeId| {
-        d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == id))
-    };
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
+    let mut clipping = |id: NodeId| d.parent_of(id).is_some_and(|p| clips.get(d, p) == Some(id));
     let editable = d.editable();
     roots.retain(|id| d.is_visible(*id) && editable(*id) && !clipping(*id));
     roots

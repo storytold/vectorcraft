@@ -1909,8 +1909,8 @@ enum ClipTo {
 fn clip_path_of(d: &Document, id: NodeId) -> Option<(&PathData, FillRule)> {
     let g = d.node(d.parent_of(id)?)?;
     match &g.kind {
-        NodeKind::Group { children, clip: true } => match &children[..] {
-            [c, o] if o.id == id => match &c.kind {
+        NodeKind::Group { children, clip: true } => match lone_clip(children) {
+            Some((_, c, o)) if o.id == id => match &c.kind {
                 NodeKind::Path { path, rule, clipping: true, .. } => Some((path, *rule)),
                 _ => None,
             },
@@ -1918,6 +1918,16 @@ fn clip_path_of(d: &Document, id: NodeId) -> Option<(&PathData, FillRule)> {
         },
         _ => None,
     }
+}
+
+/// The clipping path of a clip group of `children` that holds just it and one object, with its
+/// index and that object, when it is a path marked as one ([`vectorcraft_doc::clipping_path_in`]):
+/// a clip group as [`clipping_path`] and [`new_clip_group`] make them.
+pub(super) fn lone_clip(children: &[Arc<Node>]) -> Option<(usize, &Arc<Node>, &Arc<Node>)> {
+    let [a, b] = children else { return None };
+    let k = vectorcraft_doc::clipping_path_in(children)?;
+    let (clip, object) = if k == 0 { (a, b) } else { (b, a) };
+    matches!(clip.kind, NodeKind::Path { clipping: true, .. }).then_some((k, clip, object))
 }
 
 /// Do `a` and `b` have the same subpaths, each closed or open alike, and the same anchors, each
@@ -2062,6 +2072,8 @@ impl Nested<'_> {
             (!Arc::ptr_eq(&art, &m.art)).then_some(art)
         });
         let mut slots: Vec<(usize, Arc<Node>)> = vec![];
+        // Apply geometry after the clipping path's recursive edits, including its opacity mask.
+        let mut clip_geometry = None;
         // The object a clip group that loses its clipping path holds alone.
         let mut declipped = None;
         // The clipping path and object of a plain group holding just the object, which becomes a
@@ -2071,8 +2083,8 @@ impl Nested<'_> {
         let mut around = None;
         if let Some(children) = n.children() {
             // A clip group holding just the object: its clipping path changes.
-            let clip_path = match (&n.kind, &children[..]) {
-                (NodeKind::Group { clip: true, .. }, [c, _]) if matches!(c.kind, NodeKind::Path { clipping: true, .. }) => Some(c),
+            let clip_path = match &n.kind {
+                NodeKind::Group { clip: true, .. } => lone_clip(children).map(|(k, c, _)| (k, c)),
                 _ => None,
             };
             let plain = matches!((&n.kind, &children[..]), (NodeKind::Group { clip: false, .. }, [_]));
@@ -2082,12 +2094,15 @@ impl Nested<'_> {
                     match (self.update(&mut new, nested), clip_path) {
                         (None, _) if Arc::ptr_eq(&new, c) => {}
                         (None, _) => slots.push((i, new)),
-                        (Some(placement), Some(path)) if i == 1 => slots.extend([(0, with_clip(path, placement, None)), (1, new)]),
+                        (Some(placement), Some((k, _))) if i != k => {
+                            clip_geometry = Some((k, placement, None));
+                            slots.push((i, new));
+                        }
                         (Some(placement), _) => slots.push((i, Arc::new(self.clip_group(new, (placement, FillRule::NonZero))))),
                     }
                     continue;
                 }
-                let held = clip_path.filter(|_| i == 1).and_then(|p| match &p.kind {
+                let held = clip_path.filter(|&(k, _)| i != k).and_then(|(_, p)| match &p.kind {
                     NodeKind::Path { path, rule, .. } => Some((path, *rule)),
                     _ => None,
                 });
@@ -2096,8 +2111,14 @@ impl Nested<'_> {
                 let _ = self.update(&mut new, true);
                 match (clip, clip_path) {
                     (ClipTo::Keep, _) => slots.push((i, new)),
-                    (ClipTo::Path(clip), Some(path)) if i == 1 => slots.extend([(0, with_clip(path, clip, None)), (1, new)]),
-                    (ClipTo::File((clip, rule)), Some(path)) if i == 1 => slots.extend([(0, with_clip(path, clip, Some(rule))), (1, new)]),
+                    (ClipTo::Path(clip), Some((k, _))) if i != k => {
+                        clip_geometry = Some((k, clip, None));
+                        slots.push((i, new));
+                    }
+                    (ClipTo::File((clip, rule)), Some((k, _))) if i != k => {
+                        clip_geometry = Some((k, clip, Some(rule)));
+                        slots.push((i, new));
+                    }
                     (ClipTo::File(clip), None) if plain => reclipped = Some((clip, new)),
                     (ClipTo::Path(clip), _) => {
                         let group = self.clip_group(new, (clip, FillRule::NonZero));
@@ -2107,24 +2128,26 @@ impl Nested<'_> {
                         let group = self.clip_group(new, clip);
                         slots.push((i, Arc::new(group)));
                     }
-                    (ClipTo::Off, Some(_)) if i == 1 => declipped = Some(new),
+                    (ClipTo::Off, Some((k, _))) if i != k => declipped = Some(new),
                     (ClipTo::Off, _) => slots.push((i, new)),
                     // The file's clip group stays `n`, and the placement's clip goes around it.
-                    (ClipTo::Both { file: Some((file, rule)), placement }, Some(path)) if i == 1 => {
-                        slots.extend([(0, with_clip(path, file, Some(rule))), (1, new)]);
+                    (ClipTo::Both { file: Some((file, rule)), placement }, Some((k, _))) if i != k => {
+                        clip_geometry = Some((k, file, Some(rule)));
+                        slots.push((i, new));
                         around = Some(placement);
                     }
                     (ClipTo::Both { file: Some(file), placement }, None) if plain => {
                         reclipped = Some((file, new));
                         around = Some(placement);
                     }
-                    (ClipTo::Both { file: None, placement }, Some(_)) if i == 1 => {
+                    (ClipTo::Both { file: None, placement }, Some((k, _))) if i != k => {
                         declipped = Some(new);
                         around = Some(placement);
                     }
-                    (ClipTo::BothInside { file, placement }, Some(path)) if i == 1 => {
+                    (ClipTo::BothInside { file, placement }, Some((k, _))) if i != k => {
                         let group = self.clip_group(new, file);
-                        slots.extend([(0, with_clip(path, placement, None)), (1, Arc::new(group))]);
+                        clip_geometry = Some((k, placement, None));
+                        slots.push((i, Arc::new(group)));
                     }
                     (ClipTo::Both { file, placement }, _) => slots.push((i, self.clip_both(new, file, placement))),
                     (ClipTo::BothInside { file, placement }, _) => slots.push((i, self.clip_both(new, Some(file), placement))),
@@ -2142,7 +2165,7 @@ impl Nested<'_> {
         // A plain group of just the object that becomes a clip group again.
         if let Some((path, object)) = reclipped {
             if let NodeKind::Group { children, clip } = &mut n.kind {
-                (*children, *clip) = (vec![path, object], true);
+                (*children, *clip) = (vec![object, path], true);
             }
             return around;
         }
@@ -2159,6 +2182,11 @@ impl Nested<'_> {
                     *slot = c;
                 }
             }
+            if let Some((k, geometry, rule)) = clip_geometry
+                && let Some(path) = children.get_mut(k)
+            {
+                *path = with_clip(path, geometry, rule);
+            }
         }
         around
     }
@@ -2174,12 +2202,18 @@ impl Nested<'_> {
     }
 
     /// A clip group of `object` clipped to `clip` under its fill rule, as [`new_clip_group`] makes
-    /// one in the layers.
-    fn clip_group(&mut self, object: Arc<Node>, clip: FileClip) -> Node {
+    /// one in the layers. When the object is a clipping path, the group becomes it.
+    fn clip_group(&mut self, mut object: Arc<Node>, clip: FileClip) -> Node {
         let path = self.clipping_path(clip);
         let group_id = NodeId(self.next);
         self.next += 1;
-        Node::new(group_id, NodeKind::Group { children: vec![Arc::new(path), object], clip: true })
+        let clips = object.is_clipping_path();
+        if clips {
+            Arc::make_mut(&mut object).set_clipping_path(false);
+        }
+        let mut group = Node::new(group_id, NodeKind::Group { children: vec![object, Arc::new(path)], clip: true });
+        group.set_clipping_path(clips);
+        group
     }
 
     /// A clipping path of `clip` under its fill rule, with the next node id.
@@ -2294,8 +2328,8 @@ fn placed_xf(xf: Affine, old: (f64, f64), old_pt: (f64, f64), new: (f64, f64), n
 /// rule `rule` when one is given; false when no such clip group holds it.
 fn set_clip_path(d: &mut Document, id: NodeId, path: PathData, rule: Option<FillRule>) -> bool {
     let clip_path = d.parent_of(id).and_then(|p| match &d.node(p)?.kind {
-        NodeKind::Group { children, clip: true } => match &children[..] {
-            [c, im] if im.id == id && matches!(c.kind, NodeKind::Path { clipping: true, .. }) => Some(c.id),
+        NodeKind::Group { children, clip: true } => match lone_clip(children) {
+            Some((_, c, im)) if im.id == id => Some(c.id),
             _ => None,
         },
         _ => None,
@@ -2336,7 +2370,7 @@ fn clip_file_to(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Result<
     });
     let Some(g) = plain else { return new_clip_group(d, id, (path, rule)) };
     let clip = clipping_path(d.alloc_id(), path, rule);
-    d.insert(Some(g), 0, clip)?;
+    d.insert(Some(g), usize::MAX, clip)?;
     if let Some(Node { kind: NodeKind::Group { clip, .. }, .. }) = d.node_mut(g) {
         *clip = true;
     }
@@ -2365,13 +2399,19 @@ fn clipping_path(id: NodeId, path: PathData, rule: FillRule) -> Node {
     clip
 }
 
-/// Put object `id` of `d` into a new clip group of `path`, under its fill rule, where it is.
+/// Put object `id` of `d` into a new clip group of `path`, under its fill rule, where it is. When the
+/// object is a clipping path, the group becomes it.
 fn new_clip_group(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Result<()> {
-    let (par, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
-    let image = d.remove(id)?;
     let clip = clipping_path(d.alloc_id(), path, rule);
-    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(clip), image], clip: true });
-    d.insert(par, index, group)?;
+    let group = d.alloc_id();
+    d.wrap(&[id], |mut children| {
+        // The object is art in the new group.
+        for child in children.iter_mut().filter(|child| child.is_clipping_path()) {
+            Arc::make_mut(child).set_clipping_path(false);
+        }
+        children.push(Arc::new(clip));
+        Node::new(group, NodeKind::Group { children, clip: true })
+    })?;
     Ok(())
 }
 
@@ -2591,8 +2631,8 @@ fn install_with(
 /// as a plain group of the object, with its id, name, visibility and transparency as they were.
 fn unclip(d: &mut Document, id: NodeId) -> Result<()> {
     let Some((g, clip)) = d.parent_of(id).and_then(|g| match &d.node(g)?.kind {
-        NodeKind::Group { children, clip: true } => match &children[..] {
-            [c, o] if o.id == id && matches!(c.kind, NodeKind::Path { clipping: true, .. }) => Some((g, c.id)),
+        NodeKind::Group { children, clip: true } => match lone_clip(children) {
+            Some((_, c, o)) if o.id == id => Some((g, c.id)),
             _ => None,
         },
         _ => None,
@@ -4020,10 +4060,10 @@ fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
             _ => {}
         }
         let Some(children) = n.children() else { return };
-        // A clip group's or clipping layer's first child clips the others, and hides them all when
-        // nothing in it clips.
+        // A clip group's or clipping layer's clipping path clips its other members, and hides them
+        // all when nothing in it clips.
         let clip = if n.clips() {
-            let Some(c) = children.first().and_then(|c| c.clip_box(None)) else { return };
+            let Some(c) = n.clipping_path().and_then(|c| c.clip_box(None)) else { return };
             Some(clip.map_or(c, |o| o.intersect(c)))
         } else {
             clip
@@ -4767,6 +4807,31 @@ mod tests {
 
     use super::*;
     use crate::tests::links::{Folder, RED, png, write};
+
+    #[test]
+    fn nested_relink_preserves_both_clip_geometry_and_opacity_mask_edits() {
+        let rect = |width| shapes::rectangle(Rect::new(0.0, 0.0, width, 20.0));
+        let path = |id, width| Node::path(NodeId(id), rect(width), Appearance::default_art());
+        let mut clip = clipping_path(NodeId(2), rect(20.0), FillRule::NonZero);
+        clip.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(path(3, 10.0), false)));
+        for mask_first in [false, true] {
+            let mut children = vec![Arc::new(path(1, 20.0)), Arc::new(clip.clone())];
+            if mask_first {
+                children.reverse();
+            }
+            let mut group = Arc::new(Node::new(NodeId(4), NodeKind::Group { children, clip: true }));
+            let pick = |n: &Node| matches!(n.id.0, 1 | 3);
+            let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| match n.id.0 {
+                1 => (n.clone(), ClipTo::File((rect(30.0), FillRule::EvenOdd))),
+                _ => (path(3, 15.0), ClipTo::Keep),
+            };
+            Nested { pick: &pick, make: &mut make, next: 5 }.root(&mut group);
+            let clip = group.clipping_path().unwrap();
+            assert_eq!(clip.path_data(), Some(&rect(30.0)));
+            let mask = clip.extras().mask.as_ref().unwrap();
+            assert_eq!(mask.art.path_data(), Some(&rect(15.0)));
+        }
+    }
 
     #[test]
     fn link_times_are_trusted_only_after_the_settle_interval() {

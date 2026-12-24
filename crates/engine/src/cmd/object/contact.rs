@@ -737,7 +737,7 @@ impl Shapes<'_, '_> {
             }
             return;
         }
-        let Some(clip) = n.children().and_then(|c| c.first()) else { return };
+        let Some(clip) = n.clipping_path() else { return };
         let charged = clip.try_walk(&mut |node| {
             if self.charge(1) && self.charge(segments(node)) { std::ops::ControlFlow::Continue(()) } else { std::ops::ControlFlow::Break(()) }
         });

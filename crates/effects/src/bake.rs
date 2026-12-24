@@ -1106,7 +1106,12 @@ fn fresh_ids_in(
     let clip_paint = n.extras().clip_paint_bounds.is_some();
     let mut child_ids = std::collections::HashMap::new();
     n.remap_blend_child_ids(|n| {
-        for c in n.children_mut().into_iter().flatten() {
+        // A clipping path keeps its id over the art made of its paint, wherever it is among the
+        // members: the clip goes on naming it.
+        let clip = n.clipping_path_index();
+        let count = n.children().map_or(0, Vec::len);
+        for i in clip.into_iter().chain((0..count).filter(|i| clip != Some(*i))) {
+            let Some(c) = n.children_mut().and_then(|children| children.get_mut(i)) else { continue };
             // A separated paint mark can name a descendant of this child. The ordinary art walk has
             // the same order before and after ID reassignment, even when masks are handled separately.
             let old_ids = clip_paint.then(|| {

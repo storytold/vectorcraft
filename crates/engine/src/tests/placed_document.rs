@@ -2230,8 +2230,7 @@ fn printing_a_recovered_placement_clips_a_never_read_raster() {
     let child = read(&p, &full.images[&p.key].bytes).unwrap();
     fn file_clip(n: &Node) -> Option<(Rect, Rect)> {
         if let NodeKind::Group { children, clip: true } = &n.kind
-            && let [path, image] = children.as_slice()
-            && matches!(image.kind, NodeKind::Image(_))
+            && let (Some(path), Some(image)) = (n.clipping_path(), children.iter().find(|c| matches!(c.kind, NodeKind::Image(_))))
         {
             return Some((path.geometric_bounds()?, image.geometric_bounds()?));
         }

@@ -80,9 +80,7 @@ fn outline_bounds_in(doc: &Document, parent: &Node, child: NodeId, mut bounds: V
     let Some(translations) = translations else {
         return vectorcraft_render::painted_bounds(doc, parent).into_iter().collect();
     };
-    if parent.clips()
-        && let Some(clip) = parent.children().and_then(|c| c.first()).filter(|c| c.id != child)
-    {
+    if let Some(clip) = parent.clipping_path().filter(|c| c.id != child) {
         let Some((path, _)) = effects::clip_outline(clip) else { return vec![] };
         let clip = path.bounding_box();
         bounds.retain_mut(|b| {
@@ -543,10 +541,10 @@ impl Scratch {
             return vectorcraft_render::painted_bounds(&self.doc, n).into_iter().collect();
         }
         let mut bounds = self.failed_mask_bounds(n);
-        let (clips, knockout) = (n.clips(), n.knocks_out(parent_knockout));
+        let (clip_at, knockout) = (n.clipping_path_index(), n.knocks_out(parent_knockout));
         let shown = |(i, c): (usize, &Arc<Node>)| {
             // A clipping path without paint gives only its region.
-            if clips && i == 0 && c.clip_paint().fill.is_none() && c.clip_paint().stroke.is_none() {
+            if clip_at == Some(i) && c.clip_paint().fill.is_none() && c.clip_paint().stroke.is_none() {
                 return vec![];
             }
             outline_bounds_in(&self.doc, n, c.id, self.failed_bake_bounds(c, knockout))
@@ -673,9 +671,14 @@ impl Scratch {
             Some(m) => m,
             None => n.clone(),
         };
+        // What a clipping path becomes (type's outlines, outlined strokes, expanded art) stays its
+        // clip's clipping path, wherever it lies among the members.
+        if n.is_clipping_path() && !m.is_clipping_path() {
+            m.set_clipping_path(true);
+        }
         let previous = self.preserve_strokes;
         let preserve_strokes = previous || (self.preparing && vectorcraft_doc::live::is_drawn_live(&m));
-        let clips = m.clips();
+        let clip_at = m.clipping_path_index();
         let clipping = self.clipping;
         if !matches!(m.kind, NodeKind::Compound { .. })
             && let Some(ch) = m.children()
@@ -686,26 +689,27 @@ impl Scratch {
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
-                    // Only the first child of a nested clip group gives its region: the others do not show.
-                    if clipping && matches!(m.kind, NodeKind::Group { clip: true, .. }) && i > 0 {
+                    let is_clip = clip_at == Some(i);
+                    // Only the clipping path of a nested clip group gives its region: the others do not show.
+                    if clipping && matches!(m.kind, NodeKind::Group { clip: true, .. }) && !is_clip {
                         return c.clone();
                     }
                     if !parent_knockout {
                         self.ancestor_opacity *= m.opacity;
                     }
                     self.parent_knockout = m.knocks_out(parent_knockout);
-                    self.preserve_strokes = preserve_strokes || (clips && i == 0);
-                    self.clipping = clipping || (clips && i == 0);
+                    self.preserve_strokes = preserve_strokes || is_clip;
+                    self.clipping = clipping || is_clip;
                     let parent = OutlineParent { node: &m, child: c.id, outer: output.and_then(|o| o.parent) };
                     let output_here = output.map(|o| OutlineOutput { parent: Some(&parent), ..o });
-                    if clips && i == 0 && !clipping {
+                    if is_clip && !clipping {
                         // What the clipping path paints, as a path or in pieces, shows through its mask.
                         let (failed, paint) = (self.failed_mask_bounds(c), c.clip_paint());
                         if !failed.is_empty() && (paint.fill.is_some() || paint.stroke.is_some()) {
                             self.report_in(c, Some(failed), output_here, EngineError::Other(crate::cmd::pathops::OUTLINE_TOO_COMPLEX.into()));
                         }
                     }
-                    let child = if clips && i == 0 && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                    let child = if is_clip && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
                         // The clipping path stays intact.
                         (**c).clone()
                     } else {
@@ -1166,7 +1170,8 @@ fn separate_in_place(
     finish: &dyn Fn(&mut Node),
 ) -> Option<OutlinedInPlace> {
     let mut shown = d.node(holder)?.clone();
-    let first = Arc::make_mut(shown.children_mut()?.first_mut()?);
+    let at = shown.clipping_path_index()?;
+    let first = Arc::make_mut(shown.children_mut()?.get_mut(at)?);
     // Hidden type gives its frame only while it is shown: the pieces are hidden again below.
     first.visible = true;
     // Retrying without effects always gives a glyph region, empty when there are no letters.
@@ -1182,6 +1187,8 @@ fn separate_in_place(
     keep_sublayers(&mut separated);
     let mut out = OutlinedInPlace { id: text.id, painted: vec![], moved: None };
     outline_parts(d, &mut separated, text, outline, finish, &mut out);
+    // The region is made under the art; an open document keeps clipping paths on top of theirs.
+    separated.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     *d.node_mut(holder)? = separated;
     Some(out)
 }
@@ -1189,14 +1196,14 @@ fn separate_in_place(
 /// Empty the region in `n`, the group or layer that `text` clipped, put in pieces without its
 /// effects, and give the pieces that paint those effects: `frame` is the type's frame with them.
 fn clip_all_away(n: &mut Node, text: &Node, frame: Option<&Node>) {
-    let (holder, clips) = (n.id, n.clips());
+    let (holder, clip_at) = (n.id, n.clipping_path_index());
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         if c.id == holder {
             clip_all_away(Arc::make_mut(c), text, frame);
         } else if c.id == text.id {
             let c = Arc::make_mut(c);
             match (&mut c.kind, frame) {
-                (NodeKind::Path { path, .. }, _) if clips && i == 0 => *path = Default::default(),
+                (NodeKind::Path { path, .. }, _) if clip_at == Some(i) => *path = Default::default(),
                 (NodeKind::Text(_), _) => c.appearance.effects = text.appearance.effects.clone(),
                 (_, Some(frame)) => *c = frame.clone(),
                 _ => {}
@@ -1231,7 +1238,7 @@ fn outline_parts(
     finish: &dyn Fn(&mut Node),
     out: &mut OutlinedInPlace,
 ) {
-    let (holder, clips) = (n.id, n.clips());
+    let (holder, clip_at) = (n.id, n.clipping_path_index());
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         if c.id == holder {
             let inner = Arc::make_mut(c);
@@ -1239,7 +1246,7 @@ fn outline_parts(
             inner.id = d.alloc_id();
             out.moved = Some((holder, inner.id));
         } else if c.id == text.id {
-            let region = clips && i == 0;
+            let region = clip_at == Some(i);
             let outlines = if region { None } else { outline(d, c) };
             let mut piece = Node { visible: text.visible, locked: text.locked, ..d.reid(outlines.as_ref().unwrap_or(c)) };
             // Lay out the text piece as part of the original paragraph.
@@ -1272,24 +1279,26 @@ pub(crate) enum Clips {
 /// What object `id` of `d` clips as the clipping path of a clip group or clipping layer, or in it.
 pub(crate) fn clips_by(d: &Document, id: NodeId) -> Clips {
     let mut nodes = &d.layers;
-    let (mut holder, mut part, mut live) = (None, false, None);
+    // The clip whose member the next object on the way down is, and the index of its clipping path.
+    let mut holder: Option<(NodeId, usize)> = None;
+    let (mut part, mut live) = (false, None);
     for i in d.index_path(id).unwrap_or_default() {
         let Some(n) = nodes.get(i) else { break };
-        let first = holder.filter(|_| i == 0);
+        let clipped = holder.filter(|(_, at)| *at == i);
         // A clip group clips by its clipping path alone: its other art is no part of a region.
-        part &= live.is_some() || holder.is_none() || first.is_some();
+        part &= live.is_some() || holder.is_none() || clipped.is_some();
         if n.id == id {
-            return match first {
+            return match clipped {
                 _ if part => Clips::Part { live },
-                Some(holder) => Clips::Holder(holder),
+                Some((holder, _)) => Clips::Holder(holder),
                 None => Clips::Nothing,
             };
         }
-        part |= first.is_some();
+        part |= clipped.is_some();
         if part && live.is_none() && vectorcraft_doc::live::is_live(n) {
             live = Some(n.id);
         }
-        holder = n.clips().then_some(n.id);
+        holder = n.clipping_path_index().map(|at| (n.id, at));
         let Some(children) = n.children() else { break };
         nodes = children;
     }
@@ -2302,11 +2311,11 @@ mod tests {
             // The 100 by 50 page is centered on (200, 150) at 160%. Its rectangle clips the file's art
             // and paints nothing.
             let page = clip_group(&plain).unwrap();
-            let (clip, shown) = page.children().and_then(|c| c.split_first()).unwrap();
+            let (clip, shown) = page.children().and_then(|c| vectorcraft_doc::split_clipping_path(c)).unwrap();
             assert!(clip.is_clipping_path() && clip.appearance.items.iter().all(|i| i.paint().is_none()));
             let r = clip.geometric_bounds().unwrap();
             assert!([r.x0, r.y0, r.x1, r.y1].iter().zip([120.0, 110.0, 280.0, 190.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{r:?}");
-            let art: Vec<_> = shown.iter().flat_map(|c| drawn_paths(c)).collect();
+            let art: Vec<_> = shown.flat_map(|c| drawn_paths(c)).collect();
             assert_eq!(drawn_paths(&plain).len(), 1 + art.len(), "only the page's clipping path is outside the envelope's art");
             (art, widths)
         });

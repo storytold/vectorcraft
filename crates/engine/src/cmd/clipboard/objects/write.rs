@@ -404,9 +404,16 @@ impl<'a> Writer<'a> {
 
     fn group(&mut self, children: &[Arc<Node>], clip: bool, isolate: bool, knockout: bool, mode: Mode, own: &mut Vec<&'static str>) -> Group {
         // A clip group whose clipping path draws nothing on the page clips nothing away.
-        let clip_path = children.first().filter(|c| clip && !matches!(c.kind, NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. }));
+        let split = vectorcraft_doc::split_clipping_path(children)
+            .filter(|(c, _)| clip && !matches!(c.kind, NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. }));
+        let clip_path = split.as_ref().map(|(c, _)| *c);
+        // The format keeps the clipping path first, under the art it clips.
+        let members: Vec<&Arc<Node>> = match split {
+            Some((path, clipped)) => std::iter::once(path).chain(clipped).collect(),
+            None => children.iter().collect(),
+        };
         let mut out = Vec::new();
-        for (i, c) in children.iter().enumerate() {
+        for (i, c) in members.into_iter().enumerate() {
             let mut lost = Vec::new();
             let around = self.clipping;
             if clip_path.is_some() {

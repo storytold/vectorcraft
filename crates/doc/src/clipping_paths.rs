@@ -3,7 +3,7 @@
 //! its clipping path by its mark wherever it is ([`Node::clipping_path_index`]); its place only
 //! matters to what reads files by place.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::{Document, Node, NodeKind};
@@ -84,11 +84,78 @@ impl Document {
             return;
         }
         for s in &mut self.symbols {
-            follow_tree(&mut s.art, &moved);
+            follow_tree(&mut s.art, &moved, moved_path);
         }
         for root in self.other_roots_mut() {
-            follow_tree(root, &moved);
+            follow_tree(root, &moved, moved_path);
         }
+    }
+
+    /// Make the overrides of the dynamic symbol instances in `n`, art as this document holds it, name
+    /// their objects as a file does: by their places in the symbols' art with each clipping path
+    /// first ([`ClippingPathAt::First`]), as [`Self::put_clipping_paths`] leaves them.
+    pub fn overrides_to_file_order(&self, n: &mut Node) {
+        self.follow_overrides(n, &[], moved_path);
+    }
+
+    /// Undo [`Self::overrides_to_file_order`] for `n`, art read in that form. `sent` holds the art of
+    /// symbols that takes the place of this document's, by name.
+    pub fn overrides_from_file_order(&self, n: &mut Node, sent: &[(String, Node)]) {
+        self.follow_overrides(n, sent, path_before);
+    }
+
+    /// Before `sent`, art for symbols by name, takes the place of this document's: the overrides of
+    /// the dynamic instances of those symbols go on naming the same places of the art in file order
+    /// ([`ClippingPathAt::First`]), where `sent` may have its clipping paths elsewhere.
+    pub fn overrides_follow_new_art(&mut self, sent: &[(String, Node)]) {
+        let names = || sent.iter().map(|(name, _)| name.clone());
+        let (before, after) = (self.moves_to_file_order(names(), &[]), self.moves_to_file_order(names(), sent));
+        if before == after {
+            return;
+        }
+        for (moved, follow) in [(&before, moved_path as Follow), (&after, path_before as Follow)] {
+            let symbols = self.symbols.iter_mut().map(|s| &mut s.art);
+            for root in symbols {
+                follow_tree(root, moved, follow);
+            }
+            for root in self.other_roots_mut() {
+                follow_tree(root, moved, follow);
+            }
+        }
+    }
+
+    /// Change each override path in `n` by `follow`, given the moves that put the clipping paths in
+    /// its symbol's art first. Only the art of the symbols that `n` overrides is read.
+    fn follow_overrides(&self, n: &mut Node, sent: &[(String, Node)], follow: Follow) {
+        let mut names = BTreeSet::new();
+        overridden_symbols(n, &mut names);
+        let moved = self.moves_to_file_order(names, sent);
+        if !moved.is_empty()
+            && let Some(after) = followed(&Arc::new(n.clone()), &moved, follow)
+        {
+            *n = after;
+        }
+    }
+
+    /// The moves that put the clipping paths first in the art of the symbols `names`, as `sent` has
+    /// it (by name, the last one of a name) or else this document. Symbols without a move are left out.
+    fn moves_to_file_order(&self, names: impl IntoIterator<Item = String>, sent: &[(String, Node)]) -> HashMap<String, Moves> {
+        let mut moved = HashMap::new();
+        for name in names {
+            let art = match sent.iter().rfind(|(sent, _)| *sent == name) {
+                Some((_, art)) => Arc::new(art.clone()),
+                None => match self.symbols.iter().find(|s| s.name == name) {
+                    Some(s) => s.art.clone(),
+                    None => continue,
+                },
+            };
+            let mut moves = Moves::new();
+            placed(&art, ClippingPathAt::First, &mut vec![], &mut moves);
+            if !moves.is_empty() {
+                moved.insert(name, moves);
+            }
+        }
+        moved
     }
 
     /// Untrusted, in a document just read from a file: a clip's clipping path is its first member
@@ -287,21 +354,40 @@ fn tidied(n: &Arc<Node>, first: bool) -> Option<Node> {
 }
 
 /// [`followed`] in place for the tree `root`.
-fn follow_tree(root: &mut Arc<Node>, moved: &HashMap<String, Moves>) {
-    if let Some(n) = followed(root, moved) {
+fn follow_tree(root: &mut Arc<Node>, moved: &HashMap<String, Moves>, follow: Follow) {
+    if let Some(n) = followed(root, moved, follow) {
         *root = Arc::new(n);
     }
 }
 
+/// How an override's path follows the moves in its symbol's art: [`moved_path`] or [`path_before`].
+type Follow = fn(&[u32], &Moves) -> Vec<u32>;
+
+/// Add to `names` the symbols whose dynamic instances in `n` (opacity-mask art included) have
+/// overrides.
+fn overridden_symbols(n: &Node, names: &mut BTreeSet<String>) {
+    n.walk(&mut |n| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && !n.extras().symbol_overrides.is_empty()
+        {
+            names.insert(symbol.clone());
+        }
+        if let Some(mask) = &n.extras().mask {
+            overridden_symbols(&mask.art, names);
+        }
+    });
+}
+
 /// `n` with the overrides of the dynamic symbol instances in it (opacity-mask art included)
-/// following the clipping paths `moved` moved in their symbols' art, or None when none changes.
-fn followed(n: &Arc<Node>, moved: &HashMap<String, Moves>) -> Option<Node> {
+/// following by `follow` the clipping paths `moved` moved in their symbols' art, or None when none
+/// changes.
+fn followed(n: &Arc<Node>, moved: &HashMap<String, Moves>, follow: Follow) -> Option<Node> {
     let mut out = None;
     if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
         && let Some(moves) = moved.get(symbol)
     {
         let overrides = &n.extras().symbol_overrides;
-        let paths: Vec<Vec<u32>> = overrides.iter().map(|o| moved_path(&o.path, moves)).collect();
+        let paths: Vec<Vec<u32>> = overrides.iter().map(|o| follow(&o.path, moves)).collect();
         if overrides.iter().zip(&paths).any(|(o, p)| o.path != *p) {
             let mut m = (**n).clone();
             for (o, p) in m.extras_mut().symbol_overrides.iter_mut().zip(paths) {
@@ -310,14 +396,14 @@ fn followed(n: &Arc<Node>, moved: &HashMap<String, Moves>) -> Option<Node> {
             out = Some(m);
         }
     }
-    if let Some(art) = n.extras().mask.as_deref().and_then(|m| followed(&m.art, moved)) {
+    if let Some(art) = n.extras().mask.as_deref().and_then(|m| followed(&m.art, moved, follow)) {
         let m = out.get_or_insert_with(|| (**n).clone());
         if let Some(mask) = m.extras_mut().mask.as_mut() {
             mask.art = Arc::new(art);
         }
     }
     let changed: Vec<(usize, Node)> =
-        n.children().into_iter().flatten().enumerate().filter_map(|(i, c)| followed(c, moved).map(|c| (i, c))).collect();
+        n.children().into_iter().flatten().enumerate().filter_map(|(i, c)| followed(c, moved, follow).map(|c| (i, c))).collect();
     if !changed.is_empty() {
         let m = out.get_or_insert_with(|| (**n).clone());
         if let Some(children) = m.children_mut() {
@@ -342,6 +428,15 @@ fn moved_path(path: &[u32], moves: &Moves) -> Vec<u32> {
         out.push(i);
     }
     out
+}
+
+/// `path` (child indices in a tree after `moves`) in the tree before them.
+fn path_before(path: &[u32], moves: &Moves) -> Vec<u32> {
+    let before = |(depth, &i): (usize, &u32)| match moves.get(&path[..depth]) {
+        Some(&(from, to)) => u32::try_from(child_index_after_move(i as usize, to, from)).unwrap_or(i),
+        None => i,
+    };
+    path.iter().enumerate().map(before).collect()
 }
 
 /// Where the member at index `i` goes when the member at `from` moves to `to`.
@@ -481,6 +576,87 @@ mod tests {
             }
             looked_up = Some(now);
         }
+    }
+
+    /// What takes a clipping path's place alone, by wrapping or replacing it, is recorded as its
+    /// replacement; what takes the clip's art along, or has no shape to clip by, is not.
+    #[test]
+    fn what_takes_a_clipping_paths_place_is_recorded() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node::new(NodeId(100), NodeKind::Group { children: vec![rect(101), marked(102)], clip: true })).unwrap();
+        let (art, mask, new) = (NodeId(101), NodeId(102), NodeId(200));
+        let wrapped = |ids: &[NodeId]| {
+            let mut d = d.clone();
+            d.wrap(ids, |children| Node::group(new, children)).unwrap();
+            d.clipping_replacements
+        };
+        assert_eq!(wrapped(&[mask]), [(mask, new)]);
+        assert_eq!(wrapped(&[art, mask]), []);
+        assert_eq!(wrapped(&[art]), []);
+        let beside = |items: Vec<(NodeId, Vec<Node>)>, replace| {
+            let mut d = d.clone();
+            d.insert_beside(items, replace).unwrap();
+            d.clipping_replacements
+        };
+        let path = || vec![(*rect(200)).clone()];
+        assert_eq!(beside(vec![(mask, path())], true), [(mask, new)]);
+        assert_eq!(beside(vec![(mask, path())], false), [], "put above it");
+        assert_eq!(beside(vec![(art, vec![]), (mask, path())], true), [], "the art went too");
+        let instance = Node::new(new, NodeKind::SymbolInstance { symbol: "s".into(), xf: Default::default() });
+        assert_eq!(beside(vec![(mask, vec![instance])], true), [], "no shape to clip by");
+        let swapped = vec![(art, vec![(*marked(102)).clone()]), (mask, vec![(*rect(101)).clone()])];
+        assert_eq!(beside(swapped, true), [], "both are still there");
+    }
+
+    /// A path through a clip and a clip inside it goes to file order and back, and a path to an
+    /// object of another symbol stays.
+    #[test]
+    fn overrides_go_to_file_order_and_back() {
+        let mut d = Document::new(100.0, 100.0);
+        // [2, clip 3 of [4, 5, mask 6], mask 7], in a file [7, 2, clip 3 of [6, 4, 5]].
+        let inner = Node::new(NodeId(3), NodeKind::Group { children: vec![rect(4), rect(5), marked(6)], clip: true });
+        let art = Node::new(NodeId(1), NodeKind::Group { children: vec![rect(2), Arc::new(inner), marked(7)], clip: true });
+        d.symbols.push(Symbol { name: "s".into(), art: Arc::new(art), dynamic: true });
+        d.symbols.push(Symbol { name: "plain".into(), art: rect(8), dynamic: true });
+        let instance = |symbol: &str, paths: &[&[u32]]| {
+            let mut n = Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Default::default() });
+            n.extras_mut().symbol_overrides = paths.iter().map(|p| SymbolOverride { path: p.to_vec(), ..Default::default() }).collect();
+            Arc::new(n)
+        };
+        let held = Node::group(NodeId(21), vec![instance("s", &[&[0], &[1, 0], &[1, 1], &[1, 2], &[2]]), instance("plain", &[&[0]])]);
+        let paths = |n: &Node| {
+            let of = |n: &Arc<Node>| n.extras().symbol_overrides.iter().map(|o| o.path.clone()).collect::<Vec<_>>();
+            n.children().unwrap().iter().map(of).collect::<Vec<_>>()
+        };
+        let mut n = held.clone();
+        d.overrides_to_file_order(&mut n);
+        assert_eq!(paths(&n), [vec![vec![1], vec![2, 1], vec![2, 2], vec![2, 0], vec![0]], vec![vec![0]]]);
+        d.overrides_from_file_order(&mut n, &[]);
+        assert_eq!(paths(&n), paths(&held));
+        // Art sent for the symbol gives the places instead of the document's.
+        let sent = Node::new(NodeId(1), NodeKind::Group { children: vec![rect(2), marked(7)], clip: true });
+        let mut n = Node::group(NodeId(22), vec![instance("s", &[&[0], &[1]])]);
+        d.overrides_from_file_order(&mut n, &[("s".into(), sent)]);
+        assert_eq!(paths(&n), [vec![vec![1], vec![0]]]);
+    }
+
+    /// An instance's override goes on naming its object when the symbol's art comes back with its
+    /// clipping path, which was between the art, on top.
+    #[test]
+    fn overrides_follow_art_that_comes_back_in_another_order() {
+        let mut d = Document::new(100.0, 100.0);
+        let clip = |children| Node::new(NodeId(1), NodeKind::Group { children, clip: true });
+        d.symbols.push(Symbol { name: "s".into(), art: Arc::new(clip(vec![rect(2), marked(3), rect(4)])), dynamic: true });
+        let mut instance = Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: "s".into(), xf: Default::default() });
+        instance.extras_mut().symbol_overrides = [0, 1, 2].map(|i| SymbolOverride { path: vec![i], ..Default::default() }).to_vec();
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, instance).unwrap();
+        let places = |d: &Document| d.node(NodeId(20)).unwrap().extras().symbol_overrides.iter().map(|o| o.path[0]).collect::<Vec<_>>();
+        d.overrides_follow_new_art(&[("s".into(), clip(vec![rect(2), marked(3), rect(4)]))]);
+        assert_eq!(places(&d), [0, 1, 2], "the same order");
+        d.overrides_follow_new_art(&[("s".into(), clip(vec![rect(2), rect(4), marked(3)]))]);
+        assert_eq!(places(&d), [0, 2, 1]);
     }
 
     #[test]

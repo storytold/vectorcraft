@@ -64,8 +64,21 @@ struct Ops {
 impl Ops {
     /// Whether `doc` has all of it already: it would change nothing.
     fn changes_nothing(&self, doc: &Document) -> bool {
-        let is_same =
-            |(node, keep): &(Node, bool)| doc.node(node.id).is_some_and(|old| if *keep { without_children(old) == *node } else { old == node });
+        let is_same = |(node, keep): &(Node, bool)| {
+            doc.node(node.id).is_some_and(|old| {
+                // JSON leaves out the mark of a clipping path that is not a plain path, and where a
+                // clipping path lies among the members of its clip.
+                let mut node = node.clone();
+                node.set_clipping_path(old.is_clipping_path());
+                if *keep {
+                    return without_children(old) == node;
+                }
+                let mut old = old.clone();
+                doc.overrides_to_file_order(&mut old);
+                old.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+                old == node
+            })
+        };
         let is_in_order = |(parent, slots): &(Parent, Vec<Slot>)| {
             let parent = match parent {
                 Parent::Layers => None,
@@ -297,20 +310,32 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     for node in sent {
         doc.tidy_tags_of(node);
     }
+    // An override's path in the JSON counts from a symbol's art with each clipping path first. Each
+    // object is changed as it goes in, by the symbols as the patch leaves them.
+    let placed_in = |doc: &Document, node: &Node| {
+        let mut node = node.clone();
+        doc.overrides_from_file_order(&mut node, &ops.symbols);
+        node
+    };
     // Images, patterns and symbols first, so the objects can use the new ones:
     for image in &ops.images {
         doc.images.entry(image.content_key()).or_insert_with(|| image.clone());
     }
+    // The instances the patch does not send go on naming the places they named in the JSON.
+    doc.overrides_follow_new_art(&ops.symbols);
     for PatternEntry { name, tile, art, options } in &ops.patterns {
+        let art: Option<Vec<Node>> = art.as_ref().map(|art| art.iter().map(|n| placed_in(doc, n)).collect());
         super::patterncmds::set_pattern(doc, name, *tile, art.as_deref(), options).map_err(|e| bad(CMD, format!("patterns: {e}")))?;
     }
     for (name, art) in &ops.symbols {
-        super::brushsym::set_symbol(doc, name, art).map_err(|e| bad(CMD, format!("symbols: {e}")))?;
+        let art = placed_in(doc, art);
+        super::brushsym::set_symbol(doc, name, &art).map_err(|e| bad(CMD, format!("symbols: {e}")))?;
     }
     doc.remove_many(&ops.remove).map_err(|e| bad(CMD, format!("remove: {e}")))?;
     // Before the inserts, so a container sent with its children keeps the new ones put in it.
     for (node, keep) in &ops.replaces {
-        replace(doc, node.clone(), *keep)?;
+        let node = placed_in(doc, node);
+        replace(doc, node, *keep)?;
     }
     // A replaced object keeps the ids of its opacity-mask art, which may be taken: those get new
     // ones, as a file's do. Inserts, symbols and patterns get new ids anyway.
@@ -325,7 +350,7 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
             continue;
         }
         let parent = resolve(*parent, &fresh)?;
-        let node = doc.reid_with_connectors(node);
+        let node = doc.reid_with_connectors(&placed_in(doc, node));
         fresh.push(Some(node.id));
         doc.insert(parent, index.unwrap_or(usize::MAX), node).map_err(|e| bad(CMD, format!("insert: {e}")))?;
     }
@@ -431,10 +456,15 @@ impl Locked {
     /// anything in it or changed a thread that runs through it. Where it stacks among the objects
     /// around it is theirs too: moving an unlocked object over it is an edit of that object.
     fn check(&self, doc: &Document) -> Result<()> {
+        // A clip sent back has its clipping path on top, wherever it was.
+        let placed = |node: &Node| {
+            let mut node = unflagged(node);
+            node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+            node
+        };
         for (parent, was) in &self.roots {
-            let kept = doc
-                .node(was.id)
-                .is_some_and(|now| doc.parent_of(was.id) == *parent && (std::ptr::eq(now, &**was) || unflagged(now) == unflagged(was)));
+            let kept =
+                doc.node(was.id).is_some_and(|now| doc.parent_of(was.id) == *parent && (std::ptr::eq(now, &**was) || placed(now) == placed(was)));
             if !kept {
                 return Err(bad(CMD, format!("object {} is locked", was.id.0)));
             }
@@ -501,6 +531,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     let mut base = it.doc.clone();
     Arc::make_mut(&mut base).clear_checked_templates();
     Arc::make_mut(&mut base).reserve_ids(next);
+    Arc::make_mut(&mut base).clipping_replacements.clear();
     let ids = apply(Arc::make_mut(&mut base), ops)?;
     // Both settle as an edit does: what follows art follows the patch.
     let mut inline = st.inline_resolved.clone();
@@ -516,6 +547,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
             keep_peer_profiles: false,
         };
         inline = crate::session::settle(doc, &mut selection, &edit, st.global_edit.as_ref(), inline.as_ref(), &|_, _| Ok(()))?.inline;
+        Arc::make_mut(doc).clipping_replacements.clear();
         Ok(selection)
     };
     let base_selection = settle(&mut base, &it.doc, &it.selection)?;
@@ -817,10 +849,12 @@ fn rect(v: &Value) -> Option<Rect> {
     ([x, y, x1, y1].iter().all(|n| n.is_finite()) && x1 > x && y1 > y).then(|| Rect::new(x, y, x1, y1))
 }
 
-/// An object from the client, its values kept within their ranges as a file's are.
+/// An object from the client, its values kept within their ranges as a file's are. The JSON holds
+/// each clip's clipping path first, as `document.node` gives it; it goes back on top, marked.
 fn parse_node(json: Value, key: &str) -> Result<Node> {
     let mut node: Node = serde_json::from_value(json).map_err(|e| bad(CMD, format!("{key}: {e}")))?;
     node.keep_values_in_range();
+    node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     Ok(node)
 }
 
@@ -930,8 +964,37 @@ fn replace(doc: &mut Document, mut node: Node, keep: bool) -> Result<()> {
             None => return Err(bad(CMD, format!("replace: object {id} has children and its new kind can't hold them"))),
         }
     }
+    // JSON leaves out the mark of a clipping path that is not a plain path.
+    node.set_clipping_path(old.is_clipping_path());
+    // Each clip sent with another of its members as its clipping path clips by that one from now on.
+    let chosen = if keep { vec![] } else { chosen_clipping_paths(old, &node) };
     *old = node;
+    doc.clipping_replacements.extend(chosen);
     Ok(())
+}
+
+/// The clips in `node`, itself included, that have another clipping path than in `old`: that path
+/// before and now.
+fn chosen_clipping_paths(old: &Node, node: &Node) -> Vec<(NodeId, NodeId)> {
+    let mut before = HashMap::new();
+    old.walk(&mut |n| {
+        if let Some(path) = n.clipping_path() {
+            before.insert(n.id, path.id);
+        }
+    });
+    let mut chosen = vec![];
+    if before.is_empty() {
+        return chosen;
+    }
+    node.walk(&mut |n| {
+        if let Some(now) = n.clipping_path()
+            && let Some(was) = before.get(&n.id)
+            && *was != now.id
+        {
+            chosen.push((*was, now.id));
+        }
+    });
+    chosen
 }
 
 /// Moves each object an order lists into its parent, where it's elsewhere.

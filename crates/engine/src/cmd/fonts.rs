@@ -1164,7 +1164,7 @@ impl<'a> Printed<'a> {
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
                 let offset = print_move(n);
                 // A hidden clipping path still clips, with its type's glyph outlines.
-                let hidden_clip = children.first().filter(|c| *clip && !c.visible && self.hidden != HiddenArtwork::Included);
+                let hidden_clip = n.clipping_path().filter(|c| !c.visible && self.hidden != HiddenArtwork::Included);
                 if moved && (own_paint || offset.is_none()) {
                     if let Some(c) = hidden_clip {
                         self.clip_fonts(c);
@@ -1178,12 +1178,13 @@ impl<'a> Printed<'a> {
                 // so the clip is intersected before the query is translated to its parent.
                 let clipped = bounds.filter(|_| *clip).map(|bounds| PrintAreas::Clip(bounds + -offset.unwrap_or(Vec2::ZERO), areas));
                 let areas = clipped.as_ref().or(areas);
-                if *clip && let Some((mask, rest)) = children.split_first() {
+                if *clip && let Some((mask, clipped)) = vectorcraft_doc::split_clipping_path(children) {
                     match hidden_clip {
                         Some(c) => self.clip_fonts(c),
                         None => self.node(mask, areas),
                     }
-                    self.children(rest, areas);
+                    let clipped: Vec<_> = clipped.cloned().collect();
+                    self.children(&clipped, areas);
                 } else {
                     self.children(children, areas);
                 }
@@ -1372,8 +1373,8 @@ impl<'a> Printed<'a> {
     fn clip_fonts(&mut self, n: &Node) {
         match &n.kind {
             NodeKind::Text(t) => self.text_fonts(t),
-            NodeKind::Group { children, clip: true } => {
-                if let Some(c) = children.first() {
+            NodeKind::Group { clip: true, .. } => {
+                if let Some(c) = n.clipping_path() {
                     self.clip_fonts(c);
                 }
             }

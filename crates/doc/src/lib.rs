@@ -564,6 +564,11 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// During an edit, each clipping path a conversion replaced with the object that takes its
+    /// place, in the order they were replaced. The clips are settled by it at the end of the edit,
+    /// which empties it; never saved.
+    #[serde(skip)]
+    pub clipping_replacements: Vec<(NodeId, NodeId)>,
     /// Verified placed art kept alive by an output document and its copies, never saved.
     #[serde(skip)]
     prepared_placed: Arc<BTreeMap<String, Arc<placed_document::ReadDocument>>>,

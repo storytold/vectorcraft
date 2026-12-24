@@ -1466,7 +1466,8 @@ pub fn drawing_pieces_with_budget(
 
 /// Filled art for one brushed stroke along `bp`, in `doc`. Pieces are in document space with id
 /// 0, and never draw a brushed stroke (so they never recurse): their own strokes carry no brush,
-/// and what they draw by name that would draw one is left out ([`leave_out_brushed`]).
+/// and what they draw by name that would draw one is left out ([`leave_out_brushed`]). The clipping
+/// path of each clip in them is on top, marked, as in a document.
 /// Stroke-level opacity/blend are the caller's job (`StrokeLayer::opacity`). The stroke's own
 /// brush settings ([`StrokeLayer::brush_options`]) replace the brush's values
 /// ([`Brush::with_stroke_options`]); settings that do not read draw the brush as it is.
@@ -1589,6 +1590,10 @@ fn stroke_pieces_at(
         }
     }
     leave_out_brushed(doc, &mut out, &mut Known::new());
+    // As art in a document: each clip's clipping path on top, marked, wherever the brush keeps it.
+    for n in out.iter_mut().filter(|n| n.children().is_some() || n.extras().mask.is_some()) {
+        n.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    }
     let overprints = stroke.overprint && stroke.blend == BlendMode::Normal;
     if let Some(plate) = plate.filter(|plate| overprints && plate.has_source_symbols()) {
         vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {

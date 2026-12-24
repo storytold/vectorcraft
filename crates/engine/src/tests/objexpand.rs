@@ -67,9 +67,9 @@ fn selected(s: &Session) -> Node {
 
 /// A clip group's clipping path and contents.
 fn clip_parts(n: &Node) -> (&Node, Vec<&Node>) {
-    match &n.kind {
-        NodeKind::Group { clip: true, children } => (&children[0], children[1..].iter().map(|c| &**c).collect()),
-        k => panic!("expected a clip group, got {k:?}"),
+    match n.children().filter(|_| n.clips()).and_then(|children| vectorcraft_doc::split_clipping_path(children)) {
+        Some((clip, clipped)) => (&**clip, clipped.map(|c| &**c).collect()),
+        None => panic!("expected a clip group, got {:?}", n.kind),
     }
 }
 

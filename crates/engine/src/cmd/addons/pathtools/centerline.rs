@@ -125,12 +125,7 @@ fn trace(shapes: &run::Shapes) -> Result<Strokes> {
             return Err(bad(COMMAND, "source anchor budget exceeded"));
         }
         let (parent, _, _) = doc.position(id).ok_or(crate::EngineError::NoNode(id))?;
-        if parent.and_then(|id| doc.node(id)).is_some_and(|n| match &n.kind {
-            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                children.first().is_some_and(|first| first.id == id)
-            }
-            _ => false,
-        }) {
+        if parent.and_then(|id| doc.node(id)).and_then(Node::clipping_path).is_some_and(|clip| clip.id == id) {
             return Err(bad(COMMAND, "clipping boundaries cannot be converted to centerlines"));
         }
         if parent.and_then(|id| doc.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {

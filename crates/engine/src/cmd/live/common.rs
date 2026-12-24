@@ -102,9 +102,13 @@ pub(super) fn wrap(d: &mut Document, sel: &mut Selection, roots: &[NodeId], make
     Ok(id)
 }
 
-/// Put `nodes` where `id` was (replacing it). Returns their ids.
-pub(super) fn replace_with(d: &mut Document, id: NodeId, nodes: Vec<Node>) -> Result<Vec<NodeId>> {
+/// Put `nodes` where `id` was (replacing it). One node that replaces a clipping path clips in its
+/// place. Returns their ids.
+pub(super) fn replace_with(d: &mut Document, id: NodeId, mut nodes: Vec<Node>) -> Result<Vec<NodeId>> {
     let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
+    if let [node] = nodes.as_mut_slice() {
+        crate::cmd::object::mark_replacement(d, &[id], node);
+    }
     d.remove(id)?;
     let mut out = vec![];
     for (k, n) in nodes.into_iter().enumerate() {
