@@ -819,8 +819,8 @@ impl Realm {
     }
 
     /// Adds the global `ExternalObject`. `new ExternalObject("lib:AdobeXMPScript")` defines the
-    /// globals `XMPMeta`, `XMPFile` and `XMPConst`; any other library name throws. `XMPFile` reads
-    /// and writes files through the host functions `xmpOpen` and `xmpWrite` of
+    /// globals `XMPMeta`, `XMPFile`, `XMPUtils` and `XMPConst`; any other library name throws.
+    /// `XMPFile` reads and writes files through the host functions `xmpOpen` and `xmpWrite` of
     /// [`Realm::define_file_classes`], which the host adds first; without `File` and `Folder`,
     /// `XMPFile` throws. An `XMPFile` is open only in the run that opened it: each
     /// [`Realm::reset_folder_current`] begins a new run for it, and [`Realm::run`] and

@@ -3,6 +3,10 @@ use proptest::prelude::*;
 use crate::xmp::{self, Form, Registry, XmpError};
 use crate::{JsValue, LimitKind, Limits, Realm, RunErrorKind};
 
+mod layout;
+mod parts;
+mod utils;
+
 fn realm() -> Realm {
     let mut r = Realm::with_options(crate::Options::default(), Limits::default());
     if let Err(e) = r.define_external_object() {
@@ -120,6 +124,36 @@ fn packet_padding_requires_an_actual_wrapper_trailer() {
     assert_eq!(xmp::pad_size(&format!("<!-- {PACKET} -->{PACKET}")), xmp::pad_size(PACKET));
     let comment = "<!--   <?xpacket end='w'?> <?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?> -->";
     assert_eq!(xmp::pad_size(&PACKET.replace("<dc:format>", &format!("{comment}<dc:format>"))), xmp::pad_size(PACKET));
+}
+
+#[test]
+fn only_the_wrapper_of_the_packet_makes_it_read_only() {
+    let read_only = PACKET.replace("end=\"w\"", "end=\"r\"");
+    let bare = PACKET.lines().filter(|line| !line.starts_with("<?xpacket")).collect::<Vec<_>>().join("\n");
+    let marks = "<!-- <?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?><?xpacket end='r'?> -->";
+    assert!(xmp::is_packet_writeable(PACKET));
+    assert!(xmp::is_packet_writeable(&bare));
+    assert!(xmp::is_packet_writeable(&format!("{marks}{bare}")));
+    assert!(xmp::is_packet_writeable(&format!("{marks}{PACKET}")));
+    assert!(!xmp::is_packet_writeable(&read_only));
+    assert!(!xmp::is_packet_writeable(&format!("<doc>{read_only}</doc>")));
+    let inner = marks.trim_start_matches("<!-- ").trim_end_matches(" -->").replace("?><?", "?><a/><?");
+    for text in [PACKET, bare.as_str()] {
+        assert!(xmp::is_packet_writeable(&text.replace("<dc:format>", &format!("<dc:format>{inner}"))));
+    }
+    assert!(xmp::is_packet_writeable(&format!("<doc>{inner}{bare}</doc>")));
+    assert!(!xmp::is_packet_writeable(&format!("<doc>{}{read_only}</doc>", inner.replace("'r'", "'w'"))));
+    // An element of another namespace is not the metadata, whatever its name, and the metadata can have any prefix.
+    assert!(!xmp::is_packet_writeable(&format!("<doc><other:RDF xmlns:other=\"urn:other\"/>{read_only}</doc>")));
+    assert!(!xmp::is_packet_writeable(&read_only.replace("rdf:", "r:").replace("xmlns:rdf", "xmlns:r")));
+    // The mark counts also when the metadata cannot be read.
+    for namespace in ["", " xmlns:rdf=\"urn:other\""] {
+        let unread = read_only.replace(" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"", namespace);
+        assert!(!xmp::is_packet_writeable(&unread), "{namespace}");
+    }
+    assert!(!xmp::is_packet_writeable(&read_only.replace("Bonjour", "A & B")));
+    assert!(!xmp::is_packet_writeable(&read_only.replace("</dc:format>", "")));
+    assert!(!xmp::is_packet_writeable(&format!("<?xml version=\"1.0\"?>\n{}{read_only}", marks.replace("'r'", "'w'"))));
 }
 
 #[test]
@@ -417,11 +451,7 @@ fn bad_arguments_and_unbuilt_members_throw() {
         thrown(&format!("{untagged} m.setLocalizedText(XMPConst.NS_DC, 'title', null, 'en', 'c')")),
         "Error: XMPMeta.setLocalizedText: title is not a language alternative array"
     );
-    assert_eq!(
-        thrown("new XMPMeta().getStructField(XMPConst.NS_DC, 'a', XMPConst.NS_DC, 'b')"),
-        "Error: XMPMeta.getStructField is not available yet"
-    );
-    assert_eq!(thrown("new XMPMeta().getProperty(XMPConst.NS_DC, 'a/b')"), "RangeError: XMPMeta.getProperty: the value a/b is not available yet");
+    assert_eq!(thrown("new XMPMeta().getProperty(XMPConst.NS_DC, 'a/b')"), "Error: XMPMeta.getProperty: a/b is not a valid property name");
     assert_eq!(
         thrown("XMPMeta.prototype.getProperty.call({}, XMPConst.NS_DC, 'a')"),
         "TypeError: XMPMeta.getProperty: the object is not an XMPMeta object"
@@ -589,7 +619,7 @@ fn error_messages_hold_a_bounded_part_of_the_script_text() {
     let cases = [
         ("new XMPMeta().getProperty('http://none/' + s, 'a')", "Error: XMPMeta.getProperty: the namespace http://none/"),
         ("new XMPMeta().setProperty(XMPConst.NS_DC, '1' + s, 'x')", "Error: XMPMeta.setProperty: 1"),
-        ("new XMPMeta().getProperty(XMPConst.NS_DC, 'a/' + s)", "RangeError: XMPMeta.getProperty: the value a/"),
+        ("new XMPMeta().getProperty(XMPConst.NS_DC, 'a/' + s)", "Error: XMPMeta.getProperty: a/"),
         ("new XMPMeta().getProperty(XMPConst.NS_DC, 'a', s)", "RangeError: XMPMeta.getProperty: the value "),
     ];
     for (src, start) in cases {

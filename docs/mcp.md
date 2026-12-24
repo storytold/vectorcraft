@@ -4559,10 +4559,10 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
 
 - `needs` lists what the script needs from the app that runs it: `language` (the script language's own objects,
   syntax and directives, such as `$`, `alert`, `UnitValue`, `reflect`, the XML object and E4X, `#target` and
-  `#targetengine`, and `XMPMeta`, `XMPConst` and `new ExternalObject('lib:AdobeXMPScript')`, which loads them),
+  `#targetengine`, and `XMPMeta`, `XMPUtils`, `XMPConst` and `new ExternalObject('lib:AdobeXMPScript')`, which loads them),
   `dom` (the reference app's document model, `app.selectTool` included), `files` (`XMPFile` included),
   `menuCommands`, `dialogs` (dialogs and palettes), and `hostOnly` (features only the reference app has: BridgeTalk,
-  sockets, native code, `XMPUtils`, `XMPDateTime`, operator overloading and actions). Any other use of
+  sockets, native code, `XMPDateTime`, operator overloading and actions). Any other use of
   `ExternalObject` (another library, a name that isn't a string literal, the object itself passed on, or the members
   every function inherits (`call`, `apply`, `bind`, `prototype`, `valueOf`, `constructor` and the other
   `Object.prototype` members)) counts as native code; reading another of its members by name, such as
@@ -6988,20 +6988,23 @@ VectorCraft writes files by these rules of its own:
   `Script file dialogs need a person to answer them`, and takes no kept grant. In the app, a file dialog inside a
   built-in's callback, a getter, a conversion or a file `$.evalFile` runs throws an error.
 
-`new ExternalObject("lib:AdobeXMPScript")` defines the globals `XMPMeta`, `XMPFile` and `XMPConst`
+`new ExternalObject("lib:AdobeXMPScript")` defines the globals `XMPMeta`, `XMPFile`, `XMPUtils` and `XMPConst`
 ([the help page](https://extendscript.docsforadobe.dev/scripting-xmp/xmpscript-object-reference/)); any other library
 name throws `ExternalObject: the library … is not available`, and no native library is loaded. VectorCraft's own
 rules for these objects:
 
-- `XMPMeta` reads a packet given as a string (`new XMPMeta(packet)`) and writes one with `serialize(options?)`, with
-  the packet wrapper unless `XMPConst.SERIALIZE_OMIT_PACKET_WRAPPER` is given. It has `getProperty`, `setProperty`,
+- `XMPMeta` reads a packet given as a string (`new XMPMeta(packet)`) and writes one with
+  `serialize(options?, padding?, indent?, newline?, baseIndent?)`, described below. It has `getProperty`, `setProperty`,
   `deleteProperty`, `doesPropertyExist`, `countArrayItems`, `getArrayItem`, `appendArrayItem`, `insertArrayItem`,
   `setArrayItem`, `deleteArrayItem`, `doesArrayItemExist`, `getLocalizedText` and `setLocalizedText`, and the
-  functions `XMPMeta.registerNamespace`, `getNamespacePrefix` and `getNamespaceURI`. A path is a property name,
-  `prefix:name`, or either with `[n]` (from 1) or `[last()]` for an array item. `insertArrayItem` with
+  functions `XMPMeta.registerNamespace`, `getNamespacePrefix` and `getNamespaceURI`. A path is a property name or
+  `prefix:name`, and either can have steps after it: `[n]` (from 1), `[last()]`, `[@xml:lang="fr"]` or
+  `[prefix:field="text"]` for an array item, `/prefix:name` for a structure field, and `/?prefix:name` or `/@xml:lang` for
+  a qualifier. A field or qualifier needs a registered prefix, and a path has at most 64 steps. `insertArrayItem` with
   `XMPConst.ARRAY_LAST_ITEM` inserts before the last existing item and rejects an empty array. `insertArrayItem`
-  and `setArrayItem` store `null` as an empty item value. Arrays hold simple items; a structure
-  or a value with qualifiers that a packet holds is kept as it was written, and `getProperty` gives its options. An
+  and `setArrayItem` store `null` as an empty item value. An array item can be a structure or an array
+  (`appendArrayItem(ns, name, XMPConst.PROP_IS_STRUCT, null, XMPConst.PROP_IS_ARRAY)`). A structure
+  or a value with qualifiers that a packet holds is kept as it was written until a member changes it, and `getProperty` gives its options. An
   array item with an `xml:lang` qualifier has the qualifier and language options in `getProperty` and `getArrayItem`.
   `getLocalizedText` returns an `XMPProperty` with the selected text, locale and options; its `namespace` and `path` are empty strings.
   VectorCraft returns `undefined` when the property is absent or its language alternative array is empty.
@@ -7013,9 +7016,116 @@ rules for these objects:
   uses is not registered. At most 4,096 namespaces, holding at most 1 MiB together, are registered. A namespace URI
   over 1,024 bytes, a prefix over 128 bytes, and a namespace past either limit throw `… the XMP data is too large`,
   both from `registerNamespace` and from a packet that uses the namespace. The prefix limit applies to a namespace
-  being registered, with any `_n_` suffix added to its prefix; a namespace already registered keeps its prefix, and
-  `registerNamespace` returns that prefix whatever prefix it is given. An `rdf:Alt` item with `xml:lang=""` has no
+  being registered, with any `_n_` suffix added to its prefix, and to every prefix a packet declares; a namespace
+  already registered keeps its prefix, and `registerNamespace` returns that prefix whatever prefix it is given. An `rdf:Alt` item with `xml:lang=""` has no
   language, so its array is not a language alternative for `getLocalizedText` and `setLocalizedText`.
+- `getStructField`, `setStructField`, `deleteStructField`, `doesStructFieldExist` and the four `…Qualifier` members read and
+  change one part of a value. Reading a part that is not there gives `undefined`, and deleting one does nothing. A set
+  makes the structures its path goes through, but a qualifier is set only on a value that exists. `setProperty` on a
+  value with qualifiers changes its text and keeps them. A change that throws leaves the metadata as it was. The
+  parts of a value can be read and changed when it holds at most 65,536 values and qualifiers in at most 262,144 XML elements;
+  a larger value throws `… the XMP data is too large` and can still be read, deleted and serialized whole. An array
+  property whose items are only texts, each with or without an `xml:lang`, can hold more, and its items are still read one at a
+  time by position or language, unless the array itself has a qualifier such as `xml:lang`. The `options` of a value describe the value and not its items: an unordered array of
+  structures gives 0x200. The bits 0x10 and 0x40 say that the value itself has qualifiers and an `xml:lang`. A value in an RDF form without
+  parts, such as `rdf:parseType="Literal"`, throws `… is not available yet` when a path goes into it.
+- `iterator(options, schemaNS, propName)` walks a copy of the metadata, so later changes do not affect it. `next()` gives an
+  `XMPProperty` for each property, then for its qualifiers, its items or fields, and `null` at the end. The properties
+  are grouped by namespace, and each `path` starts with a prefix and can be given to `getProperty` with the
+  property's `namespace`. With `ITERATOR_JUST_LEAFNAMES` the `path` is only the last part, such as `ex:a`, `[1]` or
+  `?xml:lang`, which `getProperty` cannot read back for an item, field or qualifier. `ITERATOR_JUST_CHILDREN` gives
+  the top-level properties, or the children of `propName` without the property itself. `skipSiblings()` after a top-level property skips the rest of its namespace.
+  `ITERATOR_INCLUDE_ALIASES` adds each alias whose property has a value; the aliases are those registered when
+  `iterator()` ran. A property with more parts than can be reached is
+  given whole: `skipSubtree()` or the next property follows it, and a `next()` that goes into it throws `… the XMP data
+  is too large`, after which the walk goes on with the next property. Every prefix in a path
+  is the one registered when `next()` runs. After `deleteNamespace`, `next()` throws `… the metadata uses a namespace that
+  is not registered` for a property, field or qualifier in that namespace, and the walk goes on with the next property.
+- `XMPMeta.registerAlias` makes a name stand for a property, or for the first or `x-default` item of an array, and every
+  member that takes a path follows it. Metadata that already has a property with the alias's own name keeps it, and
+  that name then means the property. No alias is registered at the start. An alias of an alias, a second target for
+  an alias, and two forms for one property throw. At most 4,096 aliases, holding at most 1 MiB together, are
+  registered. `XMPMeta.resolveAlias` gives `undefined` for a name that is no alias. `XMPMeta.deleteNamespace` also deletes the
+  namespace's aliases and refuses the namespaces every script starts with; metadata with a property in a deleted
+  namespace throws from `serialize()`, `serializeToArray()` and `dumpObject()` until the namespace is registered again. A
+  structure or a value with qualifiers keeps the declarations it was stored with, so a deleted namespace that only its
+  fields or qualifiers use does not throw there.
+- `sort()` orders the properties by prefix and name, structure fields by their qualified names, unordered arrays of
+  simple items by value, and language alternatives by language with `x-default` first, also inside qualifiers. The
+  qualifiers of a value keep their order. A value with more parts than can
+  be reached keeps its order. `dumpObject()` gives the packet
+  without its wrapper, and `dumpNamespaces()` and `dumpAliases()` give one line for each entry. `serializeToArray` takes
+  the arguments of `serialize` and gives the packet's bytes in UTF-8, and `new XMPMeta(bytes)`, `putXMP` and `canPutXMP`
+  take an array of bytes in UTF-8 or UTF-16.
+- `serialize(options?, padding?, indent?, newline?, baseIndent?)` and `serializeToArray` write the elements two spaces deeper at
+  each level, with a line feed after each, unless `indent` and `newline` give other text. `''` gives no indents or no line
+  ends. Each holds at most 64 spaces, tabs, carriage returns and line feeds. `baseIndent`, a whole number from 0 to 1,000,
+  is the level of `x:xmpmeta`; the packet wrapper is not indented. The indents and line ends apply to simple values and arrays of
+  simple texts, with no qualifier but the language of an item. Any other value, such as a structure or an array in an
+  array, keeps the spaces and the line ends between its elements as they were read, each line end as a line feed, and one
+  a script has set or changed is on one line. `padding` is the number of whitespace characters to add
+  before the wrapper's trailer, from 0 to 8,388,608, in lines of 100. Without it, or with 0, a writable packet gets 2,000,
+  or as many as fit in 8 MiB, and a read-only packet gets none. `putXMP(meta)` writes the packet `meta.serialize()` gives.
+  An argument of `null` is one left out, and an argument of another type or out of range throws. Indents, padding and
+  comments count toward the script's fuel and heap limits before the packet is written. The packet holds at most 8 MiB and
+  1,048,576 elements and stretches of text, the indents and line ends between elements included, which is what a read takes.
+- The `XMPConst.SERIALIZE_…` options combine with `|`. `OMIT_PACKET_WRAPPER` gives `x:xmpmeta` alone. `READ_ONLY_PACKET` ends
+  the wrapper with `end="r"`. `USE_COMPACT_FORMAT` writes simple values that are not URIs as attributes of
+  `rdf:Description`, up to 1,024 attributes with the declarations, so they come before the other properties when the
+  packet is read. `INCLUDE_THUMBNAIL_PAD` adds 10,000 characters to the padding when there is no `xmp:Thumbnails` or
+  `xmp:Thumbnail` property. `EXACT_PACKET_LENGTH` makes `padding` the length of the whole packet in UTF-8 bytes, and
+  throws `… the packet takes N bytes without padding` when that is more. `getPacketInfo().length` counts the bytes in the
+  file: all of a `.xmp` file, a byte order mark included, or the packet found in a scanned file. The two agree for a
+  `.xmp` file in UTF-8 that holds only the packet and no byte order mark, and differ for one in UTF-16.
+  `WRITE_ALIAS_COMMENTS` names each alias whose property has a value in an XML comment. `OMIT_PACKET_WRAPPER` with
+  padding, `READ_ONLY_PACKET`, `INCLUDE_THUMBNAIL_PAD` or `EXACT_PACKET_LENGTH`, and `INCLUDE_THUMBNAIL_PAD` with
+  `EXACT_PACKET_LENGTH`, throw. `USE_PLAIN_XMP` throws `… is not available yet`.
+- `XMPUtils` is an object with functions
+  ([the help page](https://extendscript.docsforadobe.dev/scripting-xmp/xmpscript-object-reference/#xmputils-object)). An
+  argument that is not of its type throws, `null` is an optional argument left out, and an option the function does not
+  take throws. The numbers of its `XMPConst` options are VectorCraft's own. A call that throws leaves the metadata as it was.
+- `XMPUtils.composeArrayItemPath(ns, array, index)`, `composeFieldSelector(ns, array, fieldNS, field, value)`,
+  `composeLanguageSelector(ns, array, locale)`, `composeStructFieldPath(ns, struct, fieldNS, field)` and
+  `composeQualifierPath(ns, property, qualNS, qualifier)` give a path with one more step, starting with the prefix of its
+  namespace. The path given can have steps itself, up to 64 with the new one. An index is a whole number from 1 to
+  999,999,999 or `ARRAY_LAST_ITEM`, and a locale is a language code such as `fr-FR`. A field value of any type is written as
+  text with each `"` doubled, and `null` or no value throws.
+- `XMPUtils.catenateArrayItems(meta, ns, array, separator?, quotes?, options?)` joins the simple items of an array, with
+  `'; '` between them unless `separator` is given. It puts an item in quotes (`"`, or `'` when `quotes` gives it) when the
+  item is empty, starts or ends with a space, starts with a quote or holds a separator, and doubles the quotes in it. Semicolons,
+  commas, tabs, carriage returns, line feeds and two or more spaces separate items, and `SEPARATE_ALLOW_COMMAS` leaves commas
+  in them. A `separator` of other characters throws. A missing array gives `''`.
+- `XMPUtils.separateArrayItems(meta, ns, array, options, text)` splits such a text and adds the items whose text the array lacks,
+  a repeated one once. A missing array is made unordered, and only when the text gives it an item. `APPEND_REPLACE_OLD_VALUES`
+  makes the items those of the text, and `APPEND_DELETE_EMPTY_VALUES` drops empty items and deletes the property when the
+  text has no other. A run of separators counts as one. A text with 65,536 items or more, empty ones included, throws. A
+  language alternative and an array with items that are not simple throw. An internal property, such as `dc:relation`, is
+  neither made nor changed unless `APPEND_ALL_PROPERTIES` is given.
+- `XMPUtils.appendProperties(source, dest, options?)` copies the external properties of `source`, and the internal ones too with
+  `APPEND_ALL_PROPERTIES`. Internal properties are the ones an application sets, as chapter 4 of the
+  [XMP Specification Part 2](https://raw.githubusercontent.com/adobe/XMP-Toolkit-SDK/main/docs/XMPSpecificationPart2.pdf)
+  lists them, such as `dc:format` and `xmp:ModifyDate`, with every property of `http://cipa.jp/exif/1.0/`; any other property
+  is external. A value `dest` has is kept: a structure gains the fields it lacks, a language alternative the
+  languages it lacks, and another array the items it lacks. Two items are the same when they differ only in the order of
+  their fields, their qualifiers or the items of an unordered array in them.
+  `APPEND_REPLACE_OLD_VALUES` replaces the whole value. `APPEND_DELETE_EMPTY_VALUES` deletes the value in `dest`, at any
+  depth, for which `source` has an empty one, and adds no empty value. An empty field or language deletes only the one of its
+  name, and the value it was in only when nothing else is left there. An empty item of another array deletes nothing. A
+  value that is replaced is deleted when every part of the new one is empty. A value with parts that cannot be
+  reached, in an RDF form without parts or with more than 65,536 of them, is copied whole when `dest` has none or it is
+  replaced, and one `dest` has stays as it is.
+- `XMPUtils.duplicateSubtree(source, dest, sourceNS, sourceRoot, destNS, destRoot?, options?)` copies a property or a part of
+  a value to a path, with the same options. `source` and `dest` can be one object. Without `destRoot`, the path is `sourceRoot`
+  in `destNS`. A source that does not exist throws, and an internal property is copied only with `APPEND_ALL_PROPERTIES`. An
+  item of a language alternative that is replaced keeps its language. The values around the one at `destRoot` stay when it is
+  deleted, also when nothing else is left in them.
+- `XMPUtils.removeProperties(meta, ns?, name?, options?)` deletes one property, those of a namespace or all of them. It leaves
+  internal properties unless `REMOVE_ALL_PROPERTIES` is given. With a namespace alone, `REMOVE_INCLUDE_ALIASES` also deletes what
+  the aliases in that namespace stand for, and leaves a property that does not have the item an alias stands for. A name
+  without a namespace throws.
+- `XMPFile.getFormatInfo(format)` gives the `XMPConst.HANDLER_…` flags for `FILE_XML` and `FILE_TEXT`, and 0 for any other
+  format. `getFileInfo().handlerFlags` gives the same flags for the open file: those of `FILE_XML` for a `.xmp` file and
+  those of `FILE_TEXT` for a file that is scanned.
 - `XMPFile(path, format, openFlags)` reads a file through the same places as `File`, so a path outside them, a
   missing file and a file over 8 MiB throw the `File` messages (`Script file access denied`, `Script file does not
   exist`, `Script file exceeds 8 MiB`). A `.xmp` file is read whole as its packet (a link counts by the file it leads to,
@@ -7035,7 +7145,9 @@ rules for these objects:
   name. With `XMPConst.CLOSE_UPDATE_SAFELY`, `closeFile()` writes only
   through a temporary file, and where the script may not make one it throws `Script file could not be written` and
   leaves the file as it is. A failed write throws and keeps the file open with its packet. While an open `File` of the same file holds changes it has not written, `closeFile()` throws
-  `Script file could not be written` and the `File` keeps its changes. `getXMP`, `getPacketInfo`, `getFileInfo` and `canPutXMP` are available. An `XMPFile` is open only in the
+  `Script file could not be written` and the `File` keeps its changes. `getXMP`, `getPacketInfo`, `getFileInfo` and `canPutXMP` are available.
+  `getPacketInfo().writeable` is false for a packet whose trailer has `end="r"`; a `.xmp` file with such a packet still takes
+  `putXMP`, since the whole file is replaced. An `XMPFile` is open only in the
   run that opened it. Its file state is native, and assigning script properties does not change that state.
   A successful close or the next script file run releases its packet buffers.
   After a successful update, an open `File` reader with a UTF-8 byte order mark or UTF-16 encoding
@@ -7060,9 +7172,8 @@ rules for these objects:
   A value is counted as deep as `serialize()` would write it, under `x:xmpmeta`, `rdf:RDF` and
   `rdf:Description`. A packet that would be written with more than 1,024 attributes on one element, or more than
   1,024 namespace declarations in scope at one element, throws
-  `… the XMP data is too large`, both from `serialize()` and when a packet with such a value is read. Members of the help page that are not built yet (iterators,
-  structure fields, qualifiers, aliases, sorting, byte-array packets and `XMPFile.getFormatInfo`) throw
-  `… is not available yet`, and so does a flag, format or path form that is not handled yet.
+  `… the XMP data is too large`, both from `serialize()` and when a packet with such a value is read. A flag, format or
+  path form that is not handled yet throws `… is not available yet`.
 
 ```json
 {"name":"run_command","arguments":{"command":"script.run","params":{"source":"new ExternalObject('lib:AdobeXMPScript'); var m = new XMPMeta(); m.setProperty(XMPConst.NS_DC, 'format', 'image/svg+xml'); vc.log(m.serialize());"}}}
