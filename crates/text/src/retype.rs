@@ -176,14 +176,16 @@ impl Script {
     /// Does a search limited to the script read the files of the installed `family`? For Japanese,
     /// only those of a family made for Japanese ([`crate::FontTraits::japanese`], as the font menus
     /// tell) or with a loaded face the search compares, so the files of the others do not use up
-    /// what a search may read. `family` is any name [`FontDb::canonical`] takes for a family, such as
-    /// the PostScript name a document stores.
+    /// what a search may read. Of a family without such a loaded face, telling this reads the names
+    /// and script tables of one installed file, as the font menus do ([`FontDb::family_traits`]).
+    /// `family` is any name [`FontDb::canonical`] takes for a family, such as the PostScript name a
+    /// document stores.
     pub fn reads(self, db: &FontDb, family: &str) -> bool {
         if self == Script::Roman {
             return true;
         }
         let (family, _) = db.canonical(family, "");
-        db.installed_family_traits(&family).japanese || db.loaded_faces().iter().any(|f| f.family.eq_ignore_ascii_case(&family) && self.compares(f))
+        db.loaded_faces().iter().any(|f| f.family.eq_ignore_ascii_case(&family) && self.compares(f)) || db.installed_family_traits(&family).japanese
     }
 }
 

@@ -596,7 +596,8 @@ pub(super) fn found(db: &FontDb) -> Vec<Arc<FontFace>> {
 /// Of `fits` (the shapes `index`, the index of `read`, fits as `fit` tells), those that `loaded`,
 /// the face loading `read` gave, fits too, with the index they fit in: all of them and `index`
 /// when it is `read` itself. Another face of the same family, style and version, loaded from
-/// another file, may have other glyphs; it is indexed by `keys` and `near`, in `script`.
+/// another file, may have other glyphs; it is indexed by `keys` and `near`, in `script`, and fits
+/// none when a search limited to `script` does not compare it ([`Script::compares`]).
 #[allow(clippy::too_many_arguments)]
 fn still_fit(
     db: &FontDb,
@@ -611,6 +612,9 @@ fn still_fit(
 ) -> (Vec<usize>, RetypeIndex) {
     if loaded.id() == read.id() {
         return (fits, index);
+    }
+    if script.is_some_and(|s| !s.compares(loaded)) {
+        return (vec![], index);
     }
     let index = RetypeIndex::build_near_in(db, [loaded.clone()], keys, near, script);
     let fits = fits.into_iter().filter(|k| fit(&index, *k)).collect();

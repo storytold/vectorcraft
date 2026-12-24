@@ -22035,12 +22035,15 @@ than 96 fonts. As in direct Retype, a raster-only selection does not scan unload
 listed, and does not take a place. `installed` is `{read, skipped}` as for `type.retype`; when the list is full, the
 installed faces not compared count as skipped, and `more` does not count them.
 
-`script` limits which fonts, and which of their characters, are compared. `all` (also omitted or null) compares every
-font and character. `roman` compares the Latin letters, digits, marks, signs such as ≈ and Western punctuation of the
+`script` limits which fonts, and which of their characters, are compared. `all` (also omitted or null) sets no
+script limit: the limits above still apply, and private-use characters and characters that are plain shapes, such as ■,
+are not compared with any choice. `roman` compares the Latin letters, digits, marks, signs such as ≈ and Western punctuation of the
 fonts that have Latin letters. `japanese` compares the kana, kanji, Japanese punctuation, enclosed characters such as ①,
 symbols such as ℃, and full-width and half-width forms of the fonts that have kana or are made for Japanese; of the
 installed fonts not loaded yet, it reads those of the families whose names or font tables mark them as Japanese, or that have a loaded font with kana.
-The other families are not read and do not count as `skipped`. Any other value is an error. This division into scripts
+A font with kana in any other installed family is not compared until a font of that family with kana is loaded. To tell
+the families apart, the search looks at the names and tables of one font file of each; it reads no glyphs of the other
+families, and they do not count as `skipped`. Any other value is an error. This division into scripts
 is VectorCraft's own. Kana and kanji match as other glyphs do: a glyph outlined as one path or compound path matches as
 a whole. When the parts of a glyph are separate paths, such as the two strokes of い, each path is compared on its own
 and does not match the glyph. Forms that no character maps to, such as vertical forms, are not compared.

@@ -514,6 +514,27 @@ fn a_loaded_face_of_the_same_names_counts_only_for_the_shapes_it_matches() {
     assert_eq!(fits, [0, 1]);
 }
 
+/// The loaded face that stands in for the one read may be of another script. It is not found, even
+/// for a shape that both scripts have: § here, which Source Sans 3 draws.
+#[test]
+fn a_loaded_face_of_another_script_does_not_stand_in_for_the_face_read() {
+    use vectorcraft_text::test_fonts::{TWO_SCRIPT_FAMILY, two_script_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(two_script_font().unwrap());
+    let read = db.face(TWO_SCRIPT_FAMILY, "Regular").unwrap();
+    let loaded = db.face("Source Sans 3", "Regular").unwrap();
+    assert!(Script::Japanese.compares(&read) && !Script::Japanese.compares(&loaded));
+    let shapes = glyphs(&db, "§");
+    let keys = keys(&shapes);
+    let fit = |ix: &super::super::RetypeIndex, k: usize| !ix.matches(&shapes[k]).is_empty();
+    let fits = |script: Script| {
+        let index = super::super::RetypeIndex::build_unloaded(&db, read.clone(), &keys);
+        super::still_fit(&db, &read, &loaded, index, &keys, &[], Some(script), vec![0], &fit).0
+    };
+    assert_eq!(fits(Script::Roman), [0]);
+    assert!(fits(Script::Japanese).is_empty(), "a Japanese search does not compare Source Sans 3");
+}
+
 #[test]
 fn an_installed_face_no_shape_matches_is_read_and_not_loaded() {
     let (db, _) = installed("none", &["Retype Copy B"]);
