@@ -24,6 +24,7 @@ use vectorcraft_doc::live::EnvelopeKind;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, PatternDef, StrokeLayer, TextKind};
 
+use super::images::placed_folder;
 use super::{Charges, MAX_NEST, OBJECT_LIMIT, Writer};
 
 /// The most anchors the copies of art hold in all: 400 copies of a path of 10,000 anchors, or 40 of
@@ -100,11 +101,11 @@ pub(super) fn long_text(bytes: usize) -> usize {
     bytes.saturating_sub(SHORT_TEXT)
 }
 
-/// [`long_text`] of what a placed file is written with of `link`: its path, twice, and its path
-/// relative to the document's folder.
+/// [`long_text`] of what a placed file is written with of `link`: its path, twice, and its folder
+/// relative to the document's ([`placed_folder`]).
 pub(super) fn link_text(link: &LinkInfo) -> usize {
-    let relative = link.relative.as_ref().map_or(0, |r| long_text(r.len()));
-    long_text(link.path.len()).saturating_mul(2).saturating_add(relative)
+    let folder = placed_folder(link).map_or(0, |f| long_text(f.len()));
+    long_text(link.path.len()).saturating_mul(2).saturating_add(folder)
 }
 
 /// The name of the color or gradient swatch that `paint` is linked to.

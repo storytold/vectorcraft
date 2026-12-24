@@ -237,25 +237,49 @@ fn long_swatch_names_in_copies_stay_within_the_anchor_limit() {
     }
 }
 
-/// The path of a linked image in a copy, which is written twice, counts past its first 64 bytes: with
-/// room for 3 of 5 copies, 3 are written as placed files.
-#[test]
-fn long_link_paths_in_copies_stay_within_the_anchor_limit() {
-    // GUARDS: an image has no anchors, so its copies took no room whatever their paths added.
+/// How many of 5 copies of an image linked by `link` are written as placed files with room for `limit`
+/// anchors, and whether art was left out.
+fn placed_copies(link: vectorcraft_doc::LinkInfo, limit: usize) -> (usize, bool) {
     let mut doc = Document::new(400.0, 100.0);
-    let path = format!("/{}.png", "p".repeat(writer::SHORT_TEXT + 45));
-    let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), Some(vectorcraft_doc::LinkInfo::new(path.as_str())));
+    let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), Some(link));
     add_symbol(&mut doc, "Photo", photo);
     for i in 0..5 {
         let n = isolated(&mut doc, "Photo", 50.0 * f64::from(i));
         put(&mut doc, n);
     }
-    let written = |limit: usize| {
-        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
-        (String::from_utf8_lossy(&out.program).matches("%AI5_BeginPlace").count(), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+    (String::from_utf8_lossy(&out.program).matches("%AI5_BeginPlace").count(), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+}
+
+/// The path of a linked image in a copy, which is written twice, counts past its first 64 bytes: with
+/// room for 3 of 5 copies, 3 are written as placed files.
+#[test]
+fn long_link_paths_in_copies_stay_within_the_anchor_limit() {
+    // GUARDS: an image has no anchors, so its copies took no room whatever their paths added.
+    let path = format!("/{}.png", "p".repeat(writer::SHORT_TEXT + 45));
+    let link = vectorcraft_doc::LinkInfo::new(path.as_str());
+    assert_eq!(placed_copies(link.clone(), 5 * 100), (5, false));
+    assert_eq!(placed_copies(link, 3 * 100), (3, true));
+}
+
+/// Of a linked image's path relative to the document, only the folder counts, as only that is written,
+/// and nothing when the path leads to a file of another name.
+#[test]
+fn relative_link_paths_in_copies_count_by_their_folder() {
+    let name = format!("{}.png", "p".repeat(writer::SHORT_TEXT + 46));
+    let folder = "f".repeat(writer::SHORT_TEXT + 49);
+    let link = |relative: String| {
+        let mut link = vectorcraft_doc::LinkInfo::new(name.as_str());
+        link.relative = Some(relative);
+        link
     };
-    assert_eq!(written(5 * 100), (5, false));
-    assert_eq!(written(3 * 100), (3, true));
+    // GUARDS: the whole relative path counted, the file's name included, so copies that fit were
+    // left out. The path alone counts 100, for the 50 bytes past the first 64 written twice.
+    assert_eq!(placed_copies(link(name.clone()), 5 * 100), (5, false), "in the document's folder");
+    assert_eq!(placed_copies(link(format!("{folder}/other.png")), 5 * 100), (5, false), "another file");
+    // The folder and its slash count 50 more.
+    assert_eq!(placed_copies(link(format!("{folder}/{name}")), 5 * 150), (5, false), "in a folder");
+    assert_eq!(placed_copies(link(format!("{folder}/{name}")), 5 * 150 - 1), (4, true), "in a folder");
 }
 
 /// The pieces of a brush made of a linked image with a long path are bounded for all strokes together:

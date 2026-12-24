@@ -646,11 +646,7 @@ impl Writer<'_> {
         if !link.path.chars().any(char::is_control) {
             let _ = writeln!(self.body, "%%IncludeFile:{}", link.path);
         }
-        // The section holds a folder only, the file's name comes from the path: a relative path to a
-        // file of another name isn't written. On Windows and macOS, whose file names ignore letter
-        // case, names that differ only in case are the same file.
-        let same_name = |r: &&str| r.rsplit(['/', '\\']).next().is_some_and(|n| same_file_name(n, link.name()));
-        if let Some(folder) = link.relative.as_deref().filter(same_name).map(relative_folder) {
+        if let Some(folder) = placed_folder(link) {
             let _ = writeln!(
                 self.body,
                 "%AI17_Begin_Content_if_version_gt:24 12\n%AI28_BeginPlacedRelativePath\n{}\n%AI28_EndPlacedRelativePath\n%AI17_Alternate_Content\n%AI17_End_Versioned_Content",
@@ -721,6 +717,15 @@ pub(super) fn precise(v: f64) -> String {
         return if v.is_finite() { format!("{}", v + 0.0) } else { "0".into() };
     }
     format!("{}", r + 0.0)
+}
+
+/// The folder relative to the document's that the placed file of `link` is written with. The section
+/// it is in holds a folder only, the file's name comes from the path: a relative path to a file of
+/// another name isn't written. On Windows and macOS, whose file names ignore letter case, names that
+/// differ only in case are the same file.
+pub(super) fn placed_folder(link: &LinkInfo) -> Option<String> {
+    let same_name = |r: &&str| r.rsplit(['/', '\\']).next().is_some_and(|n| same_file_name(n, link.name()));
+    link.relative.as_deref().filter(same_name).map(relative_folder)
 }
 
 /// The folder of a path relative to the document's (`src/checker.png` → `src/`); empty when the file
