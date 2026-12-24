@@ -1065,7 +1065,8 @@ pub fn fresh_ids(d: &mut Document, n: &mut Node, seen: &mut std::collections::Ha
 
 /// Give duplicated nodes new IDs and report each reassignment. With `masks`, the nodes in opacity
 /// mask art whose IDs it lists get new IDs too. Other mask art keeps its IDs, which seed its random
-/// Transform effects.
+/// Transform effects, but for the pieces that an object's own effects drew there
+/// ([`vectorcraft_doc::NodeExtras::drawn_object`]).
 pub fn fresh_ids_with(
     d: &mut Document,
     n: &mut Node,
@@ -1109,7 +1110,7 @@ fn fresh_ids_in(
     if let Some(extras) = n.extras_if_any() {
         (extras.drawn_object, extras.drawn_instance) = (false, false);
         if let Some(mask) = extras.mask.as_mut().filter(|m| holds_drawn_object(&m.art)) {
-            own_drawn_piece_ids(d, Arc::make_mut(&mut mask.art), None);
+            own_drawn_piece_ids(d, Arc::make_mut(&mut mask.art), None, renamed);
         }
     }
     let clip_paint = n.extras().clip_paint_bounds.is_some();
@@ -1156,11 +1157,12 @@ fn holds_drawn_object(n: &Node) -> bool {
 /// ([`vectorcraft_doc::NodeExtras::drawn_object`]) ids of their own, and take the mark off. The
 /// object keeps its id. `object` is the id of the one `n` is a piece of. The pieces of a symbol
 /// instance ([`vectorcraft_doc::NodeExtras::drawn_instance`]) have the ids of its symbol's art, which
-/// other instances share: each piece gets a new one.
-fn own_drawn_piece_ids(d: &mut Document, n: &mut Node, object: Option<NodeId>) {
+/// other instances share: each piece gets a new one. Reports each new id to `renamed`.
+fn own_drawn_piece_ids(d: &mut Document, n: &mut Node, object: Option<NodeId>, renamed: &mut impl FnMut(NodeId, NodeId)) {
     let id = n.id;
     if object == Some(id) {
         n.id = d.alloc_id();
+        renamed(id, n.id);
     }
     let mut pieces_of = object;
     let mut instance = false;
@@ -1170,7 +1172,7 @@ fn own_drawn_piece_ids(d: &mut Document, n: &mut Node, object: Option<NodeId>) {
         }
         instance = std::mem::take(&mut extras.drawn_instance);
         if let Some(mask) = extras.mask.as_mut().filter(|m| holds_drawn_object(&m.art)) {
-            own_drawn_piece_ids(d, Arc::make_mut(&mut mask.art), None);
+            own_drawn_piece_ids(d, Arc::make_mut(&mut mask.art), None, renamed);
         }
     }
     if instance {
@@ -1179,12 +1181,12 @@ fn own_drawn_piece_ids(d: &mut Document, n: &mut Node, object: Option<NodeId>) {
             taken.insert(c.id);
         });
         for c in n.children_mut().into_iter().flatten() {
-            fresh_ids_in(d, Arc::make_mut(c), &mut taken, &HashSet::new(), None, false, &mut |_, _| {});
+            fresh_ids_in(d, Arc::make_mut(c), &mut taken, &HashSet::new(), None, false, renamed);
         }
         return;
     }
     for c in n.children_mut().into_iter().flatten() {
-        own_drawn_piece_ids(d, Arc::make_mut(c), pieces_of);
+        own_drawn_piece_ids(d, Arc::make_mut(c), pieces_of, renamed);
     }
 }
 

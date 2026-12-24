@@ -2367,6 +2367,38 @@ fn fresh_ids_renumber_only_listed_mask_art() {
     assert!(!renamed.iter().any(|(old, _)| *old == NodeId(9020)), "{renamed:?}");
 }
 
+/// Each new ID that the pieces of drawn objects in mask art get is reported: those of a path's art, of a
+/// symbol instance's art, and of a path's art in the mask of an object in either.
+#[test]
+fn fresh_ids_report_the_new_ids_of_drawn_pieces_in_masks() {
+    let mut d = Document::new(100.0, 100.0);
+    d.raise_next_id(10_000);
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+    let drawn = |id, pieces: Vec<Node>, instance| {
+        let mut art = Node::group(NodeId(id), pieces.into_iter().map(Arc::new).collect());
+        (art.extras_mut().drawn_object, art.extras_mut().drawn_instance) = (true, instance);
+        art
+    };
+    // The piece of a path's art has the ID of its object.
+    let path = |id| drawn(id, vec![square(id)], false);
+    let of_instance = drawn(9040, vec![square(9041), masked_square(9042, path(9043), false)], true);
+    let mask = Node::group(NodeId(9020), vec![Arc::new(path(9030)), Arc::new(masked_square(9035, path(9036), false)), Arc::new(of_instance)]);
+    let mut n = masked_square(9010, mask, false);
+    let ids = |n: &Node| {
+        let mut ids = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| ids.push(c.id));
+        ids
+    };
+    let before = ids(&n);
+    let mut renamed = vec![];
+    fresh_ids_with(&mut d, &mut n, &mut HashSet::new(), None, &mut |old, new| renamed.push((old, new)));
+    let mut changed: Vec<_> = before.into_iter().zip(ids(&n)).filter(|(old, new)| old != new).collect();
+    changed.sort();
+    renamed.sort();
+    assert_eq!(changed.iter().map(|(old, _)| old.0).collect::<Vec<_>>(), [9030, 9036, 9041, 9042, 9043]);
+    assert_eq!(renamed, changed, "each new ID is reported once");
+}
+
 /// An effect copy keeps the geometry exclusion of separated paint inside a plain group under the holder.
 #[test]
 fn fresh_ids_keep_grouped_clipping_paint_excluded() {
