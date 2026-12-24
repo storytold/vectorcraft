@@ -1,5 +1,6 @@
 //! The program's art and swatches (see [`super`] for the form).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -312,9 +313,12 @@ pub(super) struct Writer<'a> {
     typed_symbols: bool,
     /// What the art of each symbol written as its art in a mask places ([`Self::define_mask_symbols`]).
     placed_symbols: HashMap<&'a str, symbols::PlacedSymbols<'a>>,
-    /// The same of each symbol that type in a symbol's art has as an inline graphic, whose instances
-    /// all ask for definitions ([`Self::define_symbol`]).
+    /// The same of each symbol whose instances all ask for definitions: an inline graphic's or one in a
+    /// brush's art ([`Self::define_placed_symbols`]).
     inline_symbols: HashMap<&'a str, symbols::PlacedSymbols<'a>>,
+    /// What the document's brushes and placed documents draw, once worked out
+    /// ([`Self::resource_symbols`]).
+    resource_symbols: Option<Arc<symbols::ResourceSymbols<'a>>>,
     /// A symbol's art is being written ([`Self::define_symbol`]).
     in_symbol: bool,
     /// The document → the space an instance's `RTransformMatrix` takes its symbol's art to: art
@@ -487,6 +491,7 @@ impl<'a> Writer<'a> {
             typed_symbols: doc.symbols.iter().any(|s| holds_text(&s.art)),
             placed_symbols: HashMap::new(),
             inline_symbols: HashMap::new(),
+            resource_symbols: None,
             in_symbol: false,
             instance_space: to_art,
             symbol_defs: vec![],
@@ -1299,19 +1304,26 @@ impl<'a> Writer<'a> {
     }
 
     /// Writes the definitions of the symbols that mask art `art` asks for ([`symbols::asked_symbols`]),
-    /// when it or a symbol has type. They outlive a mask that is left out, so they are written before
-    /// its type's stories, which go with it ([`Self::mask`]).
+    /// when it, a symbol or a brush has type. They outlive a mask that is left out, so they are written
+    /// before its type's stories, which go with it ([`Self::mask`]).
     fn define_mask_symbols(&mut self, art: &Node) {
+        if self.typed_symbols || holds_text(art) || self.resource_symbols().typed {
+            self.define_asked_symbols(art);
+        }
+    }
+
+    /// Writes the definitions of the symbols that `art`, a mask's or an envelope, asks for
+    /// ([`symbols::asked_symbols`]), before the marks of what may be left out.
+    fn define_asked_symbols(&mut self, art: &Node) {
         // The art of a pattern's tile, and of a large canvas's layers, holds no live instances. A
-        // symbol's definition has written those of the symbols in its art's masks already.
+        // symbol's definition has written those of the symbols in its art already.
         if self.in_symbol || !self.symbols_live || !self.defining.is_empty() {
             return;
         }
-        if !self.typed_symbols && !holds_text(art) {
-            return;
-        }
+        let resources = self.resource_symbols();
         let mut placed = std::mem::take(&mut self.placed_symbols);
-        let asked = symbols::asked_symbols(self.symbol_doc, art, &|n, symbol, xf| self.needs_definition(n, symbol, xf), &mut placed);
+        let asks = |n: &Node, symbol: &str, xf: Affine| self.needs_definition(n, symbol, xf);
+        let asked = symbols::asked_symbols(self.symbol_doc, art, &asks, &resources, &mut placed);
         self.placed_symbols = placed;
         for symbol in asked {
             self.define_symbol(symbol);
@@ -1321,23 +1333,71 @@ impl<'a> Writer<'a> {
     /// Writes the definitions of the patterns that may have type in their tiles and that the art of the
     /// layers and symbols is painted with, before that art. A pattern's definition stays whatever becomes
     /// of the art that uses it, so its stories come before those of a mask, an envelope or a symbol that
-    /// may be left out and take its own out again ([`texts::TextDoc::take_back`]). A symbol instance in a
-    /// tile counts as type: the symbol's art isn't looked into, as many tiles can place one symbol.
+    /// may be left out and take its own out again ([`texts::TextDoc::take_back`]). A symbol instance, a
+    /// placed document and a stroke with a brush in a tile count as type: their art isn't looked into, as
+    /// many tiles can place one symbol.
     pub(super) fn typed_patterns(&mut self) {
         let doc = self.doc;
         let art = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).map(|a| &**a).collect();
-        let painted = painted_patterns(doc, art);
+        let painted = painted_patterns(doc, art, true);
         for def in doc.patterns.iter().filter(|def| painted.contains(&def.name)) {
             let mut typed = false;
             for art in &def.art {
                 vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
-                    typed |= matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. });
+                    typed |= matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+                        || n.appearance.painted_strokes().any(|s| s.brush.is_some());
                 });
             }
             if typed {
                 self.define_pattern(&def.name);
             }
         }
+    }
+
+    /// Writes the definitions of every symbol that `art` places, those that its brushes, inline graphics
+    /// and placed documents place included, before art that may be left out around them.
+    fn define_placed_symbols(&mut self, art: &Node) {
+        let resources = self.resource_symbols();
+        let mut inline = std::mem::take(&mut self.inline_symbols);
+        let asked = symbols::asked_symbols(self.symbol_doc, art, &|_, _, _| true, &resources, &mut inline);
+        self.inline_symbols = inline;
+        for symbol in asked {
+            self.define_symbol(symbol);
+        }
+    }
+
+    /// What the document's brushes and placed documents draw, worked out once. Empty for a document
+    /// without symbols.
+    fn resource_symbols(&mut self) -> Arc<symbols::ResourceSymbols<'a>> {
+        if let Some(known) = &self.resource_symbols {
+            return known.clone();
+        }
+        let doc = self.symbol_doc;
+        let names: HashSet<&'a str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+        let mut found = symbols::ResourceSymbols::default();
+        // A brush's art is looked through without its own strokes' brushes, which it isn't drawn with.
+        let no_brushes = symbols::ResourceSymbols { doc: Some(self.doc), names: names.clone(), ..Default::default() };
+        if !names.is_empty() {
+            let library = self.brushes.take().unwrap_or_else(|| vectorcraft_brush::library(self.doc));
+            let asks = |n: &Node, symbol: &str, xf: Affine| self.needs_definition(n, symbol, xf);
+            let mut known = vectorcraft_brush::Known::new();
+            let mut drawn = |symbol: &str| names.get(symbol).copied().filter(|s| !vectorcraft_brush::draws_brushed(doc, (false, *s), &mut known));
+            for brush in &library {
+                let mut placed = symbols::PlacedSymbols::default();
+                for art in brush.art() {
+                    found.typed |= holds_text(art);
+                    let own = symbols::PlacedSymbols::of(art, &asks, &no_brushes);
+                    placed.asked.extend(own.asked.into_iter().filter_map(&mut drawn));
+                    placed.drawn.extend(own.drawn.into_iter().filter_map(&mut drawn));
+                }
+                if !placed.asked.is_empty() || !placed.drawn.is_empty() {
+                    found.brushes.entry(brush.name.clone()).or_insert(placed);
+                }
+            }
+            self.brushes = Some(library);
+        }
+        (found.doc, found.names) = (Some(self.doc), names);
+        self.resource_symbols.insert(Arc::new(found)).clone()
     }
 
     /// An opacity mask, as an entry of its object's dictionary: `/Mask :`, `X=`, its art on `%_`
@@ -2281,8 +2341,9 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// The patterns that the contents of an envelope in `doc` are painted with, those of the symbols placed
-/// there included, where the envelope distorts pattern fills.
+/// The patterns that the contents of an envelope in `doc` are painted with, those of what they place
+/// included ([`walk_placed`]), where the envelope distorts pattern fills. Those of inline graphics and
+/// painted frames in type aren't: such type is written as outlines, and an envelope of it isn't live.
 pub(super) fn distorted_patterns(doc: &Document) -> HashSet<String> {
     let mut contents: Vec<&Node> = vec![];
     for art in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
@@ -2294,14 +2355,14 @@ pub(super) fn distorted_patterns(doc: &Document) -> HashSet<String> {
             }
         });
     }
-    painted_patterns(doc, contents)
+    painted_patterns(doc, contents, false)
 }
 
 /// The patterns that the objects of `art` are painted with ([`walk_placed`]).
-fn painted_patterns(doc: &Document, art: Vec<&Node>) -> HashSet<String> {
+fn painted_patterns(doc: &Document, art: Vec<&Node>, in_type: bool) -> HashSet<String> {
     use vectorcraft_doc::swatches::{node_paints, override_paints};
     let mut patterns = HashSet::new();
-    walk_placed(doc, art, &mut |n| {
+    walk_placed(doc, art, in_type, &mut |n| {
         patterns.extend(node_paints(n).chain(override_paints(n)).filter_map(|p| match p {
             Paint::Pattern { pattern, .. } => Some(pattern.clone()),
             _ => None,
@@ -2311,25 +2372,50 @@ fn painted_patterns(doc: &Document, art: Vec<&Node>) -> HashSet<String> {
 }
 
 /// Visit the objects of `art`, those in opacity masks included, then once each those of the symbols
-/// placed there.
-fn walk_placed<'a>(doc: &'a Document, mut art: Vec<&'a Node>, f: &mut dyn FnMut(&'a Node)) {
-    let mut placed = HashSet::new();
+/// placed there, of the brushes that strokes there name and of the documents placed there. With
+/// `in_type`, those of the inline graphics in type and of the brushes on its frames and paths too.
+fn walk_placed(doc: &Document, art: Vec<&Node>, in_type: bool, f: &mut dyn FnMut(&Node)) {
+    let brushes = vectorcraft_brush::library(doc);
+    let (mut placed, mut brushed, mut files) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut art: Vec<Cow<'_, Node>> = art.into_iter().map(Cow::Borrowed).collect();
     while let Some(root) = art.pop() {
-        vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+        vectorcraft_doc::swatches::walk_with_masks(&root, &mut |n| {
             f(n);
-            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                && placed.insert(symbol.as_str())
-            {
-                art.extend(doc.symbols.iter().filter(|s| s.name == *symbol).map(|s| &*s.art));
+            let mut place = |symbol: &str| {
+                if placed.insert(symbol.to_string()) {
+                    art.extend(doc.symbols.iter().filter(|s| s.name == symbol).map(|s| Cow::Borrowed(&*s.art)));
+                }
+            };
+            let mut frame = None;
+            match &n.kind {
+                NodeKind::SymbolInstance { symbol, .. } => place(symbol),
+                NodeKind::Text(t) if in_type => {
+                    t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| place(&i.symbol));
+                    frame = t.type_path_paint.as_deref();
+                }
+                NodeKind::PlacedDocument(p) if files.insert(p.key.clone()) => {
+                    art.extend(p.art_in(n, Some(doc)).into_iter().map(Cow::Owned));
+                }
+                _ => {}
+            }
+            for item in n.appearance.items.iter().chain(frame.into_iter().flat_map(|a| &a.items)) {
+                if let AppearanceItem::Stroke(s) = item
+                    && s.visible
+                    && let Some(b) = s.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name))
+                    && brushed.insert(b.name.as_str())
+                {
+                    art.extend(b.art().into_iter().map(Cow::Borrowed));
+                }
             }
         });
     }
 }
 
-/// Is `art`, an object in it or one in its opacity masks type?
+/// Is `art`, an object in it or one in its opacity masks type, or a placed document, whose art may hold
+/// type?
 fn holds_text(art: &Node) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= matches!(n.kind, NodeKind::Text(_)));
+    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= matches!(n.kind, NodeKind::Text(_) | NodeKind::PlacedDocument(_)));
     found
 }
 
