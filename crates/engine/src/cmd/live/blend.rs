@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use craft_geom::SubPath;
 use vectorcraft_doc::Effect;
@@ -868,9 +868,10 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId]) -> Result<()> {
 
 /// `n`, an object of `d` or art of one of its symbols, with each blend that Expand Appearance bakes an
 /// effect into (`bakes`: one of its own, or `around` it) as the group of what it draws, whose open paths
-/// keep fills. `None` when Don't Fill Open Paths changes none of them.
-pub(crate) fn with_baked_blends(d: &mut Document, n: &Node, around: bool, bakes: &dyn Fn(&Effect) -> bool) -> Option<Node> {
-    if joins_members(n) {
+/// keep fills. A blend that `left` lists stays one, unless an effect around it is baked. `None` when
+/// Don't Fill Open Paths changes none of them.
+pub(crate) fn with_baked_blends(d: &mut Document, n: &Node, around: bool, bakes: &dyn Fn(&Effect) -> bool, left: &HashSet<NodeId>) -> Option<Node> {
+    if joins_members(n) || (!around && left.contains(&n.id)) {
         return None;
     }
     let baked = around || n.appearance.effects.iter().any(bakes);
@@ -885,7 +886,7 @@ pub(crate) fn with_baked_blends(d: &mut Document, n: &Node, around: bool, bakes:
         fix_ids(d, &mut drawn);
         return Some(drawn);
     }
-    let made: Vec<Option<Node>> = n.children()?.iter().map(|c| with_baked_blends(d, c, baked, bakes)).collect();
+    let made: Vec<Option<Node>> = n.children()?.iter().map(|c| with_baked_blends(d, c, baked, bakes, left)).collect();
     if made.iter().all(Option::is_none) {
         return None;
     }

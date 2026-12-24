@@ -14358,11 +14358,18 @@ fills: closing the path or turning the setting off shows them again. These rules
   the setting on or off.
 - Expand and Expand Appearance make art of what is drawn. Expand leaves a gradient or pattern fill that is not drawn as it
   is; a path with closed subpaths too becomes art of those, with a path of the open ones that keeps the fill below it.
-  Expand Appearance keeps the fill of an open path that stays open. When an effect closes the path, the hidden fill is
-  left out of the art, and a path that would then draw nothing stays as it is. An expanded blend has the colors it draws.
+  Expand Appearance keeps the fill of an open path that stays open, as it does under Dashes to Geometry and Split at
+  Anchors. When an effect closes the path, the hidden fill is left out of the art. A path, group or symbol instance that
+  draws nothing because of the setting stays as it is, in its place and with its fills and effects, when expanding would
+  take a fill away: a blur, for one, makes no empty image of it. An effect that draws without the fill, such as Crop
+  Marks or Rasterize with a white background, still becomes art. Beside art that draws, a hidden fill loses the blurs,
+  shadows and other raster effects of its own. An expanded blend has the colors it draws.
+- Rasterize without a background leaves an object that draws nothing because of the setting as it is, and is an error
+  when nothing else is selected. The image of a group or of other art that draws holds no hidden fills, and the paths
+  that Flatten Transparency makes have none.
 - Clean Up and Artwork Cleanup do not take an open path that has only a hidden fill for an unpainted object. Artwork
-  Cleanup's `filledOpenPaths` does not list or close it, and Document Info does not count the colors, gradients and
-  patterns of a hidden fill.
+  Cleanup's `filledOpenPaths` does not list or close a path whose fill is hidden, and Document Info does not count the
+  colors, gradients and patterns of a hidden fill.
 
 ```json
 {"name":"run_command","arguments":{"command":"document.setup","params":{"dontFillOpenPaths":true}}}
@@ -24591,7 +24598,7 @@ envelopes, graphs, symbols), are left out.
 | `collinearAnchors` | Corner anchors on a straight run (turning by a sine of 0.005 or less) | Removes them |
 | `nearPoints` | Anchors within 0.01 pt of anchors of other paths | Snaps them together |
 | `nearlyClosed` | Open paths whose ends lie within 0.01 pt | Closes them |
-| `filledOpenPaths` | Open paths with a fill and no stroke; none while Don't Fill Open Paths is on | Closes them |
+| `filledOpenPaths` | Open paths with a fill and no stroke, except those whose fills Don't Fill Open Paths hides | Closes them |
 | `needlessClipGroups` | Clipping groups whose unpainted clip clips nothing, hides all their art, or is a rectangle round all of it | Removes the group (and the art it hides), or leaves the art |
 | `needlessCompounds` | Compound paths of one path or none | Leaves the path, painted as the compound was |
 | `needlessGroups` | Groups of one member or none, with no paint, effects or transparency of their own | Leaves the member |

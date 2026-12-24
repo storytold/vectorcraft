@@ -1028,6 +1028,416 @@ fn expand_appearance_keeps_the_fill_of_a_path_that_stays_open() {
     assert!(shows(&picture(&s), INSIDE));
 }
 
+fn effect(id: &str, params: Value) -> Effect {
+    Effect { id: id.into(), params, visible: true }
+}
+
+/// Give the lowest fill of `id` the effect `e`.
+fn fill_effect(s: &mut Session, id: NodeId, e: Effect) {
+    s.edit("t", |d, _| {
+        let fill = d.node_mut(id).unwrap().appearance.items.iter_mut().find(|i| i.is_fill()).unwrap();
+        fill.effects_mut().push(e);
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn grouped(s: &mut Session, ids: &[NodeId]) -> NodeId {
+    NodeId(on(s, "object.group", ids, json!({}))["id"].as_u64().unwrap())
+}
+
+/// The images placed in the document.
+fn images(s: &Session) -> usize {
+    let mut count = 0;
+    doc(s).walk(|n| count += usize::from(matches!(n.kind, NodeKind::Image(_))));
+    count
+}
+
+/// Art that a hidden fill alone would paint, with effects that Expand Appearance bakes or makes images
+/// of. Each gives the object to expand.
+type Hidden = (&'static str, fn(&mut Session) -> NodeId);
+const HIDDEN: [Hidden; 9] = [
+    ("a blurred path", |s| {
+        let id = filled(s, BENT);
+        own_effect(s, id, effect("blur.gaussian", json!({"radius": 3})));
+        id
+    }),
+    ("a path with a shadow", |s| {
+        let id = filled(s, BENT);
+        own_effect(s, id, effect("stylize.dropShadow", json!({})));
+        id
+    }),
+    ("a path whose fill is blurred", |s| {
+        let id = filled(s, BENT);
+        fill_effect(s, id, effect("blur.gaussian", json!({"radius": 3})));
+        id
+    }),
+    ("a blurred path in a group", |s| {
+        let id = filled(s, BENT);
+        own_effect(s, id, effect("blur.gaussian", json!({"radius": 3})));
+        grouped(s, &[id])
+    }),
+    ("a blurred group", |s| {
+        let ids = [BENT, "M10 60 L30 60 L30 90"].map(|d| filled(s, d));
+        let group = grouped(s, &ids);
+        own_effect(s, group, effect("blur.gaussian", json!({"radius": 3})));
+        group
+    }),
+    ("a group with Offset Path", |s| {
+        let id = filled(s, BENT);
+        let group = grouped(s, &[id]);
+        own_effect(s, group, offset(4.0));
+        group
+    }),
+    ("a blurred symbol instance", |s| {
+        let id = filled(s, BENT);
+        let id = NodeId(run(s, "symbol.new", json!({"name": "Mark", "ids": [id.0]}))["id"].as_u64().unwrap());
+        own_effect(s, id, effect("blur.gaussian", json!({"radius": 3})));
+        id
+    }),
+    ("a blurred group with a fill around a symbol instance", |s| {
+        let id = filled(s, BENT);
+        let id = NodeId(run(s, "symbol.new", json!({"name": "Mark", "ids": [id.0]}))["id"].as_u64().unwrap());
+        let group = grouped(s, &[id]);
+        s.edit("t", |d, _| {
+            let red = FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+            d.node_mut(group).unwrap().appearance.items.push(AppearanceItem::Fill(red));
+            Ok(())
+        })
+        .unwrap();
+        own_effect(s, group, effect("blur.gaussian", json!({"radius": 3})));
+        group
+    }),
+    ("a blurred blend", |s| {
+        let keys = ["M10 10 L40 10 L40 40", "M10 60 L40 60 L40 90"].map(|d| filled(s, d));
+        let id = NodeId(run(s, "object.blend.make", json!({"ids": [keys[0].0, keys[1].0], "steps": 1}))["id"].as_u64().unwrap());
+        own_effect(s, id, effect("blur.gaussian", json!({"radius": 3})));
+        id
+    }),
+];
+
+/// Expand Appearance leaves art that draws nothing as it is: an image of it would take its hidden fill
+/// away.
+#[test]
+fn expand_appearance_makes_no_image_of_a_hidden_fill() {
+    for (what, make) in HIDDEN {
+        let mut s = session();
+        let id = make(&mut s);
+        let shown = shows(&picture(&s), INSIDE) || shows(&picture(&s), Point::new(35.0, 20.0));
+        assert!(shown, "{what}: the setting is off");
+        set(&mut s, true);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        let (before, steps) = (doc(&s).layers.clone(), undo_steps(&s));
+        assert!(s.execute("effect.expandAppearance", &json!({})).is_err(), "{what}: nothing to expand");
+        // Object › Expand… breaks the instance's link and expands the blend.
+        let live = what.contains("symbol") || what.contains("blend");
+        assert_eq!(crate::cmd::expand::has_expandable(&s), live, "{what}: Object › Expand…");
+        assert_eq!((undo_steps(&s), doc(&s).images.len()), (steps, 0), "{what}");
+        assert!(doc(&s).layers == before, "{what}: the art is as it was");
+    }
+}
+
+/// With the setting off, the same art expands: its effects go, and the closed or blurred shapes show.
+#[test]
+fn the_same_art_expands_with_the_setting_off() {
+    for (what, make) in HIDDEN {
+        let expanded = |toggle: bool| {
+            let mut s = session();
+            let id = make(&mut s);
+            if toggle {
+                set(&mut s, true);
+                set(&mut s, false);
+            }
+            on(&mut s, "effect.expandAppearance", &[id], json!({}));
+            s
+        };
+        let s = expanded(false);
+        assert_eq!(images(&s), usize::from(what != "a group with Offset Path"), "{what}: the images");
+        doc(&s).walk(|n| assert!(n.appearance.effects.is_empty(), "{what}: {:?}", n.appearance.effects));
+        assert!(doc(&s).layers == doc(&expanded(true)).layers, "{what}: the setting was on before");
+    }
+}
+
+/// In a group with art that does expand, the path that draws nothing is still there.
+#[test]
+fn expand_appearance_of_a_group_keeps_a_member_that_draws_nothing() {
+    let square = "M10 60 L30 60 L30 80 L10 80 Z";
+    // An effect of the path, one of the group, and whether the square shows: dashes leave its middle
+    // unpainted.
+    let cases = [
+        (Some(effect("blur.gaussian", json!({"radius": 3}))), None, true),
+        (Some(effect("blur.gaussian", json!({"radius": 3}))), Some(offset(2.0)), true),
+        (None, Some(offset(2.0)), true),
+        (None, Some(effect("addon.path.dashes", json!({"dash1": 8, "gap1": 4}))), false),
+    ];
+    for (own, around, middle) in cases {
+        let what = format!("{:?} in {:?}", own.as_ref().map(|e| &e.id), around.as_ref().map(|e| &e.id));
+        let mut s = session();
+        let (bent, closed) = (filled(&mut s, BENT), filled(&mut s, square));
+        stroked(&mut s, closed);
+        own_effect(&mut s, closed, offset(1.0));
+        if let Some(e) = own {
+            own_effect(&mut s, bent, e);
+        }
+        let group = grouped(&mut s, &[bent, closed]);
+        if let Some(e) = around {
+            own_effect(&mut s, group, e);
+        }
+        set(&mut s, true);
+        let before = picture(&s);
+        on(&mut s, "effect.expandAppearance", &[group], json!({}));
+        let at = Point::new(20.0, 70.0);
+        assert_eq!([shows(&before, at), shows(&picture(&s), at)], [middle; 2], "{what}: the square");
+        assert!(!shows(&picture(&s), INSIDE), "{what}: the path is still hidden");
+        assert_eq!(images(&s), 0, "{what}");
+        // What is left of the path is open and has its red fill.
+        let kept = paths(doc(&s)).into_iter().any(|(p, fill, stroke)| {
+            let near = p.bounds().is_some_and(|b| b.y1 < 60.0 + 15.0 && b.x1 > 60.0);
+            fill && !stroke && near && p.subpaths.iter().all(|sp| !sp.closed)
+        });
+        assert!(kept, "{what}: {:?}", paths(doc(&s)));
+        let mut ids = vec![];
+        doc(&s).walk(|n| ids.push(n.id));
+        let count = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "{what}: each object has an id of its own");
+    }
+}
+
+/// A raster effect of a hidden fill makes no image of the stroke beside it, and the fill stays.
+#[test]
+fn a_raster_effect_of_a_hidden_fill_makes_no_image() {
+    for id in ["blur.gaussian", "stylize.dropShadow"] {
+        let mut s = session();
+        let path = filled(&mut s, BENT);
+        stroked(&mut s, path);
+        fill_effect(&mut s, path, effect(id, json!({})));
+        own_effect(&mut s, path, effect("distort.transform", json!({"moveH": 2})));
+        set(&mut s, true);
+        on(&mut s, "effect.expandAppearance", &[path], json!({}));
+        let found = paths(doc(&s));
+        assert_eq!(images(&s), 0, "{id}");
+        assert!(found.iter().any(|(.., stroke)| *stroke), "{id}: the stroke is a path: {found:?}");
+        assert!(found.iter().any(|(p, fill, _)| *fill && !p.subpaths[0].closed), "{id}: the fill is there: {found:?}");
+        assert!(!shows(&picture(&s), INSIDE), "{id}");
+        set(&mut s, false);
+        assert!(shows(&picture(&s), INSIDE), "{id}: the setting is off");
+    }
+}
+
+/// The white background of a Rasterize effect draws without the fill, so the path becomes its image.
+#[test]
+fn a_white_rasterize_background_expands_without_the_fill() {
+    let mut s = session();
+    let id = filled(&mut s, BENT);
+    own_effect(&mut s, id, effect("rasterize", json!({"background": "white"})));
+    set(&mut s, true);
+    let white = |s: &Session| picture(s).pixel(INSIDE.x as u32, INSIDE.y as u32);
+    assert_eq!(white(&s), [255; 4], "as drawn");
+    on(&mut s, "effect.expandAppearance", &[id], json!({}));
+    assert_eq!((images(&s), white(&s)), (1, [255; 4]));
+}
+
+/// The Path Effects that keep an open path open leave its hidden fill on what they make.
+#[test]
+fn expand_appearance_keeps_the_fill_under_path_effects_that_do_not_close_a_path() {
+    for id in ["addAnchors", "smooth", "retract", "reverse", "simplify", "extend", "dashes", "split"] {
+        let mut s = session();
+        let path = filled(&mut s, BENT);
+        stroked(&mut s, path);
+        own_effect(&mut s, path, effect(&format!("addon.path.{id}"), json!({})));
+        set(&mut s, true);
+        on(&mut s, "effect.expandAppearance", &[path], json!({}));
+        assert!(!shows(&picture(&s), INSIDE), "{id}: hidden");
+        let found = paths(doc(&s));
+        assert!(found.iter().any(|(_, fill, _)| *fill), "{id}: {found:?}");
+        assert!(found.iter().all(|(p, ..)| p.subpaths.iter().all(|sp| !sp.closed)), "{id}: {found:?}");
+    }
+    // Nor do dashes of a group take the fill of a path that draws nothing.
+    let mut s = session();
+    let path = filled(&mut s, BENT);
+    let group = grouped(&mut s, &[path]);
+    own_effect(&mut s, group, effect("addon.path.dashes", json!({"dash1": 8, "gap1": 4})));
+    set(&mut s, true);
+    on(&mut s, "effect.expandAppearance", &[group], json!({}));
+    let found = paths(doc(&s));
+    assert!(found.iter().any(|(p, fill, _)| *fill && p.subpaths.iter().all(|sp| !sp.closed)), "{found:?}");
+    let mut effects = 0;
+    doc(&s).walk(|n| effects += n.appearance.effects.len());
+    assert_eq!(effects, 0, "the dashes are baked");
+    // Close Path does close it: the art has no fill that was not drawn.
+    let mut s = session();
+    let path = filled(&mut s, BENT);
+    stroked(&mut s, path);
+    own_effect(&mut s, path, effect("addon.path.close", json!({})));
+    set(&mut s, true);
+    on(&mut s, "effect.expandAppearance", &[path], json!({}));
+    assert!(!shows(&picture(&s), INSIDE), "close");
+}
+
+/// A clipping path given on its own: Offset Path closes it, and its hidden fill does not show behind
+/// the art it clips.
+#[test]
+fn expand_appearance_of_a_clipping_path_alone_makes_no_fill_that_is_not_drawn() {
+    let mut s = session();
+    let art = filled(&mut s, "M70 60 L78 60 L78 66 L70 66 Z");
+    let clip = filled(&mut s, BENT);
+    on(&mut s, "object.clippingMask.make", &[art, clip], json!({}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [clip.0]}));
+    stroked(&mut s, clip);
+    own_effect(&mut s, clip, offset(3.0));
+    assert!(shows(&picture(&s), INSIDE), "the setting is off");
+    set(&mut s, true);
+    assert!(!shows(&picture(&s), INSIDE), "as drawn");
+    on(&mut s, "effect.expandAppearance", &[clip], json!({}));
+    assert!(!shows(&picture(&s), INSIDE), "expanded");
+    let mut effects = 0;
+    doc(&s).walk(|n| effects += n.appearance.effects.len());
+    assert_eq!(effects, 0, "Offset Path is baked");
+    assert!(paths(doc(&s)).iter().any(|(.., stroke)| *stroke), "the stroke is there");
+}
+
+/// Expand Appearance marks objects and symbols with names for the time it runs. Those that a file
+/// already gives to others stay theirs.
+#[test]
+fn expand_appearance_leaves_the_names_of_other_objects_and_symbols() {
+    let mut s = session();
+    let path = filled(&mut s, BENT);
+    stroked(&mut s, path);
+    own_effect(&mut s, path, offset(2.0));
+    let other = filled(&mut s, "M10 60 L30 60 L30 80 L10 80 Z");
+    let art = filled(&mut s, "M10 85 L20 85 L20 95");
+    let instance = NodeId(run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [art.0]}))["id"].as_u64().unwrap());
+    own_effect(&mut s, instance, offset(1.0));
+    let group = grouped(&mut s, &[path, other, instance]);
+    s.edit("t", |d, _| {
+        d.node_mut(other).unwrap().name = Some("\0open fills 1".into());
+        // The instance is left as it is unless an effect of the group is baked.
+        d.node_mut(group).unwrap().appearance.effects.push(offset(1.0));
+        let own = d.symbol("Mark").unwrap().clone();
+        for name in ["Mark\0true", "Mark\0false"] {
+            d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), ..own.clone() });
+        }
+        Ok(())
+    })
+    .unwrap();
+    set(&mut s, true);
+    on(&mut s, "effect.expandAppearance", &[group], json!({}));
+    let mut names = vec![];
+    doc(&s).walk(|n| names.extend(n.name.clone().filter(|name| name.starts_with('\0'))));
+    assert_eq!(names, ["\0open fills 1"]);
+    let symbols: Vec<_> = doc(&s).symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(symbols, ["Mark", "Mark\0true", "Mark\0false"]);
+}
+
+/// A Pathfinder effect joins the art of a symbol instance as it is drawn, and so does its expansion.
+#[test]
+fn expand_appearance_joins_a_symbol_without_its_hidden_fills() {
+    let mut s = session();
+    let art = filled(&mut s, BENT);
+    let instance = NodeId(run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [art.0]}))["id"].as_u64().unwrap());
+    let square = filled(&mut s, "M10 60 L30 60 L30 80 L10 80 Z");
+    let group = grouped(&mut s, &[instance, square]);
+    own_effect(&mut s, group, effect("pathfinder.divide", json!({})));
+    set(&mut s, true);
+    let probes = [INSIDE, Point::new(20.0, 70.0)];
+    let before = probes.map(|p| shows(&picture(&s), p));
+    assert_eq!(before, [false, true], "as drawn");
+    on(&mut s, "effect.expandAppearance", &[group], json!({}));
+    assert_eq!(probes.map(|p| shows(&picture(&s), p)), before);
+}
+
+/// Offset Path of a group reshapes the art of a symbol instance in it. The blur in art that draws
+/// nothing makes no image, and the instance is there again.
+#[test]
+fn expand_appearance_of_a_group_keeps_an_instance_that_draws_nothing() {
+    let mut s = session();
+    let art = filled(&mut s, BENT);
+    own_effect(&mut s, art, effect("blur.gaussian", json!({"radius": 3})));
+    let instance = NodeId(run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [art.0]}))["id"].as_u64().unwrap());
+    let square = filled(&mut s, "M10 60 L30 60 L30 80 L10 80 Z");
+    let group = grouped(&mut s, &[instance, square]);
+    own_effect(&mut s, group, offset(2.0));
+    set(&mut s, true);
+    let r = on(&mut s, "effect.expandAppearance", &[group], json!({}));
+    assert_eq!(images(&s), 0);
+    let mut places = 0;
+    doc(&s).walk(|n| places += usize::from(matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Mark")));
+    assert_eq!(places, 1, "the instance");
+    assert!(shows(&picture(&s), Point::new(20.0, 70.0)), "the square");
+    let ids = r["ids"].as_array().unwrap();
+    assert!(ids.iter().all(|id| doc(&s).node(NodeId(id.as_u64().unwrap())).is_some()), "{r}");
+}
+
+/// The Crop Marks around a path without its fill become art, and a blur of the path makes no image.
+#[test]
+fn expand_appearance_makes_the_crop_marks_of_a_blurred_path_and_keeps_its_fill() {
+    let mut s = session();
+    let bent = filled(&mut s, BENT);
+    own_effect(&mut s, bent, effect("blur.gaussian", json!({"radius": 3})));
+    own_effect(&mut s, bent, effect("cropMarks", json!({})));
+    set(&mut s, true);
+    on(&mut s, "effect.expandAppearance", &[bent], json!({}));
+    let found = paths(doc(&s));
+    assert_eq!(images(&s), 0);
+    assert!(found.iter().any(|(.., stroke)| *stroke), "the marks: {found:?}");
+    assert!(found.iter().any(|(p, fill, _)| *fill && !p.subpaths[0].closed), "the fill: {found:?}");
+}
+
+/// Object › Expand bakes the effects of a blend's keys with the setting on, as it does without it.
+#[test]
+fn expand_bakes_the_effects_of_closed_blend_keys() {
+    for toggle in [false, true] {
+        let mut s = session();
+        let keys = ["M10 10 L30 10 L30 30 L10 30 Z", "M60 10 L80 10 L80 30 L60 30 Z"].map(|d| filled(&mut s, d));
+        for id in keys {
+            own_effect(&mut s, id, offset(2.0));
+        }
+        let blend = run(&mut s, "object.blend.make", json!({"ids": [keys[0].0, keys[1].0], "steps": 1}))["id"].as_u64().unwrap();
+        set(&mut s, toggle);
+        on(&mut s, "object.expand", &[NodeId(blend)], json!({}));
+        let mut effects = 0;
+        doc(&s).walk(|n| effects += n.appearance.effects.len());
+        assert_eq!(effects, 0, "the setting is {toggle}");
+    }
+}
+
+/// Crop Marks draw around a path without its fill, so Rasterize makes an image of them.
+#[test]
+fn rasterize_takes_the_crop_marks_of_a_path_without_its_fill() {
+    let mut s = session();
+    let bent = filled(&mut s, BENT);
+    own_effect(&mut s, bent, effect("cropMarks", json!({})));
+    set(&mut s, true);
+    on(&mut s, "object.rasterize", &[bent], json!({"background": "transparent"}));
+    assert_eq!((doc(&s).node(bent), images(&s)), (None, 1));
+}
+
+/// Rasterize leaves a path that draws nothing, whose image would be empty. With a background the
+/// image is not, and with the setting off it holds the fill.
+#[test]
+fn rasterize_leaves_a_path_that_draws_nothing() {
+    let mut s = session();
+    let bent = filled(&mut s, BENT);
+    let square = filled(&mut s, "M10 60 L30 60 L30 80 L10 80 Z");
+    set(&mut s, true);
+    let (before, steps) = (doc(&s).node(bent).unwrap().clone(), undo_steps(&s));
+    run(&mut s, "select.set", json!({"ids": [bent.0]}));
+    assert!(s.execute("object.rasterize", &json!({"background": "transparent"})).is_err());
+    assert_eq!((doc(&s).node(bent).unwrap(), undo_steps(&s)), (&before, steps));
+    on(&mut s, "object.rasterize", &[bent, square], json!({"background": "transparent"}));
+    assert_eq!((doc(&s).node(bent), images(&s)), (Some(&before), 1), "the square alone");
+    on(&mut s, "object.rasterize", &[bent], json!({"background": "white"}));
+    assert_eq!((doc(&s).node(bent), images(&s)), (None, 2), "a white background");
+
+    let mut s = session();
+    let bent = filled(&mut s, BENT);
+    on(&mut s, "object.rasterize", &[bent], json!({"background": "transparent"}));
+    assert!(shows(&picture(&s), INSIDE), "the setting is off");
+    assert_eq!((doc(&s).node(bent), images(&s)), (None, 1));
+}
+
 /// Document Info counts the gradients that draw.
 #[test]
 fn document_info_leaves_out_a_gradient_that_is_not_drawn() {
