@@ -279,6 +279,9 @@ pub(super) struct Writer<'a> {
     outlined: usize,
     /// The image just written was written as a placed file.
     placed: bool,
+    /// RGB samples were written as numbers of another space than the working RGB space
+    /// ([`Self::raster`]).
+    pub(super) other_rgb: bool,
     /// The image being written is the copy of a styled object on the layers, on `%_` lines: linked,
     /// it is written as a placed file there ([`Self::styled_object`]).
     styled_copy: bool,
@@ -467,6 +470,7 @@ impl<'a> Writer<'a> {
             blend_level: None,
             outlined: 0,
             placed: false,
+            other_rgb: false,
             styled_copy: false,
             typed: false,
             bound_type: None,
@@ -2423,6 +2427,12 @@ pub(super) fn hide(text: &str, out: &mut String) {
         }
         out.push('\n');
     }
+}
+
+/// The ICC profile the image `bytes` embeds, if any.
+fn icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    image::ImageDecoder::icc_profile(&mut reader.into_decoder().ok()?).ok().flatten()
 }
 
 /// The image `bytes` decoded, when its header gives at most `max` pixels; the decoder may allocate
