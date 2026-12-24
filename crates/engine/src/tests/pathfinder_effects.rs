@@ -363,6 +363,12 @@ fn a_clipping_layers_effect_combines_its_clipping_path_with_the_members() {
         Ok(())
     })
     .unwrap();
+    // Trap finds the edge at 150, which lies outside the clipping path.
+    let beside = bar(&mut s, 150.0, 200.0, yellow());
+    select(&mut s, &[g, beside]);
+    s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+
     select(&mut s, &[g]);
     let n = run(&mut s, "unite").unwrap();
     assert_area(Ok(area(&n)), 15_000.0);

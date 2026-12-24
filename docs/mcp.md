@@ -12306,6 +12306,27 @@ straight line, as they do with a result of the panel's own Outline, and warn whe
 Crop remove their strokes, as they do for any object, which leaves shapes without paint. The result of a Shape Mode
 takes the name of the member whose shape the effect leaves. These are VectorCraft's own rules.
 
+`object.pathfinder.trap` puts its traps in one new group directly above the topmost selected object. Traps between
+shapes in the same clip group go inside that clip group, above the topmost selected art there, so its clipping path and
+opacity apply to them. The same goes for a clipping layer, and for a group or layer that has opacity, a blend mode, an
+opacity mask, isolated blending, raster effects or a Transform effect. The traps inside a clip group or clipping layer
+are made from the whole shapes in it, whatever else is selected, so they still fit after an edit of the clipping path.
+The command then makes one group of traps in each
+such place, and `ids` lists them back to front. A trap between art inside such a group and art outside it goes above
+both, follows only what the clipping path shows, and has the opacity of the groups around the shape it spreads from. That
+shape's own opacity does not change the trap.
+
+Some groups get no traps inside them, because the group would draw a trap wrongly, lose it at the next redraw or change
+its own shape: compound shapes, graphs and other live or generated art, and groups that are locked, have Knockout on,
+have a Pathfinder, 3D or other effect that reshapes their members, or have fills or strokes of their own and no clipping
+path. Their traps go above them, which ends isolation mode when such a group is isolated. When the topmost selected object is in a top-level layer that clips or has one of the
+other settings above, a trap in the area of art in another layer goes in the layer of that art. Clipping paths and the
+source shapes of a Shaper Group make no traps, also when they are selected themselves; when such a shape is the topmost
+selected object, the traps that would go above it go above the group around it. Traps that go inside another group stay
+there. A clipping path that a live Pathfinder effect of an object
+around it combines with other shapes is drawn, so the shapes in it do make traps, selected themselves or with the clip
+group they are in. These are VectorCraft's own rules.
+
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
