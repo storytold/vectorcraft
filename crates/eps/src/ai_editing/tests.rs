@@ -8827,6 +8827,7 @@ fn a_mask_left_out_for_the_object_limit_leaves_no_story() {
         ("an instance in an isolated one", false),
         ("an instance in an isolated one", true),
         ("a tiny instance in an enlarged isolated one", true),
+        ("a stained instance in an isolated one that takes the stain away", true),
         ("an instance in a brush", false),
         ("an instance in a brush", true),
         ("an instance in the brush of a frame", true),
@@ -8852,6 +8853,15 @@ fn a_mask_left_out_for_the_object_limit_leaves_no_story() {
                     doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(tiny) });
                     let mut isolated = instance(&mut doc, "Holder", Affine::scale(1e7));
                     isolated.isolate = true;
+                    isolated
+                }
+                "a stained instance in an isolated one that takes the stain away" => {
+                    let mut stained = placed;
+                    stained.appearance = Appearance::basic(solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+                    doc.symbols.push(Symbol { dynamic: true, name: "Holder".into(), art: Arc::new(stained) });
+                    let mut isolated = instance(&mut doc, "Holder", Affine::IDENTITY);
+                    isolated.isolate = true;
+                    isolated.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { fill: Some(Paint::None), ..Default::default() }];
                     isolated
                 }
                 "an instance in a brush" => scattered_line(&mut doc, placed),

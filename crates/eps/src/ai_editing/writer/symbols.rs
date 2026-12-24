@@ -153,19 +153,21 @@ pub(super) struct ResourceSymbols<'d> {
 /// The symbols that art, looked through on its own, places, each once in the order they come.
 #[derive(Default)]
 pub(super) struct PlacedSymbols<'d> {
-    /// Those whose definitions it asks for.
+    /// Those whose definitions it asks for: those of its instances.
     pub(super) asked: Vec<&'d str>,
-    /// Those whose art is written in its place: inline graphics in type, and the other instances.
+    /// Those whose art is always written in its place: inline graphics in type.
     pub(super) drawn: Vec<&'d str>,
 }
 
 impl<'d> PlacedSymbols<'d> {
-    /// Those of `art`, whose instances ask for definitions where `asks` accepts them. The symbols that
-    /// the art of the brushes in `resources` asks for, where strokes of `art` or of its type's frames and
-    /// paths name them, count as both: a copy scaled along the stroke is written as the symbol's art. A
-    /// stroke without paint counts, as a dynamic symbol's instance can paint it. A document placed in
-    /// `art` is looked through as the art it shows.
-    pub(super) fn of(art: &'d Node, asks: &dyn Fn(&Node, &str) -> bool, resources: &ResourceSymbols<'d>) -> Self {
+    /// Those of `art`, those of the art of the brushes in `resources` that strokes of `art` or of its
+    /// type's frames and paths name included. A stroke without paint counts, as a dynamic symbol's
+    /// instance can paint it. A document placed in `art` is looked through as the art it shows.
+    ///
+    /// Every instance asks for its symbol's definition, also one written as the symbol's art: the
+    /// definition writes those of the symbols in that art first ([`Writer::define_symbol`]), and an
+    /// instance there can be live with the state and the matrix it takes from the one it is in.
+    pub(super) fn of(art: &'d Node, resources: &ResourceSymbols<'d>) -> Self {
         let (mut asked, mut drawn) = (vec![], vec![]);
         let (mut seen_asked, mut seen_drawn) = (HashSet::new(), HashSet::new());
         vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
@@ -181,14 +183,13 @@ impl<'d> PlacedSymbols<'d> {
                 });
                 for brush in named {
                     asked.extend(brush.asked.iter().copied().filter(|s| seen_asked.insert(*s)));
-                    drawn.extend(brush.asked.iter().chain(&brush.drawn).copied().filter(|s| seen_drawn.insert(*s)));
+                    drawn.extend(brush.drawn.iter().copied().filter(|s| seen_drawn.insert(*s)));
                 }
             }
             match &n.kind {
                 NodeKind::SymbolInstance { symbol, .. } => {
-                    let (seen, names) = if asks(n, symbol) { (&mut seen_asked, &mut asked) } else { (&mut seen_drawn, &mut drawn) };
-                    if seen.insert(symbol.as_str()) {
-                        names.push(symbol.as_str());
+                    if seen_asked.insert(symbol.as_str()) {
+                        asked.push(symbol.as_str());
                     }
                 }
                 NodeKind::Text(t) => {
@@ -197,7 +198,7 @@ impl<'d> PlacedSymbols<'d> {
                 }
                 NodeKind::PlacedDocument(p) if !resources.names.is_empty() => {
                     for shown in p.art_in(n, resources.doc) {
-                        let own = PlacedSymbols::of(&shown, asks, resources);
+                        let own = PlacedSymbols::of(&shown, resources);
                         let known = |s: &str| resources.names.get(s).copied();
                         asked.extend(own.asked.into_iter().filter_map(known).filter(|s| seen_asked.insert(*s)));
                         drawn.extend(own.drawn.into_iter().filter_map(known).filter(|s| seen_drawn.insert(*s)));
@@ -210,19 +211,17 @@ impl<'d> PlacedSymbols<'d> {
     }
 }
 
-/// The symbols whose definitions are asked for where `art` is written, each once: those of the
-/// instances that `asks` accepts, those that its brushes and placed documents in `resources` place, and
-/// those that the art of `doc`'s symbols asks for where it is written in place of the other instances
-/// and of inline graphics in type. `known` keeps what the art of each of those symbols places, so that
-/// it is looked through once.
+/// The symbols whose definitions are asked for where `art` is written, each once: those of its
+/// instances, those that its brushes and placed documents in `resources` place, and those that the art
+/// of `doc`'s symbols asks for where it is written in place of inline graphics in type. `known` keeps
+/// what the art of each of those symbols places, so that it is looked through once.
 pub(super) fn asked_symbols<'a: 'd, 'd>(
     doc: &'a Document,
     art: &'d Node,
-    asks: &dyn Fn(&Node, &str) -> bool,
     resources: &ResourceSymbols<'a>,
     known: &mut HashMap<&'a str, PlacedSymbols<'a>>,
 ) -> Vec<&'d str> {
-    let PlacedSymbols { mut asked, drawn: mut todo } = PlacedSymbols::of(art, asks, resources);
+    let PlacedSymbols { mut asked, drawn: mut todo } = PlacedSymbols::of(art, resources);
     let mut seen: HashSet<&str> = asked.iter().copied().collect();
     let mut expanded = HashSet::new();
     while let Some(name) = todo.pop() {
@@ -232,7 +231,7 @@ pub(super) fn asked_symbols<'a: 'd, 'd>(
         if !known.contains_key(name)
             && let Some(sym) = doc.symbols.iter().find(|s| s.name == name)
         {
-            known.insert(&sym.name, PlacedSymbols::of(&sym.art, asks, resources));
+            known.insert(&sym.name, PlacedSymbols::of(&sym.art, resources));
         }
         if let Some(placed) = known.get(name) {
             asked.extend(placed.asked.iter().copied().filter(|s| seen.insert(*s)));
@@ -274,25 +273,21 @@ impl Writer<'_> {
     }
 
     /// Whether instance `n` of symbol `symbol`, placed by `xf`, asks for the symbol's definition where
-    /// instances are written live ([`Self::live_instance`]): its own state and the symbol's
-    /// ([`Self::may_need_definition`]) and its matrix allow an instance.
+    /// instances are written live ([`Self::live_instance`]): its own state, the symbol's lack of
+    /// 9-slice guides and its matrix allow an instance.
     fn needs_definition(&self, n: &Node, symbol: &str, xf: Affine) -> bool {
-        // The matrix as written (to ten decimals) must still keep the art's area.
-        let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));
-        self.may_need_definition(n, symbol) && m.as_coeffs().iter().all(|v| v.is_finite()) && m.determinant().abs() >= 1e-12
-    }
-
-    /// Whether instance `n` of symbol `symbol` asks for the symbol's definition by some matrix: its own
-    /// state and the symbol's lack of 9-slice guides allow an instance. An instance in art written in
-    /// place of another instance takes that one's matrix too.
-    pub(super) fn may_need_definition(&self, n: &Node, symbol: &str) -> bool {
         let dynamic = self.symbol_doc.symbols.iter().find(|s| s.name == symbol).is_some_and(|s| s.dynamic);
         let own = vectorcraft_brush::stain(n).is_some()
             || n.extras().repeater_color.is_some()
             || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
             || (!dynamic && !n.extras().symbol_overrides.is_empty());
         let group_state = n.isolate || n.knockout != Knockout::Neutral || n.knockout_shape;
-        !own && !group_state && self.doc.symbol_nine_slice(symbol).is_none()
+        // The matrix as written (to ten decimals) must still keep the art's area.
+        let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));
+        !own && !group_state
+            && self.doc.symbol_nine_slice(symbol).is_none()
+            && m.as_coeffs().iter().all(|v| v.is_finite())
+            && m.determinant().abs() >= 1e-12
     }
 
     /// Whether instance matrix `xf` places symbol `symbol`'s definition as the canvas draws the
