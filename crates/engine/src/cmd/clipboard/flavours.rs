@@ -699,7 +699,7 @@ impl ArtRead {
         for node in &self.clip.nodes {
             node.walk(&mut |n| match &n.kind {
                 NodeKind::Image(_) => image = true,
-                NodeKind::Group { .. } | NodeKind::Path { clipping: true, .. } => {}
+                NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Path { clipping: true, .. } => {}
                 _ => art = true,
             });
         }
@@ -965,6 +965,32 @@ mod tests {
         let read = guarded(IMPORT_FREEHAND, || panic!("a reader's bug"));
         assert!(matches!(read, Err(EngineError::Internal { cmd, msg }) if cmd == IMPORT_FREEHAND && msg == "a reader's bug"));
         assert!(matches!(guarded(IMPORT_EPS, || Err(EngineError::Cancelled)), Err(EngineError::Cancelled)));
+    }
+
+    /// A sublayer is what it holds: a picture alone in one is a picture, and a path beside it is art.
+    #[test]
+    fn a_picture_in_a_sublayer_is_a_picture() {
+        let read = |children| {
+            let mut sublayer = Node::layer(NodeId(1), "Scan", vectorcraft_doc::LayerColor::Preset(0));
+            sublayer.children_mut().unwrap().extend(children);
+            ArtRead { cmd: IMPORT_EPS, clip: Clipboard { nodes: vec![sublayer], ..Clipboard::default() }, warnings: vec![], preview: false }
+        };
+        let image = || {
+            let image = ImageObject {
+                key: "scan".into(),
+                width: 4,
+                height: 2,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            Arc::new(Node::new(NodeId(2), NodeKind::Image(Box::new(image))))
+        };
+        let path = Arc::new(Node::path(NodeId(3), craft_geom::PathData::default(), Appearance::default()));
+        assert!(read(vec![image()]).is_picture());
+        assert!(!read(vec![image(), path]).is_picture());
+        assert!(!read(vec![]).is_picture());
     }
 
     /// Only points that can't show are dropped: the round cap of a closed path, an effect, or an

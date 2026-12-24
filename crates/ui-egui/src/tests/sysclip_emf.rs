@@ -8,7 +8,7 @@ use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::{
-    AI, AICB, DWG, DXF, EMF, EPS, FREEHAND, FREEHAND_8, FREEHAND_9, Flavour, HPGL, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour,
+    AI, AICB, DWG, DXF, EMF, EPS, FREEHAND, FREEHAND_8, FREEHAND_9, Flavour, HPGL, OBJECTS, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour,
 };
 use vectorcraft_testkit::ai;
 
@@ -136,6 +136,25 @@ fn an_eps_preview_gives_way_to_a_metafile() {
         assert!(paths > 0 && images == 0, "{way:?}: {paths} paths, {images} images");
         assert!((p.width() - 30.0).abs() < 0.05, "{way:?}: {}", p.width());
         assert!(!p.said.starts_with(PICTURE_INSTEAD), "{way:?}: {}", p.said);
+    }
+}
+
+/// Beside a Craft copy that doesn't decode, art that can't be read still gives way to the formats
+/// after it, however the paste reads the clipboard.
+#[test]
+fn art_beside_a_copy_that_cannot_be_decoded_gives_way_to_the_next_format() {
+    let damaged = || (FREEHAND_9, b"damaged".to_vec());
+    for way in WAYS {
+        let beside = |others: Offer| paste(std::iter::once((OBJECTS, b"not a bundle".to_vec())).chain(others).collect(), way);
+        let p = beside(vec![damaged(), (EPS, SQUARE_EPS.as_bytes().to_vec()), (PNG, blue_png())]);
+        assert_eq!(p.paths_and_images(), (1, 0), "{way:?}: the EPS: {}", p.said);
+        assert!((p.width() - 30.0).abs() < 0.05, "{way:?}: the EPS: {}", p.width());
+        let p = beside(vec![(EPS, PREVIEW_EPS.to_vec()), (EMF, circle_emf())]);
+        let (paths, images) = p.paths_and_images();
+        assert!(paths > 0 && images == 0, "{way:?}: the metafile: {paths} paths, {images} images: {}", p.said);
+        let p = beside(vec![damaged(), (PNG, blue_png())]);
+        assert_eq!(p.paths_and_images(), (0, 1), "{way:?}: the bitmap: {}", p.said);
+        assert!(p.said.starts_with(PICTURE_INSTEAD), "{way:?}: {}", p.said);
     }
 }
 

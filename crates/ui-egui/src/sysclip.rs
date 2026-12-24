@@ -20,9 +20,11 @@ use vectorcraft_color::cms::{self, Cms, Intent, ProfileKind};
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
 use vectorcraft_engine::cmd::clipboard::objects::{Requirement, requirement};
 use vectorcraft_engine::cmd::clipboard::{
-    AI, AICB, ArtRead, BITMAP, COPIES, DWG, DXF, EMF, EPS, FREEHAND, FREEHAND_8, FREEHAND_9, FREEHAND_10, FREEHAND_11, FREEHAND_MX, Feature, Flavour,
-    HPGL, ImageRead, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, Report, SVG, TEXT, art_command, looks_like_svg, names_a_picture,
-    read_art, read_image, read_pixels, types_after,
+    AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, Feature, Flavour, HPGL, ImageRead, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, Report, SVG,
+    TEXT, looks_like_svg, names_a_picture, read_image, read_pixels,
+};
+use vectorcraft_engine::cmd::clipboard::{
+    AICB, ArtRead, FREEHAND, FREEHAND_8, FREEHAND_9, FREEHAND_10, FREEHAND_11, FREEHAND_MX, art_command, read_art, types_after,
 };
 
 use crate::VectorcraftApp;
@@ -287,15 +289,46 @@ impl ArtSearch {
         self.request()
     }
 
+    /// Prepares a read of each type still to ask for, for the paste worker, where the search can't
+    /// ask the clipboard again. Only while `clipboard` holds a type the search may pass over: other
+    /// formats paste as they are found, and copied files don't give way to one another.
+    fn prepare(&self, clipboard: &mut Clipboard) -> Vec<PreparedRead> {
+        let passable = self.rest.iter().copied().filter(|m| *m != EMF && art_command(m).is_some());
+        if !clipboard.has(&std::iter::once(FORMATS_ONLY).chain(passable).collect::<Vec<_>>()) {
+            return vec![];
+        }
+        let read = |mime: &&'static str| clipboard.try_read_later(&[FORMATS_ONLY, *mime]).transpose().map(|read| (*mime, read));
+        self.rest.iter().filter_map(read).collect()
+    }
+
     /// `f`, found by the search, as the paste takes it.
     fn paste(&self, f: Flavour) -> SystemPaste {
         if self.missed && (f.mime == RGBA8 || imports_as_image(f.mime)) { SystemPaste::Picture(f) } else { SystemPaste::Flavour(f) }
     }
 }
 
-/// A read for a search ([`ArtSearch::find`]) that has nothing more to ask.
-fn no_more(_: &[&str]) -> Result<Option<Flavor>, ClipboardReadError> {
-    Ok(None)
+/// The read of one format prepared for a paste, by its type, or why it couldn't be prepared.
+type PreparedRead = (&'static str, Result<craft::platform::clipboard::TryLaterRead, ClipboardError>);
+
+/// A read for a search ([`ArtSearch::find`]) that gives the first type it is asked for that one of
+/// `reads` gives. A read that fails gives way to the next type, and its error comes back when none
+/// of them reads; a clipboard the platform reports as busy or replaced stops the search.
+fn read_prepared(mut reads: Vec<PreparedRead>) -> impl FnMut(&[&str]) -> Result<Option<Flavor>, ClipboardReadError> {
+    move |mimes| {
+        let mut first_error = None;
+        for mime in mimes {
+            let Some(i) = reads.iter().position(|(m, _)| m == mime) else { continue };
+            match reads.swap_remove(i).1.and_then(|read| read()).map_err(ClipboardReadError::from) {
+                Ok(Some(f)) => return Ok(Some(f)),
+                Ok(None) => {}
+                Err(e) if e.stops_paste() => return Err(e),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        first_error.map_or(Ok(None), Err)
+    }
 }
 
 /// A copy of one of [`COPIES`], decoded.
@@ -909,8 +942,8 @@ mod deferred_tests {
     use vectorcraft_engine::Session;
 
     use super::{
-        BITMAP, BUSY, ClipboardError, ClipboardReadError, Flavor, Flavour, MakeFlavour, OBJECTS, OFFER_CHANGED, PNG, PUBLIC_ORDER, SVG, SystemPaste,
-        TEXT, UNREADABLE, VectorcraftApp, channel, defer_system_flavour, non_bitmap_paste_order,
+        BITMAP, BUSY, ClipboardError, ClipboardReadError, EMF, Flavor, Flavour, MakeFlavour, OBJECTS, OFFER_CHANGED, PNG, PUBLIC_ORDER, SVG,
+        SystemPaste, TEXT, UNREADABLE, VectorcraftApp, channel, defer_system_flavour, non_bitmap_paste_order, read_prepared,
     };
 
     /// Like an X11 owner offering a Craft Objects clipboard while a read of its other formats fails at preparation.
@@ -992,6 +1025,21 @@ mod deferred_tests {
         let make = app.read_copy_later().unwrap().unwrap();
         let (Ok(Some(SystemPaste::Flavour(svg))), _) = make() else { panic!("the SVG must be used") };
         assert_eq!(svg.mime, SVG);
+    }
+
+    /// A prepared read that fails gives way to the next type asked for, and its error comes back
+    /// only when none reads; a busy clipboard stops the search at once.
+    #[test]
+    fn prepared_reads_give_way_except_on_a_busy_clipboard() {
+        let failed = || ClipboardError::Other("no metafile".into());
+        let text = || -> TryLaterRead { Box::new(|| Ok(Some(Flavor::text("words")))) };
+        let metafile: TryLaterRead = Box::new(move || Err(failed()));
+        let mut read = read_prepared(vec![(EMF, Ok(metafile)), (TEXT, Ok(text()))]);
+        assert_eq!(read(&[EMF, BITMAP, TEXT]).unwrap().map(|f| f.data), Some(b"words".to_vec()));
+        assert!(matches!(read(&[EMF, TEXT]), Ok(None)), "each read is taken once");
+        assert_eq!(read_prepared(vec![(EMF, Err(failed()))])(&[EMF, TEXT]).err(), Some(ClipboardReadError::Read(failed())));
+        let mut busy = read_prepared(vec![(EMF, Err(ClipboardError::Busy)), (TEXT, Ok(text()))]);
+        assert_eq!(busy(&[EMF, TEXT]).err(), Some(ClipboardReadError::Read(ClipboardError::Busy)));
     }
 
     /// `make`'s flavour; these tests offer no copy.
@@ -2096,6 +2144,7 @@ impl VectorcraftApp {
     fn read_system_flavour_later(&mut self, mut search: ArtSearch) -> Result<Option<MakeFlavour>, String> {
         let before = self.clipboard_change_count();
         let Some(first) = self.clipboard.try_read_later(&search.widen()).map_err(read_failed)? else { return Ok(None) };
+        let mut others = read_prepared(search.prepare(&mut self.clipboard));
 
         // A busy text read may still finish with text that names a picture.
         let text = self.clipboard.read(&[TEXT]);
@@ -2125,9 +2174,7 @@ impl VectorcraftApp {
                 if first.is_none() && matches!(picture, Err(ClipboardError::Busy)) {
                     return Err(BUSY.to_string());
                 }
-                // The request made for this paste gives one format: when it can't be used, nothing is
-                // left to ask for here.
-                let first = match search.find(first, &mut no_more).map_err(|e| read_failed(e.into_platform()))? {
+                let first = match search.find(first, &mut others).map_err(|e| read_failed(e.into_platform()))? {
                     Found::Art(art) => return Ok(Some(SystemPaste::Art(art))),
                     Found::Flavour(f) => Some(f),
                     Found::Nothing if search.missed => return Err(unreadable("no copied art on offer can be read")),

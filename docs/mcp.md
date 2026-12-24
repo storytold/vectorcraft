@@ -17775,7 +17775,8 @@ picture gives way to an EMF or legacy paths, and pastes when neither can be read
 vector formats beside it can't be read, the status bar shows "Pasted as a picture: the copied vector art couldn't be
 read". When the reader of FreeHand clipboard data, an EPS or legacy paths left out or simplified something, the status bar
 shows the first note and how many there are, and hovering the message lists them. Copied files don't give way to one
-another: Paste takes the first one that is art, or reports why it can't be read. An EPS with neither readable PostScript nor a preview, with no other readable vector format beside it, pastes
+another: Paste takes the first one that is art, or reports why it can't be read. It skips a file of more than 64 MiB, and
+Paste in the app's window takes the first vector file ahead of an earlier bitmap file. An EPS with neither readable PostScript nor a preview, with no other readable vector format beside it, pastes
 nothing and reports why. FreeHand clipboard data is asked for by the Windows format names `FreeHand 8.0`, `FreeHand 9.0`,
 `FreeHand 10.0`, `FreeHand 11.0` and `FreeHand MX`. A background thread makes the
 formats and they are published when they are ready. While that thread has a save, an export, a print or a recovery

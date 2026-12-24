@@ -6,10 +6,10 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, TextObject};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
-use crate::cmd::clipboard::{
-    AI, AICB, BITMAP, EMF, EPS, FILE_HEAD, FREEHAND_8, FREEHAND_9, PASTE_ORDER, PDF, PNG, SVG, TEXT, art_command, file_flavour, read_art, types_after,
-};
+use crate::cmd::clipboard::{AI, BITMAP, EMF, EPS, FILE_HEAD, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour};
 use crate::*;
+
+use crate::cmd::clipboard::{AICB, FREEHAND_8, FREEHAND_9, art_command, read_art, types_after};
 
 fn session() -> Session {
     let mut s = Session::new();
