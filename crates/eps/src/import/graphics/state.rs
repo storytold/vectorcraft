@@ -1,7 +1,7 @@
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer, FillRule, Hash,
-    HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData, Point,
-    Rc, Rect, Shared, StrokeLayer, TOO_MUCH,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer,
+    FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind,
+    Obj, Paint, PathData, Point, Rc, Rect, Shared, Spare, StrokeLayer, TOO_MUCH,
 };
 
 /// A colour space.
@@ -65,10 +65,15 @@ pub(crate) fn paint_bytes(paint: &Paint) -> usize {
         Paint::Solid { swatch, .. } => name(swatch),
         Paint::Gradient(g) => {
             let stops = g.gradient.stops.as_slice();
-            std::mem::size_of_val(&**g) + std::mem::size_of_val(stops) + name(&g.swatch) + stops.iter().map(|s| name(&s.swatch)).sum::<usize>()
+            std::mem::size_of_val(&**g) + std::mem::size_of_val(stops) + name(&g.swatch) + stop_names(stops)
         }
         Paint::Pattern { pattern, .. } => pattern.len(),
     }
+}
+
+/// The bytes the names of the inks of `stops` take.
+pub(super) fn stop_names(stops: &[GradientStop]) -> usize {
+    stops.iter().filter_map(|s| s.swatch.as_ref()).map(String::len).sum()
 }
 
 #[derive(Clone, Debug)]
@@ -195,6 +200,8 @@ pub(crate) struct Out {
     /// Rectangles painted with a shading (`shfill`): a clipping group of one is the clip path
     /// filled with it.
     pub shadings: HashSet<NodeId>,
+    /// What is left of [`CURVE_BUDGET`].
+    pub(super) curve_budget: Spare,
     /// Tiling patterns made into pattern swatches: the pattern's `PaintProc` (a pattern made
     /// again with `makepattern` shares it) and cell, the colour an uncoloured one painted in, and
     /// the swatch's name. Each list holds the patterns of one [`tiling_hash`]; a pattern whose
@@ -252,6 +259,7 @@ impl Out {
             spots: vec![],
             spot_colors: HashMap::new(),
             shadings: HashSet::new(),
+            curve_budget: CURVE_BUDGET,
             tilings: HashMap::new(),
             apart: 0,
             file_glyphs: Default::default(),

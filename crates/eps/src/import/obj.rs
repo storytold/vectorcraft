@@ -198,6 +198,15 @@ impl DictRef {
         DictMut { dict: self.0.dict.borrow_mut(), storage: &self.0 }
     }
 
+    /// Make the table smaller again, with room for `room` entries or for those there are when
+    /// they are more, and count only that.
+    pub fn shrink_to(&self, room: usize) {
+        let mut d = self.0.dict.borrow_mut();
+        d.shrink_to(room);
+        uncount_live(self.0.counted.replace(0));
+        self.0.count(d.capacity());
+    }
+
     /// Is `o` this very dictionary?
     pub fn same(&self, o: &Self) -> bool {
         Rc::ptr_eq(&self.0, &o.0)
@@ -388,7 +397,7 @@ pub(crate) enum Obj {
         stream: Rc<RefCell<Stream>>,
         exec: bool,
     },
-    /// A `save` level (the graphics state depth it restores to).
+    /// What `save` gives `restore`: the number of the `save`.
     Save(usize),
     /// A graphics state object (`gstate`, `currentgstate`).
     GState(Rc<GState>),
@@ -644,6 +653,25 @@ macro_rules! ops {
 
             pub fn name(self) -> &'static str {
                 match self { $(Op::$v => $n),* }
+            }
+
+            /// Whether this only works out values: it changes nothing but the operands, the
+            /// dictionary stack, the numbers `rand` gives, and what dictionaries, arrays and strings
+            /// hold. The ones that draw, read files, or change the graphics state, a `save` or
+            /// anything else are not here.
+            pub fn computes(self) -> bool {
+                use Op::*;
+                matches!(
+                    self,
+                    Pop | Exch | Dup | Copy | Index | Roll | Clear | Count | Mark | MarkBracket | CloseArray | DictBegin | DictEnd
+                        | ClearToMark | CountToMark | Add | Sub | Mul | Div | Idiv | Mod | Neg | Abs | Sqrt | Sin | Cos | Atan | Exp | Ln
+                        | Log | Round | Floor | Ceiling | Truncate | Cvi | Cvr | Rand | Srand | Rrand | Eq | Ne | Gt | Ge | Lt | Le | And
+                        | Or | Xor | Not | Bitshift | True | False | Null | Exec | If | IfElse | For | Repeat | Loop | Exit | Forall
+                        | Stopped | Stop | Type | Cvx | Cvlit | Xcheck | Cvn | Cvs | Cvrs | Rcheck | Wcheck | NewArray | PackedArray
+                        | Length | Get | Put | GetInterval | PutInterval | Aload | Astore | NewString | Search | AnchorSearch | NewDict
+                        | MaxLength | Begin | End | Def | Load | Store | Known | Where | Undef | CurrentDict | CountDictStack
+                        | SystemDict | UserDict | GlobalDict | SetPacking | CurrentPacking | SetGlobal | CurrentGlobal | Gcheck
+                )
             }
         }
     };
