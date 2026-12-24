@@ -95,6 +95,24 @@ fn remove_strokes_runs_the_delete_and_cancel_changes_nothing() {
     }
 }
 
+/// Expand Strokes puts the brush's art in place of the stroke and deletes the brush in one undo step.
+#[test]
+fn expand_strokes_keeps_the_brush_art_and_deletes_the_brush() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let path = NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    let name = "10 pt. Oval";
+    app.run("brush.apply", json!({"name": name})).unwrap();
+    let before = app.session.active().unwrap().history.undo.len();
+    ask(&mut app, json!({"name": name}), true);
+    answer::<BrushDeleteQuestion>(&mut app, Some("alternate"), pump);
+    assert_eq!(open_question(&app), None);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), before + 1);
+    let art = app.session.active().unwrap().doc.node(path).expect("the art keeps the path's id").children().map_or(0, |c| c.len());
+    assert!(art > 0, "the path became a group of the brush's art");
+    assert!(app.run("brush.get", json!({"name": name})).is_err(), "the brush is gone");
+}
+
 #[test]
 fn stale_delete_approval_keeps_the_saved_brush_after_revert() {
     let mut app = app();

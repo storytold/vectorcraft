@@ -360,8 +360,8 @@ fn run_on(app: &mut VectorcraftApp, id: &str, names: &[String]) {
     app.run(id, p).ok();
 }
 
-/// Delete `names` after asking: Yes or No when none of them is in use, else Remove Strokes or
-/// Cancel. With `now` (Alt-click on the bottom button), brushes that are not in use go at once.
+/// Delete `names` after asking: Yes or No when none of them is in use, else Remove Strokes,
+/// Expand Strokes or Cancel. With `now` (Alt-click on the bottom button), brushes that are not in use go at once.
 fn delete(app: &mut VectorcraftApp, names: &[String], now: bool) {
     let Some(used) = crate::dialogs::brush_delete::used(app, names) else {
         return;
