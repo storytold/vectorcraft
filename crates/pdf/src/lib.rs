@@ -252,6 +252,10 @@ pub struct ImportReport {
     /// marked as sRGB reads as DeviceRGB, whose numbers are the file's. `None`: none came in
     /// converted.
     pub srgb_but: Option<RgbNumbers>,
+    /// The document for [`Self::srgb_but`], when different colors of the file have the same numbers in
+    /// `document`: in this one they are told apart, by less than any output shows. `None`: `document`
+    /// has none, or its colors weren't asked for ([`ImportOptions::placed`]).
+    pub apart: Option<Box<vectorcraft_doc::Document>>,
 }
 
 /// Result of an export with non-fatal warnings (features approximated or dropped).

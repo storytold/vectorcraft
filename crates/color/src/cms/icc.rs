@@ -192,8 +192,8 @@ fn present_file(bytes: &[u8]) -> Option<Arc<[u8]>> {
     super::builtin_icc_bytes(name).ok()
 }
 
-/// Most bytes an ICC file may take.
-const MAX_PROFILE: usize = 10 << 20;
+/// An ICC file of this many bytes or more is refused.
+pub const MAX_PROFILE: usize = 10 << 20;
 /// Most values the lookup tables of a profile may hold together, one that several intents share
 /// counted for each. Measured press profiles have about two million; each transform built from the
 /// profile copies the tables it uses.

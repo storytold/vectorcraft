@@ -66,7 +66,7 @@ use std::sync::Arc;
 use kurbo::Affine;
 use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, PatternBrush, Scatter, Variation};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind, Scaling};
+use vectorcraft_doc::{AppearanceItem, Node, NodeId, NodeKind, Scaling};
 
 use super::lex::{Lexer, Tok};
 use super::obj::Names;
@@ -732,6 +732,13 @@ fn tile_frame(tile: &Node) -> Option<kurbo::Rect> {
     let NodeKind::Group { children, clip: false } = &tile.kind else { return None };
     let [first, _, ..] = children.as_slice() else { return None };
     first.geometric_bounds().filter(|_| unpainted_rectangle(first))
+}
+
+/// The object that a Pattern brush takes for the tile `tile`, a group, when that is all it holds past
+/// its frame: the tile's id goes in place of the object's there ([`pattern_brush`]).
+pub(super) fn tile_object(tile: &Node) -> Option<NodeId> {
+    tile_frame(tile)?;
+    Some(without_first(tile.clone()).id).filter(|id| *id != tile.id)
 }
 
 /// [`finish_brushes`] with at most `budget` of [`art_weight`] copied into the brushes (each brush

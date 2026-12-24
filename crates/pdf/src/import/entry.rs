@@ -457,6 +457,7 @@ fn read_opened(
     b.intent_cmyk = crate::import_image::output_intent_cmyk(pdf);
     let edited = picked.iter().filter_map(|&n| pages.get(n)).any(crate::pages::has_private_data);
     b.colors.uncalibrated_rgb = opts.uncalibrated_rgb && edited;
+    b.colors.rgb_apart = opts.placed || edited;
     let cache = InterpreterCache::new();
     let mut x = 0.0;
     // Where the next page's art may begin (a `.ai` page's art reaches past its artboard).
@@ -708,6 +709,11 @@ fn read_opened(
         picked_pages.all(|page| std::mem::discriminant(&page.rotation()) == rotation && f64::from(page.user_unit()) == user_unit)
     });
     let graphic_style_trim_transform = same_axes.then_some(first_trim_transform);
+    let apart = srgb_but.as_ref().filter(|numbers| numbers.any_moved()).map(|numbers| {
+        let apart = Box::new(doc.clone());
+        doc.art_roots_mut().for_each(|n| numbers.move_back(Arc::make_mut(n)));
+        apart
+    });
     Ok(ImportReport {
         document: doc,
         warnings,
@@ -717,6 +723,7 @@ fn read_opened(
         graphic_style_trim_transform,
         user_unit,
         srgb_but,
+        apart,
     })
 }
 

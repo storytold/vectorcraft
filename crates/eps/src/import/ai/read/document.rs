@@ -1134,7 +1134,7 @@ impl<'a> Reader<'a> {
     /// Path records and its Asset Export collection. The artboards of a version 14 file, which has no
     /// `ArtboardArray`, are its `CropAreaArray` ([`crop_area`]).
     pub(super) fn document(&mut self, o: &Obj) {
-        self.profile.document(o);
+        self.profile.document(o, &self.lex);
         if !self.variables.present {
             self.variables = variable_library(o, &mut self.names);
         }
@@ -1762,7 +1762,7 @@ impl<'a> Reader<'a> {
         let images = if self.symbols_own_size && !self.profile.images { Default::default() } else { std::mem::take(&mut self.rgb_rasters) };
         if let Some(mut into) = IntoProfile::new(&mut doc, &images, &self.foreign_groups) {
             doc.art_roots_mut().for_each(|n| into.node(Arc::make_mut(n)));
-            brushes.iter_mut().flat_map(|(lib, _)| lib.iter_mut().flat_map(|b| b.art_mut())).for_each(|n| into.node(n));
+            brushes.iter_mut().for_each(|(lib, _)| into.brushes(lib, &self.brush_art));
             self.warped_type.iter_mut().for_each(|w| into.node(&mut w.look));
             self.dashed_type.iter_mut().for_each(|d| into.node(Arc::make_mut(&mut d.styled)));
             self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner)).for_each(|n| into.node(n));
@@ -1958,13 +1958,23 @@ pub(super) fn find_entry<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o 
 
 /// The dictionary that [`find_entry`] finds the entry `key` in: `o` or one it holds.
 pub(super) fn find_holder<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o Obj> {
+    find_with(o, &|o| o.obj(key).is_some(), depth)
+}
+
+/// The first dictionary with an entry `key`, whatever its value is: `o` or one it holds.
+pub(super) fn find_keyed<'o>(o: &'o Obj, key: &str, depth: usize) -> Option<&'o Obj> {
+    find_with(o, &|o| o.get(key).is_some(), depth)
+}
+
+/// The first dictionary that `is` picks: `o` or one it holds.
+fn find_with<'o>(o: &'o Obj, is: &dyn Fn(&Obj) -> bool, depth: usize) -> Option<&'o Obj> {
     if depth > 8 {
         return None;
     }
-    if o.obj(key).is_some() {
+    if is(o) {
         return Some(o);
     }
-    o.entries.iter().flat_map(|(_, v)| v.iter()).filter_map(V::obj).find_map(|c| find_holder(c, key, depth + 1))
+    o.entries.iter().flat_map(|(_, v)| v.iter()).filter_map(V::obj).find_map(|c| find_with(c, is, depth + 1))
 }
 
 // ---- the variable library -----------------------------------------------------------------

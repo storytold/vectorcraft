@@ -272,6 +272,30 @@ fn a_colorized_rgb_image_takes_the_documents_numbers_and_its_own_darkness() {
     assert!(out.program.windows(colorized.len()).any(|w| w == colorized), "its alpha channel is its own darkness, {cover:?}");
 }
 
+/// Images are converted to the document's own profile, the one written with them, whichever ones are
+/// active: an sRGB image keeps its numbers in a document of sRGB, and not in one of another space.
+#[test]
+fn images_are_converted_to_the_documents_own_profile() {
+    use vectorcraft_color::cms::{self, DISPLAY_P3, SRGB};
+
+    const PIXEL: [u8; 3] = [200, 60, 40];
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let im = image_node(&mut doc, ImageBlob::png(plain_png(PIXEL, None)), (3, 2), Affine::scale(10.0), None);
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    // As `rgb_images_are_written_in_the_documents_rgb_profile` has them.
+    for (own, want) in [(SRGB, PIXEL), (DISPLAY_P3, [185, 71, 50])] {
+        doc.color_profiles.rgb = Some(own.into());
+        for active in [SRGB, DISPLAY_P3] {
+            let write = || export_ai_editing(&doc, &AiEditingOptions { embed_profiles: true, ..opts() }).unwrap();
+            let out = cms::with_active(cms::for_document(Some(active), None), write);
+            let samples = samples_of(&out.program, 18);
+            let near = |(got, want): (&u8, u8)| got.abs_diff(want) <= 2;
+            assert!(samples.len() == 1 && samples[0].iter().zip(want.repeat(6)).all(near), "{own}, with {active} active: {samples:?}");
+        }
+    }
+}
+
 /// `doc` written, then read back from the private data alone.
 fn read_back(doc: &Document) -> Document {
     let (p, _) = private_data(doc, &opts()).unwrap();

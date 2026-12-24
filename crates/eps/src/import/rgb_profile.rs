@@ -39,7 +39,7 @@ impl RgbProfile {
     /// profile: they take the numbers `numbers` has for them, those of the PDF they come from
     /// ([`vectorcraft_pdf::ImportReport::srgb_but`]), and the others are converted from sRGB.
     pub(super) fn convert(&self, node: &mut Node, numbers: &RgbNumbers) {
-        map_node_colors(node, &mut |color, _| numbers.of(color, self.digest).unwrap_or_else(|| self.of_srgb(color)));
+        map_node_colors(node, &mut |color, _| numbers.of(color, self.digest).unwrap_or_else(|| self.of_srgb(&numbers.moved_back(color))));
         self.convert_masks(node, numbers);
     }
 
