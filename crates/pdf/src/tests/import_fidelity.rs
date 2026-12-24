@@ -1405,6 +1405,93 @@ fn blended_objects_of_a_knockout_group_in_a_knockout_group_reach_the_page() {
     }
 }
 
+/// A page that draws `below` and then a knockout group: `other` and then `ops`, in a knockout group of its
+/// own if `nested`. The patterns /P and /G are blue and green gradients of one color each, and /E is the
+/// blue one from x = 15 to 45 only. The glyphs a and b of the Type 3 font /T3 are /P and /G through an
+/// image mask that paints the left half of the em. The graphics state /H is 50% opaque, /HM multiplies
+/// too, and /S has a soft mask that is 50% left of x = 60.
+fn stencils_in_a_knockout_group(below: &str, other: &str, nested: bool, ops: &str) -> Document {
+    let x = first_extra(1);
+    let pattern = |from: u32, to: u32, extend: bool, color: &str| {
+        format!(
+            "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [{from} 0 {to} 0] /Extend [{extend} {extend}] /Function << /FunctionType 2 /Domain [0 1] /C0 [{color}] /C1 [{color}] /N 1 >> >> >>"
+        )
+    };
+    let patterns =
+        format!("/Pattern << /P {} /G {} /E {} >>", pattern(0, 100, true, "0 0 1"), pattern(0, 100, true, "0 1 0"), pattern(15, 45, false, "0 0 1"));
+    let group = format!(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> /Font << /T3 {} 0 R >> {patterns} /ExtGState << /H << /ca 0.5 >> /HM << /ca 0.5 /BM /Multiply >> /S << /SMask << /S /Luminosity /G {} 0 R >> >> >> >>",
+        x + 1,
+        x + 2,
+        x + 5
+    );
+    let outer = stream(&group, &format!("{other} {}", if nested { "/X1 Do" } else { ops }));
+    let inner = stream(&group, ops);
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {} 0 R /b {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [1000 1000] /Resources << {patterns} >> >>",
+        x + 3,
+        x + 4
+    );
+    let [a, b] = ["P", "G"].map(|p| stream("", &format!("1000 0 d0 /Pattern cs /{p} scn q 1000 0 0 1000 0 0 cm {LEFT_STENCIL} Q")));
+    let mask = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+        "0.5 g 0 0 60 100 re f 1 g 60 0 40 100 re f",
+    );
+    open(&one_page(&format!("{below} /X0 Do"), &format!("/XObject << /X0 {x} 0 R >>"), &[&outer, &inner, &font, &a, &b, &mask]))
+}
+
+/// An image mask over the unit square that paints its left half.
+const LEFT_STENCIL: &str = "BI /W 8 /H 1 /IM true /BPC 1 /F /AHx ID 0F> EI";
+
+/// An image mask painted with a gradient replaces the art of a knockout group below it where it paints,
+/// and leaves the art where it does not: the mask is its shape (ISO 32000-1, 8.9.6.2 and 11.4.6).
+#[test]
+fn an_image_mask_painted_with_a_gradient_leaves_the_art_of_a_knockout_group_beside_it() {
+    let yellow = "1 1 0 rg 0 0 100 100 re f";
+    // The mask is from x = 10 to 50, and paints up to 30.
+    let area = format!("q 40 0 0 20 10 40 cm {LEFT_STENCIL} Q");
+    // Blue at 50% on white is (0.5, 0.5, 1), and at 50% of 50% (0.75, 0.75, 1). Multiplied with the yellow
+    // (1, 1, 0) it is (0, 0, 0), at 50% on the yellow (0.5, 0.5, 0).
+    let cases = [
+        ("", "/H gs /Pattern cs /P scn", [128, 128, 255]),
+        ("", "/H gs /Pattern cs /E scn", [128, 128, 255]),
+        ("", "/S gs /H gs /Pattern cs /P scn", [191, 191, 255]),
+        (yellow, "/HM gs /Pattern cs /P scn", [128, 128, 0]),
+    ];
+    for (below, paint, blue) in cases {
+        let page = if below.is_empty() { [255; 3] } else { [255, 255, 0] };
+        for (other, beside) in [(UNDER, [0, 128, 0]), (BESIDE, page), ("", page)] {
+            for clip in ["", CORNERS_CUT] {
+                let d = stencils_in_a_knockout_group(below, other, false, &format!("{clip} {paint} {area}"));
+                let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+                for (at, want) in [(7, beside), (20, blue), (40, beside), (47, beside), (80, beside)] {
+                    vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+                }
+            }
+        }
+    }
+}
+
+/// The glyphs of a Type 3 font that are image masks painted with a gradient replace each other, and the
+/// art below them, where they paint. Alone in a knockout group in another one they do too.
+#[test]
+fn type3_glyphs_of_image_masks_painted_with_a_gradient_replace_each_other_where_they_paint() {
+    // The glyph a paints from x = 10 to 30 of its em from 10 to 50, and b from 20 to 40 of 20 to 60.
+    let glyphs = "/H gs BT /T3 40 Tf 10 40 Td (a) Tj 10 0 Td (b) Tj ET";
+    let (blue, green) = ([128, 128, 255], [128, 255, 128]);
+    for (other, beside) in [(UNDER, [0, 128, 0]), (BESIDE, [255; 3]), ("", [255; 3])] {
+        for nested in [false, true] {
+            for clip in ["", CORNERS_CUT] {
+                let d = stencils_in_a_knockout_group("", other, nested, &format!("{clip} {glyphs}"));
+                let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+                for (at, want) in [(7, beside), (15, blue), (25, green), (35, green), (47, beside), (57, beside), (80, beside)] {
+                    vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+                }
+            }
+        }
+    }
+}
+
 /// A group with an opacity of its own in a knockout group does not knock out as that group does: its
 /// flag is its own (ISO 32000-1, 11.6.6), whether the knockout group's box cuts the art or not.
 #[test]

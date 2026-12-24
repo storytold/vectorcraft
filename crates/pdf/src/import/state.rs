@@ -602,6 +602,9 @@ pub(super) struct Builder<'p> {
     /// The art of the opacity masks that belong to an image: its soft mask, stencil or color key, and
     /// not a soft mask of the graphics state.
     pub(super) image_masks: HashSet<NodeId>,
+    /// Those of the masks of `image_masks` that are the image mask of an area filled with a pattern
+    /// ([`Builder::fill_stencil`]).
+    pub(super) stencil_masks: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
     pub(super) tag_at: usize,

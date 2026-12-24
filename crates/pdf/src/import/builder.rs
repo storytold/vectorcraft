@@ -146,6 +146,7 @@ impl<'p> Builder<'p> {
             open_groups: Default::default(),
             plain_groups: HashMap::new(),
             image_masks: HashSet::new(),
+            stencil_masks: HashSet::new(),
             scan: Scan::default(),
             tag_at: 0,
             paint_at: 0,
@@ -550,7 +551,7 @@ impl<'p> Builder<'p> {
                 // outer one.
                 let own = opacity < 0.999 || blend != BlendMode::Normal || mask.is_some() || isolate;
                 let (_, art) = clip_chain(&children);
-                let outer = knockout && !own && self.open_groups.draws_elements() && art.len() == 1 && several(art);
+                let outer = knockout && !own && self.open_groups.draws_elements() && art.len() == 1 && several(art, &self.stencil_masks);
                 let knockout = knockout && !outer;
                 // Isolation only shows with blending or overprinting inside; knockout with several
                 // objects.
@@ -568,11 +569,11 @@ impl<'p> Builder<'p> {
                 let clips = if merges {
                     unwrap_clips(&mut children, depth)
                 } else if knockout {
-                    take_clips(&mut children)
+                    take_clips(&mut children, &self.stencil_masks)
                 } else {
                     vec![]
                 };
-                let knockout = knockout && several(&children);
+                let knockout = knockout && several(&children, &self.stencil_masks);
                 if knockout {
                     self.keep_groups(&children);
                     children = self.knockout_elements(children, 0);
@@ -808,7 +809,8 @@ impl<'p> Builder<'p> {
     /// below them, and each other too.
     fn knockout_elements(&mut self, children: Vec<Arc<Node>>, depth: usize) -> Vec<Arc<Node>> {
         let mut out = Vec::with_capacity(children.len());
-        for mut n in children {
+        for n in children {
+            let mut n = self.stencil_element(n);
             if matches!(n.kind, NodeKind::Group { clip: true, .. }) {
                 self.clip_elements(n, depth, &mut out);
                 continue;
@@ -884,6 +886,51 @@ impl<'p> Builder<'p> {
             }
         }
         out
+    }
+
+    /// The element of a knockout group that `n` makes when it is an area filled with a pattern through
+    /// an image mask ([`Self::fill_stencil`]); any other object as it is. An image mask bounds the shape
+    /// of what it paints (ISO 32000-1, 8.9.6.2 and 11.4.6), and an object's own opacity mask does not
+    /// lessen what it knocks out. So the area goes in a group that does not knock out, one more object,
+    /// and the group takes its opacity and blend mode. A group with a soft mask round one such area is
+    /// that group already. Without room for the object, the area stays as it is.
+    fn stencil_element(&mut self, mut n: Arc<Node>) -> Arc<Node> {
+        let stencil = |n: &Node, masks: &HashSet<NodeId>| n.extras().mask.as_ref().is_some_and(|m| masks.contains(&m.art.id));
+        // Leaves the area opaque, and gives the opacity and the blend mode it had.
+        let take = |area: &mut Node| {
+            lift_opacity(area);
+            if let Some(filled) = area.children_mut() {
+                filled.iter_mut().for_each(|c| lift_opacity(Arc::make_mut(c)));
+                // The clipping path of a clip group comes first, and has no opacity.
+                let from = usize::from(filled.first().is_some_and(|c| matches!(c.kind, NodeKind::Path { clipping: true, .. })));
+                area.opacity *= take_shared_opacity(&mut filled[from..]);
+            }
+            (std::mem::replace(&mut area.opacity, 1.0), std::mem::replace(&mut area.blend, BlendMode::Normal))
+        };
+        if stencil(&n, &self.stencil_masks) {
+            let Some(left) = self.objects_left.checked_sub(1) else { return n };
+            self.objects_left = left;
+            let (opacity, blend) = take(Arc::make_mut(&mut n));
+            let mut g = Node::group(self.id(), vec![n]);
+            (g.opacity, g.blend, g.knockout) = (opacity, blend, Knockout::Off);
+            return Arc::new(g);
+        }
+        let masked = n.extras().mask.is_some() && n.blend == BlendMode::Normal && matches!(n.kind, NodeKind::Group { clip: false, .. });
+        if masked && matches!(n.children().map(Vec::as_slice), Some([only]) if stencil(only, &self.stencil_masks)) {
+            let g = Arc::make_mut(&mut n);
+            let isolate = g.isolate;
+            if let Some([only]) = g.children_mut().map(Vec::as_mut_slice) {
+                let only = Arc::make_mut(only);
+                let (opacity, mut blend) = take(only);
+                if isolate {
+                    // The area has nothing outside its group to blend with.
+                    std::mem::swap(&mut only.blend, &mut blend);
+                }
+                g.opacity *= opacity;
+                (g.blend, g.knockout) = (blend, Knockout::Off);
+            }
+        }
+        n
     }
 
     /// Adds the elements of a knockout group that the art of the clip group `n` in it makes to `out`.
@@ -2120,6 +2167,7 @@ impl<'p> Builder<'p> {
             };
             art.extras_mut().colorize = Some(Box::new(Paint::solid(Color::WHITE)));
             self.image_masks.insert(art.id);
+            self.stencil_masks.insert(art.id);
             Some(OpacityMask::new(art, true))
         };
         let shading = match paint {
@@ -2782,22 +2830,22 @@ fn open_blended_glyphs(children: &mut [Arc<Node>]) {
 /// Are there two objects or more in `art`? Those of a plain neutral group alone in it count, such as the
 /// glyphs of a Type 3 font. The opaque patches of one shading have nothing to knock out. Neither do
 /// glyphs with a mask, whose knockout shapes would leave the mask out: such a glyph would also take away
-/// the art under what its mask hides.
-fn several(art: &[Arc<Node>]) -> bool {
+/// the art under what its mask hides. A mask of `stencils` is in the shape ([`Builder::stencil_element`]).
+fn several(art: &[Arc<Node>], stencils: &HashSet<NodeId>) -> bool {
     let patch = |n: &Arc<Node>| matches!(n.kind, NodeKind::Mesh(_)) && n.has_default_transparency();
     match art {
         [] => false,
         [only] => {
-            let apart = |c: &Vec<Arc<Node>>| several(c) && !c.iter().all(patch) && !c.iter().any(holds_mask);
+            let apart = |c: &Vec<Arc<Node>>| several(c, stencils) && !c.iter().all(patch) && !c.iter().any(|n| holds_mask(n, stencils));
             only.passes_knockout_through() && only.children().is_some_and(apart)
         }
         _ => true,
     }
 }
 
-/// Does `n`, or an object in it, have an opacity mask?
-fn holds_mask(n: &Arc<Node>) -> bool {
-    n.extras().mask.is_some() || n.children().is_some_and(|c| c.iter().any(holds_mask))
+/// Does `n`, or an object in it, have an opacity mask that is not one of `stencils`?
+fn holds_mask(n: &Arc<Node>, stencils: &HashSet<NodeId>) -> bool {
+    n.extras().mask.as_ref().is_some_and(|m| !stencils.contains(&m.art.id)) || n.children().is_some_and(|c| c.iter().any(|c| holds_mask(c, stencils)))
 }
 
 /// The clip group `id` of `path` round `art`, one element of a knockout group. It takes the opacity and
@@ -2837,9 +2885,9 @@ fn clip_chain(children: &[Arc<Node>]) -> (usize, &[Arc<Node>]) {
 /// Takes the clip groups round all of the art of `children` ([`clip_chain`]) off it, when they hold two
 /// objects or more ([`several`]), and leaves that art in `children`. Gives them outermost first, each
 /// with its clipping path alone.
-fn take_clips(children: &mut Vec<Arc<Node>>) -> Vec<Node> {
+fn take_clips(children: &mut Vec<Arc<Node>>, stencils: &HashSet<NodeId>) -> Vec<Node> {
     let (depth, art) = clip_chain(children);
-    if several(art) { unwrap_clips(children, depth) } else { vec![] }
+    if several(art, stencils) { unwrap_clips(children, depth) } else { vec![] }
 }
 
 /// Takes the first `depth` clip groups of [`clip_chain`] off the art of `children`, as [`take_clips`]
@@ -3330,6 +3378,8 @@ mod tests {
             for _ in 0..MAX_NESTED {
                 art = vec![Arc::new(Node::group(b.id(), art))];
             }
+            let (none, stencils) = (HashSet::new(), HashSet::from([a.id]));
+            let several = |art: &[Arc<Node>]| several(art, &none);
             assert!(!several(&art), "one object, however deep");
             assert!(holds_opacity(&art[0]));
             assert_eq!(open_neutral_groups(art.clone())[0].opacity, 0.5);
@@ -3338,7 +3388,9 @@ mod tests {
             assert_eq!(open_neutral_groups(two), [a.clone(), c.clone()]);
             let mut masked = Node::clone(&c);
             masked.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::clone(&a), true)));
-            assert!(!several(&[Arc::new(Node::group(b.id(), vec![a, Arc::new(masked)]))]), "a glyph with a mask");
+            let masked = [Arc::new(Node::group(b.id(), vec![a, Arc::new(masked)]))];
+            assert!(!several(&masked), "a glyph with a mask");
+            assert!(super::several(&masked, &stencils), "a glyph with an image mask");
             assert!(!several(&[]));
             // The patches of one shading, opaque or not.
             let patches = |b: &mut Builder<'_>, opacity: f32| {
@@ -3352,6 +3404,45 @@ mod tests {
                 [Arc::new(Node::group(b.id(), art.to_vec()))]
             };
             assert_eq!([1.0, 0.5].map(|o| several(&patches(b, o))), [false, true]);
+        });
+    }
+
+    /// An area with an image mask becomes a group in a knockout group, which takes its opacity and blend
+    /// mode and counts as one object. Without room for that object the area stays as it is, and so does
+    /// one whose mask is not an image mask. An area in a group with a soft mask adds no object.
+    #[test]
+    fn an_area_with_an_image_mask_is_a_group_in_a_knockout_group() {
+        with_builder(1, usize::MAX, |b| {
+            let square = |b: &mut Builder<'_>| {
+                Node::path(b.id(), PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1)), Appearance::default())
+            };
+            let mut area = square(b);
+            (area.opacity, area.blend) = (0.5, BlendMode::Multiply);
+            area.extras_mut().mask = Some(Box::new(OpacityMask::new(square(b), true)));
+            let mask = area.extras().mask.as_ref().map(|m| m.art.id).unwrap();
+            let area = Arc::new(area);
+            assert_eq!(b.knockout_elements(vec![area.clone()], 0), std::slice::from_ref(&area), "a soft mask");
+            b.stencil_masks.insert(mask);
+            let elements = b.knockout_elements(vec![area.clone()], 0);
+            let [group] = elements.as_slice() else { panic!("one element: {elements:?}") };
+            assert_eq!((group.opacity, group.blend, group.knockout), (0.5, BlendMode::Multiply, Knockout::Off));
+            assert!(group.extras().mask.is_none());
+            let inside = group.children().unwrap();
+            assert_eq!(inside.iter().map(|n| (n.id, n.opacity, n.blend)).collect::<Vec<_>>(), [(area.id, 1.0, BlendMode::Normal)]);
+            assert_eq!(inside[0].extras().mask, area.extras().mask);
+            assert_eq!(b.objects_left, 0);
+            assert_eq!(b.knockout_elements(vec![area.clone()], 0), std::slice::from_ref(&area), "no room");
+            // The blend mode stays in an isolated group.
+            for (isolate, blend, inside) in [(false, BlendMode::Multiply, BlendMode::Normal), (true, BlendMode::Normal, BlendMode::Multiply)] {
+                let mut round = Node::group(b.id(), vec![area.clone()]);
+                round.isolate = isolate;
+                round.extras_mut().mask = Some(Box::new(OpacityMask::new(square(b), true)));
+                let elements = b.knockout_elements(vec![Arc::new(round)], 0);
+                let [group] = elements.as_slice() else { panic!("one element: {elements:?}") };
+                assert_eq!((group.opacity, group.blend, group.knockout), (0.5, blend, Knockout::Off));
+                let area = &group.children().unwrap()[0];
+                assert_eq!((area.opacity, area.blend), (1.0, inside));
+            }
         });
     }
 
