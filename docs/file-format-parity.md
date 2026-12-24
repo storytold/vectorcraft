@@ -362,8 +362,8 @@ private editing data. VectorCraft:
   marked: the text object then opens in the direction of its first visible character, with a warning. Horizontal
   type, in a Kumi block or not, whose only vertical characters are in Kumi blocks opens horizontal, with the same
   warning. A character with no width, such as a soft hyphen or a variation selector, sets no direction and, away from Kumi
-  blocks, ends no horizontal block. Font names are read up to 256 bytes, and the names of color swatches up to 1,024,
-  the end of a longer one replaced by a code of its own, with a warning. The font names, language, paints and dashes
+  blocks, ends no horizontal block. Font names are read up to 256 bytes, a composite font's without its CMap, and the
+  names of color swatches up to 1,024, the end of a longer swatch name replaced by a code of its own, with a warning. The font names, language, paints and dashes
   in the styles of a file's runs of type share a total of 256 MiB, symbols and patterns included, also those left out. Past it a run keeps
   its characters and size, and its paints become plain colors with no swatch link or dashes: a gradient becomes its
   first color and a pattern black. Where that is still too much, the run also takes the default font and language,

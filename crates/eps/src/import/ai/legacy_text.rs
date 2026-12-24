@@ -650,7 +650,7 @@ pub(super) struct TypeState {
     /// The encoding strings are in, by code (`TE`); None where it says nothing.
     encoding: Vec<Option<char>>,
     /// Re-encoded fonts' original names (`%AI3_BeginEncoding: _new old`, or `TZ`'s).
-    fonts: Vec<(String, String)>,
+    fonts: Vec<(String, FontName)>,
     /// Re-encoded fonts' own encodings (`TZ`), by the new font's name: what its encoding pairs
     /// change, by code (None where they say nothing), and whether `TE`'s encoding applies to it.
     font_encodings: Vec<(String, Vec<Option<char>>, bool)>,
@@ -709,7 +709,7 @@ impl TypeState {
     fn font_names(&mut self, new: &str, old: &str) {
         let new = font_alias(new);
         if self.fonts.len() < MAX_FONTS && !self.fonts.iter().any(|(n, _)| *n == new) {
-            self.fonts.push((new.into_owned(), font_name(old).to_string()));
+            self.fonts.push((new.into_owned(), FontName::new(old)));
         }
     }
 
@@ -741,6 +741,25 @@ impl TypeState {
         let codes = predefined_cmap::codes(cmap).map(Arc::new);
         self.cmaps.push((cmap.to_string(), codes.clone()));
         codes
+    }
+}
+
+/// The name of a font type is set in, as the reader keeps it.
+#[derive(Clone, Debug)]
+struct FontName {
+    /// The whole name, as [`font_name`] reads it.
+    name: String,
+    /// A composite font's base name, as [`font_name`] reads it, and its CMap's name
+    /// ([`composite_font`]). They come from the whole name, since the CMap is at its end.
+    composite: Option<(String, String)>,
+}
+
+impl FontName {
+    fn new(name: &str) -> Self {
+        Self {
+            name: font_name(name).to_string(),
+            composite: composite_font(name).map(|(base, cmap)| (font_name(base).to_string(), cmap.to_string())),
+        }
     }
 }
 
@@ -1036,17 +1055,16 @@ impl Reader<'_> {
                 if let Some(V::Name(name)) = vals.get(at) {
                     let alias = font_alias(name);
                     st.font = Some(alias.to_string());
-                    let full = st
-                        .fonts
-                        .iter()
-                        .find(|(new, _)| *new == alias)
-                        .map_or_else(|| font_name(name).trim_start_matches('_').to_string(), |(_, old)| old.clone());
+                    let full = st.fonts.iter().find(|(new, _)| *new == alias).map_or_else(
+                        || FontName { name: font_name(name).trim_start_matches('_').to_string(), ..FontName::new(name.trim_start_matches('_')) },
+                        |(_, old)| old.clone(),
+                    );
                     // A font whose `TZ` gives encoding pairs is re-encoded, which a composite font
                     // can't be; a `TZ` without pairs only names the font.
                     let reencoded = st.paired_fonts.iter().any(|new| *new == alias);
-                    let (name, cmap) = match composite_font(&full).filter(|_| !reencoded) {
-                        Some((base, cmap)) => (base, st.cmap_codes(cmap)),
-                        None => (full.as_str(), None),
+                    let (name, cmap) = match full.composite.as_ref().filter(|_| !reencoded) {
+                        Some((base, cmap)) => (base.as_str(), st.cmap_codes(cmap)),
+                        None => (full.name.as_str(), None),
                     };
                     st.cmap = cmap;
                     // The installed face of that PostScript name, as type from a text document

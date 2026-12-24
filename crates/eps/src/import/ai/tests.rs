@@ -5989,6 +5989,35 @@ fn legacy_font_names_are_read_up_to_256_bytes() {
     }
 }
 
+/// A composite font whose CMap comes after the 256 bytes read of a font's name still decodes by it,
+/// also when it is the font a re-encoded one was made from, and its base name is read up to 256
+/// bytes. A name that ends in a CMap only where it is cut names no composite font.
+#[test]
+fn a_composite_font_with_a_long_name_keeps_its_cmap() {
+    let base = "n".repeat(300);
+    let long = format!("{base}-UniJIS-UTF8-H");
+    let comment = format!("%AI3_BeginEncoding: _R {long}\n%AI3_EndEncoding AdobeType\n");
+    let tz = format!("[/_R/{long} 0 0 1 TZ\n");
+    // With encoding pairs, the font is no composite font.
+    let pairs = format!("[ 65/eacute\n/_R/{long} 0 0 1 TZ\n");
+    // 253 letters, the `_` before them and `-H` are 256 bytes.
+    let cut = format!("_{}-Hx", "n".repeat(253));
+    for (setup, font, chars, text, letters, style) in [
+        ("", format!("_{long}"), "\\343\\201\\202", "あ", 256, "Regular"),
+        (comment.as_str(), "_R".to_string(), "\\343\\201\\202", "あ", 256, "Regular"),
+        (tz.as_str(), "_R".to_string(), "\\343\\201\\202", "あ", 256, "Regular"),
+        (pairs.as_str(), "_R".to_string(), "A", "é", 256, "Regular"),
+        ("", cut, "F|", "F|", 253, "H"),
+    ] {
+        let data = type_stream7(&point_type("", chars).replace("_Helvetica", &font))
+            .replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{setup}%%EndSetup"));
+        let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
+        let kept = &texts[0].runs[0].style;
+        let got = (texts[0].plain_text(), kept.font_family.clone(), kept.font_style.clone());
+        assert_eq!(got, (text.to_string(), "n".repeat(letters), style.to_string()), "{setup}{font}");
+    }
+}
+
 /// Two re-encoded fonts whose names differ only past the 256 bytes read of a font's name keep an
 /// encoding and an original font each.
 #[test]
