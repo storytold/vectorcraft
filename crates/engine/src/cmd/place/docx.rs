@@ -917,9 +917,10 @@ impl<'a> Reader<'a> {
         let direction = self.para.rtl.or(Some(false));
         // A list draws its number in the font of the line's first character, which is in the paragraph
         // before after a hidden paragraph mark. A symbol font has other characters in place of digits
-        // and letters, so the number is text.
-        let symbol = |(c, font): (char, Option<usize>)| matches!(c, '\u{F000}'..='\u{F0FF}') || font.is_some_and(|f| self.symbol_font(f));
-        let list = m.list.filter(|l| !in_table && (l.number.is_none() || !self.line_start().or(first).is_some_and(symbol)));
+        // and letters, so the number is text, unless it is in that font anyway.
+        let own = m.run.font.or(self.mark.font);
+        let mut symbol = || self.line_start().or(first).is_some_and(|(c, font)| !self.same_font(font, own) && self.in_symbol_font(c, font));
+        let list = m.list.filter(|l| !in_table && (l.number.is_none() || !symbol()));
         if list.is_some() {
             self.para.rtl = direction;
             self.para.list = list;

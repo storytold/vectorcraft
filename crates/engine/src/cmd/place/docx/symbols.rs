@@ -9,13 +9,15 @@
 //!   U+F020 to U+F0FF when [`symbol_font`] knows the font or the font table part gives it the symbol
 //!   character set (`w:charset` 02). A code already at U+F000 to U+F0FF is placed as it is in any
 //!   font, since fonts without that character set can have characters of their own there.
-//! - The font table part is read at the first symbol that needs it. When it can't be read, the
-//!   symbols are placed without it, with a warning.
+//! - The font table part is read at the first symbol or list number that needs it. When it can't be
+//!   read, the document is placed without it, with a warning.
 //! - A symbol without a font, or whose code isn't one to four hexadecimal digits or is a control
 //!   character or half of a surrogate pair, is left out with a warning.
 //! - The number of a list paragraph whose line starts with a character at U+F000 to U+F0FF, or with
-//!   any text in a font that [`symbol_font`] knows, is placed as text, since a list draws it in the
-//!   font of the line's first character.
+//!   any text in a font that [`symbol_font`] knows or that the font table part gives the symbol
+//!   character set, is placed as text, since a list draws it in the font of the line's first
+//!   character. The list draws it when that is also the number's own font: the one its list level
+//!   names, or the paragraph mark's when the level names none.
 //!
 //! A symbol in `mc:AlternateContent` is not read: [`super::pictures`] reads only the drawings there.
 
@@ -58,7 +60,8 @@ impl<'a> Symbols<'a> {
 
     /// What has been left out.
     pub(super) fn warnings(&self) -> Vec<String> {
-        let unread = self.unread.as_ref().map(|why| format!("the Word document's symbols were placed without its font table: {why}"));
+        let unread =
+            self.unread.as_ref().map(|why| format!("the Word document was placed without its font table, which marks its symbol fonts: {why}"));
         let left_out = self.left_out.then(|| "the Word document's symbols whose font or character can't be read were left out".to_string());
         unread.into_iter().chain(left_out).collect()
     }
@@ -111,6 +114,19 @@ impl Reader<'_> {
         let c = char::from_u32(if shifted { 0xF000 | code } else { code }).filter(|c| !c.is_control())?;
         Some((self.font_number(font)?, c))
     }
+
+    /// Are font numbers `a` and `b` one font, whose name can be in other capitals?
+    pub(super) fn same_font(&self, a: Option<usize>, b: Option<usize>) -> bool {
+        let name = |font: Option<usize>| font.and_then(|f| self.fonts.get(f));
+        a == b || name(a).zip(name(b)).is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
+    }
+
+    /// Has the font of the character `c`, font number `font`, other characters in place of digits and
+    /// letters? It is a symbol font, or `c` is a symbol font's.
+    pub(super) fn in_symbol_font(&mut self, c: char, font: Option<usize>) -> bool {
+        matches!(c, '\u{F000}'..='\u{F0FF}')
+            || font.and_then(|f| self.fonts.get(f)).is_some_and(|name| symbol_font(name).is_some() || self.symbols.marked(name))
+    }
 }
 
 #[cfg(test)]
@@ -144,11 +160,35 @@ mod tests {
         assert!(r.full);
     }
 
+    /// A package with a font table part that marks the font Marks as a symbol font.
+    fn marks() -> Vec<u8> {
+        let table = format!(r#"<w:fonts xmlns:w="{}"><w:font w:name="Marks"><w:charset w:val="02"/></w:font></w:fonts>"#, W[0]);
+        zip::store(&[("word/fontTable.xml", &table)]).unwrap()
+    }
+
+    /// The font table part isn't read for the first character of a list paragraph whose font tells
+    /// without it, or that names no font, and is read once.
+    #[test]
+    fn the_font_table_is_read_once_and_only_when_a_list_number_needs_it() {
+        let zip = marks();
+        let zip = Archive::open(&zip, MAX_FILES).unwrap();
+        let mut r = Reader { symbols: Symbols::new(&zip, "word/document.xml", "test"), ..Reader::default() };
+        let mut symbols = |c: char, font: &str| {
+            let font = r.font_number(font.into());
+            (r.in_symbol_font(c, font), r.symbols.package.is_none())
+        };
+        assert_eq!(symbols('a', ""), (false, false));
+        assert_eq!(symbols('a', "Wingdings"), (true, false));
+        assert_eq!(symbols('\u{F0A7}', "Marks"), (true, false));
+        assert_eq!(symbols('a', "Arial"), (false, true));
+        assert_eq!(symbols('a', "marks"), (true, true));
+        assert_eq!(symbols('\u{2022}', "Marks"), (true, true));
+    }
+
     /// The font table part isn't read for a symbol that doesn't need it, and is read once.
     #[test]
     fn the_font_table_is_read_once_and_only_when_a_symbol_needs_it() {
-        let table = format!(r#"<w:fonts xmlns:w="{}"><w:font w:name="Marks"><w:charset w:val="02"/></w:font></w:fonts>"#, W[0]);
-        let zip = zip::store(&[("word/fontTable.xml", &table)]).unwrap();
+        let zip = marks();
         let zip = Archive::open(&zip, MAX_FILES).unwrap();
         let mut r = Reader { symbols: Symbols::new(&zip, "word/document.xml", "test"), ..Reader::default() };
         let mut symbol = |font: &str, char: &str| {
