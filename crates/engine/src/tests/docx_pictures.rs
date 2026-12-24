@@ -283,6 +283,42 @@ fn a_drawing_of_several_frames_shows_the_last() {
     assert_size(bounds, (40.0, 20.0));
 }
 
+/// Only the text box in the last frame of a drawing is placed.
+#[test]
+fn a_drawing_of_several_frames_places_the_last_text_box() {
+    let mut s = session();
+    let [first, last] = ["First", "Last"].map(|text| boxed(&paragraph(&words(text))));
+    let both = format!("{}{}", first.trim_end_matches("</w:drawing>"), last.trim_start_matches("<w:drawing>"));
+    let (t, warnings) = place(&mut s, &with_picture(&paragraph(&[words("Text"), run(&both)].concat())));
+    assert_eq!(t.plain_text(), "Text\nLast");
+    assert_eq!(warnings, [BOXES]);
+}
+
+/// A right-aligned list marker before a picture ends where the paragraph's first line starts. It is
+/// drawn in the picture's formatting, which has no small caps and is larger than the text's when the
+/// picture is tall.
+#[test]
+fn a_right_aligned_list_marker_ends_at_the_indent_before_a_picture() {
+    let numbering = format!(
+        r#"<w:numbering xmlns:w="{}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="88"/><w:numFmt w:val="lowerRoman"/><w:lvlText w:val="%1."/><w:lvlJc w:val="right"/><w:pPr><w:ind w:left="2160"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+        TRANSITIONAL[0]
+    );
+    let image = png(20, 10, RED);
+    for (props, size) in [("<w:smallCaps/>", (40, 20)), (r#"<w:sz w:val="2"/>"#, (30, 150))] {
+        let picture = run(&format!("<w:rPr>{props}</w:rPr>{}", inline("rId1", size)));
+        let list = r#"<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>"#;
+        let parts = [("word/media/image1.png", image.as_slice()), ("word/numbering.xml", numbering.as_bytes())];
+        let docx = package(&main_part(&paragraph(&[list, picture.as_str()].concat())), &[("rId1", "media/image1.png")], &parts);
+        let (t, warnings) = place(&mut session(), &docx);
+        assert_eq!(warnings, Vec::<String>::new());
+        assert!(t.paragraph_styles()[0].list.is_some(), "{props}: the marker is a list's");
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        // The tab after the marker starts where the marker ends.
+        let end = layout.glyphs[layout.inlines[0].glyph - 1].origin.x;
+        assert!((end - 108.0).abs() < 0.01, "{props}: the marker ends at {end}");
+    }
+}
+
 /// A picture that shows a sliver of its image keeps the rest of it within the canvas: its symbol is
 /// smaller, and the picture has the document's size in the text.
 #[test]
@@ -691,8 +727,8 @@ fn text_boxes_are_read_apart_from_each_other() {
     assert_eq!(t.paragraph_styles().len(), 6);
 }
 
-/// The most text boxes and the most paragraphs a document may have count those of its text boxes,
-/// blank ones too, with those of its text.
+/// The most text boxes, paragraphs, runs and text a document may have count those of its text boxes
+/// with those of its text, the blank ones that are left out too.
 #[test]
 fn text_boxes_count_towards_the_limits() {
     let mut s = session();
@@ -708,6 +744,17 @@ fn text_boxes_count_towards_the_limits() {
     // More paragraphs than are placed, with no more than half of them in the text or the text box.
     let half = |end: &str| [paragraph("").repeat(50_001), end.to_string()].concat();
     let e = refused(&half(&paragraph(&[words("Text"), run(&boxed(&half(&paragraph(&words("Box")))))].concat())));
+    assert!(e.contains("too much text or formatting"), "{e}");
+    // More than is placed of paragraphs, of text and of runs, in two blank text boxes, and of
+    // paragraphs in the blank ends of the text and of a text box with text.
+    let bold = run("<w:rPr><w:b/></w:rPr><w:t>\u{A0}</w:t>");
+    let blanks = [half(""), paragraph(&words(&"\u{A0}".repeat(1_100_000))), paragraph(&[bold, words("\u{A0}")].concat().repeat(25_001))];
+    for blank in &blanks {
+        let e = refused(&paragraph(&[words("Text"), run(&boxed(blank)), run(&boxed(blank))].concat()));
+        assert!(e.contains("too much text or formatting"), "{e}");
+    }
+    let ended = [paragraph(&words("Box")), half("")].concat();
+    let e = refused(&[paragraph(&[words("Text"), run(&boxed(&ended))].concat()), half("")].concat());
     assert!(e.contains("too much text or formatting"), "{e}");
 }
 

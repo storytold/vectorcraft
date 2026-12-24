@@ -480,6 +480,18 @@ struct StoryStart {
     pending: Option<(Para, Chars)>,
 }
 
+/// What a [`Reader`] has read and dropped again: the blank ends of stories. It counts towards the
+/// limits as what is kept does.
+#[derive(Default)]
+struct Dropped {
+    /// The bytes of text.
+    len: usize,
+    /// The ended paragraphs.
+    paras: usize,
+    /// The runs of one character formatting.
+    runs: usize,
+}
+
 #[derive(Default)]
 struct Reader<'a> {
     /// The theme's major and minor Latin fonts.
@@ -526,6 +538,8 @@ struct Reader<'a> {
     len: usize,
     /// The formatting of each paragraph that has ended.
     paras: Vec<Para>,
+    /// What is no longer in `spans` and `paras`.
+    dropped: Dropped,
     /// The story being read.
     story: StoryStart,
     /// The text boxes found in the story being read, in the order of their anchors.
@@ -1041,15 +1055,22 @@ impl<'a> Reader<'a> {
         !blank
     }
 
-    /// Drops what was read after the first `len` bytes of text and the first `paras` paragraphs.
+    /// Drops what was read after the first `len` bytes of text and the first `paras` paragraphs. It
+    /// still counts towards the limits.
     fn keep(&mut self, len: usize, paras: usize) {
+        self.dropped.len += self.len.saturating_sub(len);
+        self.dropped.paras += self.paras.len().saturating_sub(paras);
         while self.len > len
             && let Some((s, _)) = self.spans.last_mut()
         {
             let kept = s.len().saturating_sub(self.len - len);
             self.len -= s.len() - kept;
             s.truncate(kept);
-            self.spans.pop_if(|(s, _)| s.is_empty());
+            // The run at `len` starts with the paragraph break that is written again before the next
+            // text, and counts then.
+            if self.spans.pop_if(|(s, _)| s.is_empty()).is_some() && self.len > len {
+                self.dropped.runs += 1;
+            }
         }
         self.paras.truncate(paras);
     }
@@ -1088,7 +1109,7 @@ impl<'a> Reader<'a> {
     /// Writes the break of the paragraph that has ended.
     fn flush(&mut self) {
         let Some((para, mark)) = self.pending.take() else { return };
-        if self.paras.len() >= MAX_PARAGRAPHS {
+        if self.paras.len() + self.dropped.paras >= MAX_PARAGRAPHS {
             self.full = true;
             return;
         }
@@ -1103,11 +1124,11 @@ impl<'a> Reader<'a> {
     /// Adds `c` to the text in formatting `chars`.
     fn push(&mut self, c: char, chars: Chars) {
         self.len += c.len_utf8();
-        if self.len > text::MAX_TEXT {
+        if self.len + self.dropped.len > text::MAX_TEXT {
             self.full = true;
             return;
         }
-        let runs = self.spans.len();
+        let runs = self.spans.len() + self.dropped.runs;
         match self.spans.last_mut() {
             Some((s, f)) if *f == chars && chars.picture.is_none() => s.push(c),
             _ if runs >= MAX_RUNS => self.full = true,
@@ -1200,12 +1221,7 @@ impl<'a> Reader<'a> {
             }
             at += line.len() + 1;
         }
-        let mut right_markers = vec![];
-        for (i, text, chars) in right {
-            let style = self.style(&chars);
-            let list = self.paras.get(i).is_some_and(|p| p.list.is_some());
-            right_markers.push((i, TextRun::new(text, if list { ParaList::marker_style(&style) } else { style })));
-        }
+        let right_markers = right.into_iter().map(|(i, text, chars)| (i, TextRun::new(text, self.style(&chars)))).collect();
         let mut pictures = std::mem::take(&mut self.pictures.found);
         let mut keep = all.len();
         let mut runs: Vec<TextRun> = vec![];
@@ -1362,5 +1378,24 @@ mod tests {
         assert_eq!(resolve("word/", "styles.xml"), "word/styles.xml");
         assert_eq!(resolve("word/", "../customXml/item1.xml"), "customXml/item1.xml");
         assert_eq!(resolve("word/", "/word/theme/./theme1.xml"), "word/theme/theme1.xml");
+    }
+
+    /// The paragraph break before a blank text box is written again for the next one, so it is one
+    /// run however many text boxes are blank. Each blank text box's paragraph and text still count.
+    #[test]
+    fn blank_text_boxes_count_the_break_before_them_as_one_run() {
+        let story =
+            |inside: &str| parse(&format!(r#"<w:txbxContent xmlns:w="{}"><w:p>{inside}</w:p></w:txbxContent>"#, W[0]), "box", "test").unwrap();
+        let empty = story("");
+        let blank = story("<w:r><w:rPr><w:b/></w:rPr><w:t>\u{A0}</w:t></w:r><w:r><w:t>\u{A0}</w:t></w:r>");
+        let dropped = |boxes: Vec<&El>| {
+            let mut r = Reader { boxes, ..Reader::default() };
+            r.push('a', Chars { bold: true, ..Chars::default() });
+            r.text_boxes();
+            assert_eq!((r.len, r.spans.len(), r.full), (1, 1, false));
+            (r.dropped.len, r.dropped.paras, r.dropped.runs)
+        };
+        assert_eq!(dropped(vec![&empty; 3]), (3, 3, 0));
+        assert_eq!(dropped(vec![&empty, &blank]), (6, 2, 2));
     }
 }

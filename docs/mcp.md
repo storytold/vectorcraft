@@ -17409,10 +17409,10 @@ middle of that line. A level that a list skips counts as used once: after `1` an
 level is `1.2`, and in a list that starts at `1.1`, the next number of the first level is `2`. Hidden and deleted text,
 table rows and cells deleted with Track Changes, field instructions, shapes, charts, headers, footers and notes are left
 out. A package with more than 10,000 files, an XML part that unpacks to more than 16 MiB or nests elements more than 256
-deep, and a document with more than 4 MiB of text, 100,000 paragraphs or runs (those of its text boxes included) or
-10,000 text boxes are refused, except that a document whose numbering part is too large, nested too deep or damaged is
-placed without its lists, with a warning. List definitions past 16 MiB of them are ignored, and a marker is cut to 256
-bytes. `file.place` answers `format: "docx"`.
+deep, and a document with more than 4 MiB of text, 100,000 paragraphs or runs (those of its text boxes and blank ones
+that are left out included) or 10,000 text boxes are refused, except that a document whose numbering part is too large,
+nested too deep or damaged is placed without its lists, with a warning. List definitions past 16 MiB of them are
+ignored, and a marker is cut to 256 bytes. `file.place` answers `format: "docx"`.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
