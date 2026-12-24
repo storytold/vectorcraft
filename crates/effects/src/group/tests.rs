@@ -3013,6 +3013,23 @@ fn an_instance_with_a_mask_in_the_symbol_of_one_in_perspective_takes_part_with_i
     }
 }
 
+/// An instance in perspective whose own linked opacity mask holds an image keeps its effect after that
+/// of the group or repeat around it: the square beside it is halved, and the 100 pt square on the plane
+/// is halved with that plane and then offset by 10 pt, which is 20 pt before it is halved.
+#[test]
+fn an_instance_in_perspective_with_a_mask_of_its_own_takes_part_with_its_effect_last() {
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())]))]);
+    let masked = on_plane(masked_by(with_effect(instance_of(7, "s"), offset_10()), image_node(4), true));
+    let members = Node::group(NodeId(10), vec![Arc::new(square_at_100()), Arc::new(masked)]);
+    for (around, n) in [("group", members.clone()), ("repeat", one_cell(members))] {
+        let widths: Vec<f64> = leaf_boxes(&doc, &with_effect(n, scaled(50.0))).iter().map(|b| b.width()).collect();
+        let [square, offset] = widths[..] else { panic!("{around}: two shapes, not {widths:?}") };
+        for (what, got, want) in [("square", square, 50.0), ("offset", offset, (220.0 / 1.22 - 80.0 / 1.08) / 2.0)] {
+            assert!((got - want).abs() < 1e-3, "{around}, {what}: {got}, not {want}");
+        }
+    }
+}
+
 /// A Transform effect on a group moves an instance in perspective, and each copy of it, with its plane:
 /// the projected square keeps its shape 50 pt further right.
 #[test]
