@@ -1,5 +1,8 @@
 use std::collections::HashSet;
 
+use vectorcraft_doc::Knockout;
+use vectorcraft_render::effects::builds_solid;
+
 use super::mesh::whole;
 use super::{
     Arc, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, Document, EngineError, Node, NodeId, NodeKind, Result, Selection, Session, Value,
@@ -117,10 +120,14 @@ pub(super) fn replace_with(d: &mut Document, id: NodeId, nodes: Vec<Node>) -> Re
 /// Give `g`, the group live object `n` expands into ([`live::expanded_group_with_children`]), the
 /// object effects, object attributes (text wrap and perspective plane included) and bounding box
 /// angle of `n`. Effects that `g` has already apply before those of `n`. A live object draws no
-/// fills or strokes of its own, so the group gets none.
+/// fills or strokes of its own, so the group gets none. With a visible 3D effect of `n` the group's
+/// Knockout Group is Off, so its solids draw as those of `n` ([`builds_solid`]).
 pub(in super::super) fn keep_own_look(n: &Node, g: &mut Node) {
     if !n.appearance.effects.is_empty() {
         g.appearance.effects.extend_from_slice(&n.appearance.effects);
+    }
+    if builds_solid(n) {
+        g.knockout = Knockout::Off;
     }
     g.extras = n.extras.clone();
     g.bbox_angle = n.bbox_angle;

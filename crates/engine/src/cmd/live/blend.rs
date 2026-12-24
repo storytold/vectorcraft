@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
 
 use craft_geom::SubPath;
+use vectorcraft_doc::Knockout;
 use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
+use vectorcraft_render::effects::builds_solid;
 
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, roots_param, selected_of,
@@ -172,6 +174,9 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
                 || !n.appearance.effects.is_empty()
             {
                 let mut g = n.clone();
+                if builds_solid(&n) {
+                    g.knockout = Knockout::Off;
+                }
                 g.kind = NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false };
                 groups.push(g.id);
                 nodes = vec![g];
@@ -805,8 +810,8 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// Replace blend `id` by a group of its keys and steps in place, keeping everything about the
-/// blend itself: id, name, visibility, lock, transparency (knockout and isolation included),
-/// opacity mask and appearance.
+/// blend itself: id, name, visibility, lock, transparency (isolation included), opacity mask and
+/// appearance. The knockout is kept too, unless a visible 3D effect builds a solid ([`blend_group`]).
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(n) = d.node(id).filter(|n| is_blend(n)).cloned() else { return Ok(()) };
     let mut g = blend_group(n);
@@ -815,8 +820,13 @@ fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     Ok(())
 }
 
+/// Blend `n` as the group of its keys and steps. With a visible 3D effect the group's Knockout Group
+/// is Off, so its solids draw as the blend's do ([`builds_solid`]).
 fn blend_group(mut n: Node) -> Node {
     let children = vectorcraft_render::expand_live(&n).into_iter().map(Arc::new).collect();
+    if builds_solid(&n) {
+        n.knockout = Knockout::Off;
+    }
     n.kind = NodeKind::Group { children, clip: false };
     n
 }

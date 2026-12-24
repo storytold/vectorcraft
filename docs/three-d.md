@@ -434,6 +434,9 @@ solids are ([Groups](#groups)), turned about one shared axis.
 - An envelope builds from its bent art, and a repeat (grid, radial, mirror or Repeater) from its copies, cut to the
   boundary of a clipped Repeater. Expanding either leaves the effect on a group of that art, a clipping group for a
   clipped Repeater, which draws the same solid. Releasing either leaves the effect on a group of the source art, so the solid is that of the source.
+- The solids of a blend, an envelope or a repeat never knock each other out, whatever its Knockout Group setting.
+  The group that Expand or Release puts the 3D effect on has Knockout Group off, so Expand does not change the
+  drawing. Without a visible 3D effect that group keeps the setting. This is VectorCraft's own rule.
 - A symbol instance builds from its symbol's art where the instance places it. Redefining the symbol reshapes the
   solid. An instance of a symbol that is not in the document, a symbol that holds an instance of itself, or art
   nested more than 64 levels deep is refused.

@@ -1304,6 +1304,31 @@ fn an_envelope_and_a_repeat_in_a_group_keep_their_3d_effects() {
     }
 }
 
+/// In a group with a geometry effect, the solids of a live object with a 3D effect never knock each
+/// other out, as they do not outside the group. Without a visible 3D effect its art keeps the
+/// Knockout Group of the object.
+#[test]
+fn the_solids_of_a_live_member_never_knock_each_other_out() {
+    use vectorcraft_doc::Knockout;
+    let mut blend = blend_of_squares();
+    for key in blend.children_mut().unwrap() {
+        Arc::make_mut(key).opacity = 0.5;
+    }
+    let repeat = Node::new(NodeId(20), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], 10.0, 10.0)));
+    for (what, live) in [("blend", blend), ("repeat", repeat)] {
+        for (visible, want) in [(true, Knockout::Off), (false, Knockout::On)] {
+            let mut solid = effect(crate::solids::EXTRUDE, serde_json::json!({}));
+            solid.visible = visible;
+            // A visible effect, so that the object's art is made with its effects either way.
+            let mut member = with_effect(with_effect(live.clone(), solid), effect("stylize.dropShadow", serde_json::json!({})));
+            member.knockout = Knockout::On;
+            let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+            let art = evaluate_container(None, &g).unwrap();
+            assert_eq!(art.children().unwrap()[0].knockout, want, "{what}, 3D effect visible: {visible}");
+        }
+    }
+}
+
 /// A nested group's Pathfinder effect runs before the outer group's geometry effects: the back
 /// square minus the front one is 50 pt wide, and offset by 10 pt it is 70 pt (offsetting the
 /// squares first leaves 50 pt).

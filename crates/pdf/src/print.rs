@@ -693,6 +693,9 @@ impl Placing {
         self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
         self.undistorted |= vectorcraft_effects::holds_distorted_repeater(doc, n, Default::default());
         g.appearance.effects = n.appearance.effects.clone();
+        if vectorcraft_effects::builds_solid(n) {
+            g.knockout = vectorcraft_doc::Knockout::Off;
+        }
         g.extras_mut().attrs = n.extras().attrs.clone();
         self.budget = left;
         Some(g)
@@ -1467,6 +1470,38 @@ mod repeater_review_tests {
         assert!(PlacementDepth::of(&doc).deepest(&doc, &expanded, 1) > MAX_DRAWN_DEPTH, "the fourth inline branch is too deep in isolation");
         assert!(!place_repainted_instances(&mut doc, true).placement_limited, "the printed layer already used one inline expansion");
         assert!(matches!(doc.symbols[index].art.kind, NodeKind::Group { .. }), "the Repeater was placed for separations");
+    }
+
+    /// The solids of a 3D effect on a Repeater placed for separations never knock each other out,
+    /// as on the canvas. Without a visible 3D effect the group keeps the Repeater's setting.
+    #[test]
+    fn a_placed_repeaters_solids_never_knock_each_other_out() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::repeater::BackdropMode;
+        use vectorcraft_doc::{Appearance, Knockout, RepeatKind, RepeatSpec};
+
+        for (visible, want) in [(true, Knockout::Off), (false, Knockout::On)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let shape = |id, size| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
+            let (mark, boundary) = (shape(doc.alloc_id(), 5.0), shape(doc.alloc_id(), 20.0));
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(mark)], Arc::new(boundary));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("Repeater") };
+            grid.clipped = false;
+            grid.backdrop.colorizer = BackdropMode::BackdropContent;
+            let id = doc.alloc_id();
+            let mut repeat = Node::new(id, NodeKind::Repeat(spec));
+            repeat.knockout = Knockout::On;
+            let mut effect = vectorcraft_effects::new_effect(vectorcraft_effects::EXTRUDE, &serde_json::json!({})).unwrap();
+            effect.visible = visible;
+            repeat.appearance.effects.push(effect);
+            doc.insert(doc.default_layer(), usize::MAX, repeat).unwrap();
+
+            assert!(!place_repainted_instances(&mut doc, true).placement_limited);
+            let group = doc.node(id).unwrap();
+            assert!(matches!(group.kind, NodeKind::Group { .. }), "{:?}", group.kind);
+            assert_eq!(group.appearance.effects.len(), 1);
+            assert_eq!(group.knockout, want, "3D effect visible: {visible}");
+        }
     }
 
     #[test]

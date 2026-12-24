@@ -457,10 +457,14 @@ impl<'a> CharacterOutlines<'a> {
         if let Some(error) = failure.into_inner() {
             return Err(error);
         }
-        // Match the live expansion, including its knockout rule for opaque steps. The group
-        // keeps the Blend's object effects, as the flattener's own expansion does.
+        // Match the live expansion, including its knockout rules for opaque steps and for the solids
+        // of a 3D effect. The group keeps the Blend's object effects, as the flattener's own
+        // expansion does.
         let mut group = live::expanded_group_with_children(node, steps);
         group.appearance.effects = node.appearance.effects.clone();
+        if effects::builds_solid(node) {
+            group.knockout = Knockout::Off;
+        }
         Ok(Some(group))
     }
 

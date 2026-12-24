@@ -108,6 +108,7 @@ pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, has_raster_effects, item_effects_in, outset,
     raster_effects, raster_effects_draw, raster_effects_of, rasterize_stage, stage_maps, staged_effects, without_geometry,
 };
+pub use reshape::builds_solid;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, clip_region_path,
     clipping_text_outline, clipping_text_runs, expand_outlined, follows_image_pixels, geometry_makes_copies, gives_image_shape,

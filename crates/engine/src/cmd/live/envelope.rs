@@ -250,7 +250,9 @@ fn envelope_shape(env: &Node, kind: &EnvelopeKind) -> Option<Node> {
 /// The art a live object `from` (an envelope or a Repeat) releases keeps `from`'s object effects,
 /// opacity, blend mode, isolation, knockout and opacity mask. Effects go on a group around the art
 /// with `from`'s id, which seeds random effects. Without effects, a single object without
-/// transparency of its own takes the rest, else a new group around the art does.
+/// transparency of its own takes the rest, else a new group around the art does. With a visible 3D
+/// effect the group's Knockout Group is Off, as the solids of a live object never knock each other
+/// out ([`vectorcraft_render::effects::builds_solid`]).
 pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec<Node>) -> Vec<Node> {
     let effects = &from.appearance.effects;
     if effects.is_empty() && from.has_default_transparency() {
@@ -276,6 +278,9 @@ pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec
     carry(&mut g);
     if !effects.is_empty() {
         g.appearance.effects = effects.clone();
+    }
+    if vectorcraft_render::effects::builds_solid(from) {
+        g.knockout = vectorcraft_doc::Knockout::Off;
     }
     vec![g]
 }
