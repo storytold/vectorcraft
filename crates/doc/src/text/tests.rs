@@ -1149,6 +1149,23 @@ fn releasing_another_wrap_object_keeps_the_shape_of_a_clipping_path() {
     assert!(MAX_WRAP_WORK - budget < rebuild, "{} units, not less than {rebuild}", MAX_WRAP_WORK - budget);
 }
 
+/// With a complex clipping path gone and a simple wrap object left, the shapes are made again without
+/// measuring the overlap that is gone: finding what it left behind would cost more.
+#[test]
+fn releasing_a_complex_clipping_path_measures_no_overlap() {
+    let (mut d, frames) = below_wrap_objects(1, |_| vec![clipped_row(1000, 255), clip_member(2000, Rect::new(0.0, 20.0, 10.0, 30.0))]);
+    let before = d.clone();
+    d.remove(crate::NodeId(1000)).unwrap();
+    let rebuild = changed_wrap_copy_units(&before, &d);
+    assert!(rebuild < wrap::overlap_work(1024));
+    let start = wrap::OVERLAPS_MEASURED.with(|c| c.get());
+    let mut budget = MAX_WRAP_WORK;
+    assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut budget), Some(frames.clone()));
+    assert_eq!(wrap::OVERLAPS_MEASURED.with(|c| c.get()) - start, 0);
+    assert_eq!(wrap_shapes(&d, frames[0]).len(), 1);
+    assert_eq!(MAX_WRAP_WORK - budget, rebuild);
+}
+
 /// Counting the wrap work of a document stops measuring overlaps once the count is past the limit
 /// that refuses it.
 #[test]

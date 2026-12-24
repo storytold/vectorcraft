@@ -193,6 +193,8 @@ thread_local! {
 /// passes that count and outline a stack go through its wrap objects in the same order.
 struct OverlapBudget {
     left: usize,
+    /// The [`overlap_work`] charged so far.
+    spent: usize,
     /// An overlap that the whole budget has room for did not fit in what was left of it.
     exceeded: bool,
     /// The count is past [`MAX_WRAP_WORK`]: [`Self::size`] measures no more overlaps.
@@ -201,12 +203,12 @@ struct OverlapBudget {
 
 impl OverlapBudget {
     fn new() -> Self {
-        Self { left: MAX_OVERLAP_WORK, exceeded: false, stopped: false }
+        Self { left: MAX_OVERLAP_WORK, spent: 0, exceeded: false, stopped: false }
     }
 
-    /// The [`overlap_work`] charged so far.
-    fn spent(&self) -> usize {
-        MAX_OVERLAP_WORK - self.left
+    /// Charge no more than `most` in all, with what is charged already.
+    fn limit(&mut self, most: usize) {
+        self.left = self.left.min(most.saturating_sub(self.spent));
     }
 
     /// The area text wraps around for a clip group with the clipping path `clip`, or for `clip` with
@@ -220,11 +222,13 @@ impl OverlapBudget {
         if members.anchors > MAX_OVERLAP_ANCHORS {
             return Rc::new(shapes::rectangle(members.shared));
         }
-        let Some(left) = self.left.checked_sub(overlap_work(members.anchors)) else {
+        let work = overlap_work(members.anchors);
+        let Some(left) = self.left.checked_sub(work) else {
             self.exceeded = true;
             return Rc::new(shapes::rectangle(members.shared));
         };
         self.left = left;
+        self.spent += work;
         let inputs = crate::live::type_ink_inputs();
         if let Some(area) = OVERLAPS.with_borrow(|kept| kept.get(clip, inputs)) {
             return area;
@@ -504,7 +508,7 @@ fn items_work(items: &[Item<'_>], count_subpaths: bool, count_outlines: bool, do
         match item {
             Item::Wrap(source) => {
                 // The shapes above are still to be copied into at least one area text object.
-                budget.stopped = [total, above, budget.spent()].into_iter().fold(done, usize::saturating_add) > MAX_WRAP_WORK;
+                budget.stopped = [total, above, budget.spent].into_iter().fold(done, usize::saturating_add) > MAX_WRAP_WORK;
                 let (anchors, subpaths) = source.size(&mut budget);
                 let units = anchors.saturating_add(if count_subpaths { subpaths } else { 0 }).saturating_add(1);
                 // A group can store at most one member boundary per subpath.
@@ -519,7 +523,7 @@ fn items_work(items: &[Item<'_>], count_subpaths: bool, count_outlines: bool, do
             Item::Text(_) => total = total.saturating_add(above),
         }
     }
-    total.saturating_add(budget.spent())
+    total.saturating_add(budget.spent)
 }
 
 /// Each area text object of `layer`, from the top down, with the wrap objects above it in the
@@ -709,8 +713,9 @@ fn same_wrap_frame(old: &Node, current: &Node) -> bool {
 
 /// The cached shapes to remove when a full rebuild is too expensive.
 /// `current` holds the changed layer's items, as [`items_of`] gives them.
-/// None when the old layer had more overlaps than its [`OverlapBudget`]: with a wrap object gone,
-/// the budget can have room for the overlap of one that stays.
+/// None when this takes more work than `remaining`, and when the old layer had more overlaps than its
+/// [`OverlapBudget`]: with a wrap object gone, the budget can have room for the overlap of one that
+/// stays.
 fn released_wrap_frames(old_layer: &Node, current: &[Item<'_>], mut remaining: usize) -> Option<ReleasedWrap> {
     let mut updates = Vec::new();
     let old = items_of([old_layer]);
@@ -725,6 +730,8 @@ fn released_wrap_frames(old_layer: &Node, current: &[Item<'_>], mut remaining: u
                 if kept {
                     current.next();
                 }
+                // An overlap that costs more than what remains ends the attempt, so it is not measured.
+                budget.limit(remaining);
                 let anchors = source.size(&mut budget).0;
                 if budget.exceeded {
                     return None;
@@ -764,7 +771,7 @@ fn released_wrap_frames(old_layer: &Node, current: &[Item<'_>], mut remaining: u
     if current.next().is_some() {
         return None;
     }
-    Some(ReleasedWrap { remaining: remaining.checked_sub(budget.spent())?, frames: updates })
+    Some(ReleasedWrap { remaining: remaining.checked_sub(budget.spent)?, frames: updates })
 }
 
 /// Reflow changed layers within one edit's shared work limit. A layer with the same wrap
