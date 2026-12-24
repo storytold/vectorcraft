@@ -866,7 +866,9 @@ struct PlacedNode {
     stage: OnceCell<Option<Rc<RasterStage>>>,
     /// Its [`Drawn::drawn_art`].
     art: OnceCell<Option<Arc<Node>>>,
-    /// Its art with the copies that carry raster effects of their own.
+    /// Its art with the copies that carry raster effects of their own ([`outer_effects`]). In several
+    /// places, that is the member of the group of a path with a linked opacity mask: the member is
+    /// without the mask that keeps the path's copies from carrying them.
     copied: OnceCell<Option<Arc<Node>>>,
     /// [`RasterBounds::page`] of what its own raster stack paints around.
     page: OnceCell<Option<Rect>>,
@@ -1334,6 +1336,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// ([`RasterBounds::extent`]): the box of `n` or of its visible members, those that paint nothing
     /// too, with the raster effects of its fills and strokes and of its members.
     fn raster_extent(&self, n: &Node) -> Option<Rect> {
+        #[cfg(test)]
+        EXTENTS_MEASURED.set(EXTENTS_MEASURED.get() + 1);
         if let Some(art) = self.measure_symbol_art(n, Affine::IDENTITY, SymbolPass::Extent) {
             return art.bounds;
         }
@@ -1981,6 +1985,8 @@ thread_local! {
     static GROUPS_MADE: Cell<usize> = const { Cell::new(0) };
     /// How many stages of a Rasterize image this thread made ([`Drawn::raster_stage`]).
     static STAGES_MADE: Cell<usize> = const { Cell::new(0) };
+    /// How many extents of raster stacks this thread measured ([`Drawn::raster_extent`]).
+    static EXTENTS_MEASURED: Cell<usize> = const { Cell::new(0) };
     /// Whether each place is measured by itself, with nothing shared ([`Drawn::shared`]).
     static PLACES_ALONE: Cell<bool> = const { Cell::new(false) };
 }
@@ -2056,17 +2062,20 @@ mod tests {
         stages: usize,
         /// The places measured.
         places: usize,
+        /// The extents of raster stacks measured.
+        extents: usize,
         /// The subpaths that Offset Path was applied to.
         offsets: usize,
     }
 
     /// A document with a square of side 50 pt for each list of `lists`, effect ids with their params,
     /// the squares 100 pt apart. With `symbol`, each square is the art of a symbol, and an instance at
-    /// the origin is in its place. The ids of the objects.
-    fn squares(lists: &[&[(&str, serde_json::Value)]], symbol: bool) -> (Document, Vec<NodeId>) {
+    /// the origin is in its place. With `masked`, each square has a linked opacity mask. The ids of the
+    /// objects.
+    fn squares(lists: &[&[(&str, serde_json::Value)]], symbol: bool, masked: bool) -> (Document, Vec<NodeId>) {
         use craft_geom::shapes;
         use vectorcraft_doc::color::Color;
-        use vectorcraft_doc::{Effect, Symbol};
+        use vectorcraft_doc::{Effect, OpacityMask, Symbol};
 
         let mut doc = Document::new(400.0, 300.0);
         let layer = doc.layers[0].id;
@@ -2077,6 +2086,12 @@ mod tests {
             let id = doc.alloc_id();
             let mut n = Node::path(id, path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
             n.appearance.effects = effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+            if masked {
+                let mut art = n.clone();
+                art.id = doc.alloc_id();
+                art.appearance.effects.clear();
+                n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+            }
             if symbol {
                 let name = format!("Square {i}");
                 doc.symbols.push(Symbol { name: name.clone(), art: Arc::new(n), dynamic: false });
@@ -2103,6 +2118,7 @@ mod tests {
             groups: GROUPS_MADE.get(),
             stages: STAGES_MADE.get(),
             places: STAGED_PAINTS.get(),
+            extents: EXTENTS_MEASURED.get(),
             offsets: crate::geometry::OFFSET_SUBPATHS.with(Cell::get),
         };
         let before = counts();
@@ -2112,47 +2128,83 @@ mod tests {
             groups: after.groups - before.groups,
             stages: after.stages - before.stages,
             places: after.places - before.places,
+            extents: after.extents - before.extents,
             offsets: after.offsets - before.offsets,
         };
         (bounds, work)
     }
 
-    /// An Offset Path effect, an image of the art in 11 places, then `last` around them, all of it in
-    /// `copies` more places.
-    fn places_in_places(last: (&'static str, serde_json::Value), copies: u32) -> [(&'static str, serde_json::Value); 5] {
+    /// An Offset Path effect, an image of the art on white in 11 places, clipped to the art with
+    /// `clipped`, then `last` around them, all of it in `copies` more places.
+    fn places_in_places(clipped: bool, last: (&'static str, serde_json::Value), copies: u32) -> [(&'static str, serde_json::Value); 5] {
         use serde_json::json;
 
         [
             ("path.offsetPath", json!({"offset": 2})),
-            ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white"})),
+            ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "clippingMask": clipped})),
             ("distort.transform", json!({"moveH": 2, "copies": 10})),
             last,
             ("distort.transform", json!({"moveV": 3, "rotate": 10, "copies": copies})),
         ]
     }
 
-    /// The group of placed images, the stages with their places and the geometry of the art are made as
-    /// often for 11 outer places as for 2, for a path in a layer and for one that is the art of a symbol.
+    /// An Offset Path effect, a shadow that each of three copies carries, an image of them on white
+    /// that is moved, then a shadow around it, all of it in `copies` more places. The copies carry the
+    /// shadow on a path with a linked opacity mask only as the member of its [`placed_image_group`].
+    fn moved_image_of_copies(copies: u32) -> [(&'static str, serde_json::Value); 7] {
+        use serde_json::json;
+
+        let shadow = ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0}));
+        [
+            ("path.offsetPath", json!({"offset": 2})),
+            shadow.clone(),
+            ("distort.transform", json!({"moveH": 60, "copies": 2})),
+            ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white"})),
+            ("distort.transform", json!({"moveH": 4})),
+            shadow,
+            ("distort.transform", json!({"moveV": 3, "rotate": 10, "copies": copies})),
+        ]
+    }
+
+    /// Checks that `effects`, given how many copies its last Transform effect makes, need as much work
+    /// for 11 outer places as for 2, apart from measuring each place. The squares are as in [`squares`].
+    fn assert_places_share(case: &str, (symbol, masked): (bool, bool), effects: impl Fn(u32) -> Vec<(&'static str, serde_json::Value)>) {
+        let case = format!("{case}, in a symbol: {symbol}");
+        let work = |copies| {
+            let (doc, ids) = squares(&[&effects(copies)], symbol, masked);
+            let (bounds, work) = preview_work(&doc, &ids, false);
+            assert!(matches!(bounds, Ok(Some(_))), "{case}: {bounds:?}");
+            work
+        };
+        let (few, many) = (work(1), work(10));
+        assert!(few.groups > 0 && few.stages > 0 && few.extents > 0 && few.offsets > 0, "{case}: {few:?}");
+        assert_eq!(Work { places: few.places, ..many }, few, "{case}");
+        assert!(many.places > few.places, "{case}: each place is still measured");
+    }
+
+    /// The group of placed images, the stages with their places, the geometry of the art, the extents
+    /// and the outlines that images clip to are made as often for 11 outer places as for 2, for a path
+    /// in a layer and for one that is the art of a symbol.
     #[test]
     fn the_places_of_an_image_share_its_group_its_stage_and_its_geometry() {
         use serde_json::json;
 
-        let shadow = || ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0}));
-        let clip = || ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "clippingMask": true}));
-        for (i, last) in [shadow, clip].into_iter().enumerate() {
-            for symbol in [false, true] {
-                let work = |copies| {
-                    let effects = places_in_places(last(), copies);
-                    let (doc, ids) = squares(&[&effects], symbol);
-                    let (bounds, work) = preview_work(&doc, &ids, false);
-                    assert!(matches!(bounds, Ok(Some(_))), "effect {i}, in a symbol: {symbol}: {bounds:?}");
-                    work
-                };
-                let (few, many) = (work(1), work(10));
-                assert!(few.groups > 0 && few.stages > 0 && few.offsets > 0, "effect {i}, in a symbol: {symbol}: {few:?}");
-                assert_eq!(Work { places: few.places, ..many }, few, "effect {i}, in a symbol: {symbol}");
-                assert!(many.places > few.places, "effect {i}, in a symbol: {symbol}: each place is still measured");
+        let shadow = ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0}));
+        let clip = ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "clippingMask": true}));
+        for (last, around) in [("a shadow", shadow), ("a clipped image", clip)] {
+            for (clipped, symbol) in [(false, false), (false, true), (true, false), (true, true)] {
+                let case = format!("{last} around, inner images clipped: {clipped}");
+                assert_places_share(&case, (symbol, false), |copies| places_in_places(clipped, around.clone(), copies).to_vec());
             }
+        }
+    }
+
+    /// The copies that carry a shadow inside the image of a path with a linked opacity mask are made
+    /// once for all the outer places.
+    #[test]
+    fn the_places_of_an_image_share_the_copies_in_a_masked_path() {
+        for symbol in [false, true] {
+            assert_places_share("a masked path", (symbol, true), |copies| moved_image_of_copies(copies).to_vec());
         }
     }
 
@@ -2174,28 +2226,26 @@ mod tests {
             raster(json!({"background": "transparent"})),
             raster(json!({"clippingMask": true})),
         ];
-        let mut lists: Vec<Vec<(&str, serde_json::Value)>> = last.iter().map(|last| places_in_places(last.clone(), 4).to_vec()).collect();
+        let mut lists: Vec<Vec<(&str, serde_json::Value)>> = last.iter().map(|last| places_in_places(false, last.clone(), 4).to_vec()).collect();
+        // The inner images clip to the art, with a shadow around them and with an image that clips to them.
+        lists.extend([&last[0], &last[4]].map(|last| places_in_places(true, last.clone(), 4).to_vec()));
         // Three levels, the middle one turned.
-        let mut deep = places_in_places(last[2].clone(), 2).to_vec();
+        let mut deep = places_in_places(false, last[2].clone(), 2).to_vec();
         deep.extend([last[0].clone(), ("distort.transform", json!({"moveH": 7, "scaleH": 120, "copies": 2}))]);
         lists.push(deep);
-        // The copies carry the shadow before the Transform effect that makes them.
-        lists.push(vec![
-            last[0].clone(),
-            ("distort.transform", json!({"moveH": 60, "copies": 2})),
-            last[2].clone(),
-            ("distort.transform", json!({"moveV": 5, "rotate": 20, "copies": 3})),
-        ]);
-        // The inner copies stop at the reach of 1e9 pt.
+        // The inner copies stop at the reach of 1e9 pt, which leaves the effect incomplete.
         lists.push(vec![
             last[2].clone(),
             ("distort.transform", json!({"moveH": 1.0e7, "copies": 150})),
             last[0].clone(),
             ("distort.transform", json!({"moveV": 5, "copies": 2})),
         ]);
+        // On a path with a linked opacity mask, copies that carry a shadow inside a placed image.
+        let masked = lists.len();
+        lists.push(moved_image_of_copies(4).to_vec());
         for (i, list) in lists.iter().enumerate() {
             for symbol in [false, true] {
-                let (doc, ids) = squares(&[list], symbol);
+                let (doc, ids) = squares(&[list], symbol, i == masked);
                 let (alone, _) = preview_work(&doc, &ids, true);
                 let (together, _) = preview_work(&doc, &ids, false);
                 assert_eq!(together, alone, "list {i}, in a symbol: {symbol}");
@@ -2212,7 +2262,7 @@ mod tests {
 
         let raster = |background: &str| ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": background}));
         let copies = |key: &str| ("distort.transform", json!({key: 1, "copies": 10}));
-        let (doc, ids) = squares(&[&[raster("white"), copies("moveH"), raster("transparent"), copies("moveV")]], false);
+        let (doc, ids) = squares(&[&[raster("white"), copies("moveH"), raster("transparent"), copies("moveV")]], false, false);
         let (bounds, work) = preview_work(&doc, &ids, false);
         // 11 outer places, 11 inner ones in each, and 11 more for the box on the page.
         assert_eq!(work.places, 11 + 11 * 11 + 11);
@@ -2228,9 +2278,9 @@ mod tests {
     fn placed_images_of_two_paths_are_not_shared() {
         use serde_json::json;
 
-        let effects = places_in_places(("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0})), 10);
+        let effects = places_in_places(false, ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0})), 10);
         for symbol in [false, true] {
-            let (doc, ids) = squares(&[&effects, &effects], symbol);
+            let (doc, ids) = squares(&[&effects, &effects], symbol, false);
             let [a, b] = [0, 1].map(|i| preview_work(&doc, &ids[i..=i], false));
             let (both, work) = preview_work(&doc, &ids, false);
             assert_ne!(a.0, b.0, "in a symbol: {symbol}");
