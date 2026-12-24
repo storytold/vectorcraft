@@ -116,7 +116,7 @@ fn nested_deeper(now: &[Arc<Node>], depth: usize) -> bool {
 /// it: a container at the cap is replaced by what it holds (a clipping group's clipping path and
 /// an opacity mask too deep are left out); what it held stays hidden or locked as it was. Returns
 /// whether anything changed. Recurses no deeper than the cap.
-fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
+pub fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
     if !nested_deeper(nodes, depth) {
         return false;
     }

@@ -532,7 +532,8 @@ fn load_into(
     }
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
     if matches!(format.id, "svg" | "svgz") {
-        group_knockout_layers(&mut doc, &mut warnings);
+        // `build` puts the art in one more group.
+        group_knockout_layers(&mut doc, 1, &mut warnings);
     }
     let layers = std::mem::take(&mut doc.layers);
     let drawn = doc.without_template_sublayers();
@@ -834,8 +835,9 @@ fn layer_art(layers: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
 /// the readers that leave the layers out: the objects alone would no longer knock each other out.
 /// The group of a clipping layer clips in its place, and hidden sublayers become hidden groups.
 /// Guides and template sublayers are left out, as [`art_of`] does with those of other layers. The
-/// group is one more level: what that nests too deep is merged, as importers do, with a warning.
-pub(crate) fn group_knockout_layers(doc: &mut Document, warnings: &mut Vec<String>) {
+/// group is one more level, and the caller puts it in `around` more: what they nest too deep in it
+/// is merged, as importers do, with a warning.
+pub(crate) fn group_knockout_layers(doc: &mut Document, around: usize, warnings: &mut Vec<String>) {
     /// Turns layer `n` into a group, and its sublayers into groups in it.
     fn into_group(n: &mut Node) {
         let NodeKind::Layer { children, clip, .. } = &mut n.kind else { return };
@@ -848,7 +850,7 @@ pub(crate) fn group_knockout_layers(doc: &mut Document, warnings: &mut Vec<Strin
         }
         n.kind = NodeKind::Group { children, clip: *clip };
     }
-    let mut grouped = false;
+    let (mut grouped, mut merged) = (false, false);
     for i in 0..doc.layers.len() {
         if doc.layers[i].knockout != Knockout::On || !placeable(&doc.layers[i]) {
             continue;
@@ -865,11 +867,19 @@ pub(crate) fn group_knockout_layers(doc: &mut Document, warnings: &mut Vec<Strin
         layer.set_clips(false);
         if let Some(children) = layer.children_mut() {
             *children = vec![Arc::new(group)];
+            // A layer is 1 deep, what it holds 2.
+            merged |= vectorcraft_doc::depth::limit(children, 2 + around);
         }
         grouped = true;
     }
     if grouped {
+        // What the group's level nests too deep in other ways: the art of symbols and patterns.
         doc.limit_depth_noting(warnings);
+    }
+    // Reading the file may have merged objects, and warned, already.
+    let note = vectorcraft_doc::depth::merged_note();
+    if merged && !warnings.contains(&note) {
+        warnings.push(note);
     }
 }
 

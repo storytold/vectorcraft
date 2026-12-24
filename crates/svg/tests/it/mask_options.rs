@@ -622,8 +622,10 @@ fn knockout_masks_stay_where_the_elements_are_not_enough() {
     let (svg, back) = round_trip(&page(d, group));
     assert_eq!((on(&back), masks(&back).len()), (1, 0), "{svg}");
     // Other line endings are no change; one more element is.
-    let (back, _) = import_with_report(&svg.replace('\n', "\r\n")).unwrap();
-    assert_eq!((on(&back), masks(&back).len()), (1, 0), "{svg}");
+    for ending in ["\r\n", "\r"] {
+        let (back, _) = import_with_report(&svg.replace('\n', ending)).unwrap();
+        assert_eq!((on(&back), masks(&back).len()), (1, 0), "{ending:?}: {svg}");
+    }
     let edited = svg.replace("</svg>", "<rect width=\"9\" height=\"9\"/></svg>");
     assert!(edited != svg && edited.contains(marked), "{svg}");
     let (back, _) = import_with_report(&edited).unwrap();

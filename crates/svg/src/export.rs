@@ -117,7 +117,7 @@ fn export_scoped(
 }
 
 /// Where the root element's [`KNOCKOUTS`] value is in `svg` and the hash of the text around that
-/// value and outside the `<metadata>`, with each CRLF counted as a line feed. `None` without the root attribute.
+/// value and outside the `<metadata>`, with each CRLF and lone CR counted as a line feed. `None` without the root attribute.
 fn knockout_hash(svg: &str) -> Option<(std::ops::Range<usize>, String)> {
     let open = format!(" {KNOCKOUTS}=\"");
     let root_start = svg.find("<svg")?;
@@ -128,7 +128,7 @@ fn knockout_hash(svg: &str) -> Option<(std::ops::Range<usize>, String)> {
     let (body, tail) = rest.split_once("<metadata>").and_then(|(body, meta)| Some((body, meta.split_once("</metadata>")?.1))).unwrap_or((rest, ""));
     let hash = [head, body, tail]
         .iter()
-        .flat_map(|part| part.split("\r\n").enumerate().flat_map(|(i, s)| [if i > 0 { "\n" } else { "" }, s]))
+        .flat_map(|part| part.split("\r\n").flat_map(|s| s.split('\r')).enumerate().flat_map(|(i, s)| [if i > 0 { "\n" } else { "" }, s]))
         .fold(FNV_SEED, |h, part| fnv1a_from(h, part.as_bytes()));
     Some((start..start + value.len(), format!("{hash:016x}")))
 }

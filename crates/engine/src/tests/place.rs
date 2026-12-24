@@ -1908,9 +1908,39 @@ fn grouping_a_knockout_layer_keeps_its_art_within_the_depth_limit() {
     Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
     assert!(!d.too_deep(None), "as deep as allowed");
     let mut warnings = vec![];
-    crate::cmd::place::group_knockout_layers(&mut d, &mut warnings);
+    crate::cmd::place::group_knockout_layers(&mut d, 0, &mut warnings);
     assert!(!d.too_deep(None));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("one group") };
     assert!(matches!(group.kind, NodeKind::Group { clip: false, .. }) && group.knockout == Knockout::On, "{group:?}");
+}
+
+/// Place puts the group that takes the place of a knockout layer in one more group: art one level
+/// short of the depth limit, which would then be past it, is merged with a warning, not refused.
+#[test]
+fn a_knockout_layer_nested_near_the_depth_limit_is_placed() {
+    let mut d = Document::new(100.0, 100.0);
+    let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), look);
+    for _ in 0..vectorcraft_doc::MAX_DEPTH - 3 {
+        art = Node::group(d.alloc_id(), vec![art.into()]);
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, art).unwrap();
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+    let mut s = session();
+    let placed = s.execute("file.place", &file("deep.svg", svg.as_bytes())).unwrap();
+    let warnings = placed["warnings"].as_array().unwrap();
+    assert_eq!(warnings.iter().filter(|w| **w == json!(vectorcraft_doc::depth::merged_note())).count(), 1, "{warnings:?}");
+    let doc = &s.doc().unwrap().doc;
+    let (mut knockouts, mut paths) = (0, 0);
+    doc.walk(|n| {
+        knockouts += usize::from(n.knockout == Knockout::On);
+        paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+    });
+    assert_eq!((doc.too_deep(None), knockouts, paths), (false, 1, 1));
 }
