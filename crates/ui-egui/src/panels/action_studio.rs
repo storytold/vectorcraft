@@ -2200,8 +2200,13 @@ mod tests {
         run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
         let rect_entry = entry_ids(&app, "shape.rectangle")[0];
         run(&mut app, "actionStudio.setHotkey", json!({ "id": rect_entry, "hotkey": "F9" }));
-        // Activate the Type tool so shortcuts::text_has_keys reports true.
-        run(&mut app, "tool.select", json!({ "tool": "type" }));
+        // Activate the Type tool and click on the canvas to start editing text so
+        // shortcuts::text_has_keys reports true.
+        app.run("tool.select", json!({ "tool": "type" })).unwrap();
+        let v = vectorcraft_engine::ViewInfo::default();
+        app.session.pointer(&vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Down, 100.0, 100.0), v).unwrap();
+        app.session.pointer(&vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Up, 100.0, 100.0), v).unwrap();
+        assert!(app.session.tool_wants_text(), "Type tool is actively editing text");
         let before = app.session.active().unwrap().doc.layers[0].children().map_or(0, Vec::len);
         let mut panel = Panel::new(app, show);
         let key = |pressed| egui::Event::Key { key: egui::Key::F9, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };

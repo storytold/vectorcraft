@@ -783,7 +783,7 @@ impl Session {
     /// anchor picks), new documents, live-shape property edits, undo and redo, printing,
     /// text edits, proxy toggles, and tool and export parameter settings. They journal (and
     /// so undo and replay) as usual; they just leave no entry behind.
-    const ACTION_STUDIO_SILENT: [&str; 18] = [
+    const ACTION_STUDIO_SILENT: [&str; 20] = [
         "select.all",
         "select.none",
         "select.set",
@@ -798,6 +798,8 @@ impl Session {
         "file.new",
         "edit.undo",
         "edit.redo",
+        "edit.undoGroup.begin",
+        "edit.undoGroup.end",
         "print.setup",
         "file.print",
         "paint.toggleActive",

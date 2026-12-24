@@ -527,6 +527,7 @@ fn playing_inside_a_batch_is_refused_and_direct_batches_are_recorded() {
 fn committed_preview_batch_with_single_rotation_records_origin_rel() {
     let mut s = session_with_doc();
     s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 40, "height": 20 })).unwrap();
+    s.begin_interaction("Rotate").unwrap();
     s.preview("command.batch", &json!({ "commands": [{ "command": "object.rotate", "params": { "angle": 30, "origin": [20, 20] } }] })).unwrap();
     s.commit_interaction().unwrap();
     let batch_id = entry_id(&mut s, "command.batch");
