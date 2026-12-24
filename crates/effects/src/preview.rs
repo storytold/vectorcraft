@@ -283,6 +283,33 @@ pub fn laid_out_ink(layout: &vectorcraft_text::TextLayout, t: &vectorcraft_doc::
         .fold(layout.ink_bounds(), |acc, (_, bar)| union_opt(acc, Some(bar.bounding_box())))
 }
 
+/// What [`laid_out_ink`] measures for type `t` as smaller boxes with blank canvas between them
+/// ([`vectorcraft_text::TextLayout::ink_boxes`], and one for each bar), each letter and bar grown by
+/// the stroke or the outward contour fill of its characters, for clicks and marquees on the letters
+/// outside its frame or off its path. The boxes of the last type asked for on this thread are kept:
+/// the pointer asks for the same type at each move over its letters.
+pub fn letter_boxes(t: &vectorcraft_doc::TextObject) -> Vec<Rect> {
+    thread_local! {
+        static LAST: RefCell<Option<(u64, vectorcraft_doc::TextObject, Vec<Rect>)>> = const { RefCell::new(None) };
+    }
+    let inputs = vectorcraft_text::layout_inputs();
+    let kept = LAST.with_borrow(|last| last.as_ref().filter(|(i, text, _)| *i == inputs && text == t).map(|(_, _, boxes)| boxes.clone()));
+    if let Some(boxes) = kept {
+        return boxes;
+    }
+    let db = vectorcraft_text::FontDb::global();
+    let layout = vectorcraft_text::shared_layout(t).unwrap_or_else(|| Arc::new(vectorcraft_text::layout(db, t)));
+    let paint = |run: usize| t.runs.get(run).map_or(0.0, |r| r.style.stroke_outset().max(r.style.fill.contour_outset()));
+    let mut boxes = layout.ink_boxes(paint);
+    let bars = vectorcraft_text::decorations(&layout, db, t);
+    boxes.extend(bars.into_iter().map(|(run, bar)| bar.bounding_box().inflate(paint(run), paint(run))));
+    // Boxes measured while the fonts changed, as when the layout loads one, are not kept.
+    if vectorcraft_text::layout_inputs() == inputs {
+        LAST.set(Some((inputs, t.clone(), boxes.clone())));
+    }
+    boxes
+}
+
 /// The visual bounds of `n` as drawn after geometry effects, 3D projection and stroke trimming.
 /// When the art needs no evaluation, use [`Node::visual_bounds_with`].
 pub fn visual_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {

@@ -1851,6 +1851,32 @@ fn baking_text_scale_leaves_gradients_fitted_on_type_that_draws_nothing() {
     }
 }
 
+/// The letters' distance from the frame of area type counts the sides they stand out of, where the
+/// document places them, and is 0 for letters inside it, type not laid out and point type.
+#[test]
+fn letters_past_bounds_measures_the_sides_they_stand_out_of() {
+    let mut t = TextObject::point(Point::ZERO, "Type", CharStyle::default());
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+    assert_eq!(t.letters_past_bounds(), 0.0, "not laid out");
+    let mut past = |ink: Rect, xf: Affine| {
+        (t.cached_bounds, t.cached_ink, t.xf) = (Some(ink), Some((ink, Some(ink))), xf);
+        t.letters_past_bounds()
+    };
+    assert_eq!(past(Rect::new(10.0, 10.0, 90.0, 50.0), Affine::IDENTITY), 0.0, "inside");
+    assert_eq!(past(Rect::new(10.0, -8.0, 90.0, 50.0), Affine::IDENTITY), 8.0, "above");
+    assert_eq!(past(Rect::new(10.0, 10.0, 103.0, 64.0), Affine::translate((5.0, 5.0)) * Affine::scale(2.0)), 10.0, "past a corner, scaled");
+    t.kind = TextKind::Point;
+    assert_eq!(t.letters_past_bounds(), 0.0, "point type");
+
+    // A 10 pt mitered stroke with the miter limit 10 can paint 50 pt past letters 10 pt inside the frame.
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+    let ink = Rect::new(10.0, 10.0, 90.0, 50.0);
+    (t.cached_bounds, t.cached_ink, t.xf) = (Some(ink), Some((ink, Some(ink))), Affine::IDENTITY);
+    let style = &mut t.runs[0].style;
+    (style.stroke, style.stroke_width, style.stroke_miter_limit) = (Paint::solid(Color::BLACK), 10.0, 10.0);
+    assert!((t.letters_past_bounds() - 40.0 * std::f64::consts::SQRT_2).abs() < 1e-9, "the miter spikes of the strokes");
+}
+
 /// Type that is joined to other type keeps its fitted gradients fitted.
 #[test]
 fn baking_text_scale_to_join_leaves_gradients_fitted() {

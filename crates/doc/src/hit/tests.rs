@@ -3435,6 +3435,269 @@ fn area_type_passes_clicks_through_its_empty_frame() {
     assert_eq!(hit_test(&d, Point::new(250.0, 250.0), typing).map(|h| h.leaf), Some(area_id), "type tool: inside the frame");
 }
 
+/// Area type 200 wide and 100 high, or type on a 200 pt path along its top, placed by `xf`. Its one
+/// line is laid out 20 above that edge and 80 wide, and its letters are 4 to 60 across.
+fn type_with_letters_outside(on_path: bool, xf: craft_geom::Affine) -> crate::TextObject {
+    let mut t = crate::TextObject::point(Point::ZERO, "Tall", crate::CharStyle { size: 20.0, ..Default::default() });
+    t.kind = if on_path {
+        let line = BezPath::from_vec(vec![craft_geom::PathEl::MoveTo(Point::ZERO), craft_geom::PathEl::LineTo(Point::new(200.0, 0.0))]);
+        crate::TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None }
+    } else {
+        crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)) }
+    };
+    t.xf = xf;
+    let lines = Rect::new(0.0, -20.0, 80.0, 20.0);
+    t.cached_bounds = Some(lines);
+    t.cached_ink = Some((lines, Some(Rect::new(4.0, -20.0, 60.0, 16.0))));
+    t
+}
+
+/// A document with `t` inside a group.
+fn doc_with_grouped_type(t: crate::TextObject) -> (Document, NodeId) {
+    let mut d = Document::new(400.0, 400.0);
+    let (id, group) = (d.alloc_id(), d.alloc_id());
+    let text = Node::new(id, NodeKind::Text(Box::new(t)));
+    d.insert(Some(d.layers[0].id), 0, Node::group(group, vec![Arc::new(text)])).unwrap();
+    (d, id)
+}
+
+/// Letters that stand out of area type's frame, or away from the path of type on a path, take
+/// clicks, marquees and drags along a path as the letters inside the frame do, also in turned type.
+/// The blank rest of their line outside the frame takes none, and with Type Object Selection by
+/// Path Only the letters take none either.
+#[test]
+fn letters_outside_the_frame_or_away_from_the_path_are_picked() {
+    use craft_geom::Affine;
+    let moved = Affine::translate((200.0, 200.0));
+    for on_path in [false, true] {
+        for xf in [moved, moved * Affine::rotate(std::f64::consts::FRAC_PI_2)] {
+            let case = format!("on a path: {on_path}, {xf:?}");
+            let (d, id) = doc_with_grouped_type(type_with_letters_outside(on_path, xf));
+            let (letters, blank, above) = (xf * Point::new(30.0, -14.0), xf * Point::new(70.0, -14.0), xf * Point::new(30.0, -30.0));
+            let path_only = HitOptions { type_path_only: true, ..Default::default() };
+            for outline in [false, true] {
+                let hit = |p| hit_test(&d, p, HitOptions { outline, ..Default::default() }).map(|h| (h.leaf, h.kind));
+                assert_eq!(hit(letters), Some((id, HitKind::Bounds)), "{case}: on the letters");
+                assert_eq!(hit(blank), None, "{case}: past the letters");
+                assert_eq!(hit(above), None, "{case}: above the letters");
+            }
+            assert_eq!(hit_test(&d, letters, path_only).map(|h| h.leaf), None, "{case}: by path only");
+
+            let around = |p: Point| Rect::from_center_size(p, (4.0, 4.0));
+            assert_eq!(marquee(&d, around(letters), None, true), [id], "{case}: marquee on the letters");
+            assert!(marquee(&d, around(blank), None, true).is_empty(), "{case}: marquee past the letters");
+            let drag = [xf * Point::new(20.0, -14.0), xf * Point::new(40.0, -14.0)];
+            assert_eq!(touched_by_path(&d, &drag, PathTouchOptions::default()), [id], "{case}: drag over the letters");
+            assert!(touched_by_path(&d, &drag, PathTouchOptions { type_path_only: true, ..Default::default() }).is_empty(), "{case}: by path only");
+            let drag = [xf * Point::new(68.0, -14.0), xf * Point::new(74.0, -14.0)];
+            assert!(touched_by_path(&d, &drag, PathTouchOptions::default()).is_empty(), "{case}: drag past the letters");
+        }
+    }
+}
+
+/// Ink that stands out of the laid-out lines inside the frame's upright box, here above type turned
+/// by 45 degrees, is picked by a click and by a drag along a path.
+#[test]
+fn ink_past_the_laid_out_lines_is_picked_inside_the_box_of_a_turned_frame() {
+    let place = craft_geom::Affine::translate((200.0, 200.0)) * craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let mut t = type_with_letters_outside(false, place);
+    let (lines, ink) = (Rect::new(0.0, 0.0, 80.0, 20.0), Rect::new(4.0, -26.0, 60.0, 16.0));
+    t.cached_bounds = Some(lines);
+    t.cached_ink = Some((lines, Some(ink)));
+    let (d, id) = doc_with_grouped_type(t);
+    let drag = [place * Point::new(40.0, -20.0), place * Point::new(50.0, -20.0)];
+    assert!(drag.iter().all(|p| d.node(id).unwrap().geometric_bounds().unwrap().contains(*p)), "setup: inside the frame's box");
+    assert_eq!(hit_test(&d, drag[0], HitOptions::default()).map(|h| h.leaf), Some(id));
+    assert_eq!(touched_by_path(&d, &drag, PathTouchOptions::default()), [id]);
+}
+
+/// Letters above the frames of area type take clicks, marquees and drags along a path in a blend's
+/// key and in a Repeat's copies.
+#[test]
+fn letters_outside_the_frame_are_picked_in_blends_and_repeats() {
+    let place = craft_geom::Affine::translate((100.0, 100.0));
+    let letters = place * Point::new(30.0, -14.0);
+    let text = |id| Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(type_with_letters_outside(false, place)))));
+    let mut far = (*text(901)).clone();
+    far.transform(craft_geom::Affine::translate((0.0, 200.0)), false);
+    let blend = NodeKind::Blend { children: vec![text(900), Arc::new(far)], spec: Default::default() };
+    let kind = crate::pattern::RepeatKind::Mirror { angle: 90.0, center: Point::new(320.0, 0.0) };
+    let mirror = NodeKind::Repeat(crate::pattern::RepeatSpec { kind, source: vec![text(902)] });
+    for (kind, what) in [(blend, "blend"), (mirror, "repeat")] {
+        let mut d = Document::new(800.0, 800.0);
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, kind)).unwrap();
+        let hit = |p| hit_test(&d, p, HitOptions::default());
+        assert!(hit(letters).is_some(), "{what}: on the letters");
+        let above = letters - craft_geom::Vec2::new(0.0, 16.0);
+        assert!(hit(above).is_none(), "{what}: above them");
+        for outline in [false, true] {
+            let touched = |p| marquee_in_view(&d, Rect::from_center_size(p, (4.0, 4.0)), None, true, outline, false);
+            assert!(!touched(letters).is_empty(), "{what}: marquee on the letters, outline {outline}");
+            assert!(touched(above).is_empty(), "{what}: marquee above them, outline {outline}");
+        }
+        let drag = [letters, letters + craft_geom::Vec2::new(8.0, 0.0)];
+        assert!(!touched_by_path(&d, &drag, PathTouchOptions::default()).is_empty(), "{what}: drag over the letters");
+    }
+}
+
+/// A Repeater that draws its copies larger than the source draws their letters farther above the
+/// frames, where they take clicks, also when the Repeater is a blend's key.
+#[test]
+fn letters_outside_the_frame_are_clicked_in_the_scaled_copies_of_a_repeater() {
+    let mut d = Document::new(1000.0, 1000.0);
+    let place = craft_geom::Affine::translate((100.0, 100.0));
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(type_with_letters_outside(false, place))));
+    let boundary = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(490.0, 490.0, 510.0, 510.0)), Appearance::default());
+    // One cell three times the size of the 200 by 100 frame.
+    let mut grid = crate::repeater::RepeaterGrid::for_source(Rect::new(0.0, 0.0, 600.0, 300.0));
+    grid.clipped = false;
+    let kind = crate::pattern::RepeatKind::Repeater(Box::new(grid));
+    let spec = crate::pattern::RepeatSpec { kind, source: vec![Arc::new(text), Arc::new(boundary)] };
+    let mut placed = vec![];
+    for copy in spec.expand(Some(&d)) {
+        copy.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                placed.push(t.xf);
+            }
+        });
+    }
+    let [copy] = placed[..] else { panic!("one copy: {placed:?}") };
+    assert!(copy.as_coeffs()[0] > 2.0, "setup: the copy is larger than the source");
+    let repeater = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+    let mut far = repeater.clone();
+    far.id = d.alloc_id();
+    far.transform(craft_geom::Affine::translate((0.0, 900.0)), false);
+    let keys = NodeKind::Blend { children: vec![Arc::new(repeater.clone()), Arc::new(far)], spec: Default::default() };
+    let blend = Node::new(d.alloc_id(), keys);
+    for (node, what) in [(repeater, "repeater"), (blend, "blend of repeaters")] {
+        let mut d = d.clone();
+        d.insert(Some(d.layers[0].id), 0, node).unwrap();
+        assert!(hit_test(&d, copy * Point::new(30.0, -18.0), HitOptions::default()).is_some(), "{what}: on the letters");
+        assert!(hit_test(&d, copy * Point::new(30.0, -30.0), HitOptions::default()).is_none(), "{what}: above them");
+    }
+}
+
+/// In Outline view the box of the letters above a frame in a symbol's art selects the instance
+/// neither by a click nor by a marquee outside the instance's box, where clipped art still reaches.
+#[test]
+fn a_marquee_on_letters_in_outlined_symbol_art_agrees_with_a_click() {
+    let place = craft_geom::Affine::translate((100.0, 100.0));
+    let mut d = Document::new(400.0, 400.0);
+    let text = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(type_with_letters_outside(false, place)))));
+    let rect = |d: &mut Document, r| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default_art()));
+    let mask = rect(&mut d, Rect::new(100.0, 100.0, 120.0, 120.0));
+    let clipped = rect(&mut d, Rect::new(90.0, 20.0, 310.0, 190.0));
+    let mut clip = Node::group(d.alloc_id(), vec![mask, clipped]);
+    clip.set_clips(true);
+    group_symbol(&mut d, "Type", vec![Arc::new(clip), text]);
+    let instance = instance_of(&mut d, "Type");
+    let id = instance.id;
+    d.insert(Some(d.layers[0].id), 0, (*instance).clone()).unwrap();
+
+    let around = |p: Point| Rect::from_center_size(p, (4.0, 4.0));
+    let (letters, edge) = (place * Point::new(30.0, -14.0), Point::new(200.0, 20.0));
+    assert_eq!(marquee_in_view(&d, around(edge), None, true, true, false), [id], "setup: the clipped art is reached");
+    assert_eq!(hit_test(&d, letters, HitOptions { outline: true, ..Default::default() }).map(|h| h.leaf), None);
+    assert!(marquee_in_view(&d, around(letters), None, true, true, false).is_empty());
+}
+
+/// A bar that the ink reaches past the laid-out lines (an underline below the descent, here a bar
+/// above them) is picked by a drag along a path as by a click.
+#[test]
+fn a_drag_over_ink_past_the_laid_out_lines_picks_the_type() {
+    let place = craft_geom::Affine::translate((200.0, 200.0));
+    let mut t = type_with_letters_outside(false, place);
+    t.cached_ink = t.cached_bounds.map(|b| (b, Some(Rect::new(4.0, -26.0, 60.0, 16.0))));
+    let (d, id) = doc_with_grouped_type(t);
+    let drag = [place * Point::new(20.0, -24.0), place * Point::new(40.0, -24.0)];
+    assert_eq!(hit_test(&d, drag[0], HitOptions::default()).map(|h| h.leaf), Some(id));
+    assert_eq!(touched_by_path(&d, &drag, PathTouchOptions::default()), [id]);
+}
+
+/// The letters outside the frame of type turned by 45 degrees are picked by a marquee on them, not
+/// by one in a corner of the upright box around them.
+#[test]
+fn a_marquee_follows_the_letters_of_turned_type() {
+    let place = craft_geom::Affine::translate((200.0, 200.0)) * craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let mut t = type_with_letters_outside(false, place);
+    let lines = Rect::new(0.0, -120.0, 120.0, 20.0);
+    t.cached_bounds = Some(lines);
+    t.cached_ink = Some((lines, Some(lines)));
+    let (d, id) = doc_with_grouped_type(t);
+    let upright = place.transform_rect_bbox(lines);
+    let (on, corner) = (place * Point::new(60.0, -100.0), Point::new(upright.x1 - 5.0, upright.y0 + 5.0));
+    let around = |p: Point| Rect::from_center_size(p, (4.0, 4.0));
+    assert!(!d.node(id).unwrap().geometric_bounds().unwrap().overlaps(around(corner)), "setup: outside the frame's box");
+    assert_eq!(marquee(&d, around(on), None, true), [id], "on the letters");
+    assert!(marquee(&d, around(corner), None, true).is_empty(), "beside them");
+}
+
+/// A contour gradient that paints `distance` past the outline it fills.
+fn outward_contour(distance: f64) -> Paint {
+    use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+    let ramp = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let contour = Some(ContourGradient { distance, direction: ContourDirection::Outward });
+    Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(ramp) }))
+}
+
+/// The letters outside a frame take clicks as far as their strokes and contour fills paint. Where the
+/// ink was not measured the laid-out line stands for it, and type that draws nothing takes no clicks
+/// there.
+#[test]
+fn letters_outside_the_frame_follow_their_strokes_and_the_measured_ink() {
+    let place = craft_geom::Affine::translate((200.0, 200.0));
+    let picked = |t: crate::TextObject, p: Point| {
+        let (d, _) = doc_with_grouped_type(t);
+        hit_test(&d, place * p, HitOptions::default()).is_some()
+    };
+    let plain = type_with_letters_outside(false, place);
+    let mut stroked = plain.clone();
+    stroked.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    stroked.runs[0].style.stroke_width = 20.0;
+    let on_stroke = Point::new(30.0, -28.0);
+    assert!(!picked(plain.clone(), on_stroke), "no stroke");
+    assert!(picked(stroked.clone(), on_stroke), "on the stroke above the letters");
+    let mut halo = plain.clone();
+    halo.runs[0].style.fill = outward_contour(10.0);
+    assert!(picked(halo, on_stroke), "on the contour fill above the letters");
+
+    // Type three times as tall: its strokes are 30 pt high above the letters and 10 pt wide beside them.
+    let stretch = craft_geom::Affine::scale_non_uniform(1.0, 3.0);
+    stroked.xf = place * stretch;
+    assert!(picked(stroked.clone(), stretch * on_stroke), "on the stroke of tall type");
+    assert!(!picked(stroked, stretch * Point::new(76.0, -14.0)), "past the stroke beside tall type");
+
+    let (letters, blank) = (Point::new(30.0, -14.0), Point::new(70.0, -14.0));
+    let unmeasured = crate::TextObject { cached_ink: None, ..plain.clone() };
+    assert!(picked(unmeasured, blank), "the laid-out line");
+    let draws_nothing = crate::TextObject { cached_ink: plain.cached_bounds.map(|b| (b, None)), ..plain.clone() };
+    assert!(!picked(draws_nothing, letters), "blanks alone");
+    let not_laid_out = crate::TextObject { cached_bounds: None, ..plain };
+    assert!(!picked(not_laid_out, letters), "not laid out");
+}
+
+/// Outside a symbol instance's box its art is hit only where it paints, so the box of the letters
+/// outside a frame is not enough there. Type in perspective is hit within its bounds alone.
+#[test]
+fn the_box_of_letters_outside_the_frame_is_not_hit_in_symbol_art_or_perspective() {
+    use craft_geom::{Affine, Homography};
+    let symbols_of = Document::new(400.0, 400.0);
+    let symbols = symbols_of.symbol_boxes();
+    let place = Affine::translate((200.0, 200.0));
+    let mut n = Node::new(NodeId(900), NodeKind::Text(Box::new(type_with_letters_outside(false, place))));
+    let letters = place * Point::new(30.0, -14.0);
+    let outline = HitOptions { outline: true, ..Default::default() };
+    assert_eq!(hit_any(&n, letters, outline, &symbols), Some(HitKind::Bounds));
+    {
+        let _art_only = ArtOnly::set();
+        assert_eq!(hit_any(&n, letters, outline, &symbols), None, "symbol art");
+    }
+    let projection = Some(Homography::from_affine(Affine::IDENTITY).to_array());
+    n.extras_mut().perspective = Some(Box::new(crate::PerspectiveAttachment { projection, ..crate::PerspectiveAttachment::new("left", 0.0) }));
+    assert_eq!(hit_any(&n, letters, outline, &symbols), None, "in perspective");
+}
+
 /// Type Object Selection by Path Only with the layout's baselines: every line's for point type,
 /// area type's besides its frame, a vertical column's centre line, and type in perspective
 /// where it is drawn.
