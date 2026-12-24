@@ -2525,6 +2525,22 @@ fn a_distance_parameters_range_comes_from_its_documentation() {
     assert_eq!(length_range("no.such", "edgeWidth"), None);
 }
 
+/// A number documented with a range and no unit has that range, and Radial Blur draws an amount past an end as that end.
+#[test]
+fn a_number_parameters_range_comes_from_its_documentation() {
+    assert_eq!(number_range("blur.radial", "amount"), Some(1.0..=100.0));
+    for (past, end) in [(0.0, 1.0), (250.0, 100.0)] {
+        let drawn = |amount: f64| crate::pixel::parse("blur.radial", &json!({"amount": amount}));
+        assert_eq!(drawn(past), drawn(end), "{past}");
+    }
+    // Distances, raster pixels, numbers without a range, and unknown effects and parameters have none.
+    assert_eq!(number_range("stylize.glowingEdges", "edgeWidth"), None);
+    assert_eq!(number_range("pixelate.colorHalftone", "maxRadius"), None);
+    assert_eq!(number_range("blur.gaussian", "radius"), None);
+    assert_eq!(number_range("blur.radial", "method"), None);
+    assert_eq!(number_range("no.such", "amount"), None);
+}
+
 /// The effects that draw a texture surface have the range they keep its scaling and relief within.
 #[test]
 fn a_texture_surfaces_scaling_and_relief_have_a_range() {
