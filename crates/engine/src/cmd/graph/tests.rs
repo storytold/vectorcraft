@@ -12117,6 +12117,7 @@ fn a_dashed_series_saved_as_ai_is_dashed_after_a_data_change() {
         let (gid, g) = &graphs[0];
         assert_eq!(g.series_paints[0].stroke_style, Some(dashed_look()), "{name}");
         assert_eq!(g.series_paints[1].stroke_style, None, "{name}");
+        again.execute("select.set", &json!({"ids": [gid.0]})).unwrap();
         again.execute("graph.setData", &json!({"id": gid.0, "csv": ",2024,2025\nQ1,1,2\nQ2,2,4\nQ3,3,6"})).unwrap();
         assert_eq!(looks(&series_parts(&again, *gid, 0)), vec![Some(dashed_look()); 4], "{name}");
     }
