@@ -123,12 +123,14 @@ fn export_with_crop(
     let own_title = fileio::has_own_title(&doc);
     let doc = fileio::titled_for_export(&doc, st.path.as_deref(), f.id).map_or(doc, std::sync::Arc::new);
     let uid = st.uid;
+    let document_fonts = st.document_fonts();
     let made_at = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
     let expanded = match checked {
         std::borrow::Cow::Borrowed(_) => None,
         std::borrow::Cow::Owned(options) => Some(options),
     };
-    let export = Export { f, selection, params, expanded, doc, trim_inner_lobes, type_edges, crop_lobe_fallback, own_title, uid, made_at };
+    let export =
+        Export { f, selection, params, expanded, doc, trim_inner_lobes, type_edges, crop_lobe_fallback, own_title, uid, made_at, document_fonts };
     export_path(app, path, f, None, move |app, path| write_export(app, export, path))
 }
 
@@ -160,7 +162,8 @@ struct Export {
     selection: bool,
     params: Value,
     expanded: Option<Value>,
-    doc: std::sync::Arc<vectorcraft_doc::Document>,
+    doc: Arc<vectorcraft_doc::Document>,
+    document_fonts: Option<Arc<vectorcraft_engine::cmd::documentfonts::DocumentFonts>>,
     /// The stroke trimming setting when the export's document was captured.
     trim_inner_lobes: bool,
     /// File Handling › Warn When Type Runs Over an Artboard's Edge when the export's document was
@@ -177,7 +180,8 @@ struct Export {
 /// The rest of an [`export`] once its file is known: the questions about replacing files, then
 /// the write.
 fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Result<Value, String> {
-    let Export { f, selection, params, expanded, doc, trim_inner_lobes, type_edges, crop_lobe_fallback, own_title, uid, made_at } = export;
+    let Export { f, selection, params, expanded, doc, trim_inner_lobes, type_edges, crop_lobe_fallback, own_title, uid, made_at, document_fonts } =
+        export;
     let params = &params;
     let mut again = params.clone();
     if let Some(o) = again.as_object_mut() {
@@ -255,6 +259,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let sidecars = encoded.as_ref().is_some_and(|enc| enc.files.len() > 1 || !enc.linked.is_empty() || !enc.maps.is_empty());
     let export_as_scope = app.export_as_scope;
     let work = move |write: Writer| {
+        let _document_fonts = document_fonts;
         progress::scope(&reporting, || {
             cancel::check().map_err(|e| e.to_string())?;
             let enc = match encoded {
@@ -1029,12 +1034,15 @@ fn write_prepared(
     let hidden_error = to.hidden.as_ref().map(|_| to.folder.clone());
     let work = move |write: Writer| {
         progress::scope(&reporting, || {
+            // Drop the font holder after releasing the staging lock.
+            let _document_fonts;
             let mut prepared = prepared.lock().unwrap_or_else(PoisonError::into_inner);
             let replaced = prepared.export.as_ref().map(|export| export.replaced(rules.check())).unwrap_or_default();
             if !replaced.is_empty() {
                 return Ok(json!({ "replaces": replaced }));
             }
             if let Some(mut export) = prepared.export.take() {
+                _document_fonts = export.document_fonts();
                 export.keep_for_caller();
                 let reply = export
                     .write(&mut |path, bytes| prepared.files.push(path, bytes).map_err(vectorcraft_engine::EngineError::Other))
@@ -1237,6 +1245,8 @@ impl JointAssets {
             move |_write| {
                 progress::scope(&reporting, || {
                     cancel::check().map_err(|e| e.to_string())?;
+                    // Drop the font holder after releasing the staging lock.
+                    let _document_fonts;
                     let mut state = prepared.lock().unwrap_or_else(PoisonError::into_inner);
                     let batch = state.as_mut().ok_or("nothing to export")?;
                     // A resumed initial question checks newly conflicting paths before encoding.
@@ -1249,6 +1259,7 @@ impl JointAssets {
                         }
                     }
                     if let Some(mut export) = batch.export.take() {
+                        _document_fonts = export.document_fonts();
                         export.keep_for_caller();
                         batch.reply = export
                             .write(&mut |p, b| batch.files.push(p, b).map_err(vectorcraft_engine::EngineError::Other))

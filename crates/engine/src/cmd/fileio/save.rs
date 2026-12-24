@@ -676,6 +676,7 @@ fn fidelity_warning(f: &Format) -> Option<String> {
 #[derive(Clone)]
 pub struct SaveJob {
     plan: SavePlan,
+    _document_fonts: Option<Arc<crate::cmd::documentfonts::DocumentFonts>>,
     /// The document as written (with the view to reopen at, links relative to the file).
     doc: Arc<Document>,
     /// The encoder's params.
@@ -802,19 +803,23 @@ pub(super) fn artboard_doc(doc: &Document, i: usize) -> Document {
 pub(super) fn keep_art_on(d: &mut Document, r: craft_geom::Rect) {
     d.last_view = None;
     d.layers_open = None;
-    for layer in &mut d.layers {
-        keep_on(layer, r);
+    let mut layers = std::mem::take(&mut d.layers);
+    let symbols = d.symbol_boxes();
+    for layer in &mut layers {
+        keep_on(layer, &symbols, r);
     }
+    drop(symbols);
+    d.layers = layers;
 }
 
 /// Keep in layer `n` (and its sublayers) only the objects touching `r`, and those without bounds.
-fn keep_on(n: &mut Arc<vectorcraft_doc::Node>, r: craft_geom::Rect) {
+fn keep_on(n: &mut Arc<vectorcraft_doc::Node>, symbols: &vectorcraft_doc::SymbolBoxes, r: craft_geom::Rect) {
     let touches = |b: craft_geom::Rect| b.x0 <= r.x1 && b.x1 >= r.x0 && b.y0 <= r.y1 && b.y1 >= r.y0;
     if let Some(children) = Arc::make_mut(n).children_mut() {
         // An object whose bounds can't be measured (type in a missing font) stays: dropping it loses art.
-        children.retain(|c| c.is_layer() || c.visual_bounds().is_none_or(touches));
+        children.retain(|c| c.is_layer() || c.visual_bounds_with(symbols).is_none_or(touches));
         for c in children.iter_mut().filter(|c| c.is_layer()) {
-            keep_on(c, r);
+            keep_on(c, symbols, r);
         }
     }
 }
@@ -1140,6 +1145,7 @@ fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: Sav
     let link_paths = (st.path.clone(), st.links_from.clone());
     Ok(SaveJob {
         plan,
+        _document_fonts: st.document_fonts(),
         doc,
         params,
         recording_options,

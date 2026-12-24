@@ -144,6 +144,7 @@ mod objects_on_path;
 mod objexpand;
 mod offset_groups;
 mod opacitymask;
+mod open_path_fills;
 mod outlineobject;
 pub(super) mod outlinestroke;
 mod outside_align;

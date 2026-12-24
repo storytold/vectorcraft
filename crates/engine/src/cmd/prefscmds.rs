@@ -291,6 +291,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("placeholderText", "Type", "Options", "Fill New Type Objects With Placeholder Text", bool),
     p!("typedLists", "Type", "Options", "Start Lists From Typed Markers", bool),
     p!("fontsFolder", "Type", "Options", "Additional Fonts Folder", text),
+    p!("loadDocumentFonts", "Type", "Options", "Load Fonts From the Document's Fonts Folder", bool),
     // Units
     p!("unitsGeneral", "Units", "", "General", choice(UNITS)),
     p!("unitsStroke", "Units", "", "Stroke", choice(UNITS)),
