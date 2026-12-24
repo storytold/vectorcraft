@@ -2201,8 +2201,10 @@ store the rest of a graphic style's look (more fill and stroke rows, effects, an
 loses it when the graph is drawn again. When the graph is drawn again, columns, bars, wedges, areas, markers and legend
 swatches take the stored fill and stroke. A thin line takes the stored stroke and has no fill. A Filled Lines band takes
 the stored fill, or the stored stroke when no fill is stored and that stroke has paint, and has a 0.25 pt black
-outline, so these commands do not store a stroke paint or weight for a series that draws a band. Except for
-`paint.swap`, they still store a stroke opacity and blend mode set on a band, and the band's outline takes them. Graph
+outline, so these commands do not store a stroke paint or weight for a series that draws a band. They do not store its
+caps, joins, miter limit or dashes either, and `stroke.set` and Global Edit store none of these. This also holds for a
+stroke set on a marker or the legend swatch of such a series, which loses it when the graph is drawn again. Except for
+`paint.swap`, these commands still store a stroke opacity and blend mode set on a band, and the band's outline takes them. Graph
 designs keep their own paint. A row that had no
 paint before the command and has none after it does not change the paint the graph stores. `paint.setFill`,
 `paint.setStroke`, `paint.none`, `addon.color.fillToStroke` and `addon.color.strokeToFill` follow the same rules, and so
