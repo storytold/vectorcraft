@@ -118,6 +118,18 @@ pub(crate) fn clip_op(rule: FillRule) -> &'static str {
     }
 }
 
+/// Append path `bp` without painting it, as an open path that Document Setup › Don't Fill Open Paths
+/// left with nothing to paint: PostScript only holds a path that something uses, so it is a clip
+/// repeated, with nothing drawn in it. The importer reads that back as the path.
+pub(crate) fn push_unpainted(s: &mut String, bp: &BezPath, rule: FillRule, places: u32) {
+    s.push_str("q\n");
+    for _ in 0..2 {
+        push_path(s, bp, places);
+        s.push_str(clip_op(rule));
+    }
+    s.push_str("Q\n");
+}
+
 /// `bytes` in ASCII85 with its `~>` end, in lines of about [`LINE`] characters, none starting
 /// with `%` (DSC readers would take it for a comment).
 pub(crate) use craft_eps::ascii85::encode as ascii85;

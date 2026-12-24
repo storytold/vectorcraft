@@ -765,6 +765,20 @@ fn transparency_in_pattern_tiles_puts_a_cmyk_page_in_a_group() {
     }
 }
 
+/// A freeform gradient is drawn from its own points: one that is see-through asks for the page's group,
+/// whatever its stops say.
+#[test]
+fn see_through_freeform_points_put_a_cmyk_page_in_a_group() {
+    use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint};
+    let mut gradient = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    let clear = FreeformPoint { opacity: 0.5, ..FreeformPoint::new(Point::new(30.0, 50.0), Color::BLACK) };
+    gradient.freeform = Some(Freeform { points: vec![clear, FreeformPoint::new(Point::new(70.0, 50.0), Color::WHITE)], ..Default::default() });
+    assert_eq!(gradient.gradient.stops.iter().map(|s| s.opacity).collect::<Vec<_>>(), [1.0, 1.0]);
+    let mut d = magenta(ColorMode::Cmyk);
+    add(&mut d, square(|n| n.appearance.set_fill(Paint::Gradient(Box::new(gradient)))));
+    assert_eq!(page_group(&d, 0), "isolated");
+}
+
 /// A hidden object of a tile is not written, so its blending does not count for the page's group.
 #[test]
 fn hidden_objects_of_a_pattern_tile_open_no_cmyk_page_group() {

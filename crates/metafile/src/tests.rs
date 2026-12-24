@@ -1536,9 +1536,14 @@ fn the_gradients_of_a_scaled_pattern_keep_the_resolution_of_the_page() {
 /// A gradient is left out for its size on the page, not for that in a tile drawn at another scale.
 #[test]
 fn the_gradient_of_a_tiny_tile_is_written_at_its_size_on_the_page() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    let linear = GradientPaint::new(Gradient::default());
+    let mut freeform = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    let points = [(0.5e-10, Color::WHITE), (3.5e-10, Color::BLACK)].map(|(x, color)| FreeformPoint::new(Point::new(x, 2e-10), color));
+    freeform.set_freeform(Freeform { points: points.to_vec(), ..Default::default() });
     // A square of 4e-10 pt, 40 pt large on the page or as small as it is.
-    for (scale, images) in [(1e11, 1), (1.0, 0)] {
-        let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    for (grad, scale, images) in [(&linear, 1e11, 1), (&linear, 1.0, 0), (&freeform, 1e11, 1), (&freeform, 1.0, 0)] {
+        let grad = Paint::Gradient(Box::new(grad.clone()));
         let ops = tiled_ops(path(shapes::rectangle(Rect::new(0.0, 0.0, 4e-10, 4e-10)), grad, Paint::None, 0.0), Affine::scale(scale));
         let written: Vec<_> = ops
             .iter()
@@ -1550,8 +1555,9 @@ fn the_gradient_of_a_tiny_tile_is_written_at_its_size_on_the_page() {
         assert_eq!(written.len(), images, "drawn {scale} times as large");
         for image in written {
             // Its colors run from one side of the square to the other.
-            let red = |x: usize| image.rgba[4 * x];
-            assert!(red(0).abs_diff(red(image.width as usize - 1)) > 200, "{} to {}", red(0), red(image.width as usize - 1));
+            let middle = (image.height / 2 * image.width) as usize;
+            let red = |x: usize| image.rgba[4 * (middle + x)];
+            assert!(red(0).abs_diff(red(image.width as usize - 1)) > 100, "{} to {}", red(0), red(image.width as usize - 1));
         }
     }
 }

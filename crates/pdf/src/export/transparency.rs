@@ -90,7 +90,7 @@ fn draws_art(n: &Node) -> bool {
 }
 
 fn transparent_gradient(p: &Paint) -> bool {
-    matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 1.0))
+    vectorcraft_doc::coverage::paint_shows_below(p)
 }
 
 fn transparent_run(r: &vectorcraft_doc::TextRun) -> bool {

@@ -31,9 +31,10 @@ const KEPT: usize = 8;
 /// A halftone art kept: the object it was made for, what that read from the document, whether its
 /// 3D effects were sampled at Low quality ([`RenderOptions::three_d_draft`]), and the art (`None`:
 /// the object draws as it is), with the trimming key, whether sampling reported a stroke lobe fallback
-/// or left white strokes in the dots, the local and mounted brush libraries, and the pattern tiles
-/// sampled, which tell where the art can be used again ([`Nesting::serves`]).
-type Kept = (Node, Found, bool, Option<Node>, u64, bool, bool, Option<Value>, Option<PlacedBrushIdentity>, Nesting);
+/// or left white strokes in the dots, the local and mounted brush libraries, with whether open paths
+/// draw without their fills in the local one and in the object, and the pattern tiles sampled, which
+/// tell where the art can be used again ([`Nesting::serves`]).
+type Kept = (Node, Found, bool, Option<Node>, u64, bool, bool, (Option<Value>, bool, bool), Option<PlacedBrushIdentity>, Nesting);
 
 static CACHE: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
@@ -237,16 +238,18 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     let trim = trim_key();
-    let brushes = doc.unknown.get(vectorcraft_brush::DOC_KEY);
+    // The library, whether its open paths draw without their fills, and whether those of the object
+    // do: an object of a document made ready to draw has the marks for them already.
+    let brushes = (doc.unknown.get(vectorcraft_brush::DOC_KEY), doc.hides_open_fills(), doc.setup.dont_fill_open_paths);
     let mounted = doc.mounted_brush_identity();
     let depth = tile_depth();
-    let same = |(node, was, drafted, _, key, _, _, stored, mounts, nesting): &Kept| {
+    let same = |(node, was, drafted, _, key, _, _, (stored, hidden, unfilled), mounts, nesting): &Kept| {
         was.0 == found.0
             && *drafted == draft
             && *key == trim
             && nesting.serves(depth)
             && node == n
-            && stored.as_ref() == brushes
+            && (stored.as_ref(), *hidden, *unfilled) == brushes
             && *mounts == mounted
     };
     if let Some(at) = cache.iter().position(same) {
@@ -269,7 +272,7 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     let ((art, fallback), nesting) = with_nesting(|| with_lobe_fallback(|| make(doc, n, &ht, draft)));
     let uncut = uncut_strokes() != uncut_before;
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, uncut, brushes.cloned(), mounted, nesting));
+    cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, uncut, (brushes.0.cloned(), brushes.1, brushes.2), mounted, nesting));
     cache.truncate(KEPT);
     art
 }
