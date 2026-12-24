@@ -152,6 +152,15 @@ pub struct RenderOptions {
     /// edge leave no seam of the background between them (#983). Off, edges are smoothed shape by
     /// shape (the canvas).
     pub supersample: bool,
+    /// With [`Self::supersample`]: the art is drawn as finely as its images need, as a frame drawn
+    /// by ink planes is, also when this one isn't. Parts of one picture that are drawn apart and
+    /// then combined (a spot ink's plate, drawn in RGB, and the process colors of a CMYK document)
+    /// then sample the same art.
+    pub fine_images: bool,
+    /// With [`Self::supersample`]: draw `k` times wider and taller, when that fits, instead of
+    /// choosing a factor. An export drawn in parts that make one picture (a PSD's merged image and
+    /// its layers) gives every part the factor of the whole.
+    pub supersample_by: Option<u32>,
     /// Screen views: an image drawn at half its size or smaller samples a copy shrunk by halves
     /// (box-filtered from the full image, kept with the decoded images), so the full image needn't
     /// stay in memory or be sampled. Off, images always sample their full pixels (exports).
@@ -213,6 +222,18 @@ pub struct RenderOptions {
     /// Draw positive object and paint opacity at full strength with Normal blending.
     /// Opacity masks keep their luminance, and transparent Bitmaps keep their live cutoff.
     pub coverage_opacity: bool,
+    /// Draw the art as it is, and plan its Rasterize bands as [`Self::coverage_opacity`] does, so that
+    /// both draws make the same images in bands when they near the allowance of band pixels. A
+    /// pattern tile painted both inside and outside a transparent Bitmap is drawn and charged for each,
+    /// and a transparent Bitmap that uses the drawing's resolution draws and charges its art twice.
+    pub coverage_bands: bool,
+}
+
+impl RenderOptions {
+    /// Whether Rasterize bands are planned as for a coverage draw.
+    pub(crate) fn plans_coverage(&self) -> bool {
+        self.coverage_opacity || self.coverage_bands
+    }
 }
 
 /// The opacity of the art around an isolated group or layer.
@@ -294,6 +315,8 @@ impl Default for RenderOptions {
             isolated: None,
             precise: false,
             supersample: false,
+            fine_images: false,
+            supersample_by: None,
             image_mips: false,
             mark_undecoded_images: false,
             kept_images_only: false,
@@ -305,22 +328,44 @@ impl Default for RenderOptions {
             shadows_only: false,
             rasterize_bands: false,
             coverage_opacity: false,
+            coverage_bands: false,
         }
     }
 }
 
 /// The most pixels a supersampled render draws (the frame and its compositing buffers hold a few
 /// times this many bytes).
-const MAX_SUPERSAMPLED_PIXELS: u64 = 40_000_000;
+pub(crate) const MAX_SUPERSAMPLED_PIXELS: u64 = 40_000_000;
 
 /// How many times wider and taller a `w`×`h` render is drawn when supersampled: 4, or less where
 /// that would pass [`MAX_SUPERSAMPLED_PIXELS`] or the renderer's 65,535-pixel side; `None` when not
 /// even twice fits (the edges are then smoothed shape by shape).
 pub fn supersample_factor(w: u32, h: u32) -> Option<u32> {
-    (2..=4u32).rev().find(|k| {
-        let (sw, sh) = (u64::from(w) * u64::from(*k), u64::from(h) * u64::from(*k));
-        sw <= u64::from(MAX_CONTEXT_SIDE) && sh <= u64::from(MAX_CONTEXT_SIDE) && sw * sh <= MAX_SUPERSAMPLED_PIXELS
-    })
+    (2..=4u32).rev().find(|k| supersample_fits(w, h, *k))
+}
+
+/// The most times wider and taller a frame drawn by ink planes is drawn to resolve fine images
+/// ([`ink_supersample_factor`]).
+pub(crate) const MAX_INK_SUPERSAMPLE: u32 = 16;
+
+/// [`supersample_factor`] for a frame drawn by ink planes, whose finest image pixel in view is
+/// `finest` output pixels wide (`None`: no image in view). The inks of a pixel are shown on screen
+/// as one mix, so inks that share a pixel side by side come out lighter than they print (#10546):
+/// the frame is drawn large enough that each image pixel covers a pixel of it, as far as
+/// [`MAX_INK_SUPERSAMPLE`] and the same pixel budget allow (past them, as large as they allow),
+/// and never smaller than [`supersample_factor`].
+pub(crate) fn ink_supersample_factor(w: u32, h: u32, finest: Option<f64>) -> Option<u32> {
+    let base = supersample_factor(w, h)?;
+    let want = match finest {
+        Some(px) if px.is_finite() && px > 0.0 => (1.0 / px - 1e-6).ceil().clamp(f64::from(base), f64::from(MAX_INK_SUPERSAMPLE)) as u32,
+        _ => base,
+    };
+    (base..=want).rev().find(|k| supersample_fits(w, h, *k))
+}
+
+pub(crate) fn supersample_fits(w: u32, h: u32, k: u32) -> bool {
+    let (sw, sh) = (u64::from(w) * u64::from(k), u64::from(h) * u64::from(k));
+    sw <= u64::from(MAX_CONTEXT_SIDE) && sh <= u64::from(MAX_CONTEXT_SIDE) && sw * sh <= MAX_SUPERSAMPLED_PIXELS
 }
 
 /// Average each `k`×`k` block of `src` (pixels of 4 premultiplied bytes in rows `w` wide) into one

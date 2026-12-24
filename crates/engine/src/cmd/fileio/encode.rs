@@ -90,6 +90,9 @@ pub struct Encoded {
     /// What joins the file's stem and the artboard name when there is a file per artboard
     /// (default `-`; EPS uses `_`, as the reference app names them).
     pub joiner: Option<&'static str>,
+    /// The areas of the document the files show, for the check of their type's fonts; `None`: the
+    /// whole of it.
+    pub(super) areas: Option<Vec<Rect>>,
 }
 
 /// What a note an export gives with its file is about.
@@ -519,11 +522,12 @@ pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, objects: bool, left
 /// The bounds of the visible art of `doc` that a `format` file of the art's bounds draws, as
 /// [`art_page`] measures it with that format's default options: for HP-GL without what a plot
 /// leaves out ([`vectorcraft_cad::hpgl::write::plots_nothing`]), for other formats all of it (the
-/// non-printing layers a PDF leaves out depend on options chosen after the save panel). `None`
-/// when there is none, which such an export refuses.
+/// non-printing layers a PDF leaves out depend on options chosen after the save panel). A native
+/// template file keeps its template sublayers, so they count for it. `None` when there is none,
+/// which such an export refuses.
 pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
     let doc = &*doc.without_edit_modes();
-    let doc = &*doc.without_template_sublayers();
+    let doc = &*if format == "template" { Cow::Borrowed(doc) } else { doc.without_template_sublayers() };
     let brushes = vectorcraft_brush::BrushLookup::default();
     let plot = format == "hpgl";
     bounds_without(doc, plot, &|n| plot && vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))
@@ -1389,10 +1393,10 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     {
         enc.warnings.push(w.into());
     }
-    // Formats that draw type: missing fonts come out in the fallback font (PDF and SVG say so
-    // themselves: SVG only when it outlines or embeds fonts).
-    if (f.raster || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
-        && let Some(w) = crate::cmd::fonts::substitution_warning(doc)
+    // Formats that draw type: missing fonts come out in the fallback font. PSD, PDF and SVG
+    // check their own layer options (SVG warns only when it outlines or embeds fonts).
+    if ((f.raster && f.id != "psd") || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
+        && let Some(w) = crate::cmd::fonts::substitution_warning(doc, &doc.layers, enc.areas.as_deref(), super::export::HiddenArtwork::Omitted)
     {
         enc.warnings.push(w);
     }
@@ -1491,7 +1495,7 @@ mod seconds_tests {
     }
 }
 
-/// [`encode_all`] without the font substitution warning.
+/// [`encode_all`], with format-specific font substitution warnings.
 fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let doc = &*doc.without_edit_modes();
     // Formats that only draw the art leave out template sublayers before any layer's own fills,
@@ -1654,6 +1658,10 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             }
             let regions: Vec<Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
             enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+            if format == RasterFormat::Psd {
+                enc.warnings.extend(crate::cmd::fonts::psd_substitution_warning(doc, &regions, &settings.psd));
+            }
+            enc.areas = Some(regions);
             return Ok(enc);
         }
         _ => return Err(bad(C, format!("no encoder for {} yet", f.label))),
