@@ -116,13 +116,24 @@ fn a_rebound_command_shows_its_new_key_in_the_menu_bar() {
 }
 
 /// While the Type tool types, a chord given to one of its own commands is not an item's key equivalent, which AppKit
-/// would run in place of the tool's command. The item has the chord again once the typing ends.
+/// would run in place of the tool's command. The item has the chord again once the typing ends. A double press of the
+/// chord counts too: AppKit would run the item on both presses.
 #[test]
 fn an_item_gives_its_key_to_the_type_tools_command_while_typing() {
+    for shortcut in ["Cmd+Shift+O", "Cmd+Shift+O Cmd+Shift+O"] {
+        item_gives_its_key_while_typing(shortcut);
+    }
+}
+
+/// Create Outlines has no key equivalent while the Type tool types when `shortcut`, on its chord, is Step Type Spacing
+/// Right's.
+fn item_gives_its_key_while_typing(shortcut: &str) {
     let mut m = Mac::new(true);
     let chord = default_chord("type.createOutlines");
     assert!(chord.is_some());
-    m.app.run("shortcuts.set", json!({"id": "typeEditor.stepRight", "shortcut": "Cmd+Shift+O"})).unwrap();
+    let mut set = craft::keymap::Overrides::new();
+    assert!(set.insert("typeEditor.stepRight", vec![shortcut.to_string()]));
+    m.app.shortcut_overrides = std::sync::Arc::new(set);
     m.frame(vec![]);
     m.frame(vec![]);
     let shown = |m: &Mac| find(&m.fake.last(), "type.createOutlines").shortcut;

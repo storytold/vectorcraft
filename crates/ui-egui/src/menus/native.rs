@@ -109,7 +109,9 @@ fn stated(app: &VectorcraftApp) -> MenuBar {
     let shortcuts = command_shortcuts(app);
     let platform = crate::keymap::platform();
     let typing = if crate::type_editing::keeps_own_keys(app) { crate::type_editing::own_keys(&app.shortcut_overrides) } else { Default::default() };
-    let typed: Vec<Chord> = typing.iter().filter_map(|trigger| trigger.single_chord()).collect();
+    // The menu bar would take both presses of a double press, so its item gives up the chord too. The keymap then runs the
+    // item's command on the first press and the tool's on the second.
+    let typed: Vec<Chord> = typing.iter().filter_map(|trigger| trigger.chord()).collect();
     let chord = |command: &CommandRef| shortcuts(command).filter(|chord| !typed.contains(&chord.effective(platform)));
     for menu in &mut bar.menus {
         walk(app, lang, &chord, &mut menu.children);

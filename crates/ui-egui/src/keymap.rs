@@ -115,6 +115,19 @@ pub(crate) fn state_id(command: &CommandRef) -> &str {
     chrome_entry(command).unwrap_or(&command.id)
 }
 
+/// The entries of `overrides` that the keymap reads, each with its command: one per command, the plain key's, else the
+/// first other spelling of it (`edit.undo {}`).
+pub(crate) fn read_entries(overrides: &Overrides) -> impl Iterator<Item = (CommandRef, &[String])> {
+    let mut seen = std::collections::HashSet::new();
+    overrides.iter().filter_map(move |(key, texts)| {
+        let command = CommandRef::parse_key(key)?;
+        let plain = command.key();
+        let read = key == plain || (overrides.get(&plain).is_none() && !seen.contains(&plain));
+        seen.insert(plain);
+        read.then_some((command, texts))
+    })
+}
+
 /// `overrides` as the window's keymap takes them. Each Effect menu item's shortcut is under the
 /// command its item runs while the menu holds `effects`: a shortcut saved while a plug-in effect was
 /// missing, or while it had options it no longer has, stays that effect's. The Type tool's copies of

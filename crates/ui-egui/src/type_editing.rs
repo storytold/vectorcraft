@@ -241,8 +241,8 @@ pub(crate) fn own_keys(overrides: &Overrides) -> HashSet<Trigger> {
     let while_typing = |binding: &Binding| binding.scope.as_ref().is_none_or(|scope| scope.as_str() == TYPE_EDITOR_SCOPE.name());
     let (defs, no_default) = (TypeEditorCommand::defs().unwrap_or_default(), TypeEditorCommand::no_default_on());
     let mut own = HashSet::new();
-    for (key, texts) in overrides.iter().filter(|(key, _)| key.starts_with(TYPE_EDITOR_SCOPE.name())) {
-        let Some(command) = CommandRef::parse_key(key).filter(|command| copied_command(command).is_none()) else { continue };
+    let is_own = |command: &CommandRef| command.id.starts_with(TYPE_EDITOR_SCOPE.name()) && copied_command(command).is_none();
+    for (command, texts) in crate::keymap::read_entries(overrides).filter(|(command, _)| is_own(command)) {
         let Some(def) = defs.iter().find(|def| def.command.key() == command.key()) else { continue };
         let has_defaults = !no_default.contains(&(def.command.id.as_str(), platform));
         let is_default = |trigger: &Trigger| has_defaults && def.defaults.iter().any(|default| default.trigger.effective(platform) == *trigger);
