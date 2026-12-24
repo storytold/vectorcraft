@@ -392,12 +392,13 @@ pub(crate) fn window_part(app: &VectorcraftApp, w: Win) -> String {
     key(app, w).map_or_else(|| BODY_PART.to_owned(), part_id)
 }
 
-/// Whether nothing draws the current document's canvas because it stopped, or what holds it did.
+/// Whether nothing draws the current document's canvas because it stopped, or what holds it did. The canvas panel does
+/// not hold a document that shows in a floating window.
 pub(crate) fn current_stopped(app: &VectorcraftApp) -> bool {
     let stopped = |id: &str| app.caught.stopped(id);
+    let own_window = !presenting(app) && current(app).is_some_and(|w| floats(app, w));
     app.window_stopped()
-        || stopped(crate::panel_docking::CANVAS)
-        || stopped(BODY_PART)
+        || (!own_window && (stopped(crate::panel_docking::CANVAS) || stopped(BODY_PART)))
         || current(app).is_some_and(|w| stopped(&window_part(app, w)))
 }
 

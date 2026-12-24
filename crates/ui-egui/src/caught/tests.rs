@@ -19,7 +19,7 @@ use vectorcraft_engine::Session;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use super::{dock_part, rail_part};
-use crate::canvas::dispatch;
+use crate::canvas::{busy_tool, dispatch};
 use crate::menus::model::gate_lets;
 use crate::testing::expect_caught_panics;
 use crate::{Services, VectorcraftApp};
@@ -239,22 +239,92 @@ fn a_document_that_stops_ends_what_its_tool_started_between_clicks() {
         let part = crate::doc_windows::docked_part(app);
         dock_part(app, ui, &part, |_, _| assert!(!failing.get(), "the document failed"));
     });
-    {
-        let mut app = window.app.borrow_mut();
-        app.select_tool("dimension");
-        let view = app.view_info();
-        for (x, y) in [(400.0, 400.0), (450.0, 420.0)] {
-            dispatch(&mut app, &PointerEvent::new(PointerKind::Down, x, y), view);
-            dispatch(&mut app, &PointerEvent::new(PointerKind::Up, x, y), view);
-        }
-        dispatch(&mut app, &PointerEvent::new(PointerKind::Move, 420.0, 300.0), view);
-        assert!(app.canvas.grab.is_none() && app.session.in_interaction(), "the dimension follows the pointer with no press");
-    }
+    place_dimension(&mut window.app.borrow_mut());
     fails.set(true);
     assert_eq!(window.caught_in(4), ["the document failed", "the document failed"], "the document runs twice");
     let app = window.app.borrow();
     assert!(!app.session.in_interaction(), "no preview holds up a save");
-    assert!(!crate::canvas::busy_tool(&app), "no pick holds up the shortcuts");
+    assert!(!busy_tool(&app), "no pick holds up the shortcuts");
+}
+
+/// Clicks both ends of a dimension, whose line then follows the pointer with no button held.
+fn place_dimension(app: &mut VectorcraftApp) {
+    app.select_tool("dimension");
+    click(app, 400.0, 400.0);
+    click(app, 450.0, 420.0);
+    let view = app.view_info();
+    dispatch(app, &PointerEvent::new(PointerKind::Move, 420.0, 300.0), view);
+    assert!(app.canvas.grab.is_none() && app.session.in_interaction(), "the dimension follows the pointer with no press");
+}
+
+/// A click of the active tool at a point of the document.
+fn click(app: &mut VectorcraftApp, x: f64, y: f64) {
+    let view = app.view_info();
+    dispatch(app, &PointerEvent::new(PointerKind::Down, x, y), view);
+    dispatch(app, &PointerEvent::new(PointerKind::Up, x, y), view);
+}
+
+/// A circle with a first point and a typed value ends whole when its document stops, though the first Escape only
+/// empties the value.
+#[test]
+fn a_document_that_stops_ends_a_circle_with_a_typed_value() {
+    let fails = Rc::new(Cell::new(false));
+    let failing = Rc::clone(&fails);
+    let mut window = Window::new(move |app, ui| {
+        let part = crate::doc_windows::docked_part(app);
+        dock_part(app, ui, &part, |_, _| assert!(!failing.get(), "the document failed"));
+    });
+    {
+        let mut app = window.app.borrow_mut();
+        app.select_tool("circle");
+        click(&mut app, 400.0, 400.0);
+        let view = app.view_info();
+        app.session.tool_text("40", view).unwrap();
+        assert!(app.canvas.grab.is_none() && busy_tool(&app) && app.session.tool_value_box_open(), "the circle waits for its second point");
+    }
+    fails.set(true);
+    assert_eq!(window.caught_in(4), ["the document failed", "the document failed"], "the document runs twice");
+    assert!(!busy_tool(&window.app.borrow()), "the first point is gone with the value");
+}
+
+/// The canvas panel stops while the current document shows in a floating window: what the tool started there goes on.
+/// It ends when the document docks again, behind the panel's error.
+#[test]
+fn a_stopped_canvas_panel_leaves_the_tool_of_a_floating_document() {
+    let fails = Rc::new(Cell::new(false));
+    let failing = Rc::clone(&fails);
+    let mut window = Window::new(move |app, ui| {
+        dock_part(app, ui, crate::panel_docking::CANVAS, |_, _| assert!(!failing.get(), "the canvas failed"));
+    });
+    {
+        let mut app = window.app.borrow_mut();
+        app.run("window.arrange.floatInWindow", serde_json::json!({})).unwrap();
+        assert!(crate::doc_windows::current_floats(&app));
+        place_dimension(&mut app);
+    }
+    fails.set(true);
+    assert_eq!(window.caught_in(4), ["the canvas failed", "the canvas failed"], "the canvas panel runs twice");
+    {
+        let mut app = window.app.borrow_mut();
+        assert!(app.caught.stopped(crate::panel_docking::CANVAS) && !crate::doc_windows::current_stopped(&app), "only the canvas panel stops");
+        assert!(app.session.in_interaction() && busy_tool(&app), "the dimension still follows the pointer");
+        app.run("window.arrange.consolidateAllWindows", serde_json::json!({})).unwrap();
+        assert!(crate::doc_windows::current_stopped(&app), "the canvas panel holds the document again");
+    }
+    assert_eq!(window.caught_in(1), Vec::<String>::new());
+    let app = window.app.borrow();
+    assert!(!app.session.in_interaction() && !busy_tool(&app), "the dimension ends behind the error");
+}
+
+/// A panic while a panel shows in its icon column's flyout closes the flyout, and it stays closed.
+#[test]
+fn a_panic_closes_the_flyout_of_an_icon_column() {
+    let (mut app, mut frame) = crate::opening::tests::with_panel_in_flyout();
+    app.caught.failing = Some(("canvas", (0, 1)));
+    let ((), caught) = expect_caught_panics(|| (0..4).for_each(|_| frame(&mut app)));
+    assert_eq!(caught, ["the document failed", "the document failed"], "the document runs twice");
+    assert_eq!(app.ui.open_panel, None, "the icon column holds no open panel");
+    assert!(!app.any_dialog_open(), "the flyout does not open again");
 }
 
 /// While everything in the window panics, it shows the error, and closing it asks about the unsaved document.

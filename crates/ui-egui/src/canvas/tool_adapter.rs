@@ -1157,11 +1157,18 @@ pub(crate) fn drop_press(app: &mut VectorcraftApp) {
     apply_requests(app, r);
 }
 
-/// Ends what the tool started between presses, such as the picks of a dimension, as Escape does.
+/// Ends what the tool started between presses, such as the picks of a dimension, as Escape does. The Circle tool's
+/// first Escape only empties the value typed for the circle, so a tool that is still busy gets a second one.
 pub(crate) fn end_picks(app: &mut VectorcraftApp) {
-    let view = app.view_info();
-    let r = app.session.tool_key(EngineKey::Escape, Mods::default(), view);
-    apply_requests(app, r);
+    for _ in 0..2 {
+        let view = app.view_info();
+        let r = app.session.tool_key(EngineKey::Escape, Mods::default(), view);
+        apply_requests(app, r);
+        // A key made while the tool computes an edit waits for that edit.
+        if !busy_tool(app) || app.session.tool_editing() {
+            break;
+        }
+    }
 }
 
 /// The optional Space-and-move gesture. Pressed buttons still belong to the tool host.

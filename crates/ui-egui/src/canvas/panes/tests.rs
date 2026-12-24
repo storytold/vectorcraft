@@ -315,8 +315,7 @@ fn a_stopped_document_leaves_the_home_screen() {
     // Whether the frame shows the error, and its caught panics.
     let errs = |app: &mut VectorcraftApp| {
         let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))), ..Default::default() };
-        let (mut out, caught) =
-            crate::testing::expect_caught_panics(|| ctx.run_ui(raw, |ui| app.guarded_pass(ui, |app, ui| app.canvas_area(ui))));
+        let (mut out, caught) = crate::testing::expect_caught_panics(|| ctx.run_ui(raw, |ui| app.guarded_pass(ui, |app, ui| app.canvas_area(ui))));
         note_uploads(&mut out.textures_delta);
         (crate::tests_labels::shapes_text(&out).contains("Try Again"), caught.len())
     };

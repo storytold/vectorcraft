@@ -4,8 +4,9 @@
 //! gestures of the widgets end, and the window is laid out again, in the same frame where egui allows another pass, else
 //! in the next frame, which it asks for at once. When the next pass panics too, the part that failed stops: the dialog
 //! that was drawing closes as with Cancel, a dock panel or a document's canvas or tiled pane shows the error in its
-//! place, and for anything else the window shows only the error. Each has a Try Again button. The dialogs over the
-//! window still show, so a close asks about unsaved documents.
+//! place, and for anything else the window shows only the error. Each has a Try Again button. A panel in an icon
+//! column's flyout closes with it, as a popup does, and runs again when its icon opens it. The dialogs over the window
+//! still show, so a close asks about unsaved documents.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
@@ -13,6 +14,7 @@ use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 use craft::behavior::{CancelReason, IconId};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::IconButton;
+use craft::ui::contract::overlay::end_popups;
 use craft::ui::contract::{Props as _, Scroll, Show as _, ShowContainer as _};
 use craft::ui::dialog::DialogId;
 use craft::ui::docking::{DockSizes, GroupAt};
@@ -83,8 +85,15 @@ impl VectorcraftApp {
         };
         match file_access::confine(confined.as_ref(), || guard::catch_panic_unlogged(pass)) {
             // What only a frame's first pass runs panics again in the next frame, however whole this frame's next pass is.
-            Ok(()) if self.caught.failed_frame != ctx.cumulative_frame_nr() => self.caught.failed = 0,
-            Ok(()) => {}
+            Ok(()) => {
+                if self.caught.failed_frame != ctx.cumulative_frame_nr() {
+                    self.caught.failed = 0;
+                }
+                // A document can come to a part that stopped before it, such as a floating window that docks again.
+                if !self.caught.parts.is_empty() && canvas::busy_tool(self) && !self.session.tool_editing() && doc_windows::current_stopped(self) {
+                    self.end_canvas_work();
+                }
+            }
             Err(msg) => self.recover_pass(&ctx, &msg),
         }
     }
@@ -123,7 +132,9 @@ impl VectorcraftApp {
         self.caught.failed += 1;
         self.caught.failed_frame = ctx.cumulative_frame_nr();
         let drawing = self.caught.drawing.take();
-        overlay::end_popups(ctx);
+        end_popups(ctx);
+        // An icon column opens the flyout of its panel again while this still names it.
+        self.ui.open_panel = None;
         self.ui.palette_open = false;
         self.ui.tools_drawer = false;
         focus::release_keyboard(ctx);
