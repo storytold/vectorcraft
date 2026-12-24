@@ -253,6 +253,149 @@ fn opacity_masks_round_trip_through_pdf() {
     }
 }
 
+/// The first red object of `d` and how opaque it is at (`x`, `y`): through its mask, whose art is
+/// solid fills, or else by itself.
+fn shown_at(d: &Document, x: f64, y: f64) -> f32 {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let n = all(d).into_iter().find(|n| fill_color(n) == Some(red)).expect("the red object");
+    let Some(m) = n.extras().mask.as_deref() else { return n.opacity * n.appearance.fill().unwrap().opacity };
+    let mut v = if m.clip { 0.0 } else { 1.0 };
+    m.art.walk(&mut |c| {
+        if let Some(f) = c.appearance.fill().filter(|_| c.geometric_bounds().unwrap().contains(kurbo::Point::new(x, y))) {
+            let lum = crate::import_mask::luminance(&f.paint.color().expect("a solid fill"));
+            let a = f.opacity * c.opacity;
+            v = v * (1.0 - a) + lum * a;
+        }
+    });
+    if m.invert { 1.0 - v } else { v }
+}
+
+/// A red square through a mask of kind `kind` with transfer function `tr` (`{0}`: the first of the
+/// objects `more`), its group drawing `mask` with `resources`.
+fn transferred(kind: &str, tr: &str, mask: &str, resources: &str, more: &[&str]) -> ImportReport {
+    let g = first_extra(1);
+    let refs = |s: &str| s.replace("{0}", &format!("{} 0 R", g + 1));
+    let group = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >> /Resources << /ExtGState << /Half << /ca 0.5 >> /Mul << /BM /Multiply >> >> {} >>",
+            refs(resources)
+        ),
+        mask,
+    );
+    let extra: Vec<&str> = std::iter::once(group.as_str()).chain(more.iter().copied()).collect();
+    let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /{kind} /TR {} /G {g} 0 R >> >> >>", refs(tr));
+    open_with(&one_page("/GS0 gs 1 0 0 rg 0 0 100 100 re f", &resources, &extra), |_| {})
+}
+
+fn notes_transfer(r: &ImportReport) -> bool {
+    r.warnings.iter().any(|w| w.contains("transfer function"))
+}
+
+/// The transfer function of a soft mask changes the opacity it gives, of the art of a mask, of what
+/// is outside the art and of translucent art, whatever type the function has (#14501).
+#[test]
+fn a_soft_mask_goes_through_its_transfer_function() {
+    let line = |a: f32, b: f32| format!("<< /FunctionType 2 /Domain [0 1] /C0 [{a}] /C1 [{b}] /N 1 >>");
+    let step = format!("<< /FunctionType 3 /Domain [0 1] /Bounds [0.3] /Encode [0 1 0 1] /Functions [{} {}] >>", line(0.0, 0.0), line(1.0, 1.0));
+    let calculator = stream("/FunctionType 4 /Domain [0 1] /Range [0 1]", "{ 0.5 mul 0.25 add }");
+    let sampled = stream("/FunctionType 0 /Domain [0 1] /Range [0 1] /Size [2] /BitsPerSample 8 /Filter /ASCIIHexDecode", "FF33>");
+    type Curve = fn(f32) -> f32;
+    let cases: [(String, &str, Curve); 9] = [
+        ("/Identity".into(), "", |v| v),
+        (line(0.0, 0.5), "", |v| v * 0.5),
+        (line(1.0, 0.0), "", |v| 1.0 - v),
+        (line(0.8, 0.2), "", |v| 0.8 - 0.6 * v),
+        (line(1.0, 1.0), "", |_| 1.0),
+        ("<< /FunctionType 2 /Domain [0 1] /N 3 >>".into(), "", |v| v * v * v),
+        (step, "", |v| if v < 0.3 { 0.0 } else { 1.0 }),
+        ("{0}".into(), &calculator, |v| 0.5 * v + 0.25),
+        ("{0}".into(), &sampled, |v| 1.0 - 0.8 * v),
+    ];
+    for (tr, object, curve) in &cases {
+        let more: Vec<&str> = Some(*object).filter(|o| !o.is_empty()).into_iter().collect();
+        // Gray 0.5 on the left, white on the right, nothing at the top.
+        let r = transferred("Luminosity", tr, "0.5 0.5 0.5 rg 0 0 50 50 re f 1 1 1 rg 50 0 50 50 re f", "", &more);
+        for (x, y, v) in [(25.0, 75.0, 0.5), (75.0, 75.0, 1.0), (50.0, 25.0, 0.0)] {
+            let shown = shown_at(&r.document, x, y);
+            assert!((shown - curve(v)).abs() < 0.01, "{tr} {object} at {v}: {shown}");
+        }
+        assert!(!notes_transfer(&r), "{tr}: {:?}", r.warnings);
+        // An alpha mask of one opacity over everything is that opacity.
+        let r = transferred("Alpha", tr, "/Half gs 0 g 0 0 100 100 re f", "", &more);
+        assert!((shown_at(&r.document, 50.0, 50.0) - curve(0.5)).abs() < 0.01, "{tr} {object}");
+        // Translucent art, of an alpha mask too: exact when the function is a straight line.
+        let straight = (curve(0.5) - (curve(0.0) + curve(1.0)) / 2.0).abs() < 0.01;
+        for kind in ["Luminosity", "Alpha"] {
+            let r = transferred(kind, tr, "/Half gs 1 1 1 rg 0 0 50 50 re f", "", &more);
+            assert_eq!(notes_transfer(&r), !straight, "{kind} {tr}");
+            if straight {
+                let shown = shown_at(&r.document, 25.0, 75.0);
+                assert!((shown - curve(0.5)).abs() < 0.01, "{kind} {tr} {object}: {shown}");
+            }
+        }
+    }
+}
+
+/// Gradients and images of a mask follow its transfer function between their stops and in each
+/// pixel; blended and patterned art can't, which is noted.
+#[test]
+fn a_transfer_function_reaches_the_gradients_and_images_of_a_soft_mask() {
+    let cube = "<< /FunctionType 2 /Domain [0 1] /N 3 >>";
+    let ramp = "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >> >>";
+    let r = transferred("Luminosity", cube, "/S sh", ramp, &[]);
+    let n = all(&r.document).into_iter().find(|n| n.appearance.fill().is_some()).unwrap();
+    let art = n.extras().mask.as_deref().expect("a mask").art.clone();
+    let Some(Paint::Gradient(g)) = art.appearance.fill().map(|f| f.paint.clone()) else { panic!("{art:?}") };
+    for t in [0.0, 0.2, 0.5, 0.7, 0.9, 1.0] {
+        let lum = crate::import_mask::luminance(&g.gradient.sample(t).0);
+        assert!((lum - t * t * t).abs() < 0.01, "{t}: {lum}");
+    }
+    assert!(!notes_transfer(&r), "{:?}", r.warnings);
+
+    let image = "q 100 0 0 100 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID 80> EI Q";
+    let r = transferred("Luminosity", cube, image, "", &[]);
+    let NodeKind::Image(im) = &the_mask(&r.document).1.art.kind.clone() else { panic!("an image") };
+    let [v, ..] = r.document.images[&im.key].sample(0.5, 0.5, 1).unwrap();
+    assert!(v.abs_diff(32) <= 1, "{v}");
+    assert!(!notes_transfer(&r), "{:?}", r.warnings);
+
+    let cell =
+        stream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 /Resources << >>", "1 g 0 0 5 5 re f");
+    let r = transferred("Luminosity", cube, "/Pattern cs /P scn 0 0 50 50 re f", "/Pattern << /P {0} >>", &[&cell]);
+    assert!(notes_transfer(&r));
+    let r = transferred("Luminosity", cube, "0.5 g 0 0 50 50 re f /Mul gs 0 0 50 50 re f", "", &[]);
+    assert!(notes_transfer(&r));
+    // Blending in an isolated group, and an image in one ink.
+    let half = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0.5] /N 1 >>";
+    let group = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /Mul << /BM /Multiply >> >> >>";
+    let isolated = stream(group, "0.5 g 0 0 50 50 re f /Mul gs 0 0 50 50 re f");
+    let ink = "/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /Filter /ASCIIHexDecode";
+    let tint = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0 0 1] /N 1 >>";
+    let ink = stream(&format!("{ink} /ColorSpace [/Separation /Spot /DeviceCMYK {tint}]"), "00FF>");
+    for (object, content) in [(&isolated, "/X Do"), (&ink, "q 100 0 0 100 0 0 cm /X Do Q")] {
+        let r = transferred("Luminosity", half, content, "/XObject << /X {0} >>", &[object]);
+        assert!(notes_transfer(&r), "{object}");
+    }
+}
+
+/// Past the functions an import reads in full, one that is the same at both ends looks like one
+/// value for all: that is noted.
+#[test]
+fn a_transfer_function_read_only_at_its_ends_is_noted() {
+    let g = first_extra(1);
+    let group = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", "0.5 g 0 0 50 50 re f");
+    // 4v(1 - v): 0 at both ends.
+    let arch = stream("/FunctionType 4 /Domain [0 1] /Range [0 1]", "{ dup 1 exch sub mul 4 mul }");
+    let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /TR {} 0 R /G {g} 0 R >> >> >>", g + 1);
+    let noted = |before: usize| {
+        // The mask is read again wherever it is set in another place and painted through.
+        let set: String = (1..=before).map(|i| format!("q 1 0 0 1 {i} 0 cm /GS0 gs 0 0 1 1 re f Q ")).collect();
+        notes_transfer(&open_with(&one_page(&format!("{set}/GS0 gs 1 0 0 rg 0 0 100 100 re f"), &resources, &[&group, &arch]), |_| {}))
+    };
+    assert!(!noted(0));
+    assert!(noted(crate::import_transfer::MAX_READS));
+}
+
 // ---------- gray images ----------
 
 /// A page drawing one image with dictionary entries `keys` and the hex samples `hex`.
@@ -1452,6 +1595,34 @@ fn a_shape_filled_with_a_shading_becomes_one_path_with_the_gradient() {
     }
 }
 
+/// An app writes a diagonal gradient in a unit square and stretches it to the box: each point has
+/// the color the file gives it, also when the space is slanted, for `sh`, a fill and a stroke.
+#[test]
+fn a_linear_gradient_in_an_uneven_space_keeps_its_lines_of_one_color() {
+    use craft_geom::{Affine, Point};
+    let shading = "/ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>";
+    for m in [[80.0, 0.0, 0.0, 20.0, 10.0, 40.0], [60.0, 10.0, 30.0, 40.0, 5.0, 20.0]] {
+        let matrix = m.map(|v: f64| v.to_string()).join(" ");
+        let resources =
+            format!("/Shading << /Sh0 << {shading} >> >> /Pattern << /P0 << /PatternType 2 /Matrix [{matrix}] /Shading << {shading} >> >> >>");
+        for paint in [
+            format!("q {matrix} cm 0 0 1 1 re W n /Sh0 sh Q"),
+            "/Pattern cs /P0 scn 10 40 80 20 re f".to_string(),
+            "/Pattern CS /P0 SCN 4 w 10 40 80 20 re S".to_string(),
+        ] {
+            let d = open(&one_page(&paint, &resources, &[]));
+            let paints: Vec<Paint> = all(&d).iter().flat_map(|n| n.appearance.items.iter().map(|i| i.paint().clone()).collect::<Vec<_>>()).collect();
+            let [Paint::Gradient(g)] = paints.as_slice() else { panic!("{paint}: one gradient: {paints:?}") };
+            let geom = g.geom.unwrap();
+            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.2, 0.7)] {
+                let Point { x: px, y: py } = Affine::new(m) * Point::new(x, y);
+                let at = geom.param_at(GradientKind::Linear, Point::new(px, 100.0 - py));
+                assert!((at - (x + y) / 2.0).abs() < 1e-6, "{paint}: {at} at {x}, {y} of the square");
+            }
+        }
+    }
+}
+
 #[test]
 fn appearance_items_are_untouched_for_plain_art() {
     // Plain art keeps importing as before: no masks, groups or clips appear.
@@ -1491,6 +1662,83 @@ fn glyphs_turned_along_a_curve_become_type_on_a_path() {
     let straight = texts(&open(&one_page("BT /F1 18 Tf 0.98481 0.17365 -0.17365 0.98481 20 40 Tm (Straight) Tj ET", HELVETICA, &[])));
     assert_eq!(straight.len(), 1);
     assert!(matches!(straight[0].kind, vectorcraft_doc::TextKind::Point), "{:?}", straight[0].kind);
+}
+
+/// Type painted with a gradient or a pattern shows it where a rectangle painted with the same one
+/// does, wherever the type is and however it is turned: filled and stroked, also in a second paint
+/// on the same line, on a path and in a font the file carries.
+#[test]
+fn gradients_and_patterns_on_type_stay_where_the_file_puts_them() {
+    use craft_geom::{Affine, Point};
+    use vectorcraft_doc::{CharStyle, TextKind};
+    let f = first_extra(1);
+    let shading = |kind: u8, coords: &str| {
+        format!(
+            "<< /PatternType 2 /Shading << /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>"
+        )
+    };
+    let tile = stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Matrix [1 0 0 1 3 4] /Resources << >>",
+        "1 0 0 rg 0 0 5 5 re f",
+    );
+    let hex: String = crate::tests::live_text::uninstalled_serif().iter().map(|b| format!("{b:02X}")).collect::<String>() + ">";
+    let program = stream(&format!("/Length1 {} /Filter /ASCIIHexDecode", hex.len() / 2), &hex);
+    let widths = "600 ".repeat(95);
+    let resources = format!(
+        "/Pattern << /Linear {} /Radial {} /Tiles {f} 0 R >> /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> \
+         /F2 << /Type /Font /Subtype /TrueType /BaseFont /SourceSerif9-Regular /FirstChar 32 /LastChar 126 /Widths [{widths}] \
+         /Encoding /WinAnsiEncoding /FontDescriptor << /Type /FontDescriptor /FontName /SourceSerif9-Regular /Flags 32 \
+         /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1024 /Descent -400 /CapHeight 660 /StemV 80 /FontFile2 {} 0 R >> >> >>",
+        shading(2, "0 20 30 90"),
+        shading(3, "40 50 5 50 60 45"),
+        f + 1,
+    );
+    // Whether two paints color the page alike, the second in a space placed on it by `xf`.
+    let alike = |page: &Paint, own: &Paint, xf: Affine| match (page, own) {
+        (Paint::Gradient(a), Paint::Gradient(b)) => {
+            let (at, kind) = (xf.inverse(), a.gradient.kind);
+            let level = |g: &GradientPaint, p: Point| g.geom.unwrap().param_at(kind, p);
+            [(0.0, 0.0), (90.0, 10.0), (30.0, 80.0), (55.0, 45.0)]
+                .into_iter()
+                .all(|(x, y)| (level(a, Point::new(x, y)) - level(b, at * Point::new(x, y))).abs() < 1e-6)
+        }
+        (Paint::Pattern { xf: page, .. }, Paint::Pattern { xf: own, .. }) => {
+            page.as_coeffs().iter().zip((xf * *own).as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6)
+        }
+        _ => panic!("{page:?} and {own:?}"),
+    };
+    let place = |m: &str| format!("{m} Tm (Hi) Tj");
+    for (font, place) in [
+        ("/F1", place("1 0 0 1 5 60")),
+        ("/F1", place("0.8 0.6 -0.6 0.8 30 20")),
+        ("/F1", place("1 0 0.3 1 10 40")),
+        ("/F2", place("1 0 0 1 5 60")),
+        ("/F1", "0.866 0.5 -0.5 0.866 10 40 Tm (H) Tj 0.966 0.259 -0.259 0.966 22 47 Tm (H) Tj 1 0 0 1 35 50 Tm (H) Tj".to_string()),
+    ] {
+        for paint in ["/Linear", "/Radial", "/Tiles"] {
+            // The rectangle, then type in the paint, and more of it on the line in a plain color.
+            let content = format!("/Pattern cs {paint} scn /Pattern CS {paint} SCN 0 0 100 100 re f BT {font} 18 Tf 2 Tr {place} 0 Tr 0 g (!) Tj ET");
+            let d = open(&one_page(&content, &resources, &[&tile, &program]));
+            let page = all(&d).iter().find_map(|n| n.appearance.fill().map(|f| f.paint.clone())).expect("the rectangle");
+            let t = texts(&d);
+            assert_eq!(t.iter().any(|t| t.file_fonts.is_some()), font == "/F2");
+            // A tiling pattern leaves each glyph's fill and its stroke text objects of their own.
+            let on_path = place.matches("Tm").count() > 1 && paint != "/Tiles";
+            assert_eq!(t.iter().any(|t| matches!(t.kind, TextKind::OnPath { .. })), on_path, "{paint} in {place}");
+            for (what, of) in [("fill", (|s| &s.fill) as fn(&CharStyle) -> &Paint), ("stroke", |s| &s.stroke)] {
+                let painted: Vec<_> = t
+                    .iter()
+                    .flat_map(|t| t.runs.iter().map(|r| (of(&r.style), t.xf)))
+                    .filter(|(p, _)| !matches!(p, Paint::None | Paint::Solid { .. }))
+                    .collect();
+                assert!(!painted.is_empty(), "no {what} with {paint} in {place}: {t:?}");
+                for (own, xf) in painted {
+                    assert!(alike(&page, own, xf), "{what} with {paint} in {place}: {page:?} and {own:?} at {xf:?}");
+                }
+            }
+        }
+    }
 }
 
 /// The leaves (objects that aren't groups or clipping paths) of a document.

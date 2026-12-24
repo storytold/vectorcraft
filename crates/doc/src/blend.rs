@@ -4819,15 +4819,16 @@ pub(crate) fn point_pair_pad(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crat
     point_pair_reach_with(a, b, symbols, (0.0, false), &Node::geometric_bounds).1
 }
 
-/// Combine measured keys, interpolated point strokes, and a spine in the same measuring frame.
+/// Combine measured keys, interpolated point strokes, and a spine in the same measuring frame. The paint
+/// of the keys reaches `outset` past them there.
 pub(crate) fn visual_bounds(
     keys: &[Arc<Node>],
     spine: Option<Rect>,
     bounds: Option<Rect>,
+    mut outset: f64,
     symbols: Option<&crate::SymbolBoxes>,
     measure: impl Fn(&Node) -> Option<Rect>,
 ) -> Option<Rect> {
-    let mut outset = crate::live::max_outset(keys, symbols);
     let bounds = keys.windows(2).fold(bounds, |acc, pair| {
         let (reach, pad) = point_pair_reach_with(&pair[0], &pair[1], symbols, (0.0, false), &measure);
         outset = outset.max(pad);

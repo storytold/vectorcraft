@@ -365,16 +365,29 @@ fn expanding_an_envelope_refuses_an_incomplete_effect_of_its_content() {
 }
 
 /// When Expand Appearance and Expand Envelope stop for different reasons, Expand gives the one that
-/// stopped it.
+/// stopped it. Expand Appearance outlines a plain stroke in the envelope too, so both stop for it;
+/// it leaves a stroke with a gradient along it to Expand Envelope.
 #[test]
 fn expand_gives_the_envelopes_own_reason_when_it_is_another_one() {
-    let (mut s, id) = crate::tests_outlinestroke::filled_path_with_complex_stroke();
-    select(&mut s, &[id]);
-    let envelope = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap());
-    s.execute("object.envelope.options", &json!({"distortAppearance": true})).unwrap();
-    add_effect(&mut s, envelope, missing_plugin());
-    select(&mut s, &[envelope]);
-    refuses(&mut s, "object.expand", json!({}), "Expand Envelope: the stroke is too complex to outline", "complex stroke inside");
+    for (along, message) in
+        [(false, "Expand Appearance: the stroke is too complex to outline"), (true, "Expand Envelope: the stroke is too complex to outline")]
+    {
+        let (mut s, id) = crate::tests_outlinestroke::filled_path_with_complex_stroke();
+        if along {
+            let gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+            edit(&mut s, id, |n| {
+                let stroke = n.appearance.stroke_mut().unwrap();
+                stroke.paint = vectorcraft_color::Paint::Gradient(Box::new(gradient));
+                stroke.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+            });
+        }
+        select(&mut s, &[id]);
+        let envelope = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap());
+        s.execute("object.envelope.options", &json!({"distortAppearance": true})).unwrap();
+        add_effect(&mut s, envelope, missing_plugin());
+        select(&mut s, &[envelope]);
+        refuses(&mut s, "object.expand", json!({}), message, &format!("complex stroke inside, gradient along it: {along}"));
+    }
 }
 
 #[test]

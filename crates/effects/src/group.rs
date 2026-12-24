@@ -204,6 +204,8 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
             {
                 let art = match &n.kind {
                     NodeKind::SymbolInstance { symbol, .. } if nodes.charge(&art) => {
+                        // As in `shape_art_in`: an envelope in the art takes part as its paths.
+                        let _paths = crate::reshape::PathShapes::enter();
                         let mut art = instance_art(doc, &art, h, nodes, symbol);
                         crate::reshape::add_instance_row_effects(doc, n, &mut art);
                         crate::reshape::outline_nested_text(doc, &mut art, false);
@@ -233,7 +235,7 @@ fn instance_art(doc: Option<&Document>, art: &Node, hook: OutlineHook, nodes: &S
         crate::reshape::add_instance_row_effects(doc, m, &mut a);
         Some(a)
     };
-    crate::reshape::symbol_art_with(art, &drawn, nodes, symbol)
+    crate::reshape::symbol_art_with(doc, art, &drawn, nodes, symbol)
 }
 
 /// `l`, a path drawn inside `n`: its opacity multiplied by `n`'s, and `n`'s blend mode when it is
@@ -291,6 +293,7 @@ pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) ->
 
 /// [`shape_art`], with the symbol art given so far counted in `nodes`.
 fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
+    let _paths = crate::reshape::PathShapes::enter();
     let mut art = reshaped_art(doc, n, hook, nodes)?;
     transparency_into_members(&mut art);
     Some(art)
@@ -310,15 +313,18 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
         NodeKind::Group { .. } | NodeKind::Layer { .. } if !fx.is_empty() => match compound_shape_art_in(doc, n, hook, nodes) {
             Some(area) => Some(reshaped(&area, n, doc)),
             None => {
+                // The members' raster effects then follow the group's own Transform effects as well.
+                let later = crate::raster::LaterGroups::enter(n);
                 let mut m = crate::reshape::outlined_members_with(None, doc, n, outline, nodes);
                 // The members' own effects run first, as on the canvas.
                 members_as_drawn(doc, &mut m);
+                drop(later);
                 let carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, doc);
                 // The group's own fills and strokes follow the effects as its members do.
                 if carry.moves(&m.appearance) {
                     carry.apply(&mut m.appearance);
                 }
-                without_geometry_effects(&mut m);
+                without_geometry_effects(&mut m, n.id.0);
                 Some(m)
             }
         },
@@ -328,10 +334,13 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
         NodeKind::SymbolInstance { symbol, .. } if !fx.is_empty() => {
             let h = hook?;
             let art = h(n).filter(|art| nodes.charge(art))?;
+            // The raster effects in the art then follow the instance's own Transform effects as well.
+            let later = crate::raster::LaterGroups::enter(n);
             let mut art = instance_art(doc, &art, h, nodes, symbol);
             crate::reshape::outline_nested_text(doc, &mut art, false);
             members_as_drawn(doc, &mut art);
             crate::reshape::add_instance_row_effects(doc, n, &mut art);
+            drop(later);
             let carry = crate::reshape::reshape_leaves_carrying(&mut art, &fx, &n.appearance.effects, doc);
             // The art's own fills and strokes follow the effects as its members do.
             if carry.moves(&art.appearance) {
@@ -339,7 +348,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             }
             (art.opacity, art.blend, art.isolate) = (n.opacity, n.blend, n.isolate);
             art.appearance.effects = n.appearance.effects.clone();
-            without_geometry_effects(&mut art);
+            without_geometry_effects(&mut art, n.id.0);
             Some(art)
         }
         NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
@@ -375,16 +384,18 @@ fn reshaped(src: &Node, n: &Node, doc: Option<&Document>) -> Node {
                 m.appearance = ap.into();
             }
         }
-        crate::raster::follow_items_of(&mut m, &owner);
+        crate::raster::follow_items_of(&mut m, &owner, n.id.0);
     }
-    without_geometry_effects(&mut m);
+    without_geometry_effects(&mut m, n.id.0);
     m
 }
 
-fn without_geometry_effects(n: &mut Node) {
+/// Leave `n`, the art of the object `seed` names with that object's effects applied to it, its other
+/// effects ([`crate::without_geometry`]).
+fn without_geometry_effects(n: &mut Node, seed: u64) {
     if n.appearance.effects.iter().any(|e| crate::is_geometry(&e.id)) {
         let mut ap = (*n.appearance).clone();
-        ap.effects = crate::raster::without_geometry(&ap.effects);
+        ap.effects = crate::raster::without_geometry(&ap.effects, seed);
         n.appearance = ap.into();
     }
 }
@@ -897,6 +908,7 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
             push(doc, c, out);
         }
     }
+    let _paths = crate::reshape::PathShapes::enter();
     let mut out = vec![];
     members(doc, n, &mut out);
     out
@@ -1048,10 +1060,11 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
         m.extras_mut().compound_shape = false;
     }
     if !fx.is_empty() {
-        m = crate::reshape::outlined_members(doc, &m);
         {
             // The members' raster effects then follow the group's own Transform effects as well.
-            let _later = crate::raster::LaterGroups::enter(&n.appearance.effects);
+            let _later = crate::raster::LaterGroups::enter(n);
+            // The live members with their own effects, then the other members with theirs.
+            m = crate::reshape::outlined_members(doc, &m);
             members_as_drawn(doc, &mut m);
         }
         carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, doc);
@@ -1061,7 +1074,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
             carry.apply(&mut m.appearance);
         }
     }
-    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects);
+    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     Some(PreparedContainer { m, guides, paint, carry })
 }
@@ -1126,9 +1139,9 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize) -> (Node,
     // own effects live (it only paints the group's own fills and strokes): the members are drawn
     // first, so their effects apply before the copies are made.
     if crate::reshape::geometry_effects(&source).is_empty() {
-        source = crate::reshape::outlined_members(doc, &source);
         // The members' raster effects follow the group's own Transform effects as well.
-        let _later = crate::raster::LaterGroups::enter(&n.appearance.effects);
+        let _later = crate::raster::LaterGroups::enter(n);
+        source = crate::reshape::outlined_members(doc, &source);
         members_as_drawn(doc, &mut source);
     }
     (m, guides, source)
@@ -1147,7 +1160,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize) -> Node {
     let (mut m, guides, source) = copied_container_source(doc, n, t);
     let mut piece = evaluate_container(doc, &source).unwrap_or_else(|| {
         let mut p = source.clone();
-        p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects);
+        p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects, n.id.0);
         p
     });
     // The piece is one copy: the transparency, opacity mask and guides stay on the art.

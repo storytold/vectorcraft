@@ -20,6 +20,7 @@ pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) ->
     let mut f = make_face(face.bytes.clone(), face.index, spec, face.path.clone())?;
     f.id = id;
     f.file_stamp = face.file_stamp;
+    f.real_path.clone_from(&face.real_path);
     // Programs run at one location, so only their absence holds for the new one.
     f.programs = face.programs.get().filter(|p| !p.are_needed()).cloned().map(Into::into).unwrap_or_default();
     Some(f)
@@ -78,6 +79,7 @@ pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Opt
         sorted_kern,
         path,
         file_stamp: None,
+        real_path: None,
         programs: std::sync::OnceLock::new(),
         plans: std::sync::Mutex::new(Vec::new()),
         ideographic_centre: std::sync::OnceLock::new(),
