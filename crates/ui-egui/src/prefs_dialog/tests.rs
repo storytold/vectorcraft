@@ -183,13 +183,10 @@ fn apply_refreshes_untouched_rows_from_current_preferences() {
 /// One row per kind is saved by OK: the model's value conversion reaches `prefs.set` for each.
 #[test]
 fn ok_saves_every_row_kind() {
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            vectorcraft_text::set_hyphenation_exceptions("");
-        }
+    // The hyphenation exceptions are the whole process's: other tests lay out type through them.
+    if !crate::testing::in_own_process("prefs_dialog::tests::ok_saves_every_row_kind") {
+        return;
     }
-    let _clear = Clear;
     let rows = [
         ("marqueeSelection", json!("directional")),
         ("typedLists", json!(false)),
@@ -661,7 +658,13 @@ fn accent_color_shows_each_accents_swatch() {
 #[test]
 fn labels_are_title_case_and_name_the_platforms_modifier_key() {
     const SMALL: [&str; 14] = ["a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with"];
-    let keys = ["ctrlClickSelectsBehind", "keepDrawingToolDuringSelectionHold", "ctrlWheelScrollsSideways", "cmdRulerDragArtboardGuides"];
+    let keys = [
+        "ctrlClickSelectsBehind",
+        "keepDrawingToolDuringSelectionHold",
+        "ctrlWheelScrollsSideways",
+        "cmdDragScalesHandles",
+        "cmdRulerDragArtboardGuides",
+    ];
     let mut labels: Vec<&str> = PREF_SPECS.iter().map(|s| s.label).chain(UI_FIELDS.iter().map(|f| f.2)).collect();
     labels.push(controls::AUTO_THREADS_LABEL);
     for mac in [true, false] {

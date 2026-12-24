@@ -5,7 +5,7 @@ use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use unicode_normalization::char::is_combining_mark;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::{FontDb, FontFace, edit};
 
 use super::fonts::font_unavailable;
@@ -78,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Get Text Range",
             [],
             None,
-            "{id, start?, end?, effective?: bool = false, story?: bool = false (the whole text of the threaded story `id` is a frame of, its frames in thread order; no `start` or `end`)} → {text, runs: [{text, style}], length}; effective uses document-point size/leading/baseline shift and transformed horizontal scale; default returns stored local styles for rich-text copying",
+            "{id, start?, end?, effective?: bool = false, story?: bool = false (the whole text of the threaded story `id` is a frame of, its frames in thread order; no `start` or `end`)} → {text, runs: [{text, style, inline?}], length}; effective takes the type's scale into the runs: size, leading, baseline shift, stroke weight, dashes, contour gradient distance and the raise of an inline graphic are in document points, pattern tiles and placed gradients have the size they are drawn at, and the horizontal scale is the transformed one (under an uneven scale strokes, dashes and contour distances take the square root of the transform's absolute determinant, the geometric mean of the two scales when the type is not sheared; text.setRangeStyle takes stroke weights and dashes at the same scale), and characters with a collapsed transform, or with a length too large for a number at that size, are an error; default returns stored local styles for rich-text copying",
             has_doc,
             get_range
         ),
@@ -87,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area / Path Type",
             [],
             None,
-            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
+            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
             has_doc,
             create_in_path
         ),
@@ -414,12 +414,49 @@ fn get_range(s: &mut Session, p: &Value) -> Result<Value> {
     let (a, b) = range_of(p, len, "text.getRange")?;
     let mut runs = edit::slice_runs(&t.runs, a, b);
     if switch_or(p, "effective", false, "text.getRange")? {
-        for run in &mut runs {
-            run.style = t.effective_char_style(&run.style).ok_or_else(|| bad("text.getRange", "text transform is collapsed or unrepresentable"))?;
-        }
+        runs = effective_runs(&t, runs)?;
     }
     let text: String = runs.iter().map(|r| r.text.as_str()).collect();
     Ok(json!({"text": text, "runs": runs, "length": len}))
+}
+
+/// `runs` of `t` as `text.getRange {effective: true}` reports them: sizes, strokes, paint placement
+/// and the raise of inline graphics at the size `t`'s transform draws them.
+fn effective_runs(t: &TextObject, runs: Vec<TextRun>) -> Result<Vec<TextRun>> {
+    let sizes: Option<Vec<CharStyle>> = runs.iter().map(|r| t.effective_char_style(&r.style)).collect();
+    let sizes = sizes.ok_or_else(|| bad("text.getRange", "text transform is collapsed or unrepresentable"))?;
+    let mut shown = t.fragment_to_document(TypeFragment { runs, ..Default::default() }).runs;
+    // The fragment rounds the sizes. `text.setRangeStyle` divides a size by the scale, which gives the
+    // stored one back more often from the product as it is.
+    for (run, exact) in shown.iter_mut().zip(sizes) {
+        let st = &mut run.style;
+        (st.size, st.leading, st.h_scale) = (exact.size, exact.leading, exact.h_scale);
+        (st.baseline_shift, st.warichu_gap) = (exact.baseline_shift, exact.warichu_gap);
+        (st.tcy_up_down, st.tcy_left_right) = (exact.tcy_up_down, exact.tcy_left_right);
+    }
+    if !shown.iter().all(lengths_finite) {
+        return Err(bad("text.getRange", "a stroke, dash, gradient or pattern length is too large at the size it is drawn at"));
+    }
+    Ok(shown)
+}
+
+/// Whether the lengths and placements of `run`'s strokes, paints and inline graphic are finite:
+/// JSON has no other numbers.
+fn lengths_finite(run: &TextRun) -> bool {
+    let paint_finite = |paint: &Paint| match paint {
+        Paint::Pattern { xf, .. } => xf.is_finite(),
+        Paint::Gradient(g) => {
+            g.geom.as_ref().is_none_or(|v| [Some(v.start), Some(v.end), v.focal].iter().flatten().all(|p| p.is_finite()) && v.aspect.is_finite())
+                && g.freeform.as_ref().is_none_or(|f| f.points.iter().all(|p| p.at.is_finite()))
+                && g.contour().is_none_or(|c| c.distance.is_finite())
+        }
+        Paint::None | Paint::Solid { .. } => true,
+    };
+    let st = &run.style;
+    st.stroke_width.is_finite()
+        && st.stroke_dash.as_ref().is_none_or(|d| d.offset.is_finite() && d.pattern.iter().all(|v| v.is_finite()))
+        && [&st.fill, &st.stroke].into_iter().all(paint_finite)
+        && run.inline.as_ref().is_none_or(|i| i.baseline_shift.is_finite())
 }
 
 /// `text.getRange {id, story: true}`: the whole text of the story `id` is a frame of, its thread's
@@ -435,12 +472,8 @@ fn get_story(s: &mut Session, p: &Value, id: NodeId) -> Result<Value> {
     let mut runs = vec![];
     for f in frames {
         let t = text_ref(s, f)?;
-        for mut run in edit::slice_runs(&t.runs, 0, edit::runs_len(&t.runs)) {
-            if effective {
-                run.style = t.effective_char_style(&run.style).ok_or_else(|| bad(C, "text transform is collapsed or unrepresentable"))?;
-            }
-            runs.push(run);
-        }
+        let frame_runs = edit::slice_runs(&t.runs, 0, edit::runs_len(&t.runs));
+        runs.extend(if effective { effective_runs(&t, frame_runs)? } else { frame_runs });
     }
     let text: String = runs.iter().map(|r| r.text.as_str()).collect();
     let len = text.len();
@@ -954,6 +987,11 @@ impl CharChange {
         }
     }
 
+    /// Whether the change sets a font family or style.
+    pub(super) fn sets_font(&self) -> bool {
+        self.font.is_some() || self.style.is_some()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.font.is_none()
             && self.style.is_none()
@@ -1015,7 +1053,7 @@ impl CharChange {
         self.tcy_left_right = self.tcy_left_right.map(|v| local_type_value(t, v, (-1296.0, 1296.0), false, cmd)).transpose()?;
         self.warichu_gap = self.warichu_gap.map(|v| local_type_value(t, v, (0.0, vectorcraft_doc::text::MAX_WARICHU_GAP), false, cmd)).transpose()?;
         self.h_scale = self.h_scale.map(|v| local_type_value(t, v, (1.0, 10000.0), true, cmd)).transpose()?;
-        self.stroke_scale = Some(vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0));
+        self.stroke_scale = Some(self.stroke_opts.char_scale(t, cmd)?);
         Ok(())
     }
 
@@ -1410,7 +1448,8 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The em a laid-out glyph's kerning and tracking are measured in, in text space: the size it
 /// was shaped at (superscript, small caps and Shrink Text to Fit included), in horizontal type
-/// as its Horizontal Scale draws it ([`vectorcraft_text::spacing_scale`]).
+/// as its Horizontal Scale draws it ([`vectorcraft_text::spacing_scale`]), and standing upright in
+/// vertical type as its Vertical Scale does ([`vectorcraft_text::upright_spacing_scale`]).
 fn glyph_em(db: &vectorcraft_text::FontDb, t: &TextObject, g: &vectorcraft_text::PositionedGlyph) -> Option<f64> {
     let face = db.face_by_id(g.font_id)?;
     let runs = edit::slice_runs(&t.runs, g.byte, g.byte + g.len);
@@ -1418,7 +1457,8 @@ fn glyph_em(db: &vectorcraft_text::FontDb, t: &TextObject, g: &vectorcraft_text:
     // The glyph's own scale takes in the Horizontal Scale.
     let h_scale = style.h_scale / 100.0;
     let [a, b, ..] = g.xf.as_coeffs();
-    Some(a.hypot(b) * face.units_per_em() / h_scale * vectorcraft_text::spacing_scale(style, t.vertical)).filter(|em| em.is_finite() && *em > 0.0)
+    let spacing = if g.upright { vectorcraft_text::upright_spacing_scale(style) } else { vectorcraft_text::spacing_scale(style, t.vertical) };
+    Some(a.hypot(b) * face.units_per_em() / h_scale * spacing).filter(|em| em.is_finite() && *em > 0.0)
 }
 
 /// The current pair correction in thousandths of an em, including an automatic correction.
@@ -1716,7 +1756,7 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     let points = t.style_scale().ok_or_else(|| bad(C, "text transform is collapsed or unrepresentable"))?.points;
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let holds = |g: &&vectorcraft_text::PositionedGlyph| g.byte <= start && start < g.byte + g.len;
-    lay.glyphs.iter().find(holds).ok_or_else(|| bad(C, format!("no character at byte {start}")))?;
+    let first = lay.glyphs.iter().find(holds).ok_or_else(|| bad(C, format!("no character at byte {start}")))?;
     // A character before an open path's start is not drawn; one whose glyphs straddle the start
     // is changed by its first drawn glyph.
     let g = lay
@@ -1741,7 +1781,8 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     let prev = lay.glyphs.iter().find(|h| h.line == g.line && h.len > 0 && h.byte + h.len == a && h.rtl == g.rtl);
     let pr = prev.map(|h| (h.byte, h.byte + h.len));
     let db = vectorcraft_text::FontDb::global();
-    let em = glyph_em(db, &t, g).ok_or_else(|| bad(C, "the character's size can't be measured"))?;
+    // A combining mark has no cell of its own in vertical type: the letter it is set on has the em.
+    let em = glyph_em(db, &t, first).ok_or_else(|| bad(C, "the character's size can't be measured"))?;
     let em_prev = match prev {
         Some(h) => Some(glyph_em(db, &t, h).ok_or_else(|| bad(C, "the character's size can't be measured"))?),
         None if dx != 0.0 => return Err(bad(C, "the first character of a line has no character before it to kern: it moves only up and down (dy)")),
