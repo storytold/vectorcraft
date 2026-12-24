@@ -13741,6 +13741,33 @@ fn a_brushs_mask_art_isnt_written_as_a_styled_object_with_its_id() {
     assert!(same_tree(&gt, &wt), "{gt:#} for {wt:#}");
 }
 
+/// A brush stays in the Brushes panel when its art has the id of a group on the layers whose hidden
+/// member is warned about: the warning is the group's alone, whether or not a path uses the brush.
+#[test]
+fn a_brush_with_the_id_of_a_group_warned_about_for_its_hidden_member_is_kept() {
+    use serde_json::json;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    for used in [false, true] {
+        let mut doc = Document::new(300.0, 200.0);
+        let g = stroked_with(&mut doc, true, vec![fx("pathfinder.trim", json!({})), fx("distort.transform", json!({"moveH": 40.0}))]);
+        let g = with_hidden(&mut doc, g, "Unseen", false);
+        let mut art = brush_art_node();
+        art.id = g.id;
+        let lib = vec![Brush { name: "Spray".into(), kind: BrushKind::Scatter(Scatter { art, ..Scatter::default() }) }];
+        vectorcraft_brush::store(&mut doc, &lib);
+        if used {
+            // Below the group, so the brush's art is worked out before the group is written.
+            brushed(&mut doc, "Spray", (20.0, 150.0), (280.0, 160.0), 1.0);
+        }
+        put(&mut doc, g);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::HIDDEN_EFFECTS), "{used}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES), "{used}: {:?}", out.warnings);
+        let names: Vec<String> = vectorcraft_brush::library(&read_back(&doc)).into_iter().map(|b| b.name).collect();
+        assert_eq!(names, ["Spray"], "{used}");
+    }
+}
+
 /// Settings the other tests don't use come back: a Calligraphic brush varying with tilt and bearing,
 /// a Scatter brush keeping its art's colors whose rotation doesn't follow the path, a Calligraphic
 /// and a Scatter brush whose size follows an airbrush pen's finger wheel, and brushes whose modes

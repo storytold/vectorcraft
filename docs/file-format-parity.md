@@ -210,7 +210,8 @@ private editing data. VectorCraft:
   that isn't a path, in a graph or another live object, or in a symbol's or a pattern's art outside an opacity mask. Its
   hidden members are kept hidden beside the pieces, without the group's effects (with a warning when one of them moves or
   reshapes the pieces); those of a group in it are in a hidden copy of that group, and in symbols and patterns only hidden
-  paths painted with colors and plain lines, within a pattern's tile, are kept (the others are left out with a warning).
+  paths painted with colors and plain lines, within a pattern's tile, are kept, when they are not in a clipping group
+  or in a group in it that has an opacity mask (the others are left out with a warning).
   Groups keep them when their members are paths, compound paths or such groups, without effects of their own; when the
   group's effects change its members' outlines, a member's strokes are plain lines, and its fills are not pattern
   fills written as tiles or gradients that fit their object. The look holds the object's vector art, without the shadow, glow or feather.
