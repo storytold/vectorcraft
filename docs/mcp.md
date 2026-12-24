@@ -14283,9 +14283,11 @@ bar says that the command needs values. A shortcut still runs `symbol.new`, `ass
 `ui.links.embed` embeds the images and placed documents of the rows selected in the Links panel. In the desktop app it
 returns `{background: true, status}` while Color Settings' policies convert an image, and embeds them once that is
 done. An object that `links.relink` links to another file meanwhile keeps its new link, also when that file has the
-same name and content in another folder, or is at the same path with other content. An object that `links.update`
-reads again meanwhile is embedded as its file is now, also when it found the file in another folder, and so is an image
-that a data set gives the path it already has. `links.embed` embeds before it returns.
+same name and content in another folder, or is at the same path with other content, and also when a second relink
+links it to the first file again. Undo of the relink brings back the link that is embedded. An object that
+`links.update` reads again meanwhile is embedded as its file is now, also when it found the file in another folder, and
+so is an image that a data set gives the path it already has. The colors of a file read again are converted in the
+background too. `links.embed` embeds before it returns.
 
 `ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
 The array must name embedded images, each once. In the desktop app the images link to the files written, and a question

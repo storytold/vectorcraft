@@ -1519,6 +1519,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             None => (parent, usize::MAX),
         };
         let id = d.insert(into, index, node)?;
+        super::links::note_new_links(d, id);
         let slice_ids: Vec<u64> = slices.into_iter().map(|(r, o)| super::slices::add_slice(d, r, o).0).collect();
         // Template art is locked: nothing to select.
         if template {

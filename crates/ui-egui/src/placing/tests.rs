@@ -544,11 +544,16 @@ fn settled(app: &mut VectorcraftApp) {
 
 /// A PNG with a wide-gamut RGB profile, which the default working space is not.
 fn wide_gamut_png() -> Vec<u8> {
+    wide_gamut_picture(20, 10)
+}
+
+/// [`wide_gamut_png`] of `w` × `h` pixels.
+fn wide_gamut_picture(w: u32, h: u32) -> Vec<u8> {
     use image::ImageEncoder as _;
     let mut png = vec![];
     let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
     encoder.set_icc_profile(vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap().to_vec()).unwrap();
-    image::RgbImage::from_pixel(20, 10, image::Rgb([100, 160, 100])).write_with_encoder(encoder).unwrap();
+    image::RgbImage::from_pixel(w, h, image::Rgb([100, 160, 100])).write_with_encoder(encoder).unwrap();
     png
 }
 
@@ -710,6 +715,41 @@ fn an_image_updated_while_it_converts_is_embedded_as_its_file_is_now() {
         _ => panic!("an image"),
     };
     assert_eq!((image(id), image(second)), ((true, 20, 10), (true, 30, 30)));
+}
+
+/// When the file Update Link read again while its image waits has colors to convert too, they are
+/// converted off the UI thread before the image is embedded.
+#[test]
+fn an_updated_image_is_converted_off_the_ui_thread_before_it_is_embedded() {
+    if !crate::testing::in_own_process("placing::tests::an_updated_image_is_converted_off_the_ui_thread_before_it_is_embedded") {
+        return;
+    }
+    let (mut app, first) = converting_app(true);
+    let path = saved("embed-updated-wide", "second.png", &wide_gamut_png());
+    let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    crate::panels::links::embed_images(&mut app, vec![first, id]);
+    wait(&mut app);
+    let updated = wide_gamut_picture(30, 30);
+    saved("embed-updated-wide", "second.png", &updated);
+    assert_eq!(app.run("links.update", json!({"ids": [id]})).unwrap()["updated"], json!([id]));
+    // The thread that converts them is kept busy until the check below.
+    let ((started, busy), (free, freed)) = (channel(), channel::<()>());
+    let hold = Box::new(move |_: &Lane| {
+        let _ = started.send(());
+        let _ = freed.recv();
+    });
+    app.placing.lane.push(&*app.jobs(), "vectorcraft-place", hold);
+    busy.recv().unwrap();
+    let before = state(&app);
+    poll(&mut app);
+    assert!(app.placing.pending.len() == 1 && state(&app) == before, "nothing is embedded until the new colors are converted");
+    drop(free);
+    placed(&mut app);
+    assert!(app.ui.status.starts_with("Embedded 2 images"), "{}", app.ui.status);
+    let doc = &app.session.doc().unwrap().doc;
+    let vectorcraft_doc::NodeKind::Image(im) = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("an image") };
+    assert_eq!((im.link.is_none(), im.width, im.height), (true, 30, 30));
+    assert!(*doc.images[&im.key].bytes != *updated, "its colors are converted");
 }
 
 /// An embed whose document was closed meanwhile says so.

@@ -560,6 +560,11 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// The links given to objects while the document is open: one linked by a command, or whose file
+    /// was read again since the document was read. Any other object has the link it holds. Undo
+    /// brings back the links of the document it brings back. Never saved.
+    #[serde(skip)]
+    pub link_given: links::LinksGiven,
     /// Verified placed art kept alive by an output document and its copies, never saved.
     #[serde(skip)]
     prepared_placed: Arc<BTreeMap<String, Arc<placed_document::ReadDocument>>>,

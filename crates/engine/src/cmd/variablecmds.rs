@@ -833,7 +833,6 @@ fn dataset_list(s: &mut Session, _p: &Value) -> Result<Value> {
 fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
     const C: &str = "dataset.select";
     let doc_path = s.doc()?.path.clone();
-    let before = s.doc()?.doc.clone();
     let (applied, skipped, mut typed, bound) = edit_if_changed(s, "Apply Data Set", |d, sel| {
         let ds = d.variables.dataset(name).cloned().ok_or_else(|| bad(C, format!("no dataset named `{name}`")))?;
         // One object may be driven by several variables; walk them in definition order, so two
@@ -864,6 +863,7 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
         let mut skipped = 0usize;
         // Collects the type objects whose text the row rewrote, for the reply's `overflow`.
         let mut typed = Vec::new();
+        let images = d.variables.variables.iter().any(|v| v.kind == VariableKind::Image).then(|| links::shown_files(d));
         for (id, var) in pairs {
             // A binding whose variable is gone, whose value this row doesn't carry, or whose
             // value doesn't fit the variable's kind, is left alone and counted, never
@@ -909,14 +909,14 @@ fn apply_dataset(s: &mut Session, name: &str) -> Result<Value> {
                 skipped += 1;
             }
         }
+        if let Some(before) = images {
+            links::note_dataset_given(d, before);
+        }
         d.variables.active_dataset = Some(name.to_string());
         // Every selected object left hidden or locked, such as one the row hid, is deselected.
         sel.deselect_uneditable(d);
         Ok((applied, skipped, typed, bound))
     })?;
-    if before.variables.variables.iter().any(|v| v.kind == VariableKind::Image) {
-        links::note_dataset_updates(s.doc_mut()?, &before);
-    }
     // Two text variables on one object rewrite it twice; it is named once.
     typed.sort_unstable();
     typed.dedup();

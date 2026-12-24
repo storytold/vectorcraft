@@ -300,9 +300,6 @@ pub struct DocState {
     /// document is current again and no drawing mode was picked meanwhile
     /// ([`crate::Session::resume_draw_inside`]). Not saved.
     pub(crate) draw_inside_left: Option<(NodeId, u64)>,
-    /// The links whose files were read again while the document is open, which tells them from
-    /// relinked ones ([`crate::Session::still_linked`]). Undo leaves it as it is. Not saved.
-    pub(crate) link_updates: cmd::links::LinkUpdates,
 }
 
 /// Objects that hold no face or edge of a Live Paint group that counts with its group
@@ -728,7 +725,6 @@ impl DocState {
             outside_live_paint: Default::default(),
             moved: None,
             draw_inside_left: None,
-            link_updates: Default::default(),
         }
     }
     /// The [`SelectionRecord`] of the selection now: `None` when the document or the selected
