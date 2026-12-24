@@ -6531,6 +6531,8 @@ fn a_delete_that_changes_the_glyph_forms_of_edited_text_rebuilds_the_menus() {
     use craft::keymap::CommandRef;
     use craft::ui::runtime::commands::CommandState;
     use egui::Event;
+    // The end of the installed-font scan would build the menus again without the Delete.
+    vectorcraft_text::FontDb::global().family_list();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.prefs.placeholder_text = false;
     app.session.prefs.show_east_asian_options = true;
@@ -6565,6 +6567,8 @@ fn a_delete_that_changes_the_styles_of_edited_text_rebuilds_the_menus() {
     use craft::keymap::CommandRef;
     use craft::ui::runtime::commands::CommandState;
     use egui::Event;
+    // The end of the installed-font scan would build the menus again without the Delete.
+    vectorcraft_text::FontDb::global().family_list();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.prefs.placeholder_text = false;
     let ctx = crate::testing::ui_context();
