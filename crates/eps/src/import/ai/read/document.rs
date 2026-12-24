@@ -181,14 +181,27 @@ fn raster_settings(r: &Obj, doc: &mut Document) {
 pub(super) struct RasterPpi {
     /// The entry being read.
     entry: RasterEntry,
-    /// The first `dpi.` of each dictionary being read, the innermost last (at most [`MAX_DEPTH`]):
-    /// NaN when its value isn't a resolution.
-    open: Vec<Option<f64>>,
-    /// The `dpi.` of the dictionary that the entry being read holds.
-    closed: Option<f64>,
+    /// The dictionaries being read, the innermost last (at most [`MAX_DEPTH`]).
+    open: Vec<RasterDict>,
     /// The resolution: `None` when the data gives none, NaN when it gives one that isn't read or
     /// more than one.
     pub found: Option<f64>,
+}
+
+/// What [`RasterPpi`] keeps of a dictionary.
+#[derive(Default)]
+struct RasterDict {
+    /// Its type is `/Array`: its entries have no keys.
+    array: bool,
+    /// Its first `dpi.`: NaN when its value isn't a resolution.
+    ppi: Option<f64>,
+    /// It had an `AI Auto Rasterize` entry: the document reads the first one.
+    settings: bool,
+    /// The `[`s open in the entry being read.
+    brackets: usize,
+    /// The first dictionary the entry being read holds, as `Obj::obj` takes it: the `[`s open around
+    /// it and its `ppi`.
+    holds: Option<(usize, Option<f64>)>,
 }
 
 /// What [`RasterPpi`] keeps of a dictionary entry's values.
@@ -212,6 +225,7 @@ enum RasterKey {
     Other,
     Dpi,
     Settings,
+    Array,
 }
 
 impl RasterEntry {
@@ -222,6 +236,7 @@ impl RasterEntry {
         self.last = match text {
             b"dpi." => RasterKey::Dpi,
             b"AI Auto Rasterize" => RasterKey::Settings,
+            b"Array" => RasterKey::Array,
             _ => RasterKey::Other,
         };
         self.named = named;
@@ -239,48 +254,71 @@ impl RasterPpi {
             }
             Tok::Str(text) | Tok::Hex(text) => self.entry.value(text, false),
             Tok::Name(text) => self.entry.value(text, true),
-            Tok::Word(b"[" | b"]") => self.entry.value(b"", false),
+            Tok::Word(b"[") => {
+                self.entry.value(b"", false);
+                if let Some(d) = self.open.last_mut() {
+                    d.brackets = d.brackets.saturating_add(1);
+                }
+            }
+            Tok::Word(b"]") => {
+                self.entry.value(b"", false);
+                if let Some(d) = self.open.last_mut().filter(|d| d.brackets > 0) {
+                    // A dictionary inside the array isn't one the entry holds.
+                    d.holds = d.holds.filter(|(brackets, _)| *brackets < d.brackets);
+                    d.brackets -= 1;
+                }
+            }
             Tok::Word(b",") => self.end_entry(),
             Tok::Word(b":") => {
-                (self.entry, self.closed) = (RasterEntry::default(), None);
+                let array = self.entry.named && self.entry.last == RasterKey::Array;
+                self.entry = RasterEntry::default();
                 if self.open.len() >= MAX_DEPTH {
                     self.open.remove(0);
                 }
-                self.open.push(None);
+                self.open.push(RasterDict { array, ..RasterDict::default() });
             }
             Tok::Word(b";") => {
                 // A last entry without a `,` is one when it ends with a name, as in `obj::close`.
                 if self.entry.named {
                     self.end_entry();
                 }
-                self.closed = self.open.pop().flatten();
+                let closed = self.open.pop();
                 // The dictionary is a value of the entry around it.
                 self.entry = RasterEntry::default();
                 self.entry.value(b"", false);
+                if let (Some(closed), Some(d)) = (closed, self.open.last_mut()) {
+                    d.holds.get_or_insert((d.brackets, closed.ppi));
+                }
             }
-            Tok::Word(_) => (self.entry, self.closed) = (RasterEntry::default(), None),
+            Tok::Word(_) => {
+                self.entry = RasterEntry::default();
+                if let Some(d) = self.open.last_mut() {
+                    (d.brackets, d.holds) = (0, None);
+                }
+            }
             _ => {}
         }
     }
 
     /// End the entry being read: its last value is its key, as `obj::add_entry` takes it.
     fn end_entry(&mut self) {
-        let (entry, closed) = (std::mem::take(&mut self.entry), self.closed.take());
+        let entry = std::mem::take(&mut self.entry);
+        let Some(d) = self.open.last_mut() else { return };
+        let held = d.holds.take().and_then(|(_, ppi)| ppi);
+        d.brackets = 0;
         match entry.last {
-            RasterKey::Dpi => {
-                if let Some(ppi @ None) = self.open.last_mut() {
-                    // Written as [`raster_settings`] reads it: a number, `/Int` and the key.
-                    let read = entry.number.filter(|v| entry.count == 3 && entry.int && v.fract() == 0.0 && (1.0..=2400.0).contains(v));
-                    *ppi = Some(read.unwrap_or(f64::NAN));
-                }
+            RasterKey::Dpi if !d.array && d.ppi.is_none() => {
+                // Written as [`raster_settings`] reads it: a number, `/Int` and the key.
+                let read = entry.number.filter(|v| entry.count == 3 && entry.int && v.fract() == 0.0 && (1.0..=2400.0).contains(v));
+                d.ppi = Some(read.unwrap_or(f64::NAN));
             }
-            RasterKey::Settings => {
-                self.found = match (self.found, closed) {
+            RasterKey::Settings if !d.array && !std::mem::replace(&mut d.settings, true) => {
+                self.found = match (self.found, held) {
                     (Some(a), Some(b)) if a != b => Some(f64::NAN),
                     (a, b) => a.or(b),
                 };
             }
-            RasterKey::Other => {}
+            _ => {}
         }
     }
 }

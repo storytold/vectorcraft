@@ -288,8 +288,28 @@ fn effect_settings_are_read_under_keys_written_as_names() {
         "(10) /String /PrevDocScale ,\n",
         "/String /blur (PrevDocScale) ,\n",
         "/GObjRef : (Name) /SymbolArt ; /PrevDocScale ,\n",
+        // Names that mean something else outside an entry.
+        "(x) /String /Visible ,\n",
+        "(x) /String /Part ,\n",
+        "(x) /String /Real ,\n",
+        "(x) /String /FillStyle ,\n",
+        "/FillStyle : 0 O\n0 0 0 1 0 0 0 Xa\n0 1 Xd\n/Def ;\n /PrevDocScale ,\n",
     ] {
         assert!(!with(unread).plain, "{unread}");
+    }
+}
+
+#[test]
+fn a_filter_ends_after_a_paint_style_whose_key_has_no_comma() {
+    // GUARDS: the `/Part` after the dictionary was taken as the paint style's key, so the filter took
+    // the entries after it.
+    for key in ["/other", ""] {
+        let paint = basic("Adobe Round Corners", &format!("5 /Real (radius) ,\n/FillStyle : 0 O\n0 0 0 1 0 0 0 Xa\n0 1 Xd\n/Def ;\n {key} "));
+        let blur = basic("Adobe PSL Gaussian Blur", "3 /Real (blur) ,\n");
+        let chain = compound("Chain Style Filter", &[compound("Stack Style Filter", &[paint]), blur]);
+        let style = art_styles(format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{chain}").as_bytes()).remove("Fx").unwrap_or_default();
+        let blur = style.effects.iter().find(|e| e.id == "blur.gaussian");
+        assert_eq!(blur.map(|e| e.params["radius"].as_f64()), Some(Some(6.0)), "{key}: {:?}", style.effects);
     }
 }
 

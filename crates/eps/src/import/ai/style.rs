@@ -595,6 +595,17 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                 keep_block(&mut lex, data.len(), filters.last_mut());
                 operands.clear();
             }
+            // The key of an entry of another type, whatever the name means elsewhere (`(text) /String
+            // /Visible ,`), or of a paint style, right after its `/Def ;`. A `/Part ,` there ends the
+            // filter, as when the paint style has no key.
+            Tok::Name(n)
+                if in_basic
+                    && dict_array.is_none()
+                    && (other_entry.is_some() || (style_entry.is_some() && operands.is_empty() && n != b"Part"))
+                    && ends_entry(&mut lex) =>
+            {
+                other_entry = Some(Some(obj::text(n)));
+            }
             Tok::Name(n) => match n {
                 b"KnownStyle" => {
                     finish(name.take(), &mut filters, simple.take().unwrap_or_default(), one_paint.take());
@@ -637,10 +648,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                     continue;
                 }
                 b"PluginObject" if in_basic => {
-                    let mut texts = operands.iter().rev().filter_map(|v| names.text(v));
-                    if let (Some(plugin), Some(name), Some(f)) = (texts.next(), texts.next(), filters.last_mut()) {
-                        f.plugin_object = Some((name, plugin));
-                    }
+                    keep_plugin_object(&operands, names, filters.last_mut());
                     other_entry = Some(None);
                 }
                 b"Int" | b"Real" | b"Bool" => {
@@ -669,8 +677,8 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                     continue;
                 }
                 // Perhaps an entry of another type (`(text) /String (key) ,`): its key, if any, is
-                // the string before the `,`, or the name after the type's (`(text) /String /key ,`).
-                _ if in_basic => other_entry = Some(other_entry.take().filter(|_| dict_array.is_none()).map(|_| obj::text(n))),
+                // the string before the `,`.
+                _ if in_basic => other_entry = Some(None),
                 _ => {}
             },
             Tok::Word(w) => {
@@ -699,7 +707,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                 }
                 if op == "," {
                     let key = match style_entry.take() {
-                        Some(kind) => operands.iter().rev().find_map(V::text).map(|k| (k, kind)),
+                        Some(kind) => entry.or_else(|| operands.iter().rev().find_map(V::text)).map(|k| (k, kind)),
                         None => entry.map(|k| (k, Kind::Other)),
                     };
                     if let (Some((key, kind)), Some(f)) = (key, filters.last_mut()) {
@@ -720,6 +728,29 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
     }
     finish(name, &mut filters, simple.take().unwrap_or_default(), one_paint.take());
     styles
+}
+
+/// Keeps the plug-in object `filter`'s dictionary refers to, `(name) (plug-in) /PluginObject`, from
+/// the values `operands` before its type.
+fn keep_plugin_object(operands: &[V], names: &mut Names, filter: Option<&mut Filter>) {
+    let mut texts = operands.iter().rev().filter_map(|v| names.text(v));
+    if let (Some(plugin), Some(name), Some(f)) = (texts.next(), texts.next(), filter) {
+        f.plugin_object = Some((name, plugin));
+    }
+}
+
+/// Does a `,` follow what `lex` has just read, comment lines aside? `lex` is left where it is.
+fn ends_entry(lex: &mut Lexer) -> bool {
+    let at = lex.offset();
+    let next = loop {
+        match lex.next_token().map(|t| t.tok) {
+            Some(Tok::Comment(_)) => {}
+            tok => break tok,
+        }
+    };
+    let ends = next == Some(Tok::Word(b","));
+    lex.seek(at);
+    ends
 }
 
 /// The key of a dictionary entry whose value `lex` has just read: a string, in hex or not, or a

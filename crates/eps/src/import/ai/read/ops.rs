@@ -1609,7 +1609,16 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
             StyleItem::Fill(paint) => AppearanceItem::Fill(FillLayer::new(paint.clone())),
             StyleItem::Gradient { name, angle } => {
                 // The drawn look's gradients are keyed by the names they got in the document.
-                let paint = match (name.as_ref().and_then(|n| placed.get(paints.names.get(Global::Gradient, n))), gradients, own_gradient) {
+                let shown = name.as_ref().map(|n| paints.names.get(Global::Gradient, n));
+                let by_look = shown.and_then(|n| placed.get(n));
+                // The object's own gradient places the style's when both are of one swatch. One of
+                // another swatch is used only where the drawn look is no image and doesn't place the
+                // style's.
+                let own_gradient = own_gradient.filter(|own| {
+                    let same = matches!(&own.paint, Paint::Gradient(g) if g.swatch.is_some() && g.swatch.as_deref() == shown);
+                    same || (!rasterized && by_look.is_none())
+                });
+                let paint = match (by_look, gradients, own_gradient) {
                     // Other objects than type: the object's own, as they always were (a stack's
                     // where its drawn look places it).
                     (_, 1, Some(own)) if !slot && !stacked => own.paint.clone(),
