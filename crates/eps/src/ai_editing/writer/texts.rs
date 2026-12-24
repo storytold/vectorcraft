@@ -1071,8 +1071,8 @@ pub(in crate::ai_editing) struct TextDoc {
     threaded: HashMap<NodeId, (usize, usize)>,
     /// The threads (by their first frame) already planned.
     planned: HashSet<NodeId>,
-    /// Whether the patterns of each thread looked at (by its first frame) are held
-    /// ([`Self::patterns_held`]), one answer for all its frames.
+    /// Whether each thread looked at (by its first frame) is written as one story
+    /// ([`super::Writer::plan_thread`]), one answer for all its frames.
     threads_held: HashMap<NodeId, bool>,
     /// A thread written since the last [`Self::take_lost`] has attributes the text document leaves
     /// out ([`loses`], in any of its frames).
@@ -1155,14 +1155,14 @@ impl TextDoc {
         }
     }
 
-    /// Whether the patterns of `thread` (its frames in order) are held, when
+    /// Whether `thread` (its frames in order) is written as one story, when
     /// [`Self::set_thread_held`] recorded it.
     pub(in crate::ai_editing) fn thread_held(&self, thread: &[NodeId]) -> Option<bool> {
         self.threads_held.get(thread.first()?).copied()
     }
 
-    /// Record whether the patterns of `thread` are held: all its frames are written as type or all
-    /// as outlines.
+    /// Record whether `thread` is written as one story: all its frames are written as type or all as
+    /// outlines.
     pub(in crate::ai_editing) fn set_thread_held(&mut self, thread: &[NodeId], held: bool) {
         if let Some(first) = thread.first() {
             self.threads_held.insert(*first, held);
@@ -1568,71 +1568,81 @@ impl TextDoc {
         false
     }
 
-    /// The story and frame text object `id` of a thread is written as, planning the thread
-    /// `thread` (its frames in order, all area type the document holds, the first holding the
-    /// story) the first time one of its frames is written. `None` when the thread can't be written
-    /// as one story: `writable` says which frames are written where type can be text (every frame
-    /// of the thread must be), and `wraps_held` which frames with wrap shapes the reader wraps the
-    /// same ([`wraps_held`]; every frame with wrap shapes must be one).
+    /// The story and frame text object `id` of a thread is written as ([`Self::thread`]).
+    pub(in crate::ai_editing) fn threaded(&self, id: NodeId) -> Option<(usize, usize)> {
+        self.threaded.get(&id).copied()
+    }
+
+    /// Write the story of `thread` (its frames in order: `members`, `None` when the document lacks
+    /// one), each frame its own frame of that one story ([`Self::threaded`]). False, writing
+    /// nothing, when the thread can't be written as one story of area type: every frame must be type
+    /// the document holds, without fills, strokes or effects of its own unless an art style holds
+    /// them (`styled`, the style of each such frame); `writable` says which frames are written where
+    /// type can be text (every frame of the thread must be), and `wraps_held` which frames with wrap
+    /// shapes the reader wraps the same ([`wraps_held`]; every frame with wrap shapes must be one).
+    /// With a frame that has fills, strokes or effects of its own that show, whose drawn look the
+    /// reader replaces with the type, a paragraph split between two frames must have the same
+    /// attributes in both.
     pub(in crate::ai_editing) fn thread(
         &mut self,
-        doc: &Document,
         thread: &[NodeId],
-        id: NodeId,
+        members: Option<Vec<&Node>>,
+        styled: &HashMap<NodeId, String>,
         canvas: Affine,
         writable: &dyn Fn(NodeId) -> bool,
         wraps_held: &HashSet<NodeId>,
-    ) -> Option<(usize, usize)> {
-        let first = *thread.first()?;
-        if self.planned.insert(first) {
-            let members: Option<Vec<&Node>> = thread.iter().map(|i| doc.node(*i)).collect();
-            // The first frame holds the story; the others hold no text of their own.
-            // The frames of a story share one orientation (the reader reads no other).
-            let vertical = members.as_ref().and_then(|m| m.first()).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if t.vertical));
-            // The story has one scale for its lengths, so its frames share it.
-            let scale = match members.as_ref().and_then(|m| m.first()).map(|n| &n.kind) {
-                Some(NodeKind::Text(t)) => story_scale(t),
-                _ => 1.0,
-            };
-            let area = |n: &&Node| match &n.kind {
-                NodeKind::Text(t) => {
-                    matches!(t.kind, TextKind::Area { .. })
-                        && t.vertical == vertical
-                        && writable(n.id)
-                        // The text document doesn't hold wrap shapes (see `holds`).
-                        && (t.wrap.is_empty() || wraps_held.contains(&n.id))
-                        && plain(n)
-                        && t.ruby.is_empty()
-                        && !t.stacks_warichu()
-                        && runs_held(t)
-                        && (story_scale(t) / scale - 1.0).abs() <= 1e-9
-                        && within_reader(t, scale)
-                        && closed_frame(t)
-                }
-                _ => false,
-            };
-            let ok = members.as_ref().is_some_and(|m| m.len() > 1 && m.iter().all(area));
-            if let (true, Some(members)) = (ok, members) {
-                let texts: Vec<&TextObject> =
-                    members.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.as_ref()) } else { None }).collect();
-                let (whole, split_differs) = joined(&texts)?;
-                let mark = self.mark();
-                if !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) || !self.room(&whole, texts.len()) {
-                    return None;
-                }
-                let lost = split_differs || texts.iter().any(|t| loses(t, &mut self.resolved, &self.links, self.scripts, self.canvas_scale));
-                let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
-                let story = self.story(&whole, &frames, scale);
-                if !self.fits(mark) {
-                    return None;
-                }
-                self.lost |= lost;
-                for (k, i) in thread.iter().enumerate() {
-                    self.threaded.insert(*i, (story, k));
-                }
+    ) -> bool {
+        let (Some(first), Some(members)) = (thread.first(), members) else { return false };
+        self.planned.insert(*first);
+        // The first frame holds the story; the others hold no text of their own.
+        // The frames of a story share one orientation (the reader reads no other).
+        let vertical = members.first().is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if t.vertical));
+        // The story has one scale for its lengths, so its frames share it.
+        let scale = match members.first().map(|n| &n.kind) {
+            Some(NodeKind::Text(t)) => story_scale(t),
+            _ => 1.0,
+        };
+        let area = |n: &&Node| match &n.kind {
+            NodeKind::Text(t) => {
+                matches!(t.kind, TextKind::Area { .. })
+                    && t.vertical == vertical
+                    && writable(n.id)
+                    // The text document doesn't hold wrap shapes (see `holds`).
+                    && (t.wrap.is_empty() || wraps_held.contains(&n.id))
+                    && (plain(n) || styled.contains_key(&n.id))
+                    && t.ruby.is_empty()
+                    && !t.stacks_warichu()
+                    && runs_held(t)
+                    && (story_scale(t) / scale - 1.0).abs() <= 1e-9
+                    && within_reader(t, scale)
+                    && closed_frame(t)
             }
+            _ => false,
+        };
+        if members.len() < 2 || !members.iter().all(area) {
+            return false;
         }
-        self.threaded.get(&id).copied()
+        let texts: Vec<&TextObject> =
+            members.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.as_ref()) } else { None }).collect();
+        let Some((whole, split_differs)) = joined(&texts) else { return false };
+        if split_differs && !members.iter().all(|n| plain(n)) {
+            return false;
+        }
+        let mark = self.mark();
+        if !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) || !self.room(&whole, texts.len()) {
+            return false;
+        }
+        let lost = split_differs || texts.iter().any(|t| loses(t, &mut self.resolved, &self.links, self.scripts, self.canvas_scale));
+        let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
+        let story = self.story(&whole, &frames, scale);
+        if !self.fits(mark) {
+            return false;
+        }
+        self.lost |= lost;
+        for (k, i) in thread.iter().enumerate() {
+            self.threaded.insert(*i, (story, k));
+        }
+        true
     }
 
     /// Where the text document written so far ends, for [`Self::take_back`].

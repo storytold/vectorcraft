@@ -204,7 +204,8 @@
 //! art cut to a clipping object, mirrored, turned or unevenly scaled area type and type on a path, inline graphics, ruby,
 //! gradient paint, pattern paint in a symbol's definition or an envelope's contents or of a pattern that
 //! can't be written as a pattern, an appearance of its own that no art style holds or
-//! that is on type in perspective, a thread, a graph, an envelope or a symbol or on a large canvas) as its outlines and its inline graphics'
+//! that is on type in perspective, a graph, an envelope or a symbol or on a large canvas, a thread with
+//! such a frame) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients, gradients
 //! along or across a stroke and gradients without stops, with more than 256 stops or without extent
 //! as their average color
