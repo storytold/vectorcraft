@@ -725,6 +725,23 @@ fn edit_color_group_keeps_the_color_given_to_a_tint_swatch() {
     assert_eq!(*doc(&s), before);
 }
 
+/// A base that is not global changes no linked art, and its tint swatch keeps the color given to it
+/// the same way: a later edit of the base leaves it alone.
+#[test]
+fn edit_color_group_unlinks_a_tint_swatch_of_a_base_that_is_not_global() {
+    let mut s = ink_group();
+    let art = rect_filled(&mut s, json!({"swatch": "Ink", "tint": 40}));
+    let painted = fill(&s, art);
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatch_mut("Ink").unwrap().global = false;
+    let own = swatch_paint(&s, "Ink 40%").color().unwrap();
+    let key = vectorcraft_color::recolor::ColorKey::of(&own).to_string();
+    run(&mut s, "swatch.editGroup", json!({"group": "Inks", "colors": [key, "#0000ff"]}));
+    assert_eq!(swatch_paint(&s, "Ink 40%"), Paint::solid(own));
+    assert_eq!(fill(&s, art), painted, "art of a base that is not global stays");
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "global": true, "color": "#00ff00"}));
+    assert_eq!(swatch_paint(&s, "Ink 40%"), Paint::solid(own));
+}
+
 /// A tint swatch of a rewritten group keeps its link while its base keeps its color, and loses it,
 /// not its color, when its base is removed.
 #[test]

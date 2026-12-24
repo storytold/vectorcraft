@@ -1663,15 +1663,22 @@ pub(super) fn rewrite_group(
             }
         }
     }
+    // The colors that links to the changed swatches that are not global show, first of a name, where
+    // no global swatch and none outside the group has it.
+    let global: HashSet<String> = kept.iter().filter(|(w, _)| w.global).map(|(w, _)| w.name.clone()).collect();
+    let mut plain: HashMap<String, Color> = HashMap::new();
     for (w, c) in &mut kept {
         if let Some(c) = *c
             && w.paint.color() != Some(c)
         {
             // A tint swatch becomes a colour of its own.
             w.paint = Paint::solid(c);
+            // Art linked to a Lab spot shows it as the Spot Colors options say.
+            let shown = d.linked_color(c, w.spot);
             if w.global {
-                // Art linked to a Lab spot shows it as the Spot Colors options say.
-                relinks.push(Relink { from: w.name.clone(), to: w.name.clone(), color: Some(d.linked_color(c, w.spot)), keep: true });
+                relinks.push(Relink { from: w.name.clone(), to: w.name.clone(), color: Some(shown), keep: true });
+            } else if !global.contains(&w.name) && d.swatch(&w.name).is_none() {
+                plain.entry(w.name.clone()).or_insert(shown);
             }
         }
     }
@@ -1680,7 +1687,7 @@ pub(super) fn rewrite_group(
     for (w, c) in &mut kept {
         if let Some(c) = *c
             && let Some((base, tint)) = w.tint_of()
-            && relinks.iter().any(|r| r.from == base && r.color.is_some_and(|n| n.tinted(tint) != c))
+            && relinks.iter().filter(|r| r.from == base).filter_map(|r| r.color).chain(plain.get(base).copied()).any(|n| n.tinted(tint) != c)
         {
             w.paint = Paint::solid(c);
         }
