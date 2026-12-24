@@ -15208,11 +15208,13 @@ and copies it draws, and area type and type on a path with those on the type's f
 when the type clips a group and in a symbol's art. A raster effect on a fill or stroke of type in a blend or repeat
 adds reach where the type is drawn as outlines: on type with a geometry effect, a 3D effect other than Revolve or a
 perspective, in a group with a geometry effect, a 3D effect or a Pathfinder effect that cuts its members, in a
-Repeater with a distorted boundary, and when the blend or repeat has a perspective or an effect of its own other than
-Crop Marks and Vector Halftone. An envelope always draws its type as outlines. An Intertwine group is
-measured with its raster effects in an envelope, which draws them, and outside one only when it has Vector Halftone, a
-color adjustment or a 3D effect, which draw the group with its other effects. The copies of a Repeater that clips them
-add no reach past its boundary, and the Repeater's own effects, such as a Drop Shadow, still do. An object that holds
+Repeater with a distorted boundary, and when the blend or repeat, or a symbol instance whose art holds it, has a
+perspective or an effect of its own other than Crop Marks and Vector Halftone. A geometry or raster effect on the
+symbol instance's fill or stroke also outlines the type. An envelope always draws its type as outlines. An Intertwine
+group is measured with its raster effects in an envelope, which draws them, and outside one only when it has Vector
+Halftone, a color adjustment or a 3D effect, which draw the group with its other effects. The copies of a Repeater that
+clips them add no reach past its boundary, or past the shape a distorted boundary takes, and the Repeater's own
+effects, such as a Drop Shadow, still do. An object that holds
 Rasterize images on white, SVG filters or Radial Blurs is measured in several passes. In one pass, evaluating blends,
 envelopes and repeats makes at most 131,072 objects, not counting those with a geometry or 3D effect or a perspective
 of their own, and the art of at most 4,096 symbol instances is measured. All the passes together take at most
