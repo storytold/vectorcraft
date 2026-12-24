@@ -844,7 +844,7 @@ fn a_brush_read_from_json_clips_by_first_members() {
     assert!(!brush.art()[0].children().unwrap()[1].is_clipping_path());
 }
 
-/// A brush stored with its clipping path on top of the art it clips reads back clipped by that
+/// A brush stored or added with its clipping path on top of the art it clips reads back clipped by that
 /// path, a compound path (whose mark isn't stored) included.
 #[test]
 fn a_stored_brush_keeps_its_clipping_path() {
@@ -859,9 +859,13 @@ fn a_stored_brush_keeps_its_clipping_path() {
         let mut art = Node::group(NodeId(3), vec![with_id(1).into(), mask.into()]);
         art.set_clips(true);
         let mut d = Document::new(100.0, 100.0);
-        store(&mut d, &[art_brush(art, ArtScale::Stretch)]);
+        let brush = art_brush(art, ArtScale::Stretch);
+        store(&mut d, std::slice::from_ref(&brush));
+        append(&mut d, &[Brush { name: "Added".into(), ..brush }]);
         let read = library(&d);
-        assert_eq!(read[0].art()[0].clipping_path().map(|n| n.id), Some(NodeId(2)));
+        for i in [0, 1] {
+            assert_eq!(read[i].art()[0].clipping_path().map(|n| n.id), Some(NodeId(2)), "brush {i}");
+        }
     }
 }
 

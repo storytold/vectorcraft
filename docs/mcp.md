@@ -2324,7 +2324,7 @@ of a path directly in a series: a weight set with `stroke.set`, `stroke.weightUp
 made, placed or edited with `paint.editGradient`, `paint.setGradientGeom`, `paint.freeform.addPoint`,
 `paint.freeform.setPoint`, `paint.freeform.deletePoint`, `paint.freeform.addLine` or `paint.freeform.splitLine`; and a
 color changed by `paint.invert`, `paint.complement`, `edit.colors.invert`, `edit.colors.adjustBalance`,
-`edit.colors.saturate`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`,
+`edit.colors.saturate`, `edit.colors.toCMY`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`,
 `edit.colors.blendFrontToBack`, `edit.colors.blendHorizontally`, `edit.colors.blendVertically`, `recolor.apply`,
 `addon.color.filter`, `addon.color.applyNearestSwatch` or the ink limit of `addon.color.printFixes`. The recolor
 commands store it too when they are given a series group, the graph or a group that holds the graph. A row a command
@@ -2539,9 +2539,11 @@ While the active tool paints with the proxy's color (the Live Paint Bucket, the 
 drawn the same way, and the selected objects' opacities and blend modes do not apply.
 `against` takes a color, or `"below"` (the default, also for `null`): the color VectorCraft draws at the center of the
 selection's bounds with the selected objects hidden, as the canvas shows it (locked art, opacity, blend modes and
-images included; template layers and guides left out, as exports leave them out; the artboard's white where nothing
+images included; template layers and guides left out, as exports leave them out, also of the fills, strokes and effects
+of the layers around a template sublayer; the artboard's white where nothing
 is drawn). With `color` omitted or null and an active fill or stroke row on a targeted layer, the background is
-read at the layer's center and includes the artwork and rows drawn below that row. This works with no selected
+read at the layer's center, measured without its template sublayers unless it holds nothing else, and includes the
+artwork and rows drawn below that row. This works with no selected
 objects when the layer has artwork with measurable bounds. Contents and the other appearance rows follow their
 drawing order. With an explicit `color`, the sample uses the selected objects. A picked object of a dynamic symbol
 instance hides only itself, and the color is read at its own center.
@@ -8264,7 +8266,13 @@ already walks Image Trace. Short agent entry points:
   its clip group is an error. `dx` and `dy` are point offsets, defaulting to Paste Offset; both instances can be
   moved and transformed independently. Use `symbol.edit` to edit their shared artwork or `symbol.breakLink` to
   unlink one. The result includes `name`, `original` and `id`),
-  `symbol.options {name?, newName?, registration?, exportType?, nineSlice?, nineSliceGuides?, type?, alignToPixelGrid?}` (`nineSlice` bool turns
+  `symbol.options {name?, newName?, registration?, exportType?, nineSlice?, nineSliceGuides?, type?, alignToPixelGrid?}` (`newName`
+  renames the symbol in everything that shows it, in one undo step: its instances, inline graphics in type, and the
+  graphics and Map Art maps on 3D objects and type paths, in the layers, in the art of symbols, patterns, graph designs,
+  brushes and opacity masks, and in graphic styles. The areas of a Repeater's template that an unnamed instance fills by the
+  symbol's name take the new name too. When another repeated object has the old name, or another repeated object or area has the
+  new one, those areas keep their name and the instance takes the old name as its object name. The areas keep their art either
+  way; `nineSlice` bool turns
   9-slice guides on or off; `nineSliceGuides` is `[left, top, right, bottom]`, fractions of the symbol size in from
   each edge, each -16..16 with `left + right < 1` and `top + bottom < 1`, a quarter each when none are given; below 0
   or above 1 puts a guide outside the art, and the art then scales by the cells it falls in; rows of `symbol.list` carry `nineSlice`: the guides or `null`; a scaled instance of
@@ -10356,9 +10364,9 @@ back where the press found it, leaves the maps as they were stored and the dialo
 
 ## Edit Colors and Recolor Artwork
 
-`edit.colors.invert`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`, `edit.colors.saturate`,
-`edit.colors.adjustBalance` and `recolor.apply` recolor everything inside the selection (or `ids`) in one undo step:
-fills, strokes, text, gradient stops, gradient-mesh points, colorized image fills, embedded images (a recolored copy of
+`edit.colors.invert`, `edit.colors.toCMY`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`,
+`edit.colors.saturate`, `edit.colors.adjustBalance` and `recolor.apply` recolor everything inside the selection (or
+`ids`) in one undo step: fills, strokes, text, gradient stops, gradient-mesh points, colorized image fills, embedded images (a recolored copy of
 the image; linked images are left alone) and the tiles of pattern fills and strokes (a recolored copy saved as a new
 pattern swatch, e.g. "Dots 2"; the original pattern is untouched). Colorized image fills are recolored when fills are in
 scope, but their pixels are never recolored. `includeImages: false` leaves other images' pixels unchanged.
@@ -10368,7 +10376,8 @@ with one gray channel, so a PDF writes it in gray.
 A CMYK embedded image is recolored from its inks, and it stays a CMYK image (8 bits per ink, keeping its CMYK ICC
 profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.colors.saturate` and
 `edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
-leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB.
+leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB, and so does one whose Color Mask
+hides pixels, because a CMYK image can't be masked.
 `edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
 A recolored image, and one `edit.colors.toIndexed` converts, declares the resolution its original declares (a
 PNG rounds it to whole pixels per meter), so `file.place` with `replace: true` sizes the new art by that resolution, as
@@ -10385,6 +10394,37 @@ The `edit.colors.*` commands other than `edit.colors.toIndexed`, `edit.colors.ov
 `includeCmyBlacks` or `includeSpotBlacks` that is not true or false with `` `fill` must be true or false ``, naming the
 key, a `percentage` that is not a number with `` `percentage` must be a number ``, and a `mode` that is not a string
 with `` `mode` must be a string ``. They change nothing and record no undo step. A null counts as a key left out.
+
+`edit.colors.toCMY` (Edit › Edit Colors › Convert to CMY) stores each color as a CMYK color with no black (K = 0), so
+that only the cyan, magenta and yellow plates print it. It takes the params of `edit.colors.invert`. The new color is
+the mix of the three inks closest to how the old color prints in the document's CMYK working space. The fill and stroke
+of a type path are converted with its type. These rules are VectorCraft's own:
+
+* Black and very dark colors become the closest mix, close to 100% of each ink. In the built-in press spaces that mix is
+  lighter than black ink, and in Device CMYK (uncalibrated) it shows the same. The three inks total at most 300%, the
+  limit of the built-in press spaces. The total ink limit of a CMYK profile loaded from a file is not read, so check it
+  for dark colors.
+* A CMYK color that has no black keeps its inks and its swatch link. A color that changes loses its link to a global or
+  spot swatch and becomes a process color; the swatch itself stays as it is. A gradient stop that prints black beside
+  its spot ink also loses its link. `[Registration]` keeps printing on every plate.
+* An opaque embedded image is stored as a CMYK image with no black in any pixel. Its pixels are read from a table of
+  converted colors, so a pixel can differ slightly from the same color in a fill. An image that can't be stored as CMYK,
+  such as an RGB image with transparent pixels or with pixels a Color Mask hides, stays as it is, and `warning` gives the
+  number of such images. `warningDetails` then lists each warning on its own. A CMYK image shown with its embedded
+  profile is matched in that profile, not in the document's CMYK space.
+* Linked images, the pixels of colorized images, color glyphs in outlined type, the art of symbols and brushes and the
+  colors in effects, such as a shadow's, stay as they are and can still print with black. A brush that colorizes its art
+  with Tints and Shades mixes black into the stroke color.
+* A grayscale image with transparency that is colorized in black, or in a spot color that the command changes, can't take
+  the new process color. That is a spot color that prints black, or one other than white that is not stored as CMYK,
+  such as an RGB cyan. With one in the selection the command is an error that changes nothing, unless `fill: false`
+  leaves its color out. A pattern's tile is recolored whole, fills included, so such an image in the tile of a pattern
+  stroke is an error with `fill: false` too, unless `includePatterns: false` leaves the pattern out.
+* The colors have no black in the document. A PDF export or print that converts them to another CMYK profile separates
+  them again and can add black. With a CMYK destination, `preserveNumbers` keeps the inks in the exported file, except
+  those of an image whose own profile differs from the destination. An RGB destination converts them to RGB. When the
+  file carries an ICC profile, the software that prints it can still convert the colors and add black, so check its
+  separations.
 
 `edit.colors.toIndexed` (Edit › Edit Colors › Convert to Indexed Color…) stores each embedded image in the selection (or
 `ids`), in groups too, as an indexed-color PNG: a palette of at most 256 RGB colors, with each pixel the index of one.
@@ -20546,8 +20586,28 @@ found, and the limits start again for that match.
 
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
 applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to
-255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves. The ink parts are
-then grouped into letters:
+255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves.
+
+Light lettering is read too. The opaque pixels that are not darker than `threshold` are the ink instead when most of the
+image's pixels, most of its border pixels and nine tenths of the opaque ones among them are darker, or when at
+least a tenth of the image is transparent and no opaque pixel is darker. The dark pixels stay the ink in these cases:
+
+- In a dark image, more than half of the light ink lies in parts with three or more holes that are at least half inked,
+  as a page of dark text is.
+- In a dark image, one light part with a hole, at least three quarters inked, holds all the other light ink within its
+  box (specks of a hundredth of its pixels in all aside), as a label with a dark letter on it does.
+- The image is colorized, and its white pixels are clear on the canvas with Overprint Preview off. The view in use does
+  not change this: light text that only Overprint Preview shows stays in the image.
+
+One image is read one way, chosen before any letter is matched. These stay in the image: light text on a dark banner in
+a light image, or on a dark badge with a transparent margin; light text on a transparent background when less than a
+tenth of the image is transparent (a heavy letter cropped to its edges) or any opaque pixel is dark (a shadow); and in a
+dark image, one or two dark letters on each of several light labels, dark letters so heavy that they cover more than a
+quarter of their label or half of their page, one heavy light letter alone (a bold A), and heavy light characters with
+three or more holes (田). When the background and the lettering are both darker than `threshold`, a lower `threshold`
+between the two tones reads the lettering. These rules are VectorCraft's own.
+
+The ink parts are then grouped into letters:
 
 - A part at most 0.4 times as tall as another part, overlapping it across by half the narrower width and at most 0.35
   of the taller part's height above or below it, joins the nearest such part: the dot of an i or a j, an accent, the
@@ -20579,9 +20639,10 @@ with the fonts such a search loads. Families named in `fonts` can be loaded on d
 
 The image stays. The matched letters become point type just above it, one object per matched run of a row, filled
 with the mean color of the retained letters' solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
-is not grayscale, which draws without it), with the image's opacity and blend mode. The image leaves the selection
-when any of its text became type. Letters that touch trace as one shape and stay in the image, as does light lettering
-on a dark background. An unmatched letter ends the current run, so one row can produce several objects.
+is not grayscale, which draws without it; light lettering takes the tint of that color for its darkness, which is white
+for white letters), with the image's opacity and blend mode. The image leaves the selection
+when any of its text became type. Letters that touch trace as one shape and stay in the image.
+An unmatched letter ends the current run, so one row can produce several objects.
 `imageLettersUnmatched` counts only letters that entered matching and did not become type; letters omitted by either
 processing limit are excluded. Only images selected themselves are read, not images inside a selected group.
 An image that is not editable (including through hidden or locked groups and layers), a distorted image, an image
@@ -22892,7 +22953,10 @@ the same parameters and without a dialog, and returns `plugin.run`'s result, or 
 filter that runs in the background. For a filter with a `file` parameter it opens the dialog, as `plugin.lastFilter` does, and returns `null`. `plugin.lastFilter {}` (Last Filter…) opens its dialog with those parameters
 and filters the current selection. Switching to a different document closes the dialog. Both return an error with no document open, before a filter ran and once that filter was removed, installed
 again (the same module too) or no longer takes the parameters as they are; `plugin.dialog {id}` opens a filter's dialog with the
-parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A filter a script ran, a plug-in's own commands and live effects don't change what they run or the parameters `plugin.dialog` opens with. A plug-in that
+parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A dialog with parameters other than files also has the field `preset`: the name of the saved preset its
+values equal, else null. Setting it to a saved name applies that preset; an unknown name, or a preset whose values the
+plug-in no longer accepts, is an error. A parameter the plug-in itself names `preset` keeps the field.
+A filter a script ran, a plug-in's own commands and live effects don't change what they run or the parameters `plugin.dialog` opens with. A plug-in that
 lists `settings` or `cache` keeps settings or a cache of its own in the `Plug-ins` folder
 (VectorCraft's own caps: 256 settings and 1 MiB, 512 MiB of cache): `plugin.list` and `plugin.info` give the cache's
 size as `cacheBytes`, `plugin.clearCache {id?}` empties the cache of one plug-in or of all of them and returns

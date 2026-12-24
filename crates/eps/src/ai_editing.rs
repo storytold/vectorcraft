@@ -430,7 +430,9 @@ fn export_held_inner(
     keep_wraps: bool,
     eps_page: Option<Rect>,
 ) -> Result<AiEditingOutput, String> {
-    let doc = source;
+    // A symbol whose art only some of its instances' appearances read has a copy for those, as on the
+    // pages.
+    let doc = &*source.with_read_symbols_apart();
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());
@@ -599,7 +601,9 @@ fn splice(text: &[u8], payloads: &[Vec<u8>]) -> Vec<u8> {
 /// ([`Document::without_template_sublayers`]), as the file's pages draw them, and the template
 /// sublayers are kept as the effects show them on the canvas, with the layers and groups in them baked
 /// the same way ([`with_outer_template_sublayers`]). Those that an effect joins into one shape with the
-/// other art, and those in a blend, envelope or repeat, are left out.
+/// other art, and those in a blend, envelope or repeat, are left out. The template sublayers of symbols
+/// are put back by the places of the symbols, so `doc` has the copies of symbols that the pages show
+/// ([`Document::with_read_symbols_apart`]).
 fn baked(doc: &Document) -> Option<Document> {
     let Cow::Owned(printed) = doc.without_template_sublayers() else { return baked_whole(doc) };
     let mut full = baked_whole(doc)?;
@@ -625,7 +629,7 @@ fn with_outer_template_sublayers(copy: &Document, doc: &Document) -> Option<Docu
         if Arc::ptr_eq(copy, whole) {
             return None;
         }
-        if Templates::emptied(copy) {
+        if Templates::emptied(copy) && !Templates::keeps_art(copy, whole) {
             let mut layer = whole.clone();
             if !placed {
                 Document::empty_template_sublayers(std::slice::from_mut(&mut layer));
@@ -669,9 +673,25 @@ struct Templates<'a> {
 }
 
 impl Templates<'_> {
-    /// Is `n` a template layer without art, as [`Document::without_template_sublayers`] leaves one?
+    /// Is `n` a template layer without art, as [`Document::without_template_sublayers`] leaves one:
+    /// hidden and empty, or, in the art of a symbol with 9-slice guides, with a guide path alone?
     fn emptied(n: &Node) -> bool {
-        n.is_template() && !n.visible && n.children().is_none_or(|c| c.is_empty())
+        n.is_template()
+            && match n.children().map_or(&[][..], Vec::as_slice) {
+                [] => !n.visible,
+                [only] => only.is_guide() && !only.is_ruler_guide(),
+                _ => false,
+            }
+    }
+
+    /// Does `copy` still hold the art of `whole`, the layer it is a copy of, but for the opacity masks
+    /// in it? A layer that was hidden and empty, or held one guide path, passes for an emptied one
+    /// ([`Self::emptied`]). The guide path of an emptied layer has the id of an object of `whole` that
+    /// is not the only guide path there.
+    fn keeps_art(copy: &Node, whole: &Node) -> bool {
+        let (held, art) = (copy.children().map_or(&[][..], Vec::as_slice), whole.children().map_or(&[][..], Vec::as_slice));
+        let same = |(a, b): (&Arc<Node>, &Arc<Node>)| a.id == b.id && a.is_guide() == b.is_guide();
+        copy.visible == whole.visible && held.len() == art.len() && held.iter().zip(art).all(same)
     }
 
     /// Keep the template layers in `n`, also inside others, that have an id under `end`: baking
