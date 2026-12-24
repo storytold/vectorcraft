@@ -5749,7 +5749,7 @@ through `$`:
   belongs only to an empty range there. A range keeps its place while the script edits the frame
   through these objects: an edit before it moves it, an edit over one of its ends takes that end to the edge of the
   edit's new text, so a range the edit covers holds the new text, and an insertion at one of its ends joins it, except text
-  that `duplicate` or `move` puts there. When a
+  that `duplicate`, `move` or `app.paste` puts there. When a
   member finds the frame's text different from the text these objects last saw, because `vc.run` or an undo changed
   it, a range made before throws `Stale text range`, and so does its `typename`; a change that was reversed before
   that read leaves the text as the range knew it, and the range keeps working. After `file.revert`, a range made
@@ -5811,9 +5811,9 @@ through `$`:
   also takes them out of the text and leaves an insertion point there. At an insertion point both do nothing and the
   clipboard keeps what it holds. `paste` puts the clipboard's text in place of the selected characters, or at the
   insertion point, and leaves an insertion point after it. Characters keep the attributes they were copied with, unless
-  the `pasteTextFormatting` preference is `plain`; the text of type copied as objects takes the attributes of the text
-  it is put into, without its inline graphics. A text range that starts or ends at the insertion point does not take the
-  pasted text in. An insertion point that would be in a text frame that cannot be selected is at the start or the end of
+  the `pasteTextFormatting` preference is `plain`. With `plain`, and for the text of type copied as objects, the pasted
+  text takes the attributes of the text it is put into and has no inline graphics, and nothing is pasted when no text is
+  left. A text range that starts or ends at the insertion point does not take the pasted text in. An insertion point that would be in a text frame that cannot be selected is at the start or the end of
   the text of the frame that was edited. The clipboard holds what was copied last, objects or characters, and `paste` of
   other art, artboards or ruler guides runs `edit.paste`, which ends the text selection. `cut` and `paste` over a whole
   story throw `Cannot edit TextFrame` and change nothing when one of the text frames that hold its text is hidden,

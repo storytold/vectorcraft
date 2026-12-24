@@ -21,7 +21,7 @@
 //! - A range keeps its place while the script edits the frame through the object model: an edit
 //!   before it moves it, an edit over one of its ends takes that end to the edge of the edit's new
 //!   text, so a range the edit covers holds the new text, and an insertion at one of its ends joins
-//!   it, except text that `duplicate` or `move` puts there. When a member finds the frame's text
+//!   it, except text that `duplicate`, `move` or `app.paste` puts there. When a member finds the frame's text
 //!   different from the text the model last saw, because `vc.run` or an undo changed it, every range
 //!   made before is stale and throws `Stale text range`; a change reversed before that read leaves
 //!   the ranges as they were. After File › Revert every range made before is stale, even when the
@@ -183,8 +183,8 @@ fn touched(spans: &[(usize, usize)], s: usize, e: usize) -> std::ops::Range<usiz
 enum How<'a> {
     /// New text takes the place of the removed text.
     Replaced,
-    /// `duplicate` or `move` put the text there: a range that starts or ends at the place does not
-    /// take it in.
+    /// `duplicate`, `move` or `app.paste` put the text there: a range that starts or ends at the
+    /// place does not take it in.
     Placed,
     /// Every character stays, and only these change their length: the place of each in the new
     /// text, and its length before and after.

@@ -9,10 +9,10 @@
 //!   nothing, and the clipboard keeps what it holds.
 //! - Paste puts the clipboard's text in place of the selected characters, or at the insertion
 //!   point, and leaves an insertion point after it. Text that was copied as characters keeps its
-//!   attributes, unless the `pasteTextFormatting` preference is `plain`. The text of type that was
-//!   copied as objects takes the attributes of the text it is put into, without its inline
-//!   graphics. A text range that starts or ends at the insertion point does not take the pasted
-//!   text in.
+//!   attributes, unless the `pasteTextFormatting` preference is `plain`. With `plain`, and for the
+//!   text of type that was copied as objects, the pasted text takes the attributes of the text it
+//!   is put into and has no inline graphics, and nothing is pasted when no text is left.
+//! - A text range that starts or ends at the insertion point does not take the pasted text in.
 //! - The clipboard holds one copy, the last one. Art other than type, artboards and ruler guides
 //!   are pasted as `edit.paste` does, which ends the text selection.
 //! - Cut and Paste refuse a whole story when one of the text frames that hold its text is hidden,
