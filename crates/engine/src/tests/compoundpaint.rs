@@ -1019,6 +1019,61 @@ fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
     }
 }
 
+/// Expand Brush Strokes on such a shape keeps in each copy the art of a scatter brush that only an SVG
+/// filter paints: on a path without a fill or stroke, or on a fill at 0% opacity. With the filter
+/// hidden the brush draws nothing, and the shape stays editable.
+#[test]
+fn expanding_a_brush_whose_art_only_an_svg_filter_paints_keeps_that_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::{Appearance, Effect};
+
+    for (on_fill, visible) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+        for (effect, params) in
+            [("stylize.dropShadow", json!({"x": 5, "y": 40, "blur": 0})), ("distort.transform", json!({"moveH": 90, "copies": 1}))]
+        {
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": null}));
+        }
+        s.edit("Flooded brush art", |d, _| {
+            let xml = r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##;
+            let flood = Effect { id: Appearance::SVG_FILTER.into(), params: json!({"name": "Flood", "xml": xml}), visible };
+            let mut appearance = Appearance::default();
+            if on_fill {
+                let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+                fill.opacity = 0.0;
+                fill.effects = vec![flood];
+                appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+            } else {
+                appearance.effects = vec![flood];
+            }
+            let tile = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 5.0, 5.0));
+            let art = vectorcraft_doc::Node::path(NodeId(0), tile, appearance);
+            vectorcraft_brush::store(d, &[Brush { name: "3 pt. Round".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            Ok(())
+        })
+        .unwrap();
+        let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+        let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+        let parts = group.children().unwrap();
+        if !visible {
+            assert_eq!(parts.len(), 1, "on the fill: {on_fill}: the shape alone");
+            assert!(parts[0].is_compound_shape(), "on the fill: {on_fill}");
+            continue;
+        }
+        assert_eq!(parts.len(), 2, "on the fill: {on_fill}: one group per copy");
+        for copy in parts {
+            assert!(!copy.is_compound_shape(), "on the fill: {on_fill}");
+            let mut flooded = 0;
+            copy.walk(&mut |n| {
+                let rows = n.appearance.items.iter().flat_map(|item| item.effects());
+                flooded += n.appearance.effects.iter().chain(rows).filter(|e| e.id == Appearance::SVG_FILTER).count();
+            });
+            assert!(flooded > 0, "on the fill: {on_fill}: the copy keeps its brush art");
+        }
+    }
+}
+
 /// The outermost compound shape draws everything in it, so a path in a compound path or a group in the
 /// compound shape, and that group, take and show the compound shape's paints.
 #[test]

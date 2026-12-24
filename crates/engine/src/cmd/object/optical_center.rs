@@ -284,8 +284,8 @@ fn brush_art_can_draw(doc: &Document, node: &Node, placement: BrushPlacement, in
         return true;
     }
     // These effects can paint the bounds of otherwise blank art.
-    let white_raster = has_white_rasterize(&node.appearance.effects) || node.appearance.items.iter().any(|item| row_has_white_rasterize(node, item));
-    if (white_raster || effects::has_crop_marks(node)) && node.visual_bounds().is_some() {
+    let painted_box = has_painting_raster(&node.appearance.effects) || node.appearance.items.iter().any(|item| row_has_painting_raster(node, item));
+    if (painted_box || effects::has_crop_marks(node)) && node.visual_bounds().is_some() {
         return true;
     }
     if !matches!(placement, BrushPlacement::Evaluated)
@@ -310,16 +310,20 @@ fn brush_art_can_draw(doc: &Document, node: &Node, placement: BrushPlacement, in
     }
 }
 
-fn row_has_white_rasterize(node: &Node, item: &AppearanceItem) -> bool {
+fn row_has_painting_raster(node: &Node, item: &AppearanceItem) -> bool {
     let container = matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    effects::draws_effects(node, item) && (!container || effects::paints(item)) && has_white_rasterize(item.effects())
+    effects::draws_effects(node, item) && (!container || effects::paints(item)) && has_painting_raster(item.effects())
 }
 
-fn has_white_rasterize(stack: &[Effect]) -> bool {
-    stack.iter().any(|effect| {
-        effect.visible
-            && effect.id == effects::RASTERIZE
-            && effects::raster_effects(std::slice::from_ref(effect)).iter().any(|fx| matches!(fx, effects::RasterFx::Rasterize(r) if r.white))
+/// Has `stack` a visible raster effect that can paint where the art it applies to draws nothing: a
+/// white Rasterize background or an SVG filter, as in [`effects::raster_effects_draw`]?
+fn has_painting_raster(stack: &[Effect]) -> bool {
+    stack.iter().filter(|e| e.visible && (e.id == effects::RASTERIZE || e.id == effects::SVG_FILTER)).any(|e| {
+        effects::raster_effects(std::slice::from_ref(e)).iter().any(|fx| match fx {
+            effects::RasterFx::Rasterize(r) => r.white,
+            effects::RasterFx::Pixel(effects::PixelFx::Svg(_)) => true,
+            _ => false,
+        })
     })
 }
 
