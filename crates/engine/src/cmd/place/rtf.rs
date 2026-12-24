@@ -32,10 +32,10 @@
 //! information, pictures, objects, shapes, headers, footers, note separators, the text for
 //! readers without nested tables (`\nonesttables`) and field instructions (a field's result is
 //! read), with the notes in them.
-//! Groups nested deeper than [`MAX_GROUPS`] share the formatting of the deepest one read, and a
-//! file whose text and notes together have more than [`MAX_PARAGRAPHS`] paragraphs, more than
-//! [`MAX_RUNS`] runs of one formatting or more than [`text::MAX_TEXT`] bytes of note numbers is
-//! refused.
+//! Groups nested deeper than [`MAX_GROUPS`] share the formatting of the deepest one read, but a
+//! destination that starts in one of them ends with it. A file whose text and notes together have
+//! more than [`MAX_PARAGRAPHS`] paragraphs, more than [`MAX_RUNS`] runs of one formatting or more
+//! than [`text::MAX_TEXT`] bytes of note numbers is refused.
 
 use std::collections::HashMap;
 
@@ -381,6 +381,9 @@ struct Reader {
     stack: Vec<Group>,
     /// Groups opened past [`MAX_GROUPS`] and not yet closed.
     overflow: usize,
+    /// Those of these groups whose destination is another than that of the group around them, the
+    /// innermost last: which of them it is, and the destination that goes on when it ends.
+    overflow_dests: Vec<(usize, Dest)>,
     /// `\'hh` bytes are Mac Roman (else Windows-1252).
     mac: bool,
     default_font: i32,
@@ -429,12 +432,15 @@ impl Reader {
     /// Ends a group; false when it was the outermost one.
     fn close(&mut self) -> bool {
         self.skip = 0;
-        if self.overflow > 0 {
-            self.overflow -= 1;
-            return true;
-        }
         if self.group.dest == Dest::Fonts {
             self.commit_font();
+        }
+        if self.overflow > 0 {
+            if let Some((_, dest)) = self.overflow_dests.pop_if(|(group, _)| *group == self.overflow) {
+                self.group.dest = dest;
+            }
+            self.overflow -= 1;
+            return true;
         }
         if self.note.as_ref().is_some_and(|n| n.depth == self.stack.len()) {
             self.end_note();
@@ -446,6 +452,14 @@ impl Reader {
             }
             None => false,
         }
+    }
+
+    /// The rest of the current group is part of `dest`.
+    fn set_dest(&mut self, dest: Dest) {
+        if self.overflow > 0 && self.group.dest != dest && self.overflow_dests.last().is_none_or(|(group, _)| *group != self.overflow) {
+            self.overflow_dests.push((self.overflow, self.group.dest));
+        }
+        self.group.dest = dest;
     }
 
     fn commit_font(&mut self) {
@@ -554,7 +568,7 @@ impl Reader {
         // A number before a note that is left out is not that of the next one.
         let reference = self.reference.take();
         if hidden || nested {
-            self.group.dest = Dest::Skip;
+            self.set_dest(Dest::Skip);
             return;
         }
         self.group.chars = Chars::default();
@@ -666,7 +680,7 @@ impl Reader {
         // An ignorable destination (`\*`): VectorCraft reads none of them but notes, which some
         // writers mark so.
         if starred && w != "footnote" {
-            self.group.dest = Dest::Skip;
+            self.set_dest(Dest::Skip);
             return;
         }
         if self.group.dest == Dest::Skip {
@@ -684,8 +698,8 @@ impl Reader {
         let c = &mut self.group.chars;
         let p = &mut self.group.para;
         match w {
-            "fonttbl" => self.group.dest = Dest::Fonts,
-            "colortbl" => self.group.dest = Dest::Colors,
+            "fonttbl" => self.set_dest(Dest::Fonts),
+            "colortbl" => self.set_dest(Dest::Colors),
             "upr" => self.group.upr = true,
             "footnote" if self.group.dest == Dest::Body => self.open_note(),
             // An endnote, unless the note has its number already.
@@ -698,7 +712,7 @@ impl Reader {
             "stylesheet" | "info" | "pict" | "object" | "shp" | "nonshppict" | "header" | "headerl" | "headerr" | "headerf" | "footer"
             | "footerl" | "footerr" | "footerf" | "footnote" | "annotation" | "fldinst" | "pn" | "listtable" | "listoverridetable" | "revtbl"
             | "rsidtbl" | "filetbl" | "bkmkstart" | "bkmkend" | "xe" | "tc" | "txe" | "template" | "ftnsep" | "ftnsepc" | "ftncn" | "aftnsep"
-            | "aftnsepc" | "aftncn" | "nonesttables" => self.group.dest = Dest::Skip,
+            | "aftnsepc" | "aftncn" | "nonesttables" => self.set_dest(Dest::Skip),
             "ansi" | "pc" | "pca" => self.mac = false,
             "mac" => self.mac = true,
             "ansicpg" => self.mac = v == 10000,
@@ -1106,7 +1120,42 @@ mod tests {
         let nested = "the RTF file's notes in other notes or in groups nested more than 512 deep were left out";
         assert_eq!(placed(r"a{\footnote x{\footnote\chftn y}z}"), ("a\nxz".to_string(), vec![nested.to_string()]));
         let deep = format!("{}a{{\\footnote x}}{}b", "{".repeat(600), "}".repeat(600));
-        assert_eq!(placed(&deep), ("ab".to_string(), vec![nested.to_string()]));
+        assert_eq!(vectorcraft_testkit::with_stack(1 << 20, || placed(&deep)), ("ab".to_string(), vec![nested.to_string()]));
+    }
+
+    #[test]
+    fn destinations_past_the_deepest_group_read_end_with_their_group() {
+        let wrapped = |n: usize, body: &str| {
+            let deep = format!("{}{body}{}", "{".repeat(n), "}".repeat(n));
+            vectorcraft_testkit::with_stack(1 << 20, || placed(&deep))
+        };
+        for (body, text) in [
+            (r"a{\*\zz x{\b y}}b", "ab"),
+            (r"a{\*\zz{\pict 0}x}b", "ab"),
+            (r"a{\info{\title T}}b", "ab"),
+            (r"a{\fonttbl{\f0 Arial;}}b", "ab"),
+            (r"a{\colortbl;\red255;}b", "ab"),
+            (r"a{\field{\*\fldinst X}{\fldrslt r}}b", "arb"),
+        ] {
+            // The document's group is one more around the text.
+            for n in MAX_GROUPS - 3..MAX_GROUPS + 2 {
+                assert_eq!(wrapped(n, body), (text.to_string(), vec![]), "{body} in {n} groups");
+            }
+        }
+        // A destination in a font table ends in the table, and the last name needs no semicolon.
+        let fonts = r"{\fonttbl{\f0{\*\panose 0}One;}{\f1 Two}}\f0 a\f1 b";
+        for n in MAX_GROUPS - 4..MAX_GROUPS + 2 {
+            let deep = format!("{{\\rtf1 {}{fonts}{}}}", "{".repeat(n), "}".repeat(n));
+            let story = vectorcraft_testkit::with_stack(1 << 20, || read(&deep));
+            let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str())).collect();
+            assert_eq!(runs, [("a", "One"), ("b", "Two")], "in {n} groups");
+        }
+        let left_out = vec!["the RTF file's notes in other notes or in groups nested more than 512 deep were left out".to_string()];
+        // The outer note is the deepest group read, and the one in it is past the limit.
+        let n = MAX_GROUPS - 2;
+        assert_eq!(wrapped(n, r"a{\footnote x{\footnote omitted}y}b"), ("ab\nxy".to_string(), left_out.clone()));
+        assert_eq!(wrapped(n, r"a{\footnote x{\*\zz s}y}b"), ("ab\nxy".to_string(), vec![]));
+        assert_eq!(wrapped(n + 1, r"a{\footnote omitted}b"), ("ab".to_string(), left_out));
     }
 
     #[test]
@@ -1135,7 +1184,7 @@ mod tests {
         assert_eq!(text_of(&read(r"{\rtf1 a\chftn{\footnote{\chftn} cut")), "a1\n1 cut");
         assert_eq!(text_of(&read(r"{\rtf1 a{\footnote x{\b y")), "a\nxy");
         let deep = format!("a{{\\footnote {}x{}y}}b", "{".repeat(5000), "}".repeat(5000));
-        assert_eq!(placed(&deep), ("ab\nxy".to_string(), vec![]));
+        assert_eq!(vectorcraft_testkit::with_stack(1 << 20, || placed(&deep)), ("ab\nxy".to_string(), vec![]));
     }
 
     #[test]
