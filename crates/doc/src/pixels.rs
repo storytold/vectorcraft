@@ -48,6 +48,17 @@ pub type PixelPick<'a> = (Option<[f64; 4]>, usize, &'a dyn Fn(f64, f64) -> bool)
 /// every pixel is opaque ([`ImageBlob::darkness_and_alpha`]).
 pub type DarknessAndAlpha = (u32, u32, Vec<u8>, Option<Vec<u8>>);
 
+/// What [`ImageBlob::sample_object_srgb`] finds in the sampled area of an image object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageObjectSample {
+    /// The straight RGBA average of the pixels there that are not fully transparent.
+    Color([u8; 4]),
+    /// Every pixel there is transparent, or the point is outside the image.
+    Empty,
+    /// The image can't be decoded.
+    Unavailable,
+}
+
 /// Raw samples with the embedded ICC and decoded pixel model.
 pub type ProfiledSamples<T> = (T, Option<Vec<u8>>, ProfileKind);
 
@@ -473,9 +484,11 @@ impl ImageBlob {
     }
 
     /// Samples like [`Self::sample_object`], converting gray or RGB pixels to sRGB from their
-    /// embedded ICC profile before averaging.
-    pub fn sample_object_srgb(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
-        sample_object_pixels(&*self.decoded(true)?, x, y, object, size)
+    /// embedded ICC profile before averaging. Tells a transparent area from an image that can't
+    /// be decoded.
+    pub fn sample_object_srgb(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> ImageObjectSample {
+        let Some(img) = self.decoded(true) else { return ImageObjectSample::Unavailable };
+        sample_object_pixels(&img, x, y, object, size).map_or(ImageObjectSample::Empty, ImageObjectSample::Color)
     }
 
     /// The colours of a `rows` × `cols` mesh laid over the image: `(rows + 1) * (cols + 1)` straight
@@ -914,6 +927,16 @@ mod tests {
         let b = blob(&[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [9, 9, 9, 255]], 4, 1);
         assert_eq!(b.sample_object(5.0, 1.5, (8, 2), 1), Some([0, 0, 255, 255]));
         assert_eq!(b.sample_object(1.0, 0.0, (4, 1), 1), b.sample(1.0, 0.0, 1), "the same size: the same pixels");
+    }
+
+    #[test]
+    fn an_srgb_sample_tells_transparent_pixels_from_an_unreadable_image() {
+        let b = blob(&[[255, 0, 0, 255], [9, 9, 9, 0]], 2, 1);
+        assert_eq!(b.sample_object_srgb(1.0, 1.0, (4, 2), 1), ImageObjectSample::Color([255, 0, 0, 255]));
+        assert_eq!(b.sample_object_srgb(3.0, 1.0, (4, 2), 1), ImageObjectSample::Empty, "a transparent pixel");
+        assert_eq!(b.sample_object_srgb(-1.0, 1.0, (4, 2), 1), ImageObjectSample::Empty, "outside the image");
+        let unreadable = ImageBlob::png(b"not an image".to_vec());
+        assert_eq!(unreadable.sample_object_srgb(1.0, 1.0, (4, 2), 1), ImageObjectSample::Unavailable);
     }
 
     #[test]
