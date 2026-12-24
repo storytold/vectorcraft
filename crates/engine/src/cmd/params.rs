@@ -1199,6 +1199,8 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
             crate::font_specimen::COMMAND => crate::font_specimen::check_explicit_options(params)?,
             "document.exportFont" => crate::font_export::check_explicit_options(params)?,
             "document.exportFontFeatures" => crate::font_export::check_feature_file_options(params)?,
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::font_install::INSTALL => crate::font_install::check_explicit_options(params)?,
             "document.exportFontCollection" => crate::font_collection::check_explicit_options(params)?,
             _ => {}
         }

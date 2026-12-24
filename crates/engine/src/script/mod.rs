@@ -197,6 +197,8 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "text.findFontFiles",
         "text.rescanFonts",
         "text.useDocumentFonts",
+        "document.installFont",
+        "document.removeInstalledFont",
         "links.findFiles",
         "file.place.queue",
         "color.loadProfile",

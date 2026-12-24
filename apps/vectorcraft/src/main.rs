@@ -1146,6 +1146,8 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_new_doc_profiles(&mut session);
                 prefs_dir::attach_proof_setups(&mut session);
                 prefs_dir::attach_script_data(&mut session);
+                // Create Font installs fonts into the font store the Craft apps share.
+                prefs_dir::attach_own_fonts(&mut session);
                 let mut app = VectorcraftApp::new(session, services);
                 load_prefs(&mut app, &settings);
                 app.titlebar_from_env = titlebar_from_env;
