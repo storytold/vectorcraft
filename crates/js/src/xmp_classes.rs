@@ -20,6 +20,7 @@
 //! `insertArrayItem` inserts before the last existing item when its index is `ARRAY_LAST_ITEM`.
 //! `insertArrayItem` and `setArrayItem` store `null` as an empty item value.
 //! Metadata edits charge fuel for size accounting.
+//! `getProperty` and `setProperty` convert a value to the value type they are given ([`values`]).
 //!
 //! `XMPFile` reads a file through the host functions `xmpOpen` and `xmpWrite` of `File` and
 //! `Folder` ([`crate::Realm::define_file_classes`]), so it reads and writes only where they may. A
@@ -58,6 +59,7 @@ mod aliases;
 mod date;
 mod iterate;
 mod nodes;
+mod values;
 
 /// The one library `ExternalObject` loads.
 const LIBRARY: &str = "lib:AdobeXMPScript"; // brand-ok: the library name scripts load
@@ -696,16 +698,12 @@ fn get_property(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResul
     let what = "XMPMeta.getProperty";
     let o = this_meta(i, &this, what)?;
     let t = target(i, o, args, 0, what)?;
-    let value_type = arg(args, 2);
-    if date::is_value_type(&value_type) {
-        let found = property_of(i, o, t, what)?;
-        return date::with_date(i, found, what);
+    let value_type = values::argument(i, &arg(args, 2), what)?;
+    let found = property_of(i, o, t, what)?;
+    match value_type {
+        Some(value_type) => values::typed(i, found, value_type, what),
+        None => Ok(found),
     }
-    if !matches!(value_type, Value::Undefined) {
-        let v = text(i, &value_type)?;
-        return Err(not_handled(i, what, &v));
-    }
-    property_of(i, o, t, what)
 }
 
 /// The `XMPProperty` of what `t` names, `undefined` when it is not there.
@@ -738,28 +736,18 @@ fn set_property(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResul
     let what = "XMPMeta.setProperty";
     let o = this_meta(i, &this, what)?;
     let t = target(i, o, args, 0, what)?;
-    // The reference's example leaves the options out and gives the value type in their place.
-    let (options, value_type) = match (arg(args, 3), arg(args, 4)) {
-        (v, Value::Undefined) if date::is_value_type(&v) => (Value::Undefined, v),
-        both => both,
-    };
+    let (options, value_type) = values::options_and_type(i, args, what)?;
     let options = flags(i, &options, what)?;
-    only(i, options, nodes::NEW_VALUE, what)?;
-    let dated = date::is_value_type(&value_type);
-    if dated {
-        only(i, options, 0, what)?;
-    } else if !matches!(value_type, Value::Undefined) {
-        let v = text(i, &value_type)?;
-        return Err(not_handled(i, what, &v));
-    }
+    // A value type is that of a simple value, which takes no options.
+    only(i, options, if value_type.is_some() { 0 } else { nodes::NEW_VALUE }, what)?;
     let value = arg(args, 2);
     if matches!(t.steps.as_slice(), [Step::Item(_)]) && !matches!(value, Value::Undefined | Value::Null) {
         // An array item that has a value is a simple one, which takes no options.
         only(i, options, 0, what)?;
     }
     // Text that is not given is "undefined" or "null" here, and empty in the other members.
-    let new = if dated {
-        New::Text(date::value_text(i, &value, what)?)
+    let new = if let Some(value_type) = value_type {
+        New::Text(values::value_text(i, &value, value_type, what)?)
     } else if options == 0 {
         New::Text(xml_text(i, &value, what)?)
     } else {
@@ -1685,8 +1673,10 @@ fn constants(i: &mut Interp) -> JsResult<ObjId> {
             let value = string(i, uri)?;
             constant(i, o, name, value)?;
         }
-        let date_type = string(i, date::VALUE_TYPE)?;
-        constant(i, o, "XMPDATE", date_type)?;
+        for (name, value_type, _) in values::TYPES {
+            let value = string(i, value_type)?;
+            constant(i, o, name, value)?;
+        }
         let numbers: [(&str, f64); 13] = [
             ("FILE_UNKNOWN", f64::from(FILE_UNKNOWN)),
             ("FILE_TEXT", f64::from(FILE_TEXT)),

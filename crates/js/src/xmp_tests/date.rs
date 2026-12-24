@@ -364,10 +364,6 @@ fn the_date_value_type_takes_a_date_or_the_text_of_one() {
     assert_eq!(text(src), "RangeError: XMPMeta.setProperty: soon is not a date in the ISO 8601 form XMP uses 2007");
     let options = error("m.setProperty(XMP, 'ModifyDate', new D(), XMPConst.PROP_IS_ARRAY, 'xmpdate')");
     assert_eq!(options, "RangeError: XMPMeta.setProperty: the value 0x200 is not available yet");
-    let other = error("m.setProperty(XMP, 'ModifyDate', '1', 0, 'integer')");
-    assert_eq!(other, "RangeError: XMPMeta.setProperty: the value integer is not available yet");
-    let other = error("m.getProperty(XMP, 'ModifyDate', 'integer')");
-    assert_eq!(other, "RangeError: XMPMeta.getProperty: the value integer is not available yet");
 }
 
 #[test]

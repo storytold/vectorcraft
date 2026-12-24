@@ -7,25 +7,16 @@
 //! asked for; and a number of the wrong type or with a fraction throws, while one outside the range
 //! of its field is set to the nearest end, as the reference says.
 
-use super::{accessor, arg, ids, method, not_simple, shown, slot, spend, string, text, wrong_object};
-use crate::heap::{Class, OBJECT_BYTES, ObjId, Object, Prop, key};
+use super::{accessor, arg, ids, method, shown, spend, string, wrong_object};
+use crate::heap::{Class, OBJECT_BYTES, ObjId, Object};
 use crate::interp::{Abrupt, ErrorType, Interp, JsResult};
 use crate::value::{Str, Value};
 use crate::xmp::date::{DateError, DateTime, Field, MAX_TEXT, Zone};
-
-/// The value of `XMPConst.XMPDATE`, which the reference's example for changing metadata passes as
-/// text.
-pub(super) const VALUE_TYPE: &str = "xmpdate";
 
 /// The bytes of a [`DateTime`], which its object holds beside itself.
 const DATE_BYTES: usize = std::mem::size_of::<DateTime>();
 
 const MS_PER_MINUTE: f64 = 60_000.0;
-
-/// Is `v` the value type `XMPConst.XMPDATE`?
-pub(super) fn is_value_type(v: &Value) -> bool {
-    matches!(v, Value::String(s) if s.len() == VALUE_TYPE.len() && s.to_rust_string() == VALUE_TYPE)
-}
 
 fn date_error(i: &mut Interp, what: &str, e: DateError) -> Abrupt {
     let why = match e {
@@ -89,24 +80,10 @@ fn new_date(i: &mut Interp, date: DateTime) -> JsResult<Value> {
     Ok(Value::Object(o))
 }
 
-/// Gives the `XMPProperty` `property` an `XMPDateTime` for its text. `undefined`, for a property that
-/// is not there, stays.
-pub(super) fn with_date(i: &mut Interp, property: Value, what: &str) -> JsResult<Value> {
-    let Some(o) = property.as_object() else { return Ok(property) };
-    i.rooted(std::slice::from_ref(&property), |i| {
-        let Value::String(s) = slot(i, o, "value")? else {
-            let path = slot(i, o, "path")?;
-            let path = text(i, &path)?;
-            return Err(not_simple(i, what, &path));
-        };
-        let date = parse(i, &s, what)?;
-        let value = new_date(i, date)?;
-        let Some(Prop::Data { flags, .. }) = i.get_own_property(o, &key("value"))? else {
-            return Err(Abrupt::Internal("an XMPProperty lost its value".into()));
-        };
-        i.define(o, key("value"), Prop::Data { value, flags })
-    })?;
-    Ok(property)
+/// The `XMPDateTime` `getProperty` gives for the text `s` with the value type `XMPDATE`.
+pub(super) fn read(i: &mut Interp, s: &Str, what: &str) -> JsResult<Value> {
+    let date = parse(i, s, what)?;
+    new_date(i, date)
 }
 
 // ---- XMPDateTime ----
