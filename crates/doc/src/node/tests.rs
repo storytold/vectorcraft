@@ -475,7 +475,34 @@ const KEEP_CORNERS: Scaling = Scaling {
     pattern_frame: None,
     keep_fit_when_flat: false,
     repeater_extent: false,
+    stroke_scale: None,
+    keep_box_angle: false,
 };
+
+#[test]
+fn a_stroke_scale_replaces_the_mean_scale_for_weights_and_dashes() {
+    let scaling = |strokes, stroke_scale| Scaling { strokes, stroke_scale, ..Scaling::default() };
+    let a = Affine::scale_non_uniform(2.0, 8.0);
+    assert_eq!(scaling(true, None).stroke_factor(a), Some(4.0));
+    assert_eq!(scaling(true, Some(3.0)).stroke_factor(a), Some(3.0));
+    assert_eq!(scaling(true, Some(1.0)).stroke_factor(a), None);
+    assert_eq!(scaling(false, Some(3.0)).stroke_factor(a), None);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mut n = Node::path(NodeId(1), square, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
+    for item in &mut n.appearance.items {
+        if let crate::AppearanceItem::Stroke(s) = item {
+            s.dash = Some(crate::Dash { pattern: vec![4.0, 1.0], offset: 1.0, align_corners: false });
+        }
+    }
+    n.transform(a, scaling(true, Some(3.0)));
+    assert_eq!(n.geometric_bounds(), Some(Rect::new(0.0, 0.0, 20.0, 80.0)));
+    let dash = n.appearance.items.iter().find_map(|i| match i {
+        crate::AppearanceItem::Stroke(s) => s.dash.clone(),
+        crate::AppearanceItem::Fill(_) => None,
+    });
+    assert_eq!(n.appearance.stroke_width(), 6.0);
+    assert_eq!(dash, Some(crate::Dash { pattern: vec![12.0, 3.0], offset: 3.0, align_corners: false }));
+}
 
 #[test]
 fn uneven_scales_keep_live_corners_circular() {
@@ -587,6 +614,7 @@ fn a_scale_left_in_the_transform_folds_into_the_size() {
     assert_eq!(live_of(&n).3, legacy, "folded() leaves the shape alone");
     let LiveShape::Rectangle { w, h, radii, xf, .. } = &folded else { panic!("not a rectangle") };
     // Drawn 200 × 80 with 80 × 20 corners; folded, the corners are circles of the mean radius.
+    // test-lint: allow all-unguarded a rectangle has [f64; 4] radii
     assert!(near(*w, 200.0) && near(*h, 80.0) && radii.iter().all(|r| near(*r, 40.0)), "{w} × {h} r {radii:?}");
     assert!(near_xf(*xf, Affine::translate((5.0, 5.0))));
     let (a, b) = (folded.to_path().bounds().unwrap(), live.to_path().bounds().unwrap());
@@ -1767,6 +1795,61 @@ fn clipping_marks_can_be_set_and_cleared_on_different_node_kinds() {
     assert!(!q.is_clipping_path() && q.extras_box().is_none());
 }
 
+/// A 4 pt square at `x`.
+fn clip_square(id: u64, x: f64) -> Arc<Node> {
+    Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 4.0)), Appearance::default_art()))
+}
+
+/// A blend of two squares with two steps.
+fn clip_blend(id: u64, x: f64) -> Arc<Node> {
+    let spec = BlendSpec { spacing: crate::BlendSpacing::Steps(2), ..Default::default() };
+    Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: vec![clip_square(id + 1, x), clip_square(id + 2, x + 20.0)], spec: Box::new(spec) }))
+}
+
+fn clip_group(id: u64, children: Vec<Arc<Node>>) -> Arc<Node> {
+    Arc::new(Node::new(NodeId(id), NodeKind::Group { children, clip: true }))
+}
+
+fn hidden_copy(n: &Node) -> Arc<Node> {
+    Arc::new(Node { visible: false, ..n.clone() })
+}
+
+/// The live art in a blend or repeat that clips takes from the object limit only where it adds to
+/// the region.
+#[test]
+fn a_live_clipping_path_evaluates_only_the_live_art_it_clips_by() {
+    use crate::live::{expand_deep, expanded_group, generation_refusals, with_generation_budget};
+
+    let skipped = [
+        ("a hidden member", hidden_copy(&clip_blend(10, 0.0))),
+        ("a member of a hidden group", hidden_copy(&Node::group(NodeId(13), vec![clip_blend(10, 0.0)]))),
+        ("art that a nested clip group clips", clip_group(13, vec![clip_square(14, 60.0), clip_blend(10, 0.0)])),
+    ];
+    let shown = clip_blend(20, 100.0);
+    let needed = expanded_group(&shown, None).count();
+    for (what, skipped) in skipped {
+        let source = Arc::new(Node::group(NodeId(2), vec![skipped, shown.clone()]));
+        let blend = NodeKind::Blend { children: vec![source.clone()], spec: Default::default() };
+        let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![source], 2.0, 2.0));
+        for (kind, copies) in [(blend, 1), (repeat, 9)] {
+            let clip = Node::new(NodeId(1), kind);
+            let region = clip.clip_shapes(None);
+            assert!(!region.is_empty(), "{what}");
+            assert_eq!(region, expand_deep(&clip, None).clip_shapes(None), "{what}, {copies} copies");
+
+            // Room for the object's own copies and for the shown blend in each of them.
+            let room = expanded_group(&clip, None).count() + copies * needed;
+            let refusals = generation_refusals();
+            assert_eq!(with_generation_budget(room, || clip.clip_shapes(None)), region, "{what}, {copies} copies");
+            assert_eq!(generation_refusals(), refusals, "{what}, {copies} copies");
+
+            let short = with_generation_budget(room - 1, || clip.clip_shapes(None));
+            assert!(short.len() < region.len(), "{what}, {copies} copies");
+            assert_ne!(generation_refusals(), refusals, "a blend that adds to the region and does not fit is reported");
+        }
+    }
+}
+
 /// `depth` Smooth Color blends, each one the first key of the blend around it. `wrap` makes the key
 /// from the blend inside it.
 fn nested_smooth_blends(depth: u64, wrap: fn(Node) -> Node) -> Node {
@@ -1819,6 +1902,122 @@ fn nested_plate_source_keys_are_transformed_once() {
             assert_eq!(transformed(&mut plate), 2 * nodes - 1, "{key} as the key, {depth} deep, transformed again");
         }
     }
+}
+
+/// An envelope that clips bends no live art of hidden members, of what a nested clip group clips or
+/// of opacity masks, and clips to the same region.
+#[test]
+fn a_clipping_envelope_bends_only_the_live_art_it_clips_by() {
+    use crate::live::{expand_deep, expanded_group, with_placement_work};
+
+    let mut masked = (*clip_square(5, 0.0)).clone();
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new((*clip_blend(10, 0.0)).clone(), true)));
+    let hidden_clip = hidden_copy(&Node::group(NodeId(13), vec![hidden_copy(&clip_blend(10, 0.0)), clip_square(5, 8.0)]));
+    // A visible template layer adds its members' shapes to the region.
+    let mut template = Node::layer(NodeId(15), "Template", LayerColor::Preset(0));
+    let NodeKind::Layer { children, template: marked, .. } = &mut template.kind else { panic!("expected a layer") };
+    (*children, *marked) = (vec![clip_group(16, vec![clip_blend(20, 0.0), clip_blend(10, 0.0)])], true);
+    let contents = [
+        ("a hidden member", vec![hidden_copy(&clip_blend(10, 0.0)), clip_square(5, 8.0)]),
+        ("art that a nested clip group clips", vec![clip_group(13, vec![clip_square(5, 8.0), clip_blend(10, 0.0)])]),
+        ("an opacity mask", vec![Arc::new(masked)]),
+        ("a hidden member of a hidden clipping path", vec![clip_group(14, vec![hidden_clip])]),
+        ("a nested clip group in a template layer", vec![Arc::new(template)]),
+    ];
+    for (what, content) in contents {
+        let clip = Node::new(
+            NodeId(1),
+            NodeKind::Envelope {
+                content,
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        let region = clip.clip_shapes(None);
+        assert!(!region.is_empty(), "{what}");
+        assert_eq!(region, expand_deep(&clip, None).clip_shapes(None), "{what}");
+
+        // The region pays once for each object, so evaluating all of the art spends `all` or more.
+        let all = expanded_group(&clip, None).count_with_masks();
+        let mut left = 100_000;
+        assert_eq!(with_placement_work(&mut left, || (clip.clip_shapes(None), 0)), Some((region, 0)), "{what}");
+        let used = 100_000 - left;
+        assert!(used < all, "{what}: {used} of {all}");
+    }
+}
+
+/// An opacity mask on a blend inside a clipping envelope adds no placement work or clipping geometry.
+#[test]
+fn a_clipping_envelope_spends_no_work_on_its_blends_own_mask() {
+    use crate::live::with_placement_work;
+
+    let blend = clip_blend(20, 100.0);
+    let mask = Node::group(NodeId(30), (0..256).map(|i| clip_square(31 + i, i as f64)).collect());
+    let masked = Arc::new((*blend).clone().with_mask(Some(Box::new(OpacityMask::new(mask, true)))));
+    let evaluate = |blend| {
+        let clip = Node::new(
+            NodeId(1),
+            NodeKind::Envelope {
+                content: vec![blend],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        let mut left = 100_000;
+        let (region, _) = with_placement_work(&mut left, || (clip.clip_shapes(None), 0)).unwrap();
+        (region, 100_000 - left)
+    };
+    let (region, spent) = evaluate(blend);
+    assert!(!region.is_empty());
+    assert_eq!(evaluate(masked), (region, spent));
+}
+
+/// The placement budget pays once for each object a clipping blend makes.
+#[test]
+fn a_clipping_blend_spends_its_expanded_object_count() {
+    use crate::live::{expanded_group, with_placement_work};
+
+    let blend = clip_blend(20, 100.0);
+    let region = blend.clip_shapes(None);
+    assert!(!region.is_empty());
+    let mut left = expanded_group(&blend, None).count_with_masks();
+    assert_eq!(with_placement_work(&mut left, || (blend.clip_shapes(None), 0)), Some((region, 0)));
+    assert_eq!(left, 0);
+}
+
+/// A hidden clipping path supplies its region, also when it is live or in a live object.
+#[test]
+fn a_hidden_live_clipping_path_keeps_its_region() {
+    let shown = clip_blend(20, 100.0);
+    let region = shown.clip_shapes(None);
+    assert_eq!(region.len(), 4, "two keys and two steps");
+    assert_eq!(hidden_copy(&shown).clip_shapes(None), region);
+
+    let nested = clip_group(3, vec![hidden_copy(&shown), clip_square(4, 0.0)]);
+    let clip = Node::new(NodeId(1), NodeKind::Blend { children: vec![nested], spec: Default::default() });
+    assert_eq!(clip.clip_shapes(None), region);
+}
+
+/// A distorted image in a blend that clips gives the shape its corners make, without the pieces
+/// its pixels are cut into.
+#[test]
+fn a_distorted_image_in_a_live_clipping_path_clips_by_its_corners() {
+    use crate::live::{expanded_group, with_generation_budget};
+
+    let pixels =
+        ImageObject { key: "k".into(), width: 100, height: 100, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let mut image = Node::new(NodeId(2), NodeKind::Image(Box::new(pixels)));
+    image.set_image_corners([(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+    assert!(image.is_distorted_image());
+    let clip = Node::new(NodeId(1), NodeKind::Blend { children: vec![Arc::new(image.clone())], spec: Default::default() });
+    let room = expanded_group(&clip, None).count();
+    assert_eq!(with_generation_budget(room, || clip.clip_shapes(None)), image.clip_shapes(None));
 }
 
 /// The blends of a transformed plate count their steps from the composite's keys under the same

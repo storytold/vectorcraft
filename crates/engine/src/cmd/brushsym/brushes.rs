@@ -103,18 +103,30 @@ pub(super) fn brush_apply(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn brush_remove(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
-    s.edit("Remove Brush Stroke", |d, _| {
+    crate::cmd::colorcmds::edit_if_changed(s, "Remove Brush Stroke", |before, d| {
+        let current = brush::current(before);
+        let (mut removed, mut removed_current) = (false, false);
         for id in &ids {
             if let Some(n) = d.node_mut(*id) {
                 for it in &mut n.appearance.items {
-                    if let AppearanceItem::Stroke(st) = it {
+                    // A stroke without a brush keeps how its width profile applies to a brush.
+                    if let AppearanceItem::Stroke(st) = it
+                        && st.brush.is_some()
+                    {
+                        removed = true;
+                        removed_current |= st.brush == current;
                         st.brush = None;
                         st.clear_brush_options();
                     }
                 }
             }
         }
-        Ok(())
+        // Applying a brush also made it current, and nothing else in the UI clears it, so without
+        // this every later Paintbrush stroke keeps the brush the user just removed (#8552).
+        if removed_current {
+            d.unknown.remove(brush::CURRENT_KEY);
+        }
+        Ok(((), removed))
     })?;
     Ok(json!({ "ids": ids_json(&ids) }))
 }
@@ -1077,7 +1089,10 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     // Keep the omitted rows in the library lookup so a recognized silent brush can still be removed.
     let Some(mut group) = brush::expand_along(d, n, paths.map(AsRef::as_ref).chain(std::iter::once(&area))) else { return Ok(None) };
     if let Some(base) = group.children_mut().and_then(|children| children.first_mut()).filter(|base| base.is_compound_shape()) {
-        Arc::make_mut(base).appearance.effects.retain(|effect| effects::is_geometry(&effect.id) || effects::is_pathfinder(&effect.id));
+        let base = Arc::make_mut(base);
+        // Its raster effects go to the replacement below; its Transform effects stay in their places.
+        effects::pin_transforms(base);
+        base.appearance.effects.retain(|effect| effects::is_geometry(&effect.id) || effects::is_pathfinder(&effect.id));
     }
     // The effects left by evaluation act on the composite, so they follow the whole replacement.
     group.appearance.effects = evaluated.appearance.effects.clone();

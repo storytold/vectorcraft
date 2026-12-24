@@ -133,14 +133,16 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     if !has_fx(n) {
         return None;
     }
-    let at = effects::rasterize_stage(&n.appearance.effects)?;
+    let at = effects::rasterize_stage(&n.appearance.effects, n.id.0)?;
     let mut stage = n.clone();
     stage.appearance.effects = effects::staged_effects(&n.appearance.effects, &at);
     if has_object_fx(&stage) {
         return None;
     }
-    let g = effected_path(doc, &stage, &node_bezpath(n)?);
-    let maps = effects::stage_maps(&n.appearance.effects, &at, &craft_geom::PathData::from_bezpath(&g))?;
+    let (g, carry) = effected_path_carrying(doc, &stage, &node_bezpath(n)?);
+    let mut ran = n.appearance.effects.clone();
+    carry.hide_skipped(&mut ran);
+    let maps = effects::stage_maps(&ran, &at, &craft_geom::PathData::from_bezpath(&g), n.id.0)?;
     Some((stage, maps))
 }
 
@@ -164,10 +166,10 @@ pub(super) fn item_effects(item: &AppearanceItem) -> &[Effect] {
     }
 }
 
-/// The effects of `item`, a fill or stroke of `n`, that its raster effects are drawn from: each
-/// one following `n`'s Transform effects as well ([`effects::item_effects_in`]).
-pub(super) fn item_raster<'a>(n: &Node, item: &'a AppearanceItem) -> std::borrow::Cow<'a, [Effect]> {
-    effects::item_effects_in(&n.appearance.effects, item_effects(item))
+/// The raster effects of `item`, a fill or stroke of `n`, as they are drawn: each one following its
+/// own Transform effects and `n`'s ([`effects::item_effects_in`]).
+pub(super) fn item_raster(n: &Node, item: &AppearanceItem) -> Vec<effects::RasterFx> {
+    effects::raster_effects_of(&effects::item_effects_in(&n.appearance.effects, item_effects(item), n.id.0), n.id.0)
 }
 
 /// Visual bounds including geometry effects, stroke outsets and shadows/glows (symbol instances
@@ -203,6 +205,7 @@ pub(super) fn visual_path_bounds(
 ) -> Option<Rect> {
     let ctx = GeomContext { doc: Some(symbols.document()), ..GeomContext::of(n) };
     let (g, carry) = effected_path_carrying(symbols.document(), n, bp);
+    let ctx = ctx.after(&carry);
     // The raster effects reach as far as they are drawn: following only the Transform effects
     // that moved the art ([`effects::Carry::hide_skipped`]).
     let mut ran = std::borrow::Cow::Borrowed(n);
@@ -268,6 +271,7 @@ fn ran<'a>(doc: &Document, n: &'a Node) -> std::borrow::Cow<'a, Node> {
     let Some(bp) = node_bezpath(n) else { return out };
     let ctx = GeomContext { doc: Some(doc), ..GeomContext::of(n) };
     let (g, carry) = apply_carrying(&n.appearance.effects, &bp, &ctx);
+    let ctx = ctx.after(&carry);
     if carry.skipped() {
         carry.hide_skipped(&mut out.to_mut().appearance.effects);
     }
@@ -290,7 +294,7 @@ fn ran<'a>(doc: &Document, n: &'a Node) -> std::borrow::Cow<'a, Node> {
 /// strokes and then `n`'s own paint past it.
 fn with_raster_reach(symbols: &SymbolBoxes, n: &Node, r: Rect) -> Rect {
     let r = n.appearance.items.iter().filter(|i| paints(i)).map(|i| spread(symbols, &item_raster(n, i), r)).fold(r, |acc, b| acc.union(b));
-    let o = outset(symbols, &n.appearance.effects, r);
+    let o = outset(symbols, &effects::raster_effects_of(&n.appearance.effects, n.id.0), r);
     r.inflate(o, o)
 }
 
@@ -424,10 +428,10 @@ fn item_bounds(doc: &Document, n: &Node, item: &AppearanceItem) -> Option<Rect> 
     {
         return None;
     }
-    let g = effected_path(doc, n, &node_bezpath(n)?);
+    let (g, carry) = effected_path_carrying(doc, n, &node_bezpath(n)?);
     let fx = item_effects(item);
     if effects::has_geometry(fx) {
-        let ig = apply(fx, &g, &GeomContext { doc: Some(doc), ..GeomContext::of(n) }.item(item));
+        let ig = apply(fx, &g, &GeomContext { doc: Some(doc), ..GeomContext::of(n) }.after(&carry).item(item));
         let o = if let AppearanceItem::Stroke(s) = item { s.reach() } else { 0.0 };
         return drawn_box(&ig, item_dots(item)).map(|b| b.inflate(o, o));
     }
@@ -456,9 +460,9 @@ fn item_dots(item: &AppearanceItem) -> bool {
 
 /// `b` grown by how far raster effects `fx` paint past it, each spreading what the ones before it
 /// paint (Rasterize at the document's raster effects resolution where it takes it).
-fn spread(symbols: &SymbolBoxes, fx: &[Effect], b: Rect) -> Rect {
+fn spread(symbols: &SymbolBoxes, fx: &[effects::RasterFx], b: Rect) -> Rect {
     let ppi = doc_raster_ppi(symbols.document());
-    effects::raster_effects(fx).iter().fold(b, |r, e| e.at_document_ppi(ppi).spread(r, 72.0 / ppi))
+    fx.iter().fold(b, |r, e| e.at_document_ppi(ppi).spread(r, 72.0 / ppi))
 }
 
 /// [`drawn_bounds`] before the raster effects of `n`'s fills and strokes: its art, and the art of
@@ -539,7 +543,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
             }
         }
         _ if has_fx(n) => {
-            let g = effected_path(symbols.document(), n, &node_bezpath(n)?);
+            let (g, carry) = effected_path_carrying(symbols.document(), n, &node_bezpath(n)?);
             // The path as the fills and strokes without geometry effects of their own paint it
             // (as every fill and stroke would when none paints).
             let mut plain = n.appearance.clone();
@@ -547,7 +551,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
             let on_path = !n.appearance.items.iter().any(paints) || plain.items.iter().any(paints);
             let dots = plain.painted_strokes().any(dotted);
             let mut r = on_path.then(|| drawn_box(&g, dots)).flatten().map(|b| plain.stroked_bounds(b, || g.clone()));
-            let ctx = GeomContext { doc: Some(symbols.document()), ..GeomContext::of(n) };
+            let ctx = GeomContext { doc: Some(symbols.document()), ..GeomContext::of(n) }.after(&carry);
             for item in n.appearance.items.iter().filter(|i| paints(i) && effects::has_geometry(item_effects(i))) {
                 let ig = apply(item_effects(item), &g, &ctx.item(item));
                 let o = if let AppearanceItem::Stroke(s) = item { s.reach() } else { 0.0 };
@@ -661,7 +665,7 @@ pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     }
     let ran = ran(symbols.document(), n);
     let b = drawn_bounds_ran(symbols, n, Some(&ran))?;
-    Some(spread(symbols, &ran.appearance.effects, b))
+    Some(spread(symbols, &effects::raster_effects_of(&ran.appearance.effects, n.id.0), b))
 }
 
 /// The outline the renderer clips `n`'s Feather, Inner Glow and Rasterize with Create Clipping
@@ -760,7 +764,7 @@ fn push_outline(path: Option<BezPath>, left: &mut usize, out: &mut Vec<BezPath>)
 
 /// How far raster effects `fx` paint beyond `b`, each spreading what the ones before it paint
 /// ([`spread`]).
-fn outset(symbols: &SymbolBoxes, fx: &[Effect], b: Rect) -> f64 {
+fn outset(symbols: &SymbolBoxes, fx: &[effects::RasterFx], b: Rect) -> f64 {
     let s = spread(symbols, fx, b);
     [b.x0 - s.x0, b.y0 - s.y0, s.x1 - b.x1, s.y1 - b.y1].into_iter().fold(0.0, f64::max)
 }
@@ -1273,6 +1277,8 @@ pub(crate) fn three_d_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Re
         }
     }
     let mut art = art.clone();
+    // The Transform effects left keep the reference points they have with the raster effects.
+    effects::pin_transforms(&mut art);
     art.appearance.effects.retain(|e| effects::is_geometry(&e.id));
     let art = effects::evaluate_container(Some(symbols.document()), &art).unwrap_or(art);
     pieces(symbols, &art)
@@ -1282,7 +1288,7 @@ pub(crate) fn three_d_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Re
 /// around its whole art ([`effects::outer_effects`]), as the copies of a Transform effect that carry
 /// the ones listed before it are measured in `b`.
 pub(crate) fn with_own_raster_reach(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
-    let o = outset(symbols, effects::outer_effects(n), b);
+    let o = outset(symbols, &effects::raster_effects_of(effects::outer_effects(n), n.id.0), b);
     b.inflate(o, o)
 }
 

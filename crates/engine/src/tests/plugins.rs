@@ -779,8 +779,8 @@ fn outlining_projected_type_refuses_failed_object_plugins() {
 
 /// A fill's Drop Shadow before a painted effect that returns two fills, and a 200% Transform effect
 /// after it: the shadow of each returned fill follows the Transform effect. The square the effect
-/// returns spans 30 to 70 pt once scaled, so both half-opaque shadows, 20 pt to the right, cover
-/// 85 pt as they cover 75 pt.
+/// returns spans 25 to 65 pt once scaled about the center of the square with its shadow, so both
+/// half-opaque shadows, 20 pt to the right, cover 80 pt as they cover 70 pt.
 #[test]
 fn a_shadow_on_each_fill_a_painted_effect_returns_follows_the_transform_after_it() {
     let mut s = session();
@@ -796,7 +796,7 @@ fn a_shadow_on_each_fill_a_painted_effect_returns_follows_the_transform_after_it
         run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": effect, "params": params, "item": fill}));
     }
     let img = drawn(&s);
-    let (near, far) = (img.pixel(75, 50), img.pixel(85, 50));
+    let (near, far) = (img.pixel(70, 50), img.pixel(80, 50));
     assert_ne!(near, WHITE, "the shadows reach past the square");
     assert_eq!(far, near, "both shadows at 20 pt");
 }
@@ -977,7 +977,7 @@ fn a_piece_s_own_stroke_counts_in_the_bounds_of_what_is_drawn() {
     assert!(bounds(&s, id).x1 >= 50.0, "{:?}", bounds(&s, id));
 
     let blurred = rect(&mut s, -300.0, "#ff0000");
-    run(&mut s, "paint.setStroke", json!({"ids": [blurred.0], "color": "#0000ff", "width": 1}));
+    run(&mut s, "paint.setStroke", json!({"ids": [blurred.0], "color": "#0000ff"}));
     let stroke = node(&s, blurred).appearance.items.iter().position(|i| !i.is_fill()).unwrap();
     run(&mut s, "effect.apply", json!({"ids": [blurred.0], "effect": "plugin.test.engine.widestroke", "item": stroke}));
     run(&mut s, "effect.apply", json!({"ids": [blurred.0], "effect": "blur.gaussian", "params": {"radius": 10}, "item": stroke}));
@@ -3038,9 +3038,7 @@ fn a_store_attached_with_background_loads_returns_before_its_plugins_load() {
     s.load_plugins_in_background(true);
     s.attach_plugin_store(folder.0.clone());
     let returned_while_loading = !held.gave_up();
-    while !held.entered() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the module's load to start", || held.entered());
     assert!(returned_while_loading, "attaching the store waited for the module to load");
     assert!(vectorcraft_plugins::registry::get(id).is_none(), "nothing installs before its load is done");
     assert!(s.poll_plugin_loads(), "still loading");
@@ -3317,9 +3315,7 @@ fn a_folder_queued_behind_the_stored_plugins_replaces_one_with_its_id() {
     let mut s = session();
     s.load_plugins_in_background(true);
     s.attach_plugin_store(store.0.clone());
-    while !held.entered() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the module's load to start", || held.entered());
     s.prefs.plugins_folder = folder.0.display().to_string();
     crate::cmd::plugin::sync_prefs(&mut s);
     held.release();
@@ -3342,9 +3338,7 @@ fn a_query_runs_while_the_plugins_load() {
     run(&mut s, "file.new", json!({}));
     s.load_plugins_in_background(true);
     s.attach_plugin_store(folder.0.clone());
-    while !held.entered() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the module's load to start", || held.entered());
     run(&mut s, "document.info", json!({}));
     let waited = held.gave_up() || !s.plugins_loading();
     held.release();
@@ -3363,15 +3357,11 @@ fn stored_plugins_load_without_holding_the_plugin_changes_lock() {
     let mut s = session();
     s.load_plugins_in_background(true);
     s.attach_plugin_store(folder.0.clone());
-    while !held.entered() && !held.gave_up() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the module's load to start", || held.entered() || held.gave_up());
     // A load run on this thread isn't held, so a free lock then shows nothing.
     assert!(!held.gave_up(), "the module loaded on the test's thread");
     // Other tests take the lock for a moment; the held load holding it would hold it until it is let go.
-    while !crate::cmd::plugin::plugin_changes_free() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the plug-in changes lock while a module loads", crate::cmd::plugin::plugin_changes_free);
     held.release();
     s.finish_plugin_loads();
     assert!(vectorcraft_plugins::registry::remove(id));
@@ -3396,10 +3386,10 @@ fn canceled_loads_forget_the_grants_of_what_they_installed() {
     let mut s = session();
     s.load_plugins_in_background(true);
     s.attach_plugin_store(folder.0.clone());
-    while vectorcraft_plugins::registry::get(first).is_none() && !held.gave_up() {
+    vectorcraft_testkit::wait_until("the first module to install", || {
         s.poll_plugin_loads();
-        std::thread::yield_now();
-    }
+        vectorcraft_plugins::registry::get(first).is_some() || held.gave_up()
+    });
     assert!(vectorcraft_plugins::registry::get(first).is_some(), "the first module installed while the second loads");
     assert!(s.plugins_loading(), "the second module is still loading");
     // Canceling waits for a running load until its deadline; the second module, let go, loads
@@ -3434,10 +3424,10 @@ fn a_stored_module_without_permissions_ends_its_grant_when_it_installs() {
     let mut s = session();
     s.load_plugins_in_background(true);
     s.attach_plugin_store(folder.0.clone());
-    while vectorcraft_plugins::registry::get(first).is_none() && !held.gave_up() {
+    vectorcraft_testkit::wait_until("the first module to install", || {
         s.poll_plugin_loads();
-        std::thread::yield_now();
-    }
+        vectorcraft_plugins::registry::get(first).is_some() || held.gave_up()
+    });
     assert!(vectorcraft_plugins::registry::get(first).is_some(), "the first module installed while the second loads");
     assert!(s.plugins_loading(), "the second module is still loading");
     let listed: Vec<Value> = std::fs::read(&grants).map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
@@ -3471,10 +3461,10 @@ fn a_grant_given_elsewhere_since_the_load_removed_one_is_kept() {
     let mut s = session();
     s.load_plugins_in_background(true);
     s.attach_plugin_store(folder.0.clone());
-    while vectorcraft_plugins::registry::get(id).is_none() && !held.gave_up() {
+    vectorcraft_testkit::wait_until("the first module to install", || {
         s.poll_plugin_loads();
-        std::thread::yield_now();
-    }
+        vectorcraft_plugins::registry::get(id).is_some() || held.gave_up()
+    });
     // Another process grants the id for another module while the later file loads.
     let other = asking(id, r#"["doc.read"]"#, &json!({"objects": [{"path": triangle()}]}));
     std::fs::write(&grants, entry(sha256_hex(&other))).unwrap();

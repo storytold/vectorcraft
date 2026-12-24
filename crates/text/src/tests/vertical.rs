@@ -114,6 +114,7 @@ fn area_type_starts_at_the_right_edge_and_wraps_to_the_left() {
     let mut distinct = cols.clone();
     distinct.dedup();
     assert!(distinct.len() >= 2 && distinct.windows(2).all(|w| w[1] < w[0]), "columns right to left: {distinct:?}");
+    assert_eq!(l.glyphs.len(), 12);
     assert!(l.glyphs.iter().all(|g| g.outline.bounding_box().y1 <= 105.0 + 1e-6), "inside the frame");
 }
 
@@ -279,6 +280,7 @@ fn on_a_vertical_path_letters_keep_the_horizontal_path_pose() {
             let h = layout(FontDb::global(), &vertical);
             for i in 0..3 {
                 let (a, b) = (v.glyphs[i].xf.as_coeffs(), h.glyphs[i].xf.as_coeffs());
+                // test-lint: allow all-unguarded the first 4 of the 6 coefficients of an affine transform
                 assert!(a.iter().zip(b).take(4).all(|(a, b)| (a - b).abs() < 1e-9), "{effect:?} {to:?} glyph {i}: {a:?} against {b:?}");
             }
             let tangent = Vec2::new(to.0, to.1) / Vec2::new(to.0, to.1).hypot();
@@ -528,6 +530,7 @@ fn two_digits_stand_across_the_column_and_longer_numbers_lie_on_their_side() {
     let (before, after) = (ink(&l, 0), ink(&l, 3));
     assert!(after.center().y - before.center().y < 45.0, "the block takes one em (20 pt) of the column");
     let year: Vec<Rect> = (4..8).map(|i| ink(&l, i)).collect();
+    // test-lint: allow all-unguarded year holds the 4 digits 4..8
     assert!(year.windows(2).all(|w| w[1].center().y > w[0].center().y + 5.0), "2026 runs down the column on its side");
 }
 
@@ -620,6 +623,7 @@ fn numbers_keep_their_own_cells_down_the_column() {
         let after = first + digits;
         let g = &l.glyphs[first];
         assert!((g.advance - 20.0).abs() < 1e-9, "{block}: {g:?}");
+        // test-lint: allow all-unguarded each block above has 2 or 3 digits
         assert!(l.glyphs[first + 1..after].iter().all(|d| d.advance == 0.0), "{block}");
         assert!((l.glyphs[after].origin.y - (g.origin.y + 20.0)).abs() < 1e-9, "{block}: the next character follows the block's em");
         let inks = (first..after).map(|i| ink(&l, i)).reduce(|a, b| a.union(b)).unwrap();
@@ -895,6 +899,7 @@ fn baseline_shift_moves_an_upright_glyph_across_the_column() {
         let unrotated = at(3, 0.0, 10.0);
         let u = unrotated.glyphs.iter().find(|g| g.byte == 3).unwrap();
         let (a, b) = ((s.xf * s.unturned).as_coeffs(), u.xf.as_coeffs());
+        // test-lint: allow all-unguarded an affine transform has 6 coefficients
         assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "{rotation}°: {a:?} vs {b:?}");
     }
 }
@@ -2086,6 +2091,7 @@ fn proportional_metrics_set_upright_glyphs_on_their_proportional_heights() {
     }
     let text = "「あ」、ッ漢。";
     let off = lay(text, "Shippori Mincho", false, Mojikumi::None);
+    assert_eq!(off.glyphs.len(), 7);
     assert!(off.glyphs.iter().all(|g| (g.advance - 20.0).abs() < 0.01), "off: an em each, as before: {:?}", adv(&off));
     let on = lay(text, "Shippori Mincho", true, Mojikumi::None);
     assert!(on.glyphs[0].advance < 12.0 && on.glyphs[4].advance < 16.0, "「 and ッ shorter: {:?}", adv(&on));
@@ -2174,4 +2180,27 @@ fn vertical_optical_to_auto_keeps_the_fonts_pair() {
     assert_eq!(expected.len(), 2);
     assert_ne!(expected, positions(&unkerned), "the font's A-V pair changes vertical positions");
     assert_eq!(positions(&mixed), expected, "vertical Optical keeps the A-V font pair across the style boundary");
+}
+
+/// #14335: Scale Text Attributes keeps the look of vertical type. An uneven stretch, which changes the
+/// height of the letters on their side and the width of the upright marks, stays on the object: it
+/// used to go into the Horizontal Scale, which stretched the letters the other way.
+#[test]
+fn scale_text_attributes_keeps_a_stretch_on_vertical_type() {
+    let on_page = |t: &TextObject| {
+        let l = layout(FontDb::global(), t);
+        assert!(l.glyphs.iter().any(|g| g.upright) && l.glyphs.iter().any(|g| !g.upright), "letters on their side and upright marks");
+        l.glyphs.iter().map(|g| (t.xf * g.outline.clone()).bounding_box()).collect::<Vec<_>>()
+    };
+    for (sx, sy, left) in [(3.0, 2.0, 1.5), (2.0, 3.0, 2.0 / 3.0), (-1.5, 1.5, 1.0)] {
+        let mut t = vertical("Wave\n§§ To");
+        t.xf = Affine::translate((40.0, 60.0)) * Affine::rotate(0.4) * Affine::scale_non_uniform(sx, sy);
+        let before = on_page(&t);
+        assert_eq!(t.try_scale_text_attributes(), Ok(true));
+        for (b, a) in before.iter().zip(on_page(&t)) {
+            assert!([b.x0 - a.x0, b.y0 - a.y0, b.x1 - a.x1, b.y1 - a.y1].iter().all(|d| d.abs() < 1e-6), "{sx} x {sy}: {b:?} became {a:?}");
+        }
+        assert!((t.runs[0].style.size - 20.0 * sy).abs() < 1e-9, "the even part goes into the size");
+        assert!((t.style_scale().unwrap().horizontal - left).abs() < 1e-9);
+    }
 }
