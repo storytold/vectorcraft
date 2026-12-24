@@ -1879,6 +1879,14 @@ pub(crate) fn nested_reaches(total: u64, made: bool) -> bool {
     fits
 }
 
+/// Put [`NESTED_NODES`] back to `count`, which [`nested_count`] gave for an instance whose art is then
+/// not made.
+pub(crate) fn nested_back_to(count: Option<u64>) {
+    if let Some(count) = count {
+        NESTED_NODES.set(count);
+    }
+}
+
 /// Run `f` without counting the art it makes in [`NESTED_NODES`], for art that a limit of its own counts.
 pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
     let counting = COUNTING.replace(false);

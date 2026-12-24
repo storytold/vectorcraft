@@ -1765,7 +1765,8 @@ fn instances_drawn_inside_the_art_of_others_count_toward_the_exports_limit() {
 
 /// An instance inside the art of another whose art either limit refuses before it is made takes nothing
 /// from the other limit: one the group's total has no room for leaves the export's count as it was, and
-/// one the export has no room for leaves the group's total to the next instance.
+/// one the export has no room for leaves the group's total to the next instance. One whose mask is not
+/// drawn, with no more members to visit, leaves both as they were.
 #[test]
 fn an_instance_that_one_limit_refuses_takes_nothing_from_the_other() {
     let mut d = Document::new(400.0, 400.0);
@@ -1776,21 +1777,32 @@ fn an_instance_that_one_limit_refuses_takes_nothing_from_the_other() {
     let made = crate::reshape::own_effects_art(Some(&d), &inner).unwrap().count_with_masks() as u64;
     let room = made.max(nodes);
     assert!(2 * nodes > room, "{nodes} and {made} objects: not enough room for two");
-    // Is `inner` drawn as a member, inside the art of another symbol, with `spent` nested objects counted?
-    let drawn = |spent: u64| {
+    // Is `n` drawn as a member, inside the art of another symbol, with `spent` nested objects counted?
+    let drawn_member = |n: &Node, spent: u64| {
         NESTED_NODES.set(spent);
         NESTED_DROPPED.set(0);
         let counting = COUNTING.replace(true);
-        let mut group = Node::group(NodeId(950), vec![Arc::new(inner.clone())]);
+        let mut group = Node::group(NodeId(950), vec![Arc::new(n.clone())]);
         crate::group::in_symbols(&["Outer".to_string()], || crate::group::members_as_drawn(Some(&d), &mut group));
         COUNTING.set(counting);
         (baked(find(&group, 802)), NESTED_NODES.replace(0))
     };
+    let drawn = |spent: u64| drawn_member(&inner, spent);
     assert_eq!(crate::group::with_placed_room(nodes - 1, || drawn(5)), (false, 5), "no room in the group");
     let max = crate::SYMBOL_ART_MAX_NODES;
     let (refused, next) = crate::group::with_placed_room(room, || (drawn(max), drawn(0)));
     assert_eq!(refused, (false, max), "no room in the export");
     assert!(next.0 && next.1 >= nodes, "the next instance has its room: {next:?}");
+    let mut shade = Node::path(NodeId(805), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    shade.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+    let mut masked = inner.clone();
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { linked: true, ..vectorcraft_doc::OpacityMask::new(shade, true) }));
+    let (refused, next) = crate::group::with_placed_room(room, || {
+        // The one visit left is for the instance itself.
+        (crate::group::with_members_left(1, || drawn_member(&masked, 5)), drawn(0))
+    });
+    assert_eq!(refused, (false, 5), "the mask has no visits left");
+    assert!(next.0 && next.1 >= nodes, "the next instance has its room after it: {next:?}");
 }
 
 /// An instance baked inside another instance's art counts the art it bakes to, the copies its
