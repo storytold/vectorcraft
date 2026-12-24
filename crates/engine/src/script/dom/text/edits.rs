@@ -23,7 +23,7 @@
 
 use std::rc::Rc;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use vectorcraft_doc::{ParaStyle, TypeFragment};
 use vectorcraft_js::{Data, HostError};
 use vectorcraft_text::edit;
@@ -33,7 +33,7 @@ use super::super::{
 };
 use super::threads::{self, charged_frames, frame_spans, story_text};
 use super::{How, Index, STALE_RANGE, range_ref, refuse_protected, text_of, text_placement};
-use crate::NodeId;
+use crate::{DocState, NodeId};
 
 /// The text of a text frame, or of a story of two or more frames, as it is now.
 pub(super) struct Whole {
@@ -118,7 +118,7 @@ pub(super) fn one_step<T>(h: &Host, item: Item, f: impl FnOnce(&Host) -> std::re
 /// Records for the ranges of `w`, its text as it was before the edit, that `removed` bytes at byte
 /// `at` of the story's text became `inserted`. A frame that did not hold those bytes records
 /// nothing: its ranges are stale when the edit changed its text all the same.
-fn note(h: &Host, w: &Whole, at: usize, removed: usize, inserted: &str, how: How<'_>) -> std::result::Result<(), HostError> {
+pub(super) fn note(h: &Host, w: &Whole, at: usize, removed: usize, inserted: &str, how: How<'_>) -> std::result::Result<(), HostError> {
     let text = &w.index.text;
     let Some(at) = at.checked_sub(w.before) else { return Ok(()) };
     let (Some(kept), Some(gone)) = (text.get(..at), text.get(at..at + removed)) else { return Ok(()) };
@@ -209,7 +209,7 @@ fn resized(old: &str, mut new: &str) -> Option<Vec<(usize, usize, usize)>> {
 // ---- duplicate and move ----
 
 /// The text of `p` with its attributes, at the size it has in the document.
-fn copied(h: &Host, p: &Place) -> TypeFragment {
+pub(super) fn copied(h: &Host, p: &Place) -> TypeFragment {
     with_doc(h, p.whole.item.doc, |_, st| {
         let mut all = TypeFragment::default();
         for (f, x, y) in frame_spans(st, &p.whole.frames) {
@@ -224,9 +224,31 @@ fn copied(h: &Host, p: &Place) -> TypeFragment {
     })
 }
 
+/// The `text.editRange` params that put `f` in place of bytes `a..b` of the text of `frame`, one of
+/// the story's `frames`, and take the text out of the frames `clear`, and whether that changes the
+/// type. The attributes of its paragraphs join the text around it as those of type pasted there do.
+pub(super) fn pasted(
+    st: &DocState,
+    frames: &[NodeId],
+    frame: NodeId,
+    (a, b): (usize, usize),
+    f: TypeFragment,
+    clear: &[NodeId],
+) -> Option<(Value, bool)> {
+    let t = text_of(st, frame)?;
+    // The last paragraph goes on in the next frame, unless that frame's text is taken out.
+    let next = if clear.is_empty() { frames.iter().skip_while(|f| **f != frame).nth(1).and_then(|f| text_of(st, *f)) } else { None };
+    let f = t.fragment_from_document_at(f, if a == b { a.saturating_sub(1) } else { a });
+    let mut after = t.clone();
+    let end = edit::paste_range(&mut after, a, b, &f, next.is_some_and(|n| n.first_para_continues));
+    let changed = !clear.is_empty() || after != *t;
+    let paras: Vec<_> = after.paragraphs_in(a, end).map(|i| after.para_at(i)).collect();
+    let clear: Vec<u64> = clear.iter().map(|f| f.0).collect();
+    Some((json!({"id": frame.0, "start": a, "end": b, "runs": f.runs, "paras": paras, "ruby": after.ruby, "clear": clear}), changed))
+}
+
 /// Puts `f` at byte `at` of the story's text, in the frame `w` is the text of or, for a story, in
-/// the frame that holds the character before it, with `text.editRange`. The attributes of its
-/// paragraphs join the text around it as those of type pasted there do.
+/// the frame that holds the character before it, with `text.editRange` ([`pasted`]).
 fn insert(h: &Host, w: &Whole, at: usize, f: TypeFragment) -> std::result::Result<(), HostError> {
     let params = with_doc(h, w.item.doc, |_, st| {
         let spans = frame_spans(st, &w.frames);
@@ -236,13 +258,8 @@ fn insert(h: &Host, w: &Whole, at: usize, f: TypeFragment) -> std::result::Resul
             spans.iter().find(|(id, ..)| *id == w.item.id)
         };
         let &(id, x, _) = target?;
-        let (t, at) = (text_of(st, id)?, at.checked_sub(x)?);
-        let next = w.frames.iter().skip_while(|f| **f != id).nth(1).and_then(|f| text_of(st, *f));
-        let f = t.fragment_from_document_at(f, at.saturating_sub(1));
-        let mut after = t.clone();
-        let end = edit::paste_range(&mut after, at, at, &f, next.is_some_and(|n| n.first_para_continues));
-        let paras: Vec<_> = after.paragraphs_in(at, end).map(|i| after.para_at(i)).collect();
-        Some(json!({"id": id.0, "start": at, "end": at, "runs": f.runs, "paras": paras, "ruby": after.ruby}))
+        let at = at.checked_sub(x)?;
+        pasted(st, &w.frames, id, (at, at), f, &[]).map(|(params, _)| params)
     });
     command(h, "text.editRange", &params.ok_or_else(|| HostError::Error(STALE_RANGE.into()))?)?;
     Ok(())

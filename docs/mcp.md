@@ -5163,8 +5163,8 @@ through `$`:
   number, and at that point or past it the call throws a `RangeError`.
 - `app.copy()`, `app.cut()` and `app.paste()` (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) run
   `edit.copy`, `edit.cut` and `edit.paste` on the active document inside the run's transaction. With nothing selected
-  `copy` and `cut` do nothing, while the script has text of the active document selected they throw, and with the clipboard empty `paste` does nothing; `paste` with no document open throws
-  `No active document`. VectorCraft's own rules: `paste` takes what VectorCraft's clipboard holds (a Copy or Cut in
+  `copy` and `cut` do nothing, and with the clipboard empty `paste` does nothing; `paste` with no document open throws
+  `No active document`. While the script has text of the active document selected, the three act on that text ("Selected text" below). VectorCraft's own rules: `paste` takes what VectorCraft's clipboard holds (a Copy or Cut in
   VectorCraft, or what the last Paste took from another app), not art another app copied since. A run that finishes
   after a Copy or Cut (these functions, or `edit.copy`, `edit.cut`, `artboard.copy` or `artboard.cut` through
   `vc.run`, also inside `command.batch` or an action), with the clipboard still holding what the Copy or Cut put
@@ -5804,8 +5804,21 @@ through `$`:
   Selecting text changes no document and adds no undo step. When the run ends without an error and the document with
   the selected text is the active one, the text is selected in the current tool, or in the tool `app.selectTool` chose,
   when that is a type tool or the Eyedropper Tool, and otherwise in the Type Tool. A run that fails selects no text, and
-  text selected before the run is not selected in the script. Commands run with `vc.run` act on the selected objects,
-  and `app.copy()` and `app.cut()` throw while text of the active document is selected.
+  text selected before the run is not selected in the script. Commands run with `vc.run` act on the selected objects.
+- `app.copy()`, `app.cut()` and `app.paste()` while text of the active document is selected
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) follow Copy, Cut and Paste in the Type Tool.
+  VectorCraft's own rules: `copy` takes the selected characters with their character and paragraph attributes. `cut`
+  also takes them out of the text and leaves an insertion point there. At an insertion point both do nothing and the
+  clipboard keeps what it holds. `paste` puts the clipboard's text in place of the selected characters, or at the
+  insertion point, and leaves an insertion point after it. Characters keep the attributes they were copied with, unless
+  the `pasteTextFormatting` preference is `plain`; the text of type copied as objects takes the attributes of the text
+  it is put into, without its inline graphics. A text range that starts or ends at the insertion point does not take the
+  pasted text in. An insertion point that would be in a text frame that cannot be selected is at the start or the end of
+  the text of the frame that was edited. The clipboard holds what was copied last, objects or characters, and `paste` of
+  other art, artboards or ruler guides runs `edit.paste`, which ends the text selection. `cut` and `paste` over a whole
+  story throw `Cannot edit TextFrame` and change nothing when one of the text frames that hold its text is hidden,
+  locked or on a locked artboard. Copied and pasted text counts toward the limit on data a run may pass before it is
+  copied.
 - `Document.characterStyles` and `Document.paragraphStyles`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyles/,
   https://ai-scripting.docsforadobe.dev/jsobjref/ParagraphStyles/) list the document's styles with `length`, `[i]`,

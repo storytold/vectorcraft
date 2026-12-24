@@ -57,6 +57,7 @@ use super::{
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
+pub(super) mod clip;
 mod edits;
 pub(super) mod selection;
 pub(super) mod styles;

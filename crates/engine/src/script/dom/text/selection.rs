@@ -44,8 +44,6 @@ const SEVERAL_FRAMES: &str = "a text selection is in one text frame or is the wh
 const APART: &str = "addToDocument: the range does not touch the selected text, and only one range of text can be selected";
 /// The error for `deSelect` on the middle of the selected text.
 const MIDDLE: &str = "deSelect: the range is in the middle of the selected text, and only one range of text can be selected";
-/// The error of Copy and Cut while text is selected.
-const COPY_TEXT: &str = "copying selected text is not available yet; select the text frame to copy it";
 
 /// The text a script selected.
 #[derive(Clone)]
@@ -64,13 +62,13 @@ pub(super) struct Held {
 }
 
 /// The selected text as it is now.
-struct Picked {
-    place: Place,
-    reach: Reach,
+pub(super) struct Picked {
+    pub(super) place: Place,
+    pub(super) reach: Reach,
 }
 
 /// Where the Type tool selects a range of text.
-enum Reach {
+pub(super) enum Reach {
     /// Bytes `start..end` of one frame's text.
     Frame { frame: NodeId, start: usize, end: usize },
     /// The whole text of a story, with the first frame that holds text and the bytes it holds.
@@ -165,7 +163,7 @@ pub(in crate::script::dom) fn end_in(h: &Host, uid: u64) {
 }
 
 /// The selected text of the document `uid` as it is now.
-fn current(h: &Host, uid: u64) -> std::result::Result<Option<Picked>, HostError> {
+pub(super) fn current(h: &Host, uid: u64) -> std::result::Result<Option<Picked>, HostError> {
     follow(h)?;
     let Some(held) = h.dom.text.selected.borrow().clone().filter(|held| held.uid == uid) else { return Ok(None) };
     let place = match place_of(h, &held.range) {
@@ -187,7 +185,7 @@ fn current(h: &Host, uid: u64) -> std::result::Result<Option<Picked>, HostError>
 /// Selects bytes `start..end` of the story's text `w` is of. The text frame is selected with the
 /// objects that are selected already when `add` is true, else alone. It takes the place of the
 /// frame that was selected for the text selected until now.
-fn hold(h: &Host, w: &Whole, start: usize, end: usize, add: bool) -> std::result::Result<(), HostError> {
+pub(super) fn hold(h: &Host, w: &Whole, start: usize, end: usize, add: bool) -> std::result::Result<(), HostError> {
     let doc = w.item.doc;
     let Some(reach) = reach(h, w, start, end)? else { return Err(HostError::Error(SEVERAL_FRAMES.into())) };
     let range = range_at(h, w, start, end)?;
@@ -306,16 +304,6 @@ pub(in crate::script::dom) fn assign(h: &Host, doc: Doc, d: &Data) -> Option<Ans
         }
         choose(h, &p, false)
     }))
-}
-
-/// Refuses Copy and Cut while text of the active document is selected: they act on the selected
-/// objects.
-pub(in crate::script::dom) fn check_copy(h: &Host) -> std::result::Result<(), HostError> {
-    let uid = h.session.borrow().active().map(|st| st.uid);
-    match uid {
-        Some(uid) if current(h, uid)?.is_some() => Err(HostError::Error(COPY_TEXT.into())),
-        _ => Ok(()),
-    }
 }
 
 /// The selected text at the end of the run, as the uid of its document and the `textSelection`
