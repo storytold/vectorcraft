@@ -8,6 +8,7 @@ use craft::ui::dialog::{HostedUnsavedChangesDialog, PromptChoice};
 use craft::ui::shell::embed::CloseDecision;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore};
+use vectorcraft_engine::font_install::Cancel;
 
 use super::background::{Files, Gate, app, controlled, failing, request, written};
 use crate::unsaved::WaitPrompt;
@@ -272,7 +273,7 @@ fn quit_follows_a_font_being_installed() {
         let mut app = app(Gate::default()).0;
         app.now_override = Some(0.0);
         let (release, released) = std::sync::mpsc::channel::<()>();
-        background::look_up_to_the_end(&mut app, "test-font-install", Box::new(|_| {}), move || {
+        background::look_up_to_the_end(&mut app, "test-font-install", Box::new(|_| {}), Cancel::new(), move || {
             let _ = released.recv();
             Box::new(|_: &mut VectorcraftApp| {})
         });
@@ -300,11 +301,38 @@ fn quit_follows_a_font_being_installed() {
 fn quit_without_waiting_drops_the_result_of_a_font() {
     let mut app = app(Gate::default()).0;
     let install = || -> background::Lookup { Box::new(|app: &mut VectorcraftApp| app.status("applied")) };
-    background::look_up_to_the_end(&mut app, "test-font-install", Box::new(|_| {}), install);
+    background::look_up_to_the_end(&mut app, "test-font-install", Box::new(|_| {}), Cancel::new(), install);
     background::wait_awaited_within(&mut app, std::time::Duration::from_secs(60));
     assert!(app.background.idle(), "the font was installed");
     background::poll(&mut app);
     assert_ne!(app.ui.status, "applied");
+}
+
+/// Quit Without Waiting stops a change to the font store that has not begun, and waits for the end of one that has.
+#[test]
+fn quit_without_waiting_does_not_cut_a_font_write_short() {
+    for writes in [false, true] {
+        let mut app = app(Gate::default()).0;
+        let stop = Cancel::with_commit_notification(|| {});
+        assert!(!writes || stop.begin_commit());
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (report, reported) = std::sync::mpsc::channel();
+        let flag = stop.clone();
+        background::look_up_to_the_end(&mut app, "test-font-install", Box::new(|_| {}), stop, move || {
+            let _ = released.recv();
+            report.send(flag.begin_commit()).unwrap();
+            Box::new(|_: &mut VectorcraftApp| {})
+        });
+        let goes_on = release.clone();
+        background::ON_WAIT.set(Some(Box::new(move || goes_on.send(()).unwrap())));
+        background::wait_awaited_within(&mut app, std::time::Duration::ZERO);
+        let waited = background::ON_WAIT.take().is_none();
+        assert_eq!((waited, app.background.idle()), (writes, writes), "the quit waits for the write only");
+        if !writes {
+            release.send(()).unwrap();
+        }
+        assert_eq!(reported.recv(), Ok(writes), "whether the font store is written");
+    }
 }
 
 /// The prompt of a Quit that follows a file and a font names the font once the file is written.
@@ -314,7 +342,7 @@ fn the_quit_prompt_names_the_font_once_the_file_is_written() {
     let (mut app, _) = app(gate.clone());
     start_save(&mut app, A);
     let (release, released) = std::sync::mpsc::channel::<()>();
-    background::look_up_to_the_end(&mut app, "test-font-install", Box::new(|_| {}), move || {
+    background::look_up_to_the_end(&mut app, "test-font-install", Box::new(|_| {}), Cancel::new(), move || {
         let _ = released.recv();
         Box::new(|_: &mut VectorcraftApp| {})
     });

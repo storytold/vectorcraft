@@ -11,7 +11,7 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
 use vectorcraft_engine::font_export::Style;
-use vectorcraft_engine::font_install::{Build, Installed, OwnFonts, format_of, lists_are_behind};
+use vectorcraft_engine::font_install::{Build, Cancel, Installed, OwnFonts, format_of, lists_are_behind};
 
 use super::{Message, Studio};
 use crate::VectorcraftApp;
@@ -323,19 +323,27 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
     let lost = Box::new(move |app: &mut VectorcraftApp| {
         lost.finish(app, Err(tl_later!("The font could not be installed or removed.").into()), None);
     });
+    // Quit Without Waiting stops the job until it writes the font store.
+    let stop = Cancel::with_commit_notification(|| {});
+    let quits = stop.clone();
     let work = move || -> crate::background::Lookup {
         let _document_fonts = document_fonts;
         // The fingerprint of the build, once the store has it.
         let mut stored = None;
         let result = if job == Asked::Remove {
-            fonts.remove(caller, &settings.family, settings.features.style).map(|()| Done::Removed)
+            match fonts.remove_with_cancel(caller, &settings.family, settings.features.style, &stop) {
+                Ok(true) => Ok(Done::Removed),
+                // The app quits without waiting, and nothing shows a result any more.
+                Ok(false) => return Box::new(|_: &mut VectorcraftApp| {}),
+                Err(error) => Err(error),
+            }
         } else {
             let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
             let built = vectorcraft_color::cms::with_active(colors, || settings.build_font(&doc));
             built.and_then(|build| {
                 let canceled = || report.canceled();
                 let installed = match (automatic, &last) {
-                    (false, _) => fonts.install(caller, &build, &canceled),
+                    (false, _) => fonts.install_with_cancel(caller, &build, &stop),
                     (true, Some(last)) => fonts.update(caller, &build, &last.build, &canceled),
                     (true, None) => Ok(Installed::Gone),
                 };
@@ -353,12 +361,16 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
                 Ok(Done::Installed { installed, lists_behind, copies_behind })
             })
         };
+        if !automatic && matches!(result, Ok(Done::Installed { installed: Installed::Canceled, .. })) {
+            // As for a removal that was stopped.
+            return Box::new(|_: &mut VectorcraftApp| {});
+        }
         Box::new(move |app: &mut VectorcraftApp| report.finish(app, result, stored))
     };
     if automatic {
         crate::background::look_up(app, "vectorcraft-font-install", lost, work);
     } else {
-        crate::background::look_up_to_the_end(app, "vectorcraft-font-install", lost, work);
+        crate::background::look_up_to_the_end(app, "vectorcraft-font-install", lost, quits, work);
     }
 }
 
@@ -686,6 +698,27 @@ mod tests {
         crate::background::wait_before_quit(&mut panel.app());
         assert!(fonts.installed("Proof", Style::Regular));
         assert_eq!(panel.app().ui.status, "The font was installed.");
+    }
+
+    /// Quit Without Waiting stops a job that has not begun to write, and the store stays as it is.
+    #[test]
+    fn quit_without_waiting_stops_a_job_before_it_writes() {
+        for name in ["Install", REMOVE] {
+            let (mut panel, fonts, _dir) = window();
+            if name == REMOVE {
+                click(&mut panel, "Install");
+            }
+            let store = || (fonts.generation(), fonts.installed("Proof", Style::Regular));
+            let before = store();
+            let held = hold(&fonts, build(&panel));
+            panel.click(name);
+            panel.frame();
+            assert!(updating(&panel), "{name}");
+            crate::background::wait_awaited_within(&mut panel.app(), std::time::Duration::ZERO);
+            let_go(held);
+            crate::background::wait_lookups(&mut panel.app());
+            assert_eq!(store(), before, "{name}");
+        }
     }
 
     /// Two drawings hold two styles of a family, and the updates of one leave the other's font.

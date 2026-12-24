@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use craft_font_catalog::{Catalog, FontEnv, Source};
-pub use craft_font_store::Caller;
+pub use craft_font_store::{Caller, Cancel};
 use craft_font_store::{Error, FontStore, InstalledFamily, OwnFontError, OwnInstallError, own_source, sha256_hex};
 use serde_json::{Value, json};
 
@@ -171,13 +171,19 @@ impl OwnFonts {
     /// Installs `build`, or replaces the installed build of the same family and style. `canceled` is asked right before
     /// the store is written. It blocks, so windows call it on another thread.
     pub fn install(&self, caller: Caller, build: &Build, canceled: &dyn Fn() -> bool) -> Result<Installed, String> {
-        self.put(caller, build, canceled, Over::Anything)
+        self.put(caller, build, canceled, &Cancel::new(), Over::Anything)
+    }
+
+    /// [`Self::install`] that `cancel` stops until the store begins to write the font, also while another app keeps the
+    /// store locked.
+    pub fn install_with_cancel(&self, caller: Caller, build: &Build, cancel: &Cancel) -> Result<Installed, String> {
+        self.put(caller, build, &|| cancel.is_cancelled(), cancel, Over::Anything)
     }
 
     /// [`Self::install`] for an update that nobody asked for: a font removed meanwhile, also by another app, stays
     /// removed, and only the build with the [`Build::fingerprint`] `last` is replaced.
     pub fn update(&self, caller: Caller, build: &Build, last: &str, canceled: &dyn Fn() -> bool) -> Result<Installed, String> {
-        self.put(caller, build, canceled, Over::Installed(last))
+        self.put(caller, build, canceled, &Cancel::new(), Over::Installed(last))
     }
 
     /// Whether the installed font of the build's family and style is `build`, at whatever time it was made. Reads the
@@ -199,7 +205,7 @@ impl OwnFonts {
         self.store(Caller::User).is_ok_and(pending)
     }
 
-    fn put(&self, caller: Caller, build: &Build, canceled: &dyn Fn() -> bool, over: Over<'_>) -> Result<Installed, String> {
+    fn put(&self, caller: Caller, build: &Build, canceled: &dyn Fn() -> bool, cancel: &Cancel, over: Over<'_>) -> Result<Installed, String> {
         let store = self.store(caller)?;
         let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let _lock = lock(store.dir()).map_err(|error| format!("The font could not be installed.\n{error}"))?;
@@ -248,7 +254,10 @@ impl OwnFonts {
         let unchanged = same.is_some();
         let font = same.unwrap_or_else(|| build.bytes.clone());
         let files: Vec<&[u8]> = others.iter().map(Vec::as_slice).chain([font.as_slice()]).collect();
-        let result = store.install_own_family(APP, &files);
+        let result = store.install_own_family_with_cancel(APP, &files, cancel);
+        if matches!(result, Err(OwnInstallError::Store(Error::Cancelled))) {
+            return Ok(Installed::Canceled);
+        }
         self.generation.fetch_add(1, Ordering::AcqRel);
         match result {
             Ok(_) if unchanged => Ok(Installed::Unchanged),
@@ -259,6 +268,12 @@ impl OwnFonts {
 
     /// Removes the installed `style` of `family`; the family's other styles stay. It blocks.
     pub fn remove(&self, caller: Caller, family: &str, style: Style) -> Result<(), String> {
+        self.remove_with_cancel(caller, family, style, &Cancel::new()).map(|_| ())
+    }
+
+    /// [`Self::remove`] that `cancel` stops until the store is asked to take the font out: a wait for another app that
+    /// keeps the store locked is part of the removal then. → whether the font was removed.
+    pub fn remove_with_cancel(&self, caller: Caller, family: &str, style: Style, cancel: &Cancel) -> Result<bool, String> {
         let store = self.store(caller)?;
         let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         if !store.dir().is_dir() {
@@ -269,9 +284,13 @@ impl OwnFonts {
         if files.is_empty() {
             return Err(NOT_INSTALLED.to_owned());
         }
-        let result = store.remove_files(&source()?, family.trim(), &files);
+        let source = source()?;
+        if !cancel.begin_commit() {
+            return Ok(false);
+        }
+        let result = store.remove_files(&source, family.trim(), &files);
         self.generation.fetch_add(1, Ordering::AcqRel);
-        result.map_err(|error| match error {
+        result.map(|()| true).map_err(|error| match error {
             Error::NotInstalled(_) => NOT_INSTALLED.to_owned(),
             Error::NotAllowed => ONLY_THE_PERSON.to_owned(),
             error => format!("The font could not be removed.\n{error}"),

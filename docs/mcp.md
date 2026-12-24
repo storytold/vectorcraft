@@ -506,6 +506,9 @@ in the other apps that read the store. It is a TTF, or an OTF when the drawing k
   other programs included. Turn the checkbox off before you let automation change a drawing whose installed font must
   stay as it is.
 - **Remove Installed Font** takes the font out of the store.
+- Quit waits for an install or a removal that you asked for. **Quit Without Waiting** gives it 2 seconds. One that has
+  not begun to change the store by then is stopped, and the store stays as it is. The app waits up to 10 more seconds
+  for one that has begun.
 - Type set in the font is laid out again after an install, an update or a removal, without an undo step and without
   marking the document as changed.
 - A change that a dialog previews is left out until you confirm it.

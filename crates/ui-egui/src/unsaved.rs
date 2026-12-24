@@ -34,7 +34,8 @@ const SAVING: &str = "saving";
 const WAITS: &str = "closeWaits";
 
 /// How long the recovery copies made before the app closes wait for one being written in the background, and how long
-/// Quit Without Waiting gives a font being installed or removed.
+/// Quit Without Waiting gives a font being installed or removed until it is written to the font store
+/// ([`background::wait_awaited_within`]).
 const COPY_WAIT: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 100 } else { 2000 });
 
 /// The prompt of a close that waits: Continue in Background hides it and the close still follows,

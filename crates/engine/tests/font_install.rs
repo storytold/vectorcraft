@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::file_access::{AutomationRoots, confine};
-use vectorcraft_engine::font_install::{INSTALL, OwnFonts, REMOVE};
+use vectorcraft_engine::font_install::{Caller, Cancel, INSTALL, OwnFonts, REMOVE};
 use vectorcraft_text::FontDb;
 
 /// A session with a drawing of the letter A, the settings of `family` saved in it, and a store in `dir`.
@@ -103,6 +103,11 @@ fn life_of_a_font(dir: &Path) {
     let fonts = s.own_fonts.clone().unwrap();
     use vectorcraft_engine::font_export::Style;
     assert!(fonts.installed("Drawn Proof", Style::Regular) && fonts.installed("Drawn Proof", Style::Bold));
+    // A removal that was canceled before it began takes nothing out.
+    let canceled = Cancel::new();
+    canceled.cancel();
+    assert_eq!(fonts.remove_with_cancel(Caller::User, "Drawn Proof", Style::Regular, &canceled), Ok(false));
+    assert!(fonts.installed("Drawn Proof", Style::Regular));
     s.execute(REMOVE, &json!({"style": "regular"})).unwrap();
     assert!(!fonts.installed("Drawn Proof", Style::Regular) && fonts.installed("Drawn Proof", Style::Bold));
     s.execute(REMOVE, &json!({"style": "bold"})).unwrap();
