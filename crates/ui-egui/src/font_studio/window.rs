@@ -843,8 +843,9 @@ impl Contents<'_> {
                 });
                 if reveal == Some(Results::OutlineReport) {
                     self.revealed = true;
-                    if !audit_passed(audit) {
-                        // The report names the glyphs to fix, so it stays in view instead of the font's error.
+                    // The report names the glyphs to fix, so it stays in view instead of the font's error. The notice or
+                    // the warning of an export that ended since the check is newer and still scrolls into view.
+                    if !audit_passed(audit) && s.show_message == Some(Message::Error) {
                         s.show_message = None;
                     }
                     shown.response.scroll_to_me(Some(egui::Align::Min));
@@ -1117,13 +1118,13 @@ mod tests {
     }
 
     /// Where all parts scroll together, Check shows the start of an outline report that names glyphs to fix, also when
-    /// the font does not build.
+    /// the font does not build. The warning of an export that ends before the report is drawn scrolls into view instead.
     #[test]
     fn a_failed_check_shows_its_outline_report_in_a_short_window() {
         let mut panel = studio_with_a_clean_glyph();
         panel.exact_window(egui::vec2(800., 260.)).frame();
         let error = "Use an integer margin from 0 to 500.";
-        {
+        let fail_the_check = |panel: &mut Panel| {
             let mut app = panel.app();
             let mut studio = app.ui.font_studio.take().unwrap();
             studio.perform_action(&mut app, "check");
@@ -1138,12 +1139,24 @@ mod tests {
                 .collect();
             studio.fail(error.into());
             app.ui.font_studio = Some(studio);
-        }
-        for _ in 0..5 {
-            panel.advance(1.);
-            panel.frame();
-        }
-        assert!(in_sight(&panel, "Glyphs with outline issues 26. Outline issues 26.") && !in_sight(&panel, error));
+        };
+        let settle = |panel: &mut Panel| {
+            for _ in 0..5 {
+                panel.advance(1.);
+                panel.frame();
+            }
+        };
+        let report = "Glyphs with outline issues 26. Outline issues 26.";
+        fail_the_check(&mut panel);
+        settle(&mut panel);
+        assert!(in_sight(&panel, report) && !in_sight(&panel, error));
+
+        let warning = "UFOZ omits Windows ascent above 65,535 font units.";
+        fail_the_check(&mut panel);
+        let uid = panel.app().session.active().map(|st| st.uid);
+        show_export_warnings(&mut panel.app(), uid, [warning]);
+        settle(&mut panel);
+        assert!(in_sight(&panel, warning) && !in_sight(&panel, report));
     }
 
     /// A new message that is already in sight leaves the view where the user scrolled it.
