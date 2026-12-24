@@ -1,8 +1,8 @@
 //! The transfer function (`/TR`) of a soft mask, which changes the mask's values. Opacity masks have
 //! no such curve, so it goes into the colors of the mask's art: solid colors, gradient stops, mesh
-//! points and pixels become the gray it gives for their luminance. That is exact for opaque art, and
-//! for translucent art too when the function is a straight line, as mixing the changed colors is
-//! then the same as changing the mix.
+//! points and pixels become the gray it gives for their luminance. When the function is a straight
+//! line that is exact, as mixing the changed colors is then the same as changing the mix. A curve is
+//! exact for opaque art except meshes, whose colors between the points don't follow it.
 
 use std::collections::HashMap;
 
@@ -13,7 +13,7 @@ use vectorcraft_doc::{AppearanceItem, ImageBlob, Node, NodeKind, OpacityMask};
 use crate::import_mask::luminance;
 
 /// Warning: a transfer function couldn't be applied, or not exactly.
-pub(crate) const TRANSFER_NOTE: &str = "the transfer function of a soft mask couldn't be applied exactly to blended, translucent or patterned art in the mask, so its opacity can differ";
+pub(crate) const TRANSFER_NOTE: &str = "the transfer function of a soft mask couldn't be applied exactly (blended, translucent or patterned art in the mask, or more functions or image pixels than an import reads), so its opacity can differ";
 
 /// The most masks of an import whose function is read in full.
 pub(crate) const MAX_READS: usize = 1024;
@@ -26,13 +26,39 @@ pub(crate) struct MappedImages {
     /// By the key of the image and the function's table, the key of the new one (`None`: the
     /// function leaves it as it is).
     made: HashMap<(String, [u8; 256]), Option<String>>,
+    /// Whether each image looked at, by its key, is opaque.
+    opaque: HashMap<String, bool>,
     /// How many more pixels to read: files can draw one large image through many functions.
     pixels_left: u64,
 }
 
+impl MappedImages {
+    /// Takes the pixels of `image` from those left to read. `false` when there are too few.
+    fn take(&mut self, image: &ImageBlob) -> bool {
+        let pixels = vectorcraft_doc::header_size(&image.bytes).map(|(w, h)| u64::from(w) * u64::from(h));
+        let left = pixels.and_then(|pixels| self.pixels_left.checked_sub(pixels));
+        self.pixels_left = left.unwrap_or(self.pixels_left);
+        left.is_some()
+    }
+
+    /// Is `image`, of key `key`, opaque? It is read once, and counts as translucent when there are
+    /// too few pixels left to read it.
+    fn is_opaque(&mut self, key: &str, image: &ImageBlob) -> bool {
+        if let Some(opaque) = self.opaque.get(key) {
+            return *opaque;
+        }
+        if !self.take(image) {
+            return false;
+        }
+        let opaque = image.is_opaque();
+        self.opaque.insert(key.to_string(), opaque);
+        opaque
+    }
+}
+
 impl Default for MappedImages {
     fn default() -> Self {
-        Self { made: HashMap::new(), pixels_left: 1 << 28 }
+        Self { made: HashMap::new(), opaque: HashMap::new(), pixels_left: 1 << 29 }
     }
 }
 
@@ -119,7 +145,7 @@ impl Transfer {
     pub fn apply(&self, mask: &mut OpacityMask, images: &mut HashMap<String, ImageBlob>, made: &mut MappedImages) -> bool {
         let art = std::sync::Arc::make_mut(&mut mask.art);
         let straight = self.is_straight();
-        let exact = follows(art, images, straight);
+        let exact = follows(art, images, made, straight);
         let mut map = Mapping { transfer: self, straight, images, made, exact };
         recolor_node(art, Reach::ALL, &mut map);
         map.exact
@@ -135,7 +161,7 @@ pub(crate) fn blends(n: &Node) -> bool {
 
 /// Does changing the colors of `n` change what it paints by the function, when that is a straight
 /// line (`straight`) or else a curve, which only opaque art follows?
-fn follows(n: &Node, images: &HashMap<String, ImageBlob>, straight: bool) -> bool {
+fn follows(n: &Node, images: &HashMap<String, ImageBlob>, made: &mut MappedImages, straight: bool) -> bool {
     let paint = |p: &Paint| match p {
         Paint::Gradient(g) => straight || g.gradient.stops.iter().all(|s| s.opacity >= 0.999),
         _ => true,
@@ -148,9 +174,9 @@ fn follows(n: &Node, images: &HashMap<String, ImageBlob>, straight: bool) -> boo
             NodeKind::Mesh(_) => straight,
             // Pixels of tint 0 of an image in one ink are white, which no color of its holds.
             NodeKind::Image(_) if n.extras().colorize_opaque => false,
-            NodeKind::Image(im) => straight || n.extras().colorize.is_some() || images.get(&im.key).is_some_and(ImageBlob::is_opaque),
+            NodeKind::Image(im) => straight || n.extras().colorize.is_some() || images.get(&im.key).is_some_and(|b| made.is_opaque(&im.key, b)),
             NodeKind::Text(t) => t.runs.iter().all(|r| paint(&r.style.fill) && paint(&r.style.stroke)),
-            _ => n.children().is_none_or(|c| c.iter().all(|c| follows(c, images, straight))),
+            _ => n.children().is_none_or(|c| c.iter().all(|c| follows(c, images, made, straight))),
         }
 }
 
@@ -233,12 +259,10 @@ impl ColorVisitor for Mapping<'_> {
             return made.clone();
         }
         let source = self.images.get(key)?;
-        let pixels = vectorcraft_doc::header_size(&source.bytes).map(|(w, h)| u64::from(w) * u64::from(h));
-        let Some(left) = pixels.and_then(|pixels| self.made.pixels_left.checked_sub(pixels)) else {
+        if !self.made.take(source) {
             self.exact = false;
             return None;
-        };
-        self.made.pixels_left = left;
+        }
         let blob = source.map_colors(embedded_profile, |c| self.transfer.color(c));
         let new = blob.map(|b| {
             let key = b.content_key();
@@ -247,5 +271,61 @@ impl ColorVisitor for Mapping<'_> {
         });
         self.made.made.insert(at, new.clone());
         new
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::{ImageObject, NodeId};
+
+    use super::*;
+
+    /// An image drawn many times in the art of a mask is read once to tell if it is opaque and once
+    /// for its new colors. An image past the pixels left to read keeps its colors and isn't exact.
+    #[test]
+    fn a_curve_reads_an_image_of_a_mask_once_and_within_the_pixels_left() {
+        let mut images = HashMap::new();
+        let mut art = |shade: u8, times: u64| {
+            let raw = craft_image_codecs::Image::from_raw(
+                2,
+                2,
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U8,
+                vec![shade; 4],
+            )
+            .unwrap();
+            let png = ImageBlob::new("image/png", craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &Default::default()).unwrap());
+            let key = png.content_key();
+            images.insert(key.clone(), png);
+            let image = |i: u64| {
+                let im = ImageObject {
+                    key: key.clone(),
+                    width: 2,
+                    height: 2,
+                    xf: kurbo::Affine::IDENTITY,
+                    link: None,
+                    placement: Default::default(),
+                    pixels: None,
+                };
+                Arc::new(Node::new(NodeId(100 + i), NodeKind::Image(Box::new(im))))
+            };
+            OpacityMask::new(Node::group(NodeId(99), (0..times).map(image).collect()), true)
+        };
+        let (mut repeated, mut other) = (art(128, 5), art(64, 1));
+        let square = Transfer::read(&mut 1, |values| values.iter_mut().for_each(|v| *v = (u16::from(*v) * u16::from(*v) / 255) as u8));
+        // Enough to read a 2 x 2 image twice.
+        let mut made = MappedImages { pixels_left: 8, ..Default::default() };
+        let keys = |m: &OpacityMask| -> Vec<String> {
+            let key = |n: &Arc<Node>| if let NodeKind::Image(im) = &n.kind { im.key.clone() } else { String::new() };
+            m.art.children().unwrap().iter().map(key).collect()
+        };
+        let before = (keys(&repeated), keys(&other));
+        assert!(square.apply(&mut repeated, &mut images, &mut made), "one image, however often it is drawn");
+        let now = keys(&repeated);
+        assert!(now[0] != before.0[0] && now.iter().all(|k| *k == now[0]), "{now:?}");
+        assert!(!square.apply(&mut other, &mut images, &mut made), "no pixels are left for another image");
+        assert_eq!(keys(&other), before.1);
     }
 }

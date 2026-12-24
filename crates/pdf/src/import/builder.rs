@@ -1199,11 +1199,11 @@ impl<'p> Builder<'p> {
     /// What a soft mask that acts as `spec` does with its transfer function `t`: changes the colors
     /// of the mask's art and what is outside the art. `spec` inverts the mask for one that inverts.
     fn transferred(&mut self, mut t: Transfer, spec: MaskSpec) -> MaskSpec {
-        if let Some(opacity) = t.constant() {
-            return MaskSpec::Opacity(opacity);
-        }
         if t.is_rough() {
             self.warn(TRANSFER_NOTE);
+        }
+        if let Some(opacity) = t.constant() {
+            return MaskSpec::Opacity(opacity);
         }
         let mut m = match spec {
             MaskSpec::Opacity(a) => return MaskSpec::Opacity(t.at(a)),

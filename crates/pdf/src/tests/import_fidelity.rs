@@ -378,6 +378,24 @@ fn a_transfer_function_reaches_the_gradients_and_images_of_a_soft_mask() {
     }
 }
 
+/// Past the functions an import reads in full, one that is the same at both ends looks like one
+/// value for all: that is noted.
+#[test]
+fn a_transfer_function_read_only_at_its_ends_is_noted() {
+    let g = first_extra(1);
+    let group = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", "0.5 g 0 0 50 50 re f");
+    // 4v(1 - v): 0 at both ends.
+    let arch = stream("/FunctionType 4 /Domain [0 1] /Range [0 1]", "{ dup 1 exch sub mul 4 mul }");
+    let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /TR {} 0 R /G {g} 0 R >> >> >>", g + 1);
+    let noted = |before: usize| {
+        // The mask is read again wherever it is set in another place and painted through.
+        let set: String = (1..=before).map(|i| format!("q 1 0 0 1 {i} 0 cm /GS0 gs 0 0 1 1 re f Q ")).collect();
+        notes_transfer(&open_with(&one_page(&format!("{set}/GS0 gs 1 0 0 rg 0 0 100 100 re f"), &resources, &[&group, &arch]), |_| {}))
+    };
+    assert!(!noted(0));
+    assert!(noted(crate::import_transfer::MAX_READS));
+}
+
 // ---------- gray images ----------
 
 /// A page drawing one image with dictionary entries `keys` and the hex samples `hex`.
