@@ -8522,9 +8522,10 @@ already walks Image Trace. Short agent entry points:
   is unused, and offers Remove Strokes, Expand Strokes or Cancel when one of them is in use. Expand Strokes runs
   `brush.delete` with `expandStrokes: true` (VectorCraft's own): each path, compound path or compound shape in the
   layers and in opacity masks that a visible stroke paints with one of the brushes has its whole appearance expanded,
-  as `effect.expandAppearance` does, and then the brushes go, in one undo step. Strokes that can't be expanded (type,
-  clipping paths, hidden strokes, a group's or layer's own strokes, the members of a group or layer with fills,
-  strokes or geometry effects of its own, the members of a blend, repeat, envelope, Intertwine group,
+  as `effect.expandAppearance` does, and then the brushes go, in one undo step. Expanding an object removes its hidden
+  fills and strokes, those with the deleted brushes included, and `plainStrokes` doesn't count them. Strokes that can't
+  be expanded (type, clipping paths, hidden strokes of objects that aren't expanded, a group's or layer's own strokes,
+  the members of a group or layer with fills, strokes or geometry effects of its own, the members of a blend, repeat, envelope, Intertwine group,
   Shaper group, Live Paint group, graph, dimension or Objects on Path group, graphic styles, symbols, graph designs,
   patterns and the art of other brushes) become plain strokes: the reply counts them in `plainStrokes` and has a
   `warning`. When an object can't be expanded in full, the command fails and nothing changes. Renaming a brush updates its references

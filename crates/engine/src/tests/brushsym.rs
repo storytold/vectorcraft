@@ -572,6 +572,35 @@ fn deleting_a_brush_reports_the_strokes_it_could_not_expand() {
     assert_eq!((r["plainStrokes"].as_u64(), r.get("warning")), (Some(0), None));
 }
 
+/// An object that expands loses its hidden strokes, as with Expand Appearance, and they are not
+/// counted. An object with only a hidden brushed stroke stays a path whose hidden stroke is plain.
+#[test]
+fn expanding_a_deleted_brush_removes_the_hidden_strokes_of_what_it_expands() {
+    let mut s = session();
+    let both = rect(&mut s, 10.0, 10.0, 40.0, 20.0);
+    let hidden_only = rect(&mut s, 100.0, 10.0, 40.0, 20.0);
+    s.execute("brush.apply", &json!({"name": "10 pt. Oval", "ids": [both.0, hidden_only.0]})).unwrap();
+    s.edit("Hide strokes", |d, _| {
+        let n = d.node_mut(both).unwrap();
+        let mut second = n.appearance.stroke().unwrap().clone();
+        second.visible = false;
+        n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(second));
+        d.node_mut(hidden_only).unwrap().appearance.stroke_mut().unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("brush.delete", &json!({"name": "10 pt. Oval", "expandStrokes": true})).unwrap();
+    assert_eq!(r["plainStrokes"], 1, "only the stroke of the object that stays a path: {r}");
+    let art = node(&s, both);
+    assert!(matches!(art.kind, NodeKind::Group { .. }), "the path became the brush's art: {}", art.kind_label());
+    let mut hidden = 0;
+    art.walk(&mut |m| hidden += m.appearance.items.iter().filter(|i| !i.visible()).count());
+    assert_eq!(hidden, 0, "the hidden stroke went with the path");
+    let kept = node(&s, hidden_only);
+    assert!(matches!(kept.kind, NodeKind::Path { .. }));
+    assert_eq!(kept.appearance.stroke().map(|st| (st.visible, st.brush.clone())), Some((false, None)));
+}
+
 /// The brushed keys of a blend stay paths, which the blend needs, and lose the brush.
 #[test]
 fn deleting_a_brush_keeps_the_keys_of_a_blend_as_paths() {
