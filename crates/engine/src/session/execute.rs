@@ -534,6 +534,7 @@ impl Session {
             self.note_depth = 1;
             self.journal_query = false;
             self.defaults_only_ran = None;
+            self.weight_given_back = None;
             // A frontend can set the paints between commands.
             self.settle_new_art_patterns(false);
             self.batch_stash = None;
@@ -611,7 +612,7 @@ impl Session {
                 if keep_paints {
                     self.note_defaults_only();
                 }
-                self.inherit_new_art();
+                self.inherit_new_art_after_command();
                 if !keep_paints && selection_was.is_some_and(|was| self.active().is_some_and(|d| d.selection != was)) {
                     self.load_selection_paints();
                 }

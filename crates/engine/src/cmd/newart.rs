@@ -217,7 +217,7 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint.choose(false, st);
     }
     if let Some(w) = change.weight {
-        s.paint.stroke_width = w;
+        s.choose_new_art_weight(w);
     }
     if !change.is_empty()
         && let Some(st) = s.new_art_stroke_mut()
@@ -510,6 +510,9 @@ impl Session {
     /// topmost fill and stroke that leaves.
     pub(crate) fn new_art_style(&mut self, g: &GraphicStyle, add: bool) {
         let ap = style_look(g);
+        if ap.stroke().is_some() {
+            self.forget_weight_steps();
+        }
         if add {
             let mut stacked = self.new_art();
             stacked.items.extend(ap.items);
@@ -591,6 +594,51 @@ impl Session {
         self.settle_new_art_patterns(false);
     }
 
+    /// Undo of a weight step gives new art its earlier weight back: `after` becomes `before`, unless another weight was
+    /// chosen since.
+    pub(crate) fn give_weight_back(&mut self, before: f64, after: f64) {
+        if crate::history::turn_new_art_weight(&mut self.paint, after, before) && !self.prefs.new_art_basic {
+            self.weight_given_back = self.new_art_source().map(|source| (before, source));
+        }
+    }
+
+    /// [`Session::inherit_new_art`] at the end of a top-level command. A weight that Undo gave back to new art in it
+    /// stays beside the rest of the look the selection gives, while that look is the one Undo restored.
+    pub(crate) fn inherit_new_art_after_command(&mut self) {
+        let width = self.paint.stroke_width;
+        self.inherit_new_art();
+        if let Some((weight, source)) = self.weight_given_back.take()
+            && width == weight
+            && self.paint.stroke_width != weight
+            && self.new_art_source() == Some(source)
+        {
+            self.paint.stroke_width = weight;
+            // New art with a weight of its own is not linked to the selection's graphic style.
+            self.paint.style = None;
+        }
+    }
+
+    /// Gives new art the stroke weight `width` chosen for it ([`Session::forget_weight_steps`]).
+    pub(crate) fn choose_new_art_weight(&mut self, width: f64) {
+        self.paint.stroke_width = width;
+        self.forget_weight_steps();
+    }
+
+    /// A weight chosen for new art stands over the one that weight steps made earlier in the interaction in progress
+    /// give it.
+    fn forget_weight_steps(&mut self) {
+        if let Some(step) = self.weight_steps_mut() {
+            *step = None;
+        }
+    }
+
+    /// The weight steps of the interaction in progress ([`crate::Interaction::new_art_weight`]), also while a command
+    /// from outside it runs.
+    pub(crate) fn weight_steps_mut(&mut self) -> Option<&mut Option<(f64, f64)>> {
+        let it = if self.in_interaction() { self.active_mut()?.interaction.as_mut()? } else { &mut self.held_interaction.as_mut()?.interaction };
+        Some(&mut it.new_art_weight)
+    }
+
     /// What [`Session::inherit_new_art`] gives new art: the appearance of the active document's
     /// first selected object, if any (for a member of a compound path or compound shape, the
     /// compound's, which draws it).
@@ -643,7 +691,7 @@ impl Session {
             self.paint.choose_shown(false, unplaced(&stroke));
         }
         if let Some(width) = weight.filter(|_| !self.tool_paints(true)) {
-            self.paint.stroke_width = width;
+            self.choose_new_art_weight(width);
         }
         self.settle_new_art_patterns(false);
     }
@@ -700,6 +748,7 @@ fn describe(s: &mut Session, _: &Value) -> Result<Value> {
 pub(crate) fn reset(s: &mut Session) {
     let mode = s.active().map_or(ColorMode::Rgb, |st| st.doc.color_mode);
     s.paint.reset(mode);
+    s.forget_weight_steps();
     let style = s.doc().ok().and_then(|st| redefined_default_style(&st.doc)).cloned();
     if let Some(g) = style {
         s.paint.patterns.look_taken(true, true);

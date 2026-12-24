@@ -2040,8 +2040,10 @@ Bring Forward for Cmd+], and fails when there is none; a tool takes such a press
 
 After `stroke.weightUp` or `stroke.weightDown`, the next object drawn takes the weight the stepped strokes ended up with
 when they share one. When they do not, new art keeps its weight. `undo` and `redo` of such a step also put back the
-weight of new art, unless another weight was chosen since. A step inside a `command_batch` or another open undo group
-leaves the weight of new art as it is when undone.
+weight of new art while it still has the weight on the other side of the step. A different weight chosen since stays, or,
+with New Art Has Basic Appearance off, gives way to the weight of the selection that `undo` or `redo` restores. Undoing
+an undo group, which `command_batch` opens only with `atomic: true`, leaves the weight of new art as it is. The steps of
+a `command_batch` without it are undone one by one, each with its weight of new art.
 
 An Arc tool drag sends `shape.arc` with `x1`, `y1` at the drag's origin and `x2`, `y2` at the pointer, in whichever
 direction the drag goes, with the tool's `baseAlong`, `slope`, `closed` and `fillArc`. The origin is the press until Space

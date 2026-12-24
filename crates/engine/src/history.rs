@@ -10,6 +10,16 @@ thread_local! {
     pub(crate) static ENTRY_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Gives new art painted with `paint` the stroke weight `to` a step moves it to, while it has the weight `from` on the
+/// other side of the step: a weight chosen since stays. Returns whether new art had `from`.
+pub(crate) fn turn_new_art_weight(paint: &mut vectorcraft_tools::PaintDefaults, from: f64, to: f64) -> bool {
+    let turns = (paint.stroke_width - from).abs() < 1e-9;
+    if turns {
+        paint.stroke_width = to;
+    }
+    turns
+}
+
 /// One undo step.
 #[derive(Debug)]
 pub struct HistoryEntry {

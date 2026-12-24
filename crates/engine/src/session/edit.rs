@@ -1630,6 +1630,7 @@ impl Session {
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
         it.delivered_swatch_edits.clear();
+        it.new_art_weight = None;
         it.repeater_last = None;
         it.suppress_subject = false;
         it.gradient_marks = gradient_marks;
@@ -1936,6 +1937,7 @@ impl Session {
             last_preview_paint: None,
             preview_paint: None,
             color_mode_paints: None,
+            new_art_weight: None,
             tool_paints: false,
             deferred_color_mode: None,
             active_layer: st.active_layer,
@@ -2011,6 +2013,7 @@ impl Session {
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let new_art_basic = self.prefs.new_art_basic;
         let discarded_swatches = self.active().and_then(|st| st.interaction.as_ref().map(|it| (st.uid, it.delivered_swatch_edits.clone())));
+        self.take_back_new_art_weight();
         let (paint, restore_paint, inherited, last_preview_paint, discarded_uid, freed_ids, discarded) = {
             let menu = self.menu.clone();
             let st = self.doc_mut()?;
@@ -2167,6 +2170,7 @@ impl Session {
             if r.is_err() {
                 it.swatch_edits.clear();
                 it.delivered_swatch_edits.clear();
+                it.new_art_weight = None;
             }
             it.last_preview_paint = after_paint;
             // After a failed preview a cancel still puts back the paints the interaction began with.
@@ -2267,6 +2271,15 @@ impl Session {
         Ok(())
     }
 
+    /// Gives new art the stroke weight it had before the weight steps of the interaction in progress, which are
+    /// discarded, while it has the weight they gave it.
+    fn take_back_new_art_weight(&mut self) {
+        let step = self.active_mut().and_then(|st| st.interaction.as_mut()).and_then(|it| it.new_art_weight.take());
+        if let Some((before, after)) = step {
+            crate::history::turn_new_art_weight(&mut self.paint, after, before);
+        }
+    }
+
     fn commit_interaction_unwatched(&mut self) -> Result<()> {
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
@@ -2289,6 +2302,12 @@ impl Session {
         self.remember_pending_paint();
         cmd::colormgmt::commit_new_art_colors(self)?;
         self.restore_drawing_preview_selection()?;
+        // The weight steps previewed give new art their weight now, before what it takes from the selection.
+        if let Some((before, after)) = self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.new_art_weight)
+            && crate::history::turn_new_art_weight(&mut self.paint, before, after)
+        {
+            self.inherit_new_art();
+        }
         let text_place =
             self.active().filter(|_| self.text_place_follows_preview()).and_then(|st| self.stored_text_place(st.interaction.as_ref()?, &st.doc));
         self.restore_baseline_text_place(text_place);
@@ -2550,6 +2569,8 @@ impl Session {
             self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.canceled_paint(tool_paints, self.prefs.new_art_basic))
         {
             self.paint = paint;
+        } else {
+            self.take_back_new_art_weight();
         }
         let menu = self.menu.clone();
         let uid = self.doc()?.uid;

@@ -350,6 +350,145 @@ fn undoing_a_weight_step_puts_back_the_weight_of_new_art() {
     assert_eq!(s.paint.stroke_width, 1.0, "a canceled preview");
 }
 
+/// A 3 pt stroke selected, with new art 1 pt wide.
+fn three_point_stroke() -> (Session, NodeId) {
+    let mut s = session();
+    let a = rect(&mut s, 10.0);
+    run(&mut s, "stroke.set", json!({"ids": [a.0], "weight": 3}));
+    select(&mut s, &[a]);
+    run(&mut s, "stroke.set", json!({"weight": 1, "defaultsOnly": true}));
+    assert_eq!(s.paint.stroke_width, 1.0);
+    (s, a)
+}
+
+/// A committed preview of a weight step gives new art the stepped weight, once however often it was previewed, and
+/// undo and redo turn it back. Until the commit new art keeps its weight, and a weight chosen since the preview stays.
+#[test]
+fn a_committed_preview_of_a_weight_step_sets_up_new_art() {
+    let (mut s, a) = three_point_stroke();
+    let width = |s: &Session| s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width();
+    s.begin_interaction("Weight").unwrap();
+    s.preview("stroke.weightUp", &json!({})).unwrap();
+    s.preview("stroke.weightUp", &json!({})).unwrap();
+    assert_eq!((width(&s), s.paint.stroke_width), (4.0, 1.0), "previewed");
+    s.commit_interaction().unwrap();
+    assert_eq!((width(&s), s.paint.stroke_width), (4.0, 4.0), "committed");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((width(&s), s.paint.stroke_width), (3.0, 1.0));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!((width(&s), s.paint.stroke_width), (4.0, 4.0));
+
+    s.begin_interaction("Weight").unwrap();
+    s.preview("stroke.weightUp", &json!({})).unwrap();
+    s.paint.stroke_width = 8.0;
+    s.commit_interaction().unwrap();
+    assert_eq!((width(&s), s.paint.stroke_width), (5.0, 8.0));
+
+    // Also a weight that new art had before the step: chosen by a later step of the same preview, or from outside the
+    // dialog that previews.
+    let choose = json!({"weight": 1, "defaultsOnly": true});
+    for (command, params) in [("stroke.set", choose.clone()), ("paint.default", json!({"defaultsOnly": true}))] {
+        let (mut s, _) = three_point_stroke();
+        let steps = json!([{"command": "stroke.weightUp", "params": {}}, {"command": command, "params": params}]);
+        s.begin_interaction("Weight").unwrap();
+        s.preview("command.batch", &json!({"commands": steps})).unwrap();
+        s.commit_interaction().unwrap();
+        assert_eq!(s.paint.stroke_width, 1.0, "{command} in the preview");
+    }
+    let (mut s, _) = three_point_stroke();
+    s.begin_interaction("Weight").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("stroke.weightUp", &json!({})).unwrap();
+    run(&mut s, "stroke.set", choose);
+    s.commit_interaction().unwrap();
+    assert_eq!(s.paint.stroke_width, 1.0, "chosen outside the dialog");
+}
+
+/// A command from outside a dialog that edits the document drops the dialog's preview of a weight step: new art keeps
+/// its weight when the dialog commits before it previews again.
+#[test]
+fn a_weight_step_dropped_with_a_dialog_preview_leaves_new_art() {
+    let (mut s, a) = three_point_stroke();
+    s.begin_interaction("Weight").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("stroke.weightUp", &json!({})).unwrap();
+    run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+    s.commit_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width(), 3.0);
+    assert_eq!(s.paint.stroke_width, 1.0);
+}
+
+/// A preview that replaces the preview of a weight step, or fails after it, leaves new art its weight on commit.
+#[test]
+fn a_replaced_preview_of_a_weight_step_leaves_new_art() {
+    let (mut s, a) = three_point_stroke();
+    for (command, params, fails) in [("object.move", json!({"dx": 5, "dy": 0}), false), ("stroke.weightUp", json!({"target": "bogus"}), true)] {
+        s.begin_interaction("Weight").unwrap();
+        s.preview("stroke.weightUp", &json!({})).unwrap();
+        assert_eq!(s.preview(command, &params).is_err(), fails, "{command}");
+        s.commit_interaction().unwrap();
+        assert_eq!(s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width(), 3.0, "{command}");
+        assert_eq!(s.paint.stroke_width, 1.0, "{command}");
+    }
+}
+
+/// A weight step in a `command.batch`, or run while a panel's interaction is open, keeps the weight new art had: undo
+/// of the batch and a cancel of the interaction put it back.
+#[test]
+fn a_weight_step_inside_a_larger_step_turns_new_art_back() {
+    let (mut s, a) = three_point_stroke();
+    let up = json!({"command": "stroke.weightUp", "params": {}});
+    // A step that sets only the object's stroke leaves new art and what it keeps alone.
+    let object = json!({"command": "stroke.set", "params": {"ids": [a.0], "weight": 8, "objectOnly": true}});
+    run(&mut s, "command.batch", json!({"commands": [up, up, object]}));
+    assert_eq!(s.paint.stroke_width, 5.0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.paint.stroke_width, 1.0, "the batch undone");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.paint.stroke_width, 5.0, "the batch redone");
+    run(&mut s, "edit.undo", json!({}));
+
+    s.begin_interaction("Weight").unwrap();
+    run(&mut s, "stroke.weightUp", json!({}));
+    assert_eq!(s.paint.stroke_width, 4.0);
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint.stroke_width, 1.0, "the interaction canceled");
+}
+
+/// With New Art Has Basic Appearance off, Undo of a weight step gives new art the weight it had, not the selection's,
+/// and it keeps it once nothing is selected. When new art has taken another selection's look since, it takes the
+/// restored selection's.
+#[test]
+fn undoing_a_weight_step_without_basic_appearance_keeps_the_weight_put_back() {
+    let (mut s, _) = three_point_stroke();
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    run(&mut s, "stroke.set", json!({"weight": 1, "defaultsOnly": true}));
+    run(&mut s, "stroke.weightUp", json!({}));
+    assert_eq!(s.paint.stroke_width, 4.0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.paint.stroke_width, 1.0, "undone");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.paint.stroke_width, 4.0, "redone");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.none", json!({}));
+    assert_eq!(s.new_art().stroke().map(|st| st.width), Some(1.0), "the next object drawn");
+
+    // The second one is as wide as new art was before the step.
+    for other in [7.0, 1.0] {
+        let (mut s, a) = three_point_stroke();
+        let b = rect(&mut s, 60.0);
+        run(&mut s, "stroke.set", json!({"ids": [b.0], "weight": other}));
+        run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+        select(&mut s, &[a]);
+        run(&mut s, "stroke.set", json!({"weight": 1, "defaultsOnly": true}));
+        run(&mut s, "stroke.weightUp", json!({}));
+        select(&mut s, &[b]);
+        assert_eq!(s.paint.stroke_width, other);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.paint.stroke_width, 3.0, "the selection the undo restored, after {other} pt");
+    }
+}
+
 /// With New Art Has Basic Appearance off, a step for new art beside a selected object whose stroke has no paint stays.
 #[test]
 fn a_weight_step_for_new_art_stays_without_basic_appearance() {

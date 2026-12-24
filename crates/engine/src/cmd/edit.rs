@@ -1010,7 +1010,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((before, _)) = paints {
         s.paint = before;
     } else if let Some((before, after)) = e.new_art_weight {
-        turn_new_art_weight(s, after, before);
+        s.give_weight_back(before, after);
     }
     if let Some(marks) = restored {
         let after = s.paint.clone();
@@ -1018,14 +1018,6 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Undo);
     Ok(json!({ "undone": label, "name": name }))
-}
-
-/// Gives new art the stroke weight `to` a step moves it to, while it has the weight `from` the step left it with: a
-/// weight chosen since stays.
-fn turn_new_art_weight(s: &mut Session, from: f64, to: f64) {
-    if (s.paint.stroke_width - from).abs() < 1e-9 {
-        s.paint.stroke_width = to;
-    }
 }
 
 fn redo(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1100,7 +1092,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((_, after)) = paints {
         s.paint = after;
     } else if let Some((before, after)) = e.new_art_weight {
-        turn_new_art_weight(s, before, after);
+        crate::history::turn_new_art_weight(&mut s.paint, before, after);
     }
     s.settle_new_art_patterns(true);
     if let Some(marks) = restored {

@@ -416,6 +416,10 @@ pub struct Session {
     /// appearance (none: nothing selected): unless a later batch step changes it, the selection's
     /// appearance does not replace the defaults afterwards ([`Session::inherit_new_art`]).
     pub(crate) defaults_only_ran: Option<Option<cmd::newart::NewArtSource>>,
+    /// The stroke weight Undo of a weight step gave back to new art while the top-level command runs, with the
+    /// appearance new art takes from the selection then: while that is the same, the weight stays beside it
+    /// ([`Session::inherit_new_art_after_command`]).
+    pub(crate) weight_given_back: Option<(f64, cmd::newart::NewArtSource)>,
     /// From `edit.undoGroup.begin` to `edit.undoGroup.end`: the name of the undo step (`None`: after
     /// its first edit). Each document opened or created meanwhile opens an undo group of its own
     /// ([`Session::add_document`]). `None` otherwise.

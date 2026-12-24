@@ -440,7 +440,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(())
         })?;
         if let Some(w) = change.weight {
-            s.paint.stroke_width = w;
+            s.choose_new_art_weight(w);
         }
         return Ok(json!({"objects": rows.len()}));
     }
@@ -475,7 +475,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(w) = change.weight
         && !only_design_art
     {
-        s.paint.stroke_width = w;
+        s.choose_new_art_weight(w);
     }
     if new_art && let Some(st) = s.new_art_stroke_mut() {
         set(st);
@@ -529,16 +529,24 @@ impl SteppedWeight {
     }
 
     /// Gives the next object drawn the weight the strokes share, as `stroke.set` gives it the weight it sets.
-    /// Without a shared weight it keeps its own. The undo step made since the one numbered `last` keeps both weights,
-    /// so undo and redo turn this back too; a step of an open undo group does not. A preview leaves new art as it is,
-    /// so canceling it leaves no trace.
+    /// Without a shared weight it keeps its own. The undo step made since the one numbered `last`, or the one the
+    /// interaction in progress ends as, keeps both weights, so undo and redo turn this back too; a step of an open undo
+    /// group does not. A preview leaves new art as it is until it is committed, so canceling it leaves no trace.
     fn give_new_art(self, s: &mut Session, last: Option<u64>) {
         let Self::Same(w) = self else { return };
-        if s.previewing {
-            return;
+        let before = s.paint.stroke_width;
+        let previewing = s.previewing;
+        if !previewing {
+            s.paint.stroke_width = w;
         }
-        let before = std::mem::replace(&mut s.paint.stroke_width, w);
-        if let Some(st) = s.active_mut().filter(|st| st.undo_group.is_none())
+        let Some(st) = s.active_mut() else { return };
+        if let Some(it) = &mut st.interaction {
+            match &mut it.new_art_weight {
+                // A preview's steps so far left `before` as it is, unless another step of it chose a weight between.
+                Some((start, end)) if !previewing || *start == before => *end = w,
+                slot => *slot = Some((before, w)),
+            }
+        } else if st.undo_group.is_none()
             && let Some(step) = st.history.undo.last_mut().filter(|e| Some(e.serial()) != last)
         {
             step.new_art_weight = Some((before, w));
@@ -549,7 +557,7 @@ impl SteppedWeight {
 /// Steps the weight of the next object drawn.
 fn step_new_art(s: &mut Session, unit: Unit, up: bool) -> Value {
     let w = step_weight(s.paint.stroke_width, unit, up);
-    s.paint.stroke_width = w;
+    s.choose_new_art_weight(w);
     if let Some(st) = s.new_art_stroke_mut() {
         st.width = w;
     }
