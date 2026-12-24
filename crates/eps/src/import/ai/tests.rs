@@ -13558,6 +13558,52 @@ fn a_symbol_library_notes_a_blend_that_keeps_its_steps() {
     }
 }
 
+/// A blend in a symbol is held to its steps at the scale the symbol's art is drawn at, which the file
+/// can give after the symbol, and a library's PDF part in its units.
+#[test]
+fn a_blend_in_a_symbol_is_held_to_the_scale_its_art_is_drawn_at() {
+    use crate::import::tests_native;
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let defs = symbols(&symbol("Blend", &near, 5));
+    for (scale, live) in [("", true), ("%AI24_LargeCanvasScale: 10\n", false)] {
+        let s = super::read(stream(&format!("{defs}{scale}{}", layer(&dot()))).as_bytes(), true).unwrap_or_else(|e| panic!("{scale}: {e}"));
+        assert_eq!(s.doc.symbols.len(), 1, "{scale}: {:?}", s.warnings);
+        assert_eq!(blends_and_steps(&s.doc.symbols[0].art), if live { (1, 0) } else { (0, 1) }, "{scale}: {:?}", s.warnings);
+        assert_eq!(s.warnings.iter().filter(|w| *w == super::blend::DRAWN).count(), usize::from(!live), "{scale}: {:?}", s.warnings);
+    }
+    let board = "%_/Document :\n%_/Dictionary :\n%_/Array :\n\
+        %_/Dictionary :\n%_0 100 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n%_100 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_; ,\n\
+        %_; (ArtboardArray) ,\n%_; /NotRecorded ,\n%_;\n";
+    let data = tests_native::private(&tests_native::native_large_canvas(100.0, 1.0, &format!("{board}{defs}")));
+    for (side, unit, live) in [(100.0, 1.0, true), (1_000.0, 10.0, false)] {
+        let (doc, notes, read) = crate::layered_ai(&data, Document::new(side, side), vec![], false, true, unit).unwrap();
+        assert!(!read, "{unit}: {notes:?}");
+        assert_eq!(doc.symbols.len(), 1, "{unit}: {notes:?}");
+        assert_eq!(blends_and_steps(&doc.symbols[0].art), if live { (1, 0) } else { (0, 1) }, "{unit}: {notes:?}");
+        assert_eq!(notes.iter().filter(|n| *n == super::blend::DRAWN).count(), usize::from(!live), "{unit}: {notes:?}");
+    }
+}
+
+/// A symbol library says nothing of the steps a blend keeps in a symbol that is left out, here for an
+/// instance of a symbol the file doesn't have.
+#[test]
+fn a_symbol_library_notes_no_blend_of_a_symbol_left_out() {
+    use crate::import::tests_native;
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let ghost = instance("Ghost", [1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+    for (shown, names) in [("", vec!["Dot", "Blend"]), (ghost.as_str(), vec!["Dot"])] {
+        let defs = symbols(&(symbol("Dot", &dot(), 5) + &symbol("Blend", &format!("{near}{shown}"), 5)));
+        let defs = format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{defs}");
+        let data = tests_native::private(&tests_native::native_large_canvas(100.0, 10.0, &defs));
+        let (doc, notes, _) = crate::layered_ai(&data, Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap();
+        assert_eq!(doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), names, "{notes:?}");
+        let noted = notes.iter().any(|n| n == super::blend::DRAWN);
+        assert_eq!(noted, names.contains(&"Blend"), "{notes:?}");
+    }
+}
+
 /// The steps a blend in a symbol keeps are checked with the symbols: an instance of the symbol
 /// itself in them is left out, and with one of a symbol the file doesn't have, the symbol isn't kept.
 #[test]

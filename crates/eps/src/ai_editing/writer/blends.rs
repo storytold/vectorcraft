@@ -111,6 +111,10 @@ impl Writer<'_> {
         if !texts.is_empty() && (blends >= MAX_TYPED_BLENDS || slots.saturating_add(texts.len()) > MAX_KEY_SLOTS) {
             return None;
         }
+        // The reader doesn't wait for the type of a blend in a graph.
+        if !texts.is_empty() && self.in_graph {
+            return None;
+        }
         // The reader wraps the area type of the steps around the wrap objects above it, which the
         // steps of a live blend don't.
         if texts.iter().any(|t| matches!(t.kind, TextKind::Area { .. })) && self.has_text_wrap() {
