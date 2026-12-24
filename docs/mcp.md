@@ -15938,11 +15938,11 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   shows it, in the same text; at a caret it leaves the text as it is. In the app, `type.highlightKerning` (Cmd+Alt+K),
   `type.highlightTracking` (no default key) and `type.highlightFontName` (Cmd+Alt+Shift+F) show the Character panel and
   give its Kerning or Tracking field the keyboard focus with the value selected, or open its font family menu with the
-  search field focused; each replies `{field: "kerning" | "tracking" | "fontName"}`. Without selected type or text the
-  Type tool edits, the panel shows and the command fails. Type › Size › Other… runs `type.highlightFontSize` (`{}`, no
+  search field focused; each replies `{field: "kerning" | "tracking" | "fontName"}`. With no type selected the
+  fields set new type (`text.newTypeStyle`); without a document the panel shows and the command fails. Type › Size › Other… runs `type.highlightFontSize` (`{}`, no
   default key), which gives the Character panel's Font Size field the keyboard focus the same way (blank when the
-  selected sizes differ; the size typed and Enter apply through `text.setStyle {size}` as one undo step) and replies
-  `{field: "fontSize"}`; the menu item is dimmed without selected type or text the Type tool edits.
+  selected sizes differ; the size typed and Enter apply through `text.setStyle {size}` as one undo step, or with no type
+  selected through `text.newTypeStyle {size}` without an undo step) and replies `{field: "fontSize"}`; the menu item is dimmed without a document.
   The UI command `type.underline` (Cmd+Shift+U,
   in remote mode `press_key {key: "U", mods: {cmd: true, shift: true}}` or `invoke_menu`) does what the Character
   panel's Underline button does: it underlines the Type tool's selected text or the selected type objects, or removes
@@ -21159,7 +21159,7 @@ them. A value that is not a number is refused with `` `tcyUpDown` must be a numb
 Tate-chu-yoko Settings dialog (the menu item shows with Show East Asian Options) on the values the selected characters
 share, a blank field where they differ; OK sends the values that changed and leaves a blank field's value alone. OK
 with a field that is not a length returns `Up/Down must be a number` or `Left/Right must be a number` and keeps the
-dialog open.
+dialog open. With no type selected it opens on new type's values and OK sets them (`text.newTypeStyle`).
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":12,"start":0,"end":4,"tateChuYoko":true,"tcyUpDown":2,"tcyLeftRight":-1}}}
@@ -21204,7 +21204,8 @@ outside its range is refused with `` `warichuLines` must be a whole number from 
 `` `warichuScale` must be from 10 to 100 ``, naming the key, and an unknown alignment with the list of the values. One
 undo step; a `text.setFormat` or `text.setRangeStyle` call that changes nothing records none. `ui.warichuSettings` opens the Warichu Settings dialog on the
 values the selected characters share, a blank field where they differ; OK sends the values that changed and leaves a
-blank field's value alone. Alignment is a row of icon buttons, one per `warichuAlign` value, with the Paragraph panel's
+blank field's value alone. With no type selected it opens on new type's values and OK sets them (`text.newTypeStyle`).
+Alignment is a row of icon buttons, one per `warichuAlign` value, with the Paragraph panel's
 icons for the alignments it shares; the dialog opens with none pressed when the characters differ. The row's automation
 key is `warichuSettings.warichuAlign`, and each button's key adds its id (`warichuSettings.warichuAlign.center`).
 Setting the dialog's `warichuAlign` field to a value that is not one of those ids is refused and leaves the field as it
@@ -22195,6 +22196,35 @@ its own glyph (`text.setRangeStyle` takes it; any other value is refused). It is
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":7,"start":4,"end":6,"features":["salt=2"]}}}
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":7,"start":4,"end":6,"featureChanges":["-salt"]}}}
+```
+
+## Character settings for new type
+
+With no type selected, the Character and OpenType panels, the Control bar's Character group (while a Type tool is in use),
+Type › Font, Type › Size, Type › Bold, Type › Italic and Type › Underline choose the character settings of the type the
+Type tools make next: point type, area type and type on a path
+([Line and character spacing](https://helpx.adobe.com/illustrator/using/line-character-spacing.html)). They do so through
+`text.newTypeStyle {reset?, …}`, which takes the character settings of `text.setRangeStyle` (`font`, `style`, `size`,
+`leading`, `tracking`, `kerning`, `baselineShift`, `hScale`, `vScale`, `rotation`, `features`, `featureChanges`,
+`language` and the others). A setting left out stays as chosen, except that a new font or style clears
+`fontAxes`. While an object of a symbol instance's art is selected, the controls set nothing. `reset: true` first goes
+back to `[Normal Character Style]`. With no setting given, the command changes nothing and returns the settings chosen. `id`,
+`start`, `end`, `story`, `keepLineGap`, `fill`, `stroke`, `keepModel`, `strokeWidth`, `strokeOptions`, `kerningBefore` and
+`glyphAlternate` are refused, naming the key.
+
+It returns `{attrs, warning?}`: `attrs` holds the settings that differ from `[Normal Character Style]`, by the names
+`charStyle.new` takes, and `warning` names a font or style that is not available. Each document keeps its own settings
+until it closes. They are not saved and record no undo step. A plug-in may not call the command.
+
+`text.create` and `text.createInPath` take such an object as `attrs`, checked as `charStyle.new` checks its own; `size`,
+`font`, `style` and `color` win over it. The Type tools fill it with the settings chosen. Without `attrs`, the two
+commands do not use the settings chosen: to make such type with a command, pass the `attrs` that `text.newTypeStyle {}`
+returns. The second call below gives its own settings instead.
+
+```json
+{"name":"run_command","arguments":{"command":"text.newTypeStyle","params":{"font":"Source Sans 3","size":24,"hScale":80,"features":["ordn","frac"]}}}
+{"name":"run_command","arguments":{"command":"text.create","params":{"x":40,"y":60,"text":"1/2","attrs":{"size":24,"features":["frac"]}}}}
+{"name":"run_command","arguments":{"command":"text.newTypeStyle","params":{"reset":true}}}
 ```
 
 ## New type in a Japanese interface
