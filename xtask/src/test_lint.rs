@@ -155,6 +155,14 @@
 //!   the process it shares with the crate's other tests ([`shared_process`]).
 //! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
 //!   differ when a second passes between them ([`document_date`]).
+//! - `export-date`: a comparison of two whole PDF, EPS or AI exports that hold the clock's
+//!   date ([`export_date`]).
+//! - `font-scan`: a test that counts the app's builds without a wait for the scan of the installed
+//!   fonts, whose end adds one ([`font_scan`]).
+//! - `shared-state`: a test that changes a setting of the whole process, other than the color
+//!   settings, without a lock or a process of its own ([`shared_state`]).
+//! - `render-origin`: a part of a view drawn from an origin of its own, compared exactly with the
+//!   whole view ([`render_origin`]).
 //! - `value-skip`: a return with only a comment to explain it, when a value the test computed does
 //!   not fit ([`value_skip`]).
 //! - `fitted-bounds`: an exact comparison of the bounds of art that a projection or a curve fit made
@@ -175,6 +183,10 @@
 //!   change between them ([`font_version`]).
 //! - `tag-count`: counts of a file's elements by their tags that a test compares only with each other
 //!   ([`tag_count`]).
+//! - `unbounded-wait`: a loop that waits for another thread with no time limit, so the test hangs when
+//!   what it waits for does not happen ([`unbounded_wait`]).
+//! - `fixed-bytes`: an upper bound in fixed bytes on the memory a document keeps, which a new field of
+//!   `Document` or `Node` breaks ([`fixed_bytes`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -208,8 +220,11 @@ mod clock_step;
 mod deep_stack;
 mod default_swatch;
 mod document_date;
+mod export_date;
 mod fitted_bounds;
+mod fixed_bytes;
 mod flow;
+mod font_scan;
 mod font_skip;
 mod font_version;
 mod link_time;
@@ -220,11 +235,14 @@ mod panel_dialog;
 mod parallel;
 mod path_word;
 mod reach;
+mod render_origin;
 mod section_name;
 mod session_fonts;
 mod set_compare;
 mod shared_process;
+mod shared_state;
 mod tag_count;
+mod unbounded_wait;
 mod value_skip;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
@@ -302,6 +320,10 @@ pub enum Rule {
     SharedFolder,
     SharedColor,
     DocumentDate,
+    ExportDate,
+    FontScan,
+    SharedState,
+    RenderOrigin,
     ValueSkip,
     FittedBounds,
     CacheKey,
@@ -312,10 +334,12 @@ pub enum Rule {
     SectionName,
     FontVersion,
     TagCount,
+    UnboundedWait,
+    FixedBytes,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 39] = [
+    pub const ALL: [Rule; 45] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -345,6 +369,10 @@ impl Rule {
         Rule::SharedFolder,
         Rule::SharedColor,
         Rule::DocumentDate,
+        Rule::ExportDate,
+        Rule::FontScan,
+        Rule::SharedState,
+        Rule::RenderOrigin,
         Rule::ValueSkip,
         Rule::FittedBounds,
         Rule::CacheKey,
@@ -355,6 +383,8 @@ impl Rule {
         Rule::SectionName,
         Rule::FontVersion,
         Rule::TagCount,
+        Rule::UnboundedWait,
+        Rule::FixedBytes,
     ];
 
     pub fn id(self) -> &'static str {
@@ -388,6 +418,10 @@ impl Rule {
             Rule::SharedFolder => "shared-folder",
             Rule::SharedColor => "shared-color",
             Rule::DocumentDate => "document-date",
+            Rule::ExportDate => "export-date",
+            Rule::FontScan => "font-scan",
+            Rule::SharedState => "shared-state",
+            Rule::RenderOrigin => "render-origin",
             Rule::ValueSkip => "value-skip",
             Rule::FittedBounds => "fitted-bounds",
             Rule::CacheKey => "cache-key",
@@ -398,6 +432,8 @@ impl Rule {
             Rule::SectionName => "section-name",
             Rule::FontVersion => "font-version",
             Rule::TagCount => "tag-count",
+            Rule::UnboundedWait => "unbounded-wait",
+            Rule::FixedBytes => "fixed-bytes",
         }
     }
 
@@ -452,6 +488,18 @@ impl Rule {
             Rule::DocumentDate => {
                 "pass `\"created\": null` (or one number for both) to `file.new` where the test makes the documents: without it each document takes the current second"
             }
+            Rule::ExportDate => {
+                "compare what the test is about (the page content, the objects read back), or write both PDF files with `PdfOptions { created: Some(0), .. }`: page information and Preserve Editing still hold the time of writing"
+            }
+            Rule::FontScan => {
+                "call `vectorcraft_text::FontDb::global().family_list()` before the app draws its first frame, or before frames without input in front of the first count: it waits until the installed fonts are read"
+            }
+            Rule::SharedState => {
+                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`, or hold a lock that every test reading the setting takes and restore the setting before it is released: `cargo test` runs the tests of a binary side by side in one process"
+            }
+            Rule::RenderOrigin => {
+                "compare within one level where a pixel differs from its neighbors, or draw both views from one origin: coordinates round differently from another origin"
+            }
             Rule::ValueSkip => {
                 "build the input so that the value is always there and `expect` it, or print `SKIPPED: …` before the return, which `cargo test -- --nocapture` shows: a comment is in no log"
             }
@@ -478,6 +526,10 @@ impl Rule {
                 "hold `steady_fonts(FontDb::global())` from before the first read (before the app is made): the scan of the system's fonts changes the value when it ends"
             }
             Rule::TagCount => "assert the exact number of the element that the writer emits: counts of a tag it does not use are 0 on both sides",
+            Rule::UnboundedWait => {
+                "wait with `vectorcraft_testkit::wait_until(what, || …)`, which fails with `what` when the wait takes too long, or panic in the loop once a deadline has passed"
+            }
+            Rule::FixedBytes => "compute the bound from `size_of`, or compare with what an unchanged copy keeps: a new field changes the count",
         }
     }
 
@@ -2594,7 +2646,9 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
     for (path, own, _) in &by_file {
         defs.entry(crate_of(path)).or_default().extend(own.iter().cloned());
     }
-    let testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
+    // `wait_until` panics when a wait takes too long, which checks nothing about the result.
+    let mut testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
+    testkit.retain(|(name, ..)| name != "wait_until");
     let mut out: HashMap<String, HashSet<String>> = defs
         .iter()
         .map(|(krate, own)| (krate.clone(), checking(HashSet::new(), own.iter().chain(if krate == TESTKIT { &[][..] } else { &testkit[..] }))))
@@ -2829,6 +2883,10 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(default_swatch::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
+    hits.extend(export_date::hits(&file));
+    hits.extend(font_scan::hits(&file));
+    hits.extend(shared_state::hits(&file));
+    hits.extend(render_origin::hits(&file));
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
     hits.extend(cache_key::hits(&file));
@@ -2839,6 +2897,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(section_name::hits(&file, &ctx.sections));
     hits.extend(font_version::hits(&file));
     hits.extend(tag_count::hits(&file));
+    hits.extend(unbounded_wait::hits(&file));
+    hits.extend(fixed_bytes::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -17053,6 +17113,9 @@ mod tests {
         assert_eq!(hits_in("crates/y/tests/it.rs", src, &ctx), [(8, "no-assertion")], "another crate's helper does not count");
         let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), src.to_owned()), ("crates/y/src/lib.rs".to_owned(), String::new())]);
         assert!(kit["crates/y"].contains("twice"), "testkit helpers count in every crate: {kit:?}");
+        let waits = src.replace("same", "wait_until");
+        let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), waits), ("crates/y/src/lib.rs".to_owned(), String::new())]);
+        assert!(!kit["crates/y"].contains("wait_until"), "a wait checks no result: {kit:?}");
         assert_eq!(hits_in("crates/x/tests/it.rs", src, &Ctx::default()), [(8, "no-assertion")]);
     }
 

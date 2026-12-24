@@ -3520,13 +3520,10 @@ fn low_res_proxy_eps_preference_does_not_swap_full_resolution_pixels() {
 /// and bumps open documents so type reflows. Parsing of the list is covered in `vectorcraft-text`.
 #[test]
 fn hyphenation_exceptions_preference_reaches_the_hyphenator() {
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            vectorcraft_text::set_hyphenation_exceptions("");
-        }
+    // The exceptions are the whole process's: other tests lay out type through them.
+    if !crate::tests::in_own_process("tests::prefs::hyphenation_exceptions_preference_reaches_the_hyphenator") {
+        return;
     }
-    let _clear = Clear;
     let mut s = Session::new();
     set_pref(&mut s, "hyphenationExceptions", json!(""));
     assert!(vectorcraft_text::hyphenation_exceptions().is_empty());
