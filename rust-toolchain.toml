@@ -2,6 +2,6 @@
 # release invalidating every CI cache key (which embeds `rustc -vV`) simultaneously.
 # `rust-version` in Cargo.toml remains the oldest release the sources support.
 [toolchain]
-channel = "1.100.0"
+channel = "1.101.0"
 components = ["clippy", "rustfmt"]
 targets = ["wasm32-unknown-unknown"]
